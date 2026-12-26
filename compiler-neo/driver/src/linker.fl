@@ -53,7 +53,7 @@ fn exit_code(status: ExitStatus) -> i32 = status.code().unwrap_or(128i32 + statu
 
 fn driver_name(req: SemanticRequest, target: luna_base.TargetSpec, thin: bool) -> !DriverErr String {
     return String.from_str(req.linker) while not req.linker.is_empty();
-    if target.arch == .aarch64 and not thin {
+    if target.arch == .aarch64 and target.os == .linux and not thin {
         inline if not build.target.is_arch(.aarch64) {
             let cross = ["aarch64-linux-gnu-gcc", "aarch64-linux-gnu-cc"];
             for i in 0usize..cross.as_slice().len() {

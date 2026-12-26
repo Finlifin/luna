@@ -116,7 +116,7 @@ fn compile_pure_flurry_rt_source_aarch64(
     rt_opts.no_cache = true;
     rt_opts.no_sysroot = true;
     rt_opts.jobs = 1u16;
-    rt_opts.target = TargetSpec.aarch64_linux_gnu();
+    rt_opts.target = if opts.target.arch == .aarch64 { opts.target } else { TargetSpec.aarch64_linux_gnu() };
     let backend = if opts.backend == .tpde { BackendKind.tpde } else { BackendKind.max_opt }
     rt_opts.backend = backend;
 

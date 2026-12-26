@@ -51,24 +51,15 @@ use flurry_rt.{
     flurry_osdc_drop_noop_x86_64_bytes,
     flurry_osdc_unwind_aarch64_bytes,
     flurry_osdc_unwind_x86_64_bytes,
-    flurry_runtime_abort_aarch64_bytes,
-    flurry_runtime_abort_x86_64_bytes,
-    flurry_stack_probe_aarch64_bytes,
-    flurry_stack_probe_x86_64_bytes,
-    flurry_start_stub_aarch64_bytes,
-    flurry_start_stub_bytes,
-    flurry_sys_exit_group_aarch64_bytes,
-    flurry_sys_exit_group_x86_64_bytes,
-    flurry_sys_gettid_aarch64_bytes,
-    flurry_sys_gettid_x86_64_bytes,
-    flurry_sys_mmap_aarch64_bytes,
-    flurry_sys_mmap_x86_64_bytes,
-    flurry_sys_mprotect_aarch64_bytes,
-    flurry_sys_mprotect_x86_64_bytes,
-    flurry_sys_munmap_aarch64_bytes,
-    flurry_sys_munmap_x86_64_bytes,
-    flurry_sys_write_aarch64_bytes,
-    flurry_sys_write_x86_64_bytes,
+    flurry_runtime_abort_bytes_for_target,
+    flurry_stack_probe_bytes_for_target,
+    flurry_start_stub_bytes_for_target,
+    flurry_sys_exit_bytes_for_target,
+    flurry_sys_gettid_bytes_for_target,
+    flurry_sys_mmap_bytes_for_target,
+    flurry_sys_mprotect_bytes_for_target,
+    flurry_sys_munmap_bytes_for_target,
+    flurry_sys_write_bytes_for_target,
     flurry_syscall0_aarch64_bytes,
     flurry_syscall0_x86_64_bytes,
     flurry_syscall1_aarch64_bytes,
@@ -84,6 +75,7 @@ use flurry_rt.{
     flurry_syscall6_aarch64_bytes,
     flurry_syscall6_x86_64_bytes,
     rt_primitive_min_frame_bytes,
+    start_stub_call_reloc_off_for_target,
 }
 use luna_target_aarch64.{CodeBuffer as Aarch64CodeBuffer, CondCode as Aarch64Cond, Gpr64 as Aarch64Gpr, RegWidth as Aarch64RegWidth, Shift12 as Aarch64Shift12}
 use luna_base.{DeclId, Digest128, DiskHandle, SymId, TargetSpec, str_as_bytes}
@@ -521,12 +513,11 @@ fn build_rt_start_cgu(
     entry_sym: SymId,
     .target: TargetSpec = TargetSpec.host_x86_64_linux(),
 ) -> !DriverErr CguProduct {
+    let rt_arch = target_backend.rt_arch_for_target(target);
+    let rt_os = target_backend.rt_os_for_target(target);
     let (call_rel_kind, call_rel_addend) = target_backend.start_call_reloc_spec(target);
-    let call_off = if target.arch == .aarch64 {
-        START_STUB_AARCH64_CALL_RELOC_OFF
-    } else {
-        START_STUB_CALL_RELOC_OFF
-    }
+    let call_off = start_stub_call_reloc_off_for_target(rt_arch, rt_os);
+    let start_name = if target.is_macos() { "_main" } else { "_start" }
     var relocs = Vec<CompactReloc>.new();
     relocs
         .push(
@@ -548,23 +539,10 @@ fn build_rt_start_cgu(
                 is_weak_extern: false,
             },
         );
-    if target.arch == .aarch64 {
-        let stub = flurry_start_stub_aarch64_bytes();
-        return build_rt_code_cgu(
-            fc,
-            "_start",
-            0x7FFF_FFFEu32,
-            SectionKind.text_hot,
-            0u32,
-            stub.as_slice(),
-            relocs,
-            imports,
-        );
-    }
-    let stub = flurry_start_stub_bytes();
+    let stub = flurry_start_stub_bytes_for_target(rt_arch, rt_os);
     build_rt_code_cgu(
         fc,
-        "_start",
+        start_name,
         0x7FFF_FFFEu32,
         SectionKind.text_hot,
         0u32,
@@ -823,10 +801,12 @@ fn pull_osdc_and_core_rt_cgus(
     pulled: *Vec<PulledRtSummary>,
     rt_idx: *RtSymIndex,
     uses_capturing_continuations: bool,
+    target: TargetSpec,
 ) -> !DriverErr void
 where
     requires rt_pull_separated(fc, products, pulled, rt_idx),
 {
+    let rt_os = target_backend.rt_os_for_target(target);
     let sw_sym = intern_rt_sym(fc, "flurry_ctx_switch")!;
     if uses_capturing_continuations or rt_idx.needs(sw_sym) {
         if not rt_idx.has_exported(sw_sym) {
@@ -931,7 +911,7 @@ where
     }
     let abort_sym = intern_rt_sym(fc, "flurry_runtime_abort")!;
     if rt_idx.needs(abort_sym) {
-        let abort_bytes = flurry_runtime_abort_x86_64_bytes();
+        let abort_bytes = flurry_runtime_abort_bytes_for_target(RtTargetArch.x86_64, rt_os);
         push_rt_cgu_indexed(
             fc,
             products,
@@ -947,7 +927,7 @@ where
     }
     let probe_sym = intern_rt_sym(fc, "flurry_stack_probe")!;
     if rt_idx.needs(probe_sym) {
-        let probe_bytes = flurry_stack_probe_x86_64_bytes();
+        let probe_bytes = flurry_stack_probe_bytes_for_target(RtTargetArch.x86_64, rt_os);
         push_rt_cgu_indexed(
             fc,
             products,
@@ -968,13 +948,15 @@ fn pull_syscall_rt_cgus(
     products: *Vec<CguProduct>,
     pulled: *Vec<PulledRtSummary>,
     rt_idx: *RtSymIndex,
+    target: TargetSpec,
 ) -> !DriverErr void
 where
     requires rt_pull_separated(fc, products, pulled, rt_idx),
 {
+    let rt_os = target_backend.rt_os_for_target(target);
     let s_write = intern_rt_sym(fc, "flurry_sys_write")!;
     if rt_idx.needs(s_write) {
-        let b = flurry_sys_write_x86_64_bytes();
+        let b = flurry_sys_write_bytes_for_target(RtTargetArch.x86_64, rt_os);
         push_rt_cgu_indexed(
             fc,
             products,
@@ -990,7 +972,7 @@ where
     }
     let s_mmap = intern_rt_sym(fc, "flurry_sys_mmap")!;
     if rt_idx.needs(s_mmap) {
-        let b = flurry_sys_mmap_x86_64_bytes();
+        let b = flurry_sys_mmap_bytes_for_target(RtTargetArch.x86_64, rt_os);
         push_rt_cgu_indexed(
             fc,
             products,
@@ -1006,7 +988,7 @@ where
     }
     let s_munmap = intern_rt_sym(fc, "flurry_sys_munmap")!;
     if rt_idx.needs(s_munmap) {
-        let b = flurry_sys_munmap_x86_64_bytes();
+        let b = flurry_sys_munmap_bytes_for_target(RtTargetArch.x86_64, rt_os);
         push_rt_cgu_indexed(
             fc,
             products,
@@ -1022,7 +1004,7 @@ where
     }
     let s_mprot = intern_rt_sym(fc, "flurry_sys_mprotect")!;
     if rt_idx.needs(s_mprot) {
-        let b = flurry_sys_mprotect_x86_64_bytes();
+        let b = flurry_sys_mprotect_bytes_for_target(RtTargetArch.x86_64, rt_os);
         push_rt_cgu_indexed(
             fc,
             products,
@@ -1038,7 +1020,7 @@ where
     }
     let s_exit = intern_rt_sym(fc, "flurry_sys_exit_group")!;
     if rt_idx.needs(s_exit) {
-        let b = flurry_sys_exit_group_x86_64_bytes();
+        let b = flurry_sys_exit_bytes_for_target(RtTargetArch.x86_64, rt_os);
         push_rt_cgu_indexed(
             fc,
             products,
@@ -1054,7 +1036,7 @@ where
     }
     let s_gettid = intern_rt_sym(fc, "flurry_sys_gettid")!;
     if rt_idx.needs(s_gettid) {
-        let b = flurry_sys_gettid_x86_64_bytes();
+        let b = flurry_sys_gettid_bytes_for_target(RtTargetArch.x86_64, rt_os);
         push_rt_cgu_indexed(
             fc,
             products,
@@ -1558,6 +1540,7 @@ fn pull_required_rt_cgus_x86_64(
     entry_sym: ?SymId,
     uses_capturing_continuations: bool,
     use_avx2: bool,
+    .target: TargetSpec = TargetSpec.host_x86_64_linux(),
 ) -> !DriverErr Vec<PulledRtSummary>
 where
     requires separated(fc, products),
@@ -1565,16 +1548,17 @@ where
     var pulled = Vec<PulledRtSummary>.new();
     var rt_idx = RtSymIndex.from_products(products);
     if entry_sym is sym? do {
-        let start_sym = intern_rt_sym(fc, "_start")!;
+        let start_name = if target.is_macos() { "_main" } else { "_start" }
+        let start_sym = intern_rt_sym(fc, start_name)!;
         if not rt_idx.has_exported(start_sym) {
-            let start_prod = build_rt_start_cgu(fc, sym, .target = TargetSpec.host_x86_64_linux())!;
+            let start_prod = build_rt_start_cgu(fc, sym, .target = target)!;
             rt_idx.record_product(start_prod.ref);
             products.push(start_prod);
             pulled.push(PulledRtSummary { sym: start_sym, frame_bytes: rt_min_frame_for("_start") });
         }
     }
-    pull_osdc_and_core_rt_cgus(fc, products, pulled.ref, rt_idx.ref, uses_capturing_continuations)!;
-    pull_syscall_rt_cgus(fc, products, pulled.ref, rt_idx.ref)!;
+    pull_osdc_and_core_rt_cgus(fc, products, pulled.ref, rt_idx.ref, uses_capturing_continuations, target)!;
+    pull_syscall_rt_cgus(fc, products, pulled.ref, rt_idx.ref, target)!;
     pull_mem_ops_rt_cgus(fc, products, pulled.ref, rt_idx.ref, use_avx2)!;
     pull_math_rt_cgus(fc, products, pulled.ref, rt_idx.ref)!;
     pulled
@@ -1690,10 +1674,12 @@ fn pull_osdc_and_core_rt_cgus_aarch64(
     pulled: *Vec<PulledRtSummary>,
     rt_idx: *RtSymIndex,
     uses_capturing_continuations: bool,
+    target: TargetSpec,
 ) -> !DriverErr void
 where
     requires rt_pull_separated(fc, products, pulled, rt_idx),
 {
+    let rt_os = target_backend.rt_os_for_target(target);
     let sw_sym = intern_rt_sym(fc, "flurry_ctx_switch")!;
     if uses_capturing_continuations or rt_idx.needs(sw_sym) {
         if not rt_idx.has_exported(sw_sym) {
@@ -1773,7 +1759,7 @@ where
     }
     let abort_sym = intern_rt_sym(fc, "flurry_runtime_abort")!;
     if rt_idx.needs(abort_sym) {
-        let b = flurry_runtime_abort_aarch64_bytes();
+        let b = flurry_runtime_abort_bytes_for_target(RtTargetArch.aarch64, rt_os);
         push_rt_cgu_indexed(
             fc, products, pulled, rt_idx, abort_sym, "flurry_runtime_abort",
             0x7FFF_FFFBu32, SectionKind.text_cold,
@@ -1783,7 +1769,7 @@ where
     }
     let probe_sym = intern_rt_sym(fc, "flurry_stack_probe")!;
     if rt_idx.needs(probe_sym) {
-        let b = flurry_stack_probe_aarch64_bytes();
+        let b = flurry_stack_probe_bytes_for_target(RtTargetArch.aarch64, rt_os);
         push_rt_cgu_indexed(
             fc, products, pulled, rt_idx, probe_sym, "flurry_stack_probe",
             0x7FFF_FFFAu32, SectionKind.text_normal,
@@ -1798,38 +1784,40 @@ fn pull_syscall_rt_cgus_aarch64(
     products: *Vec<CguProduct>,
     pulled: *Vec<PulledRtSummary>,
     rt_idx: *RtSymIndex,
+    target: TargetSpec,
 ) -> !DriverErr void
 where
     requires rt_pull_separated(fc, products, pulled, rt_idx),
 {
+    let rt_os = target_backend.rt_os_for_target(target);
     let s_write = intern_rt_sym(fc, "flurry_sys_write")!;
     if rt_idx.needs(s_write) {
-        let b = flurry_sys_write_aarch64_bytes();
+        let b = flurry_sys_write_bytes_for_target(RtTargetArch.aarch64, rt_os);
         push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_write, "flurry_sys_write", 0x7FFF_FFF5u32, .text_normal, 0u32, b.as_slice())!;
     }
     let s_mmap = intern_rt_sym(fc, "flurry_sys_mmap")!;
     if rt_idx.needs(s_mmap) {
-        let b = flurry_sys_mmap_aarch64_bytes();
+        let b = flurry_sys_mmap_bytes_for_target(RtTargetArch.aarch64, rt_os);
         push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_mmap, "flurry_sys_mmap", 0x7FFF_FFF4u32, .text_normal, 0u32, b.as_slice())!;
     }
     let s_munmap = intern_rt_sym(fc, "flurry_sys_munmap")!;
     if rt_idx.needs(s_munmap) {
-        let b = flurry_sys_munmap_aarch64_bytes();
+        let b = flurry_sys_munmap_bytes_for_target(RtTargetArch.aarch64, rt_os);
         push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_munmap, "flurry_sys_munmap", 0x7FFF_FFF3u32, .text_normal, 0u32, b.as_slice())!;
     }
     let s_mprot = intern_rt_sym(fc, "flurry_sys_mprotect")!;
     if rt_idx.needs(s_mprot) {
-        let b = flurry_sys_mprotect_aarch64_bytes();
+        let b = flurry_sys_mprotect_bytes_for_target(RtTargetArch.aarch64, rt_os);
         push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_mprot, "flurry_sys_mprotect", 0x7FFF_FFF2u32, .text_normal, 0u32, b.as_slice())!;
     }
     let s_exit = intern_rt_sym(fc, "flurry_sys_exit_group")!;
     if rt_idx.needs(s_exit) {
-        let b = flurry_sys_exit_group_aarch64_bytes();
+        let b = flurry_sys_exit_bytes_for_target(RtTargetArch.aarch64, rt_os);
         push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_exit, "flurry_sys_exit_group", 0x7FFF_FFF1u32, .text_cold, 0u32, b.as_slice())!;
     }
     let s_gettid = intern_rt_sym(fc, "flurry_sys_gettid")!;
     if rt_idx.needs(s_gettid) {
-        let b = flurry_sys_gettid_aarch64_bytes();
+        let b = flurry_sys_gettid_bytes_for_target(RtTargetArch.aarch64, rt_os);
         push_rt_cgu_indexed(fc, products, pulled, rt_idx, s_gettid, "flurry_sys_gettid", 0x7FFF_FFF0u32, .text_normal, 0u32, b.as_slice())!;
     }
     let s_sc0 = intern_rt_sym(fc, "flurry_syscall0")!;
@@ -1917,10 +1905,12 @@ where
 {
     var pulled = Vec<PulledRtSummary>.new();
     var rt_idx = RtSymIndex.from_products(products);
+    let target = if opts.target.arch == .aarch64 { opts.target } else { TargetSpec.aarch64_linux_gnu() }
     if entry_sym is sym? do {
-        let start_sym = intern_rt_sym(fc, "_start")!;
+        let start_name = if target.is_macos() { "_main" } else { "_start" }
+        let start_sym = intern_rt_sym(fc, start_name)!;
         if not rt_idx.has_exported(start_sym) {
-            let start_prod = build_rt_start_cgu(fc, sym, .target = TargetSpec.aarch64_linux_gnu())!;
+            let start_prod = build_rt_start_cgu(fc, sym, .target = target)!;
             rt_idx.record_product(start_prod.ref);
             products.push(start_prod);
             pulled.push(
@@ -1932,8 +1922,8 @@ where
         }
     }
     native_rt_compile.pull_pure_flurry_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref, opts)!;
-    pull_osdc_and_core_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref, uses_capturing_continuations)!;
-    pull_syscall_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref)!;
+    pull_osdc_and_core_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref, uses_capturing_continuations, target)!;
+    pull_syscall_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref, target)!;
     pull_mem_ops_rt_cgus_aarch64(fc, products, pulled.ref, rt_idx.ref)!;
     pulled
 }

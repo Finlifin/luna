@@ -79,7 +79,7 @@ fn starter(name: str, bin: bool) -> String {
         out.push_str(name);
         out
             .push_str(
-                "!\")! {\n        _ => return 1i32,\n    }\n    0i32\n}\n\ntest main_succeeds {\n"
+                "!\");\n    0i32\n}\n\ntest main_succeeds {\n"
                 "    let code = main();\n    assumes code == 0i32;\n}\n",
             );
         return out;

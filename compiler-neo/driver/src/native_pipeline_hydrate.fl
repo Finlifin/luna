@@ -23,7 +23,8 @@ use luna_hydrate.{
     encode_flprod,
     find_unresolved_symbols_in_headers,
     find_unresolved_symbols_in_products,
-    link_path_parallel_products,
+    hydrate_link_parallel_products,
+    hydrate_link_streaming,
     link_path_streaming_to_file,
     patch_elf_file_in_place,
     serialize_hotpatch_state,
@@ -342,6 +343,95 @@ fn try_warm_hotpatch_elf(output_path: str, products: *Vec<CguProduct>, order: Sl
     true
 }
 
+fn hydrate_streaming_darwin(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    link_cfg: LinkConfig,
+    opts: SessionOptions,
+    output_path: str,
+    image_digest: ?*Digest128,
+) -> !DriverErr void
+where
+    requires separated(fc, products),
+{
+    var encoded = Vec<Vec<u8>>.with_capacity(products.len());
+    for i in 0usize..products.len() {
+        let blob = encode_flprod(products[i], fc.strings)! {
+            e => {
+                let dmsg = std.fmt.format("encode_flprod failed: {}", e'tag_name);
+                return error fail_hydrate(fc, "hydrate streaming link", dmsg.as_str());
+            },
+        }
+        encoded.push(blob);
+    }
+    var slices = Vec<Slice<u8>>.with_capacity(encoded.len());
+    for i in 0usize..encoded.len() {
+        slices.push(encoded.get_ref(i).unwrap().as_slice());
+    }
+    let budget_bytes = if opts.hydrate_mem_budget > 0u64 {
+        opts.hydrate_mem_budget.as(usize)
+    } else {
+        67_108_864usize
+    }
+    let scfg = StreamingLinkConfig {
+        link: link_cfg,
+        mem_budget_bytes: budget_bytes,
+        max_chunk_bytes: budget_bytes.min(16_777_216usize),
+        separate_debug: opts.separate_debug,
+    }
+    let out = deliver_domain_alloc<
+        DefaultAllocator.default>(
+        HydrateErr,
+        hydrate_link_streaming(slices.as_slice(), fc.strings, scfg),
+    )! {
+        e => {
+            if e == HydrateErr.UnresolvedSymbol {
+                var prod_ptrs = Vec<*CguProduct>.with_capacity(products.len());
+                for i in 0usize..products.len() {
+                    prod_ptrs.push(products.get_ref(i).unwrap());
+                }
+                let missing = find_unresolved_symbols_in_products(
+                    prod_ptrs.as_slice(),
+                    fc.strings,
+                    link_cfg,
+                )! {
+                    _ => Vec<SymId>.new(),
+                }
+                let dmsg =
+                    format_unresolved_hydrate_detail(
+                        fc,
+                        "hydrate_link_streaming failed",
+                        missing.as_slice(),
+                    );
+                return error fail_hydrate(fc, "hydrate streaming link", dmsg.as_str());
+            }
+            let dmsg = std.fmt.format("hydrate_link_streaming failed: {}", e'tag_name);
+            return error fail_hydrate(fc, "hydrate streaming link", dmsg.as_str());
+        },
+    }
+    publish_file_atomic(output_path, out.bytes.as_slice(), true)!;
+    if image_digest is dst? do {
+        dst.* = Digest128.fast_hash_bytes(out.bytes.as_slice());
+    }
+}
+
+fn output_codesig_ident(output_path: str) -> &output_path str {
+    let bytes = str_as_bytes(output_path);
+    var start = 0usize;
+    for i in 0usize..bytes.len() {
+        if bytes[i].* == 47u8 {
+            start = i + 1usize;
+        }
+    }
+    if start < bytes.len() {
+        output_path.slice(start.as(u64), bytes.len().as(u64)).unwrap_or("a.out")
+    } else if not output_path.is_empty() {
+        output_path
+    } else {
+        "a.out"
+    }
+}
+
 fn hydrate_streaming_elf64(
     fc: *Fcu,
     products: *Vec<CguProduct>,
@@ -617,6 +707,8 @@ where
         m => m,
     }
     let elf_arch = target_backend.elf_arch_or_default(opts.target);
+    let hydrate_os = target_backend.hydrate_os_for_target(opts.target);
+    let is_darwin = opts.target.is_macos();
     var extra_dirs = Vec<str>.new();
     var extra_libs = Vec<str>.new();
     if link_args is args? do {
@@ -645,25 +737,33 @@ where
             i += 1usize;
         }
     }
-    var link_cfg = (if backend == .tpde or eff_mode == .hotpatch {
+    var link_cfg = (if backend == .tpde or (eff_mode == .hotpatch and not is_darwin) {
         LinkConfig.default_debug()
     } else {
         LinkConfig.default_exec()
     })
-        .with_arch(elf_arch);
+        .with_arch(elf_arch)
+        .with_os(hydrate_os);
     link_cfg.extra_search_dirs = extra_dirs.as_slice();
     link_cfg.extra_libs = extra_libs.as_slice();
+    if is_darwin {
+        link_cfg.codesig_ident = output_codesig_ident(output_path);
+    }
 
     if eff_mode == .streaming {
+        if is_darwin {
+            return hydrate_streaming_darwin(fc, products, link_cfg, opts, output_path, image_digest);
+        }
         return hydrate_streaming_elf64(fc, products, link_cfg, opts, output_path);
     }
 
     -- Path 1: Try warm in-place `pwrite` hot-patch BEFORE doing any full ELF64 link.
-    if eff_mode == .hotpatch {
+    if eff_mode == .hotpatch and not is_darwin {
         return while try_warm_hotpatch_elf(output_path, products, order);
     }
 
-    -- Path 2 (and Path 1 cold build / safe fallback): Zero-roundtrip `link_path_parallel_products`.
+    -- Path 2 (and Path 1 cold build / safe fallback): OS-dispatched zero-roundtrip hydration
+    -- (`TargetOs.linux` -> ELF64, `TargetOs.darwin` -> Mach-O 64 with LC_MAIN + LC_CODE_SIGNATURE).
     var prod_ptrs = Vec<*CguProduct>.with_capacity(products.len());
     for i in 0usize..products.len() {
         prod_ptrs.push(products.get_ref(i).unwrap());
@@ -673,7 +773,7 @@ where
     let out = deliver_domain_alloc<
         DefaultAllocator.default>(
         HydrateErr,
-        link_path_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg, .jobs = workers, .native_icf = true),
+        hydrate_link_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg, .jobs = workers, .native_icf = true),
     )! {
         e => {
             if e == HydrateErr.UnresolvedSymbol {
@@ -687,12 +787,12 @@ where
                 let dmsg =
                     format_unresolved_hydrate_detail(
                         fc,
-                        "link_path_parallel_products failed",
+                        "hydrate_link_parallel_products failed",
                         missing.as_slice(),
                     );
                 return error fail_hydrate(fc, "hydrate link", dmsg.as_str());
             }
-            let dmsg = std.fmt.format("link_path_parallel_products failed: {}", e'tag_name);
+            let dmsg = std.fmt.format("hydrate_link_parallel_products failed: {}", e'tag_name);
             return error fail_hydrate(fc, "hydrate link", dmsg.as_str());
         },
     }
@@ -703,7 +803,7 @@ where
         dst.* = Digest128.fast_hash_bytes(out.bytes.as_slice());
     }
 
-    if eff_mode == .hotpatch {
+    if eff_mode == .hotpatch and not is_darwin {
         let hp_state = build_rebased_hotpatch_state(fc, products, order, link_cfg)!;
         let hp_blob = deliver_domain_alloc<
             DefaultAllocator.default>(HydrateErr, serialize_hotpatch_state(hp_state.ref))! {

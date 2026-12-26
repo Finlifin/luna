@@ -578,6 +578,7 @@ fn compile_x86_synth_unit(
             su.import_syms.as_slice(),
             feat_superset,
             extern_c,
+            .target = opts.target,
         )!;
         return (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.frame_bytes });
     }
@@ -924,7 +925,11 @@ fn compile_aarch64_synth_unit(
         augment_hash: Digest128.ZERO,
         physical: su.graph.physical_key.*,
     }
-    let cc = if su.is_rt_helper.* { Aarch64CallingConv.aapcs64 } else { Aarch64CallingConv.flurry_fast }
+    let cc = if su.is_rt_helper.* {
+        if opts.target.os == .macos { Aarch64CallingConv.darwin_aapcs64 } else { Aarch64CallingConv.aapcs64 }
+    } else {
+        Aarch64CallingConv.flurry_fast
+    }
     let raw_decl = su.graph.physical_key.*.decl;
     let decl = if fc.decls.source(raw_decl).is_some() { raw_decl } else { diag_decl }
     let sname = fc.strings.get(su.sym.*).unwrap_or("<synth>");

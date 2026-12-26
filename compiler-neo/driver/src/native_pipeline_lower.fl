@@ -1442,14 +1442,15 @@ where
         var producer_sites = Vec<Tuple<u32, SymId>>.new();
         for i in 0usize..count {
             let item = effect_synth.synth_units[i];
-            continue while item.bound_arm.*.is_none();
+            continue while item.is_rt_helper.* or (item.bound_arm.*.is_none() and item.arm_ctx.*.is_none());
             collect_call_sites(item.graph, i, item.import_syms.as_slice(), producer_sites.ref);
         }
         var counts = Vec<u32>.new();
         let order = order_inline_sites(loop_positions.ref, producer_sites.as_slice(), count, counts.ref)!;
         for index in 0usize..count {
             let i = order.scc_members.get(index).unwrap().as(usize);
-            continue while effect_synth.synth_units[i].bound_arm.*.is_none();
+            let host_unit = effect_synth.synth_units[i];
+            continue while host_unit.is_rt_helper.* or (host_unit.bound_arm.*.is_none() and host_unit.arm_ctx.*.is_none());
             let _ = effect_synth.synth_units.swap(i, last);
             var host = effect_synth.synth_units.pop().unwrap();
             var changed = false;
@@ -1459,7 +1460,8 @@ where
                 let pos? = loop_positions.get(sym) else { continue; }
                 continue while order.node_to_scc.get(pos) == order.node_to_scc.get(i);
                 let at = if pos == last { i } else { pos }
-                continue while effect_synth.synth_units[at].bound_arm.*.is_none();
+                let cand = effect_synth.synth_units[at];
+                continue while cand.is_rt_helper.* or (cand.bound_arm.*.is_none() and cand.arm_ctx.*.is_none());
                 let tail = last - 1usize;
                 let _ = effect_synth.synth_units.swap(at, tail);
                 var producer = effect_synth.synth_units.pop().unwrap();
@@ -1549,8 +1551,9 @@ where
         var deps = m.dep_summary_hashes;
         var frame = m.frame_est_bytes;
         if prof == .max_opt and m.inline_hint != .cold and not loop_positions.is_empty() {
-            -- One pass over the original import prefix. Never feed newly
-            -- exposed nested callees back into this round.
+            -- Bounded 2-pass sweep over `host.import_syms` so nested private
+            -- `flurry_bound_*`/`flurry_arm_*` thunks exposed by the first splice
+            -- are also fused into the caller without unbounded iteration.
             var host = SyntheticFlowUnit {
                 sym: m.sym,
                 graph: flow,
@@ -1559,28 +1562,37 @@ where
                 is_rt_helper: false,
             }
             host.call_facts.local_frame_est_bytes = frame;
-            for j in 0usize..host.import_syms.len() {
-                let sym = host.import_syms.get(j).unwrap();
-                let pos? = loop_positions.get(sym) else { continue; }
-                let last = effect_synth.synth_units.len() - 1usize;
-                let _ = effect_synth.synth_units.swap(pos, last);
-                var producer = effect_synth.synth_units.pop().unwrap();
-                if
-                    native_inline
-                        .inline_private_effect(
-                            fc.pool,
-                            host.ref,
-                            producer.ref,
-                            flow_features,
-                            ptr_bytes,
-                            .loop_callee = true,
-                            .ceiling = plan.max_frame_bytes,
-                        )! is digest? do
-                {
-                    deps.push(digest);
+            var scan_start = 0usize;
+            for _pass in 0usize..2usize {
+                let scan_end = host.import_syms.len();
+                break while scan_start >= scan_end;
+                var pass_changed = false;
+                for j in scan_start..scan_end {
+                    let sym = host.import_syms.get(j).unwrap();
+                    let pos? = loop_positions.get(sym) else { continue; }
+                    let last = effect_synth.synth_units.len() - 1usize;
+                    let _ = effect_synth.synth_units.swap(pos, last);
+                    var producer = effect_synth.synth_units.pop().unwrap();
+                    if
+                        native_inline
+                            .inline_private_effect(
+                                fc.pool,
+                                host.ref,
+                                producer.ref,
+                                flow_features,
+                                ptr_bytes,
+                                .loop_callee = true,
+                                .ceiling = plan.max_frame_bytes,
+                            )! is digest? do
+                    {
+                        deps.push(digest);
+                        pass_changed = true;
+                    }
+                    effect_synth.synth_units.push(producer);
+                    let _ = effect_synth.synth_units.swap(pos, last);
                 }
-                effect_synth.synth_units.push(producer);
-                let _ = effect_synth.synth_units.swap(pos, last);
+                break while not pass_changed;
+                scan_start = scan_end;
             }
             frame = host.call_facts.local_frame_est_bytes;
             flow = host.graph;

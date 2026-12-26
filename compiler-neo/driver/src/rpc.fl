@@ -47,6 +47,18 @@ struct Session {
 }
 
 impl Session {
+    fn take_cancelled(*self, raw_id: str) -> bool {
+        for i in 0usize..self.cancelled_ids.len() {
+            let entry = self.cancelled_ids[i].as_str();
+            let mut_quoted = std.fmt.format("\"{}\"", entry);
+            if entry == raw_id or mut_quoted.as_str() == raw_id {
+                let _ = self.cancelled_ids.swap_remove(i);
+                return true;
+            }
+        }
+        false
+    }
+
     fn route(
         *self,
         engine: *DriverEngine,
@@ -124,6 +136,10 @@ impl Session {
 
                 return failure(id.as_str(), .InvalidParams);
             }
+        }
+
+        if not notify and self.protocol.as_str() == "lsp" and self.take_cancelled(id.as_str()) {
+            return failure(id.as_str(), .RequestCancelled);
         }
 
         let result = self.route(engine, packet.ref, method, params, notify)! {

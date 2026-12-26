@@ -10,6 +10,7 @@
       compile `--target aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` cleanly.
     - Routes `.wasm32` to `luna_target_wasm` & `TargetLayoutSpec.wasm32_plugin`.
 -}
+use flurry_rt.{RtTargetArch, RtTargetOs}
 use luna_base.{DeclId, Digest256, SymId, TargetSpec}
 use luna_fcu.Fcu;
 use luna_flow_ir.FlowGraph;
@@ -19,6 +20,7 @@ use luna_hydrate.{
     R_AARCH64_CALL26,
     R_X86_64_64,
     R_X86_64_PLT32,
+    TargetOs as HydrateTargetOs,
     compute_canonical_section_hash,
 }
 use luna_iir.IirUnit;
@@ -137,6 +139,21 @@ pub pure fn elf_arch_for_target(target: TargetSpec) -> ?ElfArch {
 
 pub pure fn elf_arch_or_default(target: TargetSpec) -> ElfArch {
     if elf_arch_for_target(target) is a? do { a } else { ElfArch.x86_64 }
+}
+
+pub pure fn hydrate_os_for_target(target: TargetSpec) -> HydrateTargetOs {
+    if target.is_macos() { HydrateTargetOs.darwin } else { HydrateTargetOs.linux }
+}
+
+pub pure fn rt_arch_for_target(target: TargetSpec) -> RtTargetArch {
+    target.arch match {
+        .aarch64 => RtTargetArch.aarch64,
+        _ => RtTargetArch.x86_64,
+    }
+}
+
+pub pure fn rt_os_for_target(target: TargetSpec) -> RtTargetOs {
+    if target.is_macos() { RtTargetOs.macos } else { RtTargetOs.linux }
 }
 
 pub pure fn features_for_target(
@@ -338,6 +355,7 @@ where
                 entry_sym,
                 uses_capturing_continuations,
                 x86_feats.avx2,
+                .target = opts.target,
             )
         },
         .aarch64 =>
@@ -358,6 +376,7 @@ test target_backend_dispatches_arch_specs_and_elf_arch {
     let x86 = TargetSpec.host_x86_64_linux();
     let arm_linux = TargetSpec.aarch64_linux_gnu();
     let arm_darwin = TargetSpec.aarch64_apple_darwin();
+    let x64_darwin = TargetSpec.x86_64_apple_darwin();
     let wasm = TargetSpec {
         arch: .wasm32,
         os: .unknown,
@@ -370,7 +389,18 @@ test target_backend_dispatches_arch_specs_and_elf_arch {
     std.panic.assert_eq(elf_arch_for_target(x86), ElfArch.x86_64);
     std.panic.assert_eq(elf_arch_for_target(arm_linux), ElfArch.aarch64);
     std.panic.assert_eq(elf_arch_for_target(arm_darwin), ElfArch.aarch64);
+    std.panic.assert_eq(elf_arch_for_target(x64_darwin), ElfArch.x86_64);
     std.panic.assert(elf_arch_for_target(wasm).is_none());
+
+    std.panic.assert_eq(hydrate_os_for_target(x86), HydrateTargetOs.linux);
+    std.panic.assert_eq(hydrate_os_for_target(arm_linux), HydrateTargetOs.linux);
+    std.panic.assert_eq(hydrate_os_for_target(arm_darwin), HydrateTargetOs.darwin);
+    std.panic.assert_eq(hydrate_os_for_target(x64_darwin), HydrateTargetOs.darwin);
+    std.panic.assert_eq(rt_arch_for_target(arm_darwin), RtTargetArch.aarch64);
+    std.panic.assert_eq(rt_arch_for_target(x64_darwin), RtTargetArch.x86_64);
+    std.panic.assert_eq(rt_os_for_target(x86), RtTargetOs.linux);
+    std.panic.assert_eq(rt_os_for_target(arm_darwin), RtTargetOs.macos);
+    std.panic.assert_eq(rt_os_for_target(x64_darwin), RtTargetOs.macos);
 
     let l_x86 = layout_spec_for_target(x86);
     std.panic.assert(l_x86.target.arch == .x86_64);

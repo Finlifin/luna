@@ -20,6 +20,7 @@ use rpc_text.{
     project_root,
     range,
     uri,
+    utf16_to_byte,
 }
 use source_map.SourceMap;
 use std.prelude.*;
@@ -36,11 +37,17 @@ fn initialize() -> String {
         .from_str(
             "{\"capabilities\":{\"positionEncoding\":\"utf-16\","
             "\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{\"includeText\":true}},"
-            "\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,"
-            "\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,"
-            "\"renameProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},"
+            "\"hoverProvider\":true,\"definitionProvider\":true,\"declarationProvider\":true,"
+            "\"typeDefinitionProvider\":true,\"implementationProvider\":true,"
+            "\"referencesProvider\":true,\"documentHighlightProvider\":true,"
+            "\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,"
+            "\"documentFormattingProvider\":true,"
+            "\"renameProvider\":{\"prepareProvider\":true},"
+            "\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},"
             "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\"<\",\",\"]},"
             "\"inlayHintProvider\":true,\"codeActionProvider\":true,"
+            "\"foldingRangeProvider\":true,\"selectionRangeProvider\":true,"
+            "\"diagnosticProvider\":{\"interFileDependencies\":true,\"workspaceDiagnostics\":false},"
             "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\","
             "\"function\",\"variable\",\"parameter\",\"property\",\"number\",\"string\","
             "\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\"]},\"full\":true}},"
@@ -290,9 +297,11 @@ fn render(cmd: DriverCommand, file: str, payload: str, replacement: str, include
 
     if cmd == .query_cmd(.type_q) {
         let i? = json.first(list) else { return String.from_str("null"); }
-        var result = String.from_str("{\"contents\":{\"kind\":\"plaintext\",\"value\":");
+        var result = String.from_str("{\"contents\":{\"kind\":\"markdown\",\"value\":");
         let detail = json.text(i, "detail").unwrap_or("");
-        json_quote(result.ref, if detail.is_empty() { json.text(i, "name").unwrap_or("") } else { detail });
+        let body = if detail.is_empty() { json.text(i, "name").unwrap_or("") } else { detail }
+        let fenced = std.fmt.format("```flurry\n{}\n```", body);
+        json_quote(result.ref, fenced.as_str());
         result.push_str("}}");
 
         return result;
@@ -335,6 +344,516 @@ fn render(cmd: DriverCommand, file: str, payload: str, replacement: str, include
 
     out.push_str("]");
     out
+}
+
+fn render_document_highlights(file: str, payload: str) -> !RpcErr String {
+    let json = Json.parse(payload).ok_or(RpcErr.Internal)!;
+    let list = json.field(0usize, "items").ok_or(RpcErr.Internal)!;
+    return error RpcErr.Internal while json.kind(list) != .array;
+
+    var out = String.from_str("[");
+    var item = json.first(list);
+    var first = true;
+    while item is i? do {
+        item = json.next(list, i);
+        let target = json.text(i, "file").ok_or(RpcErr.Internal)!;
+        continue while target != file;
+        if not first {
+            out.push_str(",");
+        }
+        first = false;
+        let kind_num: u32 = if json.boolean(i, "definition") == true { 3u32 } else { 1u32 }
+        out.push_str("{\"range\":");
+        item_range(json.ref, i, out.ref)!;
+        std.fmt.format_into(out.ref, ",\"kind\":{}}}", kind_num);
+    }
+    out.push_str("]");
+    out
+}
+
+fn is_flurry_keyword(name: str) -> bool {
+    name
+        matches "fn"
+        or "pub"
+        or "struct"
+        or "enum"
+        or "trait"
+        or "impl"
+        or "let"
+        or "var"
+        or "const"
+        or "typealias"
+        or "if"
+        or "else"
+        or "when"
+        or "match"
+        or "for"
+        or "while"
+        or "return"
+        or "break"
+        or "continue"
+        or "use"
+        or "mod"
+        or "where"
+        or "requires"
+        or "outcomes"
+        or "effect"
+        or "comptime"
+        or "inline"
+        or "pure"
+        or "unsafe"
+        or "spec"
+        or "derive"
+        or "error"
+        or "null"
+        or "true"
+        or "false"
+        or "do"
+        or "is"
+        or "in"
+        or "and"
+        or "or"
+        or "not"
+        or "self"
+        or "Self"
+}
+
+fn extract_leading_type_ident(detail: str) -> &detail str {
+    let trimmed = detail.trim();
+    let stripped = if trimmed.starts_with("*") {
+        trimmed.slice(1u64, trimmed.byte_length()).unwrap_or(trimmed).trim()
+    } else if trimmed.starts_with("?") {
+        trimmed.slice(1u64, trimmed.byte_length()).unwrap_or(trimmed).trim()
+    } else {
+        trimmed
+    }
+    let bytes = luna_base.str_as_bytes(stripped);
+    var end = 0usize;
+    while end < bytes.len() and is_ident_byte(bytes[end].*) {
+        end += 1usize;
+    }
+    stripped.slice(0u64, end.as(u64)).unwrap_or("")
+}
+
+fn handle_type_definition(
+    session: *Session,
+    engine: *DriverEngine,
+    file: str,
+    byte_off: usize,
+) -> !RpcErr String {
+    let root = project_root(file);
+    var req = SemanticRequest {
+        path: root,
+        file: file,
+        offset: byte_off,
+        recover_index: true,
+        cache_dir: session.cache_dir.as_str(),
+        sysroot: session.sysroot.as_str(),
+    }
+    if engine.execute_semantic(.query_cmd(.type_q), req) is reply! do {
+        if Json.parse(reply.payload.as_str()) is tj? do {
+            if tj.field(0usize, "items") is list? do {
+                if tj.first(list) is first_i? do {
+                    let detail = tj.text(first_i, "detail").unwrap_or("");
+                    let ty_name = extract_leading_type_ident(detail);
+                    if not ty_name.is_empty() and not is_primitive_type_name(ty_name) {
+                        var sym_req = SemanticRequest {
+                            path: root,
+                            entry: ty_name,
+                            recover_index: true,
+                            cache_dir: session.cache_dir.as_str(),
+                            sysroot: session.sysroot.as_str(),
+                        }
+                        if engine.execute_semantic(.query_cmd(.symbol_q), sym_req) is sreply! do {
+                            if Json.parse(sreply.payload.as_str()) is sj? do {
+                                if sj.field(0usize, "items") is slist? do {
+                                    var out = String.from_str("[");
+                                    var item = sj.first(slist);
+                                    var first = true;
+                                    while item is i? do {
+                                        item = sj.next(slist, i);
+                                        continue while sj.text(i, "name") != ty_name;
+                                        let target? = sj.text(i, "file") else { continue; }
+                                        if not first {
+                                            out.push_str(",");
+                                        }
+                                        first = false;
+                                        out.push_str("{\"uri\":");
+                                        json_quote(out.ref, uri(target).as_str());
+                                        out.push_str(",\"range\":");
+                                        item_range(sj.ref, i, out.ref)!;
+                                        out.push_str("}");
+                                    }
+                                    out.push_str("]");
+                                    return out while not first;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let def_reply = engine.execute_semantic(.query_cmd(.def_q), req)! {
+        _ => return String.from_str("[]"),
+    }
+    if def_reply.payload.is_empty() {
+        return String.from_str("[]");
+    }
+    render(.query_cmd(.def_q), file, def_reply.payload.as_str(), "", true)
+}
+
+fn handle_workspace_symbol(
+    session: *Session,
+    engine: *DriverEngine,
+    json: *Json,
+    params: ?usize,
+) -> !RpcErr String {
+    let query = if params is p? do { json.text(p, "query").unwrap_or("") } else { "" }
+    var roots = Vec<String>.new();
+    for i in 0usize..session.documents.len() {
+        let r = project_root(session.documents[i].file.as_str());
+        var seen = false;
+        for j in 0usize..roots.len() {
+            if roots[j].as_str() == r {
+                seen = true;
+                break;
+            }
+        }
+        if not seen {
+            roots.push(String.from_str(r));
+        }
+    }
+    return String.from_str("[]") while roots.is_empty();
+
+    var out = String.from_str("[");
+    var first = true;
+    for ri in 0usize..roots.len() {
+        var req = SemanticRequest {
+            path: roots[ri].as_str(),
+            entry: query,
+            recover_index: true,
+            cache_dir: session.cache_dir.as_str(),
+            sysroot: session.sysroot.as_str(),
+        }
+        let reply = engine.execute_semantic(.query_cmd(.symbol_q), req)! {
+            _ => continue,
+        }
+        let sj? = Json.parse(reply.payload.as_str()) else { continue; }
+        let slist? = sj.field(0usize, "items") else { continue; }
+        var item = sj.first(slist);
+        while item is i? do {
+            item = sj.next(slist, i);
+            let name = sj.text(i, "name").unwrap_or("");
+            let target? = sj.text(i, "file") else { continue; }
+            continue while name.is_empty();
+            if not first {
+                out.push_str(",");
+            }
+            first = false;
+            out.push_str("{\"name\":");
+            json_quote(out.ref, name);
+            std
+                .fmt
+                .format_into(
+                    out.ref,
+                    ",\"kind\":{},\"location\":{{\"uri\":",
+                    symbol_kind(sj.text(i, "kind").unwrap_or("")),
+                );
+            json_quote(out.ref, uri(target).as_str());
+            out.push_str(",\"range\":");
+            item_range(sj.ref, i, out.ref)!;
+            out.push_str("}}");
+        }
+    }
+    out.push_str("]");
+    out
+}
+
+fn handle_prepare_rename(
+    session: *Session,
+    engine: *DriverEngine,
+    file: str,
+    current: str,
+    byte_off: usize,
+) -> !RpcErr String {
+    let bytes = luna_base.str_as_bytes(current);
+    var start = byte_off.min(bytes.len());
+    var end = start;
+    while start > 0usize and is_ident_byte(bytes[start - 1usize].*) {
+        start -= 1usize;
+    }
+    while end < bytes.len() and is_ident_byte(bytes[end].*) {
+        end += 1usize;
+    }
+    return String.from_str("null") while start == end;
+    let ident = current.slice(start.as(u64), end.as(u64)).unwrap_or("");
+    return String.from_str("null") while ident.is_empty() or is_flurry_keyword(ident);
+
+    var req = SemanticRequest {
+        path: project_root(file),
+        file: file,
+        offset: byte_off,
+        recover_index: true,
+        cache_dir: session.cache_dir.as_str(),
+        sysroot: session.sysroot.as_str(),
+    }
+    let reply = engine.execute_semantic(.query_cmd(.def_q), req)! {
+        _ => return String.from_str("null"),
+    }
+    let j? = Json.parse(reply.payload.as_str()) else { return String.from_str("null"); }
+    let list? = j.field(0usize, "items") else { return String.from_str("null"); }
+    return String.from_str("null") while j.first(list).is_none();
+
+    var map = SourceMap.new(.line_breaks = .editor);
+    let fid = map.add(file, current);
+    let st = byte_to_utf16(map.ref, fid, start).ok_or(RpcErr.Internal)!;
+    let en = byte_to_utf16(map.ref, fid, end).ok_or(RpcErr.Internal)!;
+    var out = String.from_str("{\"range\":");
+    range(out.ref, st, en);
+    out.push_str(",\"placeholder\":");
+    json_quote(out.ref, ident);
+    out.push_str("}");
+    out
+}
+
+fn handle_pull_diagnostic(
+    session: *Session,
+    engine: *DriverEngine,
+    file: str,
+) -> !RpcErr String {
+    let req = SemanticRequest {
+        path: project_root(file),
+        cache_dir: session.cache_dir.as_str(),
+        sysroot: session.sysroot.as_str(),
+    }
+    let checked = engine.execute_semantic(.check_cmd, req)! {
+        _ => return String.from_str("{\"kind\":\"full\",\"items\":[]}"),
+    }
+    let items = diagnostics(checked.ref, file, usize.MAX);
+    var out = String.from_str("{\"kind\":\"full\",\"items\":");
+    out.push_str(items.as_str());
+    out.push_str("}");
+    out
+}
+
+fn handle_folding_range(file: str, current: str) -> !RpcErr String {
+    var map = SourceMap.new(.line_breaks = .editor);
+    let fid = map.add(file, current);
+    var pool = luna_base.StringPool.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
+    let tokens = frontend.scan<map.ref, fid>(pool.ref, diags.ref)! {
+        _ => return String.from_str("[]"),
+    }
+    var brace_lines = Vec<usize>.new();
+    var out = String.from_str("[");
+    var first = true;
+    let total = tokens.len();
+    for i in 0usize..total {
+        let tid = luna_lex.TokenId.new(i.as(u32)).unwrap();
+        let kind? = tokens.kind(tid) else { continue; }
+        let span? = tokens.span(tid) else { continue; }
+        if kind == .punct_lbrace {
+            if byte_to_utf16(map.ref, fid, span.start_offset().as(usize)) is pos? do {
+                brace_lines.push(pos.line);
+            }
+        } else if kind == .punct_rbrace {
+            if brace_lines.pop() is start_line? do {
+                if byte_to_utf16(map.ref, fid, span.start_offset().as(usize)) is pos? do {
+                    if pos.line > start_line {
+                        if not first {
+                            out.push_str(",");
+                        }
+                        first = false;
+                        std
+                            .fmt
+                            .format_into(
+                                out.ref,
+                                "{{\"startLine\":{},\"endLine\":{},\"kind\":\"region\"}}",
+                                start_line,
+                                pos.line,
+                            );
+                    }
+                }
+            }
+        }
+    }
+    out.push_str("]");
+    out
+}
+
+fn handle_selection_range(
+    json: *Json,
+    p: usize,
+    file: str,
+    current: str,
+) -> !RpcErr String {
+    let positions = json.field(p, "positions").ok_or(RpcErr.InvalidParams)!;
+    return error RpcErr.InvalidParams while json.kind(positions) != .array;
+
+    var map = SourceMap.new(.line_breaks = .editor);
+    let fid = map.add(file, current);
+    var pool = luna_base.StringPool.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
+    let tokens_opt = frontend.scan<map.ref, fid>(pool.ref, diags.ref) match {
+        t! => t,
+        error _ => null,
+    }
+    let doc_end = byte_to_utf16(map.ref, fid, current.len()).unwrap_or(origin());
+
+    -- Collect matched `{ ... }` byte ranges for enclosing block hierarchy.
+    var open_stack = Vec<usize>.new();
+    var block_starts = Vec<usize>.new();
+    var block_ends = Vec<usize>.new();
+    if tokens_opt is toks? do {
+        for i in 0usize..toks.len() {
+            let tid = luna_lex.TokenId.new(i.as(u32)).unwrap();
+            let kind? = toks.kind(tid) else { continue; }
+            let span? = toks.span(tid) else { continue; }
+            if kind == .punct_lbrace {
+                open_stack.push(span.start_offset().as(usize));
+            } else if kind == .punct_rbrace {
+                if open_stack.pop() is sb? do {
+                    block_starts.push(sb);
+                    block_ends.push(span.end_offset().as(usize));
+                }
+            }
+        }
+    }
+
+    let bstarts = block_starts.as_slice();
+    let bends = block_ends.as_slice();
+    var out = String.from_str("[");
+    var item = json.first(positions);
+    var first = true;
+    while item is pi? do {
+        item = json.next(positions, pi);
+        let pos = position(json, pi).ok_or(RpcErr.InvalidParams)!;
+        let byte_off = utf16_to_byte(map.ref, fid, pos).ok_or(RpcErr.InvalidParams)!;
+        if not first {
+            out.push_str(",");
+        }
+        first = false;
+
+        var starts = Vec<Position>.new();
+        var ends = Vec<Position>.new();
+        -- Innermost: identifier or token covering `byte_off`.
+        let bytes = luna_base.str_as_bytes(current);
+        var ts = byte_off.min(bytes.len());
+        var te = ts;
+        while ts > 0usize and is_ident_byte(bytes[ts - 1usize].*) {
+            ts -= 1usize;
+        }
+        while te < bytes.len() and is_ident_byte(bytes[te].*) {
+            te += 1usize;
+        }
+        if te > ts {
+            if byte_to_utf16(map.ref, fid, ts) is sp? do {
+                if byte_to_utf16(map.ref, fid, te) is ep? do {
+                    starts.push(sp);
+                    ends.push(ep);
+                }
+            }
+        }
+        -- Enclosing `{...}` blocks (ordered from smallest to largest span).
+        var enc = Vec<usize>.new();
+        for bi in 0usize..bstarts.len() {
+            let bs = bstarts[bi].*;
+            let be = bends[bi].*;
+            if bs <= byte_off and byte_off <= be {
+                enc.push(bi);
+            }
+        }
+        enc
+            .as_slice()
+            .sort_unstable_by(
+                |a, b| {
+                    let la = bends[a.*].* - bstarts[a.*].*;
+                    let lb = bends[b.*].* - bstarts[b.*].*;
+                    la.cmp(lb.ref)
+                },
+            );
+        for ei in 0usize..enc.len() {
+            let bi = enc.get(ei).unwrap();
+            if byte_to_utf16(map.ref, fid, bstarts[bi].*) is sp? do {
+                if byte_to_utf16(map.ref, fid, bends[bi].*) is ep? do {
+                    starts.push(sp);
+                    ends.push(ep);
+                }
+            }
+        }
+        starts.push(origin());
+        ends.push(doc_end);
+
+        for si in 0usize..starts.len() {
+            if si > 0usize {
+                out.push_str(",\"parent\":");
+            }
+            out.push_str("{\"range\":");
+            range(out.ref, starts.get(si).unwrap(), ends.get(si).unwrap());
+        }
+        for _ in 0usize..starts.len() {
+            out.push_str("}");
+        }
+    }
+    out.push_str("]");
+    out
+}
+
+fn handle_watched_files(
+    session: *Session,
+    engine: *DriverEngine,
+    json: *Json,
+    params: ?usize,
+) -> !RpcErr String {
+    let p? = params else { return String.new(); }
+    let changes? = json.field(p, "changes") else { return String.new(); }
+    return String.new() while json.kind(changes) != .array;
+
+    var roots = Vec<String>.new();
+    var item = json.first(changes);
+    while item is ci? do {
+        item = json.next(changes, ci);
+        let raw_uri? = json.text(ci, "uri") else { continue; }
+        let fpath? = path(raw_uri) else { continue; }
+        -- Never clobber an actively edited open document's overlay.
+        if find(session, fpath.as_str()).is_none() {
+            let _ = engine.clear_overlay(fpath.as_str());
+        }
+        let r = project_root(fpath.as_str());
+        var seen = false;
+        for j in 0usize..roots.len() {
+            if roots[j].as_str() == r {
+                seen = true;
+                break;
+            }
+        }
+        if not seen {
+            roots.push(String.from_str(r));
+        }
+    }
+
+    for ri in 0usize..roots.len() {
+        let root = roots[ri].as_str();
+        var has_open = false;
+        for di in 0usize..session.documents.len() {
+            if project_root(session.documents[di].file.as_str()) == root {
+                has_open = true;
+                break;
+            }
+        }
+        continue while not has_open;
+        let req = SemanticRequest {
+            path: root,
+            cache_dir: session.cache_dir.as_str(),
+            sysroot: session.sysroot.as_str(),
+        }
+        let checked = engine.execute_semantic(.check_cmd, req)! {
+            _ => continue,
+        }
+        neighbors(session, checked.ref, "", root);
+    }
+    String.new()
 }
 
 fn format_edits(before: str, after: str) -> !RpcErr String {
@@ -832,6 +1351,13 @@ fn route(
         }
         return String.new();
     }
+    if method == "workspace/didChangeWatchedFiles" {
+        return handle_watched_files(session, engine, json, params);
+    }
+    if method == "workspace/symbol" {
+        return error RpcErr.InvalidRequest while notification;
+        return handle_workspace_symbol(session, engine, json, params);
+    }
     let sync =
         method
             matches "textDocument/didOpen"
@@ -847,15 +1373,29 @@ fn route(
         or "textDocument/inlayHint"
         or "textDocument/semanticTokens/full"
         or "textDocument/codeAction"
+        or "textDocument/typeDefinition"
+        or "textDocument/prepareRename"
+        or "textDocument/diagnostic"
+        or "textDocument/foldingRange"
+        or "textDocument/selectionRange"
     {
         let p = params.ok_or(RpcErr.InvalidParams)!;
         let doc = json.field(p, "textDocument").ok_or(RpcErr.InvalidParams)!;
         let file = path(json.text(doc, "uri").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
+        if method == "textDocument/diagnostic" {
+            return handle_pull_diagnostic(session, engine, file.as_str());
+        }
         let current = engine.read_text(file.as_str())! {
             _ => return error RpcErr.RequestFailed,
         }
         if method == "textDocument/semanticTokens/full" {
             return handle_semantic_tokens(file.as_str(), current.as_str());
+        }
+        if method == "textDocument/foldingRange" {
+            return handle_folding_range(file.as_str(), current.as_str());
+        }
+        if method == "textDocument/selectionRange" {
+            return handle_selection_range(json, p, file.as_str(), current.as_str());
         }
         if method == "textDocument/inlayHint" {
             return handle_inlay_hint(session, engine, json, p, file.as_str(), current.as_str());
@@ -867,15 +1407,23 @@ fn route(
             position(json, json.field(p, "position").ok_or(RpcErr.InvalidParams)!)
                 .ok_or(RpcErr.InvalidParams)!;
         let off = offset(current.as_str(), pos).ok_or(RpcErr.InvalidParams)!;
+        if method == "textDocument/typeDefinition" {
+            return handle_type_definition(session, engine, file.as_str(), off);
+        }
+        if method == "textDocument/prepareRename" {
+            return handle_prepare_rename(session, engine, file.as_str(), current.as_str(), off);
+        }
         if method == "textDocument/completion" {
             return handle_completion(session, engine, file.as_str(), current.as_str(), off);
         }
         return handle_signature_help(session, engine, file.as_str(), current.as_str(), off);
     }
 
+    let is_highlight = method == "textDocument/documentHighlight";
     let cmd: DriverCommand = method match {
-        "textDocument/definition" => .query_cmd(.def_q),
-        "textDocument/references" => .query_cmd(.refs_q),
+        "textDocument/definition" or "textDocument/declaration" => .query_cmd(.def_q),
+        "textDocument/implementation" => .query_cmd(.impls_q),
+        "textDocument/references" or "textDocument/documentHighlight" => .query_cmd(.refs_q),
         "textDocument/hover" => .query_cmd(.type_q),
         "textDocument/documentSymbol" => .outline_cmd,
         "textDocument/rename" => .rename_cmd,
@@ -902,7 +1450,7 @@ fn route(
     }
 
     req.recover_index =
-        cmd matches .outline_cmd or .query_cmd(.def_q) or .query_cmd(.refs_q) or .query_cmd(.type_q);
+        cmd matches .outline_cmd or .query_cmd(.def_q) or .query_cmd(.refs_q) or .query_cmd(.type_q) or .query_cmd(.impls_q);
     if cmd != .outline_cmd and cmd != .format_cmd {
         let pos =
             position(json, json.field(p, "position").ok_or(RpcErr.InvalidParams)!)
@@ -925,6 +1473,9 @@ fn route(
         return format_edits(current.as_str(), reply.payload.as_str());
     }
 
+    if is_highlight {
+        return render_document_highlights(file.as_str(), reply.payload.as_str());
+    }
     var include = true;
     if json.field(p, "context") is ctx? do {
         include = json.boolean(ctx, "includeDeclaration").unwrap_or(true);
@@ -1089,4 +1640,130 @@ test lsp_completion_signature_inlay_semantic_tokens_code_action_didsave_cancel {
     std.panic.assert(cancel_out.is_empty());
     std.panic.assert_eq(session.cancelled_ids.len(), 1usize);
     std.panic.assert_eq(session.cancelled_ids[0usize].as_str(), "42");
+}
+
+test lsp_audit_parity_declaration_impl_typedef_highlight_ws_symbol_prepare_rename_pull_diag_fold_select_cancel {
+    let caps = initialize();
+    std.panic.assert(caps.as_str().contains("declarationProvider"));
+    std.panic.assert(caps.as_str().contains("typeDefinitionProvider"));
+    std.panic.assert(caps.as_str().contains("implementationProvider"));
+    std.panic.assert(caps.as_str().contains("documentHighlightProvider"));
+    std.panic.assert(caps.as_str().contains("workspaceSymbolProvider"));
+    std.panic.assert(caps.as_str().contains("\"prepareProvider\":true"));
+    std.panic.assert(caps.as_str().contains("foldingRangeProvider"));
+    std.panic.assert(caps.as_str().contains("selectionRangeProvider"));
+    std.panic.assert(caps.as_str().contains("diagnosticProvider"));
+
+    var session = Session {
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
+    }
+    var opts = requests.SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+
+    let init_resp = session.handle(engine.ref, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}");
+    std.panic.assert(init_resp.as_str().contains("declarationProvider"));
+
+    let file = "/tmp/w4-lsp-audit-parity.fl";
+    let src =
+        "struct Counter {\n"
+        "    value: u32,\n"
+        "}\n"
+        "trait Step {\n"
+        "    fn bump(*self) -> u32;\n"
+        "}\n"
+        "impl Step for Counter {\n"
+        "    fn bump(*self) -> u32 {\n"
+        "        self.value.* + 1u32\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> u32 {\n"
+        "    var c = Counter { value: 41u32 };\n"
+        "    c.bump()\n"
+        "}\n";
+    let doc_uri = uri(file);
+    var open_req = String.from_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":");
+    json_quote(open_req.ref, doc_uri.as_str());
+    open_req.push_str(",\"languageId\":\"flurry\",\"version\":1,\"text\":");
+    json_quote(open_req.ref, src);
+    open_req.push_str("}}}");
+    let open_out = session.handle(engine.ref, open_req.as_str());
+    std.panic.assert(open_out.as_str().contains("publishDiagnostics"));
+
+    -- textDocument/hover returns Markdown fenced Flurry block
+    var hover_p_s = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(hover_p_s.ref, doc_uri.as_str());
+    hover_p_s.push_str("},\"position\":{\"line\":12,\"character\":9}}");
+    let hover_p = Json.parse(hover_p_s.as_str()).unwrap();
+    let hover = route(session.ref, engine.ref, hover_p.ref, "textDocument/hover", 0usize, false).unwrap();
+    std.panic.assert(hover.as_str().contains("\"kind\":\"markdown\"") and hover.as_str().contains("Counter"));
+
+    -- textDocument/declaration & textDocument/typeDefinition on `c`
+    let decl = route(session.ref, engine.ref, hover_p.ref, "textDocument/declaration", 0usize, false).unwrap();
+    std.panic.assert(decl.as_str().contains("w4-lsp-audit-parity.fl"));
+    let tdef = route(session.ref, engine.ref, hover_p.ref, "textDocument/typeDefinition", 0usize, false).unwrap();
+    std.panic.assert(tdef.as_str().contains("\"line\":0"));
+
+    -- textDocument/implementation on trait `Step` (line 3, col 7)
+    var impl_p_s = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(impl_p_s.ref, doc_uri.as_str());
+    impl_p_s.push_str("},\"position\":{\"line\":3,\"character\":7}}");
+    let impl_p = Json.parse(impl_p_s.as_str()).unwrap();
+    let impls = route(session.ref, engine.ref, impl_p.ref, "textDocument/implementation", 0usize, false).unwrap();
+    std.panic.assert(impls.as_str().contains("\"line\":6"));
+
+    -- textDocument/documentHighlight on `c` (write at def line 12, read at use line 13)
+    let hl = route(session.ref, engine.ref, hover_p.ref, "textDocument/documentHighlight", 0usize, false).unwrap();
+    std.panic.assert(hl.as_str().contains("\"kind\":3") and hl.as_str().contains("\"kind\":1"));
+
+    -- workspace/symbol
+    let ws_p = Json.parse("{\"query\":\"Count\"}").unwrap();
+    let ws = route(session.ref, engine.ref, ws_p.ref, "workspace/symbol", 0usize, false).unwrap();
+    std.panic.assert(ws.as_str().contains("\"name\":\"Counter\"") and ws.as_str().contains("\"location\""));
+
+    -- textDocument/prepareRename on `Counter` vs keyword `pub`
+    let prep_ok = route(session.ref, engine.ref, hover_p.ref, "textDocument/prepareRename", 0usize, false).unwrap();
+    std.panic.assert(prep_ok.as_str().contains("\"placeholder\":\"c\""));
+    var kw_p_s = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(kw_p_s.ref, doc_uri.as_str());
+    kw_p_s.push_str("},\"position\":{\"line\":11,\"character\":1}}");
+    let kw_p = Json.parse(kw_p_s.as_str()).unwrap();
+    let prep_kw = route(session.ref, engine.ref, kw_p.ref, "textDocument/prepareRename", 0usize, false).unwrap();
+    std.panic.assert_eq(prep_kw.as_str(), "null");
+
+    -- textDocument/diagnostic (pull diagnostics)
+    var doc_only_s = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(doc_only_s.ref, doc_uri.as_str());
+    doc_only_s.push_str("}}");
+    let doc_only_p = Json.parse(doc_only_s.as_str()).unwrap();
+    let pull_diag = route(session.ref, engine.ref, doc_only_p.ref, "textDocument/diagnostic", 0usize, false).unwrap();
+    std.panic.assert(pull_diag.as_str().contains("\"kind\":\"full\"") and pull_diag.as_str().contains("\"items\":[]"));
+
+    -- textDocument/foldingRange
+    let folds = route(session.ref, engine.ref, doc_only_p.ref, "textDocument/foldingRange", 0usize, false).unwrap();
+    std.panic.assert(folds.as_str().contains("\"startLine\":0,\"endLine\":2") and folds.as_str().contains("\"startLine\":11,\"endLine\":14"));
+
+    -- textDocument/selectionRange
+    var sel_s = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(sel_s.ref, doc_uri.as_str());
+    sel_s.push_str("},\"positions\":[{\"line\":13,\"character\":7}]}");
+    let sel_p = Json.parse(sel_s.as_str()).unwrap();
+    let sels = route(session.ref, engine.ref, sel_p.ref, "textDocument/selectionRange", 0usize, false).unwrap();
+    std.panic.assert(sels.as_str().contains("\"parent\":") and sels.as_str().contains("\"line\":13"));
+
+    -- workspace/didChangeWatchedFiles notification handled cleanly
+    var watch_s = String.from_str("{\"changes\":[{\"uri\":");
+    json_quote(watch_s.ref, doc_uri.as_str());
+    watch_s.push_str(",\"type\":2}]}");
+    let watch_p = Json.parse(watch_s.as_str()).unwrap();
+    let watch_out = route(session.ref, engine.ref, watch_p.ref, "workspace/didChangeWatchedFiles", 0usize, true).unwrap();
+    std.panic.assert(watch_out.is_empty());
+
+    -- $/cancelRequest actually cancels matching request with -32800 RequestCancelled
+    let _ = session.handle(engine.ref, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":99}}");
+    let cancelled_resp = session.handle(engine.ref, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"\"}}");
+    std.panic.assert(cancelled_resp.as_str().contains("-32800"));
+    std.panic.assert(session.cancelled_ids.is_empty());
 }

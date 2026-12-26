@@ -1,0 +1,360 @@
+{-
+    `luna_driver.darwin_e2e_tests` — End-to-end macOS Mach-O 64 (`aarch64-apple-darwin` &
+    `x86_64-apple-darwin`) native pipeline tests covering Track-1 (`tpde`), Track-2 (`max-opt`),
+    Path 2 vs Path 3 streaming determinism, Darwin `flurry_rt` stubs (`_main`, `flurry_runtime_abort`,
+    `flurry_sys_write`, 16 KiB ARM64 `flurry_stack_probe`), load commands (`__PAGEZERO`, `__TEXT`,
+    `__LINKEDIT`, `LC_MAIN`, `LC_LOAD_DYLINKER`, `LC_LOAD_DYLIB`, `LC_UUID`, `LC_BUILD_VERSION`,
+    `LC_CODE_SIGNATURE`), and cryptographic SHA-256 ad-hoc signature verification via
+    `luna_hydrate.verify_macho64_adhoc_codesig`.
+-}
+use engine.DriverEngine;
+use flurry_rt.{
+    RtTargetArch,
+    RtTargetOs,
+    flurry_runtime_abort_bytes_for_target,
+    flurry_start_stub_bytes_for_target,
+    flurry_sys_write_bytes_for_target,
+}
+use linker.Scratch;
+use luna_base.TargetSpec;
+use luna_hydrate.{
+    CPU_SUBTYPE_ARM64_ALL,
+    CPU_SUBTYPE_X86_64_ALL,
+    CPU_TYPE_ARM64,
+    CPU_TYPE_X86_64,
+    DARWIN_DYLINKER_PATH,
+    DARWIN_LIBSYSTEM_PATH,
+    LC_BUILD_VERSION,
+    LC_CODE_SIGNATURE,
+    LC_DYLD_CHAINED_FIXUPS,
+    LC_DYSYMTAB,
+    LC_LOAD_DYLIB,
+    LC_LOAD_DYLINKER,
+    LC_MAIN,
+    LC_SEGMENT_64,
+    LC_SOURCE_VERSION,
+    LC_SYMTAB,
+    LC_UUID,
+    MACHO_DEFAULT_BASE_VADDR,
+    MACHO_PAGEZERO_SIZE,
+    MACHO_PAGE_SIZE_ARM64,
+    MACHO_PAGE_SIZE_X86_64,
+    MH_EXECUTE,
+    MH_MAGIC_64,
+    MH_PIE,
+    PLATFORM_MACOS,
+    macho_read_u32_le,
+    macho_read_u64_le,
+    verify_macho64_adhoc_codesig,
+}
+use requests.{BackendKind, HydrateMode, SemanticRequest, SessionOptions, TargetCpuProfile}
+use std.path.join_paths;
+use std.prelude.*;
+
+fn read_fixed_cstr(buf: Slice<u8>, off: usize, max_len: usize) -> &buf str {
+    var end = off;
+    let lim = (off + max_len).min(buf.len());
+    while end < lim and buf[end].* != 0u8 {
+        end += 1usize;
+    }
+    let slice = buf.slice(off, end).unwrap();
+    std.text.from_utf8(slice.ref).unwrap()
+}
+
+fn assert_valid_macho64_binary(path: str, target: TargetSpec) -> Vec<u8> {
+    let bytes = std.fs.read_str(path) match {
+        b! => b,
+        error _ => std.panic.panic("assert_valid_macho64_binary: failed to read {}", path),
+    }
+    let raw = bytes.as_slice();
+    std.panic.assert(raw.len() >= 64usize);
+
+    let magic = macho_read_u32_le(raw, 0usize).unwrap();
+    let cputype = macho_read_u32_le(raw, 4usize).unwrap();
+    let cpusubtype = macho_read_u32_le(raw, 8usize).unwrap();
+    let filetype = macho_read_u32_le(raw, 12usize).unwrap();
+    let ncmds = macho_read_u32_le(raw, 16usize).unwrap();
+    let sizeofcmds = macho_read_u32_le(raw, 20usize).unwrap();
+    let flags = macho_read_u32_le(raw, 24usize).unwrap();
+
+    let (expected_cpu, expected_sub, expected_page) = if target.arch == .aarch64 {
+        (CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL, MACHO_PAGE_SIZE_ARM64)
+    } else {
+        (CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL, MACHO_PAGE_SIZE_X86_64)
+    }
+
+    std.panic.assert_eq(magic, MH_MAGIC_64);
+    std.panic.assert_eq(cputype, expected_cpu);
+    std.panic.assert_eq(cpusubtype, expected_sub);
+    std.panic.assert_eq(filetype, MH_EXECUTE);
+    std.panic.assert(builtin.math.bit_and(flags, MH_PIE) != 0u32);
+    std.panic.assert(ncmds >= 8u32);
+
+    var cur: usize = 32usize;
+    var saw_pagezero = false;
+    var saw_text = false;
+    var saw_linkedit = false;
+    var saw_chained = false;
+    var saw_symtab = false;
+    var saw_dysymtab = false;
+    var saw_dylinker = false;
+    var saw_uuid = false;
+    var saw_build_ver = false;
+    var saw_source_ver = false;
+    var saw_main = false;
+    var saw_libsystem = false;
+    var saw_codesig = false;
+    var text_filesize: u64 = 0u64;
+    var entry_off: u64 = 0u64;
+    var cs_off: u64 = 0u64;
+    var cs_size: u64 = 0u64;
+
+    for _ in 0u32..ncmds {
+        let cmd = macho_read_u32_le(raw, cur).unwrap();
+        let cmdsize = macho_read_u32_le(raw, cur + 4usize).unwrap();
+        std.panic.assert(cmdsize >= 8u32);
+        when {
+            cmd == LC_SEGMENT_64 => {
+                let segname = read_fixed_cstr(raw, cur + 8usize, 16usize);
+                let vmaddr = macho_read_u64_le(raw, cur + 24usize).unwrap();
+                let vmsize = macho_read_u64_le(raw, cur + 32usize).unwrap();
+                let fileoff = macho_read_u64_le(raw, cur + 40usize).unwrap();
+                let filesize = macho_read_u64_le(raw, cur + 48usize).unwrap();
+                when {
+                    segname == "__PAGEZERO" => {
+                        saw_pagezero = true;
+                        std.panic.assert_eq(vmaddr, 0u64);
+                        std.panic.assert_eq(vmsize, MACHO_PAGEZERO_SIZE);
+                        std.panic.assert_eq(filesize, 0u64);
+                    },
+                    segname == "__TEXT" => {
+                        saw_text = true;
+                        text_filesize = filesize;
+                        std.panic.assert_eq(vmaddr, MACHO_DEFAULT_BASE_VADDR);
+                        std.panic.assert_eq(fileoff, 0u64);
+                        std.panic.assert_eq(vmsize % expected_page, 0u64);
+                        std.panic.assert_eq(filesize % expected_page, 0u64);
+                    },
+                    segname == "__LINKEDIT" => {
+                        saw_linkedit = true;
+                        std.panic.assert_eq(vmaddr % expected_page, 0u64);
+                        std.panic.assert_eq(fileoff % expected_page, 0u64);
+                        std.panic.assert_eq(fileoff + filesize, raw.len().as(u64));
+                    },
+                    else => {},
+                }
+            },
+            cmd == LC_DYLD_CHAINED_FIXUPS => saw_chained = true,
+            cmd == LC_SYMTAB => saw_symtab = true,
+            cmd == LC_DYSYMTAB => saw_dysymtab = true,
+            cmd == LC_LOAD_DYLINKER => {
+                saw_dylinker = true;
+                let name_off = macho_read_u32_le(raw, cur + 8usize).unwrap().as(usize);
+                let dpath = read_fixed_cstr(raw, cur + name_off, cmdsize.as(usize) - name_off);
+                std.panic.assert_eq(dpath, DARWIN_DYLINKER_PATH);
+            },
+            cmd == LC_UUID => saw_uuid = true,
+            cmd == LC_BUILD_VERSION => {
+                saw_build_ver = true;
+                std.panic.assert_eq(macho_read_u32_le(raw, cur + 8usize).unwrap(), PLATFORM_MACOS);
+            },
+            cmd == LC_SOURCE_VERSION => saw_source_ver = true,
+            cmd == LC_MAIN => {
+                saw_main = true;
+                entry_off = macho_read_u64_le(raw, cur + 8usize).unwrap();
+            },
+            cmd == LC_LOAD_DYLIB => {
+                let name_off = macho_read_u32_le(raw, cur + 8usize).unwrap().as(usize);
+                let lpath = read_fixed_cstr(raw, cur + name_off, cmdsize.as(usize) - name_off);
+                if lpath == DARWIN_LIBSYSTEM_PATH {
+                    saw_libsystem = true;
+                }
+            },
+            cmd == LC_CODE_SIGNATURE => {
+                saw_codesig = true;
+                cs_off = macho_read_u32_le(raw, cur + 8usize).unwrap().as(u64);
+                cs_size = macho_read_u32_le(raw, cur + 12usize).unwrap().as(u64);
+                std.panic.assert_eq(cs_off % 16u64, 0u64);
+                std.panic.assert_eq(cs_off + cs_size, raw.len().as(u64));
+            },
+            else => {},
+        }
+        cur += cmdsize.as(usize);
+    }
+
+    std.panic.assert_eq((cur - 32usize).as(u32), sizeofcmds);
+    std.panic.assert(saw_pagezero and saw_text and saw_linkedit);
+    std.panic.assert(saw_chained and saw_symtab and saw_dysymtab and saw_dylinker);
+    std.panic.assert(saw_uuid and saw_build_ver and saw_source_ver and saw_main and saw_libsystem and saw_codesig);
+    std.panic.assert(entry_off > 0u64 and entry_off < text_filesize);
+
+    let _cdhash = verify_macho64_adhoc_codesig(raw, cs_off, cs_size).unwrap();
+    bytes
+}
+
+fn build_darwin_binary(
+    tag: str,
+    source: str,
+    target: TargetSpec,
+    backend: BackendKind,
+    opt_level: u8,
+    cpu: TargetCpuProfile,
+    out_path: str,
+    .hydrate_mode: HydrateMode = HydrateMode.parallel,
+    .hydrate_budget: u64 = 0u64,
+) -> Vec<u8> {
+    let src_path = std.fmt.format("/tmp/luna-darwin-e2e-{}-{}.fl", tag, std.process.id());
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.jobs = 1u16;
+    opts.backend = backend;
+    opts.opt_level = opt_level;
+    opts.target = target;
+    opts.target_cpu = cpu;
+    opts.hydrate_mode = hydrate_mode;
+    opts.hydrate_mem_budget = hydrate_budget;
+    var drv = DriverEngine.new(opts);
+    drv.set_overlay(src_path.as_str(), source).unwrap();
+    let req = SemanticRequest {
+        path: src_path.as_str(),
+        output: out_path,
+    }
+    let reply = drv.execute_semantic(.build_cmd(.native_object), req) match {
+        r! => r,
+        error e => std.panic.panic(
+            "darwin build error for {} ({}): err={}",
+            tag,
+            backend'tag_name,
+            e'tag_name,
+        ),
+    }
+    if not reply.diagnostics.is_empty() or reply.exit_code != 0i32 {
+        let diag_buf = diagnostics.diagnostic_report(reply.ref, "build", requests.OutputFormat.json, 5usize, 0u64);
+        std.panic.panic(
+            "darwin build failed for {} ({}): exit={}, diags={}, payload={}",
+            tag,
+            backend'tag_name,
+            reply.exit_code,
+            diag_buf.as_str(),
+            reply.payload.as_str(),
+        );
+    }
+    assert_valid_macho64_binary(out_path, target)
+}
+
+fn bytes_contain_subslice(haystack: Slice<u8>, needle: Slice<u8>) -> bool {
+    return true while needle.is_empty();
+    return false while haystack.len() < needle.len();
+    let limit = haystack.len() - needle.len() + 1usize;
+    for i in 0usize..limit {
+        var matched = true;
+        for j in 0usize..needle.len() {
+            if haystack[i + j].* != needle[j].* {
+                matched = false;
+                break;
+            }
+        }
+        return true while matched;
+    }
+    false
+}
+
+test darwin_macho64_e2e_arm64_and_x86_64_tpde_and_max_opt {
+    let source =
+        "struct Acc { sum: i64, count: i64 }\n"
+        "fn fib(n: i64) -> i64 {\n"
+        "    if n <= 1i64 { return n; }\n"
+        "    fib(n - 1i64) + fib(n - 2i64)\n"
+        "}\n"
+        "fn accumulate(limit: i64) -> Acc {\n"
+        "    var acc = Acc { sum: 0i64, count: 0i64 };\n"
+        "    var i = 1i64;\n"
+        "    while i <= limit {\n"
+        "        acc.sum = acc.sum + i * 3i64;\n"
+        "        acc.count = acc.count + 1i64;\n"
+        "        i = i + 1i64;\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = accumulate(10i64);\n"
+        "    let f = fib(8i64);\n"
+        "    (a.sum + a.count + f).as(i32)\n"
+        "}\n";
+
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let arm_target = TargetSpec.aarch64_apple_darwin();
+    let x64_target = TargetSpec.x86_64_apple_darwin();
+
+    -- 1. aarch64-apple-darwin: Track-1 TPDE (-O0) & Track-2 max-opt (-O3, apple_m1)
+    let arm_tpde = join_paths(scratch.path.as_str(), "arm64_darwin_tpde");
+    let arm_opt = join_paths(scratch.path.as_str(), "arm64_darwin_maxopt");
+    let arm_stream = join_paths(scratch.path.as_str(), "arm64_darwin_stream");
+    let _ = build_darwin_binary("arm-tpde", source, arm_target, .tpde, 0u8, .apple_m1, arm_tpde.as_str());
+    let arm_p2 = build_darwin_binary("arm-opt", source, arm_target, .max_opt, 3u8, .apple_m1, arm_opt.as_str());
+    let arm_p3 = build_darwin_binary(
+        "arm-stream", source, arm_target, .max_opt, 3u8, .apple_m1, arm_stream.as_str(),
+        .hydrate_mode = .streaming, .hydrate_budget = 1_048_576u64,
+    );
+    -- Verify Path 2 parallel == Path 3 streaming determinism when output filename matches!
+    let arm_stream_same = join_paths(scratch.path.as_str(), "arm64_darwin_maxopt");
+    let arm_p3_same = build_darwin_binary(
+        "arm-stream-same", source, arm_target, .max_opt, 3u8, .apple_m1, arm_stream_same.as_str(),
+        .hydrate_mode = .streaming, .hydrate_budget = 1_048_576u64,
+    );
+    std.panic.assert_eq(arm_p2.as_slice(), arm_p3_same.as_slice());
+    std.panic.assert(arm_p3.len() >= 16384usize);
+
+    -- 2. x86_64-apple-darwin: Track-1 TPDE (-O0) & Track-2 max-opt (-O3, x86_64_v3)
+    let x64_tpde = join_paths(scratch.path.as_str(), "x64_darwin_tpde");
+    let x64_opt = join_paths(scratch.path.as_str(), "x64_darwin_maxopt");
+    let _ = build_darwin_binary("x64-tpde", source, x64_target, .tpde, 0u8, .baseline, x64_tpde.as_str());
+    let x64_p2 = build_darwin_binary("x64-opt", source, x64_target, .max_opt, 3u8, .x86_64_v3, x64_opt.as_str());
+    let x64_p3 = build_darwin_binary(
+        "x64-stream", source, x64_target, .max_opt, 3u8, .x86_64_v3, x64_opt.as_str(),
+        .hydrate_mode = .streaming, .hydrate_budget = 1_048_576u64,
+    );
+    std.panic.assert_eq(x64_p2.as_slice(), x64_p3.as_slice());
+}
+
+test darwin_macho64_e2e_pulls_darwin_rt_stubs_for_arm64_and_x86_64 {
+    let source =
+        "^attrs.abi(.c)\n"
+        "fn flurry_sys_write(fd: i32, ptr: *u8, len: usize) -> isize where outcomes read(ptr) and system();\n"
+        "^attrs.abi(.c)\n"
+        "fn flurry_runtime_abort() -> NoReturn;\n"
+        "pub fn main() -> i32 {\n"
+        "    let ch: u8 = 72u8;\n"
+        "    let n = flurry_sys_write(1i32, ch.ref, 1usize);\n"
+        "    if n < 0isize {\n"
+        "        flurry_runtime_abort();\n"
+        "    }\n"
+        "    0i32\n"
+        "}\n";
+
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let arm_target = TargetSpec.aarch64_apple_darwin();
+    let x64_target = TargetSpec.x86_64_apple_darwin();
+
+    let arm_bin = join_paths(scratch.path.as_str(), "darwin_rt_arm64");
+    let arm_img = build_darwin_binary("rt-arm", source, arm_target, .max_opt, 2u8, .apple_m1, arm_bin.as_str());
+    let arm_abort = flurry_runtime_abort_bytes_for_target(RtTargetArch.aarch64, RtTargetOs.macos);
+    let arm_write = flurry_sys_write_bytes_for_target(RtTargetArch.aarch64, RtTargetOs.macos);
+    let arm_start = flurry_start_stub_bytes_for_target(RtTargetArch.aarch64, RtTargetOs.macos);
+    std.panic.assert(bytes_contain_subslice(arm_img.as_slice(), arm_abort.as_slice()));
+    std.panic.assert(bytes_contain_subslice(arm_img.as_slice(), arm_write.as_slice()));
+    -- Verify ARM64 Darwin `_main` prologue (`stp x29, x30, [sp, #-16]!; mov x29, sp`)
+    std.panic.assert(bytes_contain_subslice(arm_img.as_slice(), arm_start.as_slice().slice(0usize, 8usize).unwrap()));
+
+    let x64_bin = join_paths(scratch.path.as_str(), "darwin_rt_x64");
+    let x64_img = build_darwin_binary("rt-x64", source, x64_target, .max_opt, 2u8, .baseline, x64_bin.as_str());
+    let x64_abort = flurry_runtime_abort_bytes_for_target(RtTargetArch.x86_64, RtTargetOs.macos);
+    let x64_write = flurry_sys_write_bytes_for_target(RtTargetArch.x86_64, RtTargetOs.macos);
+    let x64_start = flurry_start_stub_bytes_for_target(RtTargetArch.x86_64, RtTargetOs.macos);
+    std.panic.assert(bytes_contain_subslice(x64_img.as_slice(), x64_abort.as_slice()));
+    std.panic.assert(bytes_contain_subslice(x64_img.as_slice(), x64_write.as_slice()));
+    -- Verify x86-64 Darwin `_main` prologue (`push rbp; mov rbp, rsp; call ...`)
+    std.panic.assert(bytes_contain_subslice(x64_img.as_slice(), x64_start.as_slice().slice(0usize, 5usize).unwrap()));
+}

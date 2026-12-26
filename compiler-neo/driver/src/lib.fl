@@ -38,11 +38,14 @@ pub use target_backend.{
     elf_arch_for_target,
     elf_arch_or_default,
     features_for_target,
+    hydrate_os_for_target,
     isa_mnemonic_for_target,
     layout_spec_for_target,
     mach_isa_mnemonic_fn,
     microarch_for_target,
     native_codegen_supported,
+    rt_arch_for_target,
+    rt_os_for_target,
     select_track,
     start_call_reloc_spec,
 }
@@ -58,6 +61,7 @@ use project;
 use aarch64_e2e_tests;
 use acceptance;
 use codegen_cache;
+use darwin_e2e_tests;
 use native_attrs;
 use native_finite;
 use native_hotpatch;
