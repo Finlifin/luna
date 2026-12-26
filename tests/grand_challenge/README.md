@@ -25,7 +25,7 @@ python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --stage1 "$S1"
 默认要求清单完整。缺实现、缺金值、空测试、编译失败、架构不符、非零退出、
 摘要不符都会使验收失败。`--package gc_alg_strings` 可限定分组。
 `--available` 显式选择已有实现，记录未实现的编号，空选择依然失败。
-可以用 `--case DS-25 --case DS-27` 指定本次 AST 和归属拒绝检查的编号。
+可以用 `--case DS-25 --case DS-27` 指定本次 AST 和编译期拒绝检查的编号。
 所选编号必须已实现，不能与 `--package` 或 `--available` 混用。
 驱动仍会运行所在包的全部原生测试并逐字节核对该包所有已实现编号的摘要。
 报告将该模式标为 `partial`，`selected` 只列本次指定的编号。
@@ -65,6 +65,8 @@ macOS 通过只能证明该目标的结果一致，Linux AArch64 ABI 仍需单�
    `check_allocators`、`check_oracle` 调用。公共代码、其他挑战、字符串和注释
    不计入该挑战。F02 还会实际检查同包的 `reject/alg_NNN` 或 `reject/ds_NN`，
    要求仅在该拒绝例中报告 owner 身份不等的 E2237，其他编译错误或异常退出均算失败。
+   F07 还要求对应的 `reject/alg_NNN_linear` 或 `reject/ds_NN_linear` 故意遗漏
+   消费线性凭证，唯一错误须为 E7409。报告中的 `linear_rejections` 单列这类结果。
    语法证据无法证明绑定、可达性、复杂度或运行时覆盖，仍需检查源码和测试。
 2. 每项使用三种分配器和逐点 OOM，运行独立参考模型，保留失败命令及可重放的缩减结果。
    运行规则及错误接口见[底座](gc_harness/README.md)。

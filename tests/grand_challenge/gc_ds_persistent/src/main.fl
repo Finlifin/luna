@@ -1,4 +1,5 @@
 pub use ds_20.{Edit, Published, Sequence, SequenceErr}
+pub use ds_22.{Champ, Comparison, EntryView, Transient, Version}
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
 
 pub fn main() -> i32 {
@@ -6,5 +7,9 @@ pub fn main() -> i32 {
     let sequence = TraceDigest.new();
     sequence.record(ds_20.run());
     report("DS-20", SEQUENCE, sequence.finish());
+    const MAPPING: Digest256 = expected_digest([ds_22.EXPECTED]);
+    let mapping = TraceDigest.new();
+    mapping.record(ds_22.run());
+    report("DS-22", MAPPING, mapping.finish());
     0i32
 }

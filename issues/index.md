@@ -1992,3 +1992,4 @@ max-opt 3、LLVM 2 共 15 次构建均在 `library/builtin/bindings.fl:830`
 - [DS-01 双重身份句柄](gc-linkcut-owner-copy/README.md) 记录了带运行时依赖的句柄在已实现 Copy 时仍触发 E7402 的情况。
 - [DS-27 可选句柄解构](gc-gsam-niche/README.md) 记录泛型接收者中可选归属句柄判别生成不等宽 LLVM ICmp 的情况。
 - [DS-24 编译期排序](gc-fm-comptime-ord/README.md) 对两个 u32 调用默认排序触发 E2503，显式比较通过。
+- [DS-22 独立缓冲区](gc-champ-buffer-view/README.md) 记录方法封装前后的 E7302 对照。

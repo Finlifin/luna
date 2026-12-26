@@ -1,0 +1,8 @@
+use gc_ds_persistent.Champ;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let map = Champ.new();
+    let pending = map.transient<map.ref>();
+    0i32
+}

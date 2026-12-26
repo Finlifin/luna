@@ -69,6 +69,20 @@ class MatrixTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     matrix.check_owner_rejection("s0", case, "cache")
 
+    def test_unconsumed_linear_token_is_rejected(self):
+        case = matrix.catalog()["DS-22"]
+        source = matrix.HERE / case.package / "reject/ds_22_linear/src/main.fl"
+        log = f"[E7409] Error: `Linear` local `pending` must be consumed exactly once\n{source}:4"
+        with patch.object(matrix, "invoke") as run:
+            run.return_value = (b"", log)
+            self.assertEqual(matrix.check_linear_rejection("s0", case, "cache"), "E7409")
+            self.assertEqual(run.call_args.kwargs["expected_exit"], 1)
+            for wrong in [log.replace("7409", "2237"), log.replace("exactly once", "later"),
+                          log.replace("_linear", ""), log + "\n[E2237] unrelated"]:
+                run.return_value = (b"", wrong)
+                with self.assertRaises(ValueError):
+                    matrix.check_linear_rejection("s0", case, "cache")
+
     def test_one_target_can_fill_all_slots_across_packages(self):
         barrier = Barrier(4, timeout=5)
         cases = matrix.catalog()

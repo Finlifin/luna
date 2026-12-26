@@ -1,0 +1,566 @@
+use std.mem.{Id, alloc_effect}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+-- The low six digits have five bits, the seventh only two.
+-- Equal folded hashes are resolved by the original 64-bit key.
+pure fn digit(key: u64, depth: usize) -> usize {
+    let folded = key'bitvec.xor(key'bitvec.shr(32u32)).to_uint().as(u32);
+    let hash = folded *% 0x9E37_79B1u32;
+    hash'bitvec.shr((depth * 5usize).as(u32)).to_uint().as(usize) % 32usize
+}
+
+pure fn rank(map: BitVec<32>, slot: usize) -> usize = (map and BitVec<32>.low_mask(slot)).count_ones().as(usize);
+pure fn has(map: BitVec<32>, slot: usize) -> bool = (map and BitVec<32>.from_bit(slot)) != 0;
+
+struct Budget {
+    words: usize,
+    edges: usize,
+}
+
+pub struct Comparison {
+    equal: bool,
+    inspected: usize,
+    shared: usize,
+}
+
+struct Entry {
+    key: u64,
+    value: u64,
+}
+
+derive Clone, Copy, Eq for Entry;
+
+pub struct EntryView {
+    private item: *Entry,
+}
+
+impl EntryView {
+    pub fn key(*self) -> u64 = self.item.*.key.*;
+    pub fn value(*self) -> u64 = self.item.*.value.*;
+}
+
+struct Row {
+    datamap: BitVec<32>,
+    nodemap: BitVec<32>,
+    data: usize,
+    links: usize,
+    size: usize,
+    edit: usize,
+}
+
+derive Clone, Copy for Row;
+
+impl Row {
+    pure fn blank() -> Self {
+        Self { datamap: BitVec<32>.zero(), nodemap: BitVec<32>.zero(), data: 0usize, links: 0usize, size: 0usize, edit: 0usize }
+    }
+
+    pure fn width(self) -> usize = self.datamap.count_ones().as(usize);
+    pure fn degree(self) -> usize = self.nodemap.count_ones().as(usize);
+}
+
+pub struct Version where T, quote owner: *T {
+    private root: usize,
+}
+
+impl Clone for Version<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Version<T, owner> where T, quote owner: *T {}
+
+pub struct Transient where T, quote owner: *T {
+    private root: usize,
+    private edit: usize,
+}
+
+impl Linear for Transient<T, owner> where T, quote owner: *T {}
+
+impl Transient<T, owner> where T, quote owner: *T {
+    pub fn freeze(self) -> Version<T, owner> {
+        let Transient { root, edit: _ } = self;
+        Version<T, owner> { root: root }
+    }
+
+    pub fn abort(self) {
+        let Transient { root: _, edit: _ } = self;
+    }
+}
+
+-- Zero is the empty root. Other links are one-based arena indices,
+-- stable even across reallocations of the three separate buffers.
+pub struct Champ
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private nodes: Vec<Row, .A = A, .allocator = allocator>,
+    private data: Vec<Entry, .A = A, .allocator = allocator>,
+    private links: Vec<usize, .A = A, .allocator = allocator>,
+    private head: usize,
+    private serial: usize,
+}
+
+impl Champ<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self {
+            nodes: Vec<Row, .A = A, .allocator = alloc>.new(),
+            data: Vec<Entry, .A = A, .allocator = alloc>.new(),
+            links: Vec<usize, .A = A, .allocator = alloc>.new(),
+            head: 0usize,
+            serial: 0usize,
+        }
+    }
+
+    pub spec fn node_view(*self) -> MemoryView = self.nodes.buffer();
+    pub spec fn link_view(*self) -> MemoryView = self.links.buffer();
+    pub spec fn payload_view(*self) -> MemoryView = self.data.buffer();
+
+    pub fn snapshot(*self) -> Version<Self, owner>
+    where
+        quote owner: *Champ<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self.head),
+    {
+        Version<Self, owner> { root: self.head.* }
+    }
+
+    pub fn restore(*self, version: Version<Self, owner>)
+    where
+        quote owner: *Champ<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes write(self.head),
+    {
+        self.head.* = version.root;
+    }
+
+    pub fn transient(*self) -> Transient<Self, owner>
+    where
+        quote owner: *Champ<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self.head) and modify(self.serial) and system(),
+    {
+        -- Never issue a retired edit token again, even after abort.
+        assert(self.serial.* < usize.MAX);
+        self.serial.* += 1usize;
+        Transient<Self, owner> { root: self.head.*, edit: self.serial.* }
+    }
+
+    fn row(*self, id: usize) -> Row {
+        return Row.blank() while id == 0usize;
+        self.nodes.get_ref(id - 1usize).unwrap().*
+    }
+
+    pub fn len(*self) -> usize = self.row(self.head.*).size;
+    pub fn rows(*self) -> usize = self.nodes.len();
+
+    fn lower_bound(*self, row: Row, key: u64) -> usize {
+        var lo = 0usize;
+        var hi = row.size;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            if self.data.get_ref(row.data + mid).unwrap().key.* < key {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn position(*self, root: usize, key: u64) -> ?usize {
+        var node = self.row(root);
+        for depth in 0usize..7usize {
+            let slot = digit(key, depth);
+            if has(node.datamap, slot) {
+                let pos = node.data + rank(node.datamap, slot);
+                return pos while self.data.get_ref(pos).unwrap().key.* == key;
+                return null;
+            }
+            return null while not has(node.nodemap, slot);
+            node = self.row(self.links.get_ref(node.links + rank(node.nodemap, slot)).unwrap().*);
+        }
+        let i = self.lower_bound(node, key);
+        return null while i == node.size or self.data.get_ref(node.data + i).unwrap().key.* != key;
+        node.data + i
+    }
+
+    pub fn view(*self, key: u64) -> &self.payload_view() ?EntryView
+    where
+        outcomes read(self, self.node_view(), self.link_view(), self.payload_view()) and system(),
+    {
+        let i? = self.position(self.head.*, key) else { return null; }
+        EntryView { item: self.data.get_ref(i).unwrap() }
+    }
+
+    pub fn get(*self, key: u64) -> ?u64 {
+        let i? = self.position(self.head.*, key) else { return null; }
+        self.data[i].value.*
+    }
+
+    -- Reserving topology alone never invalidates a payload borrow.
+    pub fn try_reserve_topology(*self, nodes: usize, links: usize) -> !AllocErr void
+    where
+        outcomes modify(self.nodes, self.links) and kill(self.node_view(), self.link_view()) and alloc_effect(alloc),
+    {
+        self.nodes.try_reserve(nodes)!;
+        self.links.try_reserve(links)!;
+    }
+
+    -- All future writes are infallible. At most the seven bitmap rows
+    -- and one collision bucket change. A split adds at most two entries
+    -- and at most one new link per level to the old path's footprint.
+    fn budget(*self, root: usize, key: u64) -> Budget {
+        var words = 2usize;
+        var edges = 7usize;
+        var row = self.row(root);
+        for depth in 0usize..7usize {
+            words += row.width();
+            edges += row.degree();
+            let slot = digit(key, depth);
+            break while not has(row.nodemap, slot);
+            row = self.row(self.links[row.links + rank(row.nodemap, slot)].*);
+            if depth == 6usize {
+                words += row.size;
+            }
+        }
+        Budget { words: words, edges: edges }
+    }
+
+    fn prepare(*self, root: usize, key: u64) -> !AllocErr void {
+        let b = self.budget(root, key);
+        self.try_reserve_topology(8usize, b.edges)!;
+        self.data.try_reserve(b.words)!;
+    }
+
+    pub fn try_reserve_update(*self, key: u64) -> !AllocErr void
+    where
+        outcomes modify(self) and kill(self.node_view(), self.link_view(), self.payload_view()) and alloc_effect(alloc),
+    {
+        self.prepare(self.head.*, key)
+    }
+
+    -- This path never grows an arena. Existing views remain valid even
+    -- when the persistent update replaces the borrowed key itself.
+    pub fn update_reserved(*self, key: u64, value: ?u64) -> bool
+    where
+        outcomes modify(self, self.node_view(), self.link_view(), self.payload_view()) and system(),
+    {
+        let root = self.head.*;
+        let pos = self.position(root, key);
+        if pos is index? do {
+            if value is n? do {
+                return true while self.data[index].value.* == n;
+            }
+        } else if value matches null {
+            return true;
+        }
+        let b = self.budget(root, key);
+        return false while self.nodes.spare_capacity_len() < 8usize
+            or self.links.spare_capacity_len() < b.edges
+            or self.data.spare_capacity_len() < b.words;
+        let next = self.rewrite(root, 0usize, key, value, pos matches _?, 0usize);
+        self.head.* = next;
+        true
+    }
+
+    fn store(*self, id: usize, row: Row) -> usize {
+        if row.edit != 0usize and row.edit == self.row(id).edit {
+            self.nodes[id - 1usize].* = row;
+            return id;
+        }
+        append(self.nodes, row);
+        self.nodes.len()
+    }
+
+    -- Replace one logical digit. The two dense slices are ordered by
+    -- digit independently. A private row of unchanged shape can reuse
+    -- both slices, including on repeated overwrites in the same batch.
+    fn replace(*self, id: usize, edit: usize, slot: usize, item: ?Entry, child: usize, size: usize) -> usize {
+        return 0usize while size == 0usize;
+        let old = self.row(id);
+        let d = rank(old.datamap, slot);
+        let c = rank(old.nodemap, slot);
+        let mask = BitVec<32>.from_bit(slot);
+        var row = old;
+        row.size = size;
+        row.edit = edit;
+        row.datamap = old.datamap and not mask;
+        row.nodemap = old.nodemap and not mask;
+        if item matches _? {
+            row.datamap = row.datamap or mask;
+        } else if child != 0usize {
+            row.nodemap = row.nodemap or mask;
+        }
+        if edit != 0usize and old.edit == edit and row.datamap == old.datamap and row.nodemap == old.nodemap {
+            if item is e? do {
+                self.data[old.data + d].* = e;
+            } else if child != 0usize {
+                self.links[old.links + c].* = child;
+            }
+            return self.store(id, row);
+        }
+        row.data = self.data.len();
+        for i in 0usize..=old.width() {
+            if i == d {
+                if item is e? do {
+                    append(self.data, e);
+                }
+                continue while has(old.datamap, slot);
+            }
+            if i < old.width() {
+                let e = self.data[old.data + i].*;
+                append(self.data, e);
+            }
+        }
+        row.links = self.links.len();
+        for i in 0usize..=old.degree() {
+            if i == c {
+                if child != 0usize {
+                    append(self.links, child);
+                }
+                continue while has(old.nodemap, slot);
+            }
+            if i < old.degree() {
+                let edge = self.links[old.links + i].*;
+                append(self.links, edge);
+            }
+        }
+        self.store(id, row)
+    }
+
+    fn pair(*self, a: Entry, b: Entry, depth: usize, edit: usize) -> usize {
+        var row = Row.blank();
+        row.size = 2usize;
+        row.edit = edit;
+        var first = a.key < b.key;
+        if depth < 7usize {
+            let x = digit(a.key, depth);
+            let y = digit(b.key, depth);
+            if x == y {
+                let child = self.pair(a, b, depth + 1usize, edit);
+                return self.replace(0usize, edit, x, null, child, 2usize);
+            }
+            row.datamap = BitVec<32>.from_bit(x) or BitVec<32>.from_bit(y);
+            first = x < y;
+        }
+        row.data = self.data.len();
+        append(self.data, if first { a } else { b });
+        append(self.data, if first { b } else { a });
+        self.store(0usize, row)
+    }
+
+    fn bucket(*self, id: usize, edit: usize, key: u64, value: ?u64, size: usize) -> usize {
+        let old = self.row(id);
+        let place = self.lower_bound(old, key);
+        let hit = place < old.size and self.data[old.data + place].key.* == key;
+        if edit != 0usize and edit == old.edit and hit {
+            if value is n? do {
+                self.data[old.data + place].value.* = n;
+                return id;
+            }
+        }
+        var row = old;
+        row.size = size;
+        row.data = self.data.len();
+        row.edit = edit;
+        for i in 0usize..=old.size {
+            if i == place {
+                if value is n? do {
+                    append(self.data, Entry { key: key, value: n });
+                }
+                continue while hit;
+            }
+            if i < old.size {
+                let item = self.data[old.data + i].*;
+                append(self.data, item);
+            }
+        }
+        self.store(id, row)
+    }
+
+    fn rewrite(*self, id: usize, edit: usize, key: u64, value: ?u64, hit: bool, depth: usize) -> usize {
+        let row = self.row(id);
+        var size = row.size;
+        if not hit {
+            size += 1usize;
+        } else if value matches null {
+            size -= 1usize;
+        }
+        return self.bucket(id, edit, key, value, size) while depth == 7usize;
+        let slot = digit(key, depth);
+        if has(row.nodemap, slot) {
+            let edge = self.links[row.links + rank(row.nodemap, slot)].*;
+            let child = self.rewrite(edge, edit, key, value, hit, depth + 1usize);
+            let after = self.row(child);
+
+            -- Bubble a singleton through any unary spine without
+            -- materializing a fresh payload at every intermediate level.
+            return child while size == 1usize and depth != 0usize;
+            if after.size == 1usize {
+                let survivor = self.data[after.data].*;
+                return self.replace(id, edit, slot, survivor, 0usize, size);
+            }
+            return self.replace(id, edit, slot, null, child, size);
+        }
+        let n? = value else { return self.replace(id, edit, slot, null, 0usize, size); }
+        let entry = Entry { key: key, value: n }
+        if not hit and has(row.datamap, slot) {
+            let old = self.data[row.data + rank(row.datamap, slot)].*;
+            let child = self.pair(old, entry, depth + 1usize, edit);
+            return self.replace(id, edit, slot, null, child, size);
+        }
+        self.replace(id, edit, slot, entry, 0usize, size)
+    }
+
+    fn change(*self, root: usize, edit: usize, key: u64, value: ?u64) -> !AllocErr usize {
+        let pos = self.position(root, key);
+        if pos is index? do {
+            if value is n? do {
+                return root while self.data[index].value.* == n;
+            }
+        } else if value matches null {
+            return root;
+        }
+        self.prepare(root, key)!;
+        self.rewrite(root, edit, key, value, pos matches _?, 0usize)
+    }
+
+    pub fn try_update(*self, key: u64, value: ?u64) -> !AllocErr void
+    where
+        outcomes modify(self) and kill(self.node_view(), self.link_view(), self.payload_view()) and alloc_effect(alloc),
+    {
+        let root = self.change(self.head.*, 0usize, key, value)!;
+        self.head.* = root;
+    }
+
+    pub fn update(*self, key: u64, value: ?u64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes modify(self) and kill(self.node_view(), self.link_view(), self.payload_view()) and alloc_effect(alloc) =
+        deliver_alloc<alloc>(self.try_update(key, value));
+
+    pub fn try_edit(*self, tx: *Transient<Self, owner>, key: u64, value: ?u64) -> !AllocErr void
+    where
+        quote owner: *Champ<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        requires separated(self, tx),
+        outcomes modify(self, tx) and kill(self.node_view(), self.link_view(), self.payload_view()) and alloc_effect(alloc),
+    {
+        let root = self.change(tx.root.*, tx.edit.*, key, value)!;
+        tx.root.* = root;
+    }
+
+    pub fn edit(*self, tx: *Transient<Self, owner>, key: u64, value: ?u64) -> !DecideAllocErr(alloc) void
+    where
+        quote owner: *Champ<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        requires separated(self, tx),
+        outcomes modify(self, tx, owner) and kill(self.node_view(), self.link_view(), self.payload_view()) and alloc_effect(alloc),
+    {
+        deliver_alloc<alloc>(self.try_edit<owner>(tx, key, value))
+    }
+
+    fn compare_rows(*self, left: usize, right: usize, depth: usize, stats: *Comparison) -> bool {
+        if left == right {
+            stats.shared.* += 1usize;
+            return true;
+        }
+        stats.inspected.* += 1usize;
+        let a = self.row(left);
+        let b = self.row(right);
+        return false while a.size != b.size or a.datamap != b.datamap or a.nodemap != b.nodemap;
+        let n = if depth == 7usize { a.size } else { a.width() }
+        for i in 0usize..n {
+            return false while self.data[a.data + i].* != self.data[b.data + i].*;
+        }
+        for i in 0usize..a.degree() {
+            let x = self.links[a.links + i].*;
+            let y = self.links[b.links + i].*;
+            return false while not self.compare_rows(x, y, depth + 1usize, stats);
+        }
+        true
+    }
+
+    pub fn compare(*self, other: Version<Self, owner>) -> Comparison
+    where
+        quote owner: *Champ<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        var report = Comparison { equal: false, inspected: 0usize, shared: 0usize }
+        let equal = self.compare_rows(self.head.*, other.root, 0usize, report.ref);
+        report.equal = equal;
+        report
+    }
+
+    -- First check physical extents, normal form, and all child IDs
+    -- before walking any paths by key. No verifier call allocates.
+    fn structure(*self, id: usize, depth: usize) -> bool {
+        return false while id == 0usize or id > self.nodes.len();
+        let row = self.row(id);
+        return false while row.edit > self.serial.* or row.size == 0usize;
+        return false while depth != 0usize and row.size == 1usize;
+        return false while (row.datamap and row.nodemap) != 0;
+        return false while row.data > self.data.len() or row.links > self.links.len();
+        return false while row.degree() > self.links.len() - row.links;
+        if depth == 7usize {
+            return false while row.degree() != 0usize or row.width() != 0usize or row.size > self.data.len() - row.data;
+            for i in 1usize..row.size {
+                return false while self.data[row.data + i - 1usize].key.* >= self.data[row.data + i].key.*;
+            }
+            return true;
+        }
+        return false while row.width() > self.data.len() - row.data;
+        var size = row.width();
+        for i in 0usize..row.degree() {
+            let child = self.links[row.links + i].*;
+            return false while not self.structure(child, depth + 1usize);
+            size += self.row(child).size;
+        }
+        row.size == size
+    }
+
+    fn paths(*self, root: usize, id: usize, depth: usize) -> bool {
+        let row = self.row(id);
+        let n = if depth == 7usize { row.size } else { row.width() }
+        for i in 0usize..n {
+            let key = self.data[row.data + i].key.*;
+            let pos? = self.position(root, key) else { return false; }
+            return false while pos != row.data + i;
+        }
+        for i in 0usize..row.degree() {
+            let child = self.links[row.links + i].*;
+            return false while not self.paths(root, child, depth + 1usize);
+        }
+        true
+    }
+
+    fn valid(*self, root: usize) -> bool = root == 0usize or (self.structure(root, 0usize) and self.paths(root, root, 0usize));
+    pub fn verify_invariants(*self) -> bool = self.valid(self.head.*);
+
+    pub fn verify_batch(*self, tx: *Transient<Self, owner>) -> bool
+    where
+        quote owner: *Champ<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.valid(tx.root.*)
+    }
+}
+
+fn append(buffer: *Vec<T, .A = A, .allocator = alloc>, item: T)
+where
+    T :- Copy,
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(buffer) and write(buffer.at_view(buffer.length())) and system(),
+{
+    -- The next uninitialized slot is aligned and in bounds because
+    -- Vec owns nonempty spare capacity. Publish only after writing.
+    assert(buffer.spare_capacity_len() > 0usize);
+    let n = buffer.len();
+    unsafe {
+        builtin.mem.write(builtin.mem.raw_ptr(T, buffer.spare_capacity_addr()), item);
+        buffer.set_len(n + 1usize);
+    }
+}

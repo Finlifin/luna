@@ -1,0 +1,337 @@
+use ds_22.Champ;
+use gc_harness.{AllocationCase, Digest256, Draw, NaiveOracle, TraceDigest, check_allocators, check_oracle, expected_digest, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const KEYS: meta.List<u64> = [0, 1, 32, 33, 4294967297, 8589934594, 4294967296, 3, 4, 5, 6, 7, 1, 32, 8589934594, 4294967297, 0, 3, 7, 1];
+
+-- Replay a write log directly for each probe of both versions. This
+-- model never computes a hash, trie depth, bitmap or physical index.
+pure comptime fn reference() -> u64 {
+    var trace = 0u64;
+    for pass in 0u64..2u64 {
+        let limit = 12u64 + 8u64 * pass;
+        for probe in KEYS {
+            var latest = 0u64;
+            var i = 0u64;
+            for key in KEYS {
+                if i < limit and probe == key {
+                    latest = if i >= 12u64 and i % 3u64 == 1u64 { 0u64 } else { i + 1u64 }
+                }
+                i += 1u64;
+            }
+            trace = trace *% 23u64 +% latest;
+        }
+    }
+    trace
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn trial() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let keys = Array<u64, 20>.from_comptime_list(KEYS);
+    let map = Champ<.A = A, .allocator = alloc>.new();
+    for i in 0usize..12usize {
+        let before = map.snapshot<map.ref>();
+        let rows = map.rows();
+        let result = map.try_update(keys[i].*, i.as(u64) + 1u64);
+        result match {
+            _! => assert(map.verify_invariants()),
+            error err => {
+                assert(map.compare<map.ref>(before).equal and map.rows() == rows and map.verify_invariants());
+                return error err;
+            },
+        }
+    }
+    let base = map.snapshot<map.ref>();
+    let tx = map.transient<map.ref>();
+    for i in 12usize..20usize {
+        let value: ?u64 = if i % 3usize == 1usize { null } else { i.as(u64) + 1u64 }
+        let rows = map.rows();
+        let result = map.try_edit<map.ref>(tx.ref, keys[i].*, value);
+        result match {
+            _! => assert(map.verify_batch<map.ref>(tx.ref)),
+            error err => {
+                assert(map.rows() == rows and map.verify_batch<map.ref>(tx.ref));
+                tx.abort();
+                assert(map.compare<map.ref>(base).equal and map.verify_invariants());
+                return error err;
+            },
+        }
+    }
+    let next = tx.freeze();
+    var trace = 0u64;
+    for pass in 0usize..2usize {
+        if pass == 1usize {
+            map.restore<map.ref>(next);
+        }
+        assert(map.verify_invariants());
+        for i in 0usize..20usize {
+            trace = trace *% 23u64 +% map.get(keys[i].*).unwrap_or(0u64);
+        }
+    }
+    map.restore<map.ref>(base);
+    assert(map.len() == 12usize and map.get(0u64).unwrap() == 1u64 and map.verify_invariants());
+    trace
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(trial<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    let failure = check_oracle(Subject, Direct, Branch, Observation, .label = "DS-22", .seed = 22u64).unwrap();
+    assert(failure matches null);
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    value
+}
+
+test versions_and_allocators {
+    const EXPECTED_DIGEST: Digest256 = expected_digest([EXPECTED]);
+    let trace = TraceDigest.new();
+    trace.record(run());
+    let digest = trace.finish();
+    for i in 0usize..32usize {
+        assert(digest[i].* == EXPECTED_DIGEST[i].*);
+    }
+}
+
+test borrow_stays_on_previous_version {
+    let map = Champ.new();
+    assert(not map.update_reserved(7u64, 3u64));
+    map.update(7u64, 3u64);
+    map.try_reserve_update(7u64).unwrap();
+    let old = map.view(7u64).unwrap();
+    assert(map.update_reserved(7u64, 5u64));
+    assert(old.key() == 7u64 and old.value() == 3u64);
+    assert(map.get(7u64).unwrap() == 5u64);
+}
+
+-- Every low key has a partner that shares its entire folded hash.
+-- The two groups within each half also force a shared five-bit prefix.
+pure fn key_at(index: usize) -> result: u64
+where
+    requires index < 32usize,
+    ensures result < 0x200000000u64,
+{
+    let low = index % 8usize + index % 16usize / 8usize * 32usize;
+    if index < 16usize { low.as(u64) } else { 0x100000000u64 + low.as(u64)'bitvec.xor(1u64'bitvec).to_uint() }
+}
+
+struct Write {
+    slot: usize,
+    value: ?u64,
+}
+
+impl Write {
+    fn sample() -> #Random Self {
+        let slot = Random()#.as(usize) % 32usize;
+        let value = Random()#;
+        let assigned: ?u64 = if value % 3u64 == 0u64 { null } else { value % 23u64 }
+        Self { slot: slot, value: assigned }
+    }
+}
+
+struct Branch {
+    main: Write,
+    left: Write,
+    right: Write,
+    choose: u64,
+}
+
+impl Draw for Branch {
+    fn draw() -> #Random !TestErr Self {
+        Self { main: Write.sample()#, left: Write.sample()#, right: Write.sample()#, choose: Random()# % 3u64 }
+    }
+}
+
+struct Image {
+    size: usize,
+    values: Array<?u64, 32>,
+}
+
+derive Clone, Copy, Eq for Image;
+
+impl Image {
+    fn read(map: *Champ) -> Self {
+        let values = Array<?u64, 32>.from_fn(|i| map.get(key_at(i)));
+        Self { size: map.len(), values: values }
+    }
+}
+
+struct Observation {
+    old: Image,
+    current: Image,
+    branch: Image,
+    unchanged: bool,
+}
+
+derive Clone, Copy, Eq for Observation;
+
+struct Subject {
+    map: Champ,
+}
+
+impl NaiveOracle<Branch, Observation> for Subject {
+    fn initial() -> Self = Self { map: Champ.new() }
+
+    fn apply(*self, step: *Branch) -> Observation {
+        let m = self.map;
+        let start = m.snapshot<m>();
+        let pending = m.transient<m>();
+        m.edit<m>(pending.ref, key_at(step.left.slot.*), step.left.value.*);
+        assert(m.verify_batch<m>(pending.ref));
+        m.update(key_at(step.main.slot.*), step.main.value.*);
+        let head = m.snapshot<m>();
+        m.edit<m>(pending.ref, key_at(step.right.slot.*), step.right.value.*);
+        assert(m.verify_batch<m>(pending.ref));
+        let sibling = pending.freeze();
+        let current = Image.read(m);
+        m.restore<m>(sibling);
+        let branch = Image.read(m);
+        let unchanged = m.compare<m>(start).equal;
+        assert(m.verify_invariants());
+        m.restore<m>(start);
+        let old = Image.read(m);
+        if step.choose.* == 1u64 {
+            m.restore<m>(head);
+        } else if step.choose.* == 2u64 {
+            m.restore<m>(sibling);
+        }
+        Observation { old: old, current: current, branch: branch, unchanged: unchanged }
+    }
+
+    fn verify_invariants(*self) -> bool = self.map.verify_invariants();
+}
+
+-- Direct addressing by command index. The reference owns three independent
+-- copies and has no knowledge of how keys are assigned to trie digits.
+struct Direct {
+    image: Image,
+}
+
+impl Direct {
+    fn write(image: *Image, change: *Write) {
+        image.values[change.slot.*].* = change.value.*;
+        var size = 0usize;
+        for i in 0usize..32usize {
+            if image.values[i].* matches _? {
+                size += 1usize;
+            }
+        }
+        image.size.* = size;
+    }
+}
+
+impl NaiveOracle<Branch, Observation> for Direct {
+    fn initial() -> Self = Self { image: Image { size: 0usize, values: Array<?u64, 32>.from_repeat(null) } }
+
+    fn apply(*self, step: *Branch) -> Observation {
+        let old = self.image.*;
+        var current = old;
+        var branch = old;
+        Direct.write(current.ref, step.main);
+        Direct.write(branch.ref, step.left);
+        Direct.write(branch.ref, step.right);
+        self.image.* = step.choose.* match {
+            0u64 => old,
+            1u64 => current,
+            _ => branch,
+        }
+        Observation { old: old, current: current, branch: branch, unchanged: branch == old }
+    }
+
+    fn verify_invariants(*self) -> bool = self.image.size.* <= 32usize;
+}
+
+test canonical_order_and_shared_rows {
+    let m = Champ.new();
+    let empty = m.snapshot<m.ref>();
+    for i in 0u64..64u64 {
+        m.update(i, 64u64 - i);
+        assert(m.verify_invariants());
+    }
+    let ascending = m.snapshot<m.ref>();
+    let same = m.compare<m.ref>(ascending);
+    assert(same.equal and same.inspected == 0usize and same.shared == 1usize);
+    m.restore<m.ref>(empty);
+    for i in 0u64..64u64 {
+        m.update(63u64 - i, i + 1u64);
+    }
+    let rebuilt = m.compare<m.ref>(ascending);
+
+    -- Independent insertion order, one root and 32 children without sharing.
+    assert(rebuilt.equal and rebuilt.inspected == 33usize and rebuilt.shared == 0usize);
+    let before = m.snapshot<m.ref>();
+    m.update(0u64, 0u64);
+    assert(not m.compare<m.ref>(before).equal);
+    m.update(0u64, 64u64);
+    let again = m.compare<m.ref>(before);
+    assert(again.equal and again.inspected == 2usize and again.shared == 31usize);
+    let count = m.rows();
+    m.update(0u64, 64u64);
+    m.update(127u64, null);
+    assert(m.rows() == count and m.verify_invariants());
+}
+
+test collision_bucket_collapse {
+    let m = Champ.new();
+    let unit = 0x100000001u64;
+    m.update(unit, 0u64);
+    let single = m.snapshot<m.ref>();
+    for k in 2u64..7u64 {
+        m.update(k * unit, k);
+        assert(m.verify_invariants());
+    }
+    m.update(0u64, 5u64);
+    let collided = m.snapshot<m.ref>();
+    let tx = m.transient<m.ref>();
+    for i in 0u64..7u64 {
+        if i != 1u64 {
+            m.edit<m.ref>(tx.ref, i * unit, null);
+            assert(m.verify_batch<m.ref>(tx.ref));
+        }
+    }
+    m.restore<m.ref>(tx.freeze());
+    assert(m.compare<m.ref>(single).equal and m.verify_invariants());
+    assert(m.len() == 1usize and m.get(unit).unwrap() == 0u64);
+    m.update(unit, null);
+    assert(m.len() == 0usize and m.verify_invariants());
+    m.restore<m.ref>(collided);
+    assert(m.len() == 7usize and m.get(0u64).unwrap() == 5u64 and m.verify_invariants());
+}
+
+test independent_transient_edits {
+    let m = Champ.new();
+    m.update(1u64, 2u64);
+    m.update(33u64, 4u64);
+    let left = m.transient<m.ref>();
+    let right = m.transient<m.ref>();
+    m.edit<m.ref>(left.ref, 1u64, 7u64);
+    let count = m.rows();
+    for i in 0u64..64u64 {
+        m.edit<m.ref>(left.ref, 1u64, i);
+        assert(m.rows() == count and m.verify_batch<m.ref>(left.ref));
+    }
+    m.edit<m.ref>(right.ref, 1u64, 9u64);
+    assert(m.rows() > count and m.verify_batch<m.ref>(right.ref));
+    right.abort();
+    let child = left.freeze();
+    assert(m.get(1u64).unwrap() == 2u64 and m.verify_invariants());
+    m.restore<m.ref>(child);
+    assert(m.get(1u64).unwrap() == 63u64 and m.get(33u64).unwrap() == 4u64 and m.verify_invariants());
+}

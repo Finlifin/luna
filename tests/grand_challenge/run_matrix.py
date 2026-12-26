@@ -122,15 +122,24 @@ def check_features(stage0, case):
 
 def check_owner_rejection(stage0, case, cache):
     fixture = HERE / case.package / "reject" / case.source.name
+    return check_rejection(stage0, fixture, cache, "E2237", "Id<_> == Id<_>")
+
+
+def check_linear_rejection(stage0, case, cache):
+    fixture = HERE / case.package / "reject" / (case.source.name + "_linear")
+    return check_rejection(stage0, fixture, cache, "E7409", "must be consumed exactly once")
+
+
+def check_rejection(stage0, fixture, cache, expected, message):
     if not (fixture / "package.fl").is_file():
-        raise ValueError(f"missing owner rejection fixture {fixture}")
+        raise ValueError(f"missing rejection fixture {fixture}")
     stdout, stderr = invoke(stage0, "check", fixture, "--sysroot", "library", "--cache-dir", cache,
                             expected_exit=1)
     log = stderr + stdout.decode(errors="replace")
     codes = re.findall(r"^\[(E[0-9]+)\]", log, re.MULTILINE)
-    if (codes != ["E2237"] or "Id<_> == Id<_>" not in log
+    if (codes != [expected] or message not in log
             or str(fixture / "src/main.fl") not in log):
-        raise ValueError(f"expected only an owner mismatch at {fixture}, received {log[:2000]}")
+        raise ValueError(f"expected only {expected} ({message}) at {fixture}, received {log[:2000]}")
     return codes[0]
 
 
@@ -248,7 +257,7 @@ def main():
     missing = [c.key for c in selected if not (c.source / "mod.fl").is_file()]
     failures = []
     reports = []
-    tests, features, rejections = {}, {}, {}
+    tests, features, rejections, linear = {}, {}, {}, {}
     if args.available:
         selected = [c for c in selected if c.key not in missing]
         print(f"Partial run: {len(selected)} selected, {len(missing)} not implemented", flush=True)
@@ -272,6 +281,8 @@ def main():
                 features[case.key] = check_features(stage0, case)
                 if "F02" in case.features:
                     rejections[case.key] = check_owner_rejection(stage0, case, cache)
+                if "F07" in case.features:
+                    linear[case.key] = check_linear_rejection(stage0, case, cache)
             except (OSError, ValueError) as exc:
                 failures.append(f"{case.key}: {exc}")
         try:
@@ -304,7 +315,8 @@ def main():
                 failures.append(f"{tasks[task]}: {exc}")
     summary = {"compilers": compilers, "scope": args.scope, "partial": args.available or bool(args.case),
                "unimplemented": missing,
-               "tests": tests, "features": features, "owner_rejections": rejections, "selected": [c.key for c in selected],
+               "tests": tests, "features": features, "owner_rejections": rejections,
+               "linear_rejections": linear, "selected": [c.key for c in selected],
                "reports": sorted(reports, key=lambda r: (r["package"], r["isa"], r["backend"])),
                "failures": sorted(failures)}
     (work / "matrix.json").write_text(json.dumps(summary, indent=2) + "\n")
