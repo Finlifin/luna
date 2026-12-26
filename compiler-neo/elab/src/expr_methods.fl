@@ -827,14 +827,100 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
     }
 
+    -- Prove a constraint on a frame value without evaluating its open
+    -- condition. Every possible result must satisfy the same implementation.
+    -- An unrecognized arm, a statement or a mutable read loses the proof.
+    fn frame_choices(
+        *self,
+        source: ExprId,
+        values: *Vec<TermId>,
+        depth: u32,
+    ) -> !ElabErr bool {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        self.unit.*.budgets.spend(1u64)!;
+        let body = self.unit.*.body.body;
+        let leaf? = expr_stage.query_root(body, .start = source) else { return false; }
+        let view = luna_body_ir.BodyExprView<.body = body> { id: leaf }
+        let value = view match {
+            .residual(child) => return self.frame_choices(child, values, depth + 1u32),
+            .control_flow(.branch { yes, no, ... }) => {
+                let other? = no else { return false; }
+                return false while not self.frame_choices(yes, values, depth + 1u32)!;
+                return self.frame_choices(other, values, depth + 1u32);
+            },
+            .constant(.comptime_value(v)) if not v.has_runtime_env() => v.core,
+            .constant(.term(t)) => t,
+            .constant(.boolean(_) or .signed(_) or .unsigned(_) or .symbol(_) or .character(_)) =>
+                self.fold_term(leaf)!,
+            _ => return false,
+        }
+        return false while not luna_pool.all_closed(fc.pool, [value].as_slice());
+        if not values.contains(value) {
+            values.push(value);
+        }
+        true
+    }
+
+    fn frame_cases(
+        *self,
+        subject: TypeRef,
+        entry: luna_fcu.ImplEntry,
+        inputs: *Vec<TypeRef>,
+    ) -> !ElabErr bool {
+        let unit = self.unit.*;
+        let body = unit.body.body;
+        let base = infra_rows.frame_base(self.input.*, self.source_owner())!;
+        var pending = Vec<TermId>.new();
+        pending.push(subject.core);
+        while pending.len() != 0usize {
+            unit.budgets.spend(1u64)!;
+            let t = pending.pop().unwrap();
+            let tag = fc.pool.tag_of(t);
+            if tag matches .bound or .bound_large {
+                let (level, index, sort) = fc.pool.bound_parts(t);
+                continue while level != 0u32 or sort != 1u32 or index < base;
+                let slot? = luna_body_ir.LocalIdx.new(index - base) else { continue; }
+                let local? = body.locals_slice().get(slot.index()) else { continue; }
+                continue while local.is_mutable or local.is_param or not local.is_comptime;
+                let (_, init)? = expr_stage.local_binding(body, slot, body.expr_count()) else { continue; }
+                var values = Vec<TermId>.new();
+                continue while not self.frame_choices(init, values.ref, 0u32)!;
+                inputs.clear();
+                var all = true;
+                for i in 0usize..values.len() {
+                    unit.budgets.spend(1u64)!;
+                    let mark = unit.ptc.checkpoint();
+                    unit.ptc.assume(.val_eq(t, values.get(i).unwrap()));
+                    let trial = self.inherent_trial(subject, entry, inputs);
+                    unit.ptc.rollback(mark);
+                    if not (trial!) {
+                        all = false;
+                        break;
+                    }
+                }
+                return true while all and not values.is_empty();
+                continue;
+            }
+            continue while tag == RawTermTag.function;
+            if luna_pool.data_is_term(tag) {
+                pending.push(TermId.from_raw(fc.pool.data_of(t)).unwrap());
+            }
+            for i in 0usize..fc.pool.extra_slice(t).len_usize() {
+                continue while not fc.pool.extra_is_term(t, i);
+                pending.push(TermId.from_raw(fc.pool.extra_word(t, i).unwrap()).unwrap());
+            }
+        }
+        false
+    }
+
     -- Matching a receiver with a disjunctive caller bound must succeed
     -- under every alternative with the same complete substitution.
-    fn inherent_cases(
+    fn inherent_trial(
         *self,
         t: TypeRef,
         entry: luna_fcu.ImplEntry,
         inputs: *Vec<TypeRef>,
-    ) -> !ElabErr void {
+    ) -> !ElabErr bool {
         let unit = self.unit.*;
         let worker = self.pt.*;
         let phase = self.phase();
@@ -847,36 +933,48 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             caller: self.source_owner(),
             site: self.site.*,
         }
+        let result =
+            luna_resolution
+                .match_inherent_with_normalizer<
+                    .N = requirements.ElabNormalizer<fc>>(
+                    worker,
+                    t,
+                    entry,
+                    phase,
+                    unit.overlay,
+                    unit.inf,
+                    unit.ptc,
+                    norm.ref,
+                );
+        result match {
+            .applicable(values) => {
+                if inputs.is_empty() {
+                    inputs.extend_from_slice(values.as_slice());
+                    return true;
+                }
+                return false while values.len() != inputs.len();
+                for i in 0usize..inputs.len() {
+                    return false while inputs.get(i) != values.get(i);
+                }
+                true
+            },
+            .rejected or .failed(.unresolved_requirement(.unprovable)) => false,
+            .failed(.budget_exceeded) => error ElabErr.BudgetExhausted,
+            .failed(_) => error ElabErr.UnresolvedMandatoryObligation,
+        }
+    }
+
+    fn inherent_cases(
+        *self,
+        t: TypeRef,
+        entry: luna_fcu.ImplEntry,
+        inputs: *Vec<TypeRef>,
+    ) -> !ElabErr void {
+        return while self.frame_cases(t, entry, inputs)!;
+        inputs.clear();
+        let unit = self.unit.*;
         let universal = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
-            let result =
-                luna_resolution
-                    .match_inherent_with_normalizer<
-                        .N = requirements.ElabNormalizer<fc>>(
-                        worker,
-                        t,
-                        entry,
-                        phase,
-                        unit.overlay,
-                        unit.inf,
-                        unit.ptc,
-                        norm.ref,
-                    );
-            result match {
-                .applicable(values) => {
-                    if inputs.is_empty() {
-                        inputs.extend_from_slice(values.as_slice());
-                        return true;
-                    }
-                    return false while values.len() != inputs.len();
-                    for i in 0usize..inputs.len() {
-                        return false while inputs.get(i) != values.get(i);
-                    }
-                    true
-                },
-                .rejected or .failed(.unresolved_requirement(.unprovable)) => false,
-                .failed(.budget_exceeded) => error ElabErr.BudgetExhausted,
-                .failed(_) => error ElabErr.UnresolvedMandatoryObligation,
-            }
+            self.inherent_trial(t, entry, inputs)
         }
         return error ElabErr.UnresolvedMandatoryObligation while not universal!;
     }
@@ -2520,4 +2618,34 @@ test open_blanket_calls_reselect_instead_of_freezing_a_trait_default {
     let concrete = expr_tests.program(closed.as_str(), code.ref).unwrap();
     let selected = calls.witness_call(concrete.ref);
     std.panic.assert(concrete.witness_of(selected.witness).unwrap().kind matches .frozen_impl(_));
+}
+
+test frame_projection_inherent_constraints_check_all_immutable_alternatives {
+    let defs =
+        "struct Width where N: usize {} "
+        "impl Width<N> where N: usize, requires N == 3usize or N == 7usize { "
+        "    pub fn get() -> usize { N } "
+        "} ";
+    var code = 0u16;
+    let ok = std.fmt.format(
+        "{}fn run(comptime x: bool) -> usize {{ const k = if x {{ 3usize }} else {{ 7usize }} Width<k>.get() }}",
+        defs,
+    );
+    let _ = expr_tests.program(ok.as_str(), code.ref)! {
+        e => std.panic.panic("frame-dependent constraint failed {} {}", code, e'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    let branch = std.fmt.format(
+        "{}fn run(comptime x: bool) -> usize {{ inline if x {{ 0usize }} else {{ const k = 7usize; Width<k>.get() }} }}",
+        defs,
+    );
+    let _ = expr_tests.program(branch.as_str(), code.ref)! {
+        e => std.panic.panic("inline frame constraint failed {} {}", code, e'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    let bad = std.fmt.format(
+        "{}fn run(comptime x: bool) -> usize {{ const k = if x {{ 3usize }} else {{ 6usize }} Width<k>.get() }}",
+        defs,
+    );
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.UnresolvedMandatoryObligation);
 }
