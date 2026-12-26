@@ -7,7 +7,7 @@ use std.prelude.*;
 
 fn commands(tree: *Tree) -> !AllocErr void {
     let fmt = tree.command("fmt", "Format Flurry source files", .run_driver(.format_cmd))!;
-    tree.shared(fmt)!;
+    cli.shared(tree, fmt)!;
     tree.positional(fmt, "path", "FILE|DIR", "Source files or directories", .many = true)!;
     tree.option(fmt, "emit", "MODE", "Emit files, write, stdout or check")!;
     tree.flag(fmt, "check", "Report formatting differences without writing")!;

@@ -13,7 +13,7 @@ fn parse(tree: *Tree, tail: Array<str, N>) -> Outcome where N: usize {
 }
 
 fn command(tail: Array<str, N>) -> Arguments where N: usize {
-    let tree = Tree.new().unwrap();
+    let tree = cli.tree().unwrap();
     let .command(input) = parse(tree.ref, tail) else {
         std.panic.panic("invalid command {}", tail[0usize].*);
     }
@@ -21,7 +21,7 @@ fn command(tail: Array<str, N>) -> Arguments where N: usize {
 }
 
 fn invalid(tail: Array<str, N>) -> bool where N: usize {
-    let tree = Tree.new().unwrap();
+    let tree = cli.tree().unwrap();
     parse(tree.ref, tail) match {
         .invalid => true,
         .command(input) => common.request(input.ref).is_none(),
@@ -30,7 +30,7 @@ fn invalid(tail: Array<str, N>) -> bool where N: usize {
 }
 
 test cli_subcommand_classification {
-    let tree = Tree.new().unwrap();
+    let tree = cli.tree().unwrap();
     std.panic.assert(parse(tree.ref, ["--help"]) matches .help(0usize));
     std.panic.assert(parse(tree.ref, ["--version"]) matches .version);
     std.panic.assert(command(["check"]).action matches .run_driver(_));
@@ -108,6 +108,7 @@ test read_only_file_options {
     let multi_fmt = command(["fmt", "a.fl", "b.fl"]);
     let multi_plan = common.request(multi_fmt.ref).unwrap();
     std.panic.assert_eq(multi_plan.mode, .write);
+    std.panic.assert_eq(multi_plan.req.path, "a.fl");
     std.panic.assert_eq(multi_fmt.parsed.count("path"), 2usize);
     let check_multi = command(["fmt", "--check", "dir1", "dir2"]);
     std.panic.assert_eq(common.request(check_multi.ref).unwrap().mode, .check);
@@ -165,19 +166,19 @@ test native_arguments_and_forwarding {
 }
 
 test every_command_and_nested_path_has_generated_help {
-    let tree = Tree.new().unwrap();
+    let tree = cli.tree().unwrap();
     let root = tree.ref.help(0usize).unwrap();
     std.panic.assert(root.as_str().contains("Usage: luna"));
     var count = 0usize;
-    for i in 1usize..tree.routes.len() {
-        let row = tree.routes[i];
+    for i in 1usize..tree.ref.len() {
+        let name = tree.ref.name(i).unwrap();
         let text = tree.ref.help(i).unwrap();
         std.panic.assert(text.as_str().contains("--help"));
-        std.panic.assert(text.as_str().contains(row.name.as_str()));
-        if row.parent.* == 0usize and row.action.* != .show_help {
+        std.panic.assert(text.as_str().contains(name));
+        if tree.ref.parent(i) == 0usize and tree.ref.action(i).unwrap() != .show_help {
             count += 1usize;
-            std.panic.assert(root.as_str().contains(row.name.as_str()));
-            let .help(at) = parse(tree.ref, [row.name.as_str(), "--help"]) else { std.panic.panic("help"); }
+            std.panic.assert(root.as_str().contains(name));
+            let .help(at) = parse(tree.ref, [name, "--help"]) else { std.panic.panic("help"); }
             std.panic.assert_eq(at, i);
         }
     }
@@ -216,7 +217,7 @@ test repeatable_options_survive_subcommand_selection {
     std.panic.assert_eq(input.value("overlay", .index = 0usize), "x=a");
     std.panic.assert_eq(input.value("overlay", .index = 1usize), "b");
     std.panic.assert_eq(input.value("overlay", .index = 2usize), "z=c");
-    std.panic.assert(input.json.get(1usize).unwrap());
+    std.panic.assert(input.ref.parsed.spelling("overlay", 1usize) == "--overlay-json");
 }
 
 test command_boundaries_preserve_opaque_operands {
@@ -623,7 +624,7 @@ test cli_parity_workspace_filter_cache_sysroot_release_and_fmt_clean {
     std.panic.assert_eq(init_plan.req.package.kind, .binary);
 
     -- `-V` version flag and help text parity
-    let tree = Tree.new().unwrap();
+    let tree = cli.tree().unwrap();
     std.panic.assert(parse(tree.ref, ["-V"]) matches .version);
     let .help(check_node) = parse(tree.ref, ["check", "--help"]) else { std.panic.panic("check help"); }
     let check_help = tree.ref.help(check_node).unwrap();
@@ -636,4 +637,33 @@ test cli_parity_workspace_filter_cache_sysroot_release_and_fmt_clean {
     let .help(fmt_node) = parse(tree.ref, ["fmt", "--help"]) else { std.panic.panic("fmt help"); }
     let fmt_help = tree.ref.help(fmt_node).unwrap();
     std.panic.assert(fmt_help.as_str().contains("files"));
+}
+
+test typed_session_flags_and_numeric_boundaries {
+    let input = command(["--quiet", "--jobs", "2", "dump", "--max-diagnostics=7", "hir", "-j4", "app.fl"]);
+    let plan = common.request(input.ref).unwrap();
+    std.panic.assert(plan.opts.quiet);
+    std.panic.assert_eq(plan.opts.jobs, 4u16);
+    std.panic.assert_eq(plan.opts.max_diagnostics, 7usize);
+    std.panic.assert(invalid(["check", "--jobs", "0"]));
+    std.panic.assert(invalid(["check", "--threads", "129"]));
+    std.panic.assert(invalid(["check", "--max-diagnostics", "18446744073709551616"]));
+    std.panic.assert(invalid(["check", "--threads=4", "--jobs", "2"]));
+    std.panic.assert(invalid(["check", "--build-target", "x86_64", "linux"]));
+}
+
+test route_boundaries_and_literal_arguments {
+    let args = command(["run", "-g0", "--link-arg", "--help", "app.fl", "--", "-g0", "--help", "--"]);
+    let plan = common.request(args.ref).unwrap();
+    std.panic.assert_eq(plan.opts.debug, .none);
+    std.panic.assert_eq(plan.link_args.get(0usize), "--help");
+    std.panic.assert_eq(plan.run_args.len(), 3usize);
+    std.panic.assert_eq(plan.run_args.get(0usize), "-g0");
+    std.panic.assert_eq(plan.run_args.get(1usize), "--help");
+    std.panic.assert_eq(plan.run_args.get(2usize), "--");
+    let literal = command(["check", "--", "--help"]);
+    std.panic.assert_eq(common.request(literal.ref).unwrap().req.path, "--help");
+    std.panic.assert(invalid(["dump", "extra", "llvm", "app.fl"]));
+    std.panic.assert(invalid(["serve"]));
+    std.panic.assert(invalid(["query", "def", "a.fl:1:1", "dir", "extra"]));
 }

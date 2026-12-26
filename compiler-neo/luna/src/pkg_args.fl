@@ -7,7 +7,7 @@ use std.prelude.*;
 
 fn package(tree: *Tree, name: str, about: str, kind: PkgOpKind) -> !AllocErr usize {
     let node = tree.command(name, about, .run_driver(.pkg_op_cmd(kind)))!;
-    tree.shared(node)!;
+    cli.shared(tree, node)!;
     if not (kind matches .add_dep or .clean_cache) {
         tree.positional(node, "path", "DIR", "Package directory", .required = kind == .new_pkg)!;
     }

@@ -106,6 +106,11 @@ Layer 4 — 统一请求引擎与单二进制入口
 用 `luna build --help` 或 `luna query --help` 查看对应选项。运行程序时，
 `luna run main.fl -- --help` 会把分隔符后的 `--help` 交给程序，并返回程序的退出码。
 
+[命令注册](luna/src/cli.fl) 使用 `CommandTree<CliAction>`，由同一份声明生成帮助和分派结果。
+诊断、锁文件及会话选项按结构体复用。可在对应命令支持的层级之间放置共享参数，
+例如 `luna --quiet dump --jobs 2 hir app.fl`。跨层设置同一标量时，最内层显式值生效。
+多个 overlay 与链接参数按输入顺序处理，选项值中的 `--` 和 `--help` 保持原义。
+
 在仓库根目录运行以下示例。`new` 创建新目录，`init` 初始化现有目录。
 包命令读取磁盘上的清单，支持本地路径、工作区成员和 sysroot 依赖。
 `add` 修改可直接编辑的清单对象。`lock --check` 和 `--locked` 在依赖漂移时报告差异并返回失败。

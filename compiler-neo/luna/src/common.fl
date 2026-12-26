@@ -75,8 +75,8 @@ fn output_format(name: str) -> ?OutputFormat {
 }
 
 fn overlays(args: *Arguments, engine: *DriverEngine) -> bool {
-    for i in 0usize..args.json.len() {
-        let flag = if args.json.get(i).unwrap() { "--overlay-json" } else { "--overlay" }
+    for i in 0usize..args.parsed.count_all("overlay") {
+        let flag? = args.parsed.spelling("overlay", i) else { return false; }
         let value? = args.value("overlay", .index = i) else { return false; }
         return false while not apply_overlay(engine, flag, value);
     }
@@ -255,20 +255,21 @@ fn options(args: *Arguments) -> ?SessionOptions {
     if args.value("format") is name? do {
         opts.format = output_format(name)?;
     }
-    if args.has("max-diagnostics") {
-        opts.max_diagnostics = args.number("max-diagnostics")?.as(usize);
+    let flags = args.decode(cli.CommonFlags)! { _ => return null, }
+    let diagnostics = args.decode(cli.Diagnostics)! { _ => return null, }
+    let session = args.decode(cli.SessionFlags)! { _ => return null, }
+    if diagnostics.max_diagnostics is limit? do {
+        opts.max_diagnostics = limit.as(usize);
     }
-
-    if args.has("threads") {
-        let workers = args.number("threads")?;
+    if session.threads is workers? do {
         return null while workers == 0u64 or workers > 128u64;
         opts.jobs = workers.as(u16);
     }
-    opts.no_ansi = args.has("no-ansi");
-    opts.quiet = args.has("quiet");
-    opts.locked = args.has("locked");
-    opts.no_cache = args.has("no-cache");
-    opts.no_sysroot = args.has("no-sysroot");
+    opts.no_ansi = flags.no_ansi;
+    opts.quiet = diagnostics.quiet;
+    opts.locked = flags.locked;
+    opts.no_cache = session.no_cache;
+    opts.no_sysroot = session.no_sysroot;
     opts.workspace_all = args.has("workspace");
     return null while opts.workspace_all and args.has("package");
     return null while opts.no_cache and args.has("cache-dir");
@@ -289,7 +290,7 @@ struct Request {
 fn request(args: *Arguments) -> &args ?Request {
     let .run_driver(cmd) = args.action.* else { return null; }
     let req = SemanticRequest {
-        path: args.text("path", .fallback = "."),
+        path: args.parsed.value("path", .index = 0usize).unwrap_or("."),
         sysroot: args.text("sysroot"),
         cache_dir: args.text("cache-dir"),
         member: args.text("package"),

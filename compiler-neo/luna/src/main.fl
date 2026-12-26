@@ -1,6 +1,6 @@
 -- Single-binary compiler entry. The driver owns all semantic operations.
 use arguments.Arguments;
-use cli.{EXIT_FAIL, EXIT_OK, EXIT_USAGE, LUNA_VERSION, Tree}
+use cli.{EXIT_FAIL, EXIT_OK, EXIT_USAGE, LUNA_VERSION}
 use common.Request;
 use luna_driver.{DriverEngine, DriverErr, DriverResponse}
 use std.prelude.*;
@@ -22,7 +22,7 @@ pub fn main() -> i32 {
     let args = std.env.args()! {
         _ => return usage(),
     }
-    let tree = Tree.new()! {
+    let tree = cli.tree()! {
         _ => return EXIT_FAIL,
     }
     let result = arguments.parse(tree.ref, args.ref)! {
@@ -44,7 +44,7 @@ pub fn main() -> i32 {
 fn dispatch(args: *Arguments) -> i32 {
     if args.action.* is .run_serve(protocol) do {
         let opts? = common.options(args) else { return usage(); }
-        return usage() while opts.format != .json or not args.json.is_empty();
+        return usage() while opts.format != .json or args.has("overlay");
 
         var server = DriverEngine.new(opts);
         return serve.dispatch(protocol, args, server.ref);
@@ -86,7 +86,7 @@ fn dispatch(args: *Arguments) -> i32 {
             or .inspect_cmd(_)
             or .dump_cmd(_)
             or .eval_cmd(_);
-    common.show(result, plan.opts, args.name.as_str(), started, .payload_envelope = envelope)
+    common.show(result, plan.opts, args.parsed.command_name(1usize).unwrap(), started, .payload_envelope = envelope)
 }
 
 fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine) -> !DriverErr DriverResponse {

@@ -6,18 +6,17 @@ use std.mem.AllocErr;
 use std.prelude.*;
 
 fn commands(tree: *Tree) -> !AllocErr void {
-    let serve = tree.command("serve", "Start a resident compiler session", .group)!;
-    tree.session(serve)!;
+    let serve = tree.command("serve", "Start a resident compiler session", .group, .group = true)!;
+    cli.session(tree, serve)!;
     let rpc = tree.command("rpc", "Serve JSON-RPC over stdio", .run_serve(.rpc_json), .parent = serve)!;
     let lsp = tree.command("lsp", "Start the language server", .run_serve(.lsp_stdio))!;
     let mcp = tree.command("mcp", "Start the MCP server", .run_serve(.mcp_stdio))!;
     let nodes = [rpc, lsp, mcp];
     for i in 0usize..3usize {
         let node = nodes[i].*;
-        tree.session(node)!;
+        cli.session(tree, node)!;
         tree.flag(node, "stdio", "Use standard input and output")!;
-        tree.flag(node, "locked", "Require an up-to-date lock file")!;
-        tree.flag(node, "no-ansi", "Disable terminal colors")!;
+        tree.options(node, cli.CommonFlags)!;
     }
 }
 
