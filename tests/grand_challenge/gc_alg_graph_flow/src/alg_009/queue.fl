@@ -1,0 +1,82 @@
+use builtin.math.bit_xor;
+use std.prelude.*;
+
+pub const NONE: usize = usize.MAX;
+
+-- Equal-cost candidates share bucket zero. Indices survive redistribution,
+-- so settled entries can also serve as sidetrack prefix witnesses.
+pub struct Event {
+    pub cost: u128,
+    pub item: usize,
+    pub prefix: usize,
+    pub next: usize,
+}
+
+derive Clone, Copy for Event;
+
+pub struct Agenda
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private events: Vec<Event, .A = A, .allocator = allocator>,
+    private heads: Array<usize, 129>,
+    private lower: u128,
+    private used: usize,
+}
+
+impl Agenda<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn create(cap: usize) -> !AllocErr Self {
+        let events = Vec<Event, .A = A, .allocator = a>.try_with_capacity(cap)!;
+        for i in 0usize..cap {
+            events.try_push(Event { cost: 0u128, item: NONE, prefix: NONE, next: NONE })!;
+        }
+        Self { events: events, used: 0usize, heads: Array<usize, 129>.from_repeat(NONE), lower: 0u128 }
+    }
+
+    pub fn get(*self, i: usize) -> Event = self.events[i].*;
+
+    fn link(*self, i: usize) {
+        let key = self.events[i].cost.*;
+        assert(key >= self.lower.*);
+        let b = 128usize - bit_xor(key, self.lower.*)'bitvec.leading_zeros().as(usize);
+        self.events[i].next.* = self.heads[b].*;
+        self.heads[b].* = i;
+    }
+
+    pub fn push(*self, cost: u128, item: usize, prefix: usize) {
+        let i = self.used.*;
+        self.used.* += 1usize;
+        assert(i < self.events.len());
+        self.events[i].* = Event { cost: cost, item: item, prefix: prefix, next: NONE }
+        self.link(i);
+    }
+
+    pub fn pop(*self) -> ?usize {
+        if self.heads[0usize].* == NONE {
+            var b = 1usize;
+            while b < 129usize and self.heads[b].* == NONE {
+                b += 1usize;
+            }
+            return null while b == 129usize;
+            var at = self.heads[b].*;
+            var best = u128.MAX;
+            while at != NONE {
+                best = best.min(self.events[at].cost.*);
+                at = self.events[at].next.*;
+            }
+            self.lower.* = best;
+            at = self.heads[b].*;
+            self.heads[b].* = NONE;
+            while at != NONE {
+                let next = self.events[at].next.*;
+                self.link(at);
+                at = next;
+            }
+        }
+        let i = self.heads[0usize].*;
+        self.heads[0usize].* = self.events[i].next.*;
+        i
+    }
+}
