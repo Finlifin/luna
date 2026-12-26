@@ -31,7 +31,7 @@ def sample(pid):
     return fields.get("VmRSS", 0), fields.get("VmHWM", 0), cpu
 
 
-def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
+def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None, page_faults=False,
         queries_only=False, open_only=False, explicit_cache=True, jobs=None,
         request_timeout=150, hint_lines=(), hot=0, edits=0, rename_rounds=0):
     reserve = max(4096, memory("MemTotal:") * .10)
@@ -145,8 +145,10 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                                     capabilities={"general": {"positionEncodings": ["utf-16"]}}))
             print("launch to initialized response ms", round((time.perf_counter() - start_time) * 1000, 2))
             if profile:
+                event = (["page-faults:u", "-c", "37"] if page_faults else
+                         ["cpu-clock:u", "-F", "151"])
                 recorder = subprocess.Popen(
-                    ["perf", "record", "-e", "cpu-clock:u", "-F", "151", "--clockid", "mono",
+                    ["perf", "record", "-e", *event, "--clockid", "mono",
                      "-o", profile, "-p", str(proc.pid)], stdin=subprocess.DEVNULL)
             call("initialized", {}, notify=True, idle=0 if fixture else 3)
             if recorder and recorder.poll() is not None:
@@ -326,6 +328,8 @@ if __name__ == "__main__":
     parser.add_argument("-j", "--jobs", type=int, help="pass the worker count to Neo")
     parser.add_argument("--request-timeout", type=int, default=150, help="timeout per request in seconds")
     parser.add_argument("--profile", type=Path, help="write per-process perf samples to a new file")
+    parser.add_argument("--page-faults", action="store_true",
+                        help="sample userspace page faults instead of CPU time with --profile")
     parser.add_argument("--hot", type=int, default=0, help="repeat and compare warm queries")
     parser.add_argument("--edits", type=int, default=0, help="alternate insertion and removal, one publication per edit")
     parser.add_argument("--rename-rounds", type=int, default=0,
@@ -340,6 +344,8 @@ if __name__ == "__main__":
     if args.hint_lines and (args.fixture or args.open_only or args.edit_only or args.queries_only
                             or min(args.hint_lines) < 0):
         parser.error("--hint-lines requires a full project session and nonnegative lines")
+    if args.page_faults and not args.profile:
+        parser.error("--page-faults requires --profile")
     if args.profile and (args.fixture or args.profile.exists()):
         parser.error("--profile requires a project and a new output file")
     signal.signal(signal.SIGALRM, timeout)
@@ -355,7 +361,7 @@ if __name__ == "__main__":
         methods = ["definition", "definition", "completion", "hover"]
     if args.queries_only:
         methods = ["definition", "definition", "completion"]
-    flags = dict(profile=args.profile, queries_only=args.queries_only, open_only=args.open_only,
+    flags = dict(profile=args.profile, page_faults=args.page_faults, queries_only=args.queries_only, open_only=args.open_only,
                  jobs=args.jobs, request_timeout=args.request_timeout,
                  explicit_cache=not args.omit_cache_dir, hint_lines=args.hint_lines,
                  hot=args.hot, edits=args.edits, rename_rounds=args.rename_rounds)
