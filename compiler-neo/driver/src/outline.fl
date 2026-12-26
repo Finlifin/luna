@@ -372,7 +372,7 @@ impl Builder {
         quote file: FileId,
     {
         let start = self.hits.len();
-        self.lookup.members.add(h, scope, strings);
+        self.lookup.members.add(h, scope, strings, revision, reused_hir);
         self.lookup.calls.add<map, file>(tree, h, revision, reused_hir);
 
         if revision is edit? do {

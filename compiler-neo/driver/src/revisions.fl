@@ -46,6 +46,8 @@ struct Revision {
     previous_calls: std.collections.HashMap<usize, editor_signatures.Calls> =
         std.collections.HashMap<usize, editor_signatures.Calls>.new(),
     reused_calls: usize = 0usize,
+    previous_receivers: ?std.collections.HashMap<usize, editor_members.Receivers> = null,
+    reused_receivers: usize = 0usize,
     reused_indices: usize = 0usize,
     warm_revisions: usize = 0usize,
     incremental: bool = false,

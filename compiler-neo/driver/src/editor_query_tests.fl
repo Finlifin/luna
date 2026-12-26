@@ -358,3 +358,54 @@ test editor_signatures_use_declarations_across_modules_and_utf16_parameter_spans
     let unknown = inspect(engine.ref, path.as_str(), shadowed, "2u32", 0usize, .signature_help(true));
     std.panic.assert_eq(unknown.as_str(), "null");
 }
+
+test editor_cached_receiver_uses_current_cross_file_result_and_members {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let path = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let src =
+        "pub mod api; pub mod unrelated;\n"
+        "use api.load;\n"
+        "pub fn read() -> u32 { let item = load(); item.common }\n";
+    let declarations =
+        "pub struct First { common: u32, old: u32, }\n"
+        "pub struct Second { common: u32, fresh: u32, }\n";
+    let first = std.fmt.format("{}{}", declarations,
+        "pub fn load() -> First { First { common: 0, old: 1 } }");
+    let second = std.fmt.format("{}{}", declarations,
+        "pub fn load() -> Second { Second { common: 0, fresh: 1 } }");
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    engine.ref.state.editor.* = true;
+    engine.set_overlay(path.as_str(), src).unwrap();
+    let req = SemanticRequest { path: root.as_str(), file: path.as_str() }
+    for text in [first.as_str(), second.as_str(), first.as_str()] {
+        let before = engine.check_stats();
+        engine.set_overlay(api.as_str(), text).unwrap();
+        let check = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(check.exit_code, 0i32);
+        let stats = engine.check_stats();
+        if before.retained_roots > 0usize {
+            std.panic.assert(stats.reused_receivers > before.reused_receivers);
+        }
+        let result = complete(engine.ref, path.as_str(), src, "item.common", 5usize);
+        std.panic.assert(engine.check_stats().index_hits > stats.index_hits);
+        std.panic.assert(result.contains("\"label\":\"common\""));
+        std.panic.assert_eq(result.contains("\"label\":\"old\""), text == first.as_str());
+        std.panic.assert_eq(result.contains("\"label\":\"fresh\""), text == second.as_str());
+    }
+
+    -- Reuse of this source's receiver table must stop at a local edit,
+    -- even if the byte position of the binding itself did not move.
+    let edited =
+        "pub mod api; pub mod unrelated;\n"
+        "use api.load;\n"
+        "pub fn read() -> u32 { let item = api.Second { common: 0, fresh: 1 } item.common }\n";
+    engine.set_overlay(path.as_str(), edited).unwrap();
+    let changed = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(changed.exit_code, 0i32);
+    let next = complete(engine.ref, path.as_str(), edited, "item.common", 5usize);
+    std.panic.assert(next.contains("\"label\":\"fresh\""));
+    std.panic.assert(not next.contains("\"label\":\"old\""));
+}

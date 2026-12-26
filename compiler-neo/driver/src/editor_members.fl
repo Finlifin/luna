@@ -26,7 +26,7 @@ struct Site {
     projection: bool = false,
 }
 
-derive Clone, Copy, Eq, Hash for Site;
+derive Clone, Copy for Site;
 
 fn head(h: *FileHir, node: HirNodeId) -> ?DeclId {
     var id = node;
@@ -108,12 +108,88 @@ fn constructed(h: *FileHir, id: HirNodeId) -> ?Receiver {
     }
 }
 
+-- Cache receiver sites by file. A call stays symbolic: the result of
+-- a different file's function or associated method can change independently.
+struct ReceiverRow {
+    start: u32,
+    projection: bool,
+    candidate: Receiver,
+}
+
+derive Clone, Copy for ReceiverRow;
+
+struct Receivers {
+    sites: Vec<ReceiverRow> = Vec<ReceiverRow>.new(),
+}
+
+impl Receivers {
+    fn lookup(*self, site: Site) -> ?Receiver {
+        let sites = self.sites.as_slice();
+        var i = sites.partition_point(|row| row.start.* <= site.start);
+        -- Equal offsets stay in HIR order. As in the site map, the
+        -- last matching binding wins even in partial syntax.
+        while i > 0usize {
+            i -= 1usize;
+            let row = sites[i].*;
+            break while row.start != site.start;
+            return row.candidate while row.projection == site.projection;
+        }
+        null
+    }
+
+    fn scan(h: *FileHir) -> Self {
+        var rows = Self {}
+        for i in 0usize..h.node_count() {
+            let id = HirNodeId.new(i).unwrap();
+            let node = h.element(id).unwrap();
+            var binding = id;
+            var projection = false;
+            let ty: Receiver = node match {
+                .clause(.parameter) => {
+                    let ann? = h.child(id, 0usize) else { continue; }
+                    let nominal? = head(h, ann) else { continue; }
+                    .nominal(nominal)
+                },
+                .expr(e) if h.expr_tag(e).unwrap() matches .let_stmt or .var_stmt => {
+                    let pattern? = h.child(id, 0usize) else { continue; }
+                    binding = pattern;
+                    let expr? = h.child(id, 1usize) else { continue; }
+                    if h.child(id, 2usize).is_some() {
+                        let nominal? = head(h, expr) else { continue; }
+                        .nominal(nominal)
+                    } else {
+                        let init? = constructed(h, expr) else { continue; }
+                        init
+                    }
+                },
+                .expr(e) if h.expr_tag(e) == .projection => {
+                    let parent? = h.child(id, 0usize) else { continue; }
+                    let call? = constructed(h, parent) else { continue; }
+                    projection = true;
+                    binding = parent;
+                    call
+                },
+                _ => continue,
+            }
+            let span? = h.diag_span(binding) else { continue; }
+            rows.sites.push(ReceiverRow {
+                start: if projection { span.end() } else { span.start },
+                projection: projection,
+                candidate: ty,
+            });
+        }
+        rows.sites.as_slice().sort_by(|a, b| a.start.cmp(b.start));
+        rows.sites.try_shrink_to_fit()! { _ => {}, }
+        rows
+    }
+}
+
 struct Index {
     scopes: HashMap<usize, Vec<CursorScope>>,
     uses: HashMap<usize, Vec<LocalUse>>,
     members: HashMap<DeclId, Vec<Member>>,
     returns: HashMap<DeclId, DeclId>,
-    receivers: HashMap<Site, Receiver>,
+    receivers: HashMap<usize, Receivers>,
 }
 
 impl Index {
@@ -123,7 +199,7 @@ impl Index {
             uses: HashMap<usize, Vec<LocalUse>>.new(),
             members: HashMap<DeclId, Vec<Member>>.new(),
             returns: HashMap<DeclId, DeclId>.new(),
-            receivers: HashMap<Site, Receiver>.new(),
+            receivers: HashMap<usize, Receivers>.new(),
         }
 
     -- Count allocated key/value slots and owned vector columns. Control
@@ -133,7 +209,10 @@ impl Index {
             + self.uses.bucket_count() * (Type.size_of(usize) + Type.size_of(Vec<LocalUse>))
             + self.members.bucket_count() * (Type.size_of(DeclId) + Type.size_of(Vec<Member>))
             + self.returns.bucket_count() * (Type.size_of(DeclId) + Type.size_of(DeclId))
-            + self.receivers.bucket_count() * (Type.size_of(Site) + Type.size_of(Receiver));
+            + self.receivers.bucket_count() * (Type.size_of(usize) + Type.size_of(Receivers));
+        for file in self.receivers.values() {
+            bytes += file.sites.capacity() * Type.size_of(ReceiverRow);
+        }
         for rows in self.scopes.values() {
             bytes += rows.capacity() * Type.size_of(CursorScope);
         }
@@ -146,7 +225,14 @@ impl Index {
         bytes
     }
 
-    fn add(*self, h: *FileHir, scope: *ResolvedPackageSet, strings: *StringPool) {
+    fn add(
+        *self,
+        h: *FileHir,
+        scope: *ResolvedPackageSet,
+        strings: *StringPool,
+        revision: ?*revisions.Revision,
+        reused_hir: bool,
+    ) {
         let local = h.local_uses_slice();
         if not local.is_empty() {
             var rows = Vec<LocalUse>.with_capacity(local.len());
@@ -270,46 +356,29 @@ impl Index {
         if not contexts.is_empty() {
             let _ = self.scopes.insert(h.file.*.index(), contexts);
         }
-        for i in 0usize..h.node_count() {
-            let id = HirNodeId.new(i).unwrap();
-            let node = h.element(id).unwrap();
-            var binding = id;
-            var projection = false;
-            let ty: Receiver = node match {
-                .clause(.parameter) => {
-                    let ann? = h.child(id, 0usize) else { continue; }
-                    let nominal? = head(h, ann) else { continue; }
-                    .nominal(nominal)
-                },
-                .expr(e) if h.expr_tag(e).unwrap() matches .let_stmt or .var_stmt => {
-                    let pattern? = h.child(id, 0usize) else { continue; }
-                    binding = pattern;
-                    let expr? = h.child(id, 1usize) else { continue; }
-                    if h.child(id, 2usize).is_some() {
-                        let nominal? = head(h, expr) else { continue; }
-                        .nominal(nominal)
-                    } else {
-                        let init? = constructed(h, expr) else { continue; }
-                        init
-                    }
-                },
-                .expr(e) if h.expr_tag(e) == .projection => {
-                    let parent? = h.child(id, 0usize) else { continue; }
-                    let call? = constructed(h, parent) else { continue; }
-                    projection = true;
-                    binding = parent;
-                    call
-                },
-                _ => continue,
-            }
-            let span? = h.diag_span(binding) else { continue; }
-            let site = Site {
-                file: span.file.index(),
-                start: if projection { span.end() } else { span.start },
-                projection: projection,
-            }
-            let _ = self.receivers.insert(site, ty);
+
+        -- Owners, visibility, scopes and the return index above
+        -- always reflect this revision. Skip the full node walk only
+        -- when the namespace and exact file HIR were both validated.
+        let file = h.file.*.index();
+        return while reused_hir and self.carry_receivers(file, revision);
+        let rows = Receivers.scan(h);
+        if not rows.sites.is_empty() {
+            let _ = self.receivers.insert(file, rows);
         }
+    }
+
+    fn carry_receivers(*self, file: usize, revision: ?*revisions.Revision) -> bool {
+        let edit? = revision else { return false; }
+        return false while not edit.reuse_index.*;
+        let previous? = edit.previous_receivers else { return false; }
+        -- A checked index contains all files with receiver sites. A
+        -- missing row in that index means this reused file had none.
+        if previous.remove(file) is prior? do {
+            let _ = self.receivers.insert(file, prior);
+            edit.reused_receivers.* += 1usize;
+        }
+        true
     }
 
     fn imports(*self, file: FileId, cursor: usize) -> HashMap<SymId, LocalUse> {
@@ -376,7 +445,7 @@ impl Index {
     }
 
     fn receiver(*self, tree: *ModuleTree, caller: ModuleId, site: Site) -> ?DeclId {
-        let candidate = self.receivers.get(site)?;
+        let candidate = self.receivers.get_ptr(site.file.ref)?.lookup(site)?;
         candidate match {
             .nominal(decl) => decl,
             .returned(callee) => self.returns.get(callee),

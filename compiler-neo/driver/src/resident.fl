@@ -39,6 +39,7 @@ pub struct CheckStats {
     pub reused_bodies: usize = 0usize,
     pub reused_failed_groups: usize = 0usize,
     pub reused_calls: usize = 0usize,
+    pub reused_receivers: usize = 0usize,
     pub reused_indices: usize = 0usize,
     pub watermark_rebuilds: usize = 0usize,
 }
@@ -634,6 +635,8 @@ fn adopt(
     let lookup = nav.lookup;
     let calls = lookup.calls;
     rev.previous_calls.* = calls.files;
+    let members = lookup.members;
+    rev.previous_receivers.* = members.receivers;
     let prior = Baseline {
         root: epoch.root,
         bytes: baseline_bytes,
@@ -989,6 +992,7 @@ impl Session {
         self.stats.reused_bodies.* += revision.reused_bodies;
         self.stats.reused_failed_groups.* += revision.reused_failures;
         self.stats.reused_calls.* += revision.reused_calls;
+        self.stats.reused_receivers.* += revision.reused_receivers;
         self.stats.reused_indices.* += revision.reused_indices;
 
         var messages = Vec<CompilerDiag>.new();
