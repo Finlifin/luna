@@ -1224,9 +1224,11 @@ test document_derivation_consumes_one_value_with_the_callers_budget {
 test document_batch_resumes_after_growth_and_rejects_trailing_separator {
     let wire = "[[{\"city\":\"a\",\"zip\":1},{\"city\":\"b\",\"zip\":2},{\"city\":\"c\",\"zip\":3},{\"city\":\"d\",\"zip\":4},{\"city\":\"e\",\"zip\":5}],[]]";
     let groups = from_json_str(Vec<Vec<Address>>, wire).unwrap();
-    let first = groups.get_ref(0usize).unwrap();
-    expect(first.len() == 5usize and first.get_ref(4usize).unwrap().city.equals_str("e"));
+    expect(groups.len() == 2usize);
+    expect(groups.get_ref(0usize).unwrap().len() == 5usize);
     expect(groups.get_ref(1usize).unwrap().is_empty());
+    let encoded = to_json_string(groups.ref, .initial_capacity = 1usize).unwrap();
+    expect(encoded.equals_str(wire));
     let bad = "[{\"city\":\"a\",\"zip\":1},{\"city\":\"b\",\"zip\":2},]";
     expect(from_json_str(Vec<Address>, bad).contains_err(DeserializeErr.SyntaxError));
 }
