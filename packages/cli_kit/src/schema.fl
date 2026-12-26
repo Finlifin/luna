@@ -579,21 +579,41 @@ where
         .spelling: Slice<u8> = Slice<u8>.empty(),
         .short: bool = false,
     ) -> ![CliErr, AllocErr] void {
+        let owned = if value is bytes? do {
+            string_from_bytes<.A = A, .allocator = alloc>(bytes)!
+        } else { null }
+        self.record_arg_occurrence(node_idx, meta, owned, cur_match, .spelling = spelling, .short = short)
+    }
+
+    fn record_arg_occurrence(
+        *self,
+        node_idx: usize,
+        meta: MatchedArgMeta,
+        value: ?String<.A = A, .allocator = alloc>,
+        cur_match: *CommandMatch<.A = A, .allocator = alloc>,
+        .spelling: Slice<u8> = Slice<u8>.empty(),
+        .short: bool = false,
+    ) -> ![CliErr, AllocErr] void {
         let node? = self.nodes.get_ref(node_idx) else { return error CliErr.InvalidValue; }
         let arg? = node.args.get_ref(meta.arg_idx) else { return error CliErr.InvalidValue; }
+        -- Own both byte ranges before growing the match table. Short
+        -- spellings start inside a cluster and need their leading dash.
+        let source = if short {
+            var prefixed = Vec<u8, .A = A, .allocator = alloc>.new();
+            prefixed.try_push(0x2Du8)!;
+            prefixed.try_extend_from_slice(spelling)!;
+            String<.A = A, .allocator = alloc>.from_utf8_vec(prefixed)! {
+                _ => return error CliErr.InvalidValue,
+            }
+        } else {
+            string_from_bytes<.A = A, .allocator = alloc>(spelling)!
+        }
         let bidx = cur_match.ensure_binding(arg.id.as_str())!;
         let binding? = cur_match.bindings.get_ref(bidx) else { return error CliErr.InvalidValue; }
         return error CliErr.DuplicateFlag while binding.occurrences.* > 0usize and not meta.multiple;
-        if value is bytes? do {
-            return error CliErr.InvalidValue while not arg.allow_empty.* and bytes.len() == 0usize;
-            let owned = string_from_bytes<.A = A, .allocator = alloc>(bytes)!;
+        if value is owned? do {
+            return error CliErr.InvalidValue while not arg.allow_empty.* and owned.is_empty();
             binding.values.try_push(owned)!;
-            var source = String<.A = A, .allocator = alloc>.new();
-            if short { source.try_push_char('-')!; }
-            if spelling.len() > 0usize {
-                let text = string_from_bytes<.A = A, .allocator = alloc>(spelling)!;
-                if short { source.try_push_string(text.ref)!; } else { source = text; }
-            }
             binding.spellings.try_push(source)!;
         }
         cur_match.bindings[bidx].occurrences.* += 1usize;
@@ -622,9 +642,6 @@ where
         let first = take_next_arg_slice(spans, raw, index)!;
         let entry = self.nodes.get_ref(node).unwrap().args.get_ref(meta.arg_idx).unwrap();
         let separators = entry.join.as_str();
-        if separators.is_empty() {
-            return self.record_arg_occurrence_bytes(node, meta, first, level, .spelling = spelling, .short = short);
-        }
         var joined = Vec<u8, .A = A, .allocator = alloc>.new();
         joined.try_extend_from_slice(first)!;
         for i in 0usize..separators.len() {
@@ -633,7 +650,10 @@ where
             joined.try_push(sep)!;
             joined.try_extend_from_slice(take_next_arg_slice(spans, raw, index)!)!;
         }
-        self.record_arg_occurrence_bytes(node, meta, joined.as_slice(), level, .spelling = spelling, .short = short)
+        let owned = String<.A = A, .allocator = alloc>.from_utf8_vec(joined)! {
+            _ => return error CliErr.InvalidValue,
+        }
+        self.record_arg_occurrence(node, meta, owned, level, .spelling = spelling, .short = short)
     }
 
     fn handle_long_option(

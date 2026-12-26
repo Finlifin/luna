@@ -46,7 +46,7 @@ impl Invocation<Action> where Action {
 }
 
 impl CommandTree<Action> where Action :- Copy {
-    pub fn new(name: str, root: Action, .about: str = "", .version: str = "", .group: bool = false) -> !AllocErr Self {
+    pub fn new(name: str, root: Action, .about: str = "", .version: str = "", .group: bool = false) -> &root !AllocErr Self {
         let schema = CommandSpec.new(name, .about = about, .version = version, .subcommand_required = group, .strict = true)!;
         var actions = Vec<Action>.new();
         actions.push(root);
@@ -98,7 +98,7 @@ impl CommandTree<Action> where Action :- Copy {
         .short: ?char = null, .key: ?str = null, .many: bool = false,
         .short_only: bool = false, .join: str = "", .allow_empty: bool = false,
     ) -> !AllocErr void
-    where outcomes modify(self) and kill(self.schema.nodes.at_view(node)) and read(name, label, help, key, join) and heap_effect()
+    where outcomes modify(self) and kill(self.schema.nodes.at_view(node)) and read(name, label, help, key'cell, key'reach, join) and heap_effect()
     {
         let long: ?str = if short_only { null } else { name }
         self.schema.add_arg_to(node, ArgSpec.option(key.unwrap_or(name), .short = short, .long = long,
@@ -183,4 +183,20 @@ test routed_actions_and_help_share_a_tree {
     let .help(id) = tree.ref.parse_line("jobs run --help").unwrap() else { std.panic.assert(false); return; }
     std.panic.assert(id == run and tree.ref.parent(id) == jobs);
     std.panic.assert(tree.ref.help(id).unwrap().as_str().contains("--files"));
+}
+
+test tree_keeps_root_and_owns_joined_operands_and_spellings {
+    let root = String.from_str("default");
+    var tree = CommandTree<str>.new("tool", root.as_str()).unwrap();
+    tree.ref.option(0usize, "target", "PAIR", "Target", .short = 't', .key = "pair", .many = true, .join = ":").unwrap();
+    let .command(input) = tree.ref.parse_line("-t 左 右 --target a b").unwrap() else {
+        std.panic.assert(false);
+        return;
+    }
+    std.panic.assert(input.action == "default");
+    std.panic.assert(input.parsed.ref.value_at("pair", 0usize) == "左:右");
+    std.panic.assert(input.parsed.ref.value_at("pair", 1usize) == "a:b");
+    std.panic.assert(input.parsed.ref.spelling("pair", 0usize) == "-t");
+    std.panic.assert(input.parsed.ref.spelling("pair", 1usize) == "--target");
+    std.panic.assert(tree.ref.parse_line("-t a") matches error CliErr.MissingArgument);
 }
