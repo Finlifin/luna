@@ -10,5 +10,6 @@ pub const PACKAGE = {
         soa_kit: { path: "../../../packages/soa_kit" },
         property_test: { path: "../../../packages/property_test" },
         gc_harness: { path: "../gc_harness" },
+        gc_ds_spatial: { path: "../gc_ds_spatial" },
     },
 }

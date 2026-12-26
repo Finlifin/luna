@@ -1,0 +1,462 @@
+use gc_ds_spatial.Embedding;
+use prng.{Random, Xoshiro256PlusPlus, random_shuffle}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub struct Point3 {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+derive Clone, Copy, Eq for Point3;
+
+struct Delta {
+    x: i128,
+    y: i128,
+    z: i128,
+}
+
+derive Clone, Copy for Delta;
+
+impl Point3 {
+    fn minus(self, p: Point3) -> Delta {
+        Delta { x: self.x.as(i128) - p.x.as(i128), y: self.y.as(i128) - p.y.as(i128), z: self.z.as(i128) - p.z.as(i128) }
+    }
+
+    fn side(self, b: Point3, c: Point3, p: Point3) -> i128 {
+        b.minus(self).cross(c.minus(self)).dot(p.minus(self))
+    }
+}
+
+impl Delta {
+    fn cross(self, d: Delta) -> Self {
+        Self { x: self.y * d.z - self.z * d.y, y: self.z * d.x - self.x * d.z, z: self.x * d.y - self.y * d.x }
+    }
+
+    fn dot(self, d: Delta) -> i128 = self.x * d.x + self.y * d.y + self.z * d.z;
+
+    fn zero(self) -> bool = self.x == 0i128 and self.y == 0i128 and self.z == 0i128;
+}
+
+pub struct Triangle {
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+}
+
+derive Clone, Copy, Eq for Triangle;
+
+impl Triangle {
+    fn at(self, k: usize) -> usize {
+        (k % 3usize) match {
+            0usize => self.a,
+            1usize => self.b,
+            _ => self.c,
+        }
+    }
+
+    fn set(*self, k: usize, value: usize) {
+        k match {
+            0usize => self.a.* = value,
+            1usize => self.b.* = value,
+            _ => self.c.* = value,
+        }
+    }
+}
+
+pub enum HullErr {
+    LowerDimension,
+    IndexSpace,
+}
+
+derive Clone, Copy, Eq, Debug for HullErr;
+
+struct Facet {
+    vertices: Triangle,
+    twins: Triangle,
+}
+
+derive Clone, Copy, SoaRecord for Facet;
+
+struct Window {
+    start: usize,
+    stop: usize,
+    alive: bool,
+}
+
+derive Clone, Copy for Window;
+
+enum Life {
+    retained,
+    retired,
+}
+
+derive Clone, Copy, Eq for Life;
+
+pure comptime fn Interval(tag: Symbol) -> Type {
+    tag match {
+        .retained => Window,
+        .retired => Window,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Window {
+    assoc Tag: Type = Life;
+    assoc View: pure comptime fn(Symbol) -> Type = Interval;
+
+    fn variant_pattern_view_tag(*self) -> Life = if self.alive.* { .retained } else { .retired }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .retained or tag == .retired { self.* } else { abort() }
+    }
+}
+
+-- Each observation uses a value copy, independent of later conflict removals.
+unsafe impl StableVariantPatternView for Window {}
+
+struct Conflict {
+    point: usize,
+    face: usize,
+    prev: ?usize,
+    next: ?usize,
+}
+
+derive Clone, Copy for Conflict;
+
+struct Star {
+    first: ?usize,
+    outgoing: usize,
+    mark: ?usize,
+}
+
+derive Clone, Copy for Star;
+
+struct Mesh where A :- Allocator, quote alloc: lift *A {
+    order: Vec<usize, .A = A, .allocator = alloc>,
+    stars: Vec<Star, .A = A, .allocator = alloc>,
+    faces: SoaVec<Facet, .A = A, .allocator = alloc>,
+    ranges: Vec<Window, .A = A, .allocator = alloc>,
+    extra: Vec<Conflict, .A = A, .allocator = alloc>,
+}
+
+impl Mesh<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new(n: usize) -> !AllocErr Self {
+        let mesh = Self {
+            order: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            stars: Vec<Star, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            faces: SoaVec<Facet, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            ranges: Vec<Window, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            extra: Vec<Conflict, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+        }
+        for i in 0usize..n {
+            mesh.order.try_push(i)!;
+            mesh.stars.try_push(Star { first: null, outgoing: 0usize, mark: null })!;
+        }
+        mesh
+    }
+
+    fn point(*self, points: Slice<Point3>, i: usize) -> Point3 = points[self.order[i].*].*;
+
+    fn vertices(*self, f: usize) -> Triangle = self.faces.col_get(.vertices, f).unwrap();
+
+    fn twins(*self, f: usize) -> Triangle = self.faces.col_get(.twins, f).unwrap();
+
+    fn sees(*self, points: Slice<Point3>, t: Triangle, i: usize) -> bool {
+        self.point(points, t.a).side(self.point(points, t.b), self.point(points, t.c), self.point(points, i)) > 0i128
+    }
+
+    fn select_seed(*self, points: Slice<Point3>) -> bool {
+        let a = self.point(points, 0usize);
+        var k = 1usize;
+        for i in 1usize..points.len() {
+            let p = self.point(points, i);
+            let u = self.point(points, 1usize).minus(a);
+            let independent = k match {
+                1usize => p != a,
+                2usize => not u.cross(p.minus(a)).zero(),
+                _ => a.side(self.point(points, 1usize), self.point(points, 2usize), p) != 0i128,
+            }
+            continue while not independent;
+            let old = self.order[k].*;
+            self.order[k].* = self.order[i].*;
+            self.order[i].* = old;
+            k += 1usize;
+            return true while k == 4usize;
+        }
+        false
+    }
+
+    fn add(*self, tri: Triangle) -> !AllocErr usize {
+        let f = self.faces.len();
+        let lo = self.extra.len();
+        self.faces.try_push(Facet { vertices: tri, twins: Triangle { a: 0usize, b: 0usize, c: 0usize } })!;
+        self.ranges.try_push(Window { start: lo, stop: lo, alive: true })!;
+        f
+    }
+
+    -- Half-edge 3*f+j runs from t[j] to t[(j+1)%3].
+    fn pair(*self, x: usize, y: usize) {
+        self.faces.col_ptr(.twins, x / 3usize).unwrap().set(x % 3usize, y);
+        self.faces.col_ptr(.twins, y / 3usize).unwrap().set(y % 3usize, x);
+    }
+
+    fn link(*self, p: usize, f: usize) -> !AllocErr void {
+        let k = self.extra.len();
+        let head = self.stars[p].first.*;
+        self.extra.try_push(Conflict { point: p, face: f, prev: null, next: head })!;
+        if head != null {
+            let h = head;
+            self.extra[h].prev.* = k;
+        }
+        self.stars[p].first.* = k;
+        self.ranges[f].stop.* = k + 1usize;
+    }
+
+    fn retire(*self, range: Window) {
+        for i in range.start..range.stop {
+            let e = self.extra[i].*;
+            if e.prev != null {
+                let before = e.prev.unwrap();
+                self.extra[before].next.* = e.next;
+            } else {
+                self.stars[e.point].first.* = e.next;
+            }
+            if e.next != null {
+                let after = e.next.unwrap();
+                self.extra[after].prev.* = e.prev;
+            }
+        }
+    }
+
+    fn seed(*self, points: Slice<Point3>) -> !AllocErr void {
+        for i in 0usize..4usize {
+            let a = (i + 1usize) % 4usize;
+            let b = (i + 2usize) % 4usize;
+            let c = (i + 3usize) % 4usize;
+            let t = Triangle { a: a, b: b, c: c }
+            let out = if self.sees(points, t, i) { Triangle { a: a, b: c, c: b } } else { t }
+            let f = self.add(out)!;
+            for j in 4usize..points.len() {
+                if self.sees(points, out, j) {
+                    self.link(j, f)!;
+                }
+            }
+            for j in 0usize..i {
+                let peer = self.vertices(j);
+                for u in 0usize..3usize {
+                    for v in 0usize..3usize {
+                        if out.at(u) == peer.at(v + 1usize) and out.at(u + 1usize) == peer.at(v) {
+                            self.pair(f * 3usize + u, j * 3usize + v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn inherit(*self, points: Slice<Point3>, old: Window, tri: Triangle, f: usize) -> !AllocErr void {
+        for j in old.start..old.stop {
+            let p = self.extra[j].point.*;
+            continue while p <= tri.c or self.stars[p].mark.* == f;
+            self.stars[p].mark.* = f;
+            if self.sees(points, tri, p) {
+                self.link(p, f)!;
+            }
+        }
+    }
+
+    fn insert(*self, points: Slice<Point3>, i: usize) -> !AllocErr void {
+        let head = self.stars[i].first.*;
+        return while head == null;
+        let base = self.faces.len();
+        var cursor = head;
+        while cursor != null {
+            let link = self.extra[cursor.unwrap()].*;
+            self.ranges[link.face].alive.* = false;
+            cursor = link.next;
+        }
+        cursor = head;
+        while cursor != null {
+            let link = self.extra[cursor.unwrap()].*;
+            let f = link.face;
+            let t = self.vertices(f);
+            let neighbors = self.twins(f);
+            for j in 0usize..3usize {
+                let other = neighbors.at(j);
+                let partner = self.ranges[other / 3usize].*;
+                partner match {
+                    .retired(_) => continue,
+                    .retained(window) => {
+                        let tri = Triangle { a: t.at(j), b: t.at(j + 1usize), c: i }
+                        let fresh = self.add(tri)!;
+                        self.stars[tri.a].outgoing.* = fresh;
+                        self.pair(3usize * fresh, other);
+
+                        -- The new supporting plane is in the positive cone
+                        -- of the two old planes incident to this ridge.
+                        self.inherit(points, window, tri, fresh)!;
+                        self.inherit(points, self.ranges[f].*, tri, fresh)!;
+                    },
+                }
+            }
+            cursor = link.next;
+        }
+        for f in base..self.faces.len() {
+            let next = self.stars[self.vertices(f).b].outgoing.*;
+            self.pair(3usize * f + 1usize, 3usize * next + 2usize);
+        }
+        while self.stars[i].first.* != null {
+            let k = self.stars[i].first.*.unwrap();
+            self.retire(self.ranges[self.extra[k].face.*].*);
+        }
+    }
+
+    fn compact(*self) -> !AllocErr Hull3<.A = A, .allocator = alloc> {
+        var live = 0usize;
+        for i in 0usize..self.faces.len() {
+            if self.ranges[i].alive.* {
+                self.ranges[i].start.* = live;
+                live += 1usize;
+            }
+        }
+        let out = SoaVec<Facet, .A = A, .allocator = alloc>.try_with_capacity(live)!;
+        for i in 0usize..self.faces.len() {
+            continue while not self.ranges[i].alive.*;
+            let t = self.vertices(i);
+            let tri = Triangle { a: self.order[t.a].*, b: self.order[t.b].*, c: self.order[t.c].* }
+            let peers = self.twins(i);
+            let packed = peers;
+            for j in 0usize..3usize {
+                let e = peers.at(j);
+                packed.set(j, self.ranges[e / 3usize].start.* * 3usize + e % 3usize);
+            }
+            out.try_push(Facet { vertices: tri, twins: packed })!;
+        }
+        Hull3<.A = A, .allocator = alloc> { faces: out }
+    }
+}
+
+pub struct FacetId where T, quote owner: *T {
+    private raw: u32,
+}
+
+pub struct Hull3
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private faces: SoaVec<Facet, .A = A, .allocator = allocator>,
+}
+
+impl Hull3<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(points: Slice<Point3>, seed: u64) -> !DecideAllocErr(alloc) !HullErr Self {
+        deliver_domain_alloc<alloc>(HullErr, Self.try_build(points, seed))
+    }
+
+    pub fn try_build(points: Slice<Point3>, seed: u64) -> ![AllocErr, HullErr] Self {
+        return error HullErr.LowerDimension while points.len() < 4usize;
+        return error HullErr.IndexSpace while points.len() > 0x0fffffffusize;
+        let mesh = Mesh<A, alloc>.new(points.len())!;
+        let rng = Xoshiro256PlusPlus.from_seed(seed);
+        random_shuffle(mesh.order.as_slice())# {
+            Random() => rng.next_u64(),
+        }
+        return error HullErr.LowerDimension while not mesh.select_seed(points);
+        mesh.seed(points)!;
+        for i in 4usize..points.len() {
+            mesh.insert(points, i)!;
+        }
+        mesh.compact()!
+    }
+
+    pub fn len(*self) -> usize = self.faces.len();
+
+    pub fn handle(*self, i: usize) -> ?FacetId<Self, owner>
+    where
+        quote owner: *Hull3<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while i >= self.len();
+        FacetId<Self, owner> { raw: i.as(u32) }
+    }
+
+    pub fn triangle(*self, id: FacetId<Self, owner>) -> Triangle
+    where
+        quote owner: *Hull3<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.vertices(id.raw.as(usize))
+    }
+
+    fn vertices(*self, f: usize) -> Triangle = self.faces.col_get(.vertices, f).unwrap();
+
+    fn twin(*self, edge: usize) -> usize = self.faces.col_get(.twins, edge / 3usize).unwrap().at(edge);
+
+    pub fn verify_invariants(*self, points: Slice<Point3>) -> bool {
+        return false while self.len() < 4usize or self.len() % 2usize != 0usize;
+        for i in 0usize..self.len() {
+            let t = self.vertices(i);
+            for j in 0usize..3usize {
+                let e = 3usize * i + j;
+                let peer = self.twin(e);
+                return false while t.at(j) >= points.len() or peer >= 3usize * self.len() or self.twin(peer) != e;
+                let next = self.vertices(peer / 3usize);
+                return false while next.at(peer) != t.at(j + 1usize) or next.at(peer + 1usize) != t.at(j);
+            }
+            var strict = false;
+            for k in 0usize..points.len() {
+                let side = points[t.a].*.side(points[t.b].*, points[t.c].*, points[k].*);
+                return false while side > 0i128;
+                strict = strict or side < 0i128;
+            }
+            return false while not strict;
+        }
+        true
+    }
+
+    pub fn embedding(*self) -> !DecideAllocErr(alloc) Embedding<.A = A, .allocator = alloc> {
+        deliver_alloc<alloc>(self.try_embedding())
+    }
+
+    pub fn try_embedding(*self) -> !AllocErr Embedding<.A = A, .allocator = alloc> {
+        let graph = Embedding<.A = A, .allocator = alloc>.new();
+        self.export_to(graph.ref)!;
+        graph
+    }
+
+    fn export_to(*self, graph: *Embedding<.A = A, .allocator = alloc>) -> !AllocErr void {
+        let n = self.len() * 3usize;
+        let darts = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for e in 0usize..n {
+            let twin = self.twin(e);
+            let d = if twin < e { darts[twin].* + 2usize } else { graph.try_make_edge()! }
+            darts.try_push(d)!;
+        }
+
+        -- Walk each vertex orbit in turn. Insert one new singleton
+        -- immediately after the last dart already in the orbit.
+        for first in 0usize..n {
+            let start = graph.dart<graph>(darts[first].*).unwrap();
+            continue while graph.onext<graph>(start).index() != darts[first].*;
+            var e = first;
+            while true {
+                let next = self.twin(e / 3usize * 3usize + (e + 2usize) % 3usize);
+                break while next == first;
+                let a = graph.dart<graph>(darts[e].*).unwrap();
+                let b = graph.dart<graph>(darts[next].*).unwrap();
+                assert(graph.splice<graph>(a, b));
+                e = next;
+            }
+        }
+        for e in 0usize..n {
+            let h = graph.dart<graph>(darts[e].*).unwrap();
+            let successor = e / 3usize * 3usize + (e + 1usize) % 3usize;
+            assert(graph.lnext<graph>(h).index() == darts[successor].*);
+        }
+    }
+}

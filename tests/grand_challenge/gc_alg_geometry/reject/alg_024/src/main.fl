@@ -1,0 +1,11 @@
+use gc_alg_geometry.{Hull3, Point3}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let pts: Array<Point3, 4> = [Point3 { x: 0, y: 0, z: 0 }, Point3 { x: 1, y: 0, z: 0 }, Point3 { x: 0, y: 1, z: 0 }, Point3 { x: 0, y: 0, z: 1 }];
+    let a = Hull3.build(pts.as_slice(), 0u64).unwrap();
+    let b = Hull3.build(pts.as_slice(), 1u64).unwrap();
+    let foreign = a.handle<a.ref>(0usize).unwrap();
+    let _ = b.triangle(foreign);
+    0i32
+}
