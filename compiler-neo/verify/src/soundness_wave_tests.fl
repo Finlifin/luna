@@ -9503,6 +9503,20 @@ test wave32a_optional_take_cell_replacement_and_spec_fn_observer {
     std.panic.assert(d_pure_ro.behavior.purity == 0u8 and d_pure_ro.default_bound);
     let d_spec_mut = orc.resolve(fc, spec_caller, mut_callee).unwrap();
     std.panic.assert(d_spec_mut.behavior.purity == 0u8 and d_spec_mut.default_bound);
+
+    -- A peer spec can finish before or after its caller, even for two
+    -- methods in the same module. A proven body can terminate without
+    -- promising termination to consumers of the public declaration.
+    let peer = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_source(peer, wave21a_source(pkg0, 0u32, peer, .is_spec = true)));
+    std.panic.assert(fc.decls.set_signature(peer, TypeId.from_term(pool, fn_sig).unwrap()));
+    let before = orc.resolve(fc, spec_caller, peer).unwrap();
+    ro_cert.summary.flags.is_spec = true;
+    ro_cert.summary.flags.terminates = true;
+    publish_cert(fc, peer, ro_cert.ref);
+    let after = orc.resolve(fc, spec_caller, peer).unwrap();
+    std.panic.assert(before.behavior.flags.is_spec and not before.behavior.flags.terminates);
+    std.panic.assert(before.behavior == after.behavior);
 }
 
 test wave32a_scalar_flow_comptime_value_and_closure_quote_env_borrow {
