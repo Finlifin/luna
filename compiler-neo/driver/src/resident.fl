@@ -668,6 +668,7 @@ where
 fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revision, epoch: Baseline) {
     let inputs = dependencies(project.configuration.*, map, project.original_files.*);
     let _ = world.verify_or_invalidate(epoch.root, inputs.as_slice());
+    rev.checked_inputs.* = inputs;
     rev.previous_failures.* = epoch.failures;
     rev.resume_bodies.* = epoch.stopped_at_contracts;
     let suffix = if epoch.contract_files.is_empty() and epoch.incomplete.is_empty() {
@@ -975,7 +976,11 @@ impl Session {
             }
         }
         let root = AnalUnit.of(.package_attrs, project.primary.*.index().as(u32), .sub = 1u16);
-        let inputs = dependencies(project.configuration.*, map, project.original_files.*);
+        let inputs = if revision.ref.checked_inputs.take() is checked? do {
+            checked
+        } else {
+            dependencies(project.configuration.*, map, project.original_files.*)
+        }
         register(fc.ref, root, inputs, code, project.key.*, revision.ref)!;
         self.stats.reused_syntax.* += revision.reused_syntax;
         self.stats.reused_hirs.* += revision.reused_hirs;

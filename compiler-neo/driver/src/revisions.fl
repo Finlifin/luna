@@ -13,6 +13,9 @@ use std.prelude.*;
 struct Revision {
     prior: ?std.mem.Box<resident.Baseline> = null,
     source_count: usize = 0usize,
+    -- The physical input map and configuration do not change between
+    -- invalidation and publication. Never carry observations into an epoch.
+    checked_inputs: ?Vec<luna_fcu.Observation> = null,
     previous_syntax: ?luna_resolve.SyntaxCache = null,
     syntax: luna_resolve.SyntaxCache = luna_resolve.SyntaxCache.new(),
     syntax_budget: usize = 0usize,
