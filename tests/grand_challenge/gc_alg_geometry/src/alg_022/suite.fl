@@ -1,0 +1,260 @@
+use alg_022.{Delaunay, PredicateStats, TriangulationErr}
+use alg_028.PlanePoint;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn point(x: i32, y: i32) -> PlanePoint = PlanePoint { x: x, y: y }
+
+pure comptime fn wheel(rim: u64) -> u64 {
+    let edges = 2u64 * rim;
+    let vertices = rim + 1u64;
+    let faces = 2u64 + edges - vertices;
+    vertices * 10000u64 + edges * 100u64 + faces
+}
+
+pub const EXPECTED: u64 = wheel(4u64);
+
+fn square() -> Array<PlanePoint, 4> = [point(0, 0), point(4, 0), point(4, 4), point(0, 4)];
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let pts = square();
+    let site = point(2, 1);
+    let mesh =
+        Delaunay<.A = A, .allocator = alloc>.try_build(pts.as_slice(), .interior = site)! {
+            TriangulationErr.IndexSpace or TriangulationErr.NotInsideTriangle => unreachable(),
+        }!;
+    let ok = mesh.try_verify()!;
+    assert(ok and mesh.flips() == 1usize);
+    let stats = mesh.predicates();
+    assert(stats.filtered > 0usize and stats.exact_circle > 0usize);
+    for i in 0usize..4usize {
+        assert(mesh.contains_edge(site, pts[i].*));
+    }
+    let graph = mesh.try_embedding()!;
+    assert(graph.verify_invariants());
+    let t = graph.topology();
+    t.vertices.as(u64) * 10000u64 + t.edges.as(u64) * 100u64 + t.faces.as(u64)
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+-- Independent circle through a,b,c. The center coordinates relative
+-- to a are (u,v)/w. Small input coordinates keep all squares in i128.
+struct Disc {
+    a: PlanePoint,
+    u: i128,
+    v: i128,
+    w: i128,
+}
+
+impl Disc {
+    fn through(a: PlanePoint, b: PlanePoint, c: PlanePoint) -> Self {
+        let bb = a.squared(b);
+        let cc = a.squared(c);
+        Self { a: a, u: bb * a.dy(c) - cc * a.dy(b), v: cc * a.dx(b) - bb * a.dx(c), w: 2i128 * (a.dx(b) * a.dy(c) - a.dx(c) * a.dy(b)) }
+    }
+
+    fn delta(self, p: PlanePoint) -> i128 {
+        let x = self.w * self.a.dx(p) - self.u;
+        let y = self.w * self.a.dy(p) - self.v;
+        x * x + y * y - self.u * self.u - self.v * self.v
+    }
+}
+
+derive Clone, Copy for Disc;
+
+struct Cloud {
+    points: Array<PlanePoint, 7>,
+}
+
+impl Cloud {
+    fn accepts(*self, p: PlanePoint, n: usize) -> bool {
+        for i in 0usize..n {
+            return false while self.points[i].* == p;
+            for j in 0usize..i {
+                let disc = Disc.through(self.points[i].*, self.points[j].*, p);
+                return false while disc.w == 0i128;
+                for k in 0usize..j {
+                    return false while disc.delta(self.points[k].*) == 0i128;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn coord() -> #Random i32 = (Random()# % 141u64).as(i32) - 70i32;
+
+impl Draw for Cloud {
+    fn draw() -> #Random !TestErr Self {
+        let c = Self { points: Array<PlanePoint, 7>.from_repeat(point(0, 0)) }
+        for i in 0usize..7usize {
+            while true {
+                let p = point(coord()#, coord()#);
+                continue while not c.accepts(p, i);
+                c.points[i].* = p;
+                break;
+            }
+        }
+        c
+    }
+}
+
+struct Divided {
+    valid: bool,
+}
+
+impl NaiveOracle<Cloud, u64> for Divided {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, cloud: *Cloud) -> u64 {
+        let m = Delaunay.build(cloud.points.as_slice()).unwrap();
+        self.valid.* = m.verify_invariants();
+        var bits = BitVec<64>.zero();
+        for i in 0usize..7usize {
+            for j in 0usize..i {
+                if m.contains_edge(cloud.points[i].*, cloud.points[j].*) {
+                    bits[7usize * i + j] = 1;
+                }
+            }
+        }
+        bits.as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Circles {
+    valid: bool,
+}
+
+impl NaiveOracle<Cloud, u64> for Circles {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, cloud: *Cloud) -> u64 {
+        var edges = BitVec<64>.zero();
+        var triangles = 0usize;
+        for i in 0usize..7usize {
+            for j in 0usize..i {
+                for k in 0usize..j {
+                    let disc = Disc.through(cloud.points[i].*, cloud.points[j].*, cloud.points[k].*);
+                    var empty = true;
+                    for q in 0usize..7usize {
+                        if disc.delta(cloud.points[q].*) < 0i128 {
+                            empty = false;
+                            break;
+                        }
+                    }
+                    continue while not empty;
+                    triangles += 1usize;
+                    edges[i * 7usize + j] = 1;
+                    edges[i * 7usize + k] = 1;
+                    edges[j * 7usize + k] = 1;
+                }
+            }
+        }
+        var count = 0usize;
+        for i in 0usize..49usize {
+            if edges[i] == 1 {
+                count += 1usize;
+            }
+        }
+        self.valid.* = count == triangles + 6usize;
+        edges.as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Divided, Circles, Cloud, u64, .label = "ALG-022", .seed = 22u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test cocircular_merge_and_lawson_flip {
+    assert(run() == EXPECTED);
+}
+
+test ambiguous_rounding {
+    let stats = PredicateStats.new();
+    let n = i32.MAX;
+    let a = point(n, 0);
+    let b = point(0, n);
+    let c = point(-n, 0);
+    let d = point(1, -n);
+    assert(stats.circle<DefaultAllocator, DefaultAllocator.default>(a, b, c, d).unwrap() == -1i32);
+    assert(stats.circle<DefaultAllocator, DefaultAllocator.default>(c, b, a, d).unwrap() == 1i32);
+    assert(stats.circle<DefaultAllocator, DefaultAllocator.default>(a, b, c, point(0, -n)).unwrap() == 0i32);
+    assert(stats.orient(point(0, 0), point(n, n - 1i32), point(n - 1i32, n - 2i32)) == -1i32);
+    assert(stats.exact_circle == 3usize and stats.exact_orientation == 1usize);
+}
+
+test collinear_chain_and_duplicates {
+    let pts: Array<PlanePoint, 6> = [point(1, 1), point(-5, -5), point(3, 3), point(0, 0), point(1, 1), point(-1, -1)];
+    let mesh = Delaunay.build(pts.as_slice()).unwrap();
+    assert(mesh.point_count() == 5usize and mesh.edge_count() == 4usize and mesh.verify_invariants());
+    assert(mesh.embedding().topology().faces == 1usize);
+    assert(Delaunay.build(pts.as_slice(), .interior = point(1, 0)) matches error TriangulationErr.NotInsideTriangle);
+    for n in 0usize..3usize {
+        let tiny = Delaunay.build(pts.as_slice().slice(0usize, n).unwrap()).unwrap();
+        assert(tiny.verify_invariants());
+    }
+}
+
+test ring_and_flat_edge {
+    let pts: Array<PlanePoint, 12> =
+        [
+            point(5, 0),
+            point(4, 3),
+            point(3, 4),
+            point(0, 5),
+            point(-3, 4),
+            point(-4, 3),
+            point(-5, 0),
+            point(-4, -3),
+            point(-3, -4),
+            point(0, -5),
+            point(3, -4),
+            point(4, -3),
+        ];
+    let mesh = Delaunay.build(pts.as_slice()).unwrap();
+    assert(mesh.edge_count() == 21usize and mesh.verify_invariants());
+    assert(mesh.embedding().topology().faces == 11usize);
+    assert(Delaunay.build(square().as_slice(), .interior = point(2, 2)) matches error TriangulationErr.NotInsideTriangle);
+}
+
+test incremental_agrees_with_combined_build {
+    let sites: Array<PlanePoint, 8> =
+        [point(-100, -100), point(100, -100), point(0, 100), point(-40, 2), point(54, -62), point(3, 35), point(-16, -21), point(4, -9)];
+    let all = sites.as_slice();
+    let prefix = all.slice(0usize, 7usize).unwrap();
+    let inc = Delaunay.build(prefix, .interior = sites[7usize].*).unwrap();
+    let batch = Delaunay.build(sites.as_slice()).unwrap();
+    assert(inc.verify_invariants() and batch.verify_invariants());
+    for i in 0usize..8usize {
+        for j in 0usize..i {
+            let u = sites[i].*;
+            let v = sites[j].*;
+            assert(inc.contains_edge(u, v) == batch.contains_edge(u, v));
+        }
+    }
+    assert(inc.embedding().verify_invariants());
+}

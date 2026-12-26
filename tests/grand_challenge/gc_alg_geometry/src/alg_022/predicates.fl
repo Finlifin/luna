@@ -1,0 +1,77 @@
+use alg_028.PlanePoint;
+use num_big.BigInt;
+use std.prelude.*;
+
+pub struct PredicateStats {
+    pub filtered: usize,
+    pub exact_orientation: usize,
+    pub exact_circle: usize,
+}
+
+derive Clone, Copy for PredicateStats;
+
+impl PredicateStats {
+    fn new() -> Self = Self { filtered: 0usize, exact_orientation: 0usize, exact_circle: 0usize }
+
+    fn orient(*self, a: PlanePoint, b: PlanePoint, c: PlanePoint) -> i32 {
+        let u = a.dx(b).as(f64) * a.dy(c).as(f64);
+        let v = a.dy(b).as(f64) * a.dx(c).as(f64);
+        let det = u - v;
+        if det.abs() > (u.abs() + v.abs()) * 0.000000000000001f64 {
+            self.filtered.* += 1usize;
+            return if det > 0.0f64 { 1i32 } else { -1i32 }
+        }
+        self.exact_orientation.* += 1usize;
+        let exact = a.cross(b, c);
+        when {
+            exact > 0i128 => 1i32,
+            exact < 0i128 => -1i32,
+            else => 0i32,
+        }
+    }
+
+    -- Relative i32 coordinates have at most 32 significant bits.
+    -- The absolute permanent bounds the rounding of both the
+    -- squared lengths and the alternating minor products.
+    fn circle(*self, a: PlanePoint, b: PlanePoint, c: PlanePoint, d: PlanePoint) -> !AllocErr i32 where A :- Allocator, quote alloc: lift *A {
+        return 0i32 while a == d or b == d or c == d or a == b or b == c or c == a;
+        let ax = d.dx(a).as(f64);
+        let ay = d.dy(a).as(f64);
+        let bx = d.dx(b).as(f64);
+        let by = d.dy(b).as(f64);
+        let cx = d.dx(c).as(f64);
+        let cy = d.dy(c).as(f64);
+        let r = ax * ax + ay * ay;
+        let s = bx * bx + by * by;
+        let t = cx * cx + cy * cy;
+        let det = r * (bx * cy - by * cx) + s * (cx * ay - cy * ax) + t * (ax * by - ay * bx);
+        let permanent = r * ((bx * cy).abs() + (by * cx).abs()) + s * ((cx * ay).abs() + (cy * ax).abs()) + t * ((ax * by).abs() + (ay * bx).abs());
+        if det.abs() > permanent * 0.00000000000001f64 {
+            self.filtered.* += 1usize;
+            return if det > 0.0f64 { 1i32 } else { -1i32 }
+        }
+        self.exact_circle.* += 1usize;
+        let first = product<A, alloc>(d.squared(a), d.cross(b, c))!;
+        let second = product<A, alloc>(d.squared(b), d.cross(c, a))!;
+        let third = product<A, alloc>(d.squared(c), d.cross(a, b))!;
+        let sum = first.add(second.ref)!;
+        let sign = sum.add(third.ref)!;
+        when {
+            sign.is_zero() => 0i32,
+            sign.is_negative() => -1i32,
+            else => 1i32,
+        }
+    }
+}
+
+fn wide(value: i128) -> !AllocErr BigInt<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    let magnitude = if value < 0i128 { -value } else { value }
+    let words: Array<u32, 3> = [magnitude'bitvec[0..32].as(u32), magnitude'bitvec[32..64].as(u32), magnitude'bitvec[64..96].as(u32)];
+    BigInt<.A = A, .allocator = alloc>.from_words(words.as_slice(), .negative = value < 0i128)
+}
+
+fn product(a: i128, b: i128) -> !AllocErr BigInt<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    let x = wide<A, alloc>(a)!;
+    let y = wide<A, alloc>(b)!;
+    x.mul(y.ref)
+}

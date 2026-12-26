@@ -1,3 +1,4 @@
+pub use alg_022.{Delaunay, PredicateStats, TriangulationErr}
 pub use alg_023.{Intersection, RationalPoint, Segment, SegmentHandle, Sweep, SweepErr, on_intersection}
 pub use alg_024.{FacetId, Hull3, HullErr, Point3, Triangle}
 pub use alg_028.{Ball, Calipers, GeometryErr, PlanePoint, Rectangle}
@@ -5,6 +6,8 @@ pub use alg_029.{Constraint, HalfPlanes, Kernel, Point}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
+    const TRIANGULATION: Digest256 = expected_digest([alg_022.EXPECTED]);
+    report_word("ALG-022", TRIANGULATION, alg_022.run());
     const SWEEP: Digest256 = expected_digest([alg_023.EXPECTED]);
     report_word("ALG-023", SWEEP, alg_023.run());
     const HULL: Digest256 = expected_digest([alg_024.EXPECTED]);
