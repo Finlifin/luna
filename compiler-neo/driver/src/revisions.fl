@@ -415,7 +415,12 @@ impl Revision {
             retained += 1usize;
         }
         files.truncate(retained);
-        (files, bytes)
+        -- The vector also held temporary derivations. Truncation destroys
+        -- those HIRs but reserves all their inline slots until we shrink.
+        files.ref.try_shrink_to_fit()! { _ => {}, }
+        let spare = (files.capacity() - retained) * Type.size_of(FileHir);
+        return (Vec<FileHir>.new(), 0usize) while spare > budget - bytes;
+        (files, bytes + spare)
     }
 
     fn collect(*self, world: *Fcu, count: usize, retry_from: usize) {
@@ -731,4 +736,21 @@ impl Revision {
         }
         true
     }
+}
+
+test editor_hir_prefix_releases_the_unused_derivation_slots {
+    let pkg = luna_base.PackageId.new(0u16).unwrap();
+    let file = source_map.FileId.from_raw(0u32).unwrap();
+    let module = luna_base.ModuleId.new(0u32).unwrap();
+    var files = Vec<FileHir>.with_capacity(128usize);
+    for _ in 0usize..32usize {
+        files.push(FileHir.new(pkg, file, module));
+    }
+    let limit = files[0usize].storage_bytes() + Type.size_of(FileHir);
+    var edit = Revision { hir_budget: limit, source_count: 1usize }
+    edit.ref.retain_hirs(files, 1usize);
+    std.panic.assert_eq(edit.hirs.len(), 1usize);
+    std.panic.assert_eq(edit.hirs.capacity(), 1usize);
+    std.panic.assert_eq(edit.hir_bytes, edit.hirs[0usize].storage_bytes() + Type.size_of(FileHir));
+    std.panic.assert(edit.hir_bytes <= limit);
 }
