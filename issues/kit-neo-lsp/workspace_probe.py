@@ -7,8 +7,8 @@
 The first mode opens every compiler-neo/luna source together and renames and
 restores a symbol across the buffers. Each --phase STAGE:MS instead cancels
 an active request MS milliseconds after the compiler enters that stage.
-Add --after retry to interrupt the first diagnostic retry with formatting,
-then check that sustained formatting cannot starve the remaining diagnostics.
+Add --after retry to format during the active diagnostic retry,
+then check that sustained formatting neither restarts nor starves diagnostics.
 """
 import argparse
 from contextlib import contextmanager
@@ -119,14 +119,16 @@ def server(binary, root, stage=None):
             stream.close()
 
 
-def check_progress(send, receive, request, files):
-    # A new formatting request every 20ms keeps resetting the 35ms quiet
-    # period. Even with no other activity the pending check must run before
-    # this stream stops. Reuse ID 1 only after draining the previous reply.
+def check_progress(send, receive, request, files, progress):
+    # Keep formatting throughout the background check, reusing the ID
+    # only after its preceding reply. No request may restart that check.
+    # The outer 150s watchdog also bounds this loop if diagnostics starve.
     start = time.monotonic()
     published = set()
-    for count in range(1, 31):
+    waits = []
+    while not published:
         time.sleep(.02)
+        sent = time.monotonic()
         send(request)
         reply = receive()
         while reply.get("method") == "textDocument/publishDiagnostics":
@@ -136,10 +138,11 @@ def check_progress(send, receive, request, files):
             published.add(info["uri"])
             reply = receive()
         assert reply.get("id") == 1 and "result" in reply, str(reply)[:200]
-        if published:
-            break
+        waits.append(elapsed(sent))
+        assert progress.count("project") == 2, ("formatting restarted analysis", progress[-10:])
     assert published == {f.as_uri() for f in files}, ("diagnostics starved", published)
-    emit(format_requests=count, publications=len(published), elapsed_ms=elapsed(start))
+    emit(format_requests=len(waits), publications=len(published), elapsed_ms=elapsed(start),
+         max_format_ms=max(waits), median_format_ms=sorted(waits)[len(waits)//2])
 
 
 def interrupt(binary, root, stage, delay, after):
@@ -191,7 +194,7 @@ def interrupt(binary, root, stage, delay, after):
         assert reply.get("id") == 1 and "result" in reply, str(reply)[:200]
         assert not publications, ("diagnostic retry ran before formatter", publications)
         if after == "retry":
-            check_progress(send, receive, request, files)
+            check_progress(send, receive, request, files, progress)
     assert all(f.read_text() == texts[f] for f in files)
 
 

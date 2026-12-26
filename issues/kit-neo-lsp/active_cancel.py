@@ -177,6 +177,86 @@ def probe(binary, root, case):
     print(json.dumps(stats), flush=True)
 
 
+def format_during_check(binary, root):
+    # The large file starts a real background check. The small peer exists
+    # only in the overlay. Formatting must observe the version at its frame,
+    # including when there is a newer edit in the same pipe write.
+    large = declarations(root, 12000)
+    source = root / "peer.fl"
+    first = "pub fn   first() -> u32 { 2u32 }"
+    second = "pub fn   second() -> bool { 3u32 }"
+    doc = dict(textDocument=document(source))
+    options = dict(doc, options=dict(tabSize=4, insertSpaces=True))
+    with server(binary, root, "resolve") as (send, receive, reached):
+        send(opened(large) + opened(source, first))
+        if not reached.wait(timeout=15):
+            raise TimeoutError("background check did not start")
+        request = frame("textDocument/formatting", options, id=1)
+        start = time.monotonic()
+        send(request)
+        response = receive()
+        wait = elapsed(start)
+        assert response.get("id") == 1, str(response)[:200]
+        assert "pub fn first()" in response["result"][0]["newText"]
+        send(request + changed(source, 2, second) +
+             frame("textDocument/formatting", options, id=2) +
+             frame("textDocument/diagnostic", doc, id=3))
+        for ident, expected in ((1, "first"), (2, "second")):
+            reply = receive()
+            assert reply.get("id") == ident, str(reply)[:200]
+            assert f"pub fn {expected}()" in reply["result"][0]["newText"]
+        seen = {}
+        for _ in range(2):
+            reply = receive()
+            assert reply.get("method") == "textDocument/publishDiagnostics", str(reply)[:200]
+            params = reply["params"]
+            seen[params["uri"]] = (params["version"], [d["code"] for d in params["diagnostics"]])
+        assert seen == {source.as_uri(): (2, ["E2202"]), large.as_uri(): (1, [])}, seen
+        reply = receive()
+        assert reply.get("id") == 3 and [d["code"] for d in reply["result"]["items"]] == ["E2202"]
+    assert not source.exists()
+    print(json.dumps(dict(case="idle-formatter", format_ms=wait)), flush=True)
+
+
+def oversized_formatting(binary, root):
+    # Both an eligible small peer and an oversized document are open.
+    # The latter still gets the single grace window after cancellation.
+    large = declarations(root, 12000)
+    assert large.stat().st_size > 256 * 1024
+    peer = root / "small.fl"
+    doc = dict(textDocument=document(large))
+    hover = frame("textDocument/hover", dict(doc, position=dict(line=0, character=8)), id=1)
+    fmt = frame("textDocument/formatting", dict(doc, options=dict(tabSize=4, insertSpaces=True)), id=1)
+    with server(binary, root, "resolve") as (send, receive, reached):
+        send(opened(large) + opened(peer, "pub fn small() {}") + hover)
+        if not reached.wait(timeout=10):
+            raise TimeoutError("initial check did not start")
+        reached.clear()
+        send(frame("$/cancelRequest", dict(id=1)))
+        reply = receive()
+        assert reply.get("id") == 1 and reply.get("error", {}).get("code") == -32800, str(reply)[:200]
+        if not reached.wait(timeout=10):
+            raise TimeoutError("first retry did not start")
+        reached.clear()
+        send(fmt)
+        reply = receive()
+        assert reply.get("id") == 1 and "result" in reply, str(reply)[:200]
+        if not reached.wait(timeout=10):
+            raise TimeoutError("second retry did not start")
+        send(fmt)
+        published = set()
+        for _ in range(2):
+            reply = receive()
+            assert reply.get("method") == "textDocument/publishDiagnostics", str(reply)[:200]
+            params = reply["params"]
+            assert params["version"] == 1 and params["diagnostics"] == [], str(params)[:200]
+            published.add(params["uri"])
+        assert published == {large.as_uri(), peer.as_uri()}, published
+        reply = receive()
+        assert reply.get("id") == 1 and "result" in reply, str(reply)[:200]
+    print(json.dumps(dict(case="oversized-formatter", retries=2)), flush=True)
+
+
 def backpressure(binary, root):
     # Fill both the message and byte windows, then close with pending
     # frames. Ignored notifications cannot create unrelated diagnostics.
@@ -219,5 +299,9 @@ if __name__ == "__main__":
     for name in ("hover", "barrier", "supersede", "burst"):
         with tempfile.TemporaryDirectory() as tmp:
             probe(args.binary.resolve(), Path(tmp), name)
+    with tempfile.TemporaryDirectory() as tmp:
+        format_during_check(args.binary.resolve(), Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        oversized_formatting(args.binary.resolve(), Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         backpressure(args.binary.resolve(), Path(tmp))
