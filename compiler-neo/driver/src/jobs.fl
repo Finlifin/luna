@@ -637,6 +637,16 @@ impl Progress {
     }
 }
 
+-- Registration has completed for every declaration, so the final
+-- source range is the boundary between HIR and comptime products.
+fn resumable(fc: *Fcu, inputs: Slice<UnitInput>) -> bool {
+    return false while fc.wait_graph.cycle_count() != 0usize or fc.mounted_image_count() != 0usize;
+    return true while fc.decls.synth_count() == 0usize;
+    return false while inputs.is_empty();
+    let base = inputs[inputs.len() - 1usize].range.*.end_usize();
+    revisions.synth_prefix(fc, base).is_some()
+}
+
 -- Private verification publishes an entire group at once. Record every
 -- unfinished member, including successful bodies blocked by a sibling and
 -- public jobs suppressed by unavailable private summaries. Only a completed
@@ -655,8 +665,7 @@ fn retain_jobs(
             discharged, fc.wait_graph.cycle_count(), fc.decls.synth_count(), fc.mounted_image_count(),
         );
     }
-    return while not discharged or fc.wait_graph.cycle_count() != 0usize
-        or fc.decls.synth_count() != 0usize or fc.mounted_image_count() != 0usize;
+    return while not discharged or not resumable(fc, inputs);
     var first = usize.MAX;
     var files = Vec<bool>.with_capacity(edit.source_count.*);
     for _ in 0usize..edit.source_count.* { files.push(false); }
@@ -898,8 +907,7 @@ fn analyze_inputs(
         -- is not idempotent, so only resume an initial contract wave.
         if revision is edit? do {
             if (not refreshing or resume_bodies) and edit.syntax_budget.* != 0usize
-                and fc.wait_graph.cycle_count() == 0usize and fc.decls.synth_count() == 0usize
-                and fc.mounted_image_count() == 0usize
+                and resumable(fc, inputs)
             {
                 invalid_contract.retain_contracts(edit);
             }

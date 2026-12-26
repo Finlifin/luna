@@ -704,7 +704,9 @@ impl Session {
             let same = prev.key.* == project.key.*;
             continue while same and not self.editor.* and prev.inputs_current();
             self.stats.invalidations.* += 1usize;
-            if not picked and not same and prev.dir.as_str() == req.cache_dir {
+            -- An external include can change in the same transaction as
+            -- a source edit without changing any package source digest.
+            if not picked and not same and prev.dir.as_str() == req.cache_dir and prev.inputs_current() {
                 let product = prev.product.*;
                 let semantic = (need == .checked or need == .typed)
                     and (product == .editor or product == need or (self.editor.* and product == .typed));

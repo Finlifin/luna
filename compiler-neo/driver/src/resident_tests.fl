@@ -833,3 +833,100 @@ test editor_contract_replay_keeps_parse_warnings_in_unrelated_input {
         }
     }
 }
+
+-- Keep the compiler binding inside the fixture's meta package. Consumers
+-- reach it through the public builder in their ordinary upstream package.
+fn synthesis_fixture() -> DriverEngine {
+    var editor = session();
+    editor.set_overlay(
+        "compiler-neo/driver/fixtures/wave5/sysroot/meta/lib.fl",
+        "pub mod prelude {} pub const Sequence: pure comptime fn<T:Type> -> Type = .List'builtin; "
+        "pub const CompilerBuildStruct: comptime fn(Symbol,Sequence<Symbol>,Sequence<Type>,usize,bool)"
+        " -> Type = .build_struct'builtin;",
+    ).unwrap();
+    editor
+}
+
+test editor_generated_structures_keep_numbering_through_contract_repair {
+    var live = synthesis_fixture();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let numbers = project.absolute("compiler-neo/driver/fixtures/wave5/numbers/lib.fl").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let req = SemanticRequest {
+        path: root.as_str(),
+        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+    }
+    let source = "pub comptime fn BuildRow()->Type { meta.CompilerBuildStruct(.Row,[.code],[u32],0usize,false) } "
+        "pub typealias Row = BuildRow();";
+    let body = "use numbers.Row; pub fn read_row(x:Row)->u32 { x.code }";
+    let broken = std.fmt.format("{} pub fn get(x:*u32)->u32 where outcomes 3u32 {{ x.* }}", body);
+    let fixed = std.fmt.format("{} pub fn get(x:*u32)->u32 where outcomes read(x'refcell) {{ x.* }}", body);
+    live.set_overlay(numbers.as_str(), source).unwrap();
+    live.set_overlay(main.as_str(), broken.as_str()).unwrap();
+    let failed = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(failed.exit_code, 1i32);
+    let decls = live.ref.state.epochs[0usize].world.decls;
+    std.panic.assert_eq(decls.synth_count(), 1usize);
+    let key = decls.synth_key(0usize).unwrap();
+    let original = decls.generated_decl(key).unwrap();
+    std.panic.assert(live.ref.state.epochs[0usize].stopped_at_contracts.*);
+
+    let moved_error = std.fmt.format("\n{}", broken.as_str());
+    let moved_ok = std.fmt.format("\n{}", fixed.as_str());
+    for text in [moved_error.as_str(), fixed.as_str(), moved_ok.as_str()] {
+        live.set_overlay(main.as_str(), text).unwrap();
+        let before = live.check_stats().reused_files;
+        let checked = live.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(checked.exit_code, if text == moved_error.as_str() { 1i32 } else { 0i32 });
+        std.panic.assert(live.check_stats().reused_files > before);
+        let current = live.ref.state.epochs[0usize].world.decls;
+        std.panic.assert_eq(current.synth_count(), 1usize);
+        std.panic.assert_eq(current.generated_decl(key).unwrap(), original);
+    }
+}
+
+test editor_generated_structures_retire_on_generator_and_site_changes {
+    var live = synthesis_fixture();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let numbers = project.absolute("compiler-neo/driver/fixtures/wave5/numbers/lib.fl").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let req = SemanticRequest {
+        path: root.as_str(),
+        sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+    }
+    let source = "pub comptime fn BuildRow()->Type { meta.CompilerBuildStruct(.Row,[.code],[u32],0usize,false) } "
+        "pub typealias Row = BuildRow();";
+    let wrong = "pub comptime fn BuildRow()->Type { meta.CompilerBuildStruct(.Row,[.code],[bool],0usize,false) } "
+        "pub typealias Row = BuildRow();";
+    let moved = std.fmt.format("\n{}", source);
+    let body = "use numbers.Row; pub fn read_row(x:Row)->u32 { x.code }";
+    let extra = std.fmt.format("{} typealias More = numbers.BuildRow();", body);
+
+    for i in 0usize..6usize {
+        let upstream = if i == 1usize { wrong } else if i >= 2usize { moved.as_str() } else { source }
+        let app = if i == 3usize { extra.as_str() } else if i == 5usize { "pub fn main()->u32 { 0u32 }" } else { body }
+        live.set_overlay(numbers.as_str(), upstream).unwrap();
+        live.set_overlay(main.as_str(), app).unwrap();
+        if i == 1usize {
+            live.ref.state.cancel.request.* = std.sync.Arc<std.sync.AtomicBool>.new(std.sync.AtomicBool.new(true));
+            std.panic.assert(live.execute_semantic(.check_cmd, req) matches error requests.DriverErr.Cancelled);
+            live.ref.state.cancel.request.* = null;
+        }
+        let before = live.check_stats().reused_files;
+        let actual = live.execute_semantic(.check_cmd, req).unwrap();
+        var cold = synthesis_fixture();
+        cold.set_overlay(numbers.as_str(), upstream).unwrap();
+        cold.set_overlay(main.as_str(), app).unwrap();
+        let expected = cold.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(actual.exit_code, expected.exit_code);
+        std.panic.assert_eq(actual.exit_code, if i == 1usize { 1i32 } else { 0i32 });
+        std.panic.assert_eq(actual.diagnostics.len(), expected.diagnostics.len());
+        for j in 0usize..actual.diagnostics.len() {
+            std.panic.assert_eq(actual.diagnostics[j].code.number.*, expected.diagnostics[j].code.number.*);
+            std.panic.assert_eq(actual.diagnostics[j].primary.*, expected.diagnostics[j].primary.*);
+        }
+        let n = live.ref.state.epochs[0usize].world.decls.synth_count();
+        std.panic.assert_eq(n, if i == 3usize { 2usize } else { 1usize });
+        std.panic.assert_eq(live.check_stats().reused_files, before);
+    }
+}

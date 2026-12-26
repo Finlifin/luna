@@ -69,6 +69,54 @@ fn reject(reason: str, index: usize) -> bool {
     false
 }
 
+-- Frozen structure products are local to a generating declaration.
+-- They occupy a dense tail after every source and derive owner. Only
+-- accept a complete journal with an exact key-to-declaration mapping.
+-- Other products may publish methods or names into unrelated scopes.
+fn synth_prefix(fc: *Fcu, base: usize) -> ?usize {
+    let count = fc.decls.synth_count();
+    let end = fc.decls.len();
+    return null while fc.decls.first_local() != 0u32 or base > end or end - base != count;
+    return 0usize while count == 0usize;
+    var occupied = Vec<bool>.with_capacity(count);
+    for _ in 0usize..count { occupied.push(false); }
+    var prefix = 0usize;
+    for i in 0usize..count {
+        let definition = fc.decls.synth_definition(i)?;
+        let key = definition.key;
+        let owner = DeclId.new(key.owner_unit_id)?;
+        return null while owner.index() >= base;
+        let source = fc.decls.source(owner)?;
+        if timings.is_enabled() {
+            eprintln(
+                "[resident] synthesis owner={} file={} package={} item={} kind={} site={}",
+                owner.index(), source.file.index(), source.pkg.index(), source.owner.item_tag'tag_name,
+                key.kind'tag_name, key.site_seq,
+            );
+        }
+        -- Alias evaluation finishes before any callers can observe
+        -- its generated type. A body-owned site might itself be pending.
+        return null while source.owner.item_tag != .typealias_def or fc.decls.signature(owner).is_none()
+            or key.kind != .structure or definition.packet.is_none();
+        let product = definition.structure(fc.pool)?;
+        let id = fc.decls.generated_decl(key)?;
+        let slot = id.index().checked_sub(base)?;
+        return null while slot >= count or occupied[slot].*;
+        occupied[slot].* = true;
+        let meta = fc.decls.metadata(id)?;
+        let ty = fc.decls.signature(id)?.term();
+        return null while not meta.is_struct or meta.name != product.name
+            or fc.decls.generated_names(id) != product.names
+            or fc.pool.tag_of(ty) != .nominal_nullary or fc.pool.data_of(ty) != id.raw_u32()
+            or fc.field_count(id) != product.fields.len();
+        for j in 0usize..product.fields.len() {
+            return null while fc.field_type(id, j) != product.fields.get(j);
+        }
+        prefix = prefix.max(source.pkg.index().checked_add(1usize)?);
+    }
+    prefix
+}
+
 -- Only ordinary inherent impls have an index made solely from the
 -- (unchanged) header. Trait matching and mount paths need their own
 -- invalidation evidence.
@@ -358,7 +406,21 @@ impl Revision {
                     or (new.is_transparent_body and not generic_rename and not method);
             }
         }
-        cursor == fc.decls.len() or reject("dense-range", cursor)
+        let prefix? = synth_prefix(fc, cursor) else { return reject("dense-range", cursor); }
+        return true while prefix == 0usize;
+
+        -- Packages are dependency ordered. Retaining every input through
+        -- the last generating package protects implicit comptime reads,
+        -- imports and call-site positions even when no HIR edge names
+        -- them. Unchanged downstream owners still use the same dense IDs.
+        return reject("synth-scope", prefix) while self.binding_prefix.* < prefix;
+        for i in 0usize..files.len() {
+            continue while files[i].pkg.*.index() >= prefix;
+            let origin = self.physical(files[i].file.*);
+            return reject("synth-input", i) while self.changed[origin].*
+                or not self.identical.get(origin).unwrap_or(false);
+        }
+        true
     }
 
     fn prepare(*self, fc: *Fcu, files: *Vec<FileHir>, count: usize) {
