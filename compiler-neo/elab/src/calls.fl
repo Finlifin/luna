@@ -1023,6 +1023,36 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let source = self.input.*;
             let owner = self.source_owner();
             var messages = Vec<luna_base.CompilerDiag>.new();
+            -- The signature carries the receiver, whereas a frozen method
+            -- consumes the selected impl's substitutions before its own.
+            var instance: ?TermId = null;
+            if n > 0usize {
+                var words = Vec<u32>.new();
+                words.push(d.raw_u32());
+                words.push(0u32);
+                var start = 0usize;
+                if owned.impl_frame is frame? do {
+                    let meta = fc.metadata(d)! {
+                        _ => return error ElabErr.InvalidDeclaration,
+                    }
+                    let subject = ty(all_terms.get(0usize).unwrap());
+                    let member? = self.inherent_member(subject, meta.name, false)! else {
+                        return error ElabErr.InvalidCall;
+                    }
+                    return error ElabErr.InvalidCall while member.id != d or member.inputs.len() != frame.prefix();
+                    for j in 0usize..member.inputs.len() {
+                        let arg = member.inputs.get(j).unwrap();
+                        return error ElabErr.InvalidType while arg.has_runtime_env();
+                        words.push(arg.core.raw_u32());
+                    }
+                    start = 1usize;
+                }
+                for j in start..n {
+                    words.push(all_terms.get(j).unwrap().raw_u32());
+                }
+                words.set(1usize, (words.len() - 2usize).as(u32));
+                instance = pool.intern(RawTermTag.val_fn, 0u32, words.as_slice(), .local = pt.pool_local);
+            }
             let result = infra_eval
                 .eval_frozen(
                     pt,
@@ -1031,9 +1061,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     budget.ref,
                     .input = source,
                     .caller = owner,
+                    .instance = instance,
                 )# {
                 luna_base.emit_diag(diag) => host.capture(messages.ref, diag),
             }
+            self.unit.*.budgets.steps.* = budget.max_steps;
+            self.unit.*.deferred_diags.append(messages.ref);
             let value = result!;
             return error ElabErr.InvalidType while fc.pool.sort(value) != .ty;
             return t while n != 0usize and not luna_pool.all_closed(pool, [value].as_slice());

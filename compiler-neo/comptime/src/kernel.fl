@@ -418,6 +418,30 @@ impl Vm {
         null
     }
 
+    -- A root invocation did not pass through instance_value. Validate its
+    -- descriptor even if the body only mentions primitive types.
+    fn instance_result(
+        *self,
+        owner: DeclId,
+        term: TermId,
+        instance: TermId,
+        prefix: usize,
+    ) -> !ComptimeErr TermId {
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while not pool.contains(instance)
+            or pool.tag_of(instance) != RawTermTag.val_fn
+            or pool.extra_word(instance, 0usize) != owner.raw_u32();
+        let count = pool.extra_word(instance, 1usize).ok_or(ComptimeErr.InvalidBody)!.as(usize);
+        return error ComptimeErr.InvalidBody while prefix > count or pool.extra_len(instance) != count + 2usize;
+        for j in 0usize..count {
+            let raw = pool.extra_word(instance, j + 2usize).ok_or(ComptimeErr.InvalidBody)!;
+            let arg = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidBody)!;
+            return error ComptimeErr.InvalidBody while not pool.contains(arg);
+        }
+        let root = Frame { instance: instance, impl_prefix: prefix, base: 0usize, first: 0usize, count: 0usize }
+        self.specialize(root, term)
+    }
+
     fn specialize(*self, f: Frame, term: TermId) -> !ComptimeErr TermId {
         return term while term.raw_u32() < 40u32;
         let pool = self.pool.*;
@@ -1193,4 +1217,19 @@ test vm_dynamic_term_facts_respect_depth_and_unavailable_rows {
     std.panic.assert(vm.scan_dynamic(nested, 0u32).is_none());
     std.panic.assert(not vm.has_dynamic_tuple_term(nested));
     std.panic.assert(vm.has_dynamic_tuple_term(both));
+}
+
+test root_comptime_instance_validates_the_owner_and_substitutes_its_result {
+    var pool = SemanticPool.new();
+    let owner = DeclId.new(12u32).unwrap();
+    let words = [owner.raw_u32(), 1u32, TermId.ty_u8.raw_u32()];
+    let instance = pool.intern(.val_fn, 0u32, words.as_slice());
+    let invalid = pool.intern(.val_fn, 0u32, [owner.raw_u32(), 1u32].as_slice());
+    let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    var vm = Vm.new(pool.ref, VmBudget.default_budget());
+    std.panic.assert_eq(vm.instance_result(owner, formal, instance, 0usize).unwrap(), TermId.ty_u8);
+    let other = DeclId.new(13u32).unwrap();
+    std.panic.assert(vm.instance_result(other, TermId.ty_type, instance, 0usize) matches error ComptimeErr.InvalidBody);
+    std.panic.assert(vm.instance_result(owner, TermId.ty_type, instance, 2usize) matches error ComptimeErr.InvalidBody);
+    std.panic.assert(vm.instance_result(owner, TermId.ty_type, invalid, 0usize) matches error ComptimeErr.InvalidBody);
 }

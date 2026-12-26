@@ -195,6 +195,7 @@ pub fn eval_tier0(
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
     .generated: ?*?luna_fcu.SynthDefinition = null,
+    .instance: ?TermId = null,
     .local: ?*PoolLocal = null,
 ) -> #[
     comptime_host_observe,
@@ -206,6 +207,7 @@ pub fn eval_tier0(
     let ty? = body.ty_of(root) else { return error ComptimeErr.InvalidBody; }
     return error ComptimeErr.EscapingReference while not scoped_types.is_empty()
         and (expression.is_none() or not scoped_scalar(pool, ty));
+    return error ComptimeErr.InvalidBody while instance.is_some() and expression.is_some();
     let mut_args = values(args);
     return error ComptimeErr.InvalidBody while structural and (
         session.is_some() or expression.is_none() or generated.is_some()
@@ -214,14 +216,22 @@ pub fn eval_tier0(
     let active = if not structural and scoped_types.is_empty() { workspace } else { null }
     var vm = kernel.Vm.new(pool, budget.*, .workspace = active, .local = local);
     vm.structural = structural;
+    var result_type = ty.core;
+    if instance is key? do {
+        var prefix = 0usize;
+        if body.impl_frame.* is frame? do {
+            if frame.nested { prefix = frame.prefix(); }
+        }
+        result_type = vm.instance_result(body.owner.*, ty.core, key, prefix)!;
+    }
     vm.attach(session)!;
     var scratch = bytecode.create(body.owner.*);
     let evaluated = tier0.run(
         vm.ref, body, scratch.ref, mut_args.as_slice(),
-        .expression = expression, .scoped_types = scoped_types,
+        .expression = expression, .scoped_types = scoped_types, .instance = instance,
     )#;
     budget.max_steps.* -= vm.spent;
-    vm.finish(evaluated, ty.core, active, .generated = generated)
+    vm.finish(evaluated, result_type, active, .generated = generated)
 }
 
 pub fn eval_bytecode(
@@ -232,15 +242,21 @@ pub fn eval_bytecode(
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
     .generated: ?*?luna_fcu.SynthDefinition = null,
+    .instance: ?TermId = null,
     .local: ?*PoolLocal = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
     let mut_args = values(args);
     let ty = bc.consts.get(0usize).ok_or(ComptimeErr.InvalidBody)!;
     var vm = kernel.Vm.new(pool, budget.*, .workspace = workspace, .local = local);
+    let result_type = if instance is key? do {
+        vm.instance_result(bc.owner.*, ty, key, bc.impl_prefix.*)!
+    } else {
+        ty
+    }
     vm.attach(session)!;
-    let evaluated = tier1.run(vm.ref, bc, mut_args.as_slice())#;
+    let evaluated = tier1.run(vm.ref, bc, mut_args.as_slice(), .instance = instance)#;
     budget.max_steps.* -= vm.spent;
-    vm.finish(evaluated, ty, workspace, .generated = generated)
+    vm.finish(evaluated, result_type, workspace, .generated = generated)
 }
 
 pub fn eval_body_comptime(
@@ -251,6 +267,7 @@ pub fn eval_body_comptime(
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
     .generated: ?*?luna_fcu.SynthDefinition = null,
+    .instance: ?TermId = null,
     .local: ?*PoolLocal = null,
 ) -> #[
     comptime_host_observe,
@@ -267,6 +284,7 @@ pub fn eval_body_comptime(
             .workspace = workspace,
             .session = session,
             .generated = generated,
+            .instance = instance,
             .local = local,
         )#;
     }
@@ -278,6 +296,7 @@ pub fn eval_body_comptime(
         .workspace = workspace,
         .session = session,
         .generated = generated,
+        .instance = instance,
         .local = local,
     )#
 }
