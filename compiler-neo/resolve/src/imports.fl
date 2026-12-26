@@ -344,7 +344,6 @@ impl Import {
         for i in 0usize..self.names.len() {
             let name = self.names[i].*;
             let site = self.segments[i].*;
-            let text = strings.get(name).unwrap_or("");
             let key = ExportSlotKey { module: scope, name: name }
             let result = if lexical {
                 luna_base
@@ -358,6 +357,7 @@ impl Import {
                     let slot? = tree.slots.get(key) else { return error ResolveErr.PrivateImport; }
 
                     if not invalid {
+                        let text = strings.get(name).unwrap_or("");
                         report_import(tree, inaccessible(site, text, slot))#;
                     }
 
@@ -366,6 +366,7 @@ impl Import {
                 },
 
                 .AmbiguousName => {
+                    let text = strings.get(name).unwrap_or("");
                     report_import(
                         tree,
                         tree.name_conflict(caller, null, name, site, text, .importing = true),
@@ -380,6 +381,7 @@ impl Import {
             if not last or glob {
                 scope = tree.as_module(slot.entry.target)! {
                     .InvalidPath => {
+                        let text = strings.get(name).unwrap_or("");
                         let message = std.fmt.format("'{}' is not a module or container", text);
                         var diag =
                             report(
@@ -408,6 +410,7 @@ impl Import {
             let vis = self.vis.*;
             let reexport = vis == .public and slot.entry.decl_vis != .public;
             if reexport and not invalid {
+                let text = strings.get(name).unwrap_or("");
                 report_import(tree, inaccessible(site, text, slot))#;
                 return error ResolveErr.PrivateReexport while not standalone;
                 invalid = true;
@@ -559,16 +562,18 @@ fn link_imports(
     pending: Vec<Import>,
     .standalone: bool = false,
 ) -> #emit_diag !ResolveErr void {
-    var work = Vec<usize>.new();
+    var work = Vec<usize>.with_capacity(pending.len());
     for i in 0usize..pending.len() {
         continue while pending[i].mount.*;
         work.push(i);
     }
 
+    var waiting = Vec<usize>.new();
+    var missing = Vec<Missing>.new();
     while not work.is_empty() {
         let count = work.len();
-        var waiting = Vec<usize>.new();
-        var missing = Vec<Missing>.new();
+        waiting.clear();
+        missing.clear();
 
         for k in 0usize..count {
             let index = work.get(k).unwrap();
@@ -588,7 +593,8 @@ fn link_imports(
             return error ResolveErr.MissingImport;
         }
 
-        work = waiting;
+        work.clear();
+        work.extend_from_slice(waiting.as_slice());
     }
 
     -- Mounts depend on the lexical fixed point but never introduce a

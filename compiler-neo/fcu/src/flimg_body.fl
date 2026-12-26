@@ -21,6 +21,7 @@ struct BodySection {
     data: Section,
     envs: Vec<RuntimeEnvId>,
     env_index: HashMap<RuntimeEnvId, u32>,
+    atoms: Vec<RuntimeAtom>,
 }
 
 impl BodyWordSink for BodySection {
@@ -124,6 +125,7 @@ impl BodySection {
             data: Section.with_capacity(.body_index_and_ir, 0usize, count * 64usize),
             envs: Vec<RuntimeEnvId>.new(),
             env_index: HashMap<RuntimeEnvId, u32>.new(),
+            atoms: Vec<RuntimeAtom>.new(),
         }
     }
 
@@ -142,6 +144,7 @@ impl BodySection {
         quote a: lift *A,
         P :- Allocator,
         quote p: lift *P,
+        requires separated(self, pool),
     {
         let start = self.data.bytes.len();
         body.write_words(self)! {
@@ -150,25 +153,25 @@ impl BodySection {
 
         let stream = self.data.bytes.len() - start;
         let n = self.envs.len();
-        var atoms = Vec<RuntimeAtom>.new();
+        self.atoms.clear();
 
         for i in 0usize..n {
             let env = self.envs.get(i).unwrap();
             let len = pool.env_len(env);
             return error FlimgErr.InvalidRecord while len == 0usize;
 
-            let offset = n * 2usize + atoms.len() * 3usize;
+            let offset = n * 2usize + self.atoms.len() * 3usize;
             return error FlimgErr.ImageTooLarge while offset + len * 3usize > u32.MAX.as(usize) / 4usize;
             self.data.word(offset.as(u32));
             self.data.word(len.as(u32));
 
             for j in 0usize..len {
-                atoms.push(pool.env_atom(env, j).unwrap());
+                self.atoms.push(pool.env_atom(env, j).unwrap());
             }
         }
 
-        for i in 0usize..atoms.len() {
-            let atom = atoms.get(i).unwrap();
+        for i in 0usize..self.atoms.len() {
+            let atom = self.atoms.get(i).unwrap();
             self.data.word(atom_code(atom.kind));
 
             if atom.kind == RuntimeAtomKind.rigid_param {
@@ -192,7 +195,7 @@ impl BodySection {
     }
 
     fn finish(self) -> !FlimgErr Tuple<TermPlan, Section> {
-        let BodySection { plan, directory, data, envs: _, env_index: _ } = self;
+        let BodySection { plan, directory, data, envs: _, env_index: _, atoms: _ } = self;
         var result = directory;
         return error FlimgErr.InvalidRecord while result.bytes.len() != result.entries * 16usize;
         result.ref.bytes.extend_from_slice(data.bytes.as_slice());
@@ -261,7 +264,36 @@ impl MappedBody {
         return error FlimgErr.InvalidRecord while start < dir + 8usize
             or start + 12usize * n > bytes
             or n == 0usize;
-        var atoms = Vec<RuntimeAtom>.new();
+        if n <= 8usize {
+            var inline_atoms = Array<RuntimeAtom, 8usize>.from_repeat(RuntimeAtom.local_slot(0u32));
+            let all = inline_atoms.as_slice();
+            for i in 0usize..n {
+                let offset = start + 12usize * i;
+                let kind: RuntimeAtomKind = uint(self.dictionary, offset, 4usize) match {
+                    0u64 => .global_singleton,
+                    1u64 => .rigid_param,
+                    2u64 => .bound_var,
+                    3u64 => .local_slot,
+                    4u64 => .field_proj,
+                    _ => return error FlimgErr.InvalidRecord,
+                }
+
+                let x = uint(self.dictionary, offset + 4usize, 4usize).as(u32);
+                let y = uint(self.dictionary, offset + 8usize, 4usize).as(u32);
+                let payload = if kind == RuntimeAtomKind.rigid_param {
+                    pool.mapped_decl_in(self.image_idx, x).ok_or(FlimgErr.InvalidHandle)!.raw_u32()
+                } else {
+                    x
+                }
+
+                inline_atoms[i].* = RuntimeAtom { kind: kind, payload_a: payload, payload_b: y }
+            }
+            let env_id = pool.intern_env(all.slice(0usize, n).unwrap())! {
+                _ => return error FlimgErr.ImageTooLarge,
+            }
+            return env_id;
+        }
+        var atoms = Vec<RuntimeAtom>.with_capacity(n);
 
         for i in 0usize..n {
             let offset = start + 12usize * i;

@@ -4,7 +4,7 @@
     referenced parameters create equations. A normal-form head, every
     scalar word and every declaration key remain rigid.
 -}
-use encoding.data_is_term;
+use encoding.{Roles, data_is_term}
 use inference.{FreezeErr, InferTerm, InferTermId, InferenceArena}
 use luna_base.ExtraSlice;
 use pool.SemanticPool;
@@ -50,7 +50,8 @@ fn project(
     .path: bool = false,
 ) -> !AllocErr ?TermId where P :- Allocator, quote pa: lift *P {
     return value while not open and amount == 0u32;
-    let tag = pool.tag_of(value);
+    let row = pool.lookup(value).unwrap();
+    let tag = row.tag;
     if (tag matches .bound or .bound_large) {
         let (level, index, sort) = pool.bound_parts(value);
         return value while level < depth or (path and sort == 2u32);
@@ -68,37 +69,54 @@ fn project(
         return pool.try_bound(level - amount, index, sort)!;
     }
     if data_is_term(tag) {
-        let child = TermId.from_raw(pool.data_of(value)).unwrap();
+        let child = TermId.from_raw(row.data).unwrap();
         let lowered? = project(pool, child, amount, depth, open, slots, .path = path)! else { return null; }
         return value while child == lowered;
 
         return pool.try_alloc_term(tag, lowered.raw_u32())!;
     }
-    let n = pool.extra_slice(value).len_usize();
+    let n = row.len.as(usize);
     return value while n == 0usize;
 
     let inner = depth + (tag == RawTermTag.function).select(1u32, 0u32);
-    var data = Vec<u32, .A = P, .allocator = pa>.try_with_capacity(n)!;
+    var inline_data = Array<u32, 16usize>.from_repeat(0u32);
+    let inline_all = inline_data.as_slice();
+    var spill = Vec<u32, .A = P, .allocator = pa>.new();
+    let buf: Slice<u32> = if n <= 16usize {
+        let dst = inline_all.slice(0usize, n).unwrap();
+        let _ = pool.copy_extra_words(value, row, dst);
+        dst
+    } else {
+        spill.try_reserve(n)!;
+        for _ in 0usize..n {
+            spill.try_push(0u32)!;
+        }
+        let dst = spill.as_slice();
+        let _ = pool.copy_extra_words(value, row, dst);
+        dst
+    }
+    let is_reach_refinement =
+        tag == RawTermTag.refinement and n > 2usize and buf[1usize].* == TermId.ty_reachability.raw_u32();
+    var roles = Roles.new(tag);
     var changed = false;
-
-    var cursor = pool.payload(value);
     for i in 0usize..n {
-        let (kind, raw) = pool.next_word(cursor.ref).unwrap();
+        let raw = buf[i].*;
+        let kind = roles.step(i, raw);
         if kind == .term {
             let old = TermId.from_raw(raw).unwrap();
-            let nested_path = path or substitute.reach_path(pool, value, i);
+            let nested_path = path or (is_reach_refinement and i == 2usize);
             let item? = project(pool, old, amount, inner, open, slots, .path = nested_path)! else {
                 return null;
             }
-            changed = changed or item != old;
-            data.try_push(item.raw_u32())!;
-        } else {
-            data.try_push(raw)!;
+            if item != old {
+                buf[i].* = item.raw_u32();
+                changed = true;
+            }
         }
     }
 
     return value while not changed;
-    pool.try_intern(tag, 0u32, data.as_slice())!
+    pool.try_intern(tag, 0u32, buf)!
 }
 
 impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
@@ -323,36 +341,78 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
                 }
                 continue;
             }
-            return false while tag != pool.tag_of(b);
+            return false while tag != right;
+            let row_a = pool.lookup(a).unwrap();
+            let row_b = pool.lookup(b).unwrap();
             if data_is_term(tag) {
-                let x = TermId.from_raw(pool.data_of(a)).unwrap();
-                let y = TermId.from_raw(pool.data_of(b)).unwrap();
+                let x = TermId.from_raw(row_a.data).unwrap();
+                let y = TermId.from_raw(row_b.data).unwrap();
                 stack.try_push(Pair { pattern: x, value: y, depth: pair.depth, path: pair.path })!;
                 continue;
             }
 
-            let n = pool.extra_slice(a).len_usize();
-            return false while n != pool.extra_slice(b).len_usize();
+            let n = row_a.len.as(usize);
+            return false while n != row_b.len.as(usize);
             return false while n == 0usize and a != b;
 
             let depth = pair.depth + (tag == RawTermTag.function).select(1u32, 0u32);
+            var inline_a = Array<u32, 16usize>.from_repeat(0u32);
+            var inline_b = Array<u32, 16usize>.from_repeat(0u32);
+            let inline_a_all = inline_a.as_slice();
+            let inline_b_all = inline_b.as_slice();
+            var spill_a = Vec<u32, .A = A, .allocator = alloc>.new();
+            var spill_b = Vec<u32, .A = A, .allocator = alloc>.new();
+            let slice_a: Slice<u32> = if n <= 16usize {
+                let dst = inline_a_all.slice(0usize, n).unwrap();
+                let _ = pool.copy_extra_words(a, row_a, dst);
+                dst
+            } else {
+                spill_a.try_reserve(n)!;
+                for _ in 0usize..n {
+                    spill_a.try_push(0u32)!;
+                }
+                let dst = spill_a.as_slice();
+                let _ = pool.copy_extra_words(a, row_a, dst);
+                dst
+            }
+            let slice_b: Slice<u32> = if n <= 16usize {
+                let dst = inline_b_all.slice(0usize, n).unwrap();
+                let _ = pool.copy_extra_words(b, row_b, dst);
+                dst
+            } else {
+                spill_b.try_reserve(n)!;
+                for _ in 0usize..n {
+                    spill_b.try_push(0u32)!;
+                }
+                let dst = spill_b.as_slice();
+                let _ = pool.copy_extra_words(b, row_b, dst);
+                dst
+            }
+            let is_reach_refinement =
+                tag == RawTermTag.refinement
+                    and n > 2usize
+                    and slice_a[1usize].* == TermId.ty_reachability.raw_u32();
+            var roles_a = Roles.new(tag);
+            var roles_b = Roles.new(tag);
             for i in 0usize..n {
-                let x = pool.extra_word(a, i).unwrap();
-                let y = pool.extra_word(b, i).unwrap();
+                let x = slice_a[i].*;
+                let y = slice_b[i].*;
+                let ka = roles_a.step(i, x);
+                let kb = roles_b.step(i, y);
 
-                if pool.extra_is_term(a, i) {
-                    return false while not pool.extra_is_term(b, i);
+                if ka == .term {
+                    return false while kb != .term;
                     stack
                         .try_push(
                             Pair {
                                 pattern: TermId.from_raw(x).unwrap(),
                                 value: TermId.from_raw(y).unwrap(),
                                 depth: depth,
-                                path: pair.path or substitute.reach_path(pool, a, i),
+                                path: pair.path or (is_reach_refinement and i == 2usize),
                             },
                         )!;
                 } else {
-                    return false while x != y or pool.extra_is_term(b, i);
+                    return false while x != y or kb == .term;
                 }
             }
         }

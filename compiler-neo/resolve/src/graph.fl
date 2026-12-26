@@ -309,47 +309,93 @@ impl Graph {
     }
 
     fn order(*self, cycle_path: ?*String) -> !ManifestErr Vec<usize> {
-        var sorted = Vec<usize>.new();
-        for i in self.sysroot_count.*..self.nodes.len() {
+        let total_nodes = self.nodes.len();
+        let sys_n = self.sysroot_count.*;
+        var sorted = Vec<usize>.with_capacity(total_nodes);
+        for i in sys_n..total_nodes {
             self.nodes[i].id.* = null;
         }
 
-        for i in 0usize..self.sysroot_count.* {
+        for i in 0usize..sys_n {
             let id? = PackageId.from_index(i) else { return error ManifestErr.ExpansionLimit; }
             self.nodes[i].id.* = id;
             sorted.push(i);
         }
 
-        while true {
-            var best: ?usize = null;
-            var blocked: ?usize = null;
+        -- Precompute unmet-dependency counts and reverse adjacency for selected
+        -- non-sysroot nodes so topological selection avoids O(V * (V + E)) rescans.
+        var unmet = Vec<usize>.with_capacity(total_nodes);
+        var rev_heads = Vec<u32>.with_capacity(total_nodes);
+        for _ in 0usize..total_nodes {
+            unmet.push(0usize);
+            rev_heads.push(u32.MAX);
+        }
+        var rev_to = Vec<usize>.new();
+        var rev_next = Vec<u32>.new();
+        var ready = Vec<usize>.new();
+        var selected_remaining = 0usize;
 
-            for i in self.sysroot_count.*..self.nodes.len() {
+        for i in sys_n..total_nodes {
+            continue while not self.nodes[i].selected.*;
+            selected_remaining += 1usize;
+            var deps_left = 0usize;
+            let edge_count = self.nodes[i].edges.len();
+            for j in 0usize..edge_count {
+                let to = self.nodes[i].edges[j].to.*;
+                if self.nodes[to].id.* matches null {
+                    deps_left += 1usize;
+                    let slot = rev_to.len().as(u32);
+                    rev_to.push(i);
+                    rev_next.push(rev_heads[to].*);
+                    rev_heads[to].* = slot;
+                }
+            }
+            unmet[i].* = deps_left;
+            if deps_left == 0usize {
+                ready.push(i);
+            }
+        }
+
+        while not ready.is_empty() {
+            var best_pos = 0usize;
+            for k in 1usize..ready.len() {
+                if self.precedes(ready[k].*, ready[best_pos].*) {
+                    best_pos = k;
+                }
+            }
+            let idx = ready[best_pos].*;
+            let last_idx = ready.pop().unwrap();
+            if best_pos < ready.len() {
+                ready[best_pos].* = last_idx;
+            }
+            let id? = PackageId.from_index(sorted.len()) else {
+                return error ManifestErr.ExpansionLimit;
+            }
+            self.nodes[idx].id.* = id;
+            sorted.push(idx);
+            selected_remaining -= 1usize;
+
+            var cur = rev_heads[idx].*;
+            while cur != u32.MAX {
+                let dep = rev_to[cur.as(usize)].*;
+                cur = rev_next[cur.as(usize)].*;
+                let left = unmet[dep].* - 1usize;
+                unmet[dep].* = left;
+                if left == 0usize {
+                    ready.push(dep);
+                }
+            }
+        }
+
+        if selected_remaining > 0usize {
+            var start: ?usize = null;
+            for i in sys_n..total_nodes {
                 continue while not self.nodes[i].selected.* or self.nodes[i].id.*.is_some();
-                if self.blocked_by(i).is_some() {
-                    blocked = i;
-                    continue;
-                }
-
-                if best.is_none() or self.precedes(i, best.unwrap()) {
-                    best = i;
-                }
+                start = i;
             }
-
-            if best is idx? do {
-                let id? = PackageId.from_index(sorted.len()) else {
-                    return error ManifestErr.ExpansionLimit;
-                }
-                self.nodes[idx].id.* = id;
-                sorted.push(idx);
-                continue;
+            if cycle_path is report? and start is s? do {
+                self.cycle(s, report);
             }
-
-            let start? = blocked else { break; }
-            if cycle_path is report? do {
-                self.cycle(start, report);
-            }
-
             return error ManifestErr.CyclicDependency;
         }
         sorted

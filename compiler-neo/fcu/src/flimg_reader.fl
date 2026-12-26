@@ -17,7 +17,7 @@ use flimg.{
     align,
     align_for,
 }
-use flimg_decl.DecodedHeader;
+use flimg_decl.{DeclTailOffsets, DecodedHeader}
 use flimg_impl.{MappedCandidates, Slabs}
 use luna_base.{Blake3Hasher, Digest128, Digest256}
 use luna_pool.MappedBytes;
@@ -45,6 +45,7 @@ pub struct MappedFlimg {
     header_pages: Vec<OnceLock<Vec<OnceLock<DecodedHeader>>>>,
     header_owner: u64 = 0u64,
     checked_decl_tail: AtomicU64,
+    decl_tail_offsets: OnceLock<DeclTailOffsets>,
     checked_slabs: OnceLock<Slabs>,
     candidates: OnceLock<MappedCandidates>,
     names: OnceLock<queries.MappedNames>,
@@ -101,6 +102,7 @@ fn key_at(data: ReadView, offset: usize) -> Digest256 {
     Digest256 { bytes: d }
 }
 
+^attrs.compilation.inline_always
 fn uint(data: ReadView, offset: usize, width: usize) -> u64 {
     return data.read_u32_le(offset).unwrap().as(u64) while width == 4usize;
     return data.read_u64_le(offset).unwrap() while width == 8usize;
@@ -223,6 +225,7 @@ impl MappedFlimg {
             vector_binding: vector_binding,
             header_pages: Vec<OnceLock<Vec<OnceLock<DecodedHeader>>>>.new(),
             checked_decl_tail: AtomicU64.new(0u64),
+            decl_tail_offsets: OnceLock<DeclTailOffsets>.new(),
             checked_slabs: OnceLock<Slabs>.new(),
             candidates: OnceLock<MappedCandidates>.new(),
             names: OnceLock<queries.MappedNames>.new(),

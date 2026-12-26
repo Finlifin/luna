@@ -38,16 +38,19 @@ impl Section {
         Self { id: id, entries: entries, bytes: Vec<u8>.with_capacity(capacity) }
     }
 
+    ^attrs.compilation.inline_always
     fn word(*self, n: u32) {
         var bytes = n.to_le_bytes();
         self.bytes.extend_from_slice(bytes.as_slice());
     }
 
+    ^attrs.compilation.inline_always
     fn wide(*self, n: u64) {
         var bytes = n.to_le_bytes();
         self.bytes.extend_from_slice(bytes.as_slice());
     }
 
+    ^attrs.compilation.inline_always
     fn digest(*self, d: Digest128) {
         var bytes = d.bytes;
         self.bytes.extend_from_slice(bytes.as_slice());
@@ -156,13 +159,20 @@ impl Archive {
         let first = align(FLIMG_PAGE_BYTES + 16usize * chunks, FLIMG_VERIFY_CHUNK_BYTES)!;
         let end = first.checked_add(length).ok_or(FlimgErr.ImageTooLarge)!;
         var out = Vec<u8>.with_capacity(end);
-        var entries = Vec<FlimgSectionDesc>.new();
-        var header = Section.new(.header, 1usize);
-        pad(header.ref.bytes, FLIMG_PAGE_BYTES);
-        entries.push(header.emit(out.ref)!);
-        var table = Section.new(.chunk_checksum_table, chunks);
-        pad(table.ref.bytes, chunks * 16usize);
-        entries.push(table.emit(out.ref)!);
+        var entries = Vec<FlimgSectionDesc>.with_capacity(DIR_COUNT);
+        -- Reserve header page and chunk checksum table directly in `out` without intermediate copies.
+        pad(out.ref, FLIMG_PAGE_BYTES);
+        entries.push(FlimgSectionDesc { offset: 0u64, byte_len: FLIMG_PAGE_BYTES.as(u64), entry_count: 1u64 });
+        let table_bytes = chunks * 16usize;
+        pad(out.ref, FLIMG_PAGE_BYTES + table_bytes);
+        entries
+            .push(
+                FlimgSectionDesc {
+                    offset: FLIMG_PAGE_BYTES.as(u64),
+                    byte_len: table_bytes.as(u64),
+                    entry_count: chunks.as(u64),
+                },
+            );
         for i in 0usize..self.sections.len() {
             let start = align(out.len(), align_for(i + 2usize))!;
             pad(out.ref, start);
@@ -179,8 +189,11 @@ impl Archive {
 }
 
 struct ChunkHashTask {
-    chunk: Slice<u8>,
-    dest: Slice<u8>,
+    buf: Slice<u8>,
+    hashes: Slice<u8>,
+    first: usize,
+    start_chunk: usize,
+    end_chunk: usize,
 }
 
 unsafe impl std.sync.Send for ChunkHashTask {}
@@ -188,10 +201,15 @@ unsafe impl std.sync.Send for ChunkHashTask {}
 impl Task for ChunkHashTask {
     fn run(self, worker: usize) -> Control {
         let _ = worker;
-        var d = Digest128.hash_bytes(self.chunk).bytes;
-        let src = d.as_slice();
-        for k in 0usize..16usize {
-            self.dest[k].* = src[k].*;
+        for i in self.start_chunk..self.end_chunk {
+            let start = self.first + i * FLIMG_VERIFY_CHUNK_BYTES;
+            let last = start.saturating_add(FLIMG_VERIFY_CHUNK_BYTES).min(self.buf.len());
+            var d = Digest128.hash_bytes(self.buf.slice(start, last).unwrap()).bytes;
+            let src = d.as_slice();
+            let base = i * 16usize;
+            for k in 0usize..16usize {
+                self.hashes[base + k].* = src[k].*;
+            }
         }
         Control.proceed
     }
@@ -209,22 +227,27 @@ fn fill_integrity(
     var hashed_parallel = false;
     if chunks >= 8usize {
         let workers = if chunks >= 64usize {
-            16usize.min(chunks / 4usize)
+            32usize.min(chunks / 2usize)
         } else {
-            8usize.min(chunks / 2usize)
+            16usize.min(chunks / 2usize)
         }
         if ThreadPool<ChunkHashTask>.new(workers) is pool! do {
             var group = TaskGroup<ChunkHashTask>.new();
-            for i in 0usize..chunks {
-                let start = first + i * FLIMG_VERIFY_CHUNK_BYTES;
-                let last = start.saturating_add(FLIMG_VERIFY_CHUNK_BYTES).min(buf.len());
+            let stride = (chunks + workers - 1usize) / workers;
+            var c = 0usize;
+            while c < chunks {
+                let end_c = (c + stride).min(chunks);
                 group
                     .push(
                         ChunkHashTask {
-                            chunk: buf.slice(start, last).unwrap(),
-                            dest: hashes.slice(i * 16usize, (i + 1usize) * 16usize).unwrap(),
+                            buf: buf,
+                            hashes: hashes,
+                            first: first,
+                            start_chunk: c,
+                            end_chunk: end_c,
                         },
                     );
+                c = end_c;
             }
             if pool.run(group) is _! do {
                 hashed_parallel = true;
@@ -269,7 +292,24 @@ pub fn publish_image(path: str, data: *Vec<u8>, .durability_fsync: bool = true) 
         nonblock: false,
         cloexec: true,
     }
-    let identity = luna_base.stable_hash64_bytes(data.as_slice());
+    -- Reuse the 256-bit package Merkle digest already embedded at bytes 24..56 of
+    -- an FLIM image instead of hashing the entire multi-megabyte buffer again.
+    let raw = data.as_slice();
+    let identity = if
+        raw.len() >= 56usize
+            and raw[0usize].* == 0x46u8
+            and raw[1usize].* == 0x4Cu8
+            and raw[2usize].* == 0x49u8
+            and raw[3usize].* == 0x4Du8
+    {
+        var id_word = 0u64;
+        for k in 0usize..8usize {
+            id_word = builtin.math.bit_or(id_word, raw[24usize + k].*.as(u64).wrapping_shl((k * 8usize).as(u32)));
+        }
+        id_word
+    } else {
+        luna_base.stable_hash64_bytes(raw)
+    }
     for attempt in 0usize..64usize {
         let temp = std.fmt.format("{}.{}-{}-{}.tmp", path, identity, std.process.id(), attempt);
         let file = File.open_with_flags(temp.as_str(), flags, .mode = 384u32)! {

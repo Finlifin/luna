@@ -6,8 +6,19 @@
 use flimg.{FlimgErr, FlimgSectionId}
 use flimg_reader.{MappedFlimg, key_at}
 use flimg_writer.Section;
-use luna_base.{DeclId, DiskHandle, StringPool, SymId}
-use luna_pool.{RawTermTag, ReadonlyLane, SemanticPool, TermId, data_is_decl, data_is_symbol, data_is_term}
+use luna_base.{DeclId, Digest256, DiskHandle, StringPool, SymId}
+use luna_pool.{
+    Info,
+    RawTermTag,
+    ReadonlyLane,
+    Roles,
+    SemanticPool,
+    TermId,
+    Word,
+    data_is_decl,
+    data_is_symbol,
+    data_is_term,
+}
 use luna_pool.{TermProbe, term_capacity}
 use ordered_map.OrderedMap;
 use std.collections.HashMap;
@@ -125,40 +136,55 @@ impl TermPlan {
         self.positions.get(child).unwrap() == EPHEMERAL_MARK
     }
 
-    fn has_ephemeral(
+    -- Classify a term once after all children are finalized:
+    -- 0u8 = structural, 1u8 = anchored, 2u8 = ephemeral.
+    fn classify_term(
         *self,
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         id: TermId,
-    ) -> bool where A :- Allocator, quote alloc: lift *A {
-        let tag = pool.tag_of(id);
-        if data_is_term(tag) {
-            return self.ephemeral_child(pool.data_of(id));
-        }
-        for i in 0usize..pool.extra_slice(id).len_usize() {
-            return true while pool.extra_is_term(id, i)
-                and self.ephemeral_child(pool.extra_word(id, i).unwrap());
-        }
-        false
-    }
-
-    fn has_anchor(
-        *self,
-        pool: *SemanticPool<.A = A, .allocator = alloc>,
-        id: TermId,
-    ) -> bool where A :- Allocator, quote alloc: lift *A {
-        let tag = pool.tag_of(id);
+    ) -> u8 where A :- Allocator, quote alloc: lift *A {
+        let row = pool.row_info(id).unwrap();
+        let tag = row.tag;
         if data_is_decl(tag) {
-            return pool.data_of(id) >= self.local_base.*;
+            return if row.data >= self.local_base.* { 1u8 } else { 0u8 }
         }
         if data_is_term(tag) {
-            return self.local_child(pool.data_of(id));
+            return 2u8 while self.ephemeral_child(row.data);
+            return if self.local_child(row.data) { 1u8 } else { 0u8 }
         }
-        for i in 0usize..pool.extra_slice(id).len_usize() {
-            let word = pool.extra_word(id, i).unwrap();
-            return true while pool.extra_is_decl(id, i) and word >= self.local_base.*;
-            return true while pool.extra_is_term(id, i) and self.local_child(word);
+        let n = row.len.as(usize);
+        return 0u8 while n == 0usize;
+        var inline_buf = Array<u32, 16usize>.from_repeat(0u32);
+        let inline_all = inline_buf.as_slice();
+        var spill = Vec<u32>.new();
+        let words: Slice<u32> = if n <= 16usize {
+            let dst = inline_all.slice(0usize, n).unwrap();
+            let _ = pool.copy_extra_words(id, row, dst);
+            dst
+        } else {
+            spill.reserve(n);
+            for _ in 0usize..n {
+                spill.push(0u32);
+            }
+            let dst = spill.as_slice();
+            let _ = pool.copy_extra_words(id, row, dst);
+            dst
         }
-        false
+        var roles = Roles.new(tag);
+        var anchored = false;
+        for i in 0usize..n {
+            let w = words[i].*;
+            let k = roles.step(i, w);
+            if k == .term {
+                return 2u8 while self.ephemeral_child(w);
+                if self.local_child(w) {
+                    anchored = true;
+                }
+            } else if k == .decl and w >= self.local_base.* {
+                anchored = true;
+            }
+        }
+        if anchored { 1u8 } else { 0u8 }
     }
 
     spec fn positions_all_view(*self) -> MemoryView = self.positions.buffer();
@@ -199,9 +225,10 @@ impl TermPlan {
     {
         let id = visit.id;
         if visit.expanded {
-            if self.has_ephemeral(pool, id) {
+            let cls = self.classify_term(pool, id);
+            if cls == 2u8 {
                 self.index(id, EPHEMERAL_MARK);
-            } else if self.has_anchor(pool, id) {
+            } else if cls == 1u8 {
                 self.index(id, ANCHORED_MARK);
                 self.anchored.push(id);
             } else {
@@ -216,19 +243,40 @@ impl TermPlan {
             return;
         }
 
-        return error FlimgErr.InvalidTerm while not pool.contains(id);
-        if is_staged_placeholder(pool, id) {
+        let row? = pool.row_info(id) else { return error FlimgErr.InvalidTerm; }
+        if row.tag == RawTermTag.rigid_type and row.data >= 0x8000_0000u32 {
             self.index(id, EPHEMERAL_MARK);
             return;
         }
         stack.push(Pending { id: id, expanded: true });
-        if data_is_term(pool.tag_of(id)) {
-            push_child(stack, pool.data_of(id))!;
+        if data_is_term(row.tag) {
+            push_child(stack, row.data)!;
         }
 
-        for i in 0usize..pool.extra_slice(id).len().as(usize) {
-            if pool.extra_is_term(id, i) {
-                push_child(stack, pool.extra_word(id, i).unwrap())!;
+        let n = row.len.as(usize);
+        if n > 0usize {
+            var inline_buf = Array<u32, 16usize>.from_repeat(0u32);
+            let inline_all = inline_buf.as_slice();
+            var spill = Vec<u32>.new();
+            let words: Slice<u32> = if n <= 16usize {
+                let dst = inline_all.slice(0usize, n).unwrap();
+                let _ = pool.copy_extra_words(id, row, dst);
+                dst
+            } else {
+                spill.reserve(n);
+                for _ in 0usize..n {
+                    spill.push(0u32);
+                }
+                let dst = spill.as_slice();
+                let _ = pool.copy_extra_words(id, row, dst);
+                dst
+            }
+            var roles = Roles.new(row.tag);
+            for i in 0usize..n {
+                let w = words[i].*;
+                if roles.step(i, w) == .term {
+                    push_child(stack, w)!;
+                }
             }
         }
         self.index(id, u32.MAX);
@@ -298,11 +346,23 @@ impl TermPlan {
     ) -> !FlimgErr Tuple<Self, Section> where A :- Allocator, quote alloc: lift *A {
         var plan = self;
         let n = plan.order.len();
-        let est_cap = (n + 3usize) / 4usize * 4usize + 16usize * n + 20usize + term_capacity(n - 64usize) * 5usize;
+        var rows = Vec<Info>.with_capacity(n);
+        var total_extra = 0usize;
+        for i in 0usize..n {
+            let row = pool.row_info(plan.order[i].*).unwrap();
+            total_extra += row.len.as(usize);
+            rows.push(row);
+        }
+        let est_cap =
+            (n + 3usize) / 4usize * 4usize
+                + 16usize * n
+                + total_extra * 4usize
+                + 20usize
+                + term_capacity(n - 64usize) * 5usize;
         var result = Section.with_capacity(.term_section, n, est_cap);
 
         for i in 0usize..n {
-            result.ref.bytes.push(pool.tag_of(plan.order[i].*).code());
+            result.ref.bytes.push(rows[i].tag.*.code());
         }
 
         while result.bytes.len() % 4usize != 0usize {
@@ -312,10 +372,10 @@ impl TermPlan {
         var table = TermTable.new(n);
         var offset = 0u32;
         for i in 0usize..n {
-            let id = plan.order[i].*;
-            let tag = pool.tag_of(id);
-            let raw = pool.data_of(id);
-            let len = pool.extra_slice(id).len();
+            let row = rows[i].*;
+            let tag = row.tag;
+            let raw = row.data;
+            let len = row.len;
             let data = when {
                 len != 0u32 => offset,
                 data_is_term(tag) => plan.term(TermId.from_raw(raw).ok_or(FlimgErr.InvalidHandle)!)!,
@@ -335,30 +395,46 @@ impl TermPlan {
         }
 
         for i in 0usize..n {
-            result.word(pool.extra_slice(plan.order[i].*).len());
+            result.word(rows[i].len.*);
         }
 
         for i in 0usize..n {
-            result.wide(pool.content_hash(plan.order[i].*));
+            result.wide(rows[i].hash.*);
         }
 
+        var inline_buf = Array<u32, 16usize>.from_repeat(0u32);
+        var spill = Vec<u32>.new();
         for i in 0usize..n {
-            let id = plan.order[i].*;
-            let size = pool.extra_slice(id).len();
+            let row = rows[i].*;
+            let size = row.len;
             continue while size == 0u32;
+            let id = plan.order[i].*;
+            let wlen = size.as(usize);
+            let inline_all = inline_buf.as_slice();
+            let words: Slice<u32> = if wlen <= 16usize {
+                let dst = inline_all.slice(0usize, wlen).unwrap();
+                let _ = pool.copy_extra_words(id, row, dst);
+                dst
+            } else {
+                spill.clear();
+                spill.reserve(wlen);
+                for _ in 0usize..wlen {
+                    spill.push(0u32);
+                }
+                let dst = spill.as_slice();
+                let _ = pool.copy_extra_words(id, row, dst);
+                dst
+            }
 
-            var key = TermProbe.new(pool.tag_of(id), size, plan.structural_end);
-            for j in 0usize..size.as(usize) {
-                let raw = pool.extra_word(id, j).unwrap();
-                let word = when {
-                    pool
-                        .extra_is_term(
-                            id,
-                            j,
-                        ) => plan.term(TermId.from_raw(raw).ok_or(FlimgErr.InvalidHandle)!)!,
-                    pool.extra_is_decl(id, j) => plan.decl(raw)!,
-                    pool.extra_is_symbol(id, j) => plan.symbol(raw)!,
-                    else => raw,
+            var key = TermProbe.new(row.tag, size, plan.structural_end);
+            var roles = Roles.new(row.tag);
+            for j in 0usize..wlen {
+                let raw = words[j].*;
+                let word = roles.step(j, raw) match {
+                    .term => plan.term(TermId.from_raw(raw).ok_or(FlimgErr.InvalidHandle)!)!,
+                    .decl => plan.decl(raw)!,
+                    .symbol => plan.symbol(raw)!,
+                    .scalar => raw,
                 }
 
                 key.push_disk(word);
@@ -401,23 +477,46 @@ impl TermPlan {
 
         for i in 0usize..self.decls.len() {
             let raw = self.decls.key_at(i).unwrap();
-            let mut_pos = result.bytes.len();
-
-            for j in 0usize..images.len() {
-                let image = images[j];
-                continue while raw < image.decl_base.*;
-
-                let index = raw - image.decl_base.*;
-                continue while index.as(u64) >= image.section(.decl_table).entry_count;
-                let header = image.header.*;
-                let identity = header.package_merkle;
-                var key = identity.bytes;
-                result.ref.bytes.extend_from_slice(key.as_slice());
-                result.word(index);
-                break;
+            let img_n = images.len();
+            return error FlimgErr.MissingImport while img_n == 0usize;
+            var lo = 0usize;
+            var hi = img_n;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2usize;
+                if raw < images[mid].decl_end.* {
+                    hi = mid;
+                } else {
+                    lo = mid + 1usize;
+                }
             }
-
-            return error FlimgErr.MissingImport while result.bytes.len() == mut_pos;
+            var found_idx: ?usize = null;
+            if lo < img_n {
+                let image = images[lo];
+                if raw >= image.decl_base.* {
+                    let index = raw - image.decl_base.*;
+                    if index.as(u64) < image.section(.decl_table).entry_count {
+                        found_idx = lo;
+                    }
+                }
+            }
+            if found_idx.is_none() {
+                for j in 0usize..img_n {
+                    let image = images[j];
+                    continue while raw < image.decl_base.*;
+                    let index = raw - image.decl_base.*;
+                    continue while index.as(u64) >= image.section(.decl_table).entry_count;
+                    found_idx = j;
+                    break;
+                }
+            }
+            let hit? = found_idx else { return error FlimgErr.MissingImport; }
+            let image = images[hit];
+            let index = raw - image.decl_base.*;
+            let header = image.header.*;
+            let identity = header.package_merkle;
+            var key = identity.bytes;
+            result.ref.bytes.extend_from_slice(key.as_slice());
+            result.word(index);
         }
         result
     }
@@ -452,9 +551,34 @@ fn mapped_lane(
     var imports = Vec<TermId>.with_capacity(terms);
     var decl_imports = Vec<DeclId>.with_capacity(declarations);
 
+    -- Build O(1) merkle->image lookup when mounting against many upstream images,
+    -- plus a single-entry MRU cache since imports from the same upstream cluster.
+    var by_merkle = HashMap<Digest256, usize>.new();
+    if images.len() > 4usize and count > 0usize {
+        by_merkle.reserve(images.len());
+        for j in 0usize..images.len() {
+            let _ = by_merkle.insert(images[j].header.*.package_merkle, j);
+        }
+    }
+    var last_key: ?Digest256 = null;
+    var last_source = 0usize;
+
     for i in 0usize..count {
         let offset = 8usize + 36usize * i;
-        let source = resolve_import(data, offset, images)!;
+        let key = key_at(data, offset);
+        let source = if last_key == key {
+            last_source
+        } else if not by_merkle.is_empty() {
+            let hit? = by_merkle.get(key) else { return error FlimgErr.MissingImport; }
+            last_key = key;
+            last_source = hit;
+            hit
+        } else {
+            let hit = resolve_import(data, offset, images)!;
+            last_key = key;
+            last_source = hit;
+            hit
+        }
         let target = images[source];
         let index = data.read_u32_le(offset + 32usize).ok_or(FlimgErr.InvalidRecord)!;
 

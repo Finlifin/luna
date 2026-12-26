@@ -361,34 +361,99 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             is_type_list = elem == TermId.ty_type;
             flatten_untyped = self.tag_of(elem) == RawTermTag.primitive and elem != TermId.ty_object;
         }
-        var flat = Vec<TermId, .A = A, .allocator = alloc>.try_with_capacity(parts.len())!;
+        var flat_inline = Array<TermId, 16usize>.from_repeat(TermId.ty_void);
+        var flat_len = 0usize;
+        var flat_spill = Vec<TermId, .A = A, .allocator = alloc>.new();
+        var use_spill = false;
         for i in 0usize..parts.len() {
-            self.flatten_list_part(list_ty, flatten_untyped, parts[i].*, flat.ref, 0u32)!;
+            let item = parts[i].*;
+            let tag = self.tag_of(item);
+            if
+                not use_spill
+                    and tag != RawTermTag.val_list_concat
+                    and not (tag == RawTermTag.val_nominal and self.extra_word(item, 1usize) == u32.MAX)
+            {
+                if flat_len < 16usize {
+                    flat_inline[flat_len].* = item;
+                    flat_len += 1usize;
+                    continue;
+                }
+                flat_spill.try_reserve(parts.len().max(flat_len + 1usize))!;
+                for k in 0usize..flat_len {
+                    flat_spill.try_push(flat_inline[k].*)!;
+                }
+                use_spill = true;
+            }
+            if not use_spill {
+                flat_spill.try_reserve(parts.len().max(flat_len + 4usize))!;
+                for k in 0usize..flat_len {
+                    flat_spill.try_push(flat_inline[k].*)!;
+                }
+                use_spill = true;
+            }
+            self.flatten_list_part(list_ty, flatten_untyped, item, flat_spill.ref, 0u32)!;
+        }
+        let flat_inline_all = flat_inline.as_slice();
+        let flat_slice = if use_spill {
+            flat_spill.as_slice()
+        } else {
+            flat_inline_all.slice(0usize, flat_len).unwrap()
         }
         if is_type_list {
             var all_types = true;
-            for i in 0usize..flat.len() {
-                if self.sort(flat.get(i).unwrap()) != .ty {
+            for i in 0usize..flat_slice.len() {
+                if self.sort(flat_slice[i].*) != .ty {
                     all_types = false;
                     break;
                 }
             }
             if all_types {
-                var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(3usize + flat.len())!;
+                if flat_slice.len() <= 13usize {
+                    var w = Array<u32, 16usize>.from_repeat(0u32);
+                    w[0usize].* = list_ty.raw_u32();
+                    w[1usize].* = u32.MAX;
+                    w[2usize].* = flat_slice.len().as(u32);
+                    for i in 0usize..flat_slice.len() {
+                        w[3usize + i].* = flat_slice[i].*.raw_u32();
+                    }
+                    return self
+                        .try_intern(
+                            RawTermTag.val_nominal,
+                            0u32,
+                            w.as_slice().slice(0usize, 3usize + flat_slice.len()).unwrap(),
+                            .local = local,
+                        );
+                }
+                var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(3usize + flat_slice.len())!;
                 words.try_push(list_ty.raw_u32())!;
                 words.try_push(u32.MAX)!;
-                words.try_push(flat.len().as(u32))!;
-                for i in 0usize..flat.len() {
-                    words.try_push(flat.get(i).unwrap().raw_u32())!;
+                words.try_push(flat_slice.len().as(u32))!;
+                for i in 0usize..flat_slice.len() {
+                    words.try_push(flat_slice[i].*.raw_u32())!;
                 }
                 return self.try_intern(RawTermTag.val_nominal, 0u32, words.as_slice(), .local = local);
             }
         }
-        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(2usize + flat.len())!;
+        if flat_slice.len() <= 14usize {
+            var w = Array<u32, 16usize>.from_repeat(0u32);
+            w[0usize].* = list_ty.raw_u32();
+            w[1usize].* = flat_slice.len().as(u32);
+            for i in 0usize..flat_slice.len() {
+                w[2usize + i].* = flat_slice[i].*.raw_u32();
+            }
+            return self
+                .try_intern(
+                    RawTermTag.val_list_concat,
+                    0u32,
+                    w.as_slice().slice(0usize, 2usize + flat_slice.len()).unwrap(),
+                    .local = local,
+                );
+        }
+        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(2usize + flat_slice.len())!;
         words.try_push(list_ty.raw_u32())!;
-        words.try_push(flat.len().as(u32))!;
-        for i in 0usize..flat.len() {
-            words.try_push(flat.get(i).unwrap().raw_u32())!;
+        words.try_push(flat_slice.len().as(u32))!;
+        for i in 0usize..flat_slice.len() {
+            words.try_push(flat_slice[i].*.raw_u32())!;
         }
         self.try_intern(RawTermTag.val_list_concat, 0u32, words.as_slice(), .local = local)
     }
@@ -423,6 +488,84 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 return self.try_intern(RawTermTag.error_qualified, 0u32, single.as_slice(), .local = local);
             }
         }
+        -- Fast stack path for small error rows (up to 14 flat error labels).
+        if errors.len() <= 8usize {
+            var w = Array<u32, 16usize>.from_repeat(0u32);
+            var h_arr = Array<u64, 16usize>.from_repeat(0u64);
+            var count = 2usize;
+            var core = result;
+            var ok = true;
+            while self.tag_of(core) == RawTermTag.error_qualified {
+                let clen = self.extra_len(core);
+                if count + (clen - 2usize) > 16usize {
+                    ok = false;
+                    break;
+                }
+                for i in 2usize..clen {
+                    w[count].* = self.extra_word(core, i).unwrap();
+                    count += 1usize;
+                }
+                core = TermId.from_raw(self.extra_word(core, 0usize).unwrap()).unwrap();
+            }
+            if ok {
+                for i in 0usize..errors.len() {
+                    let item = errors[i].*;
+                    let etag = self.tag_of(item);
+                    if
+                        etag == RawTermTag.val_list_concat
+                            or (etag == RawTermTag.val_nominal and self.extra_word(item, 1usize) == u32.MAX)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    if count >= 16usize {
+                        ok = false;
+                        break;
+                    }
+                    w[count].* = item.raw_u32();
+                    count += 1usize;
+                }
+            }
+            if ok {
+                w[0usize].* = core.raw_u32();
+                var end = 2usize;
+                for i in 2usize..count {
+                    let word = w[i].*;
+                    let h = self.content_hash(TermId.from_raw(word).unwrap());
+                    var j = end;
+                    var duplicate = false;
+                    while j > 2usize {
+                        let prev = w[j - 1usize].*;
+                        if prev == word {
+                            duplicate = true;
+                            break;
+                        }
+                        let ph = h_arr[j - 1usize].*;
+                        break while ph < h or (ph == h and prev < word);
+                        j -= 1usize;
+                    }
+                    continue while duplicate;
+                    var pos = end;
+                    while pos > j {
+                        w[pos].* = w[pos - 1usize].*;
+                        h_arr[pos].* = h_arr[pos - 1usize].*;
+                        pos -= 1usize;
+                    }
+                    w[j].* = word;
+                    h_arr[j].* = h;
+                    end += 1usize;
+                }
+                return core while end == 2usize;
+                w[1usize].* = (end - 2usize).as(u32);
+                return self
+                    .try_intern(
+                        RawTermTag.error_qualified,
+                        0u32,
+                        w.as_slice().slice(0usize, end).unwrap(),
+                        .local = local,
+                    );
+            }
+        }
         var words = Vec<u32, .A = A, .allocator = alloc>.new();
         words.try_push(result.raw_u32())!;
         words.try_push(0u32)!;
@@ -442,6 +585,9 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         }
 
         -- Small sorted set, deterministic structural hashes across worker lanes.
+        var hashes = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(words.len())!;
+        hashes.try_push(0u64)!;
+        hashes.try_push(0u64)!;
         var end = 2usize;
         for i in 2usize..words.len() {
             let word = words.get(i).unwrap();
@@ -456,19 +602,22 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                     break;
                 }
 
-                let ph = self.content_hash(TermId.from_raw(prev).unwrap());
+                let ph = hashes.get(j - 1usize).unwrap();
                 break while ph < h or (ph == h and prev < word);
                 j -= 1usize;
             }
 
             continue while duplicate;
+            hashes.try_push(0u64)!;
             var pos = end;
             while pos > j {
                 words.set(pos, words.get(pos - 1usize).unwrap());
+                hashes.set(pos, hashes.get(pos - 1usize).unwrap());
                 pos -= 1usize;
             }
 
             words.set(j, word);
+            hashes.set(j, h);
             end += 1usize;
         }
 

@@ -18,13 +18,11 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
         ty: TypeRef,
         allowed_scope: u32,
     ) -> !FreezeErr void where P :- Allocator, quote pa: lift *P {
-        return error FreezeErr.InvalidReference while not pool.contains(ty.core)
-            or not pool.has_env(ty.env);
-        for i in 0usize..pool.env_len(ty.env) {
-            let atom = pool.env_atom(ty.env, i).unwrap();
-            if atom.kind == RuntimeAtomKind.local_slot or atom.kind == RuntimeAtomKind.field_proj {
-                return error FreezeErr.EscapingRuntimeOrigin while atom.payload_a >= allowed_scope;
-            }
+        return error FreezeErr.InvalidReference while not pool.contains(ty.core);
+        pool.check_env_scope(ty.env, allowed_scope) match {
+            0u8 => {},
+            1u8 => return error FreezeErr.InvalidReference,
+            _ => return error FreezeErr.EscapingRuntimeOrigin,
         }
     }
 
@@ -60,6 +58,101 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
         quote pa: lift *P,
         outcomes modify(self) and alloc_effect(alloc) and pool.substitute_outcomes(pa, local),
     {
+        -- Fast zero-allocation path for directly frozen terms.
+        if self.term(root) is .frozen(ty)? do {
+            self.check_scope(pool, ty, allowed_scope)!;
+            if ty.has_runtime_env() {
+                return pool.try_instantiate(ty, Slice<TypeRef>.empty(), .local = local)!;
+            }
+            return ty;
+        }
+
+        -- Small-subgraph stack fast path (avoids O(self.terms.len()) heap allocation).
+        var small_ids = Array<InferTermId, 16usize>.from_repeat(root);
+        if (self.order_small(root, true, null, small_ids.ref)!) is small_n? do {
+            for i in 0usize..small_n {
+                let id = small_ids[i].*;
+                self.term(id).unwrap() match {
+                    .frozen(ty) => self.check_scope(pool, ty, allowed_scope)!,
+                    .instantiate {
+                        core_template,
+                        env,
+                        args: _,
+                    } => self.check_scope(pool, TypeRef.with_env(core_template, env), allowed_scope)!,
+                    .meta(_) => {},
+                }
+            }
+            var small_res = Array<TypeRef, 16usize>.from_repeat(TypeRef.pure_core(term_ids.TermId.ty_void));
+            var inline_inputs = Array<TypeRef, 16usize>.from_repeat(TypeRef.pure_core(term_ids.TermId.ty_void));
+            var spill_inputs = Vec<TypeRef, .A = A, .allocator = alloc>.new();
+            for i in 0usize..small_n {
+                let id = small_ids[i].*;
+                let ty = self.term(id).unwrap() match {
+                    .frozen(
+                        t,
+                    ) =>
+                        if t.has_runtime_env() {
+                            pool.try_instantiate(t, Slice<TypeRef>.empty(), .local = local)!
+                        } else {
+                            t
+                        },
+                    .meta(m) => {
+                        let solved = self.solution(m).unwrap();
+                        var found_ty = TypeRef.pure_core(term_ids.TermId.ty_void);
+                        for k in 0usize..i {
+                            if small_ids[k].* == solved {
+                                found_ty = small_res[k].*;
+                                break;
+                            }
+                        }
+                        return error FreezeErr.SortMismatch while pool.sort(found_ty.core)
+                            != self.metas.get(m.index()).unwrap().sort;
+                        found_ty
+                    },
+                    .instantiate { core_template, env, args } => {
+                        let argc = args.len_usize();
+                        if argc <= 16usize {
+                            for j in 0usize..argc {
+                                let arg = self.arg(args, j).unwrap();
+                                for k in 0usize..i {
+                                    if small_ids[k].* == arg {
+                                        inline_inputs[j].* = small_res[k].*;
+                                        break;
+                                    }
+                                }
+                            }
+                            pool
+                                .try_instantiate(
+                                    TypeRef.with_env(core_template, env),
+                                    inline_inputs.as_slice().slice(0usize, argc).unwrap(),
+                                    .local = local,
+                                )!
+                        } else {
+                            spill_inputs.clear();
+                            spill_inputs.try_reserve(argc)!;
+                            for j in 0usize..argc {
+                                let arg = self.arg(args, j).unwrap();
+                                for k in 0usize..i {
+                                    if small_ids[k].* == arg {
+                                        spill_inputs.try_push(small_res[k].*)!;
+                                        break;
+                                    }
+                                }
+                            }
+                            pool
+                                .try_instantiate(
+                                    TypeRef.with_env(core_template, env),
+                                    spill_inputs.as_slice(),
+                                    .local = local,
+                                )!
+                        }
+                    },
+                }
+                small_res[i].* = ty;
+            }
+            return small_res[small_n - 1usize].*;
+        }
+
         let order = self.order(root, true, null)!;
         for i in 0usize..order.len() {
             let id = order.get(i).unwrap();

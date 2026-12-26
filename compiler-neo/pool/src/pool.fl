@@ -249,24 +249,45 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         to_register: *Vec<Tuple<u64, TermId>, .A = A, .allocator = alloc>,
     ) -> ![AllocErr, PoolErr] void {
         let n = image.structural_end.*.as(usize);
+        return while n <= 64usize;
+        let count = n - 64usize;
+        image.structural_remap.try_reserve(count)!;
+        to_register.try_reserve(count)!;
         let base = image.term_base.*;
         let end = image.term_end.*;
-        var words = Vec<u32, .A = A, .allocator = alloc>.new();
+        var inline_words = Array<u32, 16usize>.from_repeat(0u32);
+        var spill = Vec<u32, .A = A, .allocator = alloc>.new();
         for i in 64usize..n {
             let id = TermId.from_raw(image.live_term_raw(i.as(u32))).unwrap();
             let row = image.lookup_disk(i).unwrap();
-            words.clear();
-            var roles = Roles { tag: row.tag }
-            for j in 0usize..row.len.as(usize) {
-                let raw = image.raw_extra(row, j);
-                words.try_push(image.relocate_word(raw, roles.step(j, raw)))!;
+            let wlen = row.len.as(usize);
+            let inline_all = inline_words.as_slice();
+            let words_slice = if wlen <= 16usize {
+                var roles = Roles { tag: row.tag }
+                for j in 0usize..wlen {
+                    let raw = image.raw_extra(row, j);
+                    inline_words[j].* = image.relocate_word(raw, roles.step(j, raw));
+                }
+                inline_all.slice(0usize, wlen).unwrap()
+            } else {
+                spill.clear();
+                spill.try_reserve(wlen)!;
+                var roles = Roles { tag: row.tag }
+                for j in 0usize..wlen {
+                    let raw = image.raw_extra(row, j);
+                    spill.try_push(image.relocate_word(raw, roles.step(j, raw)))!;
+                }
+                spill.as_slice()
             }
-            let existing = self.existing_term(row.tag, row.data, words.as_slice(), base, end)!;
+            let (existing, computed_hash) = self.existing_term(row.tag, row.data, words_slice, base, end)!;
             if existing is hit? do {
                 image.structural_remap.try_push(hit)!;
             } else {
                 image.structural_remap.try_push(id)!;
-                let hash = self.hash_key_installing(row.tag, row.data, words.as_slice(), image);
+                let hash = computed_hash match {
+                    h? => h,
+                    null => self.hash_key_installing(row.tag, row.data, words_slice, image),
+                }
                 to_register.try_push((hash, id))!;
             }
         }
@@ -279,19 +300,19 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         words: Slice<u32>,
         cur_base: u32,
         cur_end: u32,
-    ) -> !PoolErr ?TermId {
+    ) -> !PoolErr Tuple<?TermId, ?u64> {
         if words.is_empty() {
             if reserved_id(tag, data) is known? do {
-                return known;
+                return (known, null);
             }
             if data_is_term(tag) and data >= cur_base and data < cur_end {
-                return null;
+                return (null, null);
             }
         }
         var roles = Roles { tag: tag }
         for i in 0usize..words.len() {
             let w = words[i].*;
-            return null while roles.step(i, w) == .term and w >= cur_base and w < cur_end;
+            return (null, null) while roles.step(i, w) == .term and w >= cur_base and w < cur_end;
         }
         let hash = self.hash_key(tag, data, words);
         let shard = self.shards.get_ref(builtin.math.bit_and(hash, SHARD_MASK).as(usize)).unwrap();
@@ -299,10 +320,10 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         -- install_image owns all shard locks for the whole prefix.
         var cursor = shard.heads.get(hash);
         while cursor is id? do {
-            return id while self.matches_key(id, tag, data, words);
+            return (id, hash) while self.matches_key(id, tag, data, words);
             cursor = if id.is_mounted() { shard.mounted_chains.get(id) } else { self.local.next(id) }
         }
-        self.mounted_term(tag, data, words)
+        (self.mounted_term(tag, data, words)!, hash)
     }
 
     fn validated_mounted(*self, id: TermId) -> &self ?Tuple<*ReadonlyLane, usize> {
@@ -325,6 +346,18 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         return reserved(id.raw_u32()) while id.is_preinterned();
         return self.local.lookup(id) while not id.is_mounted();
         self.lookup_mounted(id)
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn row_info(*self, id: TermId) -> ?Info = self.lookup(id);
+
+    ^attrs.compilation.inline_always
+    pub fn copy_extra_words(*self, id: TermId, r: Info, dest: Slice<u32>) -> usize {
+        return 0usize while r.len == 0u32 or id.is_preinterned();
+        return self.local.copy_words_in(id, r, dest) while not id.is_mounted();
+        let idx? = self.mounted.find_by_term(id.raw_u32()) else { return 0usize; }
+        let image? = self.mounted.get(idx) else { return 0usize; }
+        image.copy_relocated_words(r, dest)
     }
 
     ^attrs.compilation.inline_always
@@ -580,11 +613,19 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         if id.is_local() {
             return self.local.matches_local(id, tag, data, words);
         }
-        let r = self.lookup(id).unwrap();
+        if id.is_preinterned() {
+            let r = reserved(id.raw_u32());
+            return tag == r.tag and words.is_empty() and data == r.data;
+        }
+        let (image, disk)? = self.validated_mounted(id) else { return false; }
+        let r? = image.lookup_disk(disk) else { return false; }
         return false while tag != r.tag or words.len() != r.len.as(usize);
         return data == r.data while words.is_empty();
+        var roles = Roles { tag: tag }
         for i in 0usize..words.len() {
-            return false while self.extra_word(id, i) != words[i].*;
+            let w = words[i].*;
+            let kind = roles.step(i, w);
+            return false while image.read(r, i, kind) != w;
         }
         true
     }

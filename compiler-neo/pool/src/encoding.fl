@@ -20,11 +20,11 @@ pub enum PoolErr {
 
 derive Clone, Copy, Eq, Debug for PoolErr;
 
-struct Info {
-    tag: RawTermTag,
-    data: u32,
-    len: u32,
-    hash: u64,
+pub struct Info {
+    pub tag: RawTermTag,
+    pub data: u32,
+    pub len: u32,
+    pub hash: u64,
 }
 
 derive Clone, Copy for Info;
@@ -245,7 +245,7 @@ pub pure fn data_is_decl(tag: RawTermTag) -> bool {
 
 pub pure fn data_is_symbol(tag: RawTermTag) -> bool = (tag matches .val_str or .val_symbol);
 
-enum Word {
+pub enum Word {
     scalar,
     term,
     decl,
@@ -350,7 +350,7 @@ fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
 }
 
 -- The cursor is local to one payload traversal, never shared by readers.
-struct Roles {
+pub struct Roles {
     tag: RawTermTag,
     record_count: u32 = 0u32,
     second: u32 = 0u32,
@@ -358,7 +358,11 @@ struct Roles {
 }
 
 impl Roles {
-    fn step(*self, i: usize, word: u32) -> Word {
+    ^attrs.compilation.inline_always
+    pub fn new(tag: RawTermTag) -> Self = Self { tag: tag }
+
+    ^attrs.compilation.inline_always
+    pub fn step(*self, i: usize, word: u32) -> Word {
         if self.tag.* == RawTermTag.val_record {
             if i == 0usize {
                 self.record_count.* = word;

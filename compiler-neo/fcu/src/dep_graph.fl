@@ -304,17 +304,31 @@ impl DepGraph {
         var dedup = Vec<Observation>.with_capacity(input_len);
         if input_len == 1usize {
             dedup.push(inputs[0usize].*);
-        } else if input_len > 1usize {
-            var seen = OrderedMap<Dependee, Digest128>.new();
+        } else if input_len <= 8usize {
+            for j in 0usize..input_len {
+                let row = inputs[j].*;
+                var found = false;
+                for k in 0usize..dedup.len() {
+                    let prev = dedup[k].*;
+                    if prev.dependee == row.dependee {
+                        return false while prev.digest != row.digest;
+                        found = true;
+                        break;
+                    }
+                }
+                if not found {
+                    dedup.push(row);
+                }
+            }
+        } else {
+            var seen = HashMap<Dependee, Digest128>.with_capacity(input_len);
             for j in 0usize..input_len {
                 let row = inputs[j].*;
                 if seen.insert(row.dependee, row.digest) is previous? do {
                     return false while previous != row.digest;
+                } else {
+                    dedup.push(row);
                 }
-            }
-            for j in 0usize..seen.len() {
-                let key = seen.key_at(j).unwrap();
-                dedup.push(Observation { dependee: key, digest: seen.get(key).unwrap() });
             }
         }
 
@@ -391,15 +405,20 @@ impl DepGraph {
         self.ordered(unit)
     }
 
-    fn ordered(*self, unit: AnalUnit) -> Vec<Observation> {
+    fn ordered_into(*self, unit: AnalUnit, out: *Vec<Observation>) {
+        out.clear();
         var edge = self.heads.get(unit).unwrap_or(null);
-        var out = Vec<Observation>.new();
         while edge is id? do {
             let row = self.edges.get(id.index()).unwrap();
             out.push(row.value);
             edge = row.next;
         }
         out.as_slice().sort_by(|a, b| a.dependee.cmp(b.dependee));
+    }
+
+    fn ordered(*self, unit: AnalUnit) -> Vec<Observation> {
+        var out = Vec<Observation>.new();
+        self.ordered_into(unit, out.ref);
         out
     }
 
@@ -409,21 +428,21 @@ impl DepGraph {
     {
         self.ensure_materialized();
         let guard = self.lock.read();
-        var callers = Vec<AnalUnit>.new();
+        var callers = Vec<AnalUnit>.with_capacity(self.heads.len());
         for i in 0usize..self.heads.len() {
             callers.push(self.heads.key_at(i).unwrap());
         }
 
         callers.as_slice().sort_by(|a, b| a.cmp(b));
-        var inputs = Vec<Dependee>.new();
+        var inputs = Vec<Dependee>.with_capacity(self.users.len());
         for i in 0usize..self.users.bucket_count() {
             let key? = self.users.key_ptr_at(i) else { continue; }
             inputs.push(key.*);
         }
 
         inputs.as_slice().sort_by(|a, b| a.cmp(b));
-        var indices = HashMap<Dependee, usize>.new();
-        var digests = Vec<Digest128>.new();
+        var indices = HashMap<Dependee, usize>.with_capacity(inputs.len());
+        var digests = Vec<Digest128>.with_capacity(self.edges.len());
         var graph = Graph<usize, u8>.new();
 
         for i in 0usize..callers.len() {
@@ -434,9 +453,10 @@ impl DepGraph {
             let _ = indices.insert(inputs.get(i).unwrap(), graph.add_node(callers.len() + i));
         }
 
+        var values = Vec<Observation>.new();
         for i in 0usize..callers.len() {
             let unit = callers.get(i).unwrap();
-            let values = self.ordered(unit);
+            self.ordered_into(unit, values.ref);
 
             for j in 0usize..values.len() {
                 let row = values.get(j).unwrap();

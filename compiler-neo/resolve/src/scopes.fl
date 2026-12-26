@@ -164,6 +164,7 @@ where
     glob_tails: Vec<u32, .A = A, .allocator = allocator>,
     glob_next: Vec<u32, .A = A, .allocator = allocator>,
     item_range_index: HashMap<u32, ExtraSlice, .A = A, .allocator = allocator>,
+    file_to_module: HashMap<u32, ModuleId, .A = A, .allocator = allocator>,
     files: Vec<FileId, .A = A, .allocator = allocator>,
     providers: Vec<Provider, .A = A, .allocator = allocator>,
     pub expansions: Vec<ExpansionRecord, .A = A, .allocator = allocator>,
@@ -189,6 +190,7 @@ where
             glob_tails: Vec<u32, .A = A, .allocator = alloc>.new(),
             glob_next: Vec<u32, .A = A, .allocator = alloc>.new(),
             item_range_index: HashMap<u32, ExtraSlice, .A = A, .allocator = alloc>.new(),
+            file_to_module: HashMap<u32, ModuleId, .A = A, .allocator = alloc>.new(),
             files: Vec<FileId, .A = A, .allocator = alloc>.new(),
             providers: Vec<Provider, .A = A, .allocator = alloc>.new(),
             expansions: Vec<ExpansionRecord, .A = A, .allocator = alloc>.new(),
@@ -315,6 +317,10 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         file
     }
 
+    fn index_file_module(*self, file: FileId, module: ModuleId) -> !AllocErr void {
+        let _ = self.file_to_module.try_insert(file.index().as(u32), module)!;
+    }
+
     pub fn module_for_file(*self, file: FileId) -> ?ModuleId {
         var original = file;
         var n = self.expansions.len();
@@ -323,6 +329,13 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
             let expansion = self.expansions[n].*;
             if expansion.output.file == original {
                 original = expansion.call.file;
+            }
+        }
+        if self.file_to_module.get(original.index().as(u32)) is cached? do {
+            if self.modules.get(cached.index()) is meta? do {
+                if not meta.files.is_empty() and self.files[meta.files.start_usize()].* == original {
+                    return cached;
+                }
             }
         }
         for i in 0usize..self.modules.len() {
@@ -647,24 +660,31 @@ struct FlresWriter {
 impl FlresWriter {
     fn new() -> Self = Self { bytes: Vec<u8>.new() }
 
+    fn with_capacity(cap: usize) -> Self = Self { bytes: Vec<u8>.with_capacity(cap) }
+
+    ^attrs.compilation.inline_always
     fn put_u8(*self, v: u8) {
         self.bytes.push(v);
     }
 
+    ^attrs.compilation.inline_always
     fn put_bool(*self, v: bool) {
         self.bytes.push(v.select(1u8, 0u8));
     }
 
+    ^attrs.compilation.inline_always
     fn put_u16(*self, v: u16) {
         var b = v.to_le_bytes();
         self.bytes.extend_from_slice(b.as_slice());
     }
 
+    ^attrs.compilation.inline_always
     fn put_u32(*self, v: u32) {
         var b = v.to_le_bytes();
         self.bytes.extend_from_slice(b.as_slice());
     }
 
+    ^attrs.compilation.inline_always
     fn put_slice(*self, data: Slice<u8>) {
         self.bytes.extend_from_slice(data);
     }
@@ -723,8 +743,10 @@ struct FlresReader {
 impl FlresReader {
     fn new(data: Slice<u8>, end: usize) -> Self = Self { data: data, pos: 0usize, end: end }
 
+    ^attrs.compilation.inline_always
     fn remaining(*self) -> usize = self.end.* - self.pos.*;
 
+    ^attrs.compilation.inline_always
     fn read_u8(*self) -> !FlresErr u8 {
         return error FlresErr.Truncated while self.remaining() < 1usize;
         let v = self.data[self.pos.*].*;
@@ -732,6 +754,7 @@ impl FlresReader {
         v
     }
 
+    ^attrs.compilation.inline_always
     fn read_bool(*self) -> !FlresErr bool {
         self.read_u8()! match {
             0u8 => false,
@@ -740,6 +763,7 @@ impl FlresReader {
         }
     }
 
+    ^attrs.compilation.inline_always
     fn read_u16(*self) -> !FlresErr u16 {
         return error FlresErr.Truncated while self.remaining() < 2usize;
         let p = self.pos.*;
@@ -749,6 +773,7 @@ impl FlresReader {
         builtin.math.bit_or(b0, b1.wrapping_shl(8u32))
     }
 
+    ^attrs.compilation.inline_always
     fn read_u32(*self) -> !FlresErr u32 {
         return error FlresErr.Truncated while self.remaining() < 4usize;
         let p = self.pos.*;
@@ -828,18 +853,42 @@ impl FlresReader {
     }
 }
 
+-- Flat contiguous string arena with O(1) SymId and O(1) hash-chained text
+-- deduplication (zero per-string heap String allocations).
 struct FlresStringTable {
-    map: OrderedMap<SymId, u32>,
-    texts: Vec<String>,
+    map: HashMap<SymId, u32>,
+    blob: Vec<u8>,
+    offsets: Vec<u32>,
+    text_heads: HashMap<u64, u32>,
+    next_text: Vec<u32>,
 }
 
 impl FlresStringTable {
-    fn new() -> Self {
-        var map = OrderedMap<SymId, u32>.new();
-        var texts = Vec<String>.new();
+    fn with_capacity(sym_est: usize) -> Self {
+        var map = HashMap<SymId, u32>.with_capacity(sym_est);
+        var blob = Vec<u8>.with_capacity(sym_est * 12usize);
+        var offsets = Vec<u32>.with_capacity(sym_est + 1usize);
+        var text_heads = HashMap<u64, u32>.with_capacity(sym_est);
+        var next_text = Vec<u32>.with_capacity(sym_est);
         let _ = map.insert(SymId.empty, 0u32);
-        texts.push(String.new());
-        Self { map: map, texts: texts }
+        offsets.push(0u32);
+        offsets.push(0u32);
+        next_text.push(u32.MAX);
+        Self { map: map, blob: blob, offsets: offsets, text_heads: text_heads, next_text: next_text }
+    }
+
+    fn len(*self) -> usize = self.offsets.len() - 1usize;
+
+    fn range_at(*self, idx: usize) -> Tuple<usize, usize> =
+        (self.offsets[idx].*.as(usize), self.offsets[idx + 1usize].*.as(usize));
+
+    fn append_raw(*self, raw: Slice<u8>, hash: u64) -> u32 {
+        let idx = self.len().as(u32);
+        self.blob.extend_from_slice(raw);
+        self.offsets.push(self.blob.len().as(u32));
+        let prev = self.text_heads.insert(hash, idx).unwrap_or(u32.MAX);
+        self.next_text.push(prev);
+        idx
     }
 
     fn intern_sym(*self, sym: SymId, pool: *StringPool) -> !FlresErr u32 {
@@ -848,54 +897,62 @@ impl FlresStringTable {
             return idx;
         }
         let text? = pool.get(sym) else { return error FlresErr.InvalidRecord; }
-        let idx = self.texts.len().as(u32);
-        self.texts.push(String.from_str(text));
+        let raw = str_as_bytes(text);
+        let hash = luna_base.stable_hash64_bytes(raw);
+        let idx = self.append_raw(raw, hash);
         let _ = self.map.insert(sym, idx);
         idx
     }
 
     fn intern_text(*self, text: str) -> u32 {
         return 0u32 while text.is_empty();
-        for i in 1usize..self.texts.len() {
-            return i.as(u32) while self.texts[i].as_str() == text;
+        let raw = str_as_bytes(text);
+        let hash = luna_base.stable_hash64_bytes(raw);
+        var cursor = self.text_heads.get(hash).unwrap_or(u32.MAX);
+        let blob_slice = self.blob.as_slice();
+        while cursor != u32.MAX {
+            let idx = cursor.as(usize);
+            let start = self.offsets[idx].*.as(usize);
+            let end = self.offsets[idx + 1usize].*.as(usize);
+            if end - start == raw.len() {
+                var same = true;
+                for k in 0usize..raw.len() {
+                    if blob_slice[start + k].* != raw[k].* {
+                        same = false;
+                        break;
+                    }
+                }
+                return cursor while same;
+            }
+            cursor = self.next_text[idx].*;
         }
-        let idx = self.texts.len().as(u32);
-        self.texts.push(String.from_str(text));
-        idx
+        self.append_raw(raw, hash)
     }
 }
 
 struct FlresFileTable {
-    ids: Vec<FileId>,
     path_syms: Vec<u32>,
-    by_path_sym: OrderedMap<u32, u32>,
+    by_file: HashMap<u32, u32>,
 }
 
 impl FlresFileTable {
-    fn new() -> Self {
-        Self { ids: Vec<FileId>.new(), path_syms: Vec<u32>.new(), by_path_sym: OrderedMap<u32, u32>.new() }
+    fn with_capacity(cap: usize) -> Self {
+        Self { path_syms: Vec<u32>.with_capacity(cap), by_file: HashMap<u32, u32>.with_capacity(cap) }
     }
 
     fn intern_file(*self, fid: FileId, sources: *SourceMap, strings: *FlresStringTable) -> !FlresErr u32
     where
         requires separated(self, union_view(strings, sources)) and separated(sources, strings),
     {
+        let key = fid.index().as(u32);
+        if self.by_file.get(key) is slot? do {
+            return slot;
+        }
         let name? = sources.name(fid) else { return error FlresErr.InvalidRecord; }
         let path_sym = strings.intern_text(name);
-        if self.by_path_sym.get(path_sym) is first? do {
-            if self.ids[first.as(usize)].* == fid {
-                return first;
-            }
-            for i in 0usize..self.ids.len() {
-                return i.as(u32) while self.ids[i].* == fid;
-            }
-        }
-        let slot = self.ids.len().as(u32);
-        self.ids.push(fid);
+        let slot = self.path_syms.len().as(u32);
         self.path_syms.push(path_sym);
-        if not self.by_path_sym.contains(path_sym) {
-            let _ = self.by_path_sym.insert(path_sym, slot);
-        }
+        let _ = self.by_file.insert(key, slot);
         slot
     }
 }
@@ -1056,9 +1113,18 @@ pub fn encode_flres(
     strings: *StringPool,
     .jobs: u16 = 1u16,
 ) -> !FlresErr Vec<u8> {
-    var strs = FlresStringTable.new();
-    var files = FlresFileTable.new();
-    var body = FlresWriter.new();
+    let tree = base.tree;
+    let sym_est = tree.slots.len() + meta.template_symbols.len() + 64usize;
+    var strs = FlresStringTable.with_capacity(sym_est);
+    var files = FlresFileTable.with_capacity(tree.files.len() + 16usize);
+    let body_est =
+        256usize
+            + tree.items.len() * 20usize
+            + tree.slots.len() * 48usize
+            + tree.modules.len() * 24usize
+            + tree.negative_deps.len() * 13usize
+            + meta.template_symbols.len() * 4usize;
+    var body = FlresWriter.with_capacity(body_est);
 
     -- Scalar metadata
     body.put_u32(base.next_decl_raw.*);
@@ -1109,7 +1175,6 @@ pub fn encode_flres(
     }
 
     -- All 11 ModuleTree collections
-    let tree = base.tree;
     body.put_u32(tree.items.len().as(u32));
     for i in 0usize..tree.items.len() {
         let item = tree.items.get(i).unwrap();
@@ -1258,7 +1323,15 @@ pub fn encode_flres(
 
     -- A sealed index binds both the byte range and digest of the
     -- deferred HIR. Signature readers never need to touch that range.
-    var out = FlresWriter.new();
+    let out_est =
+        128usize
+            + strs.blob.len()
+            + strs.len() * 4usize
+            + files.path_syms.len() * 4usize
+            + body.bytes.len()
+            + meta.template_words.len() * 4usize
+            + 64usize;
+    var out = FlresWriter.with_capacity(out_est);
     out.put_u8(70u8); -- 'F'
     out.put_u8(76u8); -- 'L'
     out.put_u8(82u8); -- 'R'
@@ -1272,10 +1345,11 @@ pub fn encode_flres(
     out.put_slice(ukey.as_slice());
     out.put_slice(merkle.as_slice());
 
-    out.put_u32(strs.texts.len().as(u32));
-    for i in 0usize..strs.texts.len() {
-        let text = strs.texts[i].as_str();
-        let raw = str_as_bytes(text);
+    out.put_u32(strs.len().as(u32));
+    let blob_slice = strs.blob.as_slice();
+    for i in 0usize..strs.len() {
+        let (start, end) = strs.range_at(i);
+        let raw = blob_slice.slice(start, end).unwrap();
         out.put_u32(raw.len().as(u32));
         out.put_slice(raw);
     }
@@ -1592,6 +1666,7 @@ where
 
     let range_count = r.read_u32()!.as(usize);
     tree.ref.item_ranges.reserve(range_count);
+    tree.ref.item_range_index.reserve(range_count);
     for _ in 0usize..range_count {
         let file = remap_file(file_slice, r.read_u32()!)!;
         let items = r.read_extra()!;
@@ -1700,9 +1775,14 @@ where
     for _ in 0usize..tree_file_count {
         tree.ref.files.push(remap_file(file_slice, r.read_u32()!)!);
     }
+    tree.ref.file_to_module.reserve(tree.modules.len());
     for i in 0usize..tree.modules.len() {
-        return error FlresErr.InvalidRecord while tree.modules.get(i).unwrap().files.end_usize()
-            > tree_file_count;
+        let meta = tree.modules.get(i).unwrap();
+        return error FlresErr.InvalidRecord while meta.files.end_usize() > tree_file_count;
+        if not meta.files.is_empty() {
+            let f = tree.files[meta.files.start_usize()].*;
+            deliver_alloc<DefaultAllocator.default>(tree.ref.index_file_module(f, meta.id));
+        }
     }
 
     let prov_count = r.read_u32()!.as(usize);
@@ -2221,4 +2301,43 @@ test flres_codec_seal_covers_chunk_order_and_partial_suffix {
     bytes.set(0usize, 9u8);
     let _ = bytes.pop();
     std.panic.assert(expected != flres_seal(bytes.as_slice(), 2u16));
+}
+
+test flres_flat_string_table_and_o1_file_lookup {
+    var src_map = SourceMap.new();
+    var src_pool = StringPool.new();
+    var strs = FlresStringTable.with_capacity(64usize);
+    var files = FlresFileTable.with_capacity(16usize);
+
+    -- Shared text between SymId and SourceMap path deduplicates to the exact same slot.
+    let shared_sym = src_pool.intern("src/shared.fl").unwrap();
+    let f_shared = src_map.add("src/shared.fl", "");
+    let f_other = src_map.add("src/other.fl", "");
+    let idx_sym = strs.ref.intern_sym(shared_sym, src_pool.ref).unwrap();
+    let idx_text = strs.ref.intern_text("src/shared.fl");
+    std.panic.assert_eq(idx_sym, idx_text);
+    std.panic.assert_eq(strs.ref.intern_text(""), 0u32);
+
+    let fslot0 = files.ref.intern_file(f_shared, src_map.ref, strs.ref).unwrap();
+    let fslot1 = files.ref.intern_file(f_other, src_map.ref, strs.ref).unwrap();
+    for _ in 0usize..200usize {
+        std.panic.assert_eq(files.ref.intern_file(f_shared, src_map.ref, strs.ref).unwrap(), fslot0);
+        std.panic.assert_eq(files.ref.intern_file(f_other, src_map.ref, strs.ref).unwrap(), fslot1);
+    }
+    std.panic.assert_eq(files.path_syms.get(fslot0.as(usize)).unwrap(), idx_sym);
+
+    -- Verify O(1) module_for_file lookup after indexing and fallback when mutated directly.
+    var tree = ModuleTree.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let m0 = tree.ref.add_module(pkg, null, shared_sym, .public)! {
+        _ => std.panic.panic("add_module"),
+    }
+    tree.ref.files.push(f_shared);
+    tree.ref.modules[m0.index()].files.* = ExtraSlice.new(0u32, 1u32).unwrap();
+    -- Unindexed direct mutation still succeeds via fallback.
+    std.panic.assert_eq(tree.ref.module_for_file(f_shared), m0);
+    -- Indexed lookup hits O(1) map.
+    deliver_alloc<DefaultAllocator.default>(tree.ref.index_file_module(f_shared, m0));
+    std.panic.assert_eq(tree.ref.module_for_file(f_shared), m0);
+    std.panic.assert(tree.ref.module_for_file(f_other).is_none());
 }

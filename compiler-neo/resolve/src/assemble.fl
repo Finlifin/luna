@@ -101,6 +101,7 @@ impl Builder {
         return error ResolveErr.TooManyDeclarations while count >= u32.MAX.as(usize);
         self.tree.files.push(file);
         self.tree.modules[module.index()].files.* = ExtraSlice.new(count.as(u32), 1u32).unwrap();
+        deliver_alloc<DefaultAllocator.default>(self.tree.index_file_module(file, module));
     }
 
     fn register(*self, package: Plan) -> !ResolveErr void {
@@ -184,6 +185,7 @@ impl Builder {
         let begin = self.tree.items.len();
         return error ResolveErr.TooManyDeclarations while starts.len() > u32.MAX.as(usize) - begin;
         let range = ExtraSlice.new(begin.as(u32), starts.len().as(u32)).unwrap();
+        self.tree.items.reserve(starts.len());
         var previous: ?TokenId = null;
         for first in starts {
             return error ResolveErr.ParseFailed while previous == first;
@@ -365,7 +367,8 @@ impl Builder {
                 continue while direct;
             }
 
-            let key = ExportSlotKey { module: scope, name: tree.symbol(node).unwrap_or(SymId.empty) }
+            let sym_opt = tree.symbol(node);
+            let key = ExportSlotKey { module: scope, name: sym_opt.unwrap_or(SymId.empty) }
             let result = self.item(tree, scope, node, span)! {
                 .DuplicateName => {
                     self.report_error(duplicate(name_site, self.tree.slots.get(key)))#;
@@ -403,7 +406,7 @@ impl Builder {
                 },
             }
 
-            if tree.symbol(node).is_some() {
+            if sym_opt.is_some() {
                 if self.tree.slots.get_ref(key) is binding? do {
                     if binding.declaration.*.is_none() {
                         binding.declaration.* = name_site;
@@ -618,6 +621,7 @@ fn copy_base(base: *PackageSetBase) -> ModuleTree {
     var out = ModuleTree.new();
     out.items = deliver_alloc<DefaultAllocator.default>(src.items.try_clone());
     out.item_ranges = deliver_alloc<DefaultAllocator.default>(src.item_ranges.try_clone());
+    out.item_range_index.reserve(out.item_ranges.len());
     for i in 0usize..out.item_ranges.len() {
         let rec = out.item_ranges[i].*;
         let _ = out.item_range_index.insert(rec.file.index().as(u32), rec.items);
@@ -625,6 +629,13 @@ fn copy_base(base: *PackageSetBase) -> ModuleTree {
     out.modules = deliver_alloc<DefaultAllocator.default>(src.modules.try_clone());
     out.expansions = deliver_alloc<DefaultAllocator.default>(src.expansions.try_clone());
     out.files = deliver_alloc<DefaultAllocator.default>(src.files.try_clone());
+    out.file_to_module.reserve(out.modules.len());
+    for i in 0usize..out.modules.len() {
+        let meta = out.modules[i].*;
+        continue while meta.files.is_empty();
+        let f = out.files[meta.files.start_usize()].*;
+        let _ = out.file_to_module.insert(f.index().as(u32), meta.id);
+    }
     out.providers = deliver_alloc<DefaultAllocator.default>(src.providers.try_clone());
     out.globs = deliver_alloc<DefaultAllocator.default>(src.globs.try_clone());
     out.glob_heads = deliver_alloc<DefaultAllocator.default>(src.glob_heads.try_clone());
@@ -637,17 +648,17 @@ fn copy_base(base: *PackageSetBase) -> ModuleTree {
 
     for i in 0usize..src.roots.len() {
         let id = src.roots.key_at(i).unwrap();
-        let _ = out.roots.insert(id, src.roots.get(id).unwrap());
+        let _ = out.roots.insert(id, src.roots.value_at(i).unwrap().*);
     }
 
     for i in 0usize..src.implicit_packages.len() {
         let key = src.implicit_packages.key_at(i).unwrap();
-        let _ = out.implicit_packages.insert(key, src.implicit_packages.get(key).unwrap());
+        let _ = out.implicit_packages.insert(key, src.implicit_packages.value_at(i).unwrap().*);
     }
 
     for i in 0usize..src.slots.len() {
         let key = src.slots.key_at(i).unwrap();
-        let _ = out.slots.insert(key, src.slots.get(key).unwrap());
+        let _ = out.slots.insert(key, src.slots.value_at(i).unwrap().*);
     }
     out
 }

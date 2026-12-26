@@ -130,6 +130,19 @@ impl RowChunk<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     ^attrs.compilation.inline_always
+    fn copy_words(*self, start: u32, len: u32, dest: Slice<u32>) -> usize {
+        let n = len.as(usize).min(dest.len());
+        return 0usize while n == 0usize;
+        let s = start.as(usize);
+        let page = self.extra.read(s.wrapping_shr(WORD_SHIFT));
+        let base = builtin.math.bit_and(s, WORD_MASK);
+        for i in 0usize..n {
+            dest[i].* = page[base + i].*;
+        }
+        n
+    }
+
+    ^attrs.compilation.inline_always
     fn matches_entry(*self, offset: usize, tag: RawTermTag, data: u32, words: Slice<u32>) -> bool {
         let e = self.entries[offset].*;
         return false while tag != e.tag or words.len() != e.len.as(usize);
@@ -190,7 +203,6 @@ impl PoolLocal {
 struct LocalSlab where A :- Allocator, quote alloc: lift *A {
     dir_l1: Array<AtomicUsize, DIR_L1_LEN>,
     next_chunk: AtomicU32,
-    allocated_terms: AtomicUsize,
     shared_writer: Mutex<SharedCursor>,
 }
 
@@ -220,7 +232,6 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
         Self {
             dir_l1: Array<AtomicUsize, DIR_L1_LEN>.from_fn(|_i| AtomicUsize.new(0usize)),
             next_chunk: AtomicU32.new(0u32),
-            allocated_terms: AtomicUsize.new(0usize),
             shared_writer: Mutex<SharedCursor>.new(SharedCursor {}),
         }
     }
@@ -294,6 +305,14 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let chunk_id = id.raw_u32().wrapping_shr(CHUNK_SHIFT);
         let chunk = self.chunk_at(chunk_id)?;
         chunk.word_at(r.data, r.len, i)
+    }
+
+    ^attrs.compilation.inline_always
+    fn copy_words_in(*self, id: TermId, r: Info, dest: Slice<u32>) -> usize {
+        return 0usize while r.len == 0u32 or dest.is_empty();
+        let chunk_id = id.raw_u32().wrapping_shr(CHUNK_SHIFT);
+        let chunk? = self.chunk_at(chunk_id) else { return 0usize; }
+        chunk.copy_words(r.data, r.len, dest)
     }
 
     ^attrs.compilation.inline_always
@@ -395,7 +414,6 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 .* = RowEntry { hash: hash, data: d, len: words.len().as(u32), chain: prev, tag: tag }
             cursor_slot.* = offset + 1u32;
             chunk_ptr.published.store(offset + 1u32, .release);
-            let _ = self.allocated_terms.fetch_add(1usize, .release);
             return id;
         }
         error AllocErr.OutOfMemory
@@ -460,7 +478,30 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     fn allocated_chunk_count(*self) -> u32 = self.next_chunk.load(.acquire);
 
-    fn count(*self) -> usize = 64usize + self.allocated_terms.load(.acquire);
+    fn count(*self) -> usize {
+        let limit = self.next_chunk.load(.acquire);
+        return 64usize while limit == 0u32;
+        var total = 64usize;
+        let max_l1 = ((limit.as(usize) + DIR_L2_LEN - 1usize) / DIR_L2_LEN).min(DIR_L1_LEN);
+        for l1 in 0usize..max_l1 {
+            let l2_addr = self.dir_l1[l1].load(.acquire);
+            continue while l2_addr == 0usize;
+            let l2_table = unsafe { builtin.mem.raw_ptr(L2Table<A, alloc>, l2_addr) }
+            for l2 in 0usize..DIR_L2_LEN {
+                let chunk_id = (l1 * DIR_L2_LEN + l2).as(u32);
+                break while chunk_id >= limit;
+                let chunk_addr = l2_table.chunks[l2].load(.acquire);
+                continue while chunk_addr == 0usize;
+                let chunk = unsafe { builtin.mem.raw_ptr(RowChunk<A, alloc>, chunk_addr) }
+                let start = if chunk_id == 0u32 { 64u32 } else { 0u32 }
+                let end = chunk.published.load(.acquire);
+                if end > start {
+                    total += (end - start).as(usize);
+                }
+            }
+        }
+        total
+    }
 }
 
 -- Unified dedup shard: stores both local writable terms and mounted structural

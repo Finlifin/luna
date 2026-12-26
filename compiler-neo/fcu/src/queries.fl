@@ -23,6 +23,7 @@ struct MappedBodySource where A :- Allocator, quote alloc: lift *A {
     mapped: MappedBody,
     pool: *SemanticPool<.A = A, .allocator = alloc>,
     pos: usize = 0usize,
+    env_cache: Vec<?RuntimeEnvId> = Vec<?RuntimeEnvId>.new(),
 }
 
 impl BodyWordSource for MappedBodySource<A, alloc> where A :- Allocator, quote alloc: lift *A {
@@ -42,9 +43,26 @@ impl BodyWordSource for MappedBodySource<A, alloc> where A :- Allocator, quote a
     fn resolve_env(*self, raw: u32) -> !FlimgErr RuntimeEnvId
     where
         outcomes
-            realloc_effect(self.pool.*, self.pool.*.bindings_view(), alloc) and read(self) and io_effect(),
+            realloc_effect(self.pool.*, self.pool.*.bindings_view(), alloc)
+                and modify(self)
+                and kill(self.env_cache.buffer())
+                and io_effect(),
     {
-        self.mapped.*.bind_env(raw, self.pool.*)
+        return RuntimeEnvId.empty while raw == 0u32;
+        let slot = (raw - 1u32).as(usize);
+        if slot < self.env_cache.len() {
+            if self.env_cache.get(slot).unwrap() is cached? do {
+                return cached;
+            }
+        }
+        let id = self.mapped.*.bind_env(raw, self.pool.*)!;
+        if slot < 65_536usize {
+            while self.env_cache.len() <= slot {
+                self.env_cache.push(null);
+            }
+            self.env_cache[slot].* = id;
+        }
+        id
     }
 
     fn resolve_decl(*self, raw: u32) -> !FlimgErr DeclId {
@@ -140,7 +158,10 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
     }
 
     fn index_names(*self, img: *MappedFlimg) -> !FlimgErr MappedNames {
+        let count = (img.decl_end.* - img.decl_base.*).as(usize);
         var result = MappedNames {}
+        result.declarations.rows.reserve(count);
+        result.declarations.heads.reserve(count);
         var raw = img.decl_end.*;
         while raw > img.decl_base.* {
             raw -= 1u32;

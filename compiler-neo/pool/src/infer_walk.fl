@@ -29,12 +29,99 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
         error FreezeErr.CycleDetected
     }
 
+    fn order_small(
+        *self,
+        root: InferTermId,
+        required: bool,
+        exclude: ?MetaId,
+        out_ids: *Array<InferTermId, 16usize>,
+    ) -> ![AllocErr, FreezeErr] ?usize {
+        var seen_ids = Array<InferTermId, 16usize>.from_repeat(root);
+        var seen_state = Array<u8, 16usize>.from_repeat(0u8);
+        var seen_len = 0usize;
+        var stack = Array<Visit, 32usize>.from_repeat(Visit { id: root });
+        var sp = 1usize;
+        var out_len = 0usize;
+
+        while sp > 0usize {
+            sp -= 1usize;
+            let visit = stack[sp].*;
+            let id = visit.id;
+            let t? = self.term(id) else { return error FreezeErr.InvalidReference; }
+
+            var slot = seen_len;
+            for k in 0usize..seen_len {
+                if seen_ids[k].* == id {
+                    slot = k;
+                    break;
+                }
+            }
+
+            if visit.exiting {
+                seen_state[slot].* = 2u8;
+                out_ids[out_len].* = id;
+                out_len += 1usize;
+                continue;
+            }
+
+            if slot < seen_len {
+                let st = seen_state[slot].*;
+                continue while st == 2u8;
+                return error FreezeErr.CycleDetected while st == 1u8;
+            } else {
+                return null while seen_len >= 16usize;
+                seen_ids[seen_len].* = id;
+                seen_state[seen_len].* = 1u8;
+                seen_len += 1usize;
+            }
+
+            return null while sp >= 32usize;
+            stack[sp].* = Visit { id: id, exiting: true }
+            sp += 1usize;
+
+            t match {
+                .frozen(_) => {},
+                .meta(m) => {
+                    return error FreezeErr.CycleDetected while exclude == m;
+                    let mslot? = self.metas.get(m.index()) else { return error FreezeErr.InvalidReference; }
+                    if mslot.solution is next? do {
+                        return null while sp >= 32usize;
+                        stack[sp].* = Visit { id: next }
+                        sp += 1usize;
+                    } else {
+                        return error FreezeErr.UnresolvedMeta(m) while required;
+                    }
+                },
+                .instantiate { args, ... } => {
+                    let argc = args.len_usize();
+                    return null while sp + argc > 32usize;
+                    var j = argc;
+                    while j > 0usize {
+                        j -= 1usize;
+                        let child? = self.arg(args, j) else { return error FreezeErr.InvalidReference; }
+                        stack[sp].* = Visit { id: child }
+                        sp += 1usize;
+                    }
+                },
+            }
+        }
+        out_len
+    }
+
     fn order(
         *self,
         root: InferTermId,
         required: bool,
         exclude: ?MetaId,
     ) -> ![AllocErr, FreezeErr] Vec<InferTermId, .A = A, .allocator = alloc> {
+        var small_ids = Array<InferTermId, 16usize>.from_repeat(root);
+        if (self.order_small(root, required, exclude, small_ids.ref)!) is n? do {
+            var sorted = Vec<InferTermId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+            for i in 0usize..n {
+                sorted.try_push(small_ids[i].*)!;
+            }
+            return sorted;
+        }
         var state = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(self.terms.len())!;
         for _ in 0usize..self.terms.len() {
             state.try_push(0u8)!;
@@ -157,7 +244,18 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
             return error FreezeErr.InvalidReference while not pool.contains(head);
             return false while sort != pool.sort(head);
         }
-        let _ = self.order(term, false, m)!;
+        let raw_term = self.term(term).unwrap();
+        let needs_occurs_check = raw_term match {
+            .frozen(_) => false,
+            .meta(other) => self.solution(other).is_some(),
+            .instantiate { ... } => true,
+        }
+        if needs_occurs_check {
+            var small_ids = Array<InferTermId, 16usize>.from_repeat(term);
+            if (self.order_small(term, false, m, small_ids.ref)!).is_none() {
+                let _ = self.order(term, false, m)!;
+            }
+        }
         self.try_assign(m, term)!;
         true
     }
@@ -167,7 +265,10 @@ impl:walk InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote
     fn check_root(*self, root: InferTermId) -> ![AllocErr, FreezeErr] void {
         let id = self.resolve_shallow(root)!;
         if self.term(id) is .instantiate { ... }? do {
-            let _ = self.order(id, false, null)!;
+            var small_ids = Array<InferTermId, 16usize>.from_repeat(id);
+            if (self.order_small(id, false, null, small_ids.ref)!).is_none() {
+                let _ = self.order(id, false, null)!;
+            }
         }
     }
 

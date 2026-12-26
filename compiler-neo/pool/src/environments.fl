@@ -12,20 +12,58 @@ use term_ids.{RuntimeEnvId, TermId}
 
 impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn has_env(*self, id: RuntimeEnvId) -> bool {
+        return true while id.is_empty();
         let guard = self.env_lock.read();
         self.environments.range(id.raw_u32()).is_some()
     }
 
     pub fn env_len(*self, id: RuntimeEnvId) -> usize {
+        return 0usize while id.is_empty();
         let guard = self.env_lock.read();
         self.environments.range(id.raw_u32()).unwrap().len_usize()
     }
 
     pub fn env_atom(*self, id: RuntimeEnvId, index: usize) -> ?RuntimeAtom {
+        return null while id.is_empty();
         let guard = self.env_lock.read();
         let r? = self.environments.range(id.raw_u32()) else { return null; }
         return null while index >= r.len_usize();
         self.environments.values.get(r.start_usize() + index)
+    }
+
+    fn env_needs_reabstract(*self, sigma: RuntimeEnvId) -> bool {
+        return false while sigma.is_empty();
+        let guard = self.env_lock.read();
+        let r? = self.environments.range(sigma.raw_u32()) else { return false; }
+        let start = r.start_usize();
+        let n = r.len_usize();
+        for i in 0usize..n {
+            let a = self.environments.values.get(start + i).unwrap();
+            return true while a.kind == runtime_env.RuntimeAtomKind.global_singleton;
+            for j in 0usize..i {
+                return true while self.environments.values.get(start + j).unwrap() == a;
+            }
+        }
+        false
+    }
+
+    -- Returns 0 when valid & within scope, 1 when env is missing, 2 when an atom escapes `allowed_scope`.
+    fn check_env_scope(*self, id: RuntimeEnvId, allowed_scope: u32) -> u8 {
+        return 0u8 while id.is_empty();
+        let guard = self.env_lock.read();
+        let r? = self.environments.range(id.raw_u32()) else { return 1u8; }
+        let start = r.start_usize();
+        let n = r.len_usize();
+        for i in 0usize..n {
+            let atom = self.environments.values.get(start + i).unwrap();
+            if
+                atom.kind == runtime_env.RuntimeAtomKind.local_slot
+                    or atom.kind == runtime_env.RuntimeAtomKind.field_proj
+            {
+                return 2u8 while atom.payload_a >= allowed_scope;
+            }
+        }
+        0u8
     }
 
     fn publish_env(*self, atoms: Slice<RuntimeAtom>) -> !AllocErr RuntimeEnvId

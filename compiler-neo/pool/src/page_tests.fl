@@ -210,3 +210,54 @@ test shard_alignment_and_env_read_fast_path {
     std.panic.assert_eq(pool.env_len(env1), 1usize);
     std.panic.assert_eq(pool.env_atom(env1, 0usize), atom);
 }
+
+test pool_fast_paths_and_spill_boundaries {
+    var pool = SemanticPool.new();
+    std.panic.assert(pool.has_env(.empty));
+    std.panic.assert_eq(pool.env_len(.empty), 0usize);
+    std.panic.assert(pool.env_atom(.empty, 0usize).is_none());
+
+    -- Error result stack path (<= 14) and spill path (> 16) both deduplicate deterministically.
+    var small_errs = Vec<TermId>.new();
+    for i in 1u32..=4u32 {
+        small_errs.push(pool.alloc_term(RawTermTag.nominal_nullary, i));
+    }
+    small_errs.push(small_errs.get(1usize).unwrap());
+    let er_small = pool.error_result(TermId.ty_u32, small_errs.as_slice());
+    std.panic.assert_eq(pool.extra_word(er_small, 1usize), 4u32);
+
+    var big_errs = Vec<TermId>.new();
+    for i in 10u32..30u32 {
+        big_errs.push(pool.alloc_term(RawTermTag.nominal_nullary, i));
+    }
+    big_errs.push(big_errs.get(0usize).unwrap());
+    let er_big = pool.error_result(TermId.ty_u32, big_errs.as_slice());
+    std.panic.assert_eq(pool.extra_word(er_big, 1usize), 20u32);
+
+    -- List concat stack path and spill path.
+    let small_parts = [TermId.ty_u8, TermId.ty_u16, TermId.ty_u32];
+    let lc_small = pool.list_concat(TermId.ty_any, small_parts.as_slice());
+    std.panic.assert_eq(pool.extra_word(lc_small, 1usize), 3u32);
+    let lc_big = pool.list_concat(TermId.ty_any, big_errs.as_slice());
+    std.panic.assert_eq(pool.extra_word(lc_big, 1usize), 21u32);
+
+    -- Unchanged shift_bound returns exact TermId without re-interning (both small & >16-word spill).
+    let before = pool.local_term_count();
+    std.panic.assert_eq(pool.try_lift_under_binders(er_small, 1u32).unwrap(), er_small);
+    std.panic.assert_eq(pool.try_lift_under_binders(er_big, 1u32).unwrap(), er_big);
+    std.panic.assert_eq(pool.local_term_count(), before);
+
+    -- InferenceArena freeze: direct .frozen fast path, small chain, and >16-node spill chain.
+    var inf = inference.InferenceArena.new();
+    let f0 = inf.try_intern_term(.frozen(term_ids.TypeRef.pure_core(TermId.ty_u64))).unwrap();
+    std.panic.assert_eq(inf.freeze_to_type_ref(pool.ref, f0, 0u32).unwrap().core, TermId.ty_u64);
+
+    var chain = f0;
+    for _ in 0usize..20usize {
+        let m = inf.fresh_meta(.ty, luna_base.ItemRelSpan.SYNTHETIC);
+        let mt = inf.try_intern_term(.meta(m)).unwrap();
+        inf.try_assign(m, chain).unwrap();
+        chain = mt;
+    }
+    std.panic.assert_eq(inf.freeze_to_type_ref(pool.ref, chain, 0u32).unwrap().core, TermId.ty_u64);
+}

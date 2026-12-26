@@ -154,8 +154,19 @@ impl Swiss {
 
 fn matches_name(view: ReadView, name: str) -> bool {
     let bytes = str_as_bytes(name);
-    return false while view.len() != bytes.len();
-    for i in 0usize..view.len() {
+    let n = bytes.len();
+    return false while view.len() != n;
+    if n <= 64usize {
+        var buf = Array<u8, 64usize>.from_repeat(0u8);
+        let all = buf.as_slice();
+        let dst = all.slice(0usize, n).unwrap();
+        return false while not view.copy_to(0usize, dst);
+        for i in 0usize..n {
+            return false while dst[i].* != bytes[i].*;
+        }
+        return true;
+    }
+    for i in 0usize..n {
         return false while view.get(i) != bytes[i].*;
     }
     true
@@ -191,11 +202,14 @@ impl:swiss_access MappedFlimg {
             or base + last_off.as(u64) != desc.byte_len;
 
         var raw = Vec<u8>.with_capacity(byte_len);
-        for _ in 0usize..byte_len {
-            raw.push(0u8);
+        -- Copy the verified string_pool section directly into reserved storage
+        -- without a byte-by-byte zero-fill loop.
+        let dst = unsafe { Slice<u8>.from_raw_parts(raw.as_addr(), byte_len) }
+        return error FlimgErr.SectionOutOfBounds while not pool_view.copy_to(0usize, dst);
+        unsafe {
+            raw.set_len(byte_len);
         }
         let raw_slice = raw.as_slice();
-        return error FlimgErr.SectionOutOfBounds while not pool_view.copy_to(0usize, raw_slice);
 
         var symbols = Vec<SymId>.with_capacity(count.as(usize));
         let base_usize = base.as(usize);

@@ -183,3 +183,70 @@ test parallel_multichunk_flimg_integrity_and_nofsync_publish {
     }
     std.fs.remove_file(path.as_str()).unwrap();
 }
+
+test compact_export_swiss_and_cached_decl_tail_offsets {
+    let path = std.fmt.format("/tmp/luna-compact-export-{}.flimg", std.process.id());
+    let key = do {
+        var fc = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        var target = luna_base.DeclId.new(0u32).unwrap();
+        for i in 0usize..200usize {
+            let name_str = std.fmt.format("decl_{}", i);
+            let sym = fc.ref.strings.intern(name_str.as_str()).unwrap();
+            let id = fc.ref.decls.add(.name = sym, .exported = i < 5usize);
+            if i == 0usize {
+                target = id;
+            }
+        }
+        let words = [10u32, 20u32];
+        let bound = [30u32];
+        let fwd = [luna_pool.TermId.ty_u32];
+        let ev = [0u32, target.raw_u32(), target.raw_u32()];
+        std
+            .panic
+            .assert(
+                fc
+                    .ref
+                    .decls
+                    .set_contract(
+                        target,
+                        words.as_slice(),
+                        .forwarding = fwd.as_slice(),
+                        .direct_view = luna_pool.TermId.ty_i64,
+                        .trait_bound = bound.as_slice(),
+                        .effect_views = ev.as_slice(),
+                    ),
+            );
+        -- Body with multiple expressions sharing the same runtime env to exercise env_cache.
+        let atoms = [luna_pool.RuntimeAtom.local_slot(3u32)];
+        let env = fc.ref.pool.intern_env(atoms.as_slice());
+        let open_ty = luna_pool.TypeRef.with_env(luna_pool.TermId.ty_u32, env);
+        var bb = luna_body_ir.BodyIrBuilder.new(target);
+        var last = bb.push_expr(luna_body_ir.RawOp.lit_i64, 1u64, open_ty);
+        for k in 2u64..=10u64 {
+            last = bb.push_expr(luna_body_ir.RawOp.lit_i64, k, open_ty);
+        }
+        std.panic.assert(fc.ref.decls.set_body(target, bb.finish(last).unwrap(), .transparent = true));
+        fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str(), .durability_fsync = false).unwrap()
+    }
+    var consumer = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    consumer.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let img = consumer.image(128u32).unwrap();
+    -- Export Swiss table is sized to the 5 exported decls (cap = 16), not all 200 decls.
+    std.panic.assert_eq(img.word(.export_swiss_table, 0usize).unwrap(), 16u32);
+    std.panic.assert_eq(img.lookup_export(0u32, "decl_0").unwrap().unwrap().raw_u32(), 0u32);
+    std.panic.assert_eq(img.lookup_export(0u32, "decl_4").unwrap().unwrap().raw_u32(), 4u32);
+    std.panic.assert(img.lookup_export(0u32, "decl_5").unwrap().is_none());
+
+    let d0 = luna_base.DeclId.new(0u32).unwrap();
+    std.panic.assert_eq(consumer.contract_words(d0).unwrap().unwrap().get(1usize), 20u32);
+    std.panic.assert_eq(consumer.contract_words(d0, .trait_bound = true).unwrap().unwrap().get(0usize), 30u32);
+    std.panic.assert_eq(consumer.effect_views(d0).unwrap().unwrap().len(), 3usize);
+    std.panic.assert_eq(consumer.forwarded_views(d0).unwrap().unwrap().get(0usize), luna_pool.TermId.ty_u32);
+    std.panic.assert_eq(consumer.direct_view(d0).unwrap().unwrap(), luna_pool.TermId.ty_i64);
+
+    let loaded = consumer.body_or_load(d0).unwrap().unwrap();
+    std.panic.assert_eq(loaded.expr_count(), 10usize);
+    let root_env = loaded.ty_of(loaded.root().unwrap()).unwrap().env;
+    std.panic.assert_eq(consumer.ref.pool.env_atom(root_env, 0usize).unwrap().payload_a, 3u32);
+    std.fs.remove_file(path.as_str()).unwrap();
+}

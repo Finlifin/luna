@@ -147,7 +147,13 @@ fn append_layout(out: *Section, layout: ?TypeLayout) {
 }
 
 fn exports(table: *DeclColumns, strings: *StringPool, plan: *TermPlan) -> !FlimgErr Section {
-    var swiss = Swiss.new(table.len())!;
+    var exported_count = 0usize;
+    for i in 0usize..table.len() {
+        if table.meta.get(i).unwrap().exported {
+            exported_count += 1usize;
+        }
+    }
+    var swiss = Swiss.new(exported_count)!;
     for i in 0usize..table.len() {
         let row = table.meta.get(i).unwrap();
         continue while not row.exported;
@@ -536,7 +542,19 @@ fn cold_meta(table: *DeclColumns, pkg: u32, input: TermPlan) -> !FlimgErr Tuple<
     (plan, out)
 }
 
+^attrs.compilation.inline_always
 fn col(v: ReadView, i: usize) -> u32 = uint(v, 4usize * i, 4usize).as(u32);
+
+struct DeclTailOffsets {
+    end: u64,
+    cols: Array<usize, 5usize>,
+    totals: Array<u32, 5usize>,
+    direct_start: usize,
+    members_base: usize,
+    member_count: u32,
+}
+
+derive Clone, Copy for DeclTailOffsets;
 
 fn span(v: ReadView, i: usize, n: u32) -> !FlimgErr ExtraSlice {
     let r? = ExtraSlice.new(col(v, i), col(v, i + 1usize)) else { return error FlimgErr.InvalidRecord; }
@@ -588,16 +606,22 @@ impl:decl_access MappedFlimg {
         -- All tail counts are determined by the same nonzero end
         -- within this image. A row with a different end must validate it.
         return v while self.checked_decl_tail.load(.acquire) == end;
+        var cols = Array<usize, 5usize>.from_repeat(0usize);
+        var totals = Array<u32, 5usize>.from_repeat(0u32);
         var fwd_end = end;
         for i in 0usize..4usize {
             let words = self.word(.decl_table, fwd_end.as(usize))!;
             return error FlimgErr.InvalidRecord while i % 2usize != 0usize and words % 3u32 != 0u32;
+            cols[i].* = (fwd_end + 4u64).as(usize);
+            totals[i].* = words;
             fwd_end += 4u64 + d.entry_count * 8u64 + 4u64 * words.as(u64);
             return error FlimgErr.InvalidRecord while fwd_end > d.byte_len;
         }
         let fwd_min = fwd_end + 4u64 + d.entry_count * 8u64;
         return error FlimgErr.InvalidRecord while fwd_min > d.byte_len;
         let fwd_count = self.word(.decl_table, fwd_end.as(usize))!;
+        cols[4usize].* = (fwd_end + 4u64).as(usize);
+        totals[4usize].* = fwd_count;
         let direct_start = fwd_min + 4u64 * fwd_count.as(u64);
         let members_end = direct_start + 4u64 * d.entry_count;
         let members_min = members_end + 4u64 + d.entry_count * 8u64;
@@ -605,6 +629,20 @@ impl:decl_access MappedFlimg {
         let member_count = self.word(.decl_table, members_end.as(usize))!;
         return error FlimgErr.InvalidRecord while member_count % 2u32 != 0u32
             or members_min + 4u64 * member_count.as(u64) != d.byte_len;
+        self
+            .decl_tail_offsets
+            .set(
+                DeclTailOffsets {
+                    end: end,
+                    cols: cols,
+                    totals: totals,
+                    direct_start: direct_start.as(usize),
+                    members_base: (members_end + 4u64).as(usize),
+                    member_count: member_count,
+                },
+            )! {
+            _ => {},
+        }
         self.checked_decl_tail.store(end, .release);
         v
     }
@@ -617,25 +655,28 @@ impl:decl_access MappedFlimg {
 
     -- Indexed arrays in wire order: public words and projections,
     -- applied words and projections, then forwarding recipes.
-    fn contract_column(*self, v: ReadView, skip: usize) -> !FlimgErr usize {
+    fn contract_column_info(*self, v: ReadView, skip: usize) -> !FlimgErr Tuple<usize, u32> {
+        if self.decl_tail_offsets.get_copy() is cached? do {
+            return (cached.cols[skip].*, cached.totals[skip].*);
+        }
         let count = self.section(.decl_table).entry_count.as(usize);
         var at = count * STRIDE + col(v, 18usize).as(usize) * 4usize + col(v, 19usize).as(usize) * 8usize;
         for _ in 0usize..skip {
             at += 4usize + 8usize * count + self.word(.decl_table, at)!.as(usize) * 4usize;
         }
-        at + 4usize
+        let total = self.word(.decl_table, at)!;
+        (at + 4usize, total)
     }
 
     pub fn contract_words(*self, index: u32, .trait_bound: bool = false) -> !FlimgErr ?Vec<u32> {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let base = self.contract_column(v, if trait_bound { 2usize } else { 0usize })!;
+        let (base, total) = self.contract_column_info(v, if trait_bound { 2usize } else { 0usize })!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
         return null while start == u32.MAX and len == 0u32;
         let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
-        let total = self.word(.decl_table, base - 4usize)!;
         return error FlimgErr.InvalidRecord while range.end_usize() > total.as(usize);
         let data =
             self
@@ -644,7 +685,7 @@ impl:decl_access MappedFlimg {
                     base + 8usize * count + range.start_usize() * 4usize,
                     range.len_usize() * 4usize,
                 )!;
-        var result = Vec<u32>.new();
+        var result = Vec<u32>.with_capacity(range.len_usize());
         for i in 0usize..range.len_usize() {
             result.push(col(data, i));
         }
@@ -652,10 +693,12 @@ impl:decl_access MappedFlimg {
     }
 
     fn direct_view_base(*self, v: ReadView) -> !FlimgErr usize {
-        let base = self.contract_column(v, 4usize)!;
+        if self.decl_tail_offsets.get_copy() is cached? do {
+            return cached.direct_start;
+        }
+        let (base, words) = self.contract_column_info(v, 4usize)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let words = self.word(.decl_table, base - 4usize)!.as(usize);
-        base + 8usize * count + 4usize * words
+        base + 8usize * count + 4usize * words.as(usize)
     }
 
     pub fn effect_views(
@@ -666,14 +709,13 @@ impl:decl_access MappedFlimg {
     ) -> !FlimgErr ?Vec<u32> where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let base = self.contract_column(v, if trait_bound { 3usize } else { 1usize })!;
+        let (base, total) = self.contract_column_info(v, if trait_bound { 3usize } else { 1usize })!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
         return null while start == u32.MAX and len == 0u32;
         return error FlimgErr.InvalidRecord while len % 3u32 != 0u32;
         let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
-        let total = self.word(.decl_table, base - 4usize)!;
         return error FlimgErr.InvalidRecord while range.end_usize() > total.as(usize);
         let data =
             self
@@ -682,7 +724,7 @@ impl:decl_access MappedFlimg {
                     base + 8usize * count + range.start_usize() * 4usize,
                     range.len_usize() * 4usize,
                 )!;
-        var result = Vec<u32>.new();
+        var result = Vec<u32>.with_capacity(range.len_usize());
         let triples = range.len_usize() / 3usize;
         for k in 0usize..triples {
             let off = 3usize * k;
@@ -709,13 +751,13 @@ impl:decl_access MappedFlimg {
     ) -> !FlimgErr ?Vec<TermId> where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let base = self.contract_column(v, 4usize)!;
+        let (base, _) = self.contract_column_info(v, 4usize)!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
         return null while start == u32.MAX and len == 0u32;
         return error FlimgErr.InvalidRecord while start == u32.MAX;
-        var result = Vec<TermId>.new();
+        var result = Vec<TermId>.with_capacity(len.as(usize));
         return result while len == 0u32;
         let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
         let data =
@@ -750,12 +792,15 @@ impl:decl_access MappedFlimg {
     ) -> !FlimgErr Vec<u32> where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let base = self.direct_view_base(v)! + 4usize * count + 4usize;
+        let base = if self.decl_tail_offsets.get_copy() is cached? do {
+            cached.members_base
+        } else {
+            self.direct_view_base(v)! + 4usize * count + 4usize
+        }
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
-        var result = Vec<u32>.new();
-        return result while start == u32.MAX and len == 0u32;
+        return Vec<u32>.new() while start == u32.MAX and len == 0u32;
         return error FlimgErr.InvalidRecord while len % 2u32 != 0u32;
         let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
         let data =
@@ -765,6 +810,7 @@ impl:decl_access MappedFlimg {
                     base + 8usize * count + range.start_usize() * 4usize,
                     range.len_usize() * 4usize,
                 )!;
+        var result = Vec<u32>.with_capacity(range.len_usize());
         let pairs = range.len_usize() / 2usize;
         for k in 0usize..pairs {
             let off = 2usize * k;
@@ -976,12 +1022,14 @@ impl:decl_access MappedFlimg {
     }
 
     pub fn layout_offset(*self, index: u32, i: usize) -> !FlimgErr u64 {
-        let l? = self.layout(index)! else { return error FlimgErr.InvalidHandle; }
-        return error FlimgErr.InvalidHandle while i >= l.fields.len_usize();
         let v = self.decl_view(index)!;
+        let alignment = col(v, 10usize);
+        return error FlimgErr.InvalidHandle while alignment == 0u32;
+        let fields = span(v, 14usize, col(v, 19usize))!;
+        return error FlimgErr.InvalidHandle while i >= fields.len_usize();
         let start =
             self.section(.decl_table).entry_count.as(usize) * STRIDE + col(v, 18usize).as(usize) * 4usize;
-        let data = self.view(.decl_table, start + (l.fields.start_usize() + i) * 8usize, 8usize)!;
+        let data = self.view(.decl_table, start + (fields.start_usize() + i) * 8usize, 8usize)!;
         uint(data, 0usize, 8usize)
     }
 }

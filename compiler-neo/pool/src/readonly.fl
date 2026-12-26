@@ -129,7 +129,7 @@ impl ReadonlyLane {
 
         return error PoolErr.InvalidMapping while decl_imports.len() > 0x8000_0000usize
             or symbol_remap.len() > u32.MAX.as(usize);
-        var import_slots = HashMap<u32, u32>.new();
+        var import_slots = HashMap<u32, u32>.with_capacity(decl_imports.len());
 
         for i in 0usize..decl_imports.len() {
             let live = decl_imports.get(i).unwrap().raw_u32();
@@ -138,7 +138,7 @@ impl ReadonlyLane {
                 .is_some();
         }
 
-        var symbol_slots = HashMap<u32, u32>.new();
+        var symbol_slots = HashMap<u32, u32>.with_capacity(symbol_remap.len());
         for i in 0usize..symbol_remap.len() {
             let sym = symbol_remap.get(i).unwrap();
             return error PoolErr.InvalidMapping while sym.is_empty_sym() != (i == 0usize);
@@ -147,13 +147,15 @@ impl ReadonlyLane {
                 .is_some();
         }
 
-        var valid_rows = Vec<AtomicU64>.new();
-        var valid_slots = Vec<AtomicU64>.new();
+        let slot_words = if deferred { (cap + 63usize) / 64usize } else { 0usize }
+        let row_words = if deferred { (count + 63usize) / 64usize } else { 0usize }
+        var valid_rows = Vec<AtomicU64>.with_capacity(row_words);
+        var valid_slots = Vec<AtomicU64>.with_capacity(slot_words);
         if deferred {
-            for _ in 0usize..(cap + 63usize) / 64usize {
+            for _ in 0usize..slot_words {
                 valid_slots.push(AtomicU64.new(0u64));
             }
-            for _ in 0usize..(count + 63usize) / 64usize {
+            for _ in 0usize..row_words {
                 valid_rows.push(AtomicU64.new(0u64));
             }
         }
@@ -421,6 +423,19 @@ impl ReadonlyLane {
         return null while i >= row.len.as(usize);
         let raw = self.ready_word(self.extra.* + 4usize * (row.data.as(usize) + i));
         self.relocate_word(raw, kind)
+    }
+
+    fn copy_relocated_words(*self, row: Info, dest: Slice<u32>) -> usize {
+        let n = row.len.as(usize).min(dest.len());
+        return 0usize while n == 0usize;
+        var roles = Roles { tag: row.tag }
+        let base = self.extra.* + 4usize * row.data.as(usize);
+        for i in 0usize..n {
+            let raw = self.ready_word(base + 4usize * i);
+            let kind = roles.step(i, raw);
+            dest[i].* = if kind == .scalar { raw } else { self.relocate_word(raw, kind) }
+        }
+        n
     }
 
     fn relocate_word(*self, w: u32, kind: Word) -> u32 {

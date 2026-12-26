@@ -309,8 +309,8 @@ impl:verified_products DenseDeclTable {
 
     pub fn forwarded_views(*self, id: DeclId) -> ?Vec<TermId> {
         let row = self.published.get(id)?;
-        let box? = row.contract else { return null; }
-        let src? = box.as_ptr().forwarding else { return null; }
+        let c = row.contract_ptr()?;
+        let src? = c.forwarding else { return null; }
         var result = Vec<TermId>.with_capacity(src.len());
         result.extend_from_slice(src.as_slice());
         result
@@ -318,8 +318,8 @@ impl:verified_products DenseDeclTable {
 
     pub fn direct_view(*self, id: DeclId) -> ?TermId {
         let row = self.published.get(id)?;
-        let box? = row.contract else { return null; }
-        box.as_ptr().direct_view.*
+        let c = row.contract_ptr()?;
+        c.direct_view.*
     }
 
     pub fn set_proven_exit(*self, id: DeclId, words: Slice<u32>) -> bool
@@ -344,8 +344,8 @@ impl:verified_products DenseDeclTable {
 
     pub fn proven_exit(*self, id: DeclId) -> ?Vec<u32> {
         let row = self.published.get(id)?;
-        let box? = row.contract else { return null; }
-        let src? = box.as_ptr().proven_exit else { return null; }
+        let c = row.contract_ptr()?;
+        let src? = c.proven_exit else { return null; }
         var result = Vec<u32>.with_capacity(src.len());
         result.extend_from_slice(src.as_slice());
         result
@@ -355,8 +355,8 @@ impl:verified_products DenseDeclTable {
     -- refinement retain the portable union of all possible effects.
     pub fn conditional_effects(*self, id: DeclId) -> ?Vec<u32> {
         let row = self.published.get(id)?;
-        let box? = row.contract else { return null; }
-        let src? = box.as_ptr().conditions else { return null; }
+        let c = row.contract_ptr()?;
+        let src? = c.conditions else { return null; }
         var result = Vec<u32>.with_capacity(src.len());
         result.extend_from_slice(src.as_slice());
         result
@@ -364,8 +364,8 @@ impl:verified_products DenseDeclTable {
 
     pub fn effect_views(*self, id: DeclId, .trait_bound: bool = false) -> ?Vec<u32> {
         let row = self.published.get(id)?;
-        let box? = row.contract else { return null; }
-        let src? = if trait_bound { box.as_ptr().trait_bound_views } else { box.as_ptr().effect_views } else {
+        let c = row.contract_ptr()?;
+        let src? = if trait_bound { c.trait_bound_views } else { c.effect_views } else {
             return null;
         }
         var result = Vec<u32>.with_capacity(src.len());
@@ -375,12 +375,12 @@ impl:verified_products DenseDeclTable {
 
     pub fn contract_words(*self, id: DeclId, .trait_bound: bool = false) -> ?Vec<u32> {
         let row = self.published.get(id)?;
-        let box? = row.contract else { return null; }
+        let c = row.contract_ptr()?;
         let src = if trait_bound {
-            let bound? = box.as_ptr().trait_bound else { return null; }
+            let bound? = c.trait_bound else { return null; }
             bound
         } else {
-            box.as_ptr().words
+            c.words
         }
         var result = Vec<u32>.with_capacity(src.len());
         result.extend_from_slice(src.as_slice());

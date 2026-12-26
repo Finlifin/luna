@@ -1,4 +1,4 @@
-use encoding.{Word, data_is_term}
+use encoding.{Roles, Word, data_is_term}
 use luna_base.{DeclId, ExtraSlice}
 use pool.SemanticPool;
 use runtime_env.{OpenInstanceKey, RuntimeAtom, RuntimeAtomKind}
@@ -61,8 +61,9 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         .path: bool = false,
     ) -> !AllocErr TermId {
         let id = ty.core;
-        let tag = pool.tag_of(id);
-        let data = pool.data_of(id);
+        let row = pool.lookup(id).unwrap();
+        let tag = row.tag;
+        let data = row.data;
 
         if tag == RawTermTag.hole and data / 65_536u32 == 2u32 {
             let a? = pool.env_atom(ty.env, data'bitvec[0..16].as(usize)) else { return id; }
@@ -108,7 +109,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
             return pool.try_alloc_term(tag, inner.raw_u32(), .local = self.local.*);
         }
-        let n = pool.extra_slice(id).len_usize();
+        let n = row.len.as(usize);
         return id while n == 0usize;
 
         let inner_depth = if tag == RawTermTag.function and not open_function {
@@ -117,25 +118,42 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             depth
         }
 
-        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-        var cursor = pool.payload(id);
+        var inline_words = Array<u32, 16usize>.from_repeat(0u32);
+        let inline_all = inline_words.as_slice();
+        var spill = Vec<u32, .A = A, .allocator = alloc>.new();
+        let buf: Slice<u32> = if n <= 16usize {
+            let dst = inline_all.slice(0usize, n).unwrap();
+            let _ = pool.copy_extra_words(id, row, dst);
+            dst
+        } else {
+            spill.try_reserve(n)!;
+            for _ in 0usize..n {
+                spill.try_push(0u32)!;
+            }
+            let dst = spill.as_slice();
+            let _ = pool.copy_extra_words(id, row, dst);
+            dst
+        }
+        let is_reach_refinement =
+            tag == RawTermTag.refinement and n > 2usize and buf[1usize].* == TermId.ty_reachability.raw_u32();
+        var roles = Roles.new(tag);
         var changed = false;
 
         for i in 0usize..n {
-            let (kind, raw) = pool.next_word(cursor.ref).unwrap();
-            var w = raw;
-
+            let raw = buf[i].*;
+            let kind = roles.step(i, raw);
             if kind == .term {
                 let sub = TypeRef.with_env(TermId.from_raw(raw).unwrap(), ty.env);
-                let nested_path = path or reach_path(pool, id, i);
-                w =
+                let nested_path = path or (is_reach_refinement and i == 2usize);
+                let w =
                     self
                         .run(pool, sub, args, inner_depth, .receiver = receiver, .path = nested_path)!
                         .raw_u32();
+                if w != raw {
+                    buf[i].* = w;
+                    changed = true;
+                }
             }
-
-            changed = changed or w != raw;
-            words.try_push(w)!;
         }
 
         -- The empty context is the identity of environment qualification.
@@ -143,44 +161,70 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         if
             tag == RawTermTag.contextual_closure
                 and n == 2usize
-                and words.get(0usize) == TermId.val_empty_closure_ctx.raw_u32()
+                and buf[0usize].* == TermId.val_empty_closure_ctx.raw_u32()
         {
-            return TermId.from_raw(words.get(1usize).unwrap()).unwrap();
+            return TermId.from_raw(buf[1usize].*).unwrap();
         }
 
         return id while not changed;
 
         -- Substitution can change label order, merge two labels or
         -- introduce an inner error row as the success type.
-        if tag == RawTermTag.error_qualified and words.len() >= 2usize {
-            let result = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
-            var errors = Vec<TermId, .A = A, .allocator = alloc>.new();
-            for i in 2usize..words.len() {
-                errors.try_push(TermId.from_raw(words.get(i).unwrap()).unwrap())!;
+        if tag == RawTermTag.error_qualified and n >= 2usize {
+            let result = TermId.from_raw(buf[0usize].*).unwrap();
+            let err_n = n - 2usize;
+            if err_n <= 16usize {
+                var errs = Array<TermId, 16usize>.from_repeat(TermId.ty_void);
+                for i in 0usize..err_n {
+                    errs[i].* = TermId.from_raw(buf[i + 2usize].*).unwrap();
+                }
+                return pool
+                    .try_error_result(
+                        result,
+                        errs.as_slice().slice(0usize, err_n).unwrap(),
+                        .local = self.local.*,
+                    );
+            }
+            var errors = Vec<TermId, .A = A, .allocator = alloc>.try_with_capacity(err_n)!;
+            for i in 2usize..n {
+                errors.try_push(TermId.from_raw(buf[i].*).unwrap())!;
             }
             return pool.try_error_result(result, errors.as_slice(), .local = self.local.*);
         }
-        if tag == RawTermTag.deferred_error_result and words.len() == 2usize {
-            let err_term = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
+        if tag == RawTermTag.deferred_error_result and n == 2usize {
+            let err_term = TermId.from_raw(buf[0usize].*).unwrap();
             let err_tag = pool.tag_of(err_term);
             if
                 err_tag == RawTermTag.val_list_concat
                     or (err_tag == RawTermTag.val_nominal and pool.extra_word(err_term, 1usize) == u32.MAX)
             {
-                let result = TermId.from_raw(words.get(1usize).unwrap()).unwrap();
+                let result = TermId.from_raw(buf[1usize].*).unwrap();
                 let single = [err_term];
                 return pool.try_error_result(result, single.as_slice(), .local = self.local.*);
             }
         }
-        if tag == RawTermTag.val_list_concat and words.len() >= 2usize {
-            let list_ty = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
-            var parts = Vec<TermId, .A = A, .allocator = alloc>.new();
-            for i in 2usize..words.len() {
-                parts.try_push(TermId.from_raw(words.get(i).unwrap()).unwrap())!;
+        if tag == RawTermTag.val_list_concat and n >= 2usize {
+            let list_ty = TermId.from_raw(buf[0usize].*).unwrap();
+            let part_n = n - 2usize;
+            if part_n <= 16usize {
+                var parts = Array<TermId, 16usize>.from_repeat(TermId.ty_void);
+                for i in 0usize..part_n {
+                    parts[i].* = TermId.from_raw(buf[i + 2usize].*).unwrap();
+                }
+                return pool
+                    .try_list_concat(
+                        list_ty,
+                        parts.as_slice().slice(0usize, part_n).unwrap(),
+                        .local = self.local.*,
+                    );
+            }
+            var parts = Vec<TermId, .A = A, .allocator = alloc>.try_with_capacity(part_n)!;
+            for i in 2usize..n {
+                parts.try_push(TermId.from_raw(buf[i].*).unwrap())!;
             }
             return pool.try_list_concat(list_ty, parts.as_slice(), .local = self.local.*);
         }
-        pool.try_intern(tag, 0u32, words.as_slice(), .local = self.local.*)
+        pool.try_intern(tag, 0u32, buf, .local = self.local.*)
     }
 }
 
@@ -255,7 +299,8 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         .local: ?*PoolLocal = null,
     ) -> !AllocErr TermId {
         return id while amount == 0u32;
-        let tag = self.tag_of(id);
+        let row = self.lookup(id).unwrap();
+        let tag = row.tag;
         if (tag matches .bound or .bound_large) {
             let (level, index, sort) = self.bound_parts(id);
             return id while level < depth or (path and sort == 2u32);
@@ -266,38 +311,61 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             let inner =
                 self
                     .shift_bound(
-                        TermId.from_raw(self.data_of(id)).unwrap(),
+                        TermId.from_raw(row.data).unwrap(),
                         amount,
                         depth,
                         .path = path,
                         .local = local,
                     )!;
+            return id while inner.raw_u32() == row.data;
             return self.try_alloc_term(tag, inner.raw_u32(), .local = local);
         }
-        let n = self.extra_slice(id).len_usize();
+        let n = row.len.as(usize);
         return id while n == 0usize;
         let inner_depth = if tag == RawTermTag.function { depth + 1u32 } else { depth }
-        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-        var cursor = self.payload(id);
+        var inline_words = Array<u32, 16usize>.from_repeat(0u32);
+        let inline_all = inline_words.as_slice();
+        var spill = Vec<u32, .A = A, .allocator = alloc>.new();
+        let buf: Slice<u32> = if n <= 16usize {
+            let dst = inline_all.slice(0usize, n).unwrap();
+            let _ = self.copy_extra_words(id, row, dst);
+            dst
+        } else {
+            spill.try_reserve(n)!;
+            for _ in 0usize..n {
+                spill.try_push(0u32)!;
+            }
+            let dst = spill.as_slice();
+            let _ = self.copy_extra_words(id, row, dst);
+            dst
+        }
+        let is_reach_refinement =
+            tag == RawTermTag.refinement and n > 2usize and buf[1usize].* == TermId.ty_reachability.raw_u32();
+        var roles = Roles.new(tag);
+        var changed = false;
         for i in 0usize..n {
-            let (kind, raw) = self.next_word(cursor.ref).unwrap();
-            var word = raw;
+            let raw = buf[i].*;
+            let kind = roles.step(i, raw);
             if kind == .term {
-                let nested_path = path or reach_path(self, id, i);
-                word =
+                let nested_path = path or (is_reach_refinement and i == 2usize);
+                let word =
                     self
                         .shift_bound(
-                            TermId.from_raw(word).unwrap(),
+                            TermId.from_raw(raw).unwrap(),
                             amount,
                             inner_depth,
                             .path = nested_path,
                             .local = local,
                         )!
                         .raw_u32();
+                if word != raw {
+                    buf[i].* = word;
+                    changed = true;
+                }
             }
-            words.try_push(word)!;
         }
-        self.try_intern(tag, 0u32, words.as_slice(), .local = local)
+        return id while not changed;
+        self.try_intern(tag, 0u32, buf, .local = local)
     }
 
     -- Import a type into a binder that already owns runtime slots. The
@@ -369,16 +437,8 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
 
         -- Preserve the core on ordinary renamings. Re-abstract only when
         -- substitution discharges a global or merges two alias classes.
-        for i in 0usize..self.env_len(sigma) {
-            let a = self.env_atom(sigma, i).unwrap();
-            var duplicate = false;
-            for j in 0usize..i {
-                duplicate = duplicate or self.env_atom(sigma, j) == a;
-            }
-            if a.kind == RuntimeAtomKind.global_singleton or duplicate {
-                let empty = Vec<TypeRef, .A = A, .allocator = alloc>.new();
-                return self.try_instantiate(sub, empty.as_slice(), .local = local);
-            }
+        if self.env_needs_reabstract(sigma) {
+            return self.try_instantiate(sub, Slice<TypeRef>.empty(), .local = local);
         }
         sub
     }

@@ -99,8 +99,9 @@ impl MappedBytes {
         let n = len - first;
         let chunks = n / chunk_size + (n % chunk_size != 0usize).select(1usize, 0usize);
         return error PoolErr.InvalidMapping while chunks > (first - table_offset) / 16usize;
-        var checked = Vec<AtomicU64>.new();
-        for _ in 0usize..(chunks + 63usize) / 64usize {
+        let words = (chunks + 63usize) / 64usize;
+        var checked = Vec<AtomicU64>.with_capacity(words);
+        for _ in 0usize..words {
             checked.push(AtomicU64.new(0u64));
         }
         var reduced = chunk_size;

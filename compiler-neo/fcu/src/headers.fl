@@ -10,7 +10,7 @@ use decl_columns.DeclColumns;
 use decl_table.{DeclMeta, DeclSource}
 use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_pool.{TermId, TypeId, TypeLayout}
-use std.mem.Box;
+use std.mem.{Arc, Box}
 use std.prelude.*;
 use std.sync.{AtomicU32, AtomicUsize}
 use verify_summary.FnVerificationSummary;
@@ -100,9 +100,17 @@ struct Row {
     layout: ?TypeLayout,
     summary: ?FnVerificationSummary,
     contract_raw: ?decl_columns.Contract,
-    contract: ?Box<PublishedContract>,
+    contract: ?Arc<PublishedContract>,
     fields: Vec<Tuple<SymId, TermId>>,
     associated: Vec<DeclId>,
+}
+
+impl Row {
+    ^attrs.compilation.inline_always
+    fn contract_ptr(*self) -> &self ?*PublishedContract {
+        let arc? = self.contract else { return null; }
+        unsafe { arc.as_ptr() }
+    }
 }
 
 struct Headers {
@@ -192,6 +200,7 @@ impl Headers {
         let layout = cols.layouts.get(i).unwrap();
         let summary = cols.summaries.get(i).unwrap();
         let contract_raw = cols.contracts.get(i).unwrap();
+        var reuse_contract: ?Arc<PublishedContract> = null;
         if cols.headers.get_ref(i) is box? do {
             let old = box.as_ptr();
 
@@ -204,6 +213,11 @@ impl Headers {
                 and old.layout.* == layout
                 and old.contract_raw.* == contract_raw
                 and summary_eq(old.summary.*, summary);
+            if old.contract_raw.* == contract_raw {
+                if old.contract is prev_arc? do {
+                    reuse_contract = Arc<PublishedContract>.as(Clone).clone(prev_arc);
+                }
+            }
         }
         var fields = Vec<Tuple<SymId, TermId>>.with_capacity(meta.fields.len_usize());
         for k in 0usize..meta.fields.len_usize() {
@@ -215,8 +229,10 @@ impl Headers {
             let j = meta.associated.start_usize() + k;
             associated.push(cols.associated.get(j).unwrap());
         }
-        let contract: ?Box<PublishedContract> = if contract_raw is c? do {
-            Box<PublishedContract>.new(build_published_contract(cols.contract_extra.as_slice(), c))
+        let contract: ?Arc<PublishedContract> = if reuse_contract is shared? do {
+            shared
+        } else if contract_raw is c? do {
+            Arc<PublishedContract>.new(build_published_contract(cols.contract_extra.as_slice(), c))
         } else {
             null
         }
