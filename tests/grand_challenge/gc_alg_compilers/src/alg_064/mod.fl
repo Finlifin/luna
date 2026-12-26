@@ -1,0 +1,365 @@
+pub use algebra.{Micro, Reach, Transfer}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, alloc_effect}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Slot {
+    at: 0..0x7FFF_FFFF,
+}
+
+impl Clone for Slot {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Slot {}
+
+impl Slot {
+    pure fn get(self) -> usize = self'bitvec.as(usize);
+}
+
+pub struct FlowNode where T, quote owner: *T {
+    private slot: Slot,
+}
+
+impl Clone for FlowNode<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlowNode<T, owner> where T, quote owner: *T {}
+
+struct Pair {
+    caller: usize,
+    entry: usize,
+    exit: usize,
+    resume_at: usize,
+}
+
+derive Clone, Copy, SoaRecord for Pair;
+
+struct Costs where W :- Copy {
+    enter: W,
+    leave: W,
+}
+
+impl Clone for Costs<W> where W :- Copy {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Costs<W> where W :- Copy {}
+
+struct Path {
+    queued: bool,
+    next: ?Slot,
+}
+
+derive Clone, Copy, SoaRecord for Path;
+
+struct Front {
+    slot: ?Slot,
+}
+
+enum Kind {
+    empty,
+    work,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .empty => void,
+        .work => usize,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Front {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        if self.slot.* matches null { .empty } else { .work }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .work { self.slot.*.unwrap().get() } else { () }
+    }
+}
+
+-- A snapshot of the intrusive work list. Both projections see the same slot.
+unsafe impl StableVariantPatternView for Front {}
+
+pub struct Table
+where
+    W :- Micro,
+    requires W :- Copy + Eq,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private width: usize,
+    private points: usize,
+    private paths: SoaVec<Path, .A = A, .allocator = allocator>,
+    private weights: Vec<?W, .A = A, .allocator = allocator>,
+    private calls: SoaVec<Pair, .A = A, .allocator = allocator>,
+    private costs: Vec<Costs<W>, .A = A, .allocator = allocator>,
+    private head: ?Slot,
+    private values: Vec<?W, .A = A, .allocator = allocator>,
+}
+
+impl Table<W, .A = A, .allocator = alloc>
+where
+    W :- Micro,
+    requires W :- Copy + Eq,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(nodes: usize, facts: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(nodes, facts))
+    }
+
+    pub fn try_new(nodes: usize, facts: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while facts == 0usize or nodes > 46340usize / facts;
+        let n = nodes * facts;
+        let t = Self {
+            width: facts,
+            points: n,
+            paths: SoaVec<Path, .A = A, .allocator = alloc>.new(),
+            weights: Vec<?W, .A = A, .allocator = alloc>.new(),
+            calls: SoaVec<Pair, .A = A, .allocator = alloc>.new(),
+            costs: Vec<Costs<W>, .A = A, .allocator = alloc>.new(),
+            head: null,
+            values: Vec<?W, .A = A, .allocator = alloc>.new(),
+        }
+        t.paths.try_reserve(n * n)!;
+        t.weights.try_reserve(n * n)!;
+        t.values.try_reserve(n)!;
+        for i in 0usize..n {
+            t.values.try_push(null)!;
+            for j in 0usize..n {
+                t.paths.try_push(Path { queued: false, next: null })!;
+                t.weights.try_push(null)!;
+            }
+            t.relax(i, i, W.identity());
+        }
+        t
+    }
+
+    pub fn node(*self, location: usize, fact: usize) -> ?FlowNode<Self, owner>
+    where
+        quote owner: *Table<W, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while fact >= self.width.* or location >= self.points.* / self.width.*;
+        FlowNode<Self, owner> { slot: Slot.at((location * self.width.* + fact).as(u32)) }
+    }
+
+    fn relax(*self, a: usize, b: usize, w: W) {
+        let i = a * self.points.* + b;
+        var next = w;
+        if self.weights[i].* matches _? {
+            let prev = self.weights[i].*.unwrap();
+            next = prev.join(w);
+            return while next == prev;
+        }
+        self.weights[i].* = next;
+        if not self.paths.col_get(.queued, i).unwrap() {
+            self.paths.col_ptr(.next, i).unwrap().* = self.head.*;
+            self.paths.col_ptr(.queued, i).unwrap().* = true;
+            self.head.* = Slot.at(i.as(u32));
+        }
+    }
+
+    pub fn edge(*self, a: FlowNode<Self, owner>, b: FlowNode<Self, owner>, weight: W)
+    where
+        quote owner: *Table<W, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system() and connect(weight'cell, self),
+    {
+        self.relax(a.slot.get(), b.slot.get(), weight);
+    }
+
+    pub fn call(
+        *self,
+        a: FlowNode<Self, owner>,
+        entry: FlowNode<Self, owner>,
+        exit: FlowNode<Self, owner>,
+        b: FlowNode<Self, owner>,
+        enter: W,
+        leave: W,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        quote owner: *Table<W, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes
+            modify(self)
+                and system()
+                and alloc_effect(alloc)
+                and kill(self.costs.storage_view(), self.calls.buffer())
+                and connect(enter'cell, self)
+                and connect(leave'cell, self),
+    {
+        deliver_alloc<alloc>(self.try_call(a, entry, exit, b, enter, leave))
+    }
+
+    pub fn try_call(
+        *self,
+        a: FlowNode<Self, owner>,
+        entry: FlowNode<Self, owner>,
+        exit: FlowNode<Self, owner>,
+        b: FlowNode<Self, owner>,
+        enter: W,
+        leave: W,
+    ) -> !AllocErr void
+    where
+        quote owner: *Table<W, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes
+            modify(self)
+                and system()
+                and alloc_effect(alloc)
+                and kill(self.costs.storage_view(), self.calls.buffer())
+                and connect(enter'cell, self)
+                and connect(leave'cell, self),
+    {
+        let i = self.calls.len();
+        self.calls.try_push(Pair { caller: a.slot.get(), entry: entry.slot.get(), exit: exit.slot.get(), resume_at: b.slot.get() })!;
+        self.costs.try_push(Costs<W> { enter: enter, leave: leave })! {
+            _ as err => {
+                self.calls.truncate(i);
+                return error err;
+            },
+        }
+        self.summarize(i);
+    }
+
+    -- A summary only propagates through the return paired with this call.
+    fn summarize(*self, i: usize) {
+        let p = self.calls.get(i).unwrap();
+        let f? = self.weights[p.entry * self.points.* + p.exit].* else { return; }
+        let w = self.costs[i].*;
+        self.relax(p.caller, p.resume_at, w.enter.then(f).then(w.leave));
+    }
+
+    fn expand(*self, k: usize) {
+        let n = self.points.*;
+        self.head.* = self.paths.col_get(.next, k).unwrap();
+        self.paths.col_ptr(.queued, k).unwrap().* = false;
+        self.paths.col_ptr(.next, k).unwrap().* = null;
+        let a = k / n;
+        let b = k % n;
+        let w = self.weights[k].*.unwrap();
+        for i in 0usize..n {
+            if self.weights[i * n + a].* matches _? {
+                let before = self.weights[i * n + a].*.unwrap();
+                self.relax(i, b, before.then(w));
+            }
+            if self.weights[b * n + i].* matches _? {
+                let after = self.weights[b * n + i].*.unwrap();
+                self.relax(a, i, w.then(after));
+            }
+        }
+        for i in 0usize..self.calls.len() {
+            if self.calls.col_get(.entry, i).unwrap() == a and self.calls.col_get(.exit, i).unwrap() == b {
+                self.summarize(i);
+            }
+        }
+    }
+
+    fn close(*self) {
+        while true {
+            let front = Front { slot: self.head.* }
+            front match {
+                .empty => break,
+                .work(i) => self.expand(i),
+            }
+        }
+    }
+
+    pub fn balanced(*self, a: FlowNode<Self, owner>, b: FlowNode<Self, owner>) -> ?W
+    where
+        quote owner: *Table<W, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.close();
+        self.weights[a.slot.get() * self.points.* + b.slot.get()].*
+    }
+
+    fn offer(*self, i: usize, w: W) -> bool {
+        if self.values[i].* matches _? {
+            let old = self.values[i].*.unwrap();
+            let next = old.join(w);
+            return false while next == old;
+            self.values[i].* = next;
+        } else {
+            self.values[i].* = w;
+        }
+        true
+    }
+
+    -- Realizable paths factor into balanced segments and unmatched calls.
+    -- No unmatched return may ever carry a fact into another caller.
+    pub fn reachable(*self, a: FlowNode<Self, owner>, b: FlowNode<Self, owner>) -> ?W
+    where
+        quote owner: *Table<W, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.close();
+        let n = self.points.*;
+        for i in 0usize..n {
+            self.values[i].* = null;
+        }
+        self.values[a.slot.get()].* = W.identity();
+        var changed = true;
+        while changed {
+            changed = false;
+            for i in 0usize..n {
+                let v? = self.values[i].* else { continue; }
+                for j in 0usize..n {
+                    let w? = self.weights[i * n + j].* else { continue; }
+                    if self.offer(j, v.then(w)) {
+                        changed = true;
+                    }
+                }
+            }
+            for i in 0usize..self.calls.len() {
+                let c = self.calls.get(i).unwrap();
+                let f? = self.values[c.caller].* else { continue; }
+                if self.offer(c.entry, f.then(self.costs[i].enter.*)) {
+                    changed = true;
+                }
+            }
+        }
+        self.values[b.slot.get()].*
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        self.close();
+        let n = self.points.*;
+        return false while self.calls.len() != self.costs.len() or self.paths.len() != n * n;
+        for i in 0usize..n {
+            return false while self.weights[i * n + i].* matches null;
+            for j in 0usize..n {
+                return false while self.paths.col_get(.queued, i * n + j).unwrap();
+                let w? = self.weights[i * n + j].* else { continue; }
+                for k in 0usize..n {
+                    let other? = self.weights[j * n + k].* else { continue; }
+                    let whole? = self.weights[i * n + k].* else { return false; }
+                    return false while whole.join(w.then(other)) != whole;
+                }
+            }
+        }
+        for i in 0usize..self.calls.len() {
+            let c = self.calls.get(i).unwrap();
+            let w? = self.weights[c.entry * n + c.exit].* else { continue; }
+            let whole? = self.weights[c.caller * n + c.resume_at].* else { return false; }
+            let cost = self.costs[i].*;
+            return false while whole.join(cost.enter.then(w).then(cost.leave)) != whole;
+        }
+        true
+    }
+}
