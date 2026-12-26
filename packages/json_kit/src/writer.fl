@@ -462,6 +462,18 @@ impl ByteWriter for JsonRawSink {
         self.inner.write_byte(byte)
     }
 
+    -- Keep the ByteWriter clamping contract while using the backing sink's
+    -- single capacity check for a packed key.
+    ^inline_always
+    fn write_u64_le_prefix(*self, word: u64, count: usize) -> !AllocErr void {
+        self.inner.write_u64_le_prefix(word, count.min(8usize))
+    }
+
+    ^inline_always
+    fn write_words2(*self, w0: u64, w1: u64, count: usize) -> !AllocErr void {
+        self.inner.write_words2(w0, w1, count.min(16usize))
+    }
+
     ^inline_always
     ^attrs.experimental
     unsafe fn reserve_spare(*self, min_bytes: usize) -> !AllocErr bool {
@@ -581,6 +593,7 @@ pub fn sink_write_words2(out: *W, w0: u64, w1: u64, total_len: usize) -> !W.Err 
     out.write_words2(w0, w1, total_len)
 }
 
+^inline_always
 pub unsafe fn sink_write_escaped_bytes(out: *W, src: *u8, len: usize) -> !W.Err void
 where
     W :- ByteWriter,

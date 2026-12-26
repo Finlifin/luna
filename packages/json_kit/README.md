@@ -52,6 +52,12 @@ document decoder can leave `try_deserialize_cursor` at its default and
 receive the exact bytes of one value. A cursor implementation may return
 `null` to decline only before consuming input. Errors propagate directly.
 
+For arrays of structs, `from_json` can also fill several available slots
+in one pass. An explicit `BatchDeserialize` takes precedence. A custom
+cursor decoder keeps control of each element unless it also provides
+batch decoding. A document decoder that declines `try_deserialize_batch`
+must leave the cursor and all slots untouched.
+
 ## Owned string fields
 
 Use `JsonString` for immutable text that must outlive the input. Its three

@@ -408,6 +408,27 @@ struct Address {
 derive Serialize<.json>.use(without_allocation) for Address;
 derive Deserialize<.json>.use(from_json) for Address;
 
+test derived_text_preserves_the_following_field_at_the_raw_write_limit {
+    let exact = Address {
+        city: String.from_str("012345678901234567890123456789")! { _ => fail(), },
+        zip: 42u32,
+    }
+    let longer = Address {
+        city: String.from_str("0123456789012345678901234567890")! { _ => fail(), },
+        zip: 43u32,
+    }
+    let escaped = Address {
+        city: String.from_str("line\n\"two\"")! { _ => fail(), },
+        zip: 44u32,
+    }
+    let a = to_json_string(exact.ref)! { _ => fail(), }
+    let b = to_json_string(longer.ref)! { _ => fail(), }
+    let c = to_json_string(escaped.ref)! { _ => fail(), }
+    expect(a.equals_str("{\"city\":\"012345678901234567890123456789\",\"zip\":42}"));
+    expect(b.equals_str("{\"city\":\"0123456789012345678901234567890\",\"zip\":43}"));
+    expect(c.equals_str("{\"city\":\"line\\n\\\"two\\\"\",\"zip\":44}"));
+}
+
 struct UserRecord
 where
     .A: Type = std.mem.DefaultAllocator,
@@ -1198,4 +1219,14 @@ test document_derivation_consumes_one_value_with_the_callers_budget {
     expect(values.len() == 1usize);
     let unknown = "[{\"host\":\"test\",\"port\":1,\"addr\":{\"city\":\"SF\",\"zip\":2},\"extra\":1}]";
     expect(from_json_str(Vec<StrictConfig>, unknown).contains_err(DeserializeErr.UnknownField));
+}
+
+test document_batch_resumes_after_growth_and_rejects_trailing_separator {
+    let wire = "[[{\"city\":\"a\",\"zip\":1},{\"city\":\"b\",\"zip\":2},{\"city\":\"c\",\"zip\":3},{\"city\":\"d\",\"zip\":4},{\"city\":\"e\",\"zip\":5}],[]]";
+    let groups = from_json_str(Vec<Vec<Address>>, wire).unwrap();
+    let first = groups.get_ref(0usize).unwrap();
+    expect(first.len() == 5usize and first.get_ref(4usize).unwrap().city.equals_str("e"));
+    expect(groups.get_ref(1usize).unwrap().is_empty());
+    let bad = "[{\"city\":\"a\",\"zip\":1},{\"city\":\"b\",\"zip\":2},]";
+    expect(from_json_str(Vec<Address>, bad).contains_err(DeserializeErr.SyntaxError));
 }

@@ -75,6 +75,22 @@ pub trait Deserialize where format: Symbol {
         null
     }
 
+    -- The same initialization and cleanup contract as BatchDeserialize.
+    -- A declined call leaves both the cursor and all slots untouched.
+    fn try_deserialize_batch(
+        cursor: *C,
+        budget: DecodeBudget,
+        slots: Slice<MaybeUninit<Self>>,
+    ) -> !DecideAllocErr(allocator) !DeserializeErr ?BatchDecodeStatus
+    where
+        C :- DecodeCursor,
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        null
+    }
+
     fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,

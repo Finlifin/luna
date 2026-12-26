@@ -2725,6 +2725,24 @@ pub derive fn from_json for Deserialize<.json> {
         }
     }
 
+    fn try_deserialize_batch(
+        cursor: *C,
+        budget: DecodeBudget,
+        slots: Slice<MaybeUninit<Self>>,
+    ) -> !DecideAllocErr(allocator) !DeserializeErr ?BatchDecodeStatus
+    where
+        C :- DecodeCursor,
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        inline if C == JsonRawReader and Type.predicates.is_struct(Self) {
+            return decode_struct_batch<Self>(cursor, budget, slots)!;
+        } else {
+            null
+        }
+    }
+
     fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,

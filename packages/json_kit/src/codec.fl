@@ -86,6 +86,12 @@ pub trait JsonDecode {
     -}
     fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8;
 
+    -- A custom value decoder owns its representation. Only the blanket
+    -- document adapter opts into batches supplied by a document deriver.
+    fn try_decode_batch(reader: *JsonRawReader, budget: DecodeBudget, slots: Slice<MaybeUninit<Self>>) -> !DeserializeErr ?BatchDecodeStatus {
+        null
+    }
+
     -- Scalars do not consume depth. Composite decoders must propagate the
     -- caller's current depth even when speculating on the next field.
     ^inline_always
@@ -148,7 +154,7 @@ where
 }
 
 -- Explicit cursor implementations take precedence over document derivers.
--- Only document-only codecs require an exact slice and a separate scan.
+-- A document-only codec needs an exact slice and a separate scan.
 impl JsonDecode for T
 where
     T: Type,
@@ -165,6 +171,14 @@ where
             }
             let saved_pos = unsafe { skip_ws_ptr(reader.position(), reader.end_ptr()) }
             decode_custom_deserialize_fallback(T, reader, saved_pos, depth, max_depth)
+        }
+    }
+
+    fn try_decode_batch(reader: *JsonRawReader, budget: DecodeBudget, slots: Slice<MaybeUninit<Self>>) -> !DeserializeErr ?BatchDecodeStatus {
+        inline if T :- CursorDeserialize<.json, JsonRawReader> {
+            null
+        } else {
+            T.as(Deserialize<.json>).try_deserialize_batch(reader, budget, slots)
         }
     }
 
@@ -326,7 +340,24 @@ impl JsonEncode for char {
     }
 }
 
+-- Framing leaves 30 bytes for the unescaped payload in the fixed
+-- 32-byte field budget. An escape falls back at the same output position.
+^inline_always
+unsafe fn try_encode_short_text(p: *u8, text: str) -> usize
+where
+    outcomes modify(p) and read(text) and heap_effect(),
+{
+    return 0usize while text.len() > 30usize;
+    simd.lex.write_framed_clean_short_64(simd_json.JsonEscapePolicy, p, text.ptr(), text.len(), 34u8, 34u8).unwrap_or(0usize)
+}
+
 impl JsonEncode for str {
+    ^inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        try_encode_short_text(p, self.*)
+    }
+
+    ^inline_always
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         let s = self.*;
         unsafe { sink_write_escaped_bytes(out, s.ptr(), s.len()) }!;
@@ -339,6 +370,12 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    ^inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        try_encode_short_text(p, self.as_str())
+    }
+
+    ^inline_always
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         let s = self.as_str();
         unsafe { sink_write_escaped_bytes(out, s.ptr(), s.len()) }!;
@@ -351,6 +388,12 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    ^inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        try_encode_short_text(p, self.as_str())
+    }
+
+    ^inline_always
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         let s = self.as_str();
         unsafe { sink_write_escaped_bytes(out, s.ptr(), s.len()) }!;
@@ -380,6 +423,14 @@ where
     T: Type,
     requires T :- Copy + JsonEncode,
 {
+    ^inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        return 0usize while self.len() != 0usize;
+        p.* = 91u8;
+        p.padding_add(1usize).* = 93u8;
+        2usize
+    }
+
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         let s = self.*;
         let len = s.len();
@@ -403,6 +454,7 @@ where
     }
 }
 
+^inline_always
 fn encode_vec_numeric_fast(base: *T, len: usize, out: *W) -> ![SerializeErr, W.Err] bool where T: Type, W :- ByteWriter {
     let max_per_elem: usize = inline if T is do {
         'i64 or 'u64 => 22usize,
@@ -461,6 +513,14 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    ^inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        return 0usize while self.len() != 0usize;
+        p.* = 91u8;
+        p.padding_add(1usize).* = 93u8;
+        2usize
+    }
+
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
         let len = self.len();
         if len == 0usize {
@@ -1352,6 +1412,24 @@ where
     }
 }
 
+-- A batch consumes its own separators. A scalar leaves the cursor after
+-- the value, so only the scalar path needs this transition.
+^inline_always
+fn next_array_element(reader: *JsonRawReader) -> !DeserializeErr bool {
+    let (sep, remaining) = reader.skip_ws_cursor();
+    return error DeserializeErr.UnexpectedEof while remaining == 0usize;
+    if unsafe { sep.* } == 93u8 {
+        reader.advance(1usize);
+        return false;
+    }
+    return error DeserializeErr.SyntaxError while unsafe { sep.* } != 44u8;
+    reader.advance(1usize);
+    return error DeserializeErr.UnexpectedEof while remaining == 1usize;
+    let (start, left) = reader.skip_ws_cursor();
+    return error DeserializeErr.SyntaxError while left == 0usize or unsafe { start.* } == 93u8;
+    true
+}
+
 impl JsonDecode for Vec<T, .A = A, .allocator = alloc>
 where
     T: Type,
@@ -1447,188 +1525,65 @@ where
                 first_ptr.write_ptr(first_elem);
             }
 
-            inline if T :- BatchDeserialize<.json, JsonRawReader> {
-                var sp = reader.position();
-                var has_more = false;
-                var elem_p = sp;
-                if unsafe { e.byte_diff(sp) } > 0usize {
-                    let sb = unsafe { sp.* }
-                    if sb == 44u8 {
-                        elem_p = unsafe { sp.padding_add(1usize) }
-                        if unsafe { e.byte_diff(elem_p) } > 0usize {
-                            let nb = unsafe { elem_p.* }
-                            if nb <= 32u8 or nb == 93u8 {
-                                elem_p = unsafe { skip_ws_ptr(elem_p, e) }
-                                if unsafe { e.byte_diff(elem_p) } == 0usize or unsafe { elem_p.* } == 93u8 {
-                                    unsafe {
-                                        items.set_len(cur_len);
-                                    }
-                                    return error DeserializeErr.SyntaxError;
-                                }
-                            }
-                            has_more = true;
-                        } else {
-                            unsafe {
-                                items.set_len(cur_len);
-                            }
-                            return error DeserializeErr.UnexpectedEof;
-                        }
-                    } else if sb == 93u8 {
-                        reader.set_position(unsafe { sp.padding_add(1usize) });
-                    } else {
-                        sp = unsafe { skip_ws_ptr(sp, e) }
-                        if unsafe { e.byte_diff(sp) } == 0usize {
-                            unsafe {
-                                items.set_len(cur_len);
-                            }
-                            return error DeserializeErr.UnexpectedEof;
-                        }
-                        let sep = unsafe { sp.* }
-                        if sep == 93u8 {
-                            reader.set_position(unsafe { sp.padding_add(1usize) });
-                        } else if sep == 44u8 {
-                            elem_p = unsafe { skip_ws_ptr(sp.padding_add(1usize), e) }
-                            if unsafe { e.byte_diff(elem_p) } == 0usize or unsafe { elem_p.* } == 93u8 {
-                                unsafe {
-                                    items.set_len(cur_len);
-                                }
-                                return error DeserializeErr.SyntaxError;
-                            }
-                            has_more = true;
-                        } else {
-                            unsafe {
-                                items.set_len(cur_len);
-                            }
-                            return error DeserializeErr.SyntaxError;
-                        }
-                    }
-                } else {
-                    unsafe {
-                        items.set_len(cur_len);
-                    }
-                    return error DeserializeErr.UnexpectedEof;
-                }
-                if has_more {
-                    reader.set_position(elem_p);
-                    while true {
-                        if cur_len >= cap {
-                            unsafe {
-                                items.set_len(cur_len);
-                            }
-                            vec_reserve_de(items.ref, cur_len)!;
-                            cap = items.capacity();
-                        }
-                        let base_ptr = unsafe { items.as_ptr() }
-                        let dst_ptr = unsafe { base_ptr.padding_add(cur_len.wrapping_mul(stride)) }
-                        let avail = cap.wrapping_sub(cur_len);
-                        let slots = unsafe { Slice<MaybeUninit<T>>.from_raw_parts(dst_ptr.addr(), avail) }
-                        let status = T
-                            .as(BatchDeserialize<.json, JsonRawReader>)
-                            .deserialize_batch(reader, DecodeBudget.at(next_depth, max_depth), slots) match {
-                            s! => s,
-                            error err => {
-                                unsafe {
-                                    items.set_len(cur_len);
-                                }
-                                return error err;
-                            },
-                        }
-                        cur_len = cur_len.wrapping_add(status.written());
-                        break while status.is_completed();
-                    }
-                }
-            } else {
-                while true {
-                    var sp = reader.position();
-                    var elem_p = sp;
-                    if unsafe { e.byte_diff(sp) } > 0usize {
-                        let sb = unsafe { sp.* }
-                        if sb == 44u8 {
-                            elem_p = unsafe { sp.padding_add(1usize) }
-                            if unsafe { e.byte_diff(elem_p) } > 0usize {
-                                let nb = unsafe { elem_p.* }
-                                if nb <= 32u8 or nb == 93u8 {
-                                    elem_p = unsafe { skip_ws_ptr(elem_p, e) }
-                                    if unsafe { e.byte_diff(elem_p) } == 0usize or unsafe { elem_p.* } == 93u8 {
-                                        unsafe {
-                                            items.set_len(cur_len);
-                                        }
-                                        return error DeserializeErr.SyntaxError;
-                                    }
-                                }
-                            } else {
-                                unsafe {
-                                    items.set_len(cur_len);
-                                }
-                                return error DeserializeErr.UnexpectedEof;
-                            }
-                        } else if sb == 93u8 {
-                            reader.set_position(unsafe { sp.padding_add(1usize) });
-                            break;
-                        } else {
-                            sp = unsafe { skip_ws_ptr(sp, e) }
-                            if unsafe { e.byte_diff(sp) } == 0usize {
-                                unsafe {
-                                    items.set_len(cur_len);
-                                }
-                                return error DeserializeErr.UnexpectedEof;
-                            }
-                            let sep = unsafe { sp.* }
-                            if sep == 93u8 {
-                                reader.set_position(unsafe { sp.padding_add(1usize) });
-                                break;
-                            }
-                            if sep != 44u8 {
-                                unsafe {
-                                    items.set_len(cur_len);
-                                }
-                                return error DeserializeErr.SyntaxError;
-                            }
-                            elem_p = unsafe { skip_ws_ptr(sp.padding_add(1usize), e) }
-                            if unsafe { e.byte_diff(elem_p) } == 0usize or unsafe { elem_p.* } == 93u8 {
-                                unsafe {
-                                    items.set_len(cur_len);
-                                }
-                                return error DeserializeErr.SyntaxError;
-                            }
-                        }
-                    } else {
-                        unsafe {
-                            items.set_len(cur_len);
-                        }
-                        return error DeserializeErr.UnexpectedEof;
-                    }
-
-                    if cur_len >= cap {
-                        unsafe {
-                            items.set_len(cur_len);
-                        }
-                        vec_reserve_de(items.ref, cur_len)!;
-                        cap = items.capacity();
-                    }
-                    let base_ptr = unsafe { items.as_ptr() }
-                    let dst_ptr = unsafe { base_ptr.padding_add(cur_len.wrapping_mul(stride)) }
-
-                    if T.try_decode_at(elem_p, e, dst_ptr, next_depth, max_depth) is next? do {
-                        reader.set_position(next);
-                        cur_len = cur_len.wrapping_add(1usize);
-                        continue;
-                    }
-                    reader.set_position(elem_p);
-                    let elem = T.decode_json_raw(reader, next_depth, max_depth) match {
-                        v! => v,
-                        error err => {
-                            unsafe {
-                                items.set_len(cur_len);
-                            }
+            var ready = false;
+            while true {
+                if not ready {
+                    let more = next_array_element(reader)! {
+                        err => {
+                            unsafe { items.set_len(cur_len); }
                             return error err;
                         },
                     }
-                    unsafe {
-                        base_ptr.padding_add(cur_len.wrapping_mul(stride)).write_ptr(elem);
-                    }
-                    cur_len = cur_len.wrapping_add(1usize);
+                    break while not more;
                 }
+                if cur_len >= cap {
+                    unsafe { items.set_len(cur_len); }
+                    vec_reserve_de(items.ref, cur_len)!;
+                    cap = items.capacity();
+                }
+                let base = unsafe { items.as_ptr() }
+                let dst = unsafe { base.padding_add(cur_len.wrapping_mul(stride)) }
+                let avail = cap - cur_len;
+                let slots = unsafe { Slice<MaybeUninit<T>>.from_raw_parts(dst.addr(), avail) }
+                let budget = DecodeBudget.at(next_depth, max_depth);
+                let result: !DeserializeErr ?BatchDecodeStatus = inline if T :- BatchDeserialize<.json, JsonRawReader> {
+                    T.as(BatchDeserialize<.json, JsonRawReader>).deserialize_batch(reader, budget, slots) match {
+                        status! => status,
+                        error err => error err,
+                    }
+                } else {
+                    T.try_decode_batch(reader, budget, slots)
+                }
+                let batch = result! {
+                    err => {
+                        unsafe { items.set_len(cur_len); }
+                        return error err;
+                    },
+                }
+                if batch is status? do {
+                    if status.written() == 0usize or status.written() > avail {
+                        unsafe { items.set_len(cur_len); }
+                        return error DeserializeErr.Custom("invalid JSON array batch length");
+                    }
+                    cur_len += status.written();
+                    break while status.is_completed();
+                    ready = true;
+                    continue;
+                }
+
+                ready = false;
+                if T.try_decode_at(reader.position(), e, dst, next_depth, max_depth) is next? do {
+                    reader.set_position(next);
+                } else {
+                    let elem = T.decode_json_raw(reader, next_depth, max_depth)! {
+                        err => {
+                            unsafe { items.set_len(cur_len); }
+                            return error err;
+                        },
+                    }
+                    unsafe { dst.write_ptr(elem); }
+                }
+                cur_len += 1usize;
             }
         }
         unsafe {
