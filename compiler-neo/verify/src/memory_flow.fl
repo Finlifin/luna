@@ -504,13 +504,15 @@ impl:origins Analysis {
             -- The default bound follows the view's capability even when
             -- its origin is still a parameter. Forwarding a read-only
             -- string or pure string-carrying tuple/optional must not
-            -- publish a write to the caller's storage.
+            -- publish a write to the caller's storage. An indirect literal
+            -- origin is immutable too. A pointer actual, however, could
+            -- authorize a real write and must still be checked.
             if
                 not observe
                     and not skip_write
                     and not read_only_view_type(self.fc.*, carrier)
                     and (not origin_is_read_only_param(self.fc.*, self.body.*, p) or pointer)
-                    and (not p.direct_constant() or pointer)
+                    and (p.root != .constant or pointer)
             {
                 self
                     .output

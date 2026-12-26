@@ -58,6 +58,13 @@ struct Analysis {
     scratch_origins: Vec<Place> = Vec<Place>.new(),
 }
 
+fn comptime_phase(fc: *Fcu, decl: DeclId) -> ?bool {
+    if fc.decls.source(decl) is src? do {
+        return src.owner.modifiers.is_comptime;
+    }
+    if fc.metadata(decl) is meta! do { meta.comptime_phase } else { null }
+}
+
 fn borrowed(pool: *SemanticPool, ty: TermId) -> bool {
     var t = ty;
     for _ in 0usize..64usize {
@@ -728,7 +735,7 @@ impl Analysis {
                     graph.reset(.local(local));
                 }
 
-                graph.transfer(.register(val), .local(local), id)!;
+                graph.transfer(.register(val), .local(local), id, .indirect_store = p.indirect != 0u32)!;
             }
         }
     }
@@ -1005,7 +1012,7 @@ impl Analysis {
                 }
                 self.check_mutation(id, storage)!;
                 graph.invalidate(storage, id, .layout_only = true);
-                graph.transfer(.register(value), .local(local), id)!;
+                graph.transfer(.register(value), .local(local), id, .indirect_store = storage.indirect != 0u32)!;
             },
 
             .arithmetic(.convert { value, ... }) => {
@@ -1229,7 +1236,18 @@ impl Analysis {
                 let call = Call.read(body, id)!;
 
                 if call is site? do {
-                    self.invoke(graph, id, site, cfg)!;
+                    -- A residual comptime invocation is checked in its own
+                    -- phase. Its arguments and the enclosing binding still
+                    -- participate in the ordinary CFG transfer.
+                    let staged = if site.callee is target? do {
+                        comptime_phase(self.fc.*, target).unwrap_or(false)
+                            and not comptime_phase(self.fc.*, body.owner.*).unwrap_or(true)
+                    } else {
+                        false
+                    }
+                    if not staged {
+                        self.invoke(graph, id, site, cfg)!;
+                    }
                 }
             },
 
@@ -1408,6 +1426,19 @@ impl Analysis {
         out
     }
 
+    -- An address obtained from a descriptor's buffer field refers to the
+    -- allocation. A pointer loaded from a payload, or an unresolved view,
+    -- may instead be one of the values stored in that allocation.
+    fn buffer_address(*self, id: ExprId, path: Place) -> bool {
+        return false while path.depth < 2u32 or path.indirect != 1u32 or path.projection.is_some();
+        let ty? = self.body.*.ty_of(id) else { return false; }
+        return false while self.fc.*.pool.tag_of(ty.core) != RawTermTag.pointer;
+        var storage = alias_domain.PlaceStorage {}
+        alias_domain.resolve_place_storage(self.fc.*, self.body.*, path, storage.ref, .allow_stack = true)
+            and not storage.traversed_non_owning
+            and (storage.region matches .typed_buffer { ... } or .opaque_buffer)
+    }
+
     -- A callee that returns &p.* borrows the value stored at p. For
     -- an actual local or temporary address, use its current dataflow origins
     -- just like a load. A field or cell address alone is still stack storage.
@@ -1440,7 +1471,15 @@ impl Analysis {
                 let sources = if path.root == .stack {
                     let local = LocalIdx.new(path.ordinal).ok_or(VerifyErr.CfgMalformed)!;
                     let _ = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
-                    graph.origins(.local(local), id, .component = field)!
+                    -- Resolving the address stored in a field does not
+                    -- load an element through that address. Element reads
+                    -- and the owner's full view retain those dependencies.
+                    graph.origins(
+                        .local(local),
+                        id,
+                        .component = field,
+                        .address_field = not elements and self.buffer_address(id, path),
+                    )!
                 } else {
                     let tmp = ExprId.new(path.ordinal).ok_or(VerifyErr.CfgMalformed)!;
                     return error VerifyErr.CfgMalformed while tmp.index() >= body.expr_count();
@@ -1687,7 +1726,7 @@ impl Analysis {
                 f.action == .write
                     and f.target == Place.DEFAULT_VALUE_WRITE
                     and f.place.root == .param
-                    and p.direct_constant()
+                    and p.root == .constant
             {
                 let actual = site.argument(self.body.*, f.place.ordinal.as(usize))!;
                 let ty = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
@@ -1950,15 +1989,7 @@ impl Analysis {
         let pure_trait_call = if self.empty_views.* is ev? do { ev.is_pure_trait_site(id) } else { false }
         let comptime_noreturn_call = if site.callee is target? do {
             let is_never = if body.ty_of(id) is t? do { t.core == TermId.ty_noreturn } else { false }
-            if is_never {
-                if fc.decls.source(target) is src? do {
-                    src.owner.modifiers.is_comptime
-                } else {
-                    if fc.metadata(target) is meta! do { meta.comptime_phase } else { false }
-                }
-            } else {
-                false
-            }
+            is_never and comptime_phase(fc, target).unwrap_or(false)
         } else {
             false
         }

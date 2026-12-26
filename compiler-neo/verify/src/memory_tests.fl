@@ -22,6 +22,42 @@ fn param(ty: TypeRef) -> LocalMeta =
         is_env_param: false,
     }
 
+fn staged_call_kind(caller_phase: bool, target_phase: bool, effectful_argument: bool) -> u8 {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let target = fc.decls.add(.exported = true);
+    let caller = fc.decls.add();
+    std.panic.assert(fc.decls.set_call_attributes(caller, null, caller_phase));
+    std.panic.assert(fc.decls.set_call_attributes(target, null, target_phase));
+    var contract = Vec<u32>.new();
+    let event = Fact { action: .system_event, place: Place.EXTERNAL }
+    event.encode(contract.ref);
+    std.panic.assert(fc.decls.set_contract(target, contract.as_slice()));
+    var b = BodyIrBuilder.new(caller);
+    let ty = TypeRef.pure_core(TermId.ty_unit);
+    let callee = b.push_expr(RawOp.function, target.raw_u32().as(u64), ty);
+    let arg = if effectful_argument {
+        let runtime = fc.decls.add(.exported = true);
+        std.panic.assert(fc.decls.set_contract(runtime, contract.as_slice()));
+        let side = b.push_expr(RawOp.function, runtime.raw_u32().as(u64), ty);
+        b.call(side, Slice<luna_body_ir.ExprId>.empty(), ty).unwrap()
+    } else {
+        b.push_expr(RawOp.unit, 0u64, ty)
+    }
+    let call = b.call(callee, [arg].as_slice(), ty).unwrap();
+    let body = b.finish(call).unwrap();
+    let cfg = build_cfg(body.ref).unwrap();
+    let result = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty()).unwrap();
+    result.ref.memory_kind()
+}
+
+test staged_calls_keep_argument_effects_and_same_phase_obligations {
+    std.panic.assert(staged_call_kind(false, true, false) != 4u8);
+    std.panic.assert_eq(staged_call_kind(false, true, true), 4u8);
+    std.panic.assert_eq(staged_call_kind(false, false, false), 4u8);
+    std.panic.assert_eq(staged_call_kind(true, true, false), 4u8);
+}
+
 test caller_checks_declared_kill_without_verifying_public_body {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
@@ -1701,6 +1737,59 @@ test abstract_mutation_invalidates_a_published_buffer_but_not_its_descriptor {
     std.panic.assert(check matches error VerifyErr.FootprintExceeded(_));
 }
 
+test indirect_stores_preserve_element_origins_without_replacing_the_buffer_address {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+    let item = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(item, [TermId.ty_usize, ptr].as_slice()));
+    let record = fc.pool.alloc_term(RawTermTag.nominal_nullary, item.raw_u32());
+    var b = BodyIrBuilder.new(fc.decls.add());
+    let src = b.push_local(param(TypeRef.pure_core(ptr))).unwrap();
+    var scratch = param(TypeRef.pure_core(record));
+    scratch.is_param = false;
+    let local = b.push_local(scratch).unwrap();
+    let call = b.local_read(src).unwrap();
+    let body = b.finish(call).unwrap();
+    let input = Place.local(body.ref, src).unwrap().pointee(call).unwrap();
+    let owner = Place { root: .stack, ordinal: local.raw_u32() }
+    let buffer = owner.project(0u32, call).unwrap().pointee(call).unwrap();
+    let borrowed = owner.project(1u32, call).unwrap().pointee(call).unwrap();
+    var lookup = oracle.Oracle {}
+    var transfer = memory_effects.Analysis {
+        fc: fc,
+        body: body.ref,
+        oracle: lookup.ref,
+        root: call,
+        output: memory_effects.MemoryEffects {
+            resources: graphs.ResourceGraph {},
+            calls: oracle.Behavior.identity(),
+            callsite_behaviors: Vec<u32>.new(),
+        },
+    }
+    var graph = graphs.DependencyGraph {}
+    let write = Fact { action: .connect, place: input, target: buffer }
+    graph.apply(write, call, transfer.output.resources.ref).unwrap();
+    std.panic.assert_eq(graph.origins(.local(local), call).unwrap().get(0usize).unwrap(), input);
+    transfer.return_path(graph.ref, call, buffer, 4u32).unwrap();
+    std.panic.assert_eq(graph.origins(.register(call), call).unwrap().get(0usize).unwrap(), buffer);
+    graph.reset(.register(call));
+    transfer.return_path(graph.ref, call, buffer, 4u32, .elements = true).unwrap();
+    std.panic.assert_eq(graph.origins(.register(call), call).unwrap().get(0usize).unwrap(), input);
+    graph.reset(.register(call));
+    transfer.return_path(graph.ref, call, borrowed, 4u32).unwrap();
+    std.panic.assert_eq(graph.origins(.register(call), call).unwrap().get(0usize).unwrap(), input);
+
+    -- If one incoming branch also connected the address field itself,
+    -- that origin can no longer be classified as content-only.
+    graph.reset(.register(call));
+    var other = graphs.DependencyGraph {}
+    other.apply(Fact { action: .connect, place: input, target: owner }, call, transfer.output.resources.ref).unwrap();
+    std.panic.assert(graph.join(other.ref));
+    transfer.return_path(graph.ref, call, buffer, 4u32).unwrap();
+    std.panic.assert_eq(graph.origins(.register(call), call).unwrap().get(0usize).unwrap(), input);
+}
+
 test default_value_writes_relocate_only_to_mutable_origins {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
@@ -1736,15 +1825,23 @@ test default_value_writes_relocate_only_to_mutable_origins {
         },
     }
     var graph = graphs.DependencyGraph {}
-    graph.depend(.register(value), literal);
-    graph.depend(.register(value), writable);
-    graph.depend(.register(address), literal);
+    let projected = literal.project(0u32, call).unwrap().pointee(call).unwrap();
     var pending = Vec<Fact>.new();
     let site = calls.Call { callee: target, receiver: value, arguments: luna_base.ExtraSlice.EMPTY }
-    transfer.relocate(graph.ref, site, call, implied, pending.ref).unwrap();
-    std.panic.assert_eq(pending.len(), 1usize);
-    std.panic.assert_eq(pending.get(0usize).unwrap().place, writable);
-    std.panic.assert(transfer.relocate(graph.ref, site, call, write, pending.ref) matches error VerifyErr.ReadOnlyWrite(_));
     let direct = calls.Call { callee: target, receiver: address, arguments: luna_base.ExtraSlice.EMPTY }
-    std.panic.assert(transfer.relocate(graph.ref, direct, call, implied, pending.ref) matches error VerifyErr.ReadOnlyWrite(_));
+    for origin in [literal, projected] {
+        graph.reset(.register(value));
+        graph.reset(.register(address));
+        graph.depend(.register(value), origin);
+        graph.depend(.register(value), writable);
+        graph.depend(.register(address), origin);
+        pending.clear();
+        transfer.opaque_operand(graph.ref, call, value, false, false).unwrap();
+        std.panic.assert(transfer.opaque_operand(graph.ref, call, address, false, false) matches error VerifyErr.ReadOnlyWrite(_));
+        transfer.relocate(graph.ref, site, call, implied, pending.ref).unwrap();
+        std.panic.assert_eq(pending.len(), 1usize);
+        std.panic.assert_eq(pending.get(0usize).unwrap().place, writable);
+        std.panic.assert(transfer.relocate(graph.ref, site, call, write, pending.ref) matches error VerifyErr.ReadOnlyWrite(_));
+        std.panic.assert(transfer.relocate(graph.ref, direct, call, implied, pending.ref) matches error VerifyErr.ReadOnlyWrite(_));
+    }
 }

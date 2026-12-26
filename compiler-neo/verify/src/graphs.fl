@@ -796,6 +796,11 @@ struct Link {
     -- A constructed value inherits the origins of its operands, not the
     -- layout of their storage. A copy or a spill cannot restore that layout.
     repacked: bool = false,
+
+    -- The destination of a store through an address field is the
+    -- pointed-to storage, not the field holding that address. The owner
+    -- retains the stored dependencies until it is overwritten or killed.
+    indirect_storage: bool = false,
     slot: Slot,
     place: Place,
     layout_owner: ?Place = null,
@@ -973,6 +978,7 @@ impl DependencyGraph {
         merged.projected_result = existing.projected_result and link.projected_result;
         merged.transported_element = existing.transported_element and link.transported_element;
         merged.whole_element = existing.whole_element and link.whole_element;
+        merged.indirect_storage = existing.indirect_storage and link.indirect_storage;
         if
             existing.killed.is_none()
                 and (link.killed.is_some()
@@ -1269,6 +1275,7 @@ impl DependencyGraph {
         place: Place,
         .structural: bool = false,
         .repacked: bool = false,
+        .indirect_storage: bool = false,
         .capture_entry: bool = false,
         .projected_result: bool = false,
         .transported_element: bool = false,
@@ -1292,6 +1299,7 @@ impl DependencyGraph {
                         whole_element: transported_element and whole_element,
                         structural: structural,
                         repacked: repacked,
+                        indirect_storage: indirect_storage,
                         layout_owner: layout_owner,
                         created: origin,
                     },
@@ -1339,6 +1347,7 @@ impl DependencyGraph {
         .pack: bool = false,
         .value_field: bool = false,
         .layout: bool = false,
+        .indirect_store: bool = false,
     ) -> !VerifyErr void {
         return while self.edges.is_empty();
         self.ensure_slots();
@@ -1390,6 +1399,7 @@ impl DependencyGraph {
                         and (component.is_none() or (sum_payload and component.unwrap().depth == 2u32)),
                     .structural = preserve and link.structural,
                     .repacked = pack or (link.repacked and (project.is_none() or value_field)),
+                    .indirect_storage = indirect_store,
                     .layout_owner = region,
                     .created = if fresh { id } else { link.created },
                 );
@@ -1418,6 +1428,7 @@ impl DependencyGraph {
         id: ExprId,
         list: *Vec<Place>,
         .component: ?Place = null,
+        .address_field: bool = false,
     ) -> !VerifyErr void {
         list.clear();
         return while self.edges.is_empty();
@@ -1429,6 +1440,7 @@ impl DependencyGraph {
             row = self.find_slot(source, i);
             let link = self.edges[i].*;
             link.validate(id)!;
+            continue while address_field and link.indirect_storage;
             if link.structural {
                 if component is path? do {
                     let rebased = path.rebase(link.place, id)! {
@@ -1443,9 +1455,15 @@ impl DependencyGraph {
         }
     }
 
-    fn origins(*self, source: Slot, id: ExprId, .component: ?Place = null) -> !VerifyErr Vec<Place> {
+    fn origins(
+        *self,
+        source: Slot,
+        id: ExprId,
+        .component: ?Place = null,
+        .address_field: bool = false,
+    ) -> !VerifyErr Vec<Place> {
         var list = Vec<Place>.new();
-        self.origins_into(source, id, list.ref, .component = component)!;
+        self.origins_into(source, id, list.ref, .component = component, .address_field = address_field)!;
         list
     }
 
@@ -1643,7 +1661,13 @@ impl DependencyGraph {
 
                     -- A callee connects an origin to the destination, but
                     -- gives no correspondence between their field numbers.
-                    self.depend(.local(slot), fact.place, .repacked = true, .created = at);
+                    self.depend(
+                        .local(slot),
+                        fact.place,
+                        .repacked = true,
+                        .indirect_storage = fact.target.indirect != 0u32,
+                        .created = at,
+                    );
                 }
             },
             _ => {},

@@ -11951,6 +11951,12 @@ test wave36a_alloc_only_spec_flimg_self_connect_and_private_renewals {
     let p0_f1 = p0.project(1u32, site).unwrap();
     let p1_f0 = Place { root: .param, ordinal: 1u32 }.project(0u32, site).unwrap();
     rg.ref.record(Fact { action: .connect, place: p0_f0_deref, target: p0_f0 }, site).unwrap();
+    std
+        .panic
+        .assert(
+            rg.ref.record(Fact { action: .connect, place: p0_f0_deref, target: p0_f0_deref }, site)
+                matches error .FootprintExceeded(_),
+        );
     std.panic.assert(rg.facts.is_empty());
     std
         .panic
