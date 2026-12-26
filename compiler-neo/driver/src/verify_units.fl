@@ -88,7 +88,11 @@ fn register(
     input: UnitInput,
     id: DeclId,
     .view_phase: bool = false,
-) -> !DriverErr void where quote fc: *Fcu {
+) -> !DriverErr void
+where
+    quote fc: *Fcu,
+    requires separated(input'reach, fc.pool),
+{
     let owner = input.owner(id).unwrap();
     let h = input.hir;
     var words = Vec<u32>.new();

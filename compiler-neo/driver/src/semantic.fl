@@ -2464,7 +2464,7 @@ fn cached_from(
     .jobs: u16 = 1u16,
 ) -> !DriverErr ?String
 where
-    requires separated(req'reach, image.pool),
+    requires separated(req'reach, union_view(image.pool, image.strings)),
 {
     let hit = mount_cache_entry(image, req.cache_dir, key)! {
         .MissingImport => {
