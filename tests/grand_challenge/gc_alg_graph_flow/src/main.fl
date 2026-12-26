@@ -1,5 +1,6 @@
 pub use alg_001.{Arc, FlowErr, MaxFlow}
 pub use alg_004.{Edge, GraphErr, Matching, Pairs, Vertex, on_pair}
+use alg_006;
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
 
 pub fn main() -> i32 {
@@ -11,5 +12,9 @@ pub fn main() -> i32 {
     let matching = TraceDigest.new();
     matching.record(alg_004.run());
     report("ALG-004", MATCHING, matching.finish());
+    const MATROID: Digest256 = expected_digest([alg_006.EXPECTED]);
+    let matroid = TraceDigest.new();
+    matroid.record(alg_006.run());
+    report("ALG-006", MATROID, matroid.finish());
     0i32
 }

@@ -1987,3 +1987,4 @@ max-opt 3、LLVM 2 共 15 次构建均在 `library/builtin/bindings.fl:830`
 ### Grand Challenge · 图与游程索引
 
 - [ALG-004 内联效应环境](gc-blossom-inline-owner/README.md) 复现归属视图或分配器依赖在内联后丢失环境，IIR 验证报告 `dangling-runtime-env`。
+- [ALG-006 两相协议分派](gc-matroid-comptime/README.md) 在位置类型参数上出现 E2503，具体类型和类型子句分派对照通过。

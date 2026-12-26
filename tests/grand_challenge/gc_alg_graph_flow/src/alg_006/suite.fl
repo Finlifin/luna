@@ -1,0 +1,303 @@
+use alg_006.{Binary, Edge, Goal, Graphic, Intersection, MatroidErr, MatroidOracle, Rainbow, Score}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const EDGES: meta.List<Edge> = [Edge { u: 0usize, v: 1usize }, Edge { u: 1usize, v: 0usize }, Edge { u: 1usize, v: 2usize }];
+const COLORS: meta.List<usize> = [0, 1, 0];
+const COSTS: meta.List<i64> = [9, 4, 3];
+const LEFT: meta.List<u128> = [1, 2, 1, 2, 4];
+const RIGHT: meta.List<u128> = [1, 2, 2, 4, 1];
+const WEIGHTS: meta.List<i64> = [9, 8, 6, 5, 4];
+
+-- Check all subsets at compile time using the oracle's second phase.
+-- The packed seed uses two decimal digits for each nonnegative sum.
+pure comptime fn optimum(left: meta.List<X>, right: meta.List<Y>, weights: meta.List<i64>) -> u64
+where
+    X,
+    Y,
+    L :- MatroidOracle<X>,
+    R :- MatroidOracle<Y>,
+{
+    var limit = 1;
+    for item in weights {
+        limit *= 2;
+    }
+    var best_size = 0u64;
+    var best_sum = 0i128;
+    for mask in 1..limit {
+        var bits = mask;
+        var size = 0u64;
+        var sum = 0i128;
+        var selected: meta.List<bool> = [];
+        for w in weights {
+            let take = bits % 2 == 1;
+            bits /= 2;
+            selected.push(take);
+            if take {
+                size += 1u64;
+                sum += w.as(i128);
+            }
+        }
+        continue while size < best_size or (size == best_size and sum <= best_sum);
+        if L.as(MatroidOracle<X>).accepts(left, selected) and R.as(MatroidOracle<Y>).accepts(right, selected) {
+            best_size = size;
+            best_sum = sum;
+        }
+    }
+    best_size * 100u64 + best_sum.as(u64)
+}
+
+pub const EXPECTED: u64 =
+    optimum<Edge, usize, Graphic, Rainbow>(EDGES, COLORS, COSTS) * 1000u64 + optimum<u128, u128, Binary, Binary>(LEFT, RIGHT, WEIGHTS);
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let edges = Array<Edge, 3>.from_comptime_list(EDGES);
+        let colors = Array<usize, 3>.from_comptime_list(COLORS);
+        let costs = Array<i64, 3>.from_comptime_list(COSTS);
+        let graph =
+            Intersection<.A = A, .allocator = allocator>.solve(Graphic, Rainbow, edges.as_slice(), colors.as_slice(), costs.as_slice())! {
+                MatroidErr.LengthMismatch { left: _, right: _, weights: _ } => abort(),
+                MatroidErr.InvalidOracle { rank: _ } => abort(),
+            }!;
+        let x = Array<u128, 5>.from_comptime_list(LEFT);
+        let y = Array<u128, 5>.from_comptime_list(RIGHT);
+        let weights = Array<i64, 5>.from_comptime_list(WEIGHTS);
+        let linear =
+            Intersection<.A = A, .allocator = allocator>.solve(Binary, Binary, x.as_slice(), y.as_slice(), weights.as_slice())! {
+                MatroidErr.LengthMismatch { left: _, right: _, weights: _ } => abort(),
+                MatroidErr.InvalidOracle { rank: _ } => abort(),
+            }!;
+        assert(graph.verify_invariants(costs.as_slice()) and graph.longest_path() == 3usize);
+        assert(linear.verify_invariants(weights.as_slice()) and linear.longest_path() == 5usize);
+        let a = graph.score_of();
+        let b = linear.score_of();
+        (a.size.as(u64) * 100u64 + a.weight.as(u64)) * 1000u64 + b.size.as(u64) * 100u64 + b.weight.as(u64)
+    }
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(16384usize);
+    let requests = check_allocators(Fixture, storage.as_slice()).unwrap();
+    assert(requests > 0usize);
+    let failure = check_oracle(ExchangeModel, Subsets, Input, Reply, .label = "ALG-006", .seed = 6u64).unwrap();
+    assert(failure matches null);
+    let actual: u64 = Fixture.run();
+    assert(actual == EXPECTED);
+    actual
+}
+
+test augmentation {
+    let value = run();
+    assert(value == 207315u64);
+}
+
+struct Input {
+    edges: Array<Edge, 7>,
+    colors: Array<usize, 7>,
+    a: Array<u128, 7>,
+    b: Array<u128, 7>,
+    weights: Array<i64, 7>,
+    n: usize,
+    goal: Goal,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let edges = Array<Edge, 7>.from_repeat(Edge { u: 0usize, v: 0usize });
+        let colors = Array<usize, 7>.from_repeat(0usize);
+        let a = Array<u128, 7>.from_repeat(0u128);
+        let b = Array<u128, 7>.from_repeat(0u128);
+        let weights = Array<i64, 7>.from_repeat(0i64);
+        let n = (Random()# % 8u64).as(usize);
+        let goal: Goal = if Random()# % 2u64 == 0u64 { .cardinality } else { .weight }
+        for i in 0usize..n {
+            edges[i].* = Edge { u: (Random()# % 5u64).as(usize), v: (Random()# % 5u64).as(usize) }
+            colors[i].* = (Random()# % 4u64).as(usize);
+            a[i].* = (Random()# % 16u64).as(u128);
+            b[i].* = (Random()# % 16u64).as(u128);
+            weights[i].* = (Random()# % 21u64).as(i64) - 10i64;
+        }
+        Self { edges: edges, colors: colors, a: a, b: b, weights: weights, n: n, goal: goal }
+    }
+}
+
+struct Reply {
+    graph: Score,
+    binary: Score,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct ExchangeModel {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for ExchangeModel {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, cmd: *Input) -> Reply {
+        let edges = cmd.edges.as_slice();
+        let colors = cmd.colors.as_slice();
+        let a = cmd.a.as_slice();
+        let b = cmd.b.as_slice();
+        let weights = cmd.weights.as_slice();
+        let n = cmd.n.*;
+        let w = weights.slice(0usize, n).unwrap();
+        let graph =
+            Intersection.solve(Graphic, Rainbow, edges.slice(0usize, n).unwrap(), colors.slice(0usize, n).unwrap(), w, .goal = cmd.goal.*).unwrap();
+        let vectors = Intersection.solve(Binary, Binary, a.slice(0usize, n).unwrap(), b.slice(0usize, n).unwrap(), w, .goal = cmd.goal.*).unwrap();
+        self.valid.* = graph.verify_invariants(w) and vectors.verify_invariants(w);
+        Reply { graph: graph.score_of(), binary: vectors.score_of() }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Subsets {}
+
+-- A cycle contains a nonempty subfamily with even degree everywhere.
+-- For binary columns the corresponding witness is a zero XOR. Try every
+-- subfamily directly, without calling any of the solver's three oracles.
+fn feasible(input: *Input, mask: u8, binary: bool) -> bool {
+    if not binary {
+        for i in 0usize..input.n.* {
+            continue while mask'bitvec[i] == 0;
+            for j in 0usize..i {
+                return false while mask'bitvec[j] == 1 and input.colors[i].* == input.colors[j].*;
+            }
+        }
+    }
+    var subset = mask;
+    while subset > 0u8 {
+        var x = BitVec<128>.zero();
+        var y = BitVec<128>.zero();
+        for i in 0usize..input.n.* {
+            continue while subset'bitvec[i] == 0;
+            if binary {
+                x = x.xor(input.a[i].*'bitvec);
+                y = y.xor(input.b[i].*'bitvec);
+            } else {
+                let e = input.edges[i].*;
+                x = x.xor(BitVec<128>.from_bit(e.u)).xor(BitVec<128>.from_bit(e.v));
+            }
+        }
+        return false while x.none() or (binary and y.none());
+        subset = ((subset - 1u8)'bitvec and mask'bitvec).to_uint();
+    }
+    true
+}
+
+fn exhaustive(input: *Input, binary: bool) -> Score {
+    let limit = BitVec<8>.from_bit(input.n.*).to_uint();
+    var best = Score { size: 0usize, weight: 0i128 }
+    for mask in 1u8..limit {
+        let size = mask.count_ones().as(usize);
+        var weight = 0i128;
+        for i in 0usize..input.n.* {
+            if mask'bitvec[i] == 1 {
+                weight += input.weights[i].*.as(i128);
+            }
+        }
+        let better = if input.goal.* == .cardinality {
+            size > best.size or (size == best.size and weight > best.weight)
+        } else {
+            weight > best.weight or (weight == best.weight and size > best.size)
+        }
+        if better and feasible(input, mask, binary) {
+            best = Score { size: size, weight: weight }
+        }
+    }
+    best
+}
+
+impl NaiveOracle<Input, Reply> for Subsets {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, cmd: *Input) -> Reply {
+        Reply { graph: exhaustive(cmd, false), binary: exhaustive(cmd, true) }
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+test negative_weights_and_full_width_columns {
+    let hi = BitVec<128>.from_bit(127usize).to_uint();
+    let a: Array<u128, 4> = [hi, 3, hi + 3u128, 0];
+    let b: Array<u128, 4> = [1, hi, hi + 1u128, 4];
+    let w: Array<i64, 4> = [i64.MIN, i64.MAX, -1, i64.MAX];
+    let card = Intersection.solve(Binary, Binary, a.as_slice(), b.as_slice(), w.as_slice()).unwrap();
+    assert(card.score_of().size == 2usize and card.score_of().weight == i64.MAX.as(i128) - 1i128);
+    assert(card.contains(1usize).contains(true) and card.contains(2usize).contains(true));
+    assert(card.contains(4usize) matches null);
+    let heavy = Intersection.solve(Binary, Binary, a.as_slice(), b.as_slice(), w.as_slice(), .goal = .weight).unwrap();
+    assert(heavy.score_of().size == 1usize and heavy.score_of().weight == i64.MAX.as(i128));
+}
+
+test unweighted_path_and_sparse_labels {
+    let edges: Array<Edge, 3> = [Edge { u: 4usize, v: usize.MAX }, Edge { u: usize.MAX, v: 4usize }, Edge { u: 4usize, v: 42usize }];
+    let colors: Array<usize, 3> = [usize.MAX, 0, usize.MAX];
+    let weights = Array<i64, 3>.from_repeat(0i64);
+    let tree = Intersection.solve(Graphic, Rainbow, edges.as_slice(), colors.as_slice(), weights.as_slice()).unwrap();
+    assert(tree.score_of().size == 2usize and tree.longest_path() == 3usize);
+    assert(tree.contains(0usize).contains(false));
+}
+
+enum RequestErr {
+    Length,
+    Oracle(usize),
+}
+
+struct Explain {}
+
+impl HandleError<MatroidErr, !RequestErr Intersection> for Explain {
+    fn handle_error(*self, err: MatroidErr) -> !RequestErr Intersection {
+        err match {
+            .LengthMismatch { left: _, right: _, weights: _ } => error RequestErr.Length,
+            .InvalidOracle { rank: i } => error RequestErr.Oracle(i),
+        }
+    }
+}
+
+const EXPLAIN: Explain = Explain {}
+
+fn request(items: Slice<u128>, weights: Slice<i64>) -> !RequestErr Intersection {
+    Intersection.solve(Binary, Binary, items, items, weights).use(EXPLAIN)!
+}
+
+test mismatched_ground_sets {
+    let values: Array<u128, 2> = [1, 2];
+    let weights: Array<i64, 1> = [3];
+    let result = Intersection.solve(Binary, Binary, values.as_slice(), values.as_slice(), weights.as_slice());
+    assert(result matches error MatroidErr.LengthMismatch { left: 2usize, right: 2usize, weights: 1usize });
+    assert(Type.size_of(Explain) == 0usize);
+    assert(request(values.as_slice(), weights.as_slice()) matches error RequestErr.Length);
+}
+
+test path_cost_before_hop_count {
+    -- After taking edge zero, edge three is already a direct extension.
+    -- Replacing zero by one and two is more valuable until the last
+    -- weight becomes eight, when the shortest equal-cost path must win.
+    let a: Array<u128, 4> = [1, 1, 2, 2];
+    let b: Array<u128, 4> = [1, 2, 1, 2];
+    let weights: Array<i64, 4> = [10, 9, 9, 1];
+    let exchange = Intersection.solve(Binary, Binary, a.as_slice(), b.as_slice(), weights.as_slice()).unwrap();
+    assert(exchange.score_of().weight == 18i128 and exchange.longest_path() == 3usize);
+    weights[3usize].* = 8i64;
+    let direct = Intersection.solve(Binary, Binary, a.as_slice(), b.as_slice(), weights.as_slice()).unwrap();
+    assert(direct.score_of().weight == 18i128 and direct.longest_path() == 1usize);
+    weights[0usize].* = i64.MAX;
+    weights[3usize].* = i64.MAX;
+    let wide = Intersection.solve(Binary, Binary, a.as_slice(), b.as_slice(), weights.as_slice()).unwrap();
+    assert(wide.score_of().weight == 2i128 * i64.MAX.as(i128));
+}
