@@ -97,6 +97,48 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual(len(summary["failures"]), 1)
             self.assertIn("deliberate lane failure", summary["failures"][0])
 
+    def test_case_selection_preserves_package_output(self):
+        cases = matrix.catalog()
+        subset = {key: cases[key] for key in ("DS-11", "DS-23", "DS-25", "DS-27")}
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run"
+            argv = ["driver", "--stage0", matrix.sys.executable, "--scope", "stage0",
+                    "--case", "DS-25", "--case", "DS-27", "--out", str(out)]
+            package = cases["DS-25"].package
+            report = dict(package=package, backend="stage0", isa="x86_64",
+                          execution="linux-native", elf={"text_bytes": 1})
+            with (patch.object(matrix.sys, "argv", argv), patch.object(matrix, "catalog", return_value=subset),
+                  patch.object(matrix, "check_tests", return_value="ok"),
+                  patch.object(matrix, "check_features", return_value=[]),
+                  patch.object(matrix, "check_owner_rejection", return_value="E2237"),
+                  patch.object(matrix, "native_run", return_value=report) as run,
+                  contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(matrix.main(), 0)
+            summary = json.loads((out / "matrix.json").read_text())
+            self.assertTrue(summary["partial"])
+            self.assertEqual(set(summary["tests"]), {"gc_harness", package})
+            self.assertEqual(summary["selected"], ["DS-25", "DS-27"])
+            self.assertEqual(set(summary["features"]), {"DS-25", "DS-27"})
+            self.assertEqual(summary["owner_rejections"], {"DS-27": "E2237"})
+            run.assert_called_once()
+            self.assertEqual(set(run.call_args.args[4]), {"DS-23", "DS-25", "DS-27"})
+
+    def test_explicit_missing_case_is_a_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run"
+            argv = ["driver", "--stage0", matrix.sys.executable, "--scope", "stage0",
+                    "--case", "DS-01", "--out", str(out)]
+            absent = matrix.Case("DS-01", "absent", 2, frozenset())
+            with (patch.object(matrix.sys, "argv", argv), patch.object(matrix, "check_tests", return_value="ok"),
+                  patch.object(matrix, "catalog", return_value={"DS-01": absent}),
+                  contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(matrix.main(), 1)
+                argv.append("--available")
+                with self.assertRaises(SystemExit) as invalid:
+                    matrix.main()
+                self.assertEqual(invalid.exception.code, 2)
+            self.assertEqual(json.loads((out / "matrix.json").read_text())["unimplemented"], ["DS-01"])
+
     def test_lane_coverage(self):
         full = list(matrix.lanes("full", "x86_64", "s0", "s1"))
         self.assertEqual(len(full), 8)

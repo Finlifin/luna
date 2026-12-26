@@ -208,13 +208,18 @@ def main():
     parser.add_argument("--scope", choices=("stage0", "stage0-cross", "host", "full"), default="full")
     parser.add_argument("--available", action="store_true",
                         help="Explicit partial run, require every implemented case in selected packages")
-    parser.add_argument("--package", choices=sorted({c.package for c in cases.values()}), action="append")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--package", choices=sorted({c.package for c in cases.values()}), action="append")
+    selection.add_argument("--case", choices=sorted(cases), action="append", metavar="ID",
+                           help="Check features for specific IDs and test their whole packages")
     guest = parser.add_mutually_exclusive_group()
     guest.add_argument("--macos-host", help="Run the ARM64 lane on a trusted Apple Silicon SSH host")
     guest.add_argument("--qemu-root", type=Path, help="QEMU guest sysroot (default /usr/<guest>-linux-gnu)")
     parser.add_argument("--test-cache", type=Path, help="Reuse a Stage-0 native test cache between runs")
     parser.add_argument("--out", type=Path, help="New directory for binaries, metrics and diagnostics")
     args = parser.parse_args()
+    if args.case and args.available:
+        parser.error("explicit --case IDs must exist, omit --available")
     if args.scope in ("host", "full") and not args.stage1:
         parser.error("--stage1 is required for host and full matrix checks")
     host = platform.machine()
@@ -238,7 +243,8 @@ def main():
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     golden = tomllib.loads((HERE / "golden_digests.toml").read_text())
-    selected = [c for c in cases.values() if not args.package or c.package in args.package]
+    selected = [c for c in cases.values() if (not args.package or c.package in args.package)
+                and (not args.case or c.key in args.case)]
     missing = [c.key for c in selected if not (c.source / "mod.fl").is_file()]
     failures = []
     reports = []
@@ -272,11 +278,15 @@ def main():
             tests[package] = check_tests(stage0, package, cache)
         except (OSError, ValueError) as exc:
             failures.append(str(exc))
-        absent = [c.key for c in members if c.key not in golden]
+        # Focused checks still run the package entry point and must validate
+        # every implemented sibling even when its AST is out of scope.
+        outputs = [c.key for c in cases.values()
+                   if c.package == package and (c.source / "mod.fl").is_file()]
+        absent = [key for key in outputs if key not in golden]
         if absent:
             failures.append(f"missing golden digests {absent}")
             continue
-        package_goldens[package] = {c.key: golden[c.key] for c in members}
+        package_goldens[package] = {key: golden[key] for key in outputs}
     with ThreadPoolExecutor(max_workers=len(SLOTS)) as pool:
         tasks = {
             pool.submit(native_run, compiler, package, backend, arch,
@@ -292,7 +302,8 @@ def main():
                 print(tasks[task], report["execution"], artifact["text_bytes"], "text bytes", flush=True)
             except (OSError, ValueError) as exc:
                 failures.append(f"{tasks[task]}: {exc}")
-    summary = {"compilers": compilers, "scope": args.scope, "partial": args.available, "unimplemented": missing,
+    summary = {"compilers": compilers, "scope": args.scope, "partial": args.available or bool(args.case),
+               "unimplemented": missing,
                "tests": tests, "features": features, "owner_rejections": rejections, "selected": [c.key for c in selected],
                "reports": sorted(reports, key=lambda r: (r["package"], r["isa"], r["backend"])),
                "failures": sorted(failures)}

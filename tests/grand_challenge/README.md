@@ -25,6 +25,10 @@ python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --stage1 "$S1"
 默认要求清单完整。缺实现、缺金值、空测试、编译失败、架构不符、非零退出、
 摘要不符都会使验收失败。`--package gc_alg_strings` 可限定分组。
 `--available` 显式选择已有实现，记录未实现的编号，空选择依然失败。
+可以用 `--case DS-25 --case DS-27` 指定本次 AST 和归属拒绝检查的编号。
+所选编号必须已实现，不能与 `--package` 或 `--available` 混用。
+驱动仍会运行所在包的全部原生测试并逐字节核对该包所有已实现编号的摘要。
+报告将该模式标为 `partial`，`selected` 只列本次指定的编号。
 
 | 范围 | 主机 Stage-0 原生测试与 AST | Stage-0 可执行产物 | 同一个 Stage-1 的三个后端 |
 | --- | --- | --- | --- |
