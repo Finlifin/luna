@@ -49,7 +49,9 @@ where
         modify(self, A.as(Allocator).alloc_state_view(alloc)) and Self.ext_kill_effect(self.threads.buffer())
     }
 
-    pub fn try_new(workers: usize) -> ![AllocErr, IoErr, PoolErr] Self {
+    -- Hosted workers use the platform C runtime's thread setup, including
+    -- independent TLS for the dynamic loader and C/C++ libraries.
+    pub fn try_new(workers: usize, comptime .hosted: bool = false) -> ![AllocErr, IoErr, PoolErr] Self {
         return error PoolErr.NoWorkers while workers == 0usize;
         inline if not (build.target.is_linux() or build.target.is_unix()) {
             return error PoolErr.Unsupported;
@@ -81,6 +83,7 @@ where
                             || {
                                 channel.serve(worker);
                             },
+                            .hosted = hosted,
                         )
                 }!;
             pool.threads.try_push(handle)!;
@@ -88,13 +91,13 @@ where
         pool
     }
 
-    pub fn new(workers: usize) -> !DecideAllocErr(alloc) ![IoErr, PoolErr] Self {
+    pub fn new(workers: usize, comptime .hosted: bool = false) -> !DecideAllocErr(alloc) ![IoErr, PoolErr] Self {
         inline if is_default_allocator(alloc) {
-            Self.try_new(workers)! {
+            Self.try_new(workers, .hosted = hosted)! {
                 AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
             }
         } else {
-            Self.try_new(workers)
+            Self.try_new(workers, .hosted = hosted)
         }
     }
 

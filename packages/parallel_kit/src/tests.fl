@@ -93,6 +93,47 @@ test work_stealing {
     check(gate.strong_count() == 1usize);
 }
 
+^attrs.abi(.c)
+unsafe fn pthread_self() -> usize;
+
+struct HostedWorker {
+    caller: usize,
+    peer: Arc<AtomicUsize>,
+    gate: Arc<Barrier>,
+}
+
+unsafe impl Send for HostedWorker {}
+
+impl Task for HostedWorker {
+    fn run(self, worker: usize) -> Control {
+        -- SAFETY: the hosted pool establishes a C runtime thread for
+        -- every worker. Both shared cells synchronize access internally.
+        let current = unsafe { pthread_self() }
+        let previous = unsafe { self.peer.as_ptr() }.swap(current, AtomicOrdering.acq_rel);
+        check(current != self.caller and current != previous);
+        let _ = unsafe { self.gate.as_ptr() }.wait();
+        Control.proceed
+    }
+}
+
+test hosted_workers_have_distinct_c_runtime_threads {
+    inline if build.target.is_linux() {
+        let caller = unsafe { pthread_self() }
+        let peer = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+        let gate = Arc<Barrier>.new(Barrier.new(2usize));
+        var group = TaskGroup<HostedWorker>.new();
+        for _ in 0usize..2usize {
+            group.push(HostedWorker { caller: caller, peer: peer.clone(), gate: gate.clone() });
+        }
+        var pool = ThreadPool<HostedWorker>.new(2usize, .hosted = true)! {
+            _ => std.process.abort(),
+        }
+        check(pool.run(group).unwrap().completed() == 2usize);
+        pool.close().unwrap();
+        check(gate.strong_count() == 1usize and peer.strong_count() == 1usize);
+    }
+}
+
 struct Stop {
     retired: Arc<AtomicUsize>,
 }

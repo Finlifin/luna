@@ -19,7 +19,9 @@ use time.duration.Duration;
 {-
     OS thread and scoped thread APIs (`std.sync.thread`).
 
-    - On Linux x86-64: **zero `libpthread` and zero `libc`**!
+    - On Linux x86-64 and AArch64, the default avoids pthread and libc.
+      Use `.hosted = true` when a worker enters the C runtime. pthread_create
+      establishes the independent thread-local storage that libc requires.
       Allocates stacks via `std.hal.linux.sys_mmap` + `PROT_NONE` guard page,
       spawns kernel threads via a W^X `SYS_CLONE` trampoline with
       `CLONE_CHILD_CLEARTID` kernel-cleared `futex` join, tracks per-thread
@@ -723,6 +725,9 @@ unsafe impl Sync for Thread {}
 struct ThreadPacketHeader {
     thread_info: Thread,
     raw_handle: usize,
+    -- Keep the handle type independent of the spawning backend. Only
+    -- hosted instantiations take a reference to the pthread finalizer.
+    finish_fn: fn(usize, bool) -> void,
     ctid: AtomicU32,
     stack_base: AtomicUsize,
     stack_map_len: usize,
@@ -977,8 +982,13 @@ unsafe fn pthread_c_trampoline(box_addr: usize) -> usize {
     0usize
 }
 
-fn spawn_os_thread_raw(hdr: *ThreadPacketHeader, stack_size: ?usize, box_addr: usize) -> !IoErr usize {
-    inline if use_linux_native_threads() {
+fn spawn_os_thread_raw(
+    hdr: *ThreadPacketHeader,
+    stack_size: ?usize,
+    box_addr: usize,
+    comptime .hosted: bool = false,
+) -> !IoErr usize {
+    inline if use_linux_native_threads() and not hosted {
         reclaim_exited_detached_stacks();
         let stub = ensure_linux_clone_trampoline()!;
         let (stack_base, map_len, stack_top) = alloc_linux_thread_stack(stack_size)!;
@@ -996,11 +1006,12 @@ fn spawn_os_thread_raw(hdr: *ThreadPacketHeader, stack_size: ?usize, box_addr: u
             return error IoErr.Os(0i64 - child_tid);
         }
         child_tid'bitvec.as(u64).as(usize)
-    } else if use_posix_pthreads() {
+    } else if build.target.is_unix() {
+        hdr.finish_fn.* = finish_posix_thread;
         var tid_out: usize = 0usize;
         stack_size match {
             sz? => {
-                var attr_buf = unsafe { builtin.mem.zeroed(Array<u8, 64>) }
+                var attr_buf = unsafe { builtin.mem.zeroed(Array<u64, 8>) }
                 let attr_addr = unsafe { builtin.mem.ptr_addr(attr_buf.ref) }
                 let init_rc = unsafe { pthread_c.pthread_attr_init(attr_addr) }
                 return error IoErr.Os(init_rc.as(i64)) while init_rc != 0i32;
@@ -1028,45 +1039,40 @@ fn spawn_os_thread_raw(hdr: *ThreadPacketHeader, stack_size: ?usize, box_addr: u
     }
 }
 
-fn join_packet_handle_once(hdr: *ThreadPacketHeader) {
+fn finish_native_thread(pkt_addr: usize, join: bool) {
     inline if use_linux_native_threads() {
-        if not hdr.joined.swap(true, AtomicOrdering.acq_rel) {
-            let ctid_addr = unsafe { builtin.mem.ptr_addr(hdr.ctid.get_mut()) }
-            while true {
-                let cur = hdr.ctid.load(AtomicOrdering.acquire);
-                break while cur == 0u32;
+        if not join {
+            enqueue_detached_stack_reclaim(pkt_addr);
+            reclaim_exited_detached_stacks();
+            return;
+        }
+        let hdr = unsafe { builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr) }
+        let ctid_addr = unsafe { builtin.mem.ptr_addr(hdr.ctid.get_mut()) }
+        while true {
+            let cur = hdr.ctid.load(AtomicOrdering.acquire);
+            break while cur == 0u32;
 
-                -- Kernel `CLONE_CHILD_CLEARTID` wakes with shared `FUTEX_WAKE`
-                -- (NOT `FUTEX_WAKE_PRIVATE`), so we must wait with `FUTEX_WAIT`.
-                let _ = unsafe { linux.sys_futex(ctid_addr, linux.FUTEX_WAIT, cur, 0usize, 0usize, 0u32) }
-            }
-            unmap_packet_stack_once(hdr);
+            -- CLONE_CHILD_CLEARTID wakes with a shared FUTEX_WAKE.
+            let _ = unsafe { linux.sys_futex(ctid_addr, linux.FUTEX_WAIT, cur, 0usize, 0usize, 0u32) }
         }
-    } else if use_posix_pthreads() {
-        let h = hdr.raw_handle.*;
-        if h != 0usize and not hdr.joined.swap(true, AtomicOrdering.acq_rel) {
-            let _ = unsafe { pthread_c.pthread_join(h, 0usize) }
-        }
-    } else {
-        let _ = hdr;
+        unmap_packet_stack_once(hdr);
     }
 }
 
-fn detach_packet_handle_once(pkt_addr: usize) {
+fn finish_posix_thread(pkt_addr: usize, join: bool) {
     let hdr = unsafe { builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr) }
-    inline if use_linux_native_threads() {
-        if not hdr.joined.swap(true, AtomicOrdering.acq_rel) {
-            enqueue_detached_stack_reclaim(pkt_addr);
-            reclaim_exited_detached_stacks();
-        }
-    } else if use_posix_pthreads() {
-        let h = hdr.raw_handle.*;
-        if h != 0usize and not hdr.joined.swap(true, AtomicOrdering.acq_rel) {
-            let _ = unsafe { pthread_c.pthread_detach(h) }
-        }
+    let handle = hdr.raw_handle.*;
+    if join {
+        let _ = unsafe { pthread_c.pthread_join(handle, 0usize) }
     } else {
-        let _ = hdr;
+        let _ = unsafe { pthread_c.pthread_detach(handle) }
     }
+}
+
+fn finish_packet_handle_once(hdr: *ThreadPacketHeader, join: bool) {
+    return while hdr.joined.swap(true, AtomicOrdering.acq_rel);
+    let finish = hdr.finish_fn.*;
+    finish(unsafe { builtin.mem.ptr_addr(hdr) }, join);
 }
 
 -- ── `ThreadJoinHandle` & `ScopedJoinHandle` ──────────────────────────────────
@@ -1108,7 +1114,7 @@ where
         let addr = self.state_addr;
         return error ThreadJoinErr.Panicked while addr == 0usize;
         let pkt = unsafe { builtin.mem.raw_ptr(ThreadPacket<T>, addr) }
-        join_packet_handle_once(pkt.header);
+        finish_packet_handle_once(pkt.header, true);
         if pkt.outcome_present.swap(false, AtomicOrdering.acq_rel) {
             unsafe { pkt.outcome.assume_init_read() }
         } else {
@@ -1130,7 +1136,7 @@ where
         self.state_addr.* = 0usize;
         self.raw_handle.* = 0usize;
         if addr != 0usize {
-            detach_packet_handle_once(addr);
+            finish_packet_handle_once(unsafe { builtin.mem.raw_ptr(ThreadPacketHeader, addr) }, false);
             release_thread_packet_raw(addr);
         }
     }
@@ -1182,7 +1188,7 @@ where
         let addr = self.state_addr;
         return error ThreadJoinErr.Panicked while addr == 0usize;
         let pkt = unsafe { builtin.mem.raw_ptr(ThreadPacket<T>, addr) }
-        join_packet_handle_once(pkt.header);
+        finish_packet_handle_once(pkt.header, true);
         if pkt.outcome_present.swap(false, AtomicOrdering.acq_rel) {
             unsafe { pkt.outcome.assume_init_read() }
         } else {
@@ -1329,6 +1335,7 @@ where
                 header: ThreadPacketHeader {
                     thread_info: Thread { raw_id: tid, raw_thread_handle: 0usize, park_node_addr: park_addr },
                     raw_handle: 0usize,
+                    finish_fn: finish_native_thread,
                     ctid: AtomicU32.new(0u32),
                     stack_base: AtomicUsize.new(0usize),
                     stack_map_len: 0usize,
@@ -1397,7 +1404,7 @@ where
         deliver_domain_alloc<alloc>(IoErr, self.try_spawn_with(arg, body))
     }
 
-    pub unsafe fn try_spawn_unchecked(self, body: %c fn() -> T) -> ![IoErr, AllocErr] ThreadJoinHandle<T, .A = A, .allocator = alloc>
+    pub unsafe fn try_spawn_unchecked(self, body: %c fn() -> T, comptime .hosted: bool = false) -> ![IoErr, AllocErr] ThreadJoinHandle<T, .A = A, .allocator = alloc>
     where
         T: Type,
         requires T :- Send,
@@ -1431,6 +1438,7 @@ where
                 header: ThreadPacketHeader {
                     thread_info: Thread { raw_id: tid, raw_thread_handle: 0usize, park_node_addr: park_addr },
                     raw_handle: 0usize,
+                    finish_fn: finish_native_thread,
                     ctid: AtomicU32.new(0u32),
                     stack_base: AtomicUsize.new(0usize),
                     stack_map_len: 0usize,
@@ -1461,7 +1469,7 @@ where
             }
             builtin.mem.raw_write(box_addr, start);
             let hdr = builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr);
-            let raw_h = spawn_os_thread_raw(hdr, stack_sz, box_addr)! {
+            let raw_h = spawn_os_thread_raw(hdr, stack_sz, box_addr, .hosted = hosted)! {
                 err => {
                     let _ = builtin.mem.raw_read(ThreadStartBox<T, %c fn() -> T>, box_addr);
                     park_node_release(park_addr);
@@ -1481,13 +1489,13 @@ where
         }
     }
 
-    pub unsafe fn spawn_unchecked(self, body: %c fn() -> T) -> !DecideAllocErr(alloc) !IoErr ThreadJoinHandle<T, .A = A, .allocator = alloc>
+    pub unsafe fn spawn_unchecked(self, body: %c fn() -> T, comptime .hosted: bool = false) -> !DecideAllocErr(alloc) !IoErr ThreadJoinHandle<T, .A = A, .allocator = alloc>
     where
         T: Type,
         requires T :- Send,
         c: Type.vars.Closure,
     {
-        deliver_domain_alloc<alloc>(IoErr, self.try_spawn_unchecked(body))
+        deliver_domain_alloc<alloc>(IoErr, self.try_spawn_unchecked(body, .hosted = hosted))
     }
 }
 
@@ -1572,6 +1580,7 @@ where
                 header: ThreadPacketHeader {
                     thread_info: Thread { raw_id: tid, raw_thread_handle: 0usize, park_node_addr: park_addr },
                     raw_handle: 0usize,
+                    finish_fn: finish_native_thread,
                     ctid: AtomicU32.new(0u32),
                     stack_base: AtomicUsize.new(0usize),
                     stack_map_len: 0usize,
@@ -1681,6 +1690,7 @@ where
                 header: ThreadPacketHeader {
                     thread_info: Thread { raw_id: tid, raw_thread_handle: 0usize, park_node_addr: park_addr },
                     raw_handle: 0usize,
+                    finish_fn: finish_native_thread,
                     ctid: AtomicU32.new(0u32),
                     stack_base: AtomicUsize.new(0usize),
                     stack_map_len: 0usize,
@@ -1769,7 +1779,7 @@ where
             let pkt_addr = self.children.get(remaining).unwrap();
             if pkt_addr != 0usize {
                 let hdr = unsafe { builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr) }
-                join_packet_handle_once(hdr);
+                finish_packet_handle_once(hdr, true);
                 release_thread_packet_raw(pkt_addr);
             }
         }

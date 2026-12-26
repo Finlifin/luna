@@ -121,7 +121,9 @@ fn compile_all(
 
 fn dispatch(work: *Batch, workers: usize) -> !DriverErr void {
     let count = work.slots.len();
-    var threads = ThreadPool<Compile>.new(workers)! {
+    -- Every worker can enter the dynamic loader and LLVM, both of which
+    -- require independent C runtime thread-local storage.
+    var threads = ThreadPool<Compile>.new(workers, .hosted = true)! {
         _ => return error DriverErr.CompilationFailed,
     }
     var batch = TaskGroup<Compile>.new();
