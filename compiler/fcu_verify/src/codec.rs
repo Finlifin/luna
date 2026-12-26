@@ -970,6 +970,9 @@ impl CleanupAction {
 pub struct CleanupSite {
     pub expr_id: u32,
     pub action: CleanupAction,
+    /// Require a live aggregate in addition to the field's own condition.
+    /// Bit 7 of the action word, below the 24-bit field index.
+    pub guard_root: bool,
     /// Optional struct field index for `CleanupAction::DropPartialField` (encoded in upper 24 bits of word 1).
     pub field_index: Option<u32>,
     pub local: LocalIdx,
@@ -983,7 +986,7 @@ impl CleanupSite {
             Some(idx) => (idx + 1) << 8,
             None => 0,
         };
-        (self.action as u32) | f
+        (self.action as u32) | ((self.guard_root as u32) << 7) | f
     }
 
     #[inline]
@@ -998,7 +1001,7 @@ impl CleanupSite {
 
     #[inline]
     pub const fn decode(words: [u32; 4]) -> Option<Self> {
-        let Some(action) = CleanupAction::from_u8((words[1] & 0xFF) as u8) else {
+        let Some(action) = CleanupAction::from_u8((words[1] & 0x7F) as u8) else {
             return None;
         };
         let raw_f = words[1] >> 8;
@@ -1006,6 +1009,7 @@ impl CleanupSite {
         Some(Self {
             expr_id: words[0],
             action,
+            guard_root: words[1] & 0x80 != 0,
             field_index,
             local: LocalIdx(words[2]),
             drop_ty: TermId(words[3]),
@@ -1017,11 +1021,12 @@ impl fmt::Display for CleanupSite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "(cleanup e{} {} %{} ty:{})",
+            "(cleanup e{} {} %{} ty:{}{})",
             self.expr_id,
             self.action.sexpr_name(),
             self.local.0,
-            self.drop_ty.0
+            self.drop_ty.0,
+            if self.guard_root { " (guard-root)" } else { "" }
         )
     }
 }

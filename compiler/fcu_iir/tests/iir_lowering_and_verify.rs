@@ -802,6 +802,7 @@ fn cleanup_drop_injection_and_transitive_worklist_discovery() {
     let body = b.finish(root);
 
     let cleanup_words = encode_cleanup_sites(&[SummaryCleanupSite {
+        guard_root: false,
         body_expr_id: root.0,
         action: CleanupActionKind::InvokeDrop,
         field_index: None,
@@ -1095,6 +1096,7 @@ fn fcu_verify_wire_codec_cleanup_plan_and_param_contracts_roundtrip() {
     let plan = SummaryCleanupPlan {
         sites: vec![
             SummaryCleanupSite {
+                guard_root: false,
                 body_expr_id: root.0,
                 action: CleanupActionKind::ScopeExitDrop,
                 field_index: None,
@@ -1102,6 +1104,7 @@ fn fcu_verify_wire_codec_cleanup_plan_and_param_contracts_roundtrip() {
                 payload: ty_a.0,
             },
             SummaryCleanupSite {
+                guard_root: false,
                 body_expr_id: root.0,
                 action: CleanupActionKind::ConditionalDrop,
                 field_index: None,
@@ -1114,6 +1117,13 @@ fn fcu_verify_wire_codec_cleanup_plan_and_param_contracts_roundtrip() {
     let cleanup_words = encode_cleanup_plan(&plan.sites, &plan.drop_glue_roots);
     let decoded_plan = decode_cleanup_plan(&cleanup_words);
     assert_eq!(decoded_plan, plan);
+
+    let mut guarded = plan.sites[1];
+    guarded.guard_root = true;
+    guarded.field_index = Some(3);
+    let words = encode_cleanup_sites(&[guarded]);
+    assert_eq!(words[3], (4 << 8) | 0x80 | 1);
+    assert_eq!(decode_cleanup_plan(&words).sites, [guarded]);
 
     // Encode `fcu_verify`-compatible param contracts (with separated pair + pointer attrs)
     let contracts = ParamContractsSummary {

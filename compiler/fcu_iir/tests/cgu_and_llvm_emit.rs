@@ -663,6 +663,7 @@ fn direct_llvm_emitter_attaches_certified_summary_attrs_and_emits_instructions()
     });
     let elision_words = encode_flow_elisions(&[elided_chk.0]);
     let cleanup_words = encode_cleanup_sites(&[SummaryCleanupSite {
+        guard_root: false,
         body_expr_id: root.0,
         action: CleanupActionKind::InvokeDrop,
         field_index: None,

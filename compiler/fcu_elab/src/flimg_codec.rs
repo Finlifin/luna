@@ -43,10 +43,8 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Cleanup sites store BodyIR expression indices. Checking erased
-/// preconditions before the body changes those indices even with
-/// identical source text. Rematerialization must use the same numbering.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4A39; // "FCU_FLJ9"
+/// Cleanup plans carry a root guard on mixed whole and field moves.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B30; // "FCU_FLK0"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -4141,20 +4139,11 @@ pub fn mount_upstream_flimg(
                         .cleanup_sites
                         .iter()
                         .filter_map(|&(eid, act, loc, dty_idx)| {
-                            let action = fcu_verify::CleanupAction::from_u8((act & 0xFF) as u8)?;
-                            let raw_f = act >> 8;
-                            let field_index = if raw_f > 0 { Some(raw_f - 1) } else { None };
                             let drop_ty = term_table
                                 .get(dty_idx as usize)
                                 .copied()
                                 .unwrap_or(TermId::ANY_TYPE);
-                            Some(fcu_verify::CleanupSite {
-                                expr_id: eid,
-                                action,
-                                field_index,
-                                local: body_ir::LocalIdx(loc),
-                                drop_ty,
-                            })
+                            fcu_verify::CleanupSite::decode([eid, act, loc, drop_ty.0])
                         })
                         .collect();
                     let roots: Vec<TermId> = se
