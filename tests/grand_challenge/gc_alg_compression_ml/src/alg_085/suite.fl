@@ -1,0 +1,254 @@
+use alg_085.{Balance, KWay, PartEdge, PartErr, PartVertex}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.{Random, Xoshiro256PlusPlus, random_shuffle}
+use property_test.TestErr;
+use std.prelude.*;
+
+fn edge(u: usize, v: usize, w: u8) -> PartEdge = PartEdge { u: u, v: v, weight: w }
+
+fn line() -> Array<PartEdge, 11> = Array<PartEdge, 11>.from_fn(|i| edge(i, i + 1usize, if i % 4usize == 3usize { 1u8 } else { 8u8 }));
+
+pure comptime fn reference() -> u64 {
+    var trace = 2u64;
+    for i in 0u64..12u64 {
+        trace = trace * 13u64 + i / 4u64 * 4u64;
+    }
+    trace
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let edges = line();
+    let p =
+        KWay<.A = A, .allocator = alloc>.try_solve(12usize, edges.as_slice(), Balance { parts: 3, minimum: 4, maximum: 4 })! {
+            PartErr.InvalidBalance => unreachable(),
+            PartErr.Endpoint => unreachable(),
+            PartErr.IndexSpace => unreachable(),
+            PartErr.Pending => unreachable(),
+            PartErr.InvalidPair => unreachable(),
+        }!;
+    assert(p.verify_invariants() and p.levels() == 2usize and p.rolled_back() > 0usize);
+    assert(Type.size_of(PartVertex<p.ref, .A = A, .allocator = alloc>) == 4usize);
+    let canonical = Array<?usize, 3>.from_repeat(null);
+    var trace = p.cut().as(u64);
+    var cost = 0i64;
+    for i in 0usize..12usize {
+        let v = p.vertex<p.ref>(i).unwrap();
+        let part = p.part<p.ref>(v);
+        if canonical[part].* matches null {
+            canonical[part].* = i;
+        }
+        trace = trace * 13u64 + canonical[part].*.unwrap().as(u64);
+        cost += p.incident_cut<p.ref>(p.vertex<p.ref>(i).unwrap());
+    }
+    assert(cost == 2i64 * p.cut());
+    trace
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+struct Instance {
+    edges: Array<PartEdge, 15>,
+    parts: usize,
+}
+
+impl Instance {
+    fn limits(*self) -> Balance {
+        let q = 6usize / self.parts.*;
+        Balance { parts: self.parts.*, minimum: q, maximum: q }
+    }
+}
+
+impl Draw for Instance {
+    fn draw() -> #Random !TestErr Self {
+        let parts = 2usize + Random()#.as(usize) % 2usize;
+        let groups = Array<usize, 6>.from_fn(|i| i % parts);
+        random_shuffle(groups.as_slice())#;
+        let edges = Array<PartEdge, 15>.from_repeat(edge(0, 0, 0));
+        var index = 0usize;
+        for i in 0usize..6usize {
+            for j in 0usize..i {
+                let base = if groups[i].* == groups[j].* { 20u8 } else { 0u8 }
+                edges[index].* = edge(i, j, base + (Random()# % 4u64).as(u8));
+                index += 1usize;
+            }
+        }
+        Self { edges: edges, parts: parts }
+    }
+}
+
+struct Answer {
+    label: Array<usize, 6>,
+    cut: i64,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+struct Enumerate {
+    checked: usize,
+    expected: usize,
+}
+
+impl Enumerate {
+    fn visit(*self, input: *Instance, labels: *Array<usize, 6>, loads: *Array<usize, 6>, v: usize, groups: usize, best: *?Answer) {
+        if v == 6usize {
+            self.checked.* += 1usize;
+            var total = 0i64;
+            for i in 0usize..15usize {
+                let e = input.edges[i].*;
+                if labels[e.u].* != labels[e.v].* {
+                    total += e.weight.as(i64);
+                }
+            }
+            if best.* is old? do {
+                return while old.cut <= total;
+            }
+            best.* = Answer { label: labels.*, cut: total }
+            return;
+        }
+        for first in 0usize..=v {
+            continue while first < v and first != labels[first].*;
+            continue while first == v and groups == input.parts.*;
+            continue while loads[first].* == 6usize / input.parts.*;
+            labels[v].* = first;
+            loads[first].* += 1usize;
+            self.visit(input, labels, loads, v + 1usize, if first == v { groups + 1usize } else { groups }, best);
+            loads[first].* -= 1usize;
+        }
+    }
+}
+
+impl NaiveOracle<Instance, Answer> for Enumerate {
+    fn initial() -> Self = Self { checked: 0usize, expected: 0usize }
+
+    fn apply(*self, input: *Instance) -> Answer {
+        let labels = Array<usize, 6>.from_repeat(0usize);
+        let loads = Array<usize, 6>.from_repeat(0usize);
+        self.checked.* = 0usize;
+        self.expected.* = if input.parts.* == 2usize { 10usize } else { 15usize }
+        var best: ?Answer = null;
+        self.visit(input, labels.ref, loads.ref, 0usize, 0usize, best.ref);
+        best.unwrap()
+    }
+
+    fn verify_invariants(*self) -> bool = self.checked.* == self.expected.*;
+}
+
+struct Multilevel {
+    valid: bool,
+}
+
+impl NaiveOracle<Instance, Answer> for Multilevel {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, input: *Instance) -> Answer {
+        let p = KWay.solve(6usize, input.edges.as_slice(), input.limits()).unwrap();
+        self.valid.* = p.verify_invariants();
+        let labels = Array<usize, 6>.from_repeat(0usize);
+        let reps = Array<?usize, 3>.from_repeat(null);
+        for i in 0usize..6usize {
+            let part = p.part<p.ref>(p.vertex<p.ref>(i).unwrap());
+            if reps[part].* matches null {
+                reps[part].* = i;
+            }
+            labels[i].* = reps[part].*.unwrap();
+        }
+        Answer { label: labels, cut: p.cut() }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Multilevel, Enumerate, Instance, Answer, .label = "ALG-085", .seed = 85u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test exact_three_parts {
+    assert(run() == EXPECTED);
+}
+
+test unfit_heavy_matching_uses_finer_level {
+    let pairs: Array<PartEdge, 3> = [edge(0, 1, 9), edge(2, 3, 8), edge(4, 5, 7)];
+    let p = KWay.solve(6usize, pairs.as_slice(), Balance { parts: 2, minimum: 3, maximum: 3 }).unwrap();
+    assert(p.retries() == 1usize and p.cut() == 7i64 and p.verify_invariants());
+}
+
+test boundaries_and_parallel_edges {
+    let edges: Array<PartEdge, 5> = [edge(1, 0, 200), edge(0, 1, 200), edge(1, 2, 255), edge(2, 3, 255), edge(0, 0, 255)];
+    let bounds = Balance { parts: 2, minimum: 2, maximum: 2 }
+    let p = KWay.solve(4usize, edges.as_slice(), bounds).unwrap();
+    assert(p.cut() == 255i64 and p.verify_invariants());
+    assert(p.vertex<p.ref>(4usize) matches null);
+    assert(KWay.solve(3usize, edges.as_slice(), Balance { parts: 1, minimum: 3, maximum: 3 }) matches error PartErr.Endpoint);
+    assert(KWay.solve(4usize, edges.as_slice(), Balance { parts: 3, minimum: 2, maximum: 2 }) matches error PartErr.InvalidBalance);
+    let one = KWay.solve(4usize, edges.as_slice(), Balance { parts: 1, minimum: 4, maximum: 4 }).unwrap();
+    assert(one.cut() == 0i64 and one.load(0usize).unwrap() == 4usize);
+}
+
+fn arbitrary() -> #Random void {
+    for trial in 0usize..128usize {
+        let n = 8usize + Random()#.as(usize) % 9usize;
+        let k = 2usize + Random()#.as(usize) % 4usize;
+        let bounds = Balance { parts: k, minimum: (n / k).max(1usize), maximum: n / k + 2usize }
+        let edges = Array<PartEdge, 32>.from_repeat(edge(0, 0, 0));
+        for i in 0usize..32usize {
+            let u = Random()#.as(usize) % n;
+            let v = Random()#.as(usize) % n;
+            edges[i].* = edge(u, v, (Random()# % 12u64).as(u8));
+        }
+        let p = KWay.solve(n, edges.as_slice(), bounds).unwrap();
+        let labels = Array<usize, 16>.from_repeat(0usize);
+        let sizes = Array<usize, 5>.from_repeat(0usize);
+        for i in 0usize..n {
+            let c = p.part<p.ref>(p.vertex<p.ref>(i).unwrap());
+            labels[i].* = c;
+            sizes[c].* += 1usize;
+        }
+        for c in 0usize..k {
+            let m = sizes[c].*;
+            assert(m >= bounds.minimum and m <= bounds.maximum and p.load(c).unwrap() == m);
+        }
+        var cut = 0i64;
+        for i in 0usize..32usize {
+            let e = edges[i].*;
+            if labels[e.u].* != labels[e.v].* {
+                cut += e.weight.as(i64);
+            }
+        }
+        assert(cut == p.cut() and p.verify_invariants());
+        for a in 0usize..k {
+            for b in (a + 1usize)..k {
+                let check = p.probe<p.ref>(a, b)! {
+                    _ => unreachable(),
+                }
+                assert(check.improvement() == 0i64);
+                let _ = p.finish<p.ref>(check, false);
+            }
+        }
+    }
+}
+
+test weighted_tolerance_and_terminal_pass {
+    let rng = Xoshiro256PlusPlus.from_seed(8500u64);
+    arbitrary()# {
+        Random() => rng.next_u64(),
+    }
+}

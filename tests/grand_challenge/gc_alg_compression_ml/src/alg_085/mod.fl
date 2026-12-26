@@ -1,0 +1,761 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub struct PartEdge {
+    pub u: usize,
+    pub v: usize,
+    pub weight: u8,
+}
+
+pub struct Balance {
+    pub parts: usize,
+    pub minimum: usize,
+    pub maximum: usize,
+}
+
+derive Clone, Copy for PartEdge;
+derive Clone, Copy for Balance;
+
+impl Balance {
+    pure fn valid(self, n: usize) -> bool {
+        return false while self.parts == 0usize or self.parts > n or self.minimum == 0usize;
+        let q = n / self.parts;
+        self.minimum <= q and self.maximum >= q + if n % self.parts == 0usize { 0usize } else { 1usize }
+    }
+
+    pure fn allows(self, size: usize) -> bool = self.minimum <= size and size <= self.maximum;
+}
+
+pub enum PartErr {
+    InvalidBalance,
+    Endpoint,
+    IndexSpace,
+    Pending,
+    InvalidPair,
+}
+
+derive Clone, Copy, Eq, Debug for PartErr;
+
+struct Row {
+    begin: usize,
+    end: usize,
+    mass: usize,
+}
+
+derive Clone, Copy, SoaRecord for Row;
+
+-- Individual edges have byte weights. Aggregated weights are sums of
+-- original weights and can exceed the byte range.
+struct Graph
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    rows: SoaVec<Row, .A = A, .allocator = allocator>,
+    extra: Vec<u32, .A = A, .allocator = allocator>,
+    weights: Vec<i64, .A = A, .allocator = allocator>,
+    parent: Vec<?u32, .A = A, .allocator = allocator>,
+}
+
+struct Item {
+    next: ?usize,
+    prev: ?usize,
+    gain: i64,
+    locked: bool,
+    sum: i64,
+    first: ?usize,
+}
+
+derive Clone, Copy for Item;
+
+impl Item {
+    fn blank() -> Self = Self { next: null, prev: null, gain: 0i64, locked: false, sum: 0i64, first: null }
+}
+
+impl Graph<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn empty(n: usize, m: usize) -> !AllocErr Self {
+        let graph = Self {
+            rows: SoaVec<Row, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            extra: Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(m)!,
+            weights: Vec<i64, .A = A, .allocator = alloc>.try_with_capacity(m)!,
+            parent: Vec<?u32, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+        }
+        for v in 0usize..n {
+            graph.parent.try_push(null)!;
+        }
+        graph
+    }
+
+    fn build(n: usize, edges: Slice<PartEdge>) -> !AllocErr Self {
+        let g = Self.empty(n, edges.len() * 2usize)!;
+        let cursor = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            cursor.try_push(0usize)!;
+        }
+        for i in 0usize..edges.len() {
+            let e = edges[i].*;
+            continue while e.u == e.v or e.weight == 0u8;
+            cursor[e.u].* += 1usize;
+            cursor[e.v].* += 1usize;
+        }
+        var offset = 0usize;
+        for i in 0usize..n {
+            let end = offset + cursor[i].*;
+            g.rows.try_push(Row { begin: offset, end: end, mass: 1usize })!;
+            cursor[i].* = offset;
+            offset = end;
+        }
+        for i in 0usize..offset {
+            g.extra.try_push(0u32)!;
+            g.weights.try_push(0i64)!;
+        }
+        for i in 0usize..edges.len() {
+            let e = edges[i].*;
+            continue while e.u == e.v or e.weight == 0u8;
+            let a = cursor[e.u].*;
+            let b = cursor[e.v].*;
+            g.extra[a].* = e.v.as(u32);
+            g.extra[b].* = e.u.as(u32);
+            g.weights[a].* = e.weight.as(i64);
+            g.weights[b].* = e.weight.as(i64);
+            cursor[e.u].* += 1usize;
+            cursor[e.v].* += 1usize;
+        }
+        g
+    }
+
+    fn row(*self, v: usize) -> Row = self.rows.get(v).unwrap();
+    fn to(*self, e: usize) -> usize = self.extra[e].*.as(usize);
+    fn len(*self) -> usize = self.rows.len();
+
+    -- In each sweep a free vertex takes its heaviest unmatched neighbour
+    -- that fits in one part. Count parallel edges together before comparing.
+    fn matching(*self, items: Slice<Item>, touched: Slice<usize>, bounds: Balance) -> usize {
+        let n = self.len();
+        var remaining = n;
+        var count = 0usize;
+        for i in 0usize..n {
+            items[i].* = Item.blank();
+        }
+        for i in 0usize..n {
+            continue while self.parent[i].* matches _?;
+            let row = self.row(i);
+            var found = 0usize;
+            for e in row.begin..row.end {
+                let v = self.to(e);
+                continue while self.parent[v].* matches _?;
+                continue while row.mass + self.row(v).mass > bounds.maximum;
+                if items[v].sum.* == 0i64 {
+                    touched[found].* = v;
+                    found += 1usize;
+                }
+                items[v].sum.* += self.weights[e].*;
+            }
+            var best = 0i64;
+            var partner: ?usize = null;
+            for j in 0usize..found {
+                let v = touched[j].*;
+                let weight = items[v].sum.*;
+                items[v].sum.* = 0i64;
+                if weight > best and remaining > bounds.parts {
+                    best = weight;
+                    partner = v;
+                }
+            }
+            self.parent[i].* = count.as(u32);
+            items[count].first.* = i;
+            if partner is v? do {
+                self.parent[v].* = count.as(u32);
+                items[i].next.* = v;
+                remaining -= 1usize;
+            }
+            count += 1usize;
+        }
+        assert(count == remaining);
+        count
+    }
+
+    fn aggregate(*self, count: usize, items: Slice<Item>, touched: Slice<usize>) -> !AllocErr Self {
+        let out = Self.empty(count, self.extra.len())!;
+        for c in 0usize..count {
+            var next = items[c].first.*;
+            let start = out.extra.len();
+            var mass = 0usize;
+            var used = 0usize;
+            while next is v? do {
+                let row = self.row(v);
+                mass += row.mass;
+                for e in row.begin..row.end {
+                    let peer = self.parent[self.to(e)].*.unwrap().as(usize);
+                    continue while peer == c;
+                    if items[peer].sum.* == 0i64 {
+                        touched[used].* = peer;
+                        used += 1usize;
+                    }
+                    items[peer].sum.* += self.weights[e].*;
+                }
+                next = items[v].next.*;
+            }
+            for j in 0usize..used {
+                let peer = touched[j].*;
+                out.extra.try_push(peer.as(u32))!;
+                out.weights.try_push(items[peer].sum.*)!;
+                items[peer].sum.* = 0i64;
+            }
+            out.rows.try_push(Row { begin: start, end: out.extra.len(), mass: mass })!;
+        }
+        out
+    }
+}
+
+pub struct FmTrial where T, quote owner: *T {
+    private left: usize,
+    private right: usize,
+    private count: usize,
+    private best: usize,
+    private gain: i64,
+}
+
+impl Linear for FmTrial<T, owner> where T, quote owner: *T {}
+
+impl FmTrial<T, owner> where T, quote owner: *T {
+    pub fn attempted(*self) -> usize = self.count.*;
+    pub fn kept(*self) -> usize = self.best.*;
+    pub fn improvement(*self) -> i64 = self.gain.*;
+
+    fn consume(self, commit: bool) -> Tuple<usize, usize, usize, usize, i64> {
+        let FmTrial { left, right, count, best, gain } = self;
+        if commit { (left, right, count, best, gain) } else { (left, right, count, 0usize, 0i64) }
+    }
+}
+
+struct Stats {
+    levels: usize,
+    fallback: usize,
+    rolled_back: usize,
+    moves: usize,
+}
+
+pub struct KWay
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private graph: Graph<.A = A, .allocator = allocator>,
+    private bounds: Balance,
+    private labels: Vec<usize, .A = A, .allocator = allocator>,
+    private loads: Vec<usize, .A = A, .allocator = allocator>,
+    private shadow: Vec<usize, .A = A, .allocator = allocator>,
+    private moves: Vec<usize, .A = A, .allocator = allocator>,
+    private items: Vec<Item, .A = A, .allocator = allocator>,
+    private heads: Vec<?usize, .A = A, .allocator = allocator>,
+    private top: Array<usize, 2>,
+    private radius: usize,
+    private pending: bool,
+    private stats: Stats,
+}
+
+pure fn side_index(side: usize, rank: usize, radius: usize) -> position: usize
+where
+    requires side <= 1usize and radius <= 0xFFFF_FFFFusize * 255usize and rank <= 2usize * radius,
+    ensures position < 4usize * radius + 2usize,
+{
+    side * (2usize * radius + 1usize) + rank
+}
+
+impl KWay<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Recursively grow the left half to its exact target. Maximizing
+    -- contact with the chosen region avoids a dependence on vertex order
+    -- alone. An indivisible coarse mass can force a retry one level down.
+    fn divide(*self, first: usize, parts: usize) -> bool {
+        return true while parts == 1usize;
+        let n = self.graph.len();
+        let left = parts / 2usize;
+        let k = self.bounds.parts.*;
+        let rem = self.labels.len() % k;
+        var capacity = left * (self.labels.len() / k) + (first + left).min(rem) - first.min(rem);
+        for i in 0usize..n {
+            self.items[i].sum.* = 0i64;
+            self.items[i].locked.* = self.labels[i].* != first;
+        }
+        while capacity > 0usize {
+            var selected: ?usize = null;
+            for v in 0usize..n {
+                continue while self.items[v].locked.* or self.graph.row(v).mass > capacity;
+                if selected is best? do {
+                    let x = self.items[v].sum.*;
+                    let y = self.items[best].sum.*;
+                    continue while x < y or (x == y and self.graph.row(v).mass <= self.graph.row(best).mass);
+                }
+                selected = v;
+            }
+            let v? = selected else { return false; }
+            let row = self.graph.row(v);
+            capacity -= row.mass;
+            self.items[v].locked.* = true;
+            for e in row.begin..row.end {
+                self.items[self.graph.to(e)].sum.* += self.graph.weights[e].*;
+            }
+        }
+        for i in 0usize..n {
+            if not self.items[i].locked.* {
+                self.labels[i].* = first + left;
+            }
+        }
+        self.divide(first, left) and self.divide(first + left, parts - left)
+    }
+
+    fn initialize(*self) -> bool {
+        for i in 0usize..self.graph.len() {
+            self.labels[i].* = 0usize;
+        }
+        return false while not self.divide(0usize, self.bounds.parts.*);
+        for i in 0usize..self.loads.len() {
+            self.loads[i].* = 0usize;
+        }
+        for i in 0usize..self.graph.len() {
+            self.loads[self.labels[i].*].* += self.graph.row(i).mass;
+        }
+        true
+    }
+
+    fn install(*self) -> !AllocErr void {
+        var largest = 0usize;
+        for v in 0usize..self.graph.len() {
+            let row = self.graph.row(v);
+            var degree = 0usize;
+            for i in row.begin..row.end {
+                degree += self.graph.weights[i].*.as(usize);
+            }
+            largest = largest.max(degree);
+        }
+        self.radius.* = largest;
+        while self.heads.len() < 4usize * largest + 2usize {
+            self.heads.try_push(null)!;
+        }
+    }
+
+    fn rank(*self, v: usize) -> usize = (self.items[v].gain.* + self.radius.*.as(i64)).as(usize);
+
+    fn link(*self, v: usize, side: usize) {
+        let rank = self.rank(v);
+        let bucket = side_index(side, rank, self.radius.*);
+        let old = self.heads[bucket].*;
+        self.items[v].prev.* = null;
+        self.items[v].next.* = old;
+        if old is head? do {
+            self.items[head].prev.* = v;
+        }
+        self.heads[bucket].* = v;
+        self.top[side].* = self.top[side].*.max(rank + 1usize);
+    }
+
+    fn detach(*self, v: usize, side: usize) {
+        let before = self.items[v].prev.*;
+        let after = self.items[v].next.*;
+        if before is p? do {
+            self.items[p].next.* = after;
+        } else {
+            let bucket = side_index(side, self.rank(v), self.radius.*);
+            self.heads[bucket].* = after;
+        }
+        if after is q? do {
+            self.items[q].prev.* = before;
+        }
+    }
+
+    fn peak(*self, side: usize) -> ?usize {
+        while self.top[side].* > 0usize {
+            let ix = side_index(side, self.top[side].* - 1usize, self.radius.*);
+            if self.heads[ix].* is v? do {
+                return v;
+            }
+            self.top[side].* -= 1usize;
+        }
+        null
+    }
+
+    fn buckets(*self, left: usize, right: usize) {
+        for i in 0usize..(4usize * self.radius.* + 2usize) {
+            self.heads[i].* = null;
+        }
+        self.top[0usize].* = 0usize;
+        self.top[1usize].* = 0usize;
+        for i in 0usize..self.graph.len() {
+            let from = self.labels[i].*;
+            self.shadow[i].* = from;
+            self.items[i].locked.* = from != left and from != right;
+            continue while self.items[i].locked.*;
+            let dest = if from == left { right } else { left }
+            let row = self.graph.row(i);
+            var gain = 0i64;
+            for e in row.begin..row.end {
+                let part = self.labels[self.graph.to(e)].*;
+                if part == from {
+                    gain -= self.graph.weights[e].*;
+                }
+                if part == dest {
+                    gain += self.graph.weights[e].*;
+                }
+            }
+            self.items[i].gain.* = gain;
+            self.link(i, if from == left { 0usize } else { 1usize });
+        }
+    }
+
+    fn pick(*self, a: usize, b: usize) -> ?usize {
+        let left = self.peak(0usize);
+        let right = self.peak(1usize);
+        return left while a > self.bounds.maximum.* or b < self.bounds.minimum.*;
+        return right while b > self.bounds.maximum.* or a < self.bounds.minimum.*;
+        let x? = left else { return right; }
+        let y? = right else { return left; }
+        let u = self.items[x].gain.*;
+        let v = self.items[y].gain.*;
+        if u > v or (u == v and a >= b) { x } else { y }
+    }
+
+    fn shift(*self, v: usize, left: usize, right: usize) {
+        let from = self.shadow[v].*;
+        let side = if from == left { 0usize } else { 1usize }
+        self.detach(v, side);
+        self.items[v].locked.* = true;
+        self.shadow[v].* = if from == left { right } else { left }
+        let row = self.graph.row(v);
+        for e in row.begin..row.end {
+            let u = self.graph.to(e);
+            continue while self.items[u].locked.*;
+            let same = self.shadow[u].* == from;
+            let other = if same { side } else { 1usize - side }
+            self.detach(u, other);
+            let delta = 2i64 * self.graph.weights[e].*;
+            if same {
+                self.items[u].gain.* += delta;
+            } else {
+                self.items[u].gain.* -= delta;
+            }
+            self.link(u, other);
+        }
+    }
+
+    -- The published partition stays balanced and readable throughout
+    -- the speculative pass. The shadow may temporarily violate a bound
+    -- to allow swaps when both sides must have exactly the same mass.
+    pub fn probe(*self, left: usize, right: usize) -> !PartErr FmTrial<Self, owner>
+    where
+        quote owner: *KWay<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return error PartErr.Pending while self.pending.*;
+        return error PartErr.InvalidPair while left >= self.loads.len() or right >= self.loads.len() or left == right;
+        self.pending.* = true;
+        self.buckets(left, right);
+        var a = self.loads[left].*;
+        var b = self.loads[right].*;
+        var trace = 0i64;
+        var gain = 0i64;
+        var count = 0usize;
+        var best = 0usize;
+        while self.pick(a, b) is v? do {
+            self.moves[count].* = v;
+            count += 1usize;
+            trace += self.items[v].gain.*;
+            let m = self.graph.row(v).mass;
+            if self.shadow[v].* == left {
+                a -= m;
+                b += m;
+            } else {
+                b -= m;
+                a += m;
+            }
+            self.shift(v, left, right);
+            if trace > gain and self.bounds.*.allows(a) and self.bounds.*.allows(b) {
+                gain = trace;
+                best = count;
+            }
+        }
+        FmTrial<Self, owner> { left: left, right: right, count: count, best: best, gain: gain }
+    }
+
+    pub fn finish(*self, trial: FmTrial<Self, owner>, commit: bool) -> i64
+    where
+        quote owner: *KWay<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let (left, right, count, best, gain) = trial.consume(commit);
+        var cursor = count;
+        while cursor > best {
+            cursor -= 1usize;
+            let v = self.moves[cursor].*;
+            self.shadow[v].* = self.labels[v].*;
+        }
+        for j in 0usize..best {
+            let v = self.moves[j].*;
+            let old = self.labels[v].*;
+            let new = self.shadow[v].*;
+            let m = self.graph.row(v).mass;
+            self.loads[old].* -= m;
+            self.loads[new].* += m;
+            self.labels[v].* = new;
+        }
+        self.pending.* = false;
+        self.stats.rolled_back.* += count - best;
+        self.stats.moves.* += best;
+        assert(self.bounds.*.allows(self.loads[left].*) and self.bounds.*.allows(self.loads[right].*));
+        gain
+    }
+
+    pub fn cut(*self) -> i64 {
+        var result = 0i64;
+        for v in 0usize..self.graph.len() {
+            let row = self.graph.row(v);
+            for e in row.begin..row.end {
+                let u = self.graph.to(e);
+                if v < u and self.labels[u].* != self.labels[v].* {
+                    result += self.graph.weights[e].*;
+                }
+            }
+        }
+        result
+    }
+
+    fn refine(*self) -> !AllocErr void {
+        self.install()!;
+        var changed = true;
+        while changed {
+            changed = false;
+            var predicted = self.cut();
+            for a in 0usize..self.loads.len() {
+                for b in (a + 1usize)..self.loads.len() {
+                    let receipt = self.probe<self>(a, b)! {
+                        _ => unreachable(),
+                    }
+                    let delta = self.finish<self>(receipt, true);
+                    predicted -= delta;
+                    if delta > 0i64 {
+                        changed = true;
+                    }
+                }
+            }
+            assert(predicted == self.cut() and self.verify_invariants());
+        }
+    }
+
+    pub fn solve(n: usize, edges: Slice<PartEdge>, bounds: Balance) -> !DecideAllocErr(alloc) !PartErr Self {
+        deliver_domain_alloc<alloc>(PartErr, Self.try_solve(n, edges, bounds))
+    }
+
+    pub fn try_solve(n: usize, edges: Slice<PartEdge>, bounds: Balance) -> ![AllocErr, PartErr] Self {
+        return error PartErr.IndexSpace while n > 0xFFFF_FFFFusize or edges.len() > 0xFFFF_FFFFusize;
+        return error PartErr.InvalidBalance while not bounds.valid(n);
+        for i in 0usize..edges.len() {
+            return error PartErr.Endpoint while edges[i].u.* >= n or edges[i].v.* >= n;
+        }
+        let items = Vec<Item, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let moves = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let labels = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let shadow = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let loads = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(bounds.parts)!;
+        for i in 0usize..n {
+            items.try_push(Item.blank())!;
+            moves.try_push(0usize)!;
+            labels.try_push(0usize)!;
+            shadow.try_push(0usize)!;
+        }
+        for i in 0usize..bounds.parts {
+            loads.try_push(0usize)!;
+        }
+        let stack = Vec<Graph<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+        stack.try_push(Graph<.A = A, .allocator = alloc>.build(n, edges)!)!;
+        while true {
+            let g = stack.get_ref(stack.len() - 1usize).unwrap();
+            break while g.len() == bounds.parts;
+            let count = g.matching(items.as_slice(), moves.as_slice(), bounds);
+            break while count == g.len();
+
+            -- Avoid retaining a long chain of almost identical sparse levels.
+            break while count > bounds.parts and g.len() - count < g.len() / 20usize;
+            let next = g.aggregate(count, items.as_slice(), moves.as_slice())!;
+            stack.try_push(next)!;
+        }
+        var p = Self {
+            graph: stack.pop().unwrap(),
+            bounds: bounds,
+            labels: labels,
+            loads: loads,
+            shadow: shadow,
+            moves: moves,
+            items: items,
+            heads: Vec<?usize, .A = A, .allocator = alloc>.new(),
+            top: [0usize, 0usize],
+            radius: 0usize,
+            pending: false,
+            stats: Stats { levels: 0usize, fallback: 0usize, rolled_back: 0usize, moves: 0usize },
+        }
+        while not p.initialize() {
+            p.graph = stack.pop().unwrap();
+            p.stats.fallback += 1usize;
+        }
+        p.refine()!;
+        while stack.pop() is finer? do {
+            let before = p.cut();
+            for i in 0usize..finer.len() {
+                p.shadow[i].* = p.labels[finer.parent[i].*.unwrap().as(usize)].*;
+            }
+            p.graph = finer;
+            for i in 0usize..p.graph.len() {
+                p.labels[i].* = p.shadow[i].*;
+            }
+            p.stats.levels += 1usize;
+            assert(p.cut() == before and p.verify_invariants());
+            p.refine()!;
+        }
+        assert(p.verify_invariants());
+        p
+    }
+
+    pub fn len(*self) -> usize = self.graph.len();
+    pub fn load(*self, i: usize) -> ?usize = self.loads.get(i);
+    pub fn levels(*self) -> usize = self.stats.levels.*;
+    pub fn retries(*self) -> usize = self.stats.fallback.*;
+    pub fn rolled_back(*self) -> usize = self.stats.rolled_back.*;
+    pub fn accepted(*self) -> usize = self.stats.moves.*;
+
+    pub fn vertex(*self, i: usize) -> ?PartVertex<owner, .A = A, .allocator = alloc>
+    where
+        quote owner: *KWay<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while i >= self.len();
+        PartVertex<owner, .A = A, .allocator = alloc> { id: i.as(u32) }
+    }
+
+    pub fn part(*self, v: PartVertex<owner, .A = A, .allocator = alloc>) -> usize
+    where
+        quote owner: *KWay<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.labels[v.id.as(usize)].*
+    }
+
+    pub fn incident_cut(*self, v: PartVertex<owner, .A = A, .allocator = alloc>) -> i64
+    where
+        quote owner: *KWay<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let part = self.labels[v.id.as(usize)].*;
+        var sum = 0i64;
+        v match {
+            .isolated => {},
+            .connected(row) => {
+                for i in row.begin..row.end {
+                    if self.labels[self.graph.to(i)].* != part {
+                        sum += self.graph.weights[i].*;
+                    }
+                }
+            },
+        }
+        sum
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var total = 0usize;
+        for p in 0usize..self.loads.len() {
+            var size = 0usize;
+            for i in 0usize..self.len() {
+                return false while self.labels[i].* >= self.loads.len();
+                if self.labels[i].* == p {
+                    size += self.graph.row(i).mass;
+                }
+            }
+            return false while size != self.loads[p].* or not self.bounds.*.allows(size);
+            total += size;
+        }
+        total == self.labels.len()
+    }
+}
+
+pub struct PartVertex
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote owner: *KWay<.A = A, .allocator = allocator>,
+{
+    private id: u32,
+}
+
+enum Degree {
+    isolated,
+    connected,
+}
+
+derive Clone, Copy, Eq for Degree;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .isolated => void,
+        .connected => Row,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView
+    for PartVertex<owner, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote owner: *KWay<.A = A, .allocator = alloc> {
+    assoc Tag: Type = Degree;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Degree {
+        let row = owner.graph.row(self.id.*.as(usize));
+        if row.begin == row.end { .isolated } else { .connected }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .connected { owner.graph.row(self.id.*.as(usize)) } else { () }
+    }
+}
+
+-- A published result has immutable CSR topology. Trial moves change
+-- only the partition labels and never affect either projection.
+unsafe impl StableVariantPatternView
+    for PartVertex<owner, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote owner: *KWay<.A = A, .allocator = alloc> {}
+
+test negative_prefix_and_linear_abort {
+    let input: Array<PartEdge, 8> =
+        [
+            PartEdge { u: 0, v: 1, weight: 20 },
+            PartEdge { u: 2, v: 3, weight: 20 },
+            PartEdge { u: 4, v: 5, weight: 20 },
+            PartEdge { u: 6, v: 7, weight: 20 },
+            PartEdge { u: 0, v: 6, weight: 6 },
+            PartEdge { u: 1, v: 7, weight: 6 },
+            PartEdge { u: 2, v: 4, weight: 6 },
+            PartEdge { u: 3, v: 5, weight: 6 },
+        ];
+    let p = KWay.solve(8usize, input.as_slice(), Balance { parts: 2, minimum: 4, maximum: 4 }).unwrap();
+
+    -- All eight single moves initially lose 14. The optimal four-move
+    -- prefix relocates two intact pairs and removes all four cut edges.
+    for i in 0usize..8usize {
+        p.labels[i].* = i / 4usize;
+    }
+    assert(p.verify_invariants() and p.cut() == 24i64);
+    let trial = p.probe<p.ref>(0usize, 1usize)! {
+        _ => unreachable(),
+    }
+    assert(trial.attempted() == 8usize and trial.kept() == 4usize and trial.improvement() == 24i64);
+    assert(p.cut() == 24i64);
+    assert(p.finish<p.ref>(trial, false) == 0i64);
+    for i in 0usize..8usize {
+        assert(p.labels[i].* == i / 4usize and p.shadow[i].* == i / 4usize);
+    }
+    let next = p.probe<p.ref>(0usize, 1usize)! {
+        _ => unreachable(),
+    }
+    assert(p.finish<p.ref>(next, true) == 24i64);
+    assert(p.verify_invariants() and p.cut() == 0i64);
+}
