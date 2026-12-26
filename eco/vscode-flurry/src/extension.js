@@ -6,7 +6,7 @@ const path = require("path");
 const vscode = require("vscode");
 const { LspClient, ERR_CANCELLED, ERR_TIMED_OUT } = require("./lsp_client");
 
-const { watchedFiles, currentDiagnostics } = require("./editor_events");
+const { watchedFiles, currentDiagnostics, watcherRegistrations } = require("./editor_events");
 
 const LANGUAGE_ID = "flurry";
 const DOCUMENT_SELECTOR = [{ scheme: "file", language: LANGUAGE_ID }];
@@ -314,7 +314,11 @@ async function startLanguageServer(context, notifyUser) {
   logLine(`[info] Starting luna lsp: ${binaryPath} ${args.join(" ")}`);
   updateStatusBar("$(sync~spin) Flurry: starting", `Starting ${binaryPath}`);
 
+  const subscriptions = watcherRegistrations(vscode, (uri, type) => {
+    if (activeClient === client && client.isRunning()) externalChanges.push(uri.toString(), type);
+  });
   const client = new LspClient({
+    handleServerRequest: subscriptions.request,
     command: binaryPath,
     args,
     cwd,
@@ -330,6 +334,7 @@ async function startLanguageServer(context, notifyUser) {
   let serverInitialized = false;
 
   client.on("exit", ({ code, signal, intentional }) => {
+    subscriptions.dispose();
     if (!intentional && activeClient === client) {
       const detail = `luna lsp exited unexpectedly (code=${code}, signal=${signal || "none"})`;
       logLine(`[error] ${detail}`);
@@ -1228,7 +1233,7 @@ function buildClientCapabilities() {
       workspaceFolders: true,
       configuration: true,
       didChangeConfiguration: { dynamicRegistration: false },
-      didChangeWatchedFiles: { dynamicRegistration: false },
+      didChangeWatchedFiles: { dynamicRegistration: true, relativePatternSupport: true },
     },
     textDocument: {
       synchronization: {

@@ -229,6 +229,56 @@ function testEditorEvents() {
   assert.ok(currentDiagnostics({ uri }, []));
 }
 
+function testWatcherRegistrations() {
+  const { watcherRegistrations } = require(path.join(EXT_ROOT, "src", "editor_events.js"));
+  const observers = [];
+  const vscode = {
+    Uri: { parse: (value) => value },
+    RelativePattern: class {
+      constructor(base, pattern) {
+        this.base = base;
+        this.pattern = pattern;
+      }
+    },
+    workspace: {
+      createFileSystemWatcher(pattern, noCreate, noChange, noDelete) {
+        const watcher = {
+          pattern,
+          ignored: [noCreate, noChange, noDelete],
+          onDidCreate(fn) { this.create = fn; },
+          onDidChange(fn) { this.change = fn; },
+          onDidDelete(fn) { this.delete = fn; },
+          dispose() { this.disposed = true; },
+        };
+        observers.push(watcher);
+        return watcher;
+      },
+    },
+  };
+  const events = [];
+  const client = watcherRegistrations(vscode, (...args) => events.push(args));
+  const globPattern = { baseUri: "file:///tmp/project", pattern: "a.txt" };
+  const registration = {
+    method: "workspace/didChangeWatchedFiles", id: "a",
+    registerOptions: { watchers: [{ globPattern }] },
+  };
+  client.request("client/registerCapability", { registrations: [registration] });
+  assert.strictEqual(observers[0].pattern.base, globPattern.baseUri);
+  assert.strictEqual(observers[0].pattern.pattern, globPattern.pattern);
+  assert.deepStrictEqual(observers[0].ignored, [false, false, false]);
+  observers[0].change("file:///tmp/project/a.txt");
+  assert.deepStrictEqual(events, [["file:///tmp/project/a.txt", 2]]);
+  client.request("client/unregisterCapability", { unregisterations: [registration] });
+  assert.ok(observers[0].disposed);
+  assert.throws(() => client.request("client/registerCapability", {
+    registrations: [registration, registration],
+  }));
+  assert.ok(observers[1].disposed);
+  client.request("client/registerCapability", { registrations: [registration] });
+  client.dispose();
+  assert.ok(observers[2].disposed);
+}
+
 function testExtensionModuleLoadsWithStubVscode() {
   const origLoad = Module._load;
   Module._load = function patchedLoad(request, parent, isMain) {
@@ -484,6 +534,7 @@ async function testLiveLunaRoundtripIfAvailable() {
 async function main() {
   verifyStaticAssets();
   testEditorEvents();
+  testWatcherRegistrations();
   testExtensionModuleLoadsWithStubVscode();
   await testChunkedMockJsonRpcAndCancellation();
   await testLiveLunaRoundtripIfAvailable();

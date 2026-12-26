@@ -46,4 +46,70 @@ function currentDiagnostics(params, documents) {
   return Boolean(doc && doc.version === params.version);
 }
 
-module.exports = { watchedFiles, currentDiagnostics };
+// Per-client registrations are disposed on exit or restart. Keep a single
+// debounce queue for static workspace globs and dynamic include paths.
+function watcherRegistrations(vscode, notify) {
+  const active = new Map();
+
+  function makeWatcher({ globPattern, kind = 7 }) {
+    const pattern = typeof globPattern === "string" ? globPattern : new vscode.RelativePattern(
+      vscode.Uri.parse(typeof globPattern.baseUri === "string"
+        ? globPattern.baseUri : globPattern.baseUri.uri),
+      globPattern.pattern
+    );
+    const watcher = vscode.workspace.createFileSystemWatcher(
+      pattern, !(kind & 1), !(kind & 2), !(kind & 4)
+    );
+    watcher.onDidCreate((uri) => notify(uri, 1));
+    watcher.onDidChange((uri) => notify(uri, 2));
+    watcher.onDidDelete((uri) => notify(uri, 3));
+    return watcher;
+  }
+
+  function remove(id) {
+    const watches = active.get(id);
+    if (!watches) return;
+    active.delete(id);
+    for (const watch of watches) watch.dispose();
+  }
+
+  function request(method, params) {
+    if (method === "client/registerCapability") {
+      const pending = new Map();
+      try {
+        for (const entry of params.registrations) {
+          if (entry.method !== "workspace/didChangeWatchedFiles") {
+            throw new Error(`Unsupported registration ${entry.method}`);
+          }
+          if (pending.has(entry.id) || active.has(entry.id)) {
+            throw new Error("Duplicate watcher registration");
+          }
+          const watches = [];
+          pending.set(entry.id, watches);
+          for (const watcher of entry.registerOptions.watchers) {
+            watches.push(makeWatcher(watcher));
+          }
+        }
+      } catch (error) {
+        for (const watches of pending.values()) {
+          for (const watch of watches) watch.dispose();
+        }
+        throw error;
+      }
+      for (const [id, watches] of pending) active.set(id, watches);
+    } else if (method === "client/unregisterCapability") {
+      for (const entry of params.unregisterations) {
+        if (entry.method === "workspace/didChangeWatchedFiles") remove(entry.id);
+      }
+    }
+  }
+
+  return {
+    request,
+    dispose() {
+      for (const id of active.keys()) remove(id);
+    },
+  };
+}
+
+module.exports = { watchedFiles, currentDiagnostics, watcherRegistrations };
