@@ -1,0 +1,32 @@
+use std.prelude.*;
+
+struct Lease {
+    key: usize,
+}
+
+impl Linear for Lease {}
+
+fn close(lease: Lease) {
+    let Lease { key: _ } = lease;
+}
+
+fn attempt(fail: bool) -> !AllocErr void {
+    return error AllocErr.OutOfMemory while fail;
+}
+
+fn trial(fail: bool) -> !AllocErr void {
+    let lease = Lease { key: 7usize }
+    attempt(fail) match {
+        _! => (),
+        error err => {
+            close(lease);
+            return error err;
+        },
+    }
+    close(lease);
+}
+
+test consume_on_both_paths {
+    trial(false).unwrap();
+    assert(trial(true) matches error AllocErr.OutOfMemory);
+}

@@ -1,0 +1,244 @@
+use alg_092.{Danger, Mvcc, Predicate, SerializationFailureErr, Summary, TxHandle, TxId}
+use gc_harness.{AllocationCase, check_allocators, scratch_bytes}
+use meta;
+use std.prelude.*;
+
+-- Two doctors start on call. Both see the same two-person roster.
+-- Only the first removal can survive a serial execution in that order.
+pure comptime fn reference() -> u64 {
+    let roster: meta.List<u64> = [7, 11];
+    var initial = 0u64;
+    for doctor in roster {
+        initial += doctor;
+    }
+    let after = initial - roster[0];
+    let accepted = if after == initial { 2u64 } else { 1u64 }
+    initial * 10000u64 + initial * 100u64 + after + accepted * 1000000u64
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let db = Mvcc<.A = A, .allocator = alloc>.new();
+    let init = db.try_begin<db.ref>()!;
+    for i in 0usize..2usize {
+        let value = if i == 0usize { 7u64 } else { 11u64 }
+        db.try_write<db.ref>(init.ref, i.as(u64), value) match {
+            _! => (),
+            error err => {
+                db.abort<db.ref>(init);
+                assert(db.clock() == 0usize and db.verify_invariants());
+                return error err;
+            },
+        }
+        assert(db.verify_invariants());
+    }
+    assert(db.commit<db.ref>(init).unwrap() == 1usize and db.verify_invariants());
+    let a = db.try_begin<db.ref>()!;
+    let b = db.try_begin<db.ref>() match {
+        item! => item,
+        error err => {
+            db.abort<db.ref>(a);
+            assert(db.verify_invariants());
+            return error err;
+        },
+    }
+    let range = Predicate { lo: 0u64, hi: 1u64 }
+    let first = db.try_scan<db.ref>(a.ref, range) match {
+        item! => item,
+        error err => {
+            db.abort<db.ref>(a);
+            db.abort<db.ref>(b);
+            assert(db.verify_invariants());
+            return error err;
+        },
+    }
+    let second = db.try_scan<db.ref>(b.ref, range) match {
+        item! => item,
+        error err => {
+            db.abort<db.ref>(a);
+            db.abort<db.ref>(b);
+            assert(db.verify_invariants());
+            return error err;
+        },
+    }
+    assert(first.count == 2usize and first == second);
+    db.try_write<db.ref>(a.ref, 0u64, null) match {
+        _! => (),
+        error err => {
+            db.abort<db.ref>(a);
+            db.abort<db.ref>(b);
+            assert(db.verify_invariants());
+            return error err;
+        },
+    }
+    assert(db.conflicts<db.ref>(b.id(), a.id()) and db.verify_invariants());
+    db.try_write<db.ref>(b.ref, 1u64, null) match {
+        _! => (),
+        error err => {
+            assert(not db.conflicts<db.ref>(a.id(), b.id()));
+            db.abort<db.ref>(a);
+            db.abort<db.ref>(b);
+            assert(db.current(0u64).unwrap() == 7u64 and db.current(1u64).unwrap() == 11u64 and db.verify_invariants());
+            return error err;
+        },
+    }
+    assert(db.danger<db.ref>(b.id()) != null and db.verify_invariants());
+    let stamp = db.commit<db.ref>(a).unwrap();
+    assert(stamp == 2usize and db.verify_invariants());
+    assert(db.commit<db.ref>(b) matches error SerializationFailureErr.DangerousStructure(_));
+    assert(db.verify_invariants() and db.current(0u64) == null);
+    let survivors = db.clock() - 1usize;
+    first.sum * 10000u64 + second.sum * 100u64 + db.current(1u64).unwrap() + survivors.as(u64) * 1000000u64
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(32768usize);
+    let count = check_allocators(Fixture, scratch.as_slice()).unwrap();
+    assert(count > 0usize);
+    oracle.compare();
+    let actual: u64 = Fixture.run();
+    assert(actual == EXPECTED);
+    actual
+}
+
+test write_skew_in_roster {
+    assert(run() == 1181811u64);
+}
+
+test snapshot_retains_old_value {
+    let db = Mvcc.new();
+    let x = db.begin<db.ref>();
+    db.write(x.ref, 1u64, 11u64);
+    assert(db.commit(x).unwrap() == 1usize);
+    let a = db.begin<db.ref>();
+    let b = db.begin<db.ref>();
+    assert(db.snapshot(a.id()) == 1usize and db.snapshot(b.id()) == 1usize);
+    db.write(b.ref, 1u64, 29u64);
+    assert(db.read(b.ref, 1u64).unwrap() == 29u64);
+    let writer = b.id();
+    assert(db.commit(b).unwrap() == 2usize);
+    assert(db.read(a.ref, 1u64).unwrap() == 11u64);
+    assert(db.conflicts(a.id(), writer));
+    db.abort(a);
+    assert(db.current(1u64).unwrap() == 29u64 and db.verify_invariants());
+}
+
+test phantom_cycle_with_committed_siread_and_late_reader {
+    -- A sees no appointment, B sees no booking, C sees no cancellation.
+    -- C commits first. B and A then read older snapshots before writing
+    -- into the corresponding gaps, closing A -> B -> C -> A.
+    let db = Mvcc.new();
+    let a = db.begin<db.ref>();
+    let b = db.begin<db.ref>();
+    let c = db.begin<db.ref>();
+    let id_a = a.id();
+    let id_b = b.id();
+    let id_c = c.id();
+    assert(Type.size_of(TxHandle<Mvcc, db.ref>) == Type.size_of(usize));
+    assert(Type.size_of(TxId<Mvcc, db.ref>) == Type.size_of(usize));
+    assert(db.read(c.ref, 40u64) matches null);
+    db.write(c.ref, 30u64, 3u64);
+    assert(db.commit(c).unwrap() == 1usize and db.verify_invariants());
+    assert(db.read(b.ref, 30u64) matches null);
+    assert(db.conflicts(id_b, id_c) and db.danger(id_b) == null);
+    db.write(b.ref, 15u64, 2u64);
+    assert(db.commit(b).unwrap() == 2usize and db.verify_invariants());
+    let gap = db.scan(a.ref, Predicate { lo: 10u64, hi: 20u64 });
+    assert(gap.count == 0usize and gap.sum == 0u64);
+    assert(db.danger(id_a).unwrap() == Danger { incoming: 0usize, pivot: 1usize, outgoing: 2usize });
+    db.write(a.ref, 40u64, 1u64);
+    assert(db.conflicts(id_c, id_a) and db.verify_invariants());
+    let failure = db.commit(a);
+    failure match {
+        _! => abort(),
+        error SerializationFailureErr.DangerousStructure(path) => {
+            assert(path.incoming == 0usize and path.pivot == 1usize and path.outgoing == 2usize);
+        },
+        error _ => abort(),
+    }
+    assert(not db.conflicts(id_a, id_b) and db.danger(id_b) == null);
+    assert(db.current(40u64) == null and db.clock() == 2usize and db.verify_invariants());
+}
+
+test write_conflict_validates_entire_write_set {
+    let db = Mvcc.new();
+    let a = db.begin<db.ref>();
+    let b = db.begin<db.ref>();
+    db.write(a.ref, 1u64, 42u64);
+    db.write(b.ref, 1u64, 7u64);
+    db.write(b.ref, 2u64, 19u64);
+    db.write(b.ref, 2u64, 23u64);
+    assert(db.read(b.ref, 2u64).unwrap() == 23u64 and db.verify_invariants());
+    assert(db.current(1u64) == null and db.current(2u64) == null);
+    assert(db.commit(a).unwrap() == 1usize);
+    assert(db.commit(b) matches error SerializationFailureErr.WriteConflict { key: 1u64, committed: 1usize });
+    assert(db.current(1u64).unwrap() == 42u64 and db.current(2u64) == null and db.verify_invariants());
+}
+
+test tombstone_and_reinsert_preserve_three_snapshots {
+    let db = Mvcc.new();
+    let before = db.begin<db.ref>();
+    let first = db.begin<db.ref>();
+    db.write(first.ref, u64.MAX, u64.MAX);
+    db.write(first.ref, 0u64, 1u64);
+    let _ = db.commit(first).unwrap();
+    let live = db.begin<db.ref>();
+    let deletion = db.begin<db.ref>();
+    db.write(deletion.ref, u64.MAX, null);
+    let _ = db.commit(deletion).unwrap();
+    let absent = db.begin<db.ref>();
+    let reinsert = db.begin<db.ref>();
+    db.write(reinsert.ref, u64.MAX, 42u64);
+    let _ = db.commit(reinsert).unwrap();
+    let all = Predicate { lo: 0u64, hi: u64.MAX }
+    assert(db.scan(before.ref, all) == Summary { count: 0usize, sum: 0u64 });
+    assert(db.scan(live.ref, all) == Summary { count: 2usize, sum: 0u64 });
+    assert(db.scan(absent.ref, all) == Summary { count: 1usize, sum: 1u64 });
+    assert(db.scan(live.ref, Predicate { lo: u64.MAX, hi: 0u64 }).count == 0usize);
+    assert(db.current(u64.MAX).unwrap() == 42u64 and db.verify_invariants());
+    db.abort(before);
+    db.abort(live);
+    db.abort(absent);
+}
+
+test cancellation_and_non_dangerous_commit_order {
+    let db = Mvcc.new();
+    let x = db.begin<db.ref>();
+    let y = db.begin<db.ref>();
+    let _ = db.read(x.ref, 1u64);
+    let _ = db.read(y.ref, 2u64);
+    db.write(x.ref, 2u64, 0u64);
+    db.write(y.ref, 1u64, 0u64);
+    assert(db.danger(x.id()) != null);
+    db.abort(y);
+    assert(db.danger(x.id()) == null);
+    assert(db.commit(x).unwrap() == 1usize);
+    let a = db.begin<db.ref>();
+    let b = db.begin<db.ref>();
+    let c = db.begin<db.ref>();
+    let _ = db.read(a.ref, 10u64);
+    let _ = db.read(b.ref, 20u64);
+    db.write(a.ref, 30u64, 1u64);
+    db.write(b.ref, 10u64, 2u64);
+    db.write(c.ref, 20u64, 3u64);
+    assert(db.danger(b.id()) != null and db.verify_invariants());
+
+    -- A -> B -> C is a chain, but C is last to commit.
+    assert(db.commit(a).unwrap() == 2usize);
+    assert(db.commit(b).unwrap() == 3usize);
+    assert(db.commit(c).unwrap() == 4usize and db.verify_invariants());
+}

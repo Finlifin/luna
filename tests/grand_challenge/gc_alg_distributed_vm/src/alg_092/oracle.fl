@@ -1,0 +1,259 @@
+use alg_092.{Mvcc, Predicate, SerializationFailureErr, Summary}
+use gc_harness.{Draw, NaiveOracle, check_oracle}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+struct Plan {
+    span: Predicate,
+    key: usize,
+    value: ?u64,
+    cancel: bool,
+    early: bool,
+}
+
+derive Clone, Copy for Plan;
+
+struct History {
+    base: Array<?u64, 4>,
+    tx: Array<Plan, 3>,
+}
+
+fn optional(n: u64) -> ?u64 = if n == 0u64 { null } else { n }
+
+impl Draw for History {
+    fn draw() -> #Random !TestErr Self {
+        let base = Array<?u64, 4>.from_repeat(null);
+        for i in 0usize..4usize {
+            base[i].* = optional(Random()# % 8u64);
+        }
+        let blank = Plan { span: Predicate.point(0u64), key: 0usize, value: null, cancel: false, early: false }
+        let tx = Array<Plan, 3>.from_repeat(blank);
+        for i in 0usize..3usize {
+            let lo = Random()# % 4u64;
+            let hi = Random()# % 4u64;
+            tx[i].* = Plan {
+                span: Predicate { lo: lo.min(hi), hi: lo.max(hi) },
+                key: (Random()# % 4u64).as(usize),
+                value: optional(Random()# % 5u64),
+                cancel: Random()# % 7u64 == 0u64,
+                early: Random()# % 2u64 == 0u64,
+            }
+        }
+        Self { base: base, tx: tx }
+    }
+}
+
+enum Verdict {
+    accepted,
+    cancelled,
+    conflict,
+    dangerous,
+}
+
+derive Clone, Copy, Eq for Verdict;
+
+struct Reply {
+    seen: Array<Summary, 3>,
+    verdict: Array<Verdict, 3>,
+    final: Array<?u64, 4>,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+impl Reply {
+    fn empty() -> Self {
+        Self {
+            seen: Array<Summary, 3>.from_repeat(Summary { count: 0usize, sum: 0u64 }),
+            verdict: Array<Verdict, 3>.from_repeat(.cancelled),
+            final: Array<?u64, 4>.from_repeat(null),
+        }
+    }
+}
+
+struct Rejection {}
+
+impl HandleError<SerializationFailureErr, Verdict> for Rejection {
+    fn handle_error(*self, err: SerializationFailureErr) -> Verdict {
+        err match {
+            .WriteConflict { key: _, committed: _ } => .conflict,
+            .DangerousStructure(_) => .dangerous,
+        }
+    }
+}
+
+const REJECTION: Rejection = Rejection {}
+
+fn outcome(commit: !SerializationFailureErr usize) -> !SerializationFailureErr Verdict {
+    let _ = commit!;
+    Verdict.accepted
+}
+
+struct Engine {
+    valid: bool,
+}
+
+impl NaiveOracle<History, Reply> for Engine {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, history: *History) -> Reply {
+        let db = Mvcc.new();
+        let seed = db.begin<db.ref>();
+        for k in 0usize..4usize {
+            if history.base[k].* != null {
+                db.write(seed.ref, k.as(u64), history.base[k].*);
+            }
+        }
+        let _ = db.commit(seed).unwrap();
+        let reply = Reply.empty();
+        let a = db.begin<db.ref>();
+        let b = db.begin<db.ref>();
+        let c = db.begin<db.ref>();
+        let x = history.tx[0usize].*;
+        let y = history.tx[1usize].*;
+        let z = history.tx[2usize].*;
+        reply.seen[0usize].* = db.scan(a.ref, x.span);
+        if y.early {
+            reply.seen[1usize].* = db.scan(b.ref, y.span);
+        }
+        if z.early {
+            reply.seen[2usize].* = db.scan(c.ref, z.span);
+        }
+        db.write(a.ref, x.key.as(u64), x.value);
+        self.valid.* = db.verify_invariants();
+        if x.cancel {
+            db.abort(a);
+        } else {
+            reply.verdict[0usize].* = outcome(db.commit(a)).use(REJECTION)!;
+        }
+        self.valid.* = self.valid.* and db.verify_invariants();
+        if not y.early {
+            reply.seen[1usize].* = db.scan(b.ref, y.span);
+        }
+        db.write(b.ref, y.key.as(u64), y.value);
+        self.valid.* = self.valid.* and db.verify_invariants();
+        if y.cancel {
+            db.abort(b);
+        } else {
+            reply.verdict[1usize].* = outcome(db.commit(b)).use(REJECTION)!;
+        }
+        self.valid.* = self.valid.* and db.verify_invariants();
+        if not z.early {
+            reply.seen[2usize].* = db.scan(c.ref, z.span);
+        }
+        db.write(c.ref, z.key.as(u64), z.value);
+        self.valid.* = self.valid.* and db.verify_invariants();
+        if z.cancel {
+            db.abort(c);
+        } else {
+            reply.verdict[2usize].* = outcome(db.commit(c)).use(REJECTION)!;
+        }
+        self.valid.* = self.valid.* and db.verify_invariants();
+        for k in 0usize..4usize {
+            reply.final[k].* = db.current(k.as(u64));
+        }
+        reply
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- Independent committed-prefix model. All three transactions begin
+-- before the first write. Their logical reads see the same full copy
+-- even if the physical scan takes place after another commit.
+fn scan(values: *Array<?u64, 4>, span: Predicate) -> Summary {
+    var result = Summary { count: 0usize, sum: 0u64 }
+    for k in 0usize..4usize {
+        let value? = values[k].* else { continue; }
+        if k.as(u64) >= span.lo and k.as(u64) <= span.hi {
+            result.count += 1usize;
+            result.sum += value;
+        }
+    }
+    result
+}
+
+fn overlaps(reader: Plan, writer: Plan) -> bool {
+    reader.span.lo <= writer.key.as(u64) and writer.key.as(u64) <= reader.span.hi
+}
+
+fn decide(history: *History, prior: *Reply, i: usize) -> Verdict {
+    let current = history.tx[i].*;
+    return Verdict.cancelled while current.cancel;
+    for j in 0usize..i {
+        return Verdict.conflict while prior.verdict[j].* == Verdict.accepted and history.tx[j].key.* == current.key;
+    }
+
+    -- Enumerate commit ordinals directly. A -> B -> C can first
+    -- become dangerous at max(A,B) when C preceded B and C <= A.
+    for c in 0usize..i {
+        continue while prior.verdict[c].* != Verdict.accepted;
+        for b in (c + 1usize)..(i + 1usize) {
+            continue while b != i and prior.verdict[b].* != Verdict.accepted;
+            continue while not overlaps(history.tx[b].*, history.tx[c].*);
+            for a in c..(i + 1usize) {
+                continue while a == b or (a != i and b != i);
+                continue while a != i and prior.verdict[a].* != Verdict.accepted;
+                return Verdict.dangerous while overlaps(history.tx[a].*, history.tx[b].*);
+            }
+        }
+    }
+    Verdict.accepted
+}
+
+-- Separately certify that every accepted history has an actual serial
+-- replay producing exactly the observed reads and final key values.
+fn serializable(history: *History, reply: *Reply) -> bool {
+    for a in 0usize..3usize {
+        for b in 0usize..3usize {
+            continue while a == b;
+            let order: Array<usize, 3> = [a, b, 3usize - a - b];
+            let values = history.base.*;
+            var valid = true;
+            for k in 0usize..3usize {
+                let i = order[k].*;
+                continue while reply.verdict[i].* != Verdict.accepted;
+                let tx = history.tx[i].*;
+                if scan(values.ref, tx.span) != reply.seen[i].* {
+                    valid = false;
+                    break;
+                }
+                values[tx.key].* = tx.value;
+            }
+            return true while valid and values == reply.final.*;
+        }
+    }
+    false
+}
+
+struct Direct {
+    valid: bool,
+}
+
+impl NaiveOracle<History, Reply> for Direct {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, history: *History) -> Reply {
+        var response = Reply.empty();
+        response.final = history.base.*;
+        for i in 0usize..3usize {
+            let tx = history.tx[i].*;
+            response.seen[i].* = scan(history.base, tx.span);
+            let status = decide(history, response.ref, i);
+            response.verdict[i].* = status;
+            if status == Verdict.accepted {
+                response.final[tx.key].* = tx.value;
+            }
+        }
+        self.valid.* = serializable(history, response.ref);
+        response
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+fn compare() {
+    assert(Type.size_of(Rejection) == 0usize);
+    let failure = check_oracle(Engine, Direct, History, Reply, .label = "ALG-092", .seed = 92u64).unwrap();
+    assert(failure matches null);
+}

@@ -1,0 +1,8 @@
+use gc_alg_distributed_vm.Mvcc;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let db = Mvcc.new();
+    let tx = db.begin<db.ref>();
+    0i32
+}
