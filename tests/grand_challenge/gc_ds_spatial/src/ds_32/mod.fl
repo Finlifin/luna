@@ -1,0 +1,384 @@
+pub use suite.{EXPECTED, run}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.Id;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub struct PlanarPoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+derive Clone, Copy, Eq for PlanarPoint;
+
+fn cross(a: PlanarPoint, b: PlanarPoint, c: PlanarPoint) -> i128 {
+    let x = a.x.as(i128);
+    let y = a.y.as(i128);
+    (b.x.as(i128) - x) * (c.y.as(i128) - y) - (b.y.as(i128) - y) * (c.x.as(i128) - x)
+}
+
+pub struct Facet {
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+    pub zone: ?usize,
+    pub edges: u8,
+}
+
+derive Clone, Copy for Facet;
+
+pub enum MapErr {
+    Invalid,
+    Collinear,
+    Reversed,
+    NonManifold,
+}
+
+pub enum Hit {
+    hole,
+    zone(usize),
+    edge,
+    vertex(usize),
+}
+
+derive Clone, Copy, Eq for Hit;
+
+pub struct FaceRef where T, quote owner: *T {
+    private index: usize,
+    pub hit: Hit,
+}
+
+fn tri(a: usize, b: usize, c: usize) -> Facet = Facet { a: a, b: b, c: c, zone: null, edges: 0u8 }
+
+impl Facet {
+    fn at(self, k: usize) -> usize {
+        if k == 0usize {
+            self.a
+        } else if k == 1usize {
+            self.b
+        } else {
+            self.c
+        }
+    }
+
+    fn marked(self, k: usize) -> bool = self.edges'bitvec[k] == 1;
+
+    fn area(self, p: Slice<PlanarPoint>) -> i128 = cross(p[self.a].*, p[self.b].*, p[self.c].*);
+
+    fn covers(self, p: Slice<PlanarPoint>, q: PlanarPoint) -> bool {
+        let a = p[self.a].*;
+        let b = p[self.b].*;
+        let c = p[self.c].*;
+        cross(a, b, q) >= 0i128 and cross(b, c, q) >= 0i128 and cross(c, a, q) >= 0i128
+    }
+
+    fn classify(self, p: Slice<PlanarPoint>, q: PlanarPoint) -> Hit {
+        for k in 0usize..3usize {
+            let id = self.at(k);
+            return Hit.vertex(id) while p[id].* == q;
+        }
+        for k in 0usize..3usize {
+            if self.marked(k) and cross(p[self.at(k)].*, p[self.at((k + 1usize) % 3usize)].*, q) == 0i128 {
+                return Hit.edge;
+            }
+        }
+        let id? = self.zone else { return Hit.hole; }
+        Hit.zone(id)
+    }
+}
+
+fn validate(p: Slice<PlanarPoint>, f: Slice<Facet>) -> !MapErr void {
+    let n = p.len();
+    return error MapErr.Invalid while n < 3usize or n > 0x0FFF_FFFFusize or f.len() != n * 2usize - 5usize;
+    let total = tri(0usize, 1usize, 2usize).area(p);
+    return error MapErr.Collinear while total == 0i128;
+    return error MapErr.Reversed while total < 0i128;
+    for v in 3usize..n {
+        let q = p[v].*;
+        for k in 0usize..3usize {
+            return error MapErr.Invalid while cross(p[k].*, p[(k + 1usize) % 3usize].*, q) <= 0i128;
+        }
+        for j in 3usize..v {
+            return error MapErr.Invalid while q == p[j].*;
+        }
+    }
+    var area = 0i128;
+    for i in 0usize..f.len() {
+        let t = f[i].*;
+        return error MapErr.Invalid while t.a >= n or t.b >= n or t.c >= n or t.edges > 7u8;
+        let size = t.area(p);
+        return error MapErr.Collinear while size == 0i128;
+        return error MapErr.Reversed while size < 0i128;
+        area += size;
+        for k in 0usize..3usize {
+            let a = t.at(k);
+            let b = t.at((k + 1usize) % 3usize);
+            let outer = a < 3usize and b == (a + 1usize) % 3usize;
+            var count = 0usize;
+            for j in 0usize..f.len() {
+                continue while i == j;
+                let u = f[j].*;
+                for r in 0usize..3usize {
+                    let x = u.at(r);
+                    let y = u.at((r + 1usize) % 3usize);
+                    return error MapErr.NonManifold while a == x and b == y;
+                    if b == x and a == y {
+                        count += 1usize;
+                        return error MapErr.NonManifold while u.marked(r) != t.marked(k) or (u.zone != t.zone and not t.marked(k));
+                    }
+                }
+            }
+            return error MapErr.NonManifold while (outer and count != 0usize) or (not outer and count != 1usize);
+        }
+    }
+    return error MapErr.NonManifold while area != total;
+}
+
+struct Row {
+    face: Facet,
+    start: usize,
+    end: usize,
+    level: usize,
+}
+
+derive Clone, Copy, SoaRecord for Row;
+
+enum Layer {
+    base,
+    upper,
+}
+
+derive Clone, Copy, Eq for Layer;
+
+pure comptime fn Payload(tag: Symbol) -> Type = Facet;
+
+impl VariantPatternView for Row {
+    assoc Tag: Type = Layer;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Layer = if self.level.* == 0usize { .base } else { .upper }
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) = self.face.*;
+}
+
+-- A row owns a snapshot of the facet and never follows mutable graph links.
+unsafe impl StableVariantPatternView for Row {}
+
+struct Star {
+    incident: Array<usize, 8>,
+    degree: usize,
+    blocked: bool,
+    removed: bool,
+}
+
+derive Clone, Copy for Star;
+
+impl Star {
+    fn fresh() -> Self = Self { incident: Array<usize, 8>.from_repeat(0usize), degree: 0usize, blocked: false, removed: false }
+
+    fn push(*self, id: usize) {
+        if self.degree.* < 8usize {
+            self.incident[self.degree.*].* = id;
+        }
+        self.degree.* += 1usize;
+    }
+}
+
+pub struct Kirkpatrick
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private points: Vec<PlanarPoint, .A = A, .allocator = allocator>,
+    private rows: SoaVec<Row, .A = A, .allocator = allocator>,
+    private children: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl Kirkpatrick<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(p: Slice<PlanarPoint>, f: Slice<Facet>) -> !DecideAllocErr(alloc) !MapErr Self {
+        deliver_domain_alloc<alloc>(MapErr, Self.try_build(p, f))
+    }
+
+    pub fn try_build(p: Slice<PlanarPoint>, f: Slice<Facet>) -> ![AllocErr, MapErr] Self {
+        validate(p, f)!;
+        Self.from_valid(p, f)!
+    }
+
+    fn from_valid(p: Slice<PlanarPoint>, f: Slice<Facet>) -> !AllocErr Self {
+        let points = Vec<PlanarPoint, .A = A, .allocator = alloc>.try_with_capacity(p.len())!;
+        let stars = Vec<Star, .A = A, .allocator = alloc>.try_with_capacity(p.len())!;
+        for i in 0usize..p.len() {
+            points.try_push(p[i].*)!;
+            stars.try_push(Star.fresh())!;
+        }
+        let map = Self { points: points, rows: SoaVec<Row, .A = A, .allocator = alloc>.new(), children: Vec<usize, .A = A, .allocator = alloc>.new() }
+        map.rows.try_reserve(f.len())!;
+        for i in 0usize..f.len() {
+            map.rows.try_push(Row { face: f[i].*, start: 0usize, end: 0usize, level: 0usize })!;
+        }
+        var first = 0usize;
+        var depth = 0usize;
+        while map.rows.len() - first > 1usize {
+            let end = map.rows.len();
+            depth += 1usize;
+            map.reduce(first, end, depth, stars.as_slice())!;
+            assert(map.rows.len() > end and map.rows.len() - end < end - first);
+            first = end;
+        }
+        map
+    }
+
+    fn face(*self, id: usize) -> Facet = self.rows.col_get(.face, id).unwrap();
+
+    fn reduce(*self, first: usize, end: usize, depth: usize, stars: Slice<Star>) -> !AllocErr void {
+        for v in 0usize..stars.len() {
+            stars[v].* = Star.fresh();
+        }
+        for i in first..end {
+            let t = self.face(i);
+            stars[t.a].push(i);
+            stars[t.b].push(i);
+            stars[t.c].push(i);
+        }
+        for v in 3usize..stars.len() {
+            let s = stars[v].*;
+            continue while s.blocked or s.degree == 0usize or s.degree > 8usize;
+            stars[v].removed.* = true;
+            for j in 0usize..s.degree {
+                let f = self.face(s.incident[j].*);
+                stars[f.a].blocked.* = true;
+                stars[f.b].blocked.* = true;
+                stars[f.c].blocked.* = true;
+            }
+            self.fill(v, s, depth)!;
+        }
+        for i in first..end {
+            let t = self.face(i);
+            continue while stars[t.a].removed.* or stars[t.b].removed.* or stars[t.c].removed.*;
+            let start = self.children.len();
+            self.children.try_push(i)!;
+            self.rows.try_push(Row { face: t, start: start, end: start + 1usize, level: depth })!;
+        }
+    }
+
+    fn fill(*self, v: usize, s: Star, depth: usize) -> !AllocErr void {
+        let n = s.degree;
+        let start = self.children.len();
+        let a = Array<usize, 8>.from_repeat(0usize);
+        let b = Array<usize, 8>.from_repeat(0usize);
+        for i in 0usize..n {
+            let id = s.incident[i].*;
+            self.children.try_push(id)!;
+            let t = self.face(id);
+            let pos = if t.a == v {
+                0usize
+            } else if t.b == v {
+                1usize
+            } else {
+                2usize
+            }
+            a[i].* = t.at((pos + 1usize) % 3usize);
+            b[i].* = t.at((pos + 2usize) % 3usize);
+        }
+        let ring = Array<usize, 8>.from_repeat(a[0usize].*);
+        for i in 1usize..n {
+            for j in 0usize..n {
+                if a[j].* == ring[i - 1usize].* {
+                    ring[i].* = b[j].*;
+                    break;
+                }
+            }
+        }
+        let p = self.points.as_slice();
+        var m = n;
+        while m >= 3usize {
+            var pick = m;
+            for j in 0usize..m {
+                let l = (j + m - 1usize) % m;
+                let r = (j + 1usize) % m;
+                let t = tri(ring[l].*, ring[j].*, ring[r].*);
+                continue while t.area(p) <= 0i128;
+                var ear = true;
+                for k in 0usize..m {
+                    continue while k == l or k == j or k == r;
+                    if t.covers(p, p[ring[k].*].*) {
+                        ear = false;
+                        break;
+                    }
+                }
+                if ear {
+                    self.rows.try_push(Row { face: t, start: start, end: start + n, level: depth })!;
+                    pick = j;
+                    break;
+                }
+            }
+            assert(pick < m);
+            m -= 1usize;
+            for j in pick..m {
+                ring[j].* = ring[j + 1usize].*;
+            }
+        }
+    }
+}
+
+impl Kirkpatrick<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn search(*self, q: PlanarPoint) -> ?usize {
+        var id = self.rows.len() - 1usize;
+        let p = self.points.as_slice();
+        return null while not self.face(id).covers(p, q);
+        for depth in 0usize..self.levels() {
+            let row = self.rows.get(id).unwrap();
+            row match {
+                .base(_) => return id,
+                .upper(_) => {
+                    let parent = id;
+                    for k in row.start..row.end {
+                        let child = self.children[k].*;
+                        if self.face(child).covers(p, q) {
+                            id = child;
+                            break;
+                        }
+                    }
+                    assert(id < parent);
+                },
+            }
+        }
+        null
+    }
+
+    pub fn locate(*self, q: PlanarPoint) -> ?FaceRef<Self, owner>
+    where
+        quote owner: *Kirkpatrick<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let id? = self.search(q) else { return null; }
+        FaceRef<Self, owner> { index: id, hit: self.face(id).classify(self.points.as_slice(), q) }
+    }
+
+    pub fn triangle(*self, hit: FaceRef<Self, owner>) -> Facet
+    where
+        quote owner: *Kirkpatrick<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.face(hit.index)
+    }
+
+    pub fn levels(*self) -> usize = self.rows.col_get(.level, self.rows.len() - 1usize).unwrap() + 1usize;
+
+    pub fn verify_invariants(*self) -> bool {
+        let p = self.points.as_slice();
+        var level = 0usize;
+        for i in 0usize..self.rows.len() {
+            let row = self.rows.get(i).unwrap();
+            return false while row.level < level or row.level > level + 1usize or row.face.area(p) <= 0i128;
+            level = row.level;
+            return false while row.start > row.end or row.end > self.children.len() or row.end - row.start > 8usize;
+            return false while row.start == row.end != (level == 0usize);
+            for j in row.start..row.end {
+                let id = self.children[j].*;
+                return false while id >= i or self.rows.col_get(.level, id).unwrap() + 1usize != level;
+            }
+        }
+        self.face(self.rows.len() - 1usize).area(p) == tri(0usize, 1usize, 2usize).area(p)
+    }
+}
