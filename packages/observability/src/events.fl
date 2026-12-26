@@ -1,0 +1,181 @@
+use std.prelude.*;
+use telemetry.{FieldScalar, Log, LogField, Metric, Severity, SpanId, Trace}
+
+pure comptime fn keys(P: Type) -> meta.List<Symbol> {
+    if Type.predicates.is_tuple(P) {
+        if builtin.compiler.tuple_len(P).unwrap_or(0usize) != 0usize {
+            meta.compilation.err("telemetry fields must be named")
+        }
+        return [];
+    }
+    meta.reflection.record_field_names(P)
+}
+
+pub trait AsField {
+    fn as_field(*self) -> &self FieldScalar;
+}
+
+impl AsField for str {
+    fn as_field(*self) -> &self FieldScalar = .str_val(self.*);
+}
+
+impl AsField for bool {
+    fn as_field(*self) -> &self FieldScalar = .bool_val(self.*);
+}
+
+impl AsField for i64 {
+    fn as_field(*self) -> &self FieldScalar = .i64_val(self.*);
+}
+
+impl AsField for u64 {
+    fn as_field(*self) -> &self FieldScalar = .u64_val(self.*);
+}
+
+impl AsField for f64 {
+    fn as_field(*self) -> &self FieldScalar = .f64_val(self.*);
+}
+
+impl AsField for Slice<u8> {
+    fn as_field(*self) -> &self FieldScalar = .bytes_val(self.*);
+}
+
+impl AsField for Symbol {
+    fn as_field(*self) -> &self FieldScalar = .symbol_val(self.*);
+}
+
+impl AsField for i32 {
+    fn as_field(*self) -> &self FieldScalar = .i64_val(self.*.as(i64));
+}
+
+impl AsField for u32 {
+    fn as_field(*self) -> &self FieldScalar = .u64_val(self.*.as(u64));
+}
+
+impl AsField for usize {
+    fn as_field(*self) -> &self FieldScalar = .u64_val(self.*.as(u64));
+}
+
+impl AsField for f32 {
+    fn as_field(*self) -> &self FieldScalar = .f64_val(self.*.as(f64));
+}
+
+impl AsField for u16 {
+    fn as_field(*self) -> &self FieldScalar = .u64_val(self.*.as(u64));
+}
+
+impl AsField for i16 {
+    fn as_field(*self) -> &self FieldScalar = .i64_val(self.*.as(i64));
+}
+
+impl AsField for u8 {
+    fn as_field(*self) -> &self FieldScalar = .u64_val(self.*.as(u64));
+}
+
+impl AsField for i8 {
+    fn as_field(*self) -> &self FieldScalar = .i64_val(self.*.as(i64));
+}
+
+impl AsField for FieldScalar {
+    fn as_field(*self) -> &self FieldScalar = self.*;
+}
+
+fn collect(props: *P) -> &props builtin.VariadicArrayBuffer<LogField, N> where N: usize, P {
+    const names = keys(P);
+    var out = builtin.VariadicArrayBuffer<LogField, N>.uninit();
+    inline for i in 0..names.len() {
+        const key: Symbol = names[i];
+        let ptr = meta.structs.field_ptr(props, key);
+        out.push(LogField.new(key'tag_name, ptr.as_field()));
+    }
+    out
+}
+
+pub fn event(level: Severity, message: str, .target: str = "", ...fields: P) -> #Log void where P {
+    return while not (Log.enabled(level, target)#);
+    const n: usize = keys(P).len().as(usize);
+    let batch = collect<n, P>(fields.ref);
+    Log.event(level, target, message, batch.as_slice())#;
+}
+
+pub fn trace(message: str, ...fields: P) -> #Log void where P {
+    event(.trace, message, .fields = fields)#;
+}
+
+pub fn debug(message: str, ...fields: P) -> #Log void where P {
+    event(.debug, message, .fields = fields)#;
+}
+
+pub fn info(message: str, ...fields: P) -> #Log void where P {
+    event(.info, message, .fields = fields)#;
+}
+
+pub fn warn(message: str, ...fields: P) -> #Log void where P {
+    event(.warn, message, .fields = fields)#;
+}
+
+pub fn err(message: str, ...fields: P) -> #Log void where P {
+    event(.err, message, .fields = fields)#;
+}
+
+pub fn increment(name: str, .delta: u64 = 1u64, ...labels: P) -> #Metric.counter_add void where P {
+    const n: usize = keys(P).len().as(usize);
+    let batch = collect<n, P>(labels.ref);
+    Metric.counter_add(name, delta, batch.as_slice())#;
+}
+
+pub fn gauge(name: str, value: f64, ...labels: P) -> #Metric.gauge_set void where P {
+    const n: usize = keys(P).len().as(usize);
+    let batch = collect<n, P>(labels.ref);
+    Metric.gauge_set(name, value, batch.as_slice())#;
+}
+
+pub fn observe(name: str, value: f64, ...labels: P) -> #Metric.histogram_record void where P {
+    const n: usize = keys(P).len().as(usize);
+    let batch = collect<n, P>(labels.ref);
+    Metric.histogram_record(name, value, batch.as_slice())#;
+}
+
+pub fn enter(name: str, .target: str = "", ...fields: P) -> #Trace.enter_span SpanId where P {
+    const n: usize = keys(P).len().as(usize);
+    let batch = collect<n, P>(fields.ref);
+    Trace.enter_span(name, target, batch.as_slice())#
+}
+
+test structured_fields_are_lossless_and_filtered {
+    let name = "long user name that should survive without being cut off";
+    info { "logged in", user: name, ok: true, retries: 2u32, elapsed: 0.1f64 }# {
+        Log.enabled(level, _) => level == .info,
+        Log.event(_, _, msg, fields) => {
+            std.panic.assert(msg == "logged in" and fields.len() == 4usize);
+            std.panic.assert(fields[0usize].*.key() == "user");
+            let .str_val(text) = fields[0usize].*.value() else { builtin.control.runtime_abort() }
+            std.panic.assert(text == name);
+            std.panic.assert(fields[2usize].*.value() matches .u64_val(2u64));
+        },
+    }
+    debug("ignored")# {
+        Log.enabled(_, _) => false,
+        Log.event(_, _, _, _) => builtin.control.runtime_abort(),
+    }
+    increment { "requests", method: "GET" }# {
+        Metric.counter_add(_, delta, fields) => {
+            std.panic.assert(delta == 1u64 and fields.len() == 1usize);
+        },
+    }
+}
+
+test span_and_metric_operations_keep_their_effects {
+    let id = enter { "load", table: "users" }# {
+        Trace.enter_span(name, _, labels) => {
+            std.panic.assert(name == "load" and labels.len() == 1usize);
+            SpanId.new(7u64)
+        },
+    }
+    std.panic.assert(id.as_u64() == 7u64);
+    gauge("active", 2.0f64)# {
+        Metric.gauge_set(_, value, labels) => std.panic.assert(value == 2.0f64 and labels.len() == 0usize),
+    }
+    observe { "time", 5.0f64, status: 200u16 }# {
+        Metric.histogram_record(_, _, labels) => std.panic.assert(labels.len() == 1usize),
+    }
+}
