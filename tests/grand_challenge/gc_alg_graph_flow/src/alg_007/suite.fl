@@ -1,0 +1,450 @@
+use alg_007.{CfgArc, CfgErr, Link, LtTree, LtVertex, Regions}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- In the graph below, compare against the two explicit entry routes
+-- to block 4. Only the entry survives in their strict intersection.
+pure comptime fn reference() -> u64 {
+    let a: meta.List<u64> = [0, 1, 3];
+    let b: meta.List<u64> = [0, 2];
+    var shared = 0u64;
+    for x in a {
+        for y in b {
+            if x == y {
+                shared = x + 1u64;
+            }
+        }
+    }
+
+    -- Contracting the single-entry {1,3} loop before splitting copies
+    -- these two blocks, in input order, for the incoming edge from 2.
+    let origins: meta.List<u64> = [0, 1, 2, 3, 4, 1, 3];
+    for id in origins {
+        shared = shared * 10u64 + id;
+    }
+    shared
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn edge(x: usize, y: usize) -> CfgArc = CfgArc { tail: x, head: y }
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let edges: Array<CfgArc, 10> =
+        [edge(0, 1), edge(0, 2), edge(1, 2), edge(2, 1), edge(1, 3), edge(3, 1), edge(3, 4), edge(2, 4), edge(4, 4), edge(2, 1)];
+    let tree =
+        LtTree<.A = A, .allocator = alloc>.try_build(5usize, 0usize, edges.as_slice())! {
+            CfgErr.BadEntry => abort(),
+            CfgErr.BadEndpoint => abort(),
+            CfgErr.IndexSpace => abort(),
+        }!;
+    assert(tree.verify_invariants() and not tree.reducible());
+    assert(Type.size_of(LtVertex<LtTree<.A = A, .allocator = alloc>, tree.ref>) == 4usize);
+    let b = tree.vertex<tree.ref>(2usize).unwrap();
+    let leaf = tree.vertex<tree.ref>(4usize).unwrap();
+    let branches = tree.successors<tree.ref>(b);
+    assert(branches.len() == 3usize and branches.get(0usize).unwrap() == 1usize);
+    assert(tree.semi<tree.ref>(leaf).unwrap() == 1usize);
+    let out = Regions<.A = A, .allocator = alloc>.try_build(5usize, 0usize, edges.as_slice())! {
+        CfgErr.BadEntry => abort(),
+        CfgErr.BadEndpoint => abort(),
+        CfgErr.IndexSpace => abort(),
+    }! {
+        _ as err => {
+            assert(tree.verify_invariants() and branches.get(2usize).unwrap() == 1usize);
+            return error err;
+        },
+    }
+    assert(out.verify_invariants() and out.len() == 7usize);
+    let rewritten = out.successors(2usize).unwrap();
+    assert(rewritten.get(0usize).unwrap() == 5usize and rewritten.get(2usize).unwrap() == 5usize);
+    assert(out.successors(6usize).unwrap().get(0usize).unwrap() == 5usize);
+    var result = tree.idom<tree.ref>(leaf).unwrap().as(u64) + 1u64;
+    for i in 0usize..out.len() {
+        result = result * 10u64 + out.origin(i).unwrap().as(u64);
+    }
+    result
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(Link) == 4usize);
+    let storage = scratch_bytes(65536usize);
+    let requests = check_allocators(Fixture, storage.as_slice()).unwrap();
+    assert(requests > 0usize);
+    let failure = check_oracle(Dynamic, Plain, Step, Reply, .label = "ALG-007", .seed = 7u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test nested_loop_region {
+    assert(run() == 10123413u64);
+}
+
+struct Step {
+    entry: usize,
+    arc: usize,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self { entry: (Random()# % 5u64).as(usize), arc: (Random()# % 25u64).as(usize) }
+    }
+}
+
+struct Reply {
+    order: u64,
+    dom: u64,
+    frontier: u64,
+    idom: u64,
+    semi: u64,
+    reducible: bool,
+    equivalent: bool,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+fn flag(x: usize, y: usize) -> u64 = BitVec<64>.from_bit(x * 5usize + y).to_uint();
+
+-- Independent reducibility check. T1 ignores loops and T2 merges
+-- any non-entry block with its sole predecessor. Never split here.
+fn reducible(entry: usize, n: usize, adjacency: *Vec<bool>) -> bool {
+    let active = Vec<bool>.with_capacity(n);
+    for i in 0usize..n {
+        active.push(i == entry);
+    }
+    var count = 1usize;
+    var changed = true;
+    while changed {
+        changed = false;
+        for i in 0usize..n {
+            continue while not active[i].*;
+            for j in 0usize..n {
+                if adjacency[i * n + j].* and not active[j].* {
+                    active[j].* = true;
+                    count += 1usize;
+                    changed = true;
+                }
+            }
+        }
+    }
+    while count > 1usize {
+        var merged = false;
+        for x in 0usize..n {
+            continue while not active[x].* or x == entry;
+            var p: ?usize = null;
+            var multiple = false;
+            for y in 0usize..n {
+                if y != x and active[y].* and adjacency[y * n + x].* {
+                    if p != null {
+                        multiple = true;
+                        break;
+                    }
+                    p = y;
+                }
+            }
+            continue while multiple;
+            let parent? = p else { return false; }
+            for y in 0usize..n {
+                if adjacency[x * n + y].* {
+                    adjacency[parent * n + y].* = true;
+                }
+            }
+            active[x].* = false;
+            count -= 1usize;
+            merged = true;
+            break;
+        }
+        return false while not merged;
+    }
+    true
+}
+
+-- A step at any successor ordinal must project onto that same step
+-- in the input. This checks the entire transition relation, not a
+-- finite sample of paths through a cyclic graph.
+fn equivalent(entry: usize, before: *LtTree, after: *Regions) -> bool {
+    let n = after.len();
+    return false while n < before.len() or (before.reducible() and n != before.len());
+    let edges = Vec<bool>.with_capacity(n * n);
+    for i in 0usize..(n * n) {
+        edges.push(false);
+    }
+    for i in 0usize..n {
+        let source? = after.origin(i) else { return false; }
+        return false while i < before.len() and source != i;
+        let v? = before.vertex<before>(source) else { return false; }
+        let original = before.successors<before>(v);
+        let rewritten? = after.successors(i) else { return false; }
+        return false while original.len() != rewritten.len();
+        for j in 0usize..original.len() {
+            let target? = rewritten.get(j) else { return false; }
+            let projected? = after.origin(target) else { return false; }
+            return false while projected != original.get(j).unwrap();
+            edges[i * n + target].* = true;
+        }
+    }
+    reducible(entry, n, edges.ref)
+}
+
+struct Dynamic {
+    arcs: Array<bool, 25>,
+    valid: bool,
+}
+
+impl NaiveOracle<Step, Reply> for Dynamic {
+    fn initial() -> Self = Self { arcs: Array<bool, 25>.from_repeat(false), valid: true }
+
+    fn apply(*self, cmd: *Step) -> Reply {
+        self.arcs[cmd.arc.*].* = not self.arcs[cmd.arc.*].*;
+        let edges = Vec<CfgArc>.with_capacity(25usize);
+        for i in 0usize..25usize {
+            if self.arcs[i].* {
+                edges.push(edge(i / 5usize, i % 5usize));
+            }
+        }
+        let tree = LtTree.build(5usize, cmd.entry.*, edges.as_slice()).unwrap();
+        let blocks = Regions.build(5usize, cmd.entry.*, edges.as_slice()).unwrap();
+        self.valid.* = tree.verify_invariants() and blocks.verify_invariants();
+        var reply = Reply {
+            order: 0,
+            dom: 0,
+            frontier: 0,
+            idom: 0,
+            semi: 0,
+            reducible: tree.reducible(),
+            equivalent: equivalent(cmd.entry.*, tree.ref, blocks.ref),
+        }
+        for y in 0usize..5usize {
+            let v = tree.vertex<tree.ref>(y).unwrap();
+            reply.order *= 6u64;
+            let rank? = tree.dfs_number(v) else { continue; }
+            reply.order += rank.as(u64) + 1u64;
+            reply.semi += flag(tree.semi(v).unwrap(), y);
+            let p = tree.idom(v);
+            if p != null {
+                reply.idom += flag(p, y);
+            }
+            for x in 0usize..5usize {
+                let u = tree.vertex<tree.ref>(x).unwrap();
+                if tree.dominates(u, v) {
+                    reply.dom += flag(x, y);
+                }
+                if tree.frontier_contains(u, v) {
+                    reply.frontier += flag(x, y);
+                }
+            }
+        }
+        reply
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Plain {
+    arcs: Array<bool, 25>,
+}
+
+impl Plain {
+    fn dfs(*self, v: usize, rank: *Array<?usize, 5>, tick: usize) -> usize {
+        rank[v].* = tick;
+        var next = tick + 1usize;
+        for w in 0usize..5usize {
+            if self.arcs[5usize * v + w].* and rank[w].* == null {
+                next = self.dfs(w, rank, next);
+            }
+        }
+        next
+    }
+
+    fn without(*self, entry: usize, banned: usize) -> Array<bool, 5> {
+        let seen = Array<bool, 5>.from_repeat(false);
+        seen[entry].* = entry != banned;
+        for round in 0usize..4usize {
+            for i in 0usize..25usize {
+                if i % 5usize != banned and self.arcs[i].* and seen[i / 5usize].* {
+                    seen[i % 5usize].* = true;
+                }
+            }
+        }
+        seen
+    }
+
+    -- Floyd closure restricted to internal vertices visited after v.
+    -- The earliest source of such a path to v is its semidominator.
+    fn semi(*self, v: usize, rank: *Array<?usize, 5>) -> usize {
+        let edges = Array<bool, 25>.from_fn(|i| self.arcs[i].*);
+        for k in 0usize..5usize {
+            let ordinal? = rank[k].* else { continue; }
+            continue while ordinal <= rank[v].*.unwrap();
+            for i in 0usize..5usize {
+                for j in 0usize..5usize {
+                    if edges[5usize * i + k].* and edges[5usize * k + j].* {
+                        edges[5usize * i + j].* = true;
+                    }
+                }
+            }
+        }
+        var best = v;
+        for x in 0usize..5usize {
+            let ordinal? = rank[x].* else { continue; }
+            if edges[5usize * x + v].* and ordinal < rank[best].*.unwrap() {
+                best = x;
+            }
+        }
+        best
+    }
+}
+
+impl NaiveOracle<Step, Reply> for Plain {
+    fn initial() -> Self = Self { arcs: Array<bool, 25>.from_repeat(false) }
+
+    fn apply(*self, cmd: *Step) -> Reply {
+        self.arcs[cmd.arc.*].* = not self.arcs[cmd.arc.*].*;
+        let rank = Array<?usize, 5>.from_repeat(null);
+        let _ = self.dfs(cmd.entry.*, rank.ref, 0usize);
+        let edges = Vec<bool>.with_capacity(25usize);
+        for i in 0usize..25usize {
+            edges.push(self.arcs[i].*);
+        }
+        var reply = Reply { order: 0, dom: 0, frontier: 0, idom: 0, semi: 0, reducible: reducible(cmd.entry.*, 5usize, edges.ref), equivalent: true }
+        let dom = Array<bool, 25>.from_repeat(false);
+        for x in 0usize..5usize {
+            let seen = self.without(cmd.entry.*, x);
+            for y in 0usize..5usize {
+                dom[5usize * x + y].* = rank[y].* != null and not seen[y].*;
+            }
+        }
+        for y in 0usize..5usize {
+            reply.order *= 6u64;
+            let ordinal? = rank[y].* else { continue; }
+            reply.order += ordinal.as(u64) + 1u64;
+            reply.semi += flag(self.semi(y, rank.ref), y);
+            for x in 0usize..5usize {
+                let above = dom[5usize * x + y].*;
+                if above {
+                    reply.dom += flag(x, y);
+                }
+                var direct = above and x != y;
+                var frontier = false;
+                for k in 0usize..5usize {
+                    continue while not dom[5usize * x + k].*;
+                    if k != x and k != y and dom[5usize * k + y].* {
+                        direct = false;
+                    }
+                    if self.arcs[5usize * k + y].* and (not above or x == y) {
+                        frontier = true;
+                    }
+                }
+                if direct {
+                    reply.idom += flag(x, y);
+                }
+                if frontier {
+                    reply.frontier += flag(x, y);
+                }
+            }
+        }
+        reply
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for x in 0usize..5usize {
+            let seen = self.without(x, x);
+            for y in 0usize..5usize {
+                return false while seen[y].*;
+            }
+        }
+        true
+    }
+}
+
+test multiple_splits_do_not_duplicate_downstream_join {
+    -- Entry 5 reaches each vertex in a complete three-way loop.
+    -- Block 0 is a terminal join. Dead block 4 points into the loop.
+    let edges: Array<CfgArc, 13> =
+        [
+            edge(5, 1),
+            edge(5, 2),
+            edge(5, 3),
+            edge(1, 2),
+            edge(1, 3),
+            edge(2, 1),
+            edge(2, 3),
+            edge(3, 1),
+            edge(3, 2),
+            edge(1, 0),
+            edge(2, 0),
+            edge(3, 0),
+            edge(4, 1),
+        ];
+    let tree = LtTree.build(6usize, 5usize, edges.as_slice()).unwrap();
+    let dead = tree.vertex<tree.ref>(4usize).unwrap();
+    assert(tree.verify_invariants() and tree.reachable_count() == 5usize);
+    assert(tree.idom(dead) matches null);
+    assert(tree.semi(dead) matches null);
+    assert(not tree.dominates(dead, dead));
+    let join = tree.vertex<tree.ref>(0usize).unwrap();
+    let preds = tree.predecessors(join);
+    assert(preds.len() == 3usize and preds.get(2usize).unwrap() == 3usize);
+    let code = Regions.build(6usize, 5usize, edges.as_slice()).unwrap();
+    assert(code.verify_invariants() and equivalent(5usize, tree.ref, code.ref));
+    assert(code.len() > 8usize and code.successors(4usize).unwrap().get(0usize).unwrap() == 1usize);
+    for i in 6usize..code.len() {
+        let origin = code.origin(i).unwrap();
+        assert(origin > 0usize and origin < 4usize);
+    }
+    assert(code.origin(code.len()) matches null);
+    assert(code.successors(code.len()) matches null);
+}
+
+test deep_reducible_graph_with_back_edges {
+    let n = 8193usize;
+    let edges = Vec<CfgArc>.with_capacity(2usize * n);
+    for i in 1usize..n {
+        edges.push(edge(i - 1usize, i));
+        edges.push(edge(i, 0usize));
+    }
+
+    -- In the reverse pass, evaluating this predecessor of 1 compresses
+    -- the entire linked chain before 1 is linked to the entry.
+    edges.push(edge(n - 1usize, 1usize));
+    let tree = LtTree.build(n, 0usize, edges.as_slice()).unwrap();
+    let last = tree.vertex<tree.ref>(n - 1usize).unwrap();
+    let root = tree.vertex<tree.ref>(0usize).unwrap();
+    assert(tree.verify_invariants() and tree.reducible());
+    assert(tree.dfs_number(last).unwrap() == n - 1usize and tree.idom(last).unwrap() == n - 2usize);
+    assert(tree.frontier_contains(last, root) and tree.frontier_contains(root, root));
+    let out = Regions.build(n, 0usize, edges.as_slice()).unwrap();
+    assert(out.verify_invariants() and out.len() == n);
+    assert(out.successors(n - 1usize).unwrap().get(0usize).unwrap() == 0usize);
+}
+
+test singleton_and_invalid_endpoints {
+    let arcs: Array<CfgArc, 1> = [edge(0, 0)];
+    assert(LtTree.build(0usize, 0usize, arcs.as_slice()) matches error CfgErr.BadEntry);
+    assert(Regions.build(1usize, 1usize, arcs.as_slice()) matches error CfgErr.BadEntry);
+    let tree = LtTree.build(1usize, 0usize, arcs.as_slice()).unwrap();
+    let v = tree.vertex<tree.ref>(0usize).unwrap();
+    assert(tree.verify_invariants() and tree.reducible() and tree.frontier_contains(v, v));
+    assert(tree.vertex<tree.ref>(1usize) matches null);
+    arcs[0usize].* = edge(0, 1);
+    assert(LtTree.build(1usize, 0usize, arcs.as_slice()) matches error CfgErr.BadEndpoint);
+    assert(Regions.build(1usize, 0usize, arcs.as_slice()) matches error CfgErr.BadEndpoint);
+}

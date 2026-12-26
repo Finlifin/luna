@@ -2,6 +2,7 @@ pub use alg_001.{Arc, FlowErr, MaxFlow}
 pub use alg_002.{CostArc, FlowInfeasibleErr, MinCostFlow}
 pub use alg_004.{Edge, GraphErr, Matching, Pairs, Vertex, on_pair}
 use alg_006;
+pub use alg_007.{CfgArc, CfgErr, LtTree, LtVertex, Regions, Targets}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
@@ -13,5 +14,7 @@ pub fn main() -> i32 {
     report_word("ALG-004", MATCHING, alg_004.run());
     const MATROID: Digest256 = expected_digest([alg_006.EXPECTED]);
     report_word("ALG-006", MATROID, alg_006.run());
+    const REGIONS: Digest256 = expected_digest([alg_007.EXPECTED]);
+    report_word("ALG-007", REGIONS, alg_007.run());
     0i32
 }
