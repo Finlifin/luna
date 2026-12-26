@@ -1,0 +1,8 @@
+pub use alg_077.Bch;
+use gc_harness.{Digest256, expected_digest, report_word}
+
+pub fn main() -> i32 {
+    const BCH: Digest256 = expected_digest([alg_077.EXPECTED]);
+    report_word("ALG-077", BCH, alg_077.run());
+    0i32
+}

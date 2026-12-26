@@ -1,0 +1,140 @@
+use alg_077.Bch;
+use builtin.math.bit_xor;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const DATA: meta.List<u64> = [3, 42, 75, 127];
+
+-- A serial parity register for x^8 + x^7 + x^6 + x^4 + 1.
+pure comptime fn reference() -> u64 {
+    var value = 0u64;
+    for data in DATA {
+        var reg = 0u64;
+        var divisor = 64u64;
+        while divisor != 0u64 {
+            let feedback = (data / divisor % 2u64 + reg / 128u64) % 2u64;
+            reg = reg * 2u64 % 256u64;
+            if feedback != 0u64 {
+                reg = meta.math.bit_xor<u64>(reg, 209u64);
+            }
+            divisor /= 2u64;
+        }
+        value = value * 32768u64 + data * 256u64 + reg;
+    }
+    value
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn transmit() -> !AllocErr u64 where A :- Allocator, quote a: lift *A {
+    let c = Bch.new(4, 19u64, 15, 2);
+    let input: Array<u64, 4> = [3, 42, 75, 127];
+    let result = c.encode_batch<.A = A, .allocator = a>(input.as_slice())!;
+    let packets = result.unwrap();
+    var word = 0u64;
+    for i in 0usize..packets.len() {
+        let data = c.decode(bit_xor(packets[i].*, 8193u64)).unwrap();
+        word = word * 32768u64 + c.encode(data).unwrap();
+    }
+    assert(c.verify_invariants());
+    word
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(transmit<A, allocator>())
+    }
+}
+
+struct Received {
+    word: u64,
+}
+
+impl Draw for Received {
+    fn draw() -> #Random !TestErr Self {
+        Self { word: Random()# % 32768u64 }
+    }
+}
+
+impl NaiveOracle<Received, u64> for Bch {
+    fn initial() -> Self = Bch.new(4, 19u64, 15, 2);
+
+    fn apply(*self, rx: *Received) -> u64 {
+        let data? = self.decode(rx.word.*) else { return 128u64; }
+        data
+    }
+
+    fn verify_invariants(*self) -> bool = self.verify_invariants();
+}
+
+struct Nearest {
+    candidates: usize,
+}
+
+impl NaiveOracle<Received, u64> for Nearest {
+    fn initial() -> Self = Self { candidates: 0usize }
+
+    fn apply(*self, rx: *Received) -> u64 {
+        self.candidates.* = 0usize;
+        var data = 128u64;
+
+        -- Enumerate the vector space spanned by all seven translates
+        -- of the generator, independently of systematic division.
+        for mask in 0u64..128u64 {
+            var word = 0u64;
+            for i in 0usize..7usize {
+                if mask'bitvec[i] == 1 {
+                    word = bit_xor(word, 465u64.wrapping_shl(i.as(u32)));
+                }
+            }
+            if bit_xor(word, rx.word.*)'bitvec.count_ones() <= 2u32 {
+                self.candidates.* += 1usize;
+                data = word / 256u64;
+            }
+        }
+        data
+    }
+
+    fn verify_invariants(*self) -> bool = self.candidates.* <= 1usize;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(1024usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Bch, Nearest, Received, u64, .label = "ALG-077", .seed = 77u64).unwrap() matches null);
+    let word = Fixture.run();
+    assert(word == EXPECTED);
+    word
+}
+
+test channel {
+    assert(run() == 32733039464022015u64);
+}
+
+test shortened {
+    let c = Bch.new(5, 37u64, 26, 3);
+    assert(c.dimension() == 11usize and c.verify_invariants());
+    assert(c.encode(2048u64) matches null);
+    assert(c.decode(67108864u64) matches null);
+    for i in 0u64..2048u64 {
+        let w = c.encode(i).unwrap();
+        assert(c.decode(bit_xor(w, 33554437u64)).unwrap() == i);
+    }
+}
+
+test largest_field {
+    let c = Bch.new(6, 67u64, 63, 4);
+    assert(c.verify_invariants());
+    let w = c.encode(12345u64).unwrap();
+    assert(c.decode(bit_xor(w, 4611686018427387911u64)).unwrap() == 12345u64);
+}
