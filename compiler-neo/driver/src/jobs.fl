@@ -190,8 +190,13 @@ impl UnitJob {
             .signatures => ensure_decl_sig(pt.ref, self.source, self.decl),
             .spec_views or .contracts => {
                 let view_phase = self.stage matches .spec_views;
+                let before = timings.analysis_start();
                 verify_units.register(pt.ref, self.source, self.decl, .view_phase = view_phase)! {
                     _ => self.failed.report(),
+                }
+                if before.is_some() {
+                    let phase = if view_phase { "spec_view" } else { "contract" }
+                    timings.analysis_unit(phase, timings.PhaseTimings.elapsed_us(before), fc, self.source, self.decl);
                 }
                 return Control.proceed;
             },
