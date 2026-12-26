@@ -1,0 +1,143 @@
+use alg_072.Field;
+use alg_072.suite.block;
+use alg_073.NonCanonicalPointErr;
+use alg_073.scalar.Scalar;
+use std.prelude.*;
+
+pub struct Point {
+    private x: Field,
+    private y: Field,
+    private z: Field,
+    private t: Field,
+}
+
+derive Clone, Copy for Point;
+
+fn zero() -> Field = Field.small(0u32);
+fn one() -> Field = Field.small(1u32);
+
+pub fn curve_d() -> Field {
+    let bytes = block("a3785913ca4deb75abd841414d0a700098e879777940c78c73fe6f2bee6c0352");
+    Field.decode(bytes.ref)
+}
+
+fn sqrt_minus_one() -> Field {
+    -- 2^((p-1)/4), exponent 2^253 - 5.
+    let x = Field.small(2u32);
+    var acc = one();
+    var i = 253usize;
+    while i > 0usize {
+        i -= 1usize;
+        acc = acc.square();
+        if i != 2usize {
+            acc = acc.mul(x);
+        }
+    }
+    acc
+}
+
+fn parity(x: Field) -> u8 {
+    let bytes = x.encode();
+    bytes[0usize].* % 2u8
+}
+
+impl Point {
+    fn affine(x: Field, y: Field) -> Self = Self { x: x, y: y, z: one(), t: x.mul(y) }
+
+    pub fn identity() -> Self = Self.affine(zero(), one());
+
+    pub fn base() -> Self {
+        let x = block("1ad5258f602d56c9b2a7259560c72c695cdcd6fd31e2a4c0fe536ecdd3366921");
+        let y = block("5866666666666666666666666666666666666666666666666666666666666666");
+        Self.affine(Field.decode(x.ref), Field.decode(y.ref))
+    }
+
+    pub fn encode(self) -> Array<u8, 32> {
+        let inv = self.z.invert();
+        let result = self.y.mul(inv).encode();
+        result[31usize].* += parity(self.x.mul(inv)) * 128u8;
+        result
+    }
+
+    -- Only used for public inputs. RFC 8032 section 5.1.3.
+    pub fn decode(raw: Array<u8, 32>, d: Field) -> !NonCanonicalPointErr Self {
+        let sign = raw[31usize].* / 128u8;
+        raw[31usize].* %= 128u8;
+        let y = Field.decode(raw.ref);
+        return error NonCanonicalPointErr.Encoding while y.encode() != raw;
+        let yy = y.square();
+        let u = yy.sub(one());
+        let v = d.mul(yy).add(one());
+        let v3 = v.square().mul(v);
+        let r = u.mul(v3.square().mul(v));
+
+        -- (p-5)/8 = 2^252 - 3.
+        var acc = one();
+        var i = 252usize;
+        while i > 0usize {
+            i -= 1usize;
+            acc = acc.square();
+            if i != 1usize {
+                acc = acc.mul(r);
+            }
+        }
+        var x = u.mul(v3).mul(acc);
+        let check = v.mul(x.square()).encode();
+        if check != u.encode() {
+            return error NonCanonicalPointErr.NotOnCurve while check != zero().sub(u).encode();
+            x = x.mul(sqrt_minus_one());
+        }
+        if parity(x) != sign {
+            return error NonCanonicalPointErr.Encoding while x.encode() == zero().encode();
+            x = zero().sub(x);
+        }
+        Self.affine(x, y)
+    }
+
+    -- Complete extended-coordinate addition (RFC 8032 section 5.1.4).
+    pub fn add(self, q: Self, d: Field) -> Self {
+        let a = self.y.sub(self.x).mul(q.y.sub(q.x));
+        let b = self.y.add(self.x).mul(q.y.add(q.x));
+        let c = self.t.mul(q.t).mul(d.add(d));
+        let zz = self.z.mul(q.z);
+        let twice = zz.add(zz);
+        let e = b.sub(a);
+        let f = twice.sub(c);
+        let g = twice.add(c);
+        let h = b.add(a);
+        Self { x: e.mul(f), y: g.mul(h), z: f.mul(g), t: e.mul(h) }
+    }
+
+    fn choose(self, q: Self, bit: u64) -> Self {
+        Self { x: self.x.choose(q.x, bit), y: self.y.choose(q.y, bit), z: self.z.choose(q.z, bit), t: self.t.choose(q.t, bit) }
+    }
+
+    pub fn scale(self, s: Scalar, d: Field) -> Self {
+        let bytes = s.encode();
+        var acc = Self.identity();
+        var i = 253usize;
+        while i > 0usize {
+            i -= 1usize;
+            let twice = acc.add(acc, d);
+            let bit = bytes[i / 8usize].*'bitvec[i % 8usize].as(u64);
+            acc = twice.choose(twice.add(self, d), bit);
+        }
+        acc
+    }
+
+    pub fn clear_cofactor(self, d: Field) -> Self {
+        let twice = self.add(self, d);
+        let four = twice.add(twice, d);
+        four.add(four, d)
+    }
+
+    pub fn same(self, q: Self) -> bool {
+        self.x.mul(q.z).encode() == q.x.mul(self.z).encode() and self.y.mul(q.z).encode() == q.y.mul(self.z).encode()
+    }
+
+    pub fn verify_invariants(self, d: Field) -> bool {
+        self.z.encode() != zero().encode()
+            and self.x.mul(self.y).encode() == self.z.mul(self.t).encode()
+            and self.y.square().sub(self.x.square()).encode() == self.z.square().add(d.mul(self.t.square())).encode()
+    }
+}
