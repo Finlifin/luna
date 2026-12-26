@@ -487,3 +487,64 @@ test resident_explicit_cache_publishes_edited_images_and_keeps_editor_revisions_
     }
     std.fs.remove_dir(dir.as_str()).unwrap();
 }
+
+test editor_retries_failed_public_and_private_bodies_across_unrelated_edits {
+    exercise_failed_check(true);
+    exercise_failed_check(false);
+}
+
+fn exercise_failed_check(public_body: bool) {
+    var editor = session();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let other = std.path.join_paths(root.as_str(), "other.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    let header = if public_body {
+        "pub mod other; use numbers.answer; pub fn main()->u32"
+    } else {
+        "pub mod other; use numbers.answer; pub fn main()->u32{helper()} fn helper()->u32"
+    }
+    let valid = std.fmt.format("{}{{ let value = answer(21u32); value }}", header);
+    let broken = std.fmt.format("{}{{ let value = answer(21u32); false }}", header);
+    let hints = SemanticRequest {
+        path: root.as_str(), file: main.as_str(), recover_index: true,
+        editor: .hints(0usize, valid.len().as(usize)),
+    }
+    editor.set_overlay(main.as_str(), valid.as_str()).unwrap();
+    editor.set_overlay(other.as_str(), "pub fn other()->bool{true}").unwrap();
+    let clean = editor.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(clean.exit_code, 0i32, .message = "valid package failed before the edit");
+    let typed = editor.execute_semantic(.query_cmd(.type_q), hints).unwrap();
+    std.panic.assert(typed.payload.contains("u32"), .message = "initial type evidence missing");
+
+    editor.set_overlay(main.as_str(), broken.as_str()).unwrap();
+    for i in 0usize..2usize {
+        -- An unrelated edit cannot make the unchanged failure disappear.
+        if i != 0usize {
+            editor.set_overlay(other.as_str(), "pub fn other()->bool{false}").unwrap();
+        }
+        let before = editor.check_stats();
+        let failed = editor.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(failed.exit_code, 1i32, .message = "the unchanged failure disappeared");
+        std.panic.assert(not failed.diagnostics.is_empty(), .message = "no error for invalid return type");
+        let location = failed.diagnostics[0usize].primary.file.*;
+        std.panic.assert_eq(failed.ref.sources.name(location).unwrap(), main.as_str());
+        std.panic.assert(editor.check_stats().reused_files > before.reused_files, .message = "cold retry");
+        std.panic.assert(
+            editor.ref.state.epochs[0usize].retry_from.*.is_some(),
+            .message = "verified dependency was not retained",
+        );
+        let empty = editor.execute_semantic(.query_cmd(.type_q), hints).unwrap();
+        std.panic.assert_eq(empty.exit_code, 1i32);
+        std.panic.assert_eq(empty.payload.as_str(), "[]", .message = "stale type after body failure");
+    }
+
+    let before = editor.check_stats();
+    editor.set_overlay(main.as_str(), valid.as_str()).unwrap();
+    let recovered = editor.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(recovered.exit_code, 0i32, .message = "repair failed");
+    std.panic.assert(recovered.diagnostics.is_empty());
+    std.panic.assert(editor.check_stats().reused_files > before.reused_files, .message = "cold repair");
+    let again = editor.execute_semantic(.query_cmd(.type_q), hints).unwrap();
+    std.panic.assert(again.payload.contains("u32"), .message = "type evidence missing after repair");
+}

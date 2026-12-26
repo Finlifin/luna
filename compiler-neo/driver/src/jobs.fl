@@ -583,6 +583,31 @@ impl Progress {
     }
 }
 
+-- A package is reusable only after every scheduled body and proof
+-- reached its successful terminal state. Keep no inference from a
+-- session which still carries cycle, mapped or synthetic state.
+fn recoverable_prefix(fc: *Fcu, locals: Slice<Pending>, interfaces: Slice<Pending>) -> ?usize {
+    return null while fc.wait_graph.cycle_count() != 0usize
+        or fc.decls.synth_count() != 0usize or fc.mounted_image_count() != 0usize;
+    var first = usize.MAX;
+    for batch in [locals, interfaces] {
+        for i in 0usize..batch.len() {
+            let item = batch[i].*;
+            let id = item.decl;
+            let body = luna_fcu.AnalUnit.of(.fn_body, id.raw_u32());
+            let proof = luna_fcu.AnalUnit.of(.fn_verify, id.raw_u32());
+            if fc.units.status(body) != .done or fc.units.status(proof) != .done
+                or fc.decls.summary(id).is_none()
+            {
+                return null while item.pkg == usize.MAX;
+                first = first.min(item.pkg);
+            }
+        }
+    }
+    return null while first == 0usize or first == usize.MAX;
+    first
+}
+
 fn analyze_inputs(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
@@ -879,6 +904,22 @@ fn analyze_inputs(
         }
     }
 
+    -- A failed private batch normally suppresses deferred callback
+    -- checks. Independently prove those obligations at the original
+    -- barrier before considering any earlier package for reuse. Do
+    -- not publish new diagnostics while probing incomplete groups.
+    var discharged = unavailable.is_empty();
+    if not discharged {
+        if revision is edit? do {
+            if edit.syntax_budget.* != 0usize {
+                let ready = checks.finish(fc)# {
+                    emit_diag(_) => {},
+                }
+                discharged = ready matches _!;
+            }
+        }
+    }
+
     -- Interface calls depend only on the registered contracts. Failure of
     -- one public body must not hide independent errors in later batches.
     -- When no private group failed, fuse body elaboration and public
@@ -919,7 +960,14 @@ fn analyze_inputs(
         }
     }
     progress.ref.start("finished", unavailable.len());
-    return error DriverErr.CompilationFailed while not unavailable.is_empty() or failed.any();
+    if not unavailable.is_empty() or failed.any() {
+        if revision is edit? do {
+            if discharged and edit.syntax_budget.* != 0usize {
+                edit.failed_package.* = recoverable_prefix(fc, locals, public_jobs);
+            }
+        }
+        return error DriverErr.CompilationFailed;
+    }
 }
 
 test failed_private_groups_do_not_hide_independent_interface_errors {

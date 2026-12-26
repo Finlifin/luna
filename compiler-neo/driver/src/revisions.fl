@@ -37,6 +37,8 @@ struct Revision {
     reused_indices: usize = 0usize,
     warm_revisions: usize = 0usize,
     incremental: bool = false,
+    failed_package: ?usize = null,
+    retry_from: ?usize = null,
 }
 
 -- Refresh and failed editor transactions both retain the original
@@ -46,6 +48,7 @@ fn clear_products(fc: *Fcu) {
     fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
     fc.units.* = luna_fcu.UnitTable.new();
     fc.deps.* = luna_fcu.DepGraph.new();
+    fc.wait_graph.* = luna_fcu.WaitGraph.new();
     fc.pool.* = luna_pool.SemanticPool.new();
 }
 
@@ -180,10 +183,10 @@ impl Revision {
         self.hirs.* = files;
     }
 
-    fn collect(*self, world: *Fcu, count: usize) {
+    fn collect(*self, world: *Fcu, count: usize, retry_from: usize) {
         var queue = Vec<usize>.new();
         for i in 0usize..count {
-            let dirty = world.deps.maybe_dirty(resident.module(i));
+            let dirty = i >= retry_from or world.deps.maybe_dirty(resident.module(i));
             self.changed.push(dirty);
             if dirty {
                 queue.push(i);

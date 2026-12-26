@@ -197,6 +197,7 @@ derive Clone, Copy, Eq for Product;
 
 struct Epoch {
     front_only: bool = false,
+    retry_from: ?usize = null,
     syntax: luna_resolve.SyntaxCache,
     hirs: Vec<luna_hir.FileHir>,
     bytes: usize,
@@ -435,6 +436,46 @@ fn register(
     publish(world, root, outputs.as_slice(), code, Digest128.from_blake3_256(key.bytes))
 }
 
+-- The resolver assigns complete packages contiguous file ranges in
+-- dependency order. Keep only packages independently verified before
+-- the first incomplete one. No semantic diagnostic can originate there,
+-- even if its owner was successfully published. A missing association is
+-- a cold miss. Check before diagnostics are sorted or deduplicated.
+fn retry_boundary(
+    edit: *Revision,
+    project: *Project,
+    nav: *outline.Builder,
+    diags: *Vec<CompilerDiag>,
+) -> ?usize {
+    let failed = edit.failed_package.*?;
+    return null while failed < project.sysroot_count.* or not nav.ready.*
+        or not nav.clean_lowering.* or frontend.has_errors(nav.front_messages);
+    let count = project.original_files.*;
+    var first = count;
+    for i in 0usize..count {
+        let file = FileId.from_raw(i.as(u32))?;
+        let module = nav.tree.module_for_file(nav.tree.expanded_file(file))?;
+        let pkg = nav.tree.get(module)?.pkg.index();
+        if pkg >= failed {
+            first = first.min(i);
+        } else {
+            return null while i >= first;
+        }
+    }
+    return null while first == 0usize or first == count;
+    return null while diags.len() <= nav.front_messages.len();
+    var reported = false;
+    for i in nav.front_messages.len()..diags.len() {
+        let file = edit.physical(diags[i].primary.file.*);
+        return null while file < first or file >= count;
+        if diags[i].severity.* == .error_sev {
+            reported = true;
+        }
+    }
+    return null while not reported;
+    first
+}
+
 fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revision) {
     if not compatible(epoch.ref, project, fc) {
         if timings.is_enabled() {
@@ -445,7 +486,8 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
     rev.previous_syntax.* = epoch.syntax;
     let world = epoch.world;
     if epoch.front_only or (epoch.expanded and not epoch.navigation.ready)
-        or epoch.code != 0i32 or (not epoch.messages.is_empty() and not epoch.navigation.semantic_clean)
+        or (epoch.retry_from.is_none()
+            and (epoch.code != 0i32 or (not epoch.messages.is_empty() and not epoch.navigation.semantic_clean)))
     {
         if timings.is_enabled() {
             eprintln(
@@ -453,7 +495,7 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
                 epoch.expanded, epoch.code, epoch.messages.len(),
             );
         }
-        -- Semantic errors never publish a reusable semantic world. A clean
+        -- Without complete verification evidence, only a clean
         -- front end can still supply HIR under the same binding guard.
         if rev.syntax_budget.* != 0usize {
             rev.warm_revisions.* = epoch.warm_revisions + 1usize;
@@ -474,7 +516,7 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
     let inputs = dependencies(project.configuration.*, map, project.original_files.*);
     rev.warm_revisions.* = epoch.warm_revisions + 1usize;
     let _ = world.verify_or_invalidate(epoch.root, inputs.as_slice());
-    rev.collect(world.ref, map.len());
+    rev.collect(world.ref, map.len(), epoch.retry_from.unwrap_or(usize.MAX));
     let navigation = epoch.navigation;
     rev.previous.* = navigation.hits;
     if navigation.ready {
@@ -719,9 +761,18 @@ impl Session {
             return while diags[i].code.* == luna_base.diag_codes.E3015;
         }
         -- Failed editor queries expose diagnostics and navigation only.
-        -- Preserve interned names, but do not pin unfinished semantic data.
+        -- Only a diagnostic check can retain independently verified
+        -- packages. The failed suffix is always retried before any new
+        -- analysis. Same-revision queries still require a successful code
+        -- to perform type inference.
         if self.editor.* and code != 0i32 {
-            revisions.clear_products(fc.ref);
+            if revision.retry_from is first? do {
+                if timings.is_enabled() {
+                    eprintln("[resident] retry_from={}", first);
+                }
+            } else {
+                revisions.clear_products(fc.ref);
+            }
         }
         let root = AnalUnit.of(.package_attrs, project.primary.*.index().as(u32), .sub = 1u16);
         let inputs = dependencies(project.configuration.*, map, project.original_files.*);
@@ -782,6 +833,7 @@ impl Session {
                     root: root,
                     world: fc,
                     warm_revisions: revision.warm_revisions,
+                    retry_from: revision.retry_from,
                     code: code,
                     messages: messages,
                 },

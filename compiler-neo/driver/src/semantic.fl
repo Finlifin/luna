@@ -2329,6 +2329,10 @@ fn process(
     -- scanning, resolution and lowering on the next revision.
     if navigation.ready {
         navigation.semantic_clean = diags.len() == navigation.front_messages.len();
+        if code != 0i32 and edit.failed_package.is_some() {
+            let first = resident.retry_boundary(edit.ref, project.ref, navigation.ref, diags.ref);
+            edit.retry_from = first;
+        }
     }
     code = finish_analysis(sources.ref, diags.ref, expansions.as_slice(), code, native);
 
