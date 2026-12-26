@@ -527,6 +527,10 @@ where
                 filtered += 1usize;
                 continue;
             }
+            if req.list_tests {
+                std.fmt.format_into(log, "{}\n", name);
+                continue;
+            }
         }
 
         let _dag = build_track_pass_dag(fc, backend)!;
@@ -547,13 +551,10 @@ where
         let work = Scratch.create(base.as_str())!;
         let bin_path = join_paths(work.path.as_str(), "test_bin");
         hydrate_and_publish_elf64(fc, products.ref, backend, opts, bin_path.as_str())!;
-        var command = Command.new(bin_path.as_str());
         let then = Instant.now();
-        let report = command.output()! {
-            _ => return error DriverErr.IoFailed,
-        }
+        let report = linker.run_test_binary(bin_path.as_str(), req.timeout_ms)!;
         let micros = then.elapsed().as_micros().as(u64);
-        let ok = report.status.success();
+        let ok = report.ok;
         let test_name = fc.strings.get(name_sym).unwrap_or("");
         std
             .fmt
@@ -568,8 +569,18 @@ where
             passed += 1usize;
         } else {
             failed += 1usize;
+            if report.timed_out {
+                std.fmt.format_into(log, "  timed out after {} ms\n", req.timeout_ms);
+            } else if report.signal is signal? do {
+                std.fmt.format_into(log, "  terminated by signal {}\n", signal);
+            } else {
+                std.fmt.format_into(log, "  exit code {}\n", report.code);
+            }
+            log.push_str(report.stdout.as_str());
+            log.push_str(report.stderr.as_str());
         }
     }
+    return 0i32 while req.list_tests;
 
     std
         .fmt

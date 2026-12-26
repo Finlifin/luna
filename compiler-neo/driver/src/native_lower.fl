@@ -417,7 +417,7 @@ struct BoundCall {
 
 derive Clone, Copy for BoundCall;
 
-fn direct_operation(u: *IirUnit) -> ?u64 {
+fn direct_operation(fc: *Fcu, u: *IirUnit) -> ?u64 {
     return null while u.effect_row.*.term() == TermId.val_empty_effect_row
         or u.behavior.has_capturing_effect.*
         or u.inst_count() > 256usize
@@ -428,7 +428,7 @@ fn direct_operation(u: *IirUnit) -> ?u64 {
         let view = IirInstView<.unit = u> { id: id }
         if view is .effect_request(er) do {
             return null while er.abi != .direct;
-            let k = native_lower_calls.effect_op_key(er.operation.raw_u32(), er.operation_arguments);
+            let k = native_lower_calls.effect_op_key(fc, er.operation, er.operation_arguments);
             if key is prior? do {
                 return null while prior != k;
             }
@@ -830,10 +830,13 @@ impl UnitSymTable {
         -- Count occurrences of each raw symbol in O(n) to detect collisions.
         var name_keys = Vec<u32>.with_capacity(cap);
         var name_counts = Vec<u32>.with_capacity(cap);
+        var name_next_ord = Vec<u32>.with_capacity(cap);
         for _ in 0usize..cap {
             name_keys.push(0u32);
             name_counts.push(0u32);
+            name_next_ord.push(0u32);
         }
+        var used_syms = native_rt.SymSet.with_capacity(recs.len() * 2usize + 8usize);
         for i in 0usize..recs.len() {
             let rk = recs.get(i).unwrap().raw_sym.raw_u32();
             var slot = bit_and(rk.wrapping_mul(0x9E37_79B9u32).as(usize), mask);
@@ -851,15 +854,6 @@ impl UnitSymTable {
                 slot = bit_and(slot + 1usize, mask);
             }
         }
-
-        var key_slots = Vec<u32>.with_capacity(cap);
-        for _ in 0usize..cap {
-            key_slots.push(0u32);
-        }
-        var keys = Vec<PhysicalCodegenKey>.with_capacity(recs.len());
-        var syms = Vec<SymId>.with_capacity(recs.len());
-        var takes_ctx = Vec<bool>.with_capacity(recs.len());
-
         for i in 0usize..recs.len() {
             let rec = recs.get(i).unwrap();
             let rk = rec.raw_sym.raw_u32();
@@ -874,19 +868,65 @@ impl UnitSymTable {
                 }
                 nslot = bit_and(nslot + 1usize, mask);
             }
+            if rec.keep_raw or (n_occ == 1u32 and not reserved.ref.contains(rec.raw_sym)) {
+                used_syms.ref.insert(rec.raw_sym);
+            }
+        }
+
+        var key_slots = Vec<u32>.with_capacity(cap);
+        for _ in 0usize..cap {
+            key_slots.push(0u32);
+        }
+        var keys = Vec<PhysicalCodegenKey>.with_capacity(recs.len());
+        var syms = Vec<SymId>.with_capacity(recs.len());
+        var takes_ctx = Vec<bool>.with_capacity(recs.len());
+
+        for i in 0usize..recs.len() {
+            let rec = recs.get(i).unwrap();
+            -- Deduplicate identical physical keys before assigning ordinals so
+            -- mangled names stay independent of DeclId/SymId/mount state.
+            var pk_slot = bit_and(hash_phys_key(rec.pk), mask);
+            var already = false;
+            while true {
+                let entry = key_slots.get(pk_slot).unwrap();
+                break while entry == 0u32;
+                let existing = (entry - 1u32).as(usize);
+                if keys.get(existing).unwrap() == rec.pk {
+                    already = true;
+                    break;
+                }
+                pk_slot = bit_and(pk_slot + 1usize, mask);
+            }
+            continue while already;
+
+            let rk = rec.raw_sym.raw_u32();
+            var n_occ = 1u32;
+            var nslot = bit_and(rk.wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+            while true {
+                let cur = name_keys.get(nslot).unwrap();
+                break while cur == 0u32;
+                if cur == rk {
+                    n_occ = name_counts.get(nslot).unwrap();
+                    break;
+                }
+                nslot = bit_and(nslot + 1usize, mask);
+            }
 
             let sym = if not rec.keep_raw and (n_occ > 1u32 or reserved.ref.contains(rec.raw_sym)) {
-                let mangled = do {
-                    let base_str = fc.strings.get(rec.raw_sym).unwrap_or("fn");
-                    let h0 = hash_phys_key(rec.pk).as(u64);
-                    let h1 =
-                        bit_xor(
-                            digest128_lo64(rec.pk.erased_abi_args),
-                            digest128_lo64(rec.pk.dispatch_hash),
-                        );
-                    std.fmt.format("{}__fl{}_{}_{}", base_str, rec.decl.raw_u32(), h0, h1)
+                let base_str = String.from_str(fc.strings.get(rec.raw_sym).unwrap_or("fn"));
+                var ord = name_next_ord.get(nslot).unwrap();
+                var chosen = rec.raw_sym;
+                while true {
+                    let mangled = std.fmt.format("{}__fl_{}", base_str.as_str(), ord);
+                    ord += 1u32;
+                    let cand = fc.strings.intern(mangled.as_str()).unwrap_or(rec.raw_sym);
+                    continue while used_syms.ref.contains(cand) or reserved.ref.contains(cand);
+                    chosen = cand;
+                    break;
                 }
-                fc.strings.intern(mangled.as_str()).unwrap_or(rec.raw_sym)
+                name_next_ord.set(nslot, ord);
+                used_syms.ref.insert(chosen);
+                chosen
             } else {
                 rec.raw_sym
             }
@@ -896,21 +936,11 @@ impl UnitSymTable {
                 decl_syms.set(didx, sym);
                 decl_takes_ctx.set(didx, rec.takes_ctx);
             }
-            var slot = bit_and(hash_phys_key(rec.pk), mask);
-            while true {
-                let entry = key_slots.get(slot).unwrap();
-                if entry == 0u32 {
-                    let pos = keys.len().as(u32);
-                    keys.push(rec.pk);
-                    syms.push(sym);
-                    takes_ctx.push(rec.takes_ctx);
-                    key_slots.set(slot, pos + 1u32);
-                    break;
-                }
-                let existing = (entry - 1u32).as(usize);
-                break while keys.get(existing).unwrap() == rec.pk;
-                slot = bit_and(slot + 1usize, mask);
-            }
+            let pos = keys.len().as(u32);
+            keys.push(rec.pk);
+            syms.push(sym);
+            takes_ctx.push(rec.takes_ctx);
+            key_slots.set(pk_slot, pos + 1u32);
         }
         Self {
             keys: keys,

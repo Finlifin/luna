@@ -35,9 +35,15 @@ fn initialize() -> String {
     String
         .from_str(
             "{\"capabilities\":{\"positionEncoding\":\"utf-16\","
-            "\"textDocumentSync\":{\"openClose\":true,\"change\":2},\"hoverProvider\":true,"
-            "\"definitionProvider\":true,\"referencesProvider\":true,\"documentSymbolProvider\":true,"
-            "\"documentFormattingProvider\":true,\"renameProvider\":true},"
+            "\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":{\"includeText\":true}},"
+            "\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,"
+            "\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,"
+            "\"renameProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},"
+            "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\"<\",\",\"]},"
+            "\"inlayHintProvider\":true,\"codeActionProvider\":true,"
+            "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\","
+            "\"function\",\"variable\",\"parameter\",\"property\",\"number\",\"string\","
+            "\"comment\",\"operator\"],\"tokenModifiers\":[\"declaration\",\"readonly\"]},\"full\":true}},"
             "\"serverInfo\":{\"name\":\"luna\",\"version\":\"0.1.0\"}}",
         )
 }
@@ -118,6 +124,28 @@ fn update(
         refresh_after_close(session, engine, file);
 
         return publish(name, null, "[]");
+    }
+    if method == "textDocument/didSave" {
+        if json.text(p, "text") is saved_text? do {
+            engine.set_overlay(file, saved_text)! {
+                _ => return error RpcErr.RequestFailed,
+            }
+        }
+        let version_opt: ?i64 = if existing is idx? do { session.documents[idx].version.* } else { null }
+        let req = SemanticRequest {
+            path: project_root(file),
+            cache_dir: session.cache_dir.as_str(),
+            sysroot: session.sysroot.as_str(),
+        }
+        let checked = engine.execute_semantic(.check_cmd, req)! {
+            _ => return String.new(),
+        }
+        let items = diagnostics(checked.ref, file, usize.MAX);
+        if existing is idx? do {
+            session.documents[idx].last.* = luna_base.Digest128.hash_str(items.as_str());
+        }
+        neighbors(session, checked.ref, file, project_root(file));
+        return publish(name, version_opt, items.as_str());
     }
     let raw =
         json.number(json.field(doc, "version").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
@@ -322,6 +350,468 @@ fn format_edits(before: str, after: str) -> !RpcErr String {
     out
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 and b <= 90u8) or (b >= 97u8 and b <= 122u8) or (b >= 48u8 and b <= 57u8) or b == 95u8
+}
+
+fn completion_kind(kind: str) -> u32 {
+    kind match {
+        "fn" or "fn_def" or "fn_decl" or "function" => 3u32,
+        "struct" or "struct_def" => 22u32,
+        "trait" or "trait_def" => 8u32,
+        "const" or "const_def" => 21u32,
+        "enum" or "enum_def" => 13u32,
+        "mod" or "module" => 9u32,
+        "keyword" => 14u32,
+        _ => 6u32,
+    }
+}
+
+fn push_completion_item(
+    out: *String,
+    seen: *Vec<String>,
+    label: str,
+    kind_num: u32,
+    detail: str,
+    prefix: str,
+)
+where
+    requires separated(out, seen),
+{
+    return while label.is_empty();
+    return while not prefix.is_empty() and not label.starts_with(prefix);
+    for i in 0usize..seen.len() {
+        return while seen[i].as_str() == label;
+    }
+    if not seen.is_empty() {
+        out.push_str(",");
+    }
+    seen.push(String.from_str(label));
+    out.push_str("{\"label\":");
+    json_quote(out, label);
+    std.fmt.format_into(out, ",\"kind\":{}", kind_num);
+    if not detail.is_empty() {
+        out.push_str(",\"detail\":");
+        json_quote(out, detail);
+    }
+    out.push_str("}");
+}
+
+fn handle_completion(
+    session: *Session,
+    engine: *DriverEngine,
+    file: str,
+    current: str,
+    byte_off: usize,
+) -> !RpcErr String {
+    let bytes = luna_base.str_as_bytes(current);
+    var start = byte_off.min(bytes.len());
+    while start > 0usize and is_ident_byte(bytes[start - 1usize].*) {
+        start -= 1usize;
+    }
+    let prefix = current.slice(start.as(u64), byte_off.min(bytes.len()).as(u64)).unwrap_or("");
+    var out = String.from_str("{\"isIncomplete\":false,\"items\":[");
+    var seen = Vec<String>.new();
+
+    var req = SemanticRequest {
+        path: project_root(file),
+        file: file,
+        filter: "private",
+        recover_index: true,
+        cache_dir: session.cache_dir.as_str(),
+        sysroot: session.sysroot.as_str(),
+    }
+    if engine.execute_semantic(.outline_cmd, req) is reply! do {
+        if Json.parse(reply.payload.as_str()) is j? do {
+            if j.field(0usize, "items") is list? do {
+                var item = j.first(list);
+                while item is i? do {
+                    item = j.next(list, i);
+                    let label = j.text(i, "name").unwrap_or("");
+                    let k = completion_kind(j.text(i, "kind").unwrap_or(""));
+                    let detail = j.text(i, "detail").unwrap_or("");
+                    push_completion_item(out.ref, seen.ref, label, k, detail, prefix);
+                }
+            }
+        }
+    }
+
+    let keywords =
+        [
+            "fn",
+            "pub",
+            "struct",
+            "enum",
+            "trait",
+            "impl",
+            "let",
+            "var",
+            "const",
+            "typealias",
+            "if",
+            "else",
+            "when",
+            "match",
+            "for",
+            "while",
+            "return",
+            "break",
+            "continue",
+            "use",
+            "mod",
+            "where",
+            "requires",
+            "outcomes",
+            "effect",
+            "comptime",
+            "inline",
+            "pure",
+            "unsafe",
+            "spec",
+            "derive",
+            "error",
+            "null",
+            "true",
+            "false",
+        ];
+    for ki in 0usize..keywords.len() {
+        push_completion_item(out.ref, seen.ref, keywords[ki].*, 14u32, "keyword", prefix);
+    }
+    out.push_str("]}");
+    out
+}
+
+fn handle_signature_help(
+    session: *Session,
+    engine: *DriverEngine,
+    file: str,
+    current: str,
+    byte_off: usize,
+) -> !RpcErr String {
+    let bytes = luna_base.str_as_bytes(current);
+    var pos = byte_off.min(bytes.len());
+    var depth = 0i32;
+    var active_param = 0usize;
+    var open_paren: ?usize = null;
+    while pos > 0usize {
+        pos -= 1usize;
+        let b = bytes[pos].*;
+        if b == 41u8 {
+            depth += 1i32;
+        } else if b == 40u8 {
+            if depth == 0i32 {
+                open_paren = pos;
+                break;
+            }
+            depth -= 1i32;
+        } else if b == 44u8 and depth == 0i32 {
+            active_param += 1usize;
+        }
+    }
+    let paren? = open_paren else { return String.from_str("null"); }
+    var name_end = paren;
+    while name_end > 0usize and (bytes[name_end - 1usize].* matches 32u8 or 9u8 or 10u8 or 13u8) {
+        name_end -= 1usize;
+    }
+    var name_start = name_end;
+    while name_start > 0usize and is_ident_byte(bytes[name_start - 1usize].*) {
+        name_start -= 1usize;
+    }
+    return String.from_str("null") while name_start == name_end;
+    let callee = current.slice(name_start.as(u64), name_end.as(u64)).unwrap_or("");
+
+    var req = SemanticRequest {
+        path: project_root(file),
+        file: file,
+        filter: "private",
+        recover_index: true,
+        cache_dir: session.cache_dir.as_str(),
+        sysroot: session.sysroot.as_str(),
+    }
+    let reply = engine.execute_semantic(.outline_cmd, req)! {
+        _ => return String.from_str("null"),
+    }
+    let j? = Json.parse(reply.payload.as_str()) else { return String.from_str("null"); }
+    let list? = j.field(0usize, "items") else { return String.from_str("null"); }
+    var item = j.first(list);
+    while item is i? do {
+        item = j.next(list, i);
+        continue while j.text(i, "name") != callee;
+        let detail = j.text(i, "detail").unwrap_or(callee);
+        let label_end = detail.find("{").map(|idx| idx.as(u64)).unwrap_or(detail.byte_length());
+        let label = detail.slice(0u64, label_end).unwrap_or(detail).trim();
+        var out = String.from_str("{\"signatures\":[{\"label\":");
+        json_quote(out.ref, label);
+        out.push_str(",\"parameters\":[");
+        if label.split_once("(") is (_, after_open)? do {
+            if after_open.split_once(")") is (params_str, _)? do {
+                var pfirst = true;
+                for param in params_str.split(",") {
+                    let pt = param.trim();
+                    continue while pt.is_empty();
+                    if not pfirst {
+                        out.push_str(",");
+                    }
+                    pfirst = false;
+                    out.push_str("{\"label\":");
+                    json_quote(out.ref, pt);
+                    out.push_str("}");
+                }
+            }
+        }
+        out.push_str("]}],\"activeSignature\":0,\"activeParameter\":");
+        std.fmt.format_into(out.ref, "{}", active_param);
+        out.push_str("}");
+        return out;
+    }
+    String.from_str("null")
+}
+
+fn handle_inlay_hint(
+    session: *Session,
+    engine: *DriverEngine,
+    json: *Json,
+    p: usize,
+    file: str,
+    current: str,
+) -> !RpcErr String {
+    var map = SourceMap.new(.line_breaks = .editor);
+    let fid = map.add(file, current);
+    var pool = luna_base.StringPool.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
+    let tokens = frontend.scan<map.ref, fid>(pool.ref, diags.ref)! {
+        _ => return String.from_str("[]"),
+    }
+    var min_line = 0usize;
+    var max_line = usize.MAX;
+    if json.field(p, "range") is rng? do {
+        if json.field(rng, "start") is st? do {
+            min_line = json.natural(st, "line").unwrap_or(0usize);
+        }
+        if json.field(rng, "end") is en? do {
+            max_line = json.natural(en, "line").unwrap_or(usize.MAX);
+        }
+    }
+
+    var out = String.from_str("[");
+    var emitted = 0usize;
+    let total = tokens.len();
+    var i = 0usize;
+    while i + 2usize < total and emitted < 64usize {
+        let tk? = tokens.kind(luna_lex.TokenId.new(i.as(u32)).unwrap()) else {
+            i += 1usize;
+            continue;
+        }
+        if not (tk matches .kw_let or .kw_var) {
+            i += 1usize;
+            continue;
+        }
+        let name_id = luna_lex.TokenId.new((i + 1usize).as(u32)).unwrap();
+        let next_id = luna_lex.TokenId.new((i + 2usize).as(u32)).unwrap();
+        if tokens.kind(name_id) == .ident and tokens.kind(next_id) == .punct_eq {
+            if tokens.span(name_id) is span? do {
+                let start_off = span.start_offset().as(usize);
+                let end_off = span.end_offset().as(usize);
+                if byte_to_utf16(map.ref, fid, end_off) is pos? do {
+                    if pos.line >= min_line and pos.line <= max_line {
+                        var req = SemanticRequest {
+                            path: project_root(file),
+                            file: file,
+                            offset: start_off,
+                            recover_index: true,
+                            cache_dir: session.cache_dir.as_str(),
+                            sysroot: session.sysroot.as_str(),
+                        }
+                        if engine.execute_semantic(.query_cmd(.type_q), req) is reply! do {
+                            if Json.parse(reply.payload.as_str()) is tj? do {
+                                if tj.field(0usize, "items") is list? do {
+                                    if tj.first(list) is first_i? do {
+                                        let detail = tj.text(first_i, "detail").unwrap_or("");
+                                        if not detail.is_empty() {
+                                            if emitted > 0usize {
+                                                out.push_str(",");
+                                            }
+                                            emitted += 1usize;
+                                            let lbl = std.fmt.format(": {}", detail);
+                                            std
+                                                .fmt
+                                                .format_into(
+                                                    out.ref,
+                                                    "{{\"position\":{{\"line\":{},\"character\":{}}},\"label\":",
+                                                    pos.line,
+                                                    pos.column,
+                                                );
+                                            json_quote(out.ref, lbl.as_str());
+                                            out.push_str(",\"kind\":1,\"paddingLeft\":false}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1usize;
+    }
+    out.push_str("]");
+    out
+}
+
+fn is_primitive_type_name(name: str) -> bool {
+    name
+        matches "u8"
+        or "u16"
+        or "u32"
+        or "u64"
+        or "u128"
+        or "usize"
+        or "i8"
+        or "i16"
+        or "i32"
+        or "i64"
+        or "i128"
+        or "isize"
+        or "f32"
+        or "f64"
+        or "bool"
+        or "char"
+        or "str"
+        or "void"
+        or "Type"
+        or "Self"
+        or "NoReturn"
+}
+
+fn handle_semantic_tokens(file: str, current: str) -> !RpcErr String {
+    var map = SourceMap.new(.line_breaks = .editor);
+    let fid = map.add(file, current);
+    var pool = luna_base.StringPool.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
+    let tokens = frontend.scan<map.ref, fid>(pool.ref, diags.ref)! {
+        _ => return String.from_str("{\"data\":[]}"),
+    }
+    var out = String.from_str("{\"data\":[");
+    var prev_line = 0usize;
+    var prev_col = 0usize;
+    var first = true;
+    let total = tokens.len();
+    for i in 0usize..total {
+        let tid = luna_lex.TokenId.new(i.as(u32)).unwrap();
+        let kind? = tokens.kind(tid) else { continue; }
+        let tag = kind'tag_name;
+        var tok_type: ?u32 = null;
+        var tok_mod = 0u32;
+        if tag.starts_with("kw_") {
+            tok_type = 0u32;
+        } else if tag.starts_with("lit_int") or tag.starts_with("lit_bit") or tag.starts_with("lit_real") {
+            tok_type = 6u32;
+        } else if tag.starts_with("lit_str") or kind == .lit_char {
+            tok_type = 7u32;
+        } else if kind == .ident {
+            let text = if tokens.sym(tid) is sym? do { pool.get(sym).unwrap_or("") } else { "" }
+            let prev_fn = i > 0usize
+                and tokens.kind(luna_lex.TokenId.new((i - 1usize).as(u32)).unwrap()) == .kw_fn;
+            let next_lparen = i + 1usize < total
+                and tokens.kind(luna_lex.TokenId.new((i + 1usize).as(u32)).unwrap()) == .punct_lparen;
+            let first_b = text.byte(0u64).unwrap_or(0u8);
+            if prev_fn {
+                tok_type = 2u32;
+                tok_mod = 1u32;
+            } else if next_lparen {
+                tok_type = 2u32;
+            } else if is_primitive_type_name(text) or (first_b >= 65u8 and first_b <= 90u8) {
+                tok_type = 1u32;
+            } else {
+                tok_type = 3u32;
+            }
+        }
+        let ttype? = tok_type else { continue; }
+        let span? = tokens.span(tid) else { continue; }
+        let start_b = span.start_offset().as(usize);
+        let end_b = span.end_offset().as(usize);
+        continue while end_b <= start_b;
+        let st? = byte_to_utf16(map.ref, fid, start_b) else { continue; }
+        let en? = byte_to_utf16(map.ref, fid, end_b) else { continue; }
+        continue while en.line != st.line or en.column <= st.column;
+        let len_u16 = en.column - st.column;
+        let d_line = st.line - prev_line;
+        let d_col = if d_line == 0usize { st.column - prev_col } else { st.column }
+        if not first {
+            out.push_str(",");
+        }
+        first = false;
+        std.fmt.format_into(out.ref, "{},{},{},{},{}", d_line, d_col, len_u16, ttype, tok_mod);
+        prev_line = st.line;
+        prev_col = st.column;
+    }
+    out.push_str("]}");
+    out
+}
+
+fn handle_code_action(
+    session: *Session,
+    engine: *DriverEngine,
+    json: *Json,
+    p: usize,
+    file: str,
+) -> !RpcErr String {
+    var req_start = 0usize;
+    var req_end = usize.MAX;
+    if json.field(p, "range") is rng? do {
+        if json.field(rng, "start") is st? do {
+            req_start = json.natural(st, "line").unwrap_or(0usize);
+        }
+        if json.field(rng, "end") is en? do {
+            req_end = json.natural(en, "line").unwrap_or(usize.MAX);
+        }
+    }
+    let req = SemanticRequest {
+        path: project_root(file),
+        cache_dir: session.cache_dir.as_str(),
+        sysroot: session.sysroot.as_str(),
+    }
+    let checked = engine.execute_semantic(.check_cmd, req)! {
+        _ => return String.from_str("[]"),
+    }
+    let file_uri = uri(file);
+    var out = String.from_str("[");
+    var first = true;
+    for i in 0usize..checked.diagnostics.len() {
+        let diag = checked.diagnostics.get_ref(i).unwrap();
+        for si in 0usize..diag.suggestions.len() {
+            let fix = diag.suggestions[si];
+            let sname = checked.sources.name(fix.span.file.*).unwrap_or("");
+            continue while sname != file;
+            let start_pos? = byte_to_utf16(checked.ref.sources, fix.span.file.*, fix.span.start.*.as(usize))
+                else { continue; }
+            let end_pos? =
+                byte_to_utf16(
+                    checked.ref.sources,
+                    fix.span.file.*,
+                    (fix.span.start.* + fix.span.len.*).as(usize),
+                )
+                else { continue; }
+            continue while end_pos.line < req_start or start_pos.line > req_end;
+            if not first {
+                out.push_str(",");
+            }
+            first = false;
+            out.push_str("{\"title\":");
+            json_quote(out.ref, fix.message.as_str());
+            out.push_str(",\"kind\":\"quickfix\",\"edit\":{\"changes\":{");
+            json_quote(out.ref, file_uri.as_str());
+            out.push_str(":[{\"range\":");
+            range(out.ref, start_pos, end_pos);
+            out.push_str(",\"newText\":");
+            json_quote(out.ref, fix.replacement.as_str());
+            out.push_str("}]}}}");
+        }
+    }
+    out.push_str("]");
+    out
+}
+
 fn route(
     session: *Session,
     engine: *DriverEngine,
@@ -330,9 +820,58 @@ fn route(
     params: ?usize,
     notification: bool,
 ) -> !RpcErr String {
-    let sync = method matches "textDocument/didOpen" or "textDocument/didChange" or "textDocument/didClose";
+    if method == "$/cancelRequest" {
+        if params is p? do {
+            if json.field(p, "id") is cid? do {
+                if json.number(cid) is num? do {
+                    session.cancelled_ids.push(String.from_str(num));
+                } else if json.string(cid) is s? do {
+                    session.cancelled_ids.push(String.from_str(s));
+                }
+            }
+        }
+        return String.new();
+    }
+    let sync =
+        method
+            matches "textDocument/didOpen"
+            or "textDocument/didChange"
+            or "textDocument/didSave"
+            or "textDocument/didClose";
     return String.new() while notification and not sync;
     return error RpcErr.InvalidRequest while sync and not notification;
+
+    if method
+        matches "textDocument/completion"
+        or "textDocument/signatureHelp"
+        or "textDocument/inlayHint"
+        or "textDocument/semanticTokens/full"
+        or "textDocument/codeAction"
+    {
+        let p = params.ok_or(RpcErr.InvalidParams)!;
+        let doc = json.field(p, "textDocument").ok_or(RpcErr.InvalidParams)!;
+        let file = path(json.text(doc, "uri").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
+        let current = engine.read_text(file.as_str())! {
+            _ => return error RpcErr.RequestFailed,
+        }
+        if method == "textDocument/semanticTokens/full" {
+            return handle_semantic_tokens(file.as_str(), current.as_str());
+        }
+        if method == "textDocument/inlayHint" {
+            return handle_inlay_hint(session, engine, json, p, file.as_str(), current.as_str());
+        }
+        if method == "textDocument/codeAction" {
+            return handle_code_action(session, engine, json, p, file.as_str());
+        }
+        let pos =
+            position(json, json.field(p, "position").ok_or(RpcErr.InvalidParams)!)
+                .ok_or(RpcErr.InvalidParams)!;
+        let off = offset(current.as_str(), pos).ok_or(RpcErr.InvalidParams)!;
+        if method == "textDocument/completion" {
+            return handle_completion(session, engine, file.as_str(), current.as_str(), off);
+        }
+        return handle_signature_help(session, engine, file.as_str(), current.as_str(), off);
+    }
 
     let cmd: DriverCommand = method match {
         "textDocument/definition" => .query_cmd(.def_q),
@@ -481,4 +1020,73 @@ test navigable_items_survive_an_unrelated_editor_diagnostic {
         let again = engine.execute(.check_cmd, root.as_str()).unwrap();
         std.panic.assert(again.exit_code == 1i32 and not again.diagnostics.is_empty());
     }
+}
+
+test lsp_completion_signature_inlay_semantic_tokens_code_action_didsave_cancel {
+    let caps = initialize();
+    std.panic.assert(caps.as_str().contains("completionProvider"));
+    std.panic.assert(caps.as_str().contains("signatureHelpProvider"));
+    std.panic.assert(caps.as_str().contains("inlayHintProvider"));
+    std.panic.assert(caps.as_str().contains("semanticTokensProvider"));
+    std.panic.assert(caps.as_str().contains("codeActionProvider"));
+
+    var session = Session {
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
+    }
+    var opts = requests.SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let file = "/tmp/w6-lsp-parity.fl";
+    let src = "pub fn compute(alpha: u32, beta: u32) -> u32 { alpha + beta }\npub fn main() -> u32 {\n    let res = compute(1u32, 2u32);\n    res\n}\n";
+    engine.set_overlay(file, src).unwrap();
+    let doc_uri = uri(file);
+
+    -- completion
+    var comp_json = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(comp_json.ref, doc_uri.as_str());
+    comp_json.push_str("},\"position\":{\"line\":2,\"character\":17}}");
+    let comp_p = Json.parse(comp_json.as_str()).unwrap();
+    let comp = route(session.ref, engine.ref, comp_p.ref, "textDocument/completion", 0usize, false).unwrap();
+    std.panic.assert(comp.as_str().contains("\"label\":\"compute\""));
+
+    -- signatureHelp (inside compute(1u32, |2u32))
+    var sig_json = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(sig_json.ref, doc_uri.as_str());
+    sig_json.push_str("},\"position\":{\"line\":2,\"character\":28}}");
+    let sig_p = Json.parse(sig_json.as_str()).unwrap();
+    let sig = route(session.ref, engine.ref, sig_p.ref, "textDocument/signatureHelp", 0usize, false).unwrap();
+    std.panic.assert(sig.as_str().contains("compute") and sig.as_str().contains("\"activeParameter\":1"));
+
+    -- inlayHint (infers `res: u32`)
+    var hint_json = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(hint_json.ref, doc_uri.as_str());
+    hint_json.push_str("},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":4,\"character\":0}}}");
+    let hint_p = Json.parse(hint_json.as_str()).unwrap();
+    let hints = route(session.ref, engine.ref, hint_p.ref, "textDocument/inlayHint", 0usize, false).unwrap();
+    std.panic.assert(hints.as_str().contains(": u32"));
+
+    -- semanticTokens/full
+    var tok_json = String.from_str("{\"textDocument\":{\"uri\":");
+    json_quote(tok_json.ref, doc_uri.as_str());
+    tok_json.push_str("}}");
+    let tok_p = Json.parse(tok_json.as_str()).unwrap();
+    let toks = route(session.ref, engine.ref, tok_p.ref, "textDocument/semanticTokens/full", 0usize, false).unwrap();
+    std.panic.assert(toks.as_str().starts_with("{\"data\":[") and toks.len() > 20usize);
+
+    -- codeAction
+    let ca = route(session.ref, engine.ref, hint_p.ref, "textDocument/codeAction", 0usize, false).unwrap();
+    std.panic.assert(ca.as_str().starts_with("["));
+
+    -- didSave
+    let save_out = route(session.ref, engine.ref, tok_p.ref, "textDocument/didSave", 0usize, true).unwrap();
+    std.panic.assert(save_out.as_str().contains("publishDiagnostics"));
+
+    -- $/cancelRequest
+    let cancel_p = Json.parse("{\"id\":42}").unwrap();
+    let cancel_out = route(session.ref, engine.ref, cancel_p.ref, "$/cancelRequest", 0usize, true).unwrap();
+    std.panic.assert(cancel_out.is_empty());
+    std.panic.assert_eq(session.cancelled_ids.len(), 1usize);
+    std.panic.assert_eq(session.cancelled_ids[0usize].as_str(), "42");
 }

@@ -17,8 +17,9 @@ fn initialize(json: *Json, params: ?usize, protocol: str) -> String {
         return String
             .from_str(
                 "{\"name\":\"luna\",\"version\":\"0.1.0\",\"capabilities\":{\"check\":true,"
-                "\"outline\":true,\"query\":true,\"inspect\":true,\"eval\":true,\"format\":true,"
-                "\"explain\":true,\"overlays\":true}}",
+                "\"build\":true,\"test\":true,\"dump\":true,\"metadata\":true,\"outline\":true,"
+                "\"query\":true,\"inspect\":true,\"eval\":true,\"format\":true,\"explain\":true,"
+                "\"stats\":true,\"cacheClear\":true,\"notifyChanged\":true,\"overlays\":true}}",
             );
     }
     var version = "2024-11-05";
@@ -115,6 +116,24 @@ fn tools() -> String {
         "Preview a rename without writing changes.",
         ",\"new_name\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"}",
     );
+    tool(
+        out.ref,
+        "flurry_test",
+        "Run or list Flurry tests in a file or package.",
+        ",\"filter\":{\"type\":\"string\"},\"list\":{\"type\":\"boolean\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0}",
+    );
+    tool(
+        out.ref,
+        "flurry_dump",
+        "Dump a compiler IR stage (ast, hir, iir, flow-ir, mach-ir, flprod, wasm, llvm, asm).",
+        ",\"stage\":{\"type\":\"string\"},\"emit\":{\"type\":\"string\"},\"entry\":{\"type\":\"string\"}",
+    );
+    tool(
+        out.ref,
+        "flurry_metadata",
+        "Describe the resolved package graph and manifest metadata.",
+        "",
+    );
     out.push_str("]}");
     out
 }
@@ -130,6 +149,21 @@ fn kind(name: str) -> !RpcErr QueryKind {
     }
 }
 
+fn dump_stage_for_rpc(name: str) -> !RpcErr requests.DumpStage {
+    name match {
+        "ast" => .ast,
+        "hir" => .hir,
+        "iir" => .iir,
+        "flow-ir" => .flow_ir,
+        "mach-ir" => .mach_ir,
+        "flprod" => .flprod,
+        "wasm" => .wasm,
+        "llvm" => .llvm,
+        "asm" => .asm,
+        _ => error RpcErr.InvalidParams,
+    }
+}
+
 fn command(tool: str, json: *Json, args: usize) -> !RpcErr DriverCommand {
     let name = tool.strip_prefix("flurry_").unwrap_or(tool);
     if name.strip_prefix("query_") is q? do {
@@ -137,6 +171,13 @@ fn command(tool: str, json: *Json, args: usize) -> !RpcErr DriverCommand {
     }
     name match {
         "check" => .check_cmd,
+        "build" => .build_cmd(.native_object),
+        "test" => .test_cmd,
+        "dump" => {
+            let st = json.text(args, "stage").unwrap_or(json.text(args, "emit").unwrap_or("ast"));
+            .dump_cmd(dump_stage_for_rpc(st)!)
+        },
+        "metadata" => .pkg_op_cmd(.metadata_view),
         "query" => .query_cmd(kind(json.text(args, "kind").unwrap_or("symbol"))!),
         "outline" => .outline_cmd,
         "expand" => .expand_cmd,
@@ -212,6 +253,9 @@ fn invoke(
             "pkg",
             "new_name",
             "stage",
+            "emit",
+            "filter",
+            "output",
             "kind",
         ];
     for i in 0usize..keys.len() {
@@ -220,7 +264,7 @@ fn invoke(
             and json.text(args, key).is_none();
     }
 
-    let nums = ["max_diagnostics", "offset", "line", "col", "fuel", "max_results", "max_items"];
+    let nums = ["max_diagnostics", "offset", "line", "col", "fuel", "max_results", "max_items", "timeout_ms"];
     for i in 0usize..nums.len() {
         let key = nums[i].*;
         return error RpcErr.InvalidParams while json.field(args, key).is_some()
@@ -302,6 +346,20 @@ fn invoke(
             return error RpcErr.InvalidParams while selected.is_empty();
         },
 
+        .test_cmd => {
+            req.filter = json.text(args, "filter").unwrap_or("");
+            req.list_tests = json.boolean(args, "list") == true;
+            req.timeout_ms = json.natural(args, "timeout_ms").unwrap_or(0usize).as(u64);
+        },
+
+        .build_cmd(_) => {
+            req.output = json.text(args, "output").unwrap_or("");
+        },
+
+        .dump_cmd(_) => {
+            return error RpcErr.InvalidParams while selected.is_empty();
+        },
+
         _ => {},
     }
     let started = std.time.Instant.now();
@@ -330,7 +388,13 @@ fn invoke(
     }
 
     let structured =
-        cmd matches .query_cmd(_) or .outline_cmd or .explain_cmd or .rename_cmd or .expand_cmd;
+        cmd
+            matches .query_cmd(_)
+            or .outline_cmd
+            or .explain_cmd
+            or .rename_cmd
+            or .expand_cmd
+            or .pkg_op_cmd(.metadata_view);
     report(result.ref, structured, json.natural(args, "max_diagnostics").unwrap_or(usize.MAX))
 }
 
@@ -388,6 +452,46 @@ fn route(
 ) -> !RpcErr String {
     return String.from_str("{}") while method == "ping";
     if session.protocol.as_str() == "rpc" {
+        if method == "stats" {
+            let st = engine.check_stats();
+            return std
+                .fmt
+                .format(
+                    "{{\"ok\":true,\"checks\":{},\"check_hits\":{},\"index_hits\":{},\"invalidations\":{},"
+                    "\"mounts\":{},\"overlays\":{},\"open_documents\":{}}}",
+                    st.checks,
+                    st.hits,
+                    st.index_hits,
+                    st.invalidations,
+                    st.mounts,
+                    engine.overlay_count(),
+                    session.documents.len(),
+                );
+        }
+        if method == "cache/clear" {
+            engine.clear_cache();
+            return String.from_str("{\"ok\":true,\"cleared\":true}");
+        }
+        if method == "workspace/notifyChanged" {
+            var count = 0usize;
+            if params is p? do {
+                if json.field(p, "paths") is list? do {
+                    var item = json.first(list);
+                    while item is i? do {
+                        item = json.next(list, i);
+                        if json.string(i) is changed_path? do {
+                            let _ = engine.clear_overlay(changed_path);
+                            count += 1usize;
+                        }
+                    }
+                } else if json.text(p, "path") is single_path? do {
+                    let _ = engine.clear_overlay(single_path);
+                    count = 1usize;
+                }
+            }
+            engine.clear_cache();
+            return std.fmt.format("{{\"ok\":true,\"notified\":{}}}", count);
+        }
         let name = method.strip_prefix("compiler/").unwrap_or(method);
         let p = params.unwrap_or(0usize);
         let cmd = command(name, json, p)!;
@@ -407,4 +511,48 @@ fn route(
         e => return error e,
     }
     wrap(value.as_str())
+}
+
+test mcp_and_rpc_parity_tools_and_methods {
+    let list = tools();
+    std.panic.assert(list.as_str().contains("\"name\":\"flurry_test\""));
+    std.panic.assert(list.as_str().contains("\"name\":\"flurry_dump\""));
+    std.panic.assert(list.as_str().contains("\"name\":\"flurry_metadata\""));
+
+    var opts = requests.SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    var rpc_session = Session {
+        protocol: String.from_str("rpc"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
+    }
+    var mcp_session = Session {
+        protocol: String.from_str("mcp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
+    }
+
+    let st_p = Json.parse("{}").unwrap();
+    let st = route(rpc_session.ref, engine.ref, st_p.ref, "stats", 0usize).unwrap();
+    std.panic.assert(st.as_str().contains("\"ok\":true") and st.as_str().contains("\"check_hits\":"));
+
+    let clr = route(rpc_session.ref, engine.ref, st_p.ref, "cache/clear", 0usize).unwrap();
+    std.panic.assert(clr.as_str().contains("\"cleared\":true"));
+
+    let notify_p = Json.parse("{\"paths\":[\"/tmp/a.fl\",\"/tmp/b.fl\"]}").unwrap();
+    let notified = route(rpc_session.ref, engine.ref, notify_p.ref, "workspace/notifyChanged", 0usize).unwrap();
+    std.panic.assert(notified.as_str().contains("\"notified\":2"));
+
+    let meta_p = Json.parse("{\"name\":\"flurry_metadata\",\"arguments\":{\"path\":\"compiler-neo/driver/fixtures/wave6_query\"}}").unwrap();
+    let meta = route(mcp_session.ref, engine.ref, meta_p.ref, "tools/call", 0usize).unwrap();
+    std.panic.assert(meta.as_str().contains("\"isError\":false"));
+
+    let dump_p = Json.parse("{\"path\":\"compiler-neo/driver/fixtures/wave6_query/src/api.fl\",\"stage\":\"ast\"}").unwrap();
+    let dumped = route(rpc_session.ref, engine.ref, dump_p.ref, "compiler/dump", 0usize).unwrap();
+    std.panic.assert(dumped.as_str().contains("\"ok\":true"));
+
+    let test_p = Json.parse("{\"path\":\"compiler-neo/driver/fixtures/wave5/tests.fl\",\"list\":true}").unwrap();
+    let listed = route(rpc_session.ref, engine.ref, test_p.ref, "compiler/test", 0usize).unwrap();
+    std.panic.assert(listed.as_str().contains("\"ok\":true") and listed.as_str().contains("succeeds"));
 }

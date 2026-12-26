@@ -49,12 +49,13 @@ fn read(stream: *BufReader<Stdin>, lsp: bool) -> !IoErr Input {
     var size: ?usize = null;
     var invalid = false;
 
+    var framing = lsp;
     while true {
-        let packet = line(stream, if lsp { remaining } else { MAX_BODY })!;
+        let packet = line(stream, if framing { remaining } else { MAX_BODY })!;
         let header = packet match {
             .truncated => return .truncated,
             .eof => {
-                return .truncated while lsp and remaining != MAX_HEADERS;
+                return .truncated while framing and remaining != MAX_HEADERS;
 
                 return .eof;
             },
@@ -63,14 +64,20 @@ fn read(stream: *BufReader<Stdin>, lsp: bool) -> !IoErr Input {
         }
 
         let s = header.as_str();
-        if not lsp {
+        if not framing {
             continue while s.trim().is_empty();
-
-            return .message(header);
+            if s.len() >= 15usize {
+                if s.split_once(":") is (k, _)? do {
+                    if k.eq_ignore_ascii_case("Content-Length") {
+                        framing = true;
+                    }
+                }
+            }
+            return .message(header) while not framing;
         }
         return .truncated while s.len() >= remaining;
         remaining -= s.len() + 1usize;
-        invalid = invalid or not s.ends_with("\r");
+        invalid = invalid or (lsp and not s.ends_with("\r"));
         break while s.trim().is_empty();
 
         let (key, value)? = s.split_once(":") else {

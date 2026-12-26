@@ -29,6 +29,10 @@ fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
             filtered += 1usize;
             continue;
         }
+        if request.list_tests {
+            std.fmt.format_into(log, "{}\n", name);
+            continue;
+        }
 
         let objects = build.objects<fc>(id)!;
         let work = Scratch.create(base.as_str())!;
@@ -41,15 +45,13 @@ fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
                     build.options.thin_lto.*,
                     work.path.as_str(),
                     log,
+                    .jobs = build.options.jobs.*,
+                    .cache_dir = build.cache.*,
                 )!;
-        var command = Command.new(path.as_str());
         let then = Instant.now();
-        let report = command.output()! {
-            _ => return error DriverErr.IoFailed,
-        }
-
+        let report = linker.run_test_binary(path.as_str(), request.timeout_ms)!;
         let micros = then.elapsed().as_micros().as(u64);
-        let ok = report.status.success();
+        let ok = report.ok;
         std
             .fmt
             .format_into(log, "test {} ... {} ({} us)\n", name, if ok { "ok" } else { "FAILED" }, micros);
@@ -58,16 +60,19 @@ fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
         } else {
             failed += 1usize;
 
-            if report.status.signal() is signal? do {
+            if report.timed_out {
+                std.fmt.format_into(log, "  timed out after {} ms\n", request.timeout_ms);
+            } else if report.signal is signal? do {
                 std.fmt.format_into(log, "  terminated by signal {}\n", signal);
             } else {
-                std.fmt.format_into(log, "  exit code {}\n", linker.exit_code(report.status));
+                std.fmt.format_into(log, "  exit code {}\n", report.code);
             }
 
-            log.push_str(String.from_utf8_lossy(report.stdout_bytes()).as_str());
-            log.push_str(String.from_utf8_lossy(report.stderr_bytes()).as_str());
+            log.push_str(report.stdout.as_str());
+            log.push_str(report.stderr.as_str());
         }
     }
+    return 0i32 while request.list_tests;
 
     std
         .fmt

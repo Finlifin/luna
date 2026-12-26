@@ -309,9 +309,56 @@ test native_aarch64_cpuinfo_intersects_all_cores {
     std.panic.assert_eq(linux_aarch64_cpu_profile(""), TargetCpuProfile.armv8_a);
 }
 
+fn apply_feature_bit(base: bool, bit: u32, enable: u32, disable: u32) -> bool {
+    let on = builtin.math.bit_and(enable, bit) != 0u32;
+    let off = builtin.math.bit_and(disable, bit) != 0u32;
+    when {
+        off => false,
+        on => true,
+        else => base,
+    }
+}
+
+pub fn feature_bit_for_name(name: str) -> ?u32 {
+    name match {
+        "sse2" => 1u32,
+        "ssse3" => 2u32,
+        "sse4_1" or "sse4.1" => 4u32,
+        "sse4_2" or "sse4.2" => 8u32,
+        "popcnt" => 16u32,
+        "pclmul" or "pclmulqdq" => 32u32,
+        "avx" => 64u32,
+        "avx2" => 128u32,
+        "bmi1" => 256u32,
+        "bmi2" => 512u32,
+        "lzcnt" => 1024u32,
+        "fma" => 2048u32,
+        "avx512f" => 4096u32,
+        _ => null,
+    }
+}
+
 fn target_feature_mask(opts: SessionOptions) -> ?X86IsaMask {
     return null while opts.target.arch != .x86_64 or opts.backend == .wasm;
-    x86_features_for(opts.target_cpu)
+    var isa = x86_features_for(opts.target_cpu);
+    let en = opts.feature_enable_mask;
+    let dis = opts.feature_disable_mask;
+    if en != 0u32 or dis != 0u32 {
+        isa.sse2 = apply_feature_bit(isa.sse2, 1u32, en, dis);
+        isa.ssse3 = apply_feature_bit(isa.ssse3, 2u32, en, dis);
+        isa.sse41 = apply_feature_bit(isa.sse41, 4u32, en, dis);
+        isa.sse42 = apply_feature_bit(isa.sse42, 8u32, en, dis);
+        isa.popcnt = apply_feature_bit(isa.popcnt, 16u32, en, dis);
+        isa.pclmul = apply_feature_bit(isa.pclmul, 32u32, en, dis);
+        isa.avx = apply_feature_bit(isa.avx, 64u32, en, dis);
+        isa.avx2 = apply_feature_bit(isa.avx2, 128u32, en, dis);
+        isa.bmi1 = apply_feature_bit(isa.bmi1, 256u32, en, dis);
+        isa.bmi2 = apply_feature_bit(isa.bmi2, 512u32, en, dis);
+        isa.lzcnt = apply_feature_bit(isa.lzcnt, 1024u32, en, dis);
+        isa.fma = apply_feature_bit(isa.fma, 2048u32, en, dis);
+        isa.avx512f = apply_feature_bit(isa.avx512f, 4096u32, en, dis);
+    }
+    isa
 }
 
 fn target_feature_names(mask: ?X86IsaMask) -> Vec<str> {

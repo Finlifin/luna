@@ -9,6 +9,7 @@ enum RpcErr {
     NotInitialized,
     RequestFailed,
     ContentModified,
+    RequestCancelled,
 }
 
 derive Clone, Copy, Eq, Debug for RpcErr;

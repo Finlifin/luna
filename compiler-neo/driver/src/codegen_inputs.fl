@@ -94,6 +94,20 @@ impl Reachable {
     }
 }
 
+fn remap_debug_path(path: str, prefixes: ?Slice<str>) -> String {
+    if prefixes is rules? do {
+        for i in 0usize..rules.len() {
+            let rule = rules[i].*;
+            let (from, to)? = rule.split_once("=") else { continue; }
+            continue while from.is_empty();
+            if path.strip_prefix(from) is rest? do {
+                return std.fmt.format("{}{}", to, rest);
+            }
+        }
+    }
+    String.from_str(path)
+}
+
 fn snapshot(
     fc: *Fcu,
     units: Slice<luna_iir.IirUnit>,
@@ -103,6 +117,7 @@ fn snapshot(
     .full_debug: bool = false,
     .compute_digest: bool = true,
     .skip_option_target_check: bool = false,
+    .remap_prefixes: ?Slice<str> = null,
 ) -> &fc !DriverErr CodegenInfo {
     let total_decls = fc.decls.first_local().as(usize) + fc.decls.len();
     var decls = Vec<CodegenDecl>.with_capacity(if compute_digest { total_decls } else { units.len() });
@@ -224,7 +239,9 @@ fn snapshot(
             row.owner_pkg = src.pkg;
 
             if sources is map? do {
-                let path = map.name(src.file).ok_or(DriverErr.CompilationFailed)!;
+                let raw_path = map.name(src.file).ok_or(DriverErr.CompilationFailed)!;
+                let remapped = remap_debug_path(raw_path, remap_prefixes);
+                let path = remapped.as_str();
                 row.source_path = fc.strings.intern(path)! {
                     _ => return error DriverErr.CompilationFailed,
                 }

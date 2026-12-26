@@ -1774,16 +1774,17 @@ fn process(
                         inc_cached_hit = true;
                     },
                     .miss => {
-                        -- Always populate the global readonly prebuilt sysroot cache once
-                        -- per compiler binary + sysroot digest (even when the project also
-                        -- has workspace/external dependencies) so every subsequent cold
-                        -- build with a fresh `--cache-dir` mounts sysroot with ~0 ms publish.
+                        -- Populate the global readonly prebuilt sysroot cache once per
+                        -- compiler binary + sysroot digest ONLY when `--cache-dir` was not
+                        -- explicitly specified; explicit `--cache-dir` keeps all writes
+                        -- strictly isolated inside that directory.
                         let sys_tier = UpstreamTier {
                             upstream_count: project.sysroot_count,
                             key: project.sysroot_key,
                         }
                         let publish_to_sys =
-                            not sys_dir.is_empty()
+                            req.cache_dir.is_empty()
+                                and not sys_dir.is_empty()
                                 and project.sysroot_count > 0usize
                                 and sys_dir.as_str() != udir.as_str()
                                 and not has_upstream_pair(sys_dir.as_str(), project.sysroot_key);

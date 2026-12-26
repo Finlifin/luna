@@ -1,4 +1,4 @@
--- Formatting remains read-only. The driver owns the source snapshot and diff.
+-- Formatting writes in-place by default. --check, -l, and --emit stdout stay read-only.
 use arguments.Arguments;
 use cli.Tree;
 use common.Request;
@@ -6,12 +6,12 @@ use std.mem.AllocErr;
 use std.prelude.*;
 
 fn commands(tree: *Tree) -> !AllocErr void {
-    let fmt = tree.command("fmt", "Format files without writing to disk", .run_driver(.format_cmd))!;
+    let fmt = tree.command("fmt", "Format Flurry source files", .run_driver(.format_cmd))!;
     tree.shared(fmt)!;
-    tree.positional(fmt, "path", "FILE|DIR", "Source file or directory", .required = true)!;
-    tree.option(fmt, "emit", "MODE", "Emit stdout or check formatting")!;
-    tree.flag(fmt, "check", "Report formatting differences")!;
-    tree.flag(fmt, "files-with-diff", "Only list changed files", .short = 'l')
+    tree.positional(fmt, "path", "FILE|DIR", "Source files or directories", .required = true, .many = true)!;
+    tree.option(fmt, "emit", "MODE", "Emit write, stdout or check")!;
+    tree.flag(fmt, "check", "Report formatting differences without writing")!;
+    tree.flag(fmt, "files-with-diff", "Only list changed files without writing", .short = 'l')
 }
 
 fn parse(args: *Arguments, request: Request) -> &request ?Request {
@@ -19,12 +19,13 @@ fn parse(args: *Arguments, request: Request) -> &request ?Request {
     let check = args.has("check");
     let list = args.has("files-with-diff");
     let mode = args.text("emit");
-    return null while mode == "stdout" and (check or list);
-    return null while not (mode matches "" or "stdout" or "check");
+    return null while (mode matches "stdout" or "write") and (check or list);
+    return null while not (mode matches "" or "write" or "stdout" or "check");
     plan.mode = when {
         list => .list,
         check or mode == "check" => .check,
-        else => .stdout,
+        mode == "stdout" => .stdout,
+        else => .write,
     }
     plan
 }

@@ -253,8 +253,14 @@ fn insert_sorted_hir(
         return while ranges[pos].*.len() == range.len();
         pos += 1usize;
     }
-    let _ = files.insert(pos, hir);
-    let _ = ranges.insert(pos, range);
+    files.push(hir);
+    ranges.push(range);
+    var k = files.len() - 1usize;
+    while k > pos {
+        let _ = files.swap(k - 1usize, k);
+        let _ = ranges.swap(k - 1usize, k);
+        k -= 1usize;
+    }
 }
 
 fn read_upstream_text(

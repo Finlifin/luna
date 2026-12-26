@@ -4,9 +4,11 @@
     compiler driver to select crt objects, unwind support and libc.
 -}
 use requests.{DriverErr, SemanticRequest}
+use std.io.Reader;
 use std.path.{Path, join_paths}
 use std.prelude.*;
-use std.process.{Command, ExitStatus}
+use std.process.{Command, ExitStatus, Stdio}
+use std.time.{Duration, Instant}
 
 struct Scratch {
     path: String,
@@ -86,6 +88,8 @@ fn link(
     thin: bool,
     folder: str,
     log: *String,
+    .jobs: u16 = 0u16,
+    .cache_dir: str = "",
 ) -> !DriverErr String {
     let program = driver_name(req, target, thin)! {
         _ => {
@@ -101,6 +105,16 @@ fn link(
 
     if thin {
         let _ = command.arg("-flto=thin").arg("-fuse-ld=lld");
+        let workers = requests.effective_workers(jobs)!;
+        let jobs_flag = std.fmt.format("-Wl,--thinlto-jobs={}", workers);
+        let _ = command.arg(jobs_flag.as_str());
+        if not cache_dir.is_empty() {
+            let lto_cache = join_paths(cache_dir, "thinlto");
+            if std.fs.create_dir_all(lto_cache.as_str()) is _! do {
+                let cache_flag = std.fmt.format("-Wl,--thinlto-cache-dir={}", lto_cache.as_str());
+                let _ = command.arg(cache_flag.as_str());
+            }
+        }
     }
 
     for i in 0usize..objects.len() {
@@ -154,10 +168,13 @@ fn publish(
     thin: bool,
     output: str,
     log: *String,
+    .jobs: u16 = 0u16,
+    .cache_dir: str = "",
 ) -> !DriverErr void {
     let parent = Path.new(output).parent().unwrap_or(Path.new("."));
     let scratch = Scratch.create(if parent.is_empty() { "." } else { parent.as_str() })!;
-    let path = link(req, objects, target, thin, scratch.path.as_str(), log)!;
+    let path =
+        link(req, objects, target, thin, scratch.path.as_str(), log, .jobs = jobs, .cache_dir = cache_dir)!;
     std.fs.rename(path.as_str(), output)! {
         _ => return error DriverErr.IoFailed,
     }
@@ -169,10 +186,13 @@ fn execute(
     target: luna_base.TargetSpec,
     thin: bool,
     log: *String,
+    .jobs: u16 = 0u16,
+    .cache_dir: str = "",
 ) -> !DriverErr i32 {
     let base = std.env.temp_dir();
     let scratch = Scratch.create(base.as_str())!;
-    let path = link(req, objects, target, thin, scratch.path.as_str(), log)!;
+    let path =
+        link(req, objects, target, thin, scratch.path.as_str(), log, .jobs = jobs, .cache_dir = cache_dir)!;
     var command = Command.new(path.as_str());
     if req.run_args is args? do {
         let _ = command.args(args);
@@ -181,4 +201,89 @@ fn execute(
         _ => return error DriverErr.IoFailed,
     }
     exit_code(status)
+}
+
+struct TestExecResult {
+    ok: bool,
+    timed_out: bool,
+    signal: ?i32,
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn drain_pipe(pipe: *R) -> String where R :- Reader {
+    var out = Vec<u8>.new();
+    while true {
+        let n = pipe.read_into(out.ref, 4096usize)! {
+            _ => break,
+        }
+        break while n == 0usize;
+    }
+    String.from_utf8_lossy(out.as_slice())
+}
+
+fn run_test_binary(path: str, timeout_ms: u64) -> !DriverErr TestExecResult {
+    var command = Command.new(path);
+    if timeout_ms == 0u64 {
+        let report = command.output()! {
+            _ => return error DriverErr.IoFailed,
+        }
+        return TestExecResult {
+            ok: report.status.success(),
+            timed_out: false,
+            signal: report.status.signal(),
+            code: exit_code(report.status),
+            stdout: String.from_utf8_lossy(report.stdout_bytes()),
+            stderr: String.from_utf8_lossy(report.stderr_bytes()),
+        };
+    }
+
+    let _ = command.stdout(Stdio.piped()).stderr(Stdio.piped());
+    var child = command.spawn()! {
+        _ => return error DriverErr.IoFailed,
+    }
+    let started = Instant.now();
+    var timed_out = false;
+    var final_status: ?ExitStatus = null;
+    while true {
+        let waited = child.try_wait()! {
+            _ => return error DriverErr.IoFailed,
+        }
+        if waited is st? do {
+            final_status = st;
+            break;
+        }
+        if started.elapsed().as_millis().as(u64) >= timeout_ms {
+            timed_out = true;
+            let _ = child.kill();
+            let st = child.wait()! {
+                _ => break,
+            }
+            final_status = st;
+            break;
+        }
+        std.sync.thread.sleep(Duration.from_millis(5u64));
+    }
+    var stdout = String.new();
+    var stderr = String.new();
+    if child.take_stdout() is out_pipe? do {
+        stdout = drain_pipe(out_pipe.ref);
+    }
+    if child.take_stderr() is err_pipe? do {
+        stderr = drain_pipe(err_pipe.ref);
+    }
+    let (ok, sig, code) = if final_status is st? do {
+        (not timed_out and st.success(), st.signal(), exit_code(st))
+    } else {
+        (false, null, 124i32)
+    }
+    TestExecResult {
+        ok: ok,
+        timed_out: timed_out,
+        signal: sig,
+        code: code,
+        stdout: stdout,
+        stderr: stderr,
+    }
 }

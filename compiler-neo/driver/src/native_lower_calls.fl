@@ -101,8 +101,132 @@ const OSDC_POOL_OWNER_OFF: i32 = 16i32;
 const OSDC_CANCEL_MASK: u32 = 2u32;
 const OSDC_KEEP_NON_CANCEL: u32 = u32.MAX - OSDC_CANCEL_MASK;
 
-pure fn effect_op_key(operation_raw: u32, op_args: u32) -> u64 =
-    (operation_raw'bitvec ++ op_args'bitvec).as(u64);
+fn hash_canonical_decl(fc: *luna_fcu.Fcu, decl: DeclId, h: *luna_base.FastHasher128) {
+    if fc.metadata(decl) is meta! do {
+        h.write_u8(1u8);
+        h.write_u32(meta.module);
+        let name = fc.strings.get(meta.name).unwrap_or("");
+        h.write_u64(name.byte_length());
+        h.write_str(name);
+    } else {
+        h.write_u8(0u8);
+        h.write_u32(decl.raw_u32());
+    }
+}
+
+fn hash_canonical_term(fc: *luna_fcu.Fcu, term: TermId, h: *luna_base.FastHasher128, depth: u32) {
+    return while depth > 16u32;
+    if term.is_preinterned() {
+        h.write_u8(1u8);
+        h.write_u32(term.raw_u32());
+        return;
+    }
+    let pool = fc.pool;
+    return while not pool.contains(term);
+    let tag = pool.tag_of(term);
+    h.write_u8(2u8);
+    h.write_str(tag'tag_name);
+    let data = pool.data_of(term);
+    tag match {
+        .nominal_nullary => {
+            if DeclId.new(data) is d? do {
+                hash_canonical_decl(fc, d, h);
+            } else {
+                h.write_u32(data);
+            }
+        },
+        .nominal or .normal_form_type => {
+            let n = pool.extra_slice(term).len_usize();
+            h.write_u64(n.as(u64));
+            if pool.extra_word(term, 0usize) is decl_raw? do {
+                if DeclId.new(decl_raw) is d? do {
+                    hash_canonical_decl(fc, d, h);
+                } else {
+                    h.write_u32(decl_raw);
+                }
+            }
+            if pool.extra_word(term, 1usize) is count_raw? do {
+                h.write_u32(count_raw);
+            }
+            for i in 2usize..n {
+                if pool.extra_word(term, i) is w? do {
+                    if TermId.from_raw(w) is child? do {
+                        hash_canonical_term(fc, child, h, depth + 1u32);
+                    } else {
+                        h.write_u32(w);
+                    }
+                }
+            }
+        },
+        .val_str or .val_symbol => {
+            let s = if SymId.new(data) is sym? do { fc.strings.get(sym).unwrap_or("") } else { "" }
+            h.write_u64(s.byte_length());
+            h.write_str(s);
+        },
+        .val_int or .val_bool or .val_char or .val_f16 or .val_bf16 or .val_f32 => h.write_u32(data),
+        .pointer or .optional or .lift_op => {
+            if TermId.from_raw(data) is inner? do {
+                hash_canonical_term(fc, inner, h, depth + 1u32);
+            } else {
+                h.write_u32(data);
+            }
+        },
+        .function
+        or .error_qualified
+        or .effect_qualified
+        or .error_row
+        or .effect_row
+        or .record
+        or .val_record
+        or .val_nominal
+        or .val_list_concat
+        or .type_core
+        or .refinement => {
+            let n = pool.extra_slice(term).len_usize();
+            h.write_u64(n.as(u64));
+            for i in 0usize..n {
+                if pool.extra_word(term, i) is w? do {
+                    if TermId.from_raw(w) is child? do {
+                        hash_canonical_term(fc, child, h, depth + 1u32);
+                    } else {
+                        h.write_u32(w);
+                    }
+                }
+            }
+        },
+        _ => {
+            h.write_u32(data);
+            let n = pool.extra_slice(term).len_usize();
+            h.write_u64(n.as(u64));
+            for i in 0usize..n {
+                if pool.extra_word(term, i) is w? do {
+                    h.write_u32(w);
+                }
+            }
+        },
+    }
+}
+
+fn effect_op_key(fc: *luna_fcu.Fcu, operation: DeclId, op_args: u32) -> u64 {
+    var h = luna_base.FastHasher128.new();
+    h.write_str("luna.effect.op-key.v1");
+    hash_canonical_decl(fc, operation, h.ref);
+    if op_args == 0u32 {
+        h.write_u8(0u8);
+    } else if TermId.from_raw(op_args) is t? do {
+        h.write_u8(1u8);
+        hash_canonical_term(fc, t, h.ref, 0u32);
+    } else {
+        h.write_u8(2u8);
+        h.write_u32(op_args);
+    }
+    let bytes = h.finish_128().bytes;
+    var acc = 0u64;
+    for i in 0usize..8usize {
+        acc = builtin.math.bit_or(acc, bytes[i].*.as(u64).wrapping_shl((i * 8usize).as(u32)));
+    }
+    if acc == 0u64 { 1u64 } else { acc }
+}
 
 fn type_may_contain_continuation(pool: *SemanticPool, term: TermId) -> bool {
     let eff = unwrap_effect_term(pool, term);
@@ -2256,7 +2380,7 @@ impl:calls FlowLowerer {
             }
         }
         let view = IirInstView<.unit = u> { id: root }
-        let key = effect_op_key(arm.slot.operation.raw_u32(), arm.slot.operation_arguments);
+        let key = effect_op_key(self.fc.*, arm.slot.operation, arm.slot.operation_arguments);
         view match {
             .call_direct(c) => {
                 let symbol = self.lookup_inst_callee_symbol(root, c.target);
@@ -2271,7 +2395,7 @@ impl:calls FlowLowerer {
             },
             .effect_request(er) => {
                 return null while er.abi != .direct
-                    or effect_op_key(er.operation.raw_u32(), er.operation_arguments) != key;
+                    or effect_op_key(self.fc.*, er.operation, er.operation_arguments) != key;
             },
             _ => return null,
         }
@@ -2365,7 +2489,7 @@ impl:calls FlowLowerer {
                             context_free: true,
                             word_argument: arm.word_argument,
                             ctx: zero,
-                            key: effect_op_key(arm.slot.operation.raw_u32(), arm.slot.operation_arguments),
+                            key: effect_op_key(self.fc.*, arm.slot.operation, arm.slot.operation_arguments),
                             arm: arm.symbol,
                             entry: zero,
                             frame: frame,
@@ -2488,7 +2612,7 @@ impl:calls FlowLowerer {
             }
 
             let binding = self.alloc_root_stack_slot(OSDC_EV_BYTES, span);
-            let op_k = effect_op_key(slot.operation.raw_u32(), slot.operation_arguments);
+            let op_k = effect_op_key(self.fc.*, slot.operation, slot.operation_arguments);
             let op_k_v = self.emit_const_int(rid, self.ty_u64.*, op_k, span);
             self
                 .emit_mem_store(
@@ -2764,7 +2888,7 @@ impl:calls FlowLowerer {
         let is_cap = er.abi == .capturing or er.abi == .async_request;
         self.mark_uses_effect_rt(is_cap);
         let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
-        let op_k = effect_op_key(er.operation.raw_u32(), er.operation_arguments);
+        let op_k = effect_op_key(self.fc.*, er.operation, er.operation_arguments);
         let lexical = self.local_binding(ctx, op_k);
         let args_ptr = if er.abi == .direct and lexical.is_some() and lexical.unwrap().word_argument {
             return error DriverErr.CompilationFailed while er.arguments.len() != 1usize;

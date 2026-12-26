@@ -985,7 +985,7 @@ where
                 and effective_hint != .never
                 and effective_hint != .cold
         {
-            if native_lower.direct_operation(u) is key? do {
+            if native_lower.direct_operation(fc, u) is key? do {
                 effect_synth
                     .candidates
                     .push(
@@ -1862,19 +1862,18 @@ fn build_incremental_unit_sym_table(
         let raw_sym = u.symbol.*;
         let keep_raw = u.link_attrs.no_mangle.* or u.link_attrs.export_c.*;
         let sym = if not keep_raw and (used_syms.contains(raw_sym) or reserved.ref.contains(raw_sym)) {
-            let mangled = do {
-                let base_str = fc.strings.get(raw_sym).unwrap_or("fn");
-                let h0 = native_lower.hash_phys_key(pk).as(u64);
-                let h1 =
-                    builtin
-                        .math
-                        .bit_xor(
-                            inc_digest128_lo64(pk.erased_abi_args),
-                            inc_digest128_lo64(pk.dispatch_hash),
-                        );
-                std.fmt.format("{}__fl{}_{}_{}", base_str, pk.decl.raw_u32(), h0, h1)
+            let base_str = String.from_str(fc.strings.get(raw_sym).unwrap_or("fn"));
+            var ord = 0u32;
+            var chosen = raw_sym;
+            while true {
+                let mangled = std.fmt.format("{}__fl_{}", base_str.as_str(), ord);
+                ord += 1u32;
+                let cand = intern_str(fc, mangled.as_str())!;
+                continue while used_syms.contains(cand) or reserved.ref.contains(cand);
+                chosen = cand;
+                break;
             }
-            intern_str(fc, mangled.as_str())!
+            chosen
         } else {
             raw_sym
         }

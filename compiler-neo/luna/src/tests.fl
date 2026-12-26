@@ -105,7 +105,12 @@ test read_only_file_options {
     std.panic.assert(common.request(list.ref).unwrap().mode == .list);
     std.panic.assert(invalid(["fmt", "--emit", "stdout", "-l", "a.fl"]));
     std.panic.assert(invalid(["dump", "--emit"]));
-    std.panic.assert(invalid(["fmt", "a.fl", "b.fl"]));
+    let multi_fmt = command(["fmt", "a.fl", "b.fl"]);
+    let multi_plan = common.request(multi_fmt.ref).unwrap();
+    std.panic.assert_eq(multi_plan.mode, .write);
+    std.panic.assert_eq(multi_fmt.parsed.count("path"), 2usize);
+    let check_multi = command(["fmt", "--check", "dir1", "dir2"]);
+    std.panic.assert_eq(common.request(check_multi.ref).unwrap().mode, .check);
 }
 
 test package_cli_options_reject_conflicts_and_duplicates {
@@ -147,7 +152,7 @@ test native_arguments_and_forwarding {
     let cli = common.request(build.ref).unwrap();
     std.panic.assert_eq(cli.command, DriverCommand.build_cmd(.thinlto_bitcode));
     std.panic.assert_eq(cli.req.output, "p.bc");
-    std.panic.assert(cli.opts.opt_level == 2u8 and cli.opts.thin_lto);
+    std.panic.assert(cli.opts.opt_level == 3u8 and cli.opts.thin_lto);
     let execute = command(["run", "a.fl", "-lm", "-L", "libs", "--", "--release", "2"]);
     let exec = common.request(execute.ref).unwrap();
     std.panic.assert_eq(exec.link_args.len(), 3usize);
@@ -357,4 +362,111 @@ test target_triple_and_arm64_cpu_profile_cli_options {
 
     std.panic.assert(invalid(["build", "a.fl", "--target", "bogus-triple"]));
     std.panic.assert(invalid(["check", "--target=unknown", "pkg"]));
+}
+
+test cli_parity_build_target_and_features {
+    let bt =
+        command(
+            [
+                "build",
+                "a.fl",
+                "--build-target",
+                "aarch64",
+                "linux",
+                "64",
+                "--build-mode",
+                "release-fast",
+                "--build-feature",
+                "+avx2,-fma",
+                "--package-build-mode",
+                "app=debug",
+                "--package-build-target",
+                "app",
+                "x86_64",
+                "linux",
+                "64",
+                "--package-build-feature",
+                "app",
+                "sse4_2",
+            ],
+        );
+    let bt_plan = common.request(bt.ref).unwrap();
+    std.panic.assert_eq(bt_plan.opts.target, luna_base.TargetSpec.aarch64_linux_gnu());
+    std.panic.assert_eq(bt_plan.opts.build_mode, .release_fast);
+    std.panic.assert(bt_plan.opts.feature_enable_mask != 0u32);
+    std.panic.assert(bt_plan.opts.feature_disable_mask != 0u32);
+}
+
+test cli_parity_release_emit_bin_example {
+    let rel_o1 = command(["build", "a.fl", "--release", "--opt-level", "1"]);
+    let rel_plan = common.request(rel_o1.ref).unwrap();
+    std.panic.assert_eq(rel_plan.opts.opt_level, 1u8);
+    std.panic.assert_eq(rel_plan.opts.build_mode, .release_safe);
+
+    let emit_exe = command(["build", "a.fl", "--emit", "executable"]);
+    let exe_plan = common.request(emit_exe.ref).unwrap();
+    std.panic.assert(not exe_plan.req.emit_only);
+
+    let bin_cmd = command(["build", "pkg", "--bin", "tool"]);
+    std.panic.assert_eq(common.request(bin_cmd.ref).unwrap().req.bin_target, "tool");
+    let ex_cmd = command(["run", "pkg", "--example", "demo"]);
+    std.panic.assert_eq(common.request(ex_cmd.ref).unwrap().req.example_target, "demo");
+    std.panic.assert(invalid(["build", "pkg", "--bin", "a", "--example", "b"]));
+}
+
+test cli_parity_debug_quiet_member {
+    let dbg =
+        command(
+            [
+                "build",
+                "a.fl",
+                "--debug-info",
+                "lines",
+                "--debug-output",
+                "separate",
+                "--remap-path-prefix",
+                "/src=/build",
+            ],
+        );
+    let dbg_plan = common.request(dbg.ref).unwrap();
+    std.panic.assert_eq(dbg_plan.opts.debug, .lines);
+    std.panic.assert(dbg_plan.opts.separate_debug);
+    std.panic.assert_eq(dbg_plan.remap_prefixes.len(), 1usize);
+    std.panic.assert_eq(dbg_plan.remap_prefixes.get(0usize), "/src=/build");
+
+    let g0 = command(["build", "a.fl", "-g0"]);
+    std.panic.assert_eq(common.request(g0.ref).unwrap().opts.debug, .none);
+
+    let q = command(["check", "-q", "--member", "driver", "compiler-neo"]);
+    let q_plan = common.request(q.ref).unwrap();
+    std.panic.assert(q_plan.opts.quiet);
+    std.panic.assert_eq(q_plan.req.member, "driver");
+}
+
+test cli_parity_inspect_verify {
+    let iv = command(["inspect", "verify", "choose"]);
+    let iv_plan = common.request(iv.ref).unwrap();
+    std.panic.assert_eq(iv_plan.command, DriverCommand.inspect_cmd(.verify_insp));
+    std.panic.assert_eq(iv_plan.req.entry, "choose");
+    std.panic.assert_eq(iv_plan.req.path, ".");
+}
+
+test cli_parity_test_list_timeout {
+    let t = command(["test", "pkg", "--list", "--timeout-ms", "5000"]);
+    let t_plan = common.request(t.ref).unwrap();
+    std.panic.assert(t_plan.req.list_tests);
+    std.panic.assert_eq(t_plan.req.timeout_ms, 5000u64);
+}
+
+test cli_parity_rename_write_dry_run {
+    let ren = command(["refactor", "rename", "old", "new", "pkg"]);
+    let ren_req? = common.request(ren.ref) else { std.panic.panic("ren request was null"); }
+    if not ren_req.req.write {
+        std.panic.panic("ren.req.write was false");
+    }
+    let ren_dry = command(["refactor", "rename", "old", "new", "pkg", "--dry-run"]);
+    let dry_req? = common.request(ren_dry.ref) else { std.panic.panic("ren_dry request was null"); }
+    if dry_req.req.write {
+        std.panic.panic("ren_dry.req.write was true");
+    }
 }

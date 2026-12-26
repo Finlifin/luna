@@ -313,6 +313,9 @@ fn render(
     }
 
     var rows = select(cmd, req, hits, pool, file, selected)!;
+    if cmd == .rename_cmd and req.write {
+        refactor.apply(map, rows.ref, req.replacement)!;
+    }
     if cmd == .rename_cmd and (opts.format matches .text or .concise) {
         out.* = refactor.patch(map, rows.ref, req.replacement)!;
         return;
@@ -505,4 +508,37 @@ test impl_query_counts_heads_not_uses_in_bodies {
         }
     }
     std.panic.assert_eq(rows, 2usize);
+}
+
+test rename_write_flag_applies_edits_and_dry_run_preserves_disk {
+    let dir = std.fmt.format("/tmp/w6-rename-write-{}", std.process.id());
+    std.fs.create_dir(dir.as_str()).unwrap();
+    let file = std.fmt.format("{}/mod.fl", dir.as_str());
+    let original = "fn old_name(x: u32) -> u32 { x }\npub fn main() -> u32 { old_name(1u32) }\n";
+    std.fs.write_str(file.as_str(), original).unwrap();
+    var fs = Vfs.new();
+    var opts = SessionOptions.default_options();
+    opts.format = .text;
+
+    let dry = SemanticRequest { path: file.as_str(), entry: "old_name", replacement: "new_name", write: false }
+    let r_dry = process(.rename_cmd, dry, opts, fs.ref).unwrap();
+    std.panic.assert_eq(r_dry.exit_code, 0i32);
+    std.panic.assert(r_dry.payload.as_str().contains("new_name"));
+    let read_dry = std.fs.read_to_string(file.as_str())! {
+        _ => std.panic.panic("read back dry rename"),
+    }
+    std.panic.assert_eq(read_dry.as_str(), original);
+
+    let apply_req = SemanticRequest { path: file.as_str(), entry: "old_name", replacement: "new_name", write: true }
+    let r_apply = process(.rename_cmd, apply_req, opts, fs.ref).unwrap();
+    std.panic.assert_eq(r_apply.exit_code, 0i32);
+    let updated = std.fs.read_to_string(file.as_str())! {
+        _ => std.panic.panic("read back applied rename"),
+    }
+    std.panic.assert(updated.as_str().contains("fn new_name(x: u32)"));
+    std.panic.assert(updated.as_str().contains("new_name(1u32)"));
+    std.panic.assert(not updated.as_str().contains("old_name"));
+
+    std.fs.remove_file(file.as_str()).unwrap();
+    std.fs.remove_dir(dir.as_str()).unwrap();
 }

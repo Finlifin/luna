@@ -5,8 +5,9 @@
     `pwrite`) / Path 2 (zero-roundtrip parallel) / Path 3 (bounded streaming) ELF64
     hydration.
 -}
-use luna_base.{Digest128, Digest256, SymId, deliver_domain_alloc, str_as_bytes}
+use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, SymId, deliver_domain_alloc, str_as_bytes}
 use luna_fcu.Fcu;
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
 use luna_hydrate.{
     DirtyCguPatch,
     HOTPATCH_MAX_DIRTY_PCT,
@@ -35,6 +36,7 @@ use luna_pipeline.{
     CompactReloc,
     DomainId,
     EmitSubOutput,
+    EntryRole,
     HydrateFormat,
     HydrateGroupId,
     HydrateNodeId,
@@ -400,13 +402,210 @@ where
     }
 }
 
-fn hydrate_and_publish_elf64(
+fn role_sort_tag(role: EntryRole) -> u8 {
+    role match {
+        .normal_fn => 0u8,
+        .domain_entry(_) => 1u8,
+        .domain_helper => 2u8,
+        .rt_primitive => 3u8,
+        .data_blob => 4u8,
+        .split_child(_) => 5u8,
+    }
+}
+
+fn canonical_role_for_link(role: EntryRole) -> EntryRole {
+    role match {
+        .domain_entry(_) => .domain_entry(SymId.empty),
+        other => other,
+    }
+}
+
+fn primary_export_name(fc: *Fcu, p: *CguProduct) -> &fc str {
+    if not p.header.exports.is_empty() {
+        fc.strings.get(p.header.exports.get(0usize).unwrap().name).unwrap_or("")
+    } else {
+        ""
+    }
+}
+
+fn cmp_str_bytes(a: str, b: str) -> Order {
+    let ab = str_as_bytes(a);
+    let bb = str_as_bytes(b);
+    let min_len = ab.len().min(bb.len());
+    for i in 0usize..min_len {
+        let x = ab[i].*;
+        let y = bb[i].*;
+        if x != y {
+            return if x < y { .less } else { .greater };
+        }
+    }
+    if ab.len() < bb.len() {
+        .less
+    } else if ab.len() > bb.len() {
+        .greater
+    } else {
+        .equal
+    }
+}
+
+fn canonical_product_digest(fc: *Fcu, p: *CguProduct) -> Digest256 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.hydrate.canon.v1");
+    h.write_u32(p.header.key.*.domain.raw_u16().as(u32));
+    h.write_str(p.header.key.*.kind'tag_name);
+    h.write_u32(role_sort_tag(p.header.key.*.role).as(u32));
+    h.write_u64(p.header.exports.len().as(u64));
+    for ei in 0usize..p.header.exports.len() {
+        let exp = p.header.exports.get(ei).unwrap();
+        let name = fc.strings.get(exp.name).unwrap_or("");
+        h.write_u64(name.byte_length());
+        h.write_str(name);
+        h.write_u32(exp.section_idx);
+        h.write_u32(exp.offset);
+    }
+    p.payload match {
+        .native_sections { sections, relocs, debug_bytes: _ } => {
+            h.write_u64(sections.len().as(u64));
+            for si in 0usize..sections.len() {
+                let sec = sections.get_ref(si).unwrap();
+                h.write_str(sec.toc.*.kind'tag_name);
+                h.write_u32(sec.toc.*.align_log2.as(u32));
+                h.write_u32(sec.toc.*.icf_flags.as(u32));
+                h.write_u64(sec.bytes.len().as(u64));
+                h.write_bytes(sec.bytes.as_slice());
+            }
+            h.write_u64(relocs.len().as(u64));
+            for ri in 0usize..relocs.len() {
+                let r = relocs.get(ri).unwrap();
+                h.write_u32(r.section_idx);
+                h.write_u32(r.kind.as(u32));
+                h.write_u32(r.offset);
+                h.write_u32(r.addend'bitvec.as(u32));
+                r.target match {
+                    .local { index } => {
+                        h.write_u32(0u32);
+                        h.write_u32(index.as(u32));
+                    },
+                    .imported { index } => {
+                        h.write_u32(1u32);
+                        let imp_name = if index.as(usize) < p.header.imports.len() {
+                            fc.strings.get(p.header.imports.get(index.as(usize)).unwrap().symbol).unwrap_or("")
+                        } else {
+                            ""
+                        }
+                        h.write_u64(imp_name.byte_length());
+                        h.write_str(imp_name);
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+    h.finish_256()
+}
+
+fn canonical_link_order(fc: *Fcu, products: *Vec<CguProduct>) -> Vec<usize> {
+    let n = products.len();
+    var digests = Vec<Digest256>.with_capacity(n);
+    var order = Vec<usize>.with_capacity(n);
+    for i in 0usize..n {
+        digests.push(canonical_product_digest(fc, products.get_ref(i).unwrap()));
+        order.push(i);
+    }
+    order
+        .as_slice()
+        .sort_unstable_by(
+            |a, b| {
+                let pa = products.get_ref(a.*).unwrap();
+                let pb = products.get_ref(b.*).unwrap();
+                let ka = pa.header.key.*;
+                let kb = pb.header.key.*;
+                if ka.domain != kb.domain {
+                    return ka.domain.cmp(kb.domain.ref);
+                }
+                if ka.kind != kb.kind {
+                    return ka.kind.cmp(kb.kind.ref);
+                }
+                let ra = role_sort_tag(ka.role);
+                let rb = role_sort_tag(kb.role);
+                if ra != rb {
+                    return ra.cmp(rb.ref);
+                }
+                if ka.role is .split_child(sa) do {
+                    if kb.role is .split_child(sb) do {
+                        if sa != sb {
+                            return sa.cmp(sb.ref);
+                        }
+                    }
+                }
+                let na = primary_export_name(fc, pa);
+                let nb = primary_export_name(fc, pb);
+                let nc = cmp_str_bytes(na, nb);
+                if not (nc matches .equal) {
+                    return nc;
+                }
+                let da = digests.get(a.*).unwrap();
+                let db = digests.get(b.*).unwrap();
+                let dc = da.cmp(db.ref);
+                if not (dc matches .equal) {
+                    return dc;
+                }
+                a.*.cmp(b)
+            },
+        );
+    order
+}
+
+fn canonicalize_keys_for_hydrate(
     fc: *Fcu,
     products: *Vec<CguProduct>,
+    saved: *Vec<CguAtomKey>,
+) -> Vec<usize>
+where
+    requires separated(fc, union_view(products, saved)) and separated(products, saved),
+{
+    let n = products.len();
+    saved.clear();
+    for i in 0usize..n {
+        saved.push(products.get_ref(i).unwrap().header.key.*);
+    }
+    let order = canonical_link_order(fc, products);
+    for rank in 0usize..order.len() {
+        let idx = order.get(rank).unwrap();
+        let p = products.get_ref(idx).unwrap();
+        let orig = p.header.key.*;
+        let name = primary_export_name(fc, p);
+        p.header.key.* = CguAtomKey {
+            domain: orig.domain,
+            role: canonical_role_for_link(orig.role),
+            kind: orig.kind,
+            augment_hash: Digest128.ZERO,
+            physical: PhysicalCodegenKey {
+                decl: DeclId.new(rank.as(u32)).unwrap(),
+                erased_abi_args: Digest128.ZERO,
+                env_abi_kind: EnvAbiKind.zero_default_alloc,
+                dispatch_hash: Digest128.hash_str(name),
+            },
+        }
+    }
+    order
+}
+
+fn restore_product_keys(products: *Vec<CguProduct>, saved: *Vec<CguAtomKey>) {
+    let n = products.len().min(saved.len());
+    for i in 0usize..n {
+        products.get_ref(i).unwrap().header.key.* = saved.get(i).unwrap();
+    }
+}
+
+fn hydrate_and_publish_elf64_inner(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    order: Slice<usize>,
     backend: BackendKind,
     opts: SessionOptions,
     output_path: str,
-    .image_digest: ?*Digest128 = null,
+    image_digest: ?*Digest128,
 ) -> !DriverErr void
 where
     requires separated(fc, products),
@@ -429,19 +628,8 @@ where
     }
 
     -- Path 1: Try warm in-place `pwrite` hot-patch BEFORE doing any full ELF64 link.
-    var order = Vec<usize>.new();
     if eff_mode == .hotpatch {
-        var keys = Vec<CguAtomKey>.with_capacity(products.len());
-        for i in 0usize..products.len() {
-            keys.push(products.get_ref(i).unwrap().header.key.*);
-        }
-        order = sort_indices_by_cgu_key(keys.as_slice())! {
-            e => {
-                let dmsg = std.fmt.format("sort_indices_by_cgu_key failed: {}", e'tag_name);
-                return error fail_hydrate(fc, "hydrate sort", dmsg.as_str());
-            },
-        }
-        return while try_warm_hotpatch_elf(output_path, products, order.as_slice());
+        return while try_warm_hotpatch_elf(output_path, products, order);
     }
 
     -- Path 2 (and Path 1 cold build / safe fallback): Zero-roundtrip `link_path_parallel_products`.
@@ -485,7 +673,7 @@ where
     }
 
     if eff_mode == .hotpatch {
-        let hp_state = build_rebased_hotpatch_state(fc, products, order.as_slice(), link_cfg)!;
+        let hp_state = build_rebased_hotpatch_state(fc, products, order, link_cfg)!;
         let hp_blob = deliver_domain_alloc<
             DefaultAllocator.default>(HydrateErr, serialize_hotpatch_state(hp_state.ref))! {
             e => {
@@ -496,6 +684,25 @@ where
         let hp_path = std.fmt.format("{}.flpatch", output_path);
         publish_file_atomic(hp_path.as_str(), hp_blob.as_slice(), false)!;
     }
+}
+
+fn hydrate_and_publish_elf64(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    backend: BackendKind,
+    opts: SessionOptions,
+    output_path: str,
+    .image_digest: ?*Digest128 = null,
+) -> !DriverErr void
+where
+    requires separated(fc, products),
+{
+    var saved = Vec<CguAtomKey>.with_capacity(products.len());
+    let order = canonicalize_keys_for_hydrate(fc, products, saved.ref);
+    let res =
+        hydrate_and_publish_elf64_inner(fc, products, order.as_slice(), backend, opts, output_path, image_digest);
+    restore_product_keys(products, saved.ref);
+    res
 }
 
 -- Emit ALL `.flprod` CGU products + sealed `HydrationManifest` sidecar.

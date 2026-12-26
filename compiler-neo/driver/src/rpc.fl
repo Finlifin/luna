@@ -21,6 +21,7 @@ fn failure(id: str, e: RpcErr) -> String {
         .NotInitialized => (-32002i32, "Server not initialized"),
         .RequestFailed => (-32803i32, "Request failed"),
         .ContentModified => (-32801i32, "Content modified"),
+        .RequestCancelled => (-32800i32, "Request cancelled"),
     }
     var body = String.from_str("{\"jsonrpc\":\"2.0\",\"id\":");
     body.push_str(id);
@@ -42,6 +43,7 @@ struct Session {
     status: i32 = 0i32,
     documents: Vec<lsp.Document> = Vec<lsp.Document>.new(),
     notifications: Vec<String> = Vec<String>.new(),
+    cancelled_ids: Vec<String> = Vec<String>.new(),
 }
 
 impl Session {
@@ -84,7 +86,12 @@ impl Session {
             return lsp.route(self, engine, packet, method, params, notification);
         }
 
-        return String.new() while notification;
+        if notification {
+            if self.protocol.as_str() == "rpc" and method == "workspace/notifyChanged" {
+                let _ = mcp.route(self, engine, packet, method, params);
+            }
+            return String.new();
+        }
         mcp.route(self, engine, packet, method, params)
     }
 

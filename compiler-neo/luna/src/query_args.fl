@@ -154,10 +154,7 @@ fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
                 plan.req.entry = target;
             }
 
-            if args.has("dry-run") {
-                plan.req.write = false;
-            }
-
+            plan.req.write = plan.command == .rename_cmd and not args.has("dry-run");
             plan.req.replacement = args.text("replacement");
         },
         .symbolize_cmd => {

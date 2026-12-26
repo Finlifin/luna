@@ -167,6 +167,7 @@ impl Tree {
     fn shared(*self, node: usize) -> !AllocErr void {
         self.option(node, "format", "MODE", "Diagnostics in text, concise, json or jsonl")!;
         self.flag(node, "no-ansi", "Disable terminal colors")!;
+        self.flag(node, "quiet", "Suppress non-error output", .short = 'q')!;
         self.option(node, "max-diagnostics", "N", "Limit the number of diagnostics")!;
         self.option(node, "overlay", "FILE=SOURCE", "Replace a source file in memory", .many = true)!;
         self.option(node, "overlay-json", "PATH", "Read overlays as JSON", .key = "overlay", .many = true)!;
@@ -174,7 +175,34 @@ impl Tree {
     }
 
     fn session(*self, node: usize) -> !AllocErr void {
-        self.option(node, "target", "TRIPLE", "Select the compilation target triple")!;
+        self.option(node, "target", "TRIPLE", "Select the compilation target triple", .key = "target-triple")!;
+        self.option(node, "build-target", "ARCH OS BITS", "Set the build target arch, OS and pointer bits")!;
+        self.option(node, "build-feature", "SPEC", "Enable or disable a target feature", .many = true)!;
+        self.option(node, "build-mode", "MODE", "Select debug, release-safe, release-fast or release-small")!;
+        self
+            .option(
+                node,
+                "package-build-target",
+                "PKG ARCH OS BITS",
+                "Override target for a package",
+                .many = true,
+            )!;
+        self
+            .option(
+                node,
+                "package-build-feature",
+                "PKG SPEC",
+                "Override target feature for a package",
+                .many = true,
+            )!;
+        self
+            .option(
+                node,
+                "package-build-mode",
+                "PKG=MODE",
+                "Override build mode for a package",
+                .many = true,
+            )!;
         self.option(node, "sysroot", "DIR", "Select the standard library")!;
         self.flag(node, "no-sysroot", "Disable the standard library")!;
         self.option(node, "cache-dir", "DIR", "Set the compilation cache directory")!;
@@ -187,6 +215,8 @@ impl Tree {
         self.shared(node)!;
         self.session(node)!;
         self.option(node, "package", "MEMBER", "Select a workspace member", .short = 'p')!;
+        self.option(node, "member", "MEMBER", "Alias for --package", .key = "package")!;
+        self.option(node, "package-name", "MEMBER", "Alias for --package", .key = "package")!;
         self.flag(node, "workspace", "Select all workspace members")
     }
 

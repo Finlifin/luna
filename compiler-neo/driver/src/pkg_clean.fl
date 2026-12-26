@@ -6,7 +6,13 @@ use std.path.join_paths;
 use std.prelude.*;
 
 fn partition(name: str) -> bool {
-    return true while name matches "flimg" or "flimg_build" or "cgu" or "thinlto";
+    return true while name
+        matches "flimg"
+        or "flimg_build"
+        or "objects"
+        or "sysroot-prebuilt"
+        or "cgu"
+        or "thinlto";
     let digits? = name.strip_prefix("v") else { return false; }
     for c in digits.chars() {
         return false while c < '0' or c > '9';
@@ -14,13 +20,41 @@ fn partition(name: str) -> bool {
     not digits.is_empty()
 }
 
-fn artifact(name: str) -> bool {
-    let (key, suffix)? = name.split_once(".") else { return false; }
-    return false while key.byte_length() != 64u64;
-    for c in key.chars() {
+fn is_lower_hex(s: str, expected_len: u64) -> bool {
+    return false while s.byte_length() != expected_len;
+    for c in s.chars() {
         return false while not ((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
     }
-    suffix matches "flobj" or "flobj.sum" or "flbc" or "flbc.sum" or "flimg" or "ref" or "flres"
+    true
+}
+
+fn artifact(name: str) -> bool {
+    if name.strip_prefix("inc_") is rest? do {
+        let (key, suffix)? = rest.split_once(".") else { return false; }
+        return is_lower_hex(key, 32u64) and suffix == "flinc";
+    }
+    if name.strip_prefix("flhp_") is rest? do {
+        let (key, suffix)? = rest.split_once(".") else { return false; }
+        return is_lower_hex(key, 32u64) and suffix == "snap";
+    }
+    if name.strip_prefix("flnative_") is rest? do {
+        let (key, suffix)? = rest.split_once(".") else { return false; }
+        return is_lower_hex(key, 32u64) and suffix == "receipt";
+    }
+    let (key, suffix)? = name.split_once(".") else { return false; }
+    return false while not is_lower_hex(key, 64u64);
+    suffix
+        matches "flobj"
+        or "flobj.sum"
+        or "flbc"
+        or "flbc.sum"
+        or "flimg"
+        or "ref"
+        or "flres"
+        or "up.flimg"
+        or "up.flres"
+        or "sysroot.flst"
+        or "flprod"
 }
 
 struct Count {
@@ -76,19 +110,26 @@ impl Count {
     }
 }
 
+fn non_empty_env(key: str) -> ?String {
+    std.env.env_var(key) match {
+        val! => if val.is_empty() { null } else { val },
+        error _ => null,
+    }
+}
+
 fn run(requested: str) -> !DriverErr String {
     let root = if requested.is_empty() {
-        let base = std.env.env_var("XDG_CACHE_HOME")! {
-            _ => {
-                let home = std.env.env_var("HOME")! {
-                    _ => return error DriverErr.InvalidRequest,
-                }
-                return error DriverErr.InvalidRequest while home.is_empty();
+        if non_empty_env("LUNA_CACHE_DIR") is env_cache? do {
+            env_cache
+        } else {
+            let base = if non_empty_env("XDG_CACHE_HOME") is xdg? do {
+                xdg
+            } else {
+                let home? = non_empty_env("HOME") else { return error DriverErr.InvalidRequest; }
                 std.fmt.format("{}/.cache", home.as_str())
-            },
+            }
+            std.fmt.format("{}/luna", base.as_str())
         }
-        return error DriverErr.InvalidRequest while base.is_empty();
-        std.fmt.format("{}/luna/objects", base.as_str())
     } else {
         String.from_str(requested)
     }
@@ -96,5 +137,13 @@ fn run(requested: str) -> !DriverErr String {
     return error DriverErr.InvalidRequest while path.is_empty();
     var removed = Count {}
     removed.visit(path, 0usize)!;
+    if requested.is_empty() {
+        if non_empty_env("LUNA_SYSROOT_PREBUILT_DIR") is prebuilt? do {
+            let prebuilt_trimmed = prebuilt.as_str().trim_end_matches(|c| c == '/');
+            if not prebuilt_trimmed.is_empty() and prebuilt_trimmed != path {
+                removed.visit(prebuilt_trimmed, 0usize)!;
+            }
+        }
+    }
     std.fmt.format("Removed {} files ({} bytes) from {}\n", removed.files, removed.bytes, path)
 }

@@ -89,8 +89,10 @@ impl Input {
         var forward = false;
         var positional = false;
 
-        for i in 1usize..args.len() {
+        var i = 1usize;
+        while i < args.len() {
             let token = args[i].as_str();
+            i += 1usize;
             if forward {
                 input.tail.push(String.from_str(token));
                 continue;
@@ -111,6 +113,50 @@ impl Input {
             if token == "--" {
                 literal = true;
                 forward = action == .run_driver(.run_cmd);
+            } else if token == "-g0" {
+                input.argv.push("--debug")!;
+                input.argv.push("none")!;
+                continue;
+            } else if token == "--build-target" {
+                if i + 2usize >= args.len() {
+                    input.stray_prefix = true;
+                    break;
+                }
+                let combined =
+                    std.fmt.format("{}:{}:{}", args[i].as_str(), args[i + 1usize].as_str(), args[i + 2usize].as_str());
+                i += 3usize;
+                input.argv.push("--build-target")!;
+                input.argv.push(combined.as_str())!;
+                continue;
+            } else if token == "--package-build-target" {
+                if i + 3usize >= args.len() {
+                    input.stray_prefix = true;
+                    break;
+                }
+                let combined =
+                    std
+                        .fmt
+                        .format(
+                            "{}={}:{}:{}",
+                            args[i].as_str(),
+                            args[i + 1usize].as_str(),
+                            args[i + 2usize].as_str(),
+                            args[i + 3usize].as_str(),
+                        );
+                i += 4usize;
+                input.argv.push("--package-build-target")!;
+                input.argv.push(combined.as_str())!;
+                continue;
+            } else if token == "--package-build-feature" {
+                if i + 1usize >= args.len() {
+                    input.stray_prefix = true;
+                    break;
+                }
+                let combined = std.fmt.format("{}={}", args[i].as_str(), args[i + 1usize].as_str());
+                i += 2usize;
+                input.argv.push("--package-build-feature")!;
+                input.argv.push(combined.as_str())!;
+                continue;
             } else if token.starts_with("-") and token != "-" {
                 if action == .run_driver(.eval_cmd(.comptime_eval)) and negative(token) {
                     input.argv.push("--expr")!;

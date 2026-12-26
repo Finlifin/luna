@@ -6,6 +6,7 @@ pub use engine.{DriverEngine, LockDriftKind}
 pub use frontend.FormatMode;
 pub use json_output.{diagnostic_details, json_quote}
 pub use luna_iir.ArtifactKind;
+pub use native_attrs.feature_bit_for_name;
 pub use package_options.{InitKind, PackageOptions}
 pub use pipeline_session.prepare_pipeline_session;
 pub use query_output.coordinate;

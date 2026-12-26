@@ -118,3 +118,51 @@ test package_single_manifest_and_clean_preserve_unrelated_files {
     remove(root, "luna.lock");
     remove_package(root, "src/lib.fl");
 }
+
+test clean_removes_all_seven_artifact_formats_and_owned_partitions {
+    let dir = std.fmt.format("/tmp/luna-clean-all-{}", std.process.id());
+    let root = dir.as_str();
+    std.fs.create_dir_all(join_paths(root, "flimg").as_str()).unwrap();
+    std.fs.create_dir_all(join_paths(root, "objects").as_str()).unwrap();
+    std.fs.create_dir_all(join_paths(root, "sysroot-prebuilt").as_str()).unwrap();
+    std.fs.create_dir_all(join_paths(root, "thinlto").as_str()).unwrap();
+
+    let h64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let h32 = "0123456789abcdef0123456789abcdef";
+    let files =
+        [
+            std.fmt.format("{}.flimg", h64),
+            std.fmt.format("{}.ref", h64),
+            std.fmt.format("{}.up.flimg", h64),
+            std.fmt.format("{}.up.flres", h64),
+            std.fmt.format("{}.sysroot.flst", h64),
+            std.fmt.format("{}.flobj", h64),
+            std.fmt.format("{}.flobj.sum", h64),
+            std.fmt.format("{}.flbc", h64),
+            std.fmt.format("{}.flprod", h64),
+            std.fmt.format("inc_{}.flinc", h32),
+            std.fmt.format("flhp_{}.snap", h32),
+            std.fmt.format("flnative_{}.receipt", h32),
+            String.from_str("flimg/nested.flimg"),
+            String.from_str("objects/nested.flobj"),
+            String.from_str("sysroot-prebuilt/nested.up.flimg"),
+            String.from_str("thinlto/lto.cache"),
+        ];
+    for i in 0usize..files.len() {
+        write(root, files[i].as_str(), "data");
+    }
+    write(root, "keep.txt", "user");
+
+    var d = DriverEngine.new(SessionOptions.default_options());
+    let req = SemanticRequest { path: root, cache_dir: root }
+    let report = d.execute_semantic(.pkg_op_cmd(.clean_cache), req).unwrap();
+    std.panic.assert_eq(report.exit_code, 0i32);
+    std.panic.assert(report.payload.as_str().contains("16 files"));
+    for i in 0usize..files.len() {
+        std.panic.assert(not std.fs.path_exists(join_paths(root, files[i].as_str()).as_str()));
+    }
+    std.panic.assert(std.fs.path_exists(join_paths(root, "keep.txt").as_str()));
+
+    remove(root, "keep.txt");
+    std.fs.remove_dir(root).unwrap();
+}

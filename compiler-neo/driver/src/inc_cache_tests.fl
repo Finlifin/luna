@@ -432,6 +432,7 @@ test prebuilt_readonly_sysroot_mounts_across_fresh_cache_dirs_and_invalidates {
         .unwrap();
 
     var opts = SessionOptions.default_options();
+    opts.jobs = 1u16;
     opts.backend = BackendKind.tpde;
     opts.opt_level = 0u8;
 
@@ -444,7 +445,8 @@ test prebuilt_readonly_sysroot_mounts_across_fresh_cache_dirs_and_invalidates {
         output: bin1.as_str(),
     }
 
-    -- 1. Cold build publishes merged 6-package sysroot into global readonly prebuilt dir.
+    -- 1. Explicit `--cache-dir` keeps ALL sysroot/upstream writes strictly inside `cache1`
+    -- (ROB-02: never mutating global `~/.cache/luna/sysroot-prebuilt/`).
     let r1 = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
     std.panic.assert_eq(r1.exit_code, 0i32);
     std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 17i32);
@@ -454,10 +456,23 @@ test prebuilt_readonly_sysroot_mounts_across_fresh_cache_dirs_and_invalidates {
     let p1 = project.read_project(req1, opts, m1.ref, s1.ref).unwrap();
     let key1 = p1.sysroot_key;
     std.panic.assert(p1.sysroot_count == 6usize);
-    std.panic.assert(semantic.has_upstream_pair(sys_prebuilt.as_str(), key1));
-    std.panic.assert(not semantic.has_upstream_pair(cache1.as_str(), key1));
+    std.panic.assert(semantic.has_upstream_pair(cache1.as_str(), key1));
+    std.panic.assert(not semantic.has_upstream_pair(sys_prebuilt.as_str(), key1));
 
-    -- 2. Brand-new empty `--cache-dir` mounts the readonly prebuilt sysroot with zero local publish!
+    -- 2. Default cache (empty `cache_dir`) publishes into `sys_prebuilt`, and a fresh
+    -- `--cache-dir` then mounts that readonly prebuilt sysroot with zero local publish!
+    let bin_default = join_paths(out_dir.as_str(), "bin_default");
+    let req_default = SemanticRequest {
+        path: app.as_str(),
+        sysroot: sysroot_dir.as_str(),
+        cache_dir: "",
+        output: bin_default.as_str(),
+    }
+    let r_def = semantic.process(.build_cmd(.native_object), req_default, opts).unwrap();
+    std.panic.assert_eq(r_def.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin_default.as_str()), 17i32);
+    std.panic.assert(semantic.has_upstream_pair(sys_prebuilt.as_str(), key1));
+
     let bin2 = join_paths(out_dir.as_str(), "bin2");
     let req2 = SemanticRequest {
         path: app.as_str(),
@@ -470,7 +485,8 @@ test prebuilt_readonly_sysroot_mounts_across_fresh_cache_dirs_and_invalidates {
     std.panic.assert_eq(run_bin_exit_code(bin2.as_str()), 17i32);
     std.panic.assert(not semantic.has_upstream_pair(cache2.as_str(), key1));
 
-    -- 3. Editing a file inside the sysroot changes `sysroot_key` and invalidates cleanly.
+    -- 3. Editing a file inside the sysroot changes `sysroot_key` and invalidates cleanly,
+    -- keeping writes strictly inside `cache2` when `--cache-dir` is explicit.
     write_mock_sysroot(sysroot_dir.as_str(), 29i32);
     let bin3 = join_paths(out_dir.as_str(), "bin3");
     let req3 = SemanticRequest {
@@ -488,7 +504,8 @@ test prebuilt_readonly_sysroot_mounts_across_fresh_cache_dirs_and_invalidates {
     let p2 = project.read_project(req3, opts, m2.ref, s2.ref).unwrap();
     let key2 = p2.sysroot_key;
     std.panic.assert(key2 != key1);
-    std.panic.assert(semantic.has_upstream_pair(sys_prebuilt.as_str(), key2));
+    std.panic.assert(semantic.has_upstream_pair(cache2.as_str(), key2));
+    std.panic.assert(not semantic.has_upstream_pair(sys_prebuilt.as_str(), key2));
 
     -- 4. `--no-cache` bypasses the prebuilt sysroot cache for both reads and writes.
     write_mock_sysroot(sysroot_dir.as_str(), 41i32);
@@ -831,6 +848,7 @@ test prebuilt_readonly_sysroot_mounts_for_workspace_dep_projects {
         .unwrap();
 
     var opts = SessionOptions.default_options();
+    opts.jobs = 1u16;
     opts.backend = BackendKind.tpde;
     opts.opt_level = 0u8;
 
@@ -843,8 +861,8 @@ test prebuilt_readonly_sysroot_mounts_for_workspace_dep_projects {
         output: bin1.as_str(),
     }
 
-    -- Build 1: project has workspace dep (`tier.upstream_count == 7 > sysroot_count == 6`).
-    -- MUST still publish 6-pkg sysroot into `sys_prebuilt`!
+    -- Build 1: explicit `--cache-dir cache1` keeps all writes strictly inside `cache1`
+    -- (never mutating global `sys_prebuilt`).
     let r1 = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
     std.panic.assert_eq(r1.exit_code, 0i32);
     std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 27i32);
@@ -855,10 +873,23 @@ test prebuilt_readonly_sysroot_mounts_for_workspace_dep_projects {
     let key1 = p1.sysroot_key;
     std.panic.assert_eq(p1.sysroot_count, 6usize);
     std.panic.assert(p1.packages.len() == 8usize);
-    std.panic.assert(semantic.has_upstream_pair(sys_prebuilt.as_str(), key1));
-    std.panic.assert(not semantic.has_upstream_pair(cache1.as_str(), p1.upstream_key));
+    std.panic.assert(not semantic.has_upstream_pair(sys_prebuilt.as_str(), key1));
+    std.panic.assert(semantic.has_upstream_pair(cache1.as_str(), p1.upstream_key));
 
-    -- Build 2: fresh `--cache-dir` mounts `sys_prebuilt` directly with zero local upstream publish!
+    -- Build 2: default cache (empty `cache_dir`) publishes 6-pkg sysroot into `sys_prebuilt`,
+    -- and fresh `--cache-dir cache2` mounts `sys_prebuilt` directly with zero local upstream publish!
+    let bin_def = join_paths(out_dir.as_str(), "bin_def");
+    let req_def = SemanticRequest {
+        path: app_dir.as_str(),
+        sysroot: sysroot_dir.as_str(),
+        cache_dir: "",
+        output: bin_def.as_str(),
+    }
+    let r_def = semantic.process(.build_cmd(.native_object), req_def, opts).unwrap();
+    std.panic.assert_eq(r_def.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin_def.as_str()), 27i32);
+    std.panic.assert(semantic.has_upstream_pair(sys_prebuilt.as_str(), key1));
+
     let bin2 = join_paths(out_dir.as_str(), "bin2");
     let req2 = SemanticRequest {
         path: app_dir.as_str(),
@@ -878,5 +909,180 @@ test prebuilt_readonly_sysroot_mounts_for_workspace_dep_projects {
     std.fs.remove_file(semantic.upstream_flres_path(sys_prebuilt.as_str(), key1).as_str())! {
         _ => {},
     }
+    remove_tree_flat(root.as_str());
+}
+
+test tpde_cached_and_no_cache_produce_identical_elf_text {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-tpde-det-{}-{}", std.process.id(), stamp);
+    let sysroot_dir = std.fmt.format("{}/sysroot", root.as_str());
+    let dep_dir = std.fmt.format("{}/dep", root.as_str());
+    let dep_src = std.fmt.format("{}/src", dep_dir.as_str());
+    let app = std.fmt.format("{}/app", root.as_str());
+    let src_dir = std.fmt.format("{}/src", app.as_str());
+    let cache_dir = std.fmt.format("{}/cache", root.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    std.fs.create_dir_all(dep_src.as_str()).unwrap();
+    std.fs.create_dir_all(src_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+
+    write_mock_sysroot(sysroot_dir.as_str(), 11i32);
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/package.fl", dep_dir.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"detdep\", version: \"1.0.0\", entry: \"src/lib.fl\" }\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/lib.fl", dep_src.as_str()).as_str(),
+            "pub effect yield_val(x: i32) -> i32;\n"
+            "pub struct DepAlpha { pub x: i32 }\n"
+            "impl DepAlpha { pub fn step(self) -> i32 { self.x + 1i32 } }\n"
+            "pub struct DepBeta { pub y: i32 }\n"
+            "impl DepBeta { pub fn step(self) -> i32 { self.y + 2i32 } }\n"
+            "pub fn run_upstream(n: i32) -> #yield_val i32 {\n"
+            "    let a = DepAlpha { x: n }\n"
+            "    let b = DepBeta { y: n }\n"
+            "    yield_val(a.step() + b.step())#\n"
+            "}\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/package.fl", app.as_str()).as_str(),
+            "pub const PACKAGE = {\n"
+            "    name: \"detapp\",\n"
+            "    version: \"1.0.0\",\n"
+            "    entry: \"src/main.fl\",\n"
+            "    dependencies: { detdep: { path: \"../dep\" } },\n"
+            "}\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/main.fl", src_dir.as_str()).as_str(),
+            "pub struct Alpha { pub x: i32 }\n"
+            "impl Alpha { pub fn step(self) -> i32 { self.x + 3i32 } }\n"
+            "pub struct Beta { pub y: i32 }\n"
+            "impl Beta { pub fn step(self) -> i32 { self.y + 4i32 } }\n"
+            "pub fn keep_str(_s: str, n: i32) -> i32 { n + 3i32 }\n"
+            "pub fn main() -> i32 {\n"
+            "    let a = Alpha { x: 2i32 }\n"
+            "    let b = Beta { y: 3i32 }\n"
+            "    let up = detdep.run_upstream(4i32)# {\n"
+            "        detdep.yield_val(v) => v + 5i32,\n"
+            "    }\n"
+            "    let tag = \"det\";\n"
+            "    keep_str(tag, a.step() + b.step() + up + builtin.sys_magic())\n"
+            "}\n",
+        )
+        .unwrap();
+
+    var opts_cached = SessionOptions.default_options();
+    opts_cached.jobs = 1u16;
+    opts_cached.backend = BackendKind.tpde;
+    opts_cached.opt_level = 0u8;
+
+    var opts_nocache = opts_cached;
+    opts_nocache.no_cache = true;
+
+    let bin_cold = join_paths(out_dir.as_str(), "bin_cold");
+    let bin_warm = join_paths(out_dir.as_str(), "bin_warm");
+    let bin_nc = join_paths(out_dir.as_str(), "bin_nc");
+
+    let req_cold = SemanticRequest {
+        path: app.as_str(),
+        sysroot: sysroot_dir.as_str(),
+        cache_dir: cache_dir.as_str(),
+        output: bin_cold.as_str(),
+    }
+    let req_warm = SemanticRequest {
+        path: app.as_str(),
+        sysroot: sysroot_dir.as_str(),
+        cache_dir: cache_dir.as_str(),
+        output: bin_warm.as_str(),
+    }
+    let req_nc = SemanticRequest {
+        path: app.as_str(),
+        sysroot: sysroot_dir.as_str(),
+        cache_dir: "",
+        output: bin_nc.as_str(),
+    }
+
+    let r1 = semantic.process(.build_cmd(.native_object), req_cold, opts_cached).unwrap();
+    if r1.exit_code != 0i32 {
+        var diag_dump = String.new();
+        let cap = r1.diagnostics.len().min(5usize);
+        for di in 0usize..cap {
+            let d = r1.diagnostics[di];
+            let fname = r1.sources.name(d.primary.*.file).unwrap_or("<none>");
+            std.fmt.format_into(
+                diag_dump.ref,
+                "[{} {}@{}: {}] ",
+                d.code.*.format_code().as_str(),
+                fname,
+                d.primary.*.start,
+                d.message.as_str(),
+            );
+        }
+        std.panic.panic(
+            "tpde det cold build failed exit={} diags={} detail={}",
+            r1.exit_code,
+            r1.diagnostics.len(),
+            diag_dump.as_str(),
+        );
+    }
+    let r2 = semantic.process(.build_cmd(.native_object), req_warm, opts_cached).unwrap();
+    if r2.exit_code != 0i32 {
+        let msg = if not r2.diagnostics.is_empty() {
+            r2.diagnostics[0usize].message.as_str()
+        } else {
+            r2.payload.as_str()
+        }
+        std.panic.panic("tpde det warm build failed exit={} diags={} msg={}", r2.exit_code, r2.diagnostics.len(), msg);
+    }
+    let r3 = semantic.process(.build_cmd(.native_object), req_nc, opts_nocache).unwrap();
+    if r3.exit_code != 0i32 {
+        let msg = if not r3.diagnostics.is_empty() {
+            r3.diagnostics[0usize].message.as_str()
+        } else {
+            r3.payload.as_str()
+        }
+        std.panic.panic("tpde det nocache build failed exit={} diags={} msg={}", r3.exit_code, r3.diagnostics.len(), msg);
+    }
+
+    -- a.step()=5, b.step()=7, up=(5+6)+5=16, sys_magic()=11, tag.len=3 => 42
+    let ec_cold = run_bin_exit_code(bin_cold.as_str());
+    let ec_warm = run_bin_exit_code(bin_warm.as_str());
+    let ec_nc = run_bin_exit_code(bin_nc.as_str());
+    if ec_cold != 42i32 or ec_warm != 42i32 or ec_nc != 42i32 {
+        std.panic.panic("tpde det exit codes cold={} warm={} nc={}", ec_cold, ec_warm, ec_nc);
+    }
+
+    let bytes_cold = std.fs.read_str(bin_cold.as_str()).unwrap();
+    let bytes_warm = std.fs.read_str(bin_warm.as_str()).unwrap();
+    let bytes_nc = std.fs.read_str(bin_nc.as_str()).unwrap();
+    let h_cold = Digest256.blake3_bytes(bytes_cold.as_slice());
+    let h_warm = Digest256.blake3_bytes(bytes_warm.as_slice());
+    let h_nc = Digest256.blake3_bytes(bytes_nc.as_slice());
+    if bytes_cold.len() != bytes_nc.len() or bytes_warm.len() != bytes_nc.len() or h_cold != h_nc or h_warm != h_nc {
+        std.panic.panic(
+            "tpde det mismatch dir={} lens=({},{},{}) eq_cold_nc={} eq_warm_nc={} eq_cold_warm={}",
+            out_dir.as_str(),
+            bytes_cold.len(),
+            bytes_warm.len(),
+            bytes_nc.len(),
+            h_cold == h_nc,
+            h_warm == h_nc,
+            h_cold == h_warm,
+        );
+    }
+
     remove_tree_flat(root.as_str());
 }

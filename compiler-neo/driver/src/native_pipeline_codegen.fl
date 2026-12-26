@@ -291,7 +291,7 @@ fn compile_flow_to_allocated_mach_x86(
             x86_post_ra_desc,
             .spl_cfg = SplDpConfig {},
             .auto_select = ra_mode == .auto_select,
-            .verify = false,
+            .verify = true,
         )! {
             e => {
                 let dmsg = std.fmt.format("allocate_hybrid_3tier failed: {}", e'tag_name);
@@ -629,7 +629,7 @@ fn compile_x86_synth_unit(
         x86_post_ra_desc,
         .spl_cfg = SplDpConfig {},
         .auto_select = true,
-        .verify = verify_ra,
+        .verify = true,
     )! {
         e => {
             let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
@@ -769,7 +769,7 @@ fn compile_flow_to_allocated_mach_aarch64(
             aarch64_post_ra_desc,
             .spl_cfg = SplDpConfig {},
             .auto_select = ra_mode == .auto_select,
-            .verify = false,
+            .verify = true,
         )! {
             e => {
                 let dmsg = std.fmt.format("allocate_hybrid_3tier failed: {}", e'tag_name);
@@ -981,7 +981,7 @@ fn compile_aarch64_synth_unit(
     let verify_ra = timings.verify_ra_enabled();
     let _hyb = allocate_hybrid_3tier(
         mfunc.ref, reg_target, uarch, aarch64_post_ra_desc,
-        .spl_cfg = SplDpConfig {}, .auto_select = true, .verify = verify_ra,
+        .spl_cfg = SplDpConfig {}, .auto_select = true, .verify = true,
     )! {
         e => {
             let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);

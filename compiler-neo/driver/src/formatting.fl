@@ -51,6 +51,12 @@ fn format_file(path: str, source: str, mode: FormatMode) -> !DriverErr DriverRes
     }
     return response(formatted.text, 0i32) while mode == .stdout;
     return response(String.new(), 0i32) while not formatted.changed;
+    if mode == .write {
+        std.fs.write_str(path, formatted.text.as_str())! {
+            _ => return error DriverErr.IoFailed,
+        }
+        return response(String.new(), 0i32);
+    }
     if mode == .check {
         return response(formatted.unified(source, path), 1i32);
     }
@@ -107,5 +113,33 @@ test directory_check_reads_sorted_overlays_without_mutating_files {
         );
     std.fs.remove_file(a.as_str()).unwrap();
     std.fs.remove_file(b.as_str()).unwrap();
+    std.fs.remove_dir(dir.as_str()).unwrap();
+}
+
+test format_write_mode_updates_disk_while_check_remains_readonly {
+    let dir = std.fmt.format("/tmp/w6fmt-write-{}", std.process.id());
+    std.fs.create_dir(dir.as_str()).unwrap();
+    let file = std.fmt.format("{}/sample.fl", dir.as_str());
+    let messy = "fn foo(){let x=1u32;x}";
+    std.fs.write_str(file.as_str(), messy).unwrap();
+
+    let checked = frontend.process_file(.format_cmd, file.as_str(), .check).unwrap();
+    std.panic.assert_eq(checked.exit_code, 1i32);
+    let read1 = std.fs.read_to_string(file.as_str())! {
+        _ => std.panic.panic("read back check input"),
+    }
+    std.panic.assert_eq(read1.as_str(), messy);
+
+    let written = frontend.process_file(.format_cmd, file.as_str(), .write).unwrap();
+    std.panic.assert_eq(written.exit_code, 0i32);
+    let after = std.fs.read_to_string(file.as_str())! {
+        _ => std.panic.panic("read back formatted output"),
+    }
+    std.panic.assert(after.as_str() != messy);
+
+    let rechecked = frontend.process_file(.format_cmd, file.as_str(), .check).unwrap();
+    std.panic.assert_eq(rechecked.exit_code, 0i32);
+
+    std.fs.remove_file(file.as_str()).unwrap();
     std.fs.remove_dir(dir.as_str()).unwrap();
 }

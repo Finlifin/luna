@@ -92,13 +92,41 @@ fn dispatch(args: *Arguments) -> i32 {
 fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine) -> !DriverErr DriverResponse {
     var req = plan.req.*;
     let cmd = plan.command.*;
-    if cmd matches .format_cmd or .dump_cmd(.ast) or .dump_cmd(.hir) {
+    if cmd == .format_cmd {
+        let count = args.parsed.count("path");
+        if count <= 1usize {
+            return engine.execute_file(cmd, req.path, plan.mode.*);
+        }
+        var combined = String.new();
+        var exit_code = 0i32;
+        var sources = source_map.SourceMap.new();
+        var diags = Vec<luna_base.CompilerDiag>.new();
+        for i in 0usize..count {
+            let target_path = args.value("path", .index = i).unwrap();
+            let part = engine.execute_file(cmd, target_path, plan.mode.*)!;
+            if part.exit_code != 0i32 {
+                exit_code = part.exit_code;
+            }
+            combined.push_str(part.payload.as_str());
+            diags.append(part.ref.diagnostics);
+        }
+        return DriverResponse {
+            exit_code: exit_code,
+            payload: combined,
+            sources: sources,
+            diagnostics: diags,
+        };
+    }
+    if cmd matches .dump_cmd(.ast) or .dump_cmd(.hir) {
         return engine.execute_file(cmd, req.path, plan.mode.*);
     }
     if not req.file.is_empty() {
         let pos = query_args.position(args.text("target")).unwrap();
         req.offset = query_args.location(engine, pos);
         return error DriverErr.IoFailed while req.offset.is_none();
+    }
+    if not plan.remap_prefixes.is_empty() {
+        req.remap_path_prefixes = plan.remap_prefixes.as_slice();
     }
     req.link_args = plan.link_args.as_slice();
     req.run_args = plan.run_args.as_slice();

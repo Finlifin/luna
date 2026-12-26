@@ -185,9 +185,9 @@ fn format_digest_prefix_sym(fc: *Fcu, prefix: str, digest: Digest256) -> !Driver
     }
 }
 
-fn format_static_decl_sym(fc: *Fcu, decl: DeclId, is_mutable: bool) -> !DriverErr SymId {
+fn format_static_decl_sym(fc: *Fcu, ordinal: usize, is_mutable: bool) -> !DriverErr SymId {
     let prefix = if is_mutable { "__flurry_static_" } else { "__flurry_const_" }
-    let name = std.fmt.format("{}{}", prefix, decl.raw_u32());
+    let name = std.fmt.format("{}{}", prefix, ordinal);
     fc.strings.intern(name.as_str())! {
         _ => error DriverErr.CompilationFailed,
     }
@@ -242,7 +242,9 @@ impl RodataTable {
             for ri in 0usize..relocs.len() {
                 let r = relocs.get(ri).unwrap();
                 h.write_u32(r.byte_off);
-                h.write_u32(r.target_sym.raw_u32());
+                let target_name = fc.strings.get(r.target_sym).unwrap_or("");
+                h.write_u64(target_name.byte_length());
+                h.write_str(target_name);
             }
             h.finish_256()
         }
@@ -362,7 +364,8 @@ impl FrozenCollector {
 
         -- Pre-register symbol BEFORE encoding initializer so self-referential statics terminate cleanly.
         if is_mutable {
-            let sym = format_static_decl_sym(self.fc.*, decl, true)!;
+            let ordinal = self.table.static_syms.len();
+            let sym = format_static_decl_sym(self.fc.*, ordinal, true)!;
             self.table.static_syms.push((decl, sym));
             var enc = FrozenImageEncoder { col: self, bytes: init_bytes, relocs: Vec<DataRelocEntry>.new() }
             if enc.col.info.*.declaration(decl) is row? do {
@@ -373,7 +376,7 @@ impl FrozenCollector {
             let digest = do {
                 var h = Blake3Hasher.new();
                 h.write_str("luna.static.rw.v1");
-                h.write_u32(decl.raw_u32());
+                h.write_u64(ordinal.as(u64));
                 h.write_u64(enc.bytes.len().as(u64));
                 h.write_bytes(enc.bytes.as_slice());
                 h.finish_256()
@@ -950,7 +953,28 @@ impl RodataTable {
             _ => return error DriverErr.CompilationFailed,
         }
 
+        var order = Vec<usize>.with_capacity(self.entries.len());
         for i in 0usize..self.entries.len() {
+            order.push(i);
+        }
+        order
+            .as_slice()
+            .sort_unstable_by(
+                |a, b| {
+                    let ea = self.entries[a.*];
+                    let eb = self.entries[b.*];
+                    if ea.is_mutable.* != eb.is_mutable.* {
+                        return if ea.is_mutable.* { Order.greater } else { Order.less };
+                    }
+                    let sa = fc.strings.get(ea.sym.*).unwrap_or("");
+                    let sb = fc.strings.get(eb.sym.*).unwrap_or("");
+                    let c = native_pipeline_hydrate.cmp_str_bytes(sa, sb);
+                    if c matches .equal { a.*.cmp(b) } else { c }
+                },
+            );
+
+        for rank in 0usize..order.len() {
+            let i = order.get(rank).unwrap();
             let entry = self.entries[i];
             let sym = entry.sym.*;
             var data = Vec<u8>.new();
@@ -1020,7 +1044,7 @@ impl RodataTable {
                     relocs.as_slice(),
                 );
 
-            let data_decl = DeclId.new(0x7FFF_F000u32 - i.as(u32)).unwrap();
+            let data_decl = DeclId.new(0x7FFF_F000u32 - rank.as(u32)).unwrap();
             let key = CguAtomKey {
                 domain: domain,
                 role: EntryRole.data_blob,

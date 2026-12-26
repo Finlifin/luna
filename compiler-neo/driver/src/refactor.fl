@@ -116,3 +116,35 @@ fn patch(map: *SourceMap, changes: *Vec<Hit>, replacement: str) -> !DriverErr St
     }
     out
 }
+
+fn apply(map: *SourceMap, changes: *Vec<Hit>, replacement: str) -> !DriverErr void {
+    for k in 0usize..map.len() {
+        let file = FileId.from_raw(k.as(u32)).unwrap();
+        var rows = Vec<Hit>.new();
+        for i in 0usize..changes.len() {
+            let h = changes.get(i).unwrap();
+            if h.span.file == file {
+                rows.push(h);
+            }
+        }
+        continue while rows.is_empty();
+        rows.as_slice().sort_unstable_by(|a, b| a.span.start.*.cmp(b.span.start));
+        let path = map.name(file).ok_or(DriverErr.InvalidRequest)!;
+        let text = map.text(file).ok_or(DriverErr.InvalidRequest)!;
+        var rebuilt = String.with_capacity(text.len());
+        var at = 0usize;
+        for j in 0usize..rows.len() {
+            let span = rows.get(j).unwrap().span;
+            let start = span.start.as(usize);
+            let end = start + span.len.as(usize);
+            return error DriverErr.InvalidRequest while start < at or end > text.len();
+            rebuilt.push_str(map.slice_bytes(file, at, start).ok_or(DriverErr.InvalidRequest)!);
+            rebuilt.push_str(replacement);
+            at = end;
+        }
+        rebuilt.push_str(map.slice_bytes(file, at, text.len()).ok_or(DriverErr.InvalidRequest)!);
+        std.fs.write_str(path, rebuilt.as_str())! {
+            _ => return error DriverErr.IoFailed,
+        }
+    }
+}

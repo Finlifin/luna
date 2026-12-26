@@ -7,9 +7,11 @@ use luna_lex.{LexErr, TokenStream, tokenize_file}
 use luna_syntax.{AstTree, dump_ast_sexpr, parse_file}
 use requests.{DriverCommand, DriverErr, DriverResponse, DumpStage}
 use source_map.{FileId, SourceMap}
+use std.io.Reader;
 use std.prelude.*;
 
 pub enum FormatMode {
+    write,
     stdout,
     check,
     list,
@@ -94,6 +96,21 @@ fn process_file(
 ) -> !DriverErr DriverResponse {
     var disk = vfs_kit.Vfs.new();
     let fs = vfs.unwrap_or(disk.ref);
+    if cmd == .format_cmd and path == "-" {
+        var input = std.io.stdin();
+        var bytes = Vec<u8>.new();
+        while true {
+            let n = input.read_into(bytes.ref, 16384usize)! {
+                _ => return error DriverErr.IoFailed,
+            }
+            break while n == 0usize;
+        }
+        let source = String.from_utf8_vec(bytes)! {
+            _ => return error DriverErr.IoFailed,
+        }
+        let eff_mode = if mode == .write { FormatMode.stdout } else { mode }
+        return formatting.format_file("<stdin>", source.as_str(), eff_mode);
+    }
     let full = project.absolute(path)!;
     if cmd == .format_cmd and mode != .stdout {
         if std.fs.symlink_metadata(path) is meta! do {

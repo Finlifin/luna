@@ -3,10 +3,12 @@
 
     核心契约（对齐 Stage-0 `compiler/luna` 与 `docs/compilation/incremental-queries.md`）：
     - `luna.lock` v1 校验（含 `@builtin.include_str`/`include_bytes` 追踪文件）与漂移诊断；
-    - 内容寻址 `.flimg` v4 / `.flres` / `.flobj` / `.flbc` 磁盘缓存（损坏自动驱逐重试、`--no-cache`
-      RAII 临时目录清理、`clean` 永不跟随符号链接）；
-    - `luna test` 共享依赖库 `libflurry_deps_<hash16>.so` 复用 + 子进程隔离测试运行；
-    - 跨平台链接驱动（Linux/macOS `lld`/`cc` + `-Wl,-z,now`、Windows `zig cc`、Wasm）。
+    - 内容寻址 `.flimg` v5 / `.up.flimg` / `.up.flres` / `.sysroot.flst` / `.flobj` / `.flbc` /
+      `.flinc` / `.flpatch` 磁盘缓存（损坏自动驱逐重试、显式 `--cache-dir` 严格隔离写入、
+      `clean` 永不跟随符号链接）；
+    - `luna test` 独立子进程隔离测试运行（支持 `--filter`、`--list`、`--timeout-ms` 与完整失败输出）；
+    - 双后端构建路径：隔离的 `backend_llvm`（`cc`/`clang`/`gcc` + ThinLTO）与 Proposal 0013 原生栈
+      （`tpde`/`max-opt`/`wasm` + `hydrate` Path 1/2/3 ELF64 链接）。
 -}
 use frontend.{FormatMode, process_file}
 use luna_backend_llvm.LlvmBackend;
@@ -57,6 +59,16 @@ where
     }
 
     pub fn check_stats(*self) -> resident.CheckStats = self.state.stats.*;
+
+    pub fn overlay_count(*self) -> usize = self.overlay_count.*;
+
+    pub fn clear_cache(*self)
+    where
+        outcomes modify(self) and kill(self.state) and read(.heap) and system(),
+    {
+        self.state.epochs.clear();
+        self.state.stats.invalidations.* += 1usize;
+    }
 
     pub fn set_overlay(*self, path: str, text: str) -> !DriverErr void
     where

@@ -82,10 +82,143 @@ fn overlays(args: *Arguments, engine: *DriverEngine) -> bool {
     true
 }
 
+fn parse_build_target(text: str) -> ?luna_base.TargetSpec {
+    let (arch_raw, rest)? = text.split_once(":") else { return null; }
+    let (os_raw, bits_raw)? = rest.split_once(":") else { return null; }
+    let bits = usize.from_str(bits_raw)! {
+        _ => return null,
+    }
+    return null while bits != 32usize and bits != 64usize;
+    let triple = match_build_target_triple(arch_raw, os_raw, bits)?;
+    let parsed = luna_base.TargetSpec.from_triple(triple)?;
+    return null while parsed.pointer_bits.as(usize) != bits;
+    parsed
+}
+
+fn match_build_target_triple(arch: str, os: str, bits: usize) -> ?str {
+    let a = arch match {
+        "x86_64" or "amd64" => "x86_64",
+        "aarch64" or "arm64" => "aarch64",
+        "x86" or "i386" or "i686" => "i686",
+        "riscv64" => "riscv64",
+        "wasm32" => "wasm32",
+        "wasm64" => "wasm64",
+        _ => return null,
+    }
+    os match {
+        "linux" => when {
+            a == "x86_64" and bits == 64usize => "x86_64-unknown-linux-gnu",
+            a == "aarch64" and bits == 64usize => "aarch64-unknown-linux-gnu",
+            a == "riscv64" and bits == 64usize => "riscv64-unknown-linux-gnu",
+            a == "i686" and bits == 32usize => "i686-unknown-linux-gnu",
+            else => null,
+        },
+        "macos" or "darwin" => when {
+            a == "x86_64" and bits == 64usize => "x86_64-apple-darwin",
+            a == "aarch64" and bits == 64usize => "aarch64-apple-darwin",
+            else => null,
+        },
+        "windows" => when {
+            a == "x86_64" and bits == 64usize => "x86_64-pc-windows-msvc",
+            a == "aarch64" and bits == 64usize => "aarch64-pc-windows-msvc",
+            a == "i686" and bits == 32usize => "i686-pc-windows-msvc",
+            else => null,
+        },
+        "freebsd" => when {
+            a == "x86_64" and bits == 64usize => "x86_64-unknown-freebsd",
+            a == "aarch64" and bits == 64usize => "aarch64-unknown-freebsd",
+            else => null,
+        },
+        "wasi" => when {
+            a == "wasm32" and bits == 32usize => "wasm32-unknown-wasi",
+            else => null,
+        },
+        "unknown" or "none" or "freestanding" => when {
+            a == "wasm32" and bits == 32usize => "wasm32-unknown-unknown",
+            else => null,
+        },
+        _ => null,
+    }
+}
+
+fn parse_build_mode(name: str) -> ?luna_base.BuildMode {
+    name match {
+        "debug" => .debug,
+        "release" or "release-safe" or "release_safe" => .release_safe,
+        "release-fast" or "release_fast" => .release_fast,
+        "release-small" or "release_small" => .release_small,
+        _ => null,
+    }
+}
+
+fn apply_build_feature_spec(text: str, enable: *u32, disable: *u32) -> bool {
+    var any = false;
+    for part in text.split(",") {
+        let trimmed = part.trim();
+        continue while trimmed.is_empty();
+        any = true;
+        let (is_off, name) = if trimmed.strip_prefix("-") is rest? do {
+            (true, rest)
+        } else if trimmed.strip_prefix("+") is rest? do {
+            (false, rest)
+        } else {
+            (false, trimmed)
+        }
+        return false while name.is_empty();
+        if luna_driver.feature_bit_for_name(name) is bit? do {
+            let clear_mask = builtin.math.bit_xor(u32.MAX, bit);
+            if is_off {
+                disable.* = builtin.math.bit_or(disable.*, bit);
+                enable.* = builtin.math.bit_and(enable.*, clear_mask);
+            } else {
+                enable.* = builtin.math.bit_or(enable.*, bit);
+                disable.* = builtin.math.bit_and(disable.*, clear_mask);
+            }
+        }
+    }
+    any
+}
+
 fn options(args: *Arguments) -> ?SessionOptions {
     var opts = SessionOptions.default_options();
-    if args.value("target") is triple? do {
+    if args.value("target-triple") is triple? do {
+        return null while args.has("build-target");
         opts.target = luna_base.TargetSpec.from_triple(triple)?;
+    }
+    if args.value("build-target") is bspec? do {
+        opts.target = parse_build_target(bspec)?;
+    }
+    if args.value("build-mode") is mode? do {
+        opts.build_mode = parse_build_mode(mode)?;
+    }
+    var feat_idx = 0usize;
+    while args.value("build-feature", .index = feat_idx) is feat_spec? do {
+        return null while not apply_build_feature_spec(
+            feat_spec,
+            opts.ref.feature_enable_mask,
+            opts.ref.feature_disable_mask,
+        );
+        feat_idx += 1usize;
+    }
+    var pbt_idx = 0usize;
+    while args.value("package-build-target", .index = pbt_idx) is pbt_spec? do {
+        let (pkg, tgt)? = pbt_spec.split_once("=") else { return null; }
+        return null while pkg.is_empty() or parse_build_target(tgt).is_none();
+        pbt_idx += 1usize;
+    }
+    var pbf_idx = 0usize;
+    while args.value("package-build-feature", .index = pbf_idx) is pbf_spec? do {
+        let (pkg, feat)? = pbf_spec.split_once("=") else { return null; }
+        var dummy_en = 0u32;
+        var dummy_dis = 0u32;
+        return null while pkg.is_empty() or not apply_build_feature_spec(feat, dummy_en.ref, dummy_dis.ref);
+        pbf_idx += 1usize;
+    }
+    var pbm_idx = 0usize;
+    while args.value("package-build-mode", .index = pbm_idx) is pbm_spec? do {
+        let (pkg, mode)? = pbm_spec.split_once("=") else { return null; }
+        return null while pkg.is_empty() or parse_build_mode(mode).is_none();
+        pbm_idx += 1usize;
     }
     if args.action.* matches .run_driver(.pkg_op_cmd(.metadata_view)) or .run_serve(_) {
         opts.format = .json;
@@ -103,6 +236,7 @@ fn options(args: *Arguments) -> ?SessionOptions {
         opts.jobs = workers.as(u16);
     }
     opts.no_ansi = args.has("no-ansi");
+    opts.quiet = args.has("quiet");
     opts.locked = args.has("locked");
     opts.no_cache = args.has("no-cache");
     opts.no_sysroot = args.has("no-sysroot");
@@ -116,7 +250,8 @@ struct Request {
     command: DriverCommand,
     opts: SessionOptions,
     req: SemanticRequest,
-    mode: luna_driver.FormatMode = .stdout,
+    mode: luna_driver.FormatMode = .write,
+    remap_prefixes: Vec<str> = Vec<str>.new(),
     link_args: Vec<str> = Vec<str>.new(),
     run_args: Vec<str> = Vec<str>.new(),
 }
@@ -152,6 +287,9 @@ fn show(
     start: std.time.Instant,
     .payload_envelope: bool = false,
 ) -> i32 {
+    if opts.quiet and result.exit_code == 0i32 and result.diagnostics.is_empty() and command == "check" {
+        return result.exit_code;
+    }
     if result.diagnostics.is_empty() and command != "check" {
         -- A dump or inspector has its own successful payload contract.
         -- Keep it deterministic and separate from timed diagnostic reports.

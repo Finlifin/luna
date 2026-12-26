@@ -598,6 +598,31 @@ fn graph_error(
     DriverErr.CompilationFailed
 }
 
+fn resolve_named_target_path(base: str, bin_target: str, example_target: str) -> ?String {
+    return null while bin_target.is_empty() and example_target.is_empty();
+    let root = if base.ends_with("/package.fl") {
+        base.strip_suffix("/package.fl").unwrap_or(base)
+    } else if base == "package.fl" {
+        "."
+    } else {
+        base
+    }
+    if not bin_target.is_empty() {
+        let bin_sub = std.fmt.format("{}/src/bin/{}.fl", root, bin_target);
+        return bin_sub while std.fs.path_exists(bin_sub.as_str());
+        let src_sub = std.fmt.format("{}/src/{}.fl", root, bin_target);
+        return src_sub while std.fs.path_exists(src_sub.as_str());
+        let main_sub = std.fmt.format("{}/src/main.fl", root);
+        return main_sub while std.fs.path_exists(main_sub.as_str());
+        return bin_sub;
+    }
+    let ex_sub = std.fmt.format("{}/examples/{}.fl", root, example_target);
+    return ex_sub while std.fs.path_exists(ex_sub.as_str());
+    let ex_nested = std.fmt.format("{}/examples/{}/main.fl", root, example_target);
+    return ex_nested while std.fs.path_exists(ex_nested.as_str());
+    ex_sub
+}
+
 fn read_project(
     req: SemanticRequest,
     opts: SessionOptions,
@@ -607,17 +632,35 @@ fn read_project(
     .tests: bool = false,
     .diagnostics: ?*Vec<CompilerDiag> = null,
 ) -> !DriverErr Project {
-    let leaf = Path.new(req.path).file_name().unwrap_or("");
+    let target_override = resolve_named_target_path(req.path, req.bin_target, req.example_target);
+    let effective_input = if target_override is ov? do { ov.as_str() } else { req.path }
+    let leaf = Path.new(effective_input).file_name().unwrap_or("");
     let single =
-        req.path.is_empty() or (leaf.ends_with(".fl") and leaf != "package.fl" and leaf != "umbrella.fl");
-    let resolved = if single and not req.path.is_empty() {
-        absolute(req.path)!
+        effective_input.is_empty()
+            or (leaf.ends_with(".fl") and leaf != "package.fl" and leaf != "umbrella.fl");
+    let resolved = if single and not effective_input.is_empty() {
+        absolute(effective_input)!
     } else {
-        String.from_str(req.path)
+        String.from_str(effective_input)
     }
 
-    let path = if req.path.is_empty() { "<eval>" } else { resolved.as_str() }
-    let sysroot: ?str = if opts.no_sysroot or req.sysroot.is_empty() { null } else { req.sysroot }
+    let path = if effective_input.is_empty() { "<eval>" } else { resolved.as_str() }
+    let env_sysroot = if opts.no_sysroot or not req.sysroot.is_empty() {
+        String.new()
+    } else {
+        std.env.env_var("LUNA_SYSROOT")! {
+            _ => String.new(),
+        }
+    }
+    let sysroot: ?str = if opts.no_sysroot {
+        null
+    } else if not req.sysroot.is_empty() {
+        req.sysroot
+    } else if not env_sysroot.is_empty() {
+        env_sysroot.as_str()
+    } else {
+        null
+    }
     let member: ?str = if req.member.is_empty() { null } else { req.member }
     var cycle = String.new();
 
@@ -845,7 +888,7 @@ fn read_project(
         if not receipt.is_empty() {
             publish_sysroot_key(receipt.as_str(), identity, key, map, root_end, before);
         }
-        if not opts.no_cache and before > 0i64 and not root_ranges.is_empty() {
+        if req.cache_dir.is_empty() and not opts.no_cache and before > 0i64 and not root_ranges.is_empty() {
             let sys_dir = semantic.sysroot_prebuilt_dir();
             if not sys_dir.is_empty() {
                 let raw = identity.bytes;

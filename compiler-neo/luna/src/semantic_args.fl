@@ -46,7 +46,10 @@ fn native(tree: *Tree, node: usize) -> !AllocErr void {
     tree.option(node, "optimization", "0..3|s|z", "Set optimization", .short = 'O', .short_only = true)!;
     tree.flag(node, "thin-lto", "Enable ThinLTO")!;
     tree.option(node, "lto", "thin", "Select link-time optimization")!;
-    tree.option(node, "debug", "LEVEL", "Emit lines or full debug information")!;
+    tree.option(node, "debug", "LEVEL", "Emit none, lines or full debug information")!;
+    tree.option(node, "debug-info", "LEVEL", "Alias for --debug", .key = "debug")!;
+    tree.option(node, "debug-output", "MODE", "Select embedded or separate debug info")!;
+    tree.option(node, "remap-path-prefix", "FROM=TO", "Remap source path prefixes in debug info", .many = true)!;
     tree
         .schema
         .add_arg_to(node, ArgSpec.flag("debug-full", .short = 'g', .help = "Emit full debug information"))!;
@@ -117,18 +120,33 @@ fn inspect(tree: *Tree) -> !AllocErr void {
                 .run_driver(.inspect_cmd(.verify_insp)),
                 .parent = parent,
             )!;
-    let nodes = [item, summary];
-    for i in 0usize..2usize {
+    let verify =
+        tree
+            .command(
+                "verify",
+                "Alias for inspect summary",
+                .run_driver(.inspect_cmd(.verify_insp)),
+                .parent = parent,
+            )!;
+    let nodes = [item, summary, verify];
+    for i in 0usize..3usize {
         let node = nodes[i].*;
         tree.project(node)!;
         tree.positional(node, "entry", "NAME", "Declaration to inspect", .required = true)!;
-        tree.positional(node, "path", "FILE", "Input source", .required = true)!;
+        tree.positional(node, "path", "FILE", "Input source")!;
     }
 }
 
+fn target_selectors(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.option(node, "bin", "NAME", "Select a binary target")!;
+    tree.option(node, "example", "NAME", "Select an example target")
+}
+
 fn commands(tree: *Tree) -> !AllocErr void {
-    let _ = project(tree, "check", "Check source files and packages", .check_cmd)!;
+    let check = project(tree, "check", "Check source files and packages", .check_cmd)!;
+    target_selectors(tree, check)!;
     let build = project(tree, "build", "Build a package or source file", .build_cmd(.native_object))!;
+    target_selectors(tree, build)!;
     entry(tree, build)!;
     tree.option(build, "output", "FILE", "Write the artifact here", .short = 'o')!;
     tree
@@ -136,13 +154,16 @@ fn commands(tree: *Tree) -> !AllocErr void {
             build,
             "emit",
             "KIND",
-            "Emit object, bitcode, llvm, asm, flow-ir, mach-ir, flprod or wasm",
+            "Emit executable, object, bitcode, llvm, asm, flow-ir, mach-ir, flprod or wasm",
         )!;
 
     let run = project(tree, "run", "Run a program and pass through all arguments after --", .run_cmd)!;
+    target_selectors(tree, run)!;
     entry(tree, run)!;
     let suite = project(tree, "test", "Run tests", .test_cmd)!;
     tree.option(suite, "filter", "NAME", "Only run matching tests")!;
+    tree.flag(suite, "list", "List matching tests without running them")!;
+    tree.option(suite, "timeout-ms", "MS", "Kill tests exceeding this timeout in milliseconds")!;
 
     let nodes = [build, run, suite];
     for i in 0usize..3usize {
@@ -263,9 +284,15 @@ fn parse_byte_budget(text: str) -> ?u64 {
 }
 
 fn codegen(args: *Arguments, plan: *Request) -> bool {
-    let count =
-        args.parsed.count("optimization") + args.parsed.count("opt-level") + args.parsed.count("release");
-    return false while count > 1usize;
+    let explicit_opt_count = args.parsed.count("optimization") + args.parsed.count("opt-level");
+    return false while explicit_opt_count > 1usize or args.parsed.count("release") > 1usize;
+
+    if args.has("release") {
+        plan.opts.opt_level.* = 3u8;
+        if not args.has("build-mode") {
+            plan.opts.build_mode.* = .release_safe;
+        }
+    }
 
     if args.has("opt-level") {
         let level? = args.number("opt-level") else { return false; }
@@ -273,8 +300,8 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
         plan.opts.opt_level.* = level.as(u8);
     }
 
-    if args.has("optimization") or args.has("release") {
-        let level = args.text("optimization", .fallback = "2");
+    if args.has("optimization") {
+        let level = args.text("optimization");
         plan.opts.opt_level.* = level match {
             "0" => 0u8,
             "1" => 1u8,
@@ -284,16 +311,27 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
         }
 
         plan.opts.opt_size.* = if level == "s" { 1u8 } else { (level == "z").select(2u8, 0u8) }
-        plan.opts.build_mode.* = if plan.opts.opt_size.* > 0u8 { .release_small } else { .release_safe }
+        if not args.has("build-mode") {
+            plan.opts.build_mode.* = if plan.opts.opt_size.* > 0u8 { .release_small } else { .release_safe }
+        }
     }
 
     return false while args.has("lto") and args.text("lto") != "thin";
     plan.opts.thin_lto.* = args.has("thin-lto") or args.has("lto");
     plan.opts.debug.* = args.text("debug") match {
+        "none" => .none,
         "lines" => .lines,
         "full" => .full,
         "" => if args.has("debug-full") { .full } else { .none },
         _ => return false,
+    }
+
+    if args.value("debug-output") is dbg_out? do {
+        plan.opts.separate_debug.* = dbg_out match {
+            "embedded" => false,
+            "separate" => true,
+            _ => return false,
+        }
     }
 
     if args.value("backend") is b? do {
@@ -348,8 +386,23 @@ fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
     var plan = start;
     plan.req.entry = args.text("entry");
     plan.req.filter = args.text("filter");
+    plan.req.list_tests = args.has("list");
+    if args.has("timeout-ms") {
+        plan.req.timeout_ms = args.number("timeout-ms")?;
+    }
+    plan.req.bin_target = args.text("bin");
+    plan.req.example_target = args.text("example");
+    return null while not plan.req.bin_target.is_empty() and not plan.req.example_target.is_empty();
     plan.req.output = args.text("output");
     plan.req.linker = args.text("linker");
+
+    var remap_idx = 0usize;
+    while args.value("remap-path-prefix", .index = remap_idx) is rule? do {
+        let (from, _)? = rule.split_once("=") else { return null; }
+        return null while from.is_empty();
+        plan.remap_prefixes.push(rule);
+        remap_idx += 1usize;
+    }
 
     if args.has("fuel") {
         plan.req.fuel = args.number("fuel")?;
@@ -363,8 +416,14 @@ fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
         },
 
         .build_cmd(_) if args.has("emit") => {
-            plan.command = .build_cmd(artifact(args.text("emit"))?);
-            plan.req.emit_only = true;
+            let emit_kind = args.text("emit");
+            if emit_kind == "executable" {
+                plan.command = .build_cmd(.native_object);
+                plan.req.emit_only = false;
+            } else {
+                plan.command = .build_cmd(artifact(emit_kind)?);
+                plan.req.emit_only = true;
+            }
         },
 
         .dump_cmd(_) => {

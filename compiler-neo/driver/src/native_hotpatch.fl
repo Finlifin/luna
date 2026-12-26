@@ -1755,13 +1755,7 @@ fn persist_hotpatch_snapshot(
         config = leaf_key;
     }
 
-    var keys = Vec<CguAtomKey>.with_capacity(products.len());
-    for i in 0usize..products.len() {
-        keys.push(products.get_ref(i).unwrap().header.key.*);
-    }
-    let order = sort_indices_by_cgu_key(keys.as_slice())! {
-        _ => return,
-    }
+    let order = native_pipeline_hydrate.canonical_link_order(fc, products);
 
     -- Build inverse maps in O(N): `lowered_idx -> sorted cgu_idx` and `local_decl_idx -> lowered_idx`.
     let n_low = session.lowered.len();

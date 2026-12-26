@@ -139,6 +139,9 @@ pub struct SessionOptions {
     pub format: OutputFormat,
     pub max_diagnostics: usize = usize.MAX,
     pub no_ansi: bool = false,
+    pub quiet: bool = false,
+    pub feature_enable_mask: u32 = 0u32,
+    pub feature_disable_mask: u32 = 0u32,
 }
 
 derive Clone, Copy, Eq, Debug for SessionOptions;
@@ -256,6 +259,11 @@ pub struct SemanticRequest {
     pub output: str = "",
     pub emit_only: bool = false,
     pub filter: str = "",
+    pub list_tests: bool = false,
+    pub timeout_ms: u64 = 0u64,
+    pub bin_target: str = "",
+    pub example_target: str = "",
+    pub remap_path_prefixes: ?Slice<str> = null,
     pub link_args: ?Slice<str> = null,
     pub run_args: ?Slice<str> = null,
     pub linker: str = "",

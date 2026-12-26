@@ -72,6 +72,7 @@ impl Native {
                     .methods = methods,
                     .full_debug = opts.debug == .full,
                     .sources = if opts.debug == .none { null } else { self.sources.* },
+                    .remap_prefixes = self.req.remap_path_prefixes.*,
                 )!;
 
         let cfg = CodegenConfig {
@@ -216,11 +217,30 @@ fn execute(
     let bytes = build.objects<fc>(id)!;
 
     if cmd == .run_cmd {
-        return linker.execute(req, bytes.ref, opts.target, opts.thin_lto, log);
+        return linker
+            .execute(
+                req,
+                bytes.ref,
+                opts.target,
+                opts.thin_lto,
+                log,
+                .jobs = opts.jobs,
+                .cache_dir = cache.as_str(),
+            );
     }
 
     let output = destination(req, "")!;
-    linker.publish(req, bytes.ref, opts.target, opts.thin_lto, output.as_str(), log)!;
+    linker
+        .publish(
+            req,
+            bytes.ref,
+            opts.target,
+            opts.thin_lto,
+            output.as_str(),
+            log,
+            .jobs = opts.jobs,
+            .cache_dir = cache.as_str(),
+        )!;
     0i32
 }
 

@@ -4,7 +4,7 @@
 
 [Stage‑1 性能缺陷修复计划](docs/design/06-performance-repair-plan.md)按并发效率、分析效率、增量效率列出复测负载和验收条件。
 
-## 17 包严格无环依赖图（DAG）
+## 26 包严格无环依赖图（DAG）
 
 ```text
 Layer 0 — 公共底座
@@ -13,11 +13,11 @@ Layer 0 — 公共底座
     Digest128 & Digest256 / CompilerDiag / emit_diag & spend_fuel & AmbientBuild(direct_passing)
 
 Layer 1 — 无损前端（编译器 / fmt / lsp / manifest 共用）
-  lex (luna_lex)           -> base
-  syntax (luna_syntax)     -> base, lex            (SoA AstTree + StableVariantPatternView + Stage-3/4)
-  fmt (luna_fmt)           -> base, lex, syntax    (无损格式化 + --% 指令 + 自验证，零中后端依赖)
-  resolve (luna_resolve)   -> base, lex, syntax    (package.fl/umbrella + ExportSlot + 负依赖 + 宏钩子)
-  hir (luna_hir)           -> base, lex, syntax, resolve (单文件 FileHir + 13 TakeView + Stage-5 双 Hash)
+  lex (luna_lex)               -> base
+  syntax (luna_syntax)         -> base, lex            (SoA AstTree + StableVariantPatternView + Stage-3/4)
+  fmt (luna_fmt)               -> base, lex, syntax    (无损格式化 + --% 指令 + 自验证，零中后端依赖)
+  resolve (luna_resolve)       -> base, lex, syntax    (package.fl/umbrella + ExportSlot + 负依赖 + 宏钩子)
+  hir (luna_hir)               -> base, lex, syntax, resolve (单文件 FileHir + 13 TakeView + Stage-5 双 Hash)
 
 Layer 2 — FCU 终态中端（零 nir::Package，对齐 docs/compilation/fcu-architecture/00..04）
   pool (luna_pool)             -> base             (1+31 分页 SemanticPool + 16K 分块 Slab + TypeRef{core,env} + TermView + InferenceArena)
@@ -27,14 +27,27 @@ Layer 2 — FCU 终态中端（零 nir::Package，对齐 docs/compilation/fcu-ar
   comptime (luna_comptime)     -> base, pool, body_ir, fcu, resolution (64-bit ComptimeVal + ComptimeArena + 无指针 Slots + 32-bit Bc + 效应回调)
   elab (luna_elab)             -> base, hir, pool, body_ir, fcu, resolution, comptime (direct_passing + await_fact/BoundedStackPool + probe_candidate + Linear TrialTx)
 
-Layer 3 — 验证、高阶 IIR 与严格隔离后端
+Layer 3A — 验证、高阶 IIR 与管线契约
   verify (luna_verify)         -> base, pool, body_ir, fcu, resolution (5 子验证器 + 私有局部 Tarjan SCC)
   iir (luna_iir)               -> base, pool, body_ir, fcu, resolution, verify (MonoKey/PhysicalKey + 84-Op IirUnit + 独立 IIR 优化 + CodegenBackend)
-  backend_llvm (luna_backend_llvm) -> base, pool, iir, llvm_kit (全仓唯一依赖 llvm_kit 的薄适配层)
+  pipeline (luna_pipeline)     -> base, iir        (Proposal 0013 PassDag / CguAtomKey / CguProduct / HydrationGraph 共享契约)
+
+Layer 3B — Proposal 0013 零 LLVM 优化与链接中后端
+  flow_ir (luna_flow_ir)       -> base, pool, iir, pipeline (RVSDG FlowIR + Mem2Reg/SROA + SCCP + Vectorize + Inlining)
+  egraph (luna_egraph)         -> base, pool, flow_ir, pipeline (Acyclic E-Graph + Tier-0 ProofCert RulePool)
+  mach_ir (luna_mach_ir)       -> base, pool, pipeline, flow_ir (SSA MachIR + DDG Sched + 3-Tier SPL-DP/Unison/Chordal RA + ra_verify)
+  hydrate (luna_hydrate)       -> base, pipeline   (Path 1 热补丁 / Path 2 并行内存链接 / Path 3 有界流式 ELF64 水合)
+
+Layer 3C — 目标后端与运行时
+  flurry_rt (luna_flurry_rt)             -> base, pipeline (原生启动/OSDC 续体/分配器运行时 CGU)
+  target_x86_64 (luna_target_x86_64)     -> base, pool, pipeline, flow_ir, mach_ir, hydrate (x86-64 TPDE + max-opt ISel & BitVec 编码)
+  target_aarch64 (luna_target_aarch64)   -> base, pool, pipeline, flow_ir, mach_ir, hydrate (ARM64 TPDE + max-opt ISel & BitVec 编码)
+  target_wasm (luna_target_wasm)         -> base, pool, pipeline, flow_ir (WebAssembly Core 2.0 发射)
+  backend_llvm (luna_backend_llvm)       -> base, pool, iir, llvm_kit (全仓唯一依赖 llvm_kit 的薄适配层)
 
 Layer 4 — 统一请求引擎与单二进制入口
-  driver (luna_driver)         -> 全管线 + backend_llvm (统一 DriverEngine + 18 种请求 + 缓存/锁/链接)
-  luna (bin)                   -> base, fmt, driver, cli_kit (CLI / fmt / serve rpc / lsp / mcp)
+  driver (luna_driver)         -> 全管线 + backend_llvm + Proposal 0013 栈 (统一 DriverEngine + 缓存/锁/链接/LSP/MCP/RPC)
+  luna (bin)                   -> base, fmt, driver, cli_kit (单二进制 CLI / fmt / serve rpc / lsp / mcp)
 ```
 
 ## ID 与磁盘编码
@@ -54,9 +67,9 @@ Layer 4 — 统一请求引擎与单二进制入口
 
 ## 单文件前端
 
-在仓库根目录构建后可直接检查源码。以下命令只读取文件，格式化默认写标准输出。
-`--check` 在有差异时打印统一 diff，`-l` 只打印路径，两者发现差异均返回 1。
-前端快照与格式化命令每次处理一个输入文件。语义检查还支持工程目录和依赖包。
+在仓库根目录构建后可直接检查源码。`fmt` 默认原地写回并支持多路径输入，
+`--emit stdout` 写标准输出，`--check` 在有差异时打印统一 diff，`-l` 只打印路径，后两者保持只读并在发现差异时返回 1。
+语义检查还支持工程目录和依赖包。
 
 ```sh
 /tmp/luna-neo dump compiler-neo/base/src/modifiers.fl --emit ast
@@ -111,7 +124,7 @@ mkdir "$dir/app"
 "$tool" clean --cache-dir "$dir/cache"
 ```
 
-CLI 与 MCP/RPC 查询输入使用从 1 开始的行列号，列按 UTF-16 代码单元计算。JSON 结果中的 `line` 和 `character` 与 LSP 一样从 0 开始。重命名输出跨文件补丁，源文件保持原样。
+CLI 与 MCP/RPC 查询输入使用从 1 开始的行列号，列按 UTF-16 代码单元计算。JSON 结果中的 `line` 和 `character` 与 LSP 一样从 0 开始。`refactor rename` 默认写回受影响文件，传入 `--dry-run` 仅输出补丁而不写盘。
 `--overlay` 从另一个文件读入替代内容，`--overlay-json` 文件与 MCP/RPC 的 `overlays` 字段均接受路径到源码字符串的 JSON 对象或 `[{"path":"a.fl","text":"…"}]` 数组。兼容 `content` 作为 `text` 的别名，两者不可同时提供。
 `explain --list` 列出诊断目录，`--stage` 可过滤阶段。查询 `E4xxx` 等分组可读概述。
 诊断报告使用 schema v1。`span` 中的行列从 1 开始，列按 Unicode 标量计算，
@@ -202,7 +215,7 @@ examples=compiler-neo/driver/fixtures/wave5
   项目缓存目录。驱动优先使用项目中的完整依赖镜像，再查只读目录中的完整依赖或
   sysroot 镜像。源文件摘要、ABI 或镜像校验不匹配时重建项目缓存。`--no-cache`
   同时禁用镜像挂载和可执行文件复用。
-- `--release` 对应 `-O2`。LLVM 23 使用 `-O2` 配合 `optsize` 或 `minsize` 表达 `-Os` 和 `-Oz`。
+- `--release` 默认对应 `-O3`（可与显式 `--opt-level` 组合覆盖）。LLVM 23 使用 `-O2` 配合 `optsize` 或 `minsize` 表达 `-Os` 和 `-Oz`。
   `--lto=thin` 需要与 LLVM 动态库版本匹配的 `opt`、`llvm-bcanalyzer` 以及可配合 lld 的 clang。
   `-L`、`-l` 和 `--link-arg` 按原顺序传给链接驱动。
 - `packed.fl`、`packed_constant.fl` 和 `array.fl` 使用隔离的 `--sysroot "$examples/sysroot"`。

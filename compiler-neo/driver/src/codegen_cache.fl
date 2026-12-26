@@ -30,22 +30,29 @@ use std.collections.{HashMap, HashSet}
 use std.path.join_paths;
 use std.prelude.*;
 
+fn non_empty_env(key: str) -> ?String {
+    std.env.env_var(key) match {
+        val! => if val.is_empty() { null } else { val },
+        error _ => null,
+    }
+}
+
 fn directory(requested: str, disabled: bool) -> !DriverErr String {
     return String.new() while disabled;
-    let root = if requested.is_empty() {
-        std.env.env_var("XDG_CACHE_HOME")! {
-            _ => {
-                let home = std.env.env_var("HOME")! {
-                    _ => return String.new(),
-                }
-                std.fmt.format("{}/.cache", home.as_str())
-            },
-        }
-    } else {
+    let path = if not requested.is_empty() {
         String.from_str(requested)
+    } else if non_empty_env("LUNA_CACHE_DIR") is env_cache? do {
+        env_cache
+    } else {
+        let root = if non_empty_env("XDG_CACHE_HOME") is xdg? do {
+            xdg
+        } else {
+            let home? = non_empty_env("HOME") else { return String.new(); }
+            std.fmt.format("{}/.cache", home.as_str())
+        }
+        std.fmt.format("{}/luna/objects", root.as_str())
     }
-    return String.new() while root.is_empty();
-    let path = if requested.is_empty() { std.fmt.format("{}/luna/objects", root.as_str()) } else { root }
+    return String.new() while path.is_empty();
     std.fs.create_dir_all(path.as_str())! {
         _ => {
             return String.new() while requested.is_empty();
