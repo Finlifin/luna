@@ -5,6 +5,7 @@ pub use alg_094.{Change, Document, Element, Stamp}
 pub use alg_095.{CycleDetectedErr, Task, WaitGraph}
 pub use alg_097.{Bank, Cut, Snapshot}
 pub use alg_098.{Call, ChannelOp, HistoryErr, Linearization, MapOp, Mapping, Queue, Register, RegisterOp, SequentialSpec, Slots, Stack}
+pub use alg_099.{Item, Join, Output, Plan, Query, Ranking, project}
 pub use alg_100.{Barrier, Inst, Machine, Value, VmErr, checked}
 use gc_harness.{Digest256, expected_digest, report_word}
 
@@ -23,6 +24,8 @@ pub fn main() -> i32 {
     report_word("ALG-097", CUT, alg_097.run());
     const LINEAR: Digest256 = expected_digest([alg_098.EXPECTED]);
     report_word("ALG-098", LINEAR, alg_098.run());
+    const WINDOW: Digest256 = expected_digest([alg_099.EXPECTED]);
+    report_word("ALG-099", WINDOW, alg_099.run());
     const HEAP: Digest256 = expected_digest([alg_100.EXPECTED]);
     report_word("ALG-100", HEAP, alg_100.run());
     0i32

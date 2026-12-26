@@ -1,0 +1,165 @@
+use alg_099.{Item, Join, Output, Plan, Query, Ranking, project}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn peak() -> u64 {
+    let invoice = 10u64;
+    invoice + 2u64 + (invoice + 3u64)
+}
+
+pub const EXPECTED: u64 = peak();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let left: Array<Item, 2> = [Item { key: 1u16, value: 10i32 }, Item { key: 2u16, value: 0i32 }];
+        let right: Array<Item, 3> = [Item { key: 1u16, value: 2i32 }, Item { key: 1u16, value: 3i32 }, Item { key: 2u16, value: 80i32 }];
+        let q = Query<.A = A, .allocator = allocator>.new(left.as_slice(), right.as_slice())!;
+        let p = Plan { join: .swiss, threshold: 1i32, frame: 2usize, take: 1usize }
+        let out = q.pull(p);
+        assert(q.verify_invariants() and out.matched() == 2usize);
+        out.get(0usize).unwrap().sum.as(u64)
+    }
+}
+
+struct Batch {
+    a: Array<Item, 8>,
+    b: Array<Item, 8>,
+    plan: Plan,
+}
+
+impl Draw for Batch {
+    fn draw() -> #Random !TestErr Self {
+        let left = Array<Item, 8>.from_repeat(Item { key: 0u16, value: 0i32 });
+        let right = Array<Item, 8>.from_repeat(Item { key: 0u16, value: 0i32 });
+        var l = 0u16;
+        var r = 0u16;
+        for i in 0usize..8usize {
+            l += (Random()# % 2u64).as(u16);
+            r += (Random()# % 2u64).as(u16);
+            left[i].* = Item { key: l * 251u16, value: (Random()# % 21u64).as(i32) - 10i32 }
+            right[i].* = Item { key: r * 251u16, value: (Random()# % 21u64).as(i32) - 10i32 }
+        }
+        Self {
+            a: left,
+            b: right,
+            plan: Plan {
+                join: .swiss,
+                threshold: (Random()# % 21u64).as(i32) - 10i32,
+                frame: (Random()# % 6u64).as(usize) + 1usize,
+                take: (Random()# % 12u64).as(usize),
+            },
+        }
+    }
+}
+
+fn mix(a: u64, r: Ranking) -> u64 {
+    a.wrapping_mul(1000003u64).wrapping_add(r.sum'bitvec.as(u64)).wrapping_mul(67u64).wrapping_add((8usize * r.left + r.right).as(u64))
+}
+
+struct Pipeline {
+    valid: bool,
+}
+
+impl NaiveOracle<Batch, u64> for Pipeline {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, b: *Batch) -> u64 {
+        let q = Query.new(b.a.as_slice(), b.b.as_slice());
+        let p = b.plan.*;
+        var other = p;
+        other.join = Join.merge;
+        let pushed = Output.new(p);
+        q.visit(p)# {
+            project(row) => {
+                pushed.accept(row);
+            },
+        }
+        let zipped = Output.new(other);
+        q.visit(other)# {
+            project(row) => {
+                zipped.accept(row);
+            },
+        }
+        let x = q.pull(p);
+        let y = q.pull(other);
+        self.valid.* = q.verify_invariants() and x.same(y.ref) and x.same(pushed.ref) and x.same(zipped.ref);
+        var hash = x.matched().as(u64);
+        for i in 0usize..x.len() {
+            hash = mix(hash, x.get(i).unwrap());
+        }
+        hash
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Materialize {
+    valid: bool,
+}
+
+impl NaiveOracle<Batch, u64> for Materialize {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, b: *Batch) -> u64 {
+        let empty = Ranking { key: 0u16, left: 0usize, right: 0usize, sum: 0i64 }
+        let rows = Array<Ranking, 64>.from_repeat(empty);
+        let sums = Array<i64, 64>.from_repeat(0i64);
+        var n = 0usize;
+        for i in 0usize..8usize {
+            continue while b.a[i].value.* < b.plan.threshold.*;
+            for j in 0usize..8usize {
+                let key = b.a[i].key.*;
+                continue while key != b.b[j].key.*;
+                let row = Ranking { key: key, left: i, right: j, sum: b.a[i].value.*.as(i64) + b.b[j].value.*.as(i64) }
+                rows[n].* = row;
+                var t = n;
+                while rows[t].key.* == key and n - t < b.plan.frame.* {
+                    sums[n].* += rows[t].sum.*;
+                    break while t == 0usize;
+                    t -= 1usize;
+                }
+                n += 1usize;
+            }
+        }
+        var h = n.as(u64);
+        var taken = BitVec<64>.zero();
+        for rank in 0usize..n.min(b.plan.take.*) {
+            var best: ?usize = null;
+            for i in 0usize..n {
+                if taken[i] == 0 and ((best matches null) or sums[i].* > sums[best.unwrap()].*) {
+                    best = i;
+                }
+            }
+            let i = best.unwrap();
+            taken[i] = 1;
+            let v = rows[i].*;
+            h = mix(h, Ranking { key: v.key, left: v.left, right: v.right, sum: sums[i].* });
+        }
+        self.valid.* = taken.as(u64).count_ones().as(usize) == n.min(b.plan.take.*);
+        h
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Pipeline, Materialize, Batch, u64, .seed = 99u64, .label = "ALG-099").unwrap() matches null);
+    let result = Fixture.run();
+    assert(result == EXPECTED);
+    result
+}
+
+test cross_product {
+    assert(run() == 25u64);
+}
