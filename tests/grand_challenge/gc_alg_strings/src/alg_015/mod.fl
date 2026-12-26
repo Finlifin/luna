@@ -1,0 +1,399 @@
+use meta;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.alloc_effect;
+use std.prelude.*;
+
+pub use static_dfa.{Dfa, table_size}
+pub use suite.{EXPECTED, run}
+
+-- Each distinct pattern byte has a column. All absent bytes are the
+-- remaining equivalence class, which returns directly to the root.
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+^attrs.layout.discrete_tag
+enum Class {
+    column: 0..256,
+}
+
+impl Clone for Class {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Class {}
+
+impl Class {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum State {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for State {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for State {}
+
+impl State {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+pure fn power(level: usize) -> value: usize
+where
+    requires level < Type.size_of(usize) * 8usize,
+    ensures value > 0usize,
+{
+    BitVec<64>.from_bit(level).to_uint().as(usize)
+}
+
+struct Hot {
+    base: usize,
+    hits: usize,
+}
+
+struct Cold {
+    failure: State,
+    terminal: usize,
+    depth: usize,
+}
+
+derive Clone, Copy, SoaRecord for Hot;
+derive Clone, Copy, SoaRecord for Cold;
+
+struct Table
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    classes: Vec<?Class, .A = A, .allocator = allocator>,
+    width: usize,
+    patterns: usize,
+    hot: SoaVec<Hot, .A = A, .allocator = allocator>,
+    cold: SoaVec<Cold, .A = A, .allocator = allocator>,
+    edges: Vec<?State, .A = A, .allocator = allocator>,
+}
+
+enum Kind {
+    silent,
+    emit,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .silent => void,
+        .emit => usize,
+        _ => NoReturn,
+    }
+}
+
+-- The owner is supplied through the quote environment. Only the four-byte
+-- index travels between transitions.
+struct Observation
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote table: *Table<.A = A, .allocator = allocator>,
+{
+    id: State,
+}
+
+impl VariantPatternView
+    for Observation<
+        .table = table,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote table: *Table<.A = A, .allocator = alloc> {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        if table.hot.col_get(.hits, self.id.*.index()).unwrap() == 0usize { .silent } else { .emit }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .silent { () } else { table.hot.col_get(.hits, self.id.*.index()).unwrap() }
+    }
+}
+
+-- Observations exist only within a scan of a fully built, immutable table.
+-- Neither projection mutates columns or invokes user code.
+unsafe impl StableVariantPatternView
+    for Observation<
+        .table = table,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote table: *Table<.A = A, .allocator = alloc> {}
+
+trait Compile {
+    fn build(
+        bytes: Slice<u8>,
+        ends: Slice<usize>,
+        begin: usize,
+    ) -> !AllocErr Table<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A;
+
+    ^attrs.comptime_phase
+    pure comptime fn bake(patterns: meta.List<str>) -> meta.List<usize>;
+}
+
+struct Compiler {}
+
+impl Compile for Compiler {
+    fn build(
+        bytes: Slice<u8>,
+        ends: Slice<usize>,
+        begin: usize,
+    ) -> !AllocErr Table<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+        let start = if begin == 0usize { 0usize } else { ends[begin - 1usize].* }
+        let classes = Vec<?Class, .A = A, .allocator = alloc>.try_with_capacity(256usize)!;
+        for i in 0usize..256usize {
+            classes.try_push(null)!;
+        }
+        var width = 0usize;
+        for i in start..bytes.len() {
+            let b = bytes[i].*.as(usize);
+            if classes[b].* == null {
+                classes[b].* = Class.column(width.as(u16));
+                width += 1usize;
+            }
+        }
+        let limit = (bytes.len() - start).checked_add(1usize).ok_or(AllocErr.InvalidLayout)!;
+        let table = Table<.A = A, .allocator = alloc> {
+            classes: classes,
+            width: width,
+            patterns: ends.len() - begin,
+            hot: SoaVec<Hot, .A = A, .allocator = alloc>.try_with_capacity(limit)!,
+            cold: SoaVec<Cold, .A = A, .allocator = alloc>.try_with_capacity(limit)!,
+            edges: Vec<?State, .A = A, .allocator = alloc>.new(),
+        }
+        let root = table.add_state(0usize)!;
+        var pos = start;
+        for i in begin..ends.len() {
+            var current = root;
+            while pos < ends[i].* {
+                let byte = bytes[pos].*.as(usize);
+                let column = table.classes[byte].*.unwrap().index();
+                let slot = table.slot(current, column);
+                if table.edges[slot].* is child? do {
+                    current = child;
+                } else {
+                    let depth = table.cold.col_get(.depth, current.index()).unwrap();
+                    current = table.add_state(depth + 1usize)!;
+                    table.edges[slot].* = current;
+                }
+                pos += 1usize;
+            }
+            let terminal = table.cold.col_ptr(.terminal, current.index()).unwrap();
+            terminal.* += 1usize;
+        }
+        table.complete()!;
+        table
+    }
+}
+
+impl Table<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Reserve all columns before publishing a row. A failed construction
+    -- drops this entire unpublished table and preserves every old group.
+    fn add_state(*self, depth: usize) -> !AllocErr State {
+        let i = self.hot.len();
+        return error AllocErr.InvalidLayout while i >= 0xFFFF_FFFFusize;
+        self.edges.try_reserve(self.width.*)!;
+        self.hot.try_push(Hot { base: self.edges.len(), hits: 0usize })!;
+        self.cold.try_push(Cold { failure: State.at(0u32), terminal: 0usize, depth: depth })!;
+        for column in 0usize..self.width.* {
+            self.edges.try_push(null)!;
+        }
+        State.at(i.as(u32))
+    }
+
+    fn slot(*self, state: State, column: usize) -> usize {
+        self.hot.col_get(.base, state.index()).unwrap() + column
+    }
+
+    fn complete(*self) -> !AllocErr void {
+        let queue = Vec<State, .A = A, .allocator = alloc>.try_with_capacity(self.hot.len())!;
+        queue.try_push(State.at(0u32))!;
+        var head = 0usize;
+        while head < queue.len() {
+            let state = queue[head].*;
+            let i = state.index();
+            let fallback = self.cold.col_get(.failure, i).unwrap();
+            let terminal = self.cold.col_get(.terminal, i).unwrap();
+            let inherited = if i == 0usize { 0usize } else { self.hot.col_get(.hits, fallback.index()).unwrap() }
+            self.hot.col_ptr(.hits, i).unwrap().* = terminal + inherited;
+            for column in 0usize..self.width.* {
+                let slot = self.slot(state, column);
+                let next = if i == 0usize { State.at(0u32) } else { self.edges[self.slot(fallback, column)].*.unwrap() }
+                if self.edges[slot].* is child? do {
+                    self.cold.col_ptr(.failure, child.index()).unwrap().* = next;
+                    queue.try_push(child)!;
+                } else {
+                    self.edges[slot].* = next;
+                }
+            }
+            head += 1usize;
+        }
+    }
+
+    fn outputs(*self, state: State) -> u128 {
+        let view = Observation<.table = self, .A = A, .allocator = alloc> { id: state }
+        view match {
+            .silent => 0u128,
+            .emit(count) => count.as(u128),
+        }
+    }
+
+    fn count(*self, text: Slice<u8>) -> u128 {
+        assert(Type.size_of(Observation<.table = self, .A = A, .allocator = alloc>) == 4usize);
+        var state = State.at(0u32);
+        var hits = self.outputs(state);
+        for i in 0usize..text.len() {
+            state = self.classes[text[i].*.as(usize)].* match {
+                col? => self.edges[self.slot(state, col.index())].*.unwrap(),
+                null => State.at(0u32),
+            }
+            hits += self.outputs(state);
+        }
+        hits
+    }
+
+    fn verify_invariants(*self) -> bool {
+        let n = self.hot.len();
+        return false while n == 0usize or self.cold.len() != n or self.edges.len() != n * self.width.*;
+        return false while self.classes.len() != 256usize or self.width.* > 256usize;
+        var used = 0usize;
+        for byte in 0usize..256usize {
+            if self.classes[byte].* is column? do {
+                return false while column.index() >= self.width.*;
+                used += 1usize;
+            }
+        }
+        return false while used != self.width.*;
+        var total = 0usize;
+        for i in 0usize..n {
+            let row = self.cold.get(i).unwrap();
+            let f = row.failure.index();
+            return false while i == 0usize and (f != 0usize or row.depth != 0usize);
+            return false while f >= n or (i > 0usize and self.cold.col_get(.depth, f).unwrap() >= row.depth);
+            let inherited = if i == 0usize { 0usize } else { self.hot.col_get(.hits, f).unwrap() }
+            return false while self.hot.col_get(.hits, i).unwrap() != row.terminal + inherited;
+            return false while self.hot.col_get(.base, i).unwrap() != i * self.width.*;
+            total += row.terminal;
+        }
+        for i in 0usize..self.edges.len() {
+            let dest? = self.edges[i].* else { return false; }
+            return false while dest.index() >= n;
+        }
+        total == self.patterns.*
+    }
+}
+
+{-
+    The active tables are the set bits of the dictionary size, largest
+    first. Insertion builds a replacement for the trailing run of ones.
+    Each pattern byte participates in at most one rebuild per level.
+-}
+pub struct Online
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    bytes: Vec<u8, .A = A, .allocator = allocator>,
+    ends: Vec<usize, .A = A, .allocator = allocator>,
+    groups: Vec<Table<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+impl Online<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self {
+            bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
+            ends: Vec<usize, .A = A, .allocator = alloc>.new(),
+            groups: Vec<Table<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn len(*self) -> usize = self.ends.len();
+    pub fn group_count(*self) -> usize = self.groups.len();
+
+    pub fn try_insert(*self, pattern: Slice<u8>) -> !AllocErr void
+    where
+        outcomes
+            modify(self)
+                and read(pattern)
+                and alloc_effect(alloc)
+                and kill(self.bytes.storage_view(), self.ends.storage_view(), self.groups.storage_view()),
+    {
+        let previous = self.len();
+        let saved = self.bytes.len();
+        let next = previous.checked_add(1usize).ok_or(AllocErr.InvalidLayout)!;
+        let merge = next.trailing_zeros().as(usize);
+        let size = power(merge);
+        let keep = self.group_count() - merge;
+        self.ends.try_reserve(1usize)!;
+        self.bytes.try_extend_from_slice(pattern)!;
+        self.ends.try_push(self.bytes.len())! {
+            _ as err => {
+                self.bytes.truncate(saved);
+                return error err;
+            },
+        }
+        let batch = Compiler.build<A, alloc>(self.bytes.as_slice(), self.ends.as_slice(), next - size)! {
+            _ as err => {
+                self.bytes.truncate(saved);
+                self.ends.truncate(previous);
+                return error err;
+            },
+        }
+        if merge > 0usize {
+            self.groups[keep].* = batch;
+            self.groups.truncate(keep + 1usize);
+        } else {
+            self.groups.try_push(batch)! {
+                _ as err => {
+                    self.bytes.truncate(saved);
+                    self.ends.truncate(previous);
+                    return error err;
+                },
+            }
+        }
+    }
+
+    pub fn insert(*self, pattern: Slice<u8>) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self)
+                and read(pattern)
+                and alloc_effect(alloc)
+                and kill(self.bytes.storage_view(), self.ends.storage_view(), self.groups.storage_view()),
+    {
+        deliver_alloc<alloc>(self.try_insert(pattern))
+    }
+
+    -- Duplicates and overlaps count separately. An empty pattern matches
+    -- every boundary, including the boundary before the first byte.
+    pub fn count(*self, text: Slice<u8>) -> u128 {
+        var total = 0u128;
+        for i in 0usize..self.groups.len() {
+            total += self.groups[i].count(text);
+        }
+        total
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var remaining = self.len();
+        return false while self.group_count() != remaining.count_ones().as(usize);
+        for i in 0usize..self.groups.len() {
+            let size = power(remaining.checked_ilog2().unwrap().as(usize));
+            let table = self.groups[i];
+            return false while table.patterns.* != size or not table.verify_invariants();
+            remaining -= size;
+        }
+        remaining == 0usize and self.ends.last().unwrap_or(0usize) == self.bytes.len()
+    }
+}

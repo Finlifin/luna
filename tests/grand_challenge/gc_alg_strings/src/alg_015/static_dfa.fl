@@ -1,0 +1,101 @@
+use alg_015.{Compile, Compiler}
+use meta;
+use std.prelude.*;
+
+pure comptime fn suffix(text: meta.List<u8>, word: meta.List<u8>) -> bool {
+    return false while word.len() > text.len();
+    let base = text.len() - word.len();
+    for i in 0..word.len() {
+        return false while text[base + i] != word[i];
+    }
+    true
+}
+
+pure comptime fn longest(prefixes: meta.List<meta.List<u8>>, text: meta.List<u8>) -> Integer {
+    var best = 0;
+    for i in 1..prefixes.len() {
+        if prefixes[i].len() > prefixes[best].len() and suffix(text, prefixes[i]) {
+            best = i;
+        }
+    }
+    best
+}
+
+{-
+    Construct the equivalent DFA directly from distinct byte prefixes,
+    independent of runtime failure links. The first 256 cells map each
+    byte to a column. Each following row has a hit count, an absent-byte
+    transition and one transition per alphabet byte. Targets are absolute
+    row offsets so the scan never searches the alphabet or a failure chain.
+-}
+comptime impl Compile for Compiler {
+    pure comptime fn bake(patterns: meta.List<str>) -> meta.List<usize> {
+        var alphabet: meta.List<u8> = [];
+        var prefixes: meta.List<meta.List<u8>> = [[]];
+        for pattern in patterns {
+            var path: meta.List<u8> = [];
+            for byte in pattern.bytes() {
+                if alphabet.index_of(byte) == null {
+                    alphabet.push(byte);
+                }
+                path.push(byte);
+                if prefixes[longest(prefixes, path)].len() != path.len() {
+                    prefixes.push(path);
+                }
+            }
+        }
+        var cells: meta.List<usize> = [];
+        for raw in 0..256 {
+            let column = alphabet.index_of(raw.as(u8)) match {
+                i? => i + 2,
+                null => 1,
+            }
+            cells.push(column.as(usize));
+        }
+        let stride = alphabet.len() + 2;
+        for prefix in prefixes {
+            var hits = 0usize;
+            for pattern in patterns {
+                if suffix(prefix, pattern.bytes()) {
+                    hits += 1usize;
+                }
+            }
+            cells.push(hits);
+            cells.push(256usize);
+            for byte in alphabet {
+                let dest = longest(prefixes, prefix.appended(byte));
+                cells.push((256 + dest * stride).as(usize));
+            }
+        }
+        cells
+    }
+}
+
+pub pure comptime fn table_size(patterns: meta.List<str>) -> usize {
+    Compiler.bake(patterns).len().as(usize)
+}
+
+-- The table can live in read-only storage and be shared across scans.
+pub struct Dfa where N: usize {
+    cells: Array<usize, N>,
+}
+
+-- Read-only scans share only an array of plain usize values.
+unsafe impl Sync for Dfa<N> where N: usize {}
+
+impl Dfa<N> where N: usize {
+    pub pure comptime fn bake(patterns: meta.List<str>) -> Self {
+        Self { cells: Array<usize, N>.from_comptime_list(Compiler.bake(patterns)) }
+    }
+
+    pub fn count(*self, text: Slice<u8>) -> u128 {
+        var row = 256usize;
+        var hits = self.cells[row].*.as(u128);
+        for i in 0usize..text.len() {
+            let column = self.cells[text[i].*.as(usize)].*;
+            row = self.cells[row + column].*;
+            hits += self.cells[row].*.as(u128);
+        }
+        hits
+    }
+}

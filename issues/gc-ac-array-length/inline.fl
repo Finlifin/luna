@@ -1,0 +1,11 @@
+use meta;
+use std.prelude.*;
+
+const WORDS: meta.List<str> = ["a", "ab"];
+
+test inline_length {
+    inline for word in WORDS {
+        let bytes = Array<u8, word.byte_length().as(usize)>.from_fn(|i| word.byte(i.as(u64)).unwrap());
+        assert(bytes.as_slice()[0usize].* == 97u8);
+    }
+}

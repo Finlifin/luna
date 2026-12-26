@@ -1933,3 +1933,4 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - [ALG-016 编译期宽度交付](gc-myers-clause-value/README.md) 记录了同一显式实参 31 在方法子句中变成 0 的原生复现。
 - [Stage-1 空入口编译失败](gc-stage1-sysroot/README.md) 记录了内置包签名错误和三后端双架构受阻范围。
 - [DS-23 局部优化档位](gc-wavelet-pipeline/README.md) 记录了公开 profile 属性在 Stage-0 的 E2001 和未通过的 F13 验收。
+- [ALG-015 静态数组长度求值](gc-ac-array-length/README.md) 对比了直接传入长度表达式与先绑定长度的两组编译期及原生特化行为。
