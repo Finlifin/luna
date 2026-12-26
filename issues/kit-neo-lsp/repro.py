@@ -208,7 +208,14 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                 kit = symbol == "parse_argv"
                 target = source.with_name("parse_cmd.fl" if kit else "arguments.fl")
                 other = source.with_name("lib.fl" if kit else "tests.fl")
-                files = [target, other, source]
+                # The migrated CLI package has additional callers. Keep the
+                # benchmark valid for both the archived and current layout.
+                peers = [target, other]
+                if kit:
+                    peers.extend(f for f in sorted(source.parent.rglob("*.fl"))
+                                 if f not in (*peers, source) and re.search(r"\bparse_argv\b", f.read_text()))
+                files = [*peers, source]
+                print("rename buffers", [f.name for f in files], flush=True)
                 originals = {f: f.read_text() for f in files}
                 alias = symbol + "_renamed"
                 replacements = {}
@@ -222,8 +229,8 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                     assert content != updated and alias not in content, f
                     replacements[f] = updated
                 seen = []
-                baseline = call("textDocument/definition", at, batch=opened(target) + opened(other), seen=seen)
-                assert sorted(seen) == sorted((f.as_uri(), 1, []) for f in (target, other)), seen
+                baseline = call("textDocument/definition", at, batch=b"".join(map(opened, peers)), seen=seen)
+                assert sorted(seen) == sorted((f.as_uri(), 1, []) for f in peers), seen
                 assert len(baseline) == 1 and baseline[0]["uri"] == target.as_uri(), baseline
                 for number in range(1, rename_rounds + 1):
                     version = number + 1
@@ -333,7 +340,7 @@ if __name__ == "__main__":
     parser.add_argument("--hot", type=int, default=0, help="repeat and compare warm queries")
     parser.add_argument("--edits", type=int, default=0, help="alternate insertion and removal, one publication per edit")
     parser.add_argument("--rename-rounds", type=int, default=0,
-                        help="rename and restore a function in three buffers, checking the target after each batch")
+                        help="rename and restore a function in all affected buffers, checking the target after each batch")
     args = parser.parse_args()
     if args.rename_rounds < 0 or (args.rename_rounds and (args.fixture or args.queries_only or
             args.open_only or args.edit_only or args.edits)):
