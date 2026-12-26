@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
@@ -32,7 +33,7 @@ def sample(pid):
 
 def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
         queries_only=False, open_only=False, explicit_cache=True, jobs=None,
-        request_timeout=150, hint_lines=(), hot=0, edits=0):
+        request_timeout=150, hint_lines=(), hot=0, edits=0, rename_rounds=0):
     reserve = max(4096, memory("MemTotal:") * .10)
     if memory() < reserve:
         raise RuntimeError("insufficient available memory")
@@ -75,7 +76,7 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
 
         timings = {}
 
-        def call(method, params=None, *, notify=False, publication=False, idle=0):
+        def call(method, params=None, *, notify=False, publication=False, idle=0, batch=b"", seen=None):
             nonlocal seq
             packet = dict(jsonrpc="2.0", method=method, params=params)
             if not notify:
@@ -89,7 +90,7 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
             begin = time.monotonic()
             if profile:
                 print("BEGIN", method, begin, flush=True)
-            proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+            proc.stdin.write(batch + b"Content-Length: %d\r\n\r\n" % len(data) + data)
             proc.stdin.flush()
             result = None
             if idle:
@@ -111,6 +112,9 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                     key, value = row.split(b":", 1)
                     headers[key.lower()] = value.strip()
                 reply = json.loads(proc.stdout.read(int(headers[b"content-length"])))
+                if seen is not None and reply.get("method") == "textDocument/publishDiagnostics":
+                    p = reply["params"]
+                    seen.append((p["uri"], p.get("version"), [x["code"] for x in p["diagnostics"]]))
                 if publication:
                     if (reply.get("method") == "textDocument/publishDiagnostics"
                             and reply["params"]["uri"] == doc["uri"]):
@@ -196,7 +200,46 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                 region = dict(start=dict(line=0, character=0), end=dict(line=last, character=0))
                 hints = call("textDocument/inlayHint", dict(textDocument=doc, range=region))
                 print("hint end line", last, "items", len(hints), flush=True)
-            if not queries_only and not open_only:
+            if rename_rounds:
+                from burst import changed, opened
+
+                kit = symbol == "parse_argv"
+                target = source.with_name("parse_cmd.fl" if kit else "arguments.fl")
+                other = source.with_name("lib.fl" if kit else "tests.fl")
+                files = [target, other, source]
+                originals = {f: f.read_text() for f in files}
+                alias = symbol + "_renamed"
+                replacements = {}
+                for f, content in originals.items():
+                    if kit:
+                        updated = re.sub(r"\bparse_argv\b", alias, content)
+                    elif f == target:
+                        updated = content.replace("fn parse(", f"fn {alias}(")
+                    else:
+                        updated = content.replace("arguments.parse(", f"arguments.{alias}(")
+                    assert content != updated and alias not in content, f
+                    replacements[f] = updated
+                seen = []
+                baseline = call("textDocument/definition", at, batch=opened(target) + opened(other), seen=seen)
+                assert sorted(seen) == sorted((f.as_uri(), 1, []) for f in (target, other)), seen
+                assert len(baseline) == 1 and baseline[0]["uri"] == target.as_uri(), baseline
+                for number in range(1, rename_rounds + 1):
+                    version = number + 1
+                    contents = replacements if number % 2 else originals
+                    batch = b"".join(changed(f, version, contents[f]) for f in files)
+                    seen = []
+                    print("rename round", number, flush=True)
+                    match = call("textDocument/definition", at, batch=batch, seen=seen)
+                    assert sorted(seen) == sorted((f.as_uri(), version, []) for f in files), seen
+                    assert len(match) == 1 and match[0]["uri"] == target.as_uri(), match
+                    span = match[0]["range"]
+                    a, b = span["start"], span["end"]
+                    assert a == baseline[0]["range"]["start"] and b["line"] == a["line"], span
+                    row = contents[target].splitlines()[a["line"]].encode("utf-16-le")
+                    word = row[2*a["character"]:2*b["character"]].decode("utf-16-le")
+                    assert word == (alias if number % 2 else symbol), (word, match)
+                assert all(f.read_text() == originals[f] for f in files)
+            if not queries_only and not open_only and not rename_rounds:
                 if fixture:
                     end = dict(line=line, character=start + len(symbol))
                     change = dict(range=dict(start=pos, end=end), text="")
@@ -285,7 +328,12 @@ if __name__ == "__main__":
     parser.add_argument("--profile", type=Path, help="write per-process perf samples to a new file")
     parser.add_argument("--hot", type=int, default=0, help="repeat and compare warm queries")
     parser.add_argument("--edits", type=int, default=0, help="alternate insertion and removal, one publication per edit")
+    parser.add_argument("--rename-rounds", type=int, default=0,
+                        help="rename and restore a function in three buffers, checking the target after each batch")
     args = parser.parse_args()
+    if args.rename_rounds < 0 or (args.rename_rounds and (args.fixture or args.queries_only or
+            args.open_only or args.edit_only or args.edits)):
+        parser.error("--rename-rounds requires a full project session without --edits")
     if args.hot < 0 or args.edits < 0 or ((args.hot or args.edits) and
             (args.fixture or args.queries_only or args.open_only or args.edit_only)):
         parser.error("--hot and --edits require a full project session and nonnegative counts")
@@ -310,7 +358,7 @@ if __name__ == "__main__":
     flags = dict(profile=args.profile, queries_only=args.queries_only, open_only=args.open_only,
                  jobs=args.jobs, request_timeout=args.request_timeout,
                  explicit_cache=not args.omit_cache_dir, hint_lines=args.hint_lines,
-                 hot=args.hot, edits=args.edits)
+                 hot=args.hot, edits=args.edits, rename_rounds=args.rename_rounds)
     if args.fixture:
         root = Path(__file__).resolve().parents[2]
         run(args.binary.resolve(), root, root / "compiler-neo/driver/fixtures/wave6_query/src/lib.fl",
