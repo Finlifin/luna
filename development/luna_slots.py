@@ -9,7 +9,7 @@ import time
 LOCK_DIR = Path("/tmp/luna-dev-002")
 # Existing wrappers hold luna-safe.lock exclusively. Count all of them
 # together as one slot. Try the new slots first so old clients can progress.
-SLOTS = ("luna-safe.1.lock", "luna-safe.2.lock", "luna-safe.lock")
+SLOTS = ("luna-safe.1.lock", "luna-safe.2.lock", "luna-safe.3.lock", "luna-safe.lock")
 
 
 @contextmanager

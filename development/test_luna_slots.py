@@ -36,22 +36,22 @@ with luna_slot(Path(sys.argv[1])):
         self.assertTrue(select.select([worker.stdout], [], [], 5)[0])
         self.assertEqual(worker.stdout.readline().strip(), line)
 
-    def test_three_slots_and_recovery_after_process_death(self):
+    def test_four_slots_and_recovery_after_process_death(self):
         workers = []
-        for _ in range(3):
+        for _ in range(4):
             worker = self.start()
             self.expect(worker, "entered")
             workers.append(worker)
-        fourth = self.start()
-        self.assertFalse(select.select([fourth.stdout], [], [], 0.3)[0])
+        fifth = self.start()
+        self.assertFalse(select.select([fifth.stdout], [], [], 0.3)[0])
         workers[1].kill()
         workers[1].wait(timeout=5)
-        self.expect(fourth, "entered")
+        self.expect(fifth, "entered")
 
     def test_legacy_worktree_occupies_exactly_one_slot(self):
         with (self.directory / "luna-safe.lock").open("a") as legacy:
             fcntl.flock(legacy, fcntl.LOCK_EX)
-            for _ in range(2):
+            for _ in range(3):
                 self.expect(self.start(), "entered")
             worker = self.start()
             self.assertFalse(select.select([worker.stdout], [], [], 0.3)[0])

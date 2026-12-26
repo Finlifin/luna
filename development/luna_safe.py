@@ -7,7 +7,7 @@ Usage:
         [--] <luna-subcommand> [luna-args...]
 
 Guarantees:
-1. Admits at most three concurrent Luna tasks across worktrees via luna_slots.
+1. Admits at most four concurrent Luna tasks across worktrees via luna_slots.
 2. Requires host `MemAvailable >= --min-avail-mib` (default 6144 MiB) before launch.
 3. Caps `-j` / `--jobs` to `--max-jobs` (default 2) and injects `-j 1` for
    `check`/`build`/`test`/`run` when no `-j` flag is provided.
