@@ -122,7 +122,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
             let base = cursor;
 
             if summary is cert? do {
-                if not table.summary_verified.get(i).unwrap() {
+                if table.verified_ranges.get(i).unwrap().is_none() {
                     let fresh = cert.seal(self.pool, table.summary_words())! {
                         _ => return error FlimgErr.InvalidRecord,
                     }
