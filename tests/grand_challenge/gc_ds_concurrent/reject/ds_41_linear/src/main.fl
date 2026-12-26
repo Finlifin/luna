@@ -1,0 +1,8 @@
+use gc_ds_concurrent.KpQueue;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let q = KpQueue.new(1usize, 32usize);
+    let owner = q.claim<q.ref>(0usize);
+    0i32
+}

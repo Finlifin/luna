@@ -6,8 +6,8 @@ use std.thread;
 pub trait QueueRace {
     fn empty() -> Self;
     fn solo(*self) -> bool;
-    fn push_item(*self, value: u64);
-    fn pop_item(*self) -> ?u64;
+    fn push_item(*self, lane: usize, value: u64);
+    fn pop_item(*self, lane: usize) -> ?u64;
     fn valid(*self) -> bool;
 }
 
@@ -57,9 +57,9 @@ fn worker(team: Arc<Team<M>>) -> Vec<Sample> where M :- QueueRace + Send + Sync 
             let value = (batch * 40usize + id * WIDTH + i).as(u64);
             var result: ?u64 = null;
             if pushing {
-                s.map.push_item(value);
+                s.map.push_item(id, value);
             } else {
-                result = s.map.pop_item();
+                result = s.map.pop_item(id);
             }
             let end = s.clock.fetch_add(1u64, AtomicOrdering.seq_cst);
             samples.push(Sample { start: start, end: end, pushing: pushing, value: value, result: result });
@@ -118,7 +118,7 @@ fn perform(scope: *thread.ThreadScope) where M :- QueueRace + Send + Sync {
     assert(team.strong_count() == 1usize);
     let s = unsafe { team.as_ptr() }
     assert(s.map.valid());
-    assert(s.map.pop_item() == null);
+    assert(s.map.pop_item(0usize) == null);
     let history = Vec<Call<ChannelOp, ?u64>>.with_capacity(4usize * WIDTH);
     for batch in 0usize..BATCHES {
         history.clear();

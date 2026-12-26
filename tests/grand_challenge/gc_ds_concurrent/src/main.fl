@@ -1,6 +1,7 @@
 pub use ds_38.{Domain, EpochPin, HazardShield}
 pub use ds_39.{SkipEntry, SkipErr, SkipList, SkipOffer}
 pub use ds_40.{BwErr, BwTree, BwWrite}
+pub use ds_41.{KpErr, KpPermit, KpQueue}
 pub use ds_42.{ChaseLev, DequeOwner, Lcrq, RingErr}
 pub use ds_43.{SplitErr, SplitMap, SplitUpdate}
 pub use ds_44.{LeftRight, Publication}
@@ -13,6 +14,8 @@ pub fn main() -> i32 {
     report_word("DS-39", SKIP, ds_39.run());
     const BW: Digest256 = expected_digest([ds_40.EXPECTED]);
     report_word("DS-40", BW, ds_40.run());
+    const KP: Digest256 = expected_digest([ds_41.EXPECTED]);
+    report_word("DS-41", KP, ds_41.run());
     const RINGS: Digest256 = expected_digest([ds_42.EXPECTED]);
     report_word("DS-42", RINGS, ds_42.run());
     const SPLIT: Digest256 = expected_digest([ds_43.EXPECTED]);

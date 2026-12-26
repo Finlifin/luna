@@ -227,12 +227,12 @@ impl QueueRace for ChaseLev {
     fn empty() -> Self = ChaseLev.new();
     fn solo(*self) -> bool = true;
 
-    fn push_item(*self, value: u64) {
+    fn push_item(*self, lane: usize, value: u64) {
         let owner = self.claim<self>();
         assert(self.push(owner.ref, value));
         self.release(owner);
     }
 
-    fn pop_item(*self) -> ?u64 = self.steal();
+    fn pop_item(*self, lane: usize) -> ?u64 = self.steal();
     fn valid(*self) -> bool = self.verify_invariants();
 }

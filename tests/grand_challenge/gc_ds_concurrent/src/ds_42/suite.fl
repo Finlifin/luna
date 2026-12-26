@@ -144,11 +144,11 @@ impl QueueRace for Lcrq {
     fn empty() -> Self = Lcrq.new(4usize, 512usize);
     fn solo(*self) -> bool = false;
 
-    fn push_item(*self, value: u64) {
+    fn push_item(*self, lane: usize, value: u64) {
         self.push(value).unwrap();
     }
 
-    fn pop_item(*self) -> ?u64 = self.pop().unwrap();
+    fn pop_item(*self, lane: usize) -> ?u64 = self.pop().unwrap();
     fn valid(*self) -> bool = self.verify_invariants();
 }
 
