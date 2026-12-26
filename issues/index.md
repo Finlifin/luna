@@ -2106,3 +2106,4 @@ DS-23、DS-30、ALG-031 的 F13 检查及 Stage-1 仍挂起，未运行 ARM64。
 - [DS-13 缺失静态方法](gc-pma-missing-method/README.md) 对 BitVec<256> 的未解析调用通过 check，随后在降码时失败。
 - [ALG-097 栈界推导](gc-stack-bound/README.md) 派生枚举相等判断无法确认 64 KiB 栈界，模式匹配对照通过。
 - [ALG-097 自定义栈池环境](gc-pool-delivery/README.md) 在效应处理器上安装带 quote 分配器的栈池导致未解析的洞或环境参数个数不匹配。
+- [ALG-069 CMTT 组合分支](gc-cmtt-branch/README.md) 在生成循环中捕获局部标量使拼接后的运行时函数报 E7404。

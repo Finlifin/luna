@@ -1,0 +1,42 @@
+use meta.compose_branch;
+
+enum TestErr {
+    Bad,
+}
+
+use std.prelude.*;
+
+struct Frame {
+    x: usize,
+}
+
+impl Frame {
+    fn apply(*self, a: u8, b: usize, c: usize) -> !TestErr usize = self.x.* + a.as(usize) + b + c;
+}
+
+comptime fn emit(i: Integer) -> < frame: *Frame |- !TestErr usize > {
+    let rule = i.as(u8);
+    let n = (i + 1).as(usize);
+    let head = (i + 2).as(usize);
+    '(frame.apply(rule, n, head))
+}
+
+comptime fn make() -> < frame: *Frame |- !TestErr usize > {
+    var code = emit(9);
+    for i in 0..4 {
+        let tag = i.as(usize);
+        let ok: < frame: *Frame |- bool > = '(frame.x.* == tag);
+        code = compose_branch(ok, emit(i + 1), code);
+    }
+    code
+}
+
+fn run(ptr: *Frame) -> !TestErr usize {
+    const code = make();
+    ~[frame = ptr]<code>
+}
+
+test generated {
+    let f = Frame { x: 1usize }
+    assert(run(f.ref).unwrap() == 10usize);
+}
