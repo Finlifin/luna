@@ -378,6 +378,24 @@ where
     }
 }
 
+-- A local import can shadow an older binding without changing the
+-- consumer or any of its previous inputs. Observe the resolved file
+-- identities separately, so ensure_unit replaces both directions of the
+-- edge set even on a textually unchanged consumer.
+fn links(revision: *Revision, i: usize) -> Observation {
+    var digest = Digest128.ZERO;
+    if revision.references.get_ref(i) is refs? do {
+        if not refs.is_empty() {
+            var hash = luna_base.Blake3Hasher.new();
+            for j in 0usize..refs.len() {
+                hash.write_u64(refs.get(j).unwrap().as(u64));
+            }
+            digest = hash.finish_128();
+        }
+    }
+    Observation.new(.src_header_hash, 0x1_0000_0000u64 + i.as(u64), digest)
+}
+
 fn register(
     world: *Fcu,
     root: AnalUnit,
@@ -386,7 +404,17 @@ fn register(
     key: Digest256,
     revision: *Revision,
 ) -> !DriverErr void {
+    var observed = Vec<Observation>.new();
+    for i in 0usize..inputs.len() - 1usize {
+        continue while revision.incremental.* and not revision.changed[i].*;
+        observed.push(links(revision, i));
+    }
+    if revision.incremental.* {
+        let _ = world.deps.verify_or_invalidate(root, observed.as_slice());
+    }
+
     var outputs = Vec<Observation>.new();
+    var cursor = 0usize;
     outputs.push(inputs[0usize].*);
     for i in 0usize..inputs.len() - 1usize {
         let own = inputs[i + 1usize].*;
@@ -395,6 +423,8 @@ fn register(
         continue while revision.incremental.* and not revision.changed[i].*;
         var reads = Vec<Observation>.new();
         reads.push(own);
+        reads.push(observed.get(cursor).unwrap());
+        cursor += 1usize;
         if revision.references.get_ref(i) is refs? do {
             for j in 0usize..refs.len() {
                 reads.push(inputs[refs.get(j).unwrap() + 1usize].*);
@@ -412,10 +442,11 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
         }
         return;
     }
-    rev.warm_revisions.* = epoch.warm_revisions + 1usize;
     rev.previous_syntax.* = epoch.syntax;
     let world = epoch.world;
-    if epoch.front_only or epoch.expanded or epoch.code != 0i32 or not epoch.messages.is_empty() {
+    if epoch.front_only or (epoch.expanded and not epoch.navigation.ready)
+        or epoch.code != 0i32 or (not epoch.messages.is_empty() and not epoch.navigation.semantic_clean)
+    {
         if timings.is_enabled() {
             eprintln(
                 "[resident] rebuild=unstable expanded={} code={} messages={}",
@@ -425,12 +456,14 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
         -- Semantic errors never publish a reusable semantic world. A clean
         -- front end can still supply HIR under the same binding guard.
         if rev.syntax_budget.* != 0usize {
+            rev.warm_revisions.* = epoch.warm_revisions + 1usize;
             revisions.clear_products(world.ref);
             fc.* = world;
-            if not epoch.expanded and epoch.navigation.ready
-                and epoch.navigation.front_messages.is_empty() and not epoch.hirs.is_empty()
+            let nav = epoch.navigation;
+            if nav.ready and nav.clean_lowering
+                and not frontend.has_errors(nav.ref.front_messages) and not epoch.hirs.is_empty()
             {
-                let nav = epoch.navigation;
+                rev.previous_sources.* = epoch.sources;
                 rev.previous_tree.* = nav.tree;
                 rev.previous.* = nav.hits;
                 rev.hirs.* = epoch.hirs;
@@ -439,13 +472,17 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
         return;
     }
     let inputs = dependencies(project.configuration.*, map, project.original_files.*);
+    rev.warm_revisions.* = epoch.warm_revisions + 1usize;
     let _ = world.verify_or_invalidate(epoch.root, inputs.as_slice());
     rev.collect(world.ref, map.len());
     let navigation = epoch.navigation;
     rev.previous.* = navigation.hits;
     if navigation.ready {
+        rev.previous_sources.* = epoch.sources;
         rev.previous_tree.* = navigation.tree;
-        rev.hirs.* = epoch.hirs;
+        if navigation.clean_lowering {
+            rev.hirs.* = epoch.hirs;
+        }
     }
     fc.* = world;
 }
@@ -726,11 +763,6 @@ impl Session {
                 self.epochs.len() + 1usize, self.stats.evictions.*,
             );
         }
-        let next_warm = if revision.incremental or revision.syntax_budget != 0usize {
-            revision.warm_revisions
-        } else {
-            0usize
-        }
         self
             .epochs
             .push(
@@ -749,7 +781,7 @@ impl Session {
                     expanded: expanded,
                     root: root,
                     world: fc,
-                    warm_revisions: next_warm,
+                    warm_revisions: revision.warm_revisions,
                     code: code,
                     messages: messages,
                 },

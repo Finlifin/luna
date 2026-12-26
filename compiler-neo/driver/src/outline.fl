@@ -350,6 +350,8 @@ struct Builder {
     tree: luna_resolve.ModuleTree = luna_resolve.ModuleTree.new(),
     front_messages: Vec<CompilerDiag> = Vec<CompilerDiag>.new(),
     ready: bool = false,
+    clean_lowering: bool = true,
+    semantic_clean: bool = false,
     cursor: usize = 0usize,
 }
 
@@ -373,18 +375,16 @@ impl Builder {
         self.lookup.members.add(h, scope, strings);
         self.lookup.calls.add<map, file>(tree, h);
 
-        -- On expansion the original and generated file IDs are not
-        -- interchangeable. Only exact-epoch requests can share their rows.
         if revision is edit? do {
             -- Reuse only after the complete resolver namespace and
             -- symbol interner have been validated. Identical source
             -- inputs then have the same HIR targets and byte positions.
-            if edit.reuse_index.* and original == map.len() {
+            if edit.reuse_index.* {
                 let first = self.cursor.*;
                 while self.cursor.* < edit.previous.len() and edit.previous[self.cursor.*].span.file.* == file {
                     self.cursor.* += 1usize;
                 }
-                if reused_hir or edit.changed.get(file.index()) == false {
+                if reused_hir or edit.changed.get(edit.physical(file)) == false {
                     self.hits.extend_from_slice(edit.previous.as_slice().slice(first, self.cursor.*).unwrap());
                     edit.reused_indices.* += 1usize;
                     self.lookup.add_file(self.hits, file, start);

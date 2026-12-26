@@ -384,6 +384,7 @@ fn semantic_query(
     complete = complete and not frontend.has_errors(diags);
     nav.tree = scope.tree;
     nav.ready = true;
+    nav.semantic_clean = diags.len() == nav.front_messages.len();
     nav.ref.lookup.add_owners(pending[0usize]);
 
     var response = String.new();

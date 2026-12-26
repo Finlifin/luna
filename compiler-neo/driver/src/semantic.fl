@@ -1742,7 +1742,12 @@ fn process(
             shared.configure(edit.ref);
 
             if shared.begin_revision(req, project.ref, sources.ref, .checked) is epoch? do {
-                resident.adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref);
+                -- Explicit image producers must serialize an interner
+                -- independent of edit history. An editor keeps the live
+                -- revision and never writes it as a cold-start image.
+                if not cache or editor {
+                    resident.adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref);
+                }
             }
         }
     }
@@ -1812,7 +1817,7 @@ fn process(
 
     -- A whole-project miss can still use the upstream image. An overlay or
     -- live revision has its own source identities and must not take this path.
-    if vfs.is_none() and not edit.incremental {
+    if vfs.is_none() and edit.warm_revisions == 0usize {
         if upstream_cache_dir is udir? do {
             if select_upstream_tier(project.ref) is tier? do {
                 -- Lookup hierarchy:
@@ -2319,6 +2324,12 @@ fn process(
             );
     }
     cancellation.checkpoint(cancel)!;
+    -- Before normalization or deduplication, each diagnostic after the
+    -- front-end prefix is semantic. Front-end warnings are re-emitted by
+    -- scanning, resolution and lowering on the next revision.
+    if navigation.ready {
+        navigation.semantic_clean = diags.len() == navigation.front_messages.len();
+    }
     code = finish_analysis(sources.ref, diags.ref, expansions.as_slice(), code, native);
 
     if cache_executable and code == 0i32 and payload.is_empty() and bindings.pipeline.artifacts.is_empty() {
@@ -2329,7 +2340,7 @@ fn process(
     -- Resident worlds retain old interner entries. Publishing those would
     -- make the image depend on edit history. Only persist a fresh world.
     let external = resident.has_external_inputs(expansions.as_slice());
-    if code == 0i32 and cache and diags.is_empty() and edit.changed.is_empty() and not external {
+    if code == 0i32 and cache and diags.is_empty() and edit.warm_revisions == 0usize and not external {
         let _ = publish_cache_entry(fc.ref, project.primary, req.cache_dir, project.key)! {
             _ => return error DriverErr.IoFailed,
         }

@@ -16,11 +16,15 @@ struct Revision {
     syntax: luna_resolve.SyntaxCache = luna_resolve.SyntaxCache.new(),
     syntax_budget: usize = 0usize,
     previous_tree: ?luna_resolve.ModuleTree = null,
+    previous_sources: ?source_map.SourceMap = null,
+    identical: Vec<bool> = Vec<bool>.new(),
+    generated: Vec<usize> = Vec<usize>.new(),
     hirs: Vec<FileHir> = Vec<FileHir>.new(),
     hir_budget: usize = 0usize,
     hir_bytes: usize = 0usize,
     reuse_lowering: bool = false,
     bindings_changed: bool = false,
+    binding_prefix: usize = usize.MAX,
     reuse_index: bool = false,
     reused_syntax: usize = 0usize,
     reused_hirs: usize = 0usize,
@@ -53,9 +57,65 @@ fn reject(reason: str, index: usize) -> bool {
 }
 
 impl Revision {
-    fn begin_lowering(*self, tree: *luna_resolve.ModuleTree, count: usize, previous: ?luna_resolve.ModuleTree) {
+    fn physical(*self, file: source_map.FileId) -> usize {
+        let index = file.index();
+        return index while index < self.source_count.*;
+        self.generated.get(index - self.source_count.*).unwrap_or(usize.MAX)
+    }
+
+    -- Expansion batches publish a fresh file only after all call inputs
+    -- exist. Record the physical owner of every intermediate snapshot.
+    fn map_expansions(*self, tree: *luna_resolve.ModuleTree, total: usize) -> bool {
+        let count = self.source_count.*;
+        for i in 0usize..tree.expansions.len() {
+            let row = tree.expansions.get(i).unwrap();
+            let source = self.physical(row.call.file);
+            let output = row.output.file.index();
+            return false while source >= count or output < count;
+            if output == count + self.generated.len() {
+                self.generated.push(source);
+            } else {
+                return false while self.physical(row.output.file) != source;
+            }
+        }
+        total == count + self.generated.len()
+    }
+
+    fn matching_sources(*self, old: *source_map.SourceMap, current: *source_map.SourceMap) -> bool {
+        let count = self.source_count.*;
+        return false while old.len() != current.len();
+        for i in 0usize..current.len() {
+            let file = source_map.FileId.from_raw(i.as(u32)).unwrap();
+            return false while old.name(file) != current.name(file);
+            let equal = old.text(file) == current.text(file);
+            if i < count {
+                self.identical.push(equal);
+            } else {
+                return false while not equal;
+            }
+        }
+        true
+    }
+
+    fn begin_lowering(
+        *self,
+        tree: *luna_resolve.ModuleTree,
+        count: usize,
+        sysroot_count: usize,
+        previous: ?luna_resolve.ModuleTree,
+        map: *source_map.SourceMap,
+        previous_map: ?source_map.SourceMap,
+    ) {
+        self.source_count.* = count;
+        let mapped = self.map_expansions(tree, map.len());
         let old? = previous else { return; }
-        if not tree.same_bindings(old.ref) {
+        let comparable = if previous_map is before? do {
+            if before.ref.is_empty() { tree.expansions.is_empty() } else { self.matching_sources(before.ref, map) }
+        } else {
+            tree.expansions.is_empty()
+        }
+        let prefix = tree.binding_prefix(old.ref);
+        if not mapped or not comparable or prefix.is_none() or prefix.unwrap() < sysroot_count {
             -- Imports can retarget existing names without changing owner
             -- IDs, source text, or previously observed reference edges.
             self.bindings_changed.* = true;
@@ -63,6 +123,7 @@ impl Revision {
             self.previous.clear();
             return;
         }
+        self.binding_prefix.* = prefix.unwrap();
         self.reuse_index.* = true;
         return while self.hirs.is_empty() or self.hirs.len() > count;
         -- Carry the over-approximation of absent lookups made while
@@ -75,13 +136,27 @@ impl Revision {
         self.reuse_lowering.* = true;
     }
 
-    fn take_hir(*self, file: source_map.FileId, module: luna_base.ModuleId, unchanged: bool) -> ?FileHir {
+    fn take_hir(
+        *self,
+        file: source_map.FileId,
+        module: luna_base.ModuleId,
+        pkg: luna_base.PackageId,
+        unchanged: bool,
+    ) -> ?FileHir {
+        -- A newly visible name can affect lookups with no old reference
+        -- edge. Re-lower and recheck the complete downstream suffix.
+        let relink = pkg.index() >= self.binding_prefix.*;
+        let physical = self.physical(file);
+        if relink and physical < self.changed.len() {
+            self.changed[physical].* = true;
+        }
         if unchanged {
             self.reused_syntax.* += 1usize;
         }
         return null while not self.reuse_lowering.*;
         let cached? = self.hirs.pop() else { return null; }
-        return null while not unchanged or cached.file != file or cached.module != module;
+        let equal = unchanged or self.identical.get(self.physical(file)) == true;
+        return null while relink or not equal or cached.file != file or cached.module != module;
         self.reused_hirs.* += 1usize;
         cached
     }
@@ -93,7 +168,7 @@ impl Revision {
         var bytes = 0usize;
         var retained = 0usize;
         for i in 0usize..count {
-            break while files[i].file.*.index() != i;
+            break while self.physical(files[i].file.*) != i;
             let amount = files[i].storage_bytes() + Type.size_of(FileHir);
             break while amount > self.hir_budget.* - bytes;
             bytes += amount;
@@ -141,7 +216,7 @@ impl Revision {
             }
         }
         for i in 0usize..inputs.len() {
-            let file = inputs[i].hir.*.file.*.index();
+            let file = self.physical(inputs[i].hir.*.file.*);
             for _ in 0usize..inputs[i].range.*.len_usize() {
                 owners.push(file);
             }
@@ -149,9 +224,7 @@ impl Revision {
 
         for i in 0usize..inputs.len() {
             let source = inputs[i].*;
-            let file = source.hir.file.*.index();
-            -- Expanded snapshots have a distinct FileId and only support
-            -- exact-epoch replay. They never enter incremental refresh.
+            let file = self.physical(source.hir.file.*);
             continue while file >= count or (self.incremental.* and not self.changed[i].*);
             for j in 0usize..source.hir.node_count() {
                 let node = HirNodeId.new(j).unwrap();
@@ -172,7 +245,7 @@ impl Revision {
         var cursor = 0usize;
         for i in 0usize..files.len() {
             let file = files[i];
-            let origin = file.file.*.index();
+            let origin = self.physical(file.file.*);
             return reject("origin", i) while origin >= count or (i < count and origin != i);
             let dirty = self.changed[origin].*;
 
@@ -186,7 +259,6 @@ impl Revision {
                 let new = owners[j].*;
                 return reject("owner-identity", i) while prior.pkg != file.pkg.* or prior.file != file.file.*
                     or old.module != new.module
-                    or old.name != new.name
                     or old.decl_id != new.decl_id
                     or old.lexical_parent != new.lexical_parent
                     or old.item_tag != new.item_tag
@@ -203,12 +275,16 @@ impl Revision {
                     return reject("stable-owner", i) while old != new or prior.declaration != file.diag_span(new.node);
                     continue;
                 }
-                let different = old.header_hash != new.header_hash or old.body_hash != new.body_hash;
+                let relink = file.pkg.*.index() >= self.binding_prefix.*;
+                let renamed = old.name != new.name;
+                return reject("owner-name", i) while renamed and (not relink or new.lexical_parent.is_some());
+                let different = renamed or old.header_hash != new.header_hash or old.body_hash != new.body_hash;
                 continue while not different;
                 -- A strategy or application changed its expansion. Rebuild
                 -- the impl index and all implicit consumers in this case.
                 return reject("derived-owner", i) while i >= count;
-                continue while new.item_tag == .test_def and old.header_hash == new.header_hash;
+                continue while relink and new.item_tag == .use_stmt;
+                continue while not renamed and new.item_tag == .test_def and old.header_hash == new.header_hash;
 
                 -- A changed impl, generator, type, or initializer may affect
                 -- implicit lookups outside the direct file reference graph.
@@ -232,7 +308,7 @@ impl Revision {
             -- Jobs consume an input-indexed mask. Each generated HIR
             -- inherits the dirty bit of the file containing its application.
             for i in count..files.len() {
-                let file = files[i].file.*.index();
+                let file = self.physical(files[i].file.*);
                 let dirty = self.changed[file].*;
                 self.changed.push(dirty);
             }

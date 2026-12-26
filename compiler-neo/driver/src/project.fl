@@ -1186,7 +1186,8 @@ fn lower_inputs(
     var files = Vec<FileHir>.new();
     if revision is edit? do {
         let previous = edit.previous_tree.take();
-        edit.begin_lowering(scope.tree, project.original_files.*, previous);
+        let old_map = edit.previous_sources.take();
+        edit.begin_lowering(scope.tree, project.original_files.*, project.sysroot_count.*, previous, sources, old_map);
     }
     for i in 0usize..project.original_files.* {
         cancellation.checkpoint(cancel)!;
@@ -1240,7 +1241,8 @@ where
         }
         parse(tokens.ref, pool, parsed.ref)
     }
-    let prior = if revision is edit? do { edit.take_hir(file, module, reused) } else { null }
+    let before = diags.len();
+    let prior = if revision is edit? do { edit.take_hir(file, module, pkg, reused) } else { null }
     var reused_hir = false;
     let lowered = if prior is cached? do {
         reused_hir = true;
@@ -1249,6 +1251,9 @@ where
         lowering.lower(tree.ref, scope, pool, pkg, module, diags, .editor = navigation.is_some())
     }
     if navigation is builder? do {
+        if diags.len() != before {
+            builder.clean_lowering.* = false;
+        }
         builder.add<sources, file>(
             tree.ref,
             lowered.ref,

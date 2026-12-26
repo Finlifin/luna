@@ -559,6 +559,25 @@ fn elaborate_skipped_bodies(
     return error DriverErr.CompilationFailed while not ok or failed.any();
 }
 
+-- Stage-level timings also cover failing checks. The last started
+-- phase identifies an early exit even if not all jobs published results.
+struct Progress {
+    started: ?std.time.Instant = null,
+}
+
+impl Progress {
+    fn start(*self, stage: str, tasks: usize) {
+        return while not timings.is_enabled();
+        let elapsed = timings.PhaseTimings.elapsed_us(self.started.*);
+        self.started.* = std.time.Instant.now();
+        eprintln(
+            "[analysis] stage={} count={} previous_us={}", stage, tasks, elapsed,
+        )! {
+            _ => {},
+        }
+    }
+}
+
 fn analyze_inputs(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
@@ -574,18 +593,22 @@ fn analyze_inputs(
     -- demanding its implementation heads and before submitting consumers.
     -- Even when an index fails, visit independent declarations for their
     -- diagnostics. No partially built index or body is published.
+    var progress = Progress {}
     let refreshing = if revision is edit? do { edit.incremental.* } else { false }
 
     let dirty = if refreshing { revision.unwrap().changed.as_slice() } else { null }
     if refreshing {
         -- The revision barrier verified all impl and initializer inputs.
+        progress.ref.start("signatures", inputs.len());
         signatures(fc, inputs, pool, cancel, .dirty = dirty)!;
     } else {
+        progress.ref.start("impls", inputs.len());
         let indexed = index_impls(fc, inputs, pool, cancel);
 
         -- A failed method obligation does not erase unrelated impl heads.
         -- Keep the fully collected index through the diagnostic pass, then
         -- discard it before any body, constant or layout can consume it.
+        progress.ref.start("signatures", inputs.len());
         let checked = signatures(fc, inputs, pool, cancel);
         indexed! {
             err => {
@@ -597,13 +620,16 @@ fn analyze_inputs(
     }
 
     cancellation.checkpoint(cancel)!;
+    progress.ref.start("layouts", inputs.len());
     check_layouts<fc>(inputs, dirty)!;
 
     -- A dirty file may also contain unchanged generator bodies. Demand
     -- them before submitting their consumers, reusing clean FCU slots.
     cancellation.checkpoint(cancel)!;
+    progress.ref.start("initializers", inputs.len());
     constants.initializers(fc, inputs, fuel, .dirty = dirty)!;
 
+    progress.ref.start("plan", inputs.len());
     var pt = PerThread<fc>.new(0u16);
     var local = Vec<Pending>.new();
     var interfaces = Vec<Pending>.new();
@@ -700,9 +726,12 @@ fn analyze_inputs(
     -- own declaration. The failure flag lives until the group joins.
     -- Consumer contracts expand calls through the published spec paths.
     -- Joining the first group makes that lookup independent of worker order.
+    progress.ref.start("spec_views", specs.len());
     run_units(fc, inputs, pool, cancel, specs.as_slice(), .spec_views, invalid_contract.share())!;
+    progress.ref.start("contracts", contracts.len());
     run_units(fc, inputs, pool, cancel, contracts.as_slice(), .contracts, invalid_contract.share())!;
     return error DriverErr.CompilationFailed while invalid_contract.any();
+    progress.ref.start("exits", exits.len());
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
     verify_synthesized(fc, inputs)!;
 
@@ -755,6 +784,7 @@ fn analyze_inputs(
     let public_jobs = interfaces.as_slice();
     var start = 0usize;
 
+    progress.ref.start("private", local.len());
     var checks = luna_verify.CallbackChecks.new();
     var unavailable = Vec<usize>.new();
     while start < local.len() {
@@ -801,6 +831,7 @@ fn analyze_inputs(
 
     -- No public consumer may use a private batch until its calls
     -- to other modules have discharged all latent conditions.
+    progress.ref.start("callbacks", unavailable.len());
     if unavailable.is_empty() {
         var diagnostics = Vec<luna_base.CompilerDiag>.new();
         let checked = checks.finish(fc)# {
@@ -849,6 +880,7 @@ fn analyze_inputs(
     -- verification into one LPT-ordered wave across all workers: eliminates
     -- inter-batch serial barriers and keeps live public BodyIrs bounded to
     -- `<= workers` (hot in L1/L2 cache during verify, then immediately freed).
+    progress.ref.start("public", public_jobs.len());
     let failed = Failures.new();
     if unavailable.is_empty() {
         run_units(fc, inputs, pool, cancel, public_jobs, .body_and_verify_public(discard), failed.share())!;
@@ -881,6 +913,7 @@ fn analyze_inputs(
             start = end;
         }
     }
+    progress.ref.start("finished", unavailable.len());
     return error DriverErr.CompilationFailed while not unavailable.is_empty() or failed.any();
 }
 

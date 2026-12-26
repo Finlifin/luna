@@ -282,3 +282,198 @@ test editor_check_after_type_query_retires_failed_world_and_reuses_clean_front_e
     std.panic.assert_eq(engine.check_stats().reused_files, before.reused_files);
     std.panic.assert_eq(engine.check_stats().retained_roots, 1usize);
 }
+
+test editor_expanded_inputs_and_frontend_warnings_validate_across_revisions {
+    var engine = session();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let other = std.path.join_paths(root.as_str(), "src/unrelated.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    let macro_source =
+        "define one 1 { pub const \$0 = 1u32; } \$one GENERATED\n"
+        "pub fn other(x: bool) -> bool { if (x) { true } else { false } }";
+    engine.set_overlay(other.as_str(), macro_source).unwrap();
+    let clean = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(clean.exit_code, 0i32);
+    std.panic.assert_eq(clean.diagnostics.len(), 1usize);
+    let warning = clean.diagnostics[0usize].primary.*;
+    engine.set_overlay(api.as_str(), "pub fn load(value: u32) -> u32 { value + 1u32 }").unwrap();
+    let edited = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(edited.exit_code, 0i32);
+    std.panic.assert_eq(edited.diagnostics.len(), 1usize);
+    std.panic.assert_eq(edited.diagnostics[0usize].primary.*, warning);
+    let before = engine.check_stats();
+    std.panic.assert(before.reused_hirs > 0usize and before.reused_files > 0usize);
+
+    -- Same-width edits preserve the replacement spans, but invalidate the
+    -- replacement bytes even when every generated name and ID is stable.
+    let modified =
+        "define one 1 { pub const \$0 = 2u32; } \$one GENERATED\n"
+        "pub fn other(x: bool) -> bool { if (x) { true } else { false } }";
+    engine.set_overlay(other.as_str(), modified).unwrap();
+    let changed = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(changed.exit_code, 0i32);
+    std.panic.assert_eq(changed.diagnostics.len(), 1usize);
+    std.panic.assert_eq(engine.check_stats().reused_files, before.reused_files);
+    std.panic.assert_eq(engine.check_stats().reused_hirs, before.reused_hirs);
+    std.panic.assert(contains_included(changed.ref, other.as_str(), "2u32"));
+}
+
+test editor_renames_three_buffers_and_preserves_the_dependency_package {
+    var engine = session();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let api = std.path.join_paths(root.as_str(), "api.fl");
+    let client = std.path.join_paths(root.as_str(), "client.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    let names = ["load", "fetch", "load"];
+    for i in 0usize..names.len() {
+        let name = names[i].*;
+        let definition = std.fmt.format(
+            "use numbers.answer; pub fn {}(n: u32) -> u32 {{ answer(n) }}", name,
+        );
+        let exports = std.fmt.format(
+            "pub mod api; pub mod client; pub use api.{}; pub fn main() -> u32 {{ client.read() }}", name,
+        );
+        let caller = std.fmt.format(
+            "use api.{}; pub fn read() -> u32 {{ {}(21u32) }}", name, name,
+        );
+        engine.set_overlay(main.as_str(), exports.as_str()).unwrap();
+        engine.set_overlay(api.as_str(), definition.as_str()).unwrap();
+        engine.set_overlay(client.as_str(), caller.as_str()).unwrap();
+        let prior = engine.check_stats();
+        let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(checked.exit_code, 0i32);
+        if i > 0usize {
+            std.panic.assert(engine.check_stats().reused_hirs > prior.reused_hirs);
+            std.panic.assert(engine.check_stats().reused_files > prior.reused_files);
+        }
+        let call = SemanticRequest {
+            path: root.as_str(), file: client.as_str(),
+            offset: caller.as_str().find("(21u32)").unwrap().as(usize) - 1usize,
+        }
+        let jump = engine.execute_semantic(.query_cmd(.def_q), call).unwrap();
+        std.panic.assert(jump.payload.contains("api.fl") and jump.payload.contains(name));
+        let world = engine.ref.state.epochs[0usize].world;
+        var exposed = false;
+        for j in 0usize..world.decls.len() {
+            let id = luna_base.DeclId.from_index(j).unwrap();
+            let source? = world.decls.source(id) else { continue; }
+            continue while source.owner.item_tag != .fn_def or world.strings.get(source.owner.name) != name;
+            std.panic.assert_eq(world.decls.metadata(id).unwrap().name, source.owner.name);
+            exposed = true;
+        }
+        std.panic.assert(exposed);
+    }
+
+    -- A later signature change must reach the renamed caller, and
+    -- diagnostics from the failed revision must disappear after repair.
+    engine.set_overlay(api.as_str(), "use numbers.answer; pub fn load(n: u32) -> bool { true }").unwrap();
+    let broken = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(broken.exit_code, 1i32);
+    let caller_file = broken.ref.sources.latest(client.as_str()).unwrap();
+    var at_caller = false;
+    for i in 0usize..broken.diagnostics.len() {
+        if broken.diagnostics[i].primary.file.* == caller_file {
+            at_caller = true;
+        }
+    }
+    std.panic.assert(at_caller);
+    engine.set_overlay(api.as_str(), "use numbers.answer; pub fn load(n: u32) -> u32 { answer(n) }").unwrap();
+    let fixed = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(fixed.exit_code, 0i32);
+    std.panic.assert(fixed.diagnostics.is_empty());
+}
+
+test resident_relink_replaces_dependencies_without_a_consumer_edit {
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let root = luna_fcu.AnalUnit.of(.package_attrs, 0u32, .sub = 1u16);
+    let key = luna_base.Digest256.blake3_str("relink");
+    let inputs = [
+        luna_fcu.Observation.new(.build_config_key, 0u64, luna_base.Digest128.ZERO),
+        resident.source(0usize, luna_base.Digest128.hash_str("consumer")),
+        resident.source(1usize, luna_base.Digest128.hash_str("old")),
+        resident.source(2usize, luna_base.Digest128.hash_str("new")),
+    ];
+    -- Simulate a scope change outside these three files. The caller
+    -- and both providers have byte-identical, previously clean sources.
+    for round in 0usize..2usize {
+        var rev = revisions.Revision { incremental: round != 0usize }
+        var refs = Vec<usize>.new();
+        refs.push(round + 1usize);
+        rev.ref.references.push(refs);
+        rev.ref.changed.push(true);
+        rev.ref.changed.push(false);
+        rev.ref.changed.push(false);
+        resident.register(fc.ref, root, inputs.as_slice(), 0i32, key, rev.ref).unwrap();
+        let previous = fc.ref.deps.dependents(inputs[2usize].dependee.*);
+        let current = fc.ref.deps.dependents(inputs[3usize].dependee.*);
+        let consumer = resident.module(0usize);
+        std.panic.assert_eq(previous.as_slice().contains(consumer.ref), round == 0usize);
+        std.panic.assert_eq(current.as_slice().contains(consumer.ref), round == 1usize);
+    }
+
+    let mut_old = [resident.source(1usize, luna_base.Digest128.ZERO)];
+    let _ = fc.ref.verify_or_invalidate(root, mut_old.as_slice());
+    std.panic.assert(not fc.ref.deps.maybe_dirty(resident.module(0usize)));
+    let mut_new = [resident.source(2usize, luna_base.Digest128.ZERO)];
+    let _ = fc.ref.verify_or_invalidate(root, mut_new.as_slice());
+    std.panic.assert(fc.ref.deps.maybe_dirty(resident.module(0usize)));
+}
+
+test resident_explicit_cache_publishes_edited_images_and_keeps_editor_revisions_local {
+    let dir = std.fmt.format("/tmp/luna-resident-image-{}", std.process.id());
+    let path = std.fmt.format("/tmp/luna-resident-image-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str(), cache_dir: dir.as_str() }
+    let first = "pub fn retired_name()->u32{7u32}";
+    let second = "pub fn current()->u32{8u32}";
+    let live = "pub fn current()->u32{9u32}";
+
+    do {
+        var writer = DriverEngine.new(SessionOptions.default_options());
+        writer.set_overlay(req.path, first).unwrap();
+        std.panic.assert_eq(writer.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        std.panic.assert_eq(writer.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        std.panic.assert_eq(writer.check_stats().hits, 1usize);
+        writer.set_overlay(req.path, second).unwrap();
+        std.panic.assert_eq(writer.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        std.panic.assert_eq(writer.check_stats().checks, 2usize);
+        std.panic.assert_eq(writer.check_stats().mounts, 0usize);
+    };
+
+    do {
+        var editor = session();
+        editor.set_overlay(req.path, first).unwrap();
+        std.panic.assert_eq(editor.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        editor.set_overlay(req.path, second).unwrap();
+        std.panic.assert_eq(editor.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        std.panic.assert_eq(editor.check_stats().mounts, 2usize);
+
+        -- Mounted images are read-only. Build a fresh editable world
+        -- and then a warm revision of that world in this process.
+        editor.set_overlay(req.path, "pub fn current()->u32{6u32}").unwrap();
+        std.panic.assert_eq(editor.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        editor.set_overlay(req.path, live).unwrap();
+        std.panic.assert_eq(editor.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        std.panic.assert_eq(editor.ref.state.epochs[0usize].warm_revisions.*, 1usize);
+        std.panic.assert_eq(editor.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        std.panic.assert_eq(editor.check_stats().hits, 1usize);
+    };
+
+    do {
+        var reader = DriverEngine.new(SessionOptions.default_options());
+        reader.set_overlay(req.path, second).unwrap();
+        std.panic.assert_eq(reader.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        std.panic.assert_eq(reader.check_stats().mounts, 1usize);
+        reader.set_overlay(req.path, live).unwrap();
+        std.panic.assert_eq(reader.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        std.panic.assert_eq(reader.check_stats().mounts, 1usize);
+        std.panic.assert_eq(reader.check_stats().checks, 1usize);
+    }
+    let contents = std.fs.read_dir(dir.as_str()).unwrap();
+    for i in 0usize..contents.len() {
+        let entry = std.path.join_paths(dir.as_str(), contents[i].file_name().unwrap());
+        std.fs.remove_file(entry.as_str()).unwrap();
+    }
+    std.fs.remove_dir(dir.as_str()).unwrap();
+}

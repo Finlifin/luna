@@ -430,8 +430,15 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
             or old.owner.decl_id != next.owner.decl_id
             or old.owner.lexical_parent != next.owner.lexical_parent
             or old.owner.item_tag != next.owner.item_tag;
-        let header = old.owner.header_hash != next.owner.header_hash;
-        return false while header and next.owner.item_tag != .fn_def;
+        let renamed = old.owner.name != next.owner.name;
+        let header = renamed or old.owner.header_hash != next.owner.header_hash;
+        -- Import owners have no signature unit. Their metadata and
+        -- resolver keys change together with the ordinary function name.
+        return false while header and not (next.owner.item_tag matches .fn_def or .use_stmt);
+        if renamed {
+            return false while next.owner.lexical_parent.is_some();
+            cols.meta[i].name.* = next.owner.name;
+        }
         var refreshed = next;
         refreshed.trait_impl = old.trait_impl;
         cols.sources[i].* = refreshed;
