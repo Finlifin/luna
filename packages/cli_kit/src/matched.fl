@@ -321,3 +321,25 @@ where
         m.get_str_equals(id, expected)
     }
 }
+
+impl ParsedMatches<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn value(*self, id: str, .index: ?usize = null) -> &self.levels.buffer() ?str {
+        let level? = self.find_level_with(id) else { return null; }
+        let m? = self.levels.get_ref(level) else { return null; }
+        let binding? = m.binding(id) else { return null; }
+        if index is i? do {
+            let item? = binding.values.get_ref(i) else { return null; }
+            return item.as_str();
+        }
+        let last? = binding.last() else { return null; }
+        last.as_str()
+    }
+
+    pub fn boolean(*self, id: str) -> !CliErr ?bool {
+        let text? = self.value(id) else {
+            return true while self.count(id) != 0usize;
+            return null;
+        }
+        schema.parse_bool_strict(text)!
+    }
+}

@@ -29,3 +29,4 @@ pub use schema.{
     parse_i64_strict,
     parse_u64_strict,
 }
+pub use command.Command;

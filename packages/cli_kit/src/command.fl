@@ -1,0 +1,215 @@
+use args.ArgvList;
+use cli.{ArgValue, CliErr}
+use matched.ParsedMatches;
+use parse_cmd.{parse_argv, parse_cmdline}
+use schema.{ArgSpec, CommandSpec}
+use std.mem.AllocErr;
+use std.prelude.*;
+
+pure comptime fn field_at(fields: meta.List<meta.FieldOf<S>>, i: Integer) -> meta.FieldOf<S> where S = fields[i];
+
+pub struct Command where T {}
+
+fn convert(comptime T: Type, text: str) -> !CliErr T {
+    inline if T == String {
+        String.from_str(text)
+    } else {
+        inline if T :- ArgValue<.gnu> {
+            T.as(ArgValue<.gnu>).parse_arg_value(text)
+        } else {
+            inline if T :- FromStr {
+                T.as(FromStr).from_str(text)! { _ => return error CliErr.InvalidValue, }
+            } else {
+                meta.compilation.err("CLI values require FromStr or ArgValue<.gnu>")
+            }
+        }
+    }
+}
+
+trait Argument {
+    fn read_argument(m: *ParsedMatches, key: str) -> !CliErr Self;
+}
+
+impl Argument for ?T where T {
+    fn read_argument(m: *ParsedMatches, key: str) -> !CliErr Self {
+        let text? = m.value(key) else { return null; }
+        convert(T, text)!
+    }
+}
+
+impl Argument for Vec<T> where T {
+    fn read_argument(m: *ParsedMatches, key: str) -> !CliErr Self {
+        var values = Vec<T>.new();
+        for i in 0usize..m.count(key) {
+            let text? = m.value(key, .index = i) else { return error CliErr.MissingArgument; }
+            values.push(convert(T, text)!);
+        }
+        values
+    }
+}
+
+fn extract(comptime T: Type, m: *ParsedMatches, key: str) -> !CliErr T {
+    inline if T :- Argument {
+        T.as(Argument).read_argument(m, key)
+    } else {
+        let text? = m.value(key) else { return error CliErr.MissingArgument; }
+        convert(T, text)
+    }
+}
+
+pure comptime fn validate(T: Type) -> usize {
+    let fields = T.fields();
+    var count = 0usize;
+    for i in 0..fields.len() {
+        let f = fields[i];
+        let attr = f.attrs();
+        if attr.get(.cli_short, char) is short? do {
+            if short.as(u32) > 127u32 or short == '-' or short == '=' {
+                meta.compilation.err("expected an ASCII short option")
+            }
+        }
+        if attr.has_key(.cli_subcommand) or attr.has_key(.cli_env_fallback) {
+            meta.compilation.err("subcommands and environment fallbacks need an explicit CommandSpec")
+        }
+        if attr.has_key(.cli_positional) {
+            if attr.has_key(.cli_short) or attr.has_key(.cli_long) {
+                meta.compilation.err("a positional cannot have flag names")
+            }
+            count += 1usize;
+        }
+        for j in 0..i {
+            let g = fields[j];
+            if attr.get(.cli_positional, usize) is index? do {
+                if g.attrs().get(.cli_positional, usize) == index {
+                    meta.compilation.err("duplicate positional index")
+                }
+            } else if not g.attrs().has_key(.cli_positional) {
+                if attr.get(.cli_long, str).unwrap_or(f.name()'tag_name) == g.attrs().get(.cli_long, str).unwrap_or(g.name()'tag_name) {
+                    meta.compilation.err("duplicate CLI long name")
+                }
+                if attr.get(.cli_short, char) is ch? do {
+                    if g.attrs().get(.cli_short, char) == ch {
+                        meta.compilation.err("duplicate CLI short name")
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+impl Command<T> where T {
+    pub fn schema(.name: str = "app", .about: str = "", .version: str = "") -> !AllocErr CommandSpec {
+        const fields = T.fields();
+        const count = validate(T);
+        var cmd = CommandSpec.new(name, .about = about, .version = version)!;
+        inline for i in 0..fields.len() {
+            const f = field_at(fields, i);
+            const F = f.Type();
+            const attr = f.attrs();
+            const key: str = f.name()'tag_name;
+            const long: str = attr.get(.cli_long, str).unwrap_or(key);
+            const short = attr.get(.cli_short, char);
+            const help: str = attr.get(.cli_help, str).unwrap_or("");
+            const label: str = attr.get(.cli_value_name, str).unwrap_or("VALUE");
+            const many = F :- Argument and not Type.predicates.is_optional(F);
+            const required = attr.has_key(.cli_required) or (not many and not Type.predicates.is_optional(F) and f.default_entry().is_empty());
+            inline if attr.has_key(.cli_positional) {
+                const pos: usize = attr.get(.cli_positional, usize).unwrap();
+                inline if pos >= count or (many and pos + 1usize != count) {
+                    meta.compilation.err("positionals must be contiguous and only the last may repeat")
+                }
+                cmd.ref.add_arg(ArgSpec.positional(key, pos, .required = required, .multiple = many, .help = help, .value_name = label))!;
+            } else {
+                inline if F == bool {
+                    cmd.ref.add_arg(ArgSpec.flag(key, .short = short, .long = long, .help = help))!;
+                } else {
+                    cmd.ref.add_arg(ArgSpec.option(key, .short = short, .long = long, .help = help, .value_name = label, .required = required, .multiple = many))!;
+                }
+            }
+        }
+        cmd
+    }
+
+    pub fn decode(m: *ParsedMatches) -> !CliErr T {
+        const fields = T.fields();
+        var result = meta.StructInit<T>.new();
+        var consumed = 0usize;
+        inline for i in 0..fields.len() {
+            const f = field_at(fields, i);
+            const F = f.Type();
+            const key: str = f.name()'tag_name;
+            const entry = f.default_entry();
+            inline if f.attrs().has_key(.cli_positional) {
+                consumed += m.count(key);
+            }
+            inline if F == bool and not f.attrs().has_key(.cli_positional) {
+                let present = m.count(key) > 0usize;
+                inline if f.attrs().has_key(.cli_required) {
+                    return error CliErr.MissingArgument while not present;
+                }
+                inline if entry.len() != 0 {
+                    const fallback: bool = entry.value(0, bool).unwrap();
+                    result.put(f, present or fallback);
+                } else {
+                    result.put(f, present);
+                }
+            } else {
+                inline if entry.len() != 0 {
+                    const fallback: F = entry.value(0, F).unwrap();
+                    if m.count(key) == 0usize {
+                        result.put(f, fallback);
+                    } else {
+                        result.put(f, extract(F, m, key)!);
+                    }
+                } else {
+                    result.put(f, extract(F, m, key)!);
+                }
+            }
+        }
+        return error CliErr.InvalidValue while consumed != m.active_positionals_len();
+        result.finish().ok_or(CliErr.MissingArgument)
+    }
+
+    pub fn parse(argv: *ArgvList) -> !CliErr T {
+        let cmd = Self.schema()! { _ => builtin.control.runtime_abort(), }
+        let m = parse_argv(cmd.ref, argv)!;
+        Self.decode(m.ref)
+    }
+
+    pub fn parse_line(line: str) -> !CliErr T {
+        let cmd = Self.schema()! { _ => builtin.control.runtime_abort(), }
+        let m = parse_cmdline(cmd.ref, line)!;
+        Self.decode(m.ref)
+    }
+}
+
+struct Options {
+    ^cli.attrs.short('v')
+    pub verbose: bool,
+    ^cli.attrs.short('j')
+    pub jobs: u16 = 4u16,
+    pub output: ?String,
+    ^cli.attrs.positional(0usize)
+    pub files: Vec<String>,
+}
+
+test typed_command_decodes_repeated_and_optional_arguments {
+    let args = Command<Options>.parse_line("-v -j8 --output=a x -- -y").unwrap();
+    std.panic.assert(args.verbose and args.jobs == 8u16);
+    std.panic.assert(args.output.unwrap().as_str() == "a");
+    std.panic.assert(args.files.len() == 2usize and args.files[1usize].as_str() == "-y");
+    let defaults = Command<Options>.parse_line("").unwrap();
+    std.panic.assert(defaults.jobs == 4u16 and not defaults.verbose and defaults.output matches null);
+    std.panic.assert(Command<Options>.parse_line("-j65536") matches error CliErr.InvalidValue);
+    std.panic.assert(Command<Options>.parse_line("--unknown") matches error CliErr.UnknownFlag);
+}
+
+test borrowing_and_strict_boolean_errors {
+    var cmd = CommandSpec.new("flags").unwrap();
+    cmd.ref.add_arg(ArgSpec.option("cache", .long = "cache")).unwrap();
+    let m = parse_cmdline(cmd.ref, "--cache=oops").unwrap();
+    std.panic.assert(m.ref.value("cache") == "oops");
+    std.panic.assert(m.ref.boolean("cache") matches error CliErr.InvalidValue);
+    std.panic.assert(m.ref.boolean("other") matches null!);
+}
