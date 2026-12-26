@@ -1008,3 +1008,99 @@ test editor_generated_structures_retire_on_generator_and_site_changes {
         std.panic.assert_eq(live.check_stats().reused_files, before);
     }
 }
+
+-- The consumer names the receiver and the method, never the file
+-- containing its implementation. A private summary is inferred from
+-- the transitive callee, including after a failed proof is repaired.
+test editor_observes_inherent_method_effects_after_contract_repair {
+    check_inferred_method(true);
+    check_inferred_method(false);
+}
+
+fn check_inferred_method(editor: bool) {
+    var live = session();
+    live.ref.state.editor.* = editor;
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let main = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let methods = std.path.join_paths(root.as_str(), "src/unrelated.fl");
+    let paths = [main.as_str(), api.as_str(), methods.as_str()];
+    let req = SemanticRequest { path: root.as_str() }
+    let caller = "pub mod api; pub mod unrelated; pub struct Cell {} "
+        "pub fn main(x:*Cell,p:*u32)->u32 where outcomes read(p) { x.call(p) }";
+    let broken = "pub mod api; pub mod unrelated; pub struct Cell {} "
+        "pub fn main(x:*Cell,p:*u32)->u32 where outcomes 2u32 { x.call(p) }";
+    let reader = "fn inspect(p:*u32)->u32 { p.* }";
+    let writer = "fn inspect(p:*u32)->u32 { p.* = 1u32; p.* }";
+    let implementation = "impl Cell { fn call(*self,p:*u32)->u32 { api.inspect(p) } }";
+    for i in 0usize..5usize {
+        let entry = if i == 0usize { broken } else { caller }
+        let target = if i == 2usize or i == 4usize { writer } else { reader }
+        let texts = [entry, target, implementation];
+        var cold = session();
+        for j in 0usize..paths.len() {
+            cold.set_overlay(paths[j].*, texts[j].*).unwrap();
+            if i == 0usize or (i == 1usize and j == 0usize) or (i > 1usize and j == 1usize) {
+                live.set_overlay(paths[j].*, texts[j].*).unwrap();
+            }
+        }
+        let current = live.execute_semantic(.check_cmd, req).unwrap();
+        let expected = cold.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(current.exit_code, expected.exit_code);
+        std.panic.assert_eq(current.diagnostics.len(), expected.diagnostics.len());
+        if i == 0usize {
+            std.panic.assert_eq(current.exit_code, 1i32);
+        } else if i == 2usize or i == 4usize {
+            std.panic.assert_eq(current.exit_code, 1i32);
+            std.panic.assert_eq(current.diagnostics[0usize].code.number.*, 7301u16);
+            std.panic.assert_eq(current.diagnostics[0usize].primary.*, expected.diagnostics[0usize].primary.*);
+        } else {
+            std.panic.assert_eq(current.exit_code, 0i32);
+        }
+    }
+}
+
+-- A selected member can be folded to a plain function value and lose
+-- its association with the separate impl during body elaboration.
+test editor_observes_folded_inherent_values_across_packages {
+    var live = session();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let numbers = project.absolute("compiler-neo/driver/fixtures/wave5/numbers").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let entry = std.path.join_paths(numbers.as_str(), "lib.fl");
+    let api = std.path.join_paths(numbers.as_str(), "api.fl");
+    let values = std.path.join_paths(numbers.as_str(), "values.fl");
+    let paths = [main.as_str(), entry.as_str(), values.as_str(), api.as_str()];
+    let req = SemanticRequest { path: root.as_str() }
+    let consumer = "use numbers.Cell; pub fn main()->u32 { let f = Cell.call; f() }";
+    let exports = "pub mod api; pub mod values; pub struct Cell {}";
+    let implementation = "impl Cell { pub const call = api.load; }";
+    for i in 0usize..4usize {
+        let target = if i % 2usize == 0usize {
+            "pub fn load()->u32 { 1u32 }"
+        } else {
+            "pub fn load()->bool { true }"
+        }
+        let texts = [consumer, exports, implementation, target];
+        var cold = session();
+        for j in 0usize..paths.len() {
+            cold.set_overlay(paths[j].*, texts[j].*).unwrap();
+            if i == 0usize or j == 3usize {
+                live.set_overlay(paths[j].*, texts[j].*).unwrap();
+            }
+        }
+        let before = live.check_stats();
+        let current = live.execute_semantic(.check_cmd, req).unwrap();
+        let expected = cold.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(current.exit_code, expected.exit_code);
+        std.panic.assert_eq(current.diagnostics.len(), expected.diagnostics.len());
+        if i % 2usize == 0usize {
+            std.panic.assert_eq(current.exit_code, 0i32);
+        } else {
+            std.panic.assert_eq(current.exit_code, 1i32);
+            std.panic.assert_eq(current.diagnostics[0usize].code.number.*, 2202u16);
+            std.panic.assert_eq(current.diagnostics[0usize].primary.*, expected.diagnostics[0usize].primary.*);
+            std.panic.assert(live.check_stats().reused_files > before.reused_files);
+        }
+    }
+}

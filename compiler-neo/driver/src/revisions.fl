@@ -30,6 +30,8 @@ struct Revision {
     reused_hirs: usize = 0usize,
     changed: Vec<bool> = Vec<bool>.new(),
     previous: Vec<outline.Hit> = Vec<outline.Hit>.new(),
+    awaiting_body: Vec<DeclId> = Vec<DeclId>.new(),
+    additional: Vec<bool> = Vec<bool>.new(),
     references: Vec<Vec<usize>> = Vec<Vec<usize>>.new(),
     reused_files: usize = 0usize,
     traced_files: usize = 0usize,
@@ -134,6 +136,102 @@ fn own_method(file: *FileHir, item: luna_hir.HirOwnerRecord) -> bool {
         }
     }
     false
+}
+
+-- A constant selection can disappear when folded. Keep every matching
+-- associated value in the package prefix, including candidates in a
+-- different inherent impl from the type declaration. A later body may
+-- select a different constant even if the spelling is unchanged.
+struct ValueSite {
+    file: usize,
+    package_id: usize,
+    next: ?usize,
+}
+
+derive Clone, Copy for ValueSite;
+
+struct MemberIndex {
+    heads: std.collections.HashMap<luna_base.SymId, usize> = std.collections.HashMap<luna_base.SymId, usize>.new(),
+    sites: Vec<ValueSite> = Vec<ValueSite>.new(),
+}
+
+impl MemberIndex {
+    fn add(*self, source: UnitInput, file: usize, discard: bool) {
+        let owners = source.hir.owners_slice();
+        for i in 0usize..owners.len() {
+            let owner = owners[i].*;
+            continue while owner.lexical_parent.is_none();
+            -- A batch check can discard ordinary bodies as soon as it
+            -- publishes proofs. Recover private method candidates from
+            -- HIR there, without retaining body storage for CLI checks.
+            let method = discard and owner.item_tag == .fn_def
+                and owner.visibility != luna_base.Visibility.public;
+            continue while not method and not (owner.item_tag matches .const_def or .static_def);
+            let prior = self.heads.insert(owner.name, self.sites.len());
+            self.sites.push(ValueSite { file: file, package_id: source.hir.pkg.*.index(), next: prior });
+        }
+    }
+    fn first(*self, source: UnitInput, node: HirNodeId) -> ?usize {
+        return null while self.sites.is_empty();
+        let .expr(expr) = source.hir.element(node)? else { return null; }
+        return null while not (source.hir.expr_tag(expr) matches .projection? or .path?);
+        self.heads.get(source.hir.node_name(node)?)
+    }
+}
+
+struct FileReads {
+    seen: std.collections.HashSet<usize> = std.collections.HashSet<usize>.new(),
+    refs: Vec<usize> = Vec<usize>.new(),
+    file: usize,
+    count: usize,
+}
+
+impl FileReads {
+    fn record(*self, origin: usize) {
+        return while origin == self.file.* or origin >= self.count.*;
+        if self.seen.insert(origin) { self.refs.push(origin); }
+    }
+
+    fn decl(*self, owners: Slice<usize>, id: DeclId) {
+        if id.index() < owners.len() {
+            self.record(owners[id.index()].*);
+        }
+    }
+
+    -- Record provider observations as declaration edges too. Only keys
+    -- whose FCU domain consists of dense source IDs can be interpreted
+    -- this way. Module, system input and synthetic key spaces are separate.
+    fn observations(*self, owners: Slice<usize>, fc: *Fcu, unit: luna_fcu.AnalUnit) {
+        let reads = fc.deps.dependencies(unit);
+        for i in 0usize..reads.len() {
+            let input = reads[i].dependee.*;
+            continue while input.key > u32.MAX.as(u64) or not (input.kind
+                matches .src_header_hash or .src_body_hash or .decl_sig or .nominal_header
+                    or .nominal_layout or .alias_def or .trait_header or .trait_assoc
+                    or .const_val or .static_decl or .fn_summary);
+            if DeclId.new(input.key.as(u32)) is id? do {
+                self.decl(owners, id);
+            }
+        }
+    }
+
+    -- Method dispatch, default arguments and witnesses can introduce
+    -- targets with no name in the caller's HIR. Read the frozen body
+    -- directly, with no nested FCU lookup while its guard is held.
+    fn target(ir: *luna_body_ir.BodyIr, id: luna_body_ir.ExprId) -> ?DeclId {
+        let expr = luna_body_ir.BodyExprView<.body = ir> { id: id }
+        expr match {
+            .constant(.function(d))
+            or .call(.function { decl: d, ... })
+            or .call(.comptime_call { decl: d, ... })
+            or .call(.planned { decl: d, ... })
+            or .call(.method { member: d, ... })
+            or .call(.dyn_call { member: d, ... })
+            or .memory(.constant { decl: d, ... })
+            or .memory(.address(d)) => d,
+            _ => null,
+        }
+    }
 }
 
 impl Revision {
@@ -284,53 +382,118 @@ impl Revision {
         }
     }
 
+    fn retraced(*self, index: usize) -> bool =
+        not self.incremental.* or self.changed[index].* or self.additional.get(index).unwrap_or(false);
+
     fn trace(
         *self,
         fc: *Fcu,
         inputs: Slice<UnitInput>,
         cancel: ?*cancellation.Token,
+        .discard: bool = false,
     ) -> !requests.DriverErr void {
         cancellation.checkpoint(cancel)!;
         -- Dependencies are between physical files, not HIR inputs. A single
         -- file can own many appended implementations from derive applications.
         let count = self.source_count.*;
-        var traced = 0usize;
-        var references = Vec<Vec<usize>>.new();
+        var files = Vec<FileReads>.new();
         var owners = Vec<usize>.new();
-        var seen = Vec<std.collections.HashSet<usize>>.new();
+        var members = MemberIndex {}
+        var additional = Vec<bool>.new();
+        let resumed = self.resume_bodies.* and not self.stopped_at_contracts.*;
         for i in 0usize..count {
-            references.push(Vec<usize>.new());
-            seen.push(std.collections.HashSet<usize>.new());
-            if not self.incremental.* or self.changed[i].* {
-                traced += 1usize;
-            }
+            files.push(FileReads { file: i, count: count });
+            additional.push(resumed);
         }
         for i in 0usize..inputs.len() {
-            let file = self.physical(inputs[i].hir.*.file.*);
-            for _ in 0usize..inputs[i].range.*.len_usize() {
+            cancellation.checkpoint(cancel)!;
+            let source = inputs[i].*;
+            let file = self.physical(source.hir.file.*);
+            members.ref.add(source, file, discard);
+            for _ in 0usize..source.range.len_usize() {
                 owners.push(file);
+            }
+        }
+        -- A repaired wave can publish the first body for an unedited
+        -- source. Replace its dependency edges without clearing products.
+        if self.incremental.* {
+            for i in 0usize..self.awaiting_body.len() {
+                let id = self.awaiting_body.get(i).unwrap();
+                let file? = owners.get(id.index()) else { continue; }
+                if file < count and fc.decls.body(id).is_some() { additional[file].* = true; }
             }
         }
 
         for i in 0usize..inputs.len() {
             let source = inputs[i].*;
             let file = self.physical(source.hir.file.*);
-            continue while file >= count or (self.incremental.* and not self.changed[i].*);
+            continue while file >= count or (self.incremental.* and not self.changed[file].* and not additional[file].*);
+            let reads = files[file];
             for j in 0usize..source.hir.node_count() {
-                -- A single file can have more nodes than a small package.
                 if j % 1024usize == 0usize {
                     cancellation.checkpoint(cancel)!;
                 }
                 let node = HirNodeId.new(j).unwrap();
-                let id? = luna_elab.initializer_reference(fc, source, node) else { continue; }
-                let origin? = owners.get(id.index()) else { continue; }
-                continue while origin == file or origin >= count or seen[file].contains(origin);
-                let _ = seen[file].insert(origin);
-                references[file].push(origin);
+                var cursor = members.ref.first(source, node);
+                while cursor is index? do {
+                    let site = members.sites.get(index).unwrap();
+                    if site.package_id <= source.hir.pkg.*.index() {
+                        reads.record(site.file);
+                    }
+                    cursor = site.next;
+                }
+                if luna_elab.initializer_reference(fc, source, node) is id? do {
+                    reads.decl(owners.as_slice(), id);
+                }
             }
+            for j in 0usize..source.range.len_usize() {
+                let id = source.decl(j).unwrap();
+                let owner = source.hir.owners_slice()[j].*;
+                reads.observations(owners.as_slice(), fc, luna_fcu.AnalUnit.of(.decl_sig, id.raw_u32()));
+                if owner.item_tag matches .const_def or .static_def {
+                    reads.observations(owners.as_slice(), fc, luna_fcu.AnalUnit.of(.const_val, id.raw_u32()));
+                }
+                continue while owner.body.is_none();
+                reads.observations(owners.as_slice(), fc, luna_fcu.AnalUnit.of(.fn_body, id.raw_u32()));
+                let guard? = fc.decls.body(id) else { continue; }
+                let ir = guard.view();
+                let ops = ir.ops_slice();
+                for k in 0usize..ops.len() {
+                    if k % 1024usize == 0usize {
+                        cancellation.checkpoint(cancel)!;
+                    }
+                    continue while not (ops[k].* matches .function or .function_instance or .trait_method
+                        or .associated_value or .dyn_call or .comptime_fn_instance or .planned_fn_instance
+                        or .const_address or .static_address);
+                    let expr = luna_body_ir.ExprId.new(k.as(u32)).unwrap();
+                    if FileReads.target(ir, expr) is target? do {
+                        reads.decl(owners.as_slice(), target);
+                    }
+                }
+                let witnesses = ir.witnesses_slice();
+                for k in 0usize..witnesses.len() {
+                    let record = witnesses[k].*;
+                    reads.decl(owners.as_slice(), record.trait_decl);
+                    record.kind match {
+                        .frozen_impl(d) or .mounted_named_impl(d) or .dependent_member(d) =>
+                            reads.decl(owners.as_slice(), d),
+                        _ => {},
+                    }
+                }
+            }
+        }
+        var references = Vec<Vec<usize>>.new();
+        var traced = 0usize;
+        files.reverse();
+        while files.pop() is item? do {
+            if not self.incremental.* or self.changed[item.file].* or additional[item.file].* {
+                traced += 1usize;
+            }
+            references.push(item.refs);
         }
         cancellation.checkpoint(cancel)!;
         self.traced_files.* += traced;
+        self.additional.* = additional;
         self.references.* = references;
     }
 

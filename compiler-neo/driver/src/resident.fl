@@ -410,7 +410,7 @@ fn register(
 ) -> !DriverErr void {
     var observed = Vec<Observation>.new();
     for i in 0usize..inputs.len() - 1usize {
-        continue while revision.incremental.* and not revision.changed[i].*;
+        continue while not revision.retraced(i);
         observed.push(links(revision, i));
     }
     if revision.incremental.* {
@@ -424,7 +424,7 @@ fn register(
         let own = inputs[i + 1usize].*;
         let unit = module(i);
         outputs.push(Observation { dependee: Dependee.of(unit), digest: own.digest });
-        continue while revision.incremental.* and not revision.changed[i].*;
+        continue while not revision.retraced(i);
         var reads = Vec<Observation>.new();
         reads.push(own);
         reads.push(observed.get(cursor).unwrap());
@@ -537,6 +537,15 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
         epoch.retry_from.unwrap_or(usize.MAX)
     } else {
         usize.MAX
+    }
+    -- A failed proof group can contain thousands of successful
+    -- bodies. Only a previously missing body can gain new edges in
+    -- a file that has not otherwise been invalidated.
+    for i in 0usize..epoch.incomplete.len() {
+        let id = epoch.incomplete.get(i).unwrap();
+        if world.decls.body(id).is_none() {
+            rev.awaiting_body.push(id);
+        }
     }
     rev.pending_bodies.* = epoch.incomplete;
     rev.collect(world.ref, map.len(), suffix);

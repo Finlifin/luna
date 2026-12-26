@@ -1421,14 +1421,15 @@ fn compile_resolved(
             inputs.push(input);
         }
 
-        if revision is edit? do {
-            edit.trace(fc, inputs.as_slice(), cancel)!;
-        }
-
-        analyze(
+        let analysis = analyze(
             fc, inputs.as_slice(), jobs, fuel, discard,
             .revision = revision, .inc_ctx = inc_ctx, .cancel = cancel,
-        )! {
+        );
+        if revision is edit? do {
+            edit.trace(fc, inputs.as_slice(), cancel, .discard = discard)!;
+        }
+
+        analysis! {
             err => {
                 if revision is edit? do {
                     edit.retain_hirs(files, source_count);
