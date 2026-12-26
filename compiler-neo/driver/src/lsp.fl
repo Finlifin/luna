@@ -375,61 +375,15 @@ fn symbol_kind(kind: str) -> u32 {
     }
 }
 
-fn workspace_edit(session: *Session, items: *Json, list: usize, new_name: str) -> !RpcErr String {
-    var out = String.from_str("{\"changes\":{");
-    let aliases = linked(session);
-    var files = Vec<String>.new();
-    var item = items.first(list);
-
-    while item is i? do {
-        item = items.next(list, i);
-        let file = items.text(i, "file").ok_or(RpcErr.Internal)!;
-        var seen = false;
-
-        for j in 0usize..files.len() {
-            seen = seen or files[j].as_str() == file;
-        }
-
-        continue while seen;
-        if not files.is_empty() {
-            out.push_str(",");
-        }
-
-        files.push(String.from_str(file));
-        json_quote(out.ref, client_uri(file, aliases).as_str());
-        out.push_str(":[");
-
-        var more = items.first(list);
-        var first = true;
-        while more is j? do {
-            more = items.next(list, j);
-            continue while items.text(j, "file") != file;
-
-            if not first {
-                out.push_str(",");
-            }
-
-            first = false;
-            out.push_str("{\"range\":");
-            item_range(items, j, out.ref)!;
-            out.push_str(",\"newText\":");
-            json_quote(out.ref, new_name);
-            out.push_str("}");
-        }
-
-        out.push_str("]");
-    }
-    out.push_str("}}");
-    out
-}
-
 fn render(session: *Session, cmd: DriverCommand, file: str, payload: str, replacement: str, include: bool) -> !RpcErr String {
     let json = Json.parse(payload).ok_or(RpcErr.Internal)!;
     let list = json.field(0usize, "items").ok_or(RpcErr.Internal)!;
     return error RpcErr.Internal while json.kind(list) != .array;
 
     if cmd == .rename_cmd {
-        return workspace_edit(session, json.ref, list, replacement);
+        var locations = lsp_locations.Locations {}
+        locations.ref.add(session, json.ref, list, replacement, true)!;
+        return locations.ref.finish(session, true);
     }
 
     var out = String.from_str("[");
@@ -686,7 +640,10 @@ fn handle_prepare_rename(
     }
     let j? = Json.parse(reply.payload.as_str()) else { return String.from_str("null"); }
     let list? = j.field(0usize, "items") else { return String.from_str("null"); }
-    return String.from_str("null") while j.first(list).is_none();
+    let first? = j.first(list) else { return String.from_str("null"); }
+    let owner? = j.text(first, "file") else { return String.from_str("null"); }
+    return String.from_str("null") while j.next(list, first).is_some() or j.boolean(first, "generated") == true
+        or not lsp_locations.editable(session, engine, req.path, owner);
 
     var map = SourceMap.new(.line_breaks = .editor);
     let fid = map.add(file, current);
@@ -1333,6 +1290,16 @@ where
         return error RpcErr.InvalidParams while req.replacement.is_empty();
     }
 
+    var include = true;
+    if json.field(p, "context") is ctx? do {
+        include = json.boolean(ctx, "includeDeclaration").unwrap_or(true);
+    }
+    if session.workspace.roots.len() > 1usize
+        and (cmd == .rename_cmd or method == "textDocument/references")
+    {
+        return lsp_locations.collect(session, engine, cmd, req, include);
+    }
+
     let reply = engine.execute_semantic(cmd, req)! {
         _ => return error RpcErr.RequestFailed,
     }
@@ -1348,10 +1315,6 @@ where
     }
     if is_highlight {
         return render_document_highlights(file.as_str(), reply.payload.as_str());
-    }
-    var include = true;
-    if json.field(p, "context") is ctx? do {
-        include = json.boolean(ctx, "includeDeclaration").unwrap_or(true);
     }
     render(session, cmd, file.as_str(), reply.payload.as_str(), req.replacement, include)
 }

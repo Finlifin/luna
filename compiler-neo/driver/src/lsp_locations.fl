@@ -1,0 +1,184 @@
+{-
+    A declaration can appear in several independent FCUs. Only the original
+    file and byte span identify it across those snapshots. Re-select at that
+    span in every consuming graph and let each graph check its own conflicts.
+-}
+use engine.DriverEngine;
+use json_output.json_quote;
+use requests.{DriverCommand, SemanticRequest}
+use rpc.Session;
+use rpc_json.Json;
+use rpc_status.RpcErr;
+use rpc_text.project_root;
+use std.collections.{HashMap, HashSet}
+use std.prelude.*;
+
+struct Anchor {
+    file: str,
+    start: usize,
+    len: usize,
+    name: str,
+}
+
+derive Clone, Copy for Anchor;
+
+fn anchor(items: *Json, i: usize) -> &items ?Anchor {
+    Anchor {
+        file: items.text(i, "file")?,
+        start: items.natural(i, "start")?,
+        len: items.natural(i, "len")?,
+        name: items.text(i, "name")?,
+    }
+}
+
+fn editable(session: *Session, engine: *DriverEngine, here: str, file: str) -> bool {
+    let root = project_root(file, .vfs = engine.fs);
+    return true while here == root;
+    for i in 0usize..session.workspace.roots.len() {
+        let candidate = session.workspace.roots[i];
+        return true while candidate.active.* and candidate.name.as_str() == root;
+    }
+    false
+}
+
+struct Group {
+    file: String,
+    seen: HashSet<u64> = HashSet<u64>.new(),
+    rows: String = String.new(),
+}
+
+struct Locations {
+    paths: HashMap<String, usize> = HashMap<String, usize>.new(),
+    groups: Vec<Group> = Vec<Group>.new(),
+}
+
+impl Locations {
+    fn add(
+        *self, session: *Session, items: *Json, list: usize, replacement: str, include: bool,
+        .owner: ?Anchor = null,
+    ) -> !RpcErr void
+    where
+        requires separated(self, items),
+        requires separated(self, session),
+    {
+        let rename = not replacement.is_empty();
+        let aliases = lsp.linked(session);
+        var matched = false;
+        var item = items.first(list);
+        while item is i? do {
+            item = items.next(list, i);
+            let hit = anchor(items, i).ok_or(RpcErr.Internal)!;
+            let definition = items.boolean(i, "definition") == true;
+            if owner is target? do {
+                if definition {
+                    return error RpcErr.RequestFailed while hit.file != target.file or hit.start != target.start
+                        or hit.len != target.len or hit.name != target.name;
+                    matched = true;
+                }
+            }
+            continue while definition and not include and not rename;
+            return error RpcErr.RequestFailed while rename and items.boolean(i, "generated") == true;
+            let key = String.from_str(hit.file);
+            let index = self.paths.get_ref(key.ref).unwrap_or(self.groups.len());
+            if index == self.groups.len() {
+                let _ = self.paths.insert(key, index);
+                self.groups.push(Group { file: String.from_str(hit.file) });
+            }
+            let group = self.groups[index];
+            let span = builtin.math.bit_or(hit.start.as(u64).wrapping_shl(32u32), hit.len.as(u64));
+            continue while not group.seen.insert(span);
+            let out = group.rows;
+            if not out.is_empty() {
+                out.push_str(",");
+            }
+            if rename {
+                out.push_str("{\"range\":");
+                lsp.item_range(items, i, out)!;
+                out.push_str(",\"newText\":");
+                json_quote(out, replacement);
+            } else {
+                out.push_str("{\"uri\":");
+                json_quote(out, lsp.client_uri(hit.file, aliases).as_str());
+                out.push_str(",\"range\":");
+                lsp.item_range(items, i, out)!;
+            }
+            out.push_str("}");
+        }
+        return error RpcErr.RequestFailed while owner.is_some() and not matched;
+    }
+
+    fn finish(*self, session: *Session, rename: bool) -> String {
+        let aliases = lsp.linked(session);
+        var out = String.from_str(if rename { "{\"changes\":{" } else { "[" });
+        var first = true;
+        for i in 0usize..self.groups.len() {
+            let group = self.groups[i];
+            if not first {
+                out.push_str(",");
+            }
+            first = false;
+            if rename {
+                json_quote(out.ref, lsp.client_uri(group.file.as_str(), aliases).as_str());
+                out.push_str(":[");
+            }
+            out.push_str(group.rows.as_str());
+            if rename {
+                out.push_str("]");
+            }
+        }
+        out.push_str(if rename { "}}" } else { "]" });
+        out
+    }
+}
+
+fn collect(
+    session: *Session,
+    engine: *DriverEngine,
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    include: bool,
+) -> !RpcErr String
+where
+    requires separated(session, engine),
+{
+    let rename = cmd == .rename_cmd;
+    let reply = engine.execute_semantic(.query_cmd(.def_q), req)! {
+        _ => return error RpcErr.RequestFailed,
+    }
+    let items = Json.parse(reply.payload.as_str()).ok_or(RpcErr.RequestFailed)!;
+    let list = items.field(0usize, "items").ok_or(RpcErr.Internal)!;
+    let first? = items.first(list) else {
+        return error RpcErr.RequestFailed while rename;
+        return String.from_str("[]");
+    }
+    return error RpcErr.RequestFailed while items.next(list, first).is_some();
+    let owner = anchor(items.ref, first).ok_or(RpcErr.Internal)!;
+    let root = project_root(owner.file, .vfs = engine.fs);
+    var locations = Locations {}
+    var found_owner = false;
+    var found_caller = false;
+    for i in 0usize..session.workspace.roots.len() {
+        let candidate = session.workspace.roots[i];
+        continue while not candidate.active.*;
+        let path = candidate.name.as_str();
+        continue while path != req.path and not candidate.affected(owner.file, root);
+        var part = req;
+        part.path = path;
+        part.file = owner.file;
+        part.offset = owner.start;
+        part.workspace_consumer = path != root;
+        let result = engine.execute_semantic(cmd, part)! {
+            _ => return error RpcErr.RequestFailed,
+        }
+        return error RpcErr.RequestFailed while result.exit_code != 0i32 and (rename or result.payload.is_empty());
+        let rows = Json.parse(result.payload.as_str()).ok_or(RpcErr.RequestFailed)!;
+        let entries = rows.field(0usize, "items").ok_or(RpcErr.Internal)!;
+        -- Directory watches may overapproximate the input set.
+        continue while rows.first(entries).is_none();
+        locations.ref.add(session, rows.ref, entries, req.replacement, include, .owner = owner)!;
+        found_owner = found_owner or path == root;
+        found_caller = found_caller or path == req.path;
+    }
+    return error RpcErr.RequestFailed while not found_caller or (rename and not found_owner);
+    locations.ref.finish(session, rename)
+}

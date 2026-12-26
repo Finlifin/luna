@@ -11,6 +11,8 @@ Use --stream 32 to interrupt an idle check with 32 rounds of overlapping
 provider and caller edits, then verify navigation and the final publications.
 Add --after retry to format during the active diagnostic retry,
 then check that mixed text-only requests neither restart nor starve diagnostics.
+Use --cross-package for references and two-way F2 rename in four small
+temporary packages. This mode does not need a Luna checkout or a sysroot.
 """
 import argparse
 from contextlib import contextmanager
@@ -47,11 +49,14 @@ def position(source, text):
 
 
 @contextmanager
-def server(binary, root, stage=None):
+def server(binary, root, stage=None, *, use_sysroot=True):
     reserve = max(4500, memory("MemTotal:") * .1)
     if memory() < reserve + 2400:
         raise RuntimeError("insufficient memory for a fresh Neo server")
-    proc = subprocess.Popen([binary, "lsp", "--stdio", "--sysroot", root / "library"], cwd=root,
+    command = [binary, "lsp", "--stdio"]
+    if use_sysroot:
+        command.extend(["--sysroot", root / "library"])
+    proc = subprocess.Popen(command, cwd=root,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env={**os.environ, "LUNA_TIMINGS": "1"}, start_new_session=True)
     done = threading.Event()
@@ -302,6 +307,134 @@ def buffers(binary, root, stream=0):
             assert all(f.read_text() == original[f] for f in files)
 
 
+def cross_package(binary, root):
+    # The independent declaration has the same spelling *and* byte span.
+    # Neither spelling nor a per-project declaration ID identifies a symbol
+    # across different package graphs.
+    def package(name, source, *, depends=False):
+        path = root / name
+        path.mkdir()
+        deps = 'dependencies: { numbers: { path: "../numbers" } },' if depends else ""
+        (path / "package.fl").write_text(
+            f'pub const PACKAGE = {{ name: "{name}", version: "0.1.0", entry: "lib.fl", {deps} }}\n')
+        file = path / "lib.fl"
+        file.write_text(source)
+        return file
+
+    provider = "pub fn answer(x: u32) -> u32 { x * 2u32 }\n"
+    owner = package("numbers", provider)
+    left = package("left", "use numbers.answer;\npub fn read() -> u32 { answer(21u32) }\n", depends=True)
+    right = package("right", "pub fn read() -> u32 { numbers.answer(1u32) }\nfn occupied() {}\n", depends=True)
+    other = package("independent", provider)
+    disk = {f: f.read_text() for f in (owner, left, right, other)}
+    texts = dict(disk)
+    texts[left] = "-- unsaved buffer\n" + disk[left]
+
+    def locations(files, name):
+        result = []
+        for f in files:
+            for line, text in enumerate(texts[f].splitlines()):
+                for match in re.finditer(r"\b" + name + r"\b", text):
+                    span = dict(start=dict(line=line, character=match.start()),
+                                end=dict(line=line, character=match.end()))
+                    result.append(dict(uri=f.as_uri(), range=span))
+        return result
+
+    def ordered(items):
+        return sorted(items, key=lambda item: (item["uri"], item["range"]["start"]["line"],
+                                              item["range"]["start"]["character"]))
+
+    with server(binary, root, use_sysroot=False) as (_, send, receive, _, _):
+        def sync(events, files, version):
+            send(b"".join(events) + frame("textDocument/inlayHint", barrier_params(owner), id="barrier"))
+            published = set()
+            reply = receive()
+            while reply.get("method") == "textDocument/publishDiagnostics":
+                data = reply["params"]
+                assert data["uri"] not in published and data["version"] == version, data
+                assert not data["diagnostics"], data
+                published.add(data["uri"])
+                reply = receive()
+            assert reply.get("id") == "barrier" and reply.get("result") == [], reply
+            assert published == {f.as_uri() for f in files}, published
+
+        def request(method, at, **extra):
+            send(frame("textDocument/" + method, dict(at, **extra), id=method))
+            reply = receive()
+            assert reply.get("id") == method, reply
+            return reply
+
+        sync([opened(f, text) for f, text in texts.items()], texts, 1)
+        isolated = locations([other], "answer")
+        at = dict(textDocument=document(other), position=isolated[0]["range"]["start"])
+        assert request("references", at, context=dict(includeDeclaration=True))["result"] == isolated
+        targets = (owner, left, right)
+        # Apply one plan from the definition and one from the caller.
+        for version, origin, name, replacement in (
+            (2, owner, "answer", "calculate"), (3, left, "calculate", "answer"),
+        ):
+            expected = locations(targets, name)
+            assert len(expected) == 4
+            plans = {}
+            for f in targets:
+                span = locations([f], name)[-1]["range"]
+                at = dict(textDocument=document(f), position=span["start"])
+                assert request("definition", at).get("result") == expected[:1]
+                ready = request("prepareRename", at)
+                assert ready.get("result") == dict(placeholder=name, range=span), ready
+                refs = [request("references", at, context=dict(includeDeclaration=include))["result"]
+                        for include in (False, True)]
+                # Only the right-hand consumer has this conflict.
+                conflict = request("rename", at, newName="occupied")
+                assert conflict.get("error", {}).get("code") == -32803, conflict
+                plan = request("rename", at, newName=replacement)
+                edits = (plan.get("result") or {}).get("changes", {})
+                emit(origin=f.parent.name, symbol=name, references=list(map(len, refs)),
+                     edited_files=len(edits), error=plan.get("error"))
+                plans[f] = (refs, edits)
+
+            for f, (refs, edits) in plans.items():
+                assert ordered(refs[0]) == ordered(expected[1:]), (f, refs[0])
+                assert ordered(refs[1]) == ordered(expected), (f, refs[1])
+                assert set(edits) == {p.as_uri() for p in targets}, (f, edits)
+                actual = []
+                for uri, rows in edits.items():
+                    for edit in rows:
+                        assert edit["newText"] == replacement, edit
+                        actual.append(dict(uri=uri, range=edit["range"]))
+                assert ordered(actual) == ordered(expected), (f, actual)
+
+            # VS Code sends non-overlapping edits in reverse source order.
+            events = []
+            for f in targets:
+                edits = plans[origin][1][f.as_uri()]
+                changes = [dict(range=e["range"], rangeLength=len(name), text=e["newText"])
+                           for e in sorted(edits, key=lambda e: e["range"]["start"]["line"], reverse=True)]
+                events.append(frame("textDocument/didChange", dict(
+                    textDocument=document(f, version=version), contentChanges=changes)))
+                texts[f] = texts[f].replace(name, replacement)
+            sync(events, targets, version)
+            assert all(f.read_text() == text for f, text in disk.items())
+            emit(applied_from=origin.parent.name, version=version, edits=len(expected))
+
+        # A dependency still participates in navigation after its own
+        # workspace closes, but must not become writable through a consumer.
+        send(frame("textDocument/didClose", dict(textDocument=document(owner))))
+        send(frame("textDocument/inlayHint", barrier_params(left), id="closed"))
+        reply = receive()
+        while reply.get("method") == "textDocument/publishDiagnostics":
+            assert not reply["params"]["diagnostics"], reply
+            reply = receive()
+        assert reply.get("id") == "closed" and reply.get("result") == [], reply
+        expected = locations(targets, "answer")
+        at = dict(textDocument=document(left), position=expected[2]["range"]["start"])
+        refs = request("references", at, context=dict(includeDeclaration=True))
+        assert ordered(refs["result"]) == ordered(expected), refs
+        assert request("prepareRename", at)["result"] is None
+        assert request("rename", at, newName="calculate")["error"]["code"] == -32803
+        emit(closed="numbers", references=len(expected), rename="refused")
+
+
 def multi_root(binary, root):
     # Two small roots finish first. During analysis of the last (large)
     # root, replace only the first input. The untouched second root must
@@ -364,6 +497,8 @@ if __name__ == "__main__":
     mode.add_argument("--phase", action="append", metavar="STAGE:MS")
     mode.add_argument("--stream", type=int, metavar="ROUNDS",
                       help="edit all open buffers while an idle check is active")
+    mode.add_argument("--cross-package", action="store_true",
+                      help="rename an imported symbol across open packages and restore it")
     mode.add_argument("--multi-root", action="store_true",
                       help="supersede unfinished diagnostics for three independent packages")
     parser.add_argument("--after", choices=("format", "retry", "edit"), default="format",
@@ -372,7 +507,10 @@ if __name__ == "__main__":
     if args.stream is not None and not 2 <= args.stream <= 500:
         parser.error("--stream expects 2 to 500 rounds")
     signal.signal(signal.SIGALRM, deadline)
-    if args.multi_root:
+    if args.cross_package:
+        with tempfile.TemporaryDirectory(prefix="luna-references-") as folder:
+            cross_package(args.binary.resolve(), Path(folder).resolve())
+    elif args.multi_root:
         multi_root(args.binary.resolve(), args.root.resolve())
     elif args.phase:
         for phase in args.phase:

@@ -134,7 +134,7 @@ fn select(
 ) -> !DriverErr Vec<Hit> {
     if cmd == .rename_cmd {
         let h = selected.ok_or(DriverErr.InvalidRequest)!;
-        return refactor.edits(hits, h.target, pool, req.replacement);
+        return refactor.edits(hits, h.target, pool, req.replacement, .consumer = req.workspace_consumer);
     }
     var rows = Vec<Hit>.new();
     return rows while req.limit == 0usize;
@@ -186,7 +186,10 @@ fn serve_epoch(
     let nav = epoch.navigation;
     var file: ?FileId = null;
     if not path_hint.is_empty() {
-        let raw = file_id(map, path_hint).ok_or(DriverErr.InvalidRequest)!;
+        let raw? = file_id(map, path_hint) else {
+            return String.from_str("{\"items\":[]}") while req.workspace_consumer;
+            return error DriverErr.InvalidRequest;
+        }
         file = nav.tree.expanded_file(raw);
     }
 
@@ -218,7 +221,7 @@ fn serve(
     status: *i32,
     cancel: ?*cancellation.Token,
 ) -> !DriverErr String {
-    let payload_only = cache.payload_only.* and (cmd matches .query_cmd(_) or .outline_cmd);
+    let payload_only = cache.payload_only.* and (cmd matches .query_cmd(_) or .outline_cmd or .rename_cmd);
     -- Only the name buckets can grow after publishing the snapshot.
     -- Count their allocation once, when a warm request first needs them.
     let epoch = cache.epochs[slot];
@@ -243,6 +246,11 @@ fn semantic_query(
     state: ?*resident.Session,
     status: *i32,
 ) -> !DriverErr String {
+    if req.workspace_consumer {
+        let cache = state.ok_or(DriverErr.InvalidRequest)!;
+        return error DriverErr.InvalidRequest while req.write or not cache.payload_only.*
+            or (cmd != .rename_cmd and cmd != .query_cmd(.refs_q));
+    }
     let token = cancellation.capture(state);
     let cancel = token.active();
     let path = root(fs, req.path)!;
@@ -294,7 +302,11 @@ fn semantic_query(
     let recover = req.recover_index and (cmd matches .query_cmd(_) or .outline_cmd);
     var file: ?FileId = null;
     if not path_hint.is_empty() {
-        file = file_id(map, path_hint).ok_or(DriverErr.InvalidRequest)!;
+        file = file_id(map, path_hint);
+        if file.is_none() {
+            return String.from_str("{\"items\":[]}") while req.workspace_consumer;
+            return error DriverErr.InvalidRequest;
+        }
     }
     let scope = project.resolve_inputs(
         proj.ref, map, pool, diags, .recover = recover, .vfs = fs,
