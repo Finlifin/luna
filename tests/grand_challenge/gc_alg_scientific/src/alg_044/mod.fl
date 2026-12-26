@@ -1,0 +1,415 @@
+pub use suite.{EXPECTED, run}
+use builtin.math;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+
+pub enum NotPositiveDefiniteErr {
+    Layout,
+    Pivot { original: usize },
+    Pattern,
+    NonFinite,
+}
+
+derive Clone, Copy, Eq, Debug for NotPositiveDefiniteErr;
+
+pub struct LowerCsc {
+    pub offsets: Slice<usize>,
+    pub rows: Slice<usize>,
+    pub values: Slice<f64>,
+}
+
+derive Clone, Copy for LowerCsc;
+
+fn finite(x: f64) -> bool = x - x == 0.0f64;
+
+impl LowerCsc {
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.offsets.len() < 2usize or self.offsets.len() > 65536usize or self.rows.len() != self.values.len();
+        let n = self.offsets.len() - 1usize;
+        return false while self.offsets[0usize].* != 0usize or self.offsets[n].* != self.rows.len();
+        for i in 0usize..n {
+            let first = self.offsets[i].*;
+            let last = self.offsets[i + 1usize].*;
+            return false while first >= last or last > self.rows.len() or self.rows[first].* != i;
+            for j in first..last {
+                return false while self.rows[j].* >= n or not finite(self.values[j].*);
+                return false while j > first and self.rows[j].* <= self.rows[j - 1usize].*;
+            }
+        }
+        true
+    }
+}
+
+pub struct EliminationColumn where T, quote owner: *T {
+    private position: u32,
+}
+
+impl Clone for EliminationColumn<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for EliminationColumn<T, owner> where T, quote owner: *T {}
+
+struct Column {
+    source: usize,
+    offset: usize,
+    parent: ?usize,
+    panel: usize,
+}
+
+derive Clone, Copy, SoaRecord for Column;
+
+struct Link {
+    parent: ?usize,
+}
+
+enum Kind {
+    root,
+    branch,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Projection(tag: Symbol) -> Type {
+    tag match {
+        .root => void,
+        .branch => usize,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Link {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Projection;
+
+    fn variant_pattern_view_tag(*self) -> Kind = if self.parent.* matches null { .root } else { .branch }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .branch { self.parent.*.unwrap() } else { () }
+    }
+}
+
+-- Tree links are immutable snapshots of the column metadata.
+unsafe impl StableVariantPatternView for Link {}
+
+fn bits(storage: Slice<BitVec<64>>, i: usize, width: usize) -> &storage Slice<BitVec<64>> {
+    storage.slice(i * width, (i + 1usize) * width).unwrap()
+}
+
+fn mark(a: Slice<BitVec<64>>, i: usize) {
+    let k = i / 64usize;
+    a[k].* = a[k].* or BitVec<64>.from_bit(i % 64usize);
+}
+
+fn has(a: Slice<BitVec<64>>, i: usize) -> bool = a[i / 64usize].*[i % 64usize] == 1;
+
+pub struct SparseCholesky
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private columns: SoaVec<Column, .A = A, .allocator = allocator>,
+    private inverse: Vec<usize, .A = A, .allocator = allocator>,
+    private rows: Vec<usize, .A = A, .allocator = allocator>,
+    private values: Vec<f64, .A = A, .allocator = allocator>,
+    private offsets: Vec<usize, .A = A, .allocator = allocator>,
+    private ready: bool,
+}
+
+impl SparseCholesky<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn analyze(a: LowerCsc) -> !DecideAllocErr(alloc) !NotPositiveDefiniteErr Self {
+        deliver_domain_alloc<alloc>(NotPositiveDefiniteErr, Self.try_analyze(a))
+    }
+
+    pub fn try_analyze(a: LowerCsc) -> ![AllocErr, NotPositiveDefiniteErr] Self {
+        return error NotPositiveDefiniteErr.Layout while not a.verify_invariants();
+        let n = a.offsets.len() - 1usize;
+        let width = (n + 63usize) / 64usize;
+        let storage = Vec<BitVec<64>, .A = A, .allocator = alloc>.try_with_capacity((2usize * n + 1usize) * width)!;
+        for i in 0usize..((2usize * n + 1usize) * width) {
+            storage.try_push(BitVec<64>.zero())!;
+        }
+        let all = storage.as_slice();
+        let alive = bits(all, 2usize * n, width);
+        let active = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let inv = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let cols = SoaVec<Column, .A = A, .allocator = alloc>.new();
+        cols.try_reserve(n)!;
+        for i in 0usize..n {
+            mark(alive, i);
+            active.try_push(false)!;
+            inv.try_push(0usize)!;
+            for j in (a.offsets[i].* + 1usize)..a.offsets[i + 1usize].* {
+                let r = a.rows[j].*;
+                mark(bits(all, i, width), r);
+                mark(bits(all, r, width), i);
+            }
+        }
+        var count = 0usize;
+        for k in 0usize..n {
+            var best = n;
+            var p = 0usize;
+            for i in 0usize..n {
+                continue while not has(alive, i);
+                let direct = bits(all, i, width);
+                var degree = 0usize;
+                for w in 0usize..width {
+                    degree += (direct[w].* and alive[w].*).count_ones().as(usize);
+                }
+
+                -- Distinct elements may overlap. Their external sizes
+                -- give an upper bound without materializing the clique.
+                for j in 0usize..k {
+                    continue while not active[j].*;
+                    let e = bits(all, n + j, width);
+                    continue while not has(e, i);
+                    for w in 0usize..width {
+                        degree += (e[w].* and alive[w].* and not direct[w].*).count_ones().as(usize);
+                    }
+                    degree -= 1usize;
+                }
+                degree = degree.min(n - k - 1usize);
+                if degree < best {
+                    best = degree;
+                    p = i;
+                }
+            }
+            inv[p].* = k;
+            alive[p / 64usize].* = alive[p / 64usize].* and not BitVec<64>.from_bit(p % 64usize);
+            let pattern = bits(all, n + k, width);
+            let direct = bits(all, p, width);
+            for w in 0usize..width {
+                pattern[w].* = direct[w].* and alive[w].*;
+            }
+            for j in 0usize..k {
+                continue while not active[j].*;
+                let e = bits(all, n + j, width);
+                continue while not has(e, p);
+                for w in 0usize..width {
+                    pattern[w].* = pattern[w].* or (e[w].* and alive[w].*);
+                }
+                active[j].* = false;
+            }
+            active[k].* = true;
+            cols.try_push(Column { source: p, offset: count, parent: null, panel: 0usize })!;
+            count += 1usize;
+            for w in 0usize..width {
+                count += pattern[w].*.count_ones().as(usize);
+            }
+        }
+        let rows = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(count)!;
+        let values = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(count)!;
+        let panels = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n + 1usize)!;
+        for k in 0usize..n {
+            let pattern = bits(all, n + k, width);
+            let base = rows.len();
+            rows.try_push(k)!;
+            values.try_push(0.0f64)!;
+            for r in (k + 1usize)..n {
+                if has(pattern, cols.col_get(.source, r).unwrap()) {
+                    if rows.len() == base + 1usize {
+                        cols.col_ptr(.parent, k).unwrap().* = r;
+                    }
+                    rows.try_push(r)!;
+                    values.try_push(0.0f64)!;
+                }
+            }
+            var merge = false;
+            if k > 0usize {
+                let prev = cols.col_get(.offset, k - 1usize).unwrap();
+                merge = base - prev == rows.len() - base + 1usize;
+                if merge {
+                    for j in 0usize..(rows.len() - base) {
+                        if rows[prev + 1usize + j].* != rows[base + j].* {
+                            merge = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if not merge {
+                panels.try_push(k)!;
+            }
+            cols.col_ptr(.panel, k).unwrap().* = panels.len() - 1usize;
+        }
+        panels.try_push(n)!;
+        Self { columns: cols, inverse: inv, rows: rows, values: values, offsets: panels, ready: false }
+    }
+
+    pub fn column(*self, k: usize) -> ?EliminationColumn<Self, owner>
+    where
+        quote owner: *SparseCholesky<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while k >= self.columns.len();
+        EliminationColumn<Self, owner> { position: k.as(u32) }
+    }
+
+    pub fn original(*self, col: EliminationColumn<Self, owner>) -> usize
+    where
+        quote owner: *SparseCholesky<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.columns.col_get(.source, col.position.as(usize)).unwrap()
+    }
+
+    pub fn parent(*self, col: EliminationColumn<Self, owner>) -> ?usize
+    where
+        quote owner: *SparseCholesky<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.columns.col_get(.parent, col.position.as(usize)).unwrap()
+    }
+
+    pub fn panels(*self) -> usize = self.offsets.len() - 1usize;
+    pub fn nonzeros(*self) -> usize = self.rows.len();
+
+    fn start(*self, k: usize) -> usize {
+        if k == self.columns.len() { self.rows.len() } else { self.columns.col_get(.offset, k).unwrap() }
+    }
+
+    fn lookup(*self, col: usize, r: usize) -> ?usize {
+        var lo = self.start(col);
+        var hi = self.start(col + 1usize);
+        while lo < hi {
+            let mid = (lo + hi) / 2usize;
+            let row = self.rows[mid].*;
+            return mid while row == r;
+            if row < r {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        null
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.columns.len();
+        return false while self.rows.len() != self.values.len() or self.offsets[0usize].* != 0usize or self.offsets[self.panels()].* != n;
+        for k in 0usize..n {
+            let p = self.columns.col_get(.panel, k).unwrap();
+            return false while self.offsets[p].* > k or self.offsets[p + 1usize].* <= k;
+            return false while self.inverse[self.columns.col_get(.source, k).unwrap()].* != k;
+            let start = self.start(k);
+            let last = self.start(k + 1usize);
+            return false while start >= last or self.rows[start].* != k;
+            let edge = Link { parent: self.columns.col_get(.parent, k).unwrap() }
+            edge match {
+                .root => {
+                    return false while last != start + 1usize;
+                },
+                .branch(r) => {
+                    return false while last < start + 2usize or r != self.rows[start + 1usize].*;
+                },
+            }
+            for j in (start + 1usize)..last {
+                return false while self.rows[j].* <= self.rows[j - 1usize].* or self.rows[j].* >= n;
+            }
+            if self.ready.* {
+                return false while self.values[start].* <= 0.0f64;
+                for j in start..last {
+                    return false while not finite(self.values[j].*);
+                }
+            }
+        }
+        true
+    }
+}
+
+impl SparseCholesky<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn factor(*self, a: LowerCsc) -> !NotPositiveDefiniteErr void {
+        self.ready.* = false;
+        let n = self.columns.len();
+        return error NotPositiveDefiniteErr.Layout while not a.verify_invariants() or a.offsets.len() != n + 1usize;
+        for k in 0usize..self.values.len() {
+            self.values[k].* = 0.0f64;
+        }
+        for i in 0usize..n {
+            let col = self.inverse[i].*;
+            for j in a.offsets[i].*..a.offsets[i + 1usize].* {
+                let row = self.inverse[a.rows[j].*].*;
+                let slot = self.lookup(col.min(row), col.max(row)).ok_or(NotPositiveDefiniteErr.Pattern)!;
+                self.values[slot].* = a.values[j].*;
+            }
+        }
+        for p in 0usize..self.panels() {
+            let lo = self.offsets[p].*;
+            let hi = self.offsets[p + 1usize].*;
+
+            -- Assemble the update of the entire panel before factoring.
+            for k in 0usize..lo {
+                let end = self.start(k + 1usize);
+                for i in (self.start(k) + 1usize)..end {
+                    let col = self.rows[i].*;
+                    continue while col < lo;
+                    break while col >= hi;
+                    let v = self.values[i].*;
+                    for j in i..end {
+                        let pos = self.lookup(col, self.rows[j].*).ok_or(NotPositiveDefiniteErr.Pattern)!;
+                        self.values[pos].* -= v * self.values[j].*;
+                    }
+                }
+            }
+
+            -- Each column within a supernode has the preceding column's
+            -- row pattern with one less leading index.
+            for k in lo..hi {
+                let start = self.start(k);
+                let end = self.start(k + 1usize);
+                let d = self.values[start].*;
+                return error NotPositiveDefiniteErr.NonFinite while not finite(d);
+                if d <= 0.0f64 {
+                    return error NotPositiveDefiniteErr.Pivot { original: self.columns.col_get(.source, k).unwrap() }
+                }
+                let root = math.sqrt(d);
+                self.values[start].* = root;
+                for i in (start + 1usize)..end {
+                    self.values[i].* /= root;
+                }
+                for col in (k + 1usize)..hi {
+                    let i = start + col - k;
+                    let v = self.values[i].*;
+                    let base = self.start(col);
+                    for j in i..end {
+                        self.values[base + j - i].* -= v * self.values[j].*;
+                    }
+                }
+            }
+        }
+        self.ready.* = true;
+    }
+
+    -- Input and output are in original order. Temporary y is permuted.
+    pub fn solve(*self, rhs: Slice<f64>, y: Slice<f64>, out: Slice<f64>) -> !NotPositiveDefiniteErr void {
+        let n = self.columns.len();
+        return error NotPositiveDefiniteErr.Layout while not self.ready.* or rhs.len() != n or y.len() != n or out.len() != n;
+        for i in 0usize..n {
+            y[self.inverse[i].*].* = rhs[i].*;
+        }
+        for k in 0usize..n {
+            let start = self.start(k);
+            y[k].* /= self.values[start].*;
+            let v = y[k].*;
+            for j in (start + 1usize)..self.start(k + 1usize) {
+                y[self.rows[j].*].* -= v * self.values[j].*;
+            }
+        }
+        var i = n;
+        while i > 0usize {
+            i -= 1usize;
+            let base = self.start(i);
+            var v = y[i].*;
+            for j in (base + 1usize)..self.start(i + 1usize) {
+                v -= y[self.rows[j].*].* * self.values[j].*;
+            }
+            y[i].* = v / self.values[base].*;
+            return error NotPositiveDefiniteErr.NonFinite while not finite(y[i].*);
+        }
+        for j in 0usize..n {
+            out[j].* = y[self.inverse[j].*].*;
+        }
+    }
+}

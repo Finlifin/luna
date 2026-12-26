@@ -23,7 +23,7 @@ Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列�
 | [压缩与机器学习](gc_alg_compression_ml/README.md) | ALG-083、ALG-084、ALG-085、ALG-086、ALG-087、ALG-088、ALG-089 |
 | [分布式系统与虚拟机](gc_alg_distributed_vm/README.md) | ALG-091、ALG-092、ALG-093、ALG-094、ALG-095、ALG-098 |
 | [空间与区间结构](gc_ds_spatial/README.md) | DS-31、DS-35 |
-| [科学计算与连续优化](gc_alg_scientific/README.md) | ALG-045、ALG-047、ALG-048、ALG-050 |
+| [科学计算与连续优化](gc_alg_scientific/README.md) | ALG-044、ALG-045、ALG-047、ALG-048、ALG-050 |
 | [并发结构](gc_ds_concurrent/README.md) | DS-44 |
 
 已挂起的 [F13 优化属性](../../issues/gc-wavelet-pipeline/README.md) 影响 DS-23、DS-30 和 ALG-031，
