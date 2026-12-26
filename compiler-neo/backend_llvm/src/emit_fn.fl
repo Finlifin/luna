@@ -368,7 +368,7 @@ fn is_provably_safe_divisor(u: *IirUnit, right: IirInstId, is_unsigned: bool) ->
 
 fn scan_intrinsic_safety(op: luna_iir.IntrinsicOperation, out: *EmitSafety) {
     op match {
-        .abort or .mem_representation_byte or .simd_div or .simd_rem => {
+        .abort or .control_panic or .mem_representation_byte or .simd_div or .simd_rem => {
             out.may_trap.* = true;
         },
         .mem_volatile_read
