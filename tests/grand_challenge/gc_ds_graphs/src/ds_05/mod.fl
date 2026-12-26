@@ -1,0 +1,807 @@
+pub use suite.{EXPECTED, run}
+use meta;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub struct PairEdge {
+    pub a: usize,
+    pub b: usize,
+}
+
+derive Clone, Copy, Eq for PairEdge;
+
+pub enum SplitErr {
+    Invalid,
+    NotBiconnected,
+}
+
+pub enum Family {
+    series,
+    parallel,
+    rigid,
+    leaf,
+}
+
+derive Clone, Copy, Eq for Family;
+
+const NONE: usize = usize.MAX;
+
+struct Vertex {
+    head: usize,
+    group: usize,
+    rank: usize,
+    low: usize,
+    second: usize,
+    parent: usize,
+    incoming: usize,
+    size: usize,
+    degree: usize,
+    high: usize,
+    tail: usize,
+    out: usize,
+}
+
+derive Clone, Copy for Vertex;
+
+impl Vertex {
+    fn fresh() -> Self =
+        Self {
+            head: NONE,
+            group: NONE,
+            rank: NONE,
+            low: NONE,
+            second: NONE,
+            parent: NONE,
+            incoming: NONE,
+            size: 1usize,
+            degree: 0usize,
+            high: NONE,
+            tail: NONE,
+            out: 0usize,
+        }
+}
+
+-- A split piece is represented in its parent by its pole pair. The
+-- links on that temporary arc disappear when the piece is contracted.
+struct Piece {
+    a: usize,
+    b: usize,
+    kind: Family,
+    parent: usize,
+    first: usize,
+    second: usize,
+    next: usize,
+    prev_high: usize,
+    next_high: usize,
+    tracked: bool,
+    tree: bool,
+    visited: bool,
+    start: bool,
+}
+
+derive Clone, Copy for Piece;
+
+impl Piece {
+    fn make(a: usize, b: usize, kind: Family) -> Self =
+        Self {
+            a: a,
+            b: b,
+            kind: kind,
+            parent: NONE,
+            first: NONE,
+            second: NONE,
+            next: NONE,
+            prev_high: NONE,
+            next_high: NONE,
+            tracked: false,
+            tree: false,
+            visited: false,
+            start: false,
+        }
+    fn pair(self, a: usize, b: usize) -> bool = (self.a == a and self.b == b) or (self.a == b and self.b == a);
+}
+
+struct Candidate {
+    hi: usize,
+    a: usize,
+    b: usize,
+}
+
+derive Clone, Copy for Candidate;
+const STOP: Candidate = Candidate { hi: NONE, a: NONE, b: NONE }
+
+struct Work
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    vertices: Vec<Vertex, .A = A, .allocator = allocator>,
+    pieces: Vec<Piece, .A = A, .allocator = allocator>,
+    buckets: Vec<usize, .A = A, .allocator = allocator>,
+    stack: Vec<usize, .A = A, .allocator = allocator>,
+    pairs: Vec<Candidate, .A = A, .allocator = allocator>,
+    fresh: bool,
+    count: usize,
+}
+
+impl Work<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn prepare(n: usize, input: Slice<PairEdge>) -> !AllocErr Self {
+        let m = input.len();
+        let w = Self {
+            vertices: Vec<Vertex, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            pieces: Vec<Piece, .A = A, .allocator = alloc>.try_with_capacity(2usize * m + 2usize)!,
+            buckets: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(3usize * n)!,
+            stack: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(m)!,
+            pairs: Vec<Candidate, .A = A, .allocator = alloc>.try_with_capacity(2usize * m + 1usize)!,
+            fresh: true,
+            count: 0usize,
+        }
+        for v in 0usize..n {
+            w.vertices.try_push(Vertex.fresh())!;
+        }
+        for i in 0usize..(3usize * n) {
+            w.buckets.try_push(NONE)!;
+        }
+        for i in 0usize..m {
+            let e = input[i].*;
+            let a = e.a.min(e.b);
+            let b = e.a.max(e.b);
+            var arc = Piece.make(a, b, .leaf);
+            arc.next = w.buckets[a].*;
+            w.buckets[a].* = i;
+            w.pieces.try_push(arc)!;
+        }
+        for a in 0usize..n {
+            var id = w.buckets[a].*;
+            w.buckets[a].* = NONE;
+            while id != NONE {
+                let e = w.pieces[id].*;
+                let old = w.vertices[e.b].group.*;
+                if old == NONE or w.pieces[old].a.* != a {
+                    w.vertices[e.b].group.* = id;
+                } else {
+                    var group = old;
+                    if w.pieces[old].kind.* == .leaf {
+                        group = w.pieces.len();
+                        w.pieces.try_push(Piece.make(a, e.b, .parallel))!;
+                        w.pieces[old].parent.* = group;
+                        w.vertices[e.b].group.* = group;
+                    }
+                    w.pieces[id].parent.* = group;
+                }
+                id = e.next;
+            }
+        }
+        for id in 0usize..w.pieces.len() {
+            let e = w.pieces[id].*;
+            continue while e.parent != NONE;
+            w.pieces[id].first.* = w.vertices[e.a].head.*;
+            w.pieces[id].second.* = w.vertices[e.b].head.*;
+            w.vertices[e.a].head.* = id;
+            w.vertices[e.b].head.* = id;
+            w.vertices[e.a].degree.* += 1usize;
+            w.vertices[e.b].degree.* += 1usize;
+        }
+        w
+    }
+
+    fn rank(*self, v: usize) -> usize = self.vertices[v].rank.*;
+
+    fn record(*self, v: usize, c: usize) {
+        let low = self.vertices[v].low.*;
+        if self.rank(c) < self.rank(low) {
+            self.vertices[v].second.* = low;
+            self.vertices[v].low.* = c;
+        } else if c != low and self.rank(c) < self.rank(self.vertices[v].second.*) {
+            self.vertices[v].second.* = c;
+        }
+    }
+}
+
+impl Work<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn orient(*self, v: usize) -> bool {
+        self.vertices[v].rank.* = self.count.*;
+        self.count.* += 1usize;
+        self.vertices[v].low.* = v;
+        self.vertices[v].second.* = v;
+        var id = self.vertices[v].head.*;
+        var children = 0usize;
+        while id != NONE {
+            let i = id;
+            let e = self.pieces[i].*;
+            id = if v == e.a.min(e.b) { e.first } else { e.second }
+            continue while e.visited;
+            let w = if e.a == v { e.b } else { e.a }
+            self.pieces[i].visited.* = true;
+            self.pieces[i].a.* = v;
+            self.pieces[i].b.* = w;
+            self.vertices[v].out.* += 1usize;
+            if self.rank(w) == NONE {
+                children += 1usize;
+                self.vertices[w].parent.* = v;
+                self.vertices[w].incoming.* = i;
+                self.pieces[i].tree.* = true;
+                return false while not self.orient(w);
+                let c = self.vertices[w].*;
+                return false while v != 0usize and self.rank(c.low) >= self.rank(v);
+                self.vertices[v].size.* += c.size;
+                self.record(v, c.low);
+                self.record(v, c.second);
+            } else {
+                self.record(v, w);
+            }
+        }
+        v != 0usize or children == 1usize
+    }
+
+    -- Bucket the arcs by first low point, placing each back arc between
+    -- the two tie classes distinguished by the second low point.
+    fn order(*self) {
+        for i in 0usize..self.pieces.len() {
+            let e = self.pieces[i].*;
+            continue while e.parent != NONE;
+            let w = self.vertices[e.b].*;
+            var key = self.rank(e.b) * 3usize + 1usize;
+            if e.tree {
+                key = self.rank(w.low) * 3usize;
+                if self.rank(w.second) >= self.rank(e.a) {
+                    key += 2usize;
+                }
+            }
+            self.pieces[i].next.* = self.buckets[key].*;
+            self.buckets[key].* = i;
+        }
+        for v in 0usize..self.vertices.len() {
+            self.vertices[v].head.* = NONE;
+        }
+        var key = self.buckets.len();
+        while key > 0usize {
+            key -= 1usize;
+            var id = self.buckets[key].*;
+            while id != NONE {
+                let e = self.pieces[id].*;
+                self.pieces[id].next.* = self.vertices[e.a].head.*;
+                self.vertices[e.a].head.* = id;
+                id = e.next;
+            }
+        }
+    }
+
+    fn track(*self, id: usize, front: bool) {
+        let w = self.pieces[id].b.*;
+        let row = self.vertices[w].*;
+        if row.high == NONE {
+            self.vertices[w].high.* = id;
+            self.vertices[w].tail.* = id;
+        } else if front {
+            self.pieces[row.high].prev_high.* = id;
+            self.pieces[id].next_high.* = row.high;
+            self.vertices[w].high.* = id;
+        } else {
+            self.pieces[row.tail].next_high.* = id;
+            self.pieces[id].prev_high.* = row.tail;
+            self.vertices[w].tail.* = id;
+        }
+        self.pieces[id].tracked.* = true;
+    }
+
+    fn number(*self, v: usize) {
+        self.vertices[v].rank.* = self.count.* - self.vertices[v].size.*;
+        var id = self.vertices[v].head.*;
+        while id != NONE {
+            let e = self.pieces[id].*;
+            self.pieces[id].start.* = self.fresh.*;
+            self.fresh.* = not e.tree;
+            if e.tree {
+                self.number(e.b);
+            } else {
+                self.track(id, false);
+            }
+            id = e.next;
+        }
+        self.count.* -= 1usize;
+    }
+
+    fn high(*self, v: usize) -> usize {
+        let id = self.vertices[v].high.*;
+        if id == NONE { 0usize } else { self.rank(self.pieces[id].a.*) }
+    }
+
+    fn consume(*self, id: usize, parent: usize) {
+        let e = self.pieces[id].*;
+        assert(e.parent == NONE);
+        self.pieces[id].parent.* = parent;
+        self.vertices[e.a].degree.* -= 1usize;
+        self.vertices[e.b].degree.* -= 1usize;
+        if e.tracked {
+            if e.prev_high == NONE {
+                self.vertices[e.b].high.* = e.next_high;
+            } else {
+                self.pieces[e.prev_high].next_high.* = e.next_high;
+            }
+            if e.next_high == NONE {
+                self.vertices[e.b].tail.* = e.prev_high;
+            } else {
+                self.pieces[e.next_high].prev_high.* = e.prev_high;
+            }
+        }
+    }
+
+    fn piece(*self, a: usize, b: usize, kind: Family) -> usize {
+        let id = self.pieces.len();
+        self.pieces.try_push(Piece.make(a, b, kind)).unwrap();
+        self.vertices[a].degree.* += 1usize;
+        self.vertices[b].degree.* += 1usize;
+        id
+    }
+
+    fn bond(*self, a: usize, b: usize, x: usize, y: usize) -> usize {
+        let id = self.pieces.len();
+        self.consume(x, id);
+        self.consume(y, id);
+        self.piece(a, b, .parallel)
+    }
+
+    fn keep(*self, id: usize) {
+        let e = self.pieces[id].*;
+        self.pieces[id].tree.* = true;
+        self.vertices[e.b].parent.* = e.a;
+        self.vertices[e.b].incoming.* = id;
+    }
+
+    fn duplicate(*self, a: usize, b: usize, id: usize) -> usize {
+        let n = self.stack.len();
+        return id while n == 0usize or not self.pieces[self.stack[n - 1usize].*].*.pair(a, b);
+        let other = self.stack.pop().unwrap();
+        self.bond(a, b, id, other)
+    }
+}
+
+impl Work<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn top(*self) -> Candidate = self.pairs[self.pairs.len() - 1usize].*;
+
+    fn begin(*self, e: Piece) {
+        let w = self.vertices[e.b].*;
+        let low = if e.tree { w.low } else { e.b }
+        var hi = if e.tree { w.rank + w.size - 1usize } else { self.rank(e.a) }
+        var last = e.a;
+        while self.top().a != NONE and self.rank(self.top().a) > self.rank(low) {
+            let t = self.pairs.pop().unwrap();
+            hi = hi.max(t.hi);
+            last = t.b;
+        }
+        self.pairs.try_push(Candidate { hi: hi, a: low, b: last }).unwrap();
+        if e.tree {
+            self.pairs.try_push(STOP).unwrap();
+        }
+    }
+
+    -- On return from w its incoming arc is on top. For a degree-two
+    -- vertex the next stack item is its only surviving outgoing arc.
+    fn degree_two(*self, w: usize) -> bool {
+        return false while self.vertices[w].degree.* != 2usize or self.stack.len() < 2usize;
+        let id = self.stack[self.stack.len() - 2usize].*;
+        let e = self.pieces[id].*;
+        e.a == w and self.rank(e.b) > self.rank(w)
+    }
+
+    fn type_two(*self, v: usize, child: usize) -> usize {
+        var w = child;
+        while v != 0usize and (self.top().a == v or self.degree_two(w)) {
+            let t = self.top();
+            if t.a == v and self.vertices[t.b].parent.* == v {
+                let _ = self.pairs.pop();
+                continue;
+            }
+            let id = self.pieces.len();
+            var b = t.b;
+            var next = NONE;
+            if self.degree_two(w) {
+                let x = self.stack.pop().unwrap();
+                let y = self.stack.pop().unwrap();
+                b = self.pieces[y].b.*;
+                self.consume(x, id);
+                self.consume(y, id);
+                let triangle = self.piece(v, b, .series);
+                next = self.duplicate(v, b, triangle);
+            } else {
+                let _ = self.pairs.pop();
+                var parallel = NONE;
+                var count = 0usize;
+                while self.stack.len() > 0usize {
+                    let at = self.stack[self.stack.len() - 1usize].*;
+                    let e = self.pieces[at].*;
+                    let i = self.rank(e.a);
+                    let j = self.rank(e.b);
+                    break while i < self.rank(v) or i > t.hi or j < self.rank(v) or j > t.hi;
+                    let _ = self.stack.pop();
+                    if e.pair(v, b) {
+                        parallel = at;
+                    } else {
+                        self.consume(at, id);
+                        count += 1usize;
+                    }
+                }
+                assert(count >= 2usize);
+                next = self.piece(v, b, if count == 2usize { .series } else { .rigid });
+                if parallel != NONE {
+                    next = self.bond(v, b, next, parallel);
+                }
+            }
+            self.keep(next);
+            self.stack.try_push(next).unwrap();
+            w = b;
+        }
+        w
+    }
+
+    fn type_one(*self, v: usize, w: usize, out: usize) {
+        let child = self.vertices[w].*;
+        let low = child.low;
+        let parent = self.vertices[v].parent.*;
+        return while self.rank(child.second) < self.rank(v) or self.rank(low) >= self.rank(v);
+        return while parent == 0usize and out < 2usize;
+        let id = self.pieces.len();
+        var count = 0usize;
+        let l = child.rank;
+        let r = l + child.size;
+        while self.stack.len() > 0usize {
+            let at = self.stack[self.stack.len() - 1usize].*;
+            let e = self.pieces[at].*;
+            let i = self.rank(e.a);
+            let j = self.rank(e.b);
+            break while (i < l or i >= r) and (j < l or j >= r);
+            let _ = self.stack.pop();
+            self.consume(at, id);
+            count += 1usize;
+        }
+        assert(count >= 2usize);
+        let piece = self.piece(v, low, if count == 2usize { .series } else { .rigid });
+        let next = self.duplicate(v, low, piece);
+        if parent == low {
+            let incoming = self.vertices[v].incoming.*;
+            let link = self.bond(low, v, next, incoming);
+            self.keep(link);
+        } else {
+            self.stack.try_push(next).unwrap();
+            if self.high(low) < self.rank(v) {
+                self.track(next, true);
+            }
+        }
+    }
+
+    fn search(*self, v: usize) {
+        var id = self.vertices[v].head.*;
+        var out = self.vertices[v].out.*;
+        while id != NONE {
+            let e = self.pieces[id].*;
+            if e.start {
+                self.begin(e);
+            }
+            if e.tree {
+                self.search(e.b);
+                self.stack.try_push(self.vertices[e.b].incoming.*).unwrap();
+                let w = self.type_two(v, e.b);
+                self.type_one(v, w, out);
+                if e.start {
+                    while self.top().a != NONE {
+                        let _ = self.pairs.pop();
+                    }
+                    let _ = self.pairs.pop();
+                }
+                while self.top().a != NONE and self.top().b != v and self.high(v) > self.top().hi {
+                    let _ = self.pairs.pop();
+                }
+            } else {
+                self.stack.try_push(id).unwrap();
+            }
+            out -= 1usize;
+            id = e.next;
+        }
+    }
+
+    fn decompose(*self) -> bool {
+        if self.vertices.len() == 2usize {
+            if self.pieces.len() == 3usize {
+                -- Two real edges: connect their Q nodes directly.
+                let _ = self.pieces.pop();
+                self.pieces[0usize].parent.* = 1usize;
+                self.pieces[1usize].parent.* = NONE;
+            }
+            return true;
+        }
+        return false while not self.orient(0usize) or self.count.* != self.vertices.len();
+        self.order();
+        self.number(0usize);
+        self.pairs.try_push(STOP).unwrap();
+        self.search(0usize);
+        let root = self.pieces.len();
+        let n = self.stack.len();
+        assert(n >= 3usize);
+        for i in 0usize..n {
+            self.consume(self.stack[i].*, root);
+        }
+        self.pieces.try_push(Piece.make(0usize, 0usize, if n == 3usize { .series } else { .rigid })).unwrap();
+        true
+    }
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Tag {
+    s: 0..0x4000_0000,
+    p: 0x4000_0000..0x8000_0000,
+    q: 0x8000_0000..0xC000_0000,
+    r: 0xC000_0000..0xFFFF_FFFF,
+}
+
+impl Clone for Tag {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Tag {}
+
+impl Tag {
+    fn pack(kind: Family, id: usize) -> Self {
+        let i = id.as(u32);
+        kind match {
+            .series => Self.s(i),
+            .parallel => Self.p(0x4000_0000u32 + i),
+            .leaf => Self.q(0x8000_0000u32 + i),
+            .rigid => Self.r(0xC000_0000u32 + i),
+        }
+    }
+
+    fn id(self) -> usize = self'bitvec[0..30].as(usize);
+}
+
+struct Node {
+    tag: Tag,
+    base: usize,
+    count: usize,
+}
+
+derive Clone, Copy, SoaRecord for Node;
+pure comptime fn Payload(tag: Symbol) -> Type = usize;
+
+impl VariantPatternView for Node {
+    assoc Tag: Type = Family;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Family {
+        self.tag.* match {
+            .s(_) => .series,
+            .p(_) => .parallel,
+            .q(_) => .leaf,
+            .r(_) => .rigid,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) = self.tag.*.id();
+}
+
+-- Tags and offsets are immutable after the final CSR pass.
+unsafe impl StableVariantPatternView for Node {}
+
+pub struct SkelEdge {
+    pub a: usize,
+    pub b: usize,
+    pub source: usize,
+    pub other: usize,
+    pub twin: usize,
+}
+
+derive Clone, Copy, Eq for SkelEdge;
+
+impl SkelEdge {
+    pub fn real(self) -> bool = self.source != NONE;
+}
+
+impl Display for SkelEdge {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        const fields = meta.reflection.struct_field_names(Self);
+        output.write_str("(edge")!;
+        inline for i in 0..fields.len() {
+            const sym: Symbol = fields[i];
+            const prefix: str = " (" ++ meta.symbol_to_str(sym) ++ " ";
+            let x: usize = meta.structs.field_ptr(self, sym).*;
+            output.write_str(prefix)!;
+            if x == NONE {
+                output.write_str("-")!;
+            } else {
+                x.fmt(output)!;
+            }
+            output.write_str(")")!;
+        }
+        output.write_str(")")
+    }
+}
+
+pub struct Skeleton {
+    pub family: Family,
+    private rows: Slice<SkelEdge>,
+}
+
+impl Skeleton {
+    pub fn len(*self) -> usize = self.rows.len();
+
+    pub fn edge(*self, id: usize) -> ?SkelEdge {
+        return null while id >= self.len();
+        self.rows[id].*
+    }
+}
+
+impl Display for Skeleton {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let label = self.family.* match {
+            .series => "(S",
+            .parallel => "(P",
+            .leaf => "(Q",
+            .rigid => "(R",
+        }
+        output.write_str(label)!;
+        for i in 0usize..self.len() {
+            output.write_str(" ")!;
+            self.rows[i].fmt(output)!;
+        }
+        output.write_str(")")
+    }
+}
+
+pub struct Spqr
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private nodes: SoaVec<Node, .A = A, .allocator = allocator>,
+    private edges: Vec<SkelEdge, .A = A, .allocator = allocator>,
+    private count: usize,
+}
+
+impl Spqr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(n: usize, input: Slice<PairEdge>) -> !DecideAllocErr(alloc) !SplitErr Self {
+        deliver_domain_alloc<alloc>(SplitErr, Self.try_build(n, input))
+    }
+
+    pub fn try_build(n: usize, input: Slice<PairEdge>) -> ![AllocErr, SplitErr] Self {
+        let m = input.len();
+        return error SplitErr.Invalid while n < 2usize or m == 0usize or m > 0x1FFF_FFFEusize or n > m + 1usize;
+        for i in 0usize..m {
+            let e = input[i].*;
+            return error SplitErr.Invalid while e.a == e.b or e.a >= n or e.b >= n;
+        }
+        let work = Work<.A = A, .allocator = alloc>.prepare(n, input)!;
+        return error SplitErr.NotBiconnected while not work.decompose();
+        Self.freeze(work.pieces.as_slice(), m)!
+    }
+
+    -- Each contracted piece names a later parent. Reverse order resolves
+    -- maximal S/P runs without a union-find or repeated skeleton copies.
+    fn freeze(pieces: Slice<Piece>, m: usize) -> !AllocErr Self {
+        let nodes = SoaVec<Node, .A = A, .allocator = alloc>.new();
+        nodes.try_reserve(pieces.len())!;
+        var j = pieces.len();
+        while j > 0usize {
+            j -= 1usize;
+            let e = pieces[j].*;
+            if e.parent != NONE and (e.kind == .series or e.kind == .parallel) and e.kind == pieces[e.parent].kind.* {
+                pieces[j].first.* = pieces[e.parent].first.*;
+            } else {
+                let index = nodes.len();
+                pieces[j].first.* = index;
+                nodes.try_push(Node { tag: Tag.pack(e.kind, index), base: 0usize, count: 0usize })!;
+            }
+        }
+        for i in 0usize..pieces.len() {
+            let e = pieces[i].*;
+            if e.kind == .leaf {
+                nodes.col_ptr(.count, e.first).unwrap().* += 1usize;
+            }
+            continue while e.parent == NONE or pieces[e.parent].first.* == e.first;
+            let other = pieces[e.parent].first.*;
+            nodes.col_ptr(.count, e.first).unwrap().* += 1usize;
+            nodes.col_ptr(.count, other).unwrap().* += 1usize;
+        }
+        let length = (nodes.len() - 1usize) * 2usize + m;
+        let edges = Vec<SkelEdge, .A = A, .allocator = alloc>.try_with_capacity(length)!;
+        for i in 0usize..length {
+            edges.try_push(SkelEdge { a: 0usize, b: 0usize, source: NONE, other: NONE, twin: NONE })!;
+        }
+        var offset = 0usize;
+        for i in 0usize..nodes.len() {
+            nodes.col_ptr(.base, i).unwrap().* = offset;
+            offset += nodes.col_get(.count, i).unwrap();
+            nodes.col_ptr(.count, i).unwrap().* = 0usize;
+        }
+        assert(offset == length);
+        let result = Self { nodes: nodes, edges: edges, count: m }
+        for i in 0usize..m {
+            let e = pieces[i].*;
+            result.emit(e.first, e, i, NONE, NONE);
+        }
+        for i in 0usize..pieces.len() {
+            let e = pieces[i].*;
+            continue while e.parent == NONE or pieces[e.parent].first.* == e.first;
+            let other = pieces[e.parent].first.*;
+            let a = result.nodes.col_get(.count, e.first).unwrap();
+            let b = result.nodes.col_get(.count, other).unwrap();
+            result.emit(e.first, e, NONE, other, b);
+            result.emit(other, e, NONE, e.first, a);
+        }
+        result
+    }
+
+    fn emit(*self, index: usize, e: Piece, source: usize, other: usize, twin: usize) {
+        let n = self.nodes.get(index).unwrap();
+        self.edges[n.base + n.count].* = SkelEdge { a: e.a, b: e.b, source: source, other: other, twin: twin }
+        self.nodes.col_ptr(.count, index).unwrap().* += 1usize;
+    }
+}
+
+impl Spqr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub spec fn topology(*self) -> MemoryView = self.nodes.buffer();
+    pub spec fn payload(*self) -> MemoryView = self.edges.buffer();
+
+    pub fn len(*self) -> usize = self.nodes.len();
+
+    pub fn family(*self, id: usize) -> ?Family {
+        let row? = self.nodes.get(id) else { return null; }
+        row.variant_pattern_view_tag()
+    }
+
+    pub fn skeleton(*self, id: usize) -> &self.payload() ?Skeleton
+    where
+        outcomes read(self, self.payload(), self.topology()) and write(self.nodes) and system(),
+    {
+        let n? = self.nodes.get(id) else { return null; }
+        let all = self.edges.as_slice();
+        let view = all.slice(n.base, n.base + n.count).unwrap();
+        Skeleton { family: n.variant_pattern_view_tag(), rows: view }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var leaves = 0usize;
+        for i in 0usize..self.len() {
+            let row = self.nodes.get(i).unwrap();
+            let kind = row.variant_pattern_view_tag();
+            return false while row.tag.id() != i;
+            row match {
+                .leaf(_) => {
+                    leaves += 1usize;
+                    return false while row.count == 0usize or row.count > 2usize or not self.edges[row.base].*.real();
+                },
+                .series(_) => {
+                    return false while row.count < 3usize;
+                },
+                .parallel(_) => {
+                    return false while row.count < 3usize;
+                },
+                .rigid(_) => {
+                    return false while row.count < 6usize;
+                },
+            }
+            var parents = 0usize;
+            for j in 0usize..row.count {
+                let e = self.edges[row.base + j].*;
+                if e.real() {
+                    return false while kind != .leaf or j != 0usize or e.source >= self.count.*;
+                } else {
+                    let n? = self.nodes.get(e.other) else { return false; }
+                    return false while e.twin >= n.count or e.other == i;
+                    if e.other < i {
+                        parents += 1usize;
+                    }
+                    let twin = self.edges[n.base + e.twin].*;
+                    return false while twin.other != i or twin.twin != j or twin.a != e.a or twin.b != e.b;
+                    return false while (kind == .series or kind == .parallel) and n.variant_pattern_view_tag() == kind;
+                }
+            }
+            return false while (i == 0usize and parents != 0usize) or (i > 0usize and parents != 1usize);
+        }
+        leaves == self.count.*
+    }
+}

@@ -1,0 +1,302 @@
+use ds_05.{Family, PairEdge, SplitErr, Spqr, Tag, Work}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn pair(a: usize, b: usize) -> PairEdge = PairEdge { a: a, b: b }
+
+-- A K4 with an extra edge and a two-edge path between the same poles.
+fn mixed() -> Array<PairEdge, 9> =
+    [
+        pair(0usize, 1usize),
+        pair(1usize, 2usize),
+        pair(2usize, 3usize),
+        pair(3usize, 0usize),
+        pair(0usize, 2usize),
+        pair(1usize, 3usize),
+        pair(1usize, 0usize),
+        pair(0usize, 4usize),
+        pair(4usize, 1usize),
+    ];
+
+pure comptime fn reference() -> u64 {
+    var real = 0u64;
+    for a in 0..4 {
+        for b in (a + 1)..4 {
+            real += 1u64;
+        }
+    }
+    real += 3u64;
+    let pieces = real + 3u64;
+    let skeleton_edges = real + 2u64 * (pieces - 1u64);
+    pieces * 100u64 + skeleton_edges
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let data = mixed();
+    let work = Work<.A = A, .allocator = alloc>.prepare(5usize, data.as_slice())!;
+    assert(work.decompose());
+    let tree = Spqr<.A = A, .allocator = alloc>.freeze(work.pieces.as_slice(), 9usize)!;
+    assert(tree.verify_invariants());
+    var edges = 0u64;
+    var kinds = 0usize;
+    for i in 0usize..tree.len() {
+        let s = tree.skeleton(i).unwrap();
+        s.family match {
+            .series => {
+                assert(s.len() == 3usize);
+                kinds += 1usize;
+            },
+            .parallel => {
+                assert(s.len() == 4usize);
+                kinds += 10usize;
+            },
+            .rigid => {
+                assert(s.len() == 6usize);
+                kinds += 100usize;
+            },
+            .leaf => {
+                assert(s.len() == 2usize);
+                kinds += 1000usize;
+            },
+        }
+        edges += s.len().as(u64);
+    }
+    assert(kinds == 9111usize);
+    tree.len().as(u64) * 100u64 + edges
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    n: usize,
+    count: usize,
+    edges: Array<PairEdge, 32>,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let n = 5usize + (Random()# % 6u64).as(usize);
+        let edges = Array<PairEdge, 32>.from_repeat(pair(0usize, 1usize));
+        let cycle = if Random()# % 2u64 == 0u64 { n } else { 3usize }
+        for i in 0usize..cycle {
+            edges[i].* = pair(i, (i + 1usize) % cycle);
+        }
+        var count = cycle;
+        for i in cycle..n {
+            let a = (Random()# % i.as(u64)).as(usize);
+            let b = (a + 1usize + (Random()# % (i - 1usize).as(u64)).as(usize)) % i;
+            edges[count].* = pair(a, i);
+            edges[count + 1usize].* = pair(i, b);
+            count += 2usize;
+        }
+        let extra = (Random()# % 14u64).as(usize);
+        for j in 0usize..extra {
+            let a = (Random()# % n.as(u64)).as(usize);
+            let b = (a + 1usize + (Random()# % (n - 1usize).as(u64)).as(usize)) % n;
+            edges[count].* = pair(a, b);
+            count += 1usize;
+        }
+        for i in 1usize..count {
+            let j = (Random()# % (i + 1usize).as(u64)).as(usize);
+            let t = edges[j].*;
+            edges[j].* = edges[i].*;
+            edges[i].* = t;
+        }
+        Self { n: n, count: count, edges: edges }
+    }
+}
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let data = s.edges.as_slice();
+        let graph = Spqr.build(s.n.*, data.slice(0usize, s.count.*).unwrap()).unwrap();
+        self.valid.* = graph.verify_invariants();
+        let split = Array<bool, 100>.from_repeat(false);
+        let seen = Array<bool, 32>.from_repeat(false);
+        for i in 0usize..graph.len() {
+            let sk = graph.skeleton(i).unwrap();
+            let degrees = Array<usize, 10>.from_repeat(0usize);
+            let adjacent = Array<bool, 100>.from_repeat(false);
+            var branches = 0usize;
+            for j in 0usize..sk.len() {
+                let e = sk.edge(j).unwrap();
+                let a = e.a.min(e.b);
+                let b = e.a.max(e.b);
+                let key = a * 10usize + b;
+                if e.real() {
+                    let original = data[e.source].*;
+                    assert(a == original.a.min(original.b) and b == original.a.max(original.b) and not seen[e.source].*);
+                    seen[e.source].* = true;
+                    continue;
+                }
+                degrees[a].* += 1usize;
+                degrees[b].* += 1usize;
+                adjacent[key].* = true;
+                let other = graph.family(e.other).unwrap();
+                if other != .leaf {
+                    branches += 1usize;
+                    if other != .parallel and sk.family != .parallel and sk.family != .leaf {
+                        split[key].* = true;
+                    }
+                }
+            }
+            if sk.family == .parallel {
+                let e = sk.edge(0usize).unwrap();
+                if branches >= 2usize {
+                    split[e.a.min(e.b) * 10usize + e.a.max(e.b)].* = true;
+                }
+            }
+            for a in 0usize..s.n.* {
+                continue while degrees[a].* == 0usize;
+                if sk.family == .series {
+                    assert(degrees[a].* == 2usize);
+                    for b in (a + 1usize)..s.n.* {
+                        let key = a * 10usize + b;
+                        if degrees[b].* > 0usize and not adjacent[key].* {
+                            split[key].* = true;
+                        }
+                    }
+                } else if sk.family == .rigid {
+                    assert(degrees[a].* >= 3usize);
+                } else if sk.family == .parallel {
+                    assert(degrees[a].* == sk.len());
+                }
+            }
+        }
+        for i in 0usize..s.count.* {
+            assert(seen[i].*);
+        }
+        var word = 0u64;
+        for a in 0usize..s.n.* {
+            for b in (a + 1usize)..s.n.* {
+                word *= 2u64;
+                if split[a * 10usize + b].* {
+                    word += 1u64;
+                }
+            }
+        }
+        word
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {
+    cuts: usize,
+    limit: usize,
+}
+
+impl NaiveOracle<Step, u64> for Direct {
+    fn initial() -> Self = Self { cuts: 0usize, limit: 0usize }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let n = s.n.*;
+        var word = 0u64;
+        self.cuts.* = 0usize;
+        self.limit.* = n * (n - 1usize) / 2usize;
+        for a in 0usize..n {
+            for b in (a + 1usize)..n {
+                let seen = Array<bool, 10>.from_repeat(false);
+                var root = 0usize;
+                while root == a or root == b {
+                    root += 1usize;
+                }
+                seen[root].* = true;
+                var count = 1usize;
+                var more = true;
+                while more {
+                    more = false;
+                    for i in 0usize..s.count.* {
+                        let e = s.edges[i].*;
+                        continue while e.a == a or e.a == b or e.b == a or e.b == b;
+                        if seen[e.a].* != seen[e.b].* {
+                            seen[e.a].* = true;
+                            seen[e.b].* = true;
+                            more = true;
+                            count += 1usize;
+                        }
+                    }
+                }
+                word *= 2u64;
+                if count < n - 2usize {
+                    word += 1u64;
+                    self.cuts.* += 1usize;
+                }
+            }
+        }
+        word
+    }
+
+    fn verify_invariants(*self) -> bool = self.cuts.* <= self.limit.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Tag) == Type.size_of(Tag));
+    let storage = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Subject, Direct, Step, u64, .label = "DS-05", .seed = 5u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_spqr_with_pair_deletion {
+    assert(run() == 1231u64);
+}
+
+test single_real_edge_snapshot_and_articulation {
+    let single = [pair(0usize, 1usize)];
+    let graph = Spqr.build(2usize, single.as_slice()).unwrap();
+    let leaf = graph.skeleton(0usize).unwrap();
+    let description = std.fmt.format("{}", leaf);
+    assert(description.as_str() == "(Q (edge (a 0) (b 1) (source 0) (other -) (twin -)))");
+    let path = [pair(0usize, 1usize), pair(1usize, 2usize)];
+    assert(Spqr.build(3usize, path.as_slice()) matches error SplitErr.NotBiconnected);
+}
+
+test maximal_cycle_and_wheel {
+    let e = Vec<PairEdge>.new();
+    for i in 0usize..127usize {
+        e.push(pair(i, (i + 1usize) % 127usize));
+    }
+    let cycle = Spqr.build(127usize, e.as_slice()).unwrap();
+    assert(cycle.verify_invariants() and cycle.len() == 128usize);
+    let ring = cycle.skeleton(0usize).unwrap();
+    assert(ring.family == .series and ring.len() == 127usize);
+    for i in 0usize..127usize {
+        e.push(pair(127usize, i));
+    }
+    let wheel = Spqr.build(128usize, e.as_slice()).unwrap();
+    assert(wheel.verify_invariants() and wheel.len() == 255usize);
+    assert(wheel.skeleton(0usize).unwrap().family == .rigid);
+}
+
+test paired_leaves_and_multiedge_bond {
+    let edges = [pair(0usize, 1usize), pair(1usize, 0usize), pair(0usize, 1usize)];
+    let all = edges.as_slice();
+    let twins = Spqr.build(2usize, all.slice(0usize, 2usize).unwrap()).unwrap();
+    assert(twins.verify_invariants() and twins.len() == 2usize);
+    let bond = Spqr.build(2usize, all).unwrap();
+    assert(bond.verify_invariants() and bond.family(0usize).unwrap() == .parallel);
+}

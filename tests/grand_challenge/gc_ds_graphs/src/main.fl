@@ -2,6 +2,7 @@ pub use ds_01.{Affine, DynamicTreeErr, LinkCut, Node}
 pub use ds_02.{ClusterId, MergeCluster, Monoid, TopTree, Total}
 pub use ds_03.{EdgeRef, Hdlt, Promotion}
 pub use ds_04.{EulerForest, ForestEdge, Tour, TourErr, visit_vertex}
+pub use ds_05.{Family, PairEdge, SkelEdge, Skeleton, SplitErr, Spqr}
 pub use ds_06.{Cut, CutTree, Partition, crossing}
 pub use ds_07.{BranchId, DynamicHld, PushGuard}
 pub use ds_08.{CfgArc, CfgErr, DjKind, Dominated, Dominators, Vertex}
@@ -17,6 +18,8 @@ pub fn main() -> i32 {
     report_word("DS-03", HDLT, ds_03.run());
     const TOURS: Digest256 = expected_digest([ds_04.EXPECTED]);
     report_word("DS-04", TOURS, ds_04.run());
+    const SPQR: Digest256 = expected_digest([ds_05.EXPECTED]);
+    report_word("DS-05", SPQR, ds_05.run());
     const CUTS: Digest256 = expected_digest([ds_06.EXPECTED]);
     report_word("DS-06", CUTS, ds_06.run());
     const HLD: Digest256 = expected_digest([ds_07.EXPECTED]);
