@@ -1,0 +1,23 @@
+use std.prelude.*;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum Rank {
+    point = 1,
+    segment = 2,
+    triangle = 3,
+    tetrahedron = 4,
+}
+
+derive Clone, Copy, Eq for Rank;
+
+fn check(r: Rank) {
+    eprintln("raw {} expected {} equal {}", r'bitvec.as(u8), Rank.tetrahedron'bitvec.as(u8), r == Rank.tetrahedron);
+    assert(r == Rank.tetrahedron);
+}
+
+pub fn main() -> i32 {
+    check(Rank.tetrahedron);
+    0i32
+}
