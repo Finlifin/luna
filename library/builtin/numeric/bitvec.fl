@@ -512,6 +512,111 @@ fn write_bitvec_debug(bits: u128, width: usize, output: *W) -> !W.Err void where
 -- BitVec<64>, BitVec<128> Inherent & Protocol Implementations
 -- ============================================================================
 
+-- ── BitVec<3>, BitVec<5>, BitVec<6>, BitVec<7> (sub-byte packed widths) ────
+impl Clone for BitVec<3> {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl Copy for BitVec<3> {}
+
+impl Eq for BitVec<3> {
+    fn eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
+}
+
+impl Hash for BitVec<3> {
+    fn hash(*self, state: *H) -> void where H :- Hasher {
+        state.as(Hasher).write_u8(self.*.as(u8));
+    }
+}
+
+impl Debug for BitVec<3> {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        write_bitvec_debug(self.*.as(u128), 3usize, output)
+    }
+}
+
+impl Clone for BitVec<5> {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl Copy for BitVec<5> {}
+
+impl Eq for BitVec<5> {
+    fn eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
+}
+
+impl Hash for BitVec<5> {
+    fn hash(*self, state: *H) -> void where H :- Hasher {
+        state.as(Hasher).write_u8(self.*.as(u8));
+    }
+}
+
+impl Debug for BitVec<5> {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        write_bitvec_debug(self.*.as(u128), 5usize, output)
+    }
+}
+
+impl Clone for BitVec<6> {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl Copy for BitVec<6> {}
+
+impl Eq for BitVec<6> {
+    fn eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
+}
+
+impl Hash for BitVec<6> {
+    fn hash(*self, state: *H) -> void where H :- Hasher {
+        state.as(Hasher).write_u8(self.*.as(u8));
+    }
+}
+
+impl Debug for BitVec<6> {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        write_bitvec_debug(self.*.as(u128), 6usize, output)
+    }
+}
+
+impl Clone for BitVec<7> {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl Copy for BitVec<7> {}
+
+impl Eq for BitVec<7> {
+    fn eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
+}
+
+impl Hash for BitVec<7> {
+    fn hash(*self, state: *H) -> void where H :- Hasher {
+        state.as(Hasher).write_u8(self.*.as(u8));
+    }
+}
+
+impl Debug for BitVec<7> {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        write_bitvec_debug(self.*.as(u128), 7usize, output)
+    }
+}
+
 -- ── BitVec<1> ────────────────────────────────────────────────────────────────
 impl Clone for BitVec<1> {
     fn clone(*self) -> Self {
