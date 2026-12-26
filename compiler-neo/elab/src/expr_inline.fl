@@ -491,6 +491,22 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             .normalized = self.unit.*.normalized_instance.*,
         ) {
             let fixed? = self.fixed_field_key(self.node(id), expression, mark) else {
+                -- An inline range bound can depend on a collection of
+                -- symbolic types even when its length is already fixed.
+                if types.is_empty() and not expr_ty.has_runtime_env()
+                    and expr_stage.structural_inputs(fc, self.unit.*.body.body, mark)
+                {
+                    let probe = self.finish_steps(self.node(id), bindings.as_slice(), expression)! {
+                        err => {
+                            self.unit.*.body.rollback(mark);
+                            return error err;
+                        },
+                    }
+                    if self.structural_term(probe, mark) is value? do {
+                        self.unit.*.body.rollback(mark);
+                        return (ty(value), expr_ty);
+                    }
+                }
                 let known = self.known_selector(expression);
                 self.unit.*.body.rollback(mark);
                 let value? = known else { return null; }

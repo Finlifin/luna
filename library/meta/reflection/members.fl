@@ -31,7 +31,6 @@ pub struct FieldOf where S: Type {
     raw_field_type: Type,
     raw_vis: Visibility,
     raw_span: SourceSpan,
-    raw_byte_offset: ?usize,
     raw_attrs: Object,
     seal: Seal,
 }
@@ -49,7 +48,14 @@ impl FieldOf<S> where S: builtin.Type {
 
     pub pure comptime fn span(self) -> SourceSpan = self.raw_span;
 
-    pub pure comptime fn byte_offset(self) -> ?usize = self.raw_byte_offset;
+    -- Field identity and type can be known before a generic owner has a
+    -- layout. Query the same declaration-order offsets only on demand.
+    pub pure comptime fn byte_offset(self) -> ?usize {
+        bindings.struct_field_byte_offsets(self.raw_owner).get(self.raw_index.as(Integer)) match {
+            offset? => offset,
+            null => null,
+        }
+    }
 
     pub pure comptime fn attrs(self) -> Object = self.raw_attrs;
 
@@ -238,7 +244,6 @@ impl Type {
             let spans = bindings.struct_field_spans(self);
             let attrs = bindings.struct_field_attributes(self);
             let vis_codes = bindings.struct_field_visibilities(self);
-            let offsets = bindings.struct_field_byte_offsets(self);
             let count = names.len();
             for i in 0..count {
                 let idx = i.as(usize);
@@ -250,10 +255,6 @@ impl Type {
                     let span = spans.get(i) match {
                         s? => s,
                         null => decl_span,
-                    }
-                    let off = offsets.get(i) match {
-                        o? => o,
-                        null => null,
                     }
                     let fattrs = attrs.get(i) match {
                         a? => a,
@@ -268,7 +269,6 @@ impl Type {
                                 raw_field_type: types[i],
                                 raw_vis: vis,
                                 raw_span: span,
-                                raw_byte_offset: off,
                                 raw_attrs: fattrs,
                                 seal: Seal {},
                             },
@@ -282,17 +282,12 @@ impl Type {
             let names = bindings.record_field_names(self);
             let types = bindings.record_field_types(self);
             let spans = bindings.record_field_spans(self);
-            let offsets = bindings.struct_field_byte_offsets(self);
             let count = names.len();
             for i in 0..count {
                 let idx = i.as(usize);
                 let span = spans.get(i) match {
                     s? => s,
                     null => decl_span,
-                }
-                let off = offsets.get(i) match {
-                    o? => o,
-                    null => null,
                 }
                 out
                     .push(
@@ -303,7 +298,6 @@ impl Type {
                             raw_field_type: types[i],
                             raw_vis: Visibility.public,
                             raw_span: span,
-                            raw_byte_offset: off,
                             raw_attrs: Object.empty(),
                             seal: Seal {},
                         },

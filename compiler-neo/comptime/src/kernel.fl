@@ -35,6 +35,7 @@ struct Vm {
     arena: ComptimeArena,
     slots: ComptimeSlots,
     budget: VmBudget,
+    structural: bool = false,
     regs: Vec<?ComptimeVal>,
     depth: u32 = 0u32,
     spent: u64 = 0u64,
@@ -176,6 +177,13 @@ impl Vm {
     fn local(*self, ty: TermId, value: ?ComptimeVal) -> !ComptimeErr void {
         let cooked: ?ComptimeVal = if value is v? do { self.unpack(v, ty)! } else { null }
         let _ = self.slots.push(cooked, ty, self.depth.*.as(u16))!;
+    }
+
+    -- A projected Type or value may still refer to caller binders. Such a
+    -- leaf can be transported in an aggregate but cannot decide control flow.
+    fn require_concrete(*self, v: ComptimeVal) -> !ComptimeErr void {
+        let id? = v.as_term_id() else { return; }
+        return error ComptimeErr.UnsupportedOp while not luna_pool.all_closed(self.pool.*, [id].as_slice());
     }
 
     fn unpack(*self, v: ComptimeVal, ty: TermId) -> !ComptimeErr ComptimeVal {
@@ -330,6 +338,9 @@ impl Vm {
     -- A frame's first slots are supplied by the function instance. The
     -- remainder are parameters and immutable locals of this invocation.
     fn bound_operand(*self, f: Frame, term: TermId) -> !ComptimeErr TermId {
+        -- The root of a structural probe is an expression in the caller's
+        -- namespace. Its binders are not VM parameter/local slot numbers.
+        return term while self.structural.* and self.depth.* == 1u32;
         let pool = self.pool.*;
         let (depth, index, sort) = pool.bound_parts(term);
         return error ComptimeErr.InvalidBody while depth > 1u32 or sort > 1u32;
@@ -363,6 +374,7 @@ impl Vm {
     }
 
     fn resolve_type_value(*self, f: Frame, term: TermId, depth: u32) -> TermId {
+        return term while self.structural.* and self.depth.* == 1u32;
         let pool = self.pool.*;
         return term while depth >= 128u32 or not pool.contains(term);
         let tag = pool.tag_of(term);
@@ -460,6 +472,7 @@ impl Vm {
         self.tick()!;
         return self.bound_operand(f, term) while (tag matches .bound or .bound_large);
         if tag == RawTermTag.rigid_value {
+            return term while self.structural.* and self.depth.* == 1u32;
             let slot = pool.data_of(term).as(usize);
             let at = f.base + slot;
             return error ComptimeErr.InvalidBody while at >= self.slots.cells.len();
@@ -746,28 +759,11 @@ impl Vm {
                 needs_instance_resolve
                     or (tag != RawTermTag.primitive and not luna_pool.all_closed(pool, [inst.ty].as_slice()))
             {
-                step.ty = self.resolve_operand(f, inst.ty, 0u32)#! {
-                    err => {
-                        if err == ComptimeErr.InvalidValue {
-                            std.panic.panic("DBG_IV_TY op={} ty={} tag={} prefix={}", inst.op, inst.ty.raw_u32(), pool.tag_of(inst.ty)'tag_name, f.impl_prefix);
-                        }
-                        return error err;
-                    },
-                }
+                step.ty = self.resolve_operand(f, inst.ty, 0u32)#!;
             }
             if needs_term_const_resolve {
-                step.x =
-                    self
-                        .resolve_operand(f, TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!, 0u32)#! {
-                            err => {
-                                if err == ComptimeErr.InvalidValue {
-                                    let rx = TermId.from_raw(inst.x).unwrap();
-                                    std.panic.panic("DBG_IV_X op={} x={} xtag={} prefix={}", inst.op, inst.x, pool.tag_of(rx)'tag_name, f.impl_prefix);
-                                }
-                                return error err;
-                            },
-                        }
-                        .raw_u32();
+                let term = TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!;
+                step.x = self.resolve_operand(f, term, 0u32)#!.raw_u32();
             }
             if needs_instance_resolve {
                 if inst.op == RawOp.intrinsic_op.code() and not tail.is_empty() {
@@ -776,14 +772,7 @@ impl Vm {
                 }
             }
         }
-        let value = self.operation(f, step, tail)#! {
-            err => {
-                if err == ComptimeErr.InvalidValue {
-                    std.panic.panic("DBG_IV_OP op={} x={} y={} ty={} raw_ty={} prefix={}", step.op, step.x, step.y, step.ty.raw_u32(), inst.ty.raw_u32(), f.impl_prefix);
-                }
-                return error err;
-            },
-        }
+        let value = self.operation(f, step, tail)#!;
         self.put(f, inst.dst, value)
     }
 
@@ -797,6 +786,22 @@ impl Vm {
         let y = i.y;
         let bits = (y'bitvec ++ x'bitvec).as(u64);
         let op = i.op;
+        if self.structural.* {
+            -- A structural probe can transport an open type, but must not
+            -- observe its identity, representation, or synthesize a definition.
+            return error ComptimeErr.UnsupportedOp while op == RawOp.type_equal.code()
+                or op == RawOp.build_nominal.code() or op == RawOp.publish_local_def.code();
+            if op == RawOp.reflect_unary.code() {
+                let allowed = x <= 1u32 or (x >= 6u32 and x <= 9u32)
+                    or x == RawOp.STRUCT_FIELD_ATTRIBUTES.as(u32)
+                    or x == reflection.SEL_STRUCT_FIELD_VISIBILITIES.as(u32)
+                    or x == reflection.SEL_STRUCT_FIELD_IS_VISIBLE.as(u32)
+                    or x == reflection.SEL_DECLARATION_SPAN.as(u32)
+                    or x == reflection.SEL_STRUCT_FIELD_SPANS.as(u32)
+                    or x == reflection.SEL_RECORD_FIELD_SPANS.as(u32);
+                return error ComptimeErr.UnsupportedOp while not allowed;
+            }
+        }
         return self.get(f, x) while op == COPY;
         return self.pattern(f, i, tail)# while op == bytecode.MATCH_TEST or op == bytecode.MATCH_BIND;
         return error ComptimeErr.PhaseMismatch while op == PHASE;

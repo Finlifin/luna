@@ -190,6 +190,7 @@ pub fn eval_tier0(
     args: Slice<TermId>,
     budget: *VmBudget,
     .expression: ?luna_body_ir.ExprId = null,
+    .structural: bool = false,
     .scoped_types: Slice<luna_body_ir.ExprId> = Slice<luna_body_ir.ExprId>.empty(),
     .workspace: ?*memo.ComptimeMemo = null,
     .session: ?*meta_session.MetaSession = null,
@@ -206,8 +207,13 @@ pub fn eval_tier0(
     return error ComptimeErr.EscapingReference while not scoped_types.is_empty()
         and (expression.is_none() or not scoped_scalar(pool, ty));
     let mut_args = values(args);
-    let active = if scoped_types.is_empty() { workspace } else { null }
+    return error ComptimeErr.InvalidBody while structural and (
+        session.is_some() or expression.is_none() or generated.is_some()
+            or not scoped_types.is_empty() or not args.is_empty()
+    );
+    let active = if not structural and scoped_types.is_empty() { workspace } else { null }
     var vm = kernel.Vm.new(pool, budget.*, .workspace = active, .local = local);
+    vm.structural = structural;
     vm.attach(session)!;
     var scratch = bytecode.create(body.owner.*);
     let evaluated = tier0.run(

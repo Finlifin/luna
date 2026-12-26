@@ -257,6 +257,11 @@ impl:tests Vm {
             return ComptimeVal.UNIT;
         }
         let value = self.unpack(v, TermId.ty_any)!;
+        -- Check the projected leaf, not the enclosing aggregate: the
+        -- presence of an optional is independent of its payload's type.
+        if self.structural.* {
+            self.require_concrete(value)!;
+        }
 
         if op == RawPatOp.lit_inline {
             return ComptimeVal.from_bool(value.as_bool() == (hi == 1u32)) while raw == 0u32;

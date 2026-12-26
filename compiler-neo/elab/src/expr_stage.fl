@@ -186,6 +186,12 @@ fn open_comptime_call(
                                 dependent = true;
                                 continue;
                             }
+                            -- A frozen aggregate can still carry open field
+                            -- types. Replaying it must preserve the same
+                            -- restrictions as an inline constant.
+                            if not t.has_runtime_env() {
+                                dependent = dependent or not luna_pool.all_closed(fc.pool, [t.core].as_slice());
+                            }
                         }
                         if not bindings.contains(binding) {
                             bindings.push(binding);
@@ -370,6 +376,101 @@ fn fixed_nominal_attrs(fc: *Fcu, input: UnitInput, subject: TermId) -> bool {
     let configs_ok = record.configs.is_empty()
         or infra_attrs.independent_prefixes(fc, file, owner, record.configs);
     attrs_ok and configs_ok
+}
+
+-- In a pure structural computation a nominal's field order and the
+-- symbolic field types survive instantiation. Layout, identity, and
+-- argument-dependent attributes must remain residual.
+fn structural_observation(
+    fc: *Fcu,
+    input: UnitInput,
+    body: *BodyIr,
+    mark: luna_body_ir.BodyMark,
+    req: luna_comptime.HostObserveReq,
+) -> bool {
+    req match {
+        -- A pure outer call can use value-reference mutators on its private
+        -- temporaries. The isolated VM rejects effects at every call depth.
+        .ensure_body(d) or .ensure_instance { declaration: d, ... } => {
+            return true while sigs.is_pure_comptime_decl(fc, d);
+            return false while not sigs.is_comptime_decl(fc, d);
+            -- The non-selected branch of a match may contain a diagnostic.
+            -- Check root calls at execution, not while scanning all branches.
+            for i in mark.expr_len..body.expr_count() {
+                let id = ExprId.new(i.as(u32)).unwrap();
+                let view = BodyExprView<.body = body> { id: id }
+                view match {
+                    .constant(.function(target)) or .call(.function { decl: target, ... }) => {
+                        return false while target == d;
+                    },
+                    _ => {},
+                }
+            }
+            true
+        },
+        .read_text(_) or .intern_text(_) or .decl_sig(_) => true,
+        .enum_layout(t) or .type_layout(t) => luna_pool.all_closed(fc.pool, [t].as_slice()),
+        .check_application { term, ... } => luna_pool.all_closed(fc.pool, [term].as_slice()),
+        .reflect { op, selector, subject, ... } => {
+            return true while luna_pool.all_closed(fc.pool, [subject].as_slice());
+            if op == RawOp.reflect_unary.code() and selector == luna_comptime.SEL_STRUCT_FIELD_IS_VISIBLE.as(u32) {
+                let raw_owner? = fc.pool.extra_word(subject, 3usize) else { return false; }
+                let owner? = TermId.from_raw(raw_owner) else { return false; }
+                return fc.pool.tag_of(owner) == .nominal;
+            }
+            return false while not (fc.pool.tag_of(subject) matches .nominal or .record);
+            return true while op == RawOp.type_kind.code() or op == RawOp.field_value.code();
+            return false while op != RawOp.reflect_unary.code();
+            if selector == RawOp.STRUCT_FIELD_ATTRIBUTES.as(u32) {
+                return infra_reflect.fixed_member_attributes(fc, input, subject, false);
+            }
+            selector == 6u32 or selector == 8u32
+                or selector == expr_intrinsics.STRUCT_NAMES.as(u32)
+                or selector == expr_intrinsics.RECORD_NAMES.as(u32)
+                or selector == luna_comptime.SEL_STRUCT_FIELD_VISIBILITIES.as(u32)
+                or selector == luna_comptime.SEL_DECLARATION_SPAN.as(u32)
+                or selector == luna_comptime.SEL_STRUCT_FIELD_SPANS.as(u32)
+                or selector == luna_comptime.SEL_RECORD_FIELD_SPANS.as(u32)
+        },
+        _ => false,
+    }
+}
+
+fn structural_inputs(fc: *Fcu, body: *BodyIr, mark: luna_body_ir.BodyMark) -> bool {
+    var candidate = false;
+    for i in mark.expr_len..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let view = BodyExprView<.body = body> { id: id }
+        view match {
+            .residual(_) => return false,
+            .local_read(slot) if slot.index() < mark.local_len => {
+                let local = body.locals_slice()[slot.index()].*;
+                return false while local.is_param or not local.is_comptime or local.is_mutable;
+                let (_, rhs)? = local_binding(body, slot, mark.expr_len) else { return false; }
+                let init = BodyExprView<.body = body> { id: rhs }
+                if init is .constant(.type_value(t) or .comptime_value(t)) do {
+                    return false while t.has_runtime_env();
+                    candidate = true;
+                }
+            },
+            .constant(.type_value(t) or .comptime_value(t)) => {
+                return false while t.has_runtime_env();
+                candidate = candidate or (fc.pool.tag_of(t.core) matches .nominal or .record or .val_nominal or .val_record);
+            },
+            .constant(.term(t)) => {
+                return false while not luna_pool.all_closed(fc.pool, [t].as_slice());
+            },
+            .call(.function { arguments, ... }) => {
+                for j in 0usize..arguments.len() {
+                    let arg? = arguments.get(body.extra_slice(), j) else { return false; }
+                    return false while arg.has_runtime_env();
+                    return false while fc.pool.sort(arg.core) != .ty and not luna_pool.all_closed(fc.pool, [arg.core].as_slice());
+                }
+            },
+            _ => {},
+        }
+    }
+    candidate
 }
 
 impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
@@ -575,6 +676,33 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         infra_reflect.layout(fc, t.core, selector.as(u32), u32.MAX, .input = self.input.*)
     }
 
+    fn structural_term(*self, root: ExprId, mark: luna_body_ir.BodyMark) -> ?TermId {
+        let pt = self.pt.*;
+        let u = self.unit.*;
+        let body = u.body.body;
+        let input = self.input.*;
+        var budget = VmBudget.default_budget();
+        budget.max_steps = u.budgets.steps.*;
+        let answer = luna_comptime.eval_tier0(
+            fc.pool, body, Slice<TermId>.empty(), budget.ref,
+            .expression = root, .structural = true, .local = pt.pool_local,
+        )# {
+            comptime_host_observe(req, k) => {
+                let response = if structural_observation(fc, input, body, mark, req) {
+                    host.observe<fc, pt, u, body>(req, input, .expression = root)
+                } else {
+                    luna_comptime.HostObserveReply.rejected(ComptimeErr.UnsupportedOp)
+                }
+                resume response;
+            },
+            comptime_side_effect(_) => error ComptimeErr.UnsupportedOp,
+        }
+        u.budgets.steps.* = budget.max_steps;
+        answer! {
+            _ => return null,
+        }
+    }
+
     fn fold_call(
         *self,
         n: HirNode,
@@ -604,8 +732,16 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             )
         {
             let fixed? = self.fixed_projection(n, root, mark) else {
-                return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t) while open_receiver;
                 self.unit.*.body.rollback(before);
+                if types.is_empty() and structural_inputs(fc, self.unit.*.body.body, mark) {
+                    let probe = self.finish_steps(n, bindings.as_slice(), root)!;
+                    if self.structural_term(probe, mark) is value? do {
+                        self.unit.*.body.rollback(mark);
+                        return self.emit(n, RawOp.comptime_value, value.raw_u32().as(u64), t);
+                    }
+                    self.unit.*.body.rollback(before);
+                }
+                return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t) while open_receiver;
                 if self.fixed_layout_value(root, mark) is measured? do {
                     self.unit.*.body.rollback(mark);
                     return self.emit(n, RawOp.lit_u64, measured, t);
@@ -2575,4 +2711,53 @@ test type_layout_query_folds_phantom_quote_nominal_to_constant {
     }
     std.panic.assert(expr_tests.contains(body.ref, RawOp.lit_u64));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.residual_comptime));
+}
+
+test frame_projection_preserves_open_types_and_defers_identity_and_layout {
+    let defs =
+        "pub const Seq: pure comptime fn<T:Type> -> Type = .List'builtin; "
+        "pub const types: pure comptime fn(Type) -> Seq<Type> = .struct_field_types'builtin; "
+        "struct Cell where T { value:T, } "
+        "pure comptime fn fields(t:Type, keep:bool) -> Seq<Type> { if keep { types(t) } else { [] } } "
+        "pure comptime fn same(t:Type) -> bool { t == Cell<u32> } "
+        "pure comptime fn width(t:Type) -> usize { Type.size_of(t) } ";
+    let expressions = ["fields(Cell<T>, true)", "same(Cell<T>)", "width(Cell<T>)", "same(Alias)", "width(Alias)"];
+    for i in 0usize..expressions.len() {
+        var code = 0u16;
+        let source = std.fmt.format(
+            "{}fn run() where T {{ const Alias = Cell<T>; const v = {}; }}", defs, expressions[i].*,
+        );
+        let body = expr_tests.program(
+            source.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true,
+        )! {
+            err => std.panic.panic("structural probe {} failed {} {}", i, code, err'tag_name),
+        }
+        std.panic.assert_eq(expr_tests.contains(body.ref, RawOp.residual_comptime), i != 0usize);
+        if i == 0usize {
+            std.panic.assert(expr_tests.contains(body.ref, RawOp.comptime_value));
+        }
+    }
+}
+
+test frame_projection_unrolls_inline_ranges_over_open_field_metadata {
+    let source =
+        "pub const Seq: pure comptime fn<T:Type> -> Type = .List'builtin; "
+        "pub const types: pure comptime fn(Type) -> Seq<Type> = .struct_field_types'builtin; "
+        "pub const size: comptime fn(comptime T:Type, Seq<T>) -> Integer = .list_length'builtin; "
+        "struct Pair where T { first:T, second:*T, } "
+        "pure comptime fn count(t:Type) -> Integer { size(Type, types(t)) } "
+        "fn run() -> u32 where T { var n=0u32; inline for _ in 0..count(Pair<T>) { n += 1u32; } n }";
+    var code = 0u16;
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true, .load_bindings = true)! {
+        err => std.panic.panic("field iteration failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.inline_control));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.loop_op));
+    var additions = 0usize;
+    for i in 0usize..body.expr_count() {
+        if body.ops_slice()[i].* == RawOp.int_add {
+            additions += 1usize;
+        }
+    }
+    std.panic.assert_eq(additions, 2usize);
 }
