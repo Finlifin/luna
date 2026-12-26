@@ -1,0 +1,269 @@
+use alg_004.Edge;
+use alg_010.{Dart, Embedding, EmbeddingErr, Topology}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.{Random, Xoshiro256PlusPlus}
+use property_test.TestErr;
+use std.prelude.*;
+
+fn edge(u: usize, v: usize) -> Edge = Edge { u: u, v: v }
+
+pure comptime fn reference() -> u64 {
+    var count = 0u64;
+    for i in 0..6 {
+        for j in 0..i {
+            if j < 3 and i >= 3 {
+                count += 1u64;
+            }
+        }
+    }
+
+    -- Replace one of the nine edges with a three-edge path.
+    count + 2u64
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let edges = Array<Edge, 13>.from_repeat(edge(0usize, 1usize));
+        for i in 0usize..9usize {
+            edges[i].* = edge(i / 3usize, 3usize + i % 3usize);
+        }
+        edges[8usize].* = edge(2usize, 6usize);
+        edges[9usize].* = edge(6usize, 7usize);
+        edges[10usize].* = edge(7usize, 5usize);
+        edges[11usize].* = edge(8usize, 6usize);
+        edges[12usize].* = edge(8usize, 9usize);
+        let graph =
+            Embedding<.A = A, .allocator = alloc>.try_solve(10usize, edges.as_slice())! {
+                EmbeddingErr.TooLarge => abort(),
+                EmbeddingErr.NotSimple => abort(),
+                EmbeddingErr.Endpoint => abort(),
+            }!;
+        assert(graph.topology() == .bipartite and graph.verify_invariants());
+        var count = 0u64;
+        for i in 0usize..13usize {
+            if graph.selected(i) {
+                count += 1u64;
+            }
+        }
+        count
+    }
+}
+
+struct Graph {
+    mask: BitVec<16>,
+}
+
+impl Draw for Graph {
+    fn draw() -> #Random !TestErr Self {
+        let bits = (Random()# % 32768u64).as(u16);
+        Self { mask: bits'bitvec }
+    }
+}
+
+struct Embedded {
+    valid: bool,
+}
+
+impl NaiveOracle<Graph, bool> for Embedded {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, c: *Graph) -> bool {
+        let edges = Array<Edge, 15>.from_repeat(edge(0usize, 1usize));
+        var n = 0usize;
+        let mask = c.mask.*;
+        for i in 1usize..6usize {
+            for j in 0usize..i {
+                if mask[i * (i - 1usize) / 2usize + j] == 1 {
+                    edges[n].* = edge(i, j);
+                    n += 1usize;
+                }
+            }
+        }
+        let all = edges.as_slice();
+        let g = Embedding.solve(6usize, all.slice(0usize, n).unwrap()).unwrap();
+        self.valid.* = g.verify_invariants();
+        g.topology() == .planar
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- For six vertices a K5 minor loses exactly one vertex by deletion or
+-- contraction. A K3,3 minor must use six singleton branch sets.
+struct Minors {
+    mask: BitVec<16>,
+}
+
+impl Minors {
+    fn has(*self, u: usize, v: usize) -> bool {
+        let a = u.max(v);
+        let b = u.min(v);
+        let mask = self.mask.*;
+        mask[a * (a - 1usize) / 2usize + b] == 1
+    }
+
+    fn complete(*self, drop: usize, merge: usize) -> bool {
+        return false while drop != merge and not self.has(drop, merge);
+        for i in 1usize..6usize {
+            for j in 0usize..i {
+                continue while i == drop or j == drop or self.has(i, j);
+                continue while i == merge and self.has(drop, j);
+                continue while j == merge and self.has(i, drop);
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl NaiveOracle<Graph, bool> for Minors {
+    fn initial() -> Self = Self { mask: BitVec<16>.zero() }
+
+    fn apply(*self, c: *Graph) -> bool {
+        self.mask.* = c.mask.*;
+        return true while self.mask.*.count_ones() < 9u32;
+        for i in 0usize..6usize {
+            for j in 0usize..(i + 1usize) {
+                return false while self.complete(i, j);
+            }
+        }
+        for part in 0u8..32u8 {
+            let bits = part'bitvec;
+            continue while bits.count_ones() != 3u32;
+            var all = true;
+            for i in 1usize..6usize {
+                for j in 0usize..i {
+                    if bits[i] != bits[j] and not self.has(i, j) {
+                        all = false;
+                    }
+                }
+            }
+            return false while all;
+        }
+        true
+    }
+
+    fn verify_invariants(*self) -> bool = self.mask.*.count_ones() <= 15u32;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Topology) == Type.size_of(Topology));
+    let bytes = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, bytes.as_slice()).unwrap() > 0usize);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    assert(check_oracle(Embedded, Minors, Graph, bool, .seed = 10u64, .label = "ALG-010").unwrap() matches null);
+    value
+}
+
+test obstruction {
+    assert(run() == EXPECTED);
+}
+
+test all_six {
+    var actual = Embedded { valid: true }
+    let model = Minors { mask: BitVec<16>.zero() }
+    for bits in 0u16..32768u16 {
+        let input = Graph { mask: bits'bitvec }
+        let a = actual.apply(input.ref);
+        if not actual.valid or model.apply(input.ref) != a {
+            eprintln("failed graph {}", bits);
+            abort()
+        }
+    }
+}
+
+fn sample() -> #Random void {
+    let pool = Array<Edge, 528>.from_repeat(edge(0usize, 1usize));
+    for i in 0usize..1024usize {
+        let n = 7usize + Random()#.as(usize) % 27usize;
+        let total_edges = n * (n - 1usize) / 2usize;
+        var total = 0usize;
+        for u in 1usize..n {
+            for v in 0usize..u {
+                pool[total].* = edge(u, v);
+                total += 1usize;
+            }
+        }
+        let m = n + Random()#.as(usize) % (n * 2usize);
+        for j in 0usize..m {
+            let k = j + Random()#.as(usize) % (total_edges - j);
+            let t = pool[j].*;
+            pool[j].* = pool[k].*;
+            pool[k].* = t;
+        }
+        let all = pool.as_slice();
+        let g = Embedding.solve(n, all.slice(0usize, m).unwrap()).unwrap();
+        assert(g.verify_invariants());
+    }
+}
+
+test sparse_graphs {
+    let rng = Xoshiro256PlusPlus.from_seed(1010u64);
+    sample()# {
+        Random() => rng.next_u64(),
+    }
+}
+
+test rotation_and_subdivisions {
+    let edges = Vec<Edge>.new();
+    for i in 0usize..4096usize {
+        edges.push(edge(i, (i + 1usize) % 4096usize));
+        edges.push(edge(i, 4096usize));
+    }
+    let wheel = Embedding.solve(4098usize, edges.as_slice()).unwrap();
+    assert(wheel.topology() == .planar and wheel.verify_invariants());
+    let first = wheel.half_edge<wheel.ref>(1usize, true).unwrap();
+    assert(Type.size_of(Dart<Embedding, wheel.ref>) == 4usize);
+    var d = first;
+    for i in 0usize..4096usize {
+        let step = wheel.endpoints<wheel.ref>(d);
+        assert(step.u == 4096usize and wheel.endpoints<wheel.ref>(d.reverse()).u == step.v);
+        assert(i == 0usize or d.edge_index() != first.edge_index());
+        d = wheel.next_clockwise<wheel.ref>(d).unwrap();
+    }
+    assert(d.edge_index() == first.edge_index());
+
+    let k = Vec<Edge>.new();
+    var v = 5usize;
+    for i in 1usize..5usize {
+        for j in 0usize..i {
+            var u = i;
+            for step in 0usize..128usize {
+                k.push(edge(u, v));
+                u = v;
+                v += 1usize;
+            }
+            k.push(edge(u, j));
+        }
+    }
+    let g = Embedding.solve(v, k.as_slice()).unwrap();
+    assert(g.topology() == .complete and g.verify_invariants());
+    for i in 0usize..k.len() {
+        assert(g.selected(i));
+    }
+}
+
+test bad_edges {
+    let pair: Array<Edge, 2> = [edge(0usize, 1usize), edge(1usize, 0usize)];
+    assert(Embedding.solve(1usize, pair.as_slice()) matches error EmbeddingErr.Endpoint);
+    assert(Embedding.solve(2usize, pair.as_slice()) matches error EmbeddingErr.NotSimple);
+    let empty = Embedding.solve(0usize, Slice<Edge>.empty()).unwrap();
+    assert(empty.topology() == .planar and empty.verify_invariants());
+}
