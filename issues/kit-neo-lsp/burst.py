@@ -48,10 +48,13 @@ def read_packet(pipe):
 
 
 class Client:
-    def __init__(self, binary, root):
+    def __init__(self, binary, root, *, explicit_cache=True):
         self.seq = 0
+        command = [binary, "lsp", "--stdio"]
+        if explicit_cache:
+            command.extend(["--cache-dir", root / "cache"])
         self.proc = subprocess.Popen(
-            [binary, "lsp", "--stdio", "--cache-dir", root / "cache"],
+            command,
             cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.latest = {}
         self.writer = ThreadPoolExecutor(max_workers=1)
@@ -252,6 +255,8 @@ def cache_case(client, root, warning, expand):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--omit-cache-dir", action="store_true",
+                        help="omit --cache-dir while keeping in-process reuse enabled")
     parser.add_argument("--count", type=int, default=8, choices=range(1, 33))
     parser.add_argument("--cache-cases", action="store_true", help="isolate warnings and macro expansion")
     args = parser.parse_args()
@@ -264,7 +269,7 @@ if __name__ == "__main__":
             print(f"case warning={params[0]} expansion={params[1]}", flush=True)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            client = Client(args.binary.resolve(), root)
+            client = Client(args.binary.resolve(), root, explicit_cache=not args.omit_cache_dir)
             signal.alarm(60)
             try:
                 client.start(root)

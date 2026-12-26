@@ -29,7 +29,8 @@ def sample(pid):
 
 
 def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
-        queries_only=False, open_only=False, jobs=None, request_timeout=150):
+        queries_only=False, open_only=False, explicit_cache=True, jobs=None,
+        request_timeout=150, hint_lines=()):
     reserve = max(4096, memory("MemTotal:") * .10)
     if memory() < reserve:
         raise RuntimeError("insufficient available memory")
@@ -41,7 +42,9 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
     pos = dict(line=line, character=start + (2 if fixture else 1))
     doc = {"uri": source.as_uri()}
     with tempfile.TemporaryDirectory() as folder:
-        flags = ["--no-cache"] if fixture else ["--sysroot", root / "library", "--cache-dir", folder]
+        flags = ["--no-cache"] if fixture else ["--sysroot", root / "library"]
+        if explicit_cache and not fixture:
+            flags.extend(["--cache-dir", folder])
         if jobs is not None:
             flags.extend(["-j", str(jobs)])
         start_time = time.perf_counter()
@@ -144,6 +147,9 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                 opened = dict(doc, version=1, languageId="flurry", text=text)
                 diags = call("textDocument/didOpen", dict(textDocument=opened), notify=True, publication=True)
                 print("diagnostics", len(diags), [x.get("code") for x in diags[:4]], flush=True)
+                if explicit_cache and not fixture:
+                    files = [f for f in Path(folder).rglob("*") if f.is_file()]
+                    print("cache files", len(files), "bytes", sum(f.stat().st_size for f in files))
                 if fixture:
                     assert not diags, diags[:2]
             at = dict(textDocument=doc, position=pos)
@@ -158,6 +164,10 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                         assert result[0]["uri"] == source.with_name("api.fl").as_uri(), result
                 else:
                     print("hover", str(result)[:130], flush=True)
+            for last in hint_lines:
+                region = dict(start=dict(line=0, character=0), end=dict(line=last, character=0))
+                hints = call("textDocument/inlayHint", dict(textDocument=doc, range=region))
+                print("hint end line", last, "items", len(hints), flush=True)
             if not queries_only and not open_only:
                 if fixture:
                     end = dict(line=line, character=start + len(symbol))
@@ -226,10 +236,17 @@ if __name__ == "__main__":
     subset.add_argument("--queries-only", action="store_true", help="query files directly from disk")
     subset.add_argument("--edit-only", action="store_true", help="skip definition, completion and hover")
     subset.add_argument("--open-only", action="store_true", help="only open, await diagnostics and close")
+    parser.add_argument("--hint-lines", type=int, nargs="+", default=[],
+                        help="after warmup, request hints from line zero to each end line")
+    parser.add_argument("--omit-cache-dir", action="store_true",
+                        help="omit --cache-dir while keeping in-process reuse enabled")
     parser.add_argument("-j", "--jobs", type=int, help="pass the worker count to Neo")
     parser.add_argument("--request-timeout", type=int, default=150, help="timeout per request in seconds")
     parser.add_argument("--profile", type=Path, help="write per-process perf samples to a new file")
     args = parser.parse_args()
+    if args.hint_lines and (args.fixture or args.open_only or args.edit_only or args.queries_only
+                            or min(args.hint_lines) < 0):
+        parser.error("--hint-lines requires a full project session and nonnegative lines")
     if args.profile and (args.fixture or args.profile.exists()):
         parser.error("--profile requires a project and a new output file")
     signal.signal(signal.SIGALRM, timeout)
@@ -246,7 +263,8 @@ if __name__ == "__main__":
     if args.queries_only:
         methods = ["definition", "definition", "completion"]
     flags = dict(profile=args.profile, queries_only=args.queries_only, open_only=args.open_only,
-                 jobs=args.jobs, request_timeout=args.request_timeout)
+                 jobs=args.jobs, request_timeout=args.request_timeout,
+                 explicit_cache=not args.omit_cache_dir, hint_lines=args.hint_lines)
     if args.fixture:
         root = Path(__file__).resolve().parents[2]
         run(args.binary.resolve(), root, root / "compiler-neo/driver/fixtures/wave6_query/src/lib.fl",
