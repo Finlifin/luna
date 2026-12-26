@@ -1,4 +1,5 @@
-pub use alg_001.{Arc, MaxFlow}
+pub use alg_001.{Arc, FlowErr, MaxFlow}
+pub use alg_004.{Edge, GraphErr, Matching, Pairs, Vertex, on_pair}
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
 
 pub fn main() -> i32 {
@@ -6,5 +7,9 @@ pub fn main() -> i32 {
     let trace = TraceDigest.new();
     trace.record(alg_001.run());
     report("ALG-001", EXPECTED, trace.finish());
+    const MATCHING: Digest256 = expected_digest([alg_004.EXPECTED]);
+    let matching = TraceDigest.new();
+    matching.record(alg_004.run());
+    report("ALG-004", MATCHING, matching.finish());
     0i32
 }

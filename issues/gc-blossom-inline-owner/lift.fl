@@ -1,0 +1,30 @@
+use std.prelude.*;
+
+struct Context {
+    value: usize,
+}
+
+struct Source where quote context: lift *Context {
+    index: usize,
+}
+
+inline effect emit(value: usize);
+
+impl Source<context> where quote context: lift *Context {
+    fn load(*self) -> usize = context.value.* + self.index.*;
+
+    inline fn visit(*self) -> #emit void {
+        emit(self.load())#;
+    }
+}
+
+test lifted_owner_after_inlining {
+    let context = Context { value: 3usize }
+    let source = Source<context.ref> { index: 2usize }
+    var observed = 0usize;
+    let slot = observed.ref;
+    source.visit()# {
+        emit(x) => { slot.* = x; },
+    }
+    assert(observed == 5usize);
+}

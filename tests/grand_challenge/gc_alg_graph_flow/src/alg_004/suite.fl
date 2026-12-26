@@ -1,0 +1,303 @@
+use alg_004.{Edge, GraphErr, Matching, Vertex, on_pair}
+use gc_harness.{AllocationCase, Digest256, Draw, NaiveOracle, TraceDigest, check_allocators, check_oracle, expected_digest, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn edge(u: usize, v: usize) -> Edge = Edge { u: u, v: v }
+
+const U: meta.List<usize> = [0, 2, 4, 4, 0, 3, 3];
+const V: meta.List<usize> = [1, 3, 0, 1, 2, 4, 5];
+
+fn seed() -> Array<Edge, 7> {
+    let a = Array<usize, 7>.from_comptime_list(U);
+    let b = Array<usize, 7>.from_comptime_list(V);
+    Array<Edge, 7>.from_fn(|i| edge(a[i].*, b[i].*))
+}
+
+-- Enumerate every edge subset. A feasible subset has no repeated
+-- endpoint. Encode its pairs in ascending order of smaller endpoint.
+pure comptime fn reference() -> u64 {
+    var best = 0u64;
+    var answer = 0u64;
+    for mask in 0u8..128u8 {
+        var valid = true;
+        var count = 0u64;
+        var suffix = 0u64;
+        var place = 1u64;
+        for i in 0usize..6usize {
+            var hits = 0usize;
+            var other = 0usize;
+            for k in 0..U.len() {
+                continue while mask'bitvec[k] == 0;
+                if U[k] == i or V[k] == i {
+                    hits += 1usize;
+                    other = if U[k] == i { V[k] } else { U[k] }
+                }
+            }
+            if hits > 1usize {
+                valid = false;
+                break;
+            }
+            if hits == 1usize and i < other {
+                count += 1u64;
+                suffix = (suffix * 7u64 + i.as(u64)) * 7u64 + other.as(u64);
+                place *= 49u64;
+            }
+        }
+        if valid and count > best {
+            best = count;
+            answer = count * place + suffix;
+        }
+    }
+    answer
+}
+
+pub const EXPECTED: u64 = reference();
+
+test nested_contractions {
+    let edges = seed();
+    let g = Matching.solve(6usize, edges.as_slice()).unwrap();
+    assert(g.verify_invariants());
+    assert(g.contractions() == 2usize);
+    assert(g.cardinality() == 3usize);
+    let v = g.vertex<g.ref>(0usize).unwrap();
+    assert(g.mate<g.ref>(v).unwrap() == 2usize);
+    assert(Type.size_of(Vertex<g.ref>) == 4usize);
+    var count = 0usize;
+    let seen = count.ref;
+    let pairs = g.pairs();
+    pairs.visit()# {
+        on_pair(u, v) => {
+            assert(u < v);
+            seen.* += 1usize;
+        },
+    }
+    assert(count == 3usize);
+}
+
+struct Fixture {}
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let edges = seed();
+    let g = Matching<.A = A, .allocator = alloc>.try_solve(6usize, edges.as_slice())! {
+        GraphErr.InvalidEndpoint => unreachable(),
+        GraphErr.TooManyVertices => unreachable(),
+    }
+    assert(g.verify_invariants());
+    assert(Type.size_of(Vertex<g.ref, .A = A, .allocator = alloc>) == 4usize);
+    let v = g.vertex<g.ref>(3usize).unwrap();
+    assert(g.mate<g.ref>(v).unwrap() == 5usize);
+    var code = g.cardinality().as(u64);
+    let out = code.ref;
+    let pairs = g.pairs();
+    pairs.visit()# {
+        on_pair(u, v) => {
+            out.* = (out.* * 7u64 + u.as(u64)) * 7u64 + v.as(u64);
+        },
+    }
+    code
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    let scratch = scratch_bytes(8192usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Blossom, Enumerate, Graph, usize, .label = "ALG-004", .seed = 4u64).unwrap();
+    assert(failure matches null);
+    value
+}
+
+test seed_and_graphs {
+    const EXPECTED_DIGEST: Digest256 = expected_digest([EXPECTED]);
+    let trace = TraceDigest.new();
+    trace.record(run());
+    let digest = trace.finish();
+    for i in 0usize..32usize {
+        assert(digest[i].* == EXPECTED_DIGEST[i].*);
+    }
+}
+
+struct Graph {
+    n: usize,
+    m: usize,
+    edges: Array<Edge, 55>,
+}
+
+impl Draw for Graph {
+    fn draw() -> #Random !TestErr Self {
+        let n = (Random()# % 11u64).as(usize);
+        let m = Random()#.as(usize) % (n * (n + 1usize) / 2usize + 1usize);
+        let edges = Array<Edge, 55>.from_repeat(edge(0usize, 0usize));
+        for i in 0usize..m {
+            let u = Random()#.as(usize) % n;
+            let v = Random()#.as(usize) % n;
+            edges[i].* = edge(u, v);
+        }
+        Self { n: n, m: m, edges: edges }
+    }
+}
+
+fn contains(edges: Slice<Edge>, a: usize, b: usize) -> bool {
+    for i in 0usize..edges.len() {
+        let e = edges[i].*;
+        return true while (e.u == a and e.v == b) or (e.u == b and e.v == a);
+    }
+    false
+}
+
+-- Audit the callback stream against original edges, then cross-check
+-- all single-vertex projections including exposed vertices.
+fn audit(g: *Matching, edges: Slice<Edge>) -> bool {
+    var seen = BitVec<16>.zero();
+    var emitted = 0usize;
+    var valid = true;
+    let bits = seen.ref;
+    let count = emitted.ref;
+    let ok = valid.ref;
+    let pairs = g.pairs();
+    pairs.visit()# {
+        on_pair(u, v) => {
+            if u >= v or v >= g.len() or not contains(edges, u, v) {
+                ok.* = false;
+            } else {
+                let pair = BitVec<16>.from_bit(u) or BitVec<16>.from_bit(v);
+                if (bits.* and pair) != 0 {
+                    ok.* = false;
+                }
+                bits.* = bits.* or pair;
+                count.* += 1usize;
+            }
+        },
+    }
+    return false while not valid or emitted != g.cardinality() or not g.verify_invariants();
+    for i in 0usize..g.len() {
+        let v = g.vertex<g>(i).unwrap();
+        let other = g.mate<g>(v);
+        if other is j? do {
+            return false while seen[i] == 0 or not contains(edges, i, j);
+            let back = g.vertex<g>(j).unwrap();
+            return false while not g.mate<g>(back).contains(i);
+        } else {
+            return false while seen[i] == 1;
+        }
+    }
+    true
+}
+
+struct Blossom {
+    valid: bool,
+}
+
+impl NaiveOracle<Graph, usize> for Blossom {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, cmd: *Graph) -> usize {
+        let storage = cmd.edges.as_slice();
+        let edges = storage.slice(0usize, cmd.m.*).unwrap();
+        let result = Matching.solve(cmd.n.*, edges).unwrap();
+        self.valid.* = result.len() == cmd.n.* and audit(result.ref, edges);
+        result.cardinality()
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- Either leave the least free vertex unmatched, or assign one of
+-- its free neighbors. No parity, contraction or augmenting paths.
+fn enumerate(rows: Slice<BitVec<16>>, free: BitVec<16>) -> usize {
+    return 0usize while free == 0;
+    let i = free.trailing_zeros().as(usize);
+    let rest = free and not BitVec<16>.from_bit(i);
+    var best = enumerate(rows, rest);
+    var available = rows[i].* and rest;
+    while available != 0 {
+        let j = available.trailing_zeros().as(usize);
+        let bit = BitVec<16>.from_bit(j);
+        best = best.max(1usize + enumerate(rows, rest and not bit));
+        available = available and not bit;
+    }
+    best
+}
+
+fn brute(n: usize, edges: Slice<Edge>) -> usize {
+    let rows = Array<BitVec<16>, 10>.from_repeat(BitVec<16>.zero());
+    for i in 0usize..edges.len() {
+        let e = edges[i].*;
+        rows[e.u].* = rows[e.u].* or BitVec<16>.from_bit(e.v);
+        rows[e.v].* = rows[e.v].* or BitVec<16>.from_bit(e.u);
+    }
+    enumerate(rows.as_slice(), BitVec<16>.low_mask(n))
+}
+
+struct Enumerate {}
+
+impl NaiveOracle<Graph, usize> for Enumerate {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, cmd: *Graph) -> usize {
+        let storage = cmd.edges.as_slice();
+        brute(cmd.n.*, storage.slice(0usize, cmd.m.*).unwrap())
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+test exhaustive_five_vertices {
+    let edges = Array<Edge, 10>.from_repeat(edge(0usize, 0usize));
+    let storage = edges.as_slice();
+    for mask in 0u16..1024u16 {
+        var k = 0usize;
+        var m = 0usize;
+        for u in 0usize..5usize {
+            for v in (u + 1usize)..5usize {
+                if mask'bitvec[k] == 1 {
+                    edges[m].* = edge(u, v);
+                    m += 1usize;
+                }
+                k += 1usize;
+            }
+        }
+        let data = storage.slice(0usize, m).unwrap();
+        let result = Matching.solve(5usize, data).unwrap();
+        assert(audit(result.ref, data) and result.cardinality() == brute(5usize, data));
+    }
+}
+
+test loops_duplicates_and_invalid_endpoints {
+    let empty = Matching.solve(0usize, Slice<Edge>.empty()).unwrap();
+    assert(empty.len() == 0usize and empty.verify_invariants());
+    assert(empty.vertex<empty.ref>(0usize) matches null);
+    let edges: Array<Edge, 6> = [edge(2, 2), edge(0, 1), edge(1, 0), edge(1, 0), edge(3, 5), edge(1, 1)];
+    let result = Matching.solve(7usize, edges.as_slice()).unwrap();
+    assert(result.cardinality() == 2usize and audit(result.ref, edges.as_slice()));
+    assert(result.vertex<result.ref>(7usize) matches null);
+    assert(Matching.solve(5usize, edges.as_slice()) matches error GraphErr.InvalidEndpoint);
+    assert(Matching.solve(4294967296usize, Slice<Edge>.empty()) matches error GraphErr.TooManyVertices);
+}
+
+test long_odd_cycle_with_stem {
+    let edges = Vec<Edge>.with_capacity(258usize);
+    for i in 0usize..257usize {
+        edges.push(edge(i, (i + 1usize) % 257usize));
+    }
+    edges.push(edge(0usize, 257usize));
+    let result = Matching.solve(258usize, edges.as_slice()).unwrap();
+    assert(result.cardinality() == 129usize and result.contractions() > 0usize);
+    assert(result.verify_invariants());
+    let stem = result.vertex<result.ref>(257usize).unwrap();
+    assert(result.mate<result.ref>(stem).unwrap() == 0usize);
+}

@@ -1983,3 +1983,7 @@ max-opt 3、LLVM 2 共 15 次构建均在 `library/builtin/bindings.fl:830`
 内联的 1024 字节缓冲区。优化级别 2 时，每个实例仍占 45239 字节。
 建议与[大数组值传递](gc-array-footprint/README.md)一起检查聚合返回与分支汇合的降码。
 本次反例诊断使用一个带切片的格式串，保留全部原始操作序号。
+
+### Grand Challenge · 图与游程索引
+
+- [ALG-004 内联效应环境](gc-blossom-inline-owner/README.md) 复现归属视图或分配器依赖在内联后丢失环境，IIR 验证报告 `dangling-runtime-env`。

@@ -1,0 +1,183 @@
+use alg_004.{Index, Matching}
+use soa_kit.{SoaRecord, SoaVec}
+use std.prelude.*;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum Color {
+    unseen = 0,
+    even = 1,
+    odd = 2,
+}
+
+derive Clone, Copy, Eq for Color;
+
+struct Tree {
+    color: Color,
+    base: Index,
+    parent: ?Index,
+}
+
+struct Marks {
+    ancestor: u32,
+    member: u32,
+}
+
+derive Clone, Copy, SoaRecord for Tree;
+derive Clone, Copy, SoaRecord for Marks;
+
+struct Forest
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    tree: SoaVec<Tree, .A = A, .allocator = allocator>,
+    marks: SoaVec<Marks, .A = A, .allocator = allocator>,
+    queue: Vec<Index, .A = A, .allocator = allocator>,
+    tail: usize,
+}
+
+impl Forest<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn create(n: usize) -> !AllocErr Self {
+        let tree = SoaVec<Tree, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let marks = SoaVec<Marks, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let queue = Vec<Index, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            let index = Index.at(i.as(u32));
+            tree.try_push(Tree { color: .unseen, base: index, parent: null })!;
+            marks.try_push(Marks { ancestor: 0u32, member: 0u32 })!;
+            queue.try_push(index)!;
+        }
+        Self { tree: tree, marks: marks, queue: queue, tail: 0usize }
+    }
+
+    fn color(*self, i: usize) -> Color = self.tree.col_get(.color, i).unwrap();
+    fn base(*self, i: usize) -> usize = self.tree.col_get(.base, i).unwrap().number();
+    fn parent(*self, i: usize) -> usize = self.tree.col_get(.parent, i).unwrap().unwrap().number();
+
+    fn enqueue(*self, i: usize) {
+        self.tree.col_ptr(.color, i).unwrap().* = Color.even;
+        self.queue[self.tail.*].* = Index.at(i.as(u32));
+        self.tail.* += 1usize;
+    }
+
+    fn reset(*self, root: usize) {
+        self.tail.* = 0usize;
+        for i in 0usize..self.tree.len() {
+            self.tree.col_ptr(.color, i).unwrap().* = Color.unseen;
+            self.tree.col_ptr(.base, i).unwrap().* = Index.at(i.as(u32));
+            self.tree.col_ptr(.parent, i).unwrap().* = null;
+            self.marks.col_ptr(.ancestor, i).unwrap().* = 0u32;
+            self.marks.col_ptr(.member, i).unwrap().* = 0u32;
+        }
+        self.enqueue(root);
+    }
+
+    -- Only even bases occur on these compressed paths. Traverse two
+    -- tree edges at a time, first matched, then unmatched.
+    fn lca(*self, graph: *Matching<.A = A, .allocator = alloc>, a: usize, b: usize, stamp: u32) -> usize {
+        var x = self.base(a);
+        while true {
+            self.marks.col_ptr(.ancestor, x).unwrap().* = stamp;
+            let y? = graph.partner(x) else { break; }
+            x = self.base(self.parent(y));
+        }
+        x = self.base(b);
+        while self.marks.col_get(.ancestor, x).unwrap() != stamp {
+            x = self.base(self.parent(graph.partner(x).unwrap()));
+        }
+        x
+    }
+
+    -- Record the bridge at each even endpoint. This reroutes parent
+    -- links so an augmenting path can leave through either flower arm.
+    fn mark_arm(*self, graph: *Matching<.A = A, .allocator = alloc>, from: usize, other: usize, root: usize, stamp: u32) {
+        var v = from;
+        var child = other;
+        while self.base(v) != root {
+            let mate = graph.partner(v).unwrap();
+            self.marks.col_ptr(.member, self.base(v)).unwrap().* = stamp;
+            self.marks.col_ptr(.member, self.base(mate)).unwrap().* = stamp;
+            self.tree.col_ptr(.parent, v).unwrap().* = Index.at(child.as(u32));
+            child = mate;
+            v = self.parent(mate);
+        }
+    }
+
+    fn contract(*self, graph: *Matching<.A = A, .allocator = alloc>, a: usize, b: usize, stamp: u32) {
+        let root = self.lca(graph, a, b, stamp);
+        self.mark_arm(graph, a, b, root, stamp);
+        self.mark_arm(graph, b, a, root, stamp);
+
+        -- Eager union of every marked set into the common base. Every
+        -- subsequent find is a single column load, including nested sets.
+        for i in 0usize..self.tree.len() {
+            if self.marks.col_get(.member, self.base(i)).unwrap() == stamp {
+                self.tree.col_ptr(.base, i).unwrap().* = Index.at(root.as(u32));
+                if self.color(i) != .even {
+                    self.enqueue(i);
+                }
+            }
+        }
+        graph.flowers.* += 1usize;
+    }
+
+    fn augment(*self, graph: *Matching<.A = A, .allocator = alloc>, end: usize) {
+        var v = end;
+        while true {
+            let u = self.parent(v);
+            let old = graph.partner(u);
+            graph.link(v, u);
+            let next? = old else { break; }
+            v = next;
+        }
+        graph.size.* += 1usize;
+    }
+
+    fn search(*self, graph: *Matching<.A = A, .allocator = alloc>, root: usize) {
+        self.reset(root);
+        var head = 0usize;
+        var stamp = 0u32;
+        while head < self.tail.* {
+            let v = self.queue[head].*.number();
+            head += 1usize;
+            for k in graph.first(v)..graph.end(v) {
+                let u = graph.extra[k].*.as(usize);
+                continue while self.base(v) == self.base(u) or graph.partner(v).contains(u);
+                self.color(u) match {
+                    .even => {
+                        stamp += 1u32;
+                        self.contract(graph, v, u, stamp);
+                    },
+                    .odd => {},
+                    .unseen => {
+                        self.tree.col_ptr(.parent, u).unwrap().* = Index.at(v.as(u32));
+                        self.tree.col_ptr(.color, u).unwrap().* = Color.odd;
+                        let mate? = graph.partner(u) else {
+                            self.augment(graph, u);
+                            return;
+                        }
+                        self.enqueue(mate);
+                    },
+                }
+            }
+        }
+    }
+
+    fn maximize(*self, graph: *Matching<.A = A, .allocator = alloc>) {
+        for root in 0usize..graph.len() {
+            if graph.partner(root) matches null {
+                self.search(graph, root);
+            }
+        }
+    }
+}
+
+test tag_layout {
+    assert(Type.size_of(Color) == 1usize);
+    assert(Type.size_of(?Color) == Type.size_of(Color));
+    assert(Type.size_of(Index) == 4usize);
+    assert(Type.size_of(?Index) == Type.size_of(Index));
+}
