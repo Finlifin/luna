@@ -193,6 +193,7 @@ struct MemberIndex {
 
 impl MemberIndex {
     fn add(*self, source: UnitInput, file: usize, discard: bool) {
+        let package_id = source.hir.pkg.*.index();
         let owners = source.hir.owners_slice();
         for i in 0usize..owners.len() {
             let owner = owners[i].*;
@@ -204,7 +205,7 @@ impl MemberIndex {
                 and owner.visibility != luna_base.Visibility.public;
             continue while not method and not (owner.item_tag matches .const_def or .static_def);
             let prior = self.heads.insert(owner.name, self.sites.len());
-            self.sites.push(ValueSite { file: file, package_id: source.hir.pkg.*.index(), next: prior });
+            self.sites.push(ValueSite { file: file, package_id: package_id, next: prior });
         }
     }
     fn first(*self, source: UnitInput, node: HirNodeId) -> ?usize {
@@ -218,6 +219,7 @@ impl MemberIndex {
 struct FileReads {
     seen: std.collections.HashSet<usize> = std.collections.HashSet<usize>.new(),
     refs: Vec<usize> = Vec<usize>.new(),
+    units: Vec<luna_fcu.AnalUnit> = Vec<luna_fcu.AnalUnit>.new(),
     file: usize,
     count: usize,
 }
@@ -234,21 +236,14 @@ impl FileReads {
         }
     }
 
-    -- Record provider observations as declaration edges too. Only keys
-    -- whose FCU domain consists of dense source IDs can be interpreted
-    -- this way. Module, system input and synthetic key spaces are separate.
-    fn observations(*self, owners: Slice<usize>, fc: *Fcu, unit: luna_fcu.AnalUnit) {
-        let reads = fc.deps.dependencies(unit);
-        for i in 0usize..reads.len() {
-            let input = reads[i].dependee.*;
-            continue while input.key > u32.MAX.as(u64) or not (input.kind
-                matches .src_header_hash or .src_body_hash or .decl_sig or .nominal_header
-                    or .nominal_layout or .alias_def or .trait_header or .trait_assoc
-                    or .const_val or .static_decl or .fn_summary);
-            if DeclId.new(input.key.as(u32)) is id? do {
-                self.decl(owners, id);
-            }
-        }
+    -- Only dense source keys name declarations. Module, system and
+    -- synthetic observations belong to other key spaces.
+    fn observed(input: luna_fcu.Dependee) -> ?DeclId {
+        return null while input.key > u32.MAX.as(u64) or not (input.kind
+            matches .src_header_hash or .src_body_hash or .decl_sig or .nominal_header
+                or .nominal_layout or .alias_def or .trait_header or .trait_assoc
+                or .const_val or .static_decl or .fn_summary);
+        DeclId.new(input.key.as(u32))
     }
 
     -- Method dispatch, default arguments and witnesses can introduce
@@ -381,22 +376,29 @@ impl Revision {
         return while self.hir_budget.* == 0usize or count > files.len();
         -- Keep a dense prefix (including upstream packages) even if the
         -- whole workspace does not fit. No generated input is retained.
+        var prefix = 0usize;
+        while prefix < count and self.physical(files[prefix].file.*) == prefix {
+            prefix += 1usize;
+        }
+        let (saved, bytes) = Self.compact_prefix(files, prefix, self.hir_budget.*);
+        return while saved.is_empty();
+        self.hir_bytes.* = bytes;
+        self.hirs.* = saved;
+    }
+
+    fn compact_prefix(files: Vec<FileHir>, count: usize, budget: usize) -> Tuple<Vec<FileHir>, usize> {
         var bytes = 0usize;
         var retained = 0usize;
         for i in 0usize..count {
-            break while self.physical(files[i].file.*) != i;
-            -- Files are now exclusively owned. Reused columns already
-            -- at exact capacity require no allocation or data movement.
+            -- No outstanding slices remain when the columns move.
             files[i].try_compact()! { _ => {}, }
             let amount = files[i].storage_bytes() + Type.size_of(FileHir);
-            break while amount > self.hir_budget.* - bytes;
+            break while amount > budget - bytes;
             bytes += amount;
             retained += 1usize;
         }
-        return while retained == 0usize;
         files.truncate(retained);
-        self.hir_bytes.* = bytes;
-        self.hirs.* = files;
+        (files, bytes)
     }
 
     fn collect(*self, world: *Fcu, count: usize, retry_from: usize) {
@@ -487,12 +489,12 @@ impl Revision {
             for j in 0usize..source.range.len_usize() {
                 let id = source.decl(j).unwrap();
                 let owner = source.hir.owners_slice()[j].*;
-                reads.observations(owners.as_slice(), fc, luna_fcu.AnalUnit.of(.decl_sig, id.raw_u32()));
+                reads.units.push(luna_fcu.AnalUnit.of(.decl_sig, id.raw_u32()));
                 if owner.item_tag matches .const_def or .static_def {
-                    reads.observations(owners.as_slice(), fc, luna_fcu.AnalUnit.of(.const_val, id.raw_u32()));
+                    reads.units.push(luna_fcu.AnalUnit.of(.const_val, id.raw_u32()));
                 }
                 continue while owner.body.is_none();
-                reads.observations(owners.as_slice(), fc, luna_fcu.AnalUnit.of(.fn_body, id.raw_u32()));
+                reads.units.push(luna_fcu.AnalUnit.of(.fn_body, id.raw_u32()));
                 let guard? = fc.decls.body(id) else { continue; }
                 let ir = guard.view();
                 let ops = ir.ops_slice();
@@ -516,6 +518,20 @@ impl Revision {
                         .frozen_impl(d) or .mounted_named_impl(d) or .dependent_member(d) =>
                             reads.decl(owners.as_slice(), d),
                         _ => {},
+                    }
+                }
+            }
+        }
+        -- FCU access may flush pending publications and relocate the
+        -- graph. Finish reading borrowed source views before that phase.
+        for file in 0usize..files.len() {
+            let reads = files[file];
+            for j in 0usize..reads.units.len() {
+                if j % 1024usize == 0usize { cancellation.checkpoint(cancel)!; }
+                let inputs_read = fc.deps.dependencies(reads.units[j].*);
+                for k in 0usize..inputs_read.len() {
+                    if FileReads.observed(inputs_read[k].dependee.*) is id? do {
+                        reads.decl(owners.as_slice(), id);
                     }
                 }
             }
