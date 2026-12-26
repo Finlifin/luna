@@ -5734,3 +5734,107 @@ test statewalk_disjoint_field_and_stack_slot_stores_preserve_load_cse {
     std.panic.assert(not g.hot_row(ld_f0_clobbered).unwrap().flags.is_dead);
     std.panic.assert(g.hot_row(ld_sa2).unwrap().flags.is_dead);
 }
+
+test statewalk_field_get_and_enum_tag_get_cse_slf_and_no_clobber {
+    var pool = SemanticPool.new();
+    let i64_ty = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let u8_ty = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let ptr_ty = TypeId.from_term(pool.ref, TermId.ty_ptr_u8).unwrap();
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let cold = synth_cold();
+    let ch = StateChainId.root_io;
+    var g = make_test_flow_graph();
+    let p_obj = g.alloc_region_arg_val().unwrap();
+    let r = g.append_region(FlowRegionRow {
+        kind: .fn_region,
+        purity_bound: .p3,
+        owner_node: null,
+        parent: null,
+        args: g.push_extra_words([p_obj.raw_u32()].as_slice()),
+        results: ExtraSlice.EMPTY,
+        state_in: g.push_extra_words([ch.raw_u32()].as_slice()),
+        state_out: g.push_extra_words([ch.raw_u32()].as_slice()),
+        nodes: ExtraSlice.EMPTY,
+    });
+    g.root_region = r;
+
+    -- 1. Load `[p_obj + 0, 8]`, read an unrelated `field_get` `[p_obj + 16, 8]` (MUST NOT clobber `mem_table`!),
+    --    then read `[p_obj + 0, 8]` again via `field_get` (MUST CSE with `ld0`!).
+    let ld0 = g.append_node(FlowNodeHotRow {
+        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
+        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 8u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let fg16 = g.append_node(FlowNodeHotRow {
+        op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
+        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [2u32, 16u32, 8u32, 1u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let fg0_dup = g.append_node(FlowNodeHotRow {
+        op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
+        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 0u32, 8u32, 1u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+
+    -- 2. `enum_tag_get` (`[p_obj + 8, 1]`) CSE + subword zext forwarding into `mem_store(p_obj + 9, tag, 1)` -> `enum_tag_get(p_obj + 9, 1)`!
+    let tag1 = g.append_node(FlowNodeHotRow {
+        op: .enum_tag_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: u8_ty,
+        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [u8_ty].as_slice(), [ch].as_slice(), [8u32, 1u32, 1u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let tag1_dup = g.append_node(FlowNodeHotRow {
+        op: .enum_tag_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: u8_ty,
+        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [u8_ty].as_slice(), [ch].as_slice(), [8u32, 1u32, 1u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let st_tag9 = g.append_node(FlowNodeHotRow {
+        op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: unit_ty,
+        data: g.encode_packet([p_obj, FlowValId.out_at(tag1.raw_u32()).unwrap()].as_slice(), [ch].as_slice(), Slice<TypeId>.empty(), [ch].as_slice(), [9u32, 1u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let tag9_fwd = g.append_node(FlowNodeHotRow {
+        op: .enum_tag_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: u8_ty,
+        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [u8_ty].as_slice(), [ch].as_slice(), [9u32, 1u32, 1u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+
+    -- 3. Negative soundness: volatile `field_get` MUST NOT be CSE'd and MUST clobber `mem_table`!
+    let fg_vol = g.append_node(FlowNodeHotRow {
+        op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET.with_volatile(true), region: r, result_ty: i64_ty,
+        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 0u32, 8u32, 1u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let fg16_after_vol = g.append_node(FlowNodeHotRow {
+        op: .field_get, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
+        data: g.encode_packet([p_obj].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [2u32, 16u32, 8u32, 1u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+
+    let sum_a = g.append_node(FlowNodeHotRow {
+        op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: r, result_ty: i64_ty,
+        data: g.encode_packet(
+            [FlowValId.out_at(fg0_dup.raw_u32()).unwrap(), FlowValId.out_at(fg16_after_vol.raw_u32()).unwrap()].as_slice(),
+            Slice<StateChainId>.empty(), [i64_ty].as_slice(), Slice<StateChainId>.empty(), [0u32].as_slice(),
+        ),
+    }, cold, RuntimeEnvId.empty);
+    let sum_t = g.append_node(FlowNodeHotRow {
+        op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: r, result_ty: u8_ty,
+        data: g.encode_packet(
+            [FlowValId.out_at(tag1_dup.raw_u32()).unwrap(), FlowValId.out_at(tag9_fwd.raw_u32()).unwrap()].as_slice(),
+            Slice<StateChainId>.empty(), [u8_ty].as_slice(), Slice<StateChainId>.empty(), [0u32].as_slice(),
+        ),
+    }, cold, RuntimeEnvId.empty);
+
+    var rrow = g.region_row(r).unwrap();
+    rrow.nodes = g.push_extra_words([
+        ld0.raw_u32(), fg16.raw_u32(), fg0_dup.raw_u32(),
+        tag1.raw_u32(), tag1_dup.raw_u32(), st_tag9.raw_u32(), tag9_fwd.raw_u32(),
+        fg_vol.raw_u32(), fg16_after_vol.raw_u32(),
+        sum_a.raw_u32(), sum_t.raw_u32(),
+    ].as_slice());
+    rrow.results = g.push_extra_words([
+        FlowValId.out_at(sum_a.raw_u32()).unwrap().raw_u32(),
+        FlowValId.out_at(sum_t.raw_u32()).unwrap().raw_u32(),
+        FlowValId.out_at(fg_vol.raw_u32()).unwrap().raw_u32(),
+    ].as_slice());
+    let _ = g.try_update_region_row(r, rrow);
+
+    let _stats = apply_statewalk_extraction_to_flow(g.ref).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert(g.hot_row(fg0_dup).unwrap().flags.is_dead);
+    std.panic.assert(g.hot_row(tag1_dup).unwrap().flags.is_dead);
+    std.panic.assert(g.hot_row(tag9_fwd).unwrap().flags.is_dead);
+    std.panic.assert(not g.hot_row(fg_vol).unwrap().flags.is_dead);
+    std.panic.assert(not g.hot_row(fg16_after_vol).unwrap().flags.is_dead);
+}

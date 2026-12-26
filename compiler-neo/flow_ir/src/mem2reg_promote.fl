@@ -12,7 +12,7 @@ use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_base.{ExtraSlice, ItemRelSpan}
 use luna_body_ir.pack2;
 use luna_pool.{RuntimeEnvId, TermId, TypeId}
-use mem2reg_copies.{try_split_copy_fields, try_split_slot_copies}
+use mem2reg_copies.{try_split_copy_fields, try_split_external_slot_inits, try_split_slot_copies}
 use mem2reg_gamma.{try_forward_local_slot_stores, try_promote_gamma_aggregates}
 use mem2reg_scan.{
     Mem2RegReport,
@@ -1080,7 +1080,8 @@ where
     let gamma_promoted = try_promote_gamma_aggregates(graph, pointer_bytes)!;
     var redirected = try_split_private_fields(graph, pointer_bytes)!;
     let split_copies = try_split_slot_copies(graph, pointer_bytes)!;
-    if split_copies > 0u32 {
+    let ext_splits = try_split_external_slot_inits(graph, pointer_bytes)!;
+    if split_copies > 0u32 or ext_splits > 0u32 {
         redirected += try_split_private_fields(graph, pointer_bytes)!;
     }
     var report = if prior is previous? do { previous } else { try_promote_simd_slots(graph, root_rid)! }
@@ -1094,7 +1095,11 @@ where
         report.loads_eliminated += fwd;
         return (
             report,
-            gamma_promoted != 0u32 or redirected != 0u32 or split_copies != 0u32 or fwd != 0u32,
+            gamma_promoted != 0u32
+                or redirected != 0u32
+                or split_copies != 0u32
+                or ext_splits != 0u32
+                or fwd != 0u32,
         );
     }
 
@@ -1138,7 +1143,11 @@ where
         report.loads_eliminated += fwd;
         return (
             report,
-            gamma_promoted != 0u32 or redirected != 0u32 or split_copies != 0u32 or fwd != 0u32,
+            gamma_promoted != 0u32
+                or redirected != 0u32
+                or split_copies != 0u32
+                or ext_splits != 0u32
+                or fwd != 0u32,
         );
     }
 
@@ -1169,7 +1178,11 @@ where
     ctx.report.loads_eliminated += fwd;
     (
         ctx.report,
-        ctx.exposed_address or gamma_promoted != 0u32 or redirected != 0u32 or split_copies != 0u32,
+        ctx.exposed_address
+            or gamma_promoted != 0u32
+            or redirected != 0u32
+            or split_copies != 0u32
+            or ext_splits != 0u32,
     )
 }
 

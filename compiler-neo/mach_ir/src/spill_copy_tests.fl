@@ -1,5 +1,6 @@
+use dce.elide_redundant_post_ra_moves;
 use ids.{MachBlockId, PReg, PhysLoc, VReg}
-use ir.{MachFunc, MachInstFlags, MachOperand, RegClass, RegTargetConfig, SpillSlotDesc}
+use ir.{EditMove, MachFunc, MachInstFlags, MachOperand, RegClass, RegTargetConfig, SpillSlotDesc}
 use luna_base.SymId;
 use ra_spill.materialize_spills_and_remats;
 use ra_verify.verify_allocation;
@@ -78,4 +79,80 @@ test materialize_copy_sources_directly_in_their_fresh_full_width_destinations {
         std.panic.assert(f.canonical_vreg(temp) == x and f.assigned_loc(temp) == edit.dst);
         std.panic.assert_eq(materialize_spills_and_remats(f.ref, target).unwrap(), 0u32);
     }
+}
+
+test post_ra_elides_redundant_respill_and_tracks_copy_equivalence {
+    let target = RegTargetConfig.x86_64_sysv();
+    let r_a = PReg.gp(0u8).unwrap(); -- rax
+    let r_b = PReg.gp(3u8).unwrap(); -- rbx
+    let r_c = PReg.gp(1u8).unwrap(); -- rcx
+
+    -- Positive: reload `stack(s0) -> rax`, pure `is_copy mov rbx, rax`, clobber `rax`,
+    -- then re-spill `rbx -> stack(s0)` (MUST be elided!) and reload `stack(s0) -> rcx`
+    -- (MUST be forwarded from `rbx` instead of hitting stack memory!).
+    var f = MachFunc.new(SymId.empty);
+    let bb = f.add_block().unwrap();
+    let s0 = f.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill }).unwrap();
+    let s0_loc = PhysLoc.from_stack(s0.raw_u32()).unwrap();
+    let va = f.new_vreg(RegClass.gpr64).unwrap();
+    let vb = f.new_vreg(RegClass.gpr64).unwrap();
+    let vc = f.new_vreg(RegClass.gpr64).unwrap();
+    let vclob = f.new_vreg(RegClass.gpr64).unwrap();
+    f.assign_vreg(va, PhysLoc.from_reg(r_a)).unwrap();
+    f.assign_vreg(vb, PhysLoc.from_reg(r_b)).unwrap();
+    f.assign_vreg(vc, PhysLoc.from_reg(r_c)).unwrap();
+    f.assign_vreg(vclob, PhysLoc.from_reg(r_a)).unwrap();
+
+    var copy_f = MachInstFlags.empty();
+    copy_f.is_copy = true;
+    let i_copy =
+        f.push_inst(1u16, [MachOperand.def_reg(vb, RegClass.gpr64), MachOperand.use_reg(va, RegClass.gpr64)].as_slice(), .flags = copy_f).unwrap();
+    let i_clob = f.push_inst(2u16, [MachOperand.def_reg(vclob, RegClass.gpr64)].as_slice()).unwrap();
+    var side_f = MachInstFlags.empty();
+    side_f.has_side_effect = true;
+    let i_use =
+        f
+            .push_inst(
+                3u16,
+                [
+                    MachOperand.use_reg(vb, RegClass.gpr64),
+                    MachOperand.use_reg(vc, RegClass.gpr64),
+                    MachOperand.use_reg(vclob, RegClass.gpr64),
+                ]
+                    .as_slice(),
+                .flags = side_f,
+            )
+            .unwrap();
+    let empty = Slice<MachBlockId>.empty();
+    f.set_block_contents(bb, [i_copy, i_clob, i_use].as_slice(), Slice<VReg>.empty(), empty, empty, Slice<VReg>.empty()).unwrap();
+    f.edits.push(EditMove { block: bb, pos_in_block: 0u32, before_inst: true, src: s0_loc, dst: PhysLoc.from_reg(r_a), reg_class: RegClass.gpr64 });
+    -- Redundant re-spill of unmodified `rbx` back to `s0` after `i_clob`:
+    f.edits.push(EditMove { block: bb, pos_in_block: 1u32, before_inst: false, src: PhysLoc.from_reg(r_b), dst: s0_loc, reg_class: RegClass.gpr64 });
+    -- Subsequent reload of `s0` into `rcx`:
+    f.edits.push(EditMove { block: bb, pos_in_block: 2u32, before_inst: true, src: s0_loc, dst: PhysLoc.from_reg(r_c), reg_class: RegClass.gpr64 });
+
+    let removed = elide_redundant_post_ra_moves(f.ref, .target = target);
+    std.panic.assert(removed >= 1u32);
+    -- Re-spill must be gone (only initial reload + reg-to-reg forwarded move remain)!
+    std.panic.assert_eq(f.edits.len(), 2usize);
+    std.panic.assert_eq(f.edits[0usize].*.src, s0_loc);
+    std.panic.assert_eq(f.edits[1usize].*.src, PhysLoc.from_reg(r_b));
+    std.panic.assert_eq(f.edits[1usize].*.dst, PhysLoc.from_reg(r_c));
+
+    -- Negative soundness: modifying `rbx` before re-spill MUST keep the spill store!
+    var f2 = MachFunc.new(SymId.empty);
+    let bb2 = f2.add_block().unwrap();
+    let s1 = f2.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill }).unwrap();
+    let s1_loc = PhysLoc.from_stack(s1.raw_u32()).unwrap();
+    let v0 = f2.new_vreg(RegClass.gpr64).unwrap();
+    let v1 = f2.new_vreg(RegClass.gpr64).unwrap();
+    f2.assign_vreg(v0, PhysLoc.from_reg(r_b)).unwrap();
+    f2.assign_vreg(v1, PhysLoc.from_reg(r_b)).unwrap();
+    let i_mod = f2.push_inst(2u16, [MachOperand.def_reg(v1, RegClass.gpr64), MachOperand.use_reg(v0, RegClass.gpr64)].as_slice(), .flags = side_f).unwrap();
+    f2.set_block_contents(bb2, [i_mod].as_slice(), Slice<VReg>.empty(), empty, empty, Slice<VReg>.empty()).unwrap();
+    f2.edits.push(EditMove { block: bb2, pos_in_block: 0u32, before_inst: true, src: s1_loc, dst: PhysLoc.from_reg(r_b), reg_class: RegClass.gpr64 });
+    f2.edits.push(EditMove { block: bb2, pos_in_block: 0u32, before_inst: false, src: PhysLoc.from_reg(r_b), dst: s1_loc, reg_class: RegClass.gpr64 });
+    let _ = elide_redundant_post_ra_moves(f2.ref, .target = target);
+    std.panic.assert_eq(f2.edits.len(), 2usize);
+    std.panic.assert_eq(f2.edits[1usize].*.dst, s1_loc);
 }

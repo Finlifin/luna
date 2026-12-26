@@ -804,7 +804,7 @@ where
     null
 }
 
--- 规范化内存地址 `(ptr_class, disp)`：自动吸收链式 `ptr_field(base, off)` 以匹配 `load(ptr_field(p, 8), 0)` 与 `store(p, v, 8)`
+-- 规范化内存地址 `(ptr_class, disp)`：自动吸收链式 `ptr_field(base, off)` 与常量下标 `ptr_elem(base, c_idx, scale, disp)`
 fn resolve_canonical_mem_addr(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     ptr_cls: EClassId,
@@ -820,13 +820,33 @@ where
     for _ in 0usize..4usize {
         let crow? = eg.class_row(cur) else { break; }
         let rnode? = eg.node_row(crow.ref_node) else { break; }
-        break while rnode.sub_op.code() != AeSubOp.ptr_field.code();
-        let base_c? = rnode.lhs_class else { break; }
-        let off = rnode.imm.as(u32)'bitvec.as(i32);
-        let next_d = disp64 + off.as(i64);
-        break while next_d < i32.MIN.as(i64) or next_d > i32.MAX.as(i64);
-        cur = eg.find(base_c);
-        disp64 = next_d;
+        if rnode.sub_op.code() == AeSubOp.ptr_field.code() {
+            let base_c? = rnode.lhs_class else { break; }
+            let off = rnode.imm.as(u32)'bitvec.as(i32);
+            let next_d = disp64 + off.as(i64);
+            break while next_d < i32.MIN.as(i64) or next_d > i32.MAX.as(i64);
+            cur = eg.find(base_c);
+            disp64 = next_d;
+            continue;
+        }
+        if rnode.sub_op.code() == AeSubOp.ptr_elem.code() {
+            let base_c? = rnode.lhs_class else { break; }
+            let idx_c? = rnode.rhs_class else { break; }
+            let icrow? = eg.class_row(eg.find(idx_c)) else { break; }
+            let inode? = eg.node_row(icrow.ref_node) else { break; }
+            break while inode.op.code() != FlowOpKind.const_int.code();
+            let elem_sz = rnode.imm'bitvec[0..32].as(u32).as(i64);
+            let pe_disp = rnode.imm'bitvec[32..64].as(u32)'bitvec.as(i32).as(i64);
+            let idx_i = inode.imm'bitvec.as(i64);
+            let scaled? = idx_i.checked_mul(elem_sz) else { break; }
+            let step? = scaled.checked_add(pe_disp) else { break; }
+            let next_d? = disp64.checked_add(step) else { break; }
+            break while next_d < i32.MIN.as(i64) or next_d > i32.MAX.as(i64);
+            cur = eg.find(base_c);
+            disp64 = next_d;
+            continue;
+        }
+        break;
     }
     (cur, disp64.as(i32))
 }
@@ -897,6 +917,48 @@ pure fn subword_zext_max(w: u32) -> u64 {
     }
 }
 
+-- 解码标量地址内存读（`mem_load`、地址型 `field_get`、地址型 `enum_tag_get`），返回 `(disp, width)`
+fn decode_scalar_mem_read(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    op: FlowOpKind,
+    pkt: FlowPacket,
+) -> ?Tuple<i32, u32>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while pkt.val_in.len_usize() != 1usize;
+    let (disp, width) = op match {
+        .mem_load => {
+            var d = 0i32;
+            if pkt.aux.len_usize() >= 1usize {
+                d = graph.packet_aux(pkt, 0usize)?.as(u32)'bitvec.as(i32);
+            }
+            var w = 8u32;
+            if pkt.aux.len_usize() >= 2usize {
+                w = graph.packet_aux(pkt, 1usize)?;
+            }
+            (d, w)
+        },
+        .field_get => {
+            return null while pkt.aux.len_usize() != 4usize or graph.packet_aux(pkt, 3usize)? != 1u32;
+            let d = graph.packet_aux(pkt, 1usize)?.as(u32)'bitvec.as(i32);
+            let w = graph.packet_aux(pkt, 2usize)?;
+            (d, w)
+        },
+        .enum_tag_get => {
+            return null while pkt.aux.len_usize() != 3usize or graph.packet_aux(pkt, 2usize)? != 1u32;
+            let d = graph.packet_aux(pkt, 0usize)?.as(u32)'bitvec.as(i32);
+            let w = graph.packet_aux(pkt, 1usize)?;
+            (d, w)
+        },
+        _ => return null,
+    };
+    return null while not is_scalar_mem_width(width);
+    (disp, width)
+}
+
 -- 校验子字宽（1/2/4 字节）待转发写值在 GPR64 高位已证零扩展（防止绕过 movzx/mov_rm32 零扩展！）
 fn is_proven_zext_for_width(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
@@ -911,24 +973,47 @@ where
 {
     return true while width == 8u32;
     return false while not is_scalar_mem_width(width);
+    let max_val = subword_zext_max(width);
     if val_to_const.get(v.raw_u32()) is cv? do {
-        return cv <= subword_zext_max(width);
+        return cv <= max_val;
     }
     if v.is_node_out() {
         if FlowNodeId.from_index(v.slot_index()) is vn? do {
             if graph.hot_row(vn) is vhot? do {
-                if
-                    not vhot.flags.is_dead
-                        and vhot.op.code() == FlowOpKind.mem_load.code()
-                        and vhot.flags.is_packet
-                {
+                if not vhot.flags.is_dead and vhot.flags.is_packet {
+                    if
+                        vhot.op matches .scalar_cmp or .bit_eq or .bool_logic or .bit_index
+                    {
+                        return true;
+                    }
                     if graph.decode_packet(vn) is vpkt? do {
-                        let lw = if vpkt.aux.len_usize() >= 2usize {
-                            graph.packet_aux(vpkt, 1usize).unwrap()
-                        } else {
-                            8u32
+                        if decode_scalar_mem_read(graph, vhot.op, vpkt) is (_, lw)? do {
+                            return lw <= width;
                         }
-                        return is_scalar_mem_width(lw) and lw <= width;
+                        if vhot.op == .int_binary and vpkt.val_in.len_usize() == 2usize and vpkt.aux.len_usize() >= 1usize {
+                            let sub_code = graph.packet_aux(vpkt, 0usize).unwrap_or(u32.MAX);
+                            if sub_code == 3u32 {
+                                -- `bit_and(x, mask)`: if either operand is a constant `<= max_val`, result is proven zext!
+                                if graph.packet_val_in(vpkt, 0usize) is lhs? do {
+                                    if val_to_const.get(lhs.raw_u32()) is c? do {
+                                        return true while c <= max_val;
+                                    }
+                                }
+                                if graph.packet_val_in(vpkt, 1usize) is rhs? do {
+                                    if val_to_const.get(rhs.raw_u32()) is c? do {
+                                        return true while c <= max_val;
+                                    }
+                                }
+                            } else if sub_code == 7u32 {
+                                -- `bit_shr(x, k)` (logical right shift): shifts high bits to zero.
+                                if graph.packet_val_in(vpkt, 1usize) is rhs? do {
+                                    if val_to_const.get(rhs.raw_u32()) is sh? do {
+                                        let min_sh = (64u32 - width * 8u32).as(u64);
+                                        return sh >= min_sh and sh < 64u64;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1521,96 +1606,91 @@ where
             continue while hot.flags.is_dead;
             let out_val = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
 
-            -- 1A. 有状态/纯 mem_load（支持 Load-CSE 与 Store-to-Load Forwarding；严禁优化 volatile！）
-            if hot.op.code() == FlowOpKind.mem_load.code() and hot.flags.is_packet {
+            -- 1A. 有状态/纯内存读（`mem_load`、地址型 `field_get`、地址型 `enum_tag_get`）：
+            --     支持 Load-CSE 与 Store-to-Load Forwarding；严禁优化 volatile；非 volatile 只读
+            --     `field_get`/`enum_tag_get` 绝不可落入 1C 误清 `mem_table`！
+            if
+                (hot.op == .mem_load or hot.op == .field_get or hot.op == .enum_tag_get)
+                    and hot.flags.is_packet
+            {
                 if graph.decode_packet(nid) is pkt? do {
                     let is_vol = hot.flags.is_volatile or packet_has_volatile_chain(graph, pkt);
                     let (chain_ok, chain_opt) = single_mem_chain_or_null(graph, hot, pkt);
-                    if not is_vol and chain_ok and pkt.val_in.len_usize() == 1usize {
-                        let disp = if pkt.aux.len_usize() >= 1usize {
-                            graph.packet_aux(pkt, 0usize).unwrap().as(u32)'bitvec.as(i32)
-                        } else {
-                            0i32
-                        }
-                        let width = if pkt.aux.len_usize() >= 2usize {
-                            graph.packet_aux(pkt, 1usize).unwrap()
-                        } else {
-                            8u32
-                        }
-
-                        -- 仅对标量宽度 {1, 2, 4, 8} 启用 Load-CSE / SLF（严禁缓存 ZST width==0 或多字副本 width>8！）
-                        continue while not is_scalar_mem_width(width);
-                        let (_, ptr_app) =
-                            try_get_or_add_app_val(
-                                graph,
-                                eg.ref,
-                                val_to_app.ref,
-                                val_remap.ref,
-                                graph.packet_val_in(pkt, 0usize).unwrap(),
-                                hot.result_ty,
-                            )!;
-                        let (addr_root, eff_disp) =
-                            resolve_canonical_mem_addr(eg.ref, ptr_app.class_id, disp);
-                        let load_ty_raw = hot.result_ty.term().raw_u32();
-
-                        let matched_fact =
-                            mem_table
-                                .find_match(eg.ref, addr_root, eff_disp, width, chain_opt, load_ty_raw);
-
-                        if matched_fact is hit? do {
-                            let fwd_val_raw = val_remap.resolve_transitive(hit.live_val.raw_u32());
-                            val_to_app.try_insert(out_val.raw_u32(), hit.val_app)!;
-                            val_remap.try_insert(out_val.raw_u32(), fwd_val_raw)!;
-                            if val_to_const.get(fwd_val_raw) is cv? do {
-                                val_to_const.try_insert(out_val.raw_u32(), cv)!;
-                            }
-                            mem_dead_nids.try_push(nid)!;
-                            stats.nodes_ingested += 1u32;
-                            continue;
-                        }
-
-                        let load_app =
-                            eg
-                                .try_add_node(
-                                    .stack_slot,
-                                    .none,
-                                    hot.result_ty,
-                                    null,
-                                    null,
-                                    null,
-                                    out_val.raw_u32().as(u64),
-                                    0u32,
-                                    .p5,
-                                    false,
-                                    false,
-                                    Digest128.ZERO,
-                                )!;
-                        val_to_app.try_insert(out_val.raw_u32(), load_app)!;
-                        region_seed_live.try_push((raw_nid, load_app.class_id))!;
-                        let load_slot = resolve_stack_slot_id(graph, eg.ref, addr_root);
-                        mem_table
-                            .try_push_fact(
-                                ActiveMemFact {
-                                    addr_class: addr_root,
-                                    disp: eff_disp,
-                                    width: width,
-                                    ty_raw: load_ty_raw,
-                                    ty_known: true,
-                                    chain_opt: chain_opt,
-                                    stack_slot_id: load_slot,
-                                    state_version: mem_version,
-                                    val_app: load_app,
-                                    live_val: out_val,
-                                    alive: true,
-                                    prev_in_bucket: 0u32,
-                                },
-                            )!;
-                        stats.nodes_ingested += 1u32;
-                        continue;
-                    }
                     if is_vol {
                         mem_version = mem_version.saturating_add(1u32);
                         mem_table.clobber_all();
+                        continue;
+                    }
+                    if chain_ok {
+                        if decode_scalar_mem_read(graph, hot.op, pkt) is (disp, width)? do {
+                            let (_, ptr_app) =
+                                try_get_or_add_app_val(
+                                    graph,
+                                    eg.ref,
+                                    val_to_app.ref,
+                                    val_remap.ref,
+                                    graph.packet_val_in(pkt, 0usize).unwrap(),
+                                    hot.result_ty,
+                                )!;
+                            let (addr_root, eff_disp) =
+                                resolve_canonical_mem_addr(eg.ref, ptr_app.class_id, disp);
+                            let load_ty_raw = hot.result_ty.term().raw_u32();
+
+                            let matched_fact =
+                                mem_table
+                                    .find_match(eg.ref, addr_root, eff_disp, width, chain_opt, load_ty_raw);
+
+                            if matched_fact is hit? do {
+                                let fwd_val_raw = val_remap.resolve_transitive(hit.live_val.raw_u32());
+                                val_to_app.try_insert(out_val.raw_u32(), hit.val_app)!;
+                                val_remap.try_insert(out_val.raw_u32(), fwd_val_raw)!;
+                                if val_to_const.get(fwd_val_raw) is cv? do {
+                                    val_to_const.try_insert(out_val.raw_u32(), cv)!;
+                                }
+                                mem_dead_nids.try_push(nid)!;
+                                stats.nodes_ingested += 1u32;
+                                continue;
+                            }
+
+                            let load_app =
+                                eg
+                                    .try_add_node(
+                                        .stack_slot,
+                                        .none,
+                                        hot.result_ty,
+                                        null,
+                                        null,
+                                        null,
+                                        out_val.raw_u32().as(u64),
+                                        0u32,
+                                        .p5,
+                                        false,
+                                        false,
+                                        Digest128.ZERO,
+                                    )!;
+                            val_to_app.try_insert(out_val.raw_u32(), load_app)!;
+                            region_seed_live.try_push((raw_nid, load_app.class_id))!;
+                            let load_slot = resolve_stack_slot_id(graph, eg.ref, addr_root);
+                            mem_table
+                                .try_push_fact(
+                                    ActiveMemFact {
+                                        addr_class: addr_root,
+                                        disp: eff_disp,
+                                        width: width,
+                                        ty_raw: load_ty_raw,
+                                        ty_known: true,
+                                        chain_opt: chain_opt,
+                                        stack_slot_id: load_slot,
+                                        state_version: mem_version,
+                                        val_app: load_app,
+                                        live_val: out_val,
+                                        alive: true,
+                                        prev_in_bucket: 0u32,
+                                    },
+                                )!;
+                            stats.nodes_ingested += 1u32;
+                            continue;
+                        }
                     }
                 }
                 continue;

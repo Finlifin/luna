@@ -60,3 +60,47 @@ test zero_comparisons_preserve_width_and_refuse_live_auxiliary_flags {
         }
     }
 }
+
+test zero_comparison_folds_when_subsequent_alu_kills_flags {
+    var f = MachFunc.new(SymId.empty);
+    let bb = f.add_block().unwrap();
+    let x = f.new_vreg(.gpr64).unwrap();
+    let y = f.new_vreg(.gpr64).unwrap();
+    let z = f.new_vreg(.gpr64).unwrap();
+    let out = f.new_vreg(.gpr64).unwrap();
+    let b_v = f.new_vreg(.gpr64).unwrap();
+    f.assign_vreg(x, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    f.assign_vreg(y, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+    f.assign_vreg(z, PhysLoc.from_reg(PReg.gp(2u8).unwrap())).unwrap();
+    f.assign_vreg(out, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+    f.assign_vreg(b_v, PhysLoc.from_reg(PReg.gp(3u8).unwrap())).unwrap();
+
+    var cmpf = MachInstFlags.empty();
+    cmpf.defs_flags = true;
+    let cmp_id = f.push_inst(X86MachOp.cmp_ri32.code(), [
+        MachOperand.use_reg(x, .gpr64), MachOperand.imm_i32(0i32),
+    ].as_slice(), .flags = cmpf).unwrap();
+    var setf = MachInstFlags.empty();
+    setf.uses_flags = true;
+    let set_id = f.push_inst(X86MachOp.setcc_r8.code(), [
+        MachOperand.def_reg(b_v, .gpr64), MachOperand.imm_i32(4i32),
+    ].as_slice(), .flags = setf).unwrap();
+    var addf = MachInstFlags.empty();
+    addf.is_two_addr = true;
+    addf.defs_flags = true;
+    let add_id = f.push_inst(X86MachOp.add_rr64.code(), [
+        MachOperand.def_reg(out, .gpr64), MachOperand.tied_use(y, .gpr64, 0u8), MachOperand.use_reg(z, .gpr64),
+    ].as_slice(), .flags = addf).unwrap();
+    var retf = MachInstFlags.empty();
+    retf.is_terminator = true;
+    let ret_id = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = retf).unwrap();
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(bb, [cmp_id, set_id, add_id, ret_id].as_slice(), regs, blocks, blocks, regs).unwrap();
+
+    var code = CodeBuffer.new();
+    let changed = try_emit_zero_test(f.ref, f.block_inst_slice(bb), 0usize, code.ref).unwrap();
+    std.panic.assert(changed);
+    let resolved = code.finish().unwrap();
+    assert_bytes_eq(resolved.as_bytes(), [0x48u8, 0x85u8, 0xC0u8].as_slice());
+}

@@ -2,7 +2,7 @@ use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
 use luna_base.{ExtraSlice, ItemRelSpan, SymId}
 use luna_flow_ir.{
     FlowGraph, FlowIntBinOp, FlowNodeColdRow, FlowNodeFlags, FlowNodeHotRow,
-    FlowRegionRow, FlowValId, StateChainId,
+    FlowOpKind, FlowRegionRow, FlowValId, StateChainId,
 }
 use luna_mach_ir.{MachBlockId, RegTargetConfig, allocate_chordal, verify_allocation}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
@@ -75,6 +75,89 @@ test composite_strides_only_elide_scaling_for_private_full_width_indices {
             std.panic.assert_eq(scales.len(), 2usize);
             let stride = (1u32 + scales.get(0usize).unwrap()) * scales.get(1usize).unwrap();
             std.panic.assert_eq(stride.as(u64), strides[i].*);
+        }
+        let target = RegTargetConfig.x86_64_flurry_fast();
+        let _ = allocate_chordal(f.ref, target).unwrap();
+        verify_allocation(f.ref, target).unwrap();
+    }
+}
+
+test ptr_elem_composite_strides_fold_into_field_get_and_elide_lea {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let u8_ty = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let ptr_ty = TypeId.from_term(pool.ref, TermId.ty_ptr_u8).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+    }
+    let io = [StateChainId.root_io];
+    let io_w = [StateChainId.root_io.raw_u32()];
+
+    let elem_sizes = [16u32, 24u32, 32u32, 13u32, 24u32];
+    for i in 0usize..elem_sizes.len() {
+        let esz = elem_sizes[i].*;
+        let use_tag = i == 4usize;
+        var graph = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+        let base = graph.alloc_region_arg_val().unwrap();
+        let index = graph.alloc_region_arg_val().unwrap();
+        var region = FlowRegionRow {
+            kind: .fn_region, purity_bound: .p3, owner_node: null, parent: null,
+            args: graph.push_extra_words([base.raw_u32(), index.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
+            state_in: graph.push_extra_words(io_w.as_slice()),
+            state_out: graph.push_extra_words(io_w.as_slice()),
+        }
+        let root = graph.append_region(region);
+        graph.root_region = root;
+        let pe = graph.append_node(FlowNodeHotRow {
+            op: .ptr_elem, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ptr_ty,
+            data: graph.encode_packet(
+                [base, index].as_slice(), Slice<StateChainId>.empty(), [ptr_ty].as_slice(),
+                Slice<StateChainId>.empty(), [esz, 0u32].as_slice(),
+            ),
+        }, cold, RuntimeEnvId.empty);
+        let pe_v = FlowValId.out_at(pe.raw_u32()).unwrap();
+        let load_ty = if use_tag { u8_ty } else { u64_ty }
+        let load_op = if use_tag { FlowOpKind.enum_tag_get } else { FlowOpKind.field_get }
+        let aux_tag = [0u32, 1u32, 1u32];
+        let aux_fld = [1u32, 8u32, 8u32, 1u32];
+        let rd = graph.append_node(FlowNodeHotRow {
+            op: load_op, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: load_ty,
+            data: graph.encode_packet(
+                [pe_v].as_slice(), io.as_slice(), [load_ty].as_slice(), io.as_slice(),
+                if use_tag { aux_tag.as_slice() } else { aux_fld.as_slice() },
+            ),
+        }, cold, RuntimeEnvId.empty);
+        region.nodes = graph.push_extra_words([pe.raw_u32(), rd.raw_u32()].as_slice());
+        region.results = graph.push_extra_words([FlowValId.out_at(rd.raw_u32()).unwrap().raw_u32()].as_slice());
+        graph.try_update_region_row(root, region)! { _ => std.panic.panic("update root failed"), }
+
+        var f = lower_flow_to_mach_x86(graph.ref, IselConfig { certified_max_frame: null }).unwrap();
+        let block = f.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
+        var leas = 0usize;
+        var shls = 0usize;
+        var imuls = 0usize;
+        var sib_loads = 0usize;
+        for j in 0usize..block.len() {
+            let op = X86MachOp.from_code(f.inst_row(block[j].*).unwrap().opcode).unwrap();
+            if op == .lea_sib { leas += 1usize; }
+            if op == .shl_ri8 { shls += 1usize; }
+            if op == .imul_rri32 { imuls += 1usize; }
+            if op == .mov_rm64_sib or op == .movzx_r64_m8_sib { sib_loads += 1usize; }
+        }
+        std.panic.assert_eq(sib_loads, 1usize);
+        if esz == 16u32 or esz == 24u32 {
+            -- Only 1 `lea_sib` (factor scaling); final address `lea_sib` is elided into the SIB load!
+            std.panic.assert_eq(leas, 1usize);
+            std.panic.assert_eq(imuls, 0usize);
+            std.panic.assert_eq(shls, 0usize);
+        } else if esz == 32u32 {
+            std.panic.assert_eq(leas, 0usize);
+            std.panic.assert_eq(imuls, 0usize);
+            std.panic.assert_eq(shls, 1usize);
+        } else {
+            std.panic.assert_eq(leas, 0usize);
+            std.panic.assert_eq(imuls, 1usize);
         }
         let target = RegTargetConfig.x86_64_flurry_fast();
         let _ = allocate_chordal(f.ref, target).unwrap();

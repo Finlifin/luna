@@ -26,7 +26,7 @@ use mem2reg_promote.{
     try_pad_exiting_arm,
     try_remap_packet_inputs,
 }
-use mem2reg_scan.{collect_gamma_switch_arms, resolve_val}
+use mem2reg_scan.{collect_gamma_switch_arms, is_pad_safe_scalar_ty, resolve_val}
 use mem2reg_snapshot.{is_sroa_projection_op, lane_width_matches_ty, private_access, sroa_projection_step}
 use ops.{FlowNodeFlags, FlowOpKind, SimdMemMode}
 use std.mem.{AllocErr, Allocator}
@@ -34,24 +34,6 @@ use std.prelude.*;
 
 const MAX_GAMMA_PROMOTED_FIELDS: usize = 8usize;
 const MAX_FORWARD_TRACKED_STORES: usize = 32usize;
-
-pure fn is_pad_safe_scalar_ty(ty: TypeId) -> bool {
-    ty.term()
-        matches .ty_bool
-        or .ty_char
-        or .ty_i8
-        or .ty_u8
-        or .ty_i16
-        or .ty_u16
-        or .ty_i32
-        or .ty_u32
-        or .ty_i64
-        or .ty_u64
-        or .ty_isize
-        or .ty_usize
-        or .ty_f32
-        or .ty_f64
-}
 
 -- 向上追踪 0 或多跳纯 `ptr_field` / 常量下标 `ptr_elem` 链，返回 `(根值, 累计字节偏移)`
 fn strip_ptr_field_chain(
@@ -764,20 +746,9 @@ where
         for i in 0usize..n {
             continue while derived[i].*;
             let nid = FlowNodeId.from_index(i).unwrap();
-            let hot = graph.hot_row(nid).unwrap();
-            continue while hot.flags.is_dead
-                or hot.op != .ptr_field
-                or not hot.flags.is_packet
-                or hot.flags.has_state_edge
-                or hot.flags.is_volatile
-                or not hot.flags.no_trap
-                or not graph.env_of(nid).unwrap().is_empty();
-            let pkt? = graph.decode_packet(nid) else { continue; }
-            continue while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 1usize;
-            let base? = graph.packet_val_in(pkt, 0usize) else { continue; }
+            let (base, delta)? = sroa_projection_step(graph, nid) else { continue; }
             continue while not base.is_node_out() or base.slot_index() >= n;
             continue while not derived[base.slot_index()].*;
-            let delta = graph.packet_aux(pkt, 0usize).unwrap();
             let total? = derived_off[base.slot_index()].*.checked_add(delta) else { return false; }
             return false while total >= min_avail_size;
             derived.set(i, true);
@@ -825,7 +796,7 @@ where
                 or not graph.env_of(nid).unwrap().is_empty();
             return false while hot.region.index() < in_catch.len() and in_catch[hot.region.index()].*;
 
-            if hot.op == .ptr_field and derived[i].* {
+            if is_sroa_projection_op(hot.op) and derived[i].* {
                 dead_projs.try_push(nid)!;
                 continue;
             }

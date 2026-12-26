@@ -336,6 +336,10 @@ where
                     self.is_zext32_val(tfv) and self.is_zext32_val(efv),
                 )
             },
+            .gamma_switch => {
+                let pkt? = graph.decode_packet(nid) else { return (false, false); }
+                return self.eval_gamma_switch_ext32(graph, pkt, 0usize);
+            },
             .theta_loop => {
                 let pkt? = graph.decode_packet(nid) else { return (false, false); }
                 let brid? = graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r)) else {
@@ -395,10 +399,57 @@ where
                         self.is_zext32_val(tfv) and self.is_zext32_val(efv),
                     );
                 }
+                if ohot.op == .gamma_switch {
+                    return self.eval_gamma_switch_ext32(graph, opkt, out_idx);
+                }
                 (false, false)
             },
             _ => (false, false),
         }
+    }
+
+    fn eval_gamma_switch_ext32(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        pkt: FlowPacket,
+        out_idx: usize,
+    ) -> Tuple<bool, bool>
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return (false, false) while pkt.aux.len_usize() < 2usize;
+        let ncases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+        let def_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        var all_s = true;
+        var all_z = true;
+        var seen = 0usize;
+        for ci in 0usize..ncases {
+            let rid? = graph.packet_aux(pkt, 3usize + 2usize * ci).and_then(|r| FlowRegionId.new(r)) else {
+                return (false, false);
+            }
+            let rrow? = graph.region_row(rid) else { return (false, false); }
+            return (false, false) while out_idx >= rrow.results.len_usize();
+            let rw? = graph.extra_word(rrow.results.start_usize() + out_idx) else { return (false, false); }
+            let fv? = FlowValId.new(rw) else { return (false, false); }
+            all_s = all_s and self.is_sext32_val(fv);
+            all_z = all_z and self.is_zext32_val(fv);
+            seen += 1usize;
+            return (false, false) while not all_s and not all_z;
+        }
+        if def_raw != 0u32 {
+            let drid? = FlowRegionId.new(def_raw) else { return (false, false); }
+            let drow? = graph.region_row(drid) else { return (false, false); }
+            return (false, false) while out_idx >= drow.results.len_usize();
+            let dw? = graph.extra_word(drow.results.start_usize() + out_idx) else { return (false, false); }
+            let dfv? = FlowValId.new(dw) else { return (false, false); }
+            all_s = all_s and self.is_sext32_val(dfv);
+            all_z = all_z and self.is_zext32_val(dfv);
+            seen += 1usize;
+        }
+        return (false, false) while seen == 0usize;
+        (all_s, all_z)
     }
 
     fn try_preanalyze_ext32_fixpoint(
@@ -791,11 +842,7 @@ where
             .ptr_elem => {
                 let elem_sz = graph.packet_aux(pkt, 0usize).unwrap_or(8u32);
                 let disp = graph.packet_aux(pkt, 1usize).unwrap_or(0u32)'bitvec.as(i32);
-                return false while not ((elem_sz == 1u32
-                    or elem_sz == 2u32
-                    or elem_sz == 4u32
-                    or elem_sz == 8u32)
-                    and is_safe_small_disp(disp));
+                return false while elem_sz == 0u32 or not is_safe_small_disp(disp);
                 let bv? = graph.packet_val_in(pkt, 0usize) else { return false; }
                 if not bv.is_region_arg() and bv.slot_index() < n_nodes {
                     if FlowNodeId.from_index(bv.slot_index()) is bnid? do {
@@ -941,6 +988,32 @@ where
                         self
                             .node_addr_fold_use_count
                             .set(bs, self.node_addr_fold_use_count.get(bs).unwrap() + 1u32);
+                    }
+                },
+                .field_get or .enum_tag_get => {
+                    let (disp, width_bytes, is_addr) = if hot.op == .field_get {
+                        (
+                            graph.packet_aux(pkt, 1usize).unwrap_or(0u32)'bitvec.as(i32),
+                            graph.packet_aux(pkt, 2usize).unwrap_or(8u32),
+                            graph.packet_aux(pkt, 3usize).unwrap_or(0u32) != 0u32,
+                        )
+                    } else {
+                        (
+                            graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32),
+                            graph.packet_aux(pkt, 1usize).unwrap_or(8u32),
+                            graph.packet_aux(pkt, 2usize).unwrap_or(0u32) != 0u32,
+                        )
+                    }
+                    continue while not is_addr
+                        or width_bytes == 0u32
+                        or width_bytes > 8u32
+                        or not is_safe_small_disp(disp);
+                    let ptr_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                    if self.is_elidable_addr_val(graph, ptr_v, n_nodes, true) {
+                        let ps = ptr_v.slot_index();
+                        self
+                            .node_addr_fold_use_count
+                            .set(ps, self.node_addr_fold_use_count.get(ps).unwrap() + 1u32);
                     }
                 },
                 .mem_load => {

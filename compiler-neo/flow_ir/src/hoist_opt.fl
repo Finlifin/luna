@@ -697,6 +697,38 @@ where
 -- through the mandatory prefix after the preceding loads have moved,
 -- preserving the order of faults. The caller checks the whole subtree
 -- for writes, opaque effects and volatile accesses before this walk.
+-- Decode a scalar address-backed memory read (`mem_load`, address-backed `field_get`,
+-- or address-backed `enum_tag_get`) and return its 1/2/4/8-byte scalar width.
+fn scalar_memory_read_width(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    op: FlowOpKind,
+    pkt: FlowPacket,
+) -> ?u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while pkt.val_in.len() != 1u32 or pkt.val_out_tys.len() != 1u32;
+    let width = op match {
+        .mem_load => {
+            return null while pkt.aux.len() != 2u32;
+            graph.packet_aux(pkt, 1usize)?
+        },
+        .field_get => {
+            return null while pkt.aux.len() != 4u32 or graph.packet_aux(pkt, 3usize)? != 1u32;
+            graph.packet_aux(pkt, 2usize)?
+        },
+        .enum_tag_get => {
+            return null while pkt.aux.len() != 3u32 or graph.packet_aux(pkt, 2usize)? != 1u32;
+            graph.packet_aux(pkt, 1usize)?
+        },
+        _ => return null,
+    };
+    return null while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
+    width
+}
+
 fn next_mandatory_read(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     rid: FlowRegionId,
@@ -730,7 +762,9 @@ where
         let hot = graph.hot_row(id)?;
         continue while hot.flags.is_dead or contains_u32(moved, id.raw_u32());
         return null while hot.region != rid or hot.flags.is_volatile or hot.flags.has_dialect_ext;
-        if hot.op != .mem_load {
+        let is_mem_read =
+            hot.op == .mem_load or hot.op == .field_get or hot.op == .enum_tag_get;
+        if not is_mem_read {
             return null while hot.flags.has_state_edge
                 or not (hot.op.is_inline_const()
                     or (hot.op
@@ -749,12 +783,8 @@ where
         let pkt = graph.decode_packet(id)?;
         return null while not hot.flags.has_state_edge
             or hot.flags.is_cold
-            or hot.flags.no_trap
-            or pkt.val_in.len() != 1u32
-            or pkt.val_out_tys.len() != 1u32
-            or pkt.aux.len() != 2u32;
-        let width = graph.packet_aux(pkt, 1usize)?;
-        return null while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
+            or hot.flags.no_trap;
+        let _width = scalar_memory_read_width(graph, hot.op, pkt)?;
         let (ok, chain) = dce.single_state_chain_exact(graph, id);
         let state = chain?;
         return null while not ok or not (graph.state_chain_kind(state)? matches .mem_disjoint(_));
@@ -1914,12 +1944,10 @@ where
         or hot.flags.is_volatile
         or hot.flags.is_cold
         or hot.flags.has_dialect_ext
-        or hot.op != .mem_load
+        or (hot.op != .mem_load and hot.op != .field_get and hot.op != .enum_tag_get)
         or hot.region != loop_rid;
     let pkt? = graph.decode_packet(load_nid) else { return false; }
-    return false while pkt.val_in.len() != 1u32 or pkt.val_out_tys.len() != 1u32 or pkt.aux.len() != 2u32;
-    let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
-    return false while width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32;
+    let _width? = scalar_memory_read_width(graph, hot.op, pkt) else { return false; }
 
     -- Verify state chain compatibility with `owner_theta` and `parent_rid`.
     if hot.flags.has_state_edge {
@@ -2144,8 +2172,16 @@ where
             -- Never speculate a potentially failing read past an
             -- earlier operation that still executes inside the loop unless
             -- the address is already proven dereferenceable before the loop.
+            let is_scalar_mem_read =
+                if hot.op == .mem_load {
+                    true
+                } else if (hot.op == .field_get or hot.op == .enum_tag_get) and hot.flags.is_packet {
+                    graph.decode_packet(nid).and_then(|p| scalar_memory_read_width(graph, hot.op, p)).is_some()
+                } else {
+                    false
+                }
             let is_load_cand =
-                hot.op.code() == FlowOpKind.mem_load.code()
+                is_scalar_mem_read
                     and not hot.flags.is_volatile
                     and (hot.flags.no_trap
                         or first_read == nid

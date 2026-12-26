@@ -500,25 +500,74 @@ where
                 self.try_emit_lea_sib_op(insts, dst, base_r, idx_r, elem_sz.as(i32), total_disp, false)!;
             }
         } else {
-            let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+            self.try_ensure_node(out_slot)!;
             let scaled = self.func.try_new_vreg(RegClass.gpr64)! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
-            let mul_ops =
-                [
-                    MachOperand.def_reg(scaled, RegClass.gpr64),
-                    MachOperand.use_reg(idx_r, RegClass.gpr64),
-                    MachOperand.imm_i32(elem_sz.as(i32)),
-                ];
-            let id0 = self.func.try_push_inst(X86MachOp.imul_rri32.code(), mul_ops.as_slice())! {
-                _ => return error X86CodegenErr.MachIrFailure,
+            var sib_scale: u32 = 1u32;
+            if elem_sz > 0u32 {
+                if builtin.math.bit_and(elem_sz, 7u32) == 0u32 {
+                    sib_scale = 8u32;
+                } else if builtin.math.bit_and(elem_sz, 3u32) == 0u32 {
+                    sib_scale = 4u32;
+                } else if builtin.math.bit_and(elem_sz, 1u32) == 0u32 {
+                    sib_scale = 2u32;
+                }
             }
-            insts.try_push(id0)!;
+            let factor = if elem_sz > 0u32 { elem_sz / sib_scale } else { 0u32 }
+            if factor == 2u32 or factor == 3u32 or factor == 5u32 or factor == 9u32 {
+                -- 1-cycle LEA factor (`idx + idx*{1,2,4,8}`) + SIB scale `{1,2,4,8}` covers
+                -- 3, 5, 6, 9, 10, 12, 16, 18, 20, 24, 36, 40, 72 byte structs without `imul`!
+                self.try_emit_lea_sib_op(insts, scaled, idx_r, idx_r, (factor - 1u32).as(i32), 0i32, false)!;
+            } else if factor >= 4u32 and builtin.math.bit_and(factor, factor - 1u32) == 0u32 {
+                -- Power-of-two factor (32B, 64B, 128B, ...): 1-cycle `shl` + SIB scale 8.
+                var sh: u32 = 0u32;
+                var rem = factor;
+                while rem > 1u32 {
+                    rem = rem.wrapping_shr(1u32);
+                    sh += 1u32;
+                }
+                let src_copy = self.try_copy_gpr(insts, idx_r)!;
+                var sh_flags = MachInstFlags.empty();
+                sh_flags.is_two_addr = true;
+                sh_flags.defs_flags = true;
+                let id0 =
+                    self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.shl_ri8.code(),
+                            [
+                                MachOperand.def_reg(scaled, RegClass.gpr64),
+                                MachOperand.tied_use(src_copy, RegClass.gpr64, 0u8),
+                                MachOperand.imm_i32(sh.as(i32)),
+                            ]
+                                .as_slice(),
+                            .flags = sh_flags,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                insts.try_push(id0)!;
+            } else {
+                sib_scale = 1u32;
+                let mul_ops =
+                    [
+                        MachOperand.def_reg(scaled, RegClass.gpr64),
+                        MachOperand.use_reg(idx_r, RegClass.gpr64),
+                        MachOperand.imm_i32(elem_sz.as(i32)),
+                    ];
+                let id0 = self.func.try_push_inst(X86MachOp.imul_rri32.code(), mul_ops.as_slice())! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id0)!;
+            }
             self.node_sib_base.set(out_slot, base_r);
             self.node_sib_idx.set(out_slot, scaled);
-            self.node_sib_scale.set(out_slot, 1u8);
+            self.node_sib_scale.set(out_slot, sib_scale.as(u8));
             self.node_sib_disp.set(out_slot, total_disp);
-            self.try_emit_lea_sib_op(insts, dst, base_r, scaled, 1i32, total_disp, false)!;
+            if not self.is_addr_only_fused(out_slot) {
+                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                self.try_emit_lea_sib_op(insts, dst, base_r, scaled, sib_scale.as(i32), total_disp, false)!;
+            }
         }
     }
 
@@ -599,7 +648,6 @@ where
                 }
             }
         }
-        let s_r = self.try_get_val_as_gpr64_or_vec_slot(insts, src_v)!;
         let dst_class = if is_addr { self.scalar_load_class(out_slot, hot, width_bytes) } else { RegClass.gpr64 };
         let dst = self.try_get_node_vreg(out_slot, dst_class)!;
         if is_addr {
@@ -634,10 +682,10 @@ where
                     if checked_add_disp(self.node_ptr_field_disp.get(sslot).unwrap(), disp) is nd? do {
                         (pb, nd)
                     } else {
-                        (s_r, disp)
+                        (self.try_get_val_as_gpr64_or_vec_slot(insts, src_v)!, disp)
                     }
                 } else {
-                    (s_r, disp)
+                    (self.try_get_val_as_gpr64_or_vec_slot(insts, src_v)!, disp)
                 }
                 self.node_ptr_field_base.set(out_slot, addr_b);
                 self.node_ptr_field_disp.set(out_slot, addr_d);
@@ -694,10 +742,10 @@ where
                         if checked_add_disp(self.node_ptr_field_disp.get(sslot).unwrap(), disp) is nd? do {
                             (pb, nd)
                         } else {
-                            (s_r, disp)
+                            (self.try_get_val_as_gpr64_or_vec_slot(insts, src_v)!, disp)
                         }
                     } else {
-                        (s_r, disp)
+                        (self.try_get_val_as_gpr64_or_vec_slot(insts, src_v)!, disp)
                     }
                     let ld_op = width_bytes match {
                         1u32 => X86MachOp.movzx_r64_m8,
@@ -741,6 +789,7 @@ where
             self.node_is_sext32.set(out_slot, true);
             self.node_is_zext32.set(out_slot, true);
         } else {
+            let s_r = self.try_get_val_as_gpr64_or_vec_slot(insts, src_v)!;
             -- Packed in-register field: `(val >> (byte_off * 8)) & mask(width_bytes * 8)`.
             let sh_bits = (byte_off * 8u32).min(63u32);
             let cur = self.try_shift_field_word(insts, s_r, sh_bits)!;

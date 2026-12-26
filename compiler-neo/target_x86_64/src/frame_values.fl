@@ -106,9 +106,37 @@ fn zero_extended(
                 return false while args.len() != 2usize;
                 input = args[1usize].*;
             },
-            .movzx_r64_m8 or .movzx_r64_m8_sib or .movzx_r64_r8 or .setcc_r8 => return true,
+            .movzx_r64_m8
+            or .movzx_r64_m8_sib
+            or .movzx_r64_r8
+            or .setcc_r8
+            or .popcnt_rr32
+            or .lzcnt_rr32
+            or .tzcnt_rr32
+            or .popcnt_rr64
+            or .lzcnt_rr64
+            or .tzcnt_rr64
+            or .vextract_byte_ryi => return true,
             .movzx_r64_m16 or .movzx_r64_m16_sib or .movzx_r64_r16 => return width >= 2u32,
-            .mov_rm32 or .mov_rm32_sib or .mov_rr32 => return width == 4u32,
+            .mov_rm32
+            or .mov_rm32_sib
+            or .mov_rr32
+            or .add_rr32
+            or .add_ri32_w32
+            or .sub_rr32
+            or .sub_ri32_w32
+            or .imul_rr32
+            or .imul_rri32_w32
+            or .and_rr32
+            or .or_rr32
+            or .xor_rr32
+            or .or_ri32_w32
+            or .xor_ri32_w32
+            or .shl_ri8_w32
+            or .lea_disp32
+            or .lea_sib32
+            or .bswap_r32
+            or .vpmovmskb_ry => return width == 4u32,
             .mov_ri32 => return args[1usize].role.* == .imm32 and args[1usize].payload.* <= mask,
             .and_ri32 or .and_ri32_w32 or .shr_ri8 or .shr_ri8_w32 => {
                 return false while args.len() != 3usize or args[2usize].role.* != .imm32;
@@ -164,6 +192,63 @@ fn bypass_low_use(
     func.operands.set(operand, src);
 }
 
+fn sign_extended32(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    src: MachOperand,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    var input = src;
+    for _ in 0usize..4usize {
+        return false while input.role != .use_vreg or input.reg_class != .gpr64;
+        let value? = input.as_vreg() else { return false; }
+        let id? = func.vreg_def_inst.get(value.index()).unwrap() else { return false; }
+        let row? = func.inst_row(id) else { return false; }
+        let op? = X86MachOp.from_code(row.opcode) else { return false; }
+        let args = func.inst_operands(id);
+        return false while args.len() < 2usize or args[0usize].* != MachOperand.def_reg(value, .gpr64);
+        op match {
+            .mov_rr64 => {
+                return false while args.len() != 2usize;
+                input = args[1usize].*;
+            },
+            .movsxd_rr
+            or .movzx_r64_m8
+            or .movzx_r64_m8_sib
+            or .movzx_r64_r8
+            or .movzx_r64_m16
+            or .movzx_r64_m16_sib
+            or .movzx_r64_r16
+            or .setcc_r8
+            or .popcnt_rr32
+            or .lzcnt_rr32
+            or .tzcnt_rr32
+            or .popcnt_rr64
+            or .lzcnt_rr64
+            or .tzcnt_rr64
+            or .vextract_byte_ryi => return true,
+            .mov_ri32 => return args[1usize].role.* == .imm32 and args[1usize].payload.* <= 0x7FFF_FFFFu32,
+            .and_ri32 or .and_ri32_w32 => {
+                return args.len() == 3usize
+                    and args[2usize].role.* == .imm32
+                    and args[2usize].payload.* <= 0x7FFF_FFFFu32;
+            },
+            .shr_ri8 => {
+                return args.len() == 3usize
+                    and args[2usize].role.* == .imm32
+                    and args[2usize].payload.* >= 33u32
+                    and args[2usize].payload.* < 64u32;
+            },
+            .sar_ri8 => {
+                return args.len() == 3usize
+                    and args[2usize].role.* == .imm32
+                    and args[2usize].payload.* >= 32u32
+                    and args[2usize].payload.* < 64u32;
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+
 -- Run after frame forwarding so packing fields and narrowing reloads
 -- have the same opportunities. Preserve the SSA copy for coalescing.
 fn fold_redundant_extensions(
@@ -172,16 +257,64 @@ fn fold_redundant_extensions(
     for i in 0usize..func.inst_count() {
         var row = func.hot.get(i).unwrap();
         let op? = X86MachOp.from_code(row.opcode) else { continue; }
+        if op == .movsxd_rr {
+            continue while row.operands.len_usize() != 2usize
+                or row.mem_chain != 0u16
+                or row.flags != MachInstFlags.empty();
+            let start = row.operands.start_usize();
+            let dst = func.operands[start].*;
+            let src = func.operands[start + 1usize].*;
+            continue while dst.role != .def_vreg
+                or dst.reg_class != .gpr64
+                or dst.flags != 0u8
+                or src.flags != 0u8
+                or not sign_extended32(func, src);
+            row.opcode = X86MachOp.mov_rr64.code();
+            row.flags.is_copy = true;
+            let _ = func.hot.set(i, row);
+            continue;
+        }
         let width = extension_bytes(op);
         if width == 0u32 {
+            let base = row.operands.start_usize();
+            let count = row.operands.len_usize();
+            if
+                op
+                    matches .add_rr32
+                    or .sub_rr32
+                    or .imul_rr32
+                    or .and_rr32
+                    or .or_rr32
+                    or .xor_rr32
+            {
+                continue while count != 3usize;
+                bypass_low_use(func, i, base + 2usize, 4u32);
+                continue;
+            }
+            if
+                op
+                    matches .imul_rri32_w32
+                    or .lea_disp32
+                    or .popcnt_rr32
+                    or .lzcnt_rr32
+                    or .tzcnt_rr32
+            {
+                continue while count < 2usize;
+                bypass_low_use(func, i, base + 1usize, 4u32);
+                continue;
+            }
+            if op == .lea_sib32 {
+                continue while count < 3usize;
+                bypass_low_use(func, i, base + 1usize, 4u32);
+                bypass_low_use(func, i, base + 2usize, 4u32);
+                continue;
+            }
             let bytes = op match {
                 .mov_mr8 or .mov_mr8_sib or .cmp_rr8 or .cmp_ri8 => 1u32,
                 .mov_mr16 or .mov_mr16_sib or .cmp_rr16 or .cmp_ri16 => 2u32,
                 .mov_mr32 or .mov_mr32_sib or .cmp_rr32 or .cmp_ri32_w32 or .test_rr32 => 4u32,
                 _ => continue,
             }
-            let base = row.operands.start_usize();
-            let count = row.operands.len_usize();
             if op.is_integer_cmp() or op == .test_rr32 {
                 continue while count != 2usize;
                 bypass_low_use(func, i, base, bytes);

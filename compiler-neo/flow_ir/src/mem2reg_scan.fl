@@ -52,6 +52,37 @@ struct SlotInfo {
 
 derive Clone, Copy, Eq, Debug for SlotInfo;
 
+pure fn is_pad_safe_scalar_ty(ty: TypeId) -> bool {
+    let t = ty.term();
+    if t.is_preinterned() {
+        return t
+            matches .ty_bool
+            or .ty_char
+            or .ty_i8
+            or .ty_u8
+            or .ty_i16
+            or .ty_u16
+            or .ty_i32
+            or .ty_u32
+            or .ty_i64
+            or .ty_u64
+            or .ty_isize
+            or .ty_usize
+            or .ty_f16
+            or .ty_bf16
+            or .ty_f32
+            or .ty_f64
+            or .ty_ptr_u8
+            or .ty_ptr_void
+            or .ty_bv1
+            or .ty_bv8
+            or .ty_bv16
+            or .ty_bv32
+            or .ty_bv64;
+    }
+    true
+}
+
 impl SlotInfo {
     fn can_pad_exit(self) -> bool =
         self.promotable and self.integer_loads and self.width_hint > 0u32 and self.width_hint <= 8u32;
@@ -482,24 +513,7 @@ where
 
             if is_valid_load or is_valid_store {
                 if is_valid_load {
-                    let t = hot.result_ty.term();
-                    info.integer_loads =
-                        info.integer_loads
-                            and (t
-                                matches .ty_bool
-                                or .ty_char
-                                or .ty_i8
-                                or .ty_u8
-                                or .ty_i16
-                                or .ty_u16
-                                or .ty_i32
-                                or .ty_u32
-                                or .ty_i64
-                                or .ty_u64
-                                or .ty_isize
-                                or .ty_usize
-                                or .ty_f32
-                                or .ty_f64);
+                    info.integer_loads = info.integer_loads and is_pad_safe_scalar_ty(hot.result_ty);
                     info.has_any_load = true;
                 }
                 if width != 0u32 {

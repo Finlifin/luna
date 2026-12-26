@@ -1450,6 +1450,8 @@ impl ReloadState {
             or .mov_ri32
             or .mov_ri64
             or .movsxd_rr
+            or .movzx_r64_r8
+            or .movzx_r64_r16
             or .mov_rm64
             or .mov_rm32
             or .movzx_r64_m8
@@ -1466,6 +1468,7 @@ impl ReloadState {
             or .add_rr64
             or .sub_rr64
             or .imul_rr64
+            or .imul_rri32
             or .and_rr64
             or .or_rr64
             or .xor_rr64
@@ -1477,15 +1480,28 @@ impl ReloadState {
             or .add_rr32
             or .sub_rr32
             or .imul_rr32
+            or .imul_rri32_w32
             or .and_rr32
             or .or_rr32
             or .xor_rr32
+            or .add_ri32_w32
+            or .sub_ri32_w32
+            or .and_ri32_w32
+            or .or_ri32_w32
+            or .xor_ri32_w32
             or .shl_ri8
             or .shr_ri8
             or .sar_ri8
+            or .shl_ri8_w32
+            or .shr_ri8_w32
             or .shl_cl64
             or .shr_cl64
             or .sar_cl64
+            or .shlx_rrr64
+            or .shrx_rrr64
+            or .sarx_rrr64
+            or .rol_ri8
+            or .ror_ri8
             or .neg_r64
             or .not_r64
             or .setcc_r8
@@ -1493,9 +1509,18 @@ impl ReloadState {
             or .popcnt_rr64
             or .lzcnt_rr64
             or .tzcnt_rr64
+            or .popcnt_rr32
+            or .lzcnt_rr32
+            or .tzcnt_rr32
             or .blsr_rr64
+            or .blsi_rr64
             or .andn_rrr64
+            or .bextr_rrr64
+            or .pext_rrr64
+            or .pdep_rrr64
             or .bswap_r64
+            or .bswap_r32
+            or .bt_rr64
             or .cmp_rr8
             or .cmp_rr16
             or .cmp_ri8

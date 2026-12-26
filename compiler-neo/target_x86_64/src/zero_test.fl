@@ -33,7 +33,10 @@ where FA :- Allocator, quote fa: lift *FA
             return false while operand.is_use() and (operand.reg_class == .flags
                 or operand.as_fixed_preg() == PReg.flags_reg());
         }
-        return true while op == .ret or op == .ud2 or op.is_integer_cmp();
+        return true while op == .ret
+            or op == .ud2
+            or op.is_integer_cmp()
+            or (row.flags.defs_flags and not row.flags.uses_flags);
         return false while row.flags.is_call or row.flags.is_terminator;
     }
     false

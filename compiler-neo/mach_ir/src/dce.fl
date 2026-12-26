@@ -485,9 +485,17 @@ fn invalidate_scratch_pregs(reg_slot: *Array<u32, 73usize>, target: RegTargetCon
     }
 }
 
+fn is_target_scratch_preg(p: PReg, target: RegTargetConfig) -> bool {
+    target.gpr_scratch == p
+        or target.gpr_scratch2 == p
+        or target.vec_scratch == p
+        or target.vec_scratch2 == p
+}
+
 fn process_spill_edit(
     func: *MachFunc<.A = A, .allocator = alloc>,
     ei: usize,
+    exposed: Slice<bool>,
     reg_slot: *Array<u32, 73usize>,
     reg_cls: *Array<RegClass, 73usize>,
     reg_preg: *Array<?PReg, 73usize>,
@@ -499,6 +507,7 @@ where
     quote alloc: lift *A,
     outcomes
         func.mutate_outcomes(alloc)
+            and read(exposed)
             and modify(reg_slot, reg_cls, reg_preg, candidate_stores, forwarded_slots)
             and kill(
                 candidate_stores.sub_view(0usize, candidate_stores.length()),
@@ -511,13 +520,27 @@ where
     -- Case 1: spill store `reg -> stack(s)`
     if ed.src.as_reg() is sp? and ed.dst.as_stack_slot() is si_u32? do {
         let si = si_u32.as(usize);
+        let pf = sp.flat_index();
+        if
+            is_forwardable_spill_class(ed.reg_class)
+                and sp.bank_bits().as(usize) == ed.reg_class.bank_index()
+                and is_eligible_spill_slot(func, si, ed.reg_class)
+                and si < exposed.len()
+                and not exposed[si].*
+                and reg_slot[pf].* == si_u32
+                and reg_cls[pf].* == ed.reg_class
+        {
+            -- `stack(s)` already holds the exact unmodified value currently in `sp`: elide re-spill!
+            ed.dst = ed.src;
+            func.edits.set(ei, ed);
+            return true;
+        }
         invalidate_slot_equivalences(func, reg_slot, si);
         if
             is_forwardable_spill_class(ed.reg_class)
                 and sp.bank_bits().as(usize) == ed.reg_class.bank_index()
                 and is_eligible_spill_slot(func, si, ed.reg_class)
         {
-            let pf = sp.flat_index();
             reg_slot[pf].* = si_u32;
             reg_cls[pf].* = ed.reg_class;
             reg_preg[pf].* = sp;
@@ -653,6 +676,7 @@ where
                     process_spill_edit(
                         func,
                         ei,
+                        exposed.as_slice(),
                         reg_slot.ref,
                         reg_cls.ref,
                         reg_preg.ref,
@@ -666,11 +690,55 @@ where
 
             -- 2. Instruction execution: invalidate modified/clobbered registers, scratch registers,
             --    caller-saved registers across calls, and any written/referenced stack slots.
+            --    For pure register-to-register `is_copy` instructions between non-scratch registers,
+            --    propagate the source's spill-slot equivalence to the destination register.
             let iid = func.block_inst_slice(block)[pos].*;
             let row = func.inst_row(iid).unwrap();
             if row.flags.is_terminator or row.flags.has_side_effect {
                 reg_slot = Array<u32, 73usize>.from_repeat(NO_SPILL_SLOT);
             } else {
+                let ops = func.inst_operands(iid);
+                var copy_dst_preg: ?PReg = null;
+                var copy_slot = NO_SPILL_SLOT;
+                var copy_cls = RegClass.gpr64;
+                if
+                    row.flags.is_copy
+                        and not row.flags.is_call
+                        and not row.flags.has_mem_read
+                        and not row.flags.has_mem_write
+                        and ops.len() == 2usize
+                {
+                    let op0 = ops[0usize].*;
+                    let op1 = ops[1usize].*;
+                    if
+                        op0.role == .def_vreg
+                            and op1.role == .use_vreg
+                            and op0.reg_class == op1.reg_class
+                            and is_forwardable_spill_class(op0.reg_class)
+                    {
+                        if op0.as_vreg() is dv? and op1.as_vreg() is sv? do {
+                            if func.assigned_loc(dv) is dloc? and func.assigned_loc(sv) is sloc? do {
+                                if dloc.as_reg() is dp? and sloc.as_reg() is sp? do {
+                                    if
+                                        not is_target_scratch_preg(sp, target)
+                                            and not is_target_scratch_preg(dp, target)
+                                            and dp.bank_bits().as(usize) == op0.reg_class.bank_index()
+                                    {
+                                        let sf = sp.flat_index();
+                                        if
+                                            reg_slot[sf].* != NO_SPILL_SLOT
+                                                and reg_cls[sf].* == op0.reg_class
+                                        {
+                                            copy_dst_preg = dp;
+                                            copy_slot = reg_slot[sf].*;
+                                            copy_cls = reg_cls[sf].*;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 invalidate_scratch_pregs(reg_slot.ref, target);
                 if row.flags.is_call {
                     for hw in 0u8..32u8 {
@@ -692,7 +760,6 @@ where
                         }
                     }
                 }
-                let ops = func.inst_operands(iid);
                 for oi in 0usize..ops.len() {
                     let op = ops[oi].*;
                     if op.role == .clobber_preg {
@@ -716,6 +783,12 @@ where
                         invalidate_slot_equivalences(func, reg_slot.ref, op.payload.as(usize));
                     }
                 }
+                if copy_dst_preg is dp? do {
+                    let df = dp.flat_index();
+                    reg_slot[df].* = copy_slot;
+                    reg_cls[df].* = copy_cls;
+                    reg_preg[df].* = dp;
+                }
             }
 
             -- 3. Post-instruction edits (def spills, call restores) in exact execution order.
@@ -726,6 +799,7 @@ where
                     process_spill_edit(
                         func,
                         ei,
+                        exposed.as_slice(),
                         reg_slot.ref,
                         reg_cls.ref,
                         reg_preg.ref,

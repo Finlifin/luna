@@ -153,3 +153,84 @@ test narrow_operands_bypass_extensions_without_changing_addresses_or_wide_uses {
         verify_allocation(f.ref, target).unwrap();
     }
 }
+
+test fold_redundant_movsxd_and_32bit_alu_extensions {
+    -- 1. `movsxd_rr` folding: positive cases (`movzx_r64_r8`, `mov_ri32(0x7FFF_FFFF)`, `sar_ri8(32)`,
+    --    `shr_ri8(33)`) fold to `mov_rr64 (is_copy=true)`; negative cases (`mov_ri32(0x8000_0000)`,
+    --    `sar_ri8(31)`, `shr_ri8(32)`) MUST remain `movsxd_rr`!
+    for mode in 0usize..7usize {
+        var f = MachFunc.new(SymId.empty);
+        let src = f.new_vreg(.gpr64).unwrap();
+        let mid = f.new_vreg(.gpr64).unwrap();
+        let dst = f.new_vreg(.gpr64).unwrap();
+        var shf = MachInstFlags.empty();
+        shf.is_two_addr = true;
+        shf.defs_flags = true;
+        mode match {
+            0usize => {
+                let _ = f.push_inst(X86MachOp.movzx_r64_r8.code(),
+                    [MachOperand.def_reg(mid, .gpr64), MachOperand.use_reg(src, .gpr64)].as_slice()).unwrap();
+            },
+            1usize => {
+                let _ = f.push_inst(X86MachOp.mov_ri32.code(),
+                    [MachOperand.def_reg(mid, .gpr64), MachOperand.imm_i32(0x7FFF_FFFFi32)].as_slice()).unwrap();
+            },
+            2usize => {
+                let _ = f.push_inst(X86MachOp.sar_ri8.code(),
+                    [MachOperand.def_reg(mid, .gpr64), MachOperand.tied_use(src, .gpr64, 0u8), MachOperand.imm_i32(32i32)].as_slice(),
+                    .flags = shf).unwrap();
+            },
+            3usize => {
+                let _ = f.push_inst(X86MachOp.shr_ri8.code(),
+                    [MachOperand.def_reg(mid, .gpr64), MachOperand.tied_use(src, .gpr64, 0u8), MachOperand.imm_i32(33i32)].as_slice(),
+                    .flags = shf).unwrap();
+            },
+            4usize => {
+                let _ = f.push_inst(X86MachOp.mov_ri32.code(),
+                    [MachOperand.def_reg(mid, .gpr64), MachOperand.imm_i32(0x8000_0000u32'bitvec.as(i32))].as_slice()).unwrap();
+            },
+            5usize => {
+                let _ = f.push_inst(X86MachOp.sar_ri8.code(),
+                    [MachOperand.def_reg(mid, .gpr64), MachOperand.tied_use(src, .gpr64, 0u8), MachOperand.imm_i32(31i32)].as_slice(),
+                    .flags = shf).unwrap();
+            },
+            _ => {
+                let _ = f.push_inst(X86MachOp.shr_ri8.code(),
+                    [MachOperand.def_reg(mid, .gpr64), MachOperand.tied_use(src, .gpr64, 0u8), MachOperand.imm_i32(32i32)].as_slice(),
+                    .flags = shf).unwrap();
+            },
+        };
+        let ext = f.push_inst(X86MachOp.movsxd_rr.code(),
+            [MachOperand.def_reg(dst, .gpr64), MachOperand.use_reg(mid, .gpr64)].as_slice()).unwrap();
+        fold_redundant_extensions(f.ref);
+        let row = f.inst_row(ext).unwrap();
+        let folded = mode < 4usize;
+        std.panic.assert_eq(row.flags.is_copy, folded);
+        std.panic.assert_eq(row.opcode, if folded { X86MachOp.mov_rr64.code() } else { X86MachOp.movsxd_rr.code() });
+    }
+
+    -- 2. 32-bit ALU (`add_rr32`) proves 32-bit zero extension for `mov_rr32`, and `add_rr32`
+    --    non-tied operand bypasses a preceding `mov_rr32` extension.
+    var f2 = MachFunc.new(SymId.empty);
+    let a = f2.new_vreg(.gpr64).unwrap();
+    let b = f2.new_vreg(.gpr64).unwrap();
+    let b32 = f2.new_vreg(.gpr64).unwrap();
+    let sum = f2.new_vreg(.gpr64).unwrap();
+    let zsum = f2.new_vreg(.gpr64).unwrap();
+    let _ = f2.push_inst(X86MachOp.mov_rr32.code(),
+        [MachOperand.def_reg(b32, .gpr64), MachOperand.use_reg(b, .gpr64)].as_slice()).unwrap();
+    var af = MachInstFlags.empty();
+    af.is_two_addr = true;
+    af.defs_flags = true;
+    let add_id = f2.push_inst(X86MachOp.add_rr32.code(), [
+        MachOperand.def_reg(sum, .gpr64),
+        MachOperand.tied_use(a, .gpr64, 0u8),
+        MachOperand.use_reg(b32, .gpr64),
+    ].as_slice(), .flags = af).unwrap();
+    let z_id = f2.push_inst(X86MachOp.mov_rr32.code(),
+        [MachOperand.def_reg(zsum, .gpr64), MachOperand.use_reg(sum, .gpr64)].as_slice()).unwrap();
+    fold_redundant_extensions(f2.ref);
+    std.panic.assert(f2.inst_operands(add_id)[2usize].* == MachOperand.use_reg(b, .gpr64));
+    std.panic.assert_eq(f2.inst_row(z_id).unwrap().opcode, X86MachOp.mov_rr64.code());
+    std.panic.assert(f2.inst_row(z_id).unwrap().flags.is_copy);
+}

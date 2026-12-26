@@ -984,6 +984,687 @@ where
     split_count
 }
 
+-- ============================================================================
+-- External-Source Aggregate Init Splitting (loops, branches, calls, const_str,
+-- Form-2 load->store, and interior-padded structs/optionals/enums <= 64B)
+-- ============================================================================
+struct ExtCopyTag {}
+
+typealias ExtCopyId = CopyIdx<ExtCopyTag>;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum ExtCopyKind {
+    form1_addr = 0,
+    form2_load = 1,
+    const_str = 2,
+}
+
+impl Clone for ExtCopyKind {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for ExtCopyKind {}
+
+impl Eq for ExtCopyKind {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u8) == other.*'bitvec.as(u8);
+}
+
+struct ExtCopyEdge {
+    dst_obj: usize,
+    dst_off: u32,
+    src_off: u32,
+    size: u32,
+    ext_src: FlowValId,
+    store_nid: FlowNodeId,
+    opt_load_nid: ?FlowNodeId,
+    store_chain: StateChainId,
+    load_chain: StateChainId,
+    kind: ExtCopyKind,
+    sym_raw: u32 = 0u32,
+    byte_len: u32 = 0u32,
+    valid: bool = true,
+}
+
+derive Clone, Copy for ExtCopyEdge;
+
+pure fn is_simd_or_wide_term(t: TermId) -> bool =
+    t matches .ty_u128 or .ty_i128;
+
+fn is_external_addr_source(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    src_v: FlowValId,
+    copy_size: u32,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if src_v.is_region_arg() {
+        let root_rid? = graph.root_region.* else { return false; }
+        let root? = graph.region_row(root_rid) else { return false; }
+        for i in root.args.start_usize()..root.args.end_usize() {
+            return true while graph.extra_word(i) == src_v.raw_u32();
+        }
+        return false;
+    }
+    let nid? = FlowNodeId.from_index(src_v.slot_index()) else { return false; }
+    let hot? = graph.hot_row(nid) else { return false; }
+    return false while hot.flags.is_dead
+        or hot.flags.is_volatile
+        or is_simd_or_wide_term(hot.result_ty.term());
+    hot.op match {
+        .apply_direct
+        or .apply_indirect
+        or .apply_dyn
+        or .ptr_field
+        or .ptr_elem
+        or .static_addr
+        or .const_addr => true,
+        .gamma_branch or .gamma_switch or .theta_loop or .region_out => {
+            let t = hot.result_ty.term();
+            not t.is_preinterned() or (t matches .ty_ptr_u8 or .ty_ptr_void or .ty_str)
+        },
+        .field_get or .mem_load => {
+            let pkt? = graph.decode_packet(nid) else { return false; }
+            let (_, width)? = private_access(graph, hot.op, pkt) else { return false; }
+            width == copy_size
+        },
+        _ => false,
+    }
+}
+
+fn try_split_external_slot_inits(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    pointer_bytes: u32,
+) -> ![AllocErr, FlowErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var objs = Vec<SlotNode, .A = A, .allocator = alloc>.new();
+    for ri in 0usize..graph.region_count() {
+        let row = graph.region_row(FlowRegionId.from_index(ri).unwrap()).unwrap();
+        for pos in row.nodes.start_usize()..row.nodes.end_usize() {
+            let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+            let hot = graph.hot_row(id).unwrap();
+            continue while hot.flags.is_dead
+                or hot.op != .stack_slot
+                or hot.flags.is_packet
+                or hot.flags.is_volatile
+                or hot.data <= 8u64
+                or hot.data > 64u64
+                or not graph.env_of(id).unwrap().is_empty();
+            objs.try_push(SlotNode { slot: id, size: hot.data.as(u32) })!;
+        }
+    }
+    return 0u32 while objs.is_empty();
+
+    let n = graph.node_count();
+    let n_regs = graph.region_count();
+    var is_catch_root = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_regs)!;
+    for _ in 0usize..n_regs {
+        is_catch_root.try_push(false)!;
+    }
+    for i in 0usize..n {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = graph.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead or not hot.flags.is_packet or hot.op != .err_elim;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        let raw_catch = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        continue while raw_catch == 0u32;
+        if FlowRegionId.new(raw_catch) is crid? do {
+            if crid.index() < n_regs {
+                is_catch_root.set(crid.index(), true);
+            }
+        }
+    }
+    var in_catch = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_regs)!;
+    for r in 0usize..n_regs {
+        var cur: ?FlowRegionId = FlowRegionId.from_index(r);
+        var hops: usize = 0usize;
+        var inside = false;
+        while cur is cr? do {
+            if cr.index() < n_regs and is_catch_root[cr.index()].* {
+                inside = true;
+                break;
+            }
+            hops += 1usize;
+            break while hops > n_regs;
+            let row? = graph.region_row(cr) else { break; }
+            cur = row.parent;
+        }
+        in_catch.try_push(inside)!;
+    }
+
+    var owners = Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        owners.try_push(null)!;
+    }
+    for i in 0usize..objs.len() {
+        owners.set(objs[i].*.slot.index(), i);
+    }
+    let offsets = projection_offsets(graph, owners.ref)!;
+
+    for ri in 0usize..n_regs {
+        let region = graph.region_row(FlowRegionId.from_index(ri).unwrap()).unwrap();
+        for j in region.results.start_usize()..region.results.end_usize() {
+            let v? = FlowValId.new(graph.extra_word(j).unwrap()) else { continue; }
+            if snapshot_base(owners.as_slice(), offsets.as_slice(), v) is (i, _)? do {
+                objs[i].valid.* = false;
+            }
+        }
+    }
+
+    var use_cnt = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        use_cnt.try_push(0u8)!;
+    }
+    for ri in 0usize..n_regs {
+        let region = graph.region_row(FlowRegionId.from_index(ri).unwrap()).unwrap();
+        for j in region.results.start_usize()..region.results.end_usize() {
+            let v? = FlowValId.new(graph.extra_word(j).unwrap()) else { continue; }
+            if v.is_node_out() and v.slot_index() < n {
+                use_cnt.set(v.slot_index(), u8.MAX);
+            }
+        }
+        for pos in region.nodes.start_usize()..region.nodes.end_usize() {
+            let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+            let hot = graph.hot_row(id).unwrap();
+            continue while hot.flags.is_dead or not hot.flags.is_packet;
+            let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+            for k in 0usize..pkt.val_in.len_usize() {
+                let v = graph.packet_val_in(pkt, k).unwrap();
+                if v.is_node_out() and v.slot_index() < n {
+                    use_cnt.set(v.slot_index(), use_cnt[v.slot_index()].*.saturating_add(1u8));
+                }
+            }
+        }
+    }
+
+    -- Pre-identify Form-2 single-use wide loads feeding a local slot store in the same region.
+    var form2_store = Vec<?FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        form2_store.try_push(null)!;
+    }
+    for ri in 0usize..n_regs {
+        continue while in_catch[ri].*;
+        let region = graph.region_row(FlowRegionId.from_index(ri).unwrap()).unwrap();
+        let start = region.nodes.start_usize();
+        let end = region.nodes.end_usize();
+        for pos in start..end {
+            let id = FlowNodeId.new(graph.extra_word(pos).unwrap()).unwrap();
+            let hot = graph.hot_row(id).unwrap();
+            continue while hot.flags.is_dead
+                or hot.flags.is_volatile
+                or hot.op != .mem_store
+                or not hot.flags.is_packet
+                or not graph.env_of(id).unwrap().is_empty();
+            let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+            continue while pkt.val_in.len_usize() != 2usize or not pkt.val_out_tys.is_empty();
+            let (dst_disp, size)? = private_access(graph, hot.op, pkt) else { continue; }
+            continue while size <= 8u32 or size > 64u32;
+            let dst_v = graph.packet_val_in(pkt, 0usize).unwrap();
+            let src_v = graph.packet_val_in(pkt, 1usize).unwrap();
+            let (di, dbase)? = snapshot_base(owners.as_slice(), offsets.as_slice(), dst_v) else {
+                continue;
+            }
+            let doff = dbase.saturating_add(dst_disp);
+            continue while doff >= objs[di].size.* or size > objs[di].size.* - doff;
+            let (st_simple, st_ch) = single_state_chain_exact(graph, id);
+            continue while not st_simple or st_ch.is_none();
+            continue while not src_v.is_node_out() or use_cnt[src_v.slot_index()].* != 1u8;
+            let load_nid = FlowNodeId.from_index(src_v.slot_index()).unwrap();
+            let lhot = graph.hot_row(load_nid).unwrap();
+            continue while lhot.flags.is_dead
+                or lhot.flags.is_volatile
+                or lhot.op != .mem_load
+                or lhot.region != hot.region
+                or not lhot.flags.is_packet
+                or is_simd_or_wide_term(lhot.result_ty.term())
+                or not graph.env_of(load_nid).unwrap().is_empty();
+            let lpkt = graph.decode_packet(load_nid).ok_or(FlowErr.MalformedPacket)!;
+            continue while lpkt.val_in.len_usize() != 1usize;
+            let (ldisp, lsize)? = private_access(graph, lhot.op, lpkt) else { continue; }
+            continue while lsize != size;
+            let (ld_simple, ld_ch) = single_state_chain_exact(graph, load_nid);
+            continue while not ld_simple or ld_ch.is_none();
+            let lptr = graph.packet_val_in(lpkt, 0usize).unwrap();
+            if snapshot_base(owners.as_slice(), offsets.as_slice(), lptr) is (si, _)? do {
+                continue while si == di;
+            }
+            var safe = false;
+            var back = pos;
+            while back > start and pos - back <= 16usize {
+                back -= 1usize;
+                let mid = FlowNodeId.new(graph.extra_word(back).unwrap()).unwrap();
+                if mid == load_nid {
+                    safe = true;
+                    break;
+                }
+                let mhot = graph.hot_row(mid).unwrap();
+                continue while mhot.flags.is_dead;
+                break while mhot.flags.is_volatile
+                    or mhot.flags.has_state_edge
+                    or mhot.op.is_structural()
+                    or not mhot.flags.no_trap;
+            }
+            if safe {
+                form2_store.set(load_nid.index(), id);
+            }
+        }
+    }
+
+    var lanes = Vec<SlotLane, .A = A, .allocator = alloc>.new();
+    var copies = Vec<ExtCopyEdge, .A = A, .allocator = alloc>.new();
+    for ni in 0usize..n {
+        let id = FlowNodeId.from_index(ni).unwrap();
+        let hot = graph.hot_row(id).unwrap();
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let pkt = graph.decode_packet(id).ok_or(FlowErr.MalformedPacket)!;
+        let node_in_catch = hot.region.index() < n_regs and in_catch[hot.region.index()].*;
+
+        if
+            not node_in_catch
+                and hot.op == .mem_store
+                and not hot.flags.is_volatile
+                and graph.env_of(id).unwrap().is_empty()
+                and pkt.val_in.len_usize() == 2usize
+                and pkt.val_out_tys.is_empty()
+        {
+            if private_access(graph, hot.op, pkt) is (dst_disp, size)? do {
+                if size > 8u32 and size <= 64u32 {
+                    let dst_v = graph.packet_val_in(pkt, 0usize).unwrap();
+                    let src_v = graph.packet_val_in(pkt, 1usize).unwrap();
+                    if snapshot_base(owners.as_slice(), offsets.as_slice(), dst_v) is (di, dbase)? do {
+                        let (simple, ch_opt) = single_state_chain_exact(graph, id);
+                        let doff = dbase.saturating_add(dst_disp);
+                        if simple and doff < objs[di].size.* and size <= objs[di].size.* - doff {
+                            if ch_opt is ch? do {
+                                -- Reject self-derived source; leave local slot-to-slot copies to `try_split_slot_copies`.
+                                let src_is_owned_slot =
+                                    snapshot_base(owners.as_slice(), offsets.as_slice(), src_v).is_some();
+                                if not src_is_owned_slot {
+                                    -- Kind A: `const_str` packet (16B `{ptr, len}` rodata literal -> zero loads).
+                                    if
+                                        size == 16u32
+                                            and pointer_bytes == 8u32
+                                            and src_v.is_node_out()
+                                    {
+                                        let snid = FlowNodeId.from_index(src_v.slot_index()).unwrap();
+                                        let shot = graph.hot_row(snid).unwrap();
+                                        if
+                                            not shot.flags.is_dead
+                                                and not shot.flags.is_volatile
+                                                and shot.op == .const_str
+                                                and shot.flags.is_packet
+                                        {
+                                            if graph.decode_packet(snid) is spkt? do {
+                                                if spkt.aux.len_usize() == 2usize {
+                                                    let sym_raw = graph.packet_aux(spkt, 0usize).unwrap();
+                                                    let byte_len = graph.packet_aux(spkt, 1usize).unwrap();
+                                                    copies
+                                                        .try_push(
+                                                            ExtCopyEdge {
+                                                                dst_obj: di,
+                                                                dst_off: doff,
+                                                                src_off: 0u32,
+                                                                size: size,
+                                                                ext_src: src_v,
+                                                                store_nid: id,
+                                                                opt_load_nid: null,
+                                                                store_chain: ch,
+                                                                load_chain: ch,
+                                                                kind: .const_str,
+                                                                sym_raw: sym_raw,
+                                                                byte_len: byte_len,
+                                                            },
+                                                        )!;
+                                                    objs[di].has_copy.* = true;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    -- Kind B: Form-2 single-use `mem_load(ext_ptr) -> mem_store(S, tmp)`.
+                                    if src_v.is_node_out() and form2_store[src_v.slot_index()].* == id {
+                                        let load_nid = FlowNodeId.from_index(src_v.slot_index()).unwrap();
+                                        let lpkt = graph.decode_packet(load_nid).unwrap();
+                                        let (ldisp, _)? = private_access(graph, .mem_load, lpkt) else {
+                                            objs[di].valid.* = false;
+                                            continue;
+                                        }
+                                        let (_, ld_ch_opt) = single_state_chain_exact(graph, load_nid);
+                                        if ld_ch_opt is ld_ch? do {
+                                            let lptr = graph.packet_val_in(lpkt, 0usize).unwrap();
+                                            copies
+                                                .try_push(
+                                                    ExtCopyEdge {
+                                                        dst_obj: di,
+                                                        dst_off: doff,
+                                                        src_off: ldisp,
+                                                        size: size,
+                                                        ext_src: lptr,
+                                                        store_nid: id,
+                                                        opt_load_nid: load_nid,
+                                                        store_chain: ch,
+                                                        load_chain: ld_ch,
+                                                        kind: .form2_load,
+                                                    },
+                                                )!;
+                                            objs[di].has_copy.* = true;
+                                            continue;
+                                        }
+                                    }
+                                    -- Kind C: Form-1 direct address-backed aggregate copy.
+                                    if is_external_addr_source(graph, src_v, size) {
+                                        copies
+                                            .try_push(
+                                                ExtCopyEdge {
+                                                    dst_obj: di,
+                                                    dst_off: doff,
+                                                    src_off: 0u32,
+                                                    size: size,
+                                                    ext_src: src_v,
+                                                    store_nid: id,
+                                                    opt_load_nid: null,
+                                                    store_chain: ch,
+                                                    load_chain: ch,
+                                                    kind: .form1_addr,
+                                                },
+                                            )!;
+                                        objs[di].has_copy.* = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        continue while form2_store[ni].*.is_some();
+
+        for k in 0usize..pkt.val_in.len_usize() {
+            let v = graph.packet_val_in(pkt, k).unwrap();
+            let (i, base)? = snapshot_base(owners.as_slice(), offsets.as_slice(), v) else { continue; }
+            let obj = objs[i].*;
+            continue while not obj.valid;
+            if
+                node_in_catch
+                    or k != 0usize
+                    or hot.flags.is_volatile
+                    or not graph.env_of(id).unwrap().is_empty()
+            {
+                objs[i].valid.* = false;
+                continue;
+            }
+            if is_sroa_projection_op(hot.op) and owners[ni].* == i and offsets[ni].* < obj.size {
+                continue;
+            }
+            let (disp, width)? = private_access(graph, hot.op, pkt) else {
+                objs[i].valid.* = false;
+                continue;
+            }
+            let store = hot.op == .mem_store;
+            let (simple, _) = single_state_chain_exact(graph, id);
+            let off = base.saturating_add(disp);
+            if
+                not simple
+                    or pkt.val_in.len_usize() != store.select(2usize, 1usize)
+                    or pkt.val_out_tys.len_usize() != store.select(0usize, 1usize)
+                    or off >= obj.size
+                    or width > obj.size - off
+                    or (width != 1u32 and width != 2u32 and width != 4u32 and width != 8u32)
+            {
+                objs[i].valid.* = false;
+                continue;
+            }
+            var ty_opt: ?TypeId = hot.result_ty;
+            if store {
+                let value = graph.packet_val_in(pkt, 1usize).unwrap();
+                if value.is_node_out() {
+                    let vty =
+                        graph.result_ty_of(FlowNodeId.from_index(value.slot_index()).unwrap()).unwrap();
+                    if not lane_width_matches_ty(vty, width, pointer_bytes) {
+                        objs[i].valid.* = false;
+                        continue;
+                    }
+                    ty_opt = vty;
+                } else {
+                    let st_term = hot.result_ty.term();
+                    if st_term != TermId.ty_unit and st_term != TermId.ty_void {
+                        if not lane_width_matches_ty(hot.result_ty, width, pointer_bytes) {
+                            objs[i].valid.* = false;
+                            continue;
+                        }
+                        ty_opt = hot.result_ty;
+                    } else {
+                        ty_opt = null;
+                    }
+                }
+            } else {
+                if not lane_width_matches_ty(hot.result_ty, width, pointer_bytes) {
+                    objs[i].valid.* = false;
+                    continue;
+                }
+            }
+            let _ = add_slot_lane(objs.ref, lanes.ref, i, off, width, ty_opt)!;
+        }
+    }
+
+    return 0u32 while copies.is_empty();
+
+    -- Validate every external copy edge; any invalid edge disqualifies its target slot so
+    -- we never leave partially split wide stores behind on the same slot.
+    for ci in 0usize..copies.len() {
+        let c = copies[ci].*;
+        continue while not c.valid;
+        if not objs[c.dst_obj].valid.* {
+            copies[ci].valid.* = false;
+            continue;
+        }
+        var count: usize = 0usize;
+        var covered: u64 = 0u64;
+        var ok = true;
+        var cur = objs[c.dst_obj].first_lane.*;
+        while cur is lane_id? do {
+            let lane = lanes[lane_id.index()].*;
+            cur = lane.next;
+            let end = lane.offset + lane.width;
+            continue while end <= c.dst_off or lane.offset >= c.dst_off + c.size;
+            if lane.offset < c.dst_off or end > c.dst_off + c.size or lane.ty.is_none() {
+                ok = false;
+                break;
+            }
+            let rel = lane.offset - c.dst_off;
+            if c.kind == .const_str {
+                if lane.width != 8u32 or (rel != 0u32 and rel != 8u32) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                let mask = (1u64.wrapping_shl(lane.width) - 1u64).wrapping_shl(rel);
+                covered = builtin.math.bit_or(covered, mask);
+            }
+            count += 1usize;
+        }
+        if ok and count > 0usize {
+            if c.kind != .const_str {
+                let all_mask = u64.MAX.wrapping_shr(64u32 - c.size);
+                let last_bit = 1u64.wrapping_shl(c.size - 1u32);
+                let full_or_padded =
+                    covered == all_mask
+                        or (builtin.math.bit_and(covered, 1u64) != 0u64
+                            and builtin.math.bit_and(covered, last_bit) != 0u64);
+                if not full_or_padded {
+                    ok = false;
+                }
+                -- Top-level fully-covered root `region_arg` snapshots are already owned by
+                -- `try_split_snapshots` (which enforces its own copy-time/no-conflicting-write
+                -- contract); only handle non-root, non-arg, Form-2, `const_str`, or padded copies here.
+                if ok and c.kind == .form1_addr and c.ext_src.is_region_arg() and covered == all_mask {
+                    if graph.root_region.* is root_rid? do {
+                        let st_reg = graph.hot_row(c.store_nid).unwrap().region;
+                        let sl_reg = graph.hot_row(objs[c.dst_obj].slot.*).unwrap().region;
+                        if st_reg == root_rid and sl_reg == root_rid {
+                            ok = false;
+                        }
+                    }
+                }
+            }
+        } else {
+            ok = false;
+        }
+        if not ok {
+            copies[ci].valid.* = false;
+            objs[c.dst_obj].valid.* = false;
+        }
+    }
+
+    var any_valid = false;
+    for ci in 0usize..copies.len() {
+        if copies[ci].valid.* and not objs[copies[ci].dst_obj.*].valid.* {
+            copies[ci].valid.* = false;
+        }
+        if copies[ci].valid.* {
+            any_valid = true;
+        }
+    }
+    return 0u32 while not any_valid;
+
+    var copy_by_store = Vec<?ExtCopyId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        copy_by_store.try_push(null)!;
+    }
+    for ci in 0usize..copies.len() {
+        continue while not copies[ci].valid.*;
+        let cid? = ExtCopyId.from_index(ci) else { return error AllocErr.OutOfMemory; }
+        copy_by_store.set(copies[ci].store_nid.*.index(), cid);
+    }
+
+    var split_count: u32 = 0u32;
+    var nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+    for ri in 0usize..n_regs {
+        let rid = FlowRegionId.from_index(ri).unwrap();
+        var row = graph.region_row(rid).unwrap();
+        nodes.clear();
+        var r_changed = false;
+        for pos in row.nodes.start_usize()..row.nodes.end_usize() {
+            let raw = graph.extra_word(pos).unwrap();
+            let id = FlowNodeId.new(raw).unwrap();
+            let cid? = copy_by_store[id.index()].* else {
+                nodes.try_push(raw)!;
+                continue;
+            }
+            let c = copies[cid.index()].*;
+            if not c.valid {
+                nodes.try_push(raw)!;
+                continue;
+            }
+            r_changed = true;
+            var shot = graph.hot_row(id).unwrap();
+            let scold = graph.cold_row(id).unwrap();
+            let senv = graph.env_of(id).unwrap();
+            let dst_ptr = FlowValId.out_at(objs[c.dst_obj].slot.*.raw_u32()).unwrap();
+            let st = [c.store_chain];
+            let form1_chains = [StateChainId.root_io, c.store_chain];
+            let form2_chains = [c.load_chain];
+            let read_states = if c.kind == .form2_load {
+                form2_chains.as_slice()
+            } else if c.store_chain == StateChainId.root_io {
+                st.as_slice()
+            } else {
+                form1_chains.as_slice()
+            }
+
+            var loaded_vals = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+            var loaded_offs = Vec<u32, .A = A, .allocator = alloc>.new();
+            var loaded_widths = Vec<u32, .A = A, .allocator = alloc>.new();
+            var cur = objs[c.dst_obj].first_lane.*;
+            while cur is lane_id? do {
+                let lane = lanes[lane_id.index()].*;
+                cur = lane.next;
+                continue while lane.offset < c.dst_off or lane.offset + lane.width > c.dst_off + c.size;
+                let lty = lane.ty.unwrap();
+                let rel = lane.offset - c.dst_off;
+                if c.kind == .const_str {
+                    var vhot = shot;
+                    vhot.op = if rel == 0u32 { FlowOpKind.const_addr } else { FlowOpKind.const_int }
+                    vhot.flags = FlowNodeFlags.PURE_INLINE;
+                    vhot.result_ty = lty;
+                    vhot.data = if rel == 0u32 { c.sym_raw.as(u64) } else { c.byte_len.as(u64) }
+                    let vnid = graph.try_append_node(vhot, scold, senv)!;
+                    nodes.try_push(vnid.raw_u32())!;
+                    loaded_vals.try_push(FlowValId.out_at(vnid.raw_u32()).unwrap())!;
+                } else {
+                    let src_lane_off = c.src_off + rel;
+                    var lhot = shot;
+                    lhot.op = .mem_load;
+                    lhot.result_ty = lty;
+                    lhot.flags = FlowNodeFlags.STATEFUL_PACKET;
+                    lhot.data =
+                        graph
+                            .try_encode_packet(
+                                [c.ext_src].as_slice(),
+                                read_states,
+                                [lty].as_slice(),
+                                read_states,
+                                [src_lane_off, lane.width].as_slice(),
+                            )!;
+                    let lnid = graph.try_append_node(lhot, scold, senv)!;
+                    nodes.try_push(lnid.raw_u32())!;
+                    loaded_vals.try_push(FlowValId.out_at(lnid.raw_u32()).unwrap())!;
+                }
+                loaded_offs.try_push(lane.offset)!;
+                loaded_widths.try_push(lane.width)!;
+            }
+
+            for li in 0usize..loaded_vals.len() {
+                var whot = shot;
+                whot.op = .mem_store;
+                whot.flags = FlowNodeFlags.STATEFUL_PACKET;
+                whot.data =
+                    graph
+                        .try_encode_packet(
+                            [dst_ptr, loaded_vals[li].*].as_slice(),
+                            st.as_slice(),
+                            Slice<TypeId>.empty(),
+                            st.as_slice(),
+                            [loaded_offs[li].*, loaded_widths[li].*].as_slice(),
+                        )!;
+                let wnid = graph.try_append_node(whot, scold, senv)!;
+                nodes.try_push(wnid.raw_u32())!;
+            }
+
+            shot.flags.is_dead = true;
+            graph.try_update_hot_row(id, shot)!;
+            if c.opt_load_nid is old_ld? do {
+                var ldead = graph.hot_row(old_ld).unwrap();
+                ldead.flags.is_dead = true;
+                graph.try_update_hot_row(old_ld, ldead)!;
+            }
+            split_count += 1u32;
+        }
+        if r_changed {
+            var compacted = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(nodes.len())!;
+            for k in 0usize..nodes.len() {
+                let raw = nodes[k].*;
+                let nid = FlowNodeId.new(raw).unwrap();
+                continue while graph.hot_row(nid).unwrap().flags.is_dead;
+                compacted.try_push(raw)!;
+            }
+            row.nodes = graph.try_push_extra_words(compacted.as_slice())!;
+            graph.try_update_region_row(rid, row)!;
+        }
+    }
+    split_count
+}
+
 test mem2reg_copies_compact_niche_handles {
     std.panic.assert_eq(Type.size_of(TransferId), 4usize);
     std.panic.assert_eq(Type.size_of(?TransferId), 4usize);
