@@ -122,6 +122,7 @@ fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
         -- quote handles remain strictly rejected.
         if tag matches .nominal or .nominal_nullary {
             let decl? = luna_resolution.nominal_head(fc, core) else { return false; }
+            return false while alias_domain.nominal_implements_view_protocol(fc, decl);
             let meta = fc.metadata(decl)! {
                 _ => return false,
             }

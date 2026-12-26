@@ -102,6 +102,7 @@ impl:scopes Binder {
             or self.owner.body.* != id;
         return error ElabErr.UnknownName while fc.strings.get(key) != "BitVec";
         return error ElabErr.InvalidCall while args.len() != 1usize;
+        let _ = fc.decls.set_builtin_callable(self.decl.*, key);
         let width = args[0usize].*;
         let tag = fc.pool.tag_of(width);
         if tag == RawTermTag.val_int {

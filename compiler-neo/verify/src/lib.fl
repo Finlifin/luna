@@ -20,6 +20,7 @@ use arith_domain;
 use volatile_attrs;
 pub use conformance.requirement;
 pub use contracts.{
+    append_effect_decision,
     append_view_decision,
     boundary,
     checked_contract_data,

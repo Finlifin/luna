@@ -298,6 +298,8 @@ fn scan_nominal_attr_query(fc: *Fcu, decl: DeclId) -> ?Vec<DeclId> {
                         if
                             selector == luna_comptime.SEL_STRUCT_IS_BIT_PACKED
                                 or selector == luna_comptime.SEL_STRUCT_IS_BYTE_PACKED
+                                or selector == luna_comptime.SEL_ENUM_ENCODING
+                                or selector == luna_comptime.SEL_UNION_IS_C_ABI
                                 or selector == RawOp.TYPE_ATTRIBUTES.as(u8)
                         {
                             safe_use = true;
@@ -539,7 +541,9 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         fc, self.input.*, t.core, sel == RawOp.ENUM_VARIANT_ATTRIBUTES,
                     ),
                 sel == luna_comptime.SEL_STRUCT_IS_BIT_PACKED
-                    or sel == luna_comptime.SEL_STRUCT_IS_BYTE_PACKED => tag == .nominal,
+                    or sel == luna_comptime.SEL_STRUCT_IS_BYTE_PACKED
+                    or sel == luna_comptime.SEL_ENUM_ENCODING
+                    or sel == luna_comptime.SEL_UNION_IS_C_ABI => tag == .nominal,
                 sel == RawOp.TYPE_ATTRIBUTES.as(u8) =>
                     tag == .nominal and fixed_nominal_attrs(fc, self.input.*, t.core),
                 else => false,

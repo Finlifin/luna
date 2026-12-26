@@ -139,6 +139,9 @@ where
     return false while tag != RawTermTag.nominal
         and tag != RawTermTag.nominal_nullary
         and tag != RawTermTag.normal_form_type;
+    if luna_resolution.nominal_head(fc, ty.core) is decl? do {
+        return true while alias_domain.nominal_implements_view_protocol(fc, decl);
+    }
     let fields = luna_resolution.resource_fields(fc, ty, .all_layouts = true, .require_resolved = true)! {
         .MissingLayout => {
             return true while tag != RawTermTag.normal_form_type;
@@ -655,50 +658,6 @@ fn invalidate_block_locals(body: *BodyIr, graph: *DependencyGraph, id: ExprId) -
             }
         }
     }
-}
-
--- Non-owning nominal view descriptors (e.g. `Slice<T>`, `SliceMut<T>`,
--- `VecDequeSlice<T>`) store raw `usize` addresses rather than typed pointers,
--- so `carries_view` alone returns `false`. Detect them via their non-`Drop`,
--- non-`quote` `MemoryView` spec so parameter provenance and `requires separated`
--- track them cleanly without widening owned containers or scalars.
-fn is_non_owning_view_descriptor(
-    fc: *Fcu,
-    ty: luna_pool.TypeRef,
-    drop_trait: ?DeclId,
-    clone_trait: ?DeclId,
-    depth: u32,
-) -> bool {
-    return false while depth >= 8u32;
-    let pool = fc.pool;
-    let tag = pool.tag_of(ty.core);
-    if tag matches .optional or .lift_op {
-        if TermId.from_raw(pool.data_of(ty.core)) is inner? do {
-            return is_non_owning_view_descriptor(
-                fc,
-                luna_pool.TypeRef.with_env(inner, ty.env),
-                drop_trait,
-                clone_trait,
-                depth + 1u32,
-            );
-        }
-        return false;
-    }
-    return false while not (tag matches .nominal or .nominal_nullary or .normal_form_type);
-    let has_quote = if luna_resolution.nominal_head(fc, ty.core) is decl? do {
-        if fc.metadata(decl) is meta! do { meta.has_quote_params } else { false }
-    } else {
-        true
-    }
-    return false while has_quote;
-    let has_drop = if drop_trait is dt? do {
-        alias_domain.nominal_has_drop_impl(fc, dt, ty.core)
-    } else {
-        false
-    }
-    return false while has_drop;
-    let empty = Slice<TermId>.empty();
-    alias_domain.nominal_has_memory_view_spec(fc, ty.core, empty, 0u32, .ignore_trait = clone_trait)
 }
 
 fn eval_const_bool_arg(pool: *SemanticPool, body: *BodyIr, id: ExprId, depth: u32) -> ?bool {
@@ -2193,7 +2152,8 @@ impl Analysis {
             behavior.purity = behavior.purity.max(4u8);
         }
         flags.has_dynamic_call = flags.has_dynamic_call or site.dynamic or site.callee.is_none();
-        flags.conservative_fallback = flags.conservative_fallback or d.default_bound;
+        flags.conservative_fallback =
+            flags.conservative_fallback or (d.default_bound and not d.behavior.flags.is_spec);
         behavior.flags = flags;
         if not has_delegated_te {
             self.output.non_delegated_no_sync.* = self.output.non_delegated_no_sync.* and flags.no_sync;
@@ -2826,17 +2786,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
             return error VerifyErr.CfgMalformed while slot.index() >= ctx.body.*.locals_slice().len();
 
             let local = ctx.body.*.locals_slice()[slot.index()].*;
-            if
-                not local.is_comptime
-                    and (carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*)
-                        or is_non_owning_view_descriptor(
-                            ctx.fc.*,
-                            local.ty,
-                            ctx.output.resources.drop_trait.*,
-                            ctx.output.resources.clone_trait.*,
-                            0u32,
-                        ))
-            {
+            if not local.is_comptime and carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*) {
                 start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) }, .structural = true);
             }
         }
@@ -2848,17 +2798,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
             ctx.output.resources.capture_origins.push(origin);
 
             let local = ctx.body.*.locals_slice()[slot.index()].*;
-            if
-                not local.is_comptime
-                    and (carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*)
-                        or is_non_owning_view_descriptor(
-                            ctx.fc.*,
-                            local.ty,
-                            ctx.output.resources.drop_trait.*,
-                            ctx.output.resources.clone_trait.*,
-                            0u32,
-                        ))
-            {
+            if not local.is_comptime and carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*) {
                 start
                     .depend(
                         .local(slot),
@@ -2878,14 +2818,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
         -- runtime carriers are distinct environment slots and retain roots.
         continue while slot.is_comptime;
         continue while not slot.is_param and not slot.is_env_param;
-        continue while not carries_view(ctx.fc.*, slot.ty, 0u32, .ptc = ctx.ptc.*)
-            and not is_non_owning_view_descriptor(
-                ctx.fc.*,
-                slot.ty,
-                ctx.output.resources.drop_trait.*,
-                ctx.output.resources.clone_trait.*,
-                0u32,
-            );
+        continue while not carries_view(ctx.fc.*, slot.ty, 0u32, .ptc = ctx.ptc.*);
 
         let l = LocalIdx.new(i.as(u32)).unwrap();
         start.depend(.local(l), Place.local(ctx.body.*, l)!, .structural = true);

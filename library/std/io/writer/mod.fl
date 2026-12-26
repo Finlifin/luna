@@ -216,13 +216,8 @@ where
     {
         let len = buf.len();
         return 0usize while len == 0usize;
-        self.try_reserve(len)!;
-        let old_len = self.len();
-        let new_len? = builtin.mem.checked_add_usize(old_len, len) else { return error AllocErr.InvalidLayout; }
-        let dst? = builtin.mem.checked_add_usize(self.as_addr(), old_len) else { return error AllocErr.InvalidLayout; }
         unsafe {
-            builtin.mem.copy_bytes_nonoverlapping(dst, buf.as_addr(), len);
-            self.set_len(new_len);
+            self.extend_from_raw(buf.as_addr(), len)!;
         }
         len
     }

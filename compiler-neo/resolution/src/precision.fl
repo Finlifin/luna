@@ -36,7 +36,8 @@ impl Shape {
         }
 
         let refine = tag == RawTermTag.refinement and pool.extra_slice(id).len() == 2u32;
-        let next = level + refine.select(0u32, 1u32);
+        let step = if tag == RawTermTag.primitive_bitvec { 2u32 } else { refine.select(0u32, 1u32) }
+        let next = level + step;
         self.concrete.* = self.concrete.*.max(next);
 
         if data_is_term(tag) {

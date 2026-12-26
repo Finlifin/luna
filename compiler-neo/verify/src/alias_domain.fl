@@ -3095,6 +3095,43 @@ fn impl_entry_has_memory_view_spec(
     false
 }
 
+-- Mirror Stage-0 `nominal_implements_memory_view_protocol`: a nominal that
+-- implements a canonical memory-view protocol trait (`AsCell`, `MemoryView`,
+-- `AsRange`) carries a borrowed memory view even when its backing fields are
+-- raw `usize` addresses (e.g. `Slice<T>`, `NonNull<T>`, `CStr`, `BorrowedFd`).
+fn nominal_implements_view_protocol(fc: *luna_fcu.Fcu, decl: DeclId) -> bool {
+    let meta = fc.metadata(decl)! {
+        _ => return false,
+    }
+    -- Owning allocator-parameterized containers (e.g. `CompactStr`) own their
+    -- storage rather than borrowing an external view; non-owning view wrappers
+    -- that hold pointer fields (e.g. `OccupiedEntry`) are already covered by
+    -- field recursion in `carries_view`.
+    return false while meta.has_quote_params;
+    let total_lanes = 1usize + fc.mounted_image_count();
+    for k in 0usize..total_lanes {
+        let lane = luna_fcu.impl_source_lane(k);
+        var rows = SubjectRows.new(fc, lane, decl)! {
+            _ => continue,
+        }
+        while rows.next(fc) is i? do {
+            let entry = fc.impl_entry(lane, i)! {
+                _ => continue,
+            }
+            continue while entry.inherent or entry.negative;
+            continue while luna_resolution.nominal_head(fc, entry.subject) != decl;
+            let tmeta = fc.metadata(entry.trait_decl)! {
+                _ => continue,
+            }
+            let tname = fc.strings.get(tmeta.name);
+            if tname == "AsCell" or tname == "MemoryView" or tname == "AsRange" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 -- True iff `raw_ty` (or any by-value subobject) declares a `spec fn -> MemoryView`
 -- protocol/inherent view or carries quote runtime parameters (fail-closed on
 -- depth overflow, open types, closures, or missing metadata).
@@ -3123,6 +3160,7 @@ fn nominal_has_memory_view_spec(
         let meta = fc.metadata(decl)! {
             _ => return true,
         }
+        return false while meta.kind == .vector;
         return true while meta.has_quote_params;
         let total_lanes = 1usize + fc.mounted_image_count();
         for k in 0usize..total_lanes {

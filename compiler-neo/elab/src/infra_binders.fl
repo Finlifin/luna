@@ -538,6 +538,7 @@ impl:binders Binder {
             var formal_owner = entry.node;
 
             if entry.item_tag == .const_def {
+                infra_eval.ensure_builtin_kind(fc, input, decl)!;
                 let ty = binder.expression(entry.node, 0usize).ok_or(ElabErr.InvalidCall)!;
                 let .expr(e) = scope.hir.element(ty).unwrap() else { return error ElabErr.InvalidCall; }
                 return error ElabErr.InvalidCall while scope.hir.expr_tag(e) != .ty_nf_fn;

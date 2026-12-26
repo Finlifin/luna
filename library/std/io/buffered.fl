@@ -300,6 +300,7 @@ where
     {
         let len = buf.len();
         return 0usize while len == 0usize;
+        let dst_addr = buf.as_addr();
         let pos = self.pos.*;
         let filled = self.buf.len();
         if pos < filled {
@@ -307,14 +308,16 @@ where
             let to_copy = if avail < len { avail } else { len }
             let src = builtin.math.wrapping_add(self.buf.as_addr(), pos);
             unsafe {
-                builtin.mem.copy_bytes_nonoverlapping(buf.as_addr(), src, to_copy);
+                builtin.mem.copy_bytes(dst_addr, src, to_copy);
             }
             self.pos.* = pos + to_copy;
             return to_copy;
         }
         if len >= self.cap.* {
             self.pos.* = 0usize;
-            self.buf.clear();
+            unsafe {
+                self.buf.set_len(0usize);
+            }
             return self.inner.as(Reader).read_slice(buf);
         }
         let avail = self.refill()!;
@@ -327,7 +330,7 @@ where
         let to_copy = if bounded < len { bounded } else { len }
         let src = builtin.math.wrapping_add(self.buf.as_addr(), pos_after);
         unsafe {
-            builtin.mem.copy_bytes_nonoverlapping(buf.as_addr(), src, to_copy);
+            builtin.mem.copy_bytes(dst_addr, src, to_copy);
         }
         self.pos.* = pos_after + to_copy;
         to_copy
@@ -446,7 +449,7 @@ where
     }
 
     pub spec fn flush_effect(*self) -> MemoryEffect {
-        modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system()
+        modify(self) and read(.heap, .external) and write(.external) and kill(.external) and system()
     }
 
     pub fn flush_buf(*self) -> !W.Err void
@@ -457,7 +460,9 @@ where
         return while len == 0usize;
         let data = self.buf.as_slice();
         self.inner.as(Write).write_all_slice(data)!;
-        self.buf.clear();
+        unsafe {
+            self.buf.set_len(0usize);
+        }
     }
 
     pub fn flush(*self) -> !W.Err void

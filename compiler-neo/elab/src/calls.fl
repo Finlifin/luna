@@ -621,7 +621,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let (level, index, _) = pool.bound_parts(term);
             if (level == impl_level or (n == 1usize and level <= 1u32)) and index.as(usize) < impl_args.len() {
                 let rep = impl_args[index.as(usize)].*;
-                return null while rep.has_runtime_env();
+                return null while rep.has_runtime_env() or pool.sort(rep.core) != pool.sort(term);
                 return rep.core;
             }
         }
@@ -730,11 +730,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 impl_args.push(ty(all_terms[i].*));
             }
         }
-        if
-            self.forwarding_expr_term(body, cur, impl_args.as_slice(), impl_level, n, terms) is direct? do
-        {
-            return direct while pool.sort(direct) == .ty;
-            return null;
+        if n > 0usize {
+            if
+                self.forwarding_expr_term(body, cur, impl_args.as_slice(), impl_level, n, terms) is direct? do
+            {
+                return direct while pool.sort(direct) == .ty;
+                return null;
+            }
         }
         let view = BodyExprView<.body = body> { id: cur }
         let (callee, arguments, is_general) = view match {
@@ -826,6 +828,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 if impl_args.is_empty() {
                     return resolved;
                 }
+                if pool.tag_of(resolved) matches .bound or .bound_large {
+                    let (_, idx, _) = pool.bound_parts(resolved);
+                    if idx.as(usize) < impl_args.len() {
+                        return null while pool.sort(impl_args[idx.as(usize)].core.*) != pool.sort(resolved);
+                    }
+                }
                 let subst = pool.subst_term(resolved, impl_args, .local = self.pt.*.pool_local);
                 return null while subst.has_runtime_env();
                 return subst.core;
@@ -888,19 +896,21 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var b = sigs.Binder.open(fc, file, d, .local = self.pt.*.pool_local)! {
             _ => return null,
         }
-        if
-            self
-                .forwarding_hir_term(
-                    file,
-                    b.ref,
-                    param_names.as_slice(),
-                    cur,
-                    impl_args.as_slice(),
-                    terms,
-                ) is direct? do
-        {
-            return direct while pool.sort(direct) == .ty;
-            return null;
+        if n > 0usize {
+            if
+                self
+                    .forwarding_hir_term(
+                        file,
+                        b.ref,
+                        param_names.as_slice(),
+                        cur,
+                        impl_args.as_slice(),
+                        terms,
+                    ) is direct? do
+            {
+                return direct while pool.sort(direct) == .ty;
+                return null;
+            }
         }
         let row? = h.node(cur) else { return null; }
         let .expr(e) = row.element else { return null; }

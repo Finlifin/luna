@@ -82,7 +82,23 @@ fn struct_fields_return_allowed(
             }
         }
     }
-    return false while not alias_domain.resolve_place_storage(unit, ir, lookup, st.ref);
+    var resolved = alias_domain.resolve_place_storage(unit, ir, lookup, st.ref);
+    if
+        not resolved
+            and lookup.depth >= 2u32
+            and lookup.indirect == 1u32
+            and lookup.field_from_end(0u32) == 0u32
+            and (lookup.root matches .param or .env_param)
+    {
+        if alias_domain.place_root_type_ref(ir, lookup) is param_ty? do {
+            let pcore = alias_domain.peel_type(unit.pool, param_ty.core);
+            if unit.pool.tag_of(pcore) == luna_pool.RawTermTag.pointer {
+                let prefix = lookup.prefix(lookup.depth - 1u32, id)!;
+                resolved = alias_domain.resolve_place_storage(unit, ir, prefix, st.ref);
+            }
+        }
+    }
+    return false while not resolved;
     let .direct_slot { ty, owner_ty: _ } = st.region else { return false; }
     let pool = unit.pool;
     let rt = alias_domain.resolve_in_env(pool, ty, st.env.as_slice());

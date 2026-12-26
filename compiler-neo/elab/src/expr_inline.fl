@@ -160,6 +160,51 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.emit(n, RawOp.inline_control, body.raw_u32().as(u64), self.value_type(body))
     }
 
+    fn nominal_attr_scalar(*self, id: ExprId) -> bool {
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: id }
+        view match {
+            .residual(inner) => self.nominal_attr_scalar(inner),
+            .constant(.unsigned(_) or .signed(_) or .boolean(_) or .symbol(_)) => true,
+            .constant(.comptime_value(v)) if not v.has_runtime_env() =>
+                luna_pool.all_closed(fc.pool, [v.core].as_slice()),
+            .reflection(.query { op: .reflect_unary, selector, operand })
+                if selector == luna_comptime.SEL_STRUCT_IS_BIT_PACKED
+                    or selector == luna_comptime.SEL_STRUCT_IS_BYTE_PACKED
+                    or selector == luna_comptime.SEL_ENUM_ENCODING
+                    or selector == luna_comptime.SEL_UNION_IS_C_ABI => {
+                let arg = luna_body_ir.BodyExprView<.body = body> { id: operand }
+                let .constant(.type_value(t)) = arg else { return false; }
+                fc.pool.tag_of(t.core) == .nominal
+            },
+            .call(.simple { callee, arguments }) if arguments.len() == 1u32 => {
+                let target = luna_body_ir.BodyExprView<.body = body> { id: callee }
+                let .constant(.function(d)) = target else { return false; }
+                let arg_id? = ExprId.new(body.extra_slice()[arguments.start_usize()].*) else {
+                    return false;
+                }
+                let arg = luna_body_ir.BodyExprView<.body = body> { id: arg_id }
+                let .constant(.type_value(t)) = arg else { return false; }
+                fc.pool.tag_of(t.core) == .nominal
+                    and expr_stage.body_nominal_attr_query(fc, d, 0u32)
+                    and expr_stage.fixed_nominal_attrs(fc, self.input.*, t.core)
+            },
+            .call(.general { callee, arguments, ... }) if arguments.len() == 2u32 => {
+                let target = luna_body_ir.BodyExprView<.body = body> { id: callee }
+                let .constant(.function(d)) = target else { return false; }
+                let arg_id? = ExprId.new(body.extra_slice()[arguments.start_usize() + 1usize].*) else {
+                    return false;
+                }
+                let arg = luna_body_ir.BodyExprView<.body = body> { id: arg_id }
+                let .constant(.type_value(t)) = arg else { return false; }
+                fc.pool.tag_of(t.core) == .nominal
+                    and expr_stage.body_nominal_attr_query(fc, d, 0u32)
+                    and expr_stage.fixed_nominal_attrs(fc, self.input.*, t.core)
+            },
+            _ => false,
+        }
+    }
+
     fn known_instance_bool(*self, id: ExprId, depth: u32, allow_rigid_env: bool) -> ?bool {
         return null while depth >= 32u32;
         let body = self.unit.*.body.body;
@@ -191,6 +236,18 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 return true while rhs == true;
                 return false while lhs == false and rhs == false;
                 return null;
+            },
+            .arithmetic(.binary { op: .int_eq or .int_ne, left, right }) => {
+                let lhs_ok = self.nominal_attr_scalar(left);
+                let rhs_ok = self.nominal_attr_scalar(right);
+                if lhs_ok and rhs_ok {
+                    let folded = self.fold_term(id)! {
+                        _ => return null,
+                    }
+                    if folded == TermId.val_true or folded == TermId.val_false {
+                        return folded == TermId.val_true;
+                    }
+                }
             },
             .type_op(.binary { op: .type_equal, left, right }) => {
                 let lhs = luna_body_ir.BodyExprView<.body = body> { id: left }
@@ -980,9 +1037,15 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
 
         -- The generic proof covers both branches with their respective
-        -- refinements. A concrete substitution (specialization or an unrolled
-        -- `inline for` iteration) may contradict one of them.
-        if not self.unit.*.normalized_instance.* and self.indices.is_empty() {
+        -- refinements. A concrete substitution (specialization, derivation
+        -- instantiation, or an unrolled `inline for` iteration) may
+        -- contradict one of them.
+        let derived_instance = if self.input.*.owner(self.source_owner()) is own? do {
+            own.template_module.is_some()
+        } else {
+            false
+        }
+        if not self.unit.*.normalized_instance.* and not derived_instance and self.indices.is_empty() {
             let _ = self.observe_type(id, want)!;
         }
         let control = self.node(id);

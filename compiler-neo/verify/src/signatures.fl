@@ -138,6 +138,79 @@ fn concrete_projection(pool: *SemanticPool, call: TermId) -> !VerifyErr ?Tuple<P
     (result, impl_decl, member)
 }
 
+fn has_identity_returned(fc: *Fcu, decl: DeclId) -> !VerifyErr bool {
+    let contract = fc.contract_words(decl)! {
+        _ => return false,
+    }
+    let words? = contract else { return false; }
+    let width = places.Fact.WIDTH;
+    return false while words.is_empty() or words.len() % width != 0usize;
+    var found = false;
+    for j in 0usize..words.len() / width {
+        let f = places.Fact.decode(words.as_slice(), j * width).ok_or(VerifyErr.CfgMalformed)!;
+        continue while f.action != .returned;
+        return false while f.place.root != .param
+            or f.place.ordinal != 0u32
+            or f.place.depth != 0u32
+            or f.place.indirect != 0u32
+            or f.place.projection.is_some();
+        found = true;
+    }
+    found
+}
+
+fn find_concrete_view_member(fc: *Fcu, member: DeclId, subject: TermId) -> !VerifyErr ?DeclId {
+    if oracle.is_spec_decl(fc, member) {
+        return member while has_identity_returned(fc, member)!;
+    }
+    let decl? = luna_resolution.nominal_head(fc, subject) else { return null; }
+    let mmeta = fc.metadata(member)! {
+        _ => return null,
+    }
+    let total_lanes = 1usize + fc.mounted_image_count();
+    for k in 0usize..total_lanes {
+        let lane = luna_fcu.impl_source_lane(k);
+        var rows = alias_domain.SubjectRows.new(fc, lane, decl)! {
+            _ => continue,
+        }
+        while rows.next(fc) is i? do {
+            let entry = fc.impl_entry(lane, i)! {
+                _ => continue,
+            }
+            continue while entry.inherent or entry.negative;
+            continue while luna_resolution.nominal_head(fc, entry.subject) != decl;
+            let tmeta = fc.metadata(entry.trait_decl)! {
+                _ => continue,
+            }
+            var owns_member = false;
+            for j in 0usize..tmeta.associated.len_usize() {
+                let cand = fc.associated(entry.trait_decl, j)! {
+                    _ => break,
+                }
+                if cand == member {
+                    owns_member = true;
+                    break;
+                }
+            }
+            continue while not owns_member;
+            let imeta = fc.metadata(entry.impl_decl)! {
+                _ => continue,
+            }
+            for j in 0usize..imeta.associated.len_usize() {
+                let cand = fc.associated(entry.impl_decl, j)! {
+                    _ => break,
+                }
+                let cmeta = fc.metadata(cand)! {
+                    _ => continue,
+                }
+                return cand while cmeta.name == mmeta.name;
+            }
+            return member;
+        }
+    }
+    null
+}
+
 fn impl_spec_member(fc: *Fcu, impl_decl: DeclId, member: DeclId) -> !VerifyErr ?DeclId {
     let target = fc.metadata(member)! {
         _ => return null,
@@ -236,6 +309,44 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
         }
         if item.forbid_open and pool.tag_of(call) == RawTermTag.comptime_call {
             return null while (projection(pool, call)!).is_some();
+        }
+        if
+            pool.tag_of(call) == RawTermTag.comptime_call
+                and pool.extra_word(call, 1usize) == TermId.ty_memory_view.raw_u32()
+                and pool.extra_word(call, 2usize) == 1u32
+                and pool.extra_word(call, 3usize) == 1u32
+        {
+            let subj = term(pool, call, 4usize)!;
+            if pool.tag_of(subj) matches .nominal or .nominal_nullary or .normal_form_type {
+                let raw_m = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+                let view_m = DeclId.new(raw_m).ok_or(VerifyErr.CfgMalformed)!;
+                if (find_concrete_view_member(fc, view_m, subj)!) is concrete? do {
+                    let arg_path = term(pool, call, 5usize)!;
+                    if (return_root(pool, arg_path)!) is rel? do {
+                        if rel.root == .param and rel.ordinal == 0u32 {
+                            let base = rel.rebase(item.receiver, site)!;
+                            let next_opt = fc.forwarded_views(concrete)! {
+                                _ => return error VerifyErr.CfgMalformed,
+                            }
+                            if next_opt is next? do {
+                                return error VerifyErr.MemoryBudgetExceeded(site)
+                                    while pending.len() + next.len() > fuel;
+                                for j in 0usize..next.len() {
+                                    let sub = next.get(j).unwrap();
+                                    if pool.tag_of(sub) == RawTermTag.comptime_call {
+                                        return null while (projection(pool, sub)!).is_some();
+                                    }
+                                    pending.push(ViewOperand { term_id: sub, receiver: base, forbid_open: true });
+                                }
+                                continue;
+                            }
+                            if (append_concrete_returned(fc, concrete, base, site, result.ref)!) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
         }
         let projected = if pool.tag_of(call) == RawTermTag.comptime_call {
             projection(pool, call, .selected = true)!
@@ -573,6 +684,23 @@ impl Signature {
                         resolved_concrete = true;
                     }
                 }
+                if not resolved_concrete and types == 1usize and count == 1usize {
+                    let subj = term(pool, call, 4usize)!;
+                    if pool.tag_of(subj) matches .nominal or .nominal_nullary or .normal_form_type {
+                        if (find_concrete_view_member(fc, view_decl, subj)!) is concrete? do {
+                            let has_fwd = (fc.forwarded_views(concrete)! {
+                                _ => null,
+                            }).is_some();
+                            let has_words = (fc.contract_words(concrete)! {
+                                _ => null,
+                            }).is_some();
+                            if has_fwd or has_words {
+                                selected = concrete;
+                                resolved_concrete = true;
+                            }
+                        }
+                    }
+                }
                 if not resolved_concrete {
                     if (projection(pool, call)!) is direct? do {
                         self.returns.push(direct);
@@ -759,10 +887,38 @@ impl Signature {
             _ => return error VerifyErr.CfgMalformed,
         }
         let cell? = cell_opt else { return shape; }
-        let place = if fc.pool.tag_of(cell) == RawTermTag.comptime_call {
-            projection(fc.pool, cell, .selected = true)!
-        } else {
-            return_root(fc.pool, cell)!
+        var place: ?Place = null;
+        if
+            fc.pool.tag_of(cell) == RawTermTag.comptime_call
+                and fc.pool.extra_word(cell, 1usize) == TermId.ty_memory_view.raw_u32()
+                and fc.pool.extra_word(cell, 2usize) == 1u32
+                and fc.pool.extra_word(cell, 3usize) == 1u32
+        {
+            let subj = term(fc.pool, cell, 4usize)!;
+            if fc.pool.tag_of(subj) matches .nominal or .nominal_nullary or .normal_form_type {
+                let raw_m = fc.pool.extra_word(cell, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+                let view_m = DeclId.new(raw_m).ok_or(VerifyErr.CfgMalformed)!;
+                if (find_concrete_view_member(fc, view_m, subj)!) is concrete? do {
+                    let arg_path = term(fc.pool, cell, 5usize)!;
+                    if (return_root(fc.pool, arg_path)!) is base? do {
+                        var expanded = Vec<Place>.new();
+                        let site = luna_body_ir.ExprId.new(0u32).unwrap();
+                        if
+                            (append_concrete_returned(fc, concrete, base, site, expanded.ref)!)
+                                and expanded.len() == 1usize
+                        {
+                            place = expanded.get(0usize);
+                        }
+                    }
+                }
+            }
+        }
+        if place.is_none() {
+            place = if fc.pool.tag_of(cell) == RawTermTag.comptime_call {
+                projection(fc.pool, cell, .selected = true)!
+            } else {
+                return_root(fc.pool, cell)!
+            }
         }
         let root = place.ok_or(VerifyErr.CfgMalformed)!;
         return error VerifyErr.CfgMalformed while not direct_projection(

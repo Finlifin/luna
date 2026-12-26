@@ -1579,7 +1579,8 @@ where
             continue;
         }
 
-        if not builder.add_for(fc.pool, candidate) {
+        let sym_bv = fc.symbolic_bitvec_width(candidate.subject).is_some();
+        if not builder.add_for(fc.pool, candidate, .symbolic_bitvec = sym_bv) {
             diagnostic(
                 input,
                 owner.node,

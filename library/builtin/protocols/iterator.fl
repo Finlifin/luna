@@ -1129,7 +1129,11 @@ impl ExactSizeIterator for SliceIter<T> where T {
 
 impl FusedIterator for SliceIter<T> where T {}
 
-pub fn slice_iter(slice: Slice<T>) -> &slice SliceIter<T> where T {
+pub fn slice_iter(slice: Slice<T>) -> &slice SliceIter<T>
+where
+    T,
+    outcomes empty_effect(),
+{
     SliceIter<T> { slice: slice, front: 0, back: slice.len() }
 }
 
@@ -1140,7 +1144,10 @@ impl IntoIterator for Slice<T> where T {
         self
     }
 
-    fn into_iter(self) -> SliceIter<T> {
+    fn into_iter(self) -> SliceIter<T>
+    where
+        outcomes empty_effect(),
+    {
         slice_iter(self)
     }
 }

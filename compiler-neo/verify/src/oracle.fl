@@ -292,21 +292,23 @@ impl Draft {
         }
         var published = false;
         if contract is words? do {
-            published = true;
+            if not d.behavior.flags.is_spec {
+                published = true;
 
-            -- Projection templates belong to signature resolution.
-            -- Never widen an explicit implementation return constraint.
-            let views: ?Vec<u32> = if method_bound {
-                bound_views
-            } else {
-                fc.effect_views(id)! {
-                    _ => return error VerifyErr.CfgMalformed,
+                -- Projection templates belong to signature resolution.
+                -- Never widen an explicit implementation return constraint.
+                let views: ?Vec<u32> = if method_bound {
+                    bound_views
+                } else {
+                    fc.effect_views(id)! {
+                        _ => return error VerifyErr.CfgMalformed,
+                    }
                 }
-            }
-            if views is list? do {
-                d.decode(words.as_slice(), .spec_projection = true, .views = list.ref)!;
-            } else {
-                d.decode(words.as_slice(), .spec_projection = true)!;
+                if views is list? do {
+                    d.decode(words.as_slice(), .spec_projection = true, .views = list.ref)!;
+                } else {
+                    d.decode(words.as_slice(), .spec_projection = true)!;
+                }
             }
         }
 
@@ -316,7 +318,7 @@ impl Draft {
         -- to the trait requirement's own concrete outcomes). Keep its own
         -- result and preconditions. An absent or unexpanded `trait_effect`
         -- contract keeps the signature default.
-        if not method_bound and not sig.pure_call and not d.has_outcomes() {
+        if not method_bound and not sig.pure_call and not d.behavior.flags.is_spec and not d.has_outcomes() {
             let inherited = fc.contract_words(id, .trait_bound = true)! {
                 _ => return error VerifyErr.CfgMalformed,
             }
@@ -367,10 +369,11 @@ impl Draft {
             }
         }
         let explicit = d.has_outcomes();
-        let implicit_p4 = sig.pure_call and not (method_bound and sig.comptime_phase);
+        let implicit_p4 = (sig.pure_call and not (method_bound and sig.comptime_phase))
+            or (d.behavior.flags.is_spec and not method_bound);
         d.default_bound = not explicit and not implicit_p4;
         if
-            (implicit_p4 or (explicit and d.read_only_outcomes()))
+            (implicit_p4 or d.behavior.flags.is_spec or (explicit and d.read_only_outcomes()))
                 and not flow_slots.non_direct_row(fc, sig.effects)
         {
             if sig.effects == luna_pool.EffectRowId.EMPTY {
