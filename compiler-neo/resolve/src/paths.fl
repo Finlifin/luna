@@ -30,10 +30,15 @@ fn push_segments_rev(pending: *Vec<String>, raw: str) {
     }
 }
 
+fn ends_with_dir_hint(raw: str) -> bool {
+    raw == "." or raw == ".." or raw.ends_with("/") or raw.ends_with("/.") or raw.ends_with("/..")
+}
+
 fn canonical(path: str) -> !ManifestErr String {
     return error ManifestErr.InvalidPathEscape while path.contains("\0");
     return error ManifestErr.IoFailed while path.is_empty();
 
+    var must_be_dir = ends_with_dir_hint(path);
     var resolved = Vec<String>.new();
     var pending = Vec<String>.new();
     if Path.new(path).is_absolute() {
@@ -63,18 +68,26 @@ fn canonical(path: str) -> !ManifestErr String {
             let target = std.fs.read_link(current.as_str())! {
                 _ => return error ManifestErr.IoFailed,
             }
+            return error ManifestErr.InvalidPathEscape while target.as_str().contains("\0");
+            return error ManifestErr.IoFailed while target.is_empty();
+            if pending.is_empty() and ends_with_dir_hint(target.as_str()) {
+                must_be_dir = true;
+            }
             let _ = resolved.pop();
             if Path.new(target.as_str()).is_absolute() {
                 resolved.clear();
             }
             push_segments_rev(pending.ref, target.as_str());
+        } else if (not pending.is_empty() or must_be_dir) and not meta.is_dir() {
+            return error ManifestErr.IoFailed;
         }
     }
 
     let final_path = build_canonical(resolved.as_slice());
-    let _ = std.fs.symlink_metadata(final_path.as_str())! {
+    let final_meta = std.fs.symlink_metadata(final_path.as_str())! {
         _ => return error ManifestErr.IoFailed,
     }
+    return error ManifestErr.IoFailed while must_be_dir and not final_meta.is_dir();
     final_path
 }
 
@@ -85,7 +98,8 @@ fn parent(path: str) -> &path str {
 }
 
 fn contained(root: str, target: str) -> bool {
-    return true while root == "/" or root == target;
+    return target.starts_with("/") while root == "/";
+    return true while root == target;
     target.starts_with(root) and target.byte(root.len().as(u64)) == 0x2Fu8
 }
 
@@ -93,21 +107,24 @@ fn check_relative(root: str, rel: str) -> !ManifestErr void {
     return error ManifestErr.InvalidPathEscape while rel.trim().is_empty()
         or Path.new(rel).is_absolute()
         or rel.contains("\0");
+    var base_cache = String.new();
     var prefix = PathBuf.from_str(root);
     for part in rel.split("/") {
         return error ManifestErr.InvalidPathEscape while part == "..";
         continue while part.is_empty() or part == ".";
         prefix.push(part);
         let meta = std.fs.symlink_metadata(prefix.as_str())! {
-            .Os(2i64) => continue,
+            err if err.kind() == std.io.IoErrKind.not_found => continue,
             _ => return error ManifestErr.IoFailed,
         }
         continue while not meta.is_symlink();
-        let base = canonical(root)!;
+        if base_cache.is_empty() {
+            base_cache = canonical(root)!;
+        }
         let target = canonical(prefix.as_str())! {
             _ => return error ManifestErr.InvalidPathEscape,
         }
-        return error ManifestErr.InvalidPathEscape while not contained(base.as_str(), target.as_str());
+        return error ManifestErr.InvalidPathEscape while not contained(base_cache.as_str(), target.as_str());
     }
 }
 
@@ -129,9 +146,45 @@ test package_paths {
         _ => std.panic.panic("failed to canonicalize cwd"),
     }
     std.panic.assert(root.as_str() == same.as_str());
+    let slash_same = canonical("./")! {
+        _ => std.panic.panic("failed to canonicalize cwd with trailing slash"),
+    }
+    std.panic.assert(root.as_str() == slash_same.as_str());
+
+    -- `..` past root clamps cleanly to `/`.
+    let root_up = canonical("/..")! {
+        _ => std.panic.panic("failed to canonicalize /.."),
+    }
+    std.panic.assert_eq(root_up.as_str(), "/");
+    let root_up3 = canonical("/../../../")! {
+        _ => std.panic.panic("failed to canonicalize /../../../"),
+    }
+    std.panic.assert_eq(root_up3.as_str(), "/");
+
+    -- Empty path, NUL bytes, and non-existent traversal are rejected.
+    std.panic.assert(canonical("") matches error ManifestErr.IoFailed);
     std.panic.assert(canonical(".\0/") matches error ManifestErr.InvalidPathEscape);
+    std.panic.assert(canonical("does_not_exist_w4_path/..") matches error ManifestErr.IoFailed);
+
+    -- Regular file treated as a directory (`/`, `/.`, `/..`) must fail (POSIX ENOTDIR parity).
+    let probe_file = join_paths(root.as_str(), "package.fl");
+    if std.fs.path_exists(probe_file.as_str()) {
+        let ok_file = canonical(probe_file.as_str())! {
+            _ => std.panic.panic("failed to canonicalize existing file"),
+        }
+        std.panic.assert(ok_file.as_str().ends_with("/package.fl"));
+        let with_slash = std.fmt.format("{}/", probe_file.as_str());
+        let with_dot = std.fmt.format("{}/.", probe_file.as_str());
+        let with_dotdot = std.fmt.format("{}/..", probe_file.as_str());
+        std.panic.assert(canonical(with_slash.as_str()) matches error ManifestErr.IoFailed);
+        std.panic.assert(canonical(with_dot.as_str()) matches error ManifestErr.IoFailed);
+        std.panic.assert(canonical(with_dotdot.as_str()) matches error ManifestErr.IoFailed);
+    }
+
     std.panic.assert(check_relative(".", "src/../main.fl") matches error ManifestErr.InvalidPathEscape);
     std.panic.assert(check_relative(".", "src/new.fl") matches _!);
+    std.panic.assert(contained("/", "/pkg"));
+    std.panic.assert(not contained("/", "relative"));
     std.panic.assert(not contained("/pkg", "/pkg_other"));
 
     -- The procfs cwd link always points outside this process metadata root.
@@ -141,5 +194,82 @@ test package_paths {
             .assert(
                 check_relative("/proc/self", "cwd/package.fl") matches error ManifestErr.InvalidPathEscape,
             );
+    }
+}
+
+fn make_symlink(target: str, link_path: str) -> bool {
+    var cmd = std.process.Command.new("/bin/ln");
+    let _ = cmd.arg("-s");
+    let _ = cmd.arg(target);
+    let _ = cmd.arg(link_path);
+    cmd.status() match {
+        st! => st.success(),
+        error _ => false,
+    }
+}
+
+test canonical_symlinks_and_loops {
+    inline if build.target.is_linux() or build.target.is_macos() {
+        let base_dir = std.fmt.format("/tmp/luna_paths_test_{}", std.process.id());
+        let real_dir = join_paths(base_dir.as_str(), "real_dir");
+        let real_file = join_paths(base_dir.as_str(), "real_file.fl");
+        let loop_a = join_paths(base_dir.as_str(), "loop_a");
+        let loop_b = join_paths(base_dir.as_str(), "loop_b");
+        let dangling = join_paths(base_dir.as_str(), "dangling");
+        let rel_dir_link = join_paths(base_dir.as_str(), "rel_dir_link");
+        let rel_file_link = join_paths(base_dir.as_str(), "rel_file_link");
+        let bad_slash_link = join_paths(base_dir.as_str(), "bad_slash_link");
+        let to_root = join_paths(base_dir.as_str(), "to_root");
+        let to_dot = join_paths(base_dir.as_str(), "to_dot");
+
+        std.fs.create_dir_all(real_dir.as_str()).unwrap();
+        var data = Vec<u8>.new();
+        data.push(0x61u8);
+        std.fs.write_bytes(real_file.as_str(), data.ref).unwrap();
+
+        if make_symlink("loop_b", loop_a.as_str()) {
+            std.panic.assert(make_symlink("loop_a", loop_b.as_str()));
+            std.panic.assert(make_symlink("does_not_exist_target", dangling.as_str()));
+            std.panic.assert(make_symlink("real_dir", rel_dir_link.as_str()));
+            std.panic.assert(make_symlink("real_file.fl", rel_file_link.as_str()));
+            std.panic.assert(make_symlink("real_file.fl/", bad_slash_link.as_str()));
+            std.panic.assert(make_symlink("/", to_root.as_str()));
+            std.panic.assert(make_symlink(".", to_dot.as_str()));
+
+            let canon_base = canonical(base_dir.as_str()).unwrap();
+            let canon_real_dir = canonical(real_dir.as_str()).unwrap();
+            let canon_real_file = canonical(real_file.as_str()).unwrap();
+
+            -- Symlink loop (>40 hops) returns InvalidPathEscape; dangling returns IoFailed.
+            std.panic.assert(canonical(loop_a.as_str()) matches error ManifestErr.InvalidPathEscape);
+            std.panic.assert(canonical(dangling.as_str()) matches error ManifestErr.IoFailed);
+
+            -- Relative symlinks to dir & file resolve identically to their targets.
+            std.panic.assert_eq(canonical(rel_dir_link.as_str()).unwrap().as_str(), canon_real_dir.as_str());
+            let dir_link_slash = std.fmt.format("{}/", rel_dir_link.as_str());
+            std.panic.assert_eq(canonical(dir_link_slash.as_str()).unwrap().as_str(), canon_real_dir.as_str());
+            std.panic.assert_eq(canonical(rel_file_link.as_str()).unwrap().as_str(), canon_real_file.as_str());
+
+            -- Trailing slash on a symlink to a regular file (or target ending in `/`) fails.
+            let file_link_slash = std.fmt.format("{}/", rel_file_link.as_str());
+            std.panic.assert(canonical(file_link_slash.as_str()) matches error ManifestErr.IoFailed);
+            std.panic.assert(canonical(bad_slash_link.as_str()) matches error ManifestErr.IoFailed);
+
+            -- Absolute `/` and relative `.` symlink targets resolve cleanly.
+            std.panic.assert_eq(canonical(to_root.as_str()).unwrap().as_str(), "/");
+            std.panic.assert_eq(canonical(to_dot.as_str()).unwrap().as_str(), canon_base.as_str());
+        }
+
+        let _ = std.fs.remove_file(loop_a.as_str());
+        let _ = std.fs.remove_file(loop_b.as_str());
+        let _ = std.fs.remove_file(dangling.as_str());
+        let _ = std.fs.remove_file(rel_dir_link.as_str());
+        let _ = std.fs.remove_file(rel_file_link.as_str());
+        let _ = std.fs.remove_file(bad_slash_link.as_str());
+        let _ = std.fs.remove_file(to_root.as_str());
+        let _ = std.fs.remove_file(to_dot.as_str());
+        let _ = std.fs.remove_file(real_file.as_str());
+        let _ = std.fs.remove_dir(real_dir.as_str());
+        let _ = std.fs.remove_dir(base_dir.as_str());
     }
 }

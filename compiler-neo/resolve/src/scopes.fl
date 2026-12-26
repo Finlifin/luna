@@ -34,10 +34,10 @@ use ordered_map.OrderedMap;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use preludes.Provider;
 use source_map.{FileId, SourceMap}
+use std.collections.HashMap;
 use std.fs.File;
 use std.io.Reader;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
-use std.os.linux;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Arc, OnceLock, Send, Sync}
 
@@ -160,6 +160,10 @@ where
     implicit_packages: OrderedMap<ExportSlotKey, PackageId, .A = A, .allocator = allocator>,
     roots: OrderedMap<PackageId, ModuleId, .A = A, .allocator = allocator>,
     globs: Vec<Glob, .A = A, .allocator = allocator>,
+    glob_heads: Vec<u32, .A = A, .allocator = allocator>,
+    glob_tails: Vec<u32, .A = A, .allocator = allocator>,
+    glob_next: Vec<u32, .A = A, .allocator = allocator>,
+    item_range_index: HashMap<u32, ExtraSlice, .A = A, .allocator = allocator>,
     files: Vec<FileId, .A = A, .allocator = allocator>,
     providers: Vec<Provider, .A = A, .allocator = allocator>,
     pub expansions: Vec<ExpansionRecord, .A = A, .allocator = allocator>,
@@ -181,6 +185,10 @@ where
             implicit_packages: OrderedMap<ExportSlotKey, PackageId, .A = A, .allocator = alloc>.new(),
             roots: OrderedMap<PackageId, ModuleId, .A = A, .allocator = alloc>.new(),
             globs: Vec<Glob, .A = A, .allocator = alloc>.new(),
+            glob_heads: Vec<u32, .A = A, .allocator = alloc>.new(),
+            glob_tails: Vec<u32, .A = A, .allocator = alloc>.new(),
+            glob_next: Vec<u32, .A = A, .allocator = alloc>.new(),
+            item_range_index: HashMap<u32, ExtraSlice, .A = A, .allocator = alloc>.new(),
             files: Vec<FileId, .A = A, .allocator = alloc>.new(),
             providers: Vec<Provider, .A = A, .allocator = alloc>.new(),
             expansions: Vec<ExpansionRecord, .A = A, .allocator = alloc>.new(),
@@ -268,14 +276,14 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         (item.mount_scope?, item.mount_parent)
     }
 
+    fn push_item_range(*self, file: FileId, items: ExtraSlice) -> !AllocErr void {
+        self.item_ranges.try_push(ItemRange { file: file, items: items })!;
+        let _ = self.item_range_index.try_insert(file.index().as(u32), items)!;
+    }
+
     fn item_range(*self, file: FileId) -> ?ExtraSlice {
-        -- Binding a newly indexed file always consults the latest range.
-        let count = self.item_ranges.len();
-        for i in 0usize..count {
-            let record = self.item_ranges[count - i - 1usize].*;
-            return record.items while record.file == file;
-        }
-        null
+        -- O(1) lookup of the latest range for a file.
+        self.item_range_index.get(file.index().as(u32))
     }
 
     -- Token IDs are local to an immutable source snapshot. A caller that
@@ -409,11 +417,44 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         id
     }
 
+    fn ensure_glob_module(*self, module: ModuleId) -> !AllocErr void {
+        let idx = module.index();
+        while self.glob_heads.len() <= idx {
+            self.glob_heads.try_push(u32.MAX)!;
+            self.glob_tails.try_push(u32.MAX)!;
+        }
+    }
+
+    fn glob_head(*self, module: ModuleId) -> u32 {
+        let idx = module.index();
+        return u32.MAX while idx >= self.glob_heads.len();
+        self.glob_heads[idx].*
+    }
+
+    fn push_glob_indexed(*self, edge: Glob) -> !AllocErr void {
+        self.ensure_glob_module(edge.module)!;
+        let pos = self.globs.len().as(u32);
+        self.globs.try_push(edge)!;
+        self.glob_next.try_push(u32.MAX)!;
+        let m = edge.module.index();
+        let tail = self.glob_tails[m].*;
+        if tail == u32.MAX {
+            self.glob_heads[m].* = pos;
+        } else {
+            self.glob_next[tail.as(usize)].* = pos;
+        }
+        self.glob_tails[m].* = pos;
+    }
+
     fn add_glob(*self, scope: ModuleId, source: ModuleId, vis: Visibility) -> ![AllocErr, ResolveErr] void {
         return error ResolveErr.PublicGlobImport while vis == Visibility.public;
-        let edge = Glob { module: scope, source: source }
-        return while self.globs.contains(edge);
-        self.globs.try_push(edge)!
+        var cur = self.glob_head(scope);
+        while cur != u32.MAX {
+            let idx = cur.as(usize);
+            return while self.globs[idx].source.* == source;
+            cur = self.glob_next[idx].*;
+        }
+        self.push_glob_indexed(Glob { module: scope, source: source })!
     }
 
     fn lookup_one(*self, caller: ModuleId, scope: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?Slot {
@@ -423,9 +464,11 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         }
 
         var result: ?Slot = null;
-        for i in 0usize..self.globs.len() {
-            let edge = self.globs[i].*;
-            continue while edge.module != scope;
+        var cur = self.glob_head(scope);
+        while cur != u32.MAX {
+            let idx = cur.as(usize);
+            let edge = self.globs[idx].*;
+            cur = self.glob_next[idx].*;
 
             let key = ExportSlotKey { module: edge.source, name: name }
             let candidate = self.slots.get(key);
@@ -1553,7 +1596,7 @@ where
         let file = remap_file(file_slice, r.read_u32()!)!;
         let items = r.read_extra()!;
         return error FlresErr.InvalidRecord while items.end_usize() > item_count;
-        tree.ref.item_ranges.push(ItemRange { file: file, items: items });
+        deliver_alloc<DefaultAllocator.default>(tree.ref.push_item_range(file, items));
     }
 
     let mod_count = r.read_u32()!.as(usize);
@@ -1645,10 +1688,11 @@ where
 
     let glob_count = r.read_u32()!.as(usize);
     tree.ref.globs.reserve(glob_count);
+    tree.ref.glob_next.reserve(glob_count);
     for _ in 0usize..glob_count {
         let module = r.read_module()!;
         let source = r.read_module()!;
-        tree.ref.globs.push(Glob { module: module, source: source });
+        deliver_alloc<DefaultAllocator.default>(tree.ref.push_glob_indexed(Glob { module: module, source: source }));
     }
 
     let tree_file_count = r.read_u32()!.as(usize);
@@ -1919,7 +1963,7 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
                 mount_parent: null,
             },
         );
-    tree.ref.item_ranges.push(ItemRange { file: f_std, items: ExtraSlice.new(0u32, 1u32).unwrap() });
+    deliver_alloc<DefaultAllocator.default>(tree.ref.push_item_range(f_std, ExtraSlice.new(0u32, 1u32).unwrap()));
     tree.ref.declare(m_std, s_answer, .decl(d_answer), .public)! {
         _ => std.panic.panic("declare answer"),
     }

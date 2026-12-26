@@ -43,7 +43,9 @@ where
             },
 
             .kw_do => {
-                if self.starts_body_block() {
+                if self.peek() == TokenKind.punct_pipe {
+                    self.closure(b)!;
+                } else if self.starts_body_block() {
                     self.block()!;
                 } else {
                     self.expr(0u8, b)!;

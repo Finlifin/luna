@@ -190,7 +190,7 @@ impl Builder {
             previous = first;
             self.tree.items.push(SourceItem { first_token: first, canonical: null });
         }
-        self.tree.item_ranges.push(ItemRange { file: file, items: range });
+        deliver_alloc<DefaultAllocator.default>(self.tree.push_item_range(file, range));
         mounts
     }
 
@@ -618,11 +618,18 @@ fn copy_base(base: *PackageSetBase) -> ModuleTree {
     var out = ModuleTree.new();
     out.items = deliver_alloc<DefaultAllocator.default>(src.items.try_clone());
     out.item_ranges = deliver_alloc<DefaultAllocator.default>(src.item_ranges.try_clone());
+    for i in 0usize..out.item_ranges.len() {
+        let rec = out.item_ranges[i].*;
+        let _ = out.item_range_index.insert(rec.file.index().as(u32), rec.items);
+    }
     out.modules = deliver_alloc<DefaultAllocator.default>(src.modules.try_clone());
     out.expansions = deliver_alloc<DefaultAllocator.default>(src.expansions.try_clone());
     out.files = deliver_alloc<DefaultAllocator.default>(src.files.try_clone());
     out.providers = deliver_alloc<DefaultAllocator.default>(src.providers.try_clone());
     out.globs = deliver_alloc<DefaultAllocator.default>(src.globs.try_clone());
+    out.glob_heads = deliver_alloc<DefaultAllocator.default>(src.glob_heads.try_clone());
+    out.glob_tails = deliver_alloc<DefaultAllocator.default>(src.glob_tails.try_clone());
+    out.glob_next = deliver_alloc<DefaultAllocator.default>(src.glob_next.try_clone());
 
     for i in 0usize..src.negative_deps.len() {
         let _ = out.negative_deps.insert(src.negative_deps.key_at(i).unwrap(), true);

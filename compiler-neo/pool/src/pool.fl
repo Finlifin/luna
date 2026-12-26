@@ -1,7 +1,7 @@
 {-
-    64 shard locks serialize equality probes for the same hash. Local writable
-    terms live in a lock-free 16K-chunked slab (2-level directory up to 2^31
-    terms) with per-chunk independent extra buffers. Mounted readonly images
+    128 cache-line-aligned shard locks serialize equality probes for the same hash.
+    Local writable terms live in a lock-free 16K-chunked slab (2-level directory up
+    to 2^31 terms) with per-chunk independent extra buffers. Mounted readonly images
     own contiguous virtual ranges in `0x8000_0000..0xFFFF_FFFF` with O(1)
     64K-block lookup, O(1) structural dedup via unified shards, and O(log M)
     anchored dedup via monotonic declaration-range binary search.
@@ -26,9 +26,12 @@ use slice_table.SliceTable;
 use std.mem.{AllocErr, Allocator, Box, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.atomics.static_atomic_u64;
-use std.sync.{AtomicU64, Mutex, RwLock}
+use std.sync.{AtomicU64, RwLock}
 use storage.{LocalSlab, MountedTable, PoolLocal, Shard}
 use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
+
+const SHARD_COUNT: usize = 128usize;
+const SHARD_MASK: u64 = 127u64;
 
 -- A TermId is unique only within its append-only pool. This process-local
 -- discriminator survives moves and address reuse and never enters an image,
@@ -69,7 +72,7 @@ where
     mounted: MountedTable<A, allocator>,
     env_lock: RwLock<usize>,
     environments: SliceTable<RuntimeAtom, A, allocator>,
-    key_lock: Mutex<usize>,
+    key_lock: RwLock<usize>,
     keys: SliceTable<u32, A, allocator>,
 
     impl use constructors.constructors;
@@ -113,8 +116,8 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     pub fn session_id(*self) -> u64 = self.session.*;
 
     pub fn try_new() -> !AllocErr Self {
-        var shards = Vec<Shard<A, alloc>, .A = A, .allocator = alloc>.try_with_capacity(64usize)!;
-        for _ in 0usize..64usize {
+        var shards = Vec<Shard<A, alloc>, .A = A, .allocator = alloc>.try_with_capacity(SHARD_COUNT)!;
+        for _ in 0usize..SHARD_COUNT {
             shards.try_push(Shard<A, alloc>.new())!;
         }
         Self {
@@ -126,7 +129,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             mounted: MountedTable<A, alloc>.new(),
             env_lock: RwLock<usize>.new(0usize),
             environments: SliceTable<RuntimeAtom, A, alloc>.new(),
-            key_lock: Mutex<usize>.new(0usize),
+            key_lock: RwLock<usize>.new(0usize),
             keys: SliceTable<u32, A, alloc>.new(),
         }
     }
@@ -214,13 +217,13 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
         -- Count new structural entries per shard and reserve capacity up front
         -- so post-publication shard installation cannot fail with OOM.
-        var shard_counts = Array<usize, 64usize>.from_repeat(0usize);
+        var shard_counts = Array<usize, SHARD_COUNT>.from_repeat(0usize);
         for i in 0usize..to_register.len() {
             let (h, _) = to_register.get(i).unwrap();
-            let s = builtin.math.bit_and(h, 63u64).as(usize);
+            let s = builtin.math.bit_and(h, SHARD_MASK).as(usize);
             shard_counts[s].* += 1usize;
         }
-        for s in 0usize..64usize {
+        for s in 0usize..SHARD_COUNT {
             continue while shard_counts[s].* == 0usize;
             self.shards.get_ref(s).unwrap().reserve_mounted(shard_counts[s].*)!;
         }
@@ -230,7 +233,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
         for i in 0usize..to_register.len() {
             let (h, id) = to_register.get(i).unwrap();
-            let shard = self.shards.get_ref(builtin.math.bit_and(h, 63u64).as(usize)).unwrap();
+            let shard = self.shards.get_ref(builtin.math.bit_and(h, SHARD_MASK).as(usize)).unwrap();
             shard.install_mounted(h, id)!;
         }
 
@@ -291,9 +294,9 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             return null while roles.step(i, w) == .term and w >= cur_base and w < cur_end;
         }
         let hash = self.hash_key(tag, data, words);
-        let shard = self.shards.get_ref(builtin.math.bit_and(hash, 63u64).as(usize)).unwrap();
+        let shard = self.shards.get_ref(builtin.math.bit_and(hash, SHARD_MASK).as(usize)).unwrap();
 
-        -- install_image owns all 64 shards for the whole prefix.
+        -- install_image owns all shard locks for the whole prefix.
         var cursor = shard.heads.get(hash);
         while cursor is id? do {
             return id while self.matches_key(id, tag, data, words);
@@ -659,15 +662,23 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             }
         }
         let hash = self.hash_key(tag, data, words);
-        let shard = self.shards.get_ref(builtin.math.bit_and(hash, 63u64).as(usize)).unwrap();
+        let shard = self.shards.get_ref(builtin.math.bit_and(hash, SHARD_MASK).as(usize)).unwrap();
 
-        -- Fast read-only dedup probe avoids write-lock contention on the common hit path.
+        -- Fast read-only dedup probe avoids write-lock contention on both shard hits
+        -- and lock-free mounted anchored `.flimg` hits. Record `mounted_n` while holding
+        -- the read guard so the write path only re-probes mounted lanes if a concurrent
+        -- mount occurred between releasing `read` and acquiring `write`.
+        var mounted_n = 0usize;
         do {
             let rguard = shard.lock.read();
             var cursor = shard.heads.get(hash);
             while cursor is id? do {
                 return id while self.matches_key(id, tag, data, words);
                 cursor = if id.is_mounted() { shard.mounted_chains.get(id) } else { self.local.next(id) }
+            }
+            mounted_n = self.mounted.len();
+            if (self.mounted_term(tag, data, words)!) is hit? do {
+                return hit;
             }
         }
 
@@ -678,8 +689,10 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             return id while self.matches_key(id, tag, data, words);
             cursor = if id.is_mounted() { shard.mounted_chains.get(id) } else { self.local.next(id) }
         }
-        if (self.mounted_term(tag, data, words)!) is hit? do {
-            return hit;
+        if self.mounted.len() != mounted_n {
+            if (self.mounted_term(tag, data, words)!) is hit? do {
+                return hit;
+            }
         }
         shard.reserve(1usize)!;
         let id = local match {

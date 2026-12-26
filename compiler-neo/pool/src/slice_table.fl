@@ -85,6 +85,17 @@ where
         true
     }
 
+    fn find(*self, hash: u64, input: Slice<T>) -> ?u32 {
+        return 0u32 while input.is_empty();
+        var cursor = self.heads.get(hash);
+        while cursor is i? do {
+            let entry = self.ranges.get(i.index()).unwrap();
+            return i.raw_u32() + 1u32 while self.equal(entry.range, input);
+            cursor = entry.previous;
+        }
+        null
+    }
+
     fn intern(*self, hash: u64, input: Slice<T>) -> !AllocErr u32 {
         self.intern_bounded(hash, input, u32.MAX - 1u32)
     }

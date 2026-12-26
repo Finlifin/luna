@@ -1002,3 +1002,70 @@ test labeled_break_and_continue_lower_to_hir {
     }
     std.panic.assert(saw_loop and saw_break and saw_continue);
 }
+
+test trailing_do_normalizes_block_expr_and_bare_callee {
+    var pool = StringPool.new();
+    let src =
+        "fn f(x: u32) {\n"
+        "    let a = step(x) do { x }\n"
+        "    let b = step(a) do x;\n"
+        "    let c = step(b) do |v| { v }\n"
+        "    let d = step(c) do (|v| v);\n"
+        "    let e = bare do { d }\n"
+        "    let g = obj.first(e) do { a }.second() do { b }\n"
+        "}\n";
+    let hir = build(src, pool.ref);
+
+    var post_count = 0usize;
+    var wrapped_blocks = 0usize;
+    var wrapped_bare_expr = 0usize;
+    var explicit_lambdas = 0usize;
+    var wrapped_paren_lambda = 0usize;
+    var wrapped_bare_callees = 0usize;
+    for i in 0usize..hir.node_count() {
+        let id = HirNodeId.new(i).unwrap();
+        let node = hir.node(id).unwrap();
+        let .expr(e) = node.element else { continue; }
+        continue while hir.expr_tag(e) != HirExprTag.post_lambda;
+        post_count += 1usize;
+
+        let call_id = hir.child(id, 0usize).unwrap();
+        let call_node = hir.node(call_id).unwrap();
+        let .expr(call_expr) = call_node.element else { std.panic.panic("expected call expr"); }
+        std.panic.assert_eq(hir.expr_tag(call_expr).unwrap(), HirExprTag.call);
+        if call_node.children.len_usize() == 1usize {
+            let head_id = hir.child(call_id, 0usize).unwrap();
+            let head_node = hir.node(head_id).unwrap();
+            if head_node.name == pool.lookup("bare") {
+                wrapped_bare_callees += 1usize;
+            }
+        }
+
+        let closure_id = hir.child(id, 1usize).unwrap();
+        let closure_node = hir.node(closure_id).unwrap();
+        let .expr(closure_expr) = closure_node.element else { std.panic.panic("expected closure expr"); }
+        std.panic.assert_eq(hir.expr_tag(closure_expr).unwrap(), HirExprTag.closure);
+
+        if closure_node.children.len_usize() == 1usize {
+            let body_id = hir.child(closure_id, 0usize).unwrap();
+            let body_node = hir.node(body_id).unwrap();
+            let .expr(body_expr) = body_node.element else { std.panic.panic("expected body expr"); }
+            let body_tag = hir.expr_tag(body_expr).unwrap();
+            if body_tag == HirExprTag.block_expr {
+                wrapped_blocks += 1usize;
+            } else if body_tag == HirExprTag.closure {
+                wrapped_paren_lambda += 1usize;
+            } else {
+                wrapped_bare_expr += 1usize;
+            }
+        } else {
+            explicit_lambdas += 1usize;
+        }
+    }
+    std.panic.assert_eq(post_count, 7usize);
+    std.panic.assert_eq(wrapped_blocks, 4usize);
+    std.panic.assert_eq(wrapped_bare_expr, 1usize);
+    std.panic.assert_eq(explicit_lambdas, 1usize);
+    std.panic.assert_eq(wrapped_paren_lambda, 1usize);
+    std.panic.assert_eq(wrapped_bare_callees, 1usize);
+}

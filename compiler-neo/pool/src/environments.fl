@@ -48,9 +48,16 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             hash.write_u32(atom.payload_a);
             hash.write_u32(atom.payload_b);
         }
+        let digest = hash.finish();
+        do {
+            let rguard = self.env_lock.read();
+            if self.environments.find(digest, atoms) is existing? do {
+                return RuntimeEnvId.new(existing).unwrap();
+            }
+        }
         let guard = self.env_lock.write();
         RuntimeEnvId
-            .new(self.environments.intern_bounded(hash.finish(), atoms, RuntimeEnvId.LAST_INDEX)!)
+            .new(self.environments.intern_bounded(digest, atoms, RuntimeEnvId.LAST_INDEX)!)
             .unwrap()
     }
 
@@ -78,6 +85,7 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         var inline_buf = Array<RuntimeAtom, 8usize>.from_repeat(RuntimeAtom.local_slot(0u32));
         var spill = Vec<RuntimeAtom, .A = A, .allocator = alloc>.new();
         var n = 0usize;
+        var changed = false;
         do {
             let guard = self.env_lock.read();
             let sr = self.environments.range(sigma.raw_u32()).unwrap();
@@ -87,6 +95,7 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 for i in 0usize..n {
                     let a = self.environments.values.get(sr.start_usize() + i).unwrap();
                     let x = if a.pending() and a.payload_a.as(usize) < tr.len_usize() {
+                        changed = true;
                         self.environments.values.get(tr.start_usize() + a.payload_a.as(usize)).unwrap()
                     } else {
                         a
@@ -98,6 +107,7 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 for i in 0usize..n {
                     let a = self.environments.values.get(sr.start_usize() + i).unwrap();
                     let x = if a.pending() and a.payload_a.as(usize) < tr.len_usize() {
+                        changed = true;
                         self.environments.values.get(tr.start_usize() + a.payload_a.as(usize)).unwrap()
                     } else {
                         a
@@ -106,6 +116,7 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 }
             }
         }
+        return sigma while not changed;
         if n <= 8usize {
             return self.try_intern_env(inline_buf.as_slice().slice(0usize, n).unwrap());
         }
@@ -129,14 +140,21 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         for i in 0usize..words.len() {
             hash.write_u32(words[i].*);
         }
-        let guard = self.key_lock.lock();
-        let id = self.keys.intern(hash.finish(), words)!;
+        let digest = hash.finish();
+        do {
+            let rguard = self.key_lock.read();
+            if self.keys.find(digest, words) is existing? do {
+                return self.keys.range(existing).unwrap();
+            }
+        }
+        let guard = self.key_lock.write();
+        let id = self.keys.intern(digest, words)!;
         self.keys.range(id).unwrap()
     }
 
     pub fn key_term(*self, range: ExtraSlice, index: usize) -> ?TermId {
         return null while index >= range.len_usize();
-        let guard = self.key_lock.lock();
+        let guard = self.key_lock.read();
         let raw? = self.keys.values.get(range.start_usize() + index) else { return null; }
         TermId.from_raw(raw)
     }

@@ -845,3 +845,63 @@ test if_statement_followed_by_do_block_splits_statements {
     std.panic.assert_eq(err2, 0usize);
     std.panic.assert_eq(count_tag(tree2.ref, AstTag.expr_post_lambda), 1usize);
 }
+
+test trailing_do_in_calls_method_chains_and_postfixes {
+    let source =
+        "fn run() {\n"
+        "    let a = step(1, 2) do { work() }\n"
+        "    let b = obj.first(a) do { one() }.second(3) do { two() }\n"
+        "    let c = step(b) do |x| { x + 1 }.unwrap();\n"
+        "    let d = step(c) do || { 7u32 }!;\n"
+        "    let e = bare do { d }\n"
+        "    let f = obj.bare do { e }\n"
+        "    let g = step(f) do { a }! { err => err, }\n"
+        "}\n";
+    var map = SourceMap.new();
+    let file = map.add("trailing_do.fl", source)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var errs = 0usize;
+    let tree = collect(tokens.ref, strings.ref, errs.ref, ParseConfig.default_config());
+    std.panic.assert_eq(errs, 0usize);
+    std.panic.assert_eq(count_tag(tree.ref, AstTag.expr_post_lambda), 8usize);
+
+    -- Verify `do |x| { ... }.unwrap()` and `do || { ... }!` attach `.unwrap()` and `!`
+    -- to the `expr_post_lambda`, keeping `expr_lambda` as its direct child.
+    var saw_lambda_child = 0usize;
+    var saw_post_in_proj = false;
+    var saw_post_in_prop = false;
+    for i in 0usize..tree.len() {
+        let id = AstId.new(i.as(u32)).unwrap();
+        let tag = tree.tag(id).unwrap();
+        if tag == AstTag.expr_post_lambda {
+            let rhs = tree.child(id, 1usize).unwrap();
+            if tree.tag(rhs) == AstTag.expr_lambda {
+                saw_lambda_child += 1usize;
+            }
+        } else if tag == AstTag.expr_projection {
+            let lhs = tree.child(id, 0usize).unwrap();
+            if tree.tag(lhs) == AstTag.expr_post_lambda {
+                let rhs = tree.child(lhs, 1usize).unwrap();
+                if tree.tag(rhs) == AstTag.expr_lambda {
+                    saw_post_in_proj = true;
+                }
+            }
+        } else if tag == AstTag.expr_error_prop {
+            let lhs = tree.child(id, 0usize).unwrap();
+            if tree.tag(lhs) == AstTag.expr_post_lambda {
+                let rhs = tree.child(lhs, 1usize).unwrap();
+                if tree.tag(rhs) == AstTag.expr_lambda {
+                    saw_post_in_prop = true;
+                }
+            }
+        }
+    }
+    std.panic.assert_eq(saw_lambda_child, 2usize);
+    std.panic.assert(saw_post_in_proj);
+    std.panic.assert(saw_post_in_prop);
+}

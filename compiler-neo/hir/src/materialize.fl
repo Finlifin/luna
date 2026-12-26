@@ -168,4 +168,57 @@ where
         let (tag, data) = self.expression(frame, node)!;
         HirElement.expr(self.hir.*.try_push_expr(tag, data, node.span)!)
     }
+
+    fn synthetic_expr(
+        *self,
+        tag: HirExprTag,
+        child: HirNodeId,
+        span: ItemRelSpan,
+        flags: u16,
+    ) -> !AllocErr HirNodeId {
+        let id? = HirNodeId.new(self.hir.*.nodes.len()) else { return error AllocErr.OutOfMemory; }
+        let offset = self.hir.*.extra.len();
+        return error AllocErr.OutOfMemory while offset >= u32.MAX.as(usize);
+        self.hir.*.extra.try_push(child.raw_u32())!;
+        let edges = ExtraSlice.new(offset.as(u32), 1u32).unwrap();
+        let data = (edges.len()'bitvec ++ edges.start()'bitvec).as(u64);
+        let expr_id = self.hir.*.try_push_expr(tag, data, span)!;
+        let node = HirNode {
+            element: HirElement.expr(expr_id),
+            children: edges,
+            name: null,
+            token: null,
+            span: span,
+            view: null,
+            flags: flags,
+        }
+        self.hir.*.push_link(node)!;
+        id
+    }
+
+    -- A trailing `do` body that is not an explicit `|...|` lambda lowers to a
+    -- zero-parameter closure; a bare callee without `(...)` / `{...}` lowers
+    -- to a zero-argument call so elaboration routes both uniformly.
+    fn normalize_post_lambda(*self, frame: Frame) -> !AllocErr void {
+        let ast = self.ast.*;
+        if ast.child(frame.node, 0usize) is callee_ast? do {
+            let callee_tag = ast.tag(callee_ast).unwrap_or(AstTag.invalid);
+            if callee_tag != AstTag.expr_call and callee_tag != AstTag.expr_ext_call {
+                let callee_hir = self.pending.get(frame.start).unwrap();
+                let span = ast.rel_span(callee_ast).unwrap_or(ItemRelSpan.SYNTHETIC);
+                let flags = (callee_tag == AstTag.expr_paren).select(1u16, 0u16);
+                let wrapped = self.synthetic_expr(.call, callee_hir, span, flags)!;
+                self.pending.set(frame.start, wrapped);
+            }
+        }
+        if ast.child(frame.node, 1usize) is body_ast? do {
+            let body_tag = ast.tag(body_ast).unwrap_or(AstTag.invalid);
+            if body_tag != AstTag.expr_lambda {
+                let body_hir = self.pending.get(frame.start + 1usize).unwrap();
+                let span = ast.rel_span(body_ast).unwrap_or(ItemRelSpan.SYNTHETIC);
+                let wrapped = self.synthetic_expr(.closure, body_hir, span, 0u16)!;
+                self.pending.set(frame.start + 1usize, wrapped);
+            }
+        }
+    }
 }

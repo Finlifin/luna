@@ -193,3 +193,20 @@ test mounting_sibling_images_and_interning_choose_one_identity {
         }
     }
 }
+
+test shard_alignment_and_env_read_fast_path {
+    std.panic.assert(Type.align_of(storage.Shard<DefaultAllocator, DefaultAllocator.default>) >= 128usize);
+    var pool = SemanticPool.new();
+    let atom = runtime_env.RuntimeAtom.local_slot(7u32);
+    let atoms = [atom];
+    let env1 = pool.intern_env(atoms.as_slice());
+    let env2 = pool.intern_env(atoms.as_slice());
+    std.panic.assert_eq(env1, env2);
+
+    let other = [runtime_env.RuntimeAtom.local_slot(9u32)];
+    let env3 = pool.intern_env(other.as_slice());
+    -- Closed `env1` has no pending bound vars: composing with `env3` takes the O(1) unchanged path.
+    std.panic.assert_eq(pool.compose_env(env1, env3), env1);
+    std.panic.assert_eq(pool.env_len(env1), 1usize);
+    std.panic.assert_eq(pool.env_atom(env1, 0usize), atom);
+}

@@ -339,6 +339,9 @@ where
         if frame.tag == AstTag.expr_paren or frame.tag == AstTag.pat_paren {
             return while self.pending.len() == frame.start + 1usize;
         }
+        if frame.tag == AstTag.expr_post_lambda and self.pending.len() == frame.start + 2usize {
+            self.normalize_post_lambda(frame)!;
+        }
         let id? = HirNodeId.new(self.hir.*.nodes.len()) else { return error AllocErr.OutOfMemory; }
         let children = if self.separates_member_attrs(frame.tag) and self.has_pending_attr(frame.start) {
             let attr_edges = self.filtered_edges(frame.start, true)!;
