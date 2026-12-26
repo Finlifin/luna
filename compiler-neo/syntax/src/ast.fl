@@ -603,6 +603,9 @@ pub struct RetainedTree {
     modifiers: Vec<Header>,
     top_levels: Vec<TopLevelEntry>,
     root: ?AstId,
+    -- A worker may just have parsed these columns from retained tokens
+    -- in this revision. A subsequent capture starts a new revision.
+    replayed: bool = false,
 }
 
 impl RetainedTree {
@@ -636,7 +639,7 @@ impl RetainedTree {
         quote file: FileId,
     {
         return null while self.file != file or self.digest != Digest128.hash_str(map.text(file)?);
-        let reused = self.top_levels.len();
+        let reused = if self.replayed { 0usize } else { self.top_levels.len() }
         AstTree<map, file> {
             hot: self.hot,
             cold: self.cold,

@@ -9,6 +9,7 @@ use luna_base.{ModuleId, StringPool}
 use luna_syntax.{AstTree, RetainedTokens, RetainedTree}
 use source_map.{FileId, SourceMap}
 use std.mem.Box;
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use std.prelude.*;
 
 struct ParsedAst {
@@ -155,7 +156,84 @@ pub struct SyntaxCache {
     pub bytes: usize = 0usize,
 }
 
+use std.sync.{Arc, Mutex, Send}
+
+struct Restored {
+    file: FileId,
+    tree: RetainedTree,
+}
+
+-- File IDs are indices. A captured tree contains owned columns and
+-- token IDs only. It holds neither the source map nor the symbol table.
+unsafe impl Send for Restored {}
+
+struct Replay {
+    tokens: RetainedTokens,
+    sources: *SourceMap,
+    strings: *StringPool,
+    file: FileId,
+    done: Arc<Mutex<Vec<Restored>>>,
+}
+
+-- Only the source map and string table are borrowed. Both remain
+-- immutable until run joins the entire batch. Token replay uses lookup
+-- only. Keywords, macros and module IDs still belong to the resolver.
+unsafe impl Send for Replay {}
+
+impl Task for Replay {
+    fn run(self, worker: usize) -> Control {
+        let map = self.sources;
+        let file = self.file;
+        let saved? = self.tokens.rebuild<map, file>(self.strings) else { return Control.proceed; }
+        let cell = self.done.as_ref();
+        let guard = cell.lock();
+        guard.as_ptr().push(Restored { file: self.file, tree: saved });
+        Control.proceed
+    }
+}
+
 impl SyntaxCache {
+    -- Only the incoming cache is consumed. The transient columns replace
+    -- the same trees that serial resolution would build in ParsedAstCache.
+    -- The outgoing cache must compact and charge them under its own limit.
+    fn prepare(*self, sources: *SourceMap, strings: *StringPool, jobs: u16) -> #assemble.stop_resolution void {
+        return while jobs < 2u16 or not self.replay_tail.*;
+        let workers = jobs.as(usize).min(8usize);
+        let end = self.trees.len().min(sources.len());
+        var at = self.full_end.*;
+        return while at >= end or end - at < 16usize;
+        var pool = ThreadPool<Replay>.new(workers)! { _ => return, }
+        while at < end {
+            return while assemble.stop_resolution()#;
+            let out = Arc<Mutex<Vec<Restored>>>.new(Mutex<Vec<Restored>>.new(Vec<Restored>.new()));
+            var tasks = TaskGroup<Replay>.new();
+            while at < end and tasks.len() < 64usize {
+                let i = at;
+                at += 1usize;
+                let row? = self.trees[i].take() else { continue; }
+                row match {
+                    .columns(tree) => self.trees[i].* = Snapshot.columns(tree),
+                    .tokens(tokens) => {
+                        self.bytes.* -= tokens.ref.storage_bytes();
+                        tasks.push(Replay {
+                            tokens: tokens, sources: sources, strings: strings,
+                            file: FileId.from_raw(i.as(u32)).unwrap(), done: out.clone(),
+                        });
+                    },
+                }
+            }
+            continue while tasks.len() == 0usize;
+            pool.run(tasks)! { _ => return, }
+            -- Any slot that failed to replay will be parsed normally.
+            let finished? = out.into_inner() else { return; }
+            var ready = finished.into_inner();
+            while ready.pop() is row? do {
+                self.bytes.* += row.ref.tree.storage_bytes();
+                self.trees[row.file.index()].* = Snapshot.columns(row.tree);
+            }
+        }
+    }
+
     pub fn new() -> Self = Self {}
 
     fn downgrade(*self, needed: usize, budget: usize) {

@@ -1163,6 +1163,7 @@ where
     let scope = resolve_inputs(
         project, sources, fc.strings, diags,
         .recover = navigation.is_some(),
+        .jobs = jobs,
         .inputs = inputs,
         .vfs = vfs,
         .revision = revision,

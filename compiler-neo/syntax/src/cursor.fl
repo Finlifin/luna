@@ -340,6 +340,19 @@ impl RetainedTokens {
         self.atoms.capacity() * Type.size_of(Atom) + self.items.capacity() * Type.size_of(TopLevelEntry)
     }
 
+    -- Rebuild detached columns for the current revision without
+    -- letting the dependent source map or file escape to another task.
+    pub fn rebuild(self, strings: *StringPool) -> &self ?RetainedTree
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+    {
+        let tree? = self.restore<map, file>(strings) else { return null; }
+        var saved = RetainedTree.capture<map, file>(tree)?;
+        saved.replayed = true;
+        saved
+    }
+
     pub fn restore(self, strings: *StringPool) -> ?AstTree<map, file>
     where
         quote map: *SourceMap,

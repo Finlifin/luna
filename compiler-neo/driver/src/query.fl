@@ -299,6 +299,7 @@ fn semantic_query(
     let scope = project.resolve_inputs(
         proj.ref, map, pool, diags, .recover = recover, .vfs = fs,
         .revision = if reusable { edit.ref } else { null },
+        .jobs = opts.jobs,
         .cancel = cancel,
     )!;
     cancellation.checkpoint(cancel)!;

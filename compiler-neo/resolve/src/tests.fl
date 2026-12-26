@@ -360,3 +360,49 @@ test resolve_syntax_budget_preserves_tokens_when_columns_do_not_fit {
     cache.remember(first, saved_tree<map.ref, first>(strings.ref), 1usize);
     std.panic.assert_eq(cache.bytes, 0usize);
 }
+
+test resolve_syntax_replay_joins_before_consumption_and_skips_changed_sources {
+    use assemble.stop_resolution;
+    var strings = luna_base.StringPool.new();
+    var old = source_map.SourceMap.new();
+    var next = source_map.SourceMap.new();
+    var cache = ast_cache.SyntaxCache.new();
+    let source = "pub fn length(n: u32) -> u32 { n + 5u32 }";
+    let n = 150usize;
+    var limit = 0usize;
+    for i in 0usize..n {
+        let path = std.fmt.format("part{}.fl", i);
+        let file = old.add(path.as_str(), source);
+        let _ = next.add(path.as_str(), if i == 42usize { "pub fn changed() {}" } else { source });
+        if i == 0usize {
+            let sample = luna_syntax.RetainedTokens.take(saved_tree<old.ref, file>(strings.ref));
+            limit = n * sample.ref.storage_bytes();
+        }
+        cache.remember(file, saved_tree<old.ref, file>(strings.ref), limit);
+    }
+    std.panic.assert_eq(cache.bytes, limit);
+    cache.prepare(next.ref, strings.ref, 1u16)# {
+        stop_resolution() => std.panic.panic("serial replay must remain lazy"),
+    }
+    var batches = 0usize;
+    cache.prepare(next.ref, strings.ref, 4u16)# {
+        stop_resolution() => {
+            batches += 1usize;
+            batches == 2usize
+        },
+    }
+    std.panic.assert_eq(batches, 2usize);
+    std.panic.assert(cache.bytes > limit);
+    for i in 0usize..n {
+        let file = source_map.FileId.from_raw(i.as(u32)).unwrap();
+        let tree = cache.restore<next.ref, file>(strings.ref);
+        if tree is restored? do {
+            std.panic.assert(i != 42usize);
+            std.panic.assert_eq(restored.ref.reused_count(), 0usize);
+        } else {
+            std.panic.assert_eq(i, 42usize);
+        }
+        std.panic.assert(cache.restore<next.ref, file>(strings.ref).is_none());
+    }
+    std.panic.assert_eq(cache.bytes, 0usize);
+}

@@ -709,6 +709,7 @@ fn build_package_set_internal(
     macro_registry: MacroRegistry,
     retain_asts: bool,
     .previous: ast_cache.SyntaxCache = ast_cache.SyntaxCache {},
+    .jobs: u16 = 1u16,
     .inputs: ?*Vec<String> = null,
     .vfs: ?*vfs_kit.Vfs = null,
 ) -> #[emit_diag, stop_resolution] &previous !ResolveErr PackageSetBaseWithAsts {
@@ -716,6 +717,7 @@ fn build_package_set_internal(
     b.recover = recover;
     b.retain_asts = retain_asts;
     b.previous = previous;
+    b.ref.previous.prepare(sources, strings, jobs)#;
     b.registry = macro_registry;
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
@@ -778,6 +780,7 @@ pub fn build_package_set_base_with_asts(
     .macro_limits: MacroBudget = MacroBudget {},
     .macro_registry: MacroRegistry = MacroRegistry.new(),
     .previous: ast_cache.SyntaxCache = ast_cache.SyntaxCache {},
+    .jobs: u16 = 1u16,
     .inputs: ?*Vec<String> = null,
     .vfs: ?*vfs_kit.Vfs = null,
 ) -> #emit_diag &previous !ResolveErr PackageSetBaseWithAsts
@@ -791,6 +794,7 @@ where
         .macro_limits = macro_limits,
         .macro_registry = macro_registry,
         .previous = previous,
+        .jobs = jobs,
         .inputs = inputs,
         .vfs = vfs,
     )# {
@@ -806,6 +810,7 @@ pub fn build_package_set_observed(
     .macro_limits: MacroBudget = MacroBudget {},
     .macro_registry: MacroRegistry = MacroRegistry.new(),
     .previous: ast_cache.SyntaxCache = ast_cache.SyntaxCache {},
+    .jobs: u16 = 1u16,
     .inputs: ?*Vec<String> = null,
     .vfs: ?*vfs_kit.Vfs = null,
 ) -> #[emit_diag, stop_resolution] &previous !ResolveErr PackageSetBaseWithAsts
@@ -816,6 +821,7 @@ where
     build_package_set_internal(
         packages, sources, strings, recover, macro_limits, macro_registry, true,
         .previous = previous,
+        .jobs = jobs,
         .inputs = inputs,
         .vfs = vfs,
     )#

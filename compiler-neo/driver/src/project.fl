@@ -1153,6 +1153,7 @@ fn resolve_inputs(
     map: *SourceMap,
     pool: *StringPool,
     diags: *Vec<CompilerDiag>,
+    .jobs: u16 = 1u16,
     .recover: bool = false,
     .revision: ?*revisions.Revision = null,
     .cancel: ?*cancellation.Token = null,
@@ -1177,6 +1178,7 @@ where
         pool,
         .recover = recover,
         .previous = previous,
+        .jobs = requests.effective_workers(jobs)!.as(u16),
         .inputs = inputs,
         .vfs = vfs,
     )# {
