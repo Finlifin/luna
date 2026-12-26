@@ -1,0 +1,42 @@
+use std.prelude.*;
+
+struct Wave {
+    delta: BitVec<64>,
+}
+
+enum Work {
+    idle,
+    changed,
+}
+
+derive Clone, Copy, Eq for Work;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .idle => void,
+        .changed => BitVec<64>,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Wave {
+    assoc Tag: Type = Work;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Work = if self.delta.* == 0 { .idle } else { .changed }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .changed { self.delta.* } else { () }
+    }
+}
+
+unsafe impl StableVariantPatternView for Wave {}
+
+test project_word {
+    let wave = Wave { delta: BitVec<64>.from_bit(5usize) }
+    let result = wave match {
+        .idle => 0u64,
+        .changed(bits) => bits.as(u64),
+    }
+    assert(result == 32u64);
+}
