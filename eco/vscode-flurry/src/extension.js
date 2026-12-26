@@ -6,6 +6,8 @@ const path = require("path");
 const vscode = require("vscode");
 const { LspClient, ERR_CANCELLED, ERR_TIMED_OUT } = require("./lsp_client");
 
+const { watchedFiles, currentDiagnostics } = require("./editor_events");
+
 const LANGUAGE_ID = "flurry";
 const DOCUMENT_SELECTOR = [{ scheme: "file", language: LANGUAGE_ID }];
 
@@ -44,6 +46,7 @@ const AUTO_RESTART_WINDOW_MS = 60_000;
 
 /** @type {LspClient | null} */
 let activeClient = null;
+const externalChanges = watchedFiles(() => activeClient);
 /** @type {vscode.Disposable[]} */
 let serverFeatureDisposables = [];
 /** @type {vscode.OutputChannel | null} */
@@ -102,6 +105,7 @@ async function activate(context) {
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument((doc) => {
       if (isFlurryDocument(doc) && activeClient && activeClient.isRunning()) {
+        externalChanges.flush();
         activeClient.sendNotification("textDocument/didOpen", {
           textDocument: {
             uri: doc.uri.toString(),
@@ -124,6 +128,7 @@ async function activate(context) {
         rangeLength: change.rangeLength,
         text: change.text,
       }));
+      externalChanges.flush();
       activeClient.sendNotification("textDocument/didChange", {
         textDocument: {
           uri: event.document.uri.toString(),
@@ -134,6 +139,7 @@ async function activate(context) {
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
       if (isFlurryDocument(doc) && activeClient && activeClient.isRunning()) {
+        externalChanges.flush();
         activeClient.sendNotification("textDocument/didSave", {
           textDocument: { uri: doc.uri.toString() },
         });
@@ -148,6 +154,7 @@ async function activate(context) {
         diagnosticCollection.delete(doc.uri);
       }
       if (activeClient && activeClient.isRunning()) {
+        externalChanges.flush();
         activeClient.sendNotification("textDocument/didClose", {
           textDocument: { uri: doc.uri.toString() },
         });
@@ -157,6 +164,7 @@ async function activate(context) {
       if (!activeClient || !activeClient.isRunning()) {
         return;
       }
+      externalChanges.flush();
       activeClient.sendNotification("workspace/didChangeWorkspaceFolders", {
         event: {
           added: event.added.map((f) => ({ uri: f.uri.toString(), name: f.name })),
@@ -182,6 +190,7 @@ async function activate(context) {
         refreshRunningStatusBar();
       }
       if (activeClient && activeClient.isRunning()) {
+        externalChanges.flush();
         activeClient.sendNotification("workspace/didChangeConfiguration", {
           settings: { flurry: readFlurrySettings(activeServerSysroot) },
         });
@@ -191,7 +200,7 @@ async function activate(context) {
 
   // Watch external `.fl` and manifest changes on disk (skipping redundant `change` events for open `.fl` buffers).
   const watcher = vscode.workspace.createFileSystemWatcher(
-    "**/{*.fl,package.fl,flurry.toml,flurryfmt.fl}"
+    "**/{*.fl,flurry.toml,luna.lock}"
   );
   const notifyWatched = (uri, type) => {
     if (!activeClient || !activeClient.isRunning()) {
@@ -210,19 +219,18 @@ async function activate(context) {
         return;
       }
     }
-    activeClient.sendNotification("workspace/didChangeWatchedFiles", {
-      changes: [{ uri: uri.toString(), type }],
-    });
+    externalChanges.push(uri.toString(), type);
   };
   watcher.onDidCreate((uri) => notifyWatched(uri, 1));
   watcher.onDidChange((uri) => notifyWatched(uri, 2));
   watcher.onDidDelete((uri) => notifyWatched(uri, 3));
-  context.subscriptions.push(watcher);
+  context.subscriptions.push(watcher, externalChanges);
 
   await startLanguageServer(context, false);
 }
 
 async function deactivate() {
+  externalChanges.dispose();
   disposeFeatureProviders();
   lastRawDiagnostics.clear();
   if (activeClient) {
@@ -237,6 +245,7 @@ async function deactivate() {
  * @param {boolean} notifyUser
  */
 async function restartLanguageServer(context, notifyUser) {
+  externalChanges.dispose();
   disposeFeatureProviders();
   lastRawDiagnostics.clear();
   if (diagnosticCollection) {
@@ -315,7 +324,7 @@ async function startLanguageServer(context, notifyUser) {
   });
 
   client.on("notification:textDocument/publishDiagnostics", (params) => {
-    handlePublishDiagnostics(params);
+    if (activeClient === client) handlePublishDiagnostics(params);
   });
 
   let serverInitialized = false;
@@ -460,6 +469,7 @@ async function provideFlurryFormattingEdits(extensionPath, doc, options, token) 
 
   if (activeClient && activeClient.isRunning()) {
     try {
+      externalChanges.flush();
       const res = await activeClient.sendRequest(
         "textDocument/formatting",
         {
@@ -601,6 +611,7 @@ async function safeLspRequest(method, params, token, fallback, timeoutMs) {
     return fallback;
   }
   try {
+    externalChanges.flush();
     return await activeClient.sendRequest(method, params, token, timeoutMs);
   } catch (err) {
     if (!isIgnorableRequestError(err)) {
@@ -809,6 +820,7 @@ function registerFeatureProviders(initResult) {
         if (!activeClient || !activeClient.isRunning()) {
           throw new Error("luna lsp language server is not running");
         }
+        externalChanges.flush();
         const res = await activeClient.sendRequest(
           "textDocument/prepareRename",
           toTextDocumentPosition(doc, pos),
@@ -978,6 +990,7 @@ function handlePublishDiagnostics(params) {
   if (!diagnosticCollection || !params || typeof params.uri !== "string") {
     return;
   }
+  if (!currentDiagnostics(params, vscode.workspace.textDocuments)) return;
   const rawList = Array.isArray(params.diagnostics) ? params.diagnostics : [];
   if (rawList.length > 0) {
     lastRawDiagnostics.set(params.uri, rawList);

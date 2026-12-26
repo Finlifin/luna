@@ -179,6 +179,56 @@ async function testChunkedMockJsonRpcAndCancellation() {
   await client.stop();
 }
 
+function testEditorEvents() {
+  const { watchedFiles, currentDiagnostics } = require(path.join(EXT_ROOT, "src", "editor_events.js"));
+  const sent = [];
+  let client = {
+    isRunning: () => true,
+    sendNotification(method, params) {
+      assert.strictEqual(method, "workspace/didChangeWatchedFiles");
+      sent.push(params.changes);
+    },
+  };
+  const pending = new Map();
+  const watcher = watchedFiles(() => client, {
+    setTimeout(f, ms) {
+      const token = {};
+      pending.set(token, { f, ms });
+      return token;
+    },
+    clearTimeout(token) {
+      pending.delete(token);
+    },
+  });
+  const uri = "file:///src/a.fl";
+  watcher.push(uri, 3);
+  const deadline = [...pending.keys()].find((key) => pending.get(key).ms === 200);
+  watcher.push(uri, 1);
+  for (let i = 0; i < 32; ++i) watcher.push(`file:///src/part${i}.fl`, 2);
+  assert.strictEqual(pending.size, 2);
+  assert.strictEqual(sent.length, 0);
+  pending.get(deadline).f();
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(sent[0].length, 34);
+  assert.deepStrictEqual(sent[0].slice(0, 2), [{ uri, type: 3 }, { uri, type: 1 }]);
+  assert.strictEqual(pending.size, 0);
+  watcher.push(uri, 2);
+  [...pending.values()].find(({ ms }) => ms === 50).f();
+  assert.strictEqual(sent.length, 2);
+  watcher.push(uri, 2);
+  client = { ...client };
+  watcher.flush();
+  assert.strictEqual(sent.length, 2, "old watcher batch must not cross a restart");
+  watcher.push(uri, 1);
+  watcher.dispose();
+  assert.strictEqual(pending.size, 0);
+  const documents = [{ uri, version: 12 }];
+  assert.ok(currentDiagnostics({ uri, version: 12 }, documents));
+  assert.ok(!currentDiagnostics({ uri, version: 11 }, documents));
+  assert.ok(!currentDiagnostics({ uri, version: 12 }, []));
+  assert.ok(currentDiagnostics({ uri }, []));
+}
+
 function testExtensionModuleLoadsWithStubVscode() {
   const origLoad = Module._load;
   Module._load = function patchedLoad(request, parent, isMain) {
@@ -433,6 +483,7 @@ async function testLiveLunaRoundtripIfAvailable() {
 
 async function main() {
   verifyStaticAssets();
+  testEditorEvents();
   testExtensionModuleLoadsWithStubVscode();
   await testChunkedMockJsonRpcAndCancellation();
   await testLiveLunaRoundtripIfAvailable();
