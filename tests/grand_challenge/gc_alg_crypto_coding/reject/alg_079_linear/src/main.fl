@@ -1,0 +1,9 @@
+use gc_alg_crypto_coding.{Argon2id, Cost}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let h = Argon2id.new(Cost { memory: 8u32, passes: 1u32, lanes: 1u32 })! {
+        _ => abort(),
+    }
+    0i32
+}

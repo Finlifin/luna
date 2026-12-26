@@ -1,0 +1,266 @@
+pub use suite.{EXPECTED, run}
+use blake.{Blake, clear, expand, load64, wipe}
+use block.{Block, compress}
+use builtin.math.bit_xor;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub enum ArgonErr {
+    InvalidCost,
+    InvalidLength,
+}
+
+derive Clone, Copy, Eq, Debug for ArgonErr;
+
+pub struct Cost {
+    pub memory: u32,
+    pub passes: u32,
+    pub lanes: u32,
+}
+
+derive Clone, Copy for Cost;
+
+impl Cost {
+    fn valid(self) -> bool = self.passes > 0u32 and self.lanes > 0u32 and self.lanes < 0x1000000u32 and self.memory >= self.lanes * 8u32;
+    fn segment(self) -> usize = self.memory.as(usize) / (4usize * self.lanes.as(usize));
+}
+
+struct Lane
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    data: Vec<Block, .A = A, .allocator = allocator>,
+}
+
+impl Drop for Lane<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn drop(*self) {
+        for i in 0usize..self.data.len() {
+            clear(self.data[i].as_slice());
+        }
+    }
+}
+
+impl Lane<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn allocate(n: usize) -> !AllocErr Self {
+        let data = Vec<Block, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for j in 0usize..n {
+            data.try_push(Block.from_repeat(0u64))!;
+        }
+        Self { data: data }
+    }
+
+    spec fn blocks(*self) -> MemoryView = self.data.buffer();
+
+    fn segment(*self, s: usize) -> &self.blocks() Slice<Block>
+    where
+        outcomes read(self) and system(),
+    {
+        let width = self.data.len() / 4usize;
+        let all = self.data.as_slice();
+        all.slice(s * width, (s + 1usize) * width).unwrap()
+    }
+
+    fn init(*self, h: *Array<u8, 64>, id: usize) {
+        let input = Array<u8, 72>.from_repeat(0u8);
+        let output = Array<u8, 1024>.from_repeat(0u8);
+        for i in 0usize..64usize {
+            input[i].* = h[i].*;
+        }
+        let index = id.as(u32).to_le_bytes();
+        for i in 0usize..4usize {
+            input[68usize + i].* = index[i].*;
+        }
+        for j in 0usize..2usize {
+            input[64usize].* = j.as(u8);
+            expand(input.as_slice(), output.as_slice());
+            for k in 0usize..128usize {
+                self.data[j][k].* = load64(output.as_slice(), k * 8usize);
+            }
+        }
+        wipe(input.as_slice());
+        wipe(output.as_slice());
+    }
+
+    fn accumulate(*self, out: *Block)
+    where
+        requires separated(self.blocks(), out),
+    {
+        let last = self.data[self.data.len() - 1usize];
+        for i in 0usize..128usize {
+            out[i].* = bit_xor(out[i].*, last[i].*);
+        }
+    }
+}
+
+fn addresses(cost: Cost, pass: usize, lane: usize, s: usize, batch: usize, dst: *Block) {
+    let zero = Block.from_repeat(0u64);
+    let input = Block.from_repeat(0u64);
+    let tmp = Block.from_repeat(0u64);
+    input[0usize].* = pass.as(u64);
+    input[1usize].* = lane.as(u64);
+    input[2usize].* = s.as(u64);
+    input[3usize].* = cost.segment().as(u64) * 4u64 * cost.lanes.as(u64);
+    input[4usize].* = cost.passes.as(u64);
+    input[5usize].* = 2u64;
+    input[6usize].* = batch.as(u64) + 1u64;
+    compress(zero.ref, input.ref, tmp.ref, false);
+    compress(zero.ref, tmp.ref, dst, false);
+}
+
+fn reference(pass: usize, s: usize, i: usize, width: usize, same: bool, j: u64) -> usize {
+    let prior = if pass == 0usize { s * width } else { 3usize * width }
+    let area = if same { prior + i - 1usize } else { prior - (i == 0usize).select(1usize, 0usize) }
+    let low = j'bitvec[0..32].as(u64);
+    let x = (low * low)'bitvec[32..64].as(u64);
+    let y = (x * area.as(u64))'bitvec[32..64].as(usize);
+    let start = if pass == 0usize { 0usize } else { (s + 1usize) * width };
+    (start + area - 1usize - y) % (4usize * width)
+}
+
+struct Memory
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    cost: Cost,
+    lanes: Vec<Lane<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+impl Memory<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Within a slice only earlier blocks in this same lane are visible.
+    -- Cross-lane references always target a completed slice.
+    fn fill(*self, pass: usize, s: usize, lane: usize) {
+        let cost = self.cost.*;
+        let width = cost.segment();
+        let current = self.lanes[lane].segment(s);
+        let independent = pass == 0usize and s < 2usize;
+        let first = pass == 0usize and s == 0usize;
+        let start = first.select(2usize, 0usize);
+        let mask = Block.from_repeat(0u64);
+        for i in start..width {
+            let col = s * width + i;
+            let prev = if col == 0usize { 4usize * width - 1usize } else { col - 1usize }
+            let x = self.lanes[lane].data[prev];
+            let j = if independent {
+                if i == start or i % 128usize == 0usize {
+                    addresses(cost, pass, lane, s, i / 128usize, mask.ref);
+                }
+                mask[i % 128usize].*
+            } else {
+                x[0usize].*
+            }
+            let l = if first { lane } else { j'bitvec[32..64].as(usize) % self.lanes.len() }
+            let z = reference(pass, s, i, width, l == lane, j);
+            assert(l == lane or z / width != s);
+            let y = self.lanes[l].data[z];
+            compress(x, y, current[i], pass != 0usize);
+        }
+        clear(mask.as_slice());
+    }
+
+    fn compute(*self, password: Slice<u8>, salt: Slice<u8>, secret: Slice<u8>, context: Slice<u8>, out: Slice<u8>) -> !ArgonErr void {
+        let limit = 0xffff_ffffusize;
+        return error ArgonErr.InvalidLength while out.len() < 4usize or out.len() > limit or salt.len() < 8usize or salt.len() > limit;
+        return error ArgonErr.InvalidLength while password.len() > limit or secret.len() > limit or context.len() > limit;
+        let h = Blake.start(64usize);
+        h.word(self.cost.lanes.*);
+        h.word(out.len().as(u32));
+        h.word(self.cost.memory.*);
+        h.word(self.cost.passes.*);
+        h.word(0x13u32);
+        h.word(2u32);
+        h.field(password);
+        h.field(salt);
+        h.field(secret);
+        h.field(context);
+        let seed = Array<u8, 64>.from_repeat(0u8);
+        h.finish(seed.as_slice());
+        for i in 0usize..self.lanes.len() {
+            self.lanes[i].init(seed.ref, i);
+        }
+        wipe(seed.as_slice());
+        for pass in 0usize..self.cost.passes.*.as(usize) {
+            for s in 0usize..4usize {
+                for i in 0usize..self.lanes.len() {
+                    self.fill(pass, s, i);
+                }
+            }
+        }
+        let final_block = Block.from_repeat(0u64);
+        for i in 0usize..self.lanes.len() {
+            self.lanes[i].accumulate(final_block.ref);
+        }
+        let bytes = Array<u8, 1024>.from_repeat(0u8);
+        for i in 0usize..128usize {
+            let part = final_block[i].*.to_le_bytes();
+            for j in 0usize..8usize {
+                bytes[8usize * i + j].* = part[j].*;
+            }
+        }
+        clear(final_block.as_slice());
+        expand(bytes.as_slice(), out);
+        wipe(bytes.as_slice());
+    }
+}
+
+pub struct Argon2id
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private state: Memory<.A = A, .allocator = allocator>,
+}
+
+impl Linear for Argon2id<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {}
+
+impl Argon2id<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(cost: Cost) -> ![AllocErr, ArgonErr] Self {
+        Self { state: Self.storage(cost)! }
+    }
+
+    fn storage(cost: Cost) -> ![AllocErr, ArgonErr] Memory<.A = A, .allocator = alloc> {
+        return error ArgonErr.InvalidCost while not cost.valid();
+        let count = cost.lanes.as(usize);
+        let lanes = Vec<Lane<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(count)!;
+        for i in 0usize..count {
+            lanes.try_push(Lane<.A = A, .allocator = alloc>.allocate(4usize * cost.segment())!)!;
+        }
+        Memory<.A = A, .allocator = alloc> { cost: cost, lanes: lanes }
+    }
+
+    pub fn new(cost: Cost) -> !DecideAllocErr(alloc) !ArgonErr Self {
+        Self { state: deliver_domain_alloc<alloc>(ArgonErr, Self.storage(cost))! }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let cost = self.state.cost.*;
+        return false while not cost.valid() or cost.lanes.as(usize) != self.state.lanes.len();
+        for i in 0usize..self.state.lanes.len() {
+            return false while self.state.lanes[i].data.len() != cost.segment() * 4usize;
+        }
+        true
+    }
+
+    pub fn cancel(self) {
+        let Argon2id { state: _ } = self;
+    }
+
+    -- Input and output buffers stay with the caller. Consuming this
+    -- object wipes its private matrix on success and on validation error.
+    pub fn derive_key(self, password: Slice<u8>, salt: Slice<u8>, secret: Slice<u8>, context: Slice<u8>, out: Slice<u8>) -> !ArgonErr void {
+        let Argon2id { state } = self;
+        state.compute(password, salt, secret, context, out)
+    }
+}
+
+test invalid_geometry {
+    assert(not Cost { memory: 0u32, passes: 1u32, lanes: 0u32 }.valid());
+    assert(not Cost { memory: 8u32, passes: 0u32, lanes: 1u32 }.valid());
+    assert(not Cost { memory: 15u32, passes: 1u32, lanes: 2u32 }.valid());
+    assert(not Cost { memory: 0xffffffffu32, passes: 1u32, lanes: 0x1000000u32 }.valid());
+    assert(Cost { memory: 19u32, passes: 1u32, lanes: 2u32 }.segment() == 2usize);
+}

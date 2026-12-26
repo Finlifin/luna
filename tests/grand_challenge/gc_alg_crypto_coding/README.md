@@ -158,6 +158,28 @@ Berlekamp–Massey、Chien 搜索、Forney 求值及重编码核对，耗时 O(n
 按幂次和独立的多项式长除法比较分片值，并逐个核对恢复结果与实际差异位置。
 另测门限不足、纠错冗余不足、参数不匹配、重复编号、超出半径、255 人边界和遗漏消费的静态拒绝。
 
+## ALG-079 · Argon2id
+
+按 [RFC 9106 §3 与 §5.3](https://www.rfc-editor.org/rfc/rfc9106.html#section-5.3)
+和 [RFC 7693 §3](https://www.rfc-editor.org/rfc/rfc7693.html#section-3) 验证版本 0x13 的公开互操作样例。
+`Argon2id.new(Cost { memory, passes, lanes })` 返回一次性工作区，memory 单位为 KiB。
+`derive_key(password, salt, secret, context, out)` 或 `cancel()` 消费一次。
+盐至少 8 字节，输出至少 4 字节。调用者负责输入与输出缓冲区，参数须来自可信配置。
+小内存数值仅供测试。本实现未经过安全审计。
+
+BLAKE2b 按 LE32 前缀吸收参数，变长摘要构造每车道的两个起始块。
+每个 Lane 单独分配，按块存储 128 个 u64，segment 借用精确的车道视图。
+按四片顺序依次执行各车道，检查跨车道引用只读已完成的片，未启动多线程。
+首轮前两片使用独立地址块，随后用前块取址。BlaMka 通过四路 SIMD 执行行列置换。
+separated 约束末块与归约区，各车道及 BLAKE2b 状态在 Drop 中执行 volatile 清零。
+不保证消除寄存器或编译器生成的临时副本。
+
+逐字节核对 RFC 9106 §5.3 的 32 字节输出，首 8 字节小端值为 7815566754445091853。
+另用 libargon2.so.1 的 argon2id_hash_raw 互操作向量覆盖内存取整、地址块换页、4/32/64/65 字节输出。
+500 组随机块用标量四分之一轮和显式转置逐字核对 SIMD 压缩。
+三分配器覆盖五个注入点，另在定长缓冲内核对退出后整个 8 KiB 工作矩阵为零。
+[遗漏消费](reject/alg_079_linear/src/main.fl) 应报 E7409。流水线属性仍受 E2001 阻塞。
+
 ## ALG-080 · 二元 FRI 功能验证
 
 按 [Ben-Sasson 等的 FRI 协议](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ICALP.2018.14)
