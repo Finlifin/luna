@@ -73,7 +73,7 @@ use luna_mach_ir.{
     SpillSlotKind,
     VReg,
 }
-use regs.CondCode;
+use regs.{CondCode, ShiftType}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use tpde_control.FLOW_INTRINSIC_AARCH64_MAGIC;
@@ -202,6 +202,20 @@ pub enum Aarch64MachOp {
     -- Copy fixed arg reg before call / capture return reg
     copy_to_fixed = 131,
     copy_from_fixed = 132,
+    -- Compact bit-test branches, shifted ALU, scaled reg-indexed mem, and conditional-op selects
+    tbz = 133,
+    tbnz = 134,
+    add_r_shift = 135,
+    sub_r_shift = 136,
+    ldr_idx = 137,
+    str_idx = 138,
+    csinc_cc = 139,
+    csinv_cc = 140,
+    csneg_cc = 141,
+    lsl_ri = 142,
+    lsr_ri = 143,
+    asr_ri = 144,
+    ror_ri = 145,
 }
 
 impl Clone for Aarch64MachOp {
@@ -331,6 +345,19 @@ impl Aarch64MachOp {
             .param_def => "param",
             .copy_to_fixed => "mov.arg",
             .copy_from_fixed => "mov.ret",
+            .tbz => "tbz",
+            .tbnz => "tbnz",
+            .add_r_shift => "add.sh",
+            .sub_r_shift => "sub.sh",
+            .ldr_idx => "ldr.idx",
+            .str_idx => "str.idx",
+            .csinc_cc => "csinc",
+            .csinv_cc => "csinv",
+            .csneg_cc => "csneg",
+            .lsl_ri => "lsl.imm",
+            .lsr_ri => "lsr.imm",
+            .asr_ri => "asr.imm",
+            .ror_ri => "ror.imm",
         }
     }
 }
@@ -383,6 +410,254 @@ fn map_mach_err(res: ![AllocErr, MachErr] T) -> ![AllocErr, Aarch64CodegenErr] T
         AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
         _ => return error Aarch64CodegenErr.MachIrFailure,
     }
+}
+
+pure fn swap_cond_code(cc: CondCode) -> CondCode {
+    cc match {
+        .lt => .gt,
+        .le => .ge,
+        .gt => .lt,
+        .ge => .le,
+        .lo => .hi,
+        .ls => .hs,
+        .hi => .lo,
+        .hs => .ls,
+        _ => cc,
+    }
+}
+
+pure fn single_bit_index(mask: u64) -> ?u8 {
+    return null while mask == 0u64 or builtin.math.bit_and(mask, mask - 1u64) != 0u64;
+    mask.trailing_zeros().as(u8)
+}
+
+pure fn pow2_mul_shift(c: u64) -> ?u8 {
+    c match {
+        2u64 => 1u8,
+        4u64 => 2u8,
+        8u64 => 3u8,
+        _ => null,
+    }
+}
+
+fn const_int_of(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    fv: FlowValId,
+) -> ?u64
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return null while fv.is_region_arg();
+    let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
+    let hot? = graph.hot_row(nid) else { return null; }
+    return hot.data while hot.op == .const_int;
+    null
+}
+
+-- Classify structured FlowIR regions that provably terminate in a trap,
+-- `noreturn` abort/panic, or explicit cold path so ISel lowers them with
+-- `is_cold = true`, `exec_weight = 1`, hot-fallthrough branch ordering, and
+-- `.text.cold` splitting.
+fn region_is_provably_cold(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    rid: FlowRegionId,
+    depth: usize,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return false while depth >= 8usize;
+    let row? = graph.region_row(rid) else { return false; }
+    var live_nodes = 0usize;
+    var all_flagged_cold = true;
+    for k in 0usize..row.nodes.len_usize() {
+        let raw? = graph.extra_word(row.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(raw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        live_nodes += 1usize;
+        if not hot.flags.is_cold and hot.op != .osdc_drop_call {
+            all_flagged_cold = false;
+        }
+        return true while hot.op == .runtime_trap;
+        if
+            (hot.op matches .apply_direct or .apply_indirect or .apply_dyn)
+                and hot.result_ty.term() == TermId.ty_noreturn
+        {
+            return true;
+        }
+        if (hot.op matches .seq_node or .handle_scope) and hot.flags.is_packet {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_aux(pkt, 0usize).and_then(|w| FlowRegionId.new(w)) is child_rid? do {
+                    return true while region_is_provably_cold(graph, child_rid, depth + 1usize);
+                }
+            }
+        }
+        if (hot.op matches .gamma_branch or .gamma_switch) and hot.flags.is_packet {
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            let n_arms = if hot.op == .gamma_branch {
+                2usize
+            } else {
+                let c? = graph.packet_aux(pkt, 0usize) else { continue; }
+                c.as(usize) + 1usize
+            }
+            var all_cold = true;
+            var saw_arm = false;
+            for ai in 0usize..n_arms {
+                let idx = if hot.op == .gamma_switch { 1usize + 2usize * ai } else { ai }
+                let raw_arm? = graph.packet_aux(pkt, idx) else {
+                    all_cold = false;
+                    break;
+                }
+                continue while hot.op == .gamma_switch and ai == 0usize and (raw_arm == 0u32 or raw_arm == u32.MAX);
+                let sub? = FlowRegionId.new(raw_arm) else {
+                    all_cold = false;
+                    break;
+                }
+                saw_arm = true;
+                if not region_is_provably_cold(graph, sub, depth + 1usize) {
+                    all_cold = false;
+                    break;
+                }
+            }
+            return true while saw_arm and all_cold;
+        }
+    }
+    live_nodes > 0usize and all_flagged_cold
+}
+
+-- Detect an arm that constructs and immediately returns an error (`err_wrap` + `early_exit`),
+-- used asymmetrically to mark error-return paths cold when the sibling arm is normal control flow.
+fn region_is_error_return(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    rid: FlowRegionId,
+    depth: usize,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return false while depth >= 6usize;
+    let row? = graph.region_row(rid) else { return false; }
+    var saw_err_wrap = false;
+    var saw_exit = false;
+    for k in 0usize..row.nodes.len_usize() {
+        let raw? = graph.extra_word(row.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(raw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        if hot.op == .err_wrap {
+            saw_err_wrap = true;
+        } else if hot.op == .early_exit {
+            saw_exit = true;
+        } else if hot.op == .gamma_branch and hot.flags.is_packet {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_aux(pkt, 0usize).and_then(|w| FlowRegionId.new(w)) is r0? do {
+                    if graph.packet_aux(pkt, 1usize).and_then(|w| FlowRegionId.new(w)) is r1? do {
+                        if
+                            region_is_error_return(graph, r0, depth + 1usize)
+                                and region_is_error_return(graph, r1, depth + 1usize)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    saw_err_wrap and saw_exit
+}
+
+-- Detect an arm that unconditionally exits the enclosing function via `early_exit`.
+-- Inside a loop (`loop_depth > 0`), such an arm runs at most once per invocation.
+fn region_always_early_exits(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    rid: FlowRegionId,
+    depth: usize,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return false while depth >= 6usize;
+    let row? = graph.region_row(rid) else { return false; }
+    for k in 0usize..row.nodes.len_usize() {
+        let raw? = graph.extra_word(row.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(raw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        return true while hot.op == .early_exit;
+        if hot.op == .gamma_branch and hot.flags.is_packet {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_aux(pkt, 0usize).and_then(|w| FlowRegionId.new(w)) is r0? do {
+                    if graph.packet_aux(pkt, 1usize).and_then(|w| FlowRegionId.new(w)) is r1? do {
+                        if
+                            region_always_early_exits(graph, r0, depth + 1usize)
+                                and region_always_early_exits(graph, r1, depth + 1usize)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+-- Check whether a gamma arm is tiny, strictly pure, non-trapping, and safe to
+-- speculate for branchless AArch64 `CSEL`/`CSINC`/`CSINV`/`CSNEG`/`CSET` if-conversion.
+fn region_is_cheap_pure(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    rid: FlowRegionId,
+) -> Tuple<bool, usize>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    let row? = graph.region_row(rid) else { return (false, 0usize); }
+    return (false, 0usize) while row.results.len_usize() != 1usize;
+    var cost = 0usize;
+    for k in 0usize..row.nodes.len_usize() {
+        let raw? = graph.extra_word(row.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(raw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        hot.op match {
+            .const_int or .const_unit or .opt_none => {},
+            .int_unary => {
+                cost += 1usize;
+            },
+            .int_binary => {
+                let pkt? = graph.decode_packet(nid) else { return (false, 0usize); }
+                let op_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                let bin_op? = FlowIntBinOp.from_code(op_raw) else { return (false, 0usize); }
+                let ovf = OverflowMode.decode(graph.packet_aux(pkt, 1usize).unwrap_or(1u32)).unwrap_or(OverflowMode.wrapping);
+                return (false, 0usize) while ovf == .checked_trap;
+                return (false, 0usize) while bin_op matches .int_sdiv or .int_udiv or .int_srem or .int_urem or .bit_bextr;
+                cost += 1usize;
+            },
+            .bool_logic or .bit_slice or .bit_index or .bit_eq => {
+                cost += 1usize;
+            },
+            .scalar_cmp => {
+                let pkt? = graph.decode_packet(nid) else { return (false, 0usize); }
+                let is_float = graph.packet_aux(pkt, 1usize).unwrap_or(0u32) != 0u32;
+                return (false, 0usize) while is_float;
+                cost += 1usize;
+            },
+            _ => return (false, 0usize),
+        }
+        return (false, 0usize) while cost > 2usize;
+    }
+    (true, cost)
 }
 
 struct BlockBuild
@@ -443,6 +718,7 @@ where
     val_slot: Vec<?SpillSlotId, .A = A, .allocator = alloc>,
     val_is_vec: Vec<bool, .A = A, .allocator = alloc>,
     val_abi_kind: Vec<Aarch64ValAbiKind, .A = A, .allocator = alloc>,
+    val_uses: Vec<u32, .A = A, .allocator = alloc>,
     ret_abi_override: ?Aarch64ParamAbi,
     region_extras: Vec<RegionExtraVReg, .A = A, .allocator = alloc>,
     builders: Vec<BlockBuild<A, alloc>, .A = A, .allocator = alloc>,
@@ -469,6 +745,91 @@ where
             self.val_slot.try_push(null)!;
             self.val_is_vec.try_push(false)!;
             self.val_abi_kind.try_push(.gpr)!;
+            self.val_uses.try_push(0u32)!;
+        }
+    }
+
+    fn val_vreg_opt(*self, fv: FlowValId) -> ?VReg {
+        let s = self.slot_of(fv);
+        if s < self.val_vreg.len() { self.val_vreg.get(s).unwrap() } else { null }
+    }
+
+    fn is_single_use(*self, fv: FlowValId) -> bool {
+        let s = self.slot_of(fv);
+        if s < self.val_uses.len() { self.val_uses.get(s).unwrap() <= 1u32 } else { false }
+    }
+
+    fn try_inc_val_use(*self, fv: FlowValId) -> !AllocErr void {
+        let s = self.slot_of(fv);
+        self.try_ensure_val_slot(s)!;
+        let cur = self.val_uses.get(s).unwrap();
+        self.val_uses.set(s, cur.saturating_add(1u32));
+    }
+
+    fn try_count_region_uses(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        rid: FlowRegionId,
+        depth: usize,
+    ) -> !AllocErr void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return while depth >= 32usize;
+        let row? = graph.region_row(rid) else { return; }
+        for ni in 0usize..row.nodes.len_usize() {
+            let raw_nid? = graph.extra_word(row.nodes.start_usize() + ni) else { continue; }
+            let nid? = FlowNodeId.new(raw_nid) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            if hot.flags.is_packet {
+                if graph.decode_packet(nid) is pkt? do {
+                    for vi in 0usize..pkt.val_in.len_usize() {
+                        if graph.packet_val_in(pkt, vi) is iv? do {
+                            self.try_inc_val_use(iv)!;
+                        }
+                    }
+                    hot.op match {
+                        .seq_node or .handle_scope or .theta_loop => {
+                            if graph.packet_aux(pkt, 0usize).and_then(|w| FlowRegionId.new(w)) is sub? do {
+                                self.try_count_region_uses(graph, sub, depth + 1usize)!;
+                            }
+                        },
+                        .gamma_branch => {
+                            if graph.packet_aux(pkt, 0usize).and_then(|w| FlowRegionId.new(w)) is r0? do {
+                                self.try_count_region_uses(graph, r0, depth + 1usize)!;
+                            }
+                            if graph.packet_aux(pkt, 1usize).and_then(|w| FlowRegionId.new(w)) is r1? do {
+                                self.try_count_region_uses(graph, r1, depth + 1usize)!;
+                            }
+                        },
+                        .gamma_switch => {
+                            let n_arms = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                            if graph.packet_aux(pkt, 1usize).and_then(|w| FlowRegionId.new(w)) is drid? do {
+                                self.try_count_region_uses(graph, drid, depth + 1usize)!;
+                            }
+                            for ai in 0usize..n_arms {
+                                if graph.packet_aux(pkt, 3usize + ai * 2usize).and_then(|w| FlowRegionId.new(w)) is arid? do {
+                                    self.try_count_region_uses(graph, arid, depth + 1usize)!;
+                                }
+                            }
+                        },
+                        .err_elim => {
+                            if graph.packet_aux(pkt, 1usize).and_then(|w| FlowRegionId.new(w)) is crid? do {
+                                self.try_count_region_uses(graph, crid, depth + 1usize)!;
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        for ri in 0usize..row.results.len_usize() {
+            if graph.extra_word(row.results.start_usize() + ri).and_then(|w| FlowValId.new(w)) is rv? do {
+                self.try_inc_val_use(rv)!;
+            }
         }
     }
 
@@ -640,9 +1001,15 @@ where
         .is_cold: bool = false,
         .is_loop_header: bool = false,
     ) -> ![AllocErr, Aarch64CodegenErr] usize {
+        let exec_w = when {
+            is_cold => 1u32,
+            loop_depth >= 2u16 => 64u32,
+            loop_depth == 1u16 or is_loop_header => 16u32,
+            else => 4u32,
+        }
         let bid = map_mach_err(
             self.func.try_add_block(
-                .exec_weight = if is_loop_header { 16u32 } else { 1u32 },
+                .exec_weight = exec_w,
                 .loop_depth = loop_depth,
                 .is_cold = is_cold,
                 .is_loop_header = is_loop_header,
@@ -765,11 +1132,633 @@ where
         tmp
     }
 
+    -- Match a single-use shifted operand `(rm, shift_type, amount)` from `bit_shl`/`bit_shr`/`bit_sar`
+    -- (with constant shift `1..=63`) or wrapping `int_mul(rm, 2|4|8)` (`LSL #1..3`).
+    fn try_match_shifted_reg(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        fv: FlowValId,
+    ) -> ?Tuple<VReg, ShiftType, u8>
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return null while fv.is_region_arg() or not self.is_single_use(fv);
+        let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
+        let hot? = graph.hot_row(nid) else { return null; }
+        return null while hot.op != .int_binary or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { return null; }
+        let bin_op? = FlowIntBinOp.from_code(graph.packet_aux(pkt, 0usize).unwrap_or(0u32)) else { return null; }
+        let ovf = OverflowMode.decode(graph.packet_aux(pkt, 1usize).unwrap_or(1u32)).unwrap_or(OverflowMode.wrapping);
+        return null while ovf == .checked_trap;
+        let lhs? = graph.packet_val_in(pkt, 0usize) else { return null; }
+        let rhs? = graph.packet_val_in(pkt, 1usize) else { return null; }
+        bin_op match {
+            .bit_shl or .bit_shr or .bit_sar => {
+                let c? = const_int_of(graph, rhs) else { return null; }
+                return null while c == 0u64 or c >= 64u64;
+                let rm? = self.val_vreg_opt(lhs) else { return null; }
+                let sh = bin_op match {
+                    .bit_shl => ShiftType.lsl,
+                    .bit_shr => ShiftType.lsr,
+                    _ => ShiftType.asr,
+                }
+                return (rm, sh, c.as(u8));
+            },
+            .int_mul => {
+                if const_int_of(graph, rhs) is c? do {
+                    if pow2_mul_shift(c) is amt? do {
+                        if self.val_vreg_opt(lhs) is rm? do {
+                            return (rm, ShiftType.lsl, amt);
+                        }
+                    }
+                }
+                if const_int_of(graph, lhs) is c? do {
+                    if pow2_mul_shift(c) is amt? do {
+                        if self.val_vreg_opt(rhs) is rm? do {
+                            return (rm, ShiftType.lsl, amt);
+                        }
+                    }
+                }
+                null
+            },
+            _ => null,
+        }
+    }
+
+    -- Match a single-use wrapping `int_mul(rn, rm)` whose operands are already materialized as VRegs.
+    fn try_match_mul_regs(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        fv: FlowValId,
+    ) -> ?Tuple<VReg, VReg>
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return null while fv.is_region_arg() or not self.is_single_use(fv);
+        let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
+        let hot? = graph.hot_row(nid) else { return null; }
+        return null while hot.op != .int_binary or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { return null; }
+        let bin_op? = FlowIntBinOp.from_code(graph.packet_aux(pkt, 0usize).unwrap_or(0u32)) else { return null; }
+        return null while bin_op != .int_mul;
+        let ovf = OverflowMode.decode(graph.packet_aux(pkt, 1usize).unwrap_or(1u32)).unwrap_or(OverflowMode.wrapping);
+        return null while ovf == .checked_trap;
+        let lhs? = graph.packet_val_in(pkt, 0usize) else { return null; }
+        let rhs? = graph.packet_val_in(pkt, 1usize) else { return null; }
+        let rn? = self.val_vreg_opt(lhs) else { return null; }
+        let rm? = self.val_vreg_opt(rhs) else { return null; }
+        (rn, rm)
+    }
+
+    -- Match a single-bit test `(reg, bit_0_to_63)` from `bit_index`, 1-bit `bit_slice`/`bit_window`,
+    -- or `bit_and(x, 1 << bit)` for compact ARM64 `TBZ`/`TBNZ` branch emission.
+    fn try_match_single_bit_test(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        fv: FlowValId,
+    ) -> ?Tuple<VReg, u8>
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return null while fv.is_region_arg();
+        let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
+        let hot? = graph.hot_row(nid) else { return null; }
+        return null while not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { return null; }
+        hot.op match {
+            .bit_index => {
+                return null while pkt.val_in.len_usize() >= 2usize;
+                let sv? = graph.packet_val_in(pkt, 0usize).and_then(|v| self.val_vreg_opt(v)) else { return null; }
+                let bit = (graph.packet_aux(pkt, 0usize).unwrap_or(0u32) % 64u32).as(u8);
+                (sv, bit)
+            },
+            .bit_slice or .bit_window => {
+                return null while hot.op == .bit_window and pkt.val_in.len_usize() >= 3usize;
+                let lo = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                let hi = graph.packet_aux(pkt, 1usize).unwrap_or(64u32);
+                return null while hi != lo + 1u32 or lo >= 64u32;
+                let sv? = graph.packet_val_in(pkt, 0usize).and_then(|v| self.val_vreg_opt(v)) else { return null; }
+                (sv, lo.as(u8))
+            },
+            .int_binary => {
+                let bin_op? = FlowIntBinOp.from_code(graph.packet_aux(pkt, 0usize).unwrap_or(0u32)) else { return null; }
+                return null while bin_op != .bit_and;
+                let lhs? = graph.packet_val_in(pkt, 0usize) else { return null; }
+                let rhs? = graph.packet_val_in(pkt, 1usize) else { return null; }
+                if const_int_of(graph, rhs) is m? do {
+                    if single_bit_index(m) is bit? do {
+                        if self.val_vreg_opt(lhs) is sv? do {
+                            return (sv, bit);
+                        }
+                    }
+                }
+                if const_int_of(graph, lhs) is m? do {
+                    if single_bit_index(m) is bit? do {
+                        if self.val_vreg_opt(rhs) is sv? do {
+                            return (sv, bit);
+                        }
+                    }
+                }
+                null
+            },
+            _ => null,
+        }
+    }
+
+    -- Emit an integer compare setting NZCV flags for `cond_fv` and return the `CondCode`
+    -- that holds when `cond_fv` is truthy. Fuses `scalar_cmp`, `bit_eq`, and `bool_logic` NOT.
+    fn try_emit_cmp_for_cond(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        cond_fv: FlowValId,
+        depth: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] CondCode
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        if depth < 4usize and not cond_fv.is_region_arg() {
+            if FlowNodeId.from_index(cond_fv.slot_index()) is nid? do {
+                if graph.hot_row(nid) is hot? do {
+                    if hot.flags.is_packet {
+                        if graph.decode_packet(nid) is pkt? do {
+                            if hot.op == .bool_logic {
+                                let op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                                if op == 0u32 or pkt.val_in.len_usize() == 1usize {
+                                    if graph.packet_val_in(pkt, 0usize) is inner? do {
+                                        if self.val_vreg_opt(inner).is_some() {
+                                            let inner_cc = self.try_emit_cmp_for_cond(graph, inner, depth + 1usize)!;
+                                            return inner_cc.invert();
+                                        }
+                                    }
+                                }
+                            } else if hot.op == .scalar_cmp or hot.op == .bit_eq {
+                                let is_float = if hot.op == .scalar_cmp {
+                                    graph.packet_aux(pkt, 1usize).unwrap_or(0u32) != 0u32
+                                } else {
+                                    false
+                                }
+                                if not is_float {
+                                    let cmp_raw = graph.packet_aux(pkt, 0usize).unwrap_or(FlowCmpKind.eq.code());
+                                    let cmp = FlowCmpKind.from_code(cmp_raw).unwrap_or(FlowCmpKind.eq);
+                                    let bits = if hot.op == .scalar_cmp {
+                                        let aux1 = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                                        if aux1 == 32u32 or aux1 == 64u32 {
+                                            aux1
+                                        } else {
+                                            graph.packet_aux(pkt, 2usize).unwrap_or(64u32)
+                                        }
+                                    } else {
+                                        64u32
+                                    }
+                                    let lhs_fv? = graph.packet_val_in(pkt, 0usize) else {
+                                        let cv = self.try_get_or_materialize_vreg(graph, cond_fv)!;
+                                        var cfl = MachInstFlags.empty();
+                                        cfl.defs_flags = true;
+                                        cfl.is_macro_fusible = true;
+                                        let _ = self.try_emit_inst(
+                                            Aarch64MachOp.cmp_ri12,
+                                            [MachOperand.use_reg(cv, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+                                            .flags = cfl,
+                                        )!;
+                                        return CondCode.ne;
+                                    }
+                                    let rhs_fv? = graph.packet_val_in(pkt, 1usize) else {
+                                        let cv = self.try_get_or_materialize_vreg(graph, cond_fv)!;
+                                        var cfl = MachInstFlags.empty();
+                                        cfl.defs_flags = true;
+                                        cfl.is_macro_fusible = true;
+                                        let _ = self.try_emit_inst(
+                                            Aarch64MachOp.cmp_ri12,
+                                            [MachOperand.use_reg(cv, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+                                            .flags = cfl,
+                                        )!;
+                                        return CondCode.ne;
+                                    }
+                                    let cc = CondCode.from_flow_cmp(cmp);
+                                    var cfl = MachInstFlags.empty();
+                                    cfl.defs_flags = true;
+                                    cfl.is_macro_fusible = true;
+                                    if bits == 64u32 {
+                                        if const_int_of(graph, rhs_fv) is rc? do {
+                                            if rc <= 4095u64 {
+                                                if self.val_vreg_opt(lhs_fv) is lv? do {
+                                                    let _ = self.try_emit_inst(
+                                                        Aarch64MachOp.cmp_ri12,
+                                                        [MachOperand.use_reg(lv, RegClass.gpr64), MachOperand.imm_i32(rc.as(i32))].as_slice(),
+                                                        .flags = cfl,
+                                                    )!;
+                                                    return cc;
+                                                }
+                                            }
+                                        }
+                                        if const_int_of(graph, lhs_fv) is lc? do {
+                                            if lc <= 4095u64 {
+                                                if self.val_vreg_opt(rhs_fv) is rv? do {
+                                                    let _ = self.try_emit_inst(
+                                                        Aarch64MachOp.cmp_ri12,
+                                                        [MachOperand.use_reg(rv, RegClass.gpr64), MachOperand.imm_i32(lc.as(i32))].as_slice(),
+                                                        .flags = cfl,
+                                                    )!;
+                                                    return swap_cond_code(cc);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if self.val_vreg_opt(lhs_fv) is lv? and self.val_vreg_opt(rhs_fv) is rv? do {
+                                        let cmp_op = if bits == 32u32 { Aarch64MachOp.cmp_rr32 } else { Aarch64MachOp.cmp_rr64 }
+                                        let _ = self.try_emit_inst(
+                                            cmp_op,
+                                            [MachOperand.use_reg(lv, RegClass.gpr64), MachOperand.use_reg(rv, RegClass.gpr64)].as_slice(),
+                                            .flags = cfl,
+                                        )!;
+                                        return cc;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cv = self.try_get_or_materialize_vreg(graph, cond_fv)!;
+        var cfl = MachInstFlags.empty();
+        cfl.defs_flags = true;
+        cfl.is_macro_fusible = true;
+        let _ = self.try_emit_inst(
+            Aarch64MachOp.cmp_ri12,
+            [MachOperand.use_reg(cv, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+            .flags = cfl,
+        )!;
+        CondCode.ne
+    }
+
+    -- Emit the most compact legal ARM64 conditional branch to `target_bid`:
+    -- prefers single-instruction `TBZ`/`TBNZ` or `CBZ`/`CBNZ`, then macro-fusible `CMP + B.cond`.
+    fn try_emit_cond_branch(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        cond_fv: FlowValId,
+        branch_on_true: bool,
+        target_bid: MachBlockId,
+        depth: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        var br_fl = MachInstFlags.empty();
+        br_fl.is_terminator = true;
+
+        if depth < 4usize and not cond_fv.is_region_arg() {
+            -- 1. Single-bit test (`bit_index`, 1-bit `bit_slice`, `x & (1 << k)`) -> `TBNZ`/`TBZ`!
+            if self.try_match_single_bit_test(graph, cond_fv) is (reg, bit)? do {
+                let op = if branch_on_true { Aarch64MachOp.tbnz } else { Aarch64MachOp.tbz }
+                let _ = self.try_emit_inst(
+                    op,
+                    [
+                        MachOperand.use_reg(reg, RegClass.gpr64),
+                        MachOperand.imm_i32(bit.as(i32)),
+                        MachOperand.branch_target(target_bid),
+                    ].as_slice(),
+                    .flags = br_fl,
+                )!;
+                return;
+            }
+            if FlowNodeId.from_index(cond_fv.slot_index()) is nid? do {
+                if graph.hot_row(nid) is hot? do {
+                    if hot.flags.is_packet {
+                        if graph.decode_packet(nid) is pkt? do {
+                            -- 2. Boolean NOT -> invert polarity and recurse!
+                            if hot.op == .bool_logic {
+                                let bop = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                                if bop == 0u32 or pkt.val_in.len_usize() == 1usize {
+                                    if graph.packet_val_in(pkt, 0usize) is inner? do {
+                                        if self.val_vreg_opt(inner).is_some() {
+                                            self.try_emit_cond_branch(graph, inner, not branch_on_true, target_bid, depth + 1usize)!;
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            -- 3. Integer `scalar_cmp` / `bit_eq` -> `CBZ`/`CBNZ`/`TBZ`/`TBNZ` or fused `CMP + B.cond`!
+                            if hot.op == .scalar_cmp or hot.op == .bit_eq {
+                                let is_float = if hot.op == .scalar_cmp {
+                                    graph.packet_aux(pkt, 1usize).unwrap_or(0u32) != 0u32
+                                } else {
+                                    false
+                                }
+                                if not is_float {
+                                    let cmp_raw = graph.packet_aux(pkt, 0usize).unwrap_or(FlowCmpKind.eq.code());
+                                    let cmp = FlowCmpKind.from_code(cmp_raw).unwrap_or(FlowCmpKind.eq);
+                                    let bits = if hot.op == .scalar_cmp {
+                                        let aux1 = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                                        if aux1 == 32u32 or aux1 == 64u32 {
+                                            aux1
+                                        } else {
+                                            graph.packet_aux(pkt, 2usize).unwrap_or(64u32)
+                                        }
+                                    } else {
+                                        64u32
+                                    }
+                                    if graph.packet_val_in(pkt, 0usize) is lhs_fv? and graph.packet_val_in(pkt, 1usize) is rhs_fv? do {
+                                        let raw_cc = CondCode.from_flow_cmp(cmp);
+                                        let eff_cc = if branch_on_true { raw_cc } else { raw_cc.invert() }
+                                        if bits == 64u32 {
+                                            -- Check zero-comparison idioms (`x == 0`, `x != 0`, unsigned `x > 0`, signed `x < 0`).
+                                            var zero_other: ?Tuple<FlowValId, CondCode> = null;
+                                            if const_int_of(graph, rhs_fv) == 0u64 {
+                                                zero_other = (lhs_fv, eff_cc);
+                                            } else if const_int_of(graph, lhs_fv) == 0u64 {
+                                                zero_other = (rhs_fv, swap_cond_code(eff_cc));
+                                            }
+                                            if zero_other is (other_fv, zcc)? do {
+                                                if zcc == .eq or zcc == .ls {
+                                                    if self.try_match_single_bit_test(graph, other_fv) is (breg, bidx)? do {
+                                                        let _ = self.try_emit_inst(
+                                                            Aarch64MachOp.tbz,
+                                                            [
+                                                                MachOperand.use_reg(breg, RegClass.gpr64),
+                                                                MachOperand.imm_i32(bidx.as(i32)),
+                                                                MachOperand.branch_target(target_bid),
+                                                            ].as_slice(),
+                                                            .flags = br_fl,
+                                                        )!;
+                                                        return;
+                                                    }
+                                                    if self.val_vreg_opt(other_fv) is ov? do {
+                                                        let _ = self.try_emit_inst(
+                                                            Aarch64MachOp.cbz,
+                                                            [MachOperand.use_reg(ov, RegClass.gpr64), MachOperand.branch_target(target_bid)].as_slice(),
+                                                            .flags = br_fl,
+                                                        )!;
+                                                        return;
+                                                    }
+                                                } else if zcc == .ne or zcc == .hi {
+                                                    if self.try_match_single_bit_test(graph, other_fv) is (breg, bidx)? do {
+                                                        let _ = self.try_emit_inst(
+                                                            Aarch64MachOp.tbnz,
+                                                            [
+                                                                MachOperand.use_reg(breg, RegClass.gpr64),
+                                                                MachOperand.imm_i32(bidx.as(i32)),
+                                                                MachOperand.branch_target(target_bid),
+                                                            ].as_slice(),
+                                                            .flags = br_fl,
+                                                        )!;
+                                                        return;
+                                                    }
+                                                    if self.val_vreg_opt(other_fv) is ov? do {
+                                                        let _ = self.try_emit_inst(
+                                                            Aarch64MachOp.cbnz,
+                                                            [MachOperand.use_reg(ov, RegClass.gpr64), MachOperand.branch_target(target_bid)].as_slice(),
+                                                            .flags = br_fl,
+                                                        )!;
+                                                        return;
+                                                    }
+                                                } else if zcc == .lt {
+                                                    if self.val_vreg_opt(other_fv) is ov? do {
+                                                        let _ = self.try_emit_inst(
+                                                            Aarch64MachOp.tbnz,
+                                                            [
+                                                                MachOperand.use_reg(ov, RegClass.gpr64),
+                                                                MachOperand.imm_i32(63i32),
+                                                                MachOperand.branch_target(target_bid),
+                                                            ].as_slice(),
+                                                            .flags = br_fl,
+                                                        )!;
+                                                        return;
+                                                    }
+                                                } else if zcc == .ge {
+                                                    if self.val_vreg_opt(other_fv) is ov? do {
+                                                        let _ = self.try_emit_inst(
+                                                            Aarch64MachOp.tbz,
+                                                            [
+                                                                MachOperand.use_reg(ov, RegClass.gpr64),
+                                                                MachOperand.imm_i32(63i32),
+                                                                MachOperand.branch_target(target_bid),
+                                                            ].as_slice(),
+                                                            .flags = br_fl,
+                                                        )!;
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        -- General fused `CMP + B.cond` (avoids `CSET` + `CBZ`!).
+                                        var cfl = MachInstFlags.empty();
+                                        cfl.defs_flags = true;
+                                        cfl.is_macro_fusible = true;
+                                        var bc_fl = MachInstFlags.empty();
+                                        bc_fl.is_terminator = true;
+                                        bc_fl.uses_flags = true;
+                                        if bits == 64u32 {
+                                            if const_int_of(graph, rhs_fv) is rc? do {
+                                                if rc <= 4095u64 {
+                                                    if self.val_vreg_opt(lhs_fv) is lv? do {
+                                                        let _ = self.try_emit_inst(
+                                                            Aarch64MachOp.cmp_ri12,
+                                                            [MachOperand.use_reg(lv, RegClass.gpr64), MachOperand.imm_i32(rc.as(i32))].as_slice(),
+                                                            .flags = cfl,
+                                                        )!;
+                                                        let _ = self.try_emit_inst(
+                                                            Aarch64MachOp.b_cond,
+                                                            [MachOperand.imm_i32(eff_cc.raw_u8().as(i32)), MachOperand.branch_target(target_bid)].as_slice(),
+                                                            .flags = bc_fl,
+                                                        )!;
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                            if const_int_of(graph, lhs_fv) is lc? do {
+                                                if lc <= 4095u64 {
+                                                    if self.val_vreg_opt(rhs_fv) is rv? do {
+                                                        let scc = swap_cond_code(eff_cc);
+                                                        let _ = self.try_emit_inst(
+                                                            Aarch64MachOp.cmp_ri12,
+                                                            [MachOperand.use_reg(rv, RegClass.gpr64), MachOperand.imm_i32(lc.as(i32))].as_slice(),
+                                                            .flags = cfl,
+                                                        )!;
+                                                        let _ = self.try_emit_inst(
+                                                            Aarch64MachOp.b_cond,
+                                                            [MachOperand.imm_i32(scc.raw_u8().as(i32)), MachOperand.branch_target(target_bid)].as_slice(),
+                                                            .flags = bc_fl,
+                                                        )!;
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if self.val_vreg_opt(lhs_fv) is lv? and self.val_vreg_opt(rhs_fv) is rv? do {
+                                            let cmp_op = if bits == 32u32 { Aarch64MachOp.cmp_rr32 } else { Aarch64MachOp.cmp_rr64 }
+                                            let _ = self.try_emit_inst(
+                                                cmp_op,
+                                                [MachOperand.use_reg(lv, RegClass.gpr64), MachOperand.use_reg(rv, RegClass.gpr64)].as_slice(),
+                                                .flags = cfl,
+                                            )!;
+                                            let _ = self.try_emit_inst(
+                                                Aarch64MachOp.b_cond,
+                                                [MachOperand.imm_i32(eff_cc.raw_u8().as(i32)), MachOperand.branch_target(target_bid)].as_slice(),
+                                                .flags = bc_fl,
+                                            )!;
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let cond_v = self.try_get_or_materialize_vreg(graph, cond_fv)!;
+        let op = if branch_on_true { Aarch64MachOp.cbnz } else { Aarch64MachOp.cbz }
+        let _ = self.try_emit_inst(
+            op,
+            [MachOperand.use_reg(cond_v, RegClass.gpr64), MachOperand.branch_target(target_bid)].as_slice(),
+            .flags = br_fl,
+        )!;
+    }
+
+    -- Check if `cand_fv` is `base_fv + 1`, `-base_fv`, or `~base_fv` for `CSINC`/`CSNEG`/`CSINV`.
+    fn match_select_unary_rel(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        cand_fv: FlowValId,
+        base_fv: FlowValId,
+    ) -> u8
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- Returns 0=none, 1=inc(base+1), 2=neg(-base), 3=inv(~base)
+        return 0u8 while cand_fv.is_region_arg();
+        let nid? = FlowNodeId.from_index(cand_fv.slot_index()) else { return 0u8; }
+        let hot? = graph.hot_row(nid) else { return 0u8; }
+        return 0u8 while not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { return 0u8; }
+        if hot.op == .int_binary {
+            let bin_op? = FlowIntBinOp.from_code(graph.packet_aux(pkt, 0usize).unwrap_or(0u32)) else { return 0u8; }
+            let ovf = OverflowMode.decode(graph.packet_aux(pkt, 1usize).unwrap_or(1u32)).unwrap_or(OverflowMode.wrapping);
+            return 0u8 while bin_op != .int_add or ovf == .checked_trap;
+            let l? = graph.packet_val_in(pkt, 0usize) else { return 0u8; }
+            let r? = graph.packet_val_in(pkt, 1usize) else { return 0u8; }
+            if (l == base_fv and const_int_of(graph, r) == 1u64) or (r == base_fv and const_int_of(graph, l) == 1u64) {
+                return 1u8;
+            }
+        } else if hot.op == .int_unary {
+            let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+            let s? = graph.packet_val_in(pkt, 0usize) else { return 0u8; }
+            if s == base_fv {
+                return 2u8 while sub == 0u32; -- neg
+                return 3u8 while sub == 1u32; -- mvn
+            }
+        }
+        0u8
+    }
+
+    -- Emit branchless `CMP + CSET/CSINC/CSNEG/CSINV/CSEL` into `dst`.
+    fn try_emit_branchless_select(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        cond_fv: FlowValId,
+        t_fv: FlowValId,
+        tv: VReg,
+        f_fv: FlowValId,
+        fv: VReg,
+        dst: VReg,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let cc = self.try_emit_cmp_for_cond(graph, cond_fv, 0usize)!;
+        var sfl = MachInstFlags.empty();
+        sfl.uses_flags = true;
+
+        let tc = const_int_of(graph, t_fv);
+        let fc = const_int_of(graph, f_fv);
+        if tc == 1u64 and fc == 0u64 {
+            let _ = self.try_emit_inst(
+                Aarch64MachOp.cset_cc,
+                [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(cc.raw_u8().as(i32))].as_slice(),
+                .flags = sfl,
+            )!;
+            return;
+        }
+        if tc == 0u64 and fc == 1u64 {
+            let _ = self.try_emit_inst(
+                Aarch64MachOp.cset_cc,
+                [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(cc.invert().raw_u8().as(i32))].as_slice(),
+                .flags = sfl,
+            )!;
+            return;
+        }
+        let rel_t = self.match_select_unary_rel(graph, t_fv, f_fv);
+        if rel_t != 0u8 {
+            let mop = rel_t match {
+                1u8 => Aarch64MachOp.csinc_cc,
+                2u8 => Aarch64MachOp.csneg_cc,
+                _ => Aarch64MachOp.csinv_cc,
+            }
+            let _ = self.try_emit_inst(
+                mop,
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(fv, RegClass.gpr64),
+                    MachOperand.use_reg(fv, RegClass.gpr64),
+                    MachOperand.imm_i32(cc.invert().raw_u8().as(i32)),
+                ].as_slice(),
+                .flags = sfl,
+            )!;
+            return;
+        }
+        let rel_f = self.match_select_unary_rel(graph, f_fv, t_fv);
+        if rel_f != 0u8 {
+            let mop = rel_f match {
+                1u8 => Aarch64MachOp.csinc_cc,
+                2u8 => Aarch64MachOp.csneg_cc,
+                _ => Aarch64MachOp.csinv_cc,
+            }
+            let _ = self.try_emit_inst(
+                mop,
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(tv, RegClass.gpr64),
+                    MachOperand.use_reg(tv, RegClass.gpr64),
+                    MachOperand.imm_i32(cc.raw_u8().as(i32)),
+                ].as_slice(),
+                .flags = sfl,
+            )!;
+            return;
+        }
+        let _ = self.try_emit_inst(
+            Aarch64MachOp.csel_cc,
+            [
+                MachOperand.def_reg(dst, RegClass.gpr64),
+                MachOperand.use_reg(tv, RegClass.gpr64),
+                MachOperand.use_reg(fv, RegClass.gpr64),
+                MachOperand.imm_i32(cc.raw_u8().as(i32)),
+            ].as_slice(),
+            .flags = sfl,
+        )!;
+    }
+
     fn try_lower_region(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         rid: FlowRegionId,
         loop_depth: u16,
+        .is_cold: bool = false,
     ) -> ![AllocErr, Aarch64CodegenErr] ?VReg
     where
         FA: Type,
@@ -926,22 +1915,22 @@ where
                 .simd_op => self.try_lower_simd_op(graph, nid, out_slot)!,
                 .byte_scan_vec => self.try_lower_byte_scan_vec(graph, nid, out_slot)!,
                 .apply_direct or .intrinsic_call or .osdc_drop_call or .eff_request or .eff_resume or .eff_stack_pool =>
-                    self.try_lower_call_direct(graph, nid, hot, out_slot)!,
-                .apply_indirect or .apply_dyn => self.try_lower_call_indirect(graph, nid, hot, out_slot)!,
+                    self.try_lower_call_direct(graph, nid, hot, out_slot, .is_cold = is_cold)!,
+                .apply_indirect or .apply_dyn => self.try_lower_call_indirect(graph, nid, hot, out_slot, .is_cold = is_cold)!,
                 .seq_node or .handle_scope => {
                     if graph.decode_packet(nid) is pkt? do {
                         if graph.packet_aux(pkt, 0usize) is child_raw? do {
                             if FlowRegionId.new(child_raw) is child_rid? do {
-                                let _ = self.try_lower_region(graph, child_rid, loop_depth)!;
+                                let _ = self.try_lower_region(graph, child_rid, loop_depth, .is_cold = is_cold)!;
                             }
                         }
                     }
                 },
-                .gamma_branch => self.try_lower_gamma_branch(graph, nid, out_slot, loop_depth)!,
-                .gamma_switch => self.try_lower_gamma_switch(graph, nid, out_slot, loop_depth)!,
-                .theta_loop => self.try_lower_theta_loop(graph, nid, out_slot, loop_depth)!,
+                .gamma_branch => self.try_lower_gamma_branch(graph, nid, out_slot, loop_depth, .is_cold = is_cold)!,
+                .gamma_switch => self.try_lower_gamma_switch(graph, nid, out_slot, loop_depth, .is_cold = is_cold)!,
+                .theta_loop => self.try_lower_theta_loop(graph, nid, out_slot, loop_depth, .is_cold = is_cold)!,
                 .early_exit => self.try_lower_early_exit(graph, nid)!,
-                .err_elim => self.try_lower_err_elim(graph, nid, out_slot, loop_depth)!,
+                .err_elim => self.try_lower_err_elim(graph, nid, out_slot, loop_depth, .is_cold = is_cold)!,
                 .osdc_drop_node => {
                     let sid = map_mach_err(
                         self.func.try_add_spill_slot(
@@ -1130,27 +2119,222 @@ where
         }
 
         if bin_op == .cmov_select {
-            let tv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
-            let fv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 2usize).unwrap())!;
-            var cfl = MachInstFlags.empty();
-            cfl.defs_flags = true;
-            cfl.is_macro_fusible = true;
-            let cops = [MachOperand.use_reg(lv, RegClass.gpr64), MachOperand.imm_i32(0i32)];
-            let _ = self.try_emit_inst(Aarch64MachOp.cmp_ri12, cops.as_slice(), .flags = cfl)!;
-            var sfl = MachInstFlags.empty();
-            sfl.uses_flags = true;
-            let sops = [
-                MachOperand.def_reg(dst, RegClass.gpr64),
-                MachOperand.use_reg(tv, RegClass.gpr64),
-                MachOperand.use_reg(fv, RegClass.gpr64),
-                MachOperand.imm_i32(CondCode.ne.raw_u8().as(i32)),
-            ];
-            let _ = self.try_emit_inst(Aarch64MachOp.csel_cc, sops.as_slice(), .flags = sfl)!;
+            let t_fv = graph.packet_val_in(pkt, 1usize).unwrap();
+            let f_fv = graph.packet_val_in(pkt, 2usize).unwrap();
+            let tv = self.try_get_or_materialize_vreg(graph, t_fv)!;
+            let fv = self.try_get_or_materialize_vreg(graph, f_fv)!;
+            self.try_emit_branchless_select(graph, lhs_v, t_fv, tv, f_fv, fv, dst)!;
             self.val_vreg.set(out_slot, dst);
             return;
         }
 
         let rhs_v? = graph.packet_val_in(pkt, 1usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+
+        -- Wrapping ARM64 idioms: shifted-register ADD/SUB (`LSL #1..3` / shifts),
+        -- multiply-add/sub (`MADD`/`MSUB`), 12-bit immediate ADD/SUB, and immediate shifts!
+        if ovf != .checked_trap {
+            if bin_op == .int_add {
+                -- 1. Immediate ADD (`-4095..=4095`)
+                if const_int_of(graph, rhs_v) is rc? do {
+                    let s_rc = rc'bitvec.as(i64);
+                    if s_rc == 0i64 {
+                        var cfl = MachInstFlags.empty();
+                        cfl.is_copy = true;
+                        let _ = self.try_emit_inst(
+                            Aarch64MachOp.mov_rr64,
+                            [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(lv, RegClass.gpr64)].as_slice(),
+                            .flags = cfl,
+                        )!;
+                        self.val_vreg.set(out_slot, dst);
+                        return;
+                    }
+                    if s_rc >= -4095i64 and s_rc <= 4095i64 {
+                        let _ = self.try_emit_inst(
+                            Aarch64MachOp.add_ri12,
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.use_reg(lv, RegClass.gpr64),
+                                MachOperand.imm_i32(s_rc.as(i32)),
+                            ].as_slice(),
+                        )!;
+                        self.val_vreg.set(out_slot, dst);
+                        return;
+                    }
+                }
+                if const_int_of(graph, lhs_v) is lc? do {
+                    let s_lc = lc'bitvec.as(i64);
+                    if s_lc >= -4095i64 and s_lc <= 4095i64 {
+                        let rv = self.try_get_or_materialize_vreg(graph, rhs_v)!;
+                        if s_lc == 0i64 {
+                            var cfl = MachInstFlags.empty();
+                            cfl.is_copy = true;
+                            let _ = self.try_emit_inst(
+                                Aarch64MachOp.mov_rr64,
+                                [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(rv, RegClass.gpr64)].as_slice(),
+                                .flags = cfl,
+                            )!;
+                        } else {
+                            let _ = self.try_emit_inst(
+                                Aarch64MachOp.add_ri12,
+                                [
+                                    MachOperand.def_reg(dst, RegClass.gpr64),
+                                    MachOperand.use_reg(rv, RegClass.gpr64),
+                                    MachOperand.imm_i32(s_lc.as(i32)),
+                                ].as_slice(),
+                            )!;
+                        }
+                        self.val_vreg.set(out_slot, dst);
+                        return;
+                    }
+                }
+                -- 2. Shifted-register ADD (`ADD Xd, Xn, Xm, LSL/LSR/ASR #amt`, incl. `mul * 2/4/8` -> `LSL #1..3`)
+                if self.try_match_shifted_reg(graph, rhs_v) is (rm, sh, amt)? do {
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.add_r_shift,
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(lv, RegClass.gpr64),
+                            MachOperand.use_reg(rm, RegClass.gpr64),
+                            MachOperand.imm_i32(sh'bitvec.as(u8).as(i32)),
+                            MachOperand.imm_i32(amt.as(i32)),
+                        ].as_slice(),
+                    )!;
+                    self.val_vreg.set(out_slot, dst);
+                    return;
+                }
+                if self.try_match_shifted_reg(graph, lhs_v) is (rm, sh, amt)? do {
+                    let rv = self.try_get_or_materialize_vreg(graph, rhs_v)!;
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.add_r_shift,
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(rv, RegClass.gpr64),
+                            MachOperand.use_reg(rm, RegClass.gpr64),
+                            MachOperand.imm_i32(sh'bitvec.as(u8).as(i32)),
+                            MachOperand.imm_i32(amt.as(i32)),
+                        ].as_slice(),
+                    )!;
+                    self.val_vreg.set(out_slot, dst);
+                    return;
+                }
+                -- 3. Multiply-Add (`MADD Xd, Xn, Xm, Xa` = `Xa + Xn * Xm`)
+                if self.try_match_mul_regs(graph, lhs_v) is (mn, mm)? do {
+                    let rv = self.try_get_or_materialize_vreg(graph, rhs_v)!;
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.madd_rrr64,
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(mn, RegClass.gpr64),
+                            MachOperand.use_reg(mm, RegClass.gpr64),
+                            MachOperand.use_reg(rv, RegClass.gpr64),
+                        ].as_slice(),
+                    )!;
+                    self.val_vreg.set(out_slot, dst);
+                    return;
+                }
+                if self.try_match_mul_regs(graph, rhs_v) is (mn, mm)? do {
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.madd_rrr64,
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(mn, RegClass.gpr64),
+                            MachOperand.use_reg(mm, RegClass.gpr64),
+                            MachOperand.use_reg(lv, RegClass.gpr64),
+                        ].as_slice(),
+                    )!;
+                    self.val_vreg.set(out_slot, dst);
+                    return;
+                }
+            } else if bin_op == .int_sub {
+                -- 1. Immediate SUB (`-4095..=4095`)
+                if const_int_of(graph, rhs_v) is rc? do {
+                    let s_rc = rc'bitvec.as(i64);
+                    if s_rc == 0i64 {
+                        var cfl = MachInstFlags.empty();
+                        cfl.is_copy = true;
+                        let _ = self.try_emit_inst(
+                            Aarch64MachOp.mov_rr64,
+                            [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(lv, RegClass.gpr64)].as_slice(),
+                            .flags = cfl,
+                        )!;
+                        self.val_vreg.set(out_slot, dst);
+                        return;
+                    }
+                    if s_rc >= -4095i64 and s_rc <= 4095i64 {
+                        let _ = self.try_emit_inst(
+                            Aarch64MachOp.sub_ri12,
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.use_reg(lv, RegClass.gpr64),
+                                MachOperand.imm_i32(s_rc.as(i32)),
+                            ].as_slice(),
+                        )!;
+                        self.val_vreg.set(out_slot, dst);
+                        return;
+                    }
+                }
+                -- 2. Shifted-register SUB (`SUB Xd, Xn, Xm, LSL/LSR/ASR #amt`)
+                if self.try_match_shifted_reg(graph, rhs_v) is (rm, sh, amt)? do {
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.sub_r_shift,
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(lv, RegClass.gpr64),
+                            MachOperand.use_reg(rm, RegClass.gpr64),
+                            MachOperand.imm_i32(sh'bitvec.as(u8).as(i32)),
+                            MachOperand.imm_i32(amt.as(i32)),
+                        ].as_slice(),
+                    )!;
+                    self.val_vreg.set(out_slot, dst);
+                    return;
+                }
+                -- 3. Multiply-Sub (`MSUB Xd, Xn, Xm, Xa` = `Xa - Xn * Xm`)
+                if self.try_match_mul_regs(graph, rhs_v) is (mn, mm)? do {
+                    let _ = self.try_emit_inst(
+                        Aarch64MachOp.msub_rrr64,
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(mn, RegClass.gpr64),
+                            MachOperand.use_reg(mm, RegClass.gpr64),
+                            MachOperand.use_reg(lv, RegClass.gpr64),
+                        ].as_slice(),
+                    )!;
+                    self.val_vreg.set(out_slot, dst);
+                    return;
+                }
+            } else if bin_op matches .bit_shl or .bit_shr or .bit_sar or .bit_rotr {
+                if const_int_of(graph, rhs_v) is rc? do {
+                    let sh = (rc % 64u64).as(u8);
+                    if sh == 0u8 {
+                        var cfl = MachInstFlags.empty();
+                        cfl.is_copy = true;
+                        let _ = self.try_emit_inst(
+                            Aarch64MachOp.mov_rr64,
+                            [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(lv, RegClass.gpr64)].as_slice(),
+                            .flags = cfl,
+                        )!;
+                    } else {
+                        let smop = bin_op match {
+                            .bit_shl => Aarch64MachOp.lsl_ri,
+                            .bit_shr => Aarch64MachOp.lsr_ri,
+                            .bit_sar => Aarch64MachOp.asr_ri,
+                            _ => Aarch64MachOp.ror_ri,
+                        }
+                        let _ = self.try_emit_inst(
+                            smop,
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.use_reg(lv, RegClass.gpr64),
+                                MachOperand.imm_i32(sh.as(i32)),
+                            ].as_slice(),
+                        )!;
+                    }
+                    self.val_vreg.set(out_slot, dst);
+                    return;
+                }
+            }
+        }
+
         let rv = self.try_get_or_materialize_vreg(graph, rhs_v)!;
 
         if ovf == .checked_trap and (bin_op == .int_add or bin_op == .int_sub) {
@@ -1305,8 +2489,8 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let lv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
-        let rv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
+        let lhs_fv = graph.packet_val_in(pkt, 0usize).unwrap();
+        let rhs_fv = graph.packet_val_in(pkt, 1usize).unwrap();
         let cmp_raw = graph.packet_aux(pkt, 0usize).unwrap_or(FlowCmpKind.eq.code());
         let cmp = FlowCmpKind.from_code(cmp_raw).unwrap_or(FlowCmpKind.eq);
         let aux1 = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
@@ -1315,6 +2499,8 @@ where
         let dst = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
 
         if is_float {
+            let lv = self.try_get_or_materialize_vreg(graph, lhs_fv)!;
+            let rv = self.try_get_or_materialize_vreg(graph, rhs_fv)!;
             let ops = [
                 MachOperand.def_reg(dst, RegClass.gpr64),
                 MachOperand.use_reg(lv, RegClass.gpr64),
@@ -1327,13 +2513,42 @@ where
             var cfl = MachInstFlags.empty();
             cfl.defs_flags = true;
             cfl.is_macro_fusible = true;
-            let cops = [MachOperand.use_reg(lv, RegClass.gpr64), MachOperand.use_reg(rv, RegClass.gpr64)];
-            let cmp_op = if bits == 32u32 { Aarch64MachOp.cmp_rr32 } else { Aarch64MachOp.cmp_rr64 }
-            let _ = self.try_emit_inst(cmp_op, cops.as_slice(), .flags = cfl)!;
+            var cc = CondCode.from_flow_cmp(cmp);
+            var emitted_imm = false;
+            if bits == 64u32 {
+                if const_int_of(graph, rhs_fv) is rc? do {
+                    if rc <= 4095u64 {
+                        let lv = self.try_get_or_materialize_vreg(graph, lhs_fv)!;
+                        let _ = self.try_emit_inst(
+                            Aarch64MachOp.cmp_ri12,
+                            [MachOperand.use_reg(lv, RegClass.gpr64), MachOperand.imm_i32(rc.as(i32))].as_slice(),
+                            .flags = cfl,
+                        )!;
+                        emitted_imm = true;
+                    }
+                } else if const_int_of(graph, lhs_fv) is lc? do {
+                    if lc <= 4095u64 {
+                        let rv = self.try_get_or_materialize_vreg(graph, rhs_fv)!;
+                        let _ = self.try_emit_inst(
+                            Aarch64MachOp.cmp_ri12,
+                            [MachOperand.use_reg(rv, RegClass.gpr64), MachOperand.imm_i32(lc.as(i32))].as_slice(),
+                            .flags = cfl,
+                        )!;
+                        cc = swap_cond_code(cc);
+                        emitted_imm = true;
+                    }
+                }
+            }
+            if not emitted_imm {
+                let lv = self.try_get_or_materialize_vreg(graph, lhs_fv)!;
+                let rv = self.try_get_or_materialize_vreg(graph, rhs_fv)!;
+                let cops = [MachOperand.use_reg(lv, RegClass.gpr64), MachOperand.use_reg(rv, RegClass.gpr64)];
+                let cmp_op = if bits == 32u32 { Aarch64MachOp.cmp_rr32 } else { Aarch64MachOp.cmp_rr64 }
+                let _ = self.try_emit_inst(cmp_op, cops.as_slice(), .flags = cfl)!;
+            }
 
             var sfl = MachInstFlags.empty();
             sfl.uses_flags = true;
-            let cc = CondCode.from_flow_cmp(cmp);
             let sops = [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(cc.raw_u8().as(i32))];
             let _ = self.try_emit_inst(Aarch64MachOp.cset_cc, sops.as_slice(), .flags = sfl)!;
         }
@@ -1605,6 +2820,100 @@ where
         }
     }
 
+    -- Match an ARM64 legal register-indexed address `(base, idx, scaled_flag)` for an access
+    -- of `width_b` bytes (1, 2, 4, or 8) at displacement 0.
+    -- Strictly enforces ARM64's legal shift constraint: ONLY `LSL #0` (`scaled = 0`, stride == 1)
+    -- or `LSL #log2(width_b)` (`scaled = 1`, stride == width_b, width_b in {2, 4, 8}) is accepted.
+    fn try_match_indexed_addr(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        ptr_fv: FlowValId,
+        width_b: u32,
+    ) -> ?Tuple<VReg, VReg, u32>
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return null while ptr_fv.is_region_arg() or not self.is_single_use(ptr_fv);
+        return null while not (width_b matches 1u32 or 2u32 or 4u32 or 8u32);
+        let nid? = FlowNodeId.from_index(ptr_fv.slot_index()) else { return null; }
+        let hot? = graph.hot_row(nid) else { return null; }
+        return null while not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { return null; }
+        if hot.op == .ptr_elem {
+            let stride = graph.packet_aux(pkt, 0usize).unwrap_or(8u32);
+            let scaled = when {
+                stride == 1u32 => 0u32,
+                stride == width_b and width_b > 1u32 => 1u32,
+                else => return null,
+            }
+            let bv? = graph.packet_val_in(pkt, 0usize).and_then(|v| self.val_vreg_opt(v)) else { return null; }
+            let iv? = graph.packet_val_in(pkt, 1usize).and_then(|v| self.val_vreg_opt(v)) else { return null; }
+            return (bv, iv, scaled);
+        }
+        if hot.op == .int_binary {
+            let bin_op? = FlowIntBinOp.from_code(graph.packet_aux(pkt, 0usize).unwrap_or(0u32)) else { return null; }
+            let ovf = OverflowMode.decode(graph.packet_aux(pkt, 1usize).unwrap_or(1u32)).unwrap_or(OverflowMode.wrapping);
+            return null while bin_op != .int_add or ovf == .checked_trap;
+            let lhs? = graph.packet_val_in(pkt, 0usize) else { return null; }
+            let rhs? = graph.packet_val_in(pkt, 1usize) else { return null; }
+            -- Try `base + (idx << log2(width_b))` or `base + (idx * width_b)`
+            let expected_shift: ?u8 = width_b match {
+                2u32 => 1u8,
+                4u32 => 2u8,
+                8u32 => 3u8,
+                _ => null,
+            }
+            if expected_shift is esh? do {
+                if self.try_match_shifted_reg(graph, rhs) is (rm, sh, amt)? do {
+                    if sh == .lsl and amt == esh {
+                        if self.val_vreg_opt(lhs) is bv? do {
+                            return (bv, rm, 1u32);
+                        }
+                    }
+                }
+                if self.try_match_shifted_reg(graph, lhs) is (rm, sh, amt)? do {
+                    if sh == .lsl and amt == esh {
+                        if self.val_vreg_opt(rhs) is bv? do {
+                            return (bv, rm, 1u32);
+                        }
+                    }
+                }
+            }
+            -- Unscaled `base + idx` (`LSL #0`) when neither side is a constant
+            if const_int_of(graph, lhs).is_none() and const_int_of(graph, rhs).is_none() {
+                if self.val_vreg_opt(lhs) is bv? and self.val_vreg_opt(rhs) is iv? do {
+                    return (bv, iv, 0u32);
+                }
+            }
+        }
+        null
+    }
+
+    -- Peel a single-use `ptr_field(base, off)` into `(base_vreg, combined_disp)` when safe.
+    fn try_peel_ptr_field(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        ptr_fv: FlowValId,
+        disp: i32,
+    ) -> ?Tuple<VReg, i32>
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return null while ptr_fv.is_region_arg() or not self.is_single_use(ptr_fv);
+        let nid? = FlowNodeId.from_index(ptr_fv.slot_index()) else { return null; }
+        let hot? = graph.hot_row(nid) else { return null; }
+        return null while hot.op != .ptr_field or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { return null; }
+        let off = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+        let combined? = disp.checked_add(off) else { return null; }
+        let bv? = graph.packet_val_in(pkt, 0usize).and_then(|v| self.val_vreg_opt(v)) else { return null; }
+        (bv, combined)
+    }
+
     fn try_lower_mem_load(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -1617,7 +2926,7 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let pv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
+        let ptr_fv = graph.packet_val_in(pkt, 0usize).unwrap();
         let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
         let width_b = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
         if width_b == 0u32 {
@@ -1634,6 +2943,7 @@ where
             return;
         }
         if width_b > 8u32 {
+            let pv = self.try_get_or_materialize_vreg(graph, ptr_fv)!;
             let aligned = (width_b + 7u32) / 8u32 * 8u32;
             let sid = map_mach_err(
                 self.func.try_add_spill_slot(
@@ -1652,6 +2962,50 @@ where
         let dst = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
         var fl = MachInstFlags.empty();
         fl.has_mem_read = true;
+
+        -- 1. Direct frame-slot load (`[x29, #slot_off + disp]`), unlocking `LDP` pair folding & eliminating `addr_slot`.
+        let pslot_idx = self.slot_of(ptr_fv);
+        if pslot_idx < self.val_slot.len() {
+            if self.val_slot.get(pslot_idx).unwrap() is sid? do {
+                let eff_w = if width_b matches 1u32 or 2u32 or 4u32 { width_b } else { 8u32 }
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.ldr_slot64,
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.slot_ref(sid, RegClass.gpr64),
+                        MachOperand.imm_i32(disp),
+                        MachOperand.imm_i32(eff_w.as(i32)),
+                    ].as_slice(),
+                    .flags = fl,
+                )!;
+                self.val_vreg.set(out_slot, dst);
+                return;
+            }
+        }
+        -- 2. Scaled register-indexed load `[Xn, Xm, LSL #0|#log2(width_b)]` (disp == 0 only!).
+        if disp == 0i32 {
+            if self.try_match_indexed_addr(graph, ptr_fv, width_b) is (bv, iv, scaled)? do {
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.ldr_idx,
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(bv, RegClass.gpr64),
+                        MachOperand.use_reg(iv, RegClass.gpr64),
+                        MachOperand.imm_i32(width_b.as(i32)),
+                        MachOperand.imm_i32(scaled.as(i32)),
+                    ].as_slice(),
+                    .flags = fl,
+                )!;
+                self.val_vreg.set(out_slot, dst);
+                return;
+            }
+        }
+        -- 3. Fold single-use `ptr_field` offset into load displacement.
+        let (base_v, eff_disp) = if self.try_peel_ptr_field(graph, ptr_fv, disp) is (peeled_b, peeled_d)? do {
+            (peeled_b, peeled_d)
+        } else {
+            (self.try_get_or_materialize_vreg(graph, ptr_fv)!, disp)
+        }
         let mop = width_b match {
             1u32 => Aarch64MachOp.ldrb_m8,
             2u32 => Aarch64MachOp.ldrh_m16,
@@ -1660,8 +3014,8 @@ where
         }
         let ops = [
             MachOperand.def_reg(dst, RegClass.gpr64),
-            MachOperand.use_reg(pv, RegClass.gpr64),
-            MachOperand.imm_i32(disp),
+            MachOperand.use_reg(base_v, RegClass.gpr64),
+            MachOperand.imm_i32(eff_disp),
         ];
         let _ = self.try_emit_inst(mop, ops.as_slice(), .flags = fl)!;
         self.val_vreg.set(out_slot, dst);
@@ -1678,17 +3032,63 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let pv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
+        let ptr_fv = graph.packet_val_in(pkt, 0usize).unwrap();
         let vv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 1usize).unwrap())!;
         let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
         let width_b = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
         return while width_b == 0u32;
         if width_b > 8u32 {
+            let pv = self.try_get_or_materialize_vreg(graph, ptr_fv)!;
             self.try_emit_multiword_copy_mach(pv, disp, vv, 0i32, width_b)!;
             return;
         }
         var fl = MachInstFlags.empty();
         fl.has_mem_write = true;
+
+        -- 1. Direct frame-slot store (`[x29, #slot_off + disp]`), unlocking `STP` pair folding & exact `ReloadState` overlap.
+        let pslot_idx = self.slot_of(ptr_fv);
+        if pslot_idx < self.val_slot.len() {
+            if self.val_slot.get(pslot_idx).unwrap() is sid? do {
+                let eff_w = if width_b matches 1u32 or 2u32 or 4u32 { width_b } else { 8u32 }
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.str_slot64,
+                    [
+                        MachOperand.use_reg(vv, RegClass.gpr64),
+                        MachOperand.slot_ref(sid, RegClass.gpr64),
+                        MachOperand.imm_i32(disp),
+                        MachOperand.imm_i32(eff_w.as(i32)),
+                    ].as_slice(),
+                    .flags = fl,
+                )!;
+                return;
+            }
+        }
+        -- 2. Scaled register-indexed store `[Xn, Xm, LSL #0|#log2(width_b)]` (disp == 0 only!).
+        if disp == 0i32 {
+            if self.try_match_indexed_addr(graph, ptr_fv, width_b) is (bv, iv, scaled)? do {
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.str_idx,
+                    [
+                        MachOperand.use_reg(vv, RegClass.gpr64),
+                        MachOperand.use_reg(bv, RegClass.gpr64),
+                        MachOperand.use_reg(iv, RegClass.gpr64),
+                        MachOperand.imm_i32(width_b.as(i32)),
+                        MachOperand.imm_i32(scaled.as(i32)),
+                    ].as_slice(),
+                    .flags = fl,
+                )!;
+                return;
+            }
+        }
+        -- 3. Fold single-use `ptr_field` offset into store displacement.
+        var base_v = vv;
+        var eff_disp = disp;
+        if self.try_peel_ptr_field(graph, ptr_fv, disp) is (peeled_b, peeled_d)? do {
+            base_v = peeled_b;
+            eff_disp = peeled_d;
+        } else {
+            base_v = self.try_get_or_materialize_vreg(graph, ptr_fv)!;
+        }
         let mop = width_b match {
             1u32 => Aarch64MachOp.strb_m8,
             2u32 => Aarch64MachOp.strh_m16,
@@ -1697,8 +3097,8 @@ where
         }
         let ops = [
             MachOperand.use_reg(vv, RegClass.gpr64),
-            MachOperand.use_reg(pv, RegClass.gpr64),
-            MachOperand.imm_i32(disp),
+            MachOperand.use_reg(base_v, RegClass.gpr64),
+            MachOperand.imm_i32(eff_disp),
         ];
         let _ = self.try_emit_inst(mop, ops.as_slice(), .flags = fl)!;
     }
@@ -2306,6 +3706,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
         loop_depth: u16,
+        .is_cold: bool = false,
     ) -> ![AllocErr, Aarch64CodegenErr] void
     where
         FA: Type,
@@ -2331,9 +3732,9 @@ where
         )!;
 
         let hdr_idx = self.cur_block.*;
-        let ok_idx = self.try_new_block(.loop_depth = loop_depth)!;
+        let ok_idx = self.try_new_block(.loop_depth = loop_depth, .is_cold = is_cold)!;
         let err_idx = self.try_new_block(.loop_depth = loop_depth, .is_cold = true)!;
-        let join_idx = self.try_new_block(.loop_depth = loop_depth)!;
+        let join_idx = self.try_new_block(.loop_depth = loop_depth, .is_cold = is_cold)!;
         let ok_bid = self.builders[ok_idx].id.*;
         let err_bid = self.builders[err_idx].id.*;
         let join_bid = self.builders[join_idx].id.*;
@@ -2490,7 +3891,7 @@ where
                     }
                 }
             }
-            let catch_res = self.try_lower_region(graph, crid, loop_depth)!;
+            let catch_res = self.try_lower_region(graph, crid, loop_depth, .is_cold = true)!;
             let err_end = self.cur_block.*;
             if not self.block_ends_with_terminator(err_end) {
                 let cv = if catch_res is v? do { v } else { slot_v }
@@ -2514,6 +3915,7 @@ where
         nid: FlowNodeId,
         hot: FlowNodeHotRow,
         out_slot: usize,
+        .is_cold: bool = false,
     ) -> ![AllocErr, Aarch64CodegenErr] void
     where
         FA: Type,
@@ -2787,7 +4189,7 @@ where
         var fl = MachInstFlags.empty();
         fl.is_call = true;
         fl.has_side_effect = true;
-        fl.is_cold = op == .osdc_drop_call;
+        fl.is_cold = is_cold or op == .osdc_drop_call or hot.flags.is_cold or hot.result_ty.term() == TermId.ty_noreturn;
         let _ = self.try_emit_inst(Aarch64MachOp.bl_sym, ops.as_slice(), .flags = fl)!;
 
         if ret_abi == FLOW_RET_ABI_SRET {
@@ -2929,6 +4331,7 @@ where
         nid: FlowNodeId,
         hot: FlowNodeHotRow,
         out_slot: usize,
+        .is_cold: bool = false,
     ) -> ![AllocErr, Aarch64CodegenErr] void
     where
         FA: Type,
@@ -3122,6 +4525,7 @@ where
         var fl = MachInstFlags.empty();
         fl.is_call = true;
         fl.has_side_effect = true;
+        fl.is_cold = is_cold or hot.flags.is_cold or hot.result_ty.term() == TermId.ty_noreturn;
         let _ = self.try_emit_inst(Aarch64MachOp.blr, ops.as_slice(), .flags = fl)!;
         if ret_abi == FLOW_RET_ABI_SRET {
             if sret_vreg is sr? do {
@@ -3381,6 +4785,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
         loop_depth: u16,
+        .is_cold: bool = false,
     ) -> ![AllocErr, Aarch64CodegenErr] void
     where
         FA: Type,
@@ -3388,7 +4793,7 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-        let cond_v = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
+        let cond_fv = graph.packet_val_in(pkt, 0usize).unwrap();
         let then_rid = FlowRegionId.new(graph.packet_aux(pkt, 0usize).unwrap()).unwrap();
         let else_rid = FlowRegionId.new(graph.packet_aux(pkt, 1usize).unwrap()).unwrap();
 
@@ -3396,66 +4801,123 @@ where
         let else_nres = graph.region_row(else_rid).map(|r| r.results.len_usize()).unwrap_or(0usize);
         let n_out = then_nres.max(else_nres).max(1usize);
 
+        -- Cold-arm classification (parity with `target_x86_64` `da11ab22`):
+        -- provably cold (trap / noreturn / flagged cold / osdc_drop), plus asymmetric
+        -- error-return (`err_wrap` + `early_exit`) and in-loop `early_exit`.
+        let then_prov = is_cold or region_is_provably_cold(graph, then_rid, 0usize);
+        let else_prov = is_cold or region_is_provably_cold(graph, else_rid, 0usize);
+        let then_err = region_is_error_return(graph, then_rid, 0usize);
+        let else_err = region_is_error_return(graph, else_rid, 0usize);
+        let then_loop_exit = loop_depth > 0u16 and region_always_early_exits(graph, then_rid, 0usize);
+        let else_loop_exit = loop_depth > 0u16 and region_always_early_exits(graph, else_rid, 0usize);
+        let then_cold = then_prov or ((then_err or then_loop_exit) and not else_prov and not else_err and not else_loop_exit);
+        let else_cold = else_prov or ((else_err or else_loop_exit) and not then_prov and not then_err and not then_loop_exit);
+
+        -- Branchless `CSEL`/`CSINC`/`CSINV`/`CSNEG`/`CSET` if-conversion for tiny pure diamonds!
+        if not then_cold and not else_cold and then_nres == 1usize and else_nres == 1usize {
+            let (t_pure, t_cost) = region_is_cheap_pure(graph, then_rid);
+            let (e_pure, e_cost) = region_is_cheap_pure(graph, else_rid);
+            if t_pure and e_pure and (t_cost + e_cost <= 2usize) {
+                let trow = graph.region_row(then_rid).unwrap();
+                let erow = graph.region_row(else_rid).unwrap();
+                let tfv = FlowValId.new(graph.extra_word(trow.results.start_usize()).unwrap()).unwrap();
+                let efv = FlowValId.new(graph.extra_word(erow.results.start_usize()).unwrap()).unwrap();
+                if not self.val_is_vec_slot(tfv) and not self.val_is_vec_slot(efv) {
+                    self.try_bind_arm_inputs_mach(graph, pkt, then_rid, 1usize)!;
+                    let _ = self.try_lower_region(graph, then_rid, loop_depth, .is_cold = is_cold)!;
+                    self.try_bind_arm_inputs_mach(graph, pkt, else_rid, 1usize)!;
+                    let _ = self.try_lower_region(graph, else_rid, loop_depth, .is_cold = is_cold)!;
+                    if not self.val_is_vec_slot(tfv) and not self.val_is_vec_slot(efv) {
+                        let tv = self.try_get_or_materialize_vreg(graph, tfv)!;
+                        let fv = self.try_get_or_materialize_vreg(graph, efv)!;
+                        let dst = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
+                        self.try_emit_branchless_select(graph, cond_fv, tfv, tv, efv, fv, dst)!;
+                        self.val_vreg.set(out_slot, dst);
+                        self.val_is_vec.set(out_slot, false);
+                        return;
+                    }
+                }
+            }
+        }
+
         let header_idx = self.cur_block.*;
-        let then_idx = self.try_new_block(.loop_depth = loop_depth)!;
-        let else_idx = self.try_new_block(.loop_depth = loop_depth)!;
-        let merge_idx = self.try_new_block(.loop_depth = loop_depth)!;
-        let then_bid = self.builders[then_idx].id.*;
-        let else_bid = self.builders[else_idx].id.*;
+        -- Hot-fallthrough arm ordering: when `then` is cold and `else` is hot, place `else`
+        -- first as the fallthrough arm and branch on TRUE to `then` (cold).
+        let swap_hot_else = then_cold and not else_cold;
+        let first_rid = if swap_hot_else { else_rid } else { then_rid }
+        let second_rid = if swap_hot_else { then_rid } else { else_rid }
+        let first_cold = if swap_hot_else { else_cold } else { then_cold }
+        let second_cold = if swap_hot_else { then_cold } else { else_cold }
+
+        let first_idx = self.try_new_block(.loop_depth = loop_depth, .is_cold = first_cold)!;
+        let second_idx = self.try_new_block(.loop_depth = loop_depth, .is_cold = second_cold)!;
+        let merge_idx = self.try_new_block(.loop_depth = loop_depth, .is_cold = is_cold)!;
+        let first_bid = self.builders[first_idx].id.*;
+        let second_bid = self.builders[second_idx].id.*;
         let merge_bid = self.builders[merge_idx].id.*;
 
-        -- Emit `cbz cond, else_bid` + fallthrough `b then_bid` in header
+        -- Emit compact conditional branch to `second_bid` + hot fallthrough `b first_bid` in header.
         var br_fl = MachInstFlags.empty();
         br_fl.is_terminator = true;
-        let cbz_ops = [MachOperand.use_reg(cond_v, RegClass.gpr64), MachOperand.branch_target(else_bid)];
-        let _ = self.try_emit_inst(Aarch64MachOp.cbz, cbz_ops.as_slice(), .flags = br_fl)!;
-        let b_then_ops = [MachOperand.branch_target(then_bid)];
-        let _ = self.try_emit_inst(Aarch64MachOp.b, b_then_ops.as_slice(), .flags = br_fl)!;
-        self.try_connect_edge(header_idx, else_idx, Slice<VReg>.empty())!;
-        self.try_connect_edge(header_idx, then_idx, Slice<VReg>.empty())!;
+        self.try_emit_cond_branch(graph, cond_fv, swap_hot_else, second_bid, 0usize)!;
+        let b_first_ops = [MachOperand.branch_target(first_bid)];
+        let _ = self.try_emit_inst(Aarch64MachOp.b, b_first_ops.as_slice(), .flags = br_fl)!;
+        self.try_connect_edge(header_idx, second_idx, Slice<VReg>.empty())!;
+        self.try_connect_edge(header_idx, first_idx, Slice<VReg>.empty())!;
 
-        -- Lower then arm
-        self.cur_block.* = then_idx;
-        self.try_bind_arm_inputs_mach(graph, pkt, then_rid, 1usize)!;
-        let then_res = self.try_lower_region(graph, then_rid, loop_depth)!;
-        let then_end = self.cur_block.*;
-        var then_vals = Vec<VReg, .A = A, .allocator = alloc>.try_with_capacity(n_out)!;
         var out_is_vec = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_out)!;
         for _ in 0usize..n_out {
             out_is_vec.try_push(false)!;
         }
-        let then_falls = not self.block_ends_with_terminator(then_end);
-        if then_falls {
-            let row = graph.region_row(then_rid).unwrap();
+
+        -- Lower hot/first arm
+        self.cur_block.* = first_idx;
+        self.try_bind_arm_inputs_mach(graph, pkt, first_rid, 1usize)!;
+        let first_res = self.try_lower_region(graph, first_rid, loop_depth, .is_cold = first_cold)!;
+        let first_end = self.cur_block.*;
+        var first_vals = Vec<VReg, .A = A, .allocator = alloc>.try_with_capacity(n_out)!;
+        let first_falls = not self.block_ends_with_terminator(first_end);
+        if first_falls {
+            let row = graph.region_row(first_rid).unwrap();
             for oi in 0usize..n_out {
                 if oi < row.results.len_usize() {
                     let fv = FlowValId.new(graph.extra_word(row.results.start_usize() + oi).unwrap()).unwrap();
-                    then_vals.try_push(self.try_get_or_materialize_vreg(graph, fv)!)!;
+                    first_vals.try_push(self.try_get_or_materialize_vreg(graph, fv)!)!;
                     if self.val_is_vec_slot(fv) { out_is_vec.set(oi, true); }
                 } else {
-                    then_vals.try_push(if oi == 0usize and then_res.is_some() { then_res.unwrap() } else { cond_v })!;
+                    let fb = if oi == 0usize and first_res.is_some() {
+                        first_res.unwrap()
+                    } else {
+                        self.try_get_or_materialize_vreg(graph, cond_fv)!
+                    }
+                    first_vals.try_push(fb)!;
                 }
             }
             let b_m1 = [MachOperand.branch_target(merge_bid)];
             let _ = self.try_emit_inst(Aarch64MachOp.b, b_m1.as_slice(), .flags = br_fl)!;
         }
 
-        -- Lower else arm
-        self.cur_block.* = else_idx;
-        self.try_bind_arm_inputs_mach(graph, pkt, else_rid, 1usize)!;
-        let else_res = self.try_lower_region(graph, else_rid, loop_depth)!;
-        let else_end = self.cur_block.*;
-        var else_vals = Vec<VReg, .A = A, .allocator = alloc>.try_with_capacity(n_out)!;
-        let else_falls = not self.block_ends_with_terminator(else_end);
-        if else_falls {
-            let row = graph.region_row(else_rid).unwrap();
+        -- Lower second (cold/else) arm
+        self.cur_block.* = second_idx;
+        self.try_bind_arm_inputs_mach(graph, pkt, second_rid, 1usize)!;
+        let second_res = self.try_lower_region(graph, second_rid, loop_depth, .is_cold = second_cold)!;
+        let second_end = self.cur_block.*;
+        var second_vals = Vec<VReg, .A = A, .allocator = alloc>.try_with_capacity(n_out)!;
+        let second_falls = not self.block_ends_with_terminator(second_end);
+        if second_falls {
+            let row = graph.region_row(second_rid).unwrap();
             for oi in 0usize..n_out {
                 if oi < row.results.len_usize() {
                     let fv = FlowValId.new(graph.extra_word(row.results.start_usize() + oi).unwrap()).unwrap();
-                    else_vals.try_push(self.try_get_or_materialize_vreg(graph, fv)!)!;
+                    second_vals.try_push(self.try_get_or_materialize_vreg(graph, fv)!)!;
                     if self.val_is_vec_slot(fv) { out_is_vec.set(oi, true); }
                 } else {
-                    else_vals.try_push(if oi == 0usize and else_res.is_some() { else_res.unwrap() } else { cond_v })!;
+                    let fb = if oi == 0usize and second_res.is_some() {
+                        second_res.unwrap()
+                    } else {
+                        self.try_get_or_materialize_vreg(graph, cond_fv)!
+                    }
+                    second_vals.try_push(fb)!;
                 }
             }
             let b_m2 = [MachOperand.branch_target(merge_bid)];
@@ -3469,11 +4931,11 @@ where
             self.builders[merge_idx].params.try_push(mp)!;
             merge_params.try_push(mp)!;
         }
-        if then_falls {
-            self.try_connect_edge(then_end, merge_idx, then_vals.as_slice())!;
+        if first_falls {
+            self.try_connect_edge(first_end, merge_idx, first_vals.as_slice())!;
         }
-        if else_falls {
-            self.try_connect_edge(else_end, merge_idx, else_vals.as_slice())!;
+        if second_falls {
+            self.try_connect_edge(second_end, merge_idx, second_vals.as_slice())!;
         }
 
         self.cur_block.* = merge_idx;
@@ -3497,6 +4959,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
         loop_depth: u16,
+        .is_cold: bool = false,
     ) -> ![AllocErr, Aarch64CodegenErr] void
     where
         FA: Type,
@@ -3508,24 +4971,33 @@ where
         let n_arms = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
         let def_raw = graph.packet_aux(pkt, 1usize).unwrap_or(u32.MAX);
 
-        let merge_idx = self.try_new_block(.loop_depth = loop_depth)!;
+        let merge_idx = self.try_new_block(.loop_depth = loop_depth, .is_cold = is_cold)!;
         let merge_bid = self.builders[merge_idx].id.*;
 
-        let def_idx = self.try_new_block(.loop_depth = loop_depth)!;
+        let def_rid_opt = FlowRegionId.new(def_raw);
+        let def_cold = if def_rid_opt is drid? do {
+            is_cold or region_is_provably_cold(graph, drid, 0usize) or region_is_error_return(graph, drid, 0usize)
+        } else {
+            is_cold
+        }
+        let def_idx = self.try_new_block(.loop_depth = loop_depth, .is_cold = def_cold)!;
         let def_bid = self.builders[def_idx].id.*;
 
         var arm_bidxs = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n_arms)!;
         var arm_rids = Vec<FlowRegionId, .A = A, .allocator = alloc>.try_with_capacity(n_arms)!;
+        var arm_colds = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_arms)!;
         var n_out = 1usize;
         for ai in 0usize..n_arms {
             let rid_raw = graph.packet_aux(pkt, 3usize + ai * 2usize).unwrap_or(u32.MAX);
             let rid? = FlowRegionId.new(rid_raw) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
             let arm_nres = graph.region_row(rid).map(|r| r.results.len_usize()).unwrap_or(0usize);
             if arm_nres > n_out { n_out = arm_nres; }
+            let a_cold = is_cold or region_is_provably_cold(graph, rid, 0usize);
             arm_rids.try_push(rid)!;
-            arm_bidxs.try_push(self.try_new_block(.loop_depth = loop_depth)!)!;
+            arm_colds.try_push(a_cold)!;
+            arm_bidxs.try_push(self.try_new_block(.loop_depth = loop_depth, .is_cold = a_cold)!)!;
         }
-        if FlowRegionId.new(def_raw) is def_rid_peek? do {
+        if def_rid_opt is def_rid_peek? do {
             let def_nres = graph.region_row(def_rid_peek).map(|r| r.results.len_usize()).unwrap_or(0usize);
             if def_nres > n_out { n_out = def_nres; }
         }
@@ -3543,28 +5015,36 @@ where
         bc_fl.is_terminator = true;
         bc_fl.uses_flags = true;
 
-        -- Emit chained dispatch blocks (1 compare + b.eq + b next per arm so every block has <= 2 succs).
+        -- Emit chained dispatch blocks (uses compact `cbz` when tag == 0, else `cmp + b.eq`).
         for ai in 0usize..n_arms {
             let tag = graph.packet_aux(pkt, 2usize + ai * 2usize).unwrap_or(0u32);
             let arm_idx = arm_bidxs.get(ai).unwrap();
             let arm_bid = self.builders[arm_idx].id.*;
             let next_idx = if ai + 1usize < n_arms {
-                self.try_new_block(.loop_depth = loop_depth)!
+                self.try_new_block(.loop_depth = loop_depth, .is_cold = is_cold)!
             } else {
                 def_idx
             }
             let next_bid = self.builders[next_idx].id.*;
             let cur_disp = self.cur_block.*;
-            let _ = self.try_emit_inst(
-                Aarch64MachOp.cmp_ri12,
-                [MachOperand.use_reg(disc_v, RegClass.gpr64), MachOperand.imm_i32(tag'bitvec.as(i32))].as_slice(),
-                .flags = cmp_fl,
-            )!;
-            let _ = self.try_emit_inst(
-                Aarch64MachOp.b_cond,
-                [MachOperand.imm_i32(CondCode.eq.raw_u8().as(i32)), MachOperand.branch_target(arm_bid)].as_slice(),
-                .flags = bc_fl,
-            )!;
+            if tag == 0u32 {
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.cbz,
+                    [MachOperand.use_reg(disc_v, RegClass.gpr64), MachOperand.branch_target(arm_bid)].as_slice(),
+                    .flags = br_fl,
+                )!;
+            } else {
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.cmp_ri12,
+                    [MachOperand.use_reg(disc_v, RegClass.gpr64), MachOperand.imm_i32(tag'bitvec.as(i32))].as_slice(),
+                    .flags = cmp_fl,
+                )!;
+                let _ = self.try_emit_inst(
+                    Aarch64MachOp.b_cond,
+                    [MachOperand.imm_i32(CondCode.eq.raw_u8().as(i32)), MachOperand.branch_target(arm_bid)].as_slice(),
+                    .flags = bc_fl,
+                )!;
+            }
             let _ = self.try_emit_inst(Aarch64MachOp.b, [MachOperand.branch_target(next_bid)].as_slice(), .flags = br_fl)!;
             self.try_connect_edge(cur_disp, arm_idx, Slice<VReg>.empty())!;
             self.try_connect_edge(cur_disp, next_idx, Slice<VReg>.empty())!;
@@ -3581,8 +5061,9 @@ where
         for ai in 0usize..n_arms {
             self.cur_block.* = arm_bidxs.get(ai).unwrap();
             let rid = arm_rids.get(ai).unwrap();
+            let a_cold = arm_colds.get(ai).unwrap();
             self.try_bind_arm_inputs_mach(graph, pkt, rid, 1usize)!;
-            let res = self.try_lower_region(graph, rid, loop_depth)!;
+            let res = self.try_lower_region(graph, rid, loop_depth, .is_cold = a_cold)!;
             let end_b = self.cur_block.*;
             if not self.block_ends_with_terminator(end_b) {
                 let row = graph.region_row(rid).unwrap();
@@ -3602,10 +5083,9 @@ where
 
         self.cur_block.* = def_idx;
         var def_res: ?VReg = null;
-        let def_rid_opt = FlowRegionId.new(def_raw);
         if def_rid_opt is def_rid? do {
             self.try_bind_arm_inputs_mach(graph, pkt, def_rid, 1usize)!;
-            def_res = self.try_lower_region(graph, def_rid, loop_depth)!;
+            def_res = self.try_lower_region(graph, def_rid, loop_depth, .is_cold = def_cold)!;
         }
         let def_end = self.cur_block.*;
         if not self.block_ends_with_terminator(def_end) {
@@ -3663,6 +5143,7 @@ where
         nid: FlowNodeId,
         out_slot: usize,
         loop_depth: u16,
+        .is_cold: bool = false,
     ) -> ![AllocErr, Aarch64CodegenErr] void
     where
         FA: Type,
@@ -3674,8 +5155,8 @@ where
         let body_row = graph.region_row(body_rid).unwrap();
 
         let preheader_idx = self.cur_block.*;
-        let header_idx = self.try_new_block(.loop_depth = loop_depth + 1u16, .is_loop_header = true)!;
-        let exit_idx = self.try_new_block(.loop_depth = loop_depth)!;
+        let header_idx = self.try_new_block(.loop_depth = loop_depth + 1u16, .is_cold = is_cold, .is_loop_header = true)!;
+        let exit_idx = self.try_new_block(.loop_depth = loop_depth, .is_cold = is_cold)!;
         let header_bid = self.builders[header_idx].id.*;
         let exit_bid = self.builders[exit_idx].id.*;
 
@@ -3706,14 +5187,11 @@ where
 
         -- Emit loop body
         self.cur_block.* = header_idx;
-        let _ = self.try_lower_region(graph, body_rid, loop_depth + 1u16)!;
+        let _ = self.try_lower_region(graph, body_rid, loop_depth + 1u16, .is_cold = is_cold)!;
         let latch_idx = self.cur_block.*;
 
         let n_res = body_row.results.len_usize();
-        let pred_v = self.try_get_or_materialize_vreg(
-            graph,
-            FlowValId.new(graph.extra_word(body_row.results.start_usize()).unwrap()).unwrap(),
-        )!;
+        let pred_fv = FlowValId.new(graph.extra_word(body_row.results.start_usize()).unwrap()).unwrap();
 
         let n_out = if n_res > 1usize { n_res - 1usize } else { 0usize }
         var next_vregs = Vec<VReg, .A = A, .allocator = alloc>.try_with_capacity(n_carried)!;
@@ -3730,6 +5208,7 @@ where
             exit_is_vec.try_push(rv_is_vec)!;
         }
         if exit_edge_vregs.is_empty() {
+            let pred_v = self.try_get_or_materialize_vreg(graph, pred_fv)!;
             exit_edge_vregs.try_push(pred_v)!;
             exit_is_vec.try_push(false)!;
         }
@@ -3743,8 +5222,7 @@ where
             exit_params.try_push(ep)!;
         }
 
-        let cbnz_ops = [MachOperand.use_reg(pred_v, RegClass.gpr64), MachOperand.branch_target(header_bid)];
-        let _ = self.try_emit_inst(Aarch64MachOp.cbnz, cbnz_ops.as_slice(), .flags = br_fl)!;
+        self.try_emit_cond_branch(graph, pred_fv, true, header_bid, 0usize)!;
         let b_exit = [MachOperand.branch_target(exit_bid)];
         let _ = self.try_emit_inst(Aarch64MachOp.b, b_exit.as_slice(), .flags = br_fl)!;
         self.try_connect_edge(latch_idx, header_idx, next_vregs.as_slice())!;
@@ -3803,12 +5281,14 @@ where
         val_slot: Vec<?SpillSlotId, .A = A, .allocator = alloc>.new(),
         val_is_vec: Vec<bool, .A = A, .allocator = alloc>.new(),
         val_abi_kind: Vec<Aarch64ValAbiKind, .A = A, .allocator = alloc>.new(),
+        val_uses: Vec<u32, .A = A, .allocator = alloc>.new(),
         ret_abi_override: config.ret_abi_override,
         region_extras: Vec<RegionExtraVReg, .A = A, .allocator = alloc>.new(),
         builders: Vec<BlockBuild<A, alloc>, .A = A, .allocator = alloc>.new(),
         cur_block: 0usize,
     }
 
+    st.try_count_region_uses(graph, root_rid, 0usize)!;
     let _ = st.try_new_block(.loop_depth = 0u16)!;
 
     -- Bind dedicated AAPCS64 `sret` parameter to `x8` and entry GP/FP/HFA params via

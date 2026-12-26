@@ -51,6 +51,7 @@ pub fn aarch64_post_ra_desc(raw_op: u16) -> SchedInstDesc {
         or .ldr_m32
         or .ldrh_m16
         or .ldrb_m8
+        or .ldr_idx
         or .ldr_slot64
         or .ldr_stack_param
         or .ldr_stack_param_off
@@ -70,6 +71,7 @@ pub fn aarch64_post_ra_desc(raw_op: u16) -> SchedInstDesc {
         or .str_m32
         or .strh_m16
         or .strb_m8
+        or .str_idx
         or .str_slot64
         or .str_s
         or .str_d
@@ -109,7 +111,7 @@ pub fn aarch64_post_ra_desc(raw_op: u16) -> SchedInstDesc {
             port_mask: ARM64_PIPE_FP_SIMD,
         },
         -- Branches & Calls
-        .b or .b_cond or .cbz or .cbnz or .b_sym or .br_tail or .ret => SchedInstDesc {
+        .b or .b_cond or .cbz or .cbnz or .tbz or .tbnz or .b_sym or .br_tail or .ret => SchedInstDesc {
             latency: 1u8,
             uops: 1u8,
             port_mask: ARM64_PIPE_BRANCH,
@@ -134,7 +136,8 @@ pub pure fn aarch64_macro_fuse_kind(first_op: u16, second_op: u16) -> Arm64Macro
     let s? = Aarch64MachOp.from_code(second_op) else { return Arm64MacroFuseKind.none; }
     when {
         (f matches .cmp_rr64 or .cmp_rr32 or .cmp_ri12 or .tst_rr64 or .adds_checked or .subs_checked)
-            and (s matches .b_cond or .cset_cc or .csel_cc) => Arm64MacroFuseKind.cmp_bcond,
+            and (s matches .b_cond or .cset_cc or .csel_cc or .csinc_cc or .csinv_cc or .csneg_cc) =>
+            Arm64MacroFuseKind.cmp_bcond,
         (f matches .adrp_add_sym) and (s matches .ldr_m64 or .ldr_m32 or .ldrh_m16 or .ldrb_m8) =>
             Arm64MacroFuseKind.adrp_add_ldr,
         (f matches .mov_imm64) and (s matches .mov_imm64) => Arm64MacroFuseKind.movz_movk,

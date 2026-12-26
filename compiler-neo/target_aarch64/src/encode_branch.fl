@@ -272,6 +272,26 @@ where
         self.try_emit_word(encode_cbz_word(width, true, rt, byte_off))!;
     }
 
+    pub fn try_tbz_imm(*self, rt: GprOrZr, bit: u8, byte_off: i32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while bit >= 64u8;
+        return error Aarch64EncodeErr.BranchDisplacementOutOfRange
+            while not FixupKind.imm14.fits_byte_delta(byte_off.as(i64));
+        self.try_emit_word(encode_tbz_word(false, bit, rt, byte_off))!;
+    }
+
+    pub fn try_tbnz_imm(*self, rt: GprOrZr, bit: u8, byte_off: i32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while bit >= 64u8;
+        return error Aarch64EncodeErr.BranchDisplacementOutOfRange
+            while not FixupKind.imm14.fits_byte_delta(byte_off.as(i64));
+        self.try_emit_word(encode_tbz_word(true, bit, rt, byte_off))!;
+    }
+
     -- Symbol-relocated external calls, tail jumps, and PC-relative `ADRP + ADD` address materialization
     pub fn try_bl_sym(*self, sym: MachSymId) -> ![AllocErr, Aarch64EncodeErr] void
     where

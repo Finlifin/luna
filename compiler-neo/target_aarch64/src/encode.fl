@@ -13,6 +13,7 @@ use fixup.{
     FixupKind,
     FixupTable,
     FixupTableDisplay,
+    LabelEntry,
     LabelFixup,
     LabelId,
     MachSymId,
@@ -370,7 +371,10 @@ where
         let reloc_slice = buf.fixups.relocs_slice();
         var relocs = Vec<CodeReloc, .A = A, .allocator = alloc>.try_with_capacity(reloc_slice.len())!;
         relocs.try_extend_from_slice(reloc_slice)!;
-        ResolvedCode<.A = A, .allocator = alloc> { bytes: buf.bytes, relocs: relocs }
+        let label_slice = buf.fixups.labels_slice();
+        var labels = Vec<LabelEntry, .A = A, .allocator = alloc>.try_with_capacity(label_slice.len())!;
+        labels.try_extend_from_slice(label_slice)!;
+        ResolvedCode<.A = A, .allocator = alloc> { bytes: buf.bytes, relocs: relocs, labels: labels }
     }
 
     pub fn finish(self) -> !DecideAllocErr(alloc) !Aarch64EncodeErr ResolvedCode<.A = A, .allocator = alloc> {
@@ -389,6 +393,7 @@ where
 {
     bytes: Vec<u8, .A = A, .allocator = allocator>,
     relocs: Vec<CodeReloc, .A = A, .allocator = allocator>,
+    labels: Vec<LabelEntry, .A = A, .allocator = allocator>,
 }
 
 impl ResolvedCode<.A = A, .allocator = alloc>
@@ -408,6 +413,11 @@ where
     pub fn as_bytes(*self) -> &self.bytes_view() Slice<u8> = self.bytes.as_slice();
 
     pub fn relocs(*self) -> &self.relocs_view() Slice<CodeReloc> = self.relocs.as_slice();
+
+    pub fn label_offset(*self, label: LabelId) -> ?CodeOffset {
+        let entry? = self.labels.get(label.index()) else { return null; }
+        entry.bound_offset
+    }
 
     pub fn into_bytes(self) -> Vec<u8, .A = A, .allocator = alloc> = self.bytes;
 }
