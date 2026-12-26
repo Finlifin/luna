@@ -3,7 +3,7 @@ use builtin.iterator.emit_item;
 use builtin.text.Utf8Err;
 use collections.slice.Slice;
 use collections.vec.Vec;
-use fs.file.{File, copy_os_path_to_cstr, open_os_path_at, unlink_os_path_at}
+use fs.file.{File, copy_os_path_to_cstr, open_os_path_at, target_at_fdcwd, target_at_removedir, unlink_os_path_at}
 use hal;
 use hal.fd.{BorrowedFd, OwnedFd, RawFd}
 use hal.flags.OpenFlags;
@@ -288,17 +288,16 @@ fn stat_os_path_at(dirfd: i32, path: OsPathBytes, follow_symlinks: bool) -> !IoE
         let _ = check(unsafe { hal.linux.sys_newfstatat(dirfd, buf_addr, st.ref, flags) })!;
         metadata_from_hal_stat(st.ref)
     } else if build.target.is_macos() and build.target.is_arch(.aarch64) {
-        let _ = dirfd;
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
         let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
         let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
-        let st = unsafe { hal.posix.darwin_stat_cstr(buf_addr, follow_symlinks) }!;
+        let st = unsafe { hal.posix.darwin_fstatat_cstr(dirfd, buf_addr, follow_symlinks) }!;
         metadata_from_darwin_stat(st.ref)
     } else {
         let _ = dirfd;
         let _ = path;
         let _ = follow_symlinks;
-        error IoErr.Os(38i64)
+        error IoErr.Os(hal.posix.ENOSYS_ERRNO)
     }
 }
 
@@ -308,6 +307,11 @@ fn mkdir_os_path_at(dirfd: i32, path: OsPathBytes, mode: u32) -> !IoErr void {
         let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
         let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
         let _ = check(unsafe { hal.linux.sys_mkdirat(dirfd, buf_addr, mode) })!;
+    } else if build.target.is_unix() {
+        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+        let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
+        unsafe { hal.posix.mkdir_at_cstr(dirfd, buf_addr, mode) }!;
     } else {
         let _ = dirfd;
         let _ = mode;
@@ -327,6 +331,14 @@ fn rename_os_path_at(olddirfd: i32, from: OsPathBytes, newdirfd: i32, to: OsPath
         let _ = unsafe { copy_os_path_to_cstr(from, addr_from, PATH_BUF_CAP) }!;
         let _ = unsafe { copy_os_path_to_cstr(to, addr_to, PATH_BUF_CAP) }!;
         let _ = check(unsafe { hal.linux.sys_renameat(olddirfd, addr_from, newdirfd, addr_to) })!;
+    } else if build.target.is_unix() {
+        var buf_from = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        var buf_to = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let addr_from = unsafe { builtin.mem.ptr_addr(buf_from.as_mut_ptr()) }
+        let addr_to = unsafe { builtin.mem.ptr_addr(buf_to.as_mut_ptr()) }
+        let _ = unsafe { copy_os_path_to_cstr(from, addr_from, PATH_BUF_CAP) }!;
+        let _ = unsafe { copy_os_path_to_cstr(to, addr_to, PATH_BUF_CAP) }!;
+        unsafe { hal.posix.rename_at_cstr(olddirfd, addr_from, newdirfd, addr_to) }!;
     } else {
         let _ = olddirfd;
         let _ = newdirfd;
@@ -355,10 +367,15 @@ fn open_dir_fd_at(dirfd: i32, path: OsPathBytes) -> !IoErr OwnedFd {
             }
         }
         error IoErr.Os(5i64)
+    } else if build.target.is_unix() {
+        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+        let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
+        unsafe { hal.posix.open_dir_at_cstr(dirfd, buf_addr) }
     } else {
         let _ = dirfd;
         let _ = path;
-        error IoErr.Os(38i64)
+        error IoErr.Os(hal.posix.ENOSYS_ERRNO)
     }
 }
 
@@ -388,7 +405,7 @@ unsafe impl Sync for Dir {}
 impl Dir {
     pub fn open(path: P) -> !IoErr Self where P :- AsPath {
         let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
-        let fd = open_dir_fd_at(hal.linux.AT_FDCWD, os_bytes)!;
+        let fd = open_dir_fd_at(target_at_fdcwd(), os_bytes)!;
         Dir { fd: fd }
     }
 
@@ -444,7 +461,7 @@ impl Dir {
 
     pub fn remove_dir(*self, rel: P) -> !IoErr void where P :- AsPath {
         let os_bytes = rel.ref.as(AsPath).as_os_path_bytes();
-        unlink_os_path_at(self.fd.as_raw_i32(), os_bytes, hal.linux.AT_REMOVEDIR)
+        unlink_os_path_at(self.fd.as_raw_i32(), os_bytes, target_at_removedir())
     }
 
     pub fn rename(*self, from: P1, to_dir: *Dir, to: P2) -> !IoErr void
@@ -510,7 +527,7 @@ where
 
     pub fn open(path: P) -> !IoErr Self where P :- AsPath {
         let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
-        let fd = open_dir_fd_at(hal.linux.AT_FDCWD, os_bytes)!;
+        let fd = open_dir_fd_at(target_at_fdcwd(), os_bytes)!;
         Self.from_fd(fd)
     }
 
@@ -655,14 +672,14 @@ where
 -- ── Top-Level Path-Generic Filesystem Functions ──────────────────────────────
 pub fn stat(path: P) -> !IoErr Metadata where P :- AsPath {
     let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
-    stat_os_path_at(hal.linux.AT_FDCWD, os_bytes, true)
+    stat_os_path_at(target_at_fdcwd(), os_bytes, true)
 }
 
 pub fn metadata(path: P) -> !IoErr Metadata where P :- AsPath = stat(path);
 
 pub fn symlink_metadata(path: P) -> !IoErr Metadata where P :- AsPath {
     let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
-    stat_os_path_at(hal.linux.AT_FDCWD, os_bytes, false)
+    stat_os_path_at(target_at_fdcwd(), os_bytes, false)
 }
 
 pub fn path_exists(path: P) -> bool where P :- AsPath {
@@ -674,7 +691,7 @@ pub fn path_exists(path: P) -> bool where P :- AsPath {
 
 pub fn mkdir(path: P, .mode: u32 = 493u32) -> !IoErr void where P :- AsPath {
     let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
-    mkdir_os_path_at(hal.linux.AT_FDCWD, os_bytes, mode)
+    mkdir_os_path_at(target_at_fdcwd(), os_bytes, mode)
 }
 
 pub fn create_dir(path: P) -> !IoErr void where P :- AsPath = mkdir(path);
@@ -696,7 +713,7 @@ pub fn create_dir_all(path: P) -> !IoErr void where P :- AsPath {
         }
         if is_sep {
             let prefix_slice? = bytes.slice(0usize, idx) else { return error IoErr.Os(22i64); }
-            mkdir_os_path_at(hal.linux.AT_FDCWD, OsPathBytes.from_slice(prefix_slice), 493u32) match {
+            mkdir_os_path_at(target_at_fdcwd(), OsPathBytes.from_slice(prefix_slice), 493u32) match {
                 _! => {},
                 error err => {
                     if not err.is_already_exists() {
@@ -711,7 +728,7 @@ pub fn create_dir_all(path: P) -> !IoErr void where P :- AsPath {
 
 pub fn remove_dir(path: P) -> !IoErr void where P :- AsPath {
     let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
-    unlink_os_path_at(hal.linux.AT_FDCWD, os_bytes, hal.linux.AT_REMOVEDIR)
+    unlink_os_path_at(target_at_fdcwd(), os_bytes, target_at_removedir())
 }
 
 pub fn rename(from: P1, to: P2) -> !IoErr void
@@ -721,7 +738,7 @@ where
 {
     let from_bytes = from.ref.as(AsPath).as_os_path_bytes();
     let to_bytes = to.ref.as(AsPath).as_os_path_bytes();
-    rename_os_path_at(hal.linux.AT_FDCWD, from_bytes, hal.linux.AT_FDCWD, to_bytes)
+    rename_os_path_at(target_at_fdcwd(), from_bytes, target_at_fdcwd(), to_bytes)
 }
 
 pub fn read_link(path: P) -> !IoErr String
@@ -774,7 +791,7 @@ where
     requires A :- Allocator,
     quote allocator: lift *A,
 {
-    let dir_fd = open_dir_fd_at(hal.linux.AT_FDCWD, path)!;
+    let dir_fd = open_dir_fd_at(target_at_fdcwd(), path)!;
     var entries = Vec<DirEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.new();
     inline if hal.linux.is_linux_native_arch() {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }

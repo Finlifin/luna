@@ -41,6 +41,14 @@ pub unsafe fn copy_os_path_to_cstr(path: OsPathBytes, buf_addr: usize, buf_cap: 
     len
 }
 
+pub pure comptime fn target_at_fdcwd() -> i32 {
+    if hal.linux.is_linux_native_arch() { hal.linux.AT_FDCWD } else { hal.posix.AT_FDCWD }
+}
+
+pub pure comptime fn target_at_removedir() -> i32 {
+    if hal.linux.is_linux_native_arch() { hal.linux.AT_REMOVEDIR } else { hal.posix.AT_REMOVEDIR }
+}
+
 pub fn open_os_path_at(dirfd: i32, path: OsPathBytes, flags: OpenFlags, mode: u32) -> !IoErr OwnedFd {
     inline if hal.linux.is_linux_native_arch() {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
@@ -56,6 +64,11 @@ pub fn open_os_path_at(dirfd: i32, path: OsPathBytes, flags: OpenFlags, mode: u3
             }
         }
         error IoErr.Os(5i64)
+    } else if build.target.is_unix() {
+        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+        let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
+        unsafe { hal.posix.open_at_cstr(dirfd, buf_addr, flags, mode) }
     } else {
         let _ = dirfd;
         let s = path.as_str()! {
@@ -71,6 +84,11 @@ pub fn unlink_os_path_at(dirfd: i32, path: OsPathBytes, unlink_flags: i32) -> !I
         let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
         let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
         let _ = check(unsafe { hal.linux.sys_unlinkat(dirfd, buf_addr, unlink_flags) })!;
+    } else if build.target.is_unix() {
+        var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+        let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
+        unsafe { hal.posix.unlink_at_cstr(dirfd, buf_addr, unlink_flags) }!;
     } else {
         let _ = dirfd;
         let s = path.as_str()! {
@@ -123,7 +141,7 @@ impl File {
 
     pub fn open_with_flags(path: P, flags: OpenFlags, .mode: u32 = 438u32) -> !IoErr Self where P :- AsPath {
         let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
-        let fd = open_os_path_at(hal.linux.AT_FDCWD, os_bytes, flags, mode)!;
+        let fd = open_os_path_at(target_at_fdcwd(), os_bytes, flags, mode)!;
         File { fd: fd }
     }
 
@@ -204,7 +222,7 @@ pub fn open_str(path: str) -> !IoErr File = File.open(path);
 
 pub fn remove_file(path: P) -> !IoErr void where P :- AsPath {
     let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
-    unlink_os_path_at(hal.linux.AT_FDCWD, os_bytes, 0i32)
+    unlink_os_path_at(target_at_fdcwd(), os_bytes, 0i32)
 }
 
 fn read_alloc(path: OsPathBytes) -> ![IoErr, AllocErr] Vec<u8, .A = A, .allocator = allocator>

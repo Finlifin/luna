@@ -1,7 +1,7 @@
 use List;
 use bindings;
 use builtin.math.{bit_and, bit_or, wrapping_shl}
-use builtin.mem.{MaybeUninit, drop_in_place, read, write}
+use builtin.mem.{MaybeUninit, drop_in_place, ptr_add, read, write}
 use builtin.{Array, Drop, Integer, Tuple, Type, bool, u32, u64, usize, void}
 use reflection.members.{FieldOf, VariantFieldOf}
 
@@ -60,20 +60,28 @@ impl StructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
     }
 
     {- Check whether field `f` has been initialized. -}
-    pub fn has(*self, comptime f: FieldOf<S>) -> bool {
+    pub fn has(*self, comptime f: FieldOf<S>) -> bool
+    where
+        outcomes read(self),
+    {
         const IDX: Integer = f.index().as(Integer);
         const WORD: usize = (IDX / 64).as(usize);
         const BIT: u32 = (IDX % 64).as(u32);
-        bit_and(self.init_mask[WORD].*, wrapping_shl(1u64, BIT)) != 0u64
+        let word = unsafe { read(ptr_add(self.init_mask.as_ptr(), WORD)) }
+        bit_and(word, wrapping_shl(1u64, BIT)) != 0u64
     }
 
     {- Check whether every declared field of `S` has been initialized. -}
-    pub fn is_complete(*self) -> bool {
+    pub fn is_complete(*self) -> bool
+    where
+        outcomes read(self),
+    {
         const N: Integer = bindings.struct_field_names(S).len();
         inline for i in 0..N {
             const WORD: usize = (i / 64).as(usize);
             const BIT: u32 = (i % 64).as(u32);
-            if bit_and(self.init_mask[WORD].*, wrapping_shl(1u64, BIT)) == 0u64 {
+            let word = unsafe { read(ptr_add(self.init_mask.as_ptr(), WORD)) }
+            if bit_and(word, wrapping_shl(1u64, BIT)) == 0u64 {
                 return false;
             }
         }
@@ -81,8 +89,11 @@ impl StructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
     }
 
     {- Low 64-bit initialization mask (convenience for structs with <= 64 fields). -}
-    pub fn mask_u64(*self) -> u64 {
-        self.init_mask[0usize].*
+    pub fn mask_u64(*self) -> u64
+    where
+        outcomes read(self),
+    {
+        unsafe { read(self.init_mask.as_ptr()) }
     }
 
     {- Consume this builder and yield the initialized `S` if every field was populated;
@@ -139,7 +150,10 @@ pub struct InPlaceStructInit where S: Type, .WORDS: usize = init_word_count(S) {
 }
 
 impl InPlaceStructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
-    pub fn new(dst: *MaybeUninit<S>) -> &dst InPlaceStructInit<S, .WORDS = WORDS> {
+    pub fn new(dst: *MaybeUninit<S>) -> &dst InPlaceStructInit<S, .WORDS = WORDS>
+    where
+        outcomes system(),
+    {
         InPlaceStructInit<S, .WORDS = WORDS> { dst: dst, init_mask: Array<u64, WORDS>.from_repeat(0u64), finished: false }
     }
 
@@ -169,20 +183,28 @@ impl InPlaceStructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
     }
 
     {- Check whether field `f` has been initialized. -}
-    pub fn has(*self, comptime f: FieldOf<S>) -> bool {
+    pub fn has(*self, comptime f: FieldOf<S>) -> bool
+    where
+        outcomes read(self),
+    {
         const IDX: Integer = f.index().as(Integer);
         const WORD: usize = (IDX / 64).as(usize);
         const BIT: u32 = (IDX % 64).as(u32);
-        bit_and(self.init_mask[WORD].*, wrapping_shl(1u64, BIT)) != 0u64
+        let word = unsafe { read(ptr_add(self.init_mask.as_ptr(), WORD)) }
+        bit_and(word, wrapping_shl(1u64, BIT)) != 0u64
     }
 
     {- Check whether every declared field of `S` has been initialized. -}
-    pub fn is_complete(*self) -> bool {
+    pub fn is_complete(*self) -> bool
+    where
+        outcomes read(self),
+    {
         const N: Integer = bindings.struct_field_names(S).len();
         inline for i in 0..N {
             const WORD: usize = (i / 64).as(usize);
             const BIT: u32 = (i % 64).as(u32);
-            if bit_and(self.init_mask[WORD].*, wrapping_shl(1u64, BIT)) == 0u64 {
+            let word = unsafe { read(ptr_add(self.init_mask.as_ptr(), WORD)) }
+            if bit_and(word, wrapping_shl(1u64, BIT)) == 0u64 {
                 return false;
             }
         }
@@ -190,8 +212,11 @@ impl InPlaceStructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
     }
 
     {- Low 64-bit initialization mask (convenience for structs with <= 64 fields). -}
-    pub fn mask_u64(*self) -> u64 {
-        self.init_mask[0usize].*
+    pub fn mask_u64(*self) -> u64
+    where
+        outcomes read(self),
+    {
+        unsafe { read(self.init_mask.as_ptr()) }
     }
 
     {- Verify completeness and disarm `Drop`, leaving `*dst` fully initialized.

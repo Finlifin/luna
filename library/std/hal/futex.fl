@@ -1,11 +1,14 @@
 {-
-    Zero-`libc` Linux Futex & Spin-Hint HAL (`std.hal.futex`).
+    OS Futex / Darwin `ulock` & Spin-Hint HAL (`std.hal.futex`).
 
     Powers `Mutex`, `RwLock`, `Condvar`, `OnceLock`, `Barrier`, `Semaphore`,
-    thread parking, and STM `retry()` with direct kernel `FUTEX_WAIT_PRIVATE` /
-    `FUTEX_WAKE_PRIVATE` syscalls on Linux `x86_64` and `aarch64`, and clamped
-    `i64` `Timespec` conversion so large `Duration` values never wrap negative
-    into `-EINVAL`.
+    thread parking, and STM `retry()`:
+    - On Linux `x86_64` and `aarch64`: zero-`libc` direct kernel
+      `FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE` syscalls with clamped `i64`
+      `Timespec` conversion so large `Duration` values never wrap negative.
+    - On macOS / Darwin (`aarch64` and `x86_64`): `libSystem` `__ulock_wait` /
+      `__ulock_wake` (`UL_COMPARE_AND_WAIT | ULF_NO_ERRNO`, `ULF_WAKE_ALL`,
+      clamped `u32` microsecond timeout with zero-duration guard).
 -}
 use asm.aarch64.AArch64;
 use asm.x86.X86;
@@ -18,12 +21,44 @@ const ETIMEDOUT_ERR: i64 = -110i64;
 const MAX_TIMESPEC_SECS_U64: u64 = 9223372036854775807u64;
 const MAX_TIMESPEC_SECS_I64: i64 = 9223372036854775807i64;
 
+-- Darwin XNU `sys/ulock.h` constants (`UL_COMPARE_AND_WAIT | ULF_NO_ERRNO` etc.).
+const DARWIN_UL_COMPARE_AND_WAIT: u32 = 1u32;
+const DARWIN_ULF_WAKE_ALL: u32 = 256u32;
+const DARWIN_ULF_NO_ERRNO: u32 = 16777216u32;
+const DARWIN_ULOCK_WAIT_OP: u32 = 16777217u32; -- UL_COMPARE_AND_WAIT | ULF_NO_ERRNO
+const DARWIN_ULOCK_WAKE_ONE_OP: u32 = 16777217u32; -- UL_COMPARE_AND_WAIT | ULF_NO_ERRNO
+const DARWIN_ULOCK_WAKE_ALL_OP: u32 = 16777473u32; -- UL_COMPARE_AND_WAIT | ULF_WAKE_ALL | ULF_NO_ERRNO
+const DARWIN_ETIMEDOUT_ERR: i32 = -60i32;
+const DARWIN_ULOCK_MAX_TIMEOUT_US: u32 = 4294967295u32;
+
+mod darwin_ulock {
+    ^attrs.abi(.c)
+    pub unsafe fn __ulock_wait(operation: u32, addr: usize, value: u64, timeout: u32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn __ulock_wake(operation: u32, addr: usize, wake_value: u64) -> i32;
+}
+
 pub pure fn clamp_duration_timespec(dur: Duration) -> linux.Timespec {
     let raw_secs = dur.as_secs();
     let secs: i64 = if raw_secs > MAX_TIMESPEC_SECS_U64 { MAX_TIMESPEC_SECS_I64 } else { raw_secs.as(i64) }
     let raw_nanos = dur.subsec_nanos();
     let nanos: i64 = if raw_nanos >= 1000000000u32 { 999999999i64 } else { raw_nanos.as(i64) }
     linux.Timespec.new(secs, nanos)
+}
+
+{- Converts a positive `Duration` into a non-zero Darwin `__ulock_wait` microsecond
+   timeout (`1..=u32.MAX`). Never returns `0` (which `__ulock_wait` treats as infinite). -}
+pure fn darwin_ulock_timeout_us(dur: Duration) -> u32 {
+    let secs = dur.as_secs();
+    return DARWIN_ULOCK_MAX_TIMEOUT_US while secs >= 4295u64;
+    let sub_us: u64 = ((dur.subsec_nanos().as(u64)) + 999u64) / 1000u64;
+    let total_us: u64 = (secs * 1000000u64) + sub_us;
+    when {
+        total_us == 0u64 => 1u32,
+        total_us >= 4294967295u64 => DARWIN_ULOCK_MAX_TIMEOUT_US,
+        else => total_us.as(u32),
+    }
 }
 
 pub fn cpu_spin_hint() {
@@ -42,6 +77,9 @@ pub fn futex_wait(atom: *AtomicU32, expected: u32) {
     inline if linux.is_linux_native_arch() {
         let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) }
         let _ = unsafe { linux.sys_futex(addr, linux.FUTEX_WAIT_PRIVATE, expected, 0usize, 0usize, 0u32) }
+    } else if build.target.is_macos() {
+        let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) }
+        let _ = unsafe { darwin_ulock.__ulock_wait(DARWIN_ULOCK_WAIT_OP, addr, expected.as(u64), 0u32) }
     } else {
         let _ = atom;
         let _ = expected;
@@ -57,6 +95,12 @@ pub fn futex_wait_timeout(atom: *AtomicU32, expected: u32, dur: Duration) -> boo
         let ts_addr = unsafe { builtin.mem.ptr_addr(ts.ref) }
         let rc = unsafe { linux.sys_futex(addr, linux.FUTEX_WAIT_PRIVATE, expected, ts_addr, 0usize, 0u32) }
         rc == ETIMEDOUT_ERR
+    } else if build.target.is_macos() {
+        return true while dur.is_zero();
+        let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) }
+        let timeout_us = darwin_ulock_timeout_us(dur);
+        let rc = unsafe { darwin_ulock.__ulock_wait(DARWIN_ULOCK_WAIT_OP, addr, expected.as(u64), timeout_us) }
+        rc == DARWIN_ETIMEDOUT_ERR
     } else {
         let _ = atom;
         let _ = expected;
@@ -69,6 +113,9 @@ pub fn futex_wake_one(atom: *AtomicU32) {
     inline if linux.is_linux_native_arch() {
         let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) }
         let _ = unsafe { linux.sys_futex(addr, linux.FUTEX_WAKE_PRIVATE, 1u32, 0usize, 0usize, 0u32) }
+    } else if build.target.is_macos() {
+        let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) }
+        let _ = unsafe { darwin_ulock.__ulock_wake(DARWIN_ULOCK_WAKE_ONE_OP, addr, 0u64) }
     } else {
         let _ = atom;
     }
@@ -78,6 +125,9 @@ pub fn futex_wake_all(atom: *AtomicU32) {
     inline if linux.is_linux_native_arch() {
         let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) }
         let _ = unsafe { linux.sys_futex(addr, linux.FUTEX_WAKE_PRIVATE, FUTEX_WAKE_MAX, 0usize, 0usize, 0u32) }
+    } else if build.target.is_macos() {
+        let addr = unsafe { builtin.mem.ptr_addr(atom.get_mut()) }
+        let _ = unsafe { darwin_ulock.__ulock_wake(DARWIN_ULOCK_WAKE_ALL_OP, addr, 0u64) }
     } else {
         let _ = atom;
     }

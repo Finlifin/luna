@@ -30,7 +30,26 @@ use time.duration.Duration;
     - On unsupported targets (WASM / WASI): returns `IoErr.Os(ENOSYS)` instead
       of deadlocking via synchronous inline execution.
 -}
+-- Darwin `pthread_key_t` is `unsigned long` (`usize`), while Linux/BSD use 32-bit `u32`/`int`.
+pure comptime fn PthreadKeyType() -> Type {
+    if build.target.is_macos() { usize } else { u32 }
+}
+
+typealias PthreadKey = PthreadKeyType();
+
+pure comptime fn sc_nprocessors_onln_const() -> i32 {
+    if build.target.is_macos() or build.target.is_os(.freebsd) or build.target.is_os(.openbsd) {
+        58i32
+    } else if build.target.is_os(.netbsd) {
+        1002i32
+    } else {
+        84i32
+    }
+}
+
 mod pthread_c {
+    use .PthreadKey;
+
     ^attrs.abi(.c)
     pub unsafe fn pthread_create(
         thread: *usize,
@@ -57,16 +76,22 @@ mod pthread_c {
 
     ^attrs.abi(.c)
     pub unsafe fn pthread_key_create(
-        key: *u32,
+        key: *PthreadKey,
         destructor: ^attrs.abi(.c)
         unsafe fn(usize) -> void,
     ) -> i32;
 
     ^attrs.abi(.c)
-    pub unsafe fn pthread_getspecific(key: u32) -> usize;
+    pub unsafe fn pthread_getspecific(key: PthreadKey) -> usize;
 
     ^attrs.abi(.c)
-    pub unsafe fn pthread_setspecific(key: u32, value: usize) -> i32;
+    pub unsafe fn pthread_setspecific(key: PthreadKey, value: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn pthread_setname_np(name: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn sysconf(name: i32) -> isize;
 }
 
 pure comptime fn use_linux_native_threads() -> bool {
@@ -330,33 +355,33 @@ fn linux_park_table_get_or_create() -> usize {
 
 -- POSIX TLS fallback for macOS / BSD targets.
 static park_tls_init_state: AtomicU32 = static_atomic_u32(0u32);
-static park_tls_key: AtomicU32 = static_atomic_u32(0u32);
+static park_tls_key: AtomicU64 = static_atomic_u64(0u64);
 
 ^attrs.abi(.c)
 unsafe fn park_tls_destructor(node_addr: usize) {
     park_node_release(node_addr);
 }
 
-fn ensure_park_tls_key() -> ?u32 {
+fn ensure_park_tls_key() -> ?PthreadKey {
     inline if use_posix_pthreads() {
         if park_tls_init_state.load(AtomicOrdering.acquire) == 2u32 {
-            return park_tls_key.load(AtomicOrdering.relaxed);
+            return park_tls_key.load(AtomicOrdering.relaxed).as(PthreadKey);
         }
         while true {
             let state = park_tls_init_state.load(AtomicOrdering.acquire);
             if state == 2u32 {
-                return park_tls_key.load(AtomicOrdering.relaxed);
+                return park_tls_key.load(AtomicOrdering.relaxed).as(PthreadKey);
             }
             if state == 0u32 {
                 park_tls_init_state.compare_exchange(0u32, 1u32, AtomicOrdering.acq_rel, AtomicOrdering.relaxed) match {
                     _! => {
-                        var raw_key: u32 = 0u32;
+                        var raw_key: PthreadKey = 0u64.as(PthreadKey);
                         let rc = unsafe { pthread_c.pthread_key_create(raw_key.ref, park_tls_destructor) }
                         if rc != 0i32 {
                             park_tls_init_state.store(0u32, AtomicOrdering.release);
                             return null;
                         }
-                        park_tls_key.store(raw_key, AtomicOrdering.relaxed);
+                        park_tls_key.store(raw_key.as(u64), AtomicOrdering.relaxed);
                         park_tls_init_state.store(2u32, AtomicOrdering.release);
                         return raw_key;
                     },
@@ -420,7 +445,7 @@ const PR_SET_NAME: u64 = 15u64;
 const LINUX_CLONE_THREAD_FLAGS: u64 = 20254464u64;
 const DEFAULT_THREAD_STACK_BYTES: usize = 2097152usize; -- 2 MiB
 const MIN_THREAD_STACK_BYTES: usize = 65536usize; -- 64 KiB
-const ENOSYS_OS_CODE: i64 = 38i64;
+const ENOSYS_OS_CODE: i64 = if build.target.is_linux() { 38i64 } else { 78i64 }
 
 fn set_current_os_thread_name(park_addr: usize) {
     inline if use_linux_native_threads() {
@@ -435,6 +460,19 @@ fn set_current_os_thread_name(park_addr: usize) {
         unsafe {
             builtin.mem.copy_bytes_nonoverlapping(dst, src, copy_len);
             let _ = linux.sys_prctl(PR_SET_NAME, dst.as(u64), 0u64, 0u64, 0u64);
+        }
+    } else if build.target.is_macos() {
+        return while park_addr == 0usize;
+        let node = unsafe { builtin.mem.raw_ptr(ParkNode, park_addr) }
+        let nlen = node.name_len.*.as(usize);
+        return while nlen == 0usize;
+        let copy_len = if nlen > 63usize { 63usize } else { nlen }
+        var comm = Array<u8, 64>.from_repeat(0u8);
+        let src = unsafe { builtin.mem.ptr_addr(node.name_buf) }
+        let dst = unsafe { builtin.mem.ptr_addr(comm.ref) }
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(dst, src, copy_len);
+            let _ = pthread_c.pthread_setname_np(dst);
         }
     } else {
         let _ = park_addr;
@@ -1000,7 +1038,8 @@ fn spawn_os_thread_raw(hdr: *ThreadPacketHeader, stack_size: ?usize, box_addr: u
         var tid_out: usize = 0usize;
         stack_size match {
             sz? => {
-                var attr_buf = unsafe { builtin.mem.zeroed(Array<u8, 64>) }
+                -- 128-byte, 8-byte-aligned storage covers `pthread_attr_t` on macOS (64B), Linux (56B), and BSDs.
+                var attr_buf = unsafe { builtin.mem.zeroed(Array<u64, 16>) }
                 let attr_addr = unsafe { builtin.mem.ptr_addr(attr_buf.ref) }
                 let init_rc = unsafe { pthread_c.pthread_attr_init(attr_addr) }
                 return error IoErr.Os(init_rc.as(i64)) while init_rc != 0i32;
@@ -1966,6 +2005,10 @@ pub fn available_parallelism() -> !IoErr usize {
             }
         }
         if count == 0usize { 1usize } else { count }
+    } else if use_posix_pthreads() {
+        let n = unsafe { pthread_c.sysconf(sc_nprocessors_onln_const()) }
+        return error IoErr.Os(ENOSYS_OS_CODE) while n <= 0isize;
+        n.as(usize)
     } else {
         error IoErr.Os(ENOSYS_OS_CODE)
     }

@@ -163,6 +163,8 @@ pub fn open_file(path: str, read_flag: bool, write_flag: bool, create_flag: bool
 pub fn open_with_flags(path: str, open_flags: OpenFlags, mode: u32) -> !IoErr OwnedFd {
     inline if build.target.is_linux() {
         linux.open_with_flags(path, open_flags, mode)
+    } else if build.target.is_unix() {
+        posix.open_with_flags(path, open_flags, mode)
     } else {
         let _ = mode;
         let h = open_file(path, open_flags.read, open_flags.write, open_flags.create, open_flags.truncate, open_flags.append)!;

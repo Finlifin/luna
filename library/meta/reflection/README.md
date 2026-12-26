@@ -15,7 +15,10 @@
 | `Type.fields(.include_private: bool = false, implicit __caller__: Context) -> List<FieldOf<self>>` | 按声明顺序枚举 `FieldOf<self>`。默认只返回在调用上下文 `__caller__` 下可见的字段；传 `.include_private = true` 时可枚举全部字段用于元信息观测，但对私有字段的值/指针投影仍在实例化点强制校验调用者可见性。 |
 | `Type.field(name: Symbol, .include_private: bool = false, implicit __caller__: Context) -> ?FieldOf<self>` | 按声明字段名查找单个 `FieldOf<self>` 句柄，遵循与 `fields(...)` 相同的可见性契约。 |
 | `Type.variants() -> List<VariantOf<self>>` / `Type.variant(name: Symbol) -> ?VariantOf<self>` | 按声明顺序枚举或按名称查找枚举分支的 `VariantOf<self>` 句柄（统一携带普通 / Symbol / 固定位宽编码元数据）。 |
-| `StructInit<S>` | 定义于 `struct_init.fl`，用于异常安全的增量、乱序结构体初始化：提供 `new()`、`put(*self, comptime f: FieldOf<S>, value: defer f.Type())`、`has(*self, comptime f: FieldOf<S>)`、`is_complete(*self)`、`finish(self) -> ?S`。自动感知 `packed.byte` 对齐约束（对齐 > 1 的字段走 `read_unaligned`/`write_unaligned`）；未调用 `finish()` 或提前 `!` 返回时，`Drop` 按**声明逆序**自动销毁所有已初始化字段。 |
+| `StructInit<S>` | 定义于 `struct_init.fl`，用于异常安全的增量、乱序结构体初始化：提供 `new()`、`put(*self, comptime f: FieldOf<S>, value: defer f.Type())`、`has(*self, comptime f: FieldOf<S>)`、`is_complete(*self)`、`mask_u64(*self)`、`finish(self) -> ?S`、`unsafe finish_unchecked(self) -> S`。自动感知 `packed.byte` 对齐约束（对齐 > 1 的字段走 `read_unaligned`/`write_unaligned`）；未调用 `finish()` 或提前 `!` 返回时，`Drop` 按**声明逆序**自动销毁所有已初始化字段。 |
+| `InPlaceStructInit<S>` | 定义于 `struct_init.fl`（并在 `meta`、`meta.reflection`、`meta.structs` 导出），面向调用方提供的 `*MaybeUninit<S>` 槽位（如 `Vec<T>` 预留区或栈槽）的非拥有型零拷贝原地初始化 RAII 守卫：提供 `new(dst: *MaybeUninit<S>) -> &dst Self`、`put`、`has`、`is_complete`、`mask_u64`、`commit(self) -> ?void`、`unsafe commit_unchecked(self) -> void`；提前 `!` 返回或未 `commit()` 离开作用域时，`Drop` 按**声明逆序**销毁已初始化字段。 |
+| `TupleInit<.Es = Es>` | 定义于 `struct_init.fl`（并在 `meta`、`meta.reflection` 导出），用于异常安全的增量、乱序元组初始化：提供 `new()`、`put(*self, comptime idx: usize, value)`、`has`、`is_complete`、`mask_u64`、`finish(self) -> ?Tuple<.Es = Es>`、`unsafe finish_unchecked(self)`；提前退出时 `Drop` 按逆序销毁已初始化元素。 |
+| `VariantInit<E, V_IDX>` | 定义于 `struct_init.fl`（并在 `meta`、`meta.reflection`、`meta.enums` 导出），基于 `TupleInit` 封装枚举第 `V_IDX` 个分支载荷的增量、乱序初始化：提供 `new()`、`put(*self, comptime vf: VariantFieldOf<E>, value)`、`put_index`、`has`、`has_index`、`is_complete`、`mask_u64`、`finish(self) -> ?E`、`unsafe finish_unchecked(self) -> E`；提前退出时按声明逆序销毁已初始化载荷字段。 |
 
 ### `packed.byte` / `packed.bit` 对齐安全
 

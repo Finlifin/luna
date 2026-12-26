@@ -488,7 +488,7 @@ mod posix_net {
     pub unsafe fn socketpair(domain: i32, sock_type: i32, protocol: i32, sv: usize) -> i32;
 
     ^attrs.abi(.c)
-    pub unsafe fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    pub unsafe fn fcntl(fd: i32, cmd: i32, ...args: Any) -> i32;
 
     ^attrs.abi(.c)
     pub unsafe fn poll(fds: usize, nfds: u32, timeout: i32) -> i32;
@@ -518,8 +518,7 @@ fn posix_errno() -> i64 {
     }
 }
 
-fn posix_net_err() -> NetErr {
-    let e = posix_errno();
+fn map_posix_errno(e: i64) -> NetErr {
     when {
         e == 11i64 or e == 35i64 => NetErr.WouldBlock,
         e == 48i64 or e == 98i64 => NetErr.AddrInUse,
@@ -532,6 +531,25 @@ fn posix_net_err() -> NetErr {
         e == 22i64 => NetErr.InvalidInput,
         else => NetErr.Io(IoErr.Os(e)),
     }
+}
+
+fn posix_net_err() -> NetErr = map_posix_errno(posix_errno());
+
+const DARWIN_SO_NOSIGPIPE: i32 = 4130i32; -- 0x1022
+
+fn set_darwin_nosigpipe(raw_fd: i32) {
+    inline if build.target.is_macos() {
+        var one: i32 = 1i32;
+        let _ = unsafe { posix_net.setsockopt(raw_fd, sol_socket_const(), DARWIN_SO_NOSIGPIPE, builtin.mem.ptr_addr(one.ref), 4u32) }
+    } else {
+        let _ = raw_fd;
+    }
+}
+
+^attrs.abi(.c)
+struct DarwinTimeval {
+    tv_sec: i64,
+    tv_usec: i32,
 }
 
 -- ── Unified HAL-Backed Socket Operations (`OwnedFd` / `BorrowedFd`) ──────────
@@ -547,6 +565,7 @@ pub fn open_socket_owned(domain: i32, base_type: i32, nonblocking: bool) -> !Net
         let rfd? = RawFd.try_from_raw(raw) else { return error NetErr.InvalidInput; }
         let owned = unsafe { OwnedFd.from_raw(rfd) }
         let _ = unsafe { posix_net.fcntl(raw, 2i32, 1i32) } -- F_SETFD(FD_CLOEXEC)
+        set_darwin_nosigpipe(raw);
         if nonblocking {
             set_fd_nonblocking(owned.borrow(), true)!;
         }
@@ -640,7 +659,7 @@ pub unsafe fn connect_fd_timeout(fd: BorrowedFd, addr_ptr: usize, addr_len: u32,
         let ready = check_linux_net(pr)!;
         return error NetErr.TimedOut while ready == 0i64;
         let so_err = get_sockopt_i32(fd, sol_socket_const(), so_error_const())!;
-        return error map_linux_errno(so_err.as(i64)) while so_err != 0i32;
+        return error map_posix_errno(so_err.as(i64)) while so_err != 0i32;
         set_fd_nonblocking(fd, false)!;
     } else if use_posix_net_fallback() {
         let raw = fd.as_raw_i32();
@@ -664,7 +683,7 @@ pub unsafe fn connect_fd_timeout(fd: BorrowedFd, addr_ptr: usize, addr_len: u32,
         return error posix_net_err() while ready < 0i32;
         return error NetErr.TimedOut while ready == 0i32;
         let so_err = get_sockopt_i32(fd, sol_socket_const(), so_error_const())!;
-        return error map_linux_errno(so_err.as(i64)) while so_err != 0i32;
+        return error map_posix_errno(so_err.as(i64)) while so_err != 0i32;
         set_fd_nonblocking(fd, false)!;
     } else {
         let _ = fd;
@@ -692,6 +711,7 @@ pub unsafe fn accept_fd(fd: BorrowedFd, peer_addr: usize, peer_len_ptr: *u32) ->
             let raw = posix_net.accept(fd.as_raw_i32(), peer_addr, peer_len_ptr);
             if raw >= 0i32 {
                 let _ = posix_net.fcntl(raw, 2i32, 1i32);
+                set_darwin_nosigpipe(raw);
                 let rfd? = RawFd.try_from_raw(raw) else { return error NetErr.InvalidInput; }
                 return OwnedFd.from_raw(rfd);
             }
@@ -725,6 +745,7 @@ pub unsafe fn accept_fd_nonblocking(fd: BorrowedFd, peer_addr: usize, peer_len_p
             let raw = posix_net.accept(fd.as_raw_i32(), peer_addr, peer_len_ptr);
             if raw >= 0i32 {
                 let _ = posix_net.fcntl(raw, 2i32, 1i32);
+                set_darwin_nosigpipe(raw);
                 let rfd? = RawFd.try_from_raw(raw) else { return error NetErr.InvalidInput; }
                 let owned = OwnedFd.from_raw(rfd);
                 set_fd_nonblocking(owned.borrow(), true)!;
@@ -848,28 +869,39 @@ pub fn get_sockopt_i32(fd: BorrowedFd, level: i32, opt: i32) -> !NetErr i32 {
 }
 
 pub fn set_sock_timeout(fd: BorrowedFd, opt: i32, dur: ?Duration) -> !NetErr void {
-    var tv = dur match {
+    var secs: i64 = 0i64;
+    var usecs: i64 = 0i64;
+    dur match {
         d? => {
-            var secs = d.as_secs().as(i64);
-            var usecs = (d.subsec_nanos() / 1000u32).as(i64);
+            secs = d.as_secs().as(i64);
+            usecs = (d.subsec_nanos() / 1000u32).as(i64);
             if secs == 0i64 and usecs == 0i64 and not d.is_zero() {
                 usecs = 1i64;
             }
-            linux.Timeval.new(secs, usecs)
         },
-        null => linux.Timeval.new(0i64, 0i64),
+        null => {},
     }
-    unsafe { setsockopt_raw(fd, sol_socket_const(), opt, builtin.mem.ptr_addr(tv.ref), Type.size_of(linux.Timeval)'bitvec[0..32].as(u32)) }
+    inline if build.target.is_macos() {
+        var tv = DarwinTimeval { tv_sec: secs, tv_usec: usecs.as(i32) }
+        unsafe { setsockopt_raw(fd, sol_socket_const(), opt, builtin.mem.ptr_addr(tv.ref), Type.size_of(DarwinTimeval)'bitvec[0..32].as(u32)) }
+    } else {
+        var tv = linux.Timeval.new(secs, usecs);
+        unsafe { setsockopt_raw(fd, sol_socket_const(), opt, builtin.mem.ptr_addr(tv.ref), Type.size_of(linux.Timeval)'bitvec[0..32].as(u32)) }
+    }
 }
 
 pub fn get_sock_timeout(fd: BorrowedFd, opt: i32) -> !NetErr ?Duration {
-    var tv = linux.Timeval.new(0i64, 0i64);
-    var len: u32 = Type.size_of(linux.Timeval)'bitvec[0..32].as(u32);
-    unsafe {
-        getsockopt_raw(fd, sol_socket_const(), opt, builtin.mem.ptr_addr(tv.ref), len.ref)!;
+    let (s, us): Tuple<i64, i64> = inline if build.target.is_macos() {
+        var tv = DarwinTimeval { tv_sec: 0i64, tv_usec: 0i32 }
+        var len: u32 = Type.size_of(DarwinTimeval)'bitvec[0..32].as(u32);
+        let _ = unsafe { getsockopt_raw(fd, sol_socket_const(), opt, builtin.mem.ptr_addr(tv.ref), len.ref) }!;
+        (tv.tv_sec, tv.tv_usec.as(i64))
+    } else {
+        var tv = linux.Timeval.new(0i64, 0i64);
+        var len: u32 = Type.size_of(linux.Timeval)'bitvec[0..32].as(u32);
+        let _ = unsafe { getsockopt_raw(fd, sol_socket_const(), opt, builtin.mem.ptr_addr(tv.ref), len.ref) }!;
+        (tv.secs(), tv.usecs())
     }
-    let s = tv.secs();
-    let us = tv.usecs();
     return null while s <= 0i64 and us <= 0i64;
     let secs_u64: u64 = if s < 0i64 { 0u64 } else { s.as(u64) }
     let nanos_u32: u32 = if us < 0i64 { 0u32 } else { (us * 1000i64).as(u32) }
@@ -906,7 +938,7 @@ pub fn dup_fd_cloexec(fd: BorrowedFd) -> !NetErr OwnedFd {
 pub fn take_fd_error(fd: BorrowedFd) -> !NetErr ?NetErr {
     let code = get_sockopt_i32(fd, sol_socket_const(), so_error_const())!;
     return null while code == 0i32;
-    map_linux_errno(code.as(i64))
+    inline if use_linux_net_hal() { map_linux_errno(code.as(i64)) } else { map_posix_errno(code.as(i64)) }
 }
 
 pub fn shutdown_fd(fd: BorrowedFd, how: Shutdown) -> !NetErr void {
@@ -996,6 +1028,8 @@ pub fn socketpair_unix_owned(base_type: i32) -> !NetErr Tuple<OwnedFd, OwnedFd> 
         return error posix_net_err() while unsafe { posix_net.socketpair(af_unix_u16().as(i32), base_type, 0i32, sv_addr) } < 0i32;
         let _ = unsafe { posix_net.fcntl(sv[0].*, 2i32, 1i32) }
         let _ = unsafe { posix_net.fcntl(sv[1].*, 2i32, 1i32) }
+        set_darwin_nosigpipe(sv[0].*);
+        set_darwin_nosigpipe(sv[1].*);
     } else {
         let _ = base_type;
         return error net_enosys();

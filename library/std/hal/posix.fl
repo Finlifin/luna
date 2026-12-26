@@ -23,7 +23,9 @@ pub pure comptime fn os_page_size() -> usize {
 
 const POSIX_EINTR: i32 = 4i32;
 
-pure comptime fn clock_monotonic_id() -> i32 {
+pub pure comptime fn clock_realtime_id() -> i32 = 0i32;
+
+pub pure comptime fn clock_monotonic_id() -> i32 {
     if build.target.is_macos() {
         6i32
     } else if build.target.is_os(.freebsd) {
@@ -34,6 +36,59 @@ pure comptime fn clock_monotonic_id() -> i32 {
         1i32
     }
 }
+
+pub pure comptime fn o_directory_bits() -> i32 {
+    if build.target.is_linux() {
+        if build.target.is_arch(.aarch64) { 16384i32 } else { 65536i32 }
+    } else if build.target.is_macos() {
+        1048576i32
+    } else if build.target.is_os(.netbsd) {
+        2097152i32
+    } else {
+        131072i32
+    }
+}
+
+pub pure comptime fn map_anon_bits() -> i32 {
+    if build.target.is_linux() { 32i32 } else { 4096i32 }
+}
+
+pub pure comptime fn at_fdcwd_const() -> i32 {
+    if build.target.is_macos() { -2i32 } else { -100i32 }
+}
+
+pub pure comptime fn at_symlink_nofollow_const() -> i32 {
+    if build.target.is_macos() {
+        32i32
+    } else if build.target.is_linux() {
+        256i32
+    } else {
+        512i32
+    }
+}
+
+pub pure comptime fn at_removedir_const() -> i32 {
+    if build.target.is_macos() {
+        128i32
+    } else if build.target.is_linux() {
+        512i32
+    } else {
+        2048i32
+    }
+}
+
+pub pure comptime fn enosys_errno() -> i64 {
+    if build.target.is_linux() { 38i64 } else { 78i64 }
+}
+
+pub const CLOCK_REALTIME: i32 = clock_realtime_id();
+pub const CLOCK_MONOTONIC: i32 = clock_monotonic_id();
+pub const O_DIRECTORY: i32 = o_directory_bits();
+pub const MAP_ANON: i32 = map_anon_bits();
+pub const AT_FDCWD: i32 = at_fdcwd_const();
+pub const AT_SYMLINK_NOFOLLOW: i32 = at_symlink_nofollow_const();
+pub const AT_REMOVEDIR: i32 = at_removedir_const();
+pub const ENOSYS_ERRNO: i64 = enosys_errno();
 
 pure comptime fn f_dupfd_cloexec_cmd() -> i32 {
     if build.target.is_linux() {
@@ -80,6 +135,9 @@ mod c {
     pub unsafe fn open(path: usize, flags: i32, ...args: Any) -> i32;
 
     ^attrs.abi(.c)
+    pub unsafe fn openat(dirfd: i32, path: usize, flags: i32, ...args: Any) -> i32;
+
+    ^attrs.abi(.c)
     pub unsafe fn close(fd: i32) -> i32;
 
     ^attrs.abi(.c)
@@ -98,13 +156,22 @@ mod c {
     pub unsafe fn unlink(path: usize) -> i32;
 
     ^attrs.abi(.c)
+    pub unsafe fn unlinkat(dirfd: i32, path: usize, flags: i32) -> i32;
+
+    ^attrs.abi(.c)
     pub unsafe fn mkdir(path: usize, mode: u32) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn mkdirat(dirfd: i32, path: usize, mode: u32) -> i32;
 
     ^attrs.abi(.c)
     pub unsafe fn rmdir(path: usize) -> i32;
 
     ^attrs.abi(.c)
     pub unsafe fn rename(oldpath: usize, newpath: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn renameat(olddirfd: i32, oldpath: usize, newdirfd: i32, newpath: usize) -> i32;
 
     ^attrs.abi(.c)
     pub unsafe fn readlink(path: usize, buf: usize, bufsiz: usize) -> isize;
@@ -171,6 +238,9 @@ mod c {
 
     ^attrs.abi(.c)
     pub unsafe fn fstat(fd: i32, buf: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn fstatat(dirfd: i32, path: usize, buf: usize, flags: i32) -> i32;
 
     ^attrs.abi(.c)
     pub unsafe fn isatty(fd: i32) -> i32;
@@ -241,6 +311,15 @@ pub unsafe fn darwin_fstat_fd(fd: i32) -> !IoErr DarwinArm64Stat {
     var raw = builtin.mem.MaybeUninit<Array<u64, 18>>.uninit();
     let raw_addr = builtin.mem.ptr_addr(raw.as_mut_ptr());
     let rc = c.fstat(fd, raw_addr);
+    return error last_io_err() while rc < 0i32;
+    parse_darwin_arm64_stat(raw_addr)
+}
+
+pub unsafe fn darwin_fstatat_cstr(dirfd: i32, path_addr: usize, follow_symlinks: bool) -> !IoErr DarwinArm64Stat {
+    var raw = builtin.mem.MaybeUninit<Array<u64, 18>>.uninit();
+    let raw_addr = builtin.mem.ptr_addr(raw.as_mut_ptr());
+    let flags: i32 = if follow_symlinks { 0i32 } else { AT_SYMLINK_NOFOLLOW }
+    let rc = c.fstatat(dirfd, path_addr, raw_addr, flags);
     return error last_io_err() while rc < 0i32;
     parse_darwin_arm64_stat(raw_addr)
 }
@@ -347,6 +426,60 @@ pub fn open_file(path: str, read_flag: bool, write_flag: bool, create_flag: bool
     error IoErr.Os(5i64)
 }
 
+pub fn open_with_flags(path: str, open_flags: OpenFlags, mode: u32) -> !IoErr OwnedFd {
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
+    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
+    unsafe { open_at_cstr(AT_FDCWD, buf_addr, open_flags, mode) }
+}
+
+pub unsafe fn open_at_cstr(dirfd: i32, path_addr: usize, open_flags: OpenFlags, mode: u32) -> !IoErr OwnedFd {
+    let flags = open_flags.to_posix_bits();
+    while true {
+        let fd = c.openat(dirfd, path_addr, flags, mode);
+        if fd >= 0i32 {
+            let raw_fd? = RawFd.try_from_raw(fd) else { return error IoErr.Os(9i64); }
+            return OwnedFd.from_raw(raw_fd);
+        }
+        let err = last_os_errno();
+        return error IoErr.Os(err.as(i64)) while err != POSIX_EINTR;
+    }
+    error IoErr.Os(5i64)
+}
+
+pub unsafe fn open_dir_at_cstr(dirfd: i32, path_addr: usize) -> !IoErr OwnedFd {
+    let base = OpenFlags.read_only().to_posix_bits();
+    let flags = builtin.math.bit_or(base, O_DIRECTORY);
+    while true {
+        let fd = c.openat(dirfd, path_addr, flags, 0u32);
+        if fd >= 0i32 {
+            let raw_fd? = RawFd.try_from_raw(fd) else { return error IoErr.Os(9i64); }
+            return OwnedFd.from_raw(raw_fd);
+        }
+        let err = last_os_errno();
+        return error IoErr.Os(err.as(i64)) while err != POSIX_EINTR;
+    }
+    error IoErr.Os(5i64)
+}
+
+pub unsafe fn mkdir_at_cstr(dirfd: i32, path_addr: usize, mode: u32) -> !IoErr void {
+    if c.mkdirat(dirfd, path_addr, mode) < 0i32 {
+        return error last_io_err();
+    }
+}
+
+pub unsafe fn unlink_at_cstr(dirfd: i32, path_addr: usize, flags: i32) -> !IoErr void {
+    if c.unlinkat(dirfd, path_addr, flags) < 0i32 {
+        return error last_io_err();
+    }
+}
+
+pub unsafe fn rename_at_cstr(olddirfd: i32, old_addr: usize, newdirfd: i32, new_addr: usize) -> !IoErr void {
+    if c.renameat(olddirfd, old_addr, newdirfd, new_addr) < 0i32 {
+        return error last_io_err();
+    }
+}
+
 pub fn close_handle(handle: i64) -> !IoErr void {
     return while handle < 0i64;
 
@@ -361,7 +494,7 @@ pub fn close_handle(handle: i64) -> !IoErr void {
 
 pub fn dup_cloexec(fd: RawFd) -> !IoErr OwnedFd {
     let cmd = f_dupfd_cloexec_cmd();
-    return error IoErr.Os(38i64) while cmd == 0i32;
+    return error IoErr.Os(ENOSYS_ERRNO) while cmd == 0i32;
     let raw = unsafe { c.fcntl(fd.as_raw(), cmd, 0i32) }
     return error last_io_err() while raw < 0i32;
     let new_fd? = RawFd.try_from_raw(raw) else { return error IoErr.Os(9i64); }
