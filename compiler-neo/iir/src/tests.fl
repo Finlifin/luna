@@ -577,3 +577,63 @@ test fast_path_verify_rejects_malformed_fast_ops_and_call_hash_stays_canonical {
 
     std.panic.assert_eq(c1.content_hash, c2.content_hash);
 }
+
+test linear_label_verification_checks_nested_loops_and_rejects_closure_escape {
+    -- Verify O(N) `check_all_labels` handles many breaks/continues in nested loops,
+    -- rejects breaks escaping closure boundaries, and handles >16 distinct types in Types cache.
+    var pool = SemanticPool.new();
+    let void_ty = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
+    let env = RuntimeEnvId.empty;
+    var ir = empty(void_ty);
+
+    -- Populate >20 distinct non-preinterned nominal types to exercise Types.checked_set overflow.
+    for ti in 0u32..24u32 {
+        let nom = pool.alloc_term(RawTermTag.nominal_nullary, 1000u32 + ti);
+        ir.locals.push(TypeRef.pure_core(nom));
+    }
+
+    -- Build 128 break/continue instructions inside an inner loop (label 1) nested in outer loop (label 0).
+    var stmts = Vec<IirInstId>.with_capacity(128usize);
+    for k in 0usize..128usize {
+        let lbl = if k % 2usize == 0usize { 0u32 } else { 1u32 }
+        let op = if k % 3usize == 0usize { RawIirOp.continue_op } else { RawIirOp.break_op }
+        let inst =
+            ir.append(op, ir.encode(Slice<IirInstId>.empty(), [lbl].as_slice()), void_ty, env, origin());
+        stmts.push(inst);
+    }
+    let inner_blk =
+        ir.append(RawIirOp.block, ir.encode(stmts.as_slice(), [0u32].as_slice()), void_ty, env, origin());
+    let inner_loop =
+        ir.append(RawIirOp.loop_op, ir.encode([inner_blk].as_slice(), [1u32, 0u32].as_slice()), void_ty, env, origin());
+    let outer_loop =
+        ir.append(RawIirOp.loop_op, ir.encode([inner_loop].as_slice(), [0u32, 0u32].as_slice()), void_ty, env, origin());
+    ir.root = outer_loop;
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+
+    -- Negative 1: break targeting unknown label 2 must be rejected with E8108.
+    var bad_lbl = empty(void_ty);
+    let bad_brk =
+        bad_lbl.append(RawIirOp.break_op, bad_lbl.encode(Slice<IirInstId>.empty(), [2u32].as_slice()), void_ty, env, origin());
+    let lp =
+        bad_lbl.append(RawIirOp.loop_op, bad_lbl.encode([bad_brk].as_slice(), [0u32, 0u32].as_slice()), void_ty, env, origin());
+    bad_lbl.root = lp;
+    reject_code(bad_lbl.ref, pool.ref, diag_codes.E8108, .located = true);
+
+    -- Negative 2: break inside closure body nested in loop must NOT see outer loop label.
+    var bad_cl = empty(void_ty);
+    let cl_fn_ty =
+        TypeId
+            .from_term(
+                pool.ref,
+                pool.intern(RawTermTag.function, 0u32, [TermId.ty_void.raw_u32(), 0u32].as_slice()),
+            )
+            .unwrap();
+    let cl_brk =
+        bad_cl.append(RawIirOp.break_op, bad_cl.encode(Slice<IirInstId>.empty(), [0u32].as_slice()), void_ty, env, origin());
+    let cl_inst =
+        bad_cl.append(RawIirOp.closure, bad_cl.encode([cl_brk].as_slice(), [0u32, 0u32].as_slice()), cl_fn_ty, env, origin());
+    let cl_lp =
+        bad_cl.append(RawIirOp.loop_op, bad_cl.encode([cl_inst].as_slice(), [0u32, 0u32].as_slice()), void_ty, env, origin());
+    bad_cl.root = cl_lp;
+    reject_code(bad_cl.ref, pool.ref, diag_codes.E8108, .located = true);
+}

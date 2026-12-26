@@ -4,12 +4,170 @@
     A known function reference can be devirtualized without dropping
     callee evaluation. Arguments and environment bindings keep order.
 -}
-use luna_pool.{SemanticPool, TermId}
+use luna_base.{DeclId, GlobalRuntimeId}
+use luna_body_ir.LocalIdx;
+use luna_pool.{RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
 use opt_eval.{evaluate, only_handler}
-use std.mem.Allocator;
+use std.collections.HashMap;
+use std.mem.{Allocator, DefaultAllocator}
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 use views.IirInstView;
+
+-- Unwrap `effect_qualified` (`Computation`) and empty `error_qualified` wrappers
+-- to recognize void/unit/never return types consistently during effect inlining.
+pub fn is_void_term(pool: *SemanticPool, t: TermId) -> bool {
+    var cur = t;
+    for _ in 0usize..16usize {
+        return false while not pool.contains(cur);
+        let tag = pool.tag_of(cur);
+        if tag == RawTermTag.effect_qualified {
+            let inner_raw? = pool.extra_word(cur, 0usize) else { break; }
+            let inner? = TermId.from_raw(inner_raw) else { break; }
+            cur = inner;
+            continue;
+        }
+        if tag == RawTermTag.error_qualified and pool.extra_slice(cur).len_usize() <= 2usize {
+            let inner_raw? = pool.extra_word(cur, 0usize) else { break; }
+            let inner? = TermId.from_raw(inner_raw) else { break; }
+            cur = inner;
+            continue;
+        }
+        break;
+    }
+    return true while cur == TermId.ty_void or cur == TermId.ty_unit or cur == TermId.ty_noreturn;
+    pool.tag_of(cur) == RawTermTag.record and pool.extra_word(cur, 0usize) == 0u32
+}
+
+fn inline_types_compatible(pool: *SemanticPool, target_ty: ?TypeId, handle_ty: ?TypeId) -> bool {
+    return true while target_ty == handle_ty;
+    let a? = target_ty else { return false; }
+    let b? = handle_ty else { return false; }
+    is_void_term(pool, a.term()) and is_void_term(pool, b.term())
+}
+
+fn remap_env_slot(
+    src: *IirUnit<.A = A, .allocator = alloc>,
+    local_remap: *HashMap<LocalIdx, LocalIdx>,
+    hole: u32,
+) -> ?RuntimeAtom where A :- Allocator, quote alloc: lift *A {
+    for i in 0usize..src.env_params.len() {
+        let ep = src.env_params.get(i).unwrap();
+        if ep.hole_index.as(u32) == hole {
+            if local_remap.get(ep.local) is new_loc? do {
+                return RuntimeAtom.local_slot(new_loc.raw_u32());
+            }
+            break;
+        }
+    }
+    if src.env_params.get(hole.as(usize)) is ep? do {
+        if local_remap.get(ep.local) is new_loc? do {
+            return RuntimeAtom.local_slot(new_loc.raw_u32());
+        }
+    }
+    for i in 0usize..src.deliveries.len() {
+        let entry = src.deliveries.get(i).unwrap();
+        continue while entry.target_hole.as(u32) != hole;
+        return entry.source match {
+            .omitted_default_global => RuntimeAtom.global(GlobalRuntimeId.new(0u32).unwrap()),
+            .from_global_static(gid) => RuntimeAtom.global(gid),
+            .from_local_value(loc_raw) => {
+                let loc = LocalIdx.new(loc_raw)?;
+                let new_loc = local_remap.get(loc)?;
+                RuntimeAtom.local_slot(new_loc.raw_u32())
+            },
+            .from_local_addr(loc_raw) => {
+                let loc = LocalIdx.new(loc_raw)?;
+                let new_loc = local_remap.get(loc)?;
+                RuntimeAtom { kind: .local_slot, payload_a: new_loc.raw_u32(), payload_b: 1u32 }
+            },
+            .from_env_param(ep_slot) => {
+                let ep = src.env_params.get(ep_slot.as(usize))?;
+                let new_loc = local_remap.get(ep.local)?;
+                RuntimeAtom.local_slot(new_loc.raw_u32())
+            },
+        };
+    }
+    null
+}
+
+-- Remap runtime environment atoms (`local_slot`, `field_proj`, `rigid_param`,
+-- `bound_var`) when cloning/inlining instructions from `src` into a destination
+-- unit whose locals are mapped by `local_remap`. Global singletons stay intact.
+pub fn remap_type_ref_env(
+    pool: *SemanticPool,
+    src: *IirUnit<.A = A, .allocator = alloc>,
+    local_remap: *HashMap<LocalIdx, LocalIdx>,
+    tr: TypeRef,
+) -> TypeRef
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes pool.bindings_outcomes(DefaultAllocator.default) and read(src, local_remap),
+{
+    return tr while tr.env.is_empty() or not pool.has_env(tr.env);
+    let n = pool.env_len(tr.env);
+    let src_decl = src.key.decl.*.raw_u32();
+    var out = Vec<RuntimeAtom>.with_capacity(n);
+    var changed = false;
+    for i in 0usize..n {
+        let atom = pool.env_atom(tr.env, i).unwrap();
+        let mapped = atom.kind match {
+            .local_slot => {
+                if LocalIdx.new(atom.payload_a) is old_loc? do {
+                    if local_remap.get(old_loc) is new_loc? do {
+                        changed = true;
+                        RuntimeAtom {
+                            kind: .local_slot,
+                            payload_a: new_loc.raw_u32(),
+                            payload_b: atom.payload_b,
+                        }
+                    } else {
+                        atom
+                    }
+                } else {
+                    atom
+                }
+            },
+            .field_proj => {
+                if LocalIdx.new(atom.payload_a) is old_loc? do {
+                    if local_remap.get(old_loc) is new_loc? do {
+                        changed = true;
+                        RuntimeAtom {
+                            kind: .field_proj,
+                            payload_a: new_loc.raw_u32(),
+                            payload_b: atom.payload_b,
+                        }
+                    } else {
+                        atom
+                    }
+                } else {
+                    atom
+                }
+            },
+            .rigid_param if atom.payload_a == src_decl or atom.payload_a == 0u32 => {
+                if remap_env_slot(src, local_remap, atom.payload_b) is resolved? do {
+                    changed = true;
+                    resolved
+                } else {
+                    atom
+                }
+            },
+            .bound_var if atom.payload_b == 0u32 => {
+                if remap_env_slot(src, local_remap, atom.payload_a) is resolved? do {
+                    changed = true;
+                    resolved
+                } else {
+                    atom
+                }
+            },
+            _ => atom,
+        }
+        out.push(mapped);
+    }
+    return tr while not changed;
+    TypeRef.with_env(tr.core, pool.intern_env(out.as_slice()))
+}
 
 -- Bounded check that an expression subtree contains no `effect_resume` (and no
 -- nested handler/capture op that would depend on an enclosing handler boundary).
@@ -163,11 +321,15 @@ where
                     continue;
                 }
                 if only_handler(unit, h) is target? do {
-                    if unit.ty_of(target) == unit.ty_of(id) and unit.env_of(id) == unit.env_of(target) {
+                    let target_ty = unit.ty_of(target);
+                    let handle_ty = unit.ty_of(id);
+                    if inline_types_compatible(pool, target_ty, handle_ty)
+                        and unit.env_of(id) == unit.env_of(target)
+                    {
                         var fuel = 128usize;
                         if expr_has_no_resume(unit, target, fuel.ref) {
                             let inputs = [target];
-                            let meta = [1u32];
+                            let meta = [if target_ty == handle_ty { 1u32 } else { 0u32 }];
                             let packet = unit.try_encode(inputs.as_slice(), meta.as_slice())! {
                                 _ => continue,
                             }
@@ -182,15 +344,17 @@ where
                 -- prefix block followed by a matching non-resuming `effect_request`.
                 var prefix = Vec<IirInstId, .A = A, .allocator = alloc>.new();
                 if match_block_direct_request(unit, h, prefix.ref) is tail_target? do {
+                    let tail_ty = unit.ty_of(tail_target);
+                    let handle_ty = unit.ty_of(id);
                     if
-                        unit.ty_of(tail_target) == unit.ty_of(id)
+                        inline_types_compatible(pool, tail_ty, handle_ty)
                             and unit.env_of(id) == unit.env_of(tail_target)
                     {
                         var fuel = 128usize;
                         if expr_has_no_resume(unit, tail_target, fuel.ref) {
                             let pushed = prefix.try_push(tail_target);
                             if pushed is _! do {
-                                let meta = [1u32];
+                                let meta = [if tail_ty == handle_ty { 1u32 } else { 0u32 }];
                                 let packet = unit.try_encode(prefix.as_slice(), meta.as_slice())! {
                                     _ => continue,
                                 }
@@ -205,11 +369,15 @@ where
                 -- A handler wrapping an effect-free computation can never be invoked.
                 if h.stack_pool.is_none() {
                     let inner = unwrap_effect_computation(unit, h.computation);
-                    if unit.ty_of(inner) == unit.ty_of(id) and unit.env_of(id) == unit.env_of(inner) {
+                    let inner_ty = unit.ty_of(inner);
+                    let handle_ty = unit.ty_of(id);
+                    if inline_types_compatible(pool, inner_ty, handle_ty)
+                        and unit.env_of(id) == unit.env_of(inner)
+                    {
                         var fuel = 128usize;
                         if expr_is_effect_free(unit, inner, fuel.ref) {
                             let inputs = [inner];
-                            let meta = [1u32];
+                            let meta = [if inner_ty == handle_ty { 1u32 } else { 0u32 }];
                             let packet = unit.try_encode(inputs.as_slice(), meta.as_slice())! {
                                 _ => continue,
                             }

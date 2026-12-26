@@ -256,25 +256,41 @@ impl:calls Lower {
         runtime
     }
 
-    -- Copy only static positions. Do not keep a declaration guard while
-    -- visiting operands, which may contain a recursive call.
-    fn static_positions(*self, decl: DeclId) -> !IirVerifyErr Vec<u32> {
-        let loaded = self.fc.*.body_or_load(decl)! {
-            _ => return error IirVerifyErr.MalformedTypeRef,
+    -- Copy only static positions, cached per declaration within this unit.
+    -- Do not keep a declaration guard while visiting operands, which may
+    -- contain a recursive call.
+    fn static_positions(*self, decl: DeclId) -> !IirVerifyErr ExtraSlice {
+        if self.static_pos_cache.get(decl) is cached? do {
+            return cached;
         }
-        let guard? = loaded else { return Vec<u32>.new(); }
-        var positions = Vec<u32>.new();
-        let locals = guard.view().locals_slice();
-        var at = 0u32;
-        for i in 0usize..locals.len() {
-            let local = locals[i].*;
-            continue while not local.is_param or local.is_env_param;
-            if local.is_comptime {
-                positions.push(at);
+        var found = Vec<u32>.new();
+        let fc = self.fc.*;
+        do {
+            let loaded = fc.body_or_load(decl)! {
+                _ => return error IirVerifyErr.MalformedTypeRef,
             }
-            at += 1u32;
+            if loaded is guard? do {
+                let locals = guard.view().locals_slice();
+                var at = 0u32;
+                for i in 0usize..locals.len() {
+                    let local = locals[i].*;
+                    continue while not local.is_param or local.is_env_param;
+                    if local.is_comptime {
+                        found.push(at);
+                    }
+                    at += 1u32;
+                }
+            }
         }
-        positions
+        let slice = if found.is_empty() {
+            ExtraSlice.EMPTY
+        } else {
+            let start = self.static_pos_words.len();
+            self.static_pos_words.extend_from_slice(found.as_slice());
+            ExtraSlice.new(start.as(u32), found.len().as(u32)).ok_or(IirVerifyErr.MalformedTypeRef)!
+        }
+        let _ = self.static_pos_cache.insert(decl, slice);
+        slice
     }
 
     fn runtime_inputs(
@@ -282,26 +298,28 @@ impl:calls Lower {
         p: *Packet,
         args: ExtraSlice,
         named: bool,
-        omit: Slice<u32>,
+        omit: ExtraSlice,
     ) -> !IirVerifyErr void {
         let step = named.select(2usize, 1usize);
+        let omit_start = omit.start_usize();
+        let omit_len = omit.len_usize();
         var skipped = 0usize;
         for i in 0usize..args.len_usize() / step {
             let at = args.start_usize() + i * step;
             let word = if named { self.read(at)! } else { i.as(u32) * 256u32 }
             let slot = word / 256u32;
             var shift = 0usize;
-            while shift < omit.len() and omit[shift].* < slot {
+            while shift < omit_len and self.static_pos_words.get(omit_start + shift).unwrap() < slot {
                 shift += 1usize;
             }
-            if shift < omit.len() and omit[shift].* == slot {
+            if shift < omit_len and self.static_pos_words.get(omit_start + shift).unwrap() == slot {
                 skipped += 1usize;
                 continue;
             }
             p.word(word - shift.as(u32) * 256u32);
             p.push(self.visit(self.edge(at + step - 1usize)!)!);
         }
-        return error IirVerifyErr.MalformedTypeRef while skipped != omit.len();
+        return error IirVerifyErr.MalformedTypeRef while skipped != omit_len;
     }
 
     -- Specialization can turn a comptime callee into a frozen callable
@@ -384,13 +402,13 @@ impl:calls Lower {
         let omit = if reference is .constant(.function(decl)) or .call(.function { decl, ... }) do {
             self.static_positions(decl)!
         } else {
-            Vec<u32>.new()
+            ExtraSlice.EMPTY
         }
-        return error IirVerifyErr.MalformedTypeRef while omit.len() > n.as(usize);
-        p.word(n - omit.len().as(u32));
+        return error IirVerifyErr.MalformedTypeRef while omit.len() > n;
+        p.word(n - omit.len());
         p.word((delivered.len() + carried.len()).as(u32));
         p.word(bindings.len());
-        self.runtime_inputs(p.ref, args, named, omit.as_slice())!;
+        self.runtime_inputs(p.ref, args, named, omit)!;
 
         for i in 0usize..carried.len() {
             p.push(self.carry(f, carried.get(i).unwrap())!);
@@ -610,12 +628,12 @@ impl:calls Lower {
                     )!;
 
             let omit = self.static_positions(target_decl)!;
-            return error IirVerifyErr.MalformedTypeRef while omit.len() > count.as(usize);
+            return error IirVerifyErr.MalformedTypeRef while omit.len() > count;
             p.word(target_decl.raw_u32());
-            p.word(count - omit.len().as(u32));
+            p.word(count - omit.len());
             p.word((carried.len() + delivered.len()).as(u32));
             p.word(0u32);
-            self.runtime_inputs(p.ref, args, call.indexed, omit.as_slice())!;
+            self.runtime_inputs(p.ref, args, call.indexed, omit)!;
 
             for i in 0usize..carried.len() {
                 p.push(self.carry(f, carried.get(i).unwrap())!);
@@ -683,12 +701,12 @@ impl:calls Lower {
             self.runtime_arguments(f, call.environments, call.runtime, carried.as_slice(), delivered.ref)!;
 
         let omit = self.static_positions(member)!;
-        return error IirVerifyErr.MalformedTypeRef while omit.len() > count.as(usize);
+        return error IirVerifyErr.MalformedTypeRef while omit.len() > count;
         p.word(member.raw_u32());
-        p.word(count - omit.len().as(u32));
+        p.word(count - omit.len());
         p.word((carried.len() + delivered.len()).as(u32));
         p.word(0u32);
-        self.runtime_inputs(p.ref, args, call.indexed, omit.as_slice())!;
+        self.runtime_inputs(p.ref, args, call.indexed, omit)!;
 
         for i in 0usize..carried.len() {
             p.push(self.carry(f, carried.get(i).unwrap())!);

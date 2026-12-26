@@ -23,7 +23,7 @@ use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 use views.IirInstView;
 
-const FAST_TYPE_CACHE_CAP: usize = 8usize;
+const FAST_TYPE_CACHE_CAP: usize = 16usize;
 
 ^attrs.compilation.inline_always
 fn is_preinterned_valid_type(id: TermId) -> bool {
@@ -37,7 +37,8 @@ struct Types {
     locals: usize,
     env_params: Slice<RuntimeEnvParam>,
     seen: HashSet<TypeRef>,
-    checked_fast: Array<TypeRef, 8usize>,
+    checked_set: HashSet<TypeRef>,
+    checked_fast: Array<TypeRef, 16usize>,
     checked_len: usize,
     checked_cursor: usize,
 }
@@ -69,6 +70,9 @@ impl Types {
         for i in 0usize..n {
             return while self.checked_fast[i].* == ty;
         }
+        if n == FAST_TYPE_CACHE_CAP and self.checked_set.contains(ty) {
+            return;
+        }
         let pool = self.pool.*;
         return error IirVerifyErr.MalformedTypeRef while not pool.contains(ty.core);
         self.environment(ty.env)!;
@@ -78,8 +82,10 @@ impl Types {
         self.checked_fast[slot].* = ty;
         if n < FAST_TYPE_CACHE_CAP {
             self.checked_len.* = n + 1usize;
+        } else {
+            let _ = self.checked_set.insert(ty);
         }
-        self.checked_cursor.* = builtin.math.bit_and(slot + 1usize, 7usize);
+        self.checked_cursor.* = builtin.math.bit_and(slot + 1usize, 15usize);
     }
 
     fn term(*self, ty: TypeRef, depth: usize, binders: u32) -> !IirVerifyErr void {
@@ -257,7 +263,8 @@ pub fn verify_iir_unit(
         locals: unit.locals.len(),
         env_params: unit.env_params.as_slice(),
         seen: HashSet<TypeRef>.new(),
-        checked_fast: Array<TypeRef, 8usize>.from_repeat(TypeRef.pure_core(TermId.ty_unit)),
+        checked_set: HashSet<TypeRef>.new(),
+        checked_fast: Array<TypeRef, 16usize>.from_repeat(TypeRef.pure_core(TermId.ty_unit)),
         checked_len: 0usize,
         checked_cursor: 0usize,
     }
@@ -350,19 +357,32 @@ pub fn verify_iir_unit(
             and op != RawIirOp.call_indirect;
     }
 
-    check_instructions(unit, types, site, info)!;
+    let flags = check_instructions(unit, types, site, info)!;
+    if flags.needs_label_check {
+        check_all_labels(unit, site)!;
+    }
     mark(site, unit.span_of(root));
     check_callees(unit, site)!;
-    scopes(unit, pool, root, site)
+    if flags.needs_scope_check {
+        scopes(unit, pool, root, site)!;
+    }
 }
+
+struct InstCheckFlags {
+    needs_scope_check: bool = false,
+    needs_label_check: bool = false,
+}
+
+derive Clone, Copy for InstCheckFlags;
 
 fn check_instructions(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     cache: Types,
     site: ?*VerificationSite,
     info: ?*CodegenInfo,
-) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+) -> !IirVerifyErr InstCheckFlags where A :- Allocator, quote alloc: lift *A {
     var types = cache;
+    var flags = InstCheckFlags {}
     let pool = types.pool;
     let n = unit.inst_count();
     let ops = unit.hot.col(.op);
@@ -449,6 +469,10 @@ fn check_instructions(
             or .write_ptr
             or .ptr_elem =>
                 return error IirVerifyErr.MalformedInstruction while n_in_u != 2usize or aux_len_u < 2usize,
+            .effect_resume => {
+                return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize;
+                flags.needs_scope_check = true;
+            },
             .discard_op
             or .unsafe_scope
             or .int_neg
@@ -456,8 +480,7 @@ fn check_instructions(
             or .not_op
             or .address_of
             or .read_ptr
-            or .optional_present
-            or .effect_resume => return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize,
+            or .optional_present => return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize,
             .let_local or .assign_local => {
                 return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize
                     or aux_len_u == 0usize
@@ -534,6 +557,7 @@ fn check_instructions(
                     bind,
                 ) => return error IirVerifyErr.InvalidTableIndex while unit.pattern_op(bind.pat).is_none(),
                 .intrinsic(call) => {
+                    flags.needs_scope_check = true;
                     let first = call.bindings.start_usize();
                     return error IirVerifyErr.UnverifiedSafety while call.bindings.len() != 4u32
                         or extra[first + 1usize].* == u32.MAX
@@ -576,15 +600,25 @@ fn check_instructions(
                             and local.as(usize) >= locals_len;
                     }
                 },
-                .closure(closure) => check_closure(unit, closure, types.ref)!,
+                .closure(closure) => {
+                    flags.needs_scope_check = true;
+                    check_closure(unit, closure, types.ref)!;
+                },
                 .match_op(
                     dispatch,
                 ) => return error IirVerifyErr.InvalidTableIndex while not unit.valid_switch(dispatch),
-                .break_op(leave) => check_label(unit, leave.label, id)!,
-                .continue_op(label) => check_label(unit, label, id)!,
+                .break_op(_) => {
+                    flags.needs_label_check = true;
+                },
+                .continue_op(_) => {
+                    flags.needs_label_check = true;
+                },
                 .error_wrap(transfer) => check_transfer(unit, transfer, ty, env, pool.tag_of(ty), pool)!,
                 .error_elim(site) => check_catch_site(unit, site, ty, id, pool)!,
-                .effect_request(req) => check_request(unit, req, types.ref, ty, pool.tag_of(ty))!,
+                .effect_request(req) => {
+                    flags.needs_scope_check = true;
+                    check_request(unit, req, types.ref, ty, pool.tag_of(ty))!;
+                },
                 .effect_run(handler) => check_computation(unit, handler, ty, env, pool)!,
                 .effect_handle(handler) => check_handler(unit, handler, types.ref)!,
                 .drop_call(site) or .drop_trait_object(site) => {
@@ -604,6 +638,7 @@ fn check_instructions(
 
         check_origin(op, sp)!;
     }
+    flags
 }
 
 ^attrs.compilation.inline_always
@@ -1181,29 +1216,102 @@ fn scopes(
     }
 }
 
-fn check_label(
-    unit: *IirUnit<.A = A, .allocator = alloc>,
+struct LabelGrant {
     label: LocalIdx,
-    origin: IirInstId,
+    parent: ?usize,
+}
+
+derive Clone, Copy for LabelGrant;
+
+struct LabelTable {
+    nodes: Vec<LabelGrant> = Vec<LabelGrant>.new(),
+}
+
+impl LabelTable {
+    fn contains(*self, head: ?usize, label: LocalIdx) -> bool {
+        var cur = head;
+        while cur is idx? do {
+            let entry = self.nodes.get(idx).unwrap();
+            return true while entry.label == label;
+            cur = entry.parent;
+        }
+        false
+    }
+
+    fn push(*self, head: ?usize, label: LocalIdx) -> ?usize {
+        return head while self.contains(head, label);
+        let idx = self.nodes.len();
+        self.nodes.push(LabelGrant { label: label, parent: head });
+        idx
+    }
+
+    fn merge(*self, a: ?usize, b: ?usize) -> ?usize {
+        return a while a == b or b.is_none();
+        return b while a.is_none();
+        var merged = a;
+        var cur = b;
+        while cur is idx? do {
+            let entry = self.nodes.get(idx).unwrap();
+            merged = self.push(merged, entry.label);
+            cur = entry.parent;
+        }
+        merged
+    }
+}
+
+-- Single O(N) reverse pass over postordered instructions to validate every
+-- `break_op` and `continue_op` against enclosing lexical `loop_op` labels,
+-- stopping propagation across `closure` boundaries (replaces O(B*N) scan).
+fn check_all_labels(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    site: ?*VerificationSite,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
-    -- A jump must occur inside the body of its target loop.
-    var parents = HashSet<IirInstId>.new();
-    let _ = parents.insert(origin);
-    for i in origin.index() + 1usize..unit.inst_count() {
-        let id = IirInstId.new(i.as(u32)).unwrap();
-        let fields? = unit.operands(id) else { continue; }
-        for j in 0usize..fields.inputs.len() {
-            let child = unit.input(fields.inputs, j).ok_or(IirVerifyErr.InvalidTableIndex)!;
-            continue while not parents.contains(child);
-            let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
-            if view is .loop_op(loop_info) do {
-                return while loop_info.label == label;
+    let n = unit.inst_count();
+    var enclosing = Vec<?usize>.with_capacity(n);
+    for _ in 0usize..n {
+        enclosing.push(null);
+    }
+    var table = LabelTable {}
+    let ops = unit.hot.col(.op);
+    let datas = unit.hot.col(.data);
+    let spans = unit.spans.as_slice();
+    let extra = unit.extra.as_slice();
+    let extra_len = extra.len();
+    var i = n;
+    while i > 0usize {
+        i -= 1usize;
+        let op = ops[i].*;
+        continue while not op.is_packet();
+        let data = datas[i].*;
+        let p_start = data'bitvec[0..32].as(u32);
+        let p_len = data'bitvec[32..64].as(u32);
+        continue while p_len == 0u32 or (p_start.as(usize) + p_len.as(usize)) > extra_len;
+        let p_start_u = p_start.as(usize);
+        let n_in = extra[p_start_u].*;
+        continue while n_in >= p_len;
+        let in_base = p_start_u + 1usize;
+        let aux_base = in_base + n_in.as(usize);
+
+        if op == RawIirOp.break_op or op == RawIirOp.continue_op {
+            if site is cursor? do {
+                cursor.span.* = spans[i].*;
             }
-            if not (view matches .closure(_)) {
-                let _ = parents.insert(id);
-            }
-            break;
+            let label = LocalIdx.new(extra[aux_base].*).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            return error IirVerifyErr.InvalidControlTarget while not table.contains(enclosing[i].*, label);
+        }
+
+        -- Closures introduce a fresh control boundary.
+        continue while op == RawIirOp.closure;
+        var child_labels = enclosing[i].*;
+        if op == RawIirOp.loop_op {
+            let loop_label = LocalIdx.new(extra[aux_base].*).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            child_labels = table.push(child_labels, loop_label);
+        }
+        continue while child_labels.is_none();
+        for j in 0usize..n_in.as(usize) {
+            let child_idx = extra[in_base + j].*.as(usize);
+            let merged = table.merge(enclosing[child_idx].*, child_labels);
+            enclosing.set(child_idx, merged);
         }
     }
-    error IirVerifyErr.InvalidControlTarget
 }

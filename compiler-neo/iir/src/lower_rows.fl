@@ -474,6 +474,84 @@ fn eval_type_expr(
     null
 }
 
+fn decode_comptime_int(pool: *SemanticPool, term: TermId) -> ?i128 {
+    return null while not pool.contains(term);
+    pool.tag_of(term) match {
+        .val_int => pool.data_of(term)'bitvec.as(i32).as(i128),
+        .val_int_big => {
+            let sign_len = pool.extra_word(term, 0usize)?;
+            let n = sign_len'bitvec[0..31].as(usize);
+            let neg = sign_len >= 0x8000_0000u32;
+            return null while n == 0usize or n > 4usize;
+            var mag = 0u128;
+            var i = n;
+            while i > 0usize {
+                i -= 1usize;
+                let limb = pool.extra_word(term, 1usize + i)?;
+                mag = mag.wrapping_shl(32u32) + limb.as(u128);
+            }
+            if neg {
+                return i128.MIN while mag == 0x8000_0000_0000_0000_0000_0000_0000_0000u128;
+                return null while mag > i128.MAX.as(u128);
+                return -mag.as(i128);
+            }
+            return null while mag > i128.MAX.as(u128);
+            mag.as(i128)
+        },
+        _ => null,
+    }
+}
+
+fn intern_comptime_int(pool: *SemanticPool, n: i128) -> TermId {
+    if n >= i32.MIN.as(i128) and n <= i32.MAX.as(i128) {
+        return pool.alloc_term(RawTermTag.val_int, n'bitvec[0..32].as(u32));
+    }
+    let mag = n.unsigned_abs();
+    var words = Vec<u32>.with_capacity(5usize);
+    words.push(0u32);
+    var bits = mag;
+    while bits != 0u128 {
+        words.push(bits'bitvec[0..32].as(u32));
+        bits = bits.wrapping_shr(32u32);
+    }
+    words[0usize].* = (words.len() - 1usize).as(u32) + if n < 0i128 { 0x8000_0000u32 } else { 0u32 }
+    pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
+}
+
+fn eval_int_arg(
+    body: *BodyIr,
+    id: ExprId,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+    depth: u32,
+) -> !IirVerifyErr ?i128 where quote fc: *Fcu {
+    let val? = eval_arg_expr<fc>(body, id, decl, actuals, where_count, .depth = depth)! else {
+        return null;
+    }
+    return null while val.has_runtime_env();
+    decode_comptime_int(fc.pool, val.core)
+}
+
+fn eval_bool_arg(
+    body: *BodyIr,
+    id: ExprId,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+    depth: u32,
+) -> !IirVerifyErr ?bool where quote fc: *Fcu {
+    let val? = eval_arg_expr<fc>(body, id, decl, actuals, where_count, .depth = depth)! else {
+        return null;
+    }
+    return null while val.has_runtime_env();
+    when {
+        val.core == TermId.val_true => true,
+        val.core == TermId.val_false => false,
+        else => null,
+    }
+}
+
 fn eval_arg_expr(
     body: *BodyIr,
     id: ExprId,
@@ -493,6 +571,17 @@ fn eval_arg_expr(
                 let tail? = result else { return null; }
                 cur = tail;
             },
+            .control_flow(.branch { condition, yes, no }) => {
+                let active? = eval_bool_arg<fc>(body, condition, decl, actuals, where_count, depth + 1u32)! else {
+                    return null;
+                }
+                if active {
+                    cur = yes;
+                } else {
+                    let alt? = no else { return null; }
+                    cur = alt;
+                }
+            },
             .residual(inner) => cur = inner,
             .local_read(slot) => {
                 let idx? = param_actual_index(pool, body, slot, actuals, where_count) else { return null; }
@@ -500,6 +589,10 @@ fn eval_arg_expr(
             },
             .constant(.boolean(b)) =>
                 return TypeRef.pure_core(if b { TermId.val_true } else { TermId.val_false }),
+            .constant(.unsigned(n)) => return TypeRef.pure_core(intern_comptime_int(pool, n.as(i128))),
+            .constant(.signed(n)) => return TypeRef.pure_core(intern_comptime_int(pool, n.as(i128))),
+            .constant(.character(c)) =>
+                return TypeRef.pure_core(pool.alloc_term(RawTermTag.val_char, c)),
             .constant(.type_value(t)) or .constant(.comptime_value(t)) => {
                 if pool.sort(t.core) == .ty {
                     return body_subst_type<fc>(body, t, decl, actuals, where_count);
@@ -514,6 +607,79 @@ fn eval_arg_expr(
                 return TypeRef.pure_core(t) while pool.tag_of(t) == RawTermTag.runtime_global
                     or luna_pool.all_closed(pool, [t].as_slice());
                 return null;
+            },
+            .arithmetic(.unary { op: .int_neg, value }) => {
+                let v? = eval_int_arg<fc>(body, value, decl, actuals, where_count, depth + 1u32)! else {
+                    return null;
+                }
+                return null while v == i128.MIN;
+                return TypeRef.pure_core(intern_comptime_int(pool, -v));
+            },
+            .arithmetic(.unary { op: .not_op, value }) => {
+                let b? = eval_bool_arg<fc>(body, value, decl, actuals, where_count, depth + 1u32)! else {
+                    return null;
+                }
+                return TypeRef.pure_core(if b { TermId.val_false } else { TermId.val_true });
+            },
+            .arithmetic(.convert { conversion, value }) if conversion == 6u8 => {
+                let inner? = eval_arg_expr<fc>(body, value, decl, actuals, where_count, .depth = depth + 1u32)! else {
+                    return null;
+                }
+                return null while inner.has_runtime_env();
+                let tag = pool.tag_of(inner.core);
+                return inner while tag == RawTermTag.val_int or tag == RawTermTag.val_int_big;
+                if inner.core == TermId.val_true {
+                    return TypeRef.pure_core(intern_comptime_int(pool, 1i128));
+                }
+                if inner.core == TermId.val_false {
+                    return TypeRef.pure_core(intern_comptime_int(pool, 0i128));
+                }
+                if tag == RawTermTag.val_char {
+                    return TypeRef.pure_core(intern_comptime_int(pool, pool.data_of(inner.core).as(i128)));
+                }
+                return null;
+            },
+            .arithmetic(.binary { op, left, right }) => {
+                if op == RawOp.and_op or op == RawOp.or_op {
+                    let lb? = eval_bool_arg<fc>(body, left, decl, actuals, where_count, depth + 1u32)! else {
+                        return null;
+                    }
+                    let rb? = eval_bool_arg<fc>(body, right, decl, actuals, where_count, depth + 1u32)! else {
+                        return null;
+                    }
+                    let res = if op == RawOp.and_op { lb and rb } else { lb or rb }
+                    return TypeRef.pure_core(if res { TermId.val_true } else { TermId.val_false });
+                }
+                let lv? = eval_int_arg<fc>(body, left, decl, actuals, where_count, depth + 1u32)! else {
+                    return null;
+                }
+                let rv? = eval_int_arg<fc>(body, right, decl, actuals, where_count, depth + 1u32)! else {
+                    return null;
+                }
+                let out_term: ?TermId = op match {
+                    .int_add => intern_comptime_int(pool, lv.wrapping_add(rv)),
+                    .int_sub => intern_comptime_int(pool, lv.wrapping_sub(rv)),
+                    .int_mul => intern_comptime_int(pool, lv.wrapping_mul(rv)),
+                    .int_div_trunc => if rv == 0i128 or (lv == i128.MIN and rv == -1i128) {
+                        null
+                    } else {
+                        intern_comptime_int(pool, lv / rv)
+                    },
+                    .int_rem_trunc => if rv == 0i128 or (lv == i128.MIN and rv == -1i128) {
+                        null
+                    } else {
+                        intern_comptime_int(pool, lv % rv)
+                    },
+                    .int_eq or .scalar_eq => if lv == rv { TermId.val_true } else { TermId.val_false },
+                    .int_ne => if lv != rv { TermId.val_true } else { TermId.val_false },
+                    .int_lt or .scalar_lt => if lv < rv { TermId.val_true } else { TermId.val_false },
+                    .int_le or .scalar_le => if lv <= rv { TermId.val_true } else { TermId.val_false },
+                    .int_gt or .scalar_gt => if lv > rv { TermId.val_true } else { TermId.val_false },
+                    .int_ge or .scalar_ge => if lv >= rv { TermId.val_true } else { TermId.val_false },
+                    _ => null,
+                }
+                let res? = out_term else { return null; }
+                return TypeRef.pure_core(res);
             },
             .type_op(.nominal { decl: nom_decl, flags: _, preparations, bindings, order, arguments, body: alias_body }) => {
                 return null while alias_body.is_some()
@@ -601,6 +767,12 @@ fn eval_cond_direct(
                     val.core == TermId.val_false => CondStep.value(negated),
                     else => CondStep.unknown,
                 };
+            },
+            .arithmetic(.binary { op: _, left: _, right: _ }) => {
+                let b? = eval_bool_arg<fc>(body, cur, decl, actuals, where_count, 1u32)! else {
+                    return CondStep.unknown;
+                }
+                return CondStep.value(b != negated);
             },
             .type_op(.binary { op: .type_equal, left, right }) => {
                 let raw_l? = eval_type_expr<fc>(body, left, decl, actuals, where_count)! else {
@@ -1357,6 +1529,171 @@ test general_deferred_row_resolver_evaluates_arbitrary_pure_comptime_deciders {
     std.panic.assert_eq(pool.extra_word(n_res_rt.ty.core, 2usize), err_ty.raw_u32());
 }
 
+test deferred_row_resolver_evaluates_recursive_comptime_arithmetic_width_div_two {
+    -- gc-veb-recursive-width parity: evaluate comptime integer arithmetic (`width / 2`,
+    -- `width <= 1`, `width == 2`) and recursive comptime helper calls in `DeferredRowResolver`.
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+
+    let veb_decl = fc.ref.decls.add();
+    let err_decl = fc.ref.decls.add();
+    let err_ty = pool.alloc_term(RawTermTag.nominal_nullary, err_decl.raw_u32());
+
+    -- Build a frozen BodyIr equivalent to:
+    --   pure comptime fn DecideVeb(width: usize, E: Type) -> List<Type> {
+    --       if width <= 1 { [] }
+    --       else if width / 2 == 1 { [E] }
+    --       else { DecideVeb(width / 2, E) }
+    --   }
+    var b = luna_body_ir.BodyIrBuilder.new(veb_decl);
+    let p_w =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: TypeRef.pure_core(TermId.ty_usize),
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let p_e =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: TypeRef.pure_core(TermId.ty_type),
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+
+    let w_read = b.push_expr(RawOp.local, p_w.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_usize));
+    let one = b.push_expr(RawOp.lit_u64, 1u64, TypeRef.pure_core(TermId.ty_usize));
+    let two = b.push_expr(RawOp.lit_u64, 2u64, TypeRef.pure_core(TermId.ty_usize));
+    let cond_base = b.binary(RawOp.int_le, w_read, one, TypeRef.pure_core(TermId.ty_bool)).unwrap();
+    let empty_list =
+        b
+            .packet_expr(
+                RawOp.type_list,
+                .word(0u32),
+                Slice<luna_body_ir.BodyOperand>.empty(),
+                TypeRef.pure_core(TermId.ty_error_row),
+            )
+            .unwrap();
+
+    let half = b.binary(RawOp.int_div_trunc, w_read, two, TypeRef.pure_core(TermId.ty_usize)).unwrap();
+    let cond_half = b.binary(RawOp.int_eq, half, one, TypeRef.pure_core(TermId.ty_bool)).unwrap();
+    let e_read = b.push_expr(RawOp.local, p_e.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_type));
+    let single_list =
+        b
+            .packet_expr(
+                RawOp.type_list,
+                .word(1u32),
+                [luna_body_ir.BodyOperand.expr(e_read)].as_slice(),
+                TypeRef.pure_core(TermId.ty_error_row),
+            )
+            .unwrap();
+
+    let callee = b.push_expr(RawOp.function, veb_decl.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_unit));
+    let rec_call =
+        b
+            .packet_expr(
+                RawOp.call_simple,
+                .expr(callee),
+                [luna_body_ir.BodyOperand.word(2u32), .expr(half), .expr(e_read)].as_slice(),
+                TypeRef.pure_core(TermId.ty_error_row),
+            )
+            .unwrap();
+    let inner_if =
+        b
+            .packet_expr(
+                RawOp.if_op,
+                .expr(cond_half),
+                [luna_body_ir.BodyOperand.expr(single_list), .expr(rec_call)].as_slice(),
+                TypeRef.pure_core(TermId.ty_error_row),
+            )
+            .unwrap();
+    let outer_if =
+        b
+            .packet_expr(
+                RawOp.if_op,
+                .expr(cond_base),
+                [luna_body_ir.BodyOperand.expr(empty_list), .expr(inner_if)].as_slice(),
+                TypeRef.pure_core(TermId.ty_error_row),
+            )
+            .unwrap();
+    std.panic.assert(fc.ref.decls.set_body(veb_decl, b.finish(outer_if).unwrap()));
+
+    let resolver = DeferredRowResolver { fc: fc.ref, allocation: null }
+
+    -- width = 1 -> [] (row emptied)
+    let r1 =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [
+                    veb_decl.raw_u32(),
+                    TermId.ty_error_row.raw_u32(),
+                    0u32,
+                    2u32,
+                    intern_comptime_int(pool, 1i128).raw_u32(),
+                    err_ty.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    let d1 =
+        pool
+            .intern(
+                RawTermTag.deferred_error_result,
+                0u32,
+                [r1.raw_u32(), TermId.ty_void.raw_u32()].as_slice(),
+            );
+    let res1 = resolver.resolve(pool, TypeRef.pure_core(d1)).unwrap();
+    std.panic.assert_eq(res1.ty, TypeRef.pure_core(TermId.ty_void));
+    std.panic.assert(res1.row_emptied);
+
+    -- width = 16 -> 16 -> 8 -> 4 -> 2 -> [err_ty]
+    let r16 =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [
+                    veb_decl.raw_u32(),
+                    TermId.ty_error_row.raw_u32(),
+                    0u32,
+                    2u32,
+                    intern_comptime_int(pool, 16i128).raw_u32(),
+                    err_ty.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    let d16 =
+        pool
+            .intern(
+                RawTermTag.deferred_error_result,
+                0u32,
+                [r16.raw_u32(), TermId.ty_void.raw_u32()].as_slice(),
+            );
+    let res16 = resolver.resolve(pool, TypeRef.pure_core(d16)).unwrap();
+    std.panic.assert(not res16.row_emptied);
+    std.panic.assert_eq(pool.tag_of(res16.ty.core), RawTermTag.error_qualified);
+    std.panic.assert_eq(pool.extra_word(res16.ty.core, 2usize), err_ty.raw_u32());
+
+    -- Big int round-trip check (negative & > i32.MAX)
+    let big = intern_comptime_int(pool, 5_000_000_000i128);
+    std.panic.assert_eq(decode_comptime_int(pool, big), 5_000_000_000i128);
+    let neg_big = intern_comptime_int(pool, -5_000_000_000i128);
+    std.panic.assert_eq(decode_comptime_int(pool, neg_big), -5_000_000_000i128);
+}
+
 ^attrs.compilation.inline_always
 fn is_preinterned_plain_type(id: TermId) -> bool {
     let raw = id.raw_u32();
@@ -1629,6 +1966,11 @@ impl:rows Lower {
     ^attrs.compilation.inline_always
     fn resolve_type(*self, t: TypeRef) -> !IirVerifyErr Resolved {
         return Resolved { ty: t } while t.env.is_empty() and is_preinterned_plain_type(t.core);
+        if self.remap_ready.* {
+            if self.resolve_cache.get(t) is cached? do {
+                return cached;
+            }
+        }
         let pool = self.fc.*.pool;
         return error IirVerifyErr.MalformedTypeRef while not pool.contains(t.core);
         let core = value_core(pool, t.core)!;
@@ -1647,6 +1989,10 @@ impl:rows Lower {
                 ty = normalize_associated_type<fc>(world, ty, 0usize)!;
             }
         }
-        DeferredRowResolver { fc: self.fc.*, allocation: self.allocation.* }.resolve(pool, ty)
+        let resolved = DeferredRowResolver { fc: self.fc.*, allocation: self.allocation.* }.resolve(pool, ty)!;
+        if self.remap_ready.* {
+            let _ = self.resolve_cache.insert(t, resolved);
+        }
+        resolved
     }
 }

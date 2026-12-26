@@ -177,9 +177,12 @@ fn erases_pointers(body: *BodyIr) -> bool {
         let id = ExprId.new(i.as(u32)).unwrap();
         let view = BodyExprView<.body = body> { id: id }
         view match {
-            -- The physical null image and the presence test depend on
-            -- the concrete OptionCase witness, even when T is a pointer.
-            .constant(.present(_)) or .constant(.absent) => return false,
+            -- The physical null image, niche test, and borrowed pattern
+            -- matching depend on the concrete pointee/OptionCase layout.
+            .constant(.present(_))
+            or .constant(.absent)
+            or .control_flow(.select_arm { scrutinee: _, plan: _, arms: _ })
+            or .local_write(.pattern { pattern: _, value: _, guard: _, otherwise: _ }) => return false,
             .local_read(_) or .local_write(_) or .control_flow(_) or .constant(_) or .unit_val => {},
             _ => return false,
         }
@@ -527,9 +530,90 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             return row;
         }
 
+        -- Fast path for env-free generic calls (no runtime env atoms on args,
+        -- receiver, or callee): check seen/skipped without allocating Shape/args.
+        var any_input_env = false;
+        for i in 0usize..inputs.len() {
+            if not inputs[i].env.*.is_empty() {
+                any_input_env = true;
+                break;
+            }
+        }
+        let recv_has_env = if receiver is r? do { not r.subject.env.is_empty() } else { false }
+        if not any_input_env and not recv_has_env and env.is_empty() and body.env_params_slice().is_empty() {
+            for i in 0usize..inputs.len() {
+                let core = inputs[i].core.*;
+                if not core.is_preinterned() {
+                    return error MonoErr.InvalidArgument while not fc.pool.contains(core);
+                    if not self.depth_ok.contains_key(core) {
+                        return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
+                            fc.pool,
+                            core,
+                            MAX_MONO_TYPE_DEPTH + 1usize,
+                        )
+                            > MAX_MONO_TYPE_DEPTH;
+                        let _ = self.depth_ok.insert(core, 1u8);
+                    }
+                }
+            }
+            if receiver is r? do {
+                let rcore = r.subject.core;
+                if not rcore.is_preinterned() {
+                    return error MonoErr.InvalidArgument while not fc.pool.contains(rcore);
+                    if not self.depth_ok.contains_key(rcore) {
+                        return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
+                            fc.pool,
+                            rcore,
+                            MAX_MONO_TYPE_DEPTH + 1usize,
+                        )
+                            > MAX_MONO_TYPE_DEPTH;
+                        let _ = self.depth_ok.insert(rcore, 1u8);
+                    }
+                }
+            }
+            let key = MonoKey {
+                decl: decl,
+                receiver: receiver,
+                type_args: self.intern_list(inputs)!,
+                env_shape: RuntimeEnvShapeId.empty,
+            }
+            if self.seen.get(key) is i? do {
+                return self.pending.get(i).unwrap();
+            }
+            if self.seen_skipped.get(key) is i? do {
+                return self.skipped.get(i).unwrap();
+            }
+            let (facts, store_facts) = if self.body_facts.get(decl) is cached? do {
+                (cached, false)
+            } else {
+                (compute_decl_mono_facts(fc.pool, body), true)
+            }
+            var empty_shape = Shape { decl: decl }
+            let phys =
+                physical_with_facts(fc, body, empty_shape.ref, inputs, RuntimeEnvId.empty, receiver, facts);
+            if store_facts {
+                let _ = self.body_facts.insert(decl, facts);
+            }
+            let row = Instance {
+                carried: ExtraSlice.EMPTY,
+                type_carriers: 0u32,
+                key: key,
+                physical: phys,
+                runtime: RuntimeEnvId.empty,
+            }
+            if not self.skip_physical.is_empty() and self.skip_physical.contains_key(phys) {
+                let _ = self.seen_skipped.insert(key, self.skipped.len());
+                self.skipped.push(row);
+                return row;
+            }
+            return error MonoErr.InstanceBudgetExceeded while self.pending.len() >= self.limit.*;
+            let _ = self.seen.insert(key, self.pending.len());
+            self.pending.push(row);
+            return row;
+        }
+
         var shape = Shape { decl: decl }
         var args = Vec<TypeRef>.with_capacity(inputs.len());
-        var newly_verified = Vec<TermId>.new();
 
         for i in 0usize..inputs.len() {
             let t = inputs[i].*;
@@ -542,7 +626,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                         MAX_MONO_TYPE_DEPTH + 1usize,
                     )
                         > MAX_MONO_TYPE_DEPTH;
-                    newly_verified.push(t.core);
+                    let _ = self.depth_ok.insert(t.core, 1u8);
                 }
             }
             let e = if t.env.is_empty() { t.env } else { shape.normalize<fc>(t.env)! }
@@ -561,7 +645,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                         MAX_MONO_TYPE_DEPTH + 1usize,
                     )
                         > MAX_MONO_TYPE_DEPTH;
-                    newly_verified.push(r.subject.core);
+                    let _ = self.depth_ok.insert(r.subject.core, 1u8);
                 }
             }
             let e = if r.subject.env.is_empty() {
@@ -656,9 +740,6 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         let phys = physical_with_facts(fc, body, shape.ref, args.as_slice(), runtime, normalized, facts);
         if store_facts {
             let _ = self.body_facts.insert(decl, facts);
-        }
-        for vi in 0usize..newly_verified.len() {
-            let _ = self.depth_ok.insert(newly_verified.get(vi).unwrap(), 1u8);
         }
         if not self.skip_physical.is_empty() and self.skip_physical.contains_key(phys) {
             let skipped_row = Instance {
@@ -829,4 +910,45 @@ test dynamic_pointer_arguments_never_share_a_thin_physical_abi {
     let d = q.enqueue(b.ref, typed.as_slice(), RuntimeEnvId.empty).unwrap();
     std.panic.assert(a.physical != c.physical);
     std.panic.assert_eq(c.physical, d.physical);
+}
+
+test borrowed_match_disables_pointer_erasure {
+    -- A generic function with a match (`select_arm`) observes pointee/niche layout,
+    -- so distinct pointer types must never collapse to one physical ABI key.
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let ptr = fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32());
+    let a = [TypeRef.pure_core(TermId.ty_ptr_u8)];
+    let b = [TypeRef.pure_core(ptr)];
+    var q = MonoQueue<fc.ref>.new();
+    let decl = fc.ref.decls.add();
+    var builder = luna_body_ir.BodyIrBuilder.new(decl);
+    let t = fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let loc =
+        builder
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: TypeRef.pure_core(t),
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let read = builder.local_read(loc).unwrap();
+    let wild = builder.push_pattern(luna_body_ir.RawPatOp.wild, 0u64);
+    let ret_val = builder.push_expr(RawOp.lit_u64, 1u64, TypeRef.pure_core(TermId.ty_u64));
+    let plan =
+        builder
+            .compile_match(
+                TypeRef.pure_core(t),
+                [luna_body_ir.MatchArm { pattern: wild, body: ret_val }].as_slice(),
+            )
+            .unwrap();
+    let sw = builder.match_expr(read, plan, TypeRef.pure_core(TermId.ty_u64)).unwrap();
+    let body = builder.finish(sw).unwrap();
+    let x = q.enqueue(body.ref, a.as_slice(), RuntimeEnvId.empty).unwrap();
+    let y = q.enqueue(body.ref, b.as_slice(), RuntimeEnvId.empty).unwrap();
+    std.panic.assert(x.physical != y.physical);
 }

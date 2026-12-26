@@ -83,9 +83,7 @@ impl:projections Lower {
         return error IirVerifyErr.MalformedTypeRef while meta.kind != .enumeration
             or meta.fields.len() == 0u32;
         self.out.*.nominals.push(owner);
-        var p = Packet.new();
-        p.push(base);
-        self.emit(frame, RawIirOp.enum_variant_index, p.ref)
+        self.emit_1_0(frame, RawIirOp.enum_variant_index, base)
     }
 
     fn reflected_pointer(
@@ -103,8 +101,6 @@ impl:projections Lower {
         let owner = TermId.from_raw(fc.pool.data_of(ptr)).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let receiver =
             TypeRef.with_env(owner, self.out.*.env_of(base).ok_or(IirVerifyErr.DanglingRuntimeEnv)!);
-        var p = Packet.new();
-        p.push(base);
 
         var result_ty = frame.ty.term();
         if variant is v? do {
@@ -118,20 +114,17 @@ impl:projections Lower {
                 payload
             }
 
-            p.word(index);
-            p.word(tag);
             return error IirVerifyErr.MalformedTypeRef while fc.pool.tag_of(result_ty)
                 != RawTermTag.optional;
             result_ty = TermId.from_raw(fc.pool.data_of(result_ty)).ok_or(IirVerifyErr.MalformedTypeRef)!;
             return error IirVerifyErr.MalformedTypeRef while result_ty
                 != fc.pool.alloc_term(RawTermTag.pointer, item.core.raw_u32());
-        } else {
-            let index = self.selector(selector, owner)!;
-            let item = field_type(fc, receiver, index).ok_or(IirVerifyErr.InvalidControlTarget)!;
-            return error IirVerifyErr.MalformedTypeRef while result_ty
-                != fc.pool.alloc_term(RawTermTag.pointer, item.core.raw_u32());
-            p.word(index);
+            return self.emit_1_2(frame, RawIirOp.ptr_field, base, index, tag);
         }
-        self.emit(frame, RawIirOp.ptr_field, p.ref)
+        let index = self.selector(selector, owner)!;
+        let item = field_type(fc, receiver, index).ok_or(IirVerifyErr.InvalidControlTarget)!;
+        return error IirVerifyErr.MalformedTypeRef while result_ty
+            != fc.pool.alloc_term(RawTermTag.pointer, item.core.raw_u32());
+        self.emit_1_1(frame, RawIirOp.ptr_field, base, index)
     }
 }

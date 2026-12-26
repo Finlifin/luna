@@ -7,7 +7,7 @@ use luna_body_ir.{PatHotRow, RawOp, RawPatOp}
 use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
 use opt_bitvec.fold_bitvec;
 use opt_eval.evaluate;
-use opt_inline_effects.inline_effects;
+use opt_inline_effects.{inline_effects, is_void_term, remap_type_ref_env}
 use opt_scan.mark_byte_scans;
 use pipeline.run_iir_opt_passes;
 use std.prelude.*;
@@ -333,4 +333,160 @@ test void_direct_effect_inline_with_unit_return_verifies {
     std.panic.assert_eq(inline_effects(ir.ref, pool.ref), 1usize);
     std.panic.assert_eq(ir.op_of(id), RawIirOp.block);
     verify_iir_unit(ir.ref, pool.ref).unwrap();
+}
+
+test is_void_term_and_void_unit_effect_inlining_unwrap_computation_and_empty_error_result {
+    -- gc-sms-inline-return parity: `is_void_term` must unwrap `Computation` and
+    -- empty `ErrorResult`, and `inline_effects` must inline void/unit-compatible
+    -- handlers without failing IIR verification.
+    var pool = SemanticPool.new();
+    let op = DeclId.new(17u32).unwrap();
+    let comp_void = pool.effect_result(TermId.ty_void, op, Slice<TermId>.empty());
+    let empty_err_comp =
+        pool.intern(RawTermTag.error_qualified, 0u32, [comp_void.raw_u32(), 0u32].as_slice());
+    let non_empty_err = pool.error_result(TermId.ty_void, [TermId.ty_u32].as_slice());
+    let empty_rec = pool.intern(RawTermTag.record, 0u32, [0u32].as_slice());
+
+    std.panic.assert(is_void_term(pool.ref, TermId.ty_void));
+    std.panic.assert(is_void_term(pool.ref, TermId.ty_unit));
+    std.panic.assert(is_void_term(pool.ref, TermId.ty_noreturn));
+    std.panic.assert(is_void_term(pool.ref, empty_rec));
+    std.panic.assert(is_void_term(pool.ref, comp_void));
+    std.panic.assert(is_void_term(pool.ref, empty_err_comp));
+    std.panic.assert(not is_void_term(pool.ref, TermId.ty_u32));
+    std.panic.assert(not is_void_term(pool.ref, non_empty_err));
+
+    -- Direct void handler whose arm has type `ty_unit` (distinct from `ty_void`).
+    let void_ty = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    var ir = empty(void_ty);
+    ir.patterns.hot.push(PatHotRow { op: RawPatOp.tuple, data: 0u64 });
+    ir.patterns.spans.push(origin());
+    let fn_words = [TermId.ty_void.raw_u32(), 0u32];
+    let sig = pool.intern(RawTermTag.function, 0u32, fn_words.as_slice()).raw_u32();
+    let direct = [17u32, 0u32, 0u32, 0u32, sig, 0u32];
+    let req = emit(ir.ref, RawIirOp.effect_request, Slice<IirInstId>.empty(), direct.as_slice(), void_ty);
+    let unit_arm = literal(ir.ref, RawIirOp.unit, 0u64, unit_ty);
+    let slots = [1u32, 0u32, 17u32, 0u32, 0u32, u32.MAX, sig, 0u32, 1u32, 0u32, u32.MAX, 1u32];
+    let row = [17u32, 0u32];
+    let computation = TypeId.from_term(pool.ref, comp_void).unwrap();
+    let child = emit(ir.ref, RawIirOp.effect_computation, [req].as_slice(), row.as_slice(), computation);
+    let id = emit(ir.ref, RawIirOp.effect_handle, [child, unit_arm].as_slice(), slots.as_slice(), void_ty);
+    ir.root = id;
+
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+    std.panic.assert_eq(inline_effects(ir.ref, pool.ref), 1usize);
+    std.panic.assert_eq(ir.op_of(id), RawIirOp.block);
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+}
+
+test remap_type_ref_env_remaps_local_field_rigid_bound_and_keeps_globals {
+    -- gc-blossom-inline-owner parity: inlining must remap `local_slot`, `field_proj`,
+    -- `rigid_param`, and depth-0 `bound_var` atoms onto destination locals/globals while
+    -- leaving `global_singleton` and empty environments untouched.
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let ptr_u8 = pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+    var src = empty(u64_ty);
+    let src_decl = src.key.decl;
+    let loc0 = luna_body_ir.LocalIdx.new(0u32).unwrap();
+    let loc1 = luna_body_ir.LocalIdx.new(1u32).unwrap();
+    let dst7 = luna_body_ir.LocalIdx.new(7u32).unwrap();
+    let dst8 = luna_body_ir.LocalIdx.new(8u32).unwrap();
+    src.locals.push(TypeRef.pure_core(ptr_u8));
+    src.locals.push(TypeRef.pure_core(ptr_u8));
+    src
+        .env_params
+        .push(luna_body_ir.RuntimeEnvParam { local: loc0, hole_index: 0u16, by_pointer: true, ty: ptr_u8 });
+    let g99 = luna_base.GlobalRuntimeId.new(99u32).unwrap();
+    src
+        .deliveries
+        .push(luna_body_ir.RuntimeDelivery { target_hole: 1u16, source: .from_global_static(g99) });
+    src
+        .deliveries
+        .push(luna_body_ir.RuntimeDelivery { target_hole: 2u16, source: .from_local_addr(1u32) });
+
+    var local_remap = std.collections.HashMap<luna_body_ir.LocalIdx, luna_body_ir.LocalIdx>.new();
+    let _ = local_remap.insert(loc0, dst7);
+    let _ = local_remap.insert(loc1, dst8);
+
+    -- 1. local_slot (value & by-addr)
+    let env_loc =
+        pool
+            .intern_env(
+                [
+                    luna_pool.RuntimeAtom.local_slot(0u32),
+                    luna_pool.RuntimeAtom { kind: .local_slot, payload_a: 1u32, payload_b: 1u32 },
+                ]
+                    .as_slice(),
+            );
+    let mapped_loc =
+        remap_type_ref_env(pool.ref, src.ref, local_remap.ref, TypeRef.with_env(TermId.ty_u64, env_loc));
+    std.panic.assert_eq(pool.env_atom(mapped_loc.env, 0usize).unwrap(), luna_pool.RuntimeAtom.local_slot(7u32));
+    std
+        .panic
+        .assert_eq(
+            pool.env_atom(mapped_loc.env, 1usize).unwrap(),
+            luna_pool.RuntimeAtom { kind: .local_slot, payload_a: 8u32, payload_b: 1u32 },
+        );
+
+    -- 2. field_proj
+    let env_fp =
+        pool
+            .intern_env([luna_pool.RuntimeAtom { kind: .field_proj, payload_a: 1u32, payload_b: 3u32 }].as_slice());
+    let mapped_fp =
+        remap_type_ref_env(pool.ref, src.ref, local_remap.ref, TypeRef.with_env(TermId.ty_u64, env_fp));
+    std
+        .panic
+        .assert_eq(
+            pool.env_atom(mapped_fp.env, 0usize).unwrap(),
+            luna_pool.RuntimeAtom { kind: .field_proj, payload_a: 8u32, payload_b: 3u32 },
+        );
+
+    -- 3. rigid_param owned by src_decl
+    let env_rigid =
+        pool
+            .intern_env(
+                [luna_pool.RuntimeAtom { kind: .rigid_param, payload_a: src_decl.raw_u32(), payload_b: 0u32 }]
+                    .as_slice(),
+            );
+    let mapped_rigid =
+        remap_type_ref_env(pool.ref, src.ref, local_remap.ref, TypeRef.with_env(TermId.ty_u64, env_rigid));
+    std
+        .panic
+        .assert_eq(pool.env_atom(mapped_rigid.env, 0usize).unwrap(), luna_pool.RuntimeAtom.local_slot(7u32));
+
+    -- 4. depth-0 bound_var resolved via env_params and deliveries
+    let env_bound =
+        pool
+            .intern_env(
+                [
+                    luna_pool.RuntimeAtom { kind: .bound_var, payload_a: 0u32, payload_b: 0u32 },
+                    luna_pool.RuntimeAtom { kind: .bound_var, payload_a: 1u32, payload_b: 0u32 },
+                    luna_pool.RuntimeAtom { kind: .bound_var, payload_a: 2u32, payload_b: 0u32 },
+                ]
+                    .as_slice(),
+            );
+    let mapped_bound =
+        remap_type_ref_env(pool.ref, src.ref, local_remap.ref, TypeRef.with_env(TermId.ty_u64, env_bound));
+    std
+        .panic
+        .assert_eq(pool.env_atom(mapped_bound.env, 0usize).unwrap(), luna_pool.RuntimeAtom.local_slot(7u32));
+    std.panic.assert_eq(pool.env_atom(mapped_bound.env, 1usize).unwrap(), luna_pool.RuntimeAtom.global(g99));
+    std
+        .panic
+        .assert_eq(
+            pool.env_atom(mapped_bound.env, 2usize).unwrap(),
+            luna_pool.RuntimeAtom { kind: .local_slot, payload_a: 8u32, payload_b: 1u32 },
+        );
+
+    -- 5. global_singleton and empty env stay untouched
+    let g42 = luna_base.GlobalRuntimeId.new(42u32).unwrap();
+    let env_global = pool.intern_env([luna_pool.RuntimeAtom.global(g42)].as_slice());
+    let mapped_global =
+        remap_type_ref_env(pool.ref, src.ref, local_remap.ref, TypeRef.with_env(TermId.ty_u64, env_global));
+    std.panic.assert_eq(mapped_global.env, env_global);
+    let mapped_empty =
+        remap_type_ref_env(pool.ref, src.ref, local_remap.ref, TypeRef.pure_core(TermId.ty_u64));
+    std.panic.assert(mapped_empty.env.is_empty());
 }

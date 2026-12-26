@@ -2309,3 +2309,258 @@ test default_alloc_unit_preserves_local_runtime_env_and_option_case_env_count {
     let d1 = cgu.compute_cgu_digest(grp.ref, cfg1, fc.pool.ref, Digest128.ZERO);
     std.panic.assert(d0 != d1);
 }
+
+test discrete_tag_enum_variant_index_preserves_encoding_and_ordinal_mapping {
+    -- gc-discrete-equality parity: `^attrs.layout.discrete_tag` enum with non-zero
+    -- raw tags (1..=4) lowers `enum_variant_index`, records the nominal in `ir.nominals`,
+    -- and maps raw tags 1..=4 to 0-based variant ordinals 0..4 via `EnumRepr`.
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let shape = fc.decls.add();
+    var enc = luna_pool.EncodingTable.new(8u32).unwrap();
+    for tag in 1u128..5u128 {
+        std.panic.assert(enc.append(luna_pool.BitEncoding.fixed(8u32, tag).unwrap()));
+    }
+    let repr = enc.freeze(fc.pool.ref, TermId.ty_u8).unwrap();
+    let members = [TermId.ty_unit, TermId.ty_unit, TermId.ty_unit, TermId.ty_unit];
+    std
+        .panic
+        .assert(fc.decls.set_fields(shape, members.as_slice(), .kind = .enumeration, .encoding = repr));
+
+    -- Verify each raw tag 1..=4 maps strictly to 0-based ordinal 0..4 (not raw tag).
+    for raw_tag in 1u128..5u128 {
+        var matched: ?usize = null;
+        for ord in 0usize..4usize {
+            let leaf = repr.leaf(fc.pool.ref, ord).unwrap();
+            if leaf.accepts(raw_tag) {
+                std.panic.assert(matched.is_none());
+                matched = ord;
+            }
+        }
+        std.panic.assert_eq(matched, (raw_tag - 1u128).as(usize));
+    }
+    std.panic.assert(not repr.leaf(fc.pool.ref, 0usize).unwrap().accepts(0u128));
+
+    let owner = fc.pool.alloc_term(RawTermTag.nominal_nullary, shape.raw_u32());
+    let decl = fc.decls.add();
+    var b = BodyIrBuilder.new(decl);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, owner.raw_u32()));
+    let local =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: ptr,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let read = b.local_read(local, .span = origin()).unwrap();
+    let data = luna_body_ir.pack_sub(RawOp.ENUM_VARIANT_INDEX_PTR, read.raw_u32());
+    let index = b.push_expr(RawOp.reflect_unary, data, TypeRef.pure_core(TermId.ty_usize), .span = origin());
+    let body = b.finish(index).unwrap();
+    let summary = certificate();
+    let ir =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            logical(decl),
+            physical(decl),
+            Slice<TypeRef>.empty(),
+        )
+            .unwrap();
+    verify_iir.verify_iir_unit(ir.ref, fc.pool.ref).unwrap();
+    let root = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    let .enum_variant_index(_) = root else { std.panic.panic("missing enum_variant_index"); }
+    std.panic.assert(ir.nominals.as_slice().contains(owner.ref));
+    let meta = fc.metadata(shape).unwrap();
+    std.panic.assert_eq(meta.encoding, repr);
+}
+
+test mixed_global_and_local_runtime_env_folds_global_and_preserves_local_hole {
+    -- gc-bdd-optional-abi / gc-gsam-niche parity: a TypeRef carrying both a
+    -- unit-owned global singleton quote and a local-backed runtime atom must
+    -- fold the global into `runtime_global` and renumber the local hole to 0.
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.decls.add();
+    let pair_decl = fc.decls.add();
+    let ptr_u8 = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+    let hole0 = fc.pool.runtime_hole(0u16);
+    let hole1 = fc.pool.runtime_hole(1u16);
+    let pair_core = fc.pool.application(RawTermTag.nominal, pair_decl, [hole0, hole1].as_slice());
+
+    var b = BodyIrBuilder.new(decl);
+    let env_loc =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: TypeRef.pure_core(ptr_u8),
+                    is_mutable: false,
+                    is_env_param: true,
+                    is_comptime: false,
+                    is_param: false,
+                },
+            )
+            .unwrap();
+    b
+        .push_env_param(RuntimeEnvParam { local: env_loc, hole_index: 0u16, by_pointer: true, ty: ptr_u8 })
+        .unwrap();
+    let owner_loc =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: TypeRef.pure_core(ptr_u8),
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let mixed_env =
+        fc
+            .pool
+            .intern_env(
+                [
+                    RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: 0u32 },
+                    RuntimeAtom.local_slot(owner_loc.raw_u32()),
+                ]
+                    .as_slice(),
+            );
+    let h_loc =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: TypeRef.with_env(pair_core, mixed_env),
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let read_h = b.local_read(h_loc, .span = origin()).unwrap();
+    let body = b.finish(read_h).unwrap();
+
+    let gid = GlobalRuntimeId.new(77u32).unwrap();
+    let global_env = fc.pool.intern_env([RuntimeAtom.global(gid)].as_slice());
+    let summary = certificate();
+    let ir =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            logical(decl),
+            physical(decl),
+            Slice<TypeRef>.empty(),
+            .runtime = global_env,
+        )
+            .unwrap();
+    verify_iir.verify_iir_unit(ir.ref, fc.pool.ref).unwrap();
+
+    let lowered_h = ir.locals.get(h_loc.index()).unwrap();
+    let expected_core =
+        fc
+            .pool
+            .application(
+                RawTermTag.nominal,
+                pair_decl,
+                [fc.pool.alloc_term(RawTermTag.runtime_global, gid.raw_u32()), hole0].as_slice(),
+            );
+    std.panic.assert_eq(lowered_h.core, expected_core);
+    std.panic.assert_eq(fc.pool.env_len(lowered_h.env), 1usize);
+    std.panic.assert_eq(fc.pool.env_atom(lowered_h.env, 0usize).unwrap(), RuntimeAtom.local_slot(owner_loc.raw_u32()));
+}
+
+test large_array_literal_and_repeated_callee_lowering_verifies {
+    -- gc-array-footprint & lowering speed parity: large array construction (256 elems)
+    -- plus repeated calls to the same callee exercise pre-reserved packets, `resolve_cache`,
+    -- `static_pos_cache`, and small-block fast paths cleanly.
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let callee = fc.decls.add();
+    var cb = BodyIrBuilder.new(callee);
+    let _cp =
+        cb
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: TypeRef.pure_core(TermId.ty_u64),
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let c0 = cb.push_expr(RawOp.lit_u64, 1u64, TypeRef.pure_core(TermId.ty_u64), .span = origin());
+    std.panic.assert(fc.decls.set_body(callee, cb.finish(c0).unwrap()));
+
+    let owner = fc.decls.add();
+    let arr_decl = fc.decls.add();
+    let arr_ty =
+        fc
+            .pool
+            .application(
+                RawTermTag.nominal,
+                arr_decl,
+                [TermId.ty_u64, fc.pool.alloc_term(RawTermTag.val_int, 256u32)].as_slice(),
+            );
+    var b = BodyIrBuilder.new(owner);
+    var elem_ops = Vec<luna_body_ir.BodyOperand>.with_capacity(256usize);
+    let fn_ref =
+        b.push_expr(RawOp.function, callee.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_u64), .span = origin());
+    for i in 0usize..256usize {
+        let lit = b.push_expr(RawOp.lit_u64, i.as(u64), TypeRef.pure_core(TermId.ty_u64), .span = origin());
+        let call =
+            b
+                .packet_expr(
+                    RawOp.call_simple,
+                    .expr(fn_ref),
+                    [luna_body_ir.BodyOperand.word(1u32), .expr(lit)].as_slice(),
+                    TypeRef.pure_core(TermId.ty_u64),
+                    .span = origin(),
+                )
+                .unwrap();
+        elem_ops.push(.expr(call));
+    }
+    let arr =
+        b
+            .packet_expr(
+                RawOp.array,
+                .word(256u32),
+                elem_ops.as_slice(),
+                TypeRef.pure_core(arr_ty),
+                .span = origin(),
+            )
+            .unwrap();
+    let blk = b.block(Slice<luna_body_ir.ExprId>.empty(), arr, TypeRef.pure_core(arr_ty), .span = origin()).unwrap();
+    let body = b.finish(blk).unwrap();
+    let summary = certificate();
+    let ir =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            logical(owner),
+            physical(owner),
+            Slice<TypeRef>.empty(),
+        )
+            .unwrap();
+    verify_iir.verify_iir_unit(ir.ref, fc.pool.ref).unwrap();
+    let root = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    let .block(seq) = root else { std.panic.panic("expected block"); }
+    std.panic.assert_eq(seq.statements.len(), 1usize);
+    let arr_inst = ir.input(seq.statements, 0usize).unwrap();
+    let arr_view = IirInstView<.unit = ir.ref> { id: arr_inst }
+    let .array_value(items) = arr_view else { std.panic.panic("expected array"); }
+    std.panic.assert_eq(items.len(), 256usize);
+}

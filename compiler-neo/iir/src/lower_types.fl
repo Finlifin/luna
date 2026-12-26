@@ -51,8 +51,19 @@ impl:types Lower {
         return env while env.is_empty();
         let pool = self.fc.*.pool;
         return error IirVerifyErr.DanglingRuntimeEnv while not pool.has_env(env);
-        var atoms = Vec<RuntimeAtom>.new();
-        for i in 0usize..pool.env_len(env) {
+        let n = pool.env_len(env);
+        let owner = self.body.*.owner.*.raw_u32();
+        var needs_rewrite = false;
+        for i in 0usize..n {
+            let a = pool.env_atom(env, i).unwrap();
+            if a.inherited_slot().is_some() or (a.kind == .rigid_param and a.payload_a == owner) {
+                needs_rewrite = true;
+                break;
+            }
+        }
+        return env while not needs_rewrite;
+        var atoms = Vec<RuntimeAtom>.with_capacity(n);
+        for i in 0usize..n {
             let a = pool.env_atom(env, i).unwrap();
             if a.inherited_slot() is index? do {
                 atoms
@@ -61,7 +72,7 @@ impl:types Lower {
                             .inherited_origin(pool, self.args.*, index)
                             .ok_or(IirVerifyErr.DanglingRuntimeEnv)!,
                     );
-            } else if a.kind == .rigid_param and a.payload_a == self.body.*.owner.*.raw_u32() {
+            } else if a.kind == .rigid_param and a.payload_a == owner {
                 if self.remap.get(a.payload_b.as(usize)) is mapped? do {
                     atoms.push(mapped);
                 } else if
@@ -275,6 +286,8 @@ impl:types Lower {
                     },
                 );
         }
+
+        self.remap_ready.* = true;
 
         let locals = body.locals_slice();
         var at = 0usize;

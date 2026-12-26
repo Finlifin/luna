@@ -67,6 +67,10 @@ struct Lower {
     allocation: ?AllocationContract,
     overlay: ?*ImplOverlay,
     remap: Vec<RuntimeAtom>,
+    remap_ready: bool = false,
+    resolve_cache: std.collections.HashMap<TypeRef, lower_rows.Resolved>,
+    static_pos_cache: std.collections.HashMap<DeclId, ExtraSlice>,
+    static_pos_words: Vec<u32>,
     flow: Slice<u32>,
     edges: ?*discovery.Discovered,
     emitted: Vec<?IirInstId>,
@@ -106,6 +110,12 @@ impl Lower {
     }
 
     fn inputs(*self, p: *Packet, range: ExtraSlice) -> !IirVerifyErr void {
+        let n = range.len_usize();
+        if n > 0usize {
+            p.inputs.try_reserve(n)! {
+                _ => {},
+            }
+        }
         for i in range.start_usize()..range.end_usize() {
             let child = self.edge(i)!;
             p.push(self.visit(child)!);
@@ -132,6 +142,13 @@ impl Lower {
     ^attrs.compilation.inline_always
     fn emit_0_1(*self, frame: Frame, op: RawIirOp, w0: u32) -> IirInstId {
         let aux = [w0];
+        let data = self.out.*.encode(Slice<IirInstId>.empty(), aux.as_slice());
+        self.push(frame, op, data)
+    }
+
+    ^attrs.compilation.inline_always
+    fn emit_0_2(*self, frame: Frame, op: RawIirOp, w0: u32, w1: u32) -> IirInstId {
+        let aux = [w0, w1];
         let data = self.out.*.encode(Slice<IirInstId>.empty(), aux.as_slice());
         self.push(frame, op, data)
     }
@@ -367,10 +384,15 @@ impl Lower {
         let expr_count = body.expr_count();
         for _ in 0usize..expr_count {
             self.emitted.push(null);
-            self.cleanup_heads.push(null);
         }
 
         if count > 0usize {
+            self.cleanup_heads.try_reserve(expr_count)! {
+                _ => {},
+            }
+            for _ in 0usize..expr_count {
+                self.cleanup_heads.push(null);
+            }
             self.cleanup_sites.try_reserve(count)! {
                 _ => {},
             }
@@ -489,10 +511,13 @@ fn materialize(
         overlay: overlay,
         edges: edges,
         remap: Vec<RuntimeAtom>.new(),
+        resolve_cache: std.collections.HashMap<TypeRef, lower_rows.Resolved>.new(),
+        static_pos_cache: std.collections.HashMap<DeclId, ExtraSlice>.new(),
+        static_pos_words: Vec<u32>.new(),
         emitted: Vec<?IirInstId>.with_capacity(expr_n),
         frozen: Vec<?ExprId>.new(),
         flow: summary.*.words(words, 4usize).ok_or(IirVerifyErr.InvalidControlTarget)!,
-        cleanup_heads: Vec<?u32>.with_capacity(expr_n),
+        cleanup_heads: Vec<?u32>.new(),
         cleanup_sites: Vec<CleanupSite>.new(),
         cleanup_next: Vec<?u32>.new(),
         captures: Vec<ExtraSlice>.new(),

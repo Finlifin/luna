@@ -319,12 +319,29 @@ impl:control Lower {
     fn branch(*self, f: Frame, flow: ControlExpr) -> !IirVerifyErr IirInstId {
         flow match {
             .block { op, statements, result } => {
-                var p = Packet.new();
-                let total = statements.len_usize() + result.is_some().select(1usize, 0usize);
-                if total > 0usize {
-                    p.inputs.try_reserve(total)! {
-                        _ => {},
+                let stmt_n = statements.len_usize();
+                let total = stmt_n + result.is_some().select(1usize, 0usize);
+                let aux = [result.is_some().select(1u32, 0u32), op.code().as(u32)];
+                if total == 0usize {
+                    let data = self.out.*.encode(Slice<IirInstId>.empty(), aux.as_slice());
+                    return self.push(f, RawIirOp.block, data);
+                }
+                if total <= 4usize {
+                    let dummy = IirInstId.new(0u32).unwrap();
+                    var small = Array<IirInstId, 4usize>.from_repeat(dummy);
+                    for i in 0usize..stmt_n {
+                        let child = self.edge(statements.start_usize() + i)!;
+                        small[i].* = self.visit(child)!;
                     }
+                    if result is value? do {
+                        small[stmt_n].* = self.visit(value)!;
+                    }
+                    let data = self.out.*.encode(small.as_slice().slice(0usize, total).unwrap(), aux.as_slice());
+                    return self.push(f, RawIirOp.block, data);
+                }
+                var p = Packet.new();
+                p.inputs.try_reserve(total)! {
+                    _ => {},
                 }
                 self.inputs(p.ref, statements)!;
 
@@ -332,7 +349,6 @@ impl:control Lower {
                     p.push(self.visit(value)!);
                 }
 
-                let aux = [result.is_some().select(1u32, 0u32), op.code().as(u32)];
                 let data = self.out.*.encode(p.inputs.as_slice(), aux.as_slice());
                 self.push(f, RawIirOp.block, data)
             },
@@ -872,6 +888,7 @@ impl:control Lower {
     }
 
     fn cleanup(*self, frame: Frame, raw: IirInstId) -> !IirVerifyErr IirInstId {
+        return raw while self.cleanup_heads.is_empty();
         var next = self.cleanup_heads.get(frame.source.index()).unwrap();
         return raw while next.is_none();
         let fc = self.fc.*;

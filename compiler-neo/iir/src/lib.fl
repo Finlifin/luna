@@ -39,7 +39,7 @@ pub use unit.{
 use tests;
 pub use opt_bitvec.fold_bitvec;
 pub use opt_eval.{KnownBits, evaluate}
-pub use opt_inline_effects.inline_effects;
+pub use opt_inline_effects.{inline_effects, is_void_term, remap_type_ref_env}
 pub use opt_scan.mark_byte_scans;
 pub use payloads.{
     Binary,

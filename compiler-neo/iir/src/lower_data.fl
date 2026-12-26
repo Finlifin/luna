@@ -582,7 +582,16 @@ impl:values Lower {
             },
             .object { fields } => {
                 var p = Packet.new();
-                for i in 0usize..fields.len_usize() / 2usize {
+                let count = fields.len_usize() / 2usize;
+                if count > 0usize {
+                    p.inputs.try_reserve(count)! {
+                        _ => {},
+                    }
+                    p.aux.try_reserve(count)! {
+                        _ => {},
+                    }
+                }
+                for i in 0usize..count {
                     let at = fields.start_usize() + i * 2usize;
                     p.word(self.read(at)!);
                     p.push(self.visit(self.edge(at + 1usize)!)!);
@@ -591,14 +600,15 @@ impl:values Lower {
                 self.emit(f, RawIirOp.anon_record, p.ref)
             },
             .variant { decl, index, fields } => {
-                var p = Packet.new();
                 self.out.*.nominals.push(f.ty.term());
+                if fields.is_empty() {
+                    return self.emit_0_2(f, RawIirOp.variant_unit, decl.raw_u32(), index);
+                }
+                var p = Packet.new();
                 p.word(decl.raw_u32());
                 p.word(index);
                 self.inputs(p.ref, fields)!;
-
-                let kind = if fields.is_empty() { RawIirOp.variant_unit } else { RawIirOp.variant_op }
-                self.emit(f, kind, p.ref)
+                self.emit(f, RawIirOp.variant_op, p.ref)
             },
         }
     }
