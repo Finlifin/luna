@@ -511,6 +511,17 @@ def glob_lifecycle(client, root):
     extra.unlink()
     assert not client.pull("glob-member-restore", manifest)
 
+    # No physical listing or watched source changes here. Only the editor
+    # generation can reveal the unsaved directory to an existing glob.
+    virtual = root / "units/virtual/package.fl"
+    shadow = opened(virtual, 'pub const PACKAGE = { name: "bad", tier: 4 }\n')
+    client.barrier("glob-virtual-open", [shadow], caller)
+    assert [d["code"] for d in client.pull("glob-virtual", manifest)] == ["E4010"]
+    close = frame("textDocument/didClose", dict(textDocument=document(virtual)))
+    client.barrier("glob-virtual-close", [close], caller)
+    assert not client.pull("glob-virtual-restore", manifest)
+    assert not virtual.parent.exists()
+
 
 def missing_include(client, root):
     source = root / "lib.fl"

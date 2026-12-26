@@ -52,7 +52,7 @@ fn expand_glob(root: str, dir: str, pattern: str, dest: *Vec<String>, vfs: ?*Vfs
     }
     let entries = std.fs.read_dir(dir)! {
         err if err.kind() == std.io.IoErrKind.not_found and virtual_directory(vfs, dir) => {
-            if inputs is track? do { track.observe(dir, .absent); }
+            if inputs is track? do { track.entry(dir, .absent); }
             return;
         },
         _ => return error ManifestErr.IoFailed,

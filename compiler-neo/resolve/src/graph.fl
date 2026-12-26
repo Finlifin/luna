@@ -112,7 +112,7 @@ impl Graph {
             _ => return error ManifestErr.IoFailed,
         }
         if self.inputs.* is track? do {
-            track.observe(path, .manifest(luna_base.Digest128.hash_str(text.as_str())));
+            track.manifest(path, text.as_str());
         }
         text
     }
