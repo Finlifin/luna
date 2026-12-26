@@ -1,0 +1,11 @@
+use gc_alg_compression_ml.{Affinity, Leiden}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let edges = Slice<Affinity>.empty();
+    let first = Leiden.solve(1usize, edges, 1u32, 1u64).unwrap();
+    let second = Leiden.solve(1usize, edges, 1u32, 1u64).unwrap();
+    let foreign = first.vertex<first.ref>(0usize).unwrap();
+    let _ = second.community(foreign);
+    0i32
+}
