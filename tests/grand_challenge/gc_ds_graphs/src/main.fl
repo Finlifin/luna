@@ -1,4 +1,5 @@
 pub use ds_01.{Affine, DynamicTreeErr, LinkCut, Node}
+pub use ds_04.{EulerForest, ForestEdge, Tour, TourErr, visit_vertex}
 pub use ds_06.{Cut, CutTree, Partition, crossing}
 pub use gc_alg_graph_flow.Arc;
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
@@ -8,6 +9,10 @@ pub fn main() -> i32 {
     let paths = TraceDigest.new();
     paths.record(ds_01.run());
     report("DS-01", PATHS, paths.finish());
+    const TOURS: Digest256 = expected_digest([ds_04.EXPECTED]);
+    let tours = TraceDigest.new();
+    tours.record(ds_04.run());
+    report("DS-04", TOURS, tours.finish());
     const CUTS: Digest256 = expected_digest([ds_06.EXPECTED]);
     let cuts = TraceDigest.new();
     cuts.record(ds_06.run());
