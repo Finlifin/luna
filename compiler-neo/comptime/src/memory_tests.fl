@@ -1,4 +1,4 @@
-use arena.ArenaObjKind;
+use arena.{ArenaObjKind, remap_val}
 use engine.{ComptimeArena, ComptimeErr, ComptimeSlots}
 use luna_pool.{RawTermTag, SemanticPool, TermId}
 use std.prelude.*;
@@ -99,4 +99,152 @@ test reborrow_releases_only_the_forwarding_slot {
     std.panic.assert(slots.borrow(0usize) matches error ComptimeErr.BorrowConflict);
     slots.release(first).unwrap();
     std.panic.assert_eq(slots.read(0usize).unwrap(), ComptimeVal.TRUE);
+}
+
+test arena_compact_reclaims_dead_lists_and_preserves_snapshots {
+    var pool = SemanticPool.new();
+    var arena = ComptimeArena.new(.limit = 4096usize);
+
+    -- Retain one early snapshot while overwriting `current` 80 times in a tight 4 KiB arena.
+    let e0 = arena.signed(10i64, TermId.ty_i64).unwrap();
+    let e1 = arena.signed(20i64, TermId.ty_i64).unwrap();
+    let snapshot_elems = [e0, e1];
+    var snapshot = arena.aggregate(ArenaObjKind.LIST, TermId.ty_any, u32.MAX, snapshot_elems.as_slice()).unwrap();
+    var current = snapshot;
+
+    for step in 0usize..80usize {
+        var next_elems = Vec<ComptimeVal>.with_capacity(8usize);
+        for k in 0usize..8usize {
+            next_elems.push(arena.signed((step * 8usize + k).as(i64), TermId.ty_i64).unwrap());
+        }
+        let built = arena.aggregate(ArenaObjKind.LIST, TermId.ty_any, u32.MAX, next_elems.as_slice());
+        current = built! {
+            ComptimeErr.ArenaBudgetExhausted => {
+                let roots = [snapshot, current];
+                let remap = arena.compact(pool.ref, roots.as_slice());
+                snapshot = remap_val(snapshot, remap.as_slice());
+                current = remap_val(current, remap.as_slice());
+                arena.aggregate(ArenaObjKind.LIST, TermId.ty_any, u32.MAX, next_elems.as_slice()).unwrap()
+            },
+            _ => std.panic.panic("unexpected arena error"),
+        }
+    }
+
+    -- Compaction keeps live_bytes tiny and preserves both `snapshot` and `current` intact.
+    let roots = [snapshot, current];
+    let remap = arena.compact(pool.ref, roots.as_slice());
+    snapshot = remap_val(snapshot, remap.as_slice());
+    current = remap_val(current, remap.as_slice());
+    std.panic.assert(arena.live_bytes < 512usize);
+    std.panic.assert_eq(arena.int_value(arena.field(snapshot, 0usize).unwrap()).unwrap(), 10i128);
+    std.panic.assert_eq(arena.int_value(arena.field(snapshot, 1usize).unwrap()).unwrap(), 20i128);
+    std.panic.assert_eq(arena.int_value(arena.field(current, 7usize).unwrap()).unwrap(), 639i128);
+}
+
+test gc_list_concat_loop_stays_within_tight_arena_budget_in_both_tiers {
+    -- Reproduces `issues/gc-list-budget` shape in both Tier-0 and Tier-1:
+    -- build a list, take a snapshot, then repeatedly construct fresh lists via
+    -- `RawOp.list_concat` under a tight 4 KiB budget (cumulative allocations >> 4 KiB).
+    var pool = SemanticPool.new();
+    let i_ty = execution_tests.ty(TermId.ty_i64);
+    let b_ty = execution_tests.ty(TermId.ty_bool);
+    let u_ty = execution_tests.ty(TermId.ty_unit);
+    let l_ty = execution_tests.ty(TermId.ty_any);
+    var b = execution_tests.builder();
+
+    let count_loc =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: i_ty,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let list_loc =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: l_ty,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let snap_loc =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: l_ty,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: false,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+
+    let zero = b.push_expr(luna_body_ir.RawOp.lit_i64, 0u64, i_ty);
+    let one = b.push_expr(luna_body_ir.RawOp.lit_i64, 1u64, i_ty);
+    let limit = b.push_expr(luna_body_ir.RawOp.lit_i64, 120u64, i_ty);
+    let seed = b.push_expr(luna_body_ir.RawOp.lit_i64, 77u64, i_ty);
+    let seed_ops = [luna_body_ir.BodyOperand.expr(seed)];
+    let init_list = b.packet_expr(luna_body_ir.RawOp.array, .word(1u32), seed_ops.as_slice(), l_ty).unwrap();
+    let init_count = b.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(count_loc.raw_u32(), zero.raw_u32()), u_ty);
+    let init_l = b.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(list_loc.raw_u32(), init_list.raw_u32()), u_ty);
+    let read_init_l = b.local_read(list_loc).unwrap();
+    let init_snap = b.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(snap_loc.raw_u32(), read_init_l.raw_u32()), u_ty);
+
+    let rc = b.local_read(count_loc).unwrap();
+    let cond = b.binary(luna_body_ir.RawOp.int_lt, rc, limit, b_ty).unwrap();
+    let brk = b.push_expr(luna_body_ir.RawOp.break_op, luna_body_ir.pack2(0u32, zero.raw_u32()), u_ty);
+    let mut_ops = [luna_body_ir.BodyOperand.expr(rc)];
+    let s1 = b.packet_expr(luna_body_ir.RawOp.array, .word(1u32), mut_ops.as_slice(), l_ty).unwrap();
+    let c2 = b.binary(luna_body_ir.RawOp.list_concat, s1, s1, l_ty).unwrap();
+    let c4 = b.binary(luna_body_ir.RawOp.list_concat, c2, c2, l_ty).unwrap();
+    let c8 = b.binary(luna_body_ir.RawOp.list_concat, c4, c4, l_ty).unwrap();
+    let store_l = b.push_expr(luna_body_ir.RawOp.assign_local, luna_body_ir.pack2(list_loc.raw_u32(), c8.raw_u32()), u_ty);
+    let next_c = b.binary(luna_body_ir.RawOp.int_add, rc, one, i_ty).unwrap();
+    let store_c = b.push_expr(luna_body_ir.RawOp.assign_local, luna_body_ir.pack2(count_loc.raw_u32(), next_c.raw_u32()), u_ty);
+    let step_stmts = [store_l, store_c];
+    let step_blk = b.block(step_stmts.as_slice(), zero, i_ty).unwrap();
+    let if_ops = [luna_body_ir.BodyOperand.expr(step_blk), .expr(brk)];
+    let branch = b.packet_expr(luna_body_ir.RawOp.if_op, .expr(cond), if_ops.as_slice(), u_ty).unwrap();
+    let lp = b.push_expr(luna_body_ir.RawOp.loop_op, luna_body_ir.pack2(0u32, branch.raw_u32()), u_ty);
+
+    let rs = b.local_read(snap_loc).unwrap();
+    let rl = b.local_read(list_loc).unwrap();
+    let seven = b.push_expr(luna_body_ir.RawOp.lit_i64, 7u64, i_ty);
+    let snap0 = b.binary(luna_body_ir.RawOp.index, rs, zero, i_ty).unwrap();
+    let last7 = b.binary(luna_body_ir.RawOp.index, rl, seven, i_ty).unwrap();
+    let sum = b.binary(luna_body_ir.RawOp.int_add, snap0, last7, i_ty).unwrap();
+
+    let top_stmts = [init_count, init_l, init_snap, lp];
+    let root = b.block(top_stmts.as_slice(), sum, i_ty).unwrap();
+    let body = b.finish(root).unwrap();
+    let bc = engine.compile_body_to_bc(body.ref).unwrap();
+
+    var budget0 = engine.VmBudget.default_budget();
+    budget0.max_arena_bytes = 4096usize;
+    let out0 = engine.eval_tier0(pool.ref, body.ref, Slice<TermId>.empty(), budget0.ref)# {
+        engine.comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+    std.panic.assert_eq(pool.data_of(out0.unwrap()), 196u32);
+
+    var budget1 = engine.VmBudget.default_budget();
+    budget1.max_arena_bytes = 4096usize;
+    let out1 = engine.eval_bytecode(pool.ref, bc.ref, Slice<TermId>.empty(), budget1.ref)# {
+        engine.comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+    std.panic.assert_eq(pool.data_of(out1.unwrap()), 196u32);
 }

@@ -152,6 +152,7 @@ pub(crate) enum LocalBinding {
 /// Active call frame shared by Tier 0 and Tier 1.
 #[derive(Clone, Debug)]
 pub(crate) struct VmFrame {
+    pub(crate) decl: DeclId,
     pub(crate) locals: Vec<LocalBinding>,
     pub(crate) frame_depth: u16,
     pub(crate) slots_cp: SlotsCheckpoint,
@@ -220,6 +221,10 @@ pub struct ComptimeVm<'a, H: ComptimeHost + ?Sized> {
     recorded_deps_stack: Vec<Vec<Dependee>>,
     /// Active generic type arguments pushed by `call_vm_value` for polymorphic `pure fn` calls.
     pub(crate) call_type_args: Vec<(DeclId, SmallVec<[TermId; 4]>)>,
+    /// Active `(trait_decl, concrete_self_ty)` bindings while executing default trait methods.
+    pub(crate) trait_self_stack: Vec<(DeclId, TermId)>,
+    /// Extra GC roots pushed by Tier-1 activations before invoking recursive helpers.
+    pub(crate) gc_root_stack: Vec<ComptimeVal>,
 }
 
 impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
@@ -252,7 +257,52 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             target_sensitive: false,
             recorded_deps_stack: Vec::new(),
             call_type_args: Vec::new(),
+            trait_self_stack: Vec::new(),
+            gc_root_stack: Vec::new(),
         }
+    }
+
+    /// Reclaim unreachable objects in `self.arena` using all live VM frames, local slot cells,
+    /// active effect handlers, stacked Tier-1 activation roots, and caller-supplied `extra_roots`.
+    /// Returns the number of accounted bytes reclaimed.
+    pub(crate) fn collect_garbage_with_roots(&mut self, extra_roots: &[ComptimeVal]) -> usize {
+        let mut roots: Vec<ComptimeVal> = Vec::with_capacity(
+            self.gc_root_stack.len() + extra_roots.len() + self.slots.cell_count() + 64,
+        );
+        for frame in &self.frames {
+            for &binding in &frame.locals {
+                if let LocalBinding::Val(v) = binding
+                    && v.is_arena_handle()
+                {
+                    roots.push(v);
+                }
+            }
+        }
+        self.slots.for_each_cell_val(|v| {
+            if v.is_arena_handle() {
+                roots.push(v);
+            }
+        });
+        for h in &self.effect_handlers {
+            for &binding in &h.enclosing_locals {
+                if let LocalBinding::Val(v) = binding
+                    && v.is_arena_handle()
+                {
+                    roots.push(v);
+                }
+            }
+        }
+        for &v in &self.gc_root_stack {
+            if v.is_arena_handle() {
+                roots.push(v);
+            }
+        }
+        for &v in extra_roots {
+            if v.is_arena_handle() {
+                roots.push(v);
+            }
+        }
+        self.arena.collect_garbage(&roots)
     }
 
     pub fn push_call_type_args(&mut self, decl: DeclId, args: SmallVec<[TermId; 4]>) {
@@ -1142,6 +1192,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
 
         self.frames.push(VmFrame {
+            decl: body.header.decl,
             locals,
             frame_depth,
             slots_cp,
@@ -2302,28 +2353,76 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 method_arguments,
                 subject,
             } => {
-                if let Some(resolved_decl) =
+                let mut resolved_subject = self.resolve_active_type_term(subject.core);
+                let i_args: SmallVec<[TermId; 4]> = self
+                    .pool()
+                    .term_slice(interface_arguments)
+                    .into_iter()
+                    .map(|t| self.resolve_active_type_term(t))
+                    .collect();
+                let m_args: SmallVec<[TermId; 4]> = self
+                    .pool()
+                    .term_slice(method_arguments)
+                    .into_iter()
+                    .map(|t| self.resolve_active_type_term(t))
+                    .collect();
+                let mut resolved_decl_opt =
                     self.host
-                        .resolve_trait_method(interface, member, subject.core)?
+                        .resolve_trait_method(interface, member, resolved_subject)?;
+                // When a positional `T: Type` parameter is constrained by `requires T :- Trait<...>`
+                // and invoked via `T.as(Trait<...>).method(...)`, `subject` may arrive as `Type` or
+                // `Any`. Recover the concrete type bound to `interface` from active frame capabilities.
+                if resolved_decl_opt.is_none()
+                    && (resolved_subject == TermId::TYPE
+                        || resolved_subject == TermId::ANY_TYPE
+                        || matches!(
+                            self.pool().view(resolved_subject),
+                            TermData::Rigid { .. } | TermData::Bound { .. }
+                        ))
                 {
-                    let m_args = self.pool().term_slice(method_arguments);
-                    let term = self.pool().intern_term(
-                        tid,
-                        &TermKey::ValFunction {
-                            decl: resolved_decl,
-                            args: &m_args,
-                        },
-                    );
-                    Ok(EvalFlow::Value(VmVal::term(term)))
+                    if let Some((cand_subj, cand_decl)) =
+                        self.resolve_trait_method_from_active_capabilities(interface, member)?
+                    {
+                        resolved_subject = cand_subj;
+                        resolved_decl_opt = Some(cand_decl);
+                    }
+                }
+                if let Some(resolved_decl) = resolved_decl_opt {
+                    // If `resolve_trait_method` fell back to the trait's default method, keep
+                    // `ValMethod` with the resolved concrete `subject` so `call_vm_value` pushes
+                    // `trait_self_stack` `(interface, resolved_subject)` while running the default body!
+                    if resolved_decl == member
+                        && !matches!(self.pool().view(resolved_subject), TermData::Rigid { .. })
+                        && resolved_subject != TermId::ANY_TYPE
+                    {
+                        let term = self.pool().intern_term(
+                            tid,
+                            &TermKey::ValMethod {
+                                interface,
+                                member,
+                                subject: resolved_subject,
+                                interface_args: &i_args,
+                                method_args: &m_args,
+                            },
+                        );
+                        Ok(EvalFlow::Value(VmVal::term(term)))
+                    } else {
+                        let term = self.pool().intern_term(
+                            tid,
+                            &TermKey::ValFunction {
+                                decl: resolved_decl,
+                                args: &m_args,
+                            },
+                        );
+                        Ok(EvalFlow::Value(VmVal::term(term)))
+                    }
                 } else {
-                    let i_args = self.pool().term_slice(interface_arguments);
-                    let m_args = self.pool().term_slice(method_arguments);
                     let term = self.pool().intern_term(
                         tid,
                         &TermKey::ValMethod {
                             interface,
                             member,
-                            subject: subject.core,
+                            subject: resolved_subject,
                             interface_args: &i_args,
                             method_args: &m_args,
                         },
@@ -2337,9 +2436,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 subject,
                 ..
             } => {
+                let resolved_subject = self.resolve_active_type_term(subject.core);
                 let recipe = self
                     .host
-                    .resolve_associated_value(interface, member, subject.core)?
+                    .resolve_associated_value(interface, member, resolved_subject)?
                     .ok_or(VmError::UnresolvedDecl(member))?;
                 if let Some(eq_term) = recipe.equation_term.get() {
                     return Ok(EvalFlow::Value(VmVal::term(eq_term)));
@@ -3765,8 +3865,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let frame_locals = frame.locals.clone();
 
         // Map mirrored fragment local indices back to their exact outer `enclosing_body` indices.
-        // `elaborate_code_quote` pushes `frag.context` entries first, then mirrors every
-        // non-shadowed outer local in order.
+        // `elaborate_code_quote` pushes `frag.context` entries first, then mirrors reachable,
+        // non-shadowed outer locals (skipping dead/synthetic unreachable temps like `for` loop
+        // internals) in strictly increasing declaration order with identical `(name, ty)`.
         let mut ctx_names: rustc_hash::FxHashSet<SymId> = rustc_hash::FxHashSet::default();
         for c in frag.context.iter() {
             if let Some(name) = frag
@@ -3776,22 +3877,6 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 .and_then(|m| m.name.get())
             {
                 ctx_names.insert(name);
-            }
-        }
-        let mut frag_to_outer: rustc_hash::FxHashMap<LocalIdx, LocalIdx> =
-            rustc_hash::FxHashMap::default();
-        let mut next_frag_idx = frag.context.len();
-        for (outer_idx, outer_meta) in enclosing_body.locals.iter().enumerate() {
-            let shadowed = outer_meta
-                .name
-                .get()
-                .is_some_and(|s| ctx_names.contains(&s));
-            if shadowed {
-                continue;
-            }
-            if next_frag_idx < frag.ir.locals.len() {
-                frag_to_outer.insert(LocalIdx(next_frag_idx as u32), LocalIdx(outer_idx as u32));
-                next_frag_idx += 1;
             }
         }
 
@@ -3840,6 +3925,81 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Collect all non-shadowed outer candidate indices in declaration order.
+        let mut outer_candidates: SmallVec<[usize; 32]> = SmallVec::new();
+        for (outer_idx, outer_meta) in enclosing_body.locals.iter().enumerate() {
+            let shadowed = outer_meta
+                .name
+                .get()
+                .is_some_and(|s| ctx_names.contains(&s));
+            if !shadowed {
+                outer_candidates.push(outer_idx);
+            }
+        }
+        let is_outer_initialized = |vm: &Self, outer_idx: usize| -> bool {
+            let Some(&binding) = frame_locals.get(outer_idx) else {
+                return false;
+            };
+            let raw_val = match binding {
+                LocalBinding::Val(v) => v,
+                LocalBinding::Cell(c) => vm
+                    .slots
+                    .peek_cell_val(c)
+                    .unwrap_or(ComptimeVal::UNINIT),
+            };
+            !raw_val.is_uninit()
+        };
+
+        // Determine the mirrored prefix of `frag.ir.locals` (entries after `frag.context.len()`
+        // up to the first quote-internal `defined` local) and align it as an order-preserving
+        // subsequence of `outer_candidates` matching `(name, ty)`.
+        let mut frag_to_outer: rustc_hash::FxHashMap<LocalIdx, LocalIdx> =
+            rustc_hash::FxHashMap::default();
+        let mirror_start = frag.context.len();
+        let mut mirror_end = mirror_start;
+        while mirror_end < frag.ir.locals.len() && !defined.contains(&(mirror_end as u32)) {
+            mirror_end += 1;
+        }
+        let mut outer_pos: usize = 0;
+        for frag_idx in mirror_start..mirror_end {
+            let frag_meta = frag.ir.locals[frag_idx];
+            // Count how many remaining mirrored locals share this exact `(name, ty)` so if
+            // unreachable outer locals with the same `(name, ty)` were skipped, we prefer live
+            // initialized outer locals over uninitialized/skipped ones.
+            let rem_frag_same = (frag_idx..mirror_end)
+                .filter(|&k| {
+                    let m = frag.ir.locals[k];
+                    m.name == frag_meta.name && m.ty == frag_meta.ty
+                })
+                .count();
+            let matching_outers: SmallVec<[usize; 4]> = (outer_pos..outer_candidates.len())
+                .filter(|&c_pos| {
+                    let om = enclosing_body.locals[outer_candidates[c_pos]];
+                    om.name == frag_meta.name && om.ty == frag_meta.ty
+                })
+                .collect();
+            let chosen_c_pos = if matching_outers.len() > rem_frag_same {
+                // Prefer the earliest position that leaves enough initialized/live candidates.
+                let init_outers: SmallVec<[usize; 4]> = matching_outers
+                    .iter()
+                    .copied()
+                    .filter(|&c_pos| is_outer_initialized(self, outer_candidates[c_pos]))
+                    .collect();
+                if init_outers.len() >= rem_frag_same {
+                    Some(init_outers[init_outers.len() - rem_frag_same])
+                } else {
+                    matching_outers.first().copied()
+                }
+            } else {
+                matching_outers.first().copied()
+            };
+            if let Some(c_pos) = chosen_c_pos {
+                let outer_idx = outer_candidates[c_pos];
+                frag_to_outer.insert(LocalIdx(frag_idx as u32), LocalIdx(outer_idx as u32));
+                outer_pos = c_pos + 1;
             }
         }
 
@@ -4267,39 +4427,54 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 method_args,
                 ..
             } => {
+                let mut concrete_subject = self.resolve_active_type_term(subject);
                 let mut resolved_opt =
-                    self.host.resolve_trait_method(interface, member, subject)?;
-                // Inside default trait methods (e.g. `PureComptimeIterator.all`/`position`/`fold`),
-                // `subject` is the trait's abstract `Rigid(Self)`. Recover the concrete receiver
-                // type from `args[0]` (reading through `SlotRef` when passed by comptime reference)
-                // to dispatch dynamically to the concrete impl method!
+                    self.host
+                        .resolve_trait_method(interface, member, concrete_subject)?;
+                // Inside default trait methods (e.g. `ComptimeOrd.lt`, `PureComptimeIterator.all`),
+                // `subject` may still be the trait's abstract `Rigid(Self)`. Recover the concrete
+                // receiver type from `args[0]` (reading through `SlotRef` when passed by comptime
+                // reference) to dispatch dynamically to the concrete impl method!
                 if resolved_opt.is_none() {
                     if let Some(&recv_val) = args.first() {
                         if let Some(dyn_subj) = self.infer_vm_val_type(recv_val) {
-                            if dyn_subj != subject && dyn_subj != TermId::ANY_TYPE {
-                                resolved_opt = self
-                                    .host
-                                    .resolve_trait_method(interface, member, dyn_subj)?;
+                            if dyn_subj != concrete_subject && dyn_subj != TermId::ANY_TYPE {
+                                concrete_subject = dyn_subj;
+                                resolved_opt = self.host.resolve_trait_method(
+                                    interface,
+                                    member,
+                                    concrete_subject,
+                                )?;
                             }
                         }
                     }
                 }
                 let resolved = resolved_opt.ok_or(VmError::UnresolvedDecl(member))?;
+                let pushed_trait_self = resolved == member
+                    && !matches!(self.pool().view(concrete_subject), TermData::Rigid { .. })
+                    && concrete_subject != TermId::ANY_TYPE;
+                if pushed_trait_self {
+                    self.trait_self_stack.push((interface, concrete_subject));
+                }
                 let body_expects_only_ordinary = self
                     .host
                     .ensure_comptime_body(resolved)
                     .is_ok_and(|b| args.len() >= b.header.param_count as usize);
-                if method_args.is_empty() || body_expects_only_ordinary {
+                let call_res = if method_args.is_empty() || body_expects_only_ordinary {
                     self.call_decl_val(resolved, args)
                 } else {
                     let mut combined: SmallVec<[VmVal; 8]> =
                         SmallVec::with_capacity(method_args.len() + args.len());
                     for t in method_args {
-                        combined.push(VmVal::term(t));
+                        combined.push(VmVal::term(self.resolve_active_type_term(t)));
                     }
                     combined.extend_from_slice(args);
                     self.call_decl_val(resolved, &combined)
+                };
+                if pushed_trait_self {
+                    self.trait_self_stack.pop();
                 }
+                call_res
             }
             TermData::ValStoreHandle {
                 store: CLOSURE_STORE_TAG,
@@ -4321,13 +4496,18 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
     fn infer_vm_val_type(&mut self, val: VmVal) -> Option<TermId> {
         let materialized = self.materialize_val(val).ok()?;
+        let tid = self.host.tid();
         if let Some(obj) = self.arena.get(materialized) {
             return match obj {
                 ArenaObj::Struct { ty, .. }
                 | ArenaObj::Enum { ty, .. }
                 | ArenaObj::List { ty, .. }
                 | ArenaObj::Optional { ty, .. }
-                | ArenaObj::ErrorResult { ty, .. } => Some(*ty),
+                | ArenaObj::ErrorResult { ty, .. }
+                    if *ty != TermId::ANY_TYPE =>
+                {
+                    Some(*ty)
+                }
                 ArenaObj::Str { .. } => Some(TermId::STR),
                 ArenaObj::BoxedI64(_) => Some(TermId::I64),
                 ArenaObj::BoxedU64(_) => Some(TermId::U64),
@@ -4338,8 +4518,37 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 ArenaObj::BoxedF64(_) => Some(TermId::F64),
                 ArenaObj::BigInt { .. } => Some(TermId::INTEGER),
                 ArenaObj::DecimalFloat(_) => Some(TermId::FLOAT),
+                ArenaObj::BitVec { width, .. } => {
+                    let w = *width;
+                    Some(
+                        self.pool()
+                            .intern_term(tid, &TermKey::Primitive(Primitive::BitVec(w))),
+                    )
+                }
+                ArenaObj::Tuple { elems } => {
+                    let elem_vals: SmallVec<[ComptimeVal; 4]> = elems.iter().copied().collect();
+                    let mut elem_tys: SmallVec<[TermId; 4]> =
+                        SmallVec::with_capacity(elem_vals.len());
+                    for ev in elem_vals {
+                        elem_tys.push(self.infer_vm_val_type(ev)?);
+                    }
+                    Some(self.pool().intern_term(tid, &TermKey::Tuple(&elem_tys)))
+                }
                 _ => None,
             };
+        }
+        if let Some((kind, _)) = materialized.as_narrow() {
+            return Some(match kind {
+                crate::value::NarrowKind::U8 => TermId::U8,
+                crate::value::NarrowKind::U16 => TermId::U16,
+                crate::value::NarrowKind::U32 => TermId::U32,
+                crate::value::NarrowKind::I8 => TermId::I8,
+                crate::value::NarrowKind::I16 => TermId::I16,
+                crate::value::NarrowKind::I32 => TermId::I32,
+                crate::value::NarrowKind::F32 => TermId::F32,
+                crate::value::NarrowKind::F16 => TermId::F16,
+                crate::value::NarrowKind::Bf16 => TermId::BF16,
+            });
         }
         if materialized.as_i64_small().is_some() {
             return Some(TermId::I64);
@@ -4370,6 +4579,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             TermData::ValNominal { ty, .. }
             | TermData::ValListConcat { ty, .. }
             | TermData::ValOptional { ty, .. }
+            | TermData::ValError { ty, .. }
                 if ty != TermId::ANY_TYPE =>
             {
                 Some(ty)
@@ -4379,10 +4589,24 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             TermData::ValString(_) => Some(TermId::STR),
             TermData::ValSymbol(_) => Some(TermId::SYMBOL),
             TermData::ValInt(_) => Some(TermId::INTEGER),
+            TermData::ValDecimal(_) => Some(TermId::FLOAT),
+            TermData::ValBitVec(bv) => Some(
+                self.pool()
+                    .intern_term(tid, &TermKey::Primitive(Primitive::BitVec(bv.width))),
+            ),
             TermData::ValFloat16(_) => Some(TermId::F16),
             TermData::ValBFloat16(_) => Some(TermId::BF16),
             TermData::ValFloat32(_) => Some(TermId::F32),
             TermData::ValFloat64(_) => Some(TermId::F64),
+            TermData::ValTuple(elems) => {
+                let elem_terms: SmallVec<[TermId; 4]> = elems.into_iter().collect();
+                let mut elem_tys: SmallVec<[TermId; 4]> =
+                    SmallVec::with_capacity(elem_terms.len());
+                for et in elem_terms {
+                    elem_tys.push(self.infer_vm_val_type(VmVal::term(et))?);
+                }
+                Some(self.pool().intern_term(tid, &TermKey::Tuple(&elem_tys)))
+            }
             TermData::ValUnit => Some(TermId::VOID),
             _ => None,
         }
@@ -4661,10 +4885,15 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
     }
 
-    /// Substitute active generic `call_type_args` into `Rigid` / `Bound(0, i)` type terms
-    /// encountered while executing an unspecialized polymorphic `comptime fn`.
+    /// Substitute active generic `call_type_args`, active trait default-method `Self` bindings,
+    /// and active positional `comptime` parameters (`owner_decl * 1024 + 512 + local_idx`) into
+    /// `Rigid` / `Bound(0, i)` type terms encountered while executing an unspecialized polymorphic
+    /// `comptime fn`.
     pub(crate) fn resolve_active_type_term(&self, term: TermId) -> TermId {
-        if self.call_type_args.is_empty() {
+        if self.call_type_args.is_empty()
+            && self.frames.is_empty()
+            && self.trait_self_stack.is_empty()
+        {
             return term;
         }
         self.resolve_type_term_with(term, 0)
@@ -4677,12 +4906,40 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let tid = self.host.tid();
         match self.pool().view(term) {
             TermData::Rigid { decl: rdecl, .. } => {
+                // 1. Default trait method `Self` (`Rigid { decl: trait_decl }`).
+                for &(trait_decl, concrete_self) in self.trait_self_stack.iter().rev() {
+                    if rdecl == trait_decl {
+                        return concrete_self;
+                    }
+                }
+                // 2. Clause type parameters (`fn_decl * 1024 + 1 + idx`).
                 for (fn_decl, top) in self.call_type_args.iter().rev() {
                     let base = fn_decl.0.wrapping_mul(1024);
-                    if rdecl.0 > base && rdecl.0 - base <= 1024 {
+                    if rdecl.0 > base && rdecl.0 - base < 512 {
                         let idx = (rdecl.0 - base - 1) as usize;
                         if let Some(&mapped) = top.get(idx) {
                             return mapped;
+                        }
+                    }
+                }
+                // 3. Positional `comptime` parameters (`fn_decl * 1024 + 512 + local_idx`).
+                for frame in self.frames.iter().rev() {
+                    let base = frame.decl.0.wrapping_mul(1024);
+                    let offset = rdecl.0.wrapping_sub(base);
+                    if (512..1024).contains(&offset) {
+                        let loc_idx = (offset - 512) as usize;
+                        if let Some(&binding) = frame.locals.get(loc_idx) {
+                            let val = match binding {
+                                LocalBinding::Val(v) => v,
+                                LocalBinding::Cell(c) => {
+                                    self.slots.peek_cell_val(c).unwrap_or(ComptimeVal::UNINIT)
+                                }
+                            };
+                            if !val.is_uninit()
+                                && let Some(mapped) = val.as_term()
+                            {
+                                return mapped;
+                            }
                         }
                     }
                 }
@@ -4690,11 +4947,21 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             TermData::Bound {
                 depth: 0, index, ..
-            } => self
-                .call_type_args
-                .last()
-                .and_then(|(_, top)| top.get(index as usize).copied())
-                .unwrap_or(term),
+            } => {
+                if let Some((_, top)) = self.call_type_args.last()
+                    && let Some(&mapped) = top.get(index as usize)
+                {
+                    return mapped;
+                }
+                // Positional parameters in `DeclSigData::capabilities` occupy `depth = 0`,
+                // `index = type_params.len() + k` (non-Runtime params first, then Runtime params).
+                if let Some(frame) = self.frames.last()
+                    && let Some(mapped) = self.resolve_positional_bound_in_frame(frame, index)
+                {
+                    return mapped;
+                }
+                term
+            }
             TermData::Nominal { decl, args } => {
                 let mut changed = false;
                 let mut new_args: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
@@ -10774,7 +11041,333 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 );
             }
         }
+        // Static/associated member selection on a comptime `Type` value (e.g. `T.accepts(x)`
+        // where `T: Type` is a positional comptime parameter constrained by `requires T :- Choice<X>`).
+        if let Some(raw_ty) = value.as_term()
+            && self.pool().sort(raw_ty) == semantic_pool::Sort::Type
+        {
+            let subj_ty = self.resolve_active_type_term(raw_ty);
+            if let Some(resolved_val) = self.resolve_type_member_val(subj_ty, name)? {
+                return Ok(resolved_val);
+            }
+        }
         eval_named_field_read_val(&self.arena, self.pool(), value, name, None)
+    }
+
+    /// Resolve a static/associated comptime member `name` selected on a `Type` value `subj_ty`
+    /// via inherent comptime methods, lexical `requires T :- Trait<...>` bounds in active frames
+    /// (including transitive super-traits), or enum unit variants.
+    fn resolve_type_member_val(
+        &mut self,
+        subj_ty: TermId,
+        name: SymId,
+    ) -> VmResult<Option<ComptimeVal>> {
+        let tid = self.host.tid();
+        // 1. Inherent comptime methods on `subj_ty`.
+        if let Some(fcu) = self.host.fcu() {
+            let head = crate::world::type_head_key_for_term(self.pool(), subj_ty);
+            let inherent_cands = fcu.inherent_index.lookup(head, name);
+            for m_decl in inherent_cands {
+                if self.host.ensure_comptime_body(m_decl).is_ok() {
+                    let fn_term = self.pool().intern_term(
+                        tid,
+                        &TermKey::ValFunction {
+                            decl: m_decl,
+                            args: &[],
+                        },
+                    );
+                    return Ok(Some(ComptimeVal::term(fn_term)));
+                }
+            }
+        }
+
+        // 2. Lexical trait capabilities (`requires T :- Trait<...>`) on active call frames.
+        let mut candidate_traits: SmallVec<[DeclId; 8]> = SmallVec::new();
+        let frame_decls: SmallVec<[DeclId; 8]> = self
+            .frames
+            .iter()
+            .rev()
+            .map(|f| f.decl)
+            .collect();
+        for fn_decl in frame_decls {
+            let Ok(sig) = self.host.ensure_decl_sig(fn_decl) else {
+                continue;
+            };
+            let words: Vec<u32> = self.pool().extra_slice(sig.capabilities).to_vec();
+            let mut pos = 0usize;
+            while pos < words.len() {
+                let tag = words[pos];
+                match tag {
+                    1 => pos = pos.saturating_add(2),
+                    2 | 6 => {
+                        if pos + 4 > words.len() {
+                            break;
+                        }
+                        let bound_subj = TermId(words[pos + 1]);
+                        let trait_decl = DeclId(words[pos + 2]);
+                        let arg_count = words[pos + 3] as usize;
+                        pos = pos.saturating_add(4 + arg_count);
+                        if tag == 2 {
+                            let resolved_bound = self.resolve_active_type_term(bound_subj);
+                            if resolved_bound == subj_ty && !candidate_traits.contains(&trait_decl)
+                            {
+                                candidate_traits.push(trait_decl);
+                            }
+                        }
+                    }
+                    3 | 4 | 5 | 7 => pos = pos.saturating_add(3),
+                    8 => pos = pos.saturating_add(4),
+                    _ => break,
+                }
+            }
+        }
+        // Expand super-traits transitively (bounded).
+        let mut ci = 0usize;
+        while ci < candidate_traits.len() && candidate_traits.len() < 32 {
+            let trait_decl = candidate_traits[ci];
+            ci += 1;
+            let Ok(tr_hdr) = self.host.ensure_trait_header(trait_decl) else {
+                continue;
+            };
+            let members: Vec<u32> = self.pool().extra_slice(tr_hdr.members).to_vec();
+            for m_raw in members {
+                let m_decl = DeclId(m_raw);
+                let matches_name = self
+                    .host
+                    .ensure_decl_meta(m_decl)
+                    .is_ok_and(|meta| meta.name == name);
+                if !matches_name {
+                    continue;
+                }
+                if let Some(resolved_decl) =
+                    self.host
+                        .resolve_trait_method(trait_decl, m_decl, subj_ty)?
+                {
+                    if resolved_decl == m_decl {
+                        let term = self.pool().intern_term(
+                            tid,
+                            &TermKey::ValMethod {
+                                interface: trait_decl,
+                                member: m_decl,
+                                subject: subj_ty,
+                                interface_args: &[],
+                                method_args: &[],
+                            },
+                        );
+                        return Ok(Some(ComptimeVal::term(term)));
+                    }
+                    let fn_term = self.pool().intern_term(
+                        tid,
+                        &TermKey::ValFunction {
+                            decl: resolved_decl,
+                            args: &[],
+                        },
+                    );
+                    return Ok(Some(ComptimeVal::term(fn_term)));
+                }
+            }
+            // Queue super-traits.
+            let super_words: Vec<u32> = self.pool().extra_slice(tr_hdr.super_capabilities).to_vec();
+            let mut spos = 0usize;
+            while spos < super_words.len() {
+                let stag = super_words[spos];
+                match stag {
+                    1 => spos = spos.saturating_add(2),
+                    2 | 6 => {
+                        if spos + 4 > super_words.len() {
+                            break;
+                        }
+                        let st_decl = DeclId(super_words[spos + 2]);
+                        let scount = super_words[spos + 3] as usize;
+                        spos = spos.saturating_add(4 + scount);
+                        if stag == 2 && !candidate_traits.contains(&st_decl) {
+                            candidate_traits.push(st_decl);
+                        }
+                    }
+                    3 | 4 | 5 | 7 => spos = spos.saturating_add(3),
+                    8 => spos = spos.saturating_add(4),
+                    _ => break,
+                }
+            }
+        }
+
+        // 3. Unit enum variant on a nominal enum type.
+        if let TermData::Nominal { decl, .. } = self.pool().view(subj_ty)
+            && self.host.ensure_decl_meta(decl).is_ok_and(|m| {
+                matches!(
+                    m.kind,
+                    fcu::DeclKind::Enum | fcu::DeclKind::SyntheticEnum
+                )
+            })
+            && let Ok(nhdr) = self.host.ensure_nominal_header(decl)
+        {
+            let variants = crate::synth::decode_nominal_variants(self.pool(), nhdr.variants);
+            if let Some((vidx, v)) = variants
+                .iter()
+                .enumerate()
+                .find(|(_, v)| v.name == name && v.fields.is_empty())
+            {
+                let _ = v;
+                let term = self.pool().intern_term(
+                    tid,
+                    &TermKey::ValNominal {
+                        ty: subj_ty,
+                        variant: Some(vidx as u32),
+                        fields: &[],
+                    },
+                );
+                return Ok(Some(ComptimeVal::term(term)));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Map a `Bound { depth: 0, index }` from `DeclSigData::capabilities` (where clause params
+    /// occupy `0..tp_len`, followed by positional non-`Runtime` params, then positional `Runtime`
+    /// params) to the concrete `TermId` currently bound in `frame.locals`.
+    fn resolve_positional_bound_in_frame(&self, frame: &VmFrame, index: u32) -> Option<TermId> {
+        let fcu = self.host.fcu()?;
+        let sig = fcu.decls.sigs.get(frame.decl.0)?;
+        let tp_len = (self.pool().extra_slice(sig.type_params).len() / 4) as u32;
+        if index < tp_len {
+            return None;
+        }
+        let target_pos = (index - tp_len) as usize;
+        let mut cur_sig = sig.sig;
+        let params: SmallVec<[semantic_pool::ParamSpec; 8]> = loop {
+            match self.pool().view(cur_sig) {
+                TermData::ComptimeFunction(i)
+                | TermData::PureFunction(i)
+                | TermData::UnsafeFunction(i)
+                | TermData::AbiFunction { inner: i, .. }
+                | TermData::NormalFormFunction { inner: i, .. } => cur_sig = i,
+                TermData::Function { params, .. } => break params.into_iter().collect(),
+                _ => return None,
+            }
+        };
+        let mut ord = 0usize;
+        for runtime in [false, true] {
+            for (local_idx, ps) in params.iter().enumerate() {
+                if (ps.sort == semantic_pool::Sort::Runtime) != runtime {
+                    continue;
+                }
+                if ord == target_pos {
+                    let binding = *frame.locals.get(local_idx)?;
+                    let val = match binding {
+                        LocalBinding::Val(v) => v,
+                        LocalBinding::Cell(c) => self.slots.peek_cell_val(c)?,
+                    };
+                    if val.is_uninit() {
+                        return None;
+                    }
+                    return val.as_term();
+                }
+                ord += 1;
+            }
+        }
+        None
+    }
+
+    /// Resolve `(concrete_subject, impl_method_decl)` for `(interface, member)` using active
+    /// frame `requires T :- Trait<...>` capabilities when `T: Type` is a positional parameter.
+    fn resolve_trait_method_from_active_capabilities(
+        &mut self,
+        interface: DeclId,
+        member: DeclId,
+    ) -> VmResult<Option<(TermId, DeclId)>> {
+        let frame_decls: SmallVec<[DeclId; 8]> = self
+            .frames
+            .iter()
+            .rev()
+            .map(|f| f.decl)
+            .collect();
+        for fn_decl in frame_decls {
+            let Ok(sig) = self.host.ensure_decl_sig(fn_decl) else {
+                continue;
+            };
+            let words: Vec<u32> = self.pool().extra_slice(sig.capabilities).to_vec();
+            let mut pos = 0usize;
+            while pos < words.len() {
+                let tag = words[pos];
+                match tag {
+                    1 => pos = pos.saturating_add(2),
+                    2 | 6 => {
+                        if pos + 4 > words.len() {
+                            break;
+                        }
+                        let bound_subj = TermId(words[pos + 1]);
+                        let trait_decl = DeclId(words[pos + 2]);
+                        let arg_count = words[pos + 3] as usize;
+                        pos = pos.saturating_add(4 + arg_count);
+                        if tag == 2 && self.trait_matches_or_super(trait_decl, interface) {
+                            let resolved = self.resolve_active_type_term(bound_subj);
+                            if resolved != TermId::TYPE
+                                && resolved != TermId::ANY_TYPE
+                                && !matches!(
+                                    self.pool().view(resolved),
+                                    TermData::Rigid { .. } | TermData::Bound { .. }
+                                )
+                            {
+                                if let Some(m_decl) =
+                                    self.host.resolve_trait_method(interface, member, resolved)?
+                                {
+                                    return Ok(Some((resolved, m_decl)));
+                                }
+                            }
+                        }
+                    }
+                    3 | 4 | 5 | 7 => pos = pos.saturating_add(3),
+                    8 => pos = pos.saturating_add(4),
+                    _ => break,
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn trait_matches_or_super(&mut self, trait_decl: DeclId, target: DeclId) -> bool {
+        if trait_decl == target {
+            return true;
+        }
+        let mut queue: SmallVec<[DeclId; 8]> = SmallVec::new();
+        queue.push(trait_decl);
+        let mut idx = 0usize;
+        while idx < queue.len() && queue.len() < 32 {
+            let cur = queue[idx];
+            idx += 1;
+            let Ok(hdr) = self.host.ensure_trait_header(cur) else {
+                continue;
+            };
+            let words: Vec<u32> = self.pool().extra_slice(hdr.super_capabilities).to_vec();
+            let mut pos = 0usize;
+            while pos < words.len() {
+                let tag = words[pos];
+                match tag {
+                    1 => pos = pos.saturating_add(2),
+                    2 | 6 => {
+                        if pos + 4 > words.len() {
+                            break;
+                        }
+                        let super_decl = DeclId(words[pos + 2]);
+                        let arg_count = words[pos + 3] as usize;
+                        pos = pos.saturating_add(4 + arg_count);
+                        if tag == 2 {
+                            if super_decl == target {
+                                return true;
+                            }
+                            if !queue.contains(&super_decl) {
+                                queue.push(super_decl);
+                            }
+                        }
+                    }
+                    3 | 4 | 5 | 7 => pos = pos.saturating_add(3),
+                    8 => pos = pos.saturating_add(4),
+                    _ => break,
+                }
+            }
+        }
+        false
     }
 
     fn read_named_field_resolved(&mut self, value: TermId, name: SymId) -> VmResult<TermId> {

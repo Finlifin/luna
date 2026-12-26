@@ -49,6 +49,8 @@ struct Vm {
     owner: u32 = u32.MAX,
     replayable: bool = true,
     observed: Vec<luna_fcu.Observation> = Vec<luna_fcu.Observation>.new(),
+    tier1_active: u32 = 0u32,
+    tier0_active: u32 = 0u32,
 
     impl use errors.error_values;
     impl use reflection.reflection;
@@ -191,6 +193,82 @@ impl Vm {
         self.slots.cells.truncate(f.base);
         self.regs.truncate(f.first);
         self.depth.* -= 1u32;
+    }
+
+    fn collect_garbage_remap(*self, extra: Slice<ComptimeVal>) -> Vec<u32> {
+        var roots = Vec<ComptimeVal>.with_capacity(
+            self.slots.cells.len() + self.regs.len() + extra.len() + 16usize,
+        );
+        for i in 0usize..self.slots.cells.len() {
+            if self.slots.cells[i].val.* is v? do {
+                if v.is_arena_handle() or v.as_code().is_some() {
+                    roots.push(v);
+                }
+            }
+        }
+        for i in 0usize..self.regs.len() {
+            if self.regs[i].* is v? do {
+                if v.is_arena_handle() or v.as_code().is_some() {
+                    roots.push(v);
+                }
+            }
+        }
+        for i in 0usize..self.projected.len() {
+            let loan = self.projected[i].*;
+            if loan.parent.is_arena_handle() or loan.parent.as_code().is_some() {
+                roots.push(loan.parent);
+            }
+            if loan.prior.is_arena_handle() or loan.prior.as_code().is_some() {
+                roots.push(loan.prior);
+            }
+            if loan.guard is g? do {
+                if g.is_arena_handle() or g.as_code().is_some() {
+                    roots.push(g);
+                }
+            }
+        }
+        for i in 0usize..self.staged.len() {
+            let st = self.staged[i].*;
+            if st.key.is_arena_handle() or st.key.as_code().is_some() {
+                roots.push(st.key);
+            }
+            if st.payload.is_arena_handle() or st.payload.as_code().is_some() {
+                roots.push(st.payload);
+            }
+        }
+        for i in 0usize..extra.len() {
+            let v = extra[i].*;
+            if v.is_arena_handle() or v.as_code().is_some() {
+                roots.push(v);
+            }
+        }
+
+        let remap = self.arena.compact(self.pool.*, roots.as_slice());
+        let rslice = remap.as_slice();
+        return remap while rslice.is_empty();
+
+        for i in 0usize..self.slots.cells.len() {
+            if self.slots.cells[i].val.* is v? do {
+                self.slots.cells[i].val.* = arena.remap_val(v, rslice);
+            }
+        }
+        for i in 0usize..self.regs.len() {
+            if self.regs[i].* is v? do {
+                self.regs[i].* = arena.remap_val(v, rslice);
+            }
+        }
+        for i in 0usize..self.projected.len() {
+            self.projected[i].parent.* = arena.remap_val(self.projected[i].parent.*, rslice);
+            self.projected[i].prior.* = arena.remap_val(self.projected[i].prior.*, rslice);
+            if self.projected[i].guard.* is g? do {
+                self.projected[i].guard.* = arena.remap_val(g, rslice);
+            }
+        }
+        for i in 0usize..self.staged.len() {
+            self.staged[i].key.* = arena.remap_val(self.staged[i].key.*, rslice);
+            self.staged[i].payload.* = arena.remap_val(self.staged[i].payload.*, rslice);
+        }
+        remap
     }
 
     fn put(*self, f: Frame, reg: u32, v: ComptimeVal) -> !ComptimeErr void {

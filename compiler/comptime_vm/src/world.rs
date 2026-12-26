@@ -268,6 +268,7 @@ pub trait ComptimeHost {
         let member_name = self.ensure_decl_meta(member).ok().map(|m| m.name);
 
         let mut matched_impl = false;
+        let mut fallback_method: Option<DeclId> = None;
         for impl_decl in candidates {
             let hdr = self.ensure_impl_header(impl_decl)?;
             if hdr.trait_decl != interface {
@@ -296,17 +297,26 @@ pub trait ComptimeHost {
             let methods: Vec<u32> = self.pool().extra_slice(hdr.methods).to_vec();
             for m_raw in methods {
                 let m_decl = DeclId(m_raw);
-                if m_decl == member {
+                let name_matches = m_decl == member
+                    || member_name.is_some_and(|expected_name| {
+                        self.ensure_decl_meta(m_decl)
+                            .is_ok_and(|meta| meta.name == expected_name)
+                    });
+                if !name_matches {
+                    continue;
+                }
+                // In two-phase traits (`impl` + `comptime impl`), prefer the comptime-callable
+                // implementation over a runtime-only sibling impl.
+                if self.ensure_comptime_body(m_decl).is_ok() {
                     return Ok(Some(m_decl));
                 }
-                if let Some(expected_name) = member_name {
-                    if let Ok(meta) = self.ensure_decl_meta(m_decl) {
-                        if meta.name == expected_name {
-                            return Ok(Some(m_decl));
-                        }
-                    }
+                if fallback_method.is_none() {
+                    fallback_method = Some(m_decl);
                 }
             }
+        }
+        if let Some(m_decl) = fallback_method {
+            return Ok(Some(m_decl));
         }
         // If a matching `impl` was found for `(interface, subject)` and `member` was not
         // overridden, inherit the trait's default method implementation!

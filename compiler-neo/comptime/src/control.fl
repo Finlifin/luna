@@ -239,6 +239,11 @@ impl:control Walk<A, a> where A :- Allocator, quote a: lift *A {
         if self.vm.is_some() {
             while true {
                 self.visit(i.y)#!;
+                if self.vm.* is machine? do {
+                    if machine.arena.should_gc() {
+                        let _ = self.collect_tier0_gc();
+                    }
+                }
                 continue while self.flow.* == 0u8;
                 break while self.flow.* == RET or self.target.* != i.x;
 

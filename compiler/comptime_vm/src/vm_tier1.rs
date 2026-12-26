@@ -260,6 +260,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     bc.hotness.fetch_add(1, AtomicOrdering::Relaxed);
                     let rel = decode_offset17(word);
                     pc = (inst_pc as isize + rel as isize) as usize;
+                    if self.arena.should_gc() {
+                        self.collect_exec_garbage(&regs, &local_slots);
+                    }
                     if self.should_try_jit_now(bc) {
                         try_jit = true;
                     }
@@ -329,8 +332,33 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     let mut call_args: SmallVec<[ComptimeVal; 8]> =
                         SmallVec::with_capacity(arg_len);
                     call_args.extend_from_slice(&local_slots[arg_base..arg_base + arg_len]);
-                    regs[dst] = self.call_vm_value(callee_val, &call_args)?;
+                    let root_mark = self.push_exec_gc_roots(&regs, &local_slots, &[callee_val]);
+                    for &a in &call_args {
+                        if a.is_arena_handle() {
+                            self.gc_root_stack.push(a);
+                        }
+                    }
+                    let mut call_res = self.call_vm_value(callee_val, &call_args);
+                    self.gc_root_stack.truncate(root_mark);
+                    if matches!(call_res, Err(VmError::ArenaBudgetExhausted { .. })) {
+                        let reclaimed = self.collect_exec_garbage(&regs, &local_slots);
+                        if reclaimed > 0 {
+                            let retry_mark =
+                                self.push_exec_gc_roots(&regs, &local_slots, &[callee_val]);
+                            for &a in &call_args {
+                                if a.is_arena_handle() {
+                                    self.gc_root_stack.push(a);
+                                }
+                            }
+                            call_res = self.call_vm_value(callee_val, &call_args);
+                            self.gc_root_stack.truncate(retry_mark);
+                        }
+                    }
+                    regs[dst] = call_res?;
                     self.sync_frame_to_bc_slots(bc, &mut local_slots);
+                    if self.arena.should_gc() {
+                        self.collect_exec_garbage(&regs, &local_slots);
+                    }
                 }
                 bc_op::HOST_OBSERVE => {
                     let dst = decode_dst(word) as usize;
@@ -354,14 +382,54 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     }
                 }
                 _ => {
-                    self.exec_bc_non_ctrl_inst(
+                    let may_recurse = matches!(
+                        op,
+                        bc_op::CALL_FULL
+                            | bc_op::CALL_INTRINSIC
+                            | bc_op::DYN_OP
+                            | bc_op::EFFECT_OP
+                            | bc_op::QUOTE_CODE
+                            | bc_op::SPLICE_CODE
+                    );
+                    let root_mark = if may_recurse {
+                        self.push_exec_gc_roots(&regs, &local_slots, &[])
+                    } else {
+                        self.gc_root_stack.len()
+                    };
+                    let mut res = self.exec_bc_non_ctrl_inst(
                         bc,
                         body,
                         word,
                         inst_pc,
                         &mut regs,
                         &mut local_slots,
-                    )?;
+                    );
+                    self.gc_root_stack.truncate(root_mark);
+                    if matches!(res, Err(VmError::ArenaBudgetExhausted { .. })) {
+                        let reclaimed = self.collect_exec_garbage(&regs, &local_slots);
+                        if reclaimed > 0 {
+                            let retry_mark = if may_recurse {
+                                self.push_exec_gc_roots(&regs, &local_slots, &[])
+                            } else {
+                                self.gc_root_stack.len()
+                            };
+                            res = self.exec_bc_non_ctrl_inst(
+                                bc,
+                                body,
+                                word,
+                                inst_pc,
+                                &mut regs,
+                                &mut local_slots,
+                            );
+                            self.gc_root_stack.truncate(retry_mark);
+                        }
+                    }
+                    res?;
+                    if matches!(op, bc_op::CALL_FULL | bc_op::CALL_INTRINSIC | bc_op::LIST_CONCAT)
+                        && self.arena.should_gc()
+                    {
+                        self.collect_exec_garbage(&regs, &local_slots);
+                    }
                     if matches!(op, bc_op::STORE_SLOT) && self.should_try_jit_now(bc) {
                         try_jit = true;
                     }
@@ -370,6 +438,42 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         }
 
         Ok(ComptimeVal::UNIT)
+    }
+
+    fn push_exec_gc_roots(
+        &mut self,
+        regs: &[ComptimeVal; 32],
+        local_slots: &[ComptimeVal],
+        extra: &[ComptimeVal],
+    ) -> usize {
+        let mark = self.gc_root_stack.len();
+        for &r in regs {
+            if r.is_arena_handle() {
+                self.gc_root_stack.push(r);
+            }
+        }
+        for &s in local_slots {
+            if s.is_arena_handle() {
+                self.gc_root_stack.push(s);
+            }
+        }
+        for &v in extra {
+            if v.is_arena_handle() {
+                self.gc_root_stack.push(v);
+            }
+        }
+        mark
+    }
+
+    fn collect_exec_garbage(
+        &mut self,
+        regs: &[ComptimeVal; 32],
+        local_slots: &[ComptimeVal],
+    ) -> usize {
+        let mark = self.push_exec_gc_roots(regs, local_slots, &[]);
+        let reclaimed = self.collect_garbage_with_roots(&[]);
+        self.gc_root_stack.truncate(mark);
+        reclaimed
     }
 
     /// Capture the full active VM state into an owned `'static` [`SuspendedVmFrame`]
@@ -614,6 +718,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     bc.hotness.fetch_add(1, AtomicOrdering::Relaxed);
                     let rel = decode_offset17(word);
                     activations[top_idx].pc = (inst_pc as isize + rel as isize) as usize;
+                    if self.arena.should_gc() {
+                        self.collect_tier1_garbage(&activations, &[]);
+                    }
                     if self.should_try_jit_now(&bc) {
                         try_jit = true;
                     }
@@ -679,6 +786,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     self.pop_frame();
                     if let Some(caller) = activations.last_mut() {
                         caller.regs[finished.return_dst] = ret_val;
+                        if self.arena.should_gc() {
+                            self.collect_tier1_garbage(&activations, &[]);
+                        }
                     } else {
                         return Ok(VmStepOutcome::Completed(ret_val));
                     }
@@ -694,6 +804,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     self.pop_frame();
                     if let Some(caller) = activations.last_mut() {
                         caller.regs[finished.return_dst] = ComptimeVal::UNIT;
+                        if self.arena.should_gc() {
+                            self.collect_tier1_garbage(&activations, &[]);
+                        }
                     } else {
                         return Ok(VmStepOutcome::Completed(ComptimeVal::UNIT));
                     }
@@ -813,13 +926,24 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             Err(e) => return Err(e),
                         }
                     } else {
-                        match self.call_vm_value(callee_val, &call_args) {
+                        let root_mark = self.push_tier1_gc_roots(&activations, &[callee_val]);
+                        for &a in &call_args {
+                            if a.is_arena_handle() {
+                                self.gc_root_stack.push(a);
+                            }
+                        }
+                        let call_res = self.call_vm_value(callee_val, &call_args);
+                        self.gc_root_stack.truncate(root_mark);
+                        match call_res {
                             Ok(val) => {
                                 activations[top_idx].regs[dst] = val;
                                 self.sync_frame_to_bc_slots(
                                     &bc,
                                     &mut activations[top_idx].local_slots,
                                 );
+                                if self.arena.should_gc() {
+                                    self.collect_tier1_garbage(&activations, &[]);
+                                }
                             }
                             Err(VmError::Suspended(req)) => {
                                 let frame = self.capture_suspended_frame(
@@ -841,15 +965,54 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
                 _ => {
                     let dst = decode_dst(word) as usize;
-                    let top = &mut activations[top_idx];
-                    let res = self.exec_bc_non_ctrl_inst(
-                        &bc,
-                        &body,
-                        word,
-                        inst_pc,
-                        &mut top.regs,
-                        &mut top.local_slots,
+                    let may_recurse = matches!(
+                        op,
+                        bc_op::CALL_FULL
+                            | bc_op::CALL_INTRINSIC
+                            | bc_op::DYN_OP
+                            | bc_op::EFFECT_OP
+                            | bc_op::QUOTE_CODE
+                            | bc_op::SPLICE_CODE
                     );
+                    let root_mark = if may_recurse {
+                        self.push_tier1_gc_roots(&activations, &[])
+                    } else {
+                        self.gc_root_stack.len()
+                    };
+                    let mut res = {
+                        let top = &mut activations[top_idx];
+                        self.exec_bc_non_ctrl_inst(
+                            &bc,
+                            &body,
+                            word,
+                            inst_pc,
+                            &mut top.regs,
+                            &mut top.local_slots,
+                        )
+                    };
+                    self.gc_root_stack.truncate(root_mark);
+                    if matches!(res, Err(VmError::ArenaBudgetExhausted { .. })) {
+                        let reclaimed = self.collect_tier1_garbage(&activations, &[]);
+                        if reclaimed > 0 {
+                            let retry_mark = if may_recurse {
+                                self.push_tier1_gc_roots(&activations, &[])
+                            } else {
+                                self.gc_root_stack.len()
+                            };
+                            res = {
+                                let top = &mut activations[top_idx];
+                                self.exec_bc_non_ctrl_inst(
+                                    &bc,
+                                    &body,
+                                    word,
+                                    inst_pc,
+                                    &mut top.regs,
+                                    &mut top.local_slots,
+                                )
+                            };
+                            self.gc_root_stack.truncate(retry_mark);
+                        }
+                    }
                     if let Err(err) = res {
                         match err {
                             VmError::Suspended(req) => {
@@ -872,6 +1035,43 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 }
             }
         }
+    }
+
+    fn push_tier1_gc_roots(
+        &mut self,
+        activations: &[BytecodeActivation],
+        extra: &[ComptimeVal],
+    ) -> usize {
+        let mark = self.gc_root_stack.len();
+        for act in activations {
+            for &r in &act.regs {
+                if r.is_arena_handle() {
+                    self.gc_root_stack.push(r);
+                }
+            }
+            for &s in &act.local_slots {
+                if s.is_arena_handle() {
+                    self.gc_root_stack.push(s);
+                }
+            }
+        }
+        for &v in extra {
+            if v.is_arena_handle() {
+                self.gc_root_stack.push(v);
+            }
+        }
+        mark
+    }
+
+    fn collect_tier1_garbage(
+        &mut self,
+        activations: &[BytecodeActivation],
+        extra: &[ComptimeVal],
+    ) -> usize {
+        let mark = self.push_tier1_gc_roots(activations, extra);
+        let reclaimed = self.collect_garbage_with_roots(&[]);
+        self.gc_root_stack.truncate(mark);
+        reclaimed
     }
 
     /// Execute any non-control-flow 32-bit `ComptimeBc` instruction (`Format R`, `A`, `C`, `E`).

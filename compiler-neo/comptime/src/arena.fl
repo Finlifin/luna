@@ -4,7 +4,7 @@
     back to zero resets the arena without walking live objects.
 -}
 use engine.{ComptimeErr, VmBudget}
-use luna_pool.TermId;
+use luna_pool.{RawTermTag, SemanticPool, TermId}
 use std.mem.{Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use val.ComptimeVal;
@@ -58,6 +58,42 @@ struct Object {
 
 derive Clone, Copy for Object;
 
+const MIN_GC_THRESHOLD_BYTES: usize = 262_144usize;
+
+pure fn initial_gc_threshold(limit: usize) -> usize {
+    let half = limit / 2usize;
+    if half == 0usize { limit } else { MIN_GC_THRESHOLD_BYTES.min(half) }
+}
+
+pure fn arena_handle_or_code_idx(v: ComptimeVal) -> ?u32 {
+    if v.arena_index() is idx? do {
+        return idx;
+    }
+    v.as_code()
+}
+
+pub fn remap_val(v: ComptimeVal, remap: Slice<u32>) -> ComptimeVal {
+    if v.arena_index() is idx? do {
+        if idx > 0u32 and idx.as(usize) <= remap.len() {
+            let mapped = remap[idx.as(usize) - 1usize].*;
+            if mapped > 0u32 {
+                return ComptimeVal.from_arena_handle(v.arena_kind().unwrap(), mapped).unwrap();
+            }
+        }
+        return v;
+    }
+    if v.as_code() is idx? do {
+        if idx > 0u32 and idx.as(usize) <= remap.len() {
+            let mapped = remap[idx.as(usize) - 1usize].*;
+            if mapped > 0u32 {
+                return ComptimeVal.from_code(mapped);
+            }
+        }
+        return v;
+    }
+    v
+}
+
 pub struct ComptimeArena
 where
     .A: Type = DefaultAllocator,
@@ -66,6 +102,7 @@ where
 {
     pub live_bytes: usize = 0usize,
     limit: usize,
+    gc_threshold: usize,
     rows: Vec<Object, .A = A, .allocator = allocator>,
     fields: Vec<?ComptimeVal, .A = A, .allocator = allocator>,
     data: Vec<u32, .A = A, .allocator = allocator>,
@@ -81,6 +118,7 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     pub fn new(.limit: usize = 67108864usize) -> Self {
         Self {
             limit: limit,
+            gc_threshold: initial_gc_threshold(limit),
             rows: Vec<Object, .A = A, .allocator = alloc>.new(),
             fields: Vec<?ComptimeVal, .A = A, .allocator = alloc>.new(),
             data: Vec<u32, .A = A, .allocator = alloc>.new(),
@@ -92,6 +130,158 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         self.values.* = 0usize;
         self.words.* = 0usize;
         self.live_bytes.* = 0usize;
+        self.gc_threshold.* = initial_gc_threshold(self.limit.*);
+    }
+
+    pub fn should_gc(*self) -> bool = self.live_bytes.* >= self.gc_threshold.* and self.live_bytes.* > 0usize;
+
+    -- Exact in-place order-preserving mark-compact GC over the three flat slabs.
+    -- Preserves strict index monotonicity (`old_a < old_b => new_a < new_b`) required
+    -- by nested CMTT `CODE` / `COMPOSITION` witnesses while reclaiming 100% of dead
+    -- rows, fields, words, and accounted `live_bytes`.
+    pub fn compact(*self, pool: *SemanticPool, roots: Slice<ComptimeVal>) -> Vec<u32> {
+        let n = self.objects.*;
+        var remap = Vec<u32>.with_capacity(n);
+        return remap while n == 0usize;
+
+        var marked = Vec<bool>.with_capacity(n);
+        for _ in 0usize..n {
+            marked.push(false);
+        }
+        var work = Vec<usize>.new();
+
+        for r in 0usize..roots.len() {
+            if arena_handle_or_code_idx(roots[r].*) is idx? do {
+                if idx > 0u32 and idx.as(usize) <= n {
+                    let i = idx.as(usize) - 1usize;
+                    if not marked[i].* {
+                        marked[i].* = true;
+                        work.push(i);
+                    }
+                }
+            }
+        }
+
+        while work.pop() is cur? do {
+            let row = self.rows[cur].*;
+            for k in 0usize..row.count {
+                if self.fields[row.fields + k].* is child? do {
+                    if arena_handle_or_code_idx(child) is cidx? do {
+                        if cidx > 0u32 and cidx.as(usize) <= n {
+                            let ci = cidx.as(usize) - 1usize;
+                            if not marked[ci].* {
+                                marked[ci].* = true;
+                                work.push(ci);
+                            }
+                        }
+                    }
+                }
+            }
+            -- Trace nested contextual-code splice handles stored in `CODE` capture rows.
+            if row.kind == ArenaObjKind.CODE and row.width >= 6usize {
+                let exposed = pool.code_port_count(row.ty);
+                let total = (row.width - 6usize) / 4usize;
+                if exposed < total {
+                    for j in exposed..total {
+                        let at = 6usize + j * 4usize;
+                        let actual_raw = self.data[row.words + at + 2usize].*;
+                        if TermId.from_raw(actual_raw) is actual? do {
+                            if pool.contains(actual) and pool.tag_of(actual) == RawTermTag.contextual_code {
+                                let cidx = self.data[row.words + at + 3usize].*;
+                                if cidx > 0u32 and cidx.as(usize) <= n {
+                                    let ci = cidx.as(usize) - 1usize;
+                                    if not marked[ci].* {
+                                        marked[ci].* = true;
+                                        work.push(ci);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var new_objects = 0usize;
+        for i in 0usize..n {
+            if marked[i].* {
+                new_objects += 1usize;
+                remap.push(new_objects.as(u32));
+            } else {
+                remap.push(0u32);
+            }
+        }
+
+        let remap_slice = remap.as_slice();
+        var new_f = 0usize;
+        var new_w = 0usize;
+        var new_live = 0usize;
+        for i in 0usize..n {
+            let dst1 = remap[i].*;
+            continue while dst1 == 0u32;
+            let old = self.rows[i].*;
+
+            for k in 0usize..old.count {
+                let fv = self.fields[old.fields + k].*;
+                self.fields[new_f + k].* = if fv is v? do {
+                    remap_val(v, remap_slice)
+                } else {
+                    null
+                }
+            }
+            for k in 0usize..old.width {
+                self.data[new_w + k].* = self.data[old.words + k].*;
+            }
+            if old.kind == ArenaObjKind.CODE and old.width >= 6usize {
+                let exposed = pool.code_port_count(old.ty);
+                let total = (old.width - 6usize) / 4usize;
+                if exposed < total {
+                    for j in exposed..total {
+                        let at = 6usize + j * 4usize;
+                        let actual_raw = self.data[new_w + at + 2usize].*;
+                        if TermId.from_raw(actual_raw) is actual? do {
+                            if pool.contains(actual) and pool.tag_of(actual) == RawTermTag.contextual_code {
+                                let cidx = self.data[new_w + at + 3usize].*;
+                                if cidx > 0u32 and cidx.as(usize) <= n {
+                                    let mapped = remap[cidx.as(usize) - 1usize].*;
+                                    if mapped > 0u32 {
+                                        self.data[new_w + at + 3usize].* = mapped;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.rows[dst1.as(usize) - 1usize].* = Object {
+                kind: old.kind,
+                ty: old.ty,
+                aux: old.aux,
+                fields: new_f,
+                count: old.count,
+                words: new_w,
+                width: old.width,
+            }
+            new_live = new_live
+                .saturating_add(
+                    Type
+                        .size_of(Object)
+                        .saturating_add(old.count.saturating_mul(8usize))
+                        .saturating_add(old.width.saturating_mul(4usize)),
+                );
+            new_f += old.count;
+            new_w += old.width;
+        }
+
+        self.objects.* = new_objects;
+        self.values.* = new_f;
+        self.words.* = new_w;
+        self.live_bytes.* = new_live;
+        let base_thr = initial_gc_threshold(self.limit.*);
+        let grown = new_live.saturating_mul(2usize).max(base_thr);
+        self.gc_threshold.* = grown.min(self.limit.*);
+        remap
     }
 
     pub spec fn storage(*self) -> MemoryView =

@@ -66,7 +66,68 @@ fn start(
     Progress { frame: f, pc: pc, fuel: fuel }
 }
 
+fn collect_tier1_gc(vm: *Vm, current: *Progress, callers: *Vec<Caller>) -> usize {
+    return 0usize while vm.tier1_active.* != 1u32 or vm.tier0_active.* != 0u32;
+    let before = vm.arena.live_bytes.*;
+    var extra = Vec<ComptimeVal>.new();
+    if current.frame.closure.* is c? do {
+        extra.push(c);
+    }
+    if current.result.* is r? do {
+        extra.push(r);
+    }
+    for i in 0usize..callers.len() {
+        let saved = callers[i].saved.*;
+        if saved.frame.closure is c? do {
+            extra.push(c);
+        }
+        if saved.result is r? do {
+            extra.push(r);
+        }
+        let args = callers[i].arguments.as_slice();
+        for j in 0usize..args.len() {
+            extra.push(args[j].*);
+        }
+    }
+    let remap = vm.collect_garbage_remap(extra.as_slice());
+    let rslice = remap.as_slice();
+    if not rslice.is_empty() {
+        if current.frame.closure.* is c? do {
+            current.frame.closure.* = arena.remap_val(c, rslice);
+        }
+        if current.result.* is r? do {
+            current.result.* = arena.remap_val(r, rslice);
+        }
+        for i in 0usize..callers.len() {
+            if callers[i].saved.frame.closure.* is c? do {
+                callers[i].saved.frame.closure.* = arena.remap_val(c, rslice);
+            }
+            if callers[i].saved.result.* is r? do {
+                callers[i].saved.result.* = arena.remap_val(r, rslice);
+            }
+            for j in 0usize..callers[i].arguments.len() {
+                let a = callers[i].arguments[j].*;
+                callers[i].arguments[j].* = arena.remap_val(a, rslice);
+            }
+        }
+    }
+    before.saturating_sub(vm.arena.live_bytes.*)
+}
+
 fn run(
+    vm: *Vm,
+    bc: *ComptimeBc,
+    args: Slice<ComptimeVal>,
+    .instance: ?TermId = null,
+    .closure: ?ComptimeVal = null,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+    vm.tier1_active.* += 1u32;
+    let res = run_loop(vm, bc, args, .instance = instance, .closure = closure)#;
+    vm.tier1_active.* -= 1u32;
+    res
+}
+
+fn run_loop(
     vm: *Vm,
     bc: *ComptimeBc,
     args: Slice<ComptimeVal>,
@@ -79,9 +140,9 @@ fn run(
 
     while true {
         let boundary = if codes.is_empty() {
-            advance(vm, bc, current.ref)#!
+            advance(vm, bc, current.ref, callers.ref)#!
         } else {
-            advance(vm, codes[codes.len() - 1usize], current.ref)#!
+            advance(vm, codes[codes.len() - 1usize], current.ref, callers.ref)#!
         }
 
         boundary match {
@@ -103,6 +164,9 @@ fn run(
                 }
 
                 vm.put(current.frame, caller.destination, ret)!;
+                if vm.arena.should_gc() {
+                    let _ = collect_tier1_gc(vm, current.ref, callers.ref);
+                }
             },
             .invoke { target, instance: bound, closure: captured, arguments, destination } => {
                 return error ComptimeErr.CallDepthExceeded while vm.depth.* >= vm.budget.max_call_depth.*;
@@ -140,8 +204,9 @@ fn advance(
     vm: *Vm,
     bc: *ComptimeBc,
     active: *Progress,
+    callers: *Vec<Caller>,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr Boundary {
-    let f = active.frame.*;
+    var f = active.frame.*;
     var pc = active.pc.*;
     var result = active.result.*;
     var tail = Vec<u32>.new();
@@ -189,7 +254,17 @@ fn advance(
                     let ok = vm.truth(f, x)!;
                     return error ComptimeErr.ContractViolation while not ok;
                 },
-                op == JUMP => pc = y.as(usize),
+                op == JUMP => {
+                    let target_pc = y.as(usize);
+                    if target_pc < pc and vm.arena.should_gc() {
+                        active.frame.* = f;
+                        active.result.* = result;
+                        let _ = collect_tier1_gc(vm, active, callers);
+                        f = active.frame.*;
+                        result = active.result.*;
+                    }
+                    pc = target_pc;
+                },
                 op == FALSE_JUMP => {
                     let flag = vm.truth(f, x)!;
                     if not flag {
@@ -246,7 +321,18 @@ fn advance(
                 destination: dst,
             }
         }
-        vm.apply(f, inst, tail_slice)#!;
+        vm.apply(f, inst, tail_slice)#! {
+            ComptimeErr.ArenaBudgetExhausted => {
+                active.frame.* = f;
+                active.result.* = result;
+                let reclaimed = collect_tier1_gc(vm, active, callers);
+                f = active.frame.*;
+                result = active.result.*;
+                return error ComptimeErr.ArenaBudgetExhausted while reclaimed == 0usize;
+                vm.apply(f, inst, tail_slice)#!;
+            },
+            err => return error err,
+        }
     }
     error ComptimeErr.InvalidBody
 }

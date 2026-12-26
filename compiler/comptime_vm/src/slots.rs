@@ -192,6 +192,23 @@ impl ComptimeSlots {
         self.refs.len()
     }
 
+    /// Read a cell's raw [`ComptimeVal`] without taking `&mut self` (used for GC root scanning
+    /// and positional `comptime` parameter substitution in `resolve_active_type_term`).
+    #[inline]
+    pub fn peek_cell_val(&self, cell: SlotCellId) -> Option<ComptimeVal> {
+        self.cells.get(cell.index()).map(|c| c.val)
+    }
+
+    /// Visit every live [`ComptimeVal`] stored in active local slot cells (GC root enumeration).
+    #[inline]
+    pub fn for_each_cell_val(&self, mut f: impl FnMut(ComptimeVal)) {
+        for cell in &self.cells {
+            if !cell.val.is_uninit() {
+                f(cell.val);
+            }
+        }
+    }
+
     /// Allocate a new mutable local cell holding `initial` [`ComptimeVal`].
     pub fn alloc_cell_val(
         &mut self,

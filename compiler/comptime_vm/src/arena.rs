@@ -118,6 +118,81 @@ impl ArenaObj {
             Self::Closure { .. } => Some(ArenaObjKind::Closure),
         }
     }
+
+    /// Exact byte cost charged to `ComptimeArena::live_bytes` for this object.
+    #[inline]
+    pub fn accounted_bytes(&self) -> usize {
+        let base = std::mem::size_of::<Self>();
+        match self {
+            Self::Sentinel => 0,
+            Self::BoxedI64(_)
+            | Self::BoxedU64(_)
+            | Self::BoxedIsize(_)
+            | Self::BoxedUsize(_)
+            | Self::BoxedI128(_)
+            | Self::BoxedU128(_)
+            | Self::BoxedF64(_)
+            | Self::Optional { .. }
+            | Self::ErrorResult { .. }
+            | Self::Closure { .. } => base,
+            Self::BigInt { limbs, .. } => base.saturating_add(limbs.len().saturating_mul(4)),
+            Self::DecimalFloat(_) => base.saturating_add(32),
+            Self::Str { len, .. } => base.saturating_add(*len as usize),
+            Self::List { elems, .. } | Self::Tuple { elems } => {
+                base.saturating_add(elems.len().saturating_mul(std::mem::size_of::<ComptimeVal>()))
+            }
+            Self::Struct { fields, .. } | Self::Enum { fields, .. } => {
+                base.saturating_add(fields.len().saturating_mul(std::mem::size_of::<ComptimeVal>()))
+            }
+            Self::AnonRecord { fields, .. } => base.saturating_add(
+                fields
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ComptimeVal>() + 4),
+            ),
+            Self::Object { fields, .. } => base.saturating_add(
+                fields
+                    .len()
+                    .saturating_mul(std::mem::size_of::<ComptimeVal>() + 8),
+            ),
+            Self::BitVec { words, .. } => base.saturating_add(words.len().saturating_mul(4)),
+        }
+    }
+
+    /// Visit every child [`ComptimeVal`] directly referenced by this arena object.
+    #[inline]
+    pub fn visit_children(&self, mut f: impl FnMut(ComptimeVal)) {
+        match self {
+            Self::List { elems, .. } | Self::Tuple { elems } => {
+                for &v in elems {
+                    f(v);
+                }
+            }
+            Self::Struct { fields, .. }
+            | Self::AnonRecord { fields, .. }
+            | Self::Enum { fields, .. }
+            | Self::Object { fields, .. } => {
+                for &v in fields {
+                    f(v);
+                }
+            }
+            Self::Optional { inner: Some(v), .. } => f(*v),
+            Self::ErrorResult { payload, .. } => f(*payload),
+            _ => {}
+        }
+    }
+}
+
+/// Minimum live-byte watermark before proactive mark-and-sweep runs (capped to `max_bytes / 2`).
+const MIN_GC_THRESHOLD_BYTES: usize = 256 * 1024;
+
+#[inline]
+fn initial_gc_threshold(max_bytes: usize) -> usize {
+    let half = max_bytes / 2;
+    if half == 0 {
+        max_bytes
+    } else {
+        MIN_GC_THRESHOLD_BYTES.min(half)
+    }
 }
 
 /// Private per-evaluation reclaimable memory arena (`0` locks, `0` `SemanticPool` writes in loops).
@@ -127,6 +202,8 @@ pub struct ComptimeArena {
     objs: Vec<ArenaObj>,
     /// 1-based Copy-On-Write sharing flags (`true` once an aggregate handle is read by value).
     shared: Vec<bool>,
+    /// Recycled 1-based object indices freed by mark-and-sweep GC (keeps live handles stable).
+    free_list: Vec<u32>,
     /// Contiguous UTF-8 byte slab for temporary strings (`ArenaObj::Str`).
     byte_slab: Vec<u8>,
     /// Recycled `Vec<u32>` limb buffers for zero-malloc `BigInt` loops.
@@ -135,6 +212,8 @@ pub struct ComptimeArena {
     live_bytes: usize,
     /// Hard upper bound (`VmBudget::max_arena_bytes`, default `64 MiB`).
     max_bytes: usize,
+    /// Next live-byte watermark at which proactive GC triggers.
+    gc_threshold: usize,
     /// Maximum buffer capacity retained across [`Self::reset`] (`4 MiB`).
     retain_cap_bytes: usize,
 }
@@ -150,10 +229,12 @@ impl ComptimeArena {
         Self {
             objs: vec![ArenaObj::Sentinel],
             shared: vec![false],
+            free_list: Vec::new(),
             byte_slab: Vec::new(),
             limb_pool: Vec::new(),
             live_bytes: 0,
             max_bytes,
+            gc_threshold: initial_gc_threshold(max_bytes),
             retain_cap_bytes: DEFAULT_RETAIN_CAP_BYTES,
         }
     }
@@ -166,6 +247,105 @@ impl ComptimeArena {
     #[inline]
     pub fn set_max_bytes(&mut self, max_bytes: usize) {
         self.max_bytes = max_bytes;
+        self.gc_threshold = self.gc_threshold.min(initial_gc_threshold(max_bytes).max(max_bytes / 2));
+    }
+
+    #[inline]
+    pub fn should_gc(&self) -> bool {
+        self.live_bytes >= self.gc_threshold && self.live_bytes > 0
+    }
+
+    /// Reclaim unreachable objects and dead string slab bytes while keeping every live
+    /// `ArenaHandle` index stable (ZERO handle relocation, strict value semantics preserved).
+    /// Returns the number of accounted bytes reclaimed.
+    pub fn collect_garbage(&mut self, roots: &[ComptimeVal]) -> usize {
+        let n = self.objs.len();
+        if n <= 1 {
+            return 0;
+        }
+        let before = self.live_bytes;
+        let mut marked = vec![false; n];
+        let mut worklist: Vec<u32> = Vec::new();
+        for &v in roots {
+            if let Some((_, idx)) = v.as_arena_handle() {
+                let i = idx as usize;
+                if i > 0 && i < n && !marked[i] {
+                    marked[i] = true;
+                    worklist.push(idx);
+                }
+            }
+        }
+        while let Some(idx) = worklist.pop() {
+            if let Some(obj) = self.objs.get(idx as usize) {
+                obj.visit_children(|child| {
+                    if let Some((_, cidx)) = child.as_arena_handle() {
+                        let ci = cidx as usize;
+                        if ci > 0 && ci < n && !marked[ci] {
+                            marked[ci] = true;
+                            worklist.push(cidx);
+                        }
+                    }
+                });
+            }
+        }
+
+        let mut new_live_bytes: usize = 0;
+        let mut live_str_bytes: usize = 0;
+        let mut last_live: usize = 0;
+        for i in 1..n {
+            if marked[i] {
+                let obj = &self.objs[i];
+                if !matches!(obj, ArenaObj::Sentinel) {
+                    new_live_bytes = new_live_bytes.saturating_add(obj.accounted_bytes());
+                    if let ArenaObj::Str { len, .. } = obj {
+                        live_str_bytes = live_str_bytes.saturating_add(*len as usize);
+                    }
+                    last_live = i;
+                }
+            } else if !matches!(self.objs[i], ArenaObj::Sentinel) {
+                let old = std::mem::replace(&mut self.objs[i], ArenaObj::Sentinel);
+                self.shared[i] = false;
+                if let ArenaObj::BigInt { mut limbs, .. } = old {
+                    if self.limb_pool.len() < MAX_LIMB_POOL_ENTRIES && limbs.capacity() <= 1024 {
+                        limbs.clear();
+                        self.limb_pool.push(limbs);
+                    }
+                }
+            }
+        }
+
+        // Trim trailing dead slots and rebuild the free-list over remaining internal holes.
+        let new_len = last_live + 1;
+        self.objs.truncate(new_len);
+        self.shared.truncate(new_len);
+        self.free_list.clear();
+        for i in 1..new_len {
+            if matches!(self.objs[i], ArenaObj::Sentinel) {
+                self.free_list.push(i as u32);
+            }
+        }
+
+        // Compact `byte_slab` in place whenever dead string bytes exist (handles stay identical).
+        if live_str_bytes < self.byte_slab.len() {
+            let mut compacted = Vec::with_capacity(live_str_bytes);
+            for i in 1..new_len {
+                if let ArenaObj::Str { start, len } = &mut self.objs[i] {
+                    let s = *start as usize;
+                    let e = s + (*len as usize);
+                    let new_start = compacted.len() as u32;
+                    compacted.extend_from_slice(&self.byte_slab[s..e]);
+                    *start = new_start;
+                }
+            }
+            self.byte_slab = compacted;
+        }
+
+        self.live_bytes = new_live_bytes;
+        let grown = new_live_bytes
+            .saturating_mul(2)
+            .max(initial_gc_threshold(self.max_bytes));
+        self.gc_threshold = grown.min(self.max_bytes);
+        before.saturating_sub(new_live_bytes)
     }
 
     #[inline]
@@ -211,8 +391,10 @@ impl ComptimeArena {
             }
         }
         self.shared.truncate(1);
+        self.free_list.clear();
         self.byte_slab.clear();
         self.live_bytes = 0;
+        self.gc_threshold = initial_gc_threshold(self.max_bytes);
 
         let objs_bytes = self
             .objs
@@ -233,6 +415,24 @@ impl ComptimeArena {
     }
 
     #[inline]
+    fn alloc_slot(&mut self, obj: ArenaObj, cost: usize) -> VmResult<u32> {
+        if let Some(idx) = self.free_list.pop() {
+            let i = idx as usize;
+            self.objs[i] = obj;
+            self.shared[i] = false;
+            return Ok(idx);
+        }
+        let idx = u32::try_from(self.objs.len()).map_err(|_| VmError::ArenaBudgetExhausted {
+            requested: cost,
+            live: self.live_bytes,
+            limit: self.max_bytes,
+        })?;
+        self.objs.push(obj);
+        self.shared.push(false);
+        Ok(idx)
+    }
+
+    #[inline]
     fn push_obj(
         &mut self,
         kind: ArenaObjKind,
@@ -241,13 +441,7 @@ impl ComptimeArena {
     ) -> VmResult<ComptimeVal> {
         let cost = std::mem::size_of::<ArenaObj>().saturating_add(extra_bytes);
         self.charge_bytes(cost)?;
-        let idx = u32::try_from(self.objs.len()).map_err(|_| VmError::ArenaBudgetExhausted {
-            requested: cost,
-            live: self.live_bytes,
-            limit: self.max_bytes,
-        })?;
-        self.objs.push(obj);
-        self.shared.push(false);
+        let idx = self.alloc_slot(obj, cost)?;
         Ok(ComptimeVal::arena_handle(kind, idx))
     }
 
@@ -452,16 +646,13 @@ impl ComptimeArena {
             return Err(err);
         }
         limbs.extend_from_slice(src_limbs);
-        let idx = u32::try_from(self.objs.len()).map_err(|_| VmError::ArenaBudgetExhausted {
-            requested: cost,
-            live: self.live_bytes,
-            limit: self.max_bytes,
-        })?;
-        self.objs.push(ArenaObj::BigInt {
-            negative: int.is_negative(),
-            limbs,
-        });
-        self.shared.push(false);
+        let idx = self.alloc_slot(
+            ArenaObj::BigInt {
+                negative: int.is_negative(),
+                limbs,
+            },
+            cost,
+        )?;
         Ok(ComptimeVal::arena_handle(ArenaObjKind::BigInt, idx))
     }
 
@@ -524,16 +715,13 @@ impl ComptimeArena {
             limit: self.max_bytes,
         })?;
         self.byte_slab.extend_from_slice(s.as_bytes());
-        let idx = u32::try_from(self.objs.len()).map_err(|_| VmError::ArenaBudgetExhausted {
-            requested: cost,
-            live: self.live_bytes,
-            limit: self.max_bytes,
-        })?;
-        self.objs.push(ArenaObj::Str {
-            start,
-            len: len_u32,
-        });
-        self.shared.push(false);
+        let idx = self.alloc_slot(
+            ArenaObj::Str {
+                start,
+                len: len_u32,
+            },
+            cost,
+        )?;
         Ok(ComptimeVal::arena_handle(ArenaObjKind::Str, idx))
     }
 
@@ -555,16 +743,13 @@ impl ComptimeArena {
         self.byte_slab.reserve(len);
         self.byte_slab.extend_from_slice(a.as_bytes());
         self.byte_slab.extend_from_slice(b.as_bytes());
-        let idx = u32::try_from(self.objs.len()).map_err(|_| VmError::ArenaBudgetExhausted {
-            requested: cost,
-            live: self.live_bytes,
-            limit: self.max_bytes,
-        })?;
-        self.objs.push(ArenaObj::Str {
-            start,
-            len: len_u32,
-        });
-        self.shared.push(false);
+        let idx = self.alloc_slot(
+            ArenaObj::Str {
+                start,
+                len: len_u32,
+            },
+            cost,
+        )?;
         Ok(ComptimeVal::arena_handle(ArenaObjKind::Str, idx))
     }
 

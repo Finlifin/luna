@@ -78,7 +78,29 @@ fn run(
     comptime_host_observe,
     comptime_side_effect,
 ] !ComptimeErr ComptimeVal where A :- Allocator, quote a: lift *A {
-    -- Open inline loops carry a checked element scope. Executable open
+    if vm is machine? do {
+        machine.tier0_active.* += 1u32;
+    }
+    let res = run_walk(vm, body, bc, args, expression, scoped_types, instance, source_slot)#;
+    if vm is machine? do {
+        machine.tier0_active.* -= 1u32;
+    }
+    res
+}
+
+fn run_walk(
+    vm: ?*Vm,
+    body: *BodyIr<.A = A, .allocator = a>,
+    bc: *ComptimeBc,
+    args: Slice<ComptimeVal>,
+    expression: ?ExprId,
+    scoped_types: Slice<luna_body_ir.ExprId>,
+    instance: ?TermId,
+    source_slot: u32,
+) -> #[
+    comptime_host_observe,
+    comptime_side_effect,
+] !ComptimeErr ComptimeVal where A :- Allocator, quote a: lift *A {
     -- comptime tuple-iteration loops run directly; other inline controls
     -- require the host to re-elaborate with concrete type arguments.
     return error ComptimeErr.UnsupportedOp while expression.is_none()
@@ -272,6 +294,30 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
         }
     }
 
+    fn collect_tier0_gc(*self) -> usize {
+        let machine? = self.vm.* else { return 0usize; }
+        return 0usize while machine.tier0_active.* != 1u32 or machine.tier1_active.* != 0u32;
+        let before = machine.arena.live_bytes.*;
+        var extra = Vec<ComptimeVal>.new();
+        if self.frame.closure.* is c? do {
+            extra.push(c);
+        }
+        if self.result.* is r? do {
+            extra.push(r);
+        }
+        let remap = machine.collect_garbage_remap(extra.as_slice());
+        let rslice = remap.as_slice();
+        if not rslice.is_empty() {
+            if self.frame.closure.* is c? do {
+                self.frame.closure.* = arena.remap_val(c, rslice);
+            }
+            if self.result.* is r? do {
+                self.result.* = arena.remap_val(r, rslice);
+            }
+        }
+        before.saturating_sub(machine.arena.live_bytes.*)
+    }
+
     fn issue(
         *self,
         inst: Inst,
@@ -307,7 +353,14 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
 
             return machine.put(self.frame.*, inst.dst, ret);
         }
-        machine.apply(self.frame.*, inst, tail)#
+        machine.apply(self.frame.*, inst, tail)#! {
+            ComptimeErr.ArenaBudgetExhausted => {
+                let reclaimed = self.collect_tier0_gc();
+                return error ComptimeErr.ArenaBudgetExhausted while reclaimed == 0usize;
+                machine.apply(self.frame.*, inst, tail)#!;
+            },
+            err => return error err,
+        }
     }
 
     -- A scalar query can observe type identities, never their runtime

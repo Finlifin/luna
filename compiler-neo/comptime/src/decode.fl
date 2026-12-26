@@ -633,6 +633,145 @@ test caller_assumption_witness_resolves_comptime_method_in_both_tiers {
     std.panic.assert_eq(pool.data_of(bc_out.unwrap()), 42u32);
 }
 
+test positional_type_param_caller_assumption_resolves_in_both_tiers {
+    -- Mirrors `issues/gc-matroid-comptime`: `evaluate(T: Type, x: X) where X, requires T :- Choice<X>`.
+    -- Clause param `X` is `Bound(0, 0)`, positional `T: Type` is `Bound(0, 1)` -> slot 0.
+    let method = execution_tests.projected_method();
+    var pool = luna_pool.SemanticPool.new();
+    let bound_x = pool.alloc_term(RawTermTag.bound, 0u32);
+    let bound_t = pool.alloc_term(RawTermTag.bound, 1u32);
+    let t_ty = execution_tests.ty(TermId.ty_type);
+    let x_ty = execution_tests.ty(bound_x);
+    let u_ty = execution_tests.ty(TermId.ty_unit);
+    let iface = luna_base.DeclId.new(4u32).unwrap();
+    let positive_decl = luna_base.DeclId.new(99u32).unwrap();
+    let positive_ty = pool.alloc_term(RawTermTag.nominal_nullary, positive_decl.raw_u32());
+
+    var b = execution_tests.builder();
+    let slot =
+        b
+            .push_witness(
+                luna_body_ir.BodyWitnessRecord {
+                    kind: .caller_assumption(0u32),
+                    phase: .comptime_phase,
+                    trait_decl: iface,
+                    subject: execution_tests.ty(bound_t),
+                    impl_subst: luna_base.ExtraSlice.EMPTY,
+                    env_deliveries: luna_base.ExtraSlice.EMPTY,
+                },
+            )
+            .unwrap();
+    let _p_t =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: t_ty,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let p_x =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: x_ty,
+                    is_mutable: true,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+
+    let read_x = b.local_read(p_x).unwrap();
+    let words = [luna_body_ir.BodyOperand.decl(iface), .word(1u32), .word(0u32), .ty(execution_tests.ty(bound_t)), .ty(x_ty)];
+    let fun =
+        b
+            .packet_expr(
+                RawOp.trait_method,
+                .decl(method.owner),
+                words.as_slice(),
+                execution_tests.ty(TermId.ty_any),
+            )
+            .unwrap();
+    let args =
+        [
+            luna_body_ir.BodyOperand.absent,
+            .word(1u32),
+            .word(0u32),
+            .env(luna_pool.RuntimeEnvId.empty),
+            .expr(fun),
+            .word(1u32),
+            .expr(read_x),
+        ];
+    let call = b.packet_expr(RawOp.call_trait_witness, .witness(slot), args.as_slice(), u_ty).unwrap();
+    let stmts = [call];
+    let root = b.block(stmts.as_slice(), read_x, x_ty).unwrap();
+    let body = b.finish(root).unwrap();
+
+    let inst_words = [body.owner.raw_u32(), 1u32, TermId.ty_u32.raw_u32()];
+    let instance = pool.intern(RawTermTag.val_fn, 0u32, inst_words.as_slice());
+    let target_term = pool.alloc_term(RawTermTag.val_fn_nullary, method.owner.raw_u32());
+    let arg_x = pool.alloc_term(RawTermTag.val_int, 41u32);
+    let call_args = [val.ComptimeVal.from_term_id(positive_ty), val.ComptimeVal.from_term_id(arg_x)];
+    let compiled = engine.compile_body_to_bc(body.ref).unwrap();
+
+    for tier in 0usize..2usize {
+        var saw_positive = false;
+        var saw_u32_iface_arg = false;
+        var vm = kernel.Vm.new(pool.ref, engine.VmBudget.default_budget());
+        let out = if tier == 0usize {
+            var scratch = engine.ComptimeBc {
+                owner: body.owner,
+                frame_slots: 0u32,
+                code: Vec<engine.BcInst>.new(),
+                consts: Vec<TermId>.new(),
+                cold_spans: Vec<luna_base.ItemRelSpan>.new(),
+            }
+            tier0.run(vm.ref, body.ref, scratch.ref, call_args.as_slice(), .instance = instance)# {
+                engine.comptime_host_observe(req, k) => {
+                    let reply = req match {
+                        .associated_value(closed) => {
+                            saw_positive = pool.extra_word(closed, 2usize) == positive_ty.raw_u32();
+                            saw_u32_iface_arg = pool.extra_word(closed, 4usize) == TermId.ty_u32.raw_u32();
+                            engine.HostObserveReply.ready(val.ComptimeVal.from_term_id(target_term))
+                        },
+                        .ensure_body(_) => engine.HostObserveReply.bytecode(engine.compile_body_to_bc(method.ref).unwrap()),
+                        _ => std.panic.panic("unexpected host observe"),
+                    }
+                    resume reply;
+                },
+                engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+            }
+        } else {
+            tier1.run(vm.ref, compiled.ref, call_args.as_slice(), .instance = instance)# {
+                engine.comptime_host_observe(req, k) => {
+                    let reply = req match {
+                        .associated_value(closed) => {
+                            saw_positive = pool.extra_word(closed, 2usize) == positive_ty.raw_u32();
+                            saw_u32_iface_arg = pool.extra_word(closed, 4usize) == TermId.ty_u32.raw_u32();
+                            engine.HostObserveReply.ready(val.ComptimeVal.from_term_id(target_term))
+                        },
+                        .ensure_body(_) => engine.HostObserveReply.bytecode(engine.compile_body_to_bc(method.ref).unwrap()),
+                        _ => std.panic.panic("unexpected host observe"),
+                    }
+                    resume reply;
+                },
+                engine.comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+            }
+        }
+        let frozen = vm.finish(out, TermId.ty_u32, null).unwrap();
+        std.panic.assert(saw_positive);
+        std.panic.assert(saw_u32_iface_arg);
+        std.panic.assert_eq(pool.data_of(frozen), 42u32);
+    }
+}
+
 test by_ref_receiver_evaluates_ordinary_args_before_locking_slot {
     -- Models `es.slice(1, es.len())`: `outer(x: by_ref, n: u32)` where `n` is
     -- computed by `inner(x: by_ref)` on the same immutable local `x`, plus a
