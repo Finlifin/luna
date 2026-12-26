@@ -57,6 +57,7 @@ pub struct Toolchain {
 pub(crate) struct TargetTripleInfo<'a> {
     pub arch: &'a str,
     pub is_linux: bool,
+    pub is_darwin: bool,
     pub is_windows: bool,
     pub is_wasm: bool,
     pub is_wasi: bool,
@@ -71,6 +72,9 @@ impl<'a> TargetTripleInfo<'a> {
         let is_linux = rest
             .iter()
             .any(|part| *part == "linux" || part.starts_with("linux"));
+        let is_darwin = rest
+            .iter()
+            .any(|part| crate::build_context::is_valid_darwin_os_component(part) == Some(true));
         let is_windows = rest.iter().any(|part| {
             matches!(*part, "windows" | "mingw32" | "msvc" | "cygwin")
                 || part.starts_with("windows")
@@ -102,6 +106,7 @@ impl<'a> TargetTripleInfo<'a> {
         Self {
             arch,
             is_linux,
+            is_darwin,
             is_windows,
             is_wasm,
             is_wasi,
@@ -1081,7 +1086,7 @@ impl Toolchain {
             "wasi".to_owned()
         } else if triple_info.is_wasm {
             "unknown".to_owned()
-        } else if layout_info.triple.contains("darwin") || layout_info.triple.contains("macos") {
+        } else if triple_info.is_darwin {
             "macos".to_owned()
         } else {
             std::env::consts::OS.to_owned()
@@ -1892,7 +1897,7 @@ fn validate_binary_format(
             let valid = if expect_object {
                 filetype == 1 // MH_OBJECT
             } else {
-                filetype == 2 // MH_EXECUTE
+                filetype == 2 || filetype == 6 // MH_EXECUTE or MH_DYLIB
             };
             if !valid {
                 return Err(format!(
@@ -2989,5 +2994,47 @@ attributes #0 = { nounwind }
             split_batched_cgu_modules(&with_asm).is_none(),
             "modules with global inline asm must fall back to single-CGU build"
         );
+    }
+
+    #[test]
+    fn darwin_triple_info_and_macho_dylib_validation_parity() {
+        for triple in [
+            "aarch64-apple-darwin",
+            "aarch64-apple-darwin23",
+            "arm64-apple-macos14.0",
+            "x86_64-apple-darwin",
+            "x86_64-apple-darwin22.6.0",
+            "x86_64-apple-macosx13.5",
+        ] {
+            let info = TargetTripleInfo::parse(triple);
+            assert!(info.is_darwin, "expected is_darwin for {triple}");
+            assert!(info.is_64bit_arch, "expected 64-bit arch for {triple}");
+            assert!(!info.is_linux && !info.is_windows);
+        }
+        assert!(
+            !TargetTripleInfo::parse("aarch64-apple-darwinabc").is_darwin,
+            "malformed Darwin suffix must not parse as Darwin"
+        );
+
+        // Minimal 64-bit little-endian Mach-O header (32 bytes): MH_MAGIC_64 = 0xFEEDFACF
+        let mut macho_hdr = [0u8; 32];
+        macho_hdr[0..4].copy_from_slice(&0xCFFA_EDFEu32.to_be_bytes());
+        // MH_OBJECT (1) accepted as object, rejected as executable.
+        macho_hdr[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(
+            validate_artifact_bytes(&macho_hdr, "macho obj", ArtifactKind::NativeObject).is_ok()
+        );
+        assert!(
+            validate_artifact_bytes(&macho_hdr, "macho obj", ArtifactKind::Executable).is_err()
+        );
+        // MH_EXECUTE (2) and MH_DYLIB (6) both accepted as linked outputs.
+        for ft in [2u32, 6u32] {
+            macho_hdr[12..16].copy_from_slice(&ft.to_le_bytes());
+            assert!(
+                validate_artifact_bytes(&macho_hdr, "macho linked", ArtifactKind::Executable)
+                    .is_ok(),
+                "expected Mach-O filetype {ft} to validate"
+            );
+        }
     }
 }

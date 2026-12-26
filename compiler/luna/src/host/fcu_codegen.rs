@@ -396,16 +396,43 @@ fn resolve_target_and_cpu(
 }
 
 fn validate_cached_cgu_file(path: &Path, kind: CguArtifactKind) -> Option<usize> {
-    let bytes = std::fs::read(path).ok()?;
-    let art_kind = match kind {
-        CguArtifactKind::Flobj => ArtifactKind::NativeObject,
-        CguArtifactKind::Flbc => ArtifactKind::LlvmBitcode,
-    };
-    validate_artifact_bytes(&bytes, "cached CGU", art_kind).ok()?;
-    if kind == CguArtifactKind::Flbc && !bitcode_has_thinlto_summary_and_hash(&bytes) {
-        return None;
+    match kind {
+        CguArtifactKind::Flobj => {
+            use std::io::Read;
+            let mut file = std::fs::File::open(path).ok()?;
+            let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+            if file_len == 0 {
+                return None;
+            }
+            // Native object header checks (ELF <= 64B, Mach-O <= 32B, Wasm 8B, ar 8B, COFF 20B)
+            // only inspect the leading 64 bytes; avoid reading multi-MB cached `.flobj` files.
+            let mut header = [0u8; 64];
+            let mut read_len = 0usize;
+            while read_len < header.len() {
+                match file.read(&mut header[read_len..]) {
+                    Ok(0) => break,
+                    Ok(n) => read_len += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return None,
+                }
+            }
+            validate_artifact_bytes(
+                &header[..read_len],
+                "cached CGU",
+                ArtifactKind::NativeObject,
+            )
+            .ok()?;
+            Some(file_len)
+        }
+        CguArtifactKind::Flbc => {
+            let bytes = std::fs::read(path).ok()?;
+            validate_artifact_bytes(&bytes, "cached CGU", ArtifactKind::LlvmBitcode).ok()?;
+            if !bitcode_has_thinlto_summary_and_hash(&bytes) {
+                return None;
+            }
+            Some(bytes.len())
+        }
     }
-    Some(bytes.len())
 }
 
 fn has_executable_on_path(program: &str) -> bool {
@@ -452,11 +479,25 @@ pub fn compile_cgus_parallel(
     let mut misses: Vec<usize> = Vec::new();
     let mut cache_hits = 0usize;
 
-    // 1. Zero-LLVM disk cache lookup pass.
-    for (idx, cgu) in cgu_plan.cgus.iter().enumerate() {
-        if let Some(cached_path) = disk_cache.lookup(cgu.cache_key, cgu.artifact_kind)
-            && let Some(byte_len) = validate_cached_cgu_file(&cached_path, cgu.artifact_kind)
-        {
+    // 1. Zero-LLVM disk cache lookup pass (parallelized for multi-CGU batches so warm
+    // `.flbc` ThinLTO validation and large `.flobj` sets don't serialize on disk I/O).
+    let lookup_jobs = if total > 4 { config.jobs.max(1) } else { 1 };
+    let lookup_hits = crate::package_cache::parallel_map_ordered(
+        &cgu_plan.cgus,
+        lookup_jobs,
+        |cgu| -> Result<Option<(PathBuf, usize)>, ()> {
+            if let Some(cached_path) = disk_cache.lookup(cgu.cache_key, cgu.artifact_kind)
+                && let Some(byte_len) = validate_cached_cgu_file(&cached_path, cgu.artifact_kind)
+            {
+                Ok(Some((cached_path, byte_len)))
+            } else {
+                Ok(None)
+            }
+        },
+    )
+    .expect("CGU disk cache lookup never fails");
+    for (idx, (cgu, hit)) in cgu_plan.cgus.iter().zip(lookup_hits).enumerate() {
+        if let Some((cached_path, byte_len)) = hit {
             results[idx] = Some(CompiledCguArtifact {
                 cgu_id: cgu.id,
                 name: cgu.name.clone(),
@@ -1041,7 +1082,12 @@ pub fn link_cgu_artifacts(
         if !is_darwin {
             args.push("-Wl,-z,now".into());
         }
-        let cross_link_dir = cache_dir.join("cross_link");
+        static CROSS_LINK_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let cross_link_dir = cache_dir.join("cross_link").join(format!(
+            "pid-{}-{}",
+            std::process::id(),
+            CROSS_LINK_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = std::fs::create_dir_all(&cross_link_dir);
         let mut staged_objs: Vec<PathBuf> = Vec::with_capacity(artifacts.len());
         for (idx, art) in artifacts.iter().enumerate() {
@@ -1054,6 +1100,7 @@ pub fn link_cgu_artifacts(
                 let _ = std::fs::remove_file(&staged);
                 if std::fs::hard_link(art, &staged).is_err() {
                     std::fs::copy(art, &staged).map_err(|e| {
+                        let _ = std::fs::remove_dir_all(&cross_link_dir);
                         format!(
                             "cannot stage cross object {} -> {}: {e}",
                             art.display(),
@@ -1073,13 +1120,13 @@ pub fn link_cgu_artifacts(
         }
         args.push("-o".into());
         args.push(output_path.as_os_str().to_owned());
-        let output = Command::new(&prog)
-            .args(&args)
-            .output()
-            .map_err(|e| format!("failed to invoke cross linker `{}`: {e}", prog.display()))?;
+        let output = Command::new(&prog).args(&args).output();
         for staged in staged_objs {
             let _ = std::fs::remove_file(staged);
         }
+        let _ = std::fs::remove_dir(&cross_link_dir);
+        let output = output
+            .map_err(|e| format!("failed to invoke cross linker `{}`: {e}", prog.display()))?;
         if !output.status.success() {
             return Err(format!(
                 "cross linker `{}` failed ({}):\nstdout: {}\nstderr: {}",
@@ -1366,10 +1413,7 @@ fn is_cross_unix_target(triple: Option<&str>) -> Option<(&str, bool)> {
     if info.is_wasm || info.is_windows {
         return None;
     }
-    let is_darwin = triple
-        .split('-')
-        .any(|p| p.starts_with("darwin") || p.starts_with("macos"));
-    if is_darwin {
+    if info.is_darwin {
         if cfg!(target_os = "macos") {
             return None;
         }
@@ -1457,6 +1501,29 @@ mod thinlto_cache_tests {
             Some(thin_bc.len()),
             "ThinLTO .flbc with GLOBALVAL_SUMMARY_BLOCK + HASH must validate as cache hit"
         );
+
+        // Verify header-only `.flobj` validation preserves exact file length on multi-KB ELF objects
+        // and rejects truncated or invalid objects.
+        let mut fake_elf = vec![0u8; 4096];
+        fake_elf[0..4].copy_from_slice(b"\x7fELF");
+        fake_elf[4] = 2; // ELFCLASS64
+        fake_elf[5] = 1; // ELFDATA2LSB
+        fake_elf[6] = 1; // EV_CURRENT
+        fake_elf[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        let obj_path = dir.join("unit.flobj");
+        let bad_obj_path = dir.join("bad.flobj");
+        std::fs::write(&obj_path, &fake_elf).expect("write obj");
+        std::fs::write(&bad_obj_path, b"not-an-object").expect("write bad obj");
+        assert_eq!(
+            validate_cached_cgu_file(&obj_path, CguArtifactKind::Flobj),
+            Some(fake_elf.len()),
+            "header-only .flobj validation must return full file length"
+        );
+        assert!(
+            validate_cached_cgu_file(&bad_obj_path, CguArtifactKind::Flobj).is_none(),
+            "corrupt .flobj must be rejected as a cache miss"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

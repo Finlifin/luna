@@ -94,9 +94,11 @@ impl ContinuationTargetSpec {
                 guard_bytes: 4_096,
             });
         }
-        let is_darwin = target_triple.contains("darwin")
-            || target_triple.contains("macos")
-            || target_triple.contains("ios");
+        let is_darwin = info.is_darwin
+            || target_triple
+                .split('-')
+                .skip(1)
+                .any(|part| part.to_ascii_lowercase().starts_with("ios"));
         let is_darwin_or_bsd = is_darwin
             || target_triple.contains("freebsd")
             || target_triple.contains("netbsd")
@@ -4472,6 +4474,24 @@ mod tests {
                 .context_switch_asm()
                 .contains(".globl _flurry_ctx_switch")
         );
+
+        for ver_arm64 in ["aarch64-apple-darwin23", "arm64-apple-macos14.0"] {
+            let spec = ContinuationTargetSpec::from_triple(ver_arm64).unwrap();
+            assert_eq!(spec.arch, ContinuationTargetArch::AArch64);
+            assert_eq!(spec.mmap_anon_flags, 4098);
+            assert_eq!(spec.guard_bytes, 16_384);
+        }
+
+        for ver_x64 in [
+            "x86_64-apple-darwin",
+            "x86_64-apple-darwin22.6.0",
+            "x86_64-apple-macosx13.5",
+        ] {
+            let spec = ContinuationTargetSpec::from_triple(ver_x64).unwrap();
+            assert_eq!(spec.arch, ContinuationTargetArch::X86_64);
+            assert_eq!(spec.mmap_anon_flags, 4098);
+            assert_eq!(spec.guard_bytes, 4096);
+        }
     }
 
     #[test]

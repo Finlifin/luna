@@ -52,14 +52,100 @@ pub struct TargetOptions {
     pub package_features: BTreeMap<String, BTreeMap<String, bool>>,
 }
 
+/// Validate whether a hyphen-separated triple OS component is a Darwin/macOS OS token
+/// (`darwin`, `macos`, `macosx`, optionally followed by a dotted numeric version like `23`,
+/// `14.0`, `22.6.0`, or `13.5`).
+///
+/// Returns:
+/// - `None` if `part` does not start with a Darwin/macOS prefix;
+/// - `Some(true)` if it is a valid (unversioned or validly versioned) Darwin/macOS token;
+/// - `Some(false)` if it starts with a Darwin/macOS prefix followed by an invalid suffix
+///   such as `darwinabc` or `macos14..0`.
+pub(crate) fn is_valid_darwin_os_component(part: &str) -> Option<bool> {
+    let lower = part.to_ascii_lowercase();
+    let suffix = if let Some(rest) = lower.strip_prefix("macosx") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("macos") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("darwin") {
+        rest
+    } else {
+        return None;
+    };
+    if suffix.is_empty() {
+        return Some(true);
+    }
+    if suffix.starts_with('.') || suffix.ends_with('.') || suffix.contains("..") {
+        return Some(false);
+    }
+    let valid = suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && suffix.bytes().any(|b| b.is_ascii_digit());
+    Some(valid)
+}
+
+/// Normalize a user-supplied `--target` triple string, aligning versioned Darwin/macOS triples
+/// with Stage-1 (`aarch64-apple-darwin23`, `arm64-apple-macos14.0`, `x86_64-apple-darwin22.6.0`,
+/// `x86_64-apple-macosx13.5`, `arm64-apple-darwin`) while rejecting malformed Darwin version
+/// suffixes such as `aarch64-apple-darwinabc`.
+pub fn normalize_target_triple(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--target value must not be empty".into());
+    }
+    if !trimmed
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+    {
+        return Err(format!("invalid target triple '{trimmed}'"));
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return Err(format!("invalid target triple '{trimmed}'"));
+    }
+    if parts.len() >= 2 {
+        let mut darwin_idx = None;
+        for (idx, part) in parts.iter().enumerate().skip(1) {
+            match is_valid_darwin_os_component(part) {
+                Some(true) => {
+                    darwin_idx = Some(idx);
+                    break;
+                }
+                Some(false) => {
+                    return Err(format!(
+                        "invalid Darwin target triple '{trimmed}': invalid OS version suffix in '{part}'"
+                    ));
+                }
+                None => {}
+            }
+        }
+        if let Some(os_idx) = darwin_idx {
+            let arch_lower = parts[0].to_ascii_lowercase();
+            let norm_arch = match arch_lower.as_str() {
+                "arm64" => "aarch64",
+                "amd64" => "x86_64",
+                other => other,
+            };
+            let vendor = if os_idx == 1 {
+                "apple".to_owned()
+            } else {
+                parts[1].to_ascii_lowercase()
+            };
+            let mut normalized = format!("{norm_arch}-{vendor}-darwin");
+            for extra in &parts[os_idx + 1..] {
+                normalized.push('-');
+                normalized.push_str(&extra.to_ascii_lowercase());
+            }
+            return Ok(normalized);
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
 impl TargetOptions {
     pub fn set_target_triple(&mut self, triple: String) -> Result<(), String> {
-        let trimmed = triple.trim();
-        if trimmed.is_empty() {
-            return Err("--target value must not be empty".into());
-        }
-        let spec = fcu::FcuTargetSpec::from_triple(trimmed);
-        self.target_triple = Some(trimmed.to_owned());
+        let normalized = normalize_target_triple(&triple)?;
+        let spec = fcu::FcuTargetSpec::from_triple(&normalized);
+        self.target_triple = Some(normalized);
         self.target_arch = Some(spec.arch);
         self.target_os = Some(spec.os);
         self.target_pointer_bits = Some(spec.pointer_bits);
@@ -278,5 +364,48 @@ mod tests {
             opts.set_target(None, "".into(), "linux".into(), "64")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn versioned_darwin_triples_normalize_to_canonical_llvm_triples() {
+        for (input, expected_triple, expected_arch) in [
+            ("aarch64-apple-darwin", "aarch64-apple-darwin", "aarch64"),
+            ("arm64-apple-darwin", "aarch64-apple-darwin", "aarch64"),
+            ("aarch64-apple-darwin23", "aarch64-apple-darwin", "aarch64"),
+            ("arm64-apple-macos14.0", "aarch64-apple-darwin", "aarch64"),
+            ("x86_64-apple-darwin", "x86_64-apple-darwin", "x86_64"),
+            ("x86_64-apple-darwin22.6.0", "x86_64-apple-darwin", "x86_64"),
+            ("x86_64-apple-macosx13.5", "x86_64-apple-darwin", "x86_64"),
+        ] {
+            let mut opts = TargetOptions::default();
+            opts.set_target_triple(input.to_owned())
+                .unwrap_or_else(|e| panic!("expected '{input}' to normalize cleanly: {e}"));
+            assert_eq!(
+                opts.effective_llvm_triple().as_deref(),
+                Some(expected_triple),
+                "triple normalization mismatch for '{input}'"
+            );
+            let spec = opts.effective_fcu_target();
+            assert_eq!(spec.arch, expected_arch, "arch mismatch for '{input}'");
+            assert_eq!(spec.os, "macos", "os mismatch for '{input}'");
+            assert_eq!(spec.pointer_bits, 64, "bits mismatch for '{input}'");
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "aarch64-apple-darwinabc",
+            "arm64-apple-macos14foo",
+            "x86_64-apple-darwin.",
+            "x86_64-apple-macos14..0",
+            "-apple-darwin",
+            "aarch64--darwin",
+        ] {
+            let mut opts = TargetOptions::default();
+            assert!(
+                opts.set_target_triple(invalid.to_owned()).is_err(),
+                "expected invalid target '{invalid}' to be rejected"
+            );
+        }
     }
 }

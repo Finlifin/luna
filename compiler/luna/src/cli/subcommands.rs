@@ -540,6 +540,15 @@ pub fn parse(args: Vec<OsString>) -> Result<Command, String> {
                     forwarded.push(value(&args, &mut index, flag)?);
                 }
             }
+            _ if flag.starts_with("--target=") || flag.starts_with("--target-cpu=") => {
+                let (name, raw_val) = flag.split_once('=').unwrap();
+                if raw_val.is_empty() {
+                    return Err(format!("missing value for {name}"));
+                }
+                flags.insert(name);
+                forwarded.push(OsString::from(name));
+                forwarded.push(OsString::from(raw_val));
+            }
             _ if flag.starts_with('-') => {
                 let count = match flag {
                     "--inline-functions" | "--discard-result" | "--no-cache" | "--no-ansi"
@@ -1334,6 +1343,15 @@ fn parse_run(args: &[OsString]) -> Result<Command, String> {
                 if std::mem::replace(&mut no_sysroot, true) {
                     return Err("--no-sysroot may only be specified once".into());
                 }
+            }
+            _ if flag.starts_with("--target=") || flag.starts_with("--target-cpu=") => {
+                let (name, raw_val) = flag.split_once('=').unwrap();
+                if raw_val.is_empty() {
+                    return Err(format!("missing value for {name}"));
+                }
+                flags.insert(name);
+                forwarded.push(OsString::from(name));
+                forwarded.push(OsString::from(raw_val));
             }
             _ if flag.starts_with('-') => {
                 let count = match flag {

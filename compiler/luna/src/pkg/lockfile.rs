@@ -313,24 +313,24 @@ fn collect_package_fl_files(
             current.display()
         )
     })?;
-    let mut children: Vec<PathBuf> = Vec::new();
+    let mut children: Vec<(std::ffi::OsString, PathBuf, fs::FileType)> = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("directory entry error: {e}"))?;
-        children.push(entry.path());
-    }
-    children.sort();
-
-    for path in children {
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
+        if file_type.is_symlink() {
             continue;
         }
-        if meta.is_dir() {
+        children.push((entry.file_name(), entry.path(), file_type));
+    }
+    children.sort_by(|a, b| a.1.cmp(&b.1));
+
+    for (raw_name, path, file_type) in children {
+        let Some(file_name) = raw_name.to_str() else {
+            continue;
+        };
+        if file_type.is_dir() {
             if file_name == "target" || file_name == ".git" || file_name.starts_with('.') {
                 continue;
             }
@@ -339,7 +339,7 @@ fn collect_package_fl_files(
                 continue;
             }
             collect_package_fl_files(pkg_root, &path, out)?;
-        } else if meta.is_file() {
+        } else if file_type.is_file() {
             if current == pkg_root && (file_name == "package.fl" || file_name == "umbrella.fl") {
                 continue;
             }
@@ -425,16 +425,6 @@ fn generate_for_packages(
 
         for node in &graph.nodes {
             let canon_dir = canonical_or_absolute(&node.manifest.root_dir);
-            let rel_path = relative_posix_path(lock_root, &canon_dir);
-            let checksum = compute_package_checksum(&canon_dir)?;
-            let entry_str = node
-                .manifest
-                .entry
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-
             let mut runtime_deps = BTreeSet::new();
             let mut dev_deps = BTreeSet::new();
 
@@ -468,15 +458,25 @@ fn generate_for_packages(
                 }
             }
 
-            let entry = by_dir.entry(canon_dir).or_insert_with(|| LockedPackage {
-                name: node.manifest.name.clone(),
-                namespace: node.manifest.namespace.clone().unwrap_or_default(),
-                version: node.manifest.version_display(),
-                path: rel_path,
-                entry: entry_str,
-                checksum,
-                dependencies: Vec::new(),
-                dev_dependencies: Vec::new(),
+            let entry = by_dir.entry(canon_dir).or_insert_with_key(|dir| {
+                let rel_path = relative_posix_path(lock_root, dir);
+                let entry_str = node
+                    .manifest
+                    .entry
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                LockedPackage {
+                    name: node.manifest.name.clone(),
+                    namespace: node.manifest.namespace.clone().unwrap_or_default(),
+                    version: node.manifest.version_display(),
+                    path: rel_path,
+                    entry: entry_str,
+                    checksum: String::new(),
+                    dependencies: Vec::new(),
+                    dev_dependencies: Vec::new(),
+                }
             });
             // Merge edges in case a package was first visited transitively (without dev_deps)
             // and later visited as a workspace root member (with dev_deps).
@@ -488,6 +488,21 @@ fn generate_for_packages(
             merged_dev.extend(dev_deps);
             entry.dev_dependencies = merged_dev.into_iter().collect();
         }
+    }
+
+    // Hash each unique package directory exactly once (in parallel for multi-package workspaces),
+    // avoiding O(N^2) redundant re-hashing of shared transitive dependencies.
+    let unique_dirs: Vec<PathBuf> = by_dir.keys().cloned().collect();
+    let jobs = if unique_dirs.len() > 1 {
+        crate::package_cache::IncrementalConfig::default().effective_jobs()
+    } else {
+        1
+    };
+    let checksums = crate::package_cache::parallel_map_ordered(&unique_dirs, jobs, |dir| {
+        compute_package_checksum(dir)
+    })?;
+    for (pkg, checksum) in by_dir.values_mut().zip(checksums) {
+        pkg.checksum = checksum;
     }
 
     let mut packages: Vec<LockedPackage> = by_dir.into_values().collect();

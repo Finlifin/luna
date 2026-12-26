@@ -4,8 +4,8 @@
 
 use crate::cli::{Emit, HostOutput, Options};
 use crate::fcu_driver::{
-    FcuBuildOptions, build_path_fcu, check_path_fcu, dump_ast_or_hir, fcu_default_lto_mode,
-    fcu_opt_level, test_path_fcu,
+    FcuBuildOptions, build_path_fcu, dump_ast_or_hir, fcu_default_lto_mode, fcu_opt_level,
+    test_path_fcu,
 };
 use crate::host::OptimizationLevel;
 use crate::pkg::lockfile;
@@ -164,10 +164,7 @@ test add_works {
                     r#"use std.prelude.*;
 
 pub fn main() -> i32 {{
-    println({}) match {{
-        _! => {{}},
-        error _ => {{}},
-    }};
+    println({});
     0i32
 }}
 
@@ -1759,10 +1756,25 @@ impl WorkspaceRequest {
                     || pkg.root_dir.join("src/main.fl").is_file();
                 if is_batch && !has_bin && !explicit_entry && *output_kind == HostOutput::Executable
                 {
-                    // Library-only member during `luna build --workspace`: type-check it.
+                    // Library-only member during `luna build --workspace`: type-check it
+                    // with the same target and build context as binary workspace members.
                     let (entry, sysroot, cache_dir, jobs) =
                         self.resolve_fcu_inputs(pkg, umbrella, TargetSelection::Default, false)?;
-                    let report = check_path_fcu(&entry, &sysroot, &cache_dir, jobs)?;
+                    let target = self.options.build_targets.effective_fcu_target();
+                    let build_ctx = crate::fcu_driver::FlimgBuildContext::from_cli(
+                        &self.options.build_modes,
+                        &self.options.build_targets,
+                        fcu_opt_level(self.effective_opt_level(pkg)),
+                        &self.options.debug,
+                    );
+                    let report = crate::fcu_driver::check_path_fcu_with_context(
+                        &entry,
+                        &sysroot,
+                        &cache_dir,
+                        jobs,
+                        Some(&target),
+                        &build_ctx,
+                    )?;
                     if report.has_errors() {
                         return Err(format_fcu_errors(&report.diagnostics));
                     }

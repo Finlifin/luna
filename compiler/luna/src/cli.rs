@@ -577,10 +577,20 @@ pub(crate) fn parse_options(args: impl IntoIterator<Item = OsString>) -> Result<
                     build_targets.set_target_triple(value)?;
                     continue;
                 }
+                Some(flag) if flag.starts_with("--target=") => {
+                    let value = flag.trim_start_matches("--target=").to_owned();
+                    build_targets.set_target_triple(value)?;
+                    continue;
+                }
                 Some("--target-cpu") => {
                     let value = option_value(&mut args, "--target-cpu")?
                         .into_string()
                         .map_err(|_| "target CPU must be UTF-8")?;
+                    build_targets.set_target_cpu(value)?;
+                    continue;
+                }
+                Some(flag) if flag.starts_with("--target-cpu=") => {
+                    let value = flag.trim_start_matches("--target-cpu=").to_owned();
                     build_targets.set_target_cpu(value)?;
                     continue;
                 }
@@ -2380,5 +2390,97 @@ mod instantiation_tests {
             panic!("expected analyze text-regions command");
         };
         assert_eq!(fuel, DEFAULT_ACTION_FUEL);
+    }
+
+    #[test]
+    fn target_and_target_cpu_support_equals_syntax_and_versioned_darwin_triples() {
+        let Command::Host { options, .. } = parse(
+            [
+                "build",
+                "input.fl",
+                "-o",
+                "out",
+                "--target=aarch64-apple-darwin23",
+                "--target-cpu=apple-m1",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap() else {
+            panic!("expected build host command");
+        };
+        assert_eq!(
+            options.build_targets.effective_llvm_triple().as_deref(),
+            Some("aarch64-apple-darwin")
+        );
+        assert_eq!(
+            options.build_targets.target_cpu.as_deref(),
+            Some("apple-m1")
+        );
+        let spec = options.build_targets.effective_fcu_target();
+        assert_eq!(spec.arch, "aarch64");
+        assert_eq!(spec.os, "macos");
+        assert_eq!(spec.pointer_bits, 64);
+
+        let Command::Check(options) =
+            parse(["check", "input.fl", "--target=arm64-apple-macos14.0"].map(OsString::from))
+                .unwrap()
+        else {
+            panic!("expected check command");
+        };
+        assert_eq!(
+            options.build_targets.effective_llvm_triple().as_deref(),
+            Some("aarch64-apple-darwin")
+        );
+
+        let Command::Host { options, .. } = parse(
+            [
+                "build",
+                "input.fl",
+                "-o",
+                "out",
+                "--target",
+                "x86_64-apple-darwin",
+            ]
+            .map(OsString::from),
+        )
+        .unwrap() else {
+            panic!("expected build host command for x86_64-apple-darwin");
+        };
+        assert_eq!(
+            options.build_targets.effective_llvm_triple().as_deref(),
+            Some("x86_64-apple-darwin")
+        );
+
+        let Command::Run(run_req) =
+            parse(["run", "input.fl", "--target=x86_64-apple-macosx13.5"].map(OsString::from))
+                .unwrap()
+        else {
+            panic!("expected run command");
+        };
+        assert_eq!(
+            run_req
+                .options
+                .build_targets
+                .effective_llvm_triple()
+                .as_deref(),
+            Some("x86_64-apple-darwin")
+        );
+
+        for invalid in [
+            vec![
+                "build",
+                "input.fl",
+                "-o",
+                "out",
+                "--target=aarch64-apple-darwinabc",
+            ],
+            vec!["build", "input.fl", "-o", "out", "--target="],
+            vec!["build", "input.fl", "-o", "out", "--target-cpu="],
+        ] {
+            assert!(
+                parse(invalid.iter().map(OsString::from)).is_err(),
+                "expected invalid CLI args {invalid:?} to fail"
+            );
+        }
     }
 }

@@ -20,7 +20,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::time::Instant;
 
 use body_ir::{LocalIdx, SourceRange};
@@ -235,7 +234,10 @@ impl Default for FcuBuildOptions {
 impl FcuBuildOptions {
     pub fn effective_target_triple(&self) -> Option<String> {
         if let Some(ref triple) = self.target_triple {
-            return Some(triple.clone());
+            return Some(
+                crate::build_context::normalize_target_triple(triple)
+                    .unwrap_or_else(|_| triple.clone()),
+            );
         }
         if let Some(ref spec) = self.target_spec {
             let host = FcuTargetSpec::host();
@@ -253,7 +255,9 @@ impl FcuBuildOptions {
         if let Some(ref spec) = self.target_spec {
             spec.clone()
         } else if let Some(ref triple) = self.target_triple {
-            FcuTargetSpec::from_triple(triple)
+            let norm = crate::build_context::normalize_target_triple(triple)
+                .unwrap_or_else(|_| triple.clone());
+            FcuTargetSpec::from_triple(&norm)
         } else {
             let mut spec = FcuTargetSpec::host();
             if matches!(self.target_cpu.as_deref(), None | Some("native")) {
@@ -1113,24 +1117,25 @@ fn prepare_fcu_session_once(
         Vec::with_capacity(graph.packages.len() - parse_start_idx);
     let mut upstream_source_end_pos = 0u32;
 
-    for pkg_idx in parse_start_idx..graph.packages.len() {
+    for (pkg_idx, src_info) in pkg_sources.into_iter().enumerate() {
+        if pkg_idx < parse_start_idx {
+            // Drop cached upstream package source buffers immediately on warm resolve hits.
+            continue;
+        }
         let pkg = &graph.packages[pkg_idx];
-        let src_info = &pkg_sources[pkg_idx];
-        let mut vfs = vfs::Vfs::new(&pkg.name, src_info.directory.clone());
+        let mut vfs = vfs::Vfs::new(&pkg.name, src_info.directory);
 
-        for (file_i, file_rec) in src_info.files.iter().enumerate() {
+        for (file_i, file_rec) in src_info.files.into_iter().enumerate() {
             let sf = source_map.new_source_file(
-                rustc_span::FileName::Real(rustc_span::RealFileName::LocalPath(
-                    file_rec.full_path.clone(),
-                )),
-                file_rec.text.to_string(),
+                rustc_span::FileName::Real(rustc_span::RealFileName::LocalPath(file_rec.full_path)),
+                file_rec.text,
             );
-            let fid = vfs.add_file(file_rec.rel_path.clone(), sf);
+            let fid = vfs.add_file(file_rec.rel_path, sf);
             if file_i == 0 {
                 vfs.selected_root = Some(fid);
             }
         }
-        vfs.source_directories = src_info.directories.clone();
+        vfs.source_directories = src_info.directories;
 
         if pkg_idx < upstream_count {
             upstream_source_end_pos = source_map.files().last().map_or(0, |f| {
@@ -1143,37 +1148,39 @@ fn prepare_fcu_session_once(
     }
 
     // Parallel per-file builtin-macro expansion & parsing across `effective_jobs` threads.
-    struct ParseWork {
+    // Borrow `&str` directly from `vfs_inputs` (immutable during parallel parsing) so
+    // `parse_work` incurs zero source-buffer copies.
+    struct ParseWork<'a> {
         vfs_slot: usize,
         file_id: vfs::FileId,
         file_name: rustc_span::FileName,
-        src: Arc<str>,
+        src: &'a str,
         target_start_pos: rustc_span::BytePos,
     }
-    let mut parse_work = Vec::new();
-    for (vfs_slot, (_, vfs)) in vfs_inputs.iter().enumerate() {
-        for (file_id, entry) in vfs.files() {
-            let Some(src) = entry.source_file.src.as_deref() else {
-                continue;
-            };
-            parse_work.push(ParseWork {
-                vfs_slot,
-                file_id,
-                file_name: entry.source_file.name.clone(),
-                src: Arc::from(src.as_str()),
-                target_start_pos: entry.source_file.start_pos,
-            });
+    let parsed_results = {
+        let mut parse_work = Vec::new();
+        for (vfs_slot, (_, vfs)) in vfs_inputs.iter().enumerate() {
+            for (file_id, entry) in vfs.files() {
+                let Some(src) = entry.source_file.src.as_deref() else {
+                    continue;
+                };
+                parse_work.push(ParseWork {
+                    vfs_slot,
+                    file_id,
+                    file_name: entry.source_file.name.clone(),
+                    src: src.as_str(),
+                    target_start_pos: entry.source_file.start_pos,
+                });
+            }
         }
-    }
 
-    let parsed_results =
-        parallel_map_ordered(&parse_work, effective_jobs, |item| -> Result<_, ()> {
+        let asts = parallel_map_ordered(&parse_work, effective_jobs, |item| -> Result<_, ()> {
             let local_sm = rustc_span::source_map::SourceMap::new(
                 rustc_span::source_map::FilePathMapping::empty(),
             );
             let _ =
                 local_sm.new_source_file(rustc_span::FileName::Custom("dummy".into()), " ".into());
-            let local_sf = local_sm.new_source_file(item.file_name.clone(), item.src.to_string());
+            let local_sf = local_sm.new_source_file(item.file_name.clone(), item.src.to_owned());
             let local_diag = diagnostic::DiagnosticContext::new_silent(&local_sm);
             let mut budget = macro_expander::MacroBudget::default();
             let Ok((expanded, lex_errors)) =
@@ -1202,17 +1209,20 @@ fn prepare_fcu_session_once(
         })
         .expect("parallel parser workers never fail");
 
-    for (work, maybe_ast) in parse_work.into_iter().zip(parsed_results) {
+        parse_work
+            .into_iter()
+            .zip(asts)
+            .map(|(w, ast)| (w.vfs_slot, w.file_id, w.target_start_pos, ast))
+            .collect::<Vec<_>>()
+    };
+
+    for (vfs_slot, file_id, target_start_pos, maybe_ast) in parsed_results {
         if let Some(mut ast) = maybe_ast {
-            ast.rebase(work.target_start_pos);
-            vfs_inputs[work.vfs_slot].1.set_ast(work.file_id, ast);
+            ast.rebase(target_start_pos);
+            vfs_inputs[vfs_slot].1.set_ast(file_id, ast);
         } else {
             // Sequential fallback with full diagnostics on error or builtin macro expansion.
-            let sf = vfs_inputs[work.vfs_slot]
-                .1
-                .file(work.file_id)
-                .source_file
-                .clone();
+            let sf = vfs_inputs[vfs_slot].1.file(file_id).source_file.clone();
             let mut budget = macro_expander::MacroBudget::default();
             let (expanded, lex_errors) =
                 match macro_expander::expand_source_file(&source_map, &sf, &mut budget) {
@@ -1261,7 +1271,7 @@ fn prepare_fcu_session_once(
             }
             let ast = parser.finalize();
             ast.validate_structure().map_err(|e| e.to_string())?;
-            vfs_inputs[work.vfs_slot].1.set_ast(work.file_id, ast);
+            vfs_inputs[vfs_slot].1.set_ast(file_id, ast);
         }
     }
     let frontend_parse_ms = elapsed_ms(t_parse);
@@ -5938,7 +5948,7 @@ fn discover_fcu_package_graph(
 struct FileSourceRec {
     rel_path: PathBuf,
     full_path: PathBuf,
-    text: Arc<str>,
+    text: String,
     sha256: [u8; 32],
 }
 
@@ -5988,9 +5998,8 @@ fn discover_and_hash_package_sources(
                 .file_name()
                 .ok_or_else(|| format!("package '{}' entry has no filename", pkg.name))?;
             let entry_rel = PathBuf::from(filename);
-            let entry_text: Arc<str> = fs::read_to_string(&pkg.entry)
-                .map_err(|e| format!("cannot read '{}': {e}", pkg.entry.display()))?
-                .into();
+            let entry_text = fs::read_to_string(&pkg.entry)
+                .map_err(|e| format!("cannot read '{}': {e}", pkg.entry.display()))?;
             let entry_sha = Sha256::digest(entry_text.as_bytes());
 
             let mut files = vec![FileSourceRec {
@@ -6021,9 +6030,8 @@ fn discover_and_hash_package_sources(
                         continue;
                     }
                     let full_path = directory.join(&rel);
-                    let text: Arc<str> = fs::read_to_string(&full_path)
-                        .map_err(|e| format!("cannot read '{}': {e}", full_path.display()))?
-                        .into();
+                    let text = fs::read_to_string(&full_path)
+                        .map_err(|e| format!("cannot read '{}': {e}", full_path.display()))?;
                     let sha256 = Sha256::digest(text.as_bytes());
                     files.push(FileSourceRec {
                         rel_path: rel,
