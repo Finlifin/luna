@@ -1379,11 +1379,7 @@ fn make_int_range_pat(
     b.push_pattern(RawPatOp.guard, pack2(obs.raw_u32(), cond.raw_u32()))
 }
 
-fn make_bit_slice_pat(
-    b: *BodyIrBuilder,
-    bv_ty: TypeRef,
-    segs: Slice<Tuple<u32, u32, TermId>>,
-) -> PatId {
+fn make_bit_slice_pat(b: *BodyIrBuilder, bv_ty: TypeRef, segs: Slice<Tuple<u32, u32, TermId>>) -> PatId {
     let local =
         b
             .push_local(
@@ -1538,6 +1534,78 @@ test matrix_int_i8_signed_ranges_and_overlapping_unreachable {
     }
 }
 
+test signed_literal_magnitudes_preserve_guard_gaps {
+    var pool = SemanticPool.new();
+    for core in [TermId.ty_i8, TermId.ty_i32, TermId.ty_i64, TermId.ty_i128] {
+        let ty = TypeRef.pure_core(core);
+        let dom = IntDomain.from_term(core).unwrap();
+        var b = BodyIrBuilder.new(owner());
+        let negative = pool.alloc_term(luna_pool.RawTermTag.val_int, (-128i32)'bitvec.as(u32));
+        let p = b.push_pattern(RawPatOp.lit_term, negative.raw_u32().as(u64));
+        let minus_one = b.push_pattern(RawPatOp.lit_term, TermId.val_int_neg1.raw_u32().as(u64));
+        let large = b.push_pattern(RawPatOp.lit_inline, pack_sub(5u8, u32.MAX));
+        let ev = try_extract_domain_evidence(b.body.ref, pool.ref, core).unwrap();
+        let terms = ev.int_terms.as_slice();
+        std
+            .panic
+            .assert_eq(
+                domain_prove.extract_pat_int_key(b.body.ref, dom, p, terms),
+                dom.encode_signed(-128i128),
+            );
+        std
+            .panic
+            .assert_eq(
+                domain_prove.extract_pat_int_key(b.body.ref, dom, minus_one, terms),
+                dom.encode_signed(-1i128),
+            );
+        std
+            .panic
+            .assert_eq(
+                domain_prove.extract_pat_int_key(b.body.ref, dom, large, terms),
+                dom.encode_signed(4294967295i128),
+            );
+        continue while dom.bits <= 32u32;
+
+        let cut = b.push_expr(RawOp.lit_i64, 4294967295u64, ty);
+        let next = b.push_expr(RawOp.lit_i64, 4294967296u64, ty);
+        let below = make_int_range_pat(b.ref, ty, null, cut, false);
+        let above = make_int_range_pat(b.ref, ty, next, null, true);
+        let rows =
+            [
+                MatchArm { pattern: minus_one, body: cut },
+                MatchArm { pattern: below, body: next },
+                MatchArm { pattern: above, body: next },
+                MatchArm { pattern: large, body: cut },
+            ];
+        let partial =
+            b
+                .compile_match(
+                    ty,
+                    rows.as_slice().slice(0usize, 3usize).unwrap(),
+                    .domain_evidence = ev.as_evidence(),
+                )
+                .unwrap();
+        let gap = b.body.plan_of(partial).unwrap();
+        std.panic.assert(not gap.is_exhaustive and b.body.validate_plan(gap));
+        let full = b.compile_match(ty, rows.as_slice(), .domain_evidence = ev.as_evidence()).unwrap();
+        let plan = b.body.plan_of(full).unwrap();
+        std.panic.assert(plan.is_exhaustive and b.body.validate_plan(plan));
+        std.panic.assert(b.body.arms.get(plan.arms.start_usize() + 3usize).unwrap().reachable);
+    }
+}
+
+test integer_evidence_does_not_wrap_oversize_negative_magnitudes {
+    var pool = SemanticPool.new();
+    let limbs = [0x8000_0004u32, u32.MAX, u32.MAX, u32.MAX, u32.MAX];
+    let big = pool.intern(luna_pool.RawTermTag.val_int_big, 0u32, limbs.as_slice());
+    var b = BodyIrBuilder.new(owner());
+    let p = b.push_pattern(RawPatOp.lit_term, big.raw_u32().as(u64));
+    let ev = try_extract_domain_evidence(b.body.ref, pool.ref, TermId.ty_i128).unwrap();
+    let key =
+        domain_prove.extract_pat_int_key(b.body.ref, IntDomain.i128_domain(), p, ev.int_terms.as_slice());
+    std.panic.assert(key.is_none());
+}
+
 test matrix_int_u128_and_i128_interval_splitting {
     let u128_dom = IntDomain.u128_domain();
     let full_u = IntervalSet.try_full(u128_dom).unwrap();
@@ -1607,6 +1675,7 @@ test matrix_bitvec_exhaustive_and_unreachable_bit_patterns {
         next! => next.unwrap(),
         error _ => std.panic.panic("subtract c0 failed"),
     }
+
     -- 0b1001 is strictly covered by 0b1x0x -> must not intersect remaining!
     std.panic.assert(not rem.intersects_cube(c_dead));
     rem = rem.try_subtract_cube(c1, fuel.ref) match {
@@ -1638,12 +1707,15 @@ test matrix_bitvec_exhaustive_and_unreachable_bit_patterns {
     -- Arm 0: 0b1x0x (bit 3 == 1, bit 1 == 0)
     let s0 = [(3u32, 4u32, bit1), (1u32, 2u32, bit0)];
     let p0 = make_bit_slice_pat(b.ref, bv4_ty, s0.as_slice());
+
     -- Arm 1: 0b1001 (overlapping subset of 0b1x0x -> unreachable!)
     let s1 = [(0u32, 4u32, lit1001)];
     let p1 = make_bit_slice_pat(b.ref, bv4_ty, s1.as_slice());
+
     -- Arm 2: 0b1x1x (bit 3 == 1, bit 1 == 1)
     let s2 = [(3u32, 4u32, bit1), (1u32, 2u32, bit1)];
     let p2 = make_bit_slice_pat(b.ref, bv4_ty, s2.as_slice());
+
     -- Arm 3: 0b0xxx (bit 3 == 0)
     let s3 = [(3u32, 4u32, bit0)];
     let p3 = make_bit_slice_pat(b.ref, bv4_ty, s3.as_slice());
@@ -1656,7 +1728,8 @@ test matrix_bitvec_exhaustive_and_unreachable_bit_patterns {
             MatchArm { pattern: p2, body: e2 },
             MatchArm { pattern: p3, body: e3 },
         ];
-    let full_idx = b.compile_match(bv4_ty, full_arms.as_slice(), .domain_evidence = ev.as_evidence()).unwrap();
+    let full_idx =
+        b.compile_match(bv4_ty, full_arms.as_slice(), .domain_evidence = ev.as_evidence()).unwrap();
     let full_plan = b.body.plan_of(full_idx).unwrap();
     std.panic.assert(full_plan.is_exhaustive);
     std.panic.assert(b.body.validate_plan(full_plan));
@@ -1667,7 +1740,8 @@ test matrix_bitvec_exhaustive_and_unreachable_bit_patterns {
 
     -- Partial BitVec<4> (missing 0b0xxx) must NOT be exhaustive
     let part_arms = [MatchArm { pattern: p0, body: e0 }, MatchArm { pattern: p2, body: e2 }];
-    let part_idx = b.compile_match(bv4_ty, part_arms.as_slice(), .domain_evidence = ev.as_evidence()).unwrap();
+    let part_idx =
+        b.compile_match(bv4_ty, part_arms.as_slice(), .domain_evidence = ev.as_evidence()).unwrap();
     let part_plan = b.body.plan_of(part_idx).unwrap();
     std.panic.assert(not part_plan.is_exhaustive);
     std.panic.assert(b.body.validate_plan(part_plan));
