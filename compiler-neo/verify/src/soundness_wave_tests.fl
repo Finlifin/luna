@@ -14509,3 +14509,346 @@ test wave38_0389_same_vector_guard_drop_rejects_after_buffer_kill_while_sibling_
         }
     }
 }
+
+-- ── Wave 4 P0 Regressions (VecDequeSlice Clone, fast_num scalar_flow, staged_lookup purity) ──
+
+test p0_concrete_view_witness_allows_open_generic_args_and_forbids_bare_binder {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+
+    let clone_tr = fc.decls.add(.exported = true);
+    let slice_decl = fc.decls.add(.exported = true);
+    let impl_decl = fc.decls.add(.exported = true);
+    let owner = fc.decls.add();
+    set_fn_sig(fc, owner, Slice<TermId>.empty(), TermId.ty_void);
+
+    -- `T` = open bound type variable (`bound`, sort=Type).
+    let open_t = pool.intern(RawTermTag.bound, 0u32, [0u32, 0u32].as_slice());
+    let slice_of_t = pool.intern(RawTermTag.nominal, slice_decl.raw_u32(), [open_t.raw_u32()].as_slice());
+    let ptr_of_t = pool.alloc_term(RawTermTag.pointer, open_t.raw_u32());
+    let assoc_proj =
+        pool.intern(RawTermTag.associated_type, clone_tr.raw_u32(), [open_t.raw_u32(), 0u32].as_slice());
+
+    var b = BodyIrBuilder.new(owner);
+    let rec_slice =
+        BodyWitnessRecord {
+            kind: .frozen_impl(impl_decl),
+            trait_decl: clone_tr,
+            phase: .runtime_phase,
+            subject: ty(slice_of_t),
+            impl_subst: ExtraSlice.EMPTY,
+            env_deliveries: ExtraSlice.EMPTY,
+        }
+    let rec_ptr =
+        BodyWitnessRecord {
+            kind: .frozen_impl(impl_decl),
+            trait_decl: clone_tr,
+            phase: .runtime_phase,
+            subject: ty(ptr_of_t),
+            impl_subst: ExtraSlice.EMPTY,
+            env_deliveries: ExtraSlice.EMPTY,
+        }
+    let rec_bare_t =
+        BodyWitnessRecord {
+            kind: .frozen_impl(impl_decl),
+            trait_decl: clone_tr,
+            phase: .runtime_phase,
+            subject: ty(open_t),
+            impl_subst: ExtraSlice.EMPTY,
+            env_deliveries: ExtraSlice.EMPTY,
+        }
+    let rec_assoc =
+        BodyWitnessRecord {
+            kind: .frozen_impl(impl_decl),
+            trait_decl: clone_tr,
+            phase: .runtime_phase,
+            subject: ty(assoc_proj),
+            impl_subst: ExtraSlice.EMPTY,
+            env_deliveries: ExtraSlice.EMPTY,
+        }
+    let ret = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
+    let body = b.finish(ret).unwrap();
+
+    -- Concrete nominal head `Slice<T>` and pointer `*T` with open generic params (bound or rigid)
+    -- are valid concrete impl subjects (VecDequeSlice<T> / KeyTable32<SLOTS> derive Clone).
+    let rigid_t = pool.alloc_term(RawTermTag.rigid_type, slice_decl.raw_u32());
+    let slice_of_rigid = pool.intern(RawTermTag.nominal, slice_decl.raw_u32(), [rigid_t.raw_u32()].as_slice());
+    let rec_slice_rigid =
+        BodyWitnessRecord {
+            kind: .frozen_impl(impl_decl),
+            trait_decl: clone_tr,
+            phase: .runtime_phase,
+            subject: ty(slice_of_rigid),
+            impl_subst: ExtraSlice.EMPTY,
+            env_deliveries: ExtraSlice.EMPTY,
+        }
+    let rec_bare_rigid =
+        BodyWitnessRecord {
+            kind: .frozen_impl(impl_decl),
+            trait_decl: clone_tr,
+            phase: .runtime_phase,
+            subject: ty(rigid_t),
+            impl_subst: ExtraSlice.EMPTY,
+            env_deliveries: ExtraSlice.EMPTY,
+        }
+    std.panic.assert(calls.witness_concrete_view_subject_valid(pool, body.ref, rec_slice));
+    std.panic.assert(calls.witness_concrete_view_subject_valid(pool, body.ref, rec_slice_rigid));
+    std.panic.assert(calls.witness_concrete_view_subject_valid(pool, body.ref, rec_ptr));
+    -- Bare open type param `T` (bound or rigid) and unevaluated associated type projection must remain rejected.
+    std.panic.assert(not calls.witness_concrete_view_subject_valid(pool, body.ref, rec_bare_t));
+    std.panic.assert(not calls.witness_concrete_view_subject_valid(pool, body.ref, rec_bare_rigid));
+    std.panic.assert(not calls.witness_concrete_view_subject_valid(pool, body.ref, rec_assoc));
+}
+
+test p0_params_share_type_var_skips_comptime_type_reflection_and_keeps_containers {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+
+    let init_decl = fc.decls.add(.exported = true);
+    let vec_decl = fc.decls.add(.exported = true);
+    let field_ty_fn = fc.decls.add(.exported = true);
+    let s_var = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let struct_init_s = pool.application(RawTermTag.nominal, init_decl, [s_var].as_slice());
+    let ptr_struct_init_s = pool.alloc_term(RawTermTag.pointer, struct_init_s.raw_u32());
+    let defer_field_ty =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [field_ty_fn.raw_u32(), TermId.ty_type.raw_u32(), 1u32, 0u32, s_var.raw_u32()].as_slice(),
+            );
+    let put_sig =
+        pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [TermId.ty_void.raw_u32(), 2u32, ptr_struct_init_s.raw_u32(), defer_field_ty.raw_u32()]
+                    .as_slice(),
+            );
+    std.panic.assert(not memory_effects.params_share_type_var(fc, put_sig, 0usize, 1usize).unwrap());
+    std
+        .panic
+        .assert(
+            memory_effects
+                .params_share_type_var(fc, put_sig, 0usize, 1usize, .allow_type_reflection = true)
+                .unwrap(),
+        );
+
+    let vec_s = pool.application(RawTermTag.nominal, vec_decl, [s_var].as_slice());
+    let ptr_vec_s = pool.alloc_term(RawTermTag.pointer, vec_s.raw_u32());
+    let push_sig =
+        pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [TermId.ty_void.raw_u32(), 2u32, ptr_vec_s.raw_u32(), s_var.raw_u32()].as_slice(),
+            );
+    std.panic.assert(memory_effects.params_share_type_var(fc, push_sig, 0usize, 1usize).unwrap());
+}
+
+test p0_comptime_value_ref_receiver_mutation_havocs_sequence_length {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let u64_t = ty(TermId.ty_u64);
+    let usize_t = ty(TermId.ty_usize);
+    let void_t = ty(TermId.ty_void);
+    let list_decl = fc.decls.add(.exported = true);
+    let list_u64 = ty(pool.intern(RawTermTag.nominal, list_decl.raw_u32(), [TermId.ty_u64.raw_u32()].as_slice()));
+
+    -- Impure comptime helper `push(self: List<u64>, v: u64) -> void` (value-ref receiver, no `address_of`).
+    let push_fn = fc.decls.add(.exported = true);
+    let push_raw =
+        pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [TermId.ty_void.raw_u32(), 2u32, list_u64.core.raw_u32(), 2u32, TermId.ty_u64.raw_u32(), 2u32]
+                    .as_slice(),
+            );
+    let push_sig = pool.alloc_term(RawTermTag.comptime_function, push_raw.raw_u32());
+    std.panic.assert(fc.decls.set_signature(push_fn, TypeId.from_term(pool, push_sig).unwrap()));
+
+    -- mode 0: `var xs = []; push(xs, 1u64); xs[0usize]` inside a `pure comptime fn` -> PASS (length havoc'd).
+    -- mode 1 (negative control): `var xs = []; xs[0usize]` without mutating call -> FAIL `OutOfBounds` (E7503).
+    for mode in 0u32..2u32 {
+        let caller = fc.decls.add();
+        let caller_raw = pool.intern(RawTermTag.function, 0u32, [TermId.ty_u64.raw_u32(), 0u32].as_slice());
+        let caller_ct = pool.alloc_term(RawTermTag.comptime_function, caller_raw.raw_u32());
+        let caller_sig = pool.alloc_term(RawTermTag.pure_function, caller_ct.raw_u32());
+        std.panic.assert(fc.decls.set_signature(caller, TypeId.from_term(pool, caller_sig).unwrap()));
+
+        var b = BodyIrBuilder.new(caller);
+        let xs = b.push_local(local_meta(list_u64, .mutable = true)).unwrap();
+        let empty_seq = b.packet_expr(RawOp.array, .word(0u32), Slice<BodyOperand>.empty(), list_u64).unwrap();
+        let bind_xs = b.push_expr(RawOp.let_op, pack2(xs.raw_u32(), empty_seq.raw_u32()), void_t);
+
+        let rd_xs2 = b.local_read(xs).unwrap();
+        let idx0 = b.push_expr(RawOp.lit_u64, 0u64, usize_t);
+        let elem = b.push_expr(RawOp.index, pack2(rd_xs2.raw_u32(), idx0.raw_u32()), u64_t);
+
+        let root = if mode == 0u32 {
+            let rd_xs1 = b.local_read(xs).unwrap();
+            let val1 = b.push_expr(RawOp.lit_u64, 1u64, u64_t);
+            let f_push = b.push_expr(RawOp.function, push_fn.raw_u32().as(u64), ty(push_sig));
+            let call_push = b.call(f_push, [rd_xs1, val1].as_slice(), void_t).unwrap();
+            b.block([bind_xs, call_push].as_slice(), elem, u64_t).unwrap()
+        } else {
+            b.block([bind_xs].as_slice(), elem, u64_t).unwrap()
+        }
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res = verify_scalar_flow(pool, body.ref, cfg.ref, .fc = fc);
+        if mode == 0u32 {
+            std.panic.assert(res.is_ok());
+        } else {
+            std.panic.assert(res matches error VerifyErr.InvalidArithmetic(_));
+        }
+    }
+}
+
+test p0_private_pure_comptime_fn_certifies_pure_in_oracle_and_purity_stack {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let void_t = ty(TermId.ty_void);
+    var pt = PerThread<fc>.new(0u16);
+    var ov = ImplOverlay.new();
+
+    -- Impure comptime helper (analogous to `meta.List.push`) with a system-event fact.
+    let helper = fc.decls.add(.exported = true);
+    let helper_raw = pool.intern(RawTermTag.function, 0u32, [TermId.ty_void.raw_u32(), 0u32].as_slice());
+    let helper_sig = pool.alloc_term(RawTermTag.comptime_function, helper_raw.raw_u32());
+    std.panic.assert(fc.decls.set_signature(helper, TypeId.from_term(pool, helper_sig).unwrap()));
+    var helper_words = Vec<u32>.new();
+    Fact { action: .system_event, place: Place { root: .external, ordinal: 0u32 } }.encode(helper_words.ref);
+    std.panic.assert(fc.decls.set_contract(helper, helper_words.as_slice()));
+
+    -- Private `pure comptime fn` calling `helper()` (analogous to `mask_bit_positions` in `pext_hash.fl`).
+    let priv_ct = fc.decls.add(.exported = false);
+    let ct_raw = pool.intern(RawTermTag.function, 0u32, [TermId.ty_void.raw_u32(), 0u32].as_slice());
+    let ct_fn = pool.alloc_term(RawTermTag.comptime_function, ct_raw.raw_u32());
+    let pure_ct_sig = pool.alloc_term(RawTermTag.pure_function, ct_fn.raw_u32());
+    std.panic.assert(fc.decls.set_signature(priv_ct, TypeId.from_term(pool, pure_ct_sig).unwrap()));
+
+    var b = BodyIrBuilder.new(priv_ct);
+    let f_helper = b.push_expr(RawOp.function, helper.raw_u32().as(u64), ty(helper_sig));
+    let call_h = b.call(f_helper, Slice<ExprId>.empty(), void_t).unwrap();
+    let body = b.finish(call_h).unwrap();
+
+    var orc = oracle.Oracle {}
+    let resolved = orc.resolve(fc, priv_ct, priv_ct).unwrap();
+    std.panic.assert(resolved.behavior.purity >= 4u8);
+    std.panic.assert(resolved.behavior.flags.no_sync);
+    std.panic.assert(resolved.behavior.flags.no_free);
+
+    let out =
+        verify_fn_unit(pt.ref, priv_ct, body.ref, ov.ref)# {
+            emit_diag(_) => std.panic.panic("unexpected diagnostic"),
+        }
+            .unwrap();
+    std.panic.assert(out.summary.purity >= 4u8);
+    std.panic.assert(out.summary.flags.is_pure);
+    std.panic.assert(out.summary.flags.no_sync);
+    std.panic.assert(out.summary.flags.no_free);
+}
+
+test gc_finger_cfg_comptime_bool_prunes_dead_branch {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let bool_t = ty(TermId.ty_bool);
+    let i32_t = ty(TermId.ty_i32);
+    let owner = fc.decls.add();
+    set_fn_sig(fc, owner, [TermId.ty_bool].as_slice(), TermId.ty_i32);
+
+    var b = BodyIrBuilder.new(owner);
+    let flag =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: bool_t,
+                    is_param: true,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let cond = b.local_read(flag).unwrap();
+    let yes_e = b.push_expr(RawOp.lit_i64, 1u64, i32_t);
+    let no_e = b.push_expr(RawOp.lit_i64, 2u64, i32_t);
+    let arms = [BodyOperand.expr(yes_e), BodyOperand.expr(no_e)];
+    let branch = b.packet_expr(RawOp.if_op, .expr(cond), arms.as_slice(), i32_t).unwrap();
+    let body = b.finish(branch).unwrap();
+
+    let unspec = build_cfg(body.ref).unwrap();
+    std.panic.assert(not unspec.pruned_branch);
+    std.panic.assert(unspec.reachable(yes_e) and unspec.reachable(no_e));
+
+    let true_b = [cfg.ComptimeBoolBinding { local: flag, value: true }];
+    let cfg_t = build_cfg(body.ref, .comptime_bools = true_b.as_slice(), .pool = pool).unwrap();
+    std.panic.assert(cfg_t.pruned_branch);
+    std.panic.assert(cfg_t.reachable(yes_e) and not cfg_t.reachable(no_e));
+
+    let false_b = [cfg.ComptimeBoolBinding { local: flag, value: false }];
+    let cfg_f = build_cfg(body.ref, .comptime_bools = false_b.as_slice(), .pool = pool).unwrap();
+    std.panic.assert(cfg_f.pruned_branch);
+    std.panic.assert(not cfg_f.reachable(yes_e) and cfg_f.reachable(no_e));
+}
+
+test gc_lyndon_distinct_stack_owning_buffers_accepts_owned_and_rejects_same_or_ptr {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let drop_tr = fc.decls.add(.exported = true);
+    let vec_decl = fc.decls.add(.exported = true);
+    let vec_ty = pool.application(RawTermTag.nominal, vec_decl, [TermId.ty_usize].as_slice());
+    let vec_fields = [TermId.ty_usize, TermId.ty_usize];
+    std.panic.assert(fc.decls.set_fields(vec_decl, vec_fields.as_slice()));
+
+    let drop_impl = fc.decls.add(.exported = true);
+    var idx = ImplIndexBuilder.new();
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: drop_impl,
+                        trait_decl: drop_tr,
+                        subject: vec_ty,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    fc.impl_index.* = idx.freeze();
+
+    let owner = fc.decls.add();
+    set_fn_sig(fc, owner, Slice<TermId>.empty(), TermId.ty_void);
+    var b = BodyIrBuilder.new(owner);
+    let la = b.push_local(local_meta(ty(vec_ty), .mutable = true)).unwrap();
+    let lb = b.push_local(local_meta(ty(vec_ty), .mutable = true)).unwrap();
+    let lp = b.push_local(local_meta(ptr_of(fc, vec_ty), .mutable = false)).unwrap();
+    let ret = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
+    let body = b.finish(ret).unwrap();
+
+    let pa = Place { root: .stack, ordinal: la.raw_u32() }.project(0u32, ret).unwrap().pointee(ret).unwrap();
+    let pb = Place { root: .stack, ordinal: lb.raw_u32() }.project(0u32, ret).unwrap().pointee(ret).unwrap();
+    let pp = Place { root: .stack, ordinal: lp.raw_u32() }.project(0u32, ret).unwrap().pointee(ret).unwrap();
+
+    std
+        .panic
+        .assert(alias_domain.distinct_stack_owning_buffers(fc, body.ref, pa, pb, .drop_trait = drop_tr));
+    -- Same local and pointer local must remain rejected.
+    std
+        .panic
+        .assert(not alias_domain.distinct_stack_owning_buffers(fc, body.ref, pa, pa, .drop_trait = drop_tr));
+    std
+        .panic
+        .assert(not alias_domain.distinct_stack_owning_buffers(fc, body.ref, pa, pp, .drop_trait = drop_tr));
+}

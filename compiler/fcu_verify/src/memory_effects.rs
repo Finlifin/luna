@@ -344,6 +344,40 @@ fn collect_value_type_params(
     }
 }
 
+fn is_runtime_quote_arg(fcu: &fcu::Fcu, term: TermId) -> bool {
+    use semantic_pool::{Sort, TermData};
+    matches!(
+        fcu.pool.view(term),
+        TermData::Bound {
+            sort: Sort::Runtime,
+            ..
+        } | TermData::Rigid {
+            sort: Sort::Runtime,
+            ..
+        } | TermData::Hole {
+            sort: Sort::Runtime,
+            ..
+        } | TermData::RuntimeGlobal(_)
+    )
+}
+
+fn collect_all_type_params_nominal_args(
+    fcu: &fcu::Fcu,
+    args: &[TermId],
+    depth: u32,
+    out: &mut SmallVec<[TermId; 4]>,
+) {
+    let mut i = 0;
+    while i < args.len() {
+        if i + 1 < args.len() && is_runtime_quote_arg(fcu, args[i + 1]) {
+            i += 2;
+            continue;
+        }
+        collect_all_type_params(fcu, args[i], depth + 1, out);
+        i += 1;
+    }
+}
+
 fn term_contains_any_tparam(fcu: &fcu::Fcu, ty: TermId, tparams: &[TermId], depth: u32) -> bool {
     term_contains_any_tparam_shifted(fcu, ty, tparams, 0, depth)
 }
@@ -1801,6 +1835,7 @@ struct MemoryVerifier<'a, 'fcu> {
     output: MemoryEffectOutput,
     reach_facts: ReachFacts,
     assumed_separated: FxHashSet<SeparatedPair>,
+    assumed_buffer_separated: FxHashSet<SeparatedPair>,
     value_receiver: bool,
     param_read: Vec<bool>,
     param_written: Vec<bool>,
@@ -3973,15 +4008,46 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         frame: &SpecIrFrame<'_>,
         expr: ExprId,
     ) -> Option<u32> {
-        if expr.is_none() || expr.index() >= frame.body.node_count() {
+        let mut let_inits = FxHashMap::default();
+        self.resolve_frame_param_slot_with_inits(state, frame, expr, &mut let_inits, 0)
+    }
+
+    fn resolve_frame_param_slot_with_inits(
+        &self,
+        state: &TwoGraphState,
+        frame: &SpecIrFrame<'_>,
+        expr: ExprId,
+        let_inits: &mut FxHashMap<LocalIdx, ExprId>,
+        depth: u32,
+    ) -> Option<u32> {
+        if depth > 24 || expr.is_none() || expr.index() >= frame.body.node_count() {
             return None;
         }
         match frame.body.expr_view(expr) {
-            ExprView::Block { statements, result } if statements.is_empty() => {
-                self.resolve_frame_param_slot(state, frame, result)
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+                for stmt in statements.iter() {
+                    if stmt.is_some()
+                        && stmt.index() < frame.body.node_count()
+                        && let ExprView::Let { binding, value } = frame.body.expr_view(stmt)
+                    {
+                        let_inits.insert(binding, value);
+                    }
+                }
+                self.resolve_frame_param_slot_with_inits(state, frame, result, let_inits, depth + 1)
             }
-            ExprView::Return(v) => self.resolve_frame_param_slot(state, frame, v),
+            ExprView::Return(v) | ExprView::ReadPtr(v) | ExprView::AddressOf(v) => {
+                self.resolve_frame_param_slot_with_inits(state, frame, v, let_inits, depth + 1)
+            }
             ExprView::Local(loc) => {
+                if let Some(&init_expr) = let_inits.get(&loc) {
+                    return self.resolve_frame_param_slot_with_inits(
+                        state,
+                        frame,
+                        init_expr,
+                        let_inits,
+                        depth + 1,
+                    );
+                }
                 if let Some(&(_, slot)) =
                     frame.pat_param_slots.iter().rev().find(|&&(l, _)| l == loc)
                 {
@@ -3989,24 +4055,51 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 if let Some(parent) = frame.parent {
                     if let Some(&arg) = frame.param_args.get(loc.index()) {
-                        return self.resolve_frame_param_slot(state, parent, arg);
+                        let mut parent_inits = FxHashMap::default();
+                        return self.resolve_frame_param_slot_with_inits(
+                            state,
+                            parent,
+                            arg,
+                            &mut parent_inits,
+                            depth + 1,
+                        );
                     }
                     return None;
                 }
                 self.resolve_param_slot(state, expr)
             }
-            ExprView::MemSpecUnary { operand, .. } => {
-                self.resolve_frame_param_slot(state, frame, operand)
-            }
+            ExprView::MemSpecUnary { operand, .. } => self.resolve_frame_param_slot_with_inits(
+                state,
+                frame,
+                operand,
+                let_inits,
+                depth + 1,
+            ),
             ExprView::MemRefCellView { target, .. } => {
-                self.resolve_frame_param_slot(state, frame, target)
+                self.resolve_frame_param_slot_with_inits(state, frame, target, let_inits, depth + 1)
             }
             ExprView::Field { value, .. }
             | ExprView::AnonField { value, .. }
             | ExprView::PtrField { pointer: value, .. }
             | ExprView::PtrAnonField { pointer: value, .. } => {
-                self.resolve_frame_param_slot(state, frame, value)
+                self.resolve_frame_param_slot_with_inits(state, frame, value, let_inits, depth + 1)
             }
+            ExprView::CallSimple { arguments, .. } if arguments.len() == 1 => self
+                .resolve_frame_param_slot_with_inits(
+                    state,
+                    frame,
+                    arguments.iter().next().unwrap(),
+                    let_inits,
+                    depth + 1,
+                ),
+            ExprView::Call { arguments, .. } if arguments.len() == 1 => self
+                .resolve_frame_param_slot_with_inits(
+                    state,
+                    frame,
+                    arguments.iter().next().unwrap().value,
+                    let_inits,
+                    depth + 1,
+                ),
             _ => {
                 if frame.parent.is_none() {
                     self.resolve_param_slot(state, expr)
@@ -7899,8 +7992,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                         }
                         if target_is_external {
+                            let pointee_is_closed_scalar =
+                                !is_opaque_type_param(self.pt.fcu, ptr_pointee_ty)
+                                    && !type_may_carry_view(
+                                        self.pt.fcu,
+                                        ptr_pointee_ty,
+                                        &self.view_protocol_traits,
+                                    )
+                                    && !type_may_contain_closure(self.pt.fcu, ptr_pointee_ty, 0);
                             let dst_desc = self.describe_resource(origin);
                             for vdep in &val_deps {
+                                if !vdep.explicit_handle && pointee_is_closed_scalar {
+                                    continue;
+                                }
                                 let Some(vnode) = state.nodes.get(vdep.node.0 as usize) else {
                                     continue;
                                 };
@@ -11676,7 +11780,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         };
         let ground_trait_effect =
             self.resolve_ground_trait_effect_contract(callee_expr, callee_decl, &contract);
+        let private_comptime_contract = if ground_trait_effect.is_none() {
+            self.resolve_private_comptime_specialized_contract(callee_expr, callee_decl, arg_exprs)
+        } else {
+            None
+        };
         let delegated_trait_effect_call = ground_trait_effect.is_none()
+            && private_comptime_contract.is_none()
             && !self.body.header.flags.contains(BodyFlags::PURE)
             && self.matches_declared_symbolic_trait_effect(
                 state,
@@ -11684,7 +11794,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 callee_decl,
                 arg_deps,
             );
-        let contract = ground_trait_effect.unwrap_or(contract);
+        let mut contract = ground_trait_effect
+            .or(private_comptime_contract)
+            .unwrap_or(contract);
 
         // Option (a) non-borrowing callable contract enforcement (Issue 0103 & 0121):
         // When passing a closure or function pointer to a callback parameter whose signature
@@ -11770,6 +11882,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             .map(|sig| self.pt.fcu.pool.extra_slice(sig.result_guarantees).into())
             .unwrap_or_default();
         let guarantees: &[u32] = &guarantees_owned;
+        let refined_reach_allocations =
+            self.refine_pub_contract_spec_views(callee_decl, guarantees, &mut contract);
         let has_call_outcomes_param = SignatureGuarantee::decode(guarantees)
             .any(|g| matches!(g, SignatureGuarantee::CallOutcomesParam(..)));
         let has_drop_outcomes_param = SignatureGuarantee::decode(guarantees)
@@ -11981,6 +12095,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 index: hole,
                                 sort: fcu::Sort::Runtime,
                             } => {
+                                let formals =
+                                    crate::provider::inspect_fn_signature(self.pt.fcu, sig.sig).0;
+                                if let Some(caller_env) =
+                                    formals.iter().zip(arg_exprs).find_map(|(&formal, &arg)| {
+                                        self.carried_rigid_slot(
+                                            self.body.header.decl,
+                                            formal,
+                                            self.body.ty(arg).core,
+                                            tp_index,
+                                        )
+                                    })
+                                    && let Some(&nid) =
+                                        state.env_param_nodes.get(caller_env as usize)
+                                {
+                                    let mut ds = DepSet::new();
+                                    insert_dep(&mut ds, ViewDep::alive(nid, call_expr));
+                                    return Some((ds, ExprId::NONE));
+                                }
                                 if let Some(deps) = env_deps.get(hole as usize) {
                                     return Some((
                                         deps.clone(),
@@ -11989,27 +12121,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             .copied()
                                             .unwrap_or(ExprId::NONE),
                                     ));
-                                }
-                                if env_deps.is_empty() && self.body.env_params.is_empty() {
-                                    let formals =
-                                        crate::provider::inspect_fn_signature(self.pt.fcu, sig.sig)
-                                            .0;
-                                    if let Some(caller_env) =
-                                        formals.iter().zip(arg_exprs).find_map(|(&formal, &arg)| {
-                                            self.carried_rigid_slot(
-                                                self.body.header.decl,
-                                                formal,
-                                                self.body.ty(arg).core,
-                                                tp_index,
-                                            )
-                                        })
-                                        && let Some(&nid) =
-                                            state.env_param_nodes.get(caller_env as usize)
-                                    {
-                                        let mut ds = DepSet::new();
-                                        insert_dep(&mut ds, ViewDep::alive(nid, call_expr));
-                                        return Some((ds, ExprId::NONE));
-                                    }
                                 }
                             }
                             semantic_pool::TermData::RuntimeGlobal(gid) => {
@@ -13160,24 +13271,31 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 index: hole,
                                 sort: fcu::Sort::Runtime,
                             } => {
-                                relocated.slot = hole as u32;
-                                if env_deps.is_empty() && self.body.env_params.is_empty() {
-                                    let formals =
-                                        crate::provider::inspect_fn_signature(self.pt.fcu, sig.sig)
-                                            .0;
-                                    if let Some(slot) =
-                                        formals.iter().zip(arg_exprs).find_map(|(&formal, &arg)| {
-                                            self.carried_rigid_slot(
-                                                self.body.header.decl,
-                                                formal,
-                                                self.body.ty(arg).core,
-                                                index,
-                                            )
-                                        })
-                                    {
-                                        relocated.slot = slot;
-                                    }
+                                let formals =
+                                    crate::provider::inspect_fn_signature(self.pt.fcu, sig.sig).0;
+                                if let Some(slot) =
+                                    formals.iter().zip(arg_exprs).find_map(|(&formal, &arg)| {
+                                        self.carried_rigid_slot(
+                                            self.body.header.decl,
+                                            formal,
+                                            self.body.ty(arg).core,
+                                            index,
+                                        )
+                                    })
+                                {
+                                    relocated.slot = slot;
+                                    self.record_footprint_guarded(
+                                        relocated,
+                                        &state.path_facts,
+                                        FootprintSite {
+                                            expr: call_expr,
+                                            callee: Some(callee_decl),
+                                            ..Default::default()
+                                        },
+                                    );
+                                    continue;
                                 }
+                                relocated.slot = hole as u32;
                             }
                             semantic_pool::TermData::RuntimeGlobal(gid) => {
                                 // A stateless singleton has no mutable environment storage.
@@ -13929,8 +14047,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     let is_deref_elem = edge.field_index.is_deref_value()
                         || edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD;
-                    let arg_is_rvalue_addr =
-                        arg_exprs.get(edge.param_slot as usize).is_some_and(|&ae| {
+                    let rvalue_addr_expr: Option<ExprId> =
+                        arg_exprs.get(edge.param_slot as usize).and_then(|&ae| {
                             let mut cur = ae;
                             for _ in 0..8 {
                                 if cur.is_none() || cur.index() >= self.body.node_count() {
@@ -13944,16 +14062,140 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         cur = result;
                                     }
                                     ExprView::AddressOf(inner) => {
-                                        return self.resolve_root_local(inner).is_none();
+                                        return self
+                                            .resolve_root_local(inner)
+                                            .is_none()
+                                            .then_some(cur);
                                     }
                                     _ => break,
                                 }
                             }
-                            false
+                            None
+                        });
+                    let by_val_param_addr_slot: Option<u32> =
+                        arg_exprs.get(edge.param_slot as usize).and_then(|&ae| {
+                            let mut cur = ae;
+                            for _ in 0..8 {
+                                if cur.is_none() || cur.index() >= self.body.node_count() {
+                                    break;
+                                }
+                                match self.body.expr_view(cur) {
+                                    ExprView::Block { result, .. }
+                                    | ExprView::CallPrep { result, .. }
+                                        if result.is_some() =>
+                                    {
+                                        cur = result;
+                                    }
+                                    ExprView::AddressOf(inner) => {
+                                        let (loc, proj) = self.resolve_root_local(inner)?;
+                                        if proj == Projection::Whole
+                                            && loc.index() < self.body.header.param_count as usize
+                                            && !type_is_pointer(
+                                                self.pt.fcu,
+                                                self.body.locals[loc.index()].ty.core,
+                                            )
+                                        {
+                                            return Some(loc.0);
+                                        }
+                                        return None;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            None
                         });
                     if let Some(actuals) = arg_deps.get(edge.param_slot as usize) {
                         for (adep_idx, adep) in actuals.iter().enumerate() {
-                            if is_deref_elem && !arg_is_rvalue_addr {
+                            if edge.field_index.is_deref_value()
+                                && let Some(param_slot) = by_val_param_addr_slot
+                                && state
+                                    .nodes
+                                    .get(adep.node.0 as usize)
+                                    .is_some_and(|n| n.origin == ResourceOrigin::Param(param_slot))
+                            {
+                                self.check_dep_valid(state, adep, call_expr);
+                                let mut propagated = adep.clone();
+                                if edge.strength == DepStrength::LayoutStable {
+                                    propagated.strength = DepStrength::LayoutStable;
+                                }
+                                if adep.abstract_view.is_none()
+                                    && !adep.loaded_ptr
+                                    && !adep.indirect_deref
+                                    && let ExprView::TraitMethod {
+                                        interface: trait_decl,
+                                        subject,
+                                        ..
+                                    } = self.body.expr_view(callee_expr)
+                                    && matches!(
+                                        self.pt.fcu.pool.view(subject.core),
+                                        semantic_pool::TermData::Rigid { .. }
+                                            | semantic_pool::TermData::Bound { .. }
+                                    )
+                                {
+                                    let view_ord = SignatureGuarantee::decode(guarantees).find_map(
+                                        |g| match g {
+                                            SignatureGuarantee::ReachView(slot, ord)
+                                                if slot == edge.param_slot =>
+                                            {
+                                                Some(ord)
+                                            }
+                                            _ => None,
+                                        },
+                                    );
+                                    if let Some(ord) = view_ord {
+                                        propagated.abstract_view = Some((trait_decl, ord));
+                                    }
+                                }
+                                insert_dep(&mut ret_deps, propagated);
+                                continue;
+                            }
+                            if edge.field_index.is_deref_value()
+                                && let Some(addr_e) = rvalue_addr_expr
+                            {
+                                if state
+                                    .nodes
+                                    .get(adep.node.0 as usize)
+                                    .is_some_and(|n| n.origin == ResourceOrigin::Temporary(addr_e))
+                                {
+                                    continue;
+                                }
+                                self.check_dep_valid(state, adep, call_expr);
+                                let mut propagated = adep.clone();
+                                if edge.strength == DepStrength::LayoutStable {
+                                    propagated.strength = DepStrength::LayoutStable;
+                                }
+                                if adep.abstract_view.is_none()
+                                    && !adep.loaded_ptr
+                                    && !adep.indirect_deref
+                                    && let ExprView::TraitMethod {
+                                        interface: trait_decl,
+                                        subject,
+                                        ..
+                                    } = self.body.expr_view(callee_expr)
+                                    && matches!(
+                                        self.pt.fcu.pool.view(subject.core),
+                                        semantic_pool::TermData::Rigid { .. }
+                                            | semantic_pool::TermData::Bound { .. }
+                                    )
+                                {
+                                    let view_ord = SignatureGuarantee::decode(guarantees).find_map(
+                                        |g| match g {
+                                            SignatureGuarantee::ReachView(slot, ord)
+                                                if slot == edge.param_slot =>
+                                            {
+                                                Some(ord)
+                                            }
+                                            _ => None,
+                                        },
+                                    );
+                                    if let Some(ord) = view_ord {
+                                        propagated.abstract_view = Some((trait_decl, ord));
+                                    }
+                                }
+                                insert_dep(&mut ret_deps, propagated);
+                                continue;
+                            }
+                            if is_deref_elem && rvalue_addr_expr.is_none() {
                                 if let Some(node) = state.nodes.get(adep.node.0 as usize) {
                                     if let ResourceOrigin::Local(loc) = node.origin {
                                         if let Some(carried) =
@@ -14250,12 +14492,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if edge.strength == DepStrength::LayoutStable {
                                 propagated.strength = DepStrength::LayoutStable;
                             }
-                            // A whole-slot reborrow inherits the source permission.
-                            // LLVM argmem classification below also accounts for the
-                            // callee's effects and cannot serve as a permission bit.
-                            propagated.loaded_ptr |= is_parametric
-                                || edge.field_index != ReachabilityEdge::WHOLE_SLOT
-                                || !arg_is_ptr;
                             let by_val_is_carried_view = !arg_is_ptr
                                 && !adep.field_aliased
                                 && !adep.from_connect
@@ -14271,6 +14507,31 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             if matches!(self.body.expr_view(ae), ExprView::Local(l) if l == loc)
                                     )
                                 });
+                            let is_by_val_unwrap = edge.field_index
+                                == PARAMETRIC_VALUE_PROVENANCE_FIELD
+                                && by_val_is_carried_view
+                                && actual.is_some_and(|ae| {
+                                    let arg_ty = self.body.ty(ae).core;
+                                    match self.pt.fcu.pool.view(arg_ty) {
+                                        semantic_pool::TermData::Optional(inner) => {
+                                            inner == call_ret_ty
+                                        }
+                                        semantic_pool::TermData::ErrorResult { result, .. }
+                                        | semantic_pool::TermData::DeferredErrorResult {
+                                            result,
+                                            ..
+                                        } => result == call_ret_ty,
+                                        _ => false,
+                                    }
+                                });
+                            // A whole-slot reborrow inherits the source permission.
+                            // LLVM argmem classification below also accounts for the
+                            // callee's effects and cannot serve as a permission bit.
+                            if !is_by_val_unwrap {
+                                propagated.loaded_ptr |= is_parametric
+                                    || edge.field_index != ReachabilityEdge::WHOLE_SLOT
+                                    || !arg_is_ptr;
+                            }
                             // An inline allocation view retains the owner's field
                             // path for invalidation, not the caller's permissions.
                             let direct_allocation = arg_is_ptr
@@ -14279,12 +14540,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && !adep.indirect_deref
                                 && !adep.field_aliased
                                 && !adep.from_connect
-                                && SignatureGuarantee::decode(guarantees).any(|g| {
+                                && (SignatureGuarantee::decode(guarantees).any(|g| {
                                     matches!(g, SignatureGuarantee::ReachAllocation(slot, path)
                                         if slot == edge.param_slot
                                             && !edge.field_index.is_deref_value()
                                             && edge.field_index.indices() == Some(path))
-                                });
+                                }) || refined_reach_allocations.iter().any(|(slot, proj)| {
+                                    *slot == edge.param_slot && *proj == edge.field_index
+                                }));
                             if (is_parametric
                                 || edge.field_index != ReachabilityEdge::WHOLE_SLOT
                                 || !arg_is_ptr)
@@ -14296,10 +14559,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                             // Reachability alone cannot prove that a returned pointer
                             // still lies within the input object's bounds.
-                            if self.value_receiver
-                                || contract.memory_effect != MemoryEffect::None
-                                || edge.field_index.is_deref_value()
-                                || is_parametric
+                            if !is_by_val_unwrap
+                                && (self.value_receiver
+                                    || contract.memory_effect != MemoryEffect::None
+                                    || edge.field_index.is_deref_value()
+                                    || is_parametric)
                             {
                                 propagated.indirect_deref = true;
                             }
@@ -15480,9 +15744,37 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         } else if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16) {
                             let lhs_term = Self::view_term_for_origin(l_orig.unwrap());
                             let rhs_term = Self::view_term_for_origin(r_orig.unwrap());
-                            if both_direct
-                                && (self.assumed_separated.contains(&pair)
-                                    || self.view_rel.entails_separated(&lhs_term, &rhs_term))
+                            let param_has_owned_storage = |slot: u32| -> bool {
+                                self.body
+                                    .locals
+                                    .get(slot as usize)
+                                    .and_then(|m| match self.pt.fcu.pool.view(m.ty.core) {
+                                        semantic_pool::TermData::Pointer(inner) => Some(inner),
+                                        _ => None,
+                                    })
+                                    .is_some_and(|inner| has_owned_storage(self.pt.fcu, inner, 0))
+                            };
+                            let both_buffer_direct =
+                                (self.assumed_buffer_separated.contains(&pair)
+                                    || (self.assumed_separated.contains(&pair)
+                                        && param_has_owned_storage(a)
+                                        && param_has_owned_storage(b)))
+                                    && !ld.loaded_ptr
+                                    && !rd.loaded_ptr
+                                    && ld.buffer_depth == 1
+                                    && rd.buffer_depth == 1
+                                    && ld.interior_generation.is_some()
+                                    && rd.interior_generation.is_some()
+                                    && !ld.from_connect
+                                    && !rd.from_connect
+                                    && !ld.field_aliased
+                                    && !rd.field_aliased
+                                    && !ld.field.is_deref_value()
+                                    && !rd.field.is_deref_value();
+                            if both_buffer_direct
+                                || (both_direct
+                                    && (self.assumed_separated.contains(&pair)
+                                        || self.view_rel.entails_separated(&lhs_term, &rhs_term)))
                             {
                                 if !self.output.separated_pairs.contains(&pair) {
                                     self.output.separated_pairs.push(pair);
@@ -15707,17 +15999,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     state.declare_local(local, site);
                 }
                 let mut deps: DepSet = scrutinee_deps.iter().cloned().collect();
-                // A scalar moved out by a value pattern cannot carry a sibling's
-                // pointer. The address of the binding still tracks its slot below.
-                if !scrutinee_is_ptr
-                    && !is_observe
-                    && let Some(ty) = self.body.locals.get(local.index()).map(|m| m.ty.core)
-                    && !is_opaque_type_param(self.pt.fcu, ty)
-                    && !type_may_carry_view(self.pt.fcu, ty, &self.view_protocol_traits)
-                    && !type_may_contain_closure(self.pt.fcu, ty, 0)
-                {
-                    deps.retain(|d| d.explicit_handle);
-                }
                 let mut slot_layout_deps = DepSet::new();
                 // Any pattern binding inside an enum variant has an in-place address tied to the
                 // enclosing enum node's `LayoutStable` epoch (`n.ref` -> `E7303` on enum overwrite).
@@ -15757,6 +16038,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         };
                         insert_dep(&mut slot_layout_deps, layout_dep);
                     }
+                }
+                // A closed non-view scalar bound by value (whether matched directly or projected
+                // through a pointer view) cannot carry a sibling's pointer or view. Its in-place
+                // address (`x.ref`) still tracks `slot_layout_deps` above.
+                if !is_observe
+                    && let Some(ty) = self.body.locals.get(local.index()).map(|m| m.ty.core)
+                    && !is_opaque_type_param(self.pt.fcu, ty)
+                    && !type_may_carry_view(self.pt.fcu, ty, &self.view_protocol_traits)
+                    && !type_may_contain_closure(self.pt.fcu, ty, 0)
+                {
+                    deps.retain(|d| d.explicit_handle);
                 }
                 if let Some(slot) = state.local_deps.get_mut(local.index()) {
                     *slot = deps;
@@ -16050,24 +16342,72 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         state: &TwoGraphState,
         frame: &SpecIrFrame<'_>,
         expr: ExprId,
+        let_inits: &mut FxHashMap<LocalIdx, ExprId>,
         active_stack: &mut SmallVec<[DeclId; 8]>,
-        out: &mut SmallVec<[(u32, bool); 4]>,
+        out: &mut SmallVec<[(u32, bool, bool); 4]>,
     ) {
         if expr.is_none() || expr.index() >= frame.body.node_count() {
             return;
         }
         match frame.body.expr_view(expr) {
-            ExprView::Block { result, .. } => {
-                self.collect_frame_separated_slots(state, frame, result, active_stack, out);
+            ExprView::Local(loc) if let_inits.contains_key(&loc) => {
+                if let Some(&init_expr) = let_inits.get(&loc) {
+                    self.collect_frame_separated_slots(
+                        state,
+                        frame,
+                        init_expr,
+                        let_inits,
+                        active_stack,
+                        out,
+                    );
+                }
+                return;
+            }
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+                for stmt in statements.iter() {
+                    if stmt.is_some()
+                        && stmt.index() < frame.body.node_count()
+                        && let ExprView::Let { binding, value } = frame.body.expr_view(stmt)
+                    {
+                        let_inits.insert(binding, value);
+                    }
+                }
+                self.collect_frame_separated_slots(
+                    state,
+                    frame,
+                    result,
+                    let_inits,
+                    active_stack,
+                    out,
+                );
                 return;
             }
             ExprView::Return(v) => {
-                self.collect_frame_separated_slots(state, frame, v, active_stack, out);
+                self.collect_frame_separated_slots(state, frame, v, let_inits, active_stack, out);
+                return;
+            }
+            ExprView::MemRefCellView { target, .. } => {
+                if let Some(slot) =
+                    self.resolve_frame_param_slot_with_inits(state, frame, target, let_inits, 0)
+                {
+                    let is_carried = frame.parent.is_none() && self.is_carried_view_expr(expr);
+                    let entry = (slot, is_carried, true);
+                    if !out.contains(&entry) {
+                        out.push(entry);
+                    }
+                }
                 return;
             }
             ExprView::MemViewUnion(items) | ExprView::Tuple(items) => {
                 for it in items.iter() {
-                    self.collect_frame_separated_slots(state, frame, it, active_stack, out);
+                    self.collect_frame_separated_slots(
+                        state,
+                        frame,
+                        it,
+                        let_inits,
+                        active_stack,
+                        out,
+                    );
                 }
                 return;
             }
@@ -16082,7 +16422,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     if Some(decl) == self.pt.fcu.protocols.union_view {
                         for &a in &args {
-                            self.collect_frame_separated_slots(state, frame, a, active_stack, out);
+                            self.collect_frame_separated_slots(
+                                state,
+                                frame,
+                                a,
+                                let_inits,
+                                active_stack,
+                                out,
+                            );
                         }
                         return;
                     }
@@ -16093,6 +16440,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 state,
                                 frame,
                                 arg0,
+                                let_inits,
                                 active_stack,
                                 out,
                             );
@@ -16107,12 +16455,27 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && let Some((target_decl, spec_arc)) =
                         self.load_spec_callee_body(frame.body, callee, active_stack)
                 {
+                    let spec_body = spec_arc.as_ref().as_ref();
+                    if self.spec_body_is_direct_alloc_view(spec_body, spec_body.root, 0)
+                        && let Some(&recv) = args.first()
+                        && let Some(slot) = self
+                            .resolve_frame_param_slot_with_inits(state, frame, recv, let_inits, 0)
+                    {
+                        let is_carried = frame.parent.is_none() && self.is_carried_view_expr(expr);
+                        let entry = (slot, is_carried, true);
+                        if !out.contains(&entry) {
+                            out.push(entry);
+                        }
+                        return;
+                    }
                     active_stack.push(target_decl);
-                    let child = frame.child(spec_arc.as_ref().as_ref(), args);
+                    let child = frame.child(spec_body, args);
+                    let mut child_inits = FxHashMap::default();
                     self.collect_frame_separated_slots(
                         state,
                         &child,
                         spec_arc.root,
+                        &mut child_inits,
                         active_stack,
                         out,
                     );
@@ -16122,18 +16485,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             _ => {}
         }
-        if let Some(slot) = self.resolve_frame_param_slot(state, frame, expr) {
+        if let Some(slot) =
+            self.resolve_frame_param_slot_with_inits(state, frame, expr, let_inits, 0)
+        {
             let is_carried = frame.parent.is_none() && self.is_carried_view_expr(expr);
-            let entry = (slot, is_carried);
+            let entry = (slot, is_carried, false);
             if !out.contains(&entry) {
                 out.push(entry);
             }
         }
     }
 
-    fn record_separated_slots(&mut self, lhs: &[(u32, bool)], rhs: &[(u32, bool)]) {
-        for &(a, a_carried) in lhs {
-            for &(b, b_carried) in rhs {
+    fn record_separated_slots(&mut self, lhs: &[(u32, bool, bool)], rhs: &[(u32, bool, bool)]) {
+        for &(a, a_carried, a_interior) in lhs {
+            for &(b, b_carried, b_interior) in rhs {
                 if a == b {
                     continue;
                 }
@@ -16147,6 +16512,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     .add_separated(ViewTerm::param(a), ViewTerm::param(b));
                 if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16) {
                     self.assumed_separated.insert(pair);
+                    if a_interior && b_interior {
+                        self.assumed_buffer_separated.insert(pair);
+                    }
                     if !self.output.separated_pairs.contains(&pair) {
                         self.output.separated_pairs.push(pair);
                     }
@@ -16158,7 +16526,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     fn scan_separation_assumption(&mut self, state: &TwoGraphState, expr: ExprId) {
         let root_frame = SpecIrFrame::root(self.body);
         let mut active_stack = SmallVec::new();
-        self.scan_separation_assumption_frame(state, &root_frame, expr, &mut active_stack);
+        let mut let_inits = FxHashMap::default();
+        self.scan_separation_assumption_frame(
+            state,
+            &root_frame,
+            expr,
+            &mut let_inits,
+            &mut active_stack,
+        );
     }
 
     fn scan_separation_assumption_frame(
@@ -16166,6 +16541,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         state: &TwoGraphState,
         frame: &SpecIrFrame<'_>,
         expr: ExprId,
+        let_inits: &mut FxHashMap<LocalIdx, ExprId>,
         active_stack: &mut SmallVec<[DeclId; 8]>,
     ) {
         if expr.is_none() || expr.index() >= frame.body.node_count() {
@@ -16173,30 +16549,73 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
         match frame.body.expr_view(expr) {
             ExprView::Predicate { condition, .. } => {
-                self.scan_separation_assumption_frame(state, frame, condition, active_stack);
+                self.scan_separation_assumption_frame(
+                    state,
+                    frame,
+                    condition,
+                    let_inits,
+                    active_stack,
+                );
             }
-            ExprView::Block { result, .. } => {
-                self.scan_separation_assumption_frame(state, frame, result, active_stack);
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+                for stmt in statements.iter() {
+                    if stmt.is_some()
+                        && stmt.index() < frame.body.node_count()
+                        && let ExprView::Let { binding, value } = frame.body.expr_view(stmt)
+                    {
+                        let_inits.insert(binding, value);
+                    }
+                }
+                self.scan_separation_assumption_frame(
+                    state,
+                    frame,
+                    result,
+                    let_inits,
+                    active_stack,
+                );
             }
             ExprView::Return(v) => {
-                self.scan_separation_assumption_frame(state, frame, v, active_stack);
+                self.scan_separation_assumption_frame(state, frame, v, let_inits, active_stack);
             }
             ExprView::And(l, r) => {
-                self.scan_separation_assumption_frame(state, frame, l, active_stack);
-                self.scan_separation_assumption_frame(state, frame, r, active_stack);
+                self.scan_separation_assumption_frame(state, frame, l, let_inits, active_stack);
+                self.scan_separation_assumption_frame(state, frame, r, let_inits, active_stack);
             }
             ExprView::MemSeparated(l, r) => {
                 let mut lhs = SmallVec::new();
                 let mut rhs = SmallVec::new();
-                self.collect_frame_separated_slots(state, frame, l, active_stack, &mut lhs);
-                self.collect_frame_separated_slots(state, frame, r, active_stack, &mut rhs);
+                self.collect_frame_separated_slots(
+                    state,
+                    frame,
+                    l,
+                    let_inits,
+                    active_stack,
+                    &mut lhs,
+                );
+                self.collect_frame_separated_slots(
+                    state,
+                    frame,
+                    r,
+                    let_inits,
+                    active_stack,
+                    &mut rhs,
+                );
                 self.record_separated_slots(&lhs, &rhs);
             }
             ExprView::MemSubView(l, r) => {
                 let mut lhs = SmallVec::new();
-                self.collect_frame_separated_slots(state, frame, l, active_stack, &mut lhs);
-                for (a, _) in lhs {
-                    if let Some(b) = self.resolve_frame_param_slot(state, frame, r) {
+                self.collect_frame_separated_slots(
+                    state,
+                    frame,
+                    l,
+                    let_inits,
+                    active_stack,
+                    &mut lhs,
+                );
+                for (a, _, _) in lhs {
+                    if let Some(b) =
+                        self.resolve_frame_param_slot_with_inits(state, frame, r, let_inits, 0)
+                    {
                         self.view_rel
                             .add_sub_view(ViewTerm::param(a), ViewTerm::param(b));
                         self.reach_facts.subset.insert((a, b));
@@ -16211,13 +16630,27 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             ExprView::CallSimple { callee, arguments } => {
                 let args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
-                self.scan_separation_call_frame(state, frame, callee, &args, active_stack);
+                self.scan_separation_call_frame(
+                    state,
+                    frame,
+                    callee,
+                    &args,
+                    let_inits,
+                    active_stack,
+                );
             }
             ExprView::Call {
                 callee, arguments, ..
             } => {
                 let args: SmallVec<[ExprId; 4]> = arguments.iter().map(|a| a.value).collect();
-                self.scan_separation_call_frame(state, frame, callee, &args, active_stack);
+                self.scan_separation_call_frame(
+                    state,
+                    frame,
+                    callee,
+                    &args,
+                    let_inits,
+                    active_stack,
+                );
             }
             _ => {}
         }
@@ -16229,6 +16662,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         frame: &SpecIrFrame<'_>,
         callee: ExprId,
         args: &[ExprId],
+        let_inits: &mut FxHashMap<LocalIdx, ExprId>,
         active_stack: &mut SmallVec<[DeclId; 8]>,
     ) {
         if let Some(callee_decl) = extract_direct_callee_decl(frame.body, callee) {
@@ -16241,15 +16675,38 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             if callee_name == Some("separated") && args.len() == 2 {
                 let mut lhs = SmallVec::new();
                 let mut rhs = SmallVec::new();
-                self.collect_frame_separated_slots(state, frame, args[0], active_stack, &mut lhs);
-                self.collect_frame_separated_slots(state, frame, args[1], active_stack, &mut rhs);
+                self.collect_frame_separated_slots(
+                    state,
+                    frame,
+                    args[0],
+                    let_inits,
+                    active_stack,
+                    &mut lhs,
+                );
+                self.collect_frame_separated_slots(
+                    state,
+                    frame,
+                    args[1],
+                    let_inits,
+                    active_stack,
+                    &mut rhs,
+                );
                 self.record_separated_slots(&lhs, &rhs);
                 return;
             } else if matches!(callee_name, Some("sub_view" | "reach_subset")) && args.len() == 2 {
                 let mut lhs = SmallVec::new();
-                self.collect_frame_separated_slots(state, frame, args[0], active_stack, &mut lhs);
-                for (a, _) in lhs {
-                    if let Some(b) = self.resolve_frame_param_slot(state, frame, args[1]) {
+                self.collect_frame_separated_slots(
+                    state,
+                    frame,
+                    args[0],
+                    let_inits,
+                    active_stack,
+                    &mut lhs,
+                );
+                for (a, _, _) in lhs {
+                    if let Some(b) = self
+                        .resolve_frame_param_slot_with_inits(state, frame, args[1], let_inits, 0)
+                    {
                         self.view_rel
                             .add_sub_view(ViewTerm::param(a), ViewTerm::param(b));
                         self.reach_facts.subset.insert((a, b));
@@ -16264,8 +16721,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 return;
             } else if callee_name == Some("reach_static") && args.len() == 1 {
                 let mut lhs = SmallVec::new();
-                self.collect_frame_separated_slots(state, frame, args[0], active_stack, &mut lhs);
-                for (a, _) in lhs {
+                self.collect_frame_separated_slots(
+                    state,
+                    frame,
+                    args[0],
+                    let_inits,
+                    active_stack,
+                    &mut lhs,
+                );
+                for (a, _, _) in lhs {
                     self.view_rel
                         .add_sub_view(ViewTerm::param(a), ViewTerm::Root(MemoryRootKind::Immortal));
                     self.reach_facts.static_params.insert(a);
@@ -16278,7 +16742,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         {
             active_stack.push(target_decl);
             let child = frame.child(spec_arc.as_ref().as_ref(), args.into());
-            self.scan_separation_assumption_frame(state, &child, spec_arc.root, active_stack);
+            let mut child_inits = FxHashMap::default();
+            self.scan_separation_assumption_frame(
+                state,
+                &child,
+                spec_arc.root,
+                &mut child_inits,
+                active_stack,
+            );
             active_stack.pop();
         }
     }
@@ -17979,6 +18450,571 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    fn resolve_private_comptime_specialized_contract(
+        &mut self,
+        callee_expr: ExprId,
+        callee_decl: DeclId,
+        arg_exprs: &[ExprId],
+    ) -> Option<crate::CalleeContractView> {
+        if callee_decl == self.body.header.decl {
+            return None;
+        }
+        let meta = self.provider.resolve_meta(self.pt.fcu, callee_decl)?;
+        if meta.boundary != ContractBoundary::Private || meta.module != self.caller_module {
+            return None;
+        }
+        let sig_data = self.provider.resolve_decl_sig(self.pt, callee_decl)?;
+        let mut sig_ty = sig_data.sig;
+        loop {
+            match self.pt.fcu.pool.view(sig_ty) {
+                semantic_pool::TermData::PureFunction(inner)
+                | semantic_pool::TermData::UnsafeFunction(inner)
+                | semantic_pool::TermData::ComptimeFunction(inner)
+                | semantic_pool::TermData::NormalFormFunction { inner, .. }
+                | semantic_pool::TermData::AbiFunction { inner, .. }
+                | semantic_pool::TermData::RefinedCallback { base: inner, .. } => sig_ty = inner,
+                _ => break,
+            }
+        }
+        let semantic_pool::TermData::Function { params, .. } = self.pt.fcu.pool.view(sig_ty) else {
+            return None;
+        };
+        let ct_param_indices: SmallVec<[usize; 4]> = params
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p.sort != fcu::Sort::Runtime).then_some(i))
+            .collect();
+        if ct_param_indices.is_empty() {
+            return None;
+        }
+        if crate::scc::discover_same_pkg_mutual_cycle(self.pt, callee_decl, self.provider) {
+            return None;
+        }
+        let mut spec_args: SmallVec<[TermId; 8]> = SmallVec::new();
+        match self.body.expr_view(callee_expr) {
+            ExprView::FunctionInstance { arguments, .. } => {
+                for t in self.pt.fcu.pool.term_slice(arguments) {
+                    if !crate::provider::term_is_ground_for_trait_dispatch(self.pt.fcu, t, 0) {
+                        return None;
+                    }
+                    spec_args.push(t);
+                }
+            }
+            ExprView::Function(_) => {
+                if !sig_data.type_params.is_empty() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        for &pi in &ct_param_indices {
+            let &ae = arg_exprs.get(pi)?;
+            if ae.is_none() || ae.index() >= self.body.node_count() {
+                return None;
+            }
+            let val_term = match self.body.expr_view(ae) {
+                ExprView::Unit => self
+                    .pt
+                    .fcu
+                    .pool
+                    .intern_term(self.pt.tid, &semantic_pool::TermKey::ValUnit),
+                ExprView::LitBool(b) => self
+                    .pt
+                    .fcu
+                    .pool
+                    .intern_term(self.pt.tid, &semantic_pool::TermKey::ValBool(b)),
+                ExprView::LitChar(c) => self
+                    .pt
+                    .fcu
+                    .pool
+                    .intern_term(self.pt.tid, &semantic_pool::TermKey::ValChar(c)),
+                ExprView::LitSym(sym) => self
+                    .pt
+                    .fcu
+                    .pool
+                    .intern_term(self.pt.tid, &semantic_pool::TermKey::ValSymbol(sym)),
+                ExprView::LitStr(sym) => self
+                    .pt
+                    .fcu
+                    .pool
+                    .intern_term(self.pt.tid, &semantic_pool::TermKey::ValString(sym)),
+                ExprView::LitI64(v) => {
+                    if let Ok(small) = i32::try_from(v) {
+                        self.pt
+                            .fcu
+                            .pool
+                            .intern_term(self.pt.tid, &semantic_pool::TermKey::ValIntI32(small))
+                    } else {
+                        let mag = v.unsigned_abs();
+                        let limbs = [mag as u32, (mag >> 32) as u32];
+                        let len = if limbs[1] == 0 { 1 } else { 2 };
+                        self.pt.fcu.pool.intern_term(
+                            self.pt.tid,
+                            &semantic_pool::TermKey::ValIntBig {
+                                negative: v < 0,
+                                limbs: &limbs[..len],
+                            },
+                        )
+                    }
+                }
+                ExprView::LitU64(v) => {
+                    if let Ok(small) = i32::try_from(v) {
+                        self.pt
+                            .fcu
+                            .pool
+                            .intern_term(self.pt.tid, &semantic_pool::TermKey::ValIntI32(small))
+                    } else {
+                        let limbs = [v as u32, (v >> 32) as u32];
+                        let len = if limbs[1] == 0 { 1 } else { 2 };
+                        self.pt.fcu.pool.intern_term(
+                            self.pt.tid,
+                            &semantic_pool::TermKey::ValIntBig {
+                                negative: false,
+                                limbs: &limbs[..len],
+                            },
+                        )
+                    }
+                }
+                ExprView::LitTerm(t) => {
+                    if !crate::provider::term_is_ground_for_trait_dispatch(self.pt.fcu, t, 0) {
+                        return None;
+                    }
+                    t
+                }
+                ExprView::ComptimeValue(tr) => {
+                    if !crate::provider::term_is_ground_for_trait_dispatch(self.pt.fcu, tr.core, 0)
+                    {
+                        return None;
+                    }
+                    tr.core
+                }
+                _ => return None,
+            };
+            spec_args.push(val_term);
+        }
+        let spec_body = self
+            .provider
+            .specialized_spec_body(self.pt, callee_decl, &spec_args)?;
+        let (draft, _) = crate::driver::verify_body_with_oracle(
+            self.pt,
+            self.unit,
+            callee_decl,
+            spec_body.as_ref().as_ref(),
+            self.provider,
+            self.oracle,
+        );
+        Some(crate::CalleeContractView::from_draft(&draft))
+    }
+
+    fn refine_pub_contract_spec_views(
+        &mut self,
+        callee_decl: DeclId,
+        guarantees: &[u32],
+        contract: &mut crate::CalleeContractView,
+    ) -> SmallVec<[(u32, Projection); 2]> {
+        let mut refined_allocs: SmallVec<[(u32, Projection); 2]> = SmallVec::new();
+        if callee_decl == self.body.header.decl {
+            return refined_allocs;
+        }
+        let needs_reach_refine = contract
+            .reachability
+            .iter()
+            .any(|edge| edge.field_index == ReachabilityEdge::WHOLE_SLOT);
+        let _ = guarantees;
+        let needs_kill_refine = contract.footprint.iter().any(|fp| {
+            fp.kind == FootprintKind::Kill
+                && fp.root_kind == FootprintRootKind::Param
+                && fp.field_or_target == Projection::Interior
+        });
+        if !needs_reach_refine && !needs_kill_refine {
+            return refined_allocs;
+        }
+        let Ok(Some(callee_body_arc)) = self
+            .provider
+            .body_for(self.pt, VerifyKey::Decl(callee_decl))
+        else {
+            return refined_allocs;
+        };
+        let callee_body = callee_body_arc.as_ref().as_ref();
+
+        if needs_reach_refine && !callee_body.contracts.result_reachability.is_empty() {
+            let mut active = SmallVec::new();
+            let mut per_slot: FxHashMap<u32, SmallVec<[Projection; 2]>> = FxHashMap::default();
+            let mut all_resolved = true;
+            for entry in callee_body
+                .contracts
+                .reachability_targets(callee_body.extra)
+            {
+                let mut paths = SmallVec::new();
+                let mut inits = FxHashMap::default();
+                if self.collect_spec_alloc_field_paths(
+                    callee_body,
+                    entry.view,
+                    &mut inits,
+                    &mut active,
+                    &mut paths,
+                    0,
+                ) && !paths.is_empty()
+                {
+                    for (slot, proj) in paths {
+                        if proj == Projection::Whole {
+                            all_resolved = false;
+                            break;
+                        }
+                        let list = per_slot.entry(slot).or_default();
+                        if !list.contains(&proj) {
+                            list.push(proj);
+                        }
+                    }
+                } else {
+                    all_resolved = false;
+                    break;
+                }
+            }
+            if all_resolved && !per_slot.is_empty() {
+                let mut new_reach = Vec::with_capacity(contract.reachability.len());
+                for edge in &contract.reachability {
+                    if edge.field_index == ReachabilityEdge::WHOLE_SLOT
+                        && let Some(projs) = per_slot.get(&edge.param_slot)
+                    {
+                        for proj in projs {
+                            let mut refined = edge.clone();
+                            refined.field_index = proj.clone();
+                            new_reach.push(refined);
+                            let key = (edge.param_slot, proj.clone());
+                            if !refined_allocs.contains(&key) {
+                                refined_allocs.push(key);
+                            }
+                        }
+                    } else {
+                        new_reach.push(edge.clone());
+                    }
+                }
+                contract.reachability = new_reach;
+            }
+        }
+
+        if needs_kill_refine && let Some(outcomes) = callee_body.contracts.outcomes {
+            let mut kill_views: SmallVec<[ExprId; 4]> = SmallVec::new();
+            let mut active = SmallVec::new();
+            let ok = match outcomes {
+                body_ir::CompactOutcomesRef::Unconditional { effect, .. } => self
+                    .collect_contract_kill_views(
+                        callee_body,
+                        effect,
+                        &mut active,
+                        &mut kill_views,
+                        0,
+                    ),
+                body_ir::CompactOutcomesRef::Conditional { cases, .. } => cases.iter().all(|c| {
+                    self.collect_contract_kill_views(
+                        callee_body,
+                        c.effect,
+                        &mut active,
+                        &mut kill_views,
+                        0,
+                    )
+                }),
+            };
+            if ok && !kill_views.is_empty() {
+                let mut per_slot: FxHashMap<u32, SmallVec<[Projection; 2]>> = FxHashMap::default();
+                let mut all_resolved = true;
+                for &kv in &kill_views {
+                    let mut paths = SmallVec::new();
+                    let mut view_active = SmallVec::new();
+                    let mut inits = FxHashMap::default();
+                    if self.collect_spec_alloc_field_paths(
+                        callee_body,
+                        kv,
+                        &mut inits,
+                        &mut view_active,
+                        &mut paths,
+                        0,
+                    ) && !paths.is_empty()
+                    {
+                        for (slot, proj) in paths {
+                            if proj == Projection::Whole {
+                                all_resolved = false;
+                                break;
+                            }
+                            let list = per_slot.entry(slot).or_default();
+                            if !list.contains(&proj) {
+                                list.push(proj);
+                            }
+                        }
+                    } else {
+                        all_resolved = false;
+                        break;
+                    }
+                }
+                if all_resolved && !per_slot.is_empty() {
+                    let mut new_fp = Vec::with_capacity(contract.footprint.len());
+                    for fp in &contract.footprint {
+                        if fp.kind == FootprintKind::Kill
+                            && fp.root_kind == FootprintRootKind::Param
+                            && fp.field_or_target == Projection::Interior
+                            && let Some(projs) = per_slot.get(&fp.slot)
+                        {
+                            for proj in projs {
+                                let mut refined = fp.clone();
+                                refined.field_or_target = proj.with_interior();
+                                new_fp.push(refined);
+                            }
+                        } else {
+                            new_fp.push(fp.clone());
+                        }
+                    }
+                    contract.footprint = new_fp;
+                }
+            }
+        }
+
+        refined_allocs
+    }
+
+    fn collect_contract_kill_views(
+        &mut self,
+        body: BodyIrRef<'_>,
+        expr: ExprId,
+        active: &mut SmallVec<[DeclId; 8]>,
+        out: &mut SmallVec<[ExprId; 4]>,
+        depth: u32,
+    ) -> bool {
+        if depth > 16 || expr.is_none() || expr.index() >= body.node_count() {
+            return false;
+        }
+        match body.expr_view(expr) {
+            ExprView::Block { result, .. }
+            | ExprView::CallPrep { result, .. }
+            | ExprView::Return(result) => {
+                self.collect_contract_kill_views(body, result, active, out, depth + 1)
+            }
+            ExprView::MemEffectJoin(l, r) | ExprView::And(l, r) => {
+                self.collect_contract_kill_views(body, l, active, out, depth + 1)
+                    && self.collect_contract_kill_views(body, r, active, out, depth + 1)
+            }
+            ExprView::MemEffectAtomic { kind, view, .. } => {
+                if kind == AtomicMemoryEffectKind::Kill {
+                    out.push(view);
+                }
+                true
+            }
+            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                let args = view_call_args(body, expr);
+                let Some(decl) = extract_direct_callee_decl(body, callee) else {
+                    return false;
+                };
+                if let Some(name) = self
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .map(|m| self.pt.fcu.pool.sym_str(m.name))
+                {
+                    if matches!(name, "kill" | "mem_kill_eff") {
+                        for &(_, a) in &args {
+                            out.push(a);
+                        }
+                        return true;
+                    }
+                    if matches!(
+                        name,
+                        "read"
+                            | "write"
+                            | "modify"
+                            | "alloc_effect"
+                            | "heap_effect"
+                            | "empty_effect"
+                            | "system"
+                            | "mem_read_eff"
+                            | "mem_write_eff"
+                            | "mem_modify_eff"
+                            | "mem_empty_eff"
+                            | "mem_system_eff"
+                    ) {
+                        return true;
+                    }
+                }
+                let _ = active;
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn spec_body_is_direct_alloc_view(
+        &mut self,
+        body: BodyIrRef<'_>,
+        expr: ExprId,
+        depth: u32,
+    ) -> bool {
+        if depth > 8 || expr.is_none() || expr.index() >= body.node_count() {
+            return false;
+        }
+        match body.expr_view(expr) {
+            ExprView::Block { result, .. }
+            | ExprView::CallPrep { result, .. }
+            | ExprView::Return(result) => {
+                self.spec_body_is_direct_alloc_view(body, result, depth + 1)
+            }
+            ExprView::MemRefCellView { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn extract_direct_param_field_path(
+        body: BodyIrRef<'_>,
+        mut expr: ExprId,
+        let_inits: &FxHashMap<LocalIdx, ExprId>,
+    ) -> Option<(u32, Projection)> {
+        let mut fields: SmallVec<[u32; 4]> = SmallVec::new();
+        for _ in 0..24 {
+            if expr.is_none() || expr.index() >= body.node_count() {
+                return None;
+            }
+            match body.expr_view(expr) {
+                ExprView::Block { result, .. }
+                | ExprView::CallPrep { result, .. }
+                | ExprView::Return(result)
+                | ExprView::AddressOf(result) => expr = result,
+                ExprView::PtrField { pointer, index, .. }
+                | ExprView::PtrAnonField { pointer, index, .. }
+                | ExprView::Field {
+                    value: pointer,
+                    index,
+                    ..
+                }
+                | ExprView::AnonField {
+                    value: pointer,
+                    index,
+                    ..
+                } => {
+                    fields.push(index);
+                    expr = pointer;
+                }
+                ExprView::Local(slot) => {
+                    if let Some(&init_expr) = let_inits.get(&slot) {
+                        expr = init_expr;
+                        continue;
+                    }
+                    if slot.index() < body.header.param_count as usize {
+                        fields.reverse();
+                        return Some((slot.0, Projection::fields(&fields)));
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn collect_spec_alloc_field_paths(
+        &mut self,
+        body: BodyIrRef<'_>,
+        expr: ExprId,
+        let_inits: &mut FxHashMap<LocalIdx, ExprId>,
+        active: &mut SmallVec<[DeclId; 8]>,
+        out: &mut SmallVec<[(u32, Projection); 4]>,
+        depth: u32,
+    ) -> bool {
+        if depth > 12 || expr.is_none() || expr.index() >= body.node_count() {
+            return false;
+        }
+        match body.expr_view(expr) {
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+                for stmt in statements.iter() {
+                    if stmt.is_some()
+                        && stmt.index() < body.node_count()
+                        && let ExprView::Let { binding, value } = body.expr_view(stmt)
+                    {
+                        let_inits.insert(binding, value);
+                    }
+                }
+                self.collect_spec_alloc_field_paths(body, result, let_inits, active, out, depth + 1)
+            }
+            ExprView::Return(result) => {
+                self.collect_spec_alloc_field_paths(body, result, let_inits, active, out, depth + 1)
+            }
+            ExprView::MemViewUnion(items) | ExprView::Tuple(items) => items.iter().all(|it| {
+                self.collect_spec_alloc_field_paths(body, it, let_inits, active, out, depth + 1)
+            }),
+            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                let args = view_call_args(body, expr);
+                if let Some(decl) = extract_direct_callee_decl(body, callee) {
+                    if Some(decl) == self.pt.fcu.protocols.empty_view {
+                        return true;
+                    }
+                    if Some(decl) == self.pt.fcu.protocols.union_view {
+                        return args.iter().all(|&(_, a)| {
+                            self.collect_spec_alloc_field_paths(
+                                body,
+                                a,
+                                let_inits,
+                                active,
+                                out,
+                                depth + 1,
+                            )
+                        });
+                    }
+                }
+                let Some((target_decl, spec_arc)) =
+                    self.load_spec_callee_body(body, callee, active)
+                else {
+                    return false;
+                };
+                let spec_body = spec_arc.as_ref().as_ref();
+                if self.spec_body_is_direct_alloc_view(spec_body, spec_body.root, 0) {
+                    let Some(&(_, recv_expr)) = args.first() else {
+                        return false;
+                    };
+                    let Some((slot, proj)) =
+                        Self::extract_direct_param_field_path(body, recv_expr, let_inits)
+                    else {
+                        return false;
+                    };
+                    if !out.contains(&(slot, proj.clone())) {
+                        out.push((slot, proj));
+                    }
+                    return true;
+                }
+                active.push(target_decl);
+                let mut child_paths: SmallVec<[(u32, Projection); 4]> = SmallVec::new();
+                let mut child_inits: FxHashMap<LocalIdx, ExprId> = FxHashMap::default();
+                let ok = self.collect_spec_alloc_field_paths(
+                    spec_body,
+                    spec_body.root,
+                    &mut child_inits,
+                    active,
+                    &mut child_paths,
+                    depth + 1,
+                );
+                active.pop();
+                if !ok || child_paths.is_empty() {
+                    return false;
+                }
+                for (child_slot, child_proj) in child_paths {
+                    let Some(&(_, actual_expr)) =
+                        args.iter().find(|&&(i, _)| i == child_slot as usize)
+                    else {
+                        return false;
+                    };
+                    let Some((caller_slot, caller_prefix)) =
+                        Self::extract_direct_param_field_path(body, actual_expr, let_inits)
+                    else {
+                        return false;
+                    };
+                    let combined = caller_prefix.project(&child_proj);
+                    if !out.contains(&(caller_slot, combined.clone())) {
+                        out.push((caller_slot, combined));
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn resolve_ground_trait_effect_contract(
         &mut self,
         callee_expr: ExprId,
@@ -18001,7 +19037,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
         let mut visiting = FxHashSet::default();
         let acc = self.eval_ground_spec_effect_fn(spec_decl, &spec_type_args, &mut visiting, 0);
-        if acc.has_system || !acc.symbolic_effects.is_empty() {
+        if !acc.symbolic_effects.is_empty() {
             return None;
         }
 
@@ -18011,6 +19047,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             if !refined.footprint.contains(fp) {
                 refined.footprint.push(fp.clone());
             }
+        }
+        if acc.has_system {
+            let sys_fp = FootprintEntry {
+                kind: FootprintKind::System,
+                root_kind: FootprintRootKind::RootRegion,
+                slot: MemoryRootKind::External as u32,
+                field_or_target: FootprintEntry::WHOLE_SLOT,
+            };
+            if !refined.footprint.contains(&sys_fp) {
+                refined.footprint.push(sys_fp);
+            }
+            refined.flags = refined
+                .flags
+                .without(VerifyFlags::IS_PURE)
+                .without(VerifyFlags::NO_SYNC)
+                .without(VerifyFlags::NO_FREE);
+            refined.purity_tier = PurityTier::P0;
+            refined.memory_effect = MemoryEffect::Unknown;
+            return Some(refined);
         }
         let param_tys = crate::provider::inspect_fn_signature(self.pt.fcu, sig_data.sig).0;
         let has_ptr_param = param_tys.iter().any(|&pt| {
@@ -21394,6 +22449,7 @@ pub fn verify_memory_effects(
         output: MemoryEffectOutput::default(),
         reach_facts: ReachFacts::default(),
         assumed_separated: FxHashSet::default(),
+        assumed_buffer_separated: FxHashSet::default(),
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],
         drop_receivers: &affine.drop_receivers,
@@ -23708,9 +24764,7 @@ fn collect_all_type_params(
             }
         }
         TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => {
-            for a in args {
-                collect_all_type_params(fcu, a, depth + 1, out);
-            }
+            collect_all_type_params_nominal_args(fcu, &args, depth, out);
         }
         _ => {}
     }

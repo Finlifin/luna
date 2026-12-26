@@ -438,6 +438,12 @@ fn certify(
         behavior.purity = behavior.purity.min(4u8);
     }
 
+    if sig.comptime_phase.* and sig.pure_call.* and sig.effects.* == EffectRowId.EMPTY {
+        behavior.purity = behavior.purity.max(4u8);
+        flags.no_sync = true;
+        flags.no_free = true;
+    }
+
     flags.is_pure = behavior.purity >= 4u8;
     let violates_read_only =
         memory.resources.forbids_sync_and_free() and (not flags.no_sync or not flags.no_free);

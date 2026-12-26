@@ -2962,6 +2962,40 @@ fn typed_buffer_disjoint_from_direct_local(
         or typed_buffer_disjoint_from_direct_local_ordered(fc, body, b, a, .drop_trait = drop_trait, .scope = scope)
 }
 
+-- Two distinct non-pointer stack locals that each directly own a `Drop`-managed
+-- backing allocation (`Vec`, `String`, `VecDeque`, etc., without traversing any
+-- non-owning reference) hold disjoint heap allocations even after earlier
+-- mutations such as `.push(...)` cleared their fresh-isolated bit.
+fn distinct_stack_owning_buffers(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    a: Place,
+    b: Place,
+    .drop_trait: ?DeclId = null,
+    .scope: ?graphs.ClosureScope = null,
+) -> bool {
+    return false while a.overlaps(b)
+        or a.root != .stack
+        or b.root != .stack
+        or a.ordinal == b.ordinal
+        or a.projection.is_some()
+        or b.projection.is_some();
+    let dt? = drop_trait else { return false; }
+    let la? = body.locals_slice().get(a.ordinal.as(usize)) else { return false; }
+    let lb? = body.locals_slice().get(b.ordinal.as(usize)) else { return false; }
+    let pool = fc.pool;
+    return false while pool.tag_of(peel_type(pool, la.ty.core, .unwrap_optional = true)) == RawTermTag.pointer
+        or pool.tag_of(peel_type(pool, lb.ty.core, .unwrap_optional = true)) == RawTermTag.pointer;
+    var sp = PlaceStorage {}
+    return false while not resolve_place_storage(fc, body, a, sp.ref, .allow_stack = true, .scope = scope);
+    let .typed_buffer { owner: pa } = sp.region else { return false; }
+    return false while sp.traversed_non_owning or not nominal_has_drop_impl(fc, dt, pa);
+    var sq = PlaceStorage {}
+    return false while not resolve_place_storage(fc, body, b, sq.ref, .allow_stack = true, .scope = scope);
+    let .typed_buffer { owner: pb } = sq.region else { return false; }
+    not sq.traversed_non_owning and nominal_has_drop_impl(fc, dt, pb)
+}
+
 -- A monomorphized *T may acquire a concrete allocation field through
 -- substitution. A concrete descriptor (*Vec<T>, for example) can name
 -- that field at the declaration and still needs an explicit kill.

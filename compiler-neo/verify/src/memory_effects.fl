@@ -56,6 +56,7 @@ struct Analysis {
     copy_locals: Slice<bool> = Slice<bool>.empty(),
     hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     scratch_origins: Vec<Place> = Vec<Place>.new(),
+    specialize_depth: u32 = 0u32,
 }
 
 fn borrowed(pool: *SemanticPool, ty: TermId) -> bool {
@@ -405,6 +406,7 @@ fn collect_type_params(
     root: TermId,
     start_depth: u32,
     out: *Vec<TypeVarDepth>,
+    .allow_type_reflection: bool = false,
 ) -> !VerifyErr void {
     let pool = fc.pool;
     var pending = Vec<TypeVarDepth>.new();
@@ -452,6 +454,16 @@ fn collect_type_params(
                 pending.push(TypeVarDepth { var_term: arg, ptr_depth: pdepth });
             }
         }
+        -- At call sites (`allow_type_reflection = false`), do not treat
+        -- comptime type-reflection calls (`defer f.Type()`, `FieldType`,
+        -- `VariantFieldType`) as storing a value of the reflected owner type
+        -- `S` inside a container parameterized by `S` (matching Stage-0
+        -- `collect_value_type_params`). Inside the callee's own body
+        -- (`enclosing_parametric_write`, `allow_type_reflection = true`),
+        -- writing `value: defer f.Type()` into `self: *StructInit<S>` IS a
+        -- parametric field store.
+        continue while not allow_type_reflection
+            and (tag matches .comptime_call or .field_type or .variant_field_type);
         let children = element_origins.fields(fc, item)!;
         for i in 0usize..children.len() {
             pending.push(TypeVarDepth { var_term: children.get(i).unwrap(), ptr_depth: pdepth });
@@ -466,6 +478,7 @@ fn params_share_type_var(
     other_slot: usize,
     .other_deref: bool = false,
     .allow_value_dst: bool = false,
+    .allow_type_reflection: bool = false,
 ) -> !VerifyErr bool {
     let pool = fc.pool;
     return false while pool.tag_of(fn_sig) != RawTermTag.function;
@@ -489,9 +502,21 @@ fn params_share_type_var(
     }
     var dst_vars = Vec<TypeVarDepth>.new();
     var other_vars = Vec<TypeVarDepth>.new();
-    collect_type_params(fc, dst_pointee, 0u32, dst_vars.ref)!;
+    collect_type_params(
+        fc,
+        dst_pointee,
+        0u32,
+        dst_vars.ref,
+        .allow_type_reflection = allow_type_reflection,
+    )!;
     return false while dst_vars.is_empty();
-    collect_type_params(fc, other_ty, 0u32, other_vars.ref)!;
+    collect_type_params(
+        fc,
+        other_ty,
+        0u32,
+        other_vars.ref,
+        .allow_type_reflection = allow_type_reflection,
+    )!;
     for i in 0usize..other_vars.len() {
         let v = other_vars.get(i).unwrap();
         return true while dst_vars.as_slice().contains(v.ref);
@@ -605,6 +630,7 @@ fn enclosing_parametric_write(
         origin.ordinal.as(usize),
         .other_deref = origin.indirect != 0u32,
         .allow_value_dst = true,
+        .allow_type_reflection = true,
     )
 }
 
@@ -628,6 +654,147 @@ fn invalidate_block_locals(body: *BodyIr, graph: *DependencyGraph, id: ExprId) -
                 graph.reset(.local(local));
             }
         }
+    }
+}
+
+-- Non-owning nominal view descriptors (e.g. `Slice<T>`, `SliceMut<T>`,
+-- `VecDequeSlice<T>`) store raw `usize` addresses rather than typed pointers,
+-- so `carries_view` alone returns `false`. Detect them via their non-`Drop`,
+-- non-`quote` `MemoryView` spec so parameter provenance and `requires separated`
+-- track them cleanly without widening owned containers or scalars.
+fn is_non_owning_view_descriptor(
+    fc: *Fcu,
+    ty: luna_pool.TypeRef,
+    drop_trait: ?DeclId,
+    clone_trait: ?DeclId,
+    depth: u32,
+) -> bool {
+    return false while depth >= 8u32;
+    let pool = fc.pool;
+    let tag = pool.tag_of(ty.core);
+    if tag matches .optional or .lift_op {
+        if TermId.from_raw(pool.data_of(ty.core)) is inner? do {
+            return is_non_owning_view_descriptor(
+                fc,
+                luna_pool.TypeRef.with_env(inner, ty.env),
+                drop_trait,
+                clone_trait,
+                depth + 1u32,
+            );
+        }
+        return false;
+    }
+    return false while not (tag matches .nominal or .nominal_nullary or .normal_form_type);
+    let has_quote = if luna_resolution.nominal_head(fc, ty.core) is decl? do {
+        if fc.metadata(decl) is meta! do { meta.has_quote_params } else { false }
+    } else {
+        true
+    }
+    return false while has_quote;
+    let has_drop = if drop_trait is dt? do {
+        alias_domain.nominal_has_drop_impl(fc, dt, ty.core)
+    } else {
+        false
+    }
+    return false while has_drop;
+    let empty = Slice<TermId>.empty();
+    alias_domain.nominal_has_memory_view_spec(fc, ty.core, empty, 0u32, .ignore_trait = clone_trait)
+}
+
+fn eval_const_bool_arg(pool: *SemanticPool, body: *BodyIr, id: ExprId, depth: u32) -> ?bool {
+    return null while depth >= 16u32;
+    let view = BodyExprView<.body = body> { id: id }
+    view match {
+        .constant(.boolean(b)) => b,
+        .constant(.comptime_value(tr)) if tr.env.is_empty() => {
+            return null while pool.tag_of(tr.core) != RawTermTag.val_bool;
+            pool.data_of(tr.core) != 0u32
+        },
+        .control_flow(.scope { op: _, child }) => eval_const_bool_arg(pool, body, child, depth + 1u32),
+        .control_flow(.block { statements, result: child?, ... }) if statements.is_empty() =>
+            eval_const_bool_arg(pool, body, child, depth + 1u32),
+        .arithmetic(.unary { op: .not_op, value }) => {
+            let inner = eval_const_bool_arg(pool, body, value, depth + 1u32)?;
+            not inner
+        },
+        _ => null,
+    }
+}
+
+-- Specialize same-module private non-cyclic callees taking `comptime bool`
+-- parameters when the call site supplies constant boolean actuals that prune
+-- at least one branch (`inline if reserved { ... } else { ... }`).
+fn try_specialize_private_comptime_call(
+    fc: *Fcu,
+    body: *BodyIr,
+    site: Call,
+    callee: DeclId,
+    oracle: *Oracle,
+    drop_trait: ?DeclId,
+    clone_trait: ?DeclId,
+    specialize_depth: u32,
+) -> !VerifyErr ?Draft {
+    return null while specialize_depth >= 4u32 or callee == body.owner.* or contracts.boundary(fc, callee);
+    let guard? = fc.decls.body(callee) else { return null; }
+    let callee_body = guard.view();
+    return null while not callee_body.ops_slice().contains(RawOp.if_op.ref);
+
+    var bindings = Vec<cfg.ComptimeBoolBinding>.new();
+    var param_ord = 0usize;
+    let locals = callee_body.locals_slice();
+    for i in 0usize..locals.len() {
+        let local = locals[i].*;
+        continue while not local.is_param or local.is_env_param;
+        let ord = param_ord;
+        param_ord += 1usize;
+        continue while not local.is_comptime or ord >= site.count();
+        let actual = site.argument(body, ord)!;
+        if eval_const_bool_arg(fc.pool, body, actual, 0u32) is val? do {
+            if LocalIdx.new(i.as(u32)) is slot? do {
+                bindings.push(cfg.ComptimeBoolBinding { local: slot, value: val });
+            }
+        }
+    }
+    return null while bindings.is_empty();
+
+    let spec_cfg = cfg.build_cfg(callee_body, .comptime_bools = bindings.as_slice(), .pool = fc.pool)!;
+    return null while not spec_cfg.pruned_branch;
+
+    var callee_sig = Signature.read(fc, callee)!;
+    let spec_mem =
+        analyze(
+            fc,
+            callee_body,
+            spec_cfg.ref,
+            oracle,
+            Slice<CleanupSite>.empty(),
+            Slice<u32>.empty(),
+            callee_sig.ref,
+            .clone_trait = clone_trait,
+            .drop_trait = drop_trait,
+            .specialize_depth = specialize_depth + 1u32,
+        )! {
+            _ => return null,
+        }
+    var behavior = spec_mem.calls;
+    let spec_res = spec_mem.resources;
+    let spec_facts = spec_res.facts;
+    for i in 0usize..spec_facts.len() {
+        let act = spec_facts.get(i).unwrap().action;
+        if act == .system_event {
+            behavior.purity = behavior.purity.min(0u8);
+            var f = behavior.flags;
+            f.no_sync = false;
+            f.no_free = false;
+            behavior.flags = f;
+        } else if act matches .write or .move or .kill or .connect {
+            behavior.purity = behavior.purity.min(3u8);
+        }
+    }
+    Draft {
+        behavior: behavior,
+        effects: callee_sig.effects,
+        facts: spec_facts,
     }
 }
 
@@ -1720,6 +1887,15 @@ impl Analysis {
                                         t,
                                         .drop_trait = self.output.resources.drop_trait.*,
                                         .scope = self.output.resources.scope.*,
+                                    )
+                                or alias_domain
+                                    .distinct_stack_owning_buffers(
+                                        self.fc.*,
+                                        self.body.*,
+                                        p,
+                                        t,
+                                        .drop_trait = self.output.resources.drop_trait.*,
+                                        .scope = self.output.resources.scope.*,
                                     ));
                     continue while isolated_sep;
                     let formal = if p.indirect == 0u32 { f.place } else { f.target }
@@ -1773,7 +1949,22 @@ impl Analysis {
         let d = if calls.ground_impl_callee(fc, body, site) is concrete? do {
             self.oracle.*.resolve(fc, body.owner.*, concrete)!
         } else if site.callee is decl? do {
-            self.oracle.*.resolve(fc, body.owner.*, decl)!
+            if
+                (try_specialize_private_comptime_call(
+                    fc,
+                    body,
+                    site,
+                    decl,
+                    self.oracle.*,
+                    self.output.resources.drop_trait.*,
+                    self.output.resources.clone_trait.*,
+                    self.specialize_depth.*,
+                )!) is specialized?
+            do {
+                specialized
+            } else {
+                self.oracle.*.resolve(fc, body.owner.*, decl)!
+            }
         } else if site.function is value? do {
             let t = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
             Draft.from_signature(fc, Signature.decode(fc.pool, t.core)!, null)!
@@ -2635,7 +2826,17 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
             return error VerifyErr.CfgMalformed while slot.index() >= ctx.body.*.locals_slice().len();
 
             let local = ctx.body.*.locals_slice()[slot.index()].*;
-            if not local.is_comptime and carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*) {
+            if
+                not local.is_comptime
+                    and (carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*)
+                        or is_non_owning_view_descriptor(
+                            ctx.fc.*,
+                            local.ty,
+                            ctx.output.resources.drop_trait.*,
+                            ctx.output.resources.clone_trait.*,
+                            0u32,
+                        ))
+            {
                 start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) }, .structural = true);
             }
         }
@@ -2647,7 +2848,17 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
             ctx.output.resources.capture_origins.push(origin);
 
             let local = ctx.body.*.locals_slice()[slot.index()].*;
-            if not local.is_comptime and carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*) {
+            if
+                not local.is_comptime
+                    and (carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*)
+                        or is_non_owning_view_descriptor(
+                            ctx.fc.*,
+                            local.ty,
+                            ctx.output.resources.drop_trait.*,
+                            ctx.output.resources.clone_trait.*,
+                            0u32,
+                        ))
+            {
                 start
                     .depend(
                         .local(slot),
@@ -2667,7 +2878,14 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
         -- runtime carriers are distinct environment slots and retain roots.
         continue while slot.is_comptime;
         continue while not slot.is_param and not slot.is_env_param;
-        continue while not carries_view(ctx.fc.*, slot.ty, 0u32, .ptc = ctx.ptc.*);
+        continue while not carries_view(ctx.fc.*, slot.ty, 0u32, .ptc = ctx.ptc.*)
+            and not is_non_owning_view_descriptor(
+                ctx.fc.*,
+                slot.ty,
+                ctx.output.resources.drop_trait.*,
+                ctx.output.resources.clone_trait.*,
+                0u32,
+            );
 
         let l = LocalIdx.new(i.as(u32)).unwrap();
         start.depend(.local(l), Place.local(ctx.body.*, l)!, .structural = true);
@@ -2945,6 +3163,7 @@ fn analyze(
     .copy_locals: Slice<bool> = Slice<bool>.empty(),
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
     .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
+    .specialize_depth: u32 = 0u32,
 ) -> !VerifyErr MemoryEffects {
     let bounds = declared(body, .pool = fc.pool, .fc = fc)!;
     let id = body.owner.*;
@@ -3063,6 +3282,7 @@ fn analyze(
         empty_views: empty_views,
         ptc: ptc,
         hir: hir,
+        specialize_depth: specialize_depth,
     }
     ctx.drop_calls = drop_calls;
     for _ in 0usize..count {

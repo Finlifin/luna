@@ -184,6 +184,7 @@ fn append_concrete_returned(
 struct ViewOperand {
     term_id: TermId,
     receiver: Place,
+    forbid_open: bool = false,
 }
 
 derive Clone, Copy for ViewOperand;
@@ -226,12 +227,15 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
                     if pool.tag_of(sub) == RawTermTag.comptime_call {
                         return null while (projection(pool, sub)!).is_some();
                     }
-                    pending.push(ViewOperand { term_id: sub, receiver: base });
+                    pending.push(ViewOperand { term_id: sub, receiver: base, forbid_open: true });
                 }
                 continue;
             }
             return null while not append_concrete_returned(fc, concrete, base, site, result.ref)!;
             continue;
+        }
+        if item.forbid_open and pool.tag_of(call) == RawTermTag.comptime_call {
+            return null while (projection(pool, call)!).is_some();
         }
         let projected = if pool.tag_of(call) == RawTermTag.comptime_call {
             projection(pool, call, .selected = true)!
@@ -259,7 +263,14 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
         if next_opt is next? do {
             return error VerifyErr.MemoryBudgetExceeded(site) while pending.len() + next.len() > fuel;
             for j in 0usize..next.len() {
-                pending.push(ViewOperand { term_id: next.get(j).unwrap(), receiver: base });
+                pending
+                    .push(
+                        ViewOperand {
+                            term_id: next.get(j).unwrap(),
+                            receiver: base,
+                            forbid_open: item.forbid_open,
+                        },
+                    );
             }
             continue;
         }

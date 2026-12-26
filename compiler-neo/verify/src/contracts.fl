@@ -202,7 +202,7 @@ fn abstract_view(
             and pool.tag_of(subject.core) == luna_pool.RawTermTag.rigid_type
             and pool.data_of(subject.core) == iface.raw_u32();
     let valid_subject = if concrete_impl.is_some() {
-        calls.witness_is_ground(pool, body, witness)
+        calls.witness_concrete_view_subject_valid(pool, body, witness)
     } else {
         own_receiver or (pool.tag_of(subject.core) matches .bound or .bound_large)
     }

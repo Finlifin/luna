@@ -19,7 +19,7 @@ use luna_body_ir.{
     RawOp,
     RawPatOp,
 }
-use luna_pool.{TermId, TypeRef}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use passes.VerifyErr;
 use std.prelude.*;
 
@@ -87,6 +87,62 @@ impl RegionId {
     pure fn index(self) -> usize = self'bitvec.as(usize);
 }
 
+pub struct ComptimeBoolBinding {
+    pub local: LocalIdx,
+    pub value: bool,
+}
+
+derive Clone, Copy, Eq, Debug for ComptimeBoolBinding;
+
+fn eval_comptime_bool(
+    pool: ?*SemanticPool,
+    body: *BodyIr,
+    id: ExprId,
+    bindings: Slice<ComptimeBoolBinding>,
+    depth: u32,
+) -> ?bool {
+    return null while depth >= 16u32 or bindings.is_empty();
+    let view = BodyExprView<.body = body> { id: id }
+    view match {
+        .constant(.boolean(b)) => b,
+        .constant(.comptime_value(tr)) if tr.env.is_empty() => {
+            let store = pool?;
+            return null while store.tag_of(tr.core) != RawTermTag.val_bool;
+            store.data_of(tr.core) != 0u32
+        },
+        .local_read(slot) => {
+            for i in 0usize..bindings.len() {
+                let entry = bindings[i].*;
+                return entry.value while entry.local == slot;
+            }
+            null
+        },
+        .control_flow(.scope { op: _, child }) =>
+            eval_comptime_bool(pool, body, child, bindings, depth + 1u32),
+        .control_flow(.block { statements, result: child?, ... }) if statements.is_empty() =>
+            eval_comptime_bool(pool, body, child, bindings, depth + 1u32),
+        .arithmetic(.unary { op: .not_op, value }) => {
+            let inner = eval_comptime_bool(pool, body, value, bindings, depth + 1u32)?;
+            not inner
+        },
+        .arithmetic(.binary { op: .and_op, left, right }) => {
+            let l = eval_comptime_bool(pool, body, left, bindings, depth + 1u32);
+            return false while l == false;
+            let r = eval_comptime_bool(pool, body, right, bindings, depth + 1u32);
+            return false while r == false;
+            if l == true and r == true { true } else { null }
+        },
+        .arithmetic(.binary { op: .or_op, left, right }) => {
+            let l = eval_comptime_bool(pool, body, left, bindings, depth + 1u32);
+            return true while l == true;
+            let r = eval_comptime_bool(pool, body, right, bindings, depth + 1u32);
+            return true while r == true;
+            if l == false and r == false { false } else { null }
+        },
+        _ => null,
+    }
+}
+
 pub struct Cfg {
     pub entry: ExprId,
     offsets: Vec<usize>,
@@ -94,6 +150,7 @@ pub struct Cfg {
     parents: Vec<?ExprId>,
     owner: Vec<?RegionId>,
     pub regions: Vec<Region>,
+    pub pruned_branch: bool = false,
 }
 
 impl Cfg {
@@ -208,6 +265,7 @@ struct Builder {
     pending: Vec<Jump>,
     loops: Vec<?LocalIdx>,
     tail: ?ExprId = null,
+    pruned_branch: bool = false,
 }
 
 impl Builder {
@@ -494,7 +552,13 @@ impl Builder {
         }
     }
 
-    fn control(*self, body: *BodyIr, flow: ControlExpr) -> !VerifyErr void {
+    fn control(
+        *self,
+        body: *BodyIr,
+        flow: ControlExpr,
+        .comptime_bools: Slice<ComptimeBoolBinding> = Slice<ComptimeBoolBinding>.empty(),
+        .pool: ?*SemanticPool = null,
+    ) -> !VerifyErr void {
         let id = self.current.*;
         flow match {
             .block { op: _, statements, result } => {
@@ -507,8 +571,21 @@ impl Builder {
 
             .branch { condition, yes, no } => {
                 self.append(condition)!;
-                self.fork(condition, yes, .yes)!;
-                self.fork(condition, no, .no)!;
+                if eval_comptime_bool(pool, body, condition, comptime_bools, 0u32) is taken? do {
+                    self.pruned_branch.* = true;
+                    if taken {
+                        self.fork(condition, yes, .yes)!;
+                        if no is dead? do {
+                            let _ = self.child(dead)!;
+                        }
+                    } else {
+                        let _ = self.child(yes)!;
+                        self.fork(condition, no, .no)!;
+                    }
+                } else {
+                    self.fork(condition, yes, .yes)!;
+                    self.fork(condition, no, .no)!;
+                }
                 self.tail.* = null;
             },
 
@@ -550,7 +627,13 @@ impl Builder {
         }
     }
 
-    fn instruction(*self, body: *BodyIr, id: ExprId) -> !VerifyErr void {
+    fn instruction(
+        *self,
+        body: *BodyIr,
+        id: ExprId,
+        .comptime_bools: Slice<ComptimeBoolBinding> = Slice<ComptimeBoolBinding>.empty(),
+        .pool: ?*SemanticPool = null,
+    ) -> !VerifyErr void {
         self.current.* = id;
         self.first.push(id);
         self.parent.push(null);
@@ -689,7 +772,8 @@ impl Builder {
         let view = BodyExprView<.body = body> { id: id }
         view match {
             .invalid or .other(_) => return error VerifyErr.CfgMalformed,
-            .control_flow(flow) => self.control(body, flow)!,
+            .control_flow(flow) =>
+                self.control(body, flow, .comptime_bools = comptime_bools, .pool = pool)!,
             .constant(.present(value)) or .residual(value) or .take_view(value) => self.append(value)!,
             .local_write(write) => self.visit_local_write(write)!,
 
@@ -992,7 +1076,11 @@ impl Builder {
     }
 }
 
-pub fn build_cfg(body: *BodyIr) -> !VerifyErr Cfg {
+pub fn build_cfg(
+    body: *BodyIr,
+    .comptime_bools: Slice<ComptimeBoolBinding> = Slice<ComptimeBoolBinding>.empty(),
+    .pool: ?*SemanticPool = null,
+) -> !VerifyErr Cfg {
     let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
     let n = body.expr_count();
     return error VerifyErr.CfgMalformed while root.index() >= n;
@@ -1012,7 +1100,13 @@ pub fn build_cfg(body: *BodyIr) -> !VerifyErr Cfg {
     offsets.push(0usize);
 
     for i in 0usize..n {
-        b.instruction(body, ExprId.new(i.as(u32)).unwrap())!;
+        b
+            .instruction(
+                body,
+                ExprId.new(i.as(u32)).unwrap(),
+                .comptime_bools = comptime_bools,
+                .pool = pool,
+            )!;
         offsets.push(0usize);
         owner.push(null);
     }
@@ -1055,6 +1149,7 @@ pub fn build_cfg(body: *BodyIr) -> !VerifyErr Cfg {
         parents: b.parent,
         owner: owner,
         regions: regions,
+        pruned_branch: b.pruned_branch,
     }
 
     result.visit(body, b.first.as_slice())!;

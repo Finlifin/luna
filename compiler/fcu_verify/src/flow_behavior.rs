@@ -3844,7 +3844,12 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 let mut res = TextOriginSet::default();
                 for it in items.iter() {
                     let o = self.walk_expr(env, it);
-                    res.join(&o.text);
+                    if it.is_some()
+                        && it.index() < self.body.node_count()
+                        && type_may_contain_str(self.pt.fcu, self.body.ty(it).core)
+                    {
+                        res.join(&o.text);
+                    }
                 }
                 WalkResult {
                     text: res,
@@ -4207,6 +4212,12 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
 
     fn check_text_return(&mut self, origin: &TextOriginSet, ret_expr: ExprId) {
         if !self.text_active || self.in_probe {
+            return;
+        }
+        if ret_expr.is_some()
+            && ret_expr.index() < self.body.node_count()
+            && !type_may_contain_str(self.pt.fcu, self.body.ty(ret_expr).core)
+        {
             return;
         }
         if let Some(local) = origin.local_buffer {
@@ -5097,6 +5108,147 @@ fn pattern_has_embedded_expr(body: BodyIrRef<'_>, pat: PatId) -> bool {
             .any(|(_, p)| pattern_has_embedded_expr(body, p)),
         _ => false,
     }
+}
+
+fn type_may_contain_str(fcu: &fcu::Fcu, ty: TermId) -> bool {
+    let mut visited = SmallVec::<[TermId; 16]>::new();
+    type_may_contain_str_inner(fcu, ty, 0, &mut visited, None)
+}
+
+fn type_may_contain_str_inner(
+    fcu: &fcu::Fcu,
+    ty: TermId,
+    depth: u32,
+    visited: &mut SmallVec<[TermId; 16]>,
+    env_args: Option<&[TermId]>,
+) -> bool {
+    use semantic_pool::{Primitive, Sort, TermData};
+    if depth > 16 {
+        return true;
+    }
+    if ty == TermId::STR || ty == TermId::ANY_TYPE {
+        return true;
+    }
+    if env_args.is_none() {
+        if visited.contains(&ty) {
+            return false;
+        }
+        visited.push(ty);
+    }
+    let res = match fcu.pool.view(ty) {
+        TermData::Primitive(Primitive::Str) => true,
+        TermData::Primitive(_) => false,
+        TermData::Bound { index, sort, .. } => {
+            if sort != Sort::Type {
+                false
+            } else if let Some(ea) = env_args
+                && let Some(&resolved) = ea.get(index as usize)
+                && resolved != ty
+            {
+                type_may_contain_str_inner(fcu, resolved, depth + 1, visited, None)
+            } else {
+                true
+            }
+        }
+        TermData::Rigid { sort, .. } | TermData::Hole { sort, .. } => sort == Sort::Type,
+        TermData::Optional(inner) | TermData::Pointer(inner) | TermData::Lift(inner) => {
+            type_may_contain_str_inner(fcu, inner, depth + 1, visited, env_args)
+        }
+        TermData::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_may_contain_str_inner(fcu, e, depth + 1, visited, env_args)),
+        TermData::Record(fields) => fields
+            .iter()
+            .any(|&(_, fty)| type_may_contain_str_inner(fcu, fty, depth + 1, visited, env_args)),
+        TermData::ErrorResult { errors, result } => {
+            type_may_contain_str_inner(fcu, result, depth + 1, visited, env_args)
+                || errors
+                    .iter()
+                    .any(|&e| type_may_contain_str_inner(fcu, e, depth + 1, visited, env_args))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_may_contain_str_inner(fcu, result, depth + 1, visited, env_args)
+                || type_may_contain_str_inner(fcu, errors, depth + 1, visited, env_args)
+        }
+        TermData::Computation { result, .. } => {
+            type_may_contain_str_inner(fcu, result, depth + 1, visited, env_args)
+        }
+        TermData::NormalForm { args, .. } => args
+            .iter()
+            .any(|&a| type_may_contain_str_inner(fcu, a, depth + 1, visited, env_args)),
+        TermData::Nominal { decl, args } => {
+            if args
+                .iter()
+                .any(|&a| type_may_contain_str_inner(fcu, a, depth + 1, visited, env_args))
+            {
+                true
+            } else if let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+                let resolved_args: SmallVec<[TermId; 8]> = args
+                    .iter()
+                    .map(|&a| match (fcu.pool.view(a), env_args) {
+                        (TermData::Bound { index, .. }, Some(ea)) => {
+                            ea.get(index as usize).copied().unwrap_or(a)
+                        }
+                        _ => a,
+                    })
+                    .collect();
+                let field_env = if resolved_args.is_empty() {
+                    None
+                } else {
+                    Some(resolved_args.as_slice())
+                };
+                let mut found = false;
+                if !hdr.fields.is_empty() {
+                    for pair in fcu.pool.extra_slice(hdr.fields).chunks_exact(2) {
+                        if type_may_contain_str_inner(
+                            fcu,
+                            TermId(pair[1]),
+                            depth + 1,
+                            visited,
+                            field_env,
+                        ) {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if !found && !hdr.variants.is_empty() {
+                    let words = fcu.pool.extra_slice(hdr.variants);
+                    let mut i = 1usize;
+                    'variants: while i + 2 < words.len() {
+                        let fcount = words[i + 2] as usize;
+                        i += 3;
+                        for _ in 0..fcount {
+                            if i + 1 < words.len() {
+                                if type_may_contain_str_inner(
+                                    fcu,
+                                    TermId(words[i + 1]),
+                                    depth + 1,
+                                    visited,
+                                    field_env,
+                                ) {
+                                    found = true;
+                                    break 'variants;
+                                }
+                            }
+                            i += 2;
+                        }
+                    }
+                }
+                found
+            } else {
+                false
+            }
+        }
+        TermData::TraitObject { .. }
+        | TermData::Closure { .. }
+        | TermData::ContextualClosure { .. } => true,
+        _ => false,
+    };
+    if env_args.is_none() {
+        visited.pop();
+    }
+    res
 }
 
 fn pattern_is_irrefutable(body: BodyIrRef<'_>, pat: PatId) -> bool {

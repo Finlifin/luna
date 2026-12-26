@@ -41,6 +41,65 @@ fn runtime_for(body: *BodyIr, expr: ExprId) -> luna_pool.RuntimeEnvId {
     }
 }
 
+fn term_valid_for_concrete_view(pool: *luna_pool.SemanticPool, root: luna_pool.TermId) -> bool {
+    var stack = Vec<luna_pool.TermId>.new();
+    var seen = Vec<u32>.new();
+    stack.push(root);
+    while stack.pop() is id? do {
+        let raw = id.raw_u32();
+        continue while seen.as_slice().contains(raw.ref);
+        return false while seen.len() >= 4096usize or not pool.contains(id);
+        seen.push(raw);
+        let tag = pool.tag_of(id);
+        return false while tag
+            matches .hole
+                or .rigid_runtime
+                or .comptime_call
+                or .associated_type
+                or .associated_value
+                or .associated_type_call;
+        if luna_pool.data_is_term(tag) {
+            let child? = luna_pool.TermId.from_raw(pool.data_of(id)) else { return false; }
+            stack.push(child);
+        }
+        for i in 0usize..pool.extra_slice(id).len_usize() {
+            continue while not pool.extra_is_term(id, i);
+            let word? = pool.extra_word(id, i) else { return false; }
+            let child? = luna_pool.TermId.from_raw(word) else { return false; }
+            stack.push(child);
+        }
+    }
+    true
+}
+
+-- Concrete trait-impl view subjects may carry open type/const binders
+-- (e.g. `Slice<T>`, `*T`, `Array<KeySlot32, SLOTS>`) as long as the head
+-- is concrete and neither the subject nor `impl_subst` depends on runtime
+-- environments or unevaluated projections. Expansion in `selected_projections`
+-- still fails closed if the selected impl's own view depends on an open binder.
+fn witness_concrete_view_subject_valid(
+    pool: *luna_pool.SemanticPool,
+    body: *BodyIr,
+    record: luna_body_ir.BodyWitnessRecord,
+) -> bool {
+    return true while witness_is_ground(pool, body, record);
+    return false while record.subject.has_runtime_env();
+    let head_tag = pool.tag_of(record.subject.core);
+    return false while head_tag
+        matches .bound or .bound_large or .rigid_type or .rigid_value or .rigid_runtime or .hole;
+    return false while not term_valid_for_concrete_view(pool, record.subject.core);
+    let words = body.extra_slice();
+    var pos = record.impl_subst.start_usize();
+    while pos + 1usize < record.impl_subst.end_usize() {
+        let core? = luna_pool.TermId.from_raw(words[pos].*) else { return false; }
+        let env? = luna_pool.RuntimeEnvId.new(words[pos + 1usize].*) else { return false; }
+        return false while env != luna_pool.RuntimeEnvId.empty;
+        return false while not term_valid_for_concrete_view(pool, core);
+        pos += 2usize;
+    }
+    true
+}
+
 fn witness_is_ground(
     pool: *luna_pool.SemanticPool,
     body: *BodyIr,

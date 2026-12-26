@@ -212,9 +212,58 @@ fn is_non_arith_precondition(body: *BodyIr, id: ExprId) -> bool {
     }
 }
 
+fn unwrap_local_read(body: *BodyIr, start: ExprId) -> ?LocalIdx {
+    var cur = start;
+    for _ in 0usize..16usize {
+        return null while cur.index() >= body.expr_count();
+        let v = BodyExprView<.body = body> { id: cur }
+        v match {
+            .local_read(l) => return l,
+            .control_flow(.scope { child, ... }) => cur = child,
+            .control_flow(.block { statements, result: r?, ... }) if statements.is_empty() => cur = r,
+            _ => return null,
+        }
+    }
+    null
+}
+
+fn callee_known_pure(fc: ?*Fcu, callee: ?DeclId) -> bool {
+    let unit? = fc else { return false; }
+    let target? = callee else { return false; }
+    if signatures.Signature.declared(unit, target) is sig! do {
+        return sig.pure_call;
+    }
+    false
+}
+
+fn record_comptime_receiver_mutation(
+    pool: *SemanticPool,
+    fc: ?*Fcu,
+    body: *BodyIr,
+    is_comptime_body: bool,
+    arg0: ExprId,
+    callee: ?DeclId,
+    modified: *Vec<u32>,
+    addr_taken: *Vec<u32>,
+) {
+    let local? = unwrap_local_read(body, arg0) else { return; }
+    let locals = body.locals_slice();
+    return while local.index() >= locals.len();
+    let meta = locals[local.index()].*;
+    return while not meta.is_mutable;
+    return while not is_comptime_body and not meta.is_comptime;
+    return while callee_known_pure(fc, callee);
+    let _ = pool;
+    push_unique_u32(modified, local.raw_u32());
+    push_unique_u32(addr_taken, local.raw_u32());
+}
+
 -- Scan locals modified or address-taken inside an expression subtree.
 fn scan_locals_in_expr(
+    pool: *SemanticPool,
+    fc: ?*Fcu,
     body: *BodyIr,
+    is_comptime_body: bool,
     root: ExprId,
     modified: *Vec<u32>,
     addr_taken: *Vec<u32>,
@@ -317,12 +366,44 @@ fn scan_locals_in_expr(
             .constant(.present(x)) or .error_op(.propagate(x)) or .error_op(.convert { value: x, ... }) or .take_view(x) or .residual(x) => stack.push(x),
             .call(.simple { callee, arguments }) => {
                 stack.push(callee);
+                if arguments.len_usize() > 0usize {
+                    if extra_expr(body, arguments, 0usize) is a0! do {
+                        record_comptime_receiver_mutation(
+                            pool,
+                            fc,
+                            body,
+                            is_comptime_body,
+                            a0,
+                            calls.target(body, callee),
+                            modified,
+                            addr_taken,
+                        );
+                    }
+                }
                 for i in 0usize..arguments.len_usize() {
                     if extra_expr(body, arguments, i) is a! do { stack.push(a); }
                 }
             },
             .call(.general { callee, arguments, environments, ... }) => {
                 stack.push(callee);
+                if Call.read(body, id) is found! do {
+                    if found is site? do {
+                        if site.count() > 0usize {
+                            if site.argument(body, 0usize) is a0! do {
+                                record_comptime_receiver_mutation(
+                                    pool,
+                                    fc,
+                                    body,
+                                    is_comptime_body,
+                                    a0,
+                                    site.callee,
+                                    modified,
+                                    addr_taken,
+                                );
+                            }
+                        }
+                    }
+                }
                 for i in 0usize..arguments.len_usize() {
                     if extra_expr(body, arguments, i) is a! do { stack.push(a); }
                 }
@@ -330,7 +411,69 @@ fn scan_locals_in_expr(
                     if extra_expr(body, environments, i) is a! do { stack.push(a); }
                 }
             },
+            .call(.planned { decl, has_plan: _, arguments }) => {
+                if arguments.len_usize() > 0usize {
+                    if extra_expr(body, arguments, 0usize) is a0! do {
+                        record_comptime_receiver_mutation(
+                            pool,
+                            fc,
+                            body,
+                            is_comptime_body,
+                            a0,
+                            decl,
+                            modified,
+                            addr_taken,
+                        );
+                    }
+                }
+                for i in 0usize..arguments.len_usize() {
+                    if extra_expr(body, arguments, i) is a! do { stack.push(a); }
+                }
+            },
+            .call_witness(w) => {
+                if Call.read(body, id) is found! do {
+                    if found is site? do {
+                        if site.function is fexpr? do {
+                            stack.push(fexpr);
+                        }
+                        if site.count() > 0usize {
+                            if site.argument(body, 0usize) is a0! do {
+                                record_comptime_receiver_mutation(
+                                    pool,
+                                    fc,
+                                    body,
+                                    is_comptime_body,
+                                    a0,
+                                    site.callee,
+                                    modified,
+                                    addr_taken,
+                                );
+                            }
+                        }
+                        for k in 0usize..site.count() {
+                            if site.argument(body, k) is a! do { stack.push(a); }
+                        }
+                    }
+                }
+                for i in 0usize..w.environments.len_usize() {
+                    if extra_expr(body, w.environments, i) is e! do { stack.push(e); }
+                }
+            },
             .call(.intrinsic { inputs, ... }) => {
+                if inputs.len_usize() > 0usize {
+                    if extra_expr(body, inputs, 0usize) is a0! do {
+                        record_comptime_receiver_mutation(
+                            pool,
+                            fc,
+                            body,
+                            is_comptime_body,
+                            a0,
+                            null,
+                            modified,
+                            addr_taken,
+                        );
+                    }
+                }
                 for i in 0usize..inputs.len_usize() {
                     if extra_expr(body, inputs, i) is a! do { stack.push(a); }
                 }
@@ -666,6 +809,7 @@ struct Prover {
     fc: ?*Fcu,
     require_static_assertions: bool,
     is_verified: bool,
+    is_comptime_body: bool = false,
     in_probe: bool = false,
     loop_depth: u32 = 0u32,
     safe: Vec<bool>,
@@ -907,7 +1051,15 @@ impl Prover {
         let entry_env = env.copy();
         var modified = Vec<u32>.new();
         var loop_addr = Vec<u32>.new();
-        scan_locals_in_expr(self.body.*, loop_body, modified.ref, loop_addr.ref);
+        scan_locals_in_expr(
+            self.pool.*,
+            self.fc.*,
+            self.body.*,
+            self.is_comptime_body.*,
+            loop_body,
+            modified.ref,
+            loop_addr.ref,
+        );
 
         var havoc_env = env.copy();
         for i in 0usize..modified.len() {
@@ -1784,12 +1936,19 @@ pub fn verify_scalar_flow(
     .fc: ?*Fcu = null,
 ) -> !VerifyErr ScalarFlow {
     let n = body.expr_count();
+    var is_comptime_body = false;
+    if fc is unit? do {
+        if signatures.Signature.declared(unit, body.owner.*) is decl_sig! do {
+            is_comptime_body = decl_sig.comptime_phase;
+        }
+    }
     var p = Prover {
         pool: pool,
         body: body,
         fc: fc,
         require_static_assertions: require_static_assertions,
         is_verified: is_verified,
+        is_comptime_body: is_comptime_body,
         safe: Vec<bool>.with_capacity(n),
         invalid: Vec<bool>.with_capacity(n),
         unproved: Vec<bool>.with_capacity(n),
@@ -1805,7 +1964,15 @@ pub fn verify_scalar_flow(
     -- Pre-scan address-taken locals across the body.
     if body.root.* is root_expr? do {
         var ignored_mod = Vec<u32>.new();
-        scan_locals_in_expr(body, root_expr, ignored_mod.ref, p.address_taken.ref);
+        scan_locals_in_expr(
+            pool,
+            fc,
+            body,
+            is_comptime_body,
+            root_expr,
+            ignored_mod.ref,
+            p.address_taken.ref,
+        );
     }
 
     -- Extract function-level `decreases` measure (if present) for direct self-recursion proofs.

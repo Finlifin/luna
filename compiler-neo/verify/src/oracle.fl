@@ -633,6 +633,16 @@ impl Oracle {
     }
 
     fn resolve(*self, fc: *Fcu, caller: DeclId, id: DeclId) -> !VerifyErr Draft {
+        -- A `pure comptime fn` with empty effect row executes strictly at
+        -- compile time without runtime memory or I/O effects (even if its
+        -- body mutates local comptime lists via value-ref helpers such as
+        -- `meta.List.push`). Honor its declared pure comptime contract
+        -- uniformly for both public and private helpers.
+        let ct_sig = Signature.declared(fc, id)!;
+        if ct_sig.comptime_phase and ct_sig.pure_call and ct_sig.effects == luna_pool.EffectRowId.EMPTY {
+            return Draft.from_declaration(fc, id);
+        }
+
         -- An SCC draft contains concrete effects, not ordered callback
         -- recipes. A private wrapper still exports its symbolic invocation
         -- to local callers, including while the component is being solved.

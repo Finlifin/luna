@@ -1293,11 +1293,60 @@ fn type_is_proven_noncarrying_env(
             let Some(nh) = fcu.decls.nominals.get(decl.0) else {
                 return false;
             };
-            if fcu_tyres::decode_param_decls(&fcu.pool, nh.type_params)
-                .iter()
-                .any(|p| p.sort == fcu::Sort::Runtime)
-            {
-                return false;
+            let tp_decls = fcu_tyres::decode_param_decls(&fcu.pool, nh.type_params);
+            let has_runtime_param = tp_decls.iter().any(|p| p.sort == fcu::Sort::Runtime);
+            if has_runtime_param {
+                // Only stateless `DefaultAllocator` runtime parameters carry no borrowed views;
+                // custom allocators and instance owners (`quote owner: *T`) remain view-carrying.
+                // Also verify every non-allocator type argument (e.g. `T` in `Vec<T, A, alloc>`)
+                // is non-carrying, because containers store elements behind raw `usize` addresses.
+                let mut i = 0usize;
+                while i < tp_decls.len() {
+                    let Some(&raw_arg) = args.get(i) else {
+                        return false;
+                    };
+                    let (resolved, resolved_env) = resolve_bound_in_env(fcu, raw_arg, env);
+                    if tp_decls[i].sort == fcu::Sort::Runtime {
+                        let is_default_alloc = matches!(
+                            fcu.pool.view(resolved),
+                            TermData::RuntimeGlobal(gid)
+                                if fcu.runtime_origins.origin(gid)
+                                    == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
+                        );
+                        if !is_default_alloc {
+                            return false;
+                        }
+                        i += 1;
+                    } else if tp_decls[i].sort == fcu::Sort::Type {
+                        // Skip the allocator type param paired directly with a `DefaultAllocator`
+                        // runtime parameter; verify all element/payload type arguments.
+                        let next_is_default_alloc = i + 1 < tp_decls.len()
+                            && tp_decls[i + 1].sort == fcu::Sort::Runtime
+                            && args.get(i + 1).is_some_and(|&na| {
+                                let (nr, _) = resolve_bound_in_env(fcu, na, env);
+                                matches!(
+                                    fcu.pool.view(nr),
+                                    TermData::RuntimeGlobal(gid)
+                                        if fcu.runtime_origins.origin(gid)
+                                            == Some(fcu::GlobalRuntimeOrigin::DefaultAllocator)
+                                )
+                            });
+                        if !next_is_default_alloc
+                            && !type_is_proven_noncarrying_env(
+                                fcu,
+                                resolved,
+                                resolved_env,
+                                visiting,
+                                depth + 1,
+                            )
+                        {
+                            return false;
+                        }
+                        i += 1;
+                    } else {
+                        i += 1;
+                    }
+                }
             }
             let child_env = if args.is_empty() {
                 None

@@ -2033,6 +2033,34 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 let mut joined: Option<FlowState> = None;
                 let mut joined_borrow: Option<BorrowTarget> = None;
                 let mut joined_owned_dyn: Option<bool> = None;
+                let scrut_ty_for_exhaust = direct_affine_local
+                    .map(|l| self.body.locals[l.index()].ty.core)
+                    .unwrap_or_else(|| {
+                        if value.is_some() && value.index() < self.body.node_count() {
+                            self.body.ty(value).core
+                        } else {
+                            TermId::ANY_TYPE
+                        }
+                    });
+                let scrut_closed_errors: Option<SmallVec<[TermId; 4]>> =
+                    match self.pt.fcu.pool.view(scrut_ty_for_exhaust) {
+                        semantic_pool::TermData::ErrorResult { errors, .. } => {
+                            let all_concrete = errors.iter().all(|&e| {
+                                e != TermId::ANY_TYPE
+                                    && !matches!(
+                                        self.pt.fcu.pool.view(e),
+                                        semantic_pool::TermData::Bound { .. }
+                                            | semantic_pool::TermData::Rigid { .. }
+                                            | semantic_pool::TermData::Hole { .. }
+                                    )
+                            });
+                            all_concrete.then(|| errors.iter().copied().collect())
+                        }
+                        _ => None,
+                    };
+                let mut covered_ok = false;
+                let mut covered_any_error = false;
+                let mut covered_error_tys: SmallVec<[TermId; 4]> = SmallVec::new();
 
                 for arm in arms {
                     if fallthrough_state.diverged {
@@ -2282,6 +2310,53 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                         joined_owned_dyn =
                             Some(joined_owned_dyn.map_or(arm_owned_dyn, |a| a && arm_owned_dyn));
+                    }
+                    if !has_guard {
+                        if pat_irrefutable {
+                            fallthrough_state.diverged = true;
+                        } else {
+                            let mut pat_work: SmallVec<[PatId; 4]> =
+                                smallvec::smallvec![arm.pattern];
+                            while let Some(p) = pat_work.pop() {
+                                if p.is_none() || p.index() >= self.body.patterns.len() {
+                                    continue;
+                                }
+                                match self.body.pat_view(p) {
+                                    PatView::Or(alts) => pat_work.extend(alts.iter()),
+                                    PatView::Binding { inner, .. }
+                                    | PatView::Observe { inner, .. }
+                                        if inner.is_some() =>
+                                    {
+                                        pat_work.push(inner);
+                                    }
+                                    PatView::ErrorResult { label, inner }
+                                        if inner.is_none()
+                                            || pattern_is_irrefutable(self.body, inner) =>
+                                    {
+                                        match label.get() {
+                                            None => covered_ok = true,
+                                            Some(err_ty) if err_ty == TermId::ANY_TYPE => {
+                                                covered_any_error = true;
+                                            }
+                                            Some(err_ty) => {
+                                                if !covered_error_tys.contains(&err_ty) {
+                                                    covered_error_tys.push(err_ty);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if covered_ok
+                                && (covered_any_error
+                                    || scrut_closed_errors.as_ref().is_some_and(|errs| {
+                                        errs.iter().all(|et| covered_error_tys.contains(et))
+                                    }))
+                            {
+                                fallthrough_state.diverged = true;
+                            }
+                        }
                     }
                 }
 
@@ -6979,6 +7054,7 @@ pub fn verify_affine_and_cleanup(
     // 2. Disjunctive type-equality preconditions `requires T == u8 or T == u16 ...`.
     let mut proven_copy_rigids: SmallVec<[TermId; 4]> = SmallVec::new();
     let mut proven_linear_rigids: SmallVec<[TermId; 4]> = SmallVec::new();
+    let mut proven_trait_bounds: SmallVec<[(TermId, fcu::DeclId); 4]> = SmallVec::new();
     let mut bound_subst: SmallVec<[(u32, TermId); 8]> = SmallVec::new();
     if let Some(fcu::VerifyKey::Instance(inst_id)) = fcu::VerifyKey::from_anal_unit(unit)
         && let Some(inst_key) = pt.fcu.open_instances.key(inst_id)
@@ -6995,6 +7071,21 @@ pub fn verify_affine_and_cleanup(
     }
     if let Some(sig) = provider.resolve_decl_sig(pt, body.header.decl) {
         collect_bound_subst_from_sig_and_body(&pt.fcu.pool, sig.sig, body, &mut bound_subst);
+        for (i, p) in fcu_tyres::decode_param_decls(&pt.fcu.pool, sig.type_params)
+            .iter()
+            .enumerate()
+        {
+            if !bound_subst.iter().any(|&(idx, _)| idx == i as u32) {
+                let rigid = pt.fcu.pool.intern_term(
+                    pt.tid,
+                    &semantic_pool::TermKey::Rigid {
+                        decl: fcu::runtime_env::clause_rigid(body.header.decl, i),
+                        sort: p.sort,
+                    },
+                );
+                record_bound_subst(&mut bound_subst, i as u32, rigid);
+            }
+        }
         let env = fcu_tyres::CapabilityEnv::from_signature(pt, sig.capabilities);
         let mut args = Vec::new();
         for &(index, ty) in &bound_subst {
@@ -7019,11 +7110,15 @@ pub fn verify_affine_and_cleanup(
             _ => None,
         };
         for (_, goal, _) in env.expand_super_traits(pt) {
-            if pt.fcu.protocols.copy_trait == Some(goal.trait_id)
-                && let Some(ty) = resolve(goal.subject.core)
-                && !proven_copy_rigids.contains(&ty)
-            {
-                proven_copy_rigids.push(ty);
+            if let Some(ty) = resolve(goal.subject.core) {
+                if !proven_trait_bounds.contains(&(ty, goal.trait_id)) {
+                    proven_trait_bounds.push((ty, goal.trait_id));
+                }
+                if pt.fcu.protocols.copy_trait == Some(goal.trait_id)
+                    && !proven_copy_rigids.contains(&ty)
+                {
+                    proven_copy_rigids.push(ty);
+                }
             }
         }
         for clause in fcu_tyres::decode_clauses(&pt.fcu.pool, sig.capabilities) {
@@ -7093,7 +7188,16 @@ pub fn verify_affine_and_cleanup(
             continue;
         }
         let is_lin = pt.fcu.requires_exact_use(ty, &proven_linear_rigids);
-        let is_cp = !is_lin && is_copy_with_proven_rigids(pt, ty, provider, &proven_copy_rigids, 0);
+        let is_cp = !is_lin
+            && (is_copy_with_proven_rigids(pt, ty, provider, &proven_copy_rigids, 0)
+                || is_copy_with_proven_bounds(
+                    pt,
+                    ty,
+                    provider,
+                    &proven_copy_rigids,
+                    &proven_trait_bounds,
+                    0,
+                ));
         local_is_copy.push(is_cp);
         local_is_linear.push(is_lin);
         local_needs_drop.push(!is_cp && !is_lin && provider.needs_drop_type(pt, ty));
@@ -7967,6 +8071,224 @@ pub(crate) fn is_copy_with_proven_rigids(
                 && args
                     .iter()
                     .all(|&a| is_copy_with_proven_rigids(pt, a, provider, proven, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+fn match_copy_impl_pattern(
+    pool: &semantic_pool::SemanticPool,
+    pat: TermId,
+    target: TermId,
+    subst: &mut SmallVec<[Option<TermId>; 4]>,
+    depth: u32,
+) -> bool {
+    use semantic_pool::TermData;
+    if depth > 16 {
+        return false;
+    }
+    match pool.view(pat) {
+        TermData::Bound {
+            depth: 0, index, ..
+        } => {
+            let idx = index as usize;
+            if subst.len() <= idx {
+                subst.resize(idx + 1, None);
+            }
+            if let Some(prev) = subst[idx] {
+                prev == target
+            } else {
+                subst[idx] = Some(target);
+                true
+            }
+        }
+        _ if pat == target => true,
+        TermData::Nominal {
+            decl: pd,
+            args: pargs,
+        } => {
+            let TermData::Nominal {
+                decl: td,
+                args: targs,
+            } = pool.view(target)
+            else {
+                return false;
+            };
+            pd == td
+                && pargs.len() == targs.len()
+                && pargs
+                    .iter()
+                    .zip(targs.iter())
+                    .all(|(&p, &t)| match_copy_impl_pattern(pool, p, t, subst, depth + 1))
+        }
+        TermData::Pointer(p) => {
+            matches!(pool.view(target), TermData::Pointer(t) if match_copy_impl_pattern(pool, p, t, subst, depth + 1))
+        }
+        TermData::Optional(p) => {
+            matches!(pool.view(target), TermData::Optional(t) if match_copy_impl_pattern(pool, p, t, subst, depth + 1))
+        }
+        TermData::Lift(p) => {
+            matches!(pool.view(target), TermData::Lift(t) if match_copy_impl_pattern(pool, p, t, subst, depth + 1))
+        }
+        TermData::Tuple(ps) => {
+            matches!(pool.view(target), TermData::Tuple(ts) if ps.len() == ts.len() && ps.iter().zip(ts.iter()).all(|(&p, &t)| match_copy_impl_pattern(pool, p, t, subst, depth + 1)))
+        }
+        _ => false,
+    }
+}
+
+fn subst_copy_impl_term(
+    pool: &semantic_pool::SemanticPool,
+    tid: semantic_pool::ThreadId,
+    term: TermId,
+    subst: &[Option<TermId>],
+) -> TermId {
+    match pool.view(term) {
+        semantic_pool::TermData::Bound {
+            depth: 0, index, ..
+        } => subst.get(index as usize).and_then(|&o| o).unwrap_or(term),
+        _ => {
+            let args: SmallVec<[TermId; 4]> = subst
+                .iter()
+                .map(|o| o.unwrap_or(TermId::ANY_TYPE))
+                .collect();
+            if args.is_empty() {
+                term
+            } else {
+                semantic_pool::subst_term(pool, tid, term, 0, &args)
+            }
+        }
+    }
+}
+
+fn is_copy_with_proven_bounds(
+    pt: &mut PerThread<'_>,
+    ty: TermId,
+    provider: &dyn VerifyBodyProvider,
+    proven_copy: &[TermId],
+    proven_bounds: &[(TermId, fcu::DeclId)],
+    depth: u32,
+) -> bool {
+    if depth > 8 || proven_bounds.is_empty() {
+        return false;
+    }
+    match pt.fcu.pool.view(ty) {
+        semantic_pool::TermData::Optional(inner) => {
+            is_copy_with_proven_rigids(pt, inner, provider, proven_copy, depth + 1)
+                || is_copy_with_proven_bounds(
+                    pt,
+                    inner,
+                    provider,
+                    proven_copy,
+                    proven_bounds,
+                    depth + 1,
+                )
+        }
+        semantic_pool::TermData::Tuple(elems) => elems.iter().all(|&e| {
+            is_copy_with_proven_rigids(pt, e, provider, proven_copy, depth + 1)
+                || is_copy_with_proven_bounds(
+                    pt,
+                    e,
+                    provider,
+                    proven_copy,
+                    proven_bounds,
+                    depth + 1,
+                )
+        }),
+        semantic_pool::TermData::Nominal { decl, .. } => {
+            if is_linear_with_proven_rigids(pt.fcu, ty, &[], depth + 1) {
+                return false;
+            }
+            let Some(copy_trait) = pt.fcu.protocols.copy_trait else {
+                return false;
+            };
+            let head = fcu::TypeHeadKey::nominal(decl);
+            let mut candidates: SmallVec<[fcu::DeclId; 8]> = SmallVec::new();
+            for d in pt.fcu.impl_index.lookup_bucket_small(copy_trait, head) {
+                candidates.push(d);
+            }
+            for d in pt.fcu.impl_index.lookup_blankets_small(copy_trait) {
+                if !candidates.contains(&d) {
+                    candidates.push(d);
+                }
+            }
+            for impl_decl in candidates {
+                if pt.fcu.decls.is_negative_impl(impl_decl) {
+                    continue;
+                }
+                let Some(hdr) = pt.fcu.decls.impls.get(impl_decl.0) else {
+                    continue;
+                };
+                if hdr.named_impl.is_some() || hdr.phase == fcu::ImplPhase::Comptime {
+                    continue;
+                }
+                let mut subst: SmallVec<[Option<TermId>; 4]> = SmallVec::new();
+                if !match_copy_impl_pattern(&pt.fcu.pool, hdr.subject, ty, &mut subst, 0) {
+                    continue;
+                }
+                let words = pt.fcu.pool.extra_slice(hdr.clauses);
+                let mut ok = true;
+                let mut wi = 0usize;
+                while wi < words.len() {
+                    match words[wi] {
+                        1 if wi + 1 < words.len() => {
+                            ok = false;
+                            break;
+                        }
+                        2 if wi + 3 < words.len() => {
+                            let b_subj = subst_copy_impl_term(
+                                &pt.fcu.pool,
+                                pt.tid,
+                                TermId(words[wi + 1]),
+                                &subst,
+                            );
+                            let b_trait = fcu::DeclId(words[wi + 2]);
+                            let n = words[wi + 3] as usize;
+                            if wi + 4 + n > words.len() || n > 0 {
+                                ok = false;
+                                break;
+                            }
+                            let satisfied = proven_bounds.contains(&(b_subj, b_trait))
+                                || pt
+                                    .fcu
+                                    .find_matching_trait_impl(b_trait, b_subj, proven_copy, &[])
+                                    .is_some();
+                            if !satisfied {
+                                ok = false;
+                                break;
+                            }
+                            wi += 4 + n;
+                        }
+                        3 if wi + 2 < words.len() => {
+                            let l = subst_copy_impl_term(
+                                &pt.fcu.pool,
+                                pt.tid,
+                                TermId(words[wi + 1]),
+                                &subst,
+                            );
+                            let r = subst_copy_impl_term(
+                                &pt.fcu.pool,
+                                pt.tid,
+                                TermId(words[wi + 2]),
+                                &subst,
+                            );
+                            if l != r {
+                                ok = false;
+                                break;
+                            }
+                            wi += 3;
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    return true;
+                }
+            }
+            false
         }
         _ => false,
     }
