@@ -13,17 +13,24 @@ pub enum SweepErr {
 derive Clone, Copy, Eq, Debug for SweepErr;
 
 struct Node {
-    left: u32,
-    right: u32,
+    left: ?u32,
+    right: ?u32,
     height: u32,
 }
 
 derive Clone, Copy, SoaRecord for Node;
 
+enum Cause {
+    start(u32),
+    finish,
+    crossing(u32),
+}
+
+derive Clone, Copy for Cause;
+
 struct Event {
     point: RationalPoint,
-    start: u32,
-    lower: u32,
+    cause: Cause,
 }
 
 derive Clone, Copy for Event;
@@ -38,12 +45,11 @@ where
     private nodes: SoaVec<Node, .A = A, .allocator = allocator>,
     private extra: Vec<u32, .A = A, .allocator = allocator>,
     private heap: Vec<Event, .A = A, .allocator = allocator>,
-    private slots: Vec<usize, .A = A, .allocator = allocator>,
+    private slots: Vec<?usize, .A = A, .allocator = allocator>,
     private size: usize,
     private count: usize,
-    private none: u32,
-    private root: u32,
-    private removed: u32,
+    private root: ?u32,
+    private removed: ?u32,
 }
 
 impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
@@ -55,31 +61,29 @@ impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         let n = lines.len();
         return error SweepErr.IndexSpace while n > u32.MAX.as(usize);
         let cap = n.checked_mul(3usize).ok_or(AllocErr.InvalidLayout)!;
-        let none = n.as(u32);
         let sweep = Self {
             lines: SoaVec<Segment, .A = A, .allocator = alloc>.try_with_capacity(n)!,
             nodes: SoaVec<Node, .A = A, .allocator = alloc>.try_with_capacity(n)!,
             extra: Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!,
             heap: Vec<Event, .A = A, .allocator = alloc>.try_with_capacity(cap)!,
-            slots: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            slots: Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
             size: 0usize,
             count: 0usize,
-            none: none,
-            root: none,
-            removed: none,
+            root: null,
+            removed: null,
         }
-        let empty = Event { point: RationalPoint { x: 0i128, y: 0i128, den: 1i128 }, start: none, lower: none }
+        let empty = Event { point: RationalPoint { x: 0i128, y: 0i128, den: 1i128 }, cause: .finish }
         for i in 0usize..cap {
             sweep.heap.try_push(empty)!;
         }
         for i in 0usize..n {
             let s = lines[i].*.ordered();
             sweep.lines.try_push(s)!;
-            sweep.nodes.try_push(Node { left: none, right: none, height: 0u32 })!;
-            sweep.extra.try_push(none)!;
-            sweep.slots.try_push(cap)!;
-            sweep.enqueue(Event { point: s.start(), start: i.as(u32), lower: none });
-            sweep.enqueue(Event { point: s.end(), start: none, lower: none });
+            sweep.nodes.try_push(Node { left: null, right: null, height: 0u32 })!;
+            sweep.extra.try_push(i.as(u32))!;
+            sweep.slots.try_push(null)!;
+            sweep.enqueue(Event { point: s.start(), cause: .start(i.as(u32)) });
+            sweep.enqueue(Event { point: s.end(), cause: .finish });
         }
         sweep
     }
@@ -111,8 +115,9 @@ impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
     -- Moving heap entries always repairs the inverse index.
     fn place(*self, i: usize, e: Event) {
         self.heap[i].* = e;
-        if e.lower != self.none.* {
-            self.slots[e.lower.as(usize)].* = i;
+        e.cause match {
+            .crossing(lower) => self.slots[lower.as(usize)].* = i,
+            _ => {},
         }
     }
 
@@ -136,9 +141,9 @@ impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
     }
 
     fn discard(*self, i: usize) {
-        let lower = self.heap[i].lower.*;
-        if lower != self.none.* {
-            self.slots[lower.as(usize)].* = self.heap.len();
+        self.heap[i].cause.* match {
+            .crossing(lower) => self.slots[lower.as(usize)].* = null,
+            _ => {},
         }
         self.size.* -= 1usize;
         let n = self.size.*;
@@ -158,31 +163,30 @@ impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         self.lift_event(at, e);
     }
 
-    fn cancel(*self, i: u32) {
-        return while i == self.none.*;
-        let at = self.slots[i.as(usize)].*;
-        if at < self.heap.len() {
-            self.discard(at);
-        }
+    fn cancel(*self, lower: ?u32) {
+        let id? = lower else { return; }
+        let slot? = self.slots[id.as(usize)].* else { return; }
+        self.discard(slot);
     }
 
-    fn schedule(*self, low: u32, high: u32, p: RationalPoint) {
-        return while low == self.none.* or high == self.none.*;
+    fn schedule(*self, below: ?u32, above: ?u32, p: RationalPoint) {
+        let low? = below else { return; }
+        let high? = above else { return; }
         let q? = self.line(low).intersection(self.line(high)) else { return; }
         if p.before(q) {
-            assert(self.slots[low.as(usize)].* == self.heap.len());
-            self.enqueue(Event { point: q, start: self.none.*, lower: low });
+            assert(self.slots[low.as(usize)].* == null);
+            self.enqueue(Event { point: q, cause: .crossing(low) });
         }
     }
 
     fn node(*self, id: u32) -> Node = self.nodes.get(id.as(usize)).unwrap();
 
-    fn height(*self, id: u32) -> u32 {
-        return 0u32 while id == self.none.*;
+    fn height(*self, child: ?u32) -> u32 {
+        let id? = child else { return 0u32; }
         self.node(id).height
     }
 
-    fn put(*self, id: u32, left: u32, right: u32) {
+    fn put(*self, id: u32, left: ?u32, right: ?u32) {
         let h = 1u32 + self.height(left).max(self.height(right));
         let written = self.nodes.set(id.as(usize), Node { left: left, right: right, height: h });
         assert(written);
@@ -190,42 +194,46 @@ impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
 
     -- Rebuild the local AVL triple directly. Recursive callers change
     -- one child height by at most one, including during deletion.
-    fn balance(*self, id: u32, left: u32, right: u32) -> u32 {
+    fn balance(*self, id: u32, left: ?u32, right: ?u32) -> u32 {
         let l = self.height(left);
         let r = self.height(right);
         if l > r + 1u32 {
-            let a = self.node(left);
+            let pivot = left.unwrap();
+            let a = self.node(pivot);
             if self.height(a.left) >= self.height(a.right) {
                 self.put(id, a.right, right);
-                self.put(left, a.left, id);
-                return left;
+                self.put(pivot, a.left, id);
+                return pivot;
             }
-            let b = self.node(a.right);
-            self.put(left, a.left, b.left);
+            let center = a.right.unwrap();
+            let b = self.node(center);
+            self.put(pivot, a.left, b.left);
             self.put(id, b.right, right);
-            self.put(a.right, left, id);
-            return a.right;
+            self.put(center, pivot, id);
+            return center;
         }
         if r > l + 1u32 {
-            let a = self.node(right);
+            let pivot = right.unwrap();
+            let a = self.node(pivot);
             if self.height(a.right) >= self.height(a.left) {
                 self.put(id, left, a.left);
-                self.put(right, id, a.right);
-                return right;
+                self.put(pivot, id, a.right);
+                return pivot;
             }
-            let b = self.node(a.left);
+            let center = a.left.unwrap();
+            let b = self.node(center);
             self.put(id, left, b.left);
-            self.put(right, b.right, a.right);
-            self.put(a.left, id, right);
-            return a.left;
+            self.put(pivot, b.right, a.right);
+            self.put(center, id, pivot);
+            return center;
         }
         self.put(id, left, right);
         id
     }
 
-    fn insert(*self, id: u32, new_id: u32, p: RationalPoint) -> u32 {
-        if id == self.none.* {
-            self.put(new_id, id, id);
+    fn insert(*self, branch: ?u32, new_id: u32, p: RationalPoint) -> u32 {
+        let id? = branch else {
+            self.put(new_id, null, null);
             return new_id;
         }
         let a = self.node(id);
@@ -239,17 +247,17 @@ impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         self.balance(id, a.left, child)
     }
 
-    fn drop_first(*self, id: u32) -> u32 {
+    fn drop_first(*self, id: u32) -> ?u32 {
         let a = self.node(id);
-        return a.right while a.left == self.none.*;
-        let child = self.drop_first(a.left);
+        let first? = a.left else { return a.right; }
+        let child = self.drop_first(first);
         self.balance(id, child, a.right)
     }
 
     -- The segments through p are a contiguous interval even before
     -- their relative order has been replaced by outgoing slope order.
-    fn take(*self, id: u32, p: RationalPoint) -> u32 {
-        return id while id == self.none.*;
+    fn take(*self, branch: ?u32, p: RationalPoint) -> ?u32 {
+        let id? = branch else { return null; }
         let a = self.node(id);
         let side = self.line(id).side(p);
         if side < 0i32 {
@@ -261,13 +269,14 @@ impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
             return self.balance(id, a.left, child);
         }
         self.removed.* = id;
-        let _ = self.nodes.set(id.as(usize), Node { left: self.none.*, right: self.none.*, height: 0u32 });
-        return a.left while a.right == self.none.*;
-        var next = a.right;
-        while self.node(next).left != self.none.* {
-            next = self.node(next).left;
+        let _ = self.nodes.set(id.as(usize), Node { left: null, right: null, height: 0u32 });
+        let child? = a.right else { return a.left; }
+        var next = child;
+        while true {
+            let lower? = self.node(next).left else { break; }
+            next = lower;
         }
-        let right = self.drop_first(a.right);
+        let right = self.drop_first(child);
         self.balance(next, a.left, right)
     }
 
@@ -277,54 +286,53 @@ impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
     }
 
     fn process(*self) -> RationalPoint {
-        let none = self.none.*;
         let p = self.heap[0usize].point.*;
         self.count.* = 0usize;
         while self.size.* > 0usize and self.heap[0usize].point.* == p {
-            let id = self.heap[0usize].start.*;
-            if id != none {
-                self.include(id);
+            self.heap[0usize].cause.* match {
+                .start(id) => self.include(id),
+                _ => {},
             }
             self.discard(0usize);
         }
         while true {
-            self.removed.* = none;
+            self.removed.* = null;
             let root = self.take(self.root.*, p);
             self.root.* = root;
-            let id = self.removed.*;
-            break while id == none;
+            let id? = self.removed.* else { break; }
             self.include(id);
             self.cancel(id);
         }
-        var below = none;
-        var above = none;
+        var below: ?u32 = null;
+        var above: ?u32 = null;
         var it = self.root.*;
-        while it != none {
-            if self.line(it).side(p) > 0i32 {
+        while it != null {
+            let id = it.unwrap();
+            if self.line(id).side(p) > 0i32 {
                 below = it;
-                it = self.node(it).right;
+                it = self.node(id).right;
             } else {
                 above = it;
-                it = self.node(it).left;
+                it = self.node(id).left;
             }
         }
         self.cancel(below);
-        var first = none;
-        var last = none;
+        var first: ?u32 = null;
+        var last: ?u32 = null;
         for i in 0usize..self.count.* {
             let id = self.extra[i].*;
             let s = self.line(id);
             continue while s.end() == p;
             let root = self.insert(self.root.*, id, p);
             self.root.* = root;
-            if first == none or s.lower(self.line(first), id, first) {
+            if first == null or s.lower(self.line(first.unwrap()), id, first.unwrap()) {
                 first = id;
             }
-            if last == none or self.line(last).lower(s, last, id) {
+            if last == null or self.line(last.unwrap()).lower(s, last.unwrap(), id) {
                 last = id;
             }
         }
-        if first == none {
+        if first == null {
             self.schedule(below, above, p);
         } else {
             self.schedule(below, first, p);
@@ -347,25 +355,26 @@ impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
     -- After processing p, equal-height outgoing segments form one
     -- contiguous block. Find the strict predecessor for slab clients.
     fn lower_neighbor(*self, p: RationalPoint) -> ?usize {
-        var id = self.root.*;
+        var branch = self.root.*;
         var below: ?usize = null;
-        while id != self.none.* {
+        while branch != null {
+            let id = branch.unwrap();
             if self.line(id).side(p) > 0i32 {
                 below = id.as(usize);
-                id = self.node(id).right;
+                branch = self.node(id).right;
             } else {
-                id = self.node(id).left;
+                branch = self.node(id).left;
             }
         }
         below
     }
 
-    fn valid_tree(*self, id: u32, parent_height: u32) -> bool {
-        return true while id == self.none.*;
+    fn valid_tree(*self, branch: ?u32, parent_height: ?u32) -> bool {
+        let id? = branch else { return true; }
         let row = self.node(id);
         let l = self.height(row.left);
         let r = self.height(row.right);
-        row.height < parent_height
+        (parent_height == null or row.height < parent_height.unwrap())
             and row.height == 1u32 + l.max(r)
             and l <= r + 1u32
             and r <= l + 1u32
@@ -378,14 +387,25 @@ impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         for i in 0usize..self.size.* {
             let e = self.heap[i].*;
             return false while i > 0usize and e.point.before(self.heap[(i - 1usize) / 2usize].point.*);
-            return false while e.lower != self.none.* and self.slots[e.lower.as(usize)].* != i;
+            e.cause match {
+                .crossing(lower) => {
+                    return false while self.slots[lower.as(usize)].* != i;
+                },
+                _ => {},
+            }
         }
         for i in 0usize..self.slots.len() {
-            let s = self.slots[i].*;
-            return false while s != self.heap.len() and (s >= self.size.* or self.heap[s].lower.* != i.as(u32));
             return false while self.size.* == 0usize and self.node(i.as(u32)).height != 0u32;
+            let slot? = self.slots[i].* else { continue; }
+            return false while slot >= self.size.*;
+            self.heap[slot].cause.* match {
+                .crossing(lower) => {
+                    return false while lower != i.as(u32);
+                },
+                _ => return false,
+            }
         }
-        self.valid_tree(self.root.*, u32.MAX)
+        self.valid_tree(self.root.*, null)
     }
 }
 
@@ -477,4 +497,19 @@ test concurrent_pencil_reorders_the_whole_status {
         }
     }
     assert(groups == 1usize);
+}
+
+test first_slot_is_a_live_crossing {
+    let lines: Array<Segment, 2> = [Segment { x0: -2, y0: -2, x1: 2, y1: 2 }, Segment { x0: -2, y0: 2, x1: 2, y1: -2 }];
+    let sweep = Sweep.build(lines.as_slice()).unwrap();
+    assert(sweep.root == null and sweep.slots[0usize].* == null);
+    let _ = sweep.process();
+    let _ = sweep.process();
+    assert(sweep.slots[0usize].* == 0usize and sweep.slots[1usize].* == null);
+    assert(sweep.verify_invariants());
+    let p = sweep.process();
+    assert(p.x == 0i128 and p.y == 0i128 and sweep.count == 2usize);
+    assert(sweep.slots[0usize].* == null and sweep.slots[1usize].* == null);
+    assert(sweep.next() matches null);
+    assert(sweep.root == null and sweep.verify_invariants());
 }
