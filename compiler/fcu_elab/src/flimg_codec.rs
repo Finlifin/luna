@@ -43,8 +43,10 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Imported connections distinguish a loaded pointer from its carrier.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4A38; // "FCU_FLJ8"
+/// Cleanup sites store BodyIR expression indices. Checking erased
+/// preconditions before the body changes those indices even with
+/// identical source text. Rematerialization must use the same numbering.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4A39; // "FCU_FLJ9"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

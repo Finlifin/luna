@@ -509,3 +509,140 @@ fn main() -> i32 {
         assert!(out.status.success(), "{opt_level:?}: {out:?}");
     }
 }
+
+#[test]
+fn spec_precondition_cleanup_survives_cached_upstream_replay() {
+    use fcu::MappedFlimg;
+    use luna::fcu_driver::check_path_fcu;
+
+    let dir = temp_case_dir("cached_cleanup");
+    let cache = dir.join("cache");
+    let app = dir.join("app");
+    let upstream = dir.join("upstream");
+    fs::create_dir_all(&app).unwrap();
+    fs::create_dir_all(&upstream).unwrap();
+    fs::write(
+        upstream.join("package.fl"),
+        r#"pub const PACKAGE = {
+    name: "upstream", namespace: "example", version: "0.1.0",
+    entry: "main.fl",
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("package.fl"),
+        r#"pub const PACKAGE = {
+    name: "app", namespace: "example", version: "0.1.0",
+    entry: "main.fl",
+    dependencies: { upstream: { path: "../upstream" } },
+}
+"#,
+    )
+    .unwrap();
+    // A premature drop during a successful step changes the return value.
+    // A missing or repeated drop on either return path changes the counter.
+    fs::write(
+        upstream.join("main.fl"),
+        r#"use builtin.Drop;
+
+struct Ticket { count: *u32 }
+
+impl Drop for Ticket {
+    fn drop(*self) { self.count.*.* += 1u32; }
+}
+
+pub enum StepErr { Empty, }
+
+fn step(input: *u32) -> !StepErr u32 {
+    return error StepErr.Empty while input.* == 0u32;
+    input.*
+}
+
+pub fn observe(n: *u32, input: *u32) -> !StepErr u32
+where requires separated(n, input)
+{
+    let ticket = Ticket { count: n }
+    var total = 0u32;
+    for i in 0usize..3usize {
+        let item = step(input)!;
+        total += item;
+    }
+    total + n.*
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        app.join("main.fl"),
+        r#"use upstream.observe;
+
+pub fn main() -> i32 {
+    var count = 0u32;
+    let src = 7u32;
+    let total = observe(count.ref, src.ref)! { _ => return 10i32, }
+    return 11i32 while total != 21u32;
+    return 12i32 while count != 1u32;
+    let zero = 0u32;
+    let _ = observe(count.ref, zero.ref)! { _ => return if count == 2u32 { 0i32 } else { 13i32 }, }
+    14i32
+}
+"#,
+    )
+    .unwrap();
+
+    let run = |name: &str| {
+        let bin = dir.join(name);
+        let options = FcuBuildOptions {
+            jobs: 2,
+            ..FcuBuildOptions::default()
+        };
+        build_path_fcu(&app, &sysroot_dir(), &cache, &bin, options).unwrap();
+        let status = Command::new(bin).status().unwrap();
+        assert!(status.success(), "{name} cleanup failed: {status}");
+    };
+    let check = || check_path_fcu(&app, &sysroot_dir(), &cache, 2).unwrap();
+    let cold = check();
+    // Dependency images are published in topological order.
+    let path = cold.written_flimg_paths.last().expect("upstream image");
+    assert!(
+        check()
+            .mounted_flimg_packages
+            .iter()
+            .any(|p| p == "upstream")
+    );
+    run("warm");
+
+    // FCU_FLJ8 can contain cleanup sites numbered before erased spec
+    // preconditions were elaborated. Model a valid image with that ABI at
+    // the lookup path without modifying its content-addressed hard link.
+    let mut header = *MappedFlimg::open_standalone(path).unwrap().header();
+    header.compiler_abi_hash = 0x4643_555F_464C_4A38;
+    header.header_checksum = header.compute_header_checksum();
+    let page = header.to_page_bytes();
+    let mut bytes = fs::read(path).unwrap();
+    bytes[..page.len()].copy_from_slice(&page);
+    let legacy = dir.join("legacy.flimg");
+    fs::write(&legacy, bytes).unwrap();
+    MappedFlimg::open_standalone(&legacy)
+        .unwrap()
+        .verify_all_chunks()
+        .unwrap();
+    fs::rename(legacy, path).unwrap();
+
+    let recovered = check();
+    assert!(
+        recovered
+            .compiled_source_packages
+            .iter()
+            .any(|p| p == "upstream")
+    );
+    assert!(recovered.written_flimg_paths.contains(path));
+    assert!(
+        check()
+            .mounted_flimg_packages
+            .iter()
+            .any(|p| p == "upstream")
+    );
+    run("recovered");
+}
