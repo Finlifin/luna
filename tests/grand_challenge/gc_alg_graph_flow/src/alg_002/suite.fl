@@ -1,0 +1,326 @@
+use alg_002.{CostArc, FlowInfeasibleErr, MinCostFlow}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const NETWORK: meta.List<CostArc> =
+    [
+        CostArc { tail: 0, head: 1, capacity: 2, cost: 1 },
+        CostArc { tail: 0, head: 2, capacity: 2, cost: 3 },
+        CostArc { tail: 1, head: 2, capacity: 2, cost: -7 },
+        CostArc { tail: 2, head: 3, capacity: 2, cost: 0 },
+        CostArc { tail: 1, head: 3, capacity: 2, cost: 2 },
+        CostArc { tail: 0, head: 3, capacity: 1, cost: 80 },
+        CostArc { tail: 2, head: 1, capacity: 1, cost: 1 },
+    ];
+
+-- Enumerate flows on the four free arcs. Conservation gives the other
+-- three flows. This fixture has a unique optimum, encoded in base three.
+pure comptime fn reference() -> u64 {
+    var best: ?i64 = null;
+    var result = 0u64;
+    for a in 0i64..3i64 {
+        for c in 0i64..3i64 {
+            for direct in 0i64..2i64 {
+                for back in 0i64..2i64 {
+                    let b = 3i64 - a - direct;
+                    let d = b + c - back;
+                    let e = a + back - c;
+                    continue while b < 0i64 or b > 2i64 or d < 0i64 or d > 2i64 or e < 0i64 or e > 2i64;
+                    let cost = a + 3i64 * b - 7i64 * c + 2i64 * e + 80i64 * direct + back;
+                    continue while best != null and cost >= best.unwrap();
+                    best = cost;
+                    result = (100i64 + cost).as(u64);
+                    let flows: meta.List<i64> = [a, b, c, d, e, direct, back];
+                    for flow in flows {
+                        result = result * 3u64 + flow.as(u64);
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl Fixture {
+    fn exercise() -> ![AllocErr, FlowInfeasibleErr] u64 where A :- Allocator, quote alloc: lift *A {
+        let supply: Array<i64, 4> = [3, 0, 0, -3];
+        let arcs = Array<CostArc, 7>.from_comptime_list(NETWORK);
+        let attempt = MinCostFlow<.A = A, .allocator = alloc>.try_solve(supply.as_slice(), arcs.as_slice());
+        let original = Array<CostArc, 7>.from_comptime_list(NETWORK);
+        let balances: Array<i64, 4> = [3, 0, 0, -3];
+        assert(supply == balances and arcs == original);
+        let result = attempt!;
+        assert(result.verify_invariants() and result.phases() > 1usize and result.fixed_arcs() > 0usize);
+        var trace = (100i128 + result.cost()).as(u64);
+        let flow = Array<u64, 7>.from_repeat(0u64);
+        for i in 0usize..arcs.len() {
+            flow[i].* = result.flow(i).unwrap();
+            trace = trace * 3u64 + flow[i].*;
+        }
+        let audit = MinCostFlow<.A = A, .allocator = alloc>.try_certify(supply.as_slice(), arcs.as_slice(), flow.as_slice());
+        assert(result.verify_invariants());
+        let checked = audit!;
+        assert(checked.verify_invariants() and checked.cost() == result.cost());
+        trace
+    }
+
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        Self.exercise<A, alloc>()! {
+            FlowInfeasibleErr.IndexSpace => unreachable(),
+            FlowInfeasibleErr.BadEndpoint { index: _ } => unreachable(),
+            FlowInfeasibleErr.Imbalance { net: _ } => unreachable(),
+            FlowInfeasibleErr.InsufficientCapacity => unreachable(),
+            FlowInfeasibleErr.PriceOverflow => unreachable(),
+            FlowInfeasibleErr.FlowLength => unreachable(),
+            FlowInfeasibleErr.AboveCapacity { index: _ } => unreachable(),
+            FlowInfeasibleErr.Conservation { vertex: _ } => unreachable(),
+            FlowInfeasibleErr.NegativeCycle => unreachable(),
+        }
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+struct Input {
+    arcs: Array<CostArc, 7>,
+    supply: Array<i64, 4>,
+    n: usize,
+    m: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let n = Random()#.as(usize) % 4usize + 1usize;
+        let m = Random()#.as(usize) % 8usize;
+        let mode = Random()# % 5u64;
+        let supply = Array<i64, 4>.from_repeat(0i64);
+        let arcs = Array<CostArc, 7>.from_repeat(CostArc { tail: 0, head: 0, capacity: 0, cost: 0 });
+        for i in 0usize..m {
+            let u = Random()#.as(usize) % n;
+            let v = Random()#.as(usize) % n;
+            let cap = Random()# % 3u64;
+            let cost = (Random()# % 19u64).as(i32) - 9i32;
+            arcs[i].* = CostArc { tail: u, head: v, capacity: cap, cost: cost }
+            if mode <= 1u64 {
+                let amount = (Random()# % (cap + 1u64)).as(i64);
+                supply[u].* += amount;
+                supply[v].* -= amount;
+            }
+        }
+        if mode == 2u64 {
+            let amount = (Random()# % 3u64).as(i64) + 1i64;
+            supply[0usize].* += amount;
+            supply[n - 1usize].* -= amount;
+        }
+        if mode == 3u64 {
+            supply[0usize].* = 1i64;
+        }
+        Self { arcs: arcs, supply: supply, n: n, m: m }
+    }
+}
+
+enum Answer {
+    optimal(i128),
+    blocked,
+    unbalanced,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+struct Scaling {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Answer> for Scaling {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, input: *Input) -> Answer {
+        let data = input.arcs.as_slice();
+        let balances = input.supply.as_slice();
+        let arcs = data.slice(0usize, input.m.*).unwrap();
+        let supply = balances.slice(0usize, input.n.*).unwrap();
+        MinCostFlow.solve(supply, arcs) match {
+            graph! => {
+                self.valid.* = graph.verify_invariants() and graph.flow(input.m.*) == null;
+                Answer.optimal(graph.cost())
+            },
+            error FlowInfeasibleErr.Imbalance { net: _ } => .unbalanced,
+            error FlowInfeasibleErr.InsufficientCapacity => .blocked,
+            error _ => {
+                self.valid.* = false;
+                .blocked
+            },
+        }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Enumerate {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Answer> for Enumerate {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, input: *Input) -> Answer {
+        var total = 0i64;
+        for i in 0usize..input.n.* {
+            total += input.supply[i].*;
+        }
+        return .unbalanced while total != 0i64;
+        var combinations = 1u64;
+        for i in 0usize..input.m.* {
+            combinations *= input.arcs[i].capacity.* + 1u64;
+        }
+        var best: ?i128 = null;
+        for code in 0u64..combinations {
+            let balance = input.supply.*;
+            var value = code;
+            var cost = 0i128;
+            for i in 0usize..input.m.* {
+                let e = input.arcs[i].*;
+                let radix = e.capacity + 1u64;
+                let f = (value % radix).as(i64);
+                value /= radix;
+                balance[e.tail].* -= f;
+                balance[e.head].* += f;
+                cost += f.as(i128) * e.cost.as(i128);
+            }
+            var feasible = true;
+            for v in 0usize..input.n.* {
+                if balance[v].* != 0i64 {
+                    feasible = false;
+                }
+            }
+            if feasible and (best == null or cost < best.unwrap()) {
+                best = cost;
+            }
+        }
+        self.valid.* = combinations <= 2187u64;
+        let result? = best else { return .blocked; }
+        Answer.optimal(result)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(16384usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Scaling, Enumerate, Input, Answer, .label = "ALG-002", .seed = 2u64).unwrap();
+    assert(failure matches null);
+    let trace: u64 = Fixture.run();
+    assert(trace == EXPECTED);
+    trace
+}
+
+test scaled_transshipment {
+    assert(run() == EXPECTED);
+}
+
+test proposal_audit {
+    -- A disjoint negative cycle improves an otherwise feasible flow.
+    let supply: Array<i64, 4> = [1, -1, 0, 0];
+    let network: Array<CostArc, 3> =
+        [
+            CostArc { tail: 0, head: 1, capacity: 1, cost: 4 },
+            CostArc { tail: 2, head: 3, capacity: 2, cost: -3 },
+            CostArc { tail: 3, head: 2, capacity: 2, cost: 1 },
+        ];
+    let b = supply.as_slice();
+    let arcs = network.as_slice();
+    let flow: Array<u64, 3> = [1, 0, 0];
+    assert(MinCostFlow.certify(b, arcs, flow.as_slice()) matches error FlowInfeasibleErr.NegativeCycle);
+    let result = MinCostFlow.solve(b, arcs).unwrap();
+    assert(result.verify_invariants() and result.cost() == 0i128);
+    flow[1usize].* = 2u64;
+    flow[2usize].* = 2u64;
+    assert(MinCostFlow.certify(b, arcs, flow.as_slice()).unwrap().verify_invariants());
+    flow[0usize].* = 0u64;
+    assert(MinCostFlow.certify(b, arcs, flow.as_slice()) matches error FlowInfeasibleErr.Conservation { vertex: 0usize });
+    flow[0usize].* = 2u64;
+    assert(MinCostFlow.certify(b, arcs, flow.as_slice()) matches error FlowInfeasibleErr.AboveCapacity { index: 0usize });
+    assert(MinCostFlow.certify(b, arcs, flow.as_slice().slice(0usize, 1usize).unwrap()) matches error FlowInfeasibleErr.FlowLength);
+}
+
+test extreme_costs_and_supplies {
+    let supply: Array<i64, 3> = [i64.MAX, 1i64, i64.MIN];
+    let network: Array<CostArc, 3> =
+        [
+            CostArc { tail: 0, head: 2, capacity: u64.MAX, cost: i32.MIN },
+            CostArc { tail: 1, head: 2, capacity: 1, cost: 1 },
+            CostArc { tail: 0, head: 0, capacity: u64.MAX, cost: i32.MIN },
+        ];
+    let result = MinCostFlow.solve(supply.as_slice(), network.as_slice()).unwrap();
+    assert(result.verify_invariants() and result.phases() > 32usize);
+    assert(result.flow(0usize).unwrap() == i64.MAX.as(u64) and result.flow(2usize).unwrap() == u64.MAX);
+    assert(result.cost() == (i64.MAX.as(i128) + u64.MAX.as(i128)) * i32.MIN.as(i128) + 1i128);
+}
+
+test parallel_and_infeasible {
+    let network: Array<CostArc, 2> = [CostArc { tail: 0, head: 1, capacity: 1, cost: 9 }, CostArc { tail: 0, head: 1, capacity: 2, cost: -5 }];
+    let supply: Array<i64, 2> = [2, -2];
+    let result = MinCostFlow.solve(supply.as_slice(), network.as_slice()).unwrap();
+    assert(result.cost() == -10i128 and result.flow(1usize).unwrap() == 2u64 and result.verify_invariants());
+    supply[0usize].* = 4i64;
+    assert(MinCostFlow.solve(supply.as_slice(), network.as_slice()) matches error FlowInfeasibleErr.Imbalance { net: 2i128 });
+    supply[1usize].* = -4i64;
+    assert(MinCostFlow.solve(supply.as_slice(), network.as_slice()) matches error FlowInfeasibleErr.InsufficientCapacity);
+    network[1usize].head.* = 2usize;
+    assert(MinCostFlow.solve(supply.as_slice(), network.as_slice()) matches error FlowInfeasibleErr.BadEndpoint { index: 1usize });
+    let empty = MinCostFlow.solve(supply.as_slice().slice(0usize, 0usize).unwrap(), network.as_slice().slice(0usize, 0usize).unwrap()).unwrap();
+    assert(empty.cost() == 0i128 and empty.verify_invariants() and empty.flow(0usize) == null);
+}
+
+enum ShipmentErr {
+    Balance(i128),
+    Capacity,
+    Invalid(FlowInfeasibleErr),
+}
+
+struct Explain {}
+
+impl HandleError<FlowInfeasibleErr, !ShipmentErr MinCostFlow> for Explain {
+    fn handle_error(*self, err: FlowInfeasibleErr) -> !ShipmentErr MinCostFlow {
+        err match {
+            .Imbalance { net } => error ShipmentErr.Balance(net),
+            .InsufficientCapacity => error ShipmentErr.Capacity,
+            other => error ShipmentErr.Invalid(other),
+        }
+    }
+}
+
+const EXPLAIN: Explain = Explain {}
+
+fn shipment_cost(balances: Slice<i64>, network: Slice<CostArc>) -> !ShipmentErr i128 {
+    let result = MinCostFlow.solve(balances, network).use(EXPLAIN)!;
+    result.cost()
+}
+
+test shipment_error_projection {
+    assert(Type.size_of(Explain) == 0usize);
+    let supply: Array<i64, 2> = [2, -1];
+    let network: Array<CostArc, 1> = [CostArc { tail: 0, head: 1, capacity: 1, cost: 9 }];
+    assert(shipment_cost(supply.as_slice(), network.as_slice()) matches error ShipmentErr.Balance(1i128));
+    supply[1usize].* = -2i64;
+    assert(shipment_cost(supply.as_slice(), network.as_slice()) matches error ShipmentErr.Capacity);
+    network[0usize].capacity.* = 2u64;
+    assert(shipment_cost(supply.as_slice(), network.as_slice()).unwrap() == 18i128);
+}

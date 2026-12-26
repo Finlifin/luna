@@ -1,0 +1,135 @@
+use alg_002.{FlowInfeasibleErr, MinCostFlow, Residual, reverse}
+use std.prelude.*;
+
+impl:refinement MinCostFlow<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn reduced(*self, edge: Residual) -> !FlowInfeasibleErr i128 {
+        let gap = self.vertices[edge.tail].price.*.checked_sub(self.vertices[edge.head].price.*).ok_or(FlowInfeasibleErr.PriceOverflow)!;
+        gap.checked_add(edge.cost * self.scale.*).ok_or(FlowInfeasibleErr.PriceOverflow)
+    }
+
+    fn send(*self, id: usize, e: Residual, amount: u64) {
+        self.edges.col_ptr(.capacity, id).unwrap().* -= amount;
+        self.edges.col_ptr(.capacity, reverse(id)).unwrap().* += amount;
+        self.vertices[e.tail].excess.* -= amount.as(i128);
+        self.vertices[e.head].excess.* += amount.as(i128);
+    }
+
+    -- No admissible outgoing edge remains. Lower this price just enough
+    -- to bring the cheapest non-loop residual edge to -epsilon.
+    fn relabel(*self, u: usize, epsilon: i128) -> !FlowInfeasibleErr void {
+        let first = self.vertices[u].first.*;
+        var link = first;
+        var best: ?i128 = null;
+        while link is i? do {
+            let e = self.edges.get(i.as(usize)).unwrap();
+            link = e.next;
+            continue while e.fixed or e.capacity == 0u64 or e.head == u;
+            let rc = self.reduced(e)!;
+            if best == null or rc < best.unwrap() {
+                best = rc;
+            }
+        }
+
+        -- Every excess can return along the reverse of some previous push.
+        let delta = best.unwrap().checked_add(epsilon).ok_or(FlowInfeasibleErr.PriceOverflow)!;
+        let v = self.vertices[u];
+        v.price.* = v.price.*.checked_sub(delta).ok_or(FlowInfeasibleErr.PriceOverflow)!;
+        v.cursor.* = first;
+    }
+
+    fn discharge(*self, u: usize, active: *?usize, epsilon: i128) -> !FlowInfeasibleErr void {
+        while self.vertices[u].excess.* > 0i128 {
+            let id? = self.vertices[u].cursor.* else {
+                self.relabel(u, epsilon)!;
+                continue;
+            }
+            let i = id.as(usize);
+            let e = self.edges.get(i).unwrap();
+            if e.fixed or e.capacity == 0u64 or e.head == u or (self.reduced(e)!) >= 0i128 {
+                self.vertices[u].cursor.* = e.next;
+                continue;
+            }
+            let before = self.vertices[e.head].excess.*;
+            let amount = self.vertices[u].excess.*.min(e.capacity.as(i128)).as(u64);
+            self.send(i, e, amount);
+            if before <= 0i128 and self.vertices[e.head].excess.* > 0i128 {
+                self.vertices[e.head].active.* = active.*;
+                active.* = e.head;
+            }
+        }
+    }
+
+    fn refine(*self, epsilon: i128) -> !FlowInfeasibleErr void {
+        -- Saturation leaves nonnegative reduced costs but may create
+        -- excesses. Pushing along negative arcs preserves epsilon optimality.
+        for i in 0usize..self.edges.len() {
+            let e = self.edges.get(i).unwrap();
+            e match {
+                .open(amount) => {
+                    if (self.reduced(e)!) < 0i128 {
+                        self.send(i, e, amount);
+                    }
+                },
+                .empty or .fixed => {},
+            }
+        }
+        var active: ?usize = null;
+        for u in 0usize..self.vertices.len() {
+            let row = self.vertices[u];
+            row.cursor.* = row.first.*;
+            if row.excess.* > 0i128 {
+                row.active.* = active;
+                active = u;
+            }
+        }
+        while active is u? do {
+            active = self.vertices[u].active.*;
+            self.discharge(u, active.ref, epsilon)!;
+        }
+    }
+
+    -- A simple residual cycle has at most N arcs. A cost above
+    -- (N-1)*epsilon makes every cycle through that direction positive.
+    -- Its reverse has zero capacity. Freeze both directions for later
+    -- phases, which preserve feasibility inside the remaining subgraph.
+    fn fix_arcs(*self, epsilon: i128) -> !FlowInfeasibleErr void {
+        for u in 0usize..self.vertices.len() {
+            assert(self.vertices[u].excess.* == 0i128);
+        }
+        let threshold = (self.vertices.len() - 1usize).as(i128) * epsilon;
+        for i in 0usize..self.edges.len() {
+            let e = self.edges.get(i).unwrap();
+            continue while e.fixed or e.capacity == 0u64;
+            let rc = self.reduced(e)!;
+            assert(rc >= -epsilon);
+            if epsilon > 1i128 and rc > threshold {
+                assert(self.capacity(reverse(i)) == 0u64);
+                self.edges.col_ptr(.fixed, i).unwrap().* = true;
+                self.edges.col_ptr(.fixed, reverse(i)).unwrap().* = true;
+                if i / 2usize < self.limits.len() {
+                    self.fixings.* += 1usize;
+                }
+            }
+        }
+    }
+
+    fn optimize(*self) -> !FlowInfeasibleErr void {
+        let factor = self.scale.*;
+        var epsilon = 1i128;
+        for i in 0usize..self.edges.len() {
+            let cost = self.edges.col_get(.cost, i).unwrap() * factor;
+            while epsilon < cost {
+                epsilon *= 2i128;
+            }
+        }
+
+        -- Costs are multiples of N+1. A 1-optimal flow has no negative
+        -- simple cycle since even N arcs can only sum to -N.
+        while epsilon > 1i128 {
+            epsilon /= 2i128;
+            self.refine(epsilon)!;
+            self.fix_arcs(epsilon)!;
+            self.stages.* += 1usize;
+        }
+    }
+}
