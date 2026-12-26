@@ -2043,3 +2043,4 @@ DS-26 更新后需重新预处理 LCA。ALG-066 在 64 个值以内验证，ALG-
 ### Grand Challenge · 持久化、压缩和并发历史
 
 - [DS-18 公开方法的效应转发](gc-range-public-effects/README.md) 只改变被调用方法的可见性就触发两项 E7301。
+- [ALG-083 模式视图的标量可达性](gc-ppm-scalar-view/README.md) 解构得到的 u32 写回外部标量时误报 E7306。

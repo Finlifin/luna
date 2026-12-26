@@ -8,6 +8,7 @@ pub const UMBRELLA = {
         "gc_alg_compilers",
         "gc_alg_geometry",
         "gc_alg_reasoning",
+        "gc_alg_compression_ml",
         "gc_ds_succinct_text",
         "gc_ds_storage_logic",
         "gc_ds_graphs",

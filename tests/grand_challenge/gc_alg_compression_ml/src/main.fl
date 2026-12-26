@@ -1,0 +1,8 @@
+pub use alg_083.{Ppm, PpmErr}
+use gc_harness.{Digest256, expected_digest, report_word}
+
+pub fn main() -> i32 {
+    const PPM: Digest256 = expected_digest([alg_083.EXPECTED]);
+    report_word("ALG-083", PPM, alg_083.run());
+    0i32
+}

@@ -1,0 +1,182 @@
+use alg_083.PpmErr;
+use std.prelude.*;
+
+struct Event {
+    start: u32,
+    end: u32,
+    total: u32,
+    symbol: ?u8,
+}
+
+derive Clone, Copy, Eq for Event;
+
+struct Slide {
+    base: u64,
+    emit: ?u1,
+}
+
+const HALF: u64 = 0x8000_0000_0000_0000u64;
+const QUARTER: u64 = 0x4000_0000_0000_0000u64;
+
+pure fn twice(x: u64, bit: u1) -> u64 = (x'bitvec[0..63] ++ bit'bitvec).as(u64);
+
+struct Interval {
+    low: u64,
+    high: u64,
+}
+
+impl Interval {
+    pure fn full() -> Self = Self { low: 0u64, high: u64.MAX }
+
+    -- Inclusive endpoints. In the first interval width is exactly 2^64.
+    fn width(*self) -> u128 = self.high.*.as(u128) + 1u128 - self.low.*.as(u128);
+
+    fn point(*self, code: u64, total: u32) -> u32 {
+        assert(self.low.* <= code and code <= self.high.*);
+        let offset = (code - self.low.*).as(u128) + 1u128;
+        ((offset * total.as(u128) - 1u128) / self.width()).as(u32)
+    }
+
+    fn narrow(*self, event: Event) {
+        assert(event.start < event.end and event.end <= event.total);
+        let delta = self.width();
+        let base = self.low.*.as(u128);
+        let a = base + delta * event.start.as(u128) / event.total.as(u128);
+        let b = base + delta * event.end.as(u128) / event.total.as(u128);
+        assert(a < b);
+        self.low.* = a.as(u64);
+        self.high.* = (b - 1u128).as(u64);
+    }
+
+    fn slide(*self) -> ?Slide {
+        let step = if self.high.* < HALF {
+            Slide { base: 0u64, emit: 0u1 }
+        } else if self.low.* >= HALF {
+            Slide { base: HALF, emit: 1u1 }
+        } else if self.low.* >= QUARTER and self.high.* < HALF + QUARTER {
+            Slide { base: QUARTER, emit: null }
+        } else {
+            return null;
+        }
+        self.low.* = twice(self.low.* - step.base, 0u1);
+        self.high.* = twice(self.high.* - step.base, 1u1);
+        step
+    }
+}
+
+struct Encoder
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    range: Interval,
+    pending: usize,
+    partial: u8,
+    bits: usize,
+    bytes: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+impl Encoder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new() -> Self {
+        Self { range: Interval.full(), pending: 0usize, partial: 0u8, bits: 0usize, bytes: Vec<u8, .A = A, .allocator = alloc>.new() }
+    }
+
+    fn bit(*self, bit: u1) -> !AllocErr void {
+        self.partial.* = (self.partial.*'bitvec[0..7] ++ bit'bitvec).as(u8);
+        self.bits.* += 1usize;
+        if self.bits.* == 8usize {
+            self.bytes.try_push(self.partial.*)!;
+            self.bits.* = 0usize;
+            self.partial.* = 0u8;
+        }
+    }
+
+    fn resolved(*self, bit: u1) -> !AllocErr void {
+        self.bit(bit)!;
+        while self.pending.* != 0usize {
+            self.bit(1u1 - bit)!;
+            self.pending.* -= 1usize;
+        }
+    }
+
+    fn push(*self, event: Event) -> !AllocErr void {
+        self.range.narrow(event);
+        while self.range.slide() is step? do {
+            if step.emit is bit? do {
+                self.resolved(bit)!;
+            } else {
+                self.pending.* += 1usize;
+            }
+        }
+    }
+
+    -- Pick the lowest code point and preserve all 64 terminal bits.
+    -- No implicit zero extension is needed by the reader.
+    fn finish(self) -> !AllocErr Vec<u8, .A = A, .allocator = alloc> {
+        let word = self.range.low;
+        self.resolved(word'bitvec[63].as(u1))!;
+        for i in 0usize..63usize {
+            self.bit(word'bitvec[62usize - i].as(u1))!;
+        }
+        while self.bits != 0usize {
+            self.bit(0u1)!;
+        }
+        let Encoder { range: _, pending: _, partial: _, bits: _, bytes } = self;
+        bytes
+    }
+}
+
+struct Decoder {
+    range: Interval,
+    code: u64,
+    bytes: Slice<u8>,
+    cursor: usize,
+    bit: usize,
+    produced: usize,
+}
+
+impl Decoder {
+    fn init(bytes: Slice<u8>) -> &bytes !PpmErr Self {
+        var d = Self { range: Interval.full(), code: 0u64, bytes: bytes, cursor: 0usize, bit: 0usize, produced: 0usize }
+        var value = 0u64;
+        for i in 0usize..64usize {
+            value = twice(value, d.take()!);
+        }
+        d.code = value;
+        d
+    }
+
+    fn take(*self) -> !PpmErr u1 {
+        if self.cursor.* == self.bytes.len() {
+            return error PpmErr.Truncated { byte: self.cursor.*, bit: self.bit.*, produced: self.produced.* }
+        }
+        let bit = self.bytes[self.cursor.*].*'bitvec[7usize - self.bit.*].as(u1);
+        self.bit.* += 1usize;
+        if self.bit.* == 8usize {
+            self.cursor.* += 1usize;
+            self.bit.* = 0usize;
+        }
+        bit
+    }
+
+    fn consume(*self, event: Event) -> !PpmErr void {
+        self.range.narrow(event);
+        while self.range.slide() is step? do {
+            let next = self.take()!;
+            self.code.* = twice(self.code.* - step.base, next);
+        }
+        if event.symbol matches _? {
+            self.produced.* += 1usize;
+        }
+    }
+
+    fn check_end(*self) -> !PpmErr void {
+        return error PpmErr.NonCanonical while self.range.low.* != self.code.*;
+        while self.bit.* != 0usize {
+            let pad = self.take()!;
+            return error PpmErr.NonCanonical while pad != 0u1;
+        }
+        return error PpmErr.TrailingData while self.cursor.* != self.bytes.len();
+    }
+}

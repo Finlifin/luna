@@ -1,0 +1,340 @@
+use alg_083.arithmetic.{Event, Interval}
+use alg_083.{Ppm, PpmErr}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const SAMPLE: str = "abracadabra abracadabra!";
+const EXACT: meta.List<u8> = [97, 177, 13, 79, 102, 30, 143, 59, 226, 21, 245, 16, 68, 166, 169, 3, 145, 100, 253, 0, 0];
+
+pure comptime fn fold() -> u64 {
+    var x = 0u64;
+    for b in EXACT {
+        x = x *% 257u64 +% b.as(u64);
+    }
+    x
+}
+
+pub const EXPECTED: u64 = fold();
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let source = Array<u8, 24>.from_fn(|i| SAMPLE.byte(i.as(u64)).unwrap());
+    let text = source.as_slice();
+    let output =
+        Ppm<.A = A, .allocator = alloc>.try_compress(text, 3usize)! {
+            PpmErr.Truncated { byte: _, bit: _, produced: _ } => unreachable(),
+            PpmErr.TrailingData => unreachable(),
+            PpmErr.NonCanonical => unreachable(),
+            PpmErr.ImpossibleEscape => unreachable(),
+            PpmErr.IndexSpace => unreachable(),
+        }!;
+    let bytes = output.as_slice();
+    let expected = Array<u8, 21>.from_comptime_list(EXACT);
+    assert(bytes == expected.as_slice());
+    let decoded = Ppm<.A = A, .allocator = alloc>.try_decompress(bytes, text.len(), 3usize)! {
+        PpmErr.Truncated { byte: _, bit: _, produced: _ } => unreachable(),
+        PpmErr.TrailingData => unreachable(),
+        PpmErr.NonCanonical => unreachable(),
+        PpmErr.ImpossibleEscape => unreachable(),
+        PpmErr.IndexSpace => unreachable(),
+    }! {
+        _ as err => {
+            assert(bytes == expected.as_slice());
+            return error err;
+        },
+    }
+    assert(decoded.as_slice() == text);
+    var x = 0u64;
+    for i in 0usize..bytes.len() {
+        x = x *% 257u64 +% bytes[i].*.as(u64);
+    }
+    x
+}
+
+test method_d {
+    assert(run() == EXPECTED);
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+struct Sample {
+    bytes: Array<u8, 24>,
+    length: usize,
+    order: usize,
+}
+
+impl Draw for Sample {
+    fn draw() -> #Random !TestErr Self {
+        let data = Array<u8, 24>.from_repeat(0u8);
+        let len = Random()#.as(usize) % 25usize;
+        let order = Random()#.as(usize) % 8usize;
+        let spread = Random()# % 4u64;
+        for i in 0usize..len {
+            let raw = Random()#;
+            data[i].* = spread match {
+                0u64 => (raw % 3u64).as(u8),
+                1u64 => (raw % 4u64 * 64u64 + raw % 3u64).as(u8),
+                2u64 => (raw % 8u64).as(u8),
+                _ => (raw % 256u64).as(u8),
+            }
+        }
+        Self { bytes: data, length: len, order: order }
+    }
+}
+
+struct Frame {
+    size: usize,
+    storage: Array<u8, 192>,
+}
+
+derive Clone, Copy, Eq for Frame;
+
+impl Frame {
+    fn from_bytes(input: Slice<u8>) -> Self {
+        let storage = Array<u8, 192>.from_repeat(0u8);
+        assert(input.len() <= storage.len());
+        for i in 0usize..input.len() {
+            storage[i].* = input[i].*;
+        }
+        Self { size: input.len(), storage: storage }
+    }
+}
+
+struct Adaptive {
+    valid: bool,
+}
+
+impl NaiveOracle<Sample, Frame> for Adaptive {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, sample: *Sample) -> Frame {
+        let data = sample.bytes.as_slice();
+        let text = data.slice(0usize, sample.length.*).unwrap();
+        let output = Ppm.compress(text, sample.order.*).unwrap();
+        let bytes = output.as_slice();
+        let plain = Ppm.decompress(bytes, text.len(), sample.order.*).unwrap();
+        self.valid.* = text == plain.as_slice();
+        Frame.from_bytes(bytes)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- A separate half-open coder for short inputs. Record which quarter
+-- offset each normalization discarded, then reconstruct the frame
+-- backwards from the lowest endpoint. No pending-bit queue is used.
+struct Reverse {
+    lo: u128,
+    hi: u128,
+    offsets: Array<u8, 1472>,
+    count: usize,
+}
+
+impl Reverse {
+    fn new() -> Self {
+        Self { lo: 0u128, hi: u64.MAX.as(u128) + 1u128, offsets: Array<u8, 1472>.from_repeat(0u8), count: 0usize }
+    }
+
+    fn push(*self, event: Event) {
+        let q = (u64.MAX.as(u128) + 1u128) / 4u128;
+        let n = self.hi.* - self.lo.*;
+        let total = event.total.as(u128);
+        self.hi.* = self.lo.* + n * event.end.as(u128) / total;
+        self.lo.* += n * event.start.as(u128) / total;
+        while true {
+            let offset = if self.hi.* <= 2u128 * q {
+                0u8
+            } else if self.lo.* >= 2u128 * q {
+                2u8
+            } else if self.lo.* >= q and self.hi.* <= 3u128 * q {
+                1u8
+            } else {
+                break;
+            }
+            self.offsets[self.count.*].* = offset;
+            self.count.* += 1usize;
+            self.lo.* = 2u128 * (self.lo.* - offset.as(u128) * q);
+            self.hi.* = 2u128 * (self.hi.* - offset.as(u128) * q);
+        }
+    }
+
+    fn finish(*self) -> Frame {
+        let q = (u64.MAX.as(u128) + 1u128) / 4u128;
+        let bytes = Array<u8, 192>.from_repeat(0u8);
+        var point = self.lo.*;
+        var i = self.count.* + 64usize;
+        while i > 0usize {
+            i -= 1usize;
+            if point % 2u128 == 1u128 {
+                let old = bytes[i / 8usize].*;
+                bytes[i / 8usize].* = (old'bitvec or BitVec<8>.from_bit(7usize - i % 8usize)).to_uint();
+            }
+            point /= 2u128;
+            if i >= 64usize {
+                point += self.offsets[i - 64usize].*.as(u128) * q;
+            }
+        }
+        Frame { size: (self.count.* + 71usize) / 8usize, storage: bytes }
+    }
+}
+
+struct Rescan {}
+
+impl Rescan {
+    -- Reconstruct one histogram by comparing the suffix byte by byte
+    -- against every prior offset, including overlapping occurrences.
+    fn counts(sample: *Sample, i: usize, k: usize) -> Array<u32, 256> {
+        let freq = Array<u32, 256>.from_repeat(0u32);
+        for j in k..i {
+            var same = true;
+            for t in 0usize..k {
+                if sample.bytes[i - k + t].* != sample.bytes[j - k + t].* {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                freq[sample.bytes[j].*.as(usize)].* += 1u32;
+            }
+        }
+        freq
+    }
+
+    fn encode_symbol(out: *Reverse, sample: *Sample, i: usize) {
+        let target = sample.bytes[i].*.as(usize);
+        let excluded = Array<bool, 256>.from_repeat(false);
+        var depth = sample.order.*.min(i) + 1usize;
+        while depth > 0usize {
+            depth -= 1usize;
+            let freq = Self.counts(sample, i, depth);
+            var mass = 0u32;
+            var escape = 0u32;
+            var prefix = 0u32;
+            for c in 0usize..256usize {
+                continue while excluded[c].* or freq[c].* == 0u32;
+                let w = freq[c].* * 2u32 - 1u32;
+                if c < target {
+                    prefix += w;
+                }
+                mass += w;
+                escape += 1u32;
+                excluded[c].* = true;
+            }
+            continue while mass == 0u32;
+            if freq[target].* > 0u32 {
+                out.push(Event { start: prefix, end: prefix + 2u32 * freq[target].* - 1u32, total: mass + escape, symbol: target.as(u8) });
+                return;
+            }
+            out.push(Event { start: mass, end: mass + escape, total: mass + escape, symbol: null });
+        }
+        var below = 0u32;
+        var remaining = 0u32;
+        for c in 0usize..256usize {
+            if not excluded[c].* {
+                remaining += 1u32;
+                if c < target {
+                    below += 1u32;
+                }
+            }
+        }
+        out.push(Event { start: below, end: below + 1u32, total: remaining, symbol: target.as(u8) });
+    }
+}
+
+impl NaiveOracle<Sample, Frame> for Rescan {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, sample: *Sample) -> Frame {
+        let writer = Reverse.new();
+        for i in 0usize..sample.length.* {
+            Self.encode_symbol(writer.ref, sample, i);
+        }
+        writer.finish()
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    let n = check_allocators(Fixture, scratch.as_slice()).unwrap();
+    assert(n > 0usize);
+    let failure = check_oracle(Adaptive, Rescan, Sample, Frame, .label = "ALG-083", .seed = 83u64).unwrap();
+    assert(failure matches null);
+    let result: u64 = Fixture.run();
+    assert(result == EXPECTED);
+    result
+}
+
+test reject_noncanonical_frames {
+    let source = Array<u8, 21>.from_comptime_list(EXACT);
+    let bytes = source.as_slice();
+    for i in 0usize..bytes.len() {
+        let prefix = bytes.slice(0usize, i).unwrap();
+        let result = Ppm.decompress(prefix, 24usize, 3usize);
+        assert(result matches error PpmErr.Truncated { byte: _, bit: _, produced: _ });
+    }
+    let padded = Array<u8, 22>.from_repeat(0u8);
+    for i in 0usize..bytes.len() {
+        padded[i].* = bytes[i].*;
+    }
+    assert(Ppm.decompress(padded.as_slice(), 24usize, 3usize) matches error PpmErr.TrailingData);
+    source[20usize].* = 1u8;
+    assert(Ppm.decompress(source.as_slice(), 24usize, 3usize) matches error PpmErr.NonCanonical);
+}
+
+test full_alphabet_and_empty {
+    let empty = Ppm.compress(Slice<u8>.empty(), 0usize).unwrap();
+    assert(empty.len() == 8usize);
+    let zeros = Array<u8, 8>.from_repeat(0u8);
+    assert(empty.as_slice() == zeros.as_slice());
+    let decoded = Ppm.decompress(empty.as_slice(), 0usize, 0usize).unwrap();
+    assert(decoded.len() == 0usize);
+    let data = Array<u8, 512>.from_fn(|i| (i % 256usize).as(u8));
+    for k in 0usize..4usize {
+        let encoded = Ppm.compress(data.as_slice(), k).unwrap();
+        let plain = Ppm.decompress(encoded.as_slice(), 512usize, k).unwrap();
+        assert(plain.as_slice() == data.as_slice());
+    }
+}
+
+test frequency_scaling {
+    let data = Vec<u8>.new();
+    for i in 0usize..33000usize {
+        data.push(255u8);
+    }
+    let encoded = Ppm.compress(data.as_slice(), 1usize).unwrap();
+    assert(encoded.len() < 16usize);
+    let plain = Ppm.decompress(encoded.as_slice(), data.len(), 1usize).unwrap();
+    assert(plain.as_slice() == data.as_slice());
+}
+
+test exact_interval_endpoints {
+    let range = Interval.full();
+    assert(range.width() == u64.MAX.as(u128) + 1u128);
+    let count = 65536u32;
+    assert(range.point(0u64, count) == 0u32 and range.point(u64.MAX, count) == 65535u32);
+    range.narrow(Event { start: 65535u32, end: count, total: count, symbol: 255u8 });
+    assert(range.high == u64.MAX and range.low == 0xFFFF_0000_0000_0000u64);
+    for i in 0usize..16usize {
+        let step = range.slide().unwrap();
+        assert(step.emit.contains(1u1));
+    }
+    assert(range.width() == u64.MAX.as(u128) + 1u128);
+    range.narrow(Event { start: 1u32, end: 3u32, total: 4u32, symbol: null });
+    assert(range.slide().unwrap().emit matches null);
+    assert(range.width() == u64.MAX.as(u128) + 1u128);
+}

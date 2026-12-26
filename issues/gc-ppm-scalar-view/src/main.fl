@@ -1,0 +1,42 @@
+use std.prelude.*;
+
+struct Owner {
+    number: u32,
+}
+
+struct Item where quote owner: *Owner {}
+
+enum Kind {
+    value,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type = u32;
+
+impl VariantPatternView for Item<owner> where quote owner: *Owner {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind = .value;
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) = owner.number.*;
+}
+
+-- The sole payload is an unmodified scalar read without callbacks.
+unsafe impl StableVariantPatternView for Item<owner> where quote owner: *Owner {}
+
+fn read(out: *u32) {
+    let local = Owner { number: 3u32 }
+    let item = Item<local.ref> {}
+    item match {
+        .value(id) => {
+            out.* = id;
+        },
+    }
+}
+
+pub fn main() -> i32 {
+    var value = 0u32;
+    read(value.ref);
+    value.as(i32) - 3i32
+}
