@@ -160,7 +160,7 @@ fn register(
                     symbolic = abstract_unit.ref.body.body;
                 }
             }
-            conditions = luna_verify.conditional_effects(fc.pool, body, methods.as_slice(), symbolic)! {
+            conditions = luna_verify.conditional_effects(fc, body, methods.as_slice(), symbolic)! {
                 _ => return error DriverErr.CompilationFailed,
             }
             luna_verify.append_parametric_roots(fc, id, unit.ref.ptc, words.ref)! {

@@ -900,3 +900,55 @@ test implicit_sources_use_the_actual_call_even_after_multiline_arguments {
     std.panic.assert(result.diagnostics.is_empty());
     std.panic.assert_eq(result.exit_code, 42i32);
 }
+
+test witnessed_pointer_results_keep_the_declared_projection_in_outcomes {
+    let path = overlay_path("witness-projection");
+    let req = SemanticRequest { path: path.as_str(), sysroot: "library" }
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.jobs = 4u16;
+    var engine = DriverEngine.new(opts);
+    let valid =
+        "use std.prelude.*;\n"
+        "\n"
+        "pub struct Pair { left: u32, right: u32, }\n"
+        "impl Index<usize> for Pair {\n"
+        "    assoc Output: Type = u32;\n"
+        "    spec fn index_view(*self) -> MemoryView { self.left'refcell }\n"
+        "    fn index(*self, idx: usize) -> *u32 { self.left }\n"
+        "}\n"
+        "pub fn touch(p: *Pair) where outcomes kill(p.left'refcell) {}\n"
+        "pub fn other(p: *Pair) where outcomes kill(p.right'refcell) {}\n"
+        "pub fn valid(p: *Pair) where outcomes kill(p[0usize]'refcell) { touch(p); }\n"
+        "\n"
+        "struct Items { rows: Vec<Vec<u32>>, }\n"
+        "impl Items {\n"
+        "    spec fn subtree(*self, n: usize) -> MemoryView {\n"
+        "        if n == 0usize { empty_view() } else {\n"
+        "            union_view(self.subtree(n - 1usize), self.rows[n - 1usize].buffer())\n"
+        "        }\n"
+        "    }\n"
+        "    pub fn direct(*self, i: usize)\n"
+        "    where outcomes modify(self) and kill(self.rows[i].buffer()),\n"
+        "    {}\n"
+        "    pub fn transitive(*self)\n"
+        "    where outcomes modify(self) and kill(self.subtree(self.rows.length())),\n"
+        "    {}\n"
+        "}\n";
+    engine.set_overlay(req.path, valid).unwrap();
+    let ok = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(ok.exit_code, 0i32);
+
+    -- The selected method borrows only the left field. Replacing its
+    -- result by the receiver would also authorize the right field.
+    let invalid = std.fmt.format(
+        "{}{}",
+        valid,
+        "pub fn invalid(p: *Pair) where outcomes kill(p[0usize]'refcell) { other(p); }\n",
+    );
+    engine.set_overlay(req.path, invalid.as_str()).unwrap();
+    let bad = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(bad.exit_code, 1i32);
+    std.panic.assert_eq(bad.diagnostics.len(), 1usize);
+    std.panic.assert_eq(bad.diagnostics[0usize].code.number.*, 7301u16);
+}

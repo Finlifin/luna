@@ -14858,3 +14858,76 @@ test gc_lyndon_distinct_stack_owning_buffers_accepts_owned_and_rejects_same_or_p
         .panic
         .assert(not alias_domain.distinct_stack_owning_buffers(fc, body.ref, pa, pp, .drop_trait = drop_tr));
 }
+
+test witnessed_pointer_uses_the_declared_formal_not_evaluation_order {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr = ptr_of(fc, TermId.ty_u32);
+    let next = fc.pool.try_bound(0u32, 1u32, 2u32).unwrap();
+    let words = [ptr.core.raw_u32(), TermId.ty_reachability.raw_u32(), next.raw_u32()];
+    let result = fc.pool.intern(RawTermTag.refinement, 0u32, words.as_slice());
+    let name = fc.strings.intern("choose").unwrap();
+    let iface = fc.decls.add();
+    let req = fc.decls.add(.name = name);
+    let owner = fc.decls.add();
+    let method = fc.decls.add(.name = name);
+    std.panic.assert(fc.decls.set_associated(iface, [req].as_slice()));
+    std.panic.assert(fc.decls.set_associated(owner, [method].as_slice()));
+    var idx = ImplIndexBuilder.new();
+    let entry = ImplEntry {
+        impl_decl: owner,
+        trait_decl: iface,
+        subject: TermId.ty_u32,
+        phase: .runtime,
+    }
+    std.panic.assert(idx.add_for(fc.pool, entry));
+    fc.impl_index.* = idx.freeze();
+    let sig = make_fn_sig_exact(fc, [ptr.core, ptr.core].as_slice(), result);
+    std.panic.assert(fc.decls.set_signature(req, TypeId.from_term(fc.pool, sig).unwrap()));
+
+    -- Both arguments are pointers. The second formal is evaluated
+    -- first, and an unrelated trait can have a method of the same name.
+    let alien = fc.decls.add(.name = name);
+    std.panic.assert(fc.decls.set_signature(alien, TypeId.from_term(fc.pool, sig).unwrap()));
+    for mode in 0u32..3u32 {
+        var b = BodyIrBuilder.new(fc.decls.add());
+        let p = b.push_local(param_meta(ptr)).unwrap();
+        let q = b.push_local(param_meta(ptr)).unwrap();
+        let subject = ty(TermId.ty_u32);
+        var witness = witness_rec(subject, iface);
+        witness.kind = .frozen_impl(owner);
+        let slot = b.push_witness(witness).unwrap();
+        let member = mode match { 0u32 => req, 1u32 => method, _ => alien, }
+        let head = b.packet_expr(
+            RawOp.trait_method,
+            .decl(member),
+            [BodyOperand.decl(iface), .word(0u32), .word(0u32), .ty(subject)].as_slice(),
+            ty(sig),
+        ).unwrap();
+        let second = b.local_read(q).unwrap();
+        let first = b.local_read(p).unwrap();
+        let args = [
+            BodyOperand.absent,
+            .word(2u32),
+            .word(0u32),
+            .env(luna_pool.RuntimeEnvId.empty),
+            .expr(head),
+            .word(256u32),
+            .expr(second),
+            .word(0u32),
+            .expr(first),
+        ];
+        let call = b.packet_expr(RawOp.call_trait_witness, .witness(slot), args.as_slice(), ptr).unwrap();
+        let body = b.finish(call).unwrap();
+        var roots = Vec<Place>.new();
+        let check = contracts.views(fc.pool, body.ref, call, roots.ref, 0u32, .fc = fc);
+        if mode < 2u32 {
+            check.unwrap();
+            std.panic.assert_eq(roots.len(), 1usize);
+            std.panic.assert_eq(roots.get(0usize).unwrap(), Place { root: .param, ordinal: 1u32 });
+        } else {
+            std.panic.assert(check matches error VerifyErr.CfgMalformed);
+            std.panic.assert(roots.is_empty());
+        }
+    }
+}

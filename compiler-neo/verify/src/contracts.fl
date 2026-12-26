@@ -724,6 +724,54 @@ struct ViewExpansion {
     alloc_cell: bool,
 }
 
+-- A pointer obtained through a trait method denotes the roots of its
+-- declared result, not the union of the receiver and pointer arguments.
+-- Resolve the requirement against the selected implementation. A
+-- projection that still needs evidence cannot authorize its base.
+fn witnessed_pointer(
+    fc: *Fcu,
+    body: *BodyIr,
+    id: ExprId,
+    call: calls.Call,
+    witness: luna_body_ir.BodyWitnessRecord,
+    implementation: DeclId,
+    depth: u32,
+    jobs: *Vec<ViewJob>,
+    expansions: *Vec<ViewExpansion>,
+) -> !VerifyErr void {
+    let head = BodyExprView<.body = body> { id: call.function.ok_or(VerifyErr.CfgMalformed)! }
+    let .call(.method { member, iface, subject, ... }) = head else {
+        return error VerifyErr.CfgMalformed;
+    }
+    return error VerifyErr.CfgMalformed while subject != witness.subject or iface != witness.trait_decl;
+    -- The method packet can name the provided method or the trait
+    -- requirement. In both cases keep the requirement as the public
+    -- bound and use the implementation to resolve its view projections.
+    let required = (conformance.member_for(fc, implementation, iface, member)!).unwrap_or(member);
+    let selected = conformance.implementation_member(fc, implementation, iface, required)!;
+    let concrete = selected.ok_or(VerifyErr.CfgMalformed)!;
+    return error VerifyErr.CfgMalformed while member != required and member != concrete;
+    return error VerifyErr.CfgMalformed while (conformance.requirement(fc, concrete)!) != required;
+    let sig = signatures.Signature.read(fc, required, .implementation = concrete)!;
+    return error VerifyErr.CfgMalformed while not sig.declares_reach or not sig.views.is_empty()
+        or (sig.returns.is_empty() and not sig.proved_empty);
+    var i = sig.returns.len();
+    return error VerifyErr.MemoryBudgetExceeded(id) while i > 65536usize;
+    while i > 0usize {
+        i -= 1usize;
+        let path = sig.returns.get(i).unwrap();
+        return error VerifyErr.CfgMalformed while path.root != .param or path.carried
+            or path.projection.is_some() or path.ordinal.as(usize) >= call.count();
+        let actual = call.argument(body, path.ordinal.as(usize))!;
+        var roots = Vec<Place>.new();
+        roots.push(path);
+        expansions.push(ViewExpansion { roots: roots, root_alloc: Vec<bool>.new(), alloc_cell: false });
+        jobs.push(.expand(id, false));
+        jobs.push(.visit(actual, depth + 1u32, ViewMode {}));
+        jobs.push(.capture);
+    }
+}
+
 fn expand_spec_view_call(
     fc: *Fcu,
     id: ExprId,
@@ -1057,6 +1105,11 @@ fn view_one(
                     }
                     if impl_opt is impl_decl? do {
                         let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
+                        let result = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
+                        if (is_pointer_carrier(unit.pool, result.core)!) {
+                            witnessed_pointer(unit, body, id, call, witness, impl_decl, depth, jobs, expansions)!;
+                            return null;
+                        }
                         if call.count() == 1usize {
                             if call.function is fn_id? do {
                                 let head = BodyExprView<.body = body> { id: fn_id }

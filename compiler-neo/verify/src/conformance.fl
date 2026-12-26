@@ -104,6 +104,30 @@ pub fn requirement(fc: *Fcu, member: DeclId) -> !VerifyErr ?DeclId {
     null
 }
 
+-- Follow a selected implementation back to the exact requirement of
+-- this interface. Never accept another member by spelling alone.
+fn implementation_member(
+    fc: *Fcu,
+    owner: DeclId,
+    iface: DeclId,
+    requirement_id: DeclId,
+) -> !VerifyErr ?DeclId {
+    let implementation = fc.metadata(owner)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    var matched: ?DeclId = null;
+    for j in 0usize..implementation.associated.len_usize() {
+        let candidate = fc.associated(owner, j)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        let mapped = member_for(fc, owner, iface, candidate)!;
+        continue while mapped != requirement_id;
+        return error VerifyErr.CfgMalformed while matched.is_some();
+        matched = candidate;
+    }
+    matched
+}
+
 -- A Self projection uses the implementation that owns the verified
 -- method. Do not take the default when the override is opaque.
 fn view_member(fc: *Fcu, member: DeclId, view_decl: DeclId) -> !VerifyErr ?DeclId {
@@ -130,17 +154,8 @@ fn view_member(fc: *Fcu, member: DeclId, view_decl: DeclId) -> !VerifyErr ?DeclI
         }
         return null while not belongs;
 
-        let implementation = fc.metadata(owner)! {
-            _ => return error VerifyErr.CfgMalformed,
-        }
-        for j in 0usize..implementation.associated.len_usize() {
-            let candidate = fc.associated(owner, j)! {
-                _ => return error VerifyErr.CfgMalformed,
-            }
-            let mapped = member_for(fc, owner, iface, candidate)!;
-            return candidate while mapped == view_decl;
-        }
-        return view_decl;
+        let selected = implementation_member(fc, owner, iface, view_decl)!;
+        return selected.unwrap_or(view_decl);
     }
     null
 }

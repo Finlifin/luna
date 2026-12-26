@@ -1014,11 +1014,12 @@ fn encode_condition(body: *BodyIr, id: ExprId, out: *Vec<u32>, depth: u32, encod
 -- end of true facts. The portable summary remains their conservative
 -- union and never receives this directory or any local declaration ID.
 pub fn conditional_effects(
-    pool: *luna_pool.SemanticPool,
+    fc: *luna_fcu.Fcu,
     body: *BodyIr,
     methods: Slice<luna_base.DeclId>,
     symbolic: ?*BodyIr,
 ) -> !VerifyErr Vec<u32> {
+    let pool = fc.pool;
     var out = Vec<u32>.new();
     let branches? = split(body) else { return out; }
     out.push(0u32);
@@ -1045,7 +1046,7 @@ pub fn conditional_effects(
         out.set(i + 1usize, out.len().as(u32));
         let expr = if i == 0usize { branches.yes } else { branches.no }
         effects.clear();
-        contracts.collect(pool, body, expr, effects.ref, 0u32, false)!;
+        contracts.collect(pool, body, expr, effects.ref, 0u32, false, .fc = fc)!;
         for j in 0usize..effects.len() {
             -- Conditional recipes are revision-local. Never restore a
             -- projected effect as a write to the whole receiver.
