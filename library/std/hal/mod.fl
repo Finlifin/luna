@@ -96,6 +96,22 @@ pub fn stderr_handle() -> i64 {
     }
 }
 
+pub fn is_terminal(handle: i64) -> bool {
+    inline if build.target.is_linux() {
+        linux.is_terminal(handle)
+    } else if build.target.is_windows() {
+        windows.is_terminal(handle)
+    } else if build.target.is_wasi() {
+        wasi.is_terminal(handle)
+    } else if build.target.is_unix() {
+        posix.is_terminal(handle)
+    } else if build.target.is_wasm() {
+        wasm.is_terminal(handle)
+    } else {
+        unsupported.is_terminal(handle)
+    }
+}
+
 pub unsafe fn write_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
     inline if build.target.is_linux() {
         linux.write_raw(handle, addr, count)

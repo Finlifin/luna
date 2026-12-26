@@ -173,7 +173,16 @@ impl Mapping {
         return error MapErr.NotShared while not (self.access.* matches .shared_write);
 
         -- The live mapping begins at a page boundary and spans len bytes.
-        let status = unsafe { msync(self.writable()!.ptr().addr(), self.len(), MS_SYNC) }
-        return error MapErr.FlushFailed while status != 0i32;
+        let slice = self.writable()!;
+        let addr = unsafe { slice.ptr().addr() }
+        inline if hal.linux.is_linux_native_arch() {
+            let res = unsafe { linux.msync(addr, self.len(), MS_SYNC) }
+            return error MapErr.FlushFailed while linux.is_syscall_err(res);
+        } else if build.target.is_unix() {
+            let status = unsafe { msync(addr, self.len(), MS_SYNC) }
+            return error MapErr.FlushFailed while status != 0i32;
+        } else {
+            return error MapErr.Unsupported;
+        }
     }
 }

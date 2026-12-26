@@ -175,6 +175,11 @@ unsafe fn GetCommandLineW() -> usize;
 ^attrs.abi(.system)
 unsafe fn LocalFree(ptr: usize) -> usize;
 
+^attrs.abi(.system)
+unsafe fn GetConsoleMode(hConsoleHandle: usize, lpMode: *u32) -> i32
+where
+    outcomes verification.write(lpMode) and system();
+
 pure fn invalid_handle_value() -> usize = 0usize -% 1usize;
 
 fn last_os_err() -> IoErr {
@@ -191,6 +196,13 @@ pub fn stdin_handle() -> i64 = handle_to_raw(unsafe { GetStdHandle(STD_INPUT_HAN
 pub fn stdout_handle() -> i64 = handle_to_raw(unsafe { GetStdHandle(STD_OUTPUT_HANDLE) });
 
 pub fn stderr_handle() -> i64 = handle_to_raw(unsafe { GetStdHandle(STD_ERROR_HANDLE) });
+
+pub fn is_terminal(handle: i64) -> bool {
+    let h = raw_to_handle(handle);
+    return false while h == 0usize or h == invalid_handle_value();
+    var mode: u32 = 0u32;
+    unsafe { GetConsoleMode(h, mode.ref) != 0i32 }
+}
 
 pub unsafe fn write_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
     return 0usize while count == 0usize;

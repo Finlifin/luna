@@ -53,6 +53,7 @@ pub const SYS_READV: u64 = if build.target.is_arch(.aarch64) { 65u64 } else { 19
 pub const SYS_WRITEV: u64 = if build.target.is_arch(.aarch64) { 66u64 } else { 20u64 }
 pub const SYS_SCHED_YIELD: u64 = if build.target.is_arch(.aarch64) { 124u64 } else { 24u64 }
 pub const SYS_MREMAP: u64 = if build.target.is_arch(.aarch64) { 216u64 } else { 25u64 }
+pub const SYS_MSYNC: u64 = if build.target.is_arch(.aarch64) { 227u64 } else { 26u64 }
 pub const SYS_MADVISE: u64 = if build.target.is_arch(.aarch64) { 233u64 } else { 28u64 }
 pub const SYS_DUP: u64 = if build.target.is_arch(.aarch64) { 23u64 } else { 32u64 }
 pub const SYS_DUP2: u64 = if build.target.is_arch(.aarch64) { SYS_UNSUPPORTED } else { 33u64 }
@@ -118,6 +119,7 @@ pub const no_follow: i32 = if build.target.is_arch(.aarch64) { 32768i32 } else {
 pub const direct: i32 = if build.target.is_arch(.aarch64) { 65536i32 } else { 16384i32 }
 pub const largefile: i32 = if build.target.is_arch(.aarch64) { 131072i32 } else { 32768i32 }
 pub const close_on_exec: i32 = 524288i32;
+pub const TCGETS: u64 = 0x5401u64;
 pub const interrupted: i64 = -4i64;
 
 pub const AT_FDCWD: i32 = -100i32;
@@ -598,6 +600,10 @@ pub unsafe fn sys_mremap(old_addr: usize, old_size: usize, new_size: usize, flag
 
 pub unsafe fn sys_madvise(addr: usize, length: usize, advice: i32) -> i64 {
     raw_syscall3(SYS_MADVISE, usize_arg(addr), usize_arg(length), i32_arg(advice))
+}
+
+pub unsafe fn sys_msync(addr: usize, length: usize, flags: i32) -> i64 {
+    raw_syscall3(SYS_MSYNC, usize_arg(addr), usize_arg(length), i32_arg(flags))
 }
 
 pub unsafe fn sys_write_raw(fd: i32, addr: usize, len: u64) -> i64 {
@@ -1530,6 +1536,17 @@ pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
     }
     let _ = close_handle(fd_handle);
     null
+}
+
+pub fn is_terminal(handle: i64) -> bool {
+    return false while handle < 0i64 or handle > 2147483647i64;
+    inline if is_linux_native_arch() {
+        var termios = unsafe { builtin.mem.MaybeUninit<Array<u64, 8>>.uninit() }
+        let arg = unsafe { builtin.mem.ptr_addr(termios.as_mut_ptr()) }.as(u64);
+        unsafe { sys_ioctl(handle.as(i32), TCGETS, arg) == 0i64 }
+    } else {
+        posix.is_terminal(handle)
+    }
 }
 
 pub unsafe fn getrandom_into(buf_addr: usize, len: usize) -> !IoErr void {

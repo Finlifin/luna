@@ -171,6 +171,9 @@ mod c {
 
     ^attrs.abi(.c)
     pub unsafe fn fstat(fd: i32, buf: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn isatty(fd: i32) -> i32;
 }
 
 pub struct DarwinArm64Stat {
@@ -551,6 +554,11 @@ pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
         n += 1usize;
     }
     if builtin.mem.raw_read(u8, val_ptr +% n) == 0u8 { n } else { null }
+}
+
+pub fn is_terminal(handle: i64) -> bool {
+    return false while handle < 0i64 or handle > 2147483647i64;
+    unsafe { c.isatty(handle.as(i32)) != 0i32 }
 }
 
 pub unsafe fn getrandom_into(buf_addr: usize, len: usize) -> !IoErr void {

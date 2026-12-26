@@ -141,6 +141,8 @@ pub fn chdir(_path: str) -> !IoErr void {
 
 pub unsafe fn getenv_into(_name: str, _buf_addr: usize, _cap: usize) -> ?usize = null;
 
+pub fn is_terminal(_handle: i64) -> bool = false;
+
 pub unsafe fn getrandom_into(_buf_addr: usize, _len: usize) -> !IoErr void {
     error IoErr.Os(38i64)
 }

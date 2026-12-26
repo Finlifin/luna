@@ -116,8 +116,13 @@ where
             }
             return JsonString<.A = A, .allocator = alloc> { inner: inner }
         }
-        var tmp = Vec<u8>.try_with_capacity(len)! {
-            _ => return error DeserializeErr.AllocFailed,
+        var tmp = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(len)! {
+            _ => {
+                inline if is_default_allocator(alloc) {
+                    builtin.control.runtime_abort()
+                }
+                return error DeserializeErr.AllocFailed;
+            },
         }
         reader.set_position(start);
         let actual = unsafe { read_string_bounded(reader, tmp.as_ptr(), len) }!;

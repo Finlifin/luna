@@ -353,6 +353,11 @@ where
     outcomes decode_into_effect(reader, reader.*'reach, fptr) and read(fptr) and modify(seen_mask),
 {
     return error DeserializeErr.DuplicateField while builtin.math.bit_and(seen_mask.*, bit) != 0u64;
+    inline if T :- InPlaceDeserialize<.json, JsonRawReader> {
+        T.decode_json_into(reader, fptr, next_depth, max_depth)!;
+        seen_mask.* = builtin.math.bit_or(seen_mask.*, bit);
+        return;
+    }
     if next_depth < max_depth {
         T.try_decode_at(reader.position(), reader.end_ptr(), fptr, next_depth, max_depth) match {
             np? => {
@@ -892,7 +897,7 @@ where
 -- homogeneous and grouped decoders for their respective layouts.
 comptime fn extended_record(subject: Type) -> bool {
     let fields = subject.fields(.include_private = true);
-    return false while fields.len() < 3 or fields.len() > 16;
+    return false while fields.len() < 2 or fields.len() > 16;
     var extended = false;
     var i: Integer = 0;
     while i < fields.len() {
@@ -1089,6 +1094,11 @@ where
         inline if wide_record(T) {
             let matched = try_wide_field<T>(reader, first, dst, seen_mask, next_depth, max_depth)!;
             if matched {
+                let end = reader.position();
+                if unsafe { e.byte_diff(end) } > 0usize and unsafe { end.* } == 125u8 {
+                    reader.set_position(unsafe { end.padding_add(1usize) });
+                    break;
+                }
                 first = false;
                 continue;
             }

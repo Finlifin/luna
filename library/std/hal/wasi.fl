@@ -297,6 +297,8 @@ pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
     if builtin.mem.raw_read(u8, val_addr +% len) == 0u8 { len } else { null }
 }
 
+pub fn is_terminal(_handle: i64) -> bool = false;
+
 pub unsafe fn getrandom_into(buf_addr: usize, len: usize) -> !IoErr void {
     return while len == 0usize;
     return error IoErr.Os(22i64) while buf_addr == 0usize;

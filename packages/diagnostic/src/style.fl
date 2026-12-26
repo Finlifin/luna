@@ -15,28 +15,10 @@ pub enum ColorMode {
 derive Clone, Copy, Eq, Debug for Stream;
 derive Clone, Copy, Eq, Debug for ColorMode;
 
-mod terminal {
-    ^attrs.abi(.c)
-    pub fn isatty(fd: i32) -> i32;
-
-    ^attrs.abi(.c)
-    pub fn _isatty(fd: i32) -> i32;
-}
-
 impl Stream {
     pub fn is_terminal(self) -> bool {
-        let fd: i32 = if self == .stdout { 1 } else { 2 }
-
-        -- Only the standard output and error descriptors are queried.
-        inline if build.target.is_windows() {
-            unsafe { terminal._isatty(fd) != 0 }
-        } else {
-            inline if build.target.is_unix() {
-                unsafe { terminal.isatty(fd) != 0 }
-            } else {
-                false
-            }
-        }
+        let handle = if self == .stdout { std.hal.stdout_handle() } else { std.hal.stderr_handle() }
+        std.hal.is_terminal(handle)
     }
 }
 
