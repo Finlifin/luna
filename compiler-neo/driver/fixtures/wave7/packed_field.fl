@@ -36,12 +36,44 @@ fn update(n: u64) -> Wide {
     w
 }
 
+fn mutate(p: *Header) -> i8 {
+    p.tail.* = false;
+    p.flags.value.* = 9i8;
+    3i8
+}
+
+struct Frame {
+    header: Header,
+}
+
+fn choose(p: *Frame) -> &p *Frame {
+    p.header.mark.* = not p.header.mark.*;
+    p
+}
+
+fn bump(p: *Frame) -> i8 {
+    choose(p).header.flags.value.* += mutate(p.header);
+    p.*.header.flags.high = true;
+    p.header.flags.value.*
+}
+
+fn replace(p: *Wide, value: u64) -> u64 {
+    p.count.* = value;
+    p.count.*
+}
+
 pub fn main() -> i32 {
     let h = change(-17i8);
     if not h.mark or not h.tail or h.flags.high or not h.flags.low { return 1i32; }
     if h.flags.value != -17i8 { return 2i32; }
-    let w = update(0x8F11_2233_4455_6677u64);
+    var w = update(0x8F11_2233_4455_6677u64);
     if not w.before or not w.after { return 3i32; }
     if w.count != 0x8F11_2233_4455_6677u64 { return 4i32; }
+    var frame = Frame { header: h }
+    if bump(frame.ref) != -14i8 { return 5i32; }
+    if frame.header.mark or frame.header.tail { return 6i32; }
+    if not frame.header.flags.high or not frame.header.flags.low { return 9i32; }
+    if replace(w.ref, 0x1122_3344_5566_7788u64) != 0x1122_3344_5566_7788u64 { return 7i32; }
+    if not w.before or not w.after { return 8i32; }
     42i32
 }

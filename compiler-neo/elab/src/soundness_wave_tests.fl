@@ -1450,20 +1450,38 @@ test issue_0246_enum_base_type_rejects_non_discrete_payload_enum_with_e2105 {
     std.panic.assert_eq(check_source(ok_unit.as_str(), .attrs_protocols = true).error_count, 0usize);
 }
 
-test issue_0283_bit_packed_struct_ptr_field_deref_rejected_with_e2211 {
+test issue_0283_bit_packed_pointer_fields_are_values_only {
     let header =
         "pub const bit = { __flurry_packed_mode: .bit } "
-        "^attrs.packed.bit struct BitPacked { a: u8, b: u16, } ";
-    let bad_read = std.fmt.format("{}fn bad_read(p: *BitPacked) -> u16 {{ p.b.* }}", header);
-    std
-        .panic
-        .assert(check_source(bad_read.as_str(), .attrs_protocols = true).has_code(diag_codes.E2211.number));
+        "^attrs.packed.bit struct Inner { b: u16, } "
+        "^attrs.packed.bit struct Packed { a: u8, inner: Inner, } "
+        "impl Inner { fn get(*self) -> u16 { self.b.* } } ";
+    let ok = std.fmt.format(
+        "{}fn run(p: *Packed) -> u16 {{ p.inner.b.* = 5u16; p.*.inner.b += 1u16; p.inner.b.* }}",
+        header,
+    );
+    var code = 0u16;
+    let body = expr_tests.program(ok.as_str(), code.ref, .attrs_protocols = true)! {
+        err => std.panic.panic("bit-packed field access failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.read_ptr));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.field));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.assign_place));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.write_ptr));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.ptr_field));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.address_of));
 
-    let bad_write = std.fmt.format("{}fn bad_write(p: *BitPacked) {{ p.b.* = 1u16; }}", header);
-    std
-        .panic
-        .assert(check_source(bad_write.as_str(), .attrs_protocols = true).has_code(diag_codes.E2211.number));
-
-    let ok_val = std.fmt.format("{}fn ok_read(p: *BitPacked) -> u16 {{ p.*.b }}", header);
-    std.panic.assert_eq(check_source(ok_val.as_str(), .attrs_protocols = true).error_count, 0usize);
+    for bad in [
+        "fn leak(p: *Packed) -> *u8 { p.a }",
+        "fn local(p: *Packed) { let ptr = p.inner; }",
+        "fn take(p: *Packed) -> *u16 { p.inner.b.*.ref }",
+        "fn take(p: *Packed) -> *u16 { p.*.inner.b.ref }",
+        "fn call(p: *Packed) -> u16 { p.inner.*.get() }",
+    ] {
+        let source = std.fmt.format("{}{}", header, bad);
+        let result = check_source(source.as_str(), .attrs_protocols = true);
+        if not result.has_code(diag_codes.E2211.number) {
+            std.panic.panic("expected E2211 for {}", bad);
+        }
+    }
 }
