@@ -1,0 +1,650 @@
+pub use suite.{EXPECTED, run}
+use builtin.fmt.{ByteWriter, Display}
+use meta;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.Id;
+use std.prelude.*;
+
+pub enum SlottedErr {
+    Syntax,
+    Capacity,
+    Support,
+    Stale,
+    Active,
+}
+
+derive Clone, Copy, Eq, Debug for SlottedErr;
+
+enum Op {
+    variable,
+    apply,
+    abstraction,
+    local,
+}
+
+derive Clone, Copy, Eq for Op;
+
+impl Op {
+    fn bucket(self, n: usize) -> usize {
+        let kind = self match {
+            .variable => 0usize,
+            .apply => 1usize,
+            .abstraction => 2usize,
+            .local => 3usize,
+        }
+        4usize * kind + n
+    }
+}
+
+-- Enumerate all bijections of the three-slot alphabet in lexical order.
+pure comptime fn orientations() -> meta.List<usize> {
+    var out: meta.List<usize> = [];
+    for a in 0..3 {
+        for b in 0..3 {
+            if a != b {
+                out.push(a.as(usize));
+                out.push(b.as(usize));
+                out.push((3 - a - b).as(usize));
+            }
+        }
+    }
+    out
+}
+
+const PERM = Array<usize, 18>.from_comptime_list(orientations());
+
+fn count(n: usize) -> usize = if n == 3usize { 6usize } else { n.max(1usize) }
+
+fn orient(n: usize, p: usize, i: usize) -> usize {
+    return 3usize while i == 3usize;
+    return 1usize - i while n == 2usize and p == 1usize;
+    return i while n < 3usize;
+    let table = PERM;
+    table[3usize * p + i].*
+}
+
+struct Labels {
+    n: usize,
+    names: Array<u32, 3>,
+}
+
+derive Clone, Copy for Labels;
+
+impl Labels {
+    fn empty() -> Self = Self { n: 0usize, names: Array<u32, 3>.from_repeat(0u32) }
+
+    fn index(*self, v: u32) -> ?usize {
+        for i in 0usize..self.n.* {
+            return i while self.names[i].* == v;
+        }
+        null
+    }
+
+    fn add(*self, v: u32) -> !SlottedErr usize {
+        let i? = self.index(v) else {
+            let n = self.n.*;
+            return error SlottedErr.Support while n == 3usize;
+            self.names[n].* = v;
+            self.n.* += 1usize;
+            return n;
+        }
+        i
+    }
+
+    fn order(*self) -> usize {
+        var code = 0usize;
+        for i in 0usize..self.n.* {
+            for j in (i + 1usize)..self.n.* {
+                if self.names[i].* > self.names[j].* {
+                    code += if i == 0usize and self.n.* == 3usize { 2usize } else { 1usize }
+                }
+            }
+        }
+        code
+    }
+}
+
+struct ExtraSlice {
+    offset: usize,
+    len: usize,
+}
+
+derive Clone, Copy for ExtraSlice;
+
+struct Syntax {
+    op: Op,
+    symbol: u8,
+    lhs: usize,
+    rhs: usize,
+}
+
+derive Clone, Copy, Eq for Syntax;
+
+impl Syntax {
+    fn atom(v: u8) -> Self = Self { op: .variable, symbol: v, lhs: 0usize, rhs: 0usize }
+}
+
+struct Node {
+    key: Syntax,
+    serial: u32,
+    support: ExtraSlice,
+    left: ExtraSlice,
+    right: ExtraSlice,
+    previous: usize,
+}
+
+derive Clone, Copy, SoaRecord for Node;
+
+struct Link {
+    parent: usize,
+    weight: usize,
+}
+
+derive Clone, Copy for Link;
+
+struct Cell {
+    base: Link,
+    tentative: Link,
+    epoch: u64,
+}
+
+derive Clone, Copy, SoaRecord for Cell;
+
+impl Cell {
+    fn new(i: usize) -> Self {
+        let edge = Link { parent: i, weight: 1usize }
+        Self { base: edge, tentative: edge, epoch: 0u64 }
+    }
+}
+
+pub struct Speculation where T, quote owner: *T {
+    private mark: Mark,
+}
+
+impl Linear for Speculation<T, owner> where T, quote owner: *T {}
+
+impl Speculation<T, owner> where T, quote owner: *T {
+    fn consume(self) -> Mark {
+        let Speculation { mark } = self;
+        mark
+    }
+}
+
+struct Mark {
+    length: usize,
+    heads: Array<usize, 16>,
+}
+
+derive Clone, Copy for Mark;
+
+pub struct Slotted
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private nodes: SoaVec<Node, .A = A, .allocator = allocator>,
+    private classes: SoaVec<Cell, .A = A, .allocator = allocator>,
+    private extra: Vec<u32, .A = A, .allocator = allocator>,
+    private parents: Vec<BitVec<64>, .A = A, .allocator = allocator>,
+    private index: Mark,
+    private epoch: u64,
+    private pending: BitVec<64>,
+    private active: bool,
+    private serial: u32,
+}
+
+pub struct Applied where T, quote owner: *T {
+    private id: u32,
+}
+
+impl Clone for Applied<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Applied<T, owner> where T, quote owner: *T {}
+
+impl Slotted<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_new());
+
+    pub fn try_new() -> !AllocErr Self {
+        let h = Self {
+            nodes: SoaVec<Node, .A = A, .allocator = alloc>.try_with_capacity(64usize)!,
+            classes: SoaVec<Cell, .A = A, .allocator = alloc>.try_with_capacity(384usize)!,
+            extra: Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(576usize)!,
+            parents: Vec<BitVec<64>, .A = A, .allocator = alloc>.try_with_capacity(64usize)!,
+            index: Mark { length: 0usize, heads: Array<usize, 16>.from_repeat(64usize) },
+            epoch: 0u64,
+            pending: BitVec<64>.zero(),
+            active: false,
+            serial: 0u32,
+        }
+        let empty = ExtraSlice { offset: 0usize, len: 0usize }
+        for i in 0usize..64usize {
+            h.nodes.try_push(Node { key: Syntax.atom(0u8), serial: 0u32, support: empty, left: empty, right: empty, previous: 64usize })!;
+            h.parents.try_push(BitVec<64>.zero())!;
+        }
+        for i in 0usize..384usize {
+            h.classes.try_push(Cell.new(i))!;
+        }
+        for i in 0usize..576usize {
+            h.extra.try_push(0u32)!;
+        }
+        h
+    }
+
+    pub fn len(*self) -> usize = self.index.length.*;
+    fn node(*self, i: usize) -> Node = self.nodes.get(i).unwrap();
+
+    fn labels(*self, s: ExtraSlice) -> Labels {
+        var data = Labels.empty();
+        data.n = s.len;
+        for j in 0usize..s.len {
+            data.names[j].* = self.extra[s.offset + j].*;
+        }
+        data
+    }
+
+    fn link(*self, i: usize) -> Link {
+        let c = self.classes.get(i).unwrap();
+        if self.active.* and c.epoch == self.epoch.* { c.tentative } else { c.base }
+    }
+
+    fn write(*self, i: usize, x: Link) {
+        var c = self.classes.get(i).unwrap();
+        if self.active.* {
+            c.epoch = self.epoch.*;
+            c.tentative = x;
+        } else {
+            c.base = x;
+        }
+        assert(self.classes.set(i, c));
+    }
+
+    fn root(*self, i: usize) -> usize {
+        var k = i;
+        while self.link(k).parent != k {
+            k = self.link(k).parent;
+        }
+        k
+    }
+
+    -- Mark every parent of every orientation of the absorbed component.
+    fn unite(*self, x: usize, y: usize) {
+        let a = self.root(x);
+        let b = self.root(y);
+        return while a == b;
+        let small = self.link(a).weight < self.link(b).weight;
+        let child = if small { a } else { b }
+        let root = if small { b } else { a }
+        var dirty = BitVec<64>.zero();
+        for i in 0usize..self.len() {
+            for j in 0usize..count(self.node(i).support.len) {
+                if self.root(i * 6usize + j) == child {
+                    dirty = dirty or self.parents[i].*;
+                    break;
+                }
+            }
+        }
+        self.pending.* = self.pending.* or (dirty and BitVec<64>.low_mask(self.len()));
+        let n = self.link(child).weight;
+        self.write(child, Link { parent: root, weight: n });
+        self.write(root, Link { parent: root, weight: n + self.link(root).weight });
+    }
+
+    -- Slots 0..2 denote parent parameters. Slot 3 is fresh at this
+    -- binder. A child's orientation is its relative order on this set.
+    fn projected(*self, k: usize, edge: ExtraSlice, n: usize, p: usize) -> usize {
+        let key = self.labels(edge);
+        var mapped = Labels.empty();
+        var slots = BitVec<8>.zero();
+        mapped.n = key.n;
+        for i in 0usize..key.n {
+            let x = orient(n, p, key.names[i].*.as(usize));
+            slots[x] = 1;
+            mapped.names[i].* = x.as(u32);
+        }
+        16usize * self.root(6usize * k + mapped.order()) + slots.as(usize)
+    }
+
+    fn signature(*self, t: Node, p: usize) -> usize {
+        let n = t.support.len;
+        return 0usize while t.key.op == .variable;
+        let body = self.projected(t.key.rhs, t.right, n, p);
+        return body while t.key.op == .abstraction;
+        body * 8192usize + self.projected(t.key.lhs, t.left, n, p)
+    }
+
+    fn rebuild(*self) {
+        while self.pending.*.any() {
+            var i = 0usize;
+            while self.pending.*[i] == 0 {
+                i += 1usize;
+            }
+            self.pending.*[i] = 0;
+            let t = self.node(i);
+            let n = t.support.len;
+            let bucket = t.key.op.bucket(n);
+            var j = self.index.heads[bucket].*;
+            while j < 64usize {
+                let other = self.node(j);
+                for a in 0usize..count(n) {
+                    for b in 0usize..count(n) {
+                        continue while i == j and a >= b;
+                        let x = 6usize * i + a;
+                        let y = 6usize * j + b;
+                        if self.root(x) != self.root(y) and self.signature(t, a) == self.signature(other, b) {
+                            self.unite(x, y);
+                        }
+                    }
+                }
+                j = other.previous;
+            }
+        }
+    }
+
+    fn append(*self, key: Syntax) -> !SlottedErr usize {
+        -- Concrete interning is distinct from congruence. We preserve
+        -- original names for printing, even after a class merge.
+        for i in 0usize..self.len() {
+            return i while self.node(i).key == key;
+        }
+        let i = self.len();
+        return error SlottedErr.Capacity while i == 64usize or self.serial.* == 67108863u32;
+        let start = 9usize * i;
+        var support = Labels.empty();
+        var l = ExtraSlice { offset: start + 3usize, len: 0usize }
+        var r = ExtraSlice { offset: start + 6usize, len: 0usize }
+        let incoming = BitVec<64>.from_bit(i);
+        for j in 0usize..i {
+            self.parents[j].* = self.parents[j].* and not incoming;
+        }
+        self.parents[i].* = BitVec<64>.zero();
+        if key.op == .variable {
+            let _ = support.add(key.symbol.as(u32))!;
+        } else {
+            for side in 0usize..2usize {
+                continue while side == 0usize and key.op == .abstraction;
+                let child = if side == 0usize { key.lhs } else { key.rhs }
+                self.parents[child].* = self.parents[child].* or incoming;
+                let labels = self.labels(self.node(child).support);
+                let edge = if side == 0usize { l.offset } else { r.offset }
+                if side == 0usize {
+                    l.len = labels.n;
+                } else {
+                    r.len = labels.n;
+                }
+                for j in 0usize..labels.n {
+                    let name = labels.names[j].*;
+                    let bound = side == 1usize and key.op != .apply and name == key.symbol.as(u32);
+                    let slot = if bound { 3usize } else { support.add(name)! }
+                    self.extra[edge + j].* = slot.as(u32);
+                }
+            }
+        }
+        for j in 0usize..support.n {
+            self.extra[start + j].* = support.names[j].*;
+        }
+        self.serial.* += 1u32;
+        let bucket = key.op.bucket(support.n);
+        let t = Node {
+            key: key,
+            support: ExtraSlice { offset: start, len: support.n },
+            left: l,
+            right: r,
+            previous: self.index.heads[bucket].*,
+            serial: self.serial.*,
+        }
+        for j in 0usize..6usize {
+            let k = 6usize * i + j;
+            assert(self.classes.set(k, Cell.new(k)));
+        }
+        assert(self.nodes.set(i, t));
+        self.index.heads[bucket].* = i;
+        self.index.length.* += 1usize;
+        self.pending.* = self.pending.* or incoming;
+        i
+    }
+
+    fn read(*self, text: str, at: u64, depth: usize) -> !SlottedErr Tuple<usize, u64> {
+        return error SlottedErr.Capacity while depth >= 64usize;
+        let c? = text.byte(at) else { return error SlottedErr.Syntax; }
+        if c >= 97u8 and c <= 122u8 {
+            return (self.append(Syntax.atom(c))!, at + 1u64);
+        }
+        return error SlottedErr.Syntax while c != 40u8;
+        var key = Syntax.atom(0u8);
+        if starts(text, at, "(app ") {
+            key.op = .apply;
+        } else if starts(text, at, "(lam ") {
+            key.op = .abstraction;
+        } else if starts(text, at, "(let ") {
+            key.op = .local;
+        } else {
+            return error SlottedErr.Syntax;
+        }
+        var pos = at + 5u64;
+        if key.op != .apply {
+            let x? = text.byte(pos) else { return error SlottedErr.Syntax; }
+            return error SlottedErr.Syntax while x < 97u8 or x > 122u8 or text.byte(pos + 1u64) != 32u8;
+            key.symbol = x;
+            pos += 2u64;
+        }
+        if key.op != .abstraction {
+            let (x, next) = self.read(text, pos, depth + 1usize)!;
+            key.lhs = x;
+            return error SlottedErr.Syntax while text.byte(next) != 32u8;
+            pos = next + 1u64;
+        }
+        let (y, next) = self.read(text, pos, depth + 1usize)!;
+        key.rhs = y;
+        return error SlottedErr.Syntax while text.byte(next) != 41u8;
+        (self.append(key)!, next + 1u64)
+    }
+
+    fn complete(*self, text: str) -> !SlottedErr usize {
+        let (i, end) = self.read(text, 0u64, 0usize)!;
+        return error SlottedErr.Syntax while end != text.byte_length();
+        i
+    }
+
+    fn resolve(*self, id: u32) -> !SlottedErr usize {
+        let i = (id % 64u32).as(usize);
+        return error SlottedErr.Stale while i >= self.len() or self.node(i).serial != id / 64u32;
+        i
+    }
+
+    fn compare(*self, a: usize, b: usize, merge: bool) -> !SlottedErr bool {
+        let x = self.labels(self.node(a).support);
+        let y = self.labels(self.node(b).support);
+        if x.n != y.n {
+            return error SlottedErr.Support while merge;
+            return false;
+        }
+        var map = Labels.empty();
+        map.n = y.n;
+        for i in 0usize..y.n {
+            let j? = x.index(y.names[i].*) else {
+                return error SlottedErr.Support while merge;
+                return false;
+            }
+            map.names[i].* = j.as(u32);
+        }
+        let left = 6usize * a;
+        let right = 6usize * b;
+        let same = self.root(left) == self.root(right + map.order());
+        if merge and not same {
+            for p in 0usize..count(x.n) {
+                var translated = Labels.empty();
+                translated.n = y.n;
+                for i in 0usize..y.n {
+                    translated.names[i].* = orient(x.n, p, map.names[i].*.as(usize)).as(u32);
+                }
+                self.unite(left + p, right + translated.order());
+            }
+            self.rebuild();
+        }
+        same
+    }
+
+    pub fn parse(*self, text: str) -> !SlottedErr Applied<Self, owner>
+    where
+        quote owner: *Slotted<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let mark = self.index.*;
+        let i = self.complete(text)! {
+            _ as reason => {
+                self.index.* = mark;
+                self.pending.* = BitVec<64>.zero();
+                return error reason;
+            },
+        }
+        self.rebuild();
+        Applied<Self, owner> { id: self.node(i).serial * 64u32 + i.as(u32) }
+    }
+
+    pub fn equivalent(*self, a: Applied<Self, owner>, b: Applied<Self, owner>) -> !SlottedErr bool
+    where
+        quote owner: *Slotted<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.compare(self.resolve(a.id)!, self.resolve(b.id)!, false)
+    }
+
+    pub fn merge(*self, a: Applied<Self, owner>, b: Applied<Self, owner>) -> !SlottedErr void
+    where
+        quote owner: *Slotted<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let _ = self.compare(self.resolve(a.id)!, self.resolve(b.id)!, true)!;
+    }
+
+    pub fn begin(*self) -> !SlottedErr Speculation<Self, owner>
+    where
+        quote owner: *Slotted<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return error SlottedErr.Active while self.active.*;
+        return error SlottedErr.Capacity while self.epoch.* == u64.MAX;
+        self.epoch.* += 1u64;
+        self.active.* = true;
+        Speculation<Self, owner> { mark: self.index.* }
+    }
+
+    pub fn finish(*self, t: Speculation<Self, owner>, commit: bool)
+    where
+        quote owner: *Slotted<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let saved = t.consume();
+        if commit {
+            for i in 0usize..(6usize * self.len()) {
+                var c = self.classes.get(i).unwrap();
+                if c.epoch == self.epoch.* {
+                    c.base = c.tentative;
+                    assert(self.classes.set(i, c));
+                }
+            }
+        } else {
+            self.index.* = saved;
+        }
+        self.active.* = false;
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while Type.size_of(Applied<Self, self>) != 4usize or self.pending.*.any();
+        for i in 0usize..self.len() {
+            let n = self.node(i);
+            return false while n.support.len > 3usize or n.left.len > 3usize or n.right.len > 3usize;
+            if n.key.op != .variable {
+                let parents = self.parents[n.key.rhs].*;
+                return false while n.key.rhs >= i or parents[i] != 1;
+            }
+            if n.key.op == .apply or n.key.op == .local {
+                let uses = self.parents[n.key.lhs].*;
+                return false while n.key.lhs >= i or uses[i] != 1;
+            }
+            for j in 0usize..count(n.support.len) {
+                let at = i * 6usize + j;
+                let p = self.link(at);
+                return false while p.parent >= 6usize * self.len();
+                return false while p.parent != at and p.weight >= self.link(p.parent).weight;
+            }
+        }
+        true
+    }
+}
+
+fn starts(text: str, pos: u64, pattern: str) -> bool {
+    for i in 0u64..pattern.byte_length() {
+        return false while text.byte(i + pos) != pattern.byte(i);
+    }
+    true
+}
+
+pure comptime fn Part(tag: Symbol) -> Type {
+    tag match {
+        .variable => u8,
+        .apply => Syntax,
+        .abstraction => Syntax,
+        .local => Syntax,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Node {
+    assoc Tag: Type = Op;
+    assoc View: pure comptime fn(Symbol) -> Type = Part;
+
+    fn variant_pattern_view_tag(*self) -> Op = self.key.op.*;
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .variable { self.key.symbol.* } else { self.key.* }
+    }
+}
+
+-- A projected row is copied from immutable syntax, independently of
+-- subsequent e-class merges and regardless of a transaction's outcome.
+unsafe impl StableVariantPatternView for Node {}
+
+impl Slotted<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn print(*self, i: usize, out: *W) -> !W.Err void where W :- ByteWriter {
+        self.node(i) match {
+            .variable(x) => return out.write_byte(x),
+            .apply(t) => {
+                out.write_str("(app ")!;
+                self.print(t.lhs, out)!;
+                out.write_byte(32u8)!;
+                self.print(t.rhs, out)!;
+            },
+            .abstraction(t) => {
+                out.write_str("(lam ")!;
+                out.write_byte(t.symbol)!;
+                out.write_byte(32u8)!;
+                self.print(t.rhs, out)!;
+            },
+            .local(t) => {
+                out.write_str("(let ")!;
+                out.write_byte(t.symbol)!;
+                out.write_byte(32u8)!;
+                self.print(t.lhs, out)!;
+                out.write_byte(32u8)!;
+                self.print(t.rhs, out)!;
+            },
+        }
+        out.write_byte(41u8)
+    }
+}
+
+impl Display
+    for Applied<
+        Slotted<.A = A, .allocator = alloc>,
+        owner> where A :- Allocator, quote alloc: lift *A, quote owner: *Slotted<.A = A, .allocator = alloc> {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let i = owner.resolve(self.id.*)! {
+            _ => return output.write_str("(stale)"),
+        }
+        owner.print(i, output)
+    }
+}
