@@ -1,10 +1,13 @@
 pub use ds_31.{Dart, Embedding, Topology}
+pub use ds_33.{Instant, Kinetic, Motion, Repair, on_kinetic_swap}
 pub use ds_35.{Beats, Edit, Statistics}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
     const QUAD: Digest256 = expected_digest([ds_31.EXPECTED]);
     report_word("DS-31", QUAD, ds_31.run());
+    const KINETIC: Digest256 = expected_digest([ds_33.EXPECTED]);
+    report_word("DS-33", KINETIC, ds_33.run());
     const BEATS: Digest256 = expected_digest([ds_35.EXPECTED]);
     report_word("DS-35", BEATS, ds_35.run());
     0i32

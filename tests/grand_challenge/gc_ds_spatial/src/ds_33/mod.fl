@@ -1,0 +1,301 @@
+pub use suite.{EXPECTED, run}
+use std.mem.Id;
+use std.prelude.*;
+
+-- Exact event key (base + sign * sqrt(radicand)) / divisor.
+-- Bounds on Motion and query components leave room for two squarings.
+pub struct Instant {
+    private base: i128,
+    private sign: i128,
+    private radicand: i128,
+    private divisor: i128,
+}
+
+derive Clone, Copy, Eq for Instant;
+
+fn signum(x: i128) -> i128 =
+    if x == 0i128 {
+        0i128
+    } else if x < 0i128 {
+        -1i128
+    } else {
+        1i128
+    }
+
+fn surd(a: i128, b: i128, d: i128) -> i128 {
+    return signum(a) while d == 0i128 or b == 0i128;
+    return signum(b) while a == 0i128 or signum(a) == signum(b);
+    signum(a) * signum(a * a - b * b * d)
+}
+
+impl Instant {
+    fn rational(p: i128, q: i128) -> Self {
+        Self { base: if q < 0i128 { -p } else { p }, sign: 0i128, radicand: 0i128, divisor: if q < 0i128 { -q } else { q } }
+    }
+
+    pub fn compare(self, rhs: Self) -> i128 {
+        let a = self.base * rhs.divisor - rhs.base * self.divisor;
+        let b = self.sign * rhs.divisor;
+        let c = rhs.sign * self.divisor;
+        let sign = surd(a, b, self.radicand);
+        return sign while c == 0i128 or rhs.radicand == 0i128;
+        return -signum(c) while sign == 0i128;
+        return sign while sign != signum(c);
+        sign * surd(a * a + b * b * self.radicand - c * c * rhs.radicand, 2i128 * a * b, self.radicand)
+    }
+
+    pub fn compare_ratio(self, p: u16, q: u16) -> ?i128 {
+        return null while q == 0u16;
+        self.compare(Self.rational(p.as(i128), q.as(i128)))
+    }
+}
+
+pub struct Motion {
+    pub a: i16,
+    pub b: i16,
+    pub c: i16,
+}
+
+derive Clone, Copy for Motion;
+
+fn valid(x: i16) -> bool = x >= -511i16 and x <= 511i16;
+
+impl Motion {
+    fn admissible(self) -> bool = valid(self.a) and valid(self.b) and valid(self.c);
+}
+
+struct Gap {
+    a: i128,
+    b: i128,
+    c: i128,
+}
+
+derive Clone, Copy for Gap;
+
+impl Gap {
+    fn between(x: Motion, y: Motion) -> Self {
+        Self { a: x.a.as(i128) - y.a.as(i128), b: x.b.as(i128) - y.b.as(i128), c: x.c.as(i128) - y.c.as(i128) }
+    }
+
+    -- The right-hand ordering breaks ties by slope, then curvature.
+    fn order(self, t: Instant) -> i128 {
+        let u = t.base;
+        let v = t.sign;
+        let d = t.radicand;
+        let q = t.divisor;
+        let p = self.a * (u * u + v * v * d) + self.b * u * q + self.c * q * q;
+        let slope = 2i128 * self.a * u + self.b * q;
+        let value = surd(p, v * slope, d);
+        return value while value != 0i128;
+        let first = surd(slope, 2i128 * self.a * v, d);
+        if first == 0i128 { signum(self.a) } else { first }
+    }
+
+    fn crossing(self, t: Instant) -> ?Instant {
+        if self.a == 0i128 {
+            return null while self.b == 0i128;
+            let next = Instant.rational(-self.c, self.b);
+            return next while next.compare(t) > 0i128;
+            return null;
+        }
+        let d = self.b * self.b - 4i128 * self.a * self.c;
+        return null while d <= 0i128;
+        let direction = signum(self.a);
+        let left = Instant { base: -self.b * direction, sign: -1i128, radicand: d, divisor: 2i128 * self.a * direction }
+        return left while left.compare(t) > 0i128;
+        let right = Instant { base: left.base, sign: 1i128, radicand: d, divisor: left.divisor }
+        if right.compare(t) > 0i128 { right } else { null }
+    }
+}
+
+struct Failure {
+    at: Instant,
+    node: usize,
+}
+
+derive Clone, Copy, Eq for Failure;
+
+fn earlier(a: ?Failure, b: ?Failure) -> ?Failure {
+    let x? = a else { return b; }
+    let y? = b else { return a; }
+    let order = x.at.compare(y.at);
+    if order < 0i128 or (order == 0i128 and x.node > y.node) { x } else { y }
+}
+
+struct Matchup {
+    winner: ?usize,
+    calendar: ?Failure,
+}
+
+derive Clone, Copy, Eq for Matchup;
+
+pub effect on_kinetic_swap(time: Instant, previous: usize, next: usize);
+
+pub struct Repair where T, quote owner: *T {
+    private slot: usize,
+    private version: u64,
+}
+
+impl Linear for Repair<T, owner> where T, quote owner: *T {}
+
+struct Pending {
+    slot: usize,
+    version: u64,
+}
+
+impl Repair<T, owner> where T, quote owner: *T {
+    fn consume(self) -> Pending {
+        let Repair { slot, version } = self;
+        Pending { slot: slot, version: version }
+    }
+}
+
+pub struct Kinetic
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private paths: Vec<?Motion, .A = A, .allocator = allocator>,
+    private tree: Vec<Matchup, .A = A, .allocator = allocator>,
+    private time: Instant,
+    private version: u64,
+}
+
+impl Kinetic<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(n: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(n))
+    }
+
+    pub fn try_new(n: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while n == 0usize or n > 0x7FFF_FFFFusize;
+        let motions = Vec<?Motion, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let tree = Vec<Matchup, .A = A, .allocator = alloc>.try_with_capacity(2usize * n)!;
+        for i in 0usize..n {
+            motions.try_push(null)!;
+        }
+        for i in 0usize..(2usize * n) {
+            tree.try_push(Matchup { winner: null, calendar: null })!;
+        }
+        Self { paths: motions, tree: tree, time: Instant.rational(0i128, 1i128), version: 0u64 }
+    }
+
+    pub fn winner(*self) -> ?usize = self.tree[1usize].winner.*;
+    pub fn now(*self) -> Instant = self.time.*;
+
+    fn combine(*self, k: usize) -> Matchup {
+        let left = self.tree[k * 2usize].*;
+        let right = self.tree[k * 2usize + 1usize].*;
+        let l? = left.winner else { return right; }
+        let r? = right.winner else { return left; }
+        let gap = Gap.between(self.paths[l].*.unwrap(), self.paths[r].*.unwrap());
+        let order = gap.order(self.time.*);
+        let id = if order < 0i128 or (order == 0i128 and l < r) { l } else { r }
+        var soon = earlier(left.calendar, right.calendar);
+        let next = gap.crossing(self.time.*);
+        if next matches _? {
+            soon = earlier(soon, Failure { at: next.unwrap(), node: k });
+        }
+        Matchup { winner: id, calendar: soon }
+    }
+
+    fn rebuild(*self, start: usize) {
+        var k = start;
+        while k != 0usize {
+            let node = self.combine(k);
+            self.tree[k].* = node;
+            k /= 2usize;
+        }
+    }
+
+    pub fn begin(*self, slot: usize) -> Repair<Self, owner>
+    where
+        quote owner: *Kinetic<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        Repair<Self, owner> { slot: slot, version: self.version.* }
+    }
+
+    pub fn cancel(*self, ticket: Repair<Self, owner>)
+    where
+        quote owner: *Kinetic<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let _ = ticket.consume();
+    }
+
+    pub fn commit(*self, ticket: Repair<Self, owner>, path: ?Motion) -> bool
+    where
+        quote owner: *Kinetic<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let update = ticket.consume();
+        let i = update.slot;
+        return false while update.version != self.version.* or self.version.* == u64.MAX or i >= self.paths.len();
+        return false while path != null and not path.unwrap().admissible();
+        self.paths[i].* = path;
+        let k = self.paths.len() + i;
+        self.tree[k].winner.* = if path matches null { null } else { i }
+        self.rebuild(k / 2usize);
+        self.version.* += 1u64;
+        true
+    }
+
+    pub fn replace(*self, i: usize, path: ?Motion) -> bool {
+        let token = self.begin<self>(i);
+        self.commit<self>(token, path)
+    }
+
+    pub fn advance_to(*self, numerator: u16, denominator: u16) -> #on_kinetic_swap bool {
+        return false while denominator == 0u16 or self.version.* == u64.MAX;
+        let end = Instant.rational(numerator.as(i128), denominator.as(i128));
+        return false while end.compare(self.time.*) < 0i128;
+        let epoch = self.version.* + 1u64;
+        self.version.* += 1u64;
+        while true {
+            let head? = self.tree[1usize].calendar.* else { break; }
+            break while head.at.compare(end) > 0i128;
+            let prev = self.winner().unwrap();
+            self.time.* = head.at;
+            self.rebuild(head.node);
+            while true {
+                let same? = self.tree[1usize].calendar.* else { break; }
+                break while same.at.compare(head.at) != 0i128;
+                self.rebuild(same.node);
+            }
+            let next = self.winner().unwrap();
+            if next != prev {
+                on_kinetic_swap(head.at, prev, next)#;
+                return false while self.version.* != epoch;
+            }
+        }
+        self.time.* = end;
+        true
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.paths.len();
+        return false while n == 0usize or self.tree.len() != 2usize * n;
+        for i in 0usize..n {
+            let leaf = self.tree[n + i].*;
+            return false while leaf.calendar != null;
+            let path? = self.paths[i].* else {
+                return false while leaf.winner != null;
+                continue;
+            }
+            return false while not path.admissible() or leaf.winner != i;
+        }
+        for j in 1usize..n {
+            return false while self.tree[j].* != self.combine(j);
+        }
+        true
+    }
+}
+
+test radical_comparison_and_boundaries {
+    let x = Instant { base: 0i128, sign: 1i128, radicand: 2i128, divisor: 1i128 }
+    let y = Instant { base: 0i128, sign: 1i128, radicand: 8i128, divisor: 2i128 }
+    let z = Instant { base: 3i128, sign: -1i128, radicand: 2i128, divisor: 1i128 }
+    assert(x.compare(y) == 0i128 and y.compare(z) < 0i128 and z.compare(x) > 0i128);
+    assert(x.compare_ratio(65535u16, 0u16) matches null);
+}
