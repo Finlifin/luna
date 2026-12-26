@@ -331,13 +331,25 @@ fn is_package_root_entry_name(path: str) -> bool {
     leaf == "main.fl" or leaf == "lib.fl"
 }
 
-fn should_exclude_bin_dir(entry_path: str) -> bool {
+-- A skipped subtree does not participate in the normal directory walk,
+-- but removing the manifest that excluded it must still cause a refresh.
+fn manifest_exists(path: str, vfs: ?*Vfs, watch: ?*resident.Watch) -> bool {
+    let found = if vfs is fs? do { fs.path_exists(path) } else { std.fs.path_exists(path) }
+    if watch is tracking? do {
+        if tracking.enabled.* {
+            tracking.graph.record_presence(path, found);
+        }
+    }
+    found
+}
+
+fn should_exclude_bin_dir(entry_path: str, .vfs: ?*Vfs = null, .watch: ?*resident.Watch = null) -> bool {
     return false while not is_package_root_entry_name(entry_path);
     let src_dir? = Path.new(entry_path).parent() else { return false; }
     return false while src_dir.file_name().unwrap_or("") != "src";
     let pkg_root? = src_dir.parent() else { return false; }
     let manifest = join_paths(pkg_root.as_str(), "package.fl");
-    std.fs.path_exists(manifest.as_str())
+    manifest_exists(manifest.as_str(), vfs, watch)
 }
 
 fn source_name(name: str, depth: usize, include_manifests: bool) -> bool {
@@ -353,13 +365,15 @@ fn included_directory(
     exclude_bin: bool,
     exclude_subpackages: bool,
     exclusions: Slice<str>,
+    .vfs: ?*Vfs = null,
+    .watch: ?*resident.Watch = null,
 ) -> bool {
     return false while exclude_scripts and depth == 0usize and name == "scripts";
     return false while exclude_bin and depth == 0usize and name == "bin";
     return false while is_excluded_path(path, exclusions);
     return true while not exclude_subpackages;
-    not std.fs.path_exists(join_paths(path, "package.fl").as_str())
-        and not std.fs.path_exists(join_paths(path, "umbrella.fl").as_str())
+    not manifest_exists(join_paths(path, "package.fl").as_str(), vfs, watch)
+        and not manifest_exists(join_paths(path, "umbrella.fl").as_str(), vfs, watch)
 }
 
 -- Overlay entries are normalized absolute paths. Apply the same package
@@ -371,6 +385,8 @@ fn overlay_member(
     exclude_bin: bool,
     exclude_subpackages: bool,
     exclusions: Slice<str>,
+    .vfs: ?*Vfs = null,
+    .watch: ?*resident.Watch = null,
 ) -> bool {
     var path = Path.new(file);
     let relative? = path.strip_prefix(root) else { return false; }
@@ -396,6 +412,8 @@ fn overlay_member(
                 exclude_bin,
                 exclude_subpackages,
                 exclusions,
+                .vfs = vfs,
+                .watch = watch,
             );
         }
         path = parent;
@@ -412,6 +430,7 @@ fn merge_overlays(
     exclude_bin: bool,
     exclude_subpackages: bool,
     exclusions: Slice<str>,
+    .watch: ?*resident.Watch = null,
 ) {
     for i in 0usize..fs.overlay_len() {
         let item? = fs.overlay_path(i) else { continue; }
@@ -434,7 +453,10 @@ fn merge_overlays(
             continue;
         }
         continue while hidden;
-        if overlay_member(file, root, include_manifests, exclude_bin, exclude_subpackages, exclusions) {
+        if overlay_member(
+            file, root, include_manifests, exclude_bin, exclude_subpackages, exclusions,
+            .vfs = fs, .watch = watch,
+        ) {
             paths.push(String.from_str(file));
         }
     }
@@ -450,12 +472,19 @@ fn directory(
     .exclude_subpackages: bool = false,
     .exclusions: Slice<str> = Slice<str>.empty(),
     .watch: ?*resident.Watch = null,
+    .vfs: ?*Vfs = null,
 ) -> !DriverErr void {
     return error DriverErr.ManifestError while depth > 128usize;
     if watch is tracking? do {
         tracking.directory(root);
     }
     let entries = std.fs.read_dir(root)! {
+        err if err.kind() == std.io.IoErrKind.not_found => {
+            if vfs is fs? do {
+                return while fs.overlay_directory(root);
+            }
+            return error DriverErr.IoFailed;
+        },
         _ => return error DriverErr.IoFailed,
     }
     for i in 0usize..entries.len() {
@@ -474,6 +503,8 @@ fn directory(
                 exclude_bin,
                 exclude_subpackages,
                 exclusions,
+                .vfs = vfs,
+                .watch = watch,
             );
             directory(
                 path.as_str(),
@@ -485,6 +516,7 @@ fn directory(
                 .exclude_subpackages = exclude_subpackages,
                 .exclusions = exclusions,
                 .watch = watch,
+                .vfs = vfs,
             )!;
         } else {
             continue while is_excluded_path(path.as_str(), exclusions);
@@ -554,13 +586,13 @@ fn load_package(
         single
             and entry.as_str() != "<eval>"
             and is_package_root_entry_name(entry.as_str())
-            and std.fs.path_exists(entry.as_str());
+            and base.path_exists(entry.as_str());
     if single and not discover_standalone_siblings {
         owned.push(String.from_str(entry.as_str()));
     } else {
         let root? = Path.new(entry.as_str()).parent() else { return error DriverErr.ManifestError; }
         let include_manifests = not single and root.as_str() != pkg.root_dir.as_str();
-        let exclude_bin = should_exclude_bin_dir(entry.as_str());
+        let exclude_bin = should_exclude_bin_dir(entry.as_str(), .vfs = base, .watch = watch);
         directory(
             root.as_str(),
             owned.ref,
@@ -571,6 +603,7 @@ fn load_package(
             .exclude_subpackages = discover_standalone_siblings,
             .exclusions = exclusions,
             .watch = watch,
+            .vfs = base,
         )!;
         if discover_standalone_siblings {
             var has_entry = false;
@@ -592,6 +625,7 @@ fn load_package(
             exclude_bin,
             discover_standalone_siblings,
             exclusions,
+            .watch = watch,
         );
         owned.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
     }
@@ -671,6 +705,7 @@ fn graph_error(
     path: str,
     err: ManifestErr,
     cycle: str,
+    vfs: ?*Vfs,
 ) -> DriverErr {
     let failure = if err == .MissingSysroot { DriverErr.SysrootNotFound } else { DriverErr.ManifestError }
     let out? = sink else { return failure; }
@@ -680,15 +715,23 @@ fn graph_error(
     } else {
         let workspace = join_paths(path, "umbrella.fl");
 
-        if std.fs.path_exists(workspace.as_str()) {
+        let found = if vfs is fs? do {
+            fs.path_exists(workspace.as_str())
+        } else {
+            std.fs.path_exists(workspace.as_str())
+        }
+        if found {
             workspace.into_string()
         } else {
             join_paths(path, "package.fl").into_string()
         }
     }
 
-    let file = map.load(manifest.as_str())! {
-        _ => map.add(manifest.as_str(), ""),
+    let file = if vfs is fs? do {
+        let text = fs.read_text(manifest.as_str())! { _ => String.new(), }
+        map.add(manifest.as_str(), text.as_str())
+    } else {
+        map.load(manifest.as_str())! { _ => map.add(manifest.as_str(), ""), }
     }
 
     let span = DiagSpan.new(file, 0u32, 0u32);
@@ -740,14 +783,16 @@ fn resolve_named_target_path(base: str, bin_target: str, example_target: str) ->
     ex_sub
 }
 
--- Even a warm editor request must rediscover manifest and workspace
--- membership. Only immutable source snapshots can bypass the full read.
+-- A full discovery records both selected and missing workspace inputs.
+-- Resident queries validate this evidence before reusing the graph.
 fn read_graph(
     req: SemanticRequest,
     opts: SessionOptions,
     map: *SourceMap,
     tests: bool,
     diagnostics: ?*Vec<CompilerDiag>,
+    .vfs: ?*Vfs = null,
+    .inputs: ?*luna_resolve.GraphInputs = null,
 ) -> !DriverErr Tuple<luna_resolve.WorkspaceGraph, bool> {
     let target_override = resolve_named_target_path(req.path, req.bin_target, req.example_target);
     let effective_input = if target_override is ov? do { ov.as_str() } else { req.path }
@@ -789,6 +834,8 @@ fn read_graph(
         .standalone = single,
         .include_dev = tests,
         .cycle_path = cycle.ref,
+        .vfs = vfs,
+        .inputs = inputs,
     )! {
         .MissingSysroot => {
             return error graph_error(
@@ -797,6 +844,7 @@ fn read_graph(
                 path,
                 .MissingSysroot,
                 "",
+                vfs,
             ) while opts.no_sysroot
                 or sysroot.is_some()
                 or not std.fs.path_exists("library/builtin/lib.fl");
@@ -809,12 +857,14 @@ fn read_graph(
                 .standalone = single,
                 .include_dev = tests,
                 .cycle_path = cycle.ref,
+                .vfs = vfs,
+                .inputs = inputs,
             )! {
-                reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str()),
+                reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str(), vfs),
             }
         },
 
-        reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str()),
+        reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str(), vfs),
     }
     return (graph, single);
 }
@@ -830,9 +880,12 @@ fn read_project(
     .watch: ?*resident.Watch = null,
     .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr Project {
-    let (graph, single) = read_graph(req, opts, map, tests, diagnostics)!;
+    let inputs: ?*luna_resolve.GraphInputs = if watch is tracking? do {
+        if tracking.enabled.* { tracking.graph } else { null }
+    } else { null }
+    let (graph, single) = read_graph(req, opts, map, tests, diagnostics, .vfs = vfs, .inputs = inputs)!;
     if watch is tracking? do {
-        tracking.begin(graph.ref, single, opts, req);
+        tracking.begin(opts, req);
     }
     var hash = Blake3Hasher.new();
     -- v6 does not publish a primary flimg with untracked macro inputs.

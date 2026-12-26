@@ -73,10 +73,11 @@ struct WatchedDirectory {
     stamp: native_hotpatch.WatchDirMeta,
 }
 
--- Project discovery is independent of snapshot identity. Re-read manifests
--- on the fast path, then validate all contributing directories and files.
--- A VFS event or an unverifiable stamp falls back to the full content key.
+-- The resolver records every disk or manifest input it observed, including
+-- unsuccessful ancestor probes. Check these before validating source stamps.
+-- An edit or unverifiable input falls back to the full project content key.
 struct Watch {
+    graph: luna_resolve.GraphInputs = luna_resolve.GraphInputs.new(),
     enabled: bool = false,
     generation: u64 = 0u64,
     key: Digest256 = Digest256.ZERO,
@@ -87,43 +88,32 @@ struct Watch {
     before_nsec: i64 = 0i64,
 }
 
-fn graph_key(graph: *luna_resolve.WorkspaceGraph, single: bool, fuel: u64) -> Digest256 {
+fn graph_key(req: SemanticRequest) -> ?Digest256 {
+    -- These targets perform their own preliminary filesystem search.
+    return null while not req.bin_target.is_empty() or not req.example_target.is_empty();
+    let cwd = std.env.current_dir()! { _ => return null, }
+    let env = std.env.env_var("LUNA_SYSROOT")! { _ => String.new(), }
     var hash = luna_base.Blake3Hasher.new();
-    hash.write_u64(fuel);
-    hash.write_u32(single.select(1u32, 0u32));
-    hash.write_u64(graph.primary_index.*.as(u64));
-    hash.write_u64(graph.sysroot_count.*.as(u64));
-    hash.write_u64(graph.packages.len().as(u64));
-    var empty = SourceMap.new();
-    for i in 0usize..graph.packages.len() {
-        let pkg = graph.packages[i];
-        project.feed_package_tier(hash.ref, pkg, empty.ref, 0usize, 0usize);
-        project.feed(hash.ref, pkg.root_dir.as_str());
-        hash.write_u32(pkg.id.*.raw_u16().as(u32));
-        hash.write_u32(pkg.is_sysroot.*.select(1u32, 0u32));
-        hash.write_u32(pkg.selected_root.*.select(1u32, 0u32));
-        hash.write_u32(pkg.default_member.*.select(1u32, 0u32));
-        hash.write_u32(pkg.builtin_impl_exempt.*.select(1u32, 0u32));
-        hash.write_u64(pkg.dep_dev.len().as(u64));
-        for j in 0usize..pkg.dep_dev.len() {
-            hash.write_u32(pkg.dep_dev[j].*.select(1u32, 0u32));
-        }
-    }
+    hash.write_u64(req.fuel);
+    project.feed(hash.ref, req.path);
+    project.feed(hash.ref, req.member);
+    project.feed(hash.ref, req.sysroot);
+    project.feed(hash.ref, cwd.as_str());
+    project.feed(hash.ref, env.as_str());
     hash.finish_256()
 }
 
 impl Watch {
-    fn begin(*self, graph: *luna_resolve.WorkspaceGraph, single: bool, opts: requests.SessionOptions, req: SemanticRequest) {
+    fn begin(*self, opts: requests.SessionOptions, req: SemanticRequest) {
         return while not self.enabled.*;
         self.enabled.* = false;
         inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
             return while not req.expression.is_empty() or req.path.is_empty();
-            -- A nested manifest can disappear in a skipped subtree.
-            return while single and project.is_package_root_entry_name(req.path);
             let now? = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).ok() else { return; }
             self.before_sec.* = now.as_secs().as(i64);
             self.before_nsec.* = now.subsec_nanos().as(i64);
-            self.key.* = graph_key(graph, single, req.fuel);
+            let key? = graph_key(req) else { return; }
+            self.key.* = key;
             self.opts.* = opts;
             self.enabled.* = true;
         }
@@ -173,16 +163,12 @@ impl Watch {
         }
     }
 
-    fn current(*self, req: SemanticRequest, opts: requests.SessionOptions, generation: u64) -> bool {
+    fn current(*self, req: SemanticRequest, opts: requests.SessionOptions, generation: u64, fs: ?*vfs_kit.Vfs) -> bool {
         return false while not self.enabled.* or self.generation.* != generation
             or self.opts.* != opts or not req.expression.is_empty();
         let clock = timings.PhaseTimings.from_env();
         let started = clock.ref.mark();
-        var scratch = SourceMap.new();
-        let (graph, single) = project.read_graph(req, opts, scratch.ref, false, null)! {
-            _ => return false,
-        }
-        return false while self.key.* != graph_key(graph.ref, single, req.fuel);
+        return false while graph_key(req) != self.key.* or not self.graph.current(.vfs = fs);
         let graph_us = timings.PhaseTimings.elapsed_us(started);
         for i in 0usize..self.directories.len() {
             let dir = self.directories[i];
@@ -288,6 +274,7 @@ impl Epoch {
 }
 
 struct Hit {
+    epoch: Epoch,
     diagnostics: Vec<CompilerDiag>,
     sources: ?SourceMap,
     status: i32,
@@ -537,14 +524,14 @@ impl Session {
 
     fn watch(*self) -> Watch = Watch { enabled: self.editor.*, generation: self.generation.* }
 
-    fn take_current(*self, req: SemanticRequest, opts: requests.SessionOptions, need: Product) -> ?Epoch {
+    fn take_current(*self, req: SemanticRequest, opts: requests.SessionOptions, need: Product, fs: ?*vfs_kit.Vfs) -> ?Epoch {
         return null while not self.editor.*;
         var next = self.epochs.len();
         while next != 0usize {
             next -= 1usize;
             let prev = self.epochs[next];
             continue while not prev.accepts(req, need);
-            continue while not prev.watch.current(req, opts, self.generation.*) or not prev.inputs_current();
+            continue while not prev.watch.current(req, opts, self.generation.*, fs) or not prev.inputs_current();
             self.stats.snapshot_hits.* += 1usize;
             return self.epochs.remove(next);
         }
@@ -564,8 +551,8 @@ impl Session {
         null
     }
 
-    fn current_check(*self, req: SemanticRequest, opts: requests.SessionOptions) -> ?requests.DriverResponse {
-        let epoch? = self.take_current(req, opts, .checked) else { return null; }
+    fn current_check(*self, req: SemanticRequest, opts: requests.SessionOptions, fs: ?*vfs_kit.Vfs) -> ?requests.DriverResponse {
+        let epoch? = self.take_current(req, opts, .checked, fs) else { return null; }
         var diagnostics = Vec<CompilerDiag>.new();
         copy_diagnostics(epoch.ref.messages, diagnostics.ref);
         let response = requests.DriverResponse {
@@ -655,13 +642,9 @@ impl Session {
         var diagnostics = Vec<CompilerDiag>.new();
         copy_diagnostics(epoch.ref.messages, diagnostics.ref);
         let restored: ?SourceMap = if epoch.expanded { epoch.ref.sources.duplicate() } else { null }
-        -- The full read verified the ordered content key after a VFS
-        -- event. Existing disk stamps are checked again on every fast hit.
-        epoch.ref.watch.generation.* = self.generation.*;
         let status = epoch.code;
-        self.epochs.push(epoch);
         self.stats.hits.* += 1usize;
-        return Hit { status: status, text: payload, diagnostics: diagnostics, sources: restored }
+        return Hit { epoch: epoch, status: status, text: payload, diagnostics: diagnostics, sources: restored }
     }
 
     fn store(

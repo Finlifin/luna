@@ -1561,7 +1561,7 @@ fn process(
     var watch = resident.Watch {}
     if cmd == .check_cmd and not opts.no_cache {
         if state is shared? do {
-            if shared.current_check(req, opts) is response? do {
+            if shared.current_check(req, opts, vfs) is response? do {
                 return response;
             }
             watch = shared.watch();
@@ -1696,6 +1696,13 @@ fn process(
     if checkable {
         if state is shared? do {
             if (shared.lookup(req, cmd, project.ref)!) is hit? do {
+                let epoch = hit.epoch;
+                -- Identical source keys may now depend on different paths
+                -- (an empty workspace or a newly shadowed manifest).
+                if editor {
+                    epoch.ref.watch.* = watch;
+                }
+                shared.epochs.push(epoch);
                 if hit.sources is restored? do {
                     sources = restored;
                 }

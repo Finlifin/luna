@@ -18,11 +18,11 @@ fn root(fs: *Vfs, input: str) -> !DriverErr String {
     var path = Path.new(absolute.as_str());
     while path.parent() is dir? do {
         let manifest = dir.join("package.fl");
-        if std.fs.path_exists(manifest.as_str()) {
+        if fs.path_exists(manifest.as_str()) {
             let source = fs.read_text(manifest.as_str())! {
                 _ => return error DriverErr.IoFailed,
             }
-            let package = luna_resolve.parse_package_manifest(source.as_str(), manifest.as_str())! {
+            let package = luna_resolve.parse_package_manifest(source.as_str(), manifest.as_str(), .vfs = fs)! {
                 _ => return error DriverErr.ManifestError,
             }
             let entry = dir.join(package.entry.as_str()).normalize();
@@ -260,7 +260,7 @@ fn semantic_query(
     var watch = resident.Watch {}
     if reusable {
         let cache = state.unwrap();
-        if cache.take_current(settings, opts, need) is epoch? do {
+        if cache.take_current(settings, opts, need, fs) is epoch? do {
             return serve(cache, epoch, cmd, req, opts, map, diags, path_hint, status, cancel);
         }
         watch = cache.watch();

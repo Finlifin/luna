@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 import json
 import math
+import os
 import statistics
 import threading
 from pathlib import Path
@@ -25,8 +26,8 @@ def document(file, **values):
     return dict(uri=file.as_uri(), **values)
 
 
-def opened(file):
-    doc = document(file, version=1, languageId="flurry", text=file.read_text())
+def opened(file, text=None):
+    doc = document(file, version=1, languageId="flurry", text=file.read_text() if text is None else text)
     return frame("textDocument/didOpen", dict(textDocument=doc))
 
 
@@ -364,6 +365,131 @@ def file_lifecycle(client, root):
     assert seen == [(dep.name, None, []), (dep.name, 1, [])], seen
 
 
+def standalone_boundaries(client, root):
+    entry = root / "main.fl"
+    api = root / "part/mod.fl"
+    boundary = api.with_name("package.fl")
+    api.parent.mkdir()
+    entry.write_text("pub mod part;\npub fn call() -> u32 { part.value() }\n")
+    api.write_text("pub fn value() -> u32 { 42u32 }\n")
+    first = client.barrier("standalone-open", [opened(entry)], entry)
+    client.expect(first, entry, 1, [])
+    boundary.write_text('pub const PACKAGE = { name: "part", entry: "mod.fl" }\n')
+    assert [d["code"] for d in client.pull("standalone-exclude", entry)] == ["E4002"]
+    boundary.unlink()
+    assert not client.pull("standalone-reinclude", entry)
+    shadow = opened(boundary, 'pub const PACKAGE = { name: "part", entry: "mod.fl" }\n')
+    pushed = client.barrier("standalone-shadow", [shadow], entry)
+    client.expect(pushed, entry, 1, ["E4002"])
+    assert [d["code"] for d in client.pull("standalone-shadowed", entry)] == ["E4002"]
+    close = frame("textDocument/didClose", dict(textDocument=document(boundary)))
+    pushed = client.barrier("standalone-revert", [close], entry)
+    client.expect(pushed, entry, 1, [])
+    assert not client.pull("standalone-reverted", entry)
+
+
+def manifest_lifecycle(client, root):
+    # All directories, both packages and the encompassing workspace exist
+    # only in buffers. Opening source first must not pin a standalone root.
+    base = root / "virtual"
+    template = FIXTURES / "wave5"
+    caller = base / "units/app/main.fl"
+    api = base / "units/numbers/lib.fl"
+    manifest = caller.with_name("package.fl")
+    umbrella = base / "umbrella.fl"
+    originals = {
+        caller: (template / "app/main.fl").read_text(),
+        api: (template / "numbers/lib.fl").read_text(),
+        manifest: (template / "app/package.fl").read_text(),
+        api.with_name("package.fl"): (template / "numbers/package.fl").read_text(),
+        umbrella: 'pub const UMBRELLA = { name: "suite", members: ["units/*"] }\n',
+    }
+    events = [opened(file, text) for file, text in originals.items()]
+    seen = client.barrier("virtual-open", events, caller)
+    assert len(seen) == len(events) and all(v == 1 and not c for _, v, c in seen), seen
+    assert not base.exists()
+    assert not client.pull("virtual-ready", manifest)
+    broken = "pub fn answer(x: u32) -> bool { true }\n"
+    pushed = client.barrier("virtual-break", [changed(api, 2, broken)], caller)
+    client.expect(pushed, caller, 1, ["E2202"])
+    assert [d["code"] for d in client.pull("virtual-pull", caller)] == ["E2202"]
+    pushed = client.barrier("virtual-restore", [changed(api, 3, originals[api])], caller)
+    client.expect(pushed, caller, 1, [])
+    assert not client.pull("virtual-recovered", caller)
+    assert not base.exists()
+
+
+def manifest_cache(client, root):
+    # Same-root edits, including a malformed *unsaved* manifest over a good
+    # disk copy. Both the pushed diagnostics and pull must refer to the
+    # active buffer. Closing it exposes the on-disk package again.
+    src = root / "src"
+    src.mkdir()
+    caller = src / "lib.fl"
+    caller.write_text("pub fn call() -> u32 { 3u32 }\n")
+    manifest = root / "package.fl"
+    good = (FIXTURES / "wave6_query/package.fl").read_text()
+    manifest.write_text(good)
+    invalid = 'pub const PACKAGE = { name: "bad", tier: 3 }\n'
+    first = client.barrier("manifest-open", [opened(caller), opened(manifest)], caller)
+    client.expect(first, manifest, 1, [])
+    for version, value in [(2, invalid), (3, good), (4, invalid)]:
+        pushed = client.barrier("manifest-edit", [changed(manifest, version, value)], caller)
+        expected = ["E4010"] if value == invalid else []
+        client.expect(pushed, manifest, version, expected)
+        actual = client.pull("manifest-pull", manifest)
+        assert [d.get("code") for d in actual] == expected, actual
+    close = frame("textDocument/didClose", dict(textDocument=document(manifest)))
+    pushed = client.barrier("manifest-close", [close], caller)
+    client.expect(pushed, manifest, None, [])
+    assert not client.pull("manifest-disk", manifest)
+    assert not client.pull("manifest-source", caller)
+    assert manifest.read_text() == good
+
+    # No watcher event. Replaying a check has to verify the observed
+    # contents, even when the file length and mtime are restored.
+    stat = manifest.stat()
+    manifest.write_text(good.replace("name:", "tier:", 1))
+    assert manifest.read_text() != good and manifest.stat().st_size == stat.st_size
+    os.utime(manifest, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert [d["code"] for d in client.pull("manifest-silent", manifest)] == ["E4010"]
+    manifest.write_text(good)
+    assert not client.pull("manifest-silent-restore", manifest)
+
+    # An absent ancestor can become a workspace without touching sources.
+    workspace = root / "umbrella.fl"
+    workspace.write_text('pub const UMBRELLA = { name: "suite", members: ["missing"] }\n')
+    assert [d["code"] for d in client.pull("manifest-workspace", workspace)] == ["E4010"]
+    workspace.unlink()
+    assert not client.pull("manifest-workspace-restore", manifest)
+
+
+def glob_lifecycle(client, root):
+    folder = root / "units/app"
+    src = folder / "src"
+    src.mkdir(parents=True)
+    caller = src / "lib.fl"
+    caller.write_text("pub fn call() -> u32 { 3u32 }\n")
+    manifest = folder / "package.fl"
+    manifest.write_text((FIXTURES / "wave6_query/package.fl").read_text())
+    workspace = root / "umbrella.fl"
+    workspace.write_text('pub const UMBRELLA = { name: "suite", members: ["units/*"] }\n')
+    first = client.barrier("glob-open", [opened(caller)], caller)
+    client.expect(first, caller, 1, [])
+    assert not client.pull("glob-ready", manifest)
+    extra = root / "units/new/package.fl"
+    extra.parent.mkdir()
+    extra.write_text('pub const PACKAGE = { name: "broken", tier: 4 }\n')
+    assert [d["code"] for d in client.pull("glob-new", manifest)] == ["E4010"]
+    extra.unlink()
+    assert not client.pull("glob-restore", manifest)
+    # Once the directory exists, only a previously missing package.fl
+    # changes. This requires the negative file probe inside the glob.
+    extra.write_text('pub const PACKAGE = { name: "broken", tier: 4 }\n')
+    assert [d["code"] for d in client.pull("glob-member", manifest)] == ["E4010"]
+    extra.unlink()
+    assert not client.pull("glob-member-restore", manifest)
+
 
 def include_lifecycle(client, root):
     source = root / "lib.fl"
@@ -507,7 +633,9 @@ if __name__ == "__main__":
     signal.signal(signal.SIGALRM, timeout)
     cases = [(same_package, (args.count,)), (cross_package, ()), (ranges, ())]
     if not args.report_only:
-        cases.extend([(scheduling, ()), (file_lifecycle, ()), (include_lifecycle, ())])
+        cases.extend([(scheduling, ()), (file_lifecycle, ()), (include_lifecycle, ()),
+                      (manifest_lifecycle, ()), (manifest_cache, ()), (glob_lifecycle, ()),
+                      (standalone_boundaries, ())])
     if args.cache_cases:
         cases = [(cache_case, (warn, expand)) for warn in (False, True) for expand in (False, True)]
     if args.rounds is not None:

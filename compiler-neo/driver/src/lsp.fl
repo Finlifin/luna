@@ -80,7 +80,7 @@ fn publish(uri: str, version: ?i64, items: str) -> String {
 
 -- A change in one document can create or clear errors in another.
 -- Fan out the same checked snapshot, keeping each document's own version.
-fn neighbors(session: *Session, checked: *requests.DriverResponse, changed: str, root: str) {
+fn neighbors(session: *Session, checked: *requests.DriverResponse, changed: str, root: str, .vfs: ?*vfs_kit.Vfs = null) {
     -- Index the diagnostics once per result, even if the editor owns
     -- hundreds of buffers. A document losing its last error gets [].
     var open = std.collections.HashMap<String, usize>.new();
@@ -88,7 +88,7 @@ fn neighbors(session: *Session, checked: *requests.DriverResponse, changed: str,
     for i in 0usize..session.documents.len() {
         groups.push(Vec<usize>.new());
         let file = session.documents[i].file.as_str();
-        continue while changed == file or project_root(file) != root;
+        continue while changed == file or project_root(file, .vfs = vfs) != root;
         let _ = open.insert(String.from_str(file), i);
     }
     for i in 0usize..checked.diagnostics.len() {
@@ -129,7 +129,7 @@ where
         let index = existing.ok_or(RpcErr.InvalidParams)!;
         let _ = session.documents.swap_remove(index);
         let _ = engine.clear_overlay(file);
-        session.workspace.changed(file);
+        session.workspace.changed(file, .vfs = engine.fs);
         if not session.workspace.deferred.* {
             let _ = lsp_sync.flush(session, engine);
         }
@@ -141,7 +141,7 @@ where
         -- document is authoritative, even when includeText is enabled.
         if existing.is_none() and session.workspace.deferred.* {
             engine.state.invalidate_inputs();
-            session.workspace.changed(file);
+            session.workspace.changed(file, .vfs = engine.fs);
             return String.new();
         }
         if json.text(p, "text") is saved_text? do {
@@ -398,7 +398,7 @@ fn handle_type_definition(
     byte_off: usize,
 ) -> !RpcErr String {
     let req = SemanticRequest {
-        path: project_root(file),
+        path: project_root(file, .vfs = engine.fs),
         file: file,
         offset: byte_off,
         editor: .type_definition,
@@ -421,7 +421,7 @@ fn handle_workspace_symbol(
     let query = if params is p? do { json.text(p, "query").unwrap_or("") } else { "" }
     var roots = Vec<String>.new();
     for i in 0usize..session.documents.len() {
-        let r = project_root(session.documents[i].file.as_str());
+        let r = project_root(session.documents[i].file.as_str(), .vfs = engine.fs);
         var seen = false;
         for j in 0usize..roots.len() {
             if roots[j].as_str() == r {
@@ -500,7 +500,7 @@ fn handle_prepare_rename(
     return String.from_str("null") while ident.is_empty() or is_flurry_keyword(ident);
 
     var req = SemanticRequest {
-        path: project_root(file),
+        path: project_root(file, .vfs = engine.fs),
         file: file,
         offset: byte_off,
         recover_index: true,
@@ -532,7 +532,7 @@ fn handle_pull_diagnostic(
     file: str,
 ) -> !RpcErr String {
     let req = SemanticRequest {
-        path: project_root(file),
+        path: project_root(file, .vfs = engine.fs),
         cache_dir: session.cache_dir.as_str(),
         sysroot: session.sysroot.as_str(),
     }
@@ -732,7 +732,7 @@ where
         if find(session, fpath.as_str()).is_none() {
             let _ = engine.clear_overlay(fpath.as_str());
         }
-        session.workspace.changed(fpath.as_str());
+        session.workspace.changed(fpath.as_str(), .vfs = engine.fs);
     }
     if not session.workspace.deferred.* {
         let _ = lsp_sync.flush(session, engine);
@@ -764,7 +764,7 @@ fn handle_completion(
     byte_off: usize,
 ) -> !RpcErr String {
     let req = SemanticRequest {
-        path: project_root(file),
+        path: project_root(file, .vfs = engine.fs),
         file: file,
         offset: byte_off,
         editor: .completion,
@@ -795,7 +795,7 @@ fn handle_signature_help(
     byte_off: usize,
 ) -> !RpcErr String {
     let req = SemanticRequest {
-        path: project_root(file),
+        path: project_root(file, .vfs = engine.fs),
         file: file,
         offset: byte_off,
         editor: .signature_help(session.label_offsets.*),
@@ -834,7 +834,7 @@ fn handle_inlay_hint(
     }
     return String.from_str("[]") while start == end;
     let req = SemanticRequest {
-        path: project_root(file),
+        path: project_root(file, .vfs = engine.fs),
         file: file,
         editor: .hints(start, end),
         recover_index: true,
@@ -956,7 +956,7 @@ fn handle_code_action(
         }
     }
     let req = SemanticRequest {
-        path: project_root(file),
+        path: project_root(file, .vfs = engine.fs),
         cache_dir: session.cache_dir.as_str(),
         sysroot: session.sysroot.as_str(),
     }
@@ -1120,7 +1120,7 @@ where
         _ => return error RpcErr.RequestFailed,
     }
 
-    let root = if cmd == .format_cmd { file.as_str() } else { project_root(file.as_str()) }
+    let root = if cmd == .format_cmd { file.as_str() } else { project_root(file.as_str(), .vfs = engine.fs) }
     var req = SemanticRequest {
         path: root,
         file: file.as_str(),

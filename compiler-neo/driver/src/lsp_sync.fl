@@ -26,6 +26,7 @@ impl Root {
         checked: *DriverResponse,
         state: *resident.Session,
         name: str,
+        fs: *vfs_kit.Vfs,
     ) -> Tuple<HashSet<String>, Vec<String>> {
         var includes = Vec<String>.new();
         var paths = HashSet<String>.new();
@@ -35,7 +36,7 @@ impl Root {
             let parent? = Path.new(file).parent() else { continue; }
             if paths.insert(String.from_str(parent.as_str())) {
                 -- Covers new siblings of a previously nested source.
-                let _ = paths.insert(String.from_str(project_root(file)));
+                let _ = paths.insert(String.from_str(project_root(file, .vfs = fs)));
             }
         }
         -- Enumerated directories need not contain a source yet. Include
@@ -95,14 +96,14 @@ impl Workspace {
         }
     }
 
-    fn changed(*self, path: str) {
+    fn changed(*self, path: str, .vfs: ?*vfs_kit.Vfs = null) {
         let leaf = Path.new(path).file_name().unwrap_or("");
         if leaf matches "package.fl" or "umbrella.fl" or "luna.lock" or "flurry.toml" {
             self.invalidate();
             return;
         }
         self.pending.* = true;
-        let root = project_root(path);
+        let root = project_root(path, .vfs = vfs);
         for i in 0usize..self.roots.len() {
             let watched = self.roots[i];
             if not watched.dirty.* and watched.affected(path, root) {
@@ -141,9 +142,9 @@ where
         state.roots[i].active.* = false;
     }
     for i in 0usize..session.documents.len() {
-        state.activate(project_root(session.documents[i].file.as_str()));
+        state.activate(project_root(session.documents[i].file.as_str(), .vfs = engine.fs));
     }
-    let direct = if primary.is_empty() { "" } else { project_root(primary) }
+    let direct = if primary.is_empty() { "" } else { project_root(primary, .vfs = engine.fs) }
     if not direct.is_empty() {
         state.activate(direct);
     }
@@ -188,7 +189,7 @@ where
                 root.known.* = false;
                 for j in 0usize..session.documents.len() {
                     let doc = session.documents[j];
-                    continue while project_root(doc.file.as_str()) != path or doc.file.as_str() == primary;
+                    continue while project_root(doc.file.as_str(), .vfs = engine.fs) != path or doc.file.as_str() == primary;
                     let digest = luna_base.Digest128.hash_str(FAILED);
                     continue while doc.last.* == digest;
                     doc.last.* = digest;
@@ -200,7 +201,7 @@ where
                 continue;
             },
         }
-        let (inputs, includes) = Root.input_paths(checked.ref, engine.state, path);
+        let (inputs, includes) = Root.input_paths(checked.ref, engine.state, path, engine.fs);
         root.inputs.* = inputs;
         -- A missing include must remain watched for recreation. A clean
         -- analysis supersedes its previous subscription list completely.
@@ -216,7 +217,7 @@ where
             }
             result = lsp.publish(client_uri, version, items.as_str());
         }
-        lsp.neighbors(session, checked.ref, primary, path);
+        lsp.neighbors(session, checked.ref, primary, path, .vfs = engine.fs);
     }
     var next = state.roots.len();
     while next > 0usize {
@@ -243,7 +244,7 @@ fn update(session: *Session, engine: *DriverEngine, file: str, name: str, versio
 where
     requires separated(session, engine),
 {
-    session.workspace.changed(file);
+    session.workspace.changed(file, .vfs = engine.fs);
     return String.new() while session.workspace.deferred.*;
     flush(session, engine, .primary = file, .client_uri = name, .version = version)
 }

@@ -60,10 +60,16 @@ fn uri(file: str) -> String {
     out
 }
 
-fn project_root(file: str) -> &file str {
+fn project_root(file: str, .vfs: ?*vfs_kit.Vfs = null) -> &file str {
     var dir = Path.new(file).parent();
     while dir is root? do {
-        if std.fs.path_exists(root.join("package.fl").as_str()) {
+        let candidate = root.join("package.fl");
+        let found = if vfs is fs? do {
+            fs.path_exists(candidate.as_str())
+        } else {
+            std.fs.path_exists(candidate.as_str())
+        }
+        if found or file == root.join("umbrella.fl").as_str() {
             return root.as_str();
         }
         dir = root.parent();
