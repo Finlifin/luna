@@ -119,6 +119,28 @@ Berlekamp–Massey、Chien 搜索、Forney 求值及重编码核对，耗时 O(n
 对 (15,7,5) 码穷举全部 128 条消息与最多两处错误的组合；
 另测 26 位缩短码三错和 63 位码四错。
 
+## ALG-078 · Shamir 门限共享与 Berlekamp–Welch 分片纠错
+
+[Shamir 共享](https://people.cs.pitt.edu/~litman/courses/cs2001/lectures/lecture-02-p612-shamir.pdf)用 ALG-075
+的 GF(256) 表示，每轮共享一个合成字节。`Threshold.new(t,n)` 要求 1 ≤ t ≤ n ≤ 255。
+`begin` 通过 Random 为 t−1 个非恒定项各取一个独立字节，允许最高项为零。
+一次性 `Dealer` 必须调用 `publish` 向 1 至 n 号参与者分发，或调用 `discard` 放弃。
+前者也会在离开时清空工作副本。测试注入确定性随机流，未提供生产随机源或侧信道防护。
+
+`reconstruct(shares,e)` 先检查收到 m 份满足 t+2e ≤ m ≤ n、参数一致且参与者编号合法互异。
+当 e = 0 时在零点作拉格朗日插值，并逐份检验多余样本。e > 0 时用
+[Berlekamp–Welch 译码](https://web.stanford.edu/class/archive/cs/cs250/cs250.1254/lectureNotes/Lecture5-compressed.pdf)
+解 Q(xᵢ) = yᵢ E(xᵢ)，其中 E 是 e 次首一多项式，Q 的次数小于 t+e。
+误差少于 e 时定位多项式可不唯一，消元令自由变量为零，校验整除性后重算每个参与者的值。
+`Recovered.rejected(x)` 报告实际差异，未参与者返回 null。
+超出半径时若没有满足条件的码字则报错。若恰好靠近另一码字，单凭分片不能判明原值。
+这组测试不提供会话认证。工作矩阵预留 O(n²) 字节，纠错耗时 O(m(t+2e)²)。
+
+三分配器和逐点 OOM 校验 3/7 配置的全部单错和双错位置组合，
+编译期指纹组合原字节和七个预期分片。种子 78 的 500 组样本在已知合成输入上
+按幂次和独立的多项式长除法比较分片值，并逐个核对恢复结果与实际差异位置。
+另测门限不足、纠错冗余不足、参数不匹配、重复编号、超出半径、255 人边界和遗漏消费的静态拒绝。
+
 ## ALG-080 · 二元 FRI 功能验证
 
 按 [Ben-Sasson 等的 FRI 协议](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.ICALP.2018.14)

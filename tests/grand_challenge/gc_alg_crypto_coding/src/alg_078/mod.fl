@@ -1,0 +1,293 @@
+pub use suite.{EXPECTED, run}
+use alg_075.{inverse, product}
+use builtin.math.{bit_or, bit_xor}
+use prng.Random;
+use std.mem.deliver_alloc;
+use std.prelude.*;
+
+pub enum ThresholdInsufficientErr {
+    InvalidParameters,
+    WrongScheme,
+    Participant,
+    Duplicate,
+    TooFew,
+}
+
+pub enum ByzantineCorruptionExceededErr {
+    Inconsistent,
+    NotDivisible,
+    TooMany,
+}
+
+derive Clone, Copy, Eq, Debug for ThresholdInsufficientErr;
+derive Clone, Copy, Eq, Debug for ByzantineCorruptionExceededErr;
+
+pub struct Share {
+    pub x: u8,
+    pub y: u8,
+    private t: usize,
+    private n: usize,
+}
+
+derive Clone, Copy for Share;
+
+impl Share {
+    pub fn blank() -> Self = Self { x: 0u8, y: 0u8, t: 0usize, n: 0usize }
+}
+
+fn evaluate(coefficients: *Array<u8, 256>, size: usize, x: u8) -> u8 {
+    var i = size;
+    var y = 0u8;
+    while i > 0usize {
+        i -= 1usize;
+        y = bit_xor(product(y, x), coefficients[i].*);
+    }
+    y
+}
+
+pub struct Dealer {
+    private coefficients: Array<u8, 256>,
+    private t: usize,
+    private n: usize,
+}
+
+impl Linear for Dealer {}
+
+impl Dealer {
+    pub fn publish(self, out: Slice<Share>) -> !ThresholdInsufficientErr void {
+        if out.len() != self.n {
+            self.discard();
+            return error ThresholdInsufficientErr.InvalidParameters;
+        }
+        for i in 0usize..self.n {
+            let x = (i + 1usize).as(u8);
+            let y = evaluate(self.coefficients.ref, self.t, x);
+            out[i].* = Share { x: x, y: y, t: self.t, n: self.n }
+        }
+        self.discard();
+    }
+
+    pub fn discard(self) -> void {
+        let Dealer { coefficients, t, n } = self;
+        for i in 0usize..t {
+            unsafe {
+                builtin.mem.volatile_write(coefficients[i], 0u8);
+            }
+        }
+    }
+}
+
+struct Members {
+    bits: Array<u64, 4>,
+}
+
+derive Clone, Copy for Members;
+
+impl Members {
+    fn empty() -> Self = Self { bits: Array<u64, 4>.from_repeat(0u64) }
+    fn has(*self, x: u8) -> bool = self.bits[x.as(usize) / 64usize].*'bitvec[x.as(usize) % 64usize] == 1;
+
+    fn add(*self, x: u8) {
+        let k = x.as(usize) / 64usize;
+        self.bits[k].* = bit_or(self.bits[k].*, BitVec<64>.from_bit(x.as(usize) % 64usize).as(u64));
+    }
+}
+
+pub struct Recovered {
+    pub symbol: u8,
+    private participants: Members,
+    private excluded: Members,
+}
+
+derive Clone, Copy for Recovered;
+
+impl Recovered {
+    pub fn rejected(*self, x: u8) -> ?bool {
+        return null while not self.participants.has(x);
+        self.excluded.has(x)
+    }
+}
+
+pub struct Threshold
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private t: usize,
+    private n: usize,
+    private matrix: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+impl Threshold<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(t: usize, n: usize) -> !DecideAllocErr(alloc) !ThresholdInsufficientErr Self {
+        return error ThresholdInsufficientErr.InvalidParameters while t == 0usize or t > n or n > 255usize;
+        let size = n * (n + 1usize);
+        let matrix = deliver_alloc<alloc>(Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(size))!;
+        for i in 0usize..size {
+            matrix.push(0u8)!;
+        }
+        Self { t: t, n: n, matrix: matrix }
+    }
+
+    pub fn begin(*self, symbol: u8) -> #Random Dealer {
+        let coefficients = Array<u8, 256>.from_repeat(0u8);
+        coefficients[0usize].* = symbol;
+        for i in 1usize..self.t.* {
+            coefficients[i].* = Random()#'bitvec[0..8].as(u8);
+        }
+        Dealer { coefficients: coefficients, t: self.t.*, n: self.n.* }
+    }
+
+    pub fn reconstruct(*self, shares: Slice<Share>, errors: usize) -> ![ThresholdInsufficientErr, ByzantineCorruptionExceededErr] Recovered {
+        let m = shares.len();
+        let t = self.t.*;
+
+        -- Check the full decoding radius before reading share values.
+        return error ThresholdInsufficientErr.TooFew while m < t or errors > (m - t) / 2usize;
+        return error ThresholdInsufficientErr.InvalidParameters while m > self.n.*;
+        let used = Members.empty();
+        for i in 0usize..m {
+            let s = shares[i].*;
+            return error ThresholdInsufficientErr.WrongScheme while s.t != t or s.n != self.n.*;
+            return error ThresholdInsufficientErr.Participant while s.x == 0u8 or s.x.as(usize) > self.n.*;
+            return error ThresholdInsufficientErr.Duplicate while used.has(s.x);
+            used.add(s.x);
+        }
+        if errors == 0usize {
+            for i in t..m {
+                return error ByzantineCorruptionExceededErr.Inconsistent while shares[i].y.* != self.interpolate(shares, shares[i].x.*);
+            }
+            return Recovered { symbol: self.interpolate(shares, 0u8), participants: used, excluded: Members.empty() }
+        }
+        let result = self.correct(shares, errors, used);
+        let count = m * (t + 2usize * errors + 1usize);
+        for i in 0usize..count {
+            unsafe {
+                builtin.mem.volatile_write(self.matrix[i], 0u8);
+            }
+        }
+        result!
+    }
+
+    fn interpolate(*self, shares: Slice<Share>, point: u8) -> u8 {
+        var sum = 0u8;
+        for i in 0usize..self.t.* {
+            var num = shares[i].y.*;
+            var den = 1u8;
+            for j in 0usize..self.t.* {
+                continue while i == j;
+                num = product(num, bit_xor(point, shares[j].x.*));
+                den = product(den, bit_xor(shares[i].x.*, shares[j].x.*));
+            }
+            sum = bit_xor(sum, product(num, inverse(den)));
+        }
+        sum
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.t.* == 0usize or self.t.* > self.n.* or self.n.* > 255usize;
+        return false while self.matrix.len() != self.n.* * (self.n.* + 1usize);
+        for i in 0usize..self.matrix.len() {
+            return false while self.matrix[i].* != 0u8;
+        }
+        true
+    }
+
+    -- Monic E of degree e, Q of degree below t+e. In characteristic
+    -- two, Q(x_i) + y_i * (E(x_i) - x_i^e) = y_i * x_i^e.
+    fn correct(*self, shares: Slice<Share>, e: usize, used: Members) -> !ByzantineCorruptionExceededErr Recovered {
+        let t = self.t.*;
+        let q = t + e;
+        let cols = q + e;
+        let stride = cols + 1usize;
+        for i in 0usize..shares.len() {
+            let offset = i * stride;
+            let x = shares[i].x.*;
+            var power = 1u8;
+            for j in 0usize..q {
+                self.matrix[offset + j].* = power;
+                power = product(power, x);
+            }
+            var scaled = shares[i].y.*;
+            for j in 0usize..(e + 1usize) {
+                self.matrix[offset + q + j].* = scaled;
+                scaled = product(scaled, x);
+            }
+        }
+        let solution = self.eliminate(shares.len(), cols)!;
+        let coefficients = Array<u8, 256>.from_repeat(0u8);
+        var degree = q;
+        while degree > e {
+            degree -= 1usize;
+            let high = solution[degree].*;
+            let k = degree - e;
+            coefficients[k].* = high;
+            solution[degree].* = 0u8;
+            for j in 0usize..e {
+                solution[k + j].* = bit_xor(solution[k + j].*, product(high, solution[q + j].*));
+            }
+        }
+        for i in 0usize..e {
+            return error ByzantineCorruptionExceededErr.NotDivisible while solution[i].* != 0u8;
+        }
+
+        -- When fewer than e symbols were changed, the locator may
+        -- have extra roots. Exclude only actual discrepancies.
+        let excluded = Members.empty();
+        var bad = 0usize;
+        for i in 0usize..shares.len() {
+            let s = shares[i].*;
+            if evaluate(coefficients.ref, t, s.x) != s.y {
+                bad += 1usize;
+                return error ByzantineCorruptionExceededErr.TooMany while bad > e;
+                excluded.add(s.x);
+            }
+        }
+        Recovered { symbol: coefficients[0usize].*, participants: used, excluded: excluded }
+    }
+
+    -- The monic locator need not be unique. Give free variables zero
+    -- values, retaining all overdetermined rows for consistency checks.
+    fn eliminate(*self, rows: usize, cols: usize) -> !ByzantineCorruptionExceededErr Array<u8, 256> {
+        let stride = cols + 1usize;
+        let storage = self.matrix.as_slice();
+        let pivot = Array<usize, 256>.from_repeat(0usize);
+        var rank = 0usize;
+        for col in 0usize..cols {
+            var i = rank;
+            while i < rows and storage[i * stride + col].* == 0u8 {
+                i += 1usize;
+            }
+            continue while i == rows;
+            let top = rank * stride;
+            let scale = inverse(storage[i * stride + col].*);
+            for j in col..stride {
+                let old = storage[top + j].*;
+                storage[top + j].* = product(storage[i * stride + j].*, scale);
+                if i != rank {
+                    storage[i * stride + j].* = old;
+                }
+            }
+            for row in 0usize..rows {
+                continue while row == rank;
+                let start = row * stride;
+                let f = storage[start + col].*;
+                continue while f == 0u8;
+                for j in col..stride {
+                    storage[start + j].* = bit_xor(storage[start + j].*, product(f, storage[top + j].*));
+                }
+            }
+            pivot[rank].* = col;
+            rank += 1usize;
+        }
+        for row in rank..rows {
+            return error ByzantineCorruptionExceededErr.Inconsistent while storage[row * stride + cols].* != 0u8;
+        }
+        let solution = Array<u8, 256>.from_repeat(0u8);
+        for row in 0usize..rank {
+            solution[pivot[row].*].* = storage[row * stride + cols].*;
+        }
+        solution
+    }
+}

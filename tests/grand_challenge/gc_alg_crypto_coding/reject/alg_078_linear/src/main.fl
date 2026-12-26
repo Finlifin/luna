@@ -1,0 +1,11 @@
+use gc_alg_crypto_coding.Threshold;
+use prng.Random;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let sharing = Threshold.new(3usize, 5usize).unwrap();
+    let unpublished = sharing.begin(42u8)# {
+        Random() => 29u64,
+    }
+    0i32
+}
