@@ -28,7 +28,8 @@ def sample(pid):
     return fields.get("VmRSS", 0), fields.get("VmHWM", 0), cpu
 
 
-def run(binary, root, source, needle, symbol, fixture, methods, profile=None, queries_only=False):
+def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
+        queries_only=False, open_only=False, jobs=None, request_timeout=150):
     reserve = max(4096, memory("MemTotal:") * .10)
     if memory() < reserve:
         raise RuntimeError("insufficient available memory")
@@ -41,6 +42,8 @@ def run(binary, root, source, needle, symbol, fixture, methods, profile=None, qu
     doc = {"uri": source.as_uri()}
     with tempfile.TemporaryDirectory() as folder:
         flags = ["--no-cache"] if fixture else ["--sysroot", root / "library", "--cache-dir", folder]
+        if jobs is not None:
+            flags.extend(["-j", str(jobs)])
         start_time = time.perf_counter()
         proc = subprocess.Popen([binary, "lsp", "--stdio", *flags], cwd=root,
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -73,7 +76,7 @@ def run(binary, root, source, needle, symbol, fixture, methods, profile=None, qu
                 packet["id"] = seq
             data = json.dumps(packet, ensure_ascii=False).encode()
             print("sending", method, flush=True)
-            signal.alarm(150)
+            signal.alarm(request_timeout)
             initial = sample(proc.pid)
             mark = len(samples)
             begin = time.monotonic()
@@ -88,7 +91,16 @@ def run(binary, root, source, needle, symbol, fixture, methods, profile=None, qu
                 headers = {}
                 while (row := proc.stdout.readline()) != b"\r\n":
                     if not row:
-                        raise EOFError(method)
+                        signal.alarm(0)
+                        try:
+                            code = proc.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            raise EOFError(f"{method}: stdout closed, process still running") from None
+                        reason = signal.Signals(-code).name if code < 0 else f"exit {code}"
+                        elapsed = time.monotonic() - begin
+                        peak = max([initial[0], *samples[mark:]])
+                        raise EOFError(f"{method} after {elapsed:.2f}s: {reason}, "
+                                       f"sampled RSS peak {peak:.1f} MiB")
                     key, value = row.split(b":", 1)
                     headers[key.lower()] = value.strip()
                 reply = json.loads(proc.stdout.read(int(headers[b"content-length"])))
@@ -146,7 +158,7 @@ def run(binary, root, source, needle, symbol, fixture, methods, profile=None, qu
                         assert result[0]["uri"] == source.with_name("api.fl").as_uri(), result
                 else:
                     print("hover", str(result)[:130], flush=True)
-            if not queries_only:
+            if not queries_only and not open_only:
                 if fixture:
                     end = dict(line=line, character=start + len(symbol))
                     change = dict(range=dict(start=pos, end=end), text="")
@@ -161,6 +173,7 @@ def run(binary, root, source, needle, symbol, fixture, methods, profile=None, qu
                     after = call("textDocument/completion", at)
                     edited = [item["label"] for item in after["items"]]
                     print("completion at lo|ad and lo|", labels, edited, flush=True)
+            if not queries_only:
                 call("textDocument/didClose", dict(textDocument=doc), notify=True, publication=True)
             call("shutdown")
             call("exit", notify=True)
@@ -199,7 +212,7 @@ def run(binary, root, source, needle, symbol, fixture, methods, profile=None, qu
 
 
 def timeout(_signum, _frame):
-    raise TimeoutError("request exceeded 150 seconds")
+    raise TimeoutError("LSP request timed out")
 
 
 if __name__ == "__main__":
@@ -212,28 +225,35 @@ if __name__ == "__main__":
     subset = parser.add_mutually_exclusive_group()
     subset.add_argument("--queries-only", action="store_true", help="query files directly from disk")
     subset.add_argument("--edit-only", action="store_true", help="skip definition, completion and hover")
+    subset.add_argument("--open-only", action="store_true", help="only open, await diagnostics and close")
+    parser.add_argument("-j", "--jobs", type=int, help="pass the worker count to Neo")
+    parser.add_argument("--request-timeout", type=int, default=150, help="timeout per request in seconds")
     parser.add_argument("--profile", type=Path, help="write per-process perf samples to a new file")
     args = parser.parse_args()
     if args.profile and (args.fixture or args.profile.exists()):
         parser.error("--profile requires a project and a new output file")
     signal.signal(signal.SIGALRM, timeout)
-    if args.fixture and (args.edit_only or args.queries_only):
+    if args.request_timeout <= 0 or (args.jobs is not None and args.jobs <= 0):
+        parser.error("jobs and request timeout must be positive")
+    if args.fixture and (args.edit_only or args.queries_only or args.open_only):
         parser.error("--fixture tests completion and requires the full session")
     root = args.root.resolve()
-    methods = [] if args.edit_only else [
+    methods = [] if args.edit_only or args.open_only else [
         "definition", "definition", "completion", "completion", "hover", "hover",
     ]
-    if args.profile and not args.edit_only:
+    if args.profile and methods:
         methods = ["definition", "definition", "completion", "hover"]
     if args.queries_only:
         methods = ["definition", "definition", "completion"]
+    flags = dict(profile=args.profile, queries_only=args.queries_only, open_only=args.open_only,
+                 jobs=args.jobs, request_timeout=args.request_timeout)
     if args.fixture:
         root = Path(__file__).resolve().parents[2]
         run(args.binary.resolve(), root, root / "compiler-neo/driver/fixtures/wave6_query/src/lib.fl",
-            "load(", "load", True, ["definition", "completion"])
+            "load(", "load", True, ["definition", "completion"], **flags)
     elif args.kit:
         run(args.binary.resolve(), root, root / "packages/cli_kit/src/tests.fl",
-            "parse_argv(", "parse_argv", False, methods, args.profile, args.queries_only)
+            "parse_argv(", "parse_argv", False, methods, **flags)
     else:
         run(args.binary.resolve(), root, root / "compiler-neo/luna/src/main.fl",
-            "arguments.parse(", "parse", False, methods, args.profile, args.queries_only)
+            "arguments.parse(", "parse", False, methods, **flags)
