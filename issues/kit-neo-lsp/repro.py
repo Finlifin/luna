@@ -1,6 +1,8 @@
 """Measure a Neo LSP process on Linux. No client document edits touch disk."""
 import argparse
+import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -30,7 +32,7 @@ def sample(pid):
 
 def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
         queries_only=False, open_only=False, explicit_cache=True, jobs=None,
-        request_timeout=150, hint_lines=()):
+        request_timeout=150, hint_lines=(), hot=0, edits=0):
     reserve = max(4096, memory("MemTotal:") * .10)
     if memory() < reserve:
         raise RuntimeError("insufficient available memory")
@@ -70,6 +72,8 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
         watcher.start()
         seq = 0
         recorder = None
+
+        timings = {}
 
         def call(method, params=None, *, notify=False, publication=False, idle=0):
             nonlocal seq
@@ -118,6 +122,7 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                     result = reply["result"]
                     break
             elapsed = time.monotonic() - begin
+            timings.setdefault(method, []).append(elapsed * 1000)
             if profile:
                 print("END", method, begin + elapsed, flush=True)
             signal.alarm(0)
@@ -147,14 +152,23 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                 opened = dict(doc, version=1, languageId="flurry", text=text)
                 diags = call("textDocument/didOpen", dict(textDocument=opened), notify=True, publication=True)
                 print("diagnostics", len(diags), [x.get("code") for x in diags[:4]], flush=True)
+                digest = hashlib.sha256(json.dumps(diags, sort_keys=True).encode()).hexdigest()
+                print("diagnostic digest", digest, flush=True)
                 if explicit_cache and not fixture:
-                    files = [f for f in Path(folder).rglob("*") if f.is_file()]
+                    files = sorted(f for f in Path(folder).rglob("*") if f.is_file())
                     print("cache files", len(files), "bytes", sum(f.stat().st_size for f in files))
+                    for f in files:
+                        print("cache digest", f.relative_to(folder), hashlib.sha256(f.read_bytes()).hexdigest())
                 if fixture:
                     assert not diags, diags[:2]
             at = dict(textDocument=doc, position=pos)
+            expected = {}
             for method in methods:
                 result = call("textDocument/" + method, at)
+                if hot:
+                    if method in expected:
+                        assert result == expected[method], method
+                    expected[method] = result
                 if method == "completion":
                     labels = [item["label"] for item in result["items"]]
                     print("items", len(labels), "contains", symbol, symbol in labels, flush=True)
@@ -164,6 +178,20 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                         assert result[0]["uri"] == source.with_name("api.fl").as_uri(), result
                 else:
                     print("hover", str(result)[:130], flush=True)
+            if hot:
+                for method in expected:
+                    assert expected[method], ("empty warmup", method)
+                assert any(row["label"] == symbol for row in expected["completion"]["items"]), symbol
+                timings.clear()
+                for _ in range(hot):
+                    for method in expected:
+                        result = call("textDocument/" + method, at)
+                        assert result == expected[method], ("unstable hot result", method)
+                for method, values in timings.items():
+                    ordered = sorted(values)
+                    print("hot", method, "n", len(values),
+                          "p50/p95/max ms", *(round(ordered[math.ceil(p * len(values))-1], 2)
+                                              for p in (.5, .95, 1)), flush=True)
             for last in hint_lines:
                 region = dict(start=dict(line=0, character=0), end=dict(line=last, character=0))
                 hints = call("textDocument/inlayHint", dict(textDocument=doc, range=region))
@@ -179,6 +207,18 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                 edit = dict(textDocument=dict(doc, version=2), contentChanges=[change])
                 diags = call("textDocument/didChange", edit, notify=True, publication=True)
                 print("diagnostics after edit", len(diags), flush=True)
+                if edits:
+                    print("edit RSS", 1, sample(proc.pid)[0], flush=True)
+                    for n in range(2, edits + 1):
+                        end = dict(point, character=point["character"] + int(n % 2 == 0))
+                        delta = dict(range=dict(start=point, end=end), text=" " if n % 2 else "")
+                        edit = dict(textDocument=dict(doc, version=n+1), contentChanges=[delta])
+                        updates = call("textDocument/didChange", edit, notify=True, publication=True)
+                        if n % 2:
+                            assert updates == diags, ("diagnostic drift", n)
+                        else:
+                            assert hashlib.sha256(json.dumps(updates, sort_keys=True).encode()).hexdigest() == digest, n
+                        print("edit RSS", n, sample(proc.pid)[0], flush=True)
                 if fixture:
                     after = call("textDocument/completion", at)
                     edited = [item["label"] for item in after["items"]]
@@ -243,7 +283,12 @@ if __name__ == "__main__":
     parser.add_argument("-j", "--jobs", type=int, help="pass the worker count to Neo")
     parser.add_argument("--request-timeout", type=int, default=150, help="timeout per request in seconds")
     parser.add_argument("--profile", type=Path, help="write per-process perf samples to a new file")
+    parser.add_argument("--hot", type=int, default=0, help="repeat and compare warm queries")
+    parser.add_argument("--edits", type=int, default=0, help="alternate insertion and removal, one publication per edit")
     args = parser.parse_args()
+    if args.hot < 0 or args.edits < 0 or ((args.hot or args.edits) and
+            (args.fixture or args.queries_only or args.open_only or args.edit_only)):
+        parser.error("--hot and --edits require a full project session and nonnegative counts")
     if args.hint_lines and (args.fixture or args.open_only or args.edit_only or args.queries_only
                             or min(args.hint_lines) < 0):
         parser.error("--hint-lines requires a full project session and nonnegative lines")
@@ -264,7 +309,8 @@ if __name__ == "__main__":
         methods = ["definition", "definition", "completion"]
     flags = dict(profile=args.profile, queries_only=args.queries_only, open_only=args.open_only,
                  jobs=args.jobs, request_timeout=args.request_timeout,
-                 explicit_cache=not args.omit_cache_dir, hint_lines=args.hint_lines)
+                 explicit_cache=not args.omit_cache_dir, hint_lines=args.hint_lines,
+                 hot=args.hot, edits=args.edits)
     if args.fixture:
         root = Path(__file__).resolve().parents[2]
         run(args.binary.resolve(), root, root / "compiler-neo/driver/fixtures/wave6_query/src/lib.fl",
