@@ -1,0 +1,659 @@
+pub use measure.{Interval, Intervals, Last, Length, Measure, Ordered, Priority}
+pub use suite.{EXPECTED, run}
+use shape.{Boundary, Buffer, Divide, Link, Row}
+use std.mem.{alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+
+pub enum FingerErr {
+    UnknownVersion,
+    Bounds,
+    LengthOverflow,
+    InvalidInterval,
+}
+
+derive Clone, Copy, Eq, Debug for FingerErr;
+
+enum GrowthErr {
+    NeedRows,
+    IndexLimit,
+}
+
+pub enum FingerEdit where T :- Copy {
+    insert { base: usize, at: usize, value: T },
+    erase { base: usize, at: usize },
+    split { base: usize, at: usize },
+    concat { left: usize, right: usize },
+}
+
+impl Clone for FingerEdit<T> where T :- Copy {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FingerEdit<T> where T :- Copy {}
+
+pub struct Versions {
+    pub first: usize,
+    pub second: ?usize,
+}
+
+derive Clone, Copy for Versions;
+
+pub struct LeafView where T {
+    private row: *Row,
+    private payload: *T,
+}
+
+impl LeafView<T> where T :- Copy {
+    pub fn value(*self) -> T = self.payload.*.*;
+    pub fn identity(*self) -> usize = self.row.*.id.*.index();
+}
+
+pub struct FingerTree
+where
+    T :- Copy,
+    V :- Copy,
+    requires V :- Eq,
+    M :- Measure<T, V>,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    rows: Vec<Row, .A = A, .allocator = allocator>,
+    weights: Vec<V, .A = A, .allocator = allocator>,
+    data: Vec<T, .A = A, .allocator = allocator>,
+    roots: Vec<?Link, .A = A, .allocator = allocator>,
+}
+
+impl FingerTree<T, V, M, .A = A, .allocator = alloc>
+where
+    T :- Copy,
+    V :- Copy,
+    requires V :- Eq,
+    M :- Measure<T, V>,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Self {
+            rows: Vec<Row, .A = A, .allocator = alloc>.new(),
+            weights: Vec<V, .A = A, .allocator = alloc>.new(),
+            data: Vec<T, .A = A, .allocator = alloc>.new(),
+            roots: Vec<?Link, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn nodes(*self) -> usize = self.rows.len();
+    pub fn versions(*self) -> usize = self.roots.len() + 1usize;
+    pub spec fn topology(*self) -> MemoryView = self.rows.buffer();
+    pub spec fn payloads(*self) -> MemoryView = self.data.buffer();
+
+    fn root(*self, version: usize) -> !FingerErr ?Link {
+        return null while version == 0usize;
+        return error FingerErr.UnknownVersion while version >= self.versions();
+        self.roots[version - 1usize].*
+    }
+
+    fn row(*self, id: Link) -> Row = self.rows.get_ref(id.index()).unwrap().*;
+
+    fn size(*self, root: ?Link) -> usize {
+        let id? = root else { return 0usize; }
+        self.row(id).size
+    }
+
+    fn weight(*self, root: ?Link) -> V {
+        let id? = root else { return M.as(Measure<T, V>).identity(); }
+        self.weights[id.index()].*
+    }
+
+    pub fn len(*self, version: usize) -> !FingerErr usize = self.size(self.root(version)!);
+    pub fn total(*self, version: usize) -> !FingerErr V = self.weight(self.root(version)!);
+
+    fn leaf(*self, value: T) -> !GrowthErr Link {
+        return error GrowthErr.IndexLimit while self.nodes() >= 0x1000_0000usize;
+        return error GrowthErr.NeedRows while self.rows.len() == self.rows.capacity() or self.weights.len() == self.weights.capacity();
+        let id = Link.make(0u8, self.nodes());
+        let item = Row { id: id, children: Array<?Link, 4>.from_repeat(null), level: 0usize, size: 1usize, payload: self.data.len() }
+        append(self.data, value);
+        append(self.rows, item);
+        append(self.weights, M.as(Measure<T, V>).singleton(value));
+        id
+    }
+
+    -- A tree is empty, a single item, or Deep(prefix, middle, suffix).
+    -- Its middle is a finger tree of items one level higher.
+    fn save(*self, kind: u8, level: usize, children: Array<?Link, 4>) -> !GrowthErr Link {
+        return error GrowthErr.IndexLimit while self.nodes() >= 0x1000_0000usize;
+        return error GrowthErr.NeedRows while self.rows.len() == self.rows.capacity() or self.weights.len() == self.weights.capacity();
+        let id = Link.make(kind, self.nodes());
+        var measure = M.as(Measure<T, V>).identity();
+        var length = 0usize;
+        for i in 0usize..id.width() {
+            if children[i].* is child? do {
+                length += self.size(child);
+                measure = M.as(Measure<T, V>).combine(measure, self.weight(child));
+            }
+        }
+        append(self.weights, measure);
+        append(self.rows, Row { id: id, level: level, children: children, size: length, payload: 0usize });
+        id
+    }
+
+    fn group(*self, items: Buffer, promote: bool) -> !GrowthErr Link {
+        let level = self.row(items.get(0usize)).level;
+        let children = Array<?Link, 4>.from_repeat(null);
+        for i in 0usize..items.len {
+            children[i].* = items.get(i);
+        }
+        if promote {
+            assert(items.len == 2usize or items.len == 3usize);
+            self.save(3u8 + items.len.as(u8), level + 1usize, children)!
+        } else {
+            self.save(items.len.as(u8), level, children)!
+        }
+    }
+
+    fn deep(*self, prefix: Link, middle: ?Link, suffix: Link) -> !GrowthErr Link {
+        let children: Array<?Link, 4> = [prefix, middle, suffix, null];
+        self.save(7u8, self.row(prefix).level, children)!
+    }
+
+    fn digit(*self, items: Buffer) -> !GrowthErr ?Link {
+        return null while items.len == 0usize;
+        return items.get(0usize) while items.len == 1usize;
+        let prefix = self.group(items.range(0usize, 1usize), false)!;
+        let suffix = self.group(items.range(1usize, items.len), false)!;
+        self.deep(prefix, null, suffix)!
+    }
+
+    fn push(*self, tree: ?Link, item: Link, front: bool) -> !GrowthErr Link {
+        let id? = tree else { return item; }
+        let items = Buffer.empty();
+        if front {
+            items.push(item);
+        }
+        if not id.is_deep() {
+            items.push(id);
+            if not front {
+                items.push(item);
+            }
+            let single = self.digit(items)!;
+            return single.unwrap();
+        }
+        let row = self.row(id);
+        let edge = if front { row.prefix() } else { row.suffix() }
+        items.append_row(self.row(edge));
+        if not front {
+            items.push(item);
+        }
+        var middle = row.middle();
+        var end = items;
+        if items.len == 5usize {
+            -- Overflow promotes the interior three items, keeping the
+            -- new endpoint and its neighbour directly accessible.
+            let promoted = if front { items.range(2usize, 5usize) } else { items.range(0usize, 3usize) }
+            end = if front { items.range(0usize, 2usize) } else { items.range(3usize, 5usize) }
+            let parent = self.group(promoted, true)!;
+            middle = self.push(middle, parent, front)!;
+        }
+        let digit = self.group(end, false)!;
+        if front { self.deep(digit, middle, row.suffix())! } else { self.deep(row.prefix(), middle, digit)! }
+    }
+
+    -- app3 joins only the facing digits and the carried bridge. Group
+    -- by threes except for 2 or 4 remaining items, never by a singleton.
+    fn join(*self, left: ?Link, bridge: Buffer, right: ?Link) -> !GrowthErr ?Link {
+        if left == null or not left.unwrap().is_deep() {
+            var result = right;
+            var i = bridge.len;
+            while i > 0usize {
+                i -= 1usize;
+                result = self.push(result, bridge.get(i), true)!;
+            }
+            if left is first? do {
+                result = self.push(result, first, true)!;
+            }
+            return result;
+        }
+        if right == null or not right.unwrap().is_deep() {
+            var result = left;
+            for i in 0usize..bridge.len {
+                result = self.push(result, bridge.get(i), false)!;
+            }
+            if right is last? do {
+                result = self.push(result, last, false)!;
+            }
+            return result;
+        }
+        let a = self.row(left.unwrap());
+        let b = self.row(right.unwrap());
+        let items = Buffer.empty();
+        items.append_row(self.row(a.suffix()));
+        for i in 0usize..bridge.len {
+            items.push(bridge.get(i));
+        }
+        items.append_row(self.row(b.prefix()));
+        let next = Buffer.empty();
+        var i = 0usize;
+        while i < items.len {
+            let count = items.len - i;
+            let width = if count == 2usize or count == 4usize { 2usize } else { 3usize }
+            next.push(self.group(items.range(i, i + width), true)!);
+            i += width;
+        }
+        let middle = self.join(a.middle(), next, b.middle())!;
+        self.deep(a.prefix(), middle, b.suffix())!
+    }
+
+    fn boundary(*self, digit: Link, index: usize) -> Boundary {
+        let items = Buffer.empty();
+        items.append_row(self.row(digit));
+        var offset = index;
+        for i in 0usize..items.len {
+            let pivot = items.get(i);
+            let size = self.size(pivot);
+            if offset < size {
+                return Boundary { left: items.range(0usize, i), pivot: pivot, offset: offset, right: items.range(i + 1usize, items.len) }
+            }
+            offset -= size;
+        }
+        unreachable()
+    }
+
+    -- Repair a missing end digit by taking a Node2/Node3 from the
+    -- adjacent middle. If that is empty the other digit is the tree.
+    fn repair(*self, near: Buffer, middle: ?Link, far: Link, front: bool) -> !GrowthErr ?Link
+    where
+        outcomes self.write_effect(),
+    {
+        var items = near;
+        var rest = middle;
+        if items.len == 0usize {
+            let mid? = middle else {
+                items.append_row(self.row(far));
+                return self.digit(items)!;
+            }
+            let at = if front { 0usize } else { self.size(mid) - 1usize }
+            let taken = self.divide(mid, at)!;
+            items.append_row(self.row(taken.pivot));
+            rest = if front { taken.right } else { taken.left }
+        }
+        let end = self.group(items, false)!;
+        if front { self.deep(end, rest, far)! } else { self.deep(far, rest, end)! }
+    }
+
+    fn divide(*self, root: Link, index: usize) -> !GrowthErr Divide
+    where
+        outcomes self.write_effect(),
+    {
+        if not root.is_deep() {
+            return Divide { left: null, pivot: root, offset: index, right: null }
+        }
+        let row = self.row(root);
+        let p = row.prefix();
+        let m = row.middle();
+        let s = row.suffix();
+        let start = self.size(p);
+        let stop = start + self.size(m);
+        if index < start {
+            let part = self.boundary(p, index);
+            let l = self.digit(part.left)!;
+            let r = self.repair(part.right, m, s, true)!;
+            return Divide { left: l, pivot: part.pivot, offset: part.offset, right: r }
+        }
+        if index >= stop {
+            let part = self.boundary(s, index - stop);
+            let l = self.repair(part.left, m, p, false)!;
+            let r = self.digit(part.right)!;
+            return Divide { left: l, pivot: part.pivot, offset: part.offset, right: r }
+        }
+        let inner = self.divide(m.unwrap(), index - start)!;
+        let part = self.boundary(inner.pivot, inner.offset);
+        let l = self.repair(part.left, inner.left, p, false)!;
+        let r = self.repair(part.right, inner.right, s, true)!;
+        Divide { left: l, pivot: part.pivot, offset: part.offset, right: r }
+    }
+
+    fn publish(*self, root: ?Link) -> !AllocErr usize {
+        self.roots.try_push(root)!;
+        self.roots.len()
+    }
+
+    fn one(*self, root: ?Link) -> !AllocErr Versions {
+        Versions { first: self.publish(root)!, second: null }
+    }
+
+    fn stage(*self, edit: FingerEdit<T>) -> ![AllocErr, FingerErr, GrowthErr] Versions {
+        edit match {
+            .insert { base, at, value } => {
+                let root = self.root(base)!;
+                let n = self.size(root);
+                return error FingerErr.Bounds while at > n;
+                return error FingerErr.LengthOverflow while n == usize.MAX;
+                self.data.try_reserve(1usize)!;
+                let item = self.leaf(value)!;
+                if at == 0usize or at == n {
+                    self.one(self.push(root, item, at == 0usize)!)!
+                } else {
+                    let divided = self.divide(root.unwrap(), at)!;
+                    let bridge = Buffer.empty();
+                    bridge.push(item);
+                    bridge.push(divided.pivot);
+                    self.one(self.join(divided.left, bridge, divided.right)!)!
+                }
+            },
+            .erase { base, at } => {
+                let root = self.root(base)!;
+                return error FingerErr.Bounds while at >= self.size(root);
+                let divided = self.divide(root.unwrap(), at)!;
+                self.one(self.join(divided.left, Buffer.empty(), divided.right)!)!
+            },
+            .split { base, at } => {
+                let root = self.root(base)!;
+                let n = self.size(root);
+                return error FingerErr.Bounds while at > n;
+                var left: ?Link = null;
+                var right = root;
+                if at == n {
+                    left = root;
+                    right = null;
+                } else if at > 0usize {
+                    let divided = self.divide(root.unwrap(), at)!;
+                    left = divided.left;
+                    right = self.push(divided.right, divided.pivot, true)!;
+                }
+                let first = self.publish(left)!;
+                Versions { first: first, second: self.publish(right)! }
+            },
+            .concat { left, right } => {
+                let a = self.root(left)!;
+                let b = self.root(right)!;
+                return error FingerErr.LengthOverflow while self.size(a) > usize.MAX - self.size(b);
+                self.one(self.join(a, Buffer.empty(), b)!)!
+            },
+        }
+    }
+
+    pub spec fn edit_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and alloc_effect(allocator) and kill(self.topology(), self.payloads(), self.weights.buffer(), self.roots.buffer())
+    }
+
+    pub fn try_edit(*self, edit: FingerEdit<T>) -> ![AllocErr, FingerErr] Versions
+    where
+        outcomes self.edit_effect(alloc),
+    {
+        let nodes = self.nodes();
+        let data = self.data.len();
+        let versions = self.roots.len();
+        while true {
+            let changed = self.stage(edit)! {
+                GrowthErr.NeedRows => {
+                    let required = self.nodes() + 1usize - nodes;
+                    self.rewind(nodes, data, versions);
+                    self.rows.try_reserve(required)!;
+                    self.weights.try_reserve(required)!;
+                    continue;
+                },
+                GrowthErr.IndexLimit => {
+                    self.rewind(nodes, data, versions);
+                    return error AllocErr.InvalidLayout;
+                },
+            }! {
+                _ as err => {
+                    self.rewind(nodes, data, versions);
+                    return error err;
+                },
+            }
+            return changed;
+        }
+        unreachable()
+    }
+
+    fn rewind(*self, count: usize, data: usize, versions: usize) {
+        self.roots.truncate(versions);
+        self.rows.truncate(count);
+        self.weights.truncate(count);
+        self.data.truncate(data);
+    }
+
+    pub spec fn write_effect(*self) -> MemoryEffect {
+        modify(self, self.topology(), self.payloads(), self.weights.buffer(), self.roots.buffer()) and system()
+    }
+
+    pub fn edit(*self, op: FingerEdit<T>) -> !DecideAllocErr(alloc) !FingerErr Versions
+    where
+        outcomes self.edit_effect(alloc),
+    {
+        deliver_domain_alloc<alloc>(FingerErr, self.try_edit(op))
+    }
+
+    -- One leaf plus at most three rows for each overflowing digit and
+    -- for the terminal Empty/Single case. Each middle at least doubles
+    -- the represented leaf count.
+    fn append_budget(*self, n: usize) -> usize {
+        4usize + 3usize * n.checked_ilog2().unwrap_or(0u32).as(usize)
+    }
+
+    pub fn try_reserve_append(*self, base: usize) -> ![AllocErr, FingerErr] void
+    where
+        outcomes self.edit_effect(alloc),
+    {
+        let n = self.len(base)!;
+        return error FingerErr.LengthOverflow while n == usize.MAX;
+        let budget = self.append_budget(n);
+        return error AllocErr.InvalidLayout while self.nodes() + budget > 0x1000_0000usize;
+        self.rows.try_reserve(budget)!;
+        self.weights.try_reserve(budget)!;
+        self.data.try_reserve(1usize)!;
+        self.roots.try_reserve(1usize)!;
+    }
+
+    pub fn reserve_append(*self, base: usize) -> !DecideAllocErr(alloc) !FingerErr void
+    where
+        outcomes self.edit_effect(alloc),
+    {
+        deliver_domain_alloc<alloc>(FingerErr, self.try_reserve_append(base))
+    }
+
+    pub fn append_reserved(*self, base: usize, value: T) -> ?usize
+    where
+        outcomes modify(self, self.topology(), self.payloads(), self.weights.buffer(), self.roots.buffer()) and system(),
+    {
+        return null while base >= self.versions();
+        let root = self.root(base).unwrap();
+        let n = self.size(root);
+        let budget = self.append_budget(n);
+        return null while n == usize.MAX or self.nodes() + budget > 0x1000_0000usize;
+        return null while self.rows.spare_capacity_len() < budget or self.weights.capacity() - self.weights.len() < budget;
+        return null while self.data.capacity() == self.data.len() or self.roots.spare_capacity_len() == 0usize;
+        let item = self.leaf(value).unwrap();
+        let next = self.push(root, item, false).unwrap();
+        let version: ?Link = next;
+        append(self.roots, version);
+        self.roots.len()
+    }
+
+    fn position(*self, version: usize, index: usize) -> ?Link {
+        return null while version == 0usize or version > self.roots.len();
+        let root? = self.roots.get_ref(version - 1usize).unwrap().* else { return null; }
+        var node = root;
+        var at = index;
+        while not node.is_leaf() {
+            let row = self.row(node);
+            return null while at >= row.size;
+            for i in 0usize..node.width() {
+                let child? = row.children[i].* else { continue; }
+                let width = self.row(child).size;
+                if at < width {
+                    node = child;
+                    break;
+                }
+                at -= width;
+            }
+        }
+        if at == 0usize { node } else { null }
+    }
+
+    pub fn view(*self, version: usize, index: usize) -> &union_view(self.topology(), self.payloads()) ?LeafView<T>
+    where
+        outcomes read(self, self.topology(), self.payloads(), self.roots.buffer()) and system(),
+    {
+        let id? = self.position(version, index) else { return null; }
+        let row = self.rows.get_ref(id.index()).unwrap();
+        LeafView<T> { row: row, payload: self.data.get_ref(row.payload.*).unwrap() }
+    }
+
+    pub fn get(*self, version: usize, index: usize) -> ?T {
+        let id? = self.position(version, index) else { return null; }
+        self.data[self.row(id).payload].*
+    }
+
+    -- Locate the first nonempty prefix satisfying the application
+    -- predicate. Fold left to right even when the monoid is not commutative.
+    pub fn lower(*self, version: usize, key: u64, right: bool) -> !FingerErr usize {
+        let root = self.root(version)!;
+        let n = self.size(root);
+        return n while n == 0usize or not M.as(Measure<T, V>).reaches(self.weight(root), key, right);
+        var node = root.unwrap();
+        var before = M.as(Measure<T, V>).identity();
+        var rank = 0usize;
+        while not node.is_leaf() {
+            let row = self.row(node);
+            for i in 0usize..node.width() {
+                let child? = row.children[i].* else { continue; }
+                let prefix = M.as(Measure<T, V>).combine(before, self.weight(child));
+                if M.as(Measure<T, V>).reaches(prefix, key, right) {
+                    node = child;
+                    break;
+                }
+                before = prefix;
+                rank += self.size(child);
+            }
+        }
+        rank
+    }
+
+    -- Physical rows form a topologically ordered DAG. A single scan
+    -- checks old snapshots even after concatenating a version with itself.
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.rows.len() != self.weights.len();
+        var leaves = 0usize;
+        for i in 0usize..self.nodes() {
+            let row = self.rows[i].*;
+            let id = row.id;
+            return false while id.index() != i;
+            var expected = M.as(Measure<T, V>).identity();
+            var length = 0usize;
+            if id.is_leaf() {
+                return false while row.level != 0usize or row.payload != leaves or leaves >= self.data.len();
+                expected = M.as(Measure<T, V>).singleton(self.data[leaves].*);
+                leaves += 1usize;
+                length = 1usize;
+            }
+            for k in 0usize..4usize {
+                if k >= id.width() {
+                    return false while row.children[k].* != null;
+                    continue;
+                }
+                let child? = row.children[k].* else {
+                    return false while not id.is_deep() or k != 1usize;
+                    continue;
+                }
+                return false while child.index() >= i;
+                let item = self.row(child);
+                return false while item.id'bitvec != child'bitvec;
+                if id.is_deep() {
+                    if k == 1usize {
+                        return false while item.level != row.level + 1usize or not (child.is_deep() or child.is_node());
+                    } else {
+                        return false while not child.is_digit() or item.level != row.level;
+                    }
+                } else {
+                    let level = if id.is_node() { item.level + 1usize } else { item.level }
+                    return false while not (child.is_leaf() or child.is_node()) or level != row.level;
+                }
+                length += item.size;
+                expected = M.as(Measure<T, V>).combine(expected, self.weight(child));
+            }
+            return false while length != row.size or not V.as(Eq).eq(expected.ref, self.weights[i]);
+        }
+        for i in 0usize..self.roots.len() {
+            if self.roots[i].* is id? do {
+                return false while id.index() >= self.nodes() or self.row(id).level != 0usize or not (id.is_leaf() or id.is_deep());
+            }
+        }
+        leaves == self.data.len()
+    }
+}
+
+pub struct Removal {
+    pub version: usize,
+    pub value: u64,
+}
+
+impl FingerTree<u64, u64, Priority, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn extract_max(*self, base: usize) -> !DecideAllocErr(alloc) !FingerErr ?Removal
+    where
+        outcomes self.edit_effect(alloc),
+    {
+        let peak = self.total(base)!;
+        let at = self.lower(base, peak, false)!;
+        return null while at == self.len(base)!;
+        let result = self.edit(.erase { base: base, at: at })!;
+        Removal { version: result.first, value: peak }
+    }
+}
+
+impl FingerTree<u64, Last, Ordered, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn add(*self, base: usize, key: u64) -> !DecideAllocErr(alloc) !FingerErr usize
+    where
+        outcomes self.edit_effect(alloc),
+    {
+        let at = self.lower(base, key, false)!;
+        let result = self.edit(.insert { base: base, at: at, value: key })!;
+        result.first
+    }
+
+    pub fn multiplicity(*self, base: usize, key: u64) -> !FingerErr usize {
+        let first = self.lower(base, key, false)!;
+        let stop = self.lower(base, key, true)!;
+        stop - first
+    }
+}
+
+impl FingerTree<Interval, Interval, Intervals, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn add_span(*self, base: usize, value: Interval) -> !DecideAllocErr(alloc) !FingerErr usize
+    where
+        outcomes self.edit_effect(alloc),
+    {
+        return error FingerErr.InvalidInterval while value.lo > value.hi;
+        let at = self.lower(base, value.lo, false)!;
+        let result = self.edit(.insert { base: base, at: at, value: value })!;
+        result.first
+    }
+
+    pub fn overlap(*self, base: usize, query: Interval) -> !FingerErr ?Interval {
+        return error FingerErr.InvalidInterval while query.lo > query.hi;
+        let index = self.lower(base, query.lo, true)!;
+        let hit? = self.get(base, index) else { return null; }
+        if hit.lo <= query.hi { hit } else { null }
+    }
+}
+
+fn append(buffer: *Vec<T, .A = A, .allocator = alloc>, item: T)
+where
+    T :- Copy,
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(buffer) and write(buffer.at_view(buffer.length())) and system(),
+{
+    -- The capacity guard keeps this write inside the uninitialized
+    -- tail. Existing records are immutable and publication comes last.
+    assert(buffer.len() < buffer.capacity());
+    let n = buffer.len();
+    unsafe {
+        if Type.size_of(T) > 0usize {
+            builtin.mem.write(builtin.mem.raw_ptr(T, buffer.spare_capacity_addr()), item);
+        }
+        buffer.set_len(n + 1usize);
+    }
+}

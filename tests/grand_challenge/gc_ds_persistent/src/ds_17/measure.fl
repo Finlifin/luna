@@ -1,0 +1,114 @@
+use meta;
+use std.prelude.*;
+
+-- Reaches is monotone on valid, nonempty prefixes of the chosen
+-- application. Interval queries select either endpoint with 'right'.
+pub trait Measure where T, V {
+    pure fn identity() -> V;
+    pure fn singleton(value: T) -> V;
+    pure fn combine(left: V, right: V) -> V;
+    pure fn reaches(prefix: V, key: u64, right: bool) -> bool;
+
+    ^attrs.comptime_phase
+    pure comptime fn fold(values: meta.List<T>) -> V;
+}
+
+pub struct Length {}
+
+pub struct Priority {}
+
+pub struct Ordered {}
+
+pub struct Intervals {}
+
+pub struct Last {
+    pub key: u64,
+    pub present: bool,
+}
+
+pub struct Interval {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+derive Clone, Copy, Eq for Last;
+derive Clone, Copy, Eq for Interval;
+
+impl Measure<u64, usize> for Length {
+    pure fn identity() -> usize = 0usize;
+    pure fn singleton(value: u64) -> usize = 1usize;
+    pure fn combine(left: usize, right: usize) -> usize = left + right;
+    pure fn reaches(prefix: usize, key: u64, right: bool) -> bool = prefix.as(u64) > key;
+}
+
+comptime impl Measure<u64, usize> for Length {
+    pure comptime fn fold(values: meta.List<u64>) -> usize = values.len().as(usize);
+}
+
+impl Measure<u64, u64> for Priority {
+    pure fn identity() -> u64 = 0u64;
+    pure fn singleton(value: u64) -> u64 = value;
+    pure fn combine(left: u64, right: u64) -> u64 = left.max(right);
+    pure fn reaches(prefix: u64, key: u64, right: bool) -> bool = prefix >= key;
+}
+
+comptime impl Measure<u64, u64> for Priority {
+    pure comptime fn fold(values: meta.List<u64>) -> u64 {
+        var maximum = 0u64;
+        for x in values {
+            if x > maximum {
+                maximum = x;
+            }
+        }
+        maximum
+    }
+}
+
+impl Measure<u64, Last> for Ordered {
+    pure fn identity() -> Last = Last { key: 0u64, present: false }
+    pure fn singleton(value: u64) -> Last = Last { key: value, present: true }
+
+    pure fn combine(left: Last, right: Last) -> Last {
+        if right.present { right } else { left }
+    }
+
+    pure fn reaches(prefix: Last, key: u64, right: bool) -> bool {
+        prefix.present and (prefix.key > key or (not right and prefix.key == key))
+    }
+}
+
+comptime impl Measure<u64, Last> for Ordered {
+    pure comptime fn fold(values: meta.List<u64>) -> Last {
+        let n = values.len();
+        Last { key: if n == 0 { 0u64 } else { values[n - 1] }, present: n != 0 }
+    }
+}
+
+impl Measure<Interval, Interval> for Intervals {
+    pure fn identity() -> Interval = Interval { lo: 0u64, hi: 0u64 }
+    pure fn singleton(value: Interval) -> Interval = value;
+
+    pure fn combine(left: Interval, right: Interval) -> Interval {
+        Interval { lo: left.lo.max(right.lo), hi: left.hi.max(right.hi) }
+    }
+
+    pure fn reaches(prefix: Interval, key: u64, right: bool) -> bool {
+        if right { prefix.hi >= key } else { prefix.lo >= key }
+    }
+}
+
+comptime impl Measure<Interval, Interval> for Intervals {
+    pure comptime fn fold(values: meta.List<Interval>) -> Interval {
+        var lo = 0u64;
+        var hi = 0u64;
+        for span in values {
+            if span.lo > lo {
+                lo = span.lo;
+            }
+            if span.hi > hi {
+                hi = span.hi;
+            }
+        }
+        Interval { lo: lo, hi: hi }
+    }
+}
