@@ -25,7 +25,7 @@ use luna_resolve.{
     ParsedAstCache,
     ResolvedPackage,
     ResolvedPackageSet,
-    build_package_set_base_with_asts,
+    build_package_set_observed,
     resolve_workspace_graph,
 }
 use requests.{DriverErr, SemanticRequest, SessionOptions}
@@ -1142,7 +1142,7 @@ fn resolve_inputs(
     } else {
         luna_resolve.SyntaxCache.new()
     }
-    let attempt = build_package_set_base_with_asts(
+    let attempt = build_package_set_observed(
         project.packages.as_slice(),
         map,
         pool,
@@ -1150,6 +1150,7 @@ fn resolve_inputs(
         .previous = previous,
         .inputs = inputs,
     )# {
+        luna_resolve.stop_resolution() => cancellation.stopped(cancel),
         emit_diag(d) => record(diags, d),
     }
     cancellation.checkpoint(cancel)!;

@@ -155,7 +155,8 @@ fn publish_upstream_cache(
     let upstream_pkgs? = pkgs_slice.slice(0usize, tier.upstream_count) else { return false; }
     var up_diags = Vec<CompilerDiag>.new();
     let built_res = luna_resolve
-        .build_package_set_base_with_asts(upstream_pkgs, sources, up_fc.ref.strings)# {
+        .build_package_set_observed(upstream_pkgs, sources, up_fc.ref.strings)# {
+        luna_resolve.stop_resolution() => cancellation.stopped(cancel),
         luna_base.emit_diag(d) => frontend.record(up_diags.ref, d),
     }
     let built = built_res! {
@@ -514,9 +515,11 @@ where
         pkgs_slice.slice(tier.upstream_count, project.packages.len()).ok_or(DriverErr.CompilationFailed)!;
     let base = bundle.base;
     let resolved_item_count = base.next_decl_raw.as(usize);
-    let extend_res = luna_resolve.extend_package_set_owned(base, user_pkgs, sources, fc.strings)# {
+    let extend_res = luna_resolve.extend_package_set_observed(base, user_pkgs, sources, fc.strings)# {
+        luna_resolve.stop_resolution() => cancellation.stopped(cancel),
         luna_base.emit_diag(d) => frontend.record(diags, d),
     }
+    cancellation.checkpoint(cancel)!;
     let extended = extend_res! {
         _ => {
             if not has_errors(diags) {

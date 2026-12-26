@@ -42,6 +42,15 @@ use std.mem.DefaultAllocator;
 use std.mem.deliver_alloc;
 use std.prelude.*;
 
+-- The caller owns cancellation policy. No callback or editor state is
+-- retained by the module tree or the syntax cache.
+pub effect stop_resolution() -> bool;
+
+fn checkpoint() -> #stop_resolution !ResolveErr void {
+    let stopped = stop_resolution()#;
+    return error ResolveErr.Cancelled while stopped;
+}
+
 struct Context {
     inputs: ?*Vec<String> = null,
     macro_limits: MacroBudget,
@@ -553,7 +562,7 @@ impl Builder {
         packages: Slice<PackageSources>,
         sources: *SourceMap,
         ctx: Context,
-    ) -> #emit_diag !ResolveErr void
+    ) -> #[emit_diag, stop_resolution] !ResolveErr void
     where
         requires separated(self, sources),
     {
@@ -561,6 +570,7 @@ impl Builder {
         -- root. Inline modules and file modules then use the same order in
         -- a cold build and in any extension of its frozen prefix.
         for index in 0usize..packages.len() {
+            checkpoint()#!;
             let first = self.tree.module_count();
             self.register(Plan.make(packages[index], ctx.strings)!)! {
                 .DuplicateName => {
@@ -588,6 +598,7 @@ impl Builder {
                 var budget = ctx.macro_limits;
 
                 while true {
+                    checkpoint()#!;
                     let map = sources;
                     let file = current;
                     let changes? = self
@@ -624,6 +635,7 @@ impl Builder {
             }
         }
 
+        checkpoint()#!;
         register_preludes(self.tree, packages, ctx.strings)!;
         for i in 0usize..packages.len() {
             -- A package's own prelude metadata cannot opt it out of
@@ -695,7 +707,7 @@ fn build_package_set_internal(
     retain_asts: bool,
     .previous: ast_cache.SyntaxCache = ast_cache.SyntaxCache {},
     .inputs: ?*Vec<String> = null,
-) -> #emit_diag &previous !ResolveErr PackageSetBaseWithAsts {
+) -> #[emit_diag, stop_resolution] &previous !ResolveErr PackageSetBaseWithAsts {
     var b = Builder.new(ModuleTree.new());
     b.recover = recover;
     b.retain_asts = retain_asts;
@@ -740,8 +752,11 @@ where
             macro_limits,
             macro_registry,
             false,
-        )#!;
-    built.base
+        )# {
+            stop_resolution() => false,
+        }
+    let result = built!;
+    result.base
 }
 
 spec fn include_paths_view(paths: ?*Vec<String>) -> MemoryView {
@@ -761,6 +776,32 @@ pub fn build_package_set_base_with_asts(
     .previous: ast_cache.SyntaxCache = ast_cache.SyntaxCache {},
     .inputs: ?*Vec<String> = null,
 ) -> #emit_diag &previous !ResolveErr PackageSetBaseWithAsts
+where
+    outcomes strings.intern_io_outcomes() and modify(sources, packages, inputs)
+        and kill(sources.buffer()) and kill(include_paths_view(inputs)),
+{
+    build_package_set_observed(
+        packages, sources, strings,
+        .recover = recover,
+        .macro_limits = macro_limits,
+        .macro_registry = macro_registry,
+        .previous = previous,
+        .inputs = inputs,
+    )# {
+        stop_resolution() => false,
+    }
+}
+
+pub fn build_package_set_observed(
+    packages: Slice<PackageSources>,
+    sources: *SourceMap,
+    strings: *StringPool,
+    .recover: bool = false,
+    .macro_limits: MacroBudget = MacroBudget {},
+    .macro_registry: MacroRegistry = MacroRegistry.new(),
+    .previous: ast_cache.SyntaxCache = ast_cache.SyntaxCache {},
+    .inputs: ?*Vec<String> = null,
+) -> #[emit_diag, stop_resolution] &previous !ResolveErr PackageSetBaseWithAsts
 where
     outcomes strings.intern_io_outcomes() and modify(sources, packages, inputs)
         and kill(sources.buffer()) and kill(include_paths_view(inputs)),
@@ -793,8 +834,11 @@ where
             macro_limits,
             macro_registry,
             false,
-        )#!;
-    extended.scope
+        )# {
+            stop_resolution() => false,
+        }
+    let result = extended!;
+    result.scope
 }
 
 pub struct ResolvedPackageSetWithAsts {
@@ -812,6 +856,26 @@ pub fn extend_package_set_owned(
     .macro_limits: MacroBudget = MacroBudget {},
     .macro_registry: MacroRegistry = MacroRegistry.new(),
 ) -> #emit_diag &base !ResolveErr ResolvedPackageSetWithAsts
+where
+    outcomes strings.intern_io_outcomes() and modify(sources, packages) and kill(sources.buffer()),
+{
+    extend_package_set_observed(
+        base, packages, sources, strings,
+        .macro_limits = macro_limits,
+        .macro_registry = macro_registry,
+    )# {
+        stop_resolution() => false,
+    }
+}
+
+pub fn extend_package_set_observed(
+    base: PackageSetBase,
+    packages: Slice<PackageSources>,
+    sources: *SourceMap,
+    strings: *StringPool,
+    .macro_limits: MacroBudget = MacroBudget {},
+    .macro_registry: MacroRegistry = MacroRegistry.new(),
+) -> #[emit_diag, stop_resolution] &base !ResolveErr ResolvedPackageSetWithAsts
 where
     outcomes strings.intern_io_outcomes() and modify(sources, packages) and kill(sources.buffer()),
 {
@@ -837,7 +901,7 @@ fn extend_package_set_internal(
     macro_limits: MacroBudget,
     macro_registry: MacroRegistry,
     retain_asts: bool,
-) -> #emit_diag !ResolveErr ResolvedPackageSetWithAsts {
+) -> #[emit_diag, stop_resolution] !ResolveErr ResolvedPackageSetWithAsts {
     var b = Builder.new(initial);
     b.retain_asts = retain_asts;
     b.registry = macro_registry;

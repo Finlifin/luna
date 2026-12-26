@@ -5,6 +5,8 @@
 use assemble.{
     build_package_set_base,
     build_package_set_base_with_asts,
+    build_package_set_observed,
+    stop_resolution,
     extend_package_set,
     extend_package_set_owned,
 }
@@ -1124,4 +1126,30 @@ test retained_asts_match_expanded_files_and_validate_identity {
     }
     let unconsumed = second.unwrap();
     std.panic.assert_eq(unconsumed.asts.retained_count(), 2usize);
+}
+
+test interrupted_resolution_discards_partial_modules_and_restarts_cleanly {
+    var map = SourceMap.new();
+    var strings = StringPool.new();
+    let entry = map.add("src/lib.fl", "pub use helper.value;");
+    let helper = map.add("src/helper.fl", "pub const value = 1u32;");
+    var package = PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "sample"), entry);
+    package.add_file("helper.fl", helper).unwrap();
+    var packages = Vec<PackageSources>.new();
+    packages.push(package);
+    var polls = 0usize;
+    let stopped = build_package_set_observed(packages.as_slice(), map.ref, strings.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic"),
+        stop_resolution() => {
+            polls += 1usize;
+            polls >= 3usize
+        },
+    }
+    std.panic.assert(stopped matches error ResolveErr.Cancelled);
+    let fresh = build_package_set_observed(packages.as_slice(), map.ref, strings.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic after retry"),
+        stop_resolution() => false,
+    }
+    let built = fresh.unwrap();
+    std.panic.assert_eq(built.asts.retained_count(), 2usize);
 }

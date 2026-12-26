@@ -239,6 +239,7 @@ pub enum ResolveErr {
     MacroFailed(MacroErr),
     TooManyDeclarations,
     IoFailed,
+    Cancelled,
 }
 
 derive Clone, Copy, Eq, Debug for ResolveErr;
