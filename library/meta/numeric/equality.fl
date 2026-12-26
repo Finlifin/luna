@@ -28,6 +28,7 @@ use builtin.{
     u64,
     u8,
     usize,
+    void,
 }
 use numeric.ordering.ComptimeTotalOrd;
 
@@ -109,6 +110,10 @@ comptime impl ComptimeEq for i128 {
     comptime fn eq(self, other: Self) -> bool {
         self == other
     }
+}
+
+comptime impl ComptimeEq for void {
+    comptime fn eq(self, other: Self) -> bool = true;
 }
 
 comptime impl ComptimeEq for bool {
