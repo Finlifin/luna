@@ -193,7 +193,15 @@ fn check_method(
         let trait_bound_words = fc.contract_words(member, .trait_bound = true)! {
             _ => return error VerifyErr.CfgMalformed,
         }
-        if trait_bound_words.is_none() {
+        var only_unexpanded_trait_effect = not contract.facts.is_empty();
+        for i in 0usize..contract.facts.len() {
+            let f = contract.facts.get(i).unwrap();
+            if f.action != .trait_effect or f.place.depth != 0u32 {
+                only_unexpanded_trait_effect = false;
+                break;
+            }
+        }
+        if trait_bound_words.is_none() or only_unexpanded_trait_effect {
             var extra_facts = Vec<Fact>.new();
             for i in 0usize..contract.facts.len() {
                 let f = contract.facts.get(i).unwrap();

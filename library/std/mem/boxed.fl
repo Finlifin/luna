@@ -201,7 +201,10 @@ where
         layout
     }
 
-    pub fn as_ptr(*self) -> &self.pointee() *T {
+    pub fn as_ptr(*self) -> &self.pointee() *T
+    where
+        outcomes verification.read(self),
+    {
         unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) }
     }
 

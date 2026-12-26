@@ -327,6 +327,7 @@ fn observe(
     req: HostObserveReq,
     input: ?UnitInput,
     .sources: ?*Vec<BodyIr> = null,
+    .expression: ?luna_body_ir.ExprId = null,
 ) -> HostObserveReply
 where
     quote fc: *Fcu,
@@ -404,6 +405,14 @@ where
         },
 
         .ensure_body(id) => {
+            if id == body.owner.* {
+                if expression is root_expr? do {
+                    let bc = compile_body_to_bc(body, .expression = root_expr)! {
+                        _ => return failed(),
+                    }
+                    return HostObserveReply.bytecode(bc);
+                }
+            }
             if fc.decls.source(id) is src? do {
                 return failed() while not src.owner.modifiers.is_comptime;
                 pt.observe(Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash));
@@ -663,7 +672,7 @@ where
             .local = pt.pool_local,
         )# {
         comptime_host_observe(req, k) => {
-            let response = observe<fc, pt, unit, body>(req, input);
+            let response = observe<fc, pt, unit, body>(req, input, .expression = expression);
             resume response;
         },
         comptime_side_effect(op) => side_effect(unit, events, limit, op),

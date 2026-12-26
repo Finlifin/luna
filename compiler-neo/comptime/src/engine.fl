@@ -279,11 +279,12 @@ pub fn eval_body_comptime(
 pub fn compile_body_to_bc(
     body: *BodyIr<.A = A, .allocator = a>,
     .source_slot: u32 = 0u32,
+    .expression: ?luna_body_ir.ExprId = null,
 ) -> !ComptimeErr ComptimeBc where A :- Allocator, quote a: lift *A {
     var code = bytecode.create(body.owner.*);
     let args = Vec<ComptimeVal>.new();
     let _ =
-        (tier0.run(null, body, code.ref, args.as_slice(), .source_slot = source_slot)# {
+        (tier0.run(null, body, code.ref, args.as_slice(), .expression = expression, .source_slot = source_slot)# {
             comptime_host_observe(_req, _k) => error ComptimeErr.InvalidBody,
             comptime_side_effect(_op) => error ComptimeErr.InvalidBody,
         })!;

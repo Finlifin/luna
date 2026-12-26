@@ -1,3 +1,4 @@
+use bindings.{str_byte, str_byte_length}
 use control.runtime_panic;
 use primitives.*;
 
@@ -770,5 +771,49 @@ impl Eq for str {
 
     fn eq(*self, other: *Self) -> bool {
         self.* == other.*
+    }
+}
+
+impl Ord for str {
+    fn cmp(*self, other: *Self) -> Order
+    where
+        outcomes read(self) and read(other),
+    {
+        let a = self.*;
+        let b = other.*;
+        let alen = str_byte_length(a);
+        let blen = str_byte_length(b);
+        let min_len = if alen < blen { alen } else { blen }
+        var i: u64 = 0u64;
+        while i < min_len {
+            let ab = str_byte(a, i) match {
+                v? => v,
+                null => break,
+            }
+            let bb = str_byte(b, i) match {
+                v? => v,
+                null => break,
+            }
+            if ab < bb {
+                return .less;
+            }
+            if ab > bb {
+                return .greater;
+            }
+            i = i + 1u64;
+        }
+        if alen < blen {
+            .less
+        } else if alen > blen {
+            .greater
+        } else {
+            .equal
+        }
+    }
+}
+
+impl TotalOrd for str {
+    fn total_cmp(*self, other: *Self) -> Order {
+        self.cmp(other)
     }
 }

@@ -328,6 +328,7 @@ fn view_step(
     scope: *Vec<Binding>,
     depth: u32,
     symbolic: ?*Vec<PendingView>,
+    .allow_steps: bool = false,
     .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
@@ -336,7 +337,16 @@ fn view_step(
         .unit_val => {},
         .control_flow(
             .scope { op: .unsafe_scope, child },
-        ) => view_step(pool, body, child, scope, depth + 1u32, symbolic, .fc = fc)!,
+        ) => view_step(
+            pool,
+            body,
+            child,
+            scope,
+            depth + 1u32,
+            symbolic,
+            .allow_steps = allow_steps,
+            .fc = fc,
+        )!,
         .control_flow(.block { statements, result, ... }) => {
             for i in 0usize..statements.len_usize() {
                 view_step(
@@ -346,11 +356,21 @@ fn view_step(
                     scope,
                     depth + 1u32,
                     symbolic,
+                    .allow_steps = allow_steps,
                     .fc = fc,
                 )!;
             }
             if result is last? do {
-                view_step(pool, body, last, scope, depth + 1u32, symbolic, .fc = fc)!;
+                view_step(
+                    pool,
+                    body,
+                    last,
+                    scope,
+                    depth + 1u32,
+                    symbolic,
+                    .allow_steps = allow_steps,
+                    .fc = fc,
+                )!;
             }
         },
         .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
@@ -376,6 +396,7 @@ fn view_step(
                 paths.ref,
                 depth + 1u32,
                 .bindings = scope.as_slice(),
+                .allow_steps = allow_steps,
                 .symbolic = symbolic,
                 .fc = fc,
             )!;
@@ -954,6 +975,7 @@ fn views(
                 depth + 1u32,
                 .bindings = bindings,
                 .slot = slot,
+                .allow_steps = allow_steps,
                 .symbolic = symbolic,
                 .connecting = connecting,
                 .kill_kinds = kill_kinds,
@@ -976,6 +998,7 @@ fn views(
                     scope.ref,
                     depth + 1u32,
                     symbolic,
+                    .allow_steps = allow_steps,
                     .fc = fc,
                 )!;
             }
@@ -987,6 +1010,7 @@ fn views(
                 depth + 1u32,
                 .bindings = scope.as_slice(),
                 .slot = slot,
+                .allow_steps = allow_steps,
                 .symbolic = symbolic,
                 .connecting = connecting,
                 .kill_kinds = kill_kinds,
@@ -1002,6 +1026,7 @@ fn views(
                 depth + 1u32,
                 .bindings = bindings,
                 .slot = slot,
+                .allow_steps = allow_steps,
                 .symbolic = symbolic,
                 .connecting = connecting,
                 .kill_kinds = kill_kinds,
@@ -1015,6 +1040,7 @@ fn views(
                 depth + 1u32,
                 .bindings = bindings,
                 .slot = slot,
+                .allow_steps = allow_steps,
                 .symbolic = symbolic,
                 .connecting = connecting,
                 .kill_kinds = kill_kinds,
@@ -1047,6 +1073,7 @@ fn views(
                     depth + 1u32,
                     .bindings = scope.as_slice(),
                     .slot = slot,
+                    .allow_steps = allow_steps,
                     .symbolic = symbolic,
                     .connecting = connecting,
                     .kill_kinds = kill_kinds,
@@ -1110,6 +1137,7 @@ fn views(
                     out,
                     depth + 1u32,
                     .bindings = bindings,
+                    .allow_steps = allow_steps,
                     .symbolic = symbolic,
                     .connecting = connecting,
                     .kill_kinds = kill_kinds,
@@ -1490,15 +1518,78 @@ fn effect_step(
     depth: u32,
     bindings: *Vec<Binding>,
     choices: ?Slice<Place>,
+    .in_inline_control: bool = false,
     .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let node = BodyExprView<.body = body> { id: id }
     node match {
         .unit_val or .constant(_) => {},
+        .control_flow(.leave { ... }) or .control_flow(.repeat(_)) if in_inline_control => {},
         .control_flow(
             .scope { op: .unsafe_scope or .discard_op, child },
-        ) => effect_step(pool, body, child, scope, depth + 1u32, bindings, choices, .fc = fc)!,
+        ) => effect_step(
+            pool,
+            body,
+            child,
+            scope,
+            depth + 1u32,
+            bindings,
+            choices,
+            .in_inline_control = in_inline_control,
+            .fc = fc,
+        )!,
+        .control_flow(
+            .scope { op: .inline_control, child },
+        ) => effect_step(
+            pool,
+            body,
+            child,
+            scope,
+            depth + 1u32,
+            bindings,
+            choices,
+            .in_inline_control = true,
+            .fc = fc,
+        )!,
+        .control_flow(.cycle { body: loop_body, ... }) if in_inline_control =>
+            effect_step(
+                pool,
+                body,
+                loop_body,
+                scope,
+                depth + 1u32,
+                bindings,
+                choices,
+                .in_inline_control = true,
+                .fc = fc,
+            )!,
+        .control_flow(.branch { yes, no, ... }) if in_inline_control => {
+            effect_step(
+                pool,
+                body,
+                yes,
+                scope,
+                depth + 1u32,
+                bindings,
+                choices,
+                .in_inline_control = true,
+                .fc = fc,
+            )!;
+            if no is alt? do {
+                effect_step(
+                    pool,
+                    body,
+                    alt,
+                    scope,
+                    depth + 1u32,
+                    bindings,
+                    choices,
+                    .in_inline_control = true,
+                    .fc = fc,
+                )!;
+            }
+        },
         .control_flow(.block { statements, result, ... }) => {
             for i in 0usize..statements.len_usize() {
                 effect_step(
@@ -1509,11 +1600,22 @@ fn effect_step(
                     depth + 1u32,
                     bindings,
                     choices,
+                    .in_inline_control = in_inline_control,
                     .fc = fc,
                 )!;
             }
             if result is last? do {
-                effect_step(pool, body, last, scope, depth + 1u32, bindings, choices, .fc = fc)!;
+                effect_step(
+                    pool,
+                    body,
+                    last,
+                    scope,
+                    depth + 1u32,
+                    bindings,
+                    choices,
+                    .in_inline_control = in_inline_control,
+                    .fc = fc,
+                )!;
             }
         },
         .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
@@ -1523,6 +1625,20 @@ fn effect_step(
                 return;
             }
             if meta.ty.core != TermId.ty_memory_effect {
+                if in_inline_control {
+                    let pointer_carrier = if pool is store? do {
+                        is_pointer_carrier(store, meta.ty.core)!
+                    } else {
+                        false
+                    }
+                    if
+                        meta.ty.core != TermId.ty_memory_view
+                            and meta.ty.core != TermId.ty_str
+                            and not pointer_carrier
+                    {
+                        return;
+                    }
+                }
                 let synth_opt = is_synthetic_optional(pool, body, value, bindings.as_slice());
                 var paths = Vec<Place>.new();
                 views(
@@ -1735,7 +1851,7 @@ fn collect(
                 out.push(Fact { action: .call_argument, place: function, target: path });
             }
         },
-        .control_flow(.scope { op: .unsafe_scope, child }) if not requirement => {
+        .control_flow(.scope { op: .unsafe_scope or .inline_control, child }) if not requirement => {
             collect(
                 pool,
                 body,
@@ -1775,20 +1891,37 @@ fn collect(
             let unit = fc.ok_or(VerifyErr.CfgMalformed)!;
             let site = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
             let callee = site.callee.ok_or(VerifyErr.CfgMalformed)!;
-            let kind = spec_atomic_effect_kind(unit, callee).ok_or(VerifyErr.CfgMalformed)!;
-            if kind matches .empty or .system_event {
-                return error VerifyErr.CfgMalformed while site.count() != 0usize;
-                action(pool, body, id, kind, null, null, out, .bindings = bindings, .fc = fc)!;
-            } else if kind == .connect {
-                return error VerifyErr.CfgMalformed while site.count() != 2usize;
-                let a = site.argument(body, 0usize)!;
-                let b = site.argument(body, 1usize)!;
-                action(pool, body, id, kind, a, b, out, .bindings = bindings, .fc = fc)!;
-            } else if kind matches .read or .write or .kill or .move {
-                for i in 0usize..site.count() {
-                    let a = site.argument(body, i)!;
-                    action(pool, body, id, kind, a, null, out, .bindings = bindings, .fc = fc)!;
+            if spec_atomic_effect_kind(unit, callee) is kind? do {
+                if kind matches .empty or .system_event {
+                    return error VerifyErr.CfgMalformed while site.count() != 0usize;
+                    action(pool, body, id, kind, null, null, out, .bindings = bindings, .fc = fc)!;
+                } else if kind == .connect {
+                    return error VerifyErr.CfgMalformed while site.count() != 2usize;
+                    let a = site.argument(body, 0usize)!;
+                    let b = site.argument(body, 1usize)!;
+                    action(pool, body, id, kind, a, b, out, .bindings = bindings, .fc = fc)!;
+                } else if kind matches .read or .write or .kill or .move {
+                    for i in 0usize..site.count() {
+                        let a = site.argument(body, i)!;
+                        action(pool, body, id, kind, a, null, out, .bindings = bindings, .fc = fc)!;
+                    }
+                } else {
+                    return error VerifyErr.CfgMalformed;
                 }
+            } else if oracle.is_spec_decl(unit, callee) {
+                var place = Place { root: .global, ordinal: callee.raw_u32() }
+                if site.count() > 0usize {
+                    let first = site.argument(body, 0usize)!;
+                    place = formal_path(pool, body, first, bindings, .fc = fc)!;
+                }
+                out
+                    .push(
+                        Fact {
+                            action: .trait_effect,
+                            place: place,
+                            target: Place { root: .global, ordinal: callee.raw_u32() },
+                        },
+                    );
             } else {
                 return error VerifyErr.CfgMalformed;
             }

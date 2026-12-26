@@ -1384,7 +1384,7 @@ impl Prover {
                 w match {
                     .bind { local, value } or .assign { local, value } => {
                         let val = self.walk_expr(env, value);
-                        let lin_ptr: ?*LinExpr = if val.lin is l? do { l.ref } else { null }
+                        let lin_ptr: ?*LinExpr = if val.ref.lin is l? do { l } else { null }
                         env.assign_val(local.raw_u32(), val.iv, lin_ptr, val.nonzero, val.tag, val.length);
                         ValInfo { iv: range }
                     },

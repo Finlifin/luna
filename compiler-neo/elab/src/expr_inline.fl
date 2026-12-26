@@ -940,6 +940,42 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
 
         if self.checking_inline.* {
+            -- Inside a deferred `inline for` body, a plain boolean `inline if`
+            -- whose condition is already decided by `known_instance_bool` (such
+            -- as `Self.is_byte_packed() and Type.align_of(fty) > 1usize` on a
+            -- non-byte-packed generic struct) can still prune its dead branch
+            -- without evaluating open loop variables in the comptime VM.
+            if self.checking_inline_loop.* and self.kind(id) == .if_expr {
+                let control = self.node(id);
+                let yes = self.child(control, 1usize)!;
+                if not (self.node(yes).element matches .pattern(_) or .clause(.match_arm)) {
+                    let mark = self.unit.*.body.checkpoint();
+                    let saved_issues = self.issues.len();
+                    let before_staging = self.staging.*;
+                    let before_open = self.open_selector.*;
+                    self.staging.* = true;
+                    self.open_selector.* = false;
+                    let cond_res = self.check(self.child(control, 0usize)!, ty(TermId.ty_bool));
+                    self.staging.* = before_staging;
+                    self.open_selector.* = before_open;
+                    let known: ?bool = if cond_res is cond_expr! do {
+                        self.known_instance_bool(cond_expr, 0u32, self.unit.*.normalized_instance.*)
+                    } else {
+                        null
+                    }
+                    self.unit.*.body.rollback(mark);
+                    self.issues.truncate(saved_issues);
+                    if known is flag? do {
+                        if flag {
+                            return self.check(yes, want);
+                        }
+                        if control.children.len() == 3u32 {
+                            return self.check(self.child(control, 2usize)!, want);
+                        }
+                        return self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
+                    }
+                }
+            }
             return self.check(id, want);
         }
 

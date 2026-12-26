@@ -46,12 +46,18 @@ impl ConsoleSink for SystemConsole {
         empty_view()
     }
 
-    fn write_stdout(*self, bytes: Slice<u8>) -> !IoErr void {
+    fn write_stdout(*self, bytes: Slice<u8>) -> !IoErr void
+    where
+        outcomes read(bytes) and system(),
+    {
         return while bytes.is_empty();
         unsafe { write_all_raw_handle(sys.stdout_handle(), bytes.as_addr(), bytes.len()) }
     }
 
-    fn write_stderr(*self, bytes: Slice<u8>) -> !IoErr void {
+    fn write_stderr(*self, bytes: Slice<u8>) -> !IoErr void
+    where
+        outcomes read(bytes) and system(),
+    {
         return while bytes.is_empty();
         unsafe { write_all_raw_handle(sys.stderr_handle(), bytes.as_addr(), bytes.len()) }
     }

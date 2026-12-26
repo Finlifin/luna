@@ -93,6 +93,31 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         sigs.function_core(fc, t)
     }
 
+    fn callable_is_comptime(*self, input: TermId) -> bool {
+        let t = fc.pool.callback_base(input);
+        let kind = fc.pool.tag_of(t);
+        var inner = if kind == RawTermTag.contextual_closure or kind == RawTermTag.closure_qualified {
+            let slot = (kind == RawTermTag.contextual_closure).select(1usize, 0usize);
+            let raw? = fc.pool.extra_word(t, slot) else { return false; }
+            let next? = TermId.from_raw(raw) else { return false; }
+            next
+        } else {
+            t
+        }
+        for _ in 0usize..12usize {
+            let tag = fc.pool.tag_of(inner);
+            if tag == RawTermTag.type_core {
+                let next? = fc.pool.extra_word(inner, 0usize) else { break; }
+                inner = TermId.from_raw(next).unwrap_or(inner);
+            } else if tag matches .pure_function or .unsafe_function {
+                inner = TermId.from_raw(fc.pool.data_of(inner)).unwrap_or(inner);
+            } else {
+                break;
+            }
+        }
+        fc.pool.tag_of(inner) matches .comptime_function or .nf_function or .nf_function_collected
+    }
+
     fn closure(
         *self,
         n: HirNode,
@@ -124,6 +149,11 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             required_sig = required;
         }
 
+        let comptime_closure = if required_sig is req? do {
+            self.callable_is_comptime(req.core)
+        } else {
+            false
+        }
         var result: ?TypeRef = null;
         var count = 0usize;
         if signature is sig? do {
@@ -167,7 +197,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
 
             let t? = kind else { return error ElabErr.UnresolvedMandatoryObligation; }
-            let local = self.declare(param.name.unwrap_or(SymId.empty), t, false, false)!;
+            let local = self.declare(param.name.unwrap_or(SymId.empty), t, false, comptime_closure)!;
             locals.push(local);
             words.push(fc.pool.try_bound(1u32, components.len().as(u32), 0u32).unwrap().raw_u32());
             components.push(t);
@@ -177,14 +207,20 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if inputs is domains? do {
             return error ElabErr.InvalidCall while domains.len() != locals.len();
         }
+        let outer_staging = self.staging.*;
+        if comptime_closure {
+            self.staging.* = true;
+        }
         self.returns.* = result;
-        let body = self.body_result(self.child(n, last)!, result)!;
+        let checked_body = self.body_result(self.child(n, last)!, result);
+        self.staging.* = outer_staging;
         self.ambient.* = outer_effects;
         self.resume_type.* = outer_resume;
         self.template_exit.* = outer_exit;
         self.returns.* = outer_result;
         self.loop_floor.* = outer_loop;
         self.unit.*.slots.truncate(mark);
+        let body = checked_body!;
 
         let frame = self.frames.pop().unwrap();
         let output = result.unwrap_or(self.value_type(body));
