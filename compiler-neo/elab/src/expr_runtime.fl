@@ -178,6 +178,11 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         binder.alias_scope = scope.ref;
         binder.pattern_owner = pattern_owner;
         binder.trait_subject = self.probe_receiver.*;
+        -- A fully unrolled loop has no local initializer for its index.
+        -- Reuse the same physical slot evidence as a type expression.
+        if not self.indices.is_empty() {
+            binder.inline_indices = self.indices.as_slice();
+        }
         if self.quote_scope.* is scope_id? do {
             binder.quote_captures = cmtt.QuoteCaptures { scope: scope_id, locals: self.quote_captures }
         }
@@ -1338,4 +1343,42 @@ test dependent_quote_struct_carrier_preserves_env_and_rejects_mismatch {
                 defs,
             );
     std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test local_annotations_use_unrolled_indices_and_reduce_nested_type_calls {
+    var code = 0u16;
+    let declarations =
+        "pure comptime fn Element(i: usize) -> Type { if i == 0usize { u32 } else { bool } } "
+        "pure comptime fn Handle(i: usize) -> Type { if i == 0usize { *u32 } else { *bool } } "
+        "fn get(comptime i: usize) -> Handle(i); ";
+    let good = std.fmt.format(
+        "{}fn run() {{ "
+        "    inline for i in 0usize..2usize {{ "
+        "        const T = Element(i); "
+        "        let p: *T = get(i); "
+        "        let q: Handle(i) = p; "
+        "        let r: *Element(i) = q; "
+        "    }} "
+        "    let fixed: *Element(1usize) = get(1usize); "
+        "}}",
+        declarations,
+    );
+    let _ = expr_tests.program(good.as_str(), code.ref)! {
+        err => std.panic.panic("invalid local annotation {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    let wrong = std.fmt.format(
+        "{}fn run() {{ let p: *Element(1usize) = get(0usize); }}",
+        declarations,
+    );
+    std.panic.assert(expr_tests.program(wrong.as_str(), code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+    code = 0u16;
+    let nf = std.fmt.format(
+        "{}pure comptime fn Identity<T> -> Type {{ T }} "
+        "fn run() {{ let p: *Identity<Element(0usize)> = get(0usize); }}",
+        declarations,
+    );
+    std.panic.assert(expr_tests.program(nf.as_str(), code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
 }
