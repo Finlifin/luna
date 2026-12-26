@@ -7,6 +7,8 @@
 The first mode opens every compiler-neo/luna source together and renames and
 restores a symbol across the buffers. Each --phase STAGE:MS instead cancels
 an active request MS milliseconds after the compiler enters that stage.
+Add --after retry to interrupt the first diagnostic retry with formatting,
+then check that sustained formatting cannot starve the remaining diagnostics.
 """
 import argparse
 from contextlib import contextmanager
@@ -16,6 +18,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -116,6 +119,29 @@ def server(binary, root, stage=None):
             stream.close()
 
 
+def check_progress(send, receive, request, files):
+    # A new formatting request every 20ms keeps resetting the 35ms quiet
+    # period. Even with no other activity the pending check must run before
+    # this stream stops. Reuse ID 1 only after draining the previous reply.
+    start = time.monotonic()
+    published = set()
+    for count in range(1, 31):
+        time.sleep(.02)
+        send(request)
+        reply = receive()
+        while reply.get("method") == "textDocument/publishDiagnostics":
+            info = reply["params"]
+            assert info["uri"] not in published, ("duplicate publication", info["uri"])
+            assert info["version"] == 1 and not info["diagnostics"], str(info)[:200]
+            published.add(info["uri"])
+            reply = receive()
+        assert reply.get("id") == 1 and "result" in reply, str(reply)[:200]
+        if published:
+            break
+    assert published == {f.as_uri() for f in files}, ("diagnostics starved", published)
+    emit(format_requests=count, publications=len(published), elapsed_ms=elapsed(start))
+
+
 def interrupt(binary, root, stage, delay, after):
     folder = root / "compiler-neo/luna/src"
     main = folder / "main.fl"
@@ -141,7 +167,13 @@ def interrupt(binary, root, stage, delay, after):
         # must not immediately launch another full check ahead of formatting.
         edit = changed(main, 2, texts[main] + "\n") if after == "edit" else b""
         if after == "retry":
-            time.sleep(.08)
+            # Send while a second run is actually active. Waiting a fixed
+            # delay could silently exercise the initial quiet window.
+            end = time.monotonic() + 5
+            while progress.count("project") < 2:
+                if time.monotonic() > end:
+                    raise TimeoutError(("missing idle retry", progress[-4:]))
+                time.sleep(.002)
         request = frame("textDocument/formatting",
                         dict(textDocument=document(main), options=dict(tabSize=4, insertSpaces=True)), id=1)
         resumed = time.monotonic()
@@ -158,10 +190,12 @@ def interrupt(binary, root, stage, delay, after):
              format_ms=format_ms, publications=publications, rss_mib=round(rss, 1), peak_mib=round(hwm, 1))
         assert reply.get("id") == 1 and "result" in reply, str(reply)[:200]
         assert not publications, ("diagnostic retry ran before formatter", publications)
+        if after == "retry":
+            check_progress(send, receive, request, files)
     assert all(f.read_text() == texts[f] for f in files)
 
 
-def verify_queries(caller, target, content, name, answers):
+def verify_queries(caller, target, content, name, answers, alias):
     definition = answers[caller.name + ":definition"]
     assert len(definition) == 1 and definition[0]["uri"] == target.as_uri(), definition
     span = definition[0]["range"]
@@ -171,6 +205,8 @@ def verify_queries(caller, target, content, name, answers):
     assert row[2*a["character"]:2*b["character"]].decode("utf-16-le") == name, span
     labels = {i["label"] for i in answers[caller.name + ":completion"]["items"]}
     assert name in labels, (name, caller.name)
+    if name != alias:
+        assert alias not in labels, ("stale completion", alias, caller.name)
     hover = answers[caller.name + ":hover"]
     assert re.search(r"\b" + re.escape(name) + r"\b", str(hover)), hover
 
@@ -217,23 +253,82 @@ def buffers(binary, root):
             assert publications == {f.as_uri(): (version, []) for f in files}, publications
             name = alias if version == 2 else "parse"
             for caller in callers:
-                verify_queries(caller, target, content[target], name, answers)
+                verify_queries(caller, target, content[target], name, answers, alias)
             rss, hwm, _ = sample(proc.pid)
             emit(version=version, open_files=len(files), publications=len(publications), name=name,
                  elapsed_ms=times, rss_mib=round(rss, 1), peak_mib=round(hwm, 1))
             assert all(f.read_text() == original[f] for f in files)
 
 
+def multi_root(binary, root):
+    # Two small roots finish first. During analysis of the last (large)
+    # root, replace only the first input. The untouched second root must
+    # still publish exactly once after the interrupted batch is retried.
+    main = root / "compiler-neo/luna/src/main.fl"
+    original = main.read_text()
+    with tempfile.TemporaryDirectory() as temp, server(binary, root) as (_, send, receive, _, progress):
+        scratch = Path(temp) / "changed" / "small.fl"
+        stable = Path(temp) / "stable" / "peer.fl"
+        scratch.parent.mkdir()
+        stable.parent.mkdir()
+        broken = "pub fn count() -> bool { 1u32 }\n"
+        valid = "pub fn count() -> u32 { 1u32 }\n"
+        send(opened(scratch, broken) + opened(stable, valid) + opened(main, original))
+        end = time.monotonic() + 100
+        while progress.count("project") < 3 or progress[-1] != "spec_views":
+            if time.monotonic() > end:
+                raise TimeoutError(("last root did not reach spec_views", progress[-30:]))
+            time.sleep(.005)
+        start = time.monotonic()
+        request = frame("textDocument/formatting",
+                        dict(textDocument=document(scratch), options=dict(tabSize=4, insertSpaces=True)), id=1)
+        send(changed(scratch, 2, valid) + request)
+
+        def publication(packet):
+            assert packet.get("method") == "textDocument/publishDiagnostics", str(packet)[:200]
+            params = packet["params"]
+            return params["uri"], params.get("version"), [d.get("code") for d in params["diagnostics"]]
+
+        prior = []
+        reply = receive()
+        while reply.get("method") == "textDocument/publishDiagnostics":
+            prior.append(publication(reply))
+            reply = receive()
+        emit(before_format=prior, format_ms=elapsed(start))
+        assert reply.get("id") == 1 and "result" in reply, str(reply)[:200]
+        assert not prior, ("discarded batch reached the client", prior)
+
+        # A semantic observer bounds the wait. Its reply must not overtake
+        # any root whose publication was discarded with the first batch.
+        send(frame("textDocument/foldingRange", dict(textDocument=document(main)), id=2))
+        current = {}
+        message = receive()
+        while message.get("id") != 2:
+            uri, version, codes = publication(message)
+            assert uri not in current, ("duplicate publication", uri)
+            current[uri] = (version, codes)
+            message = receive()
+        assert "result" in message, str(message)[:200]
+        assert current == {scratch.as_uri(): (2, []), stable.as_uri(): (1, []), main.as_uri(): (1, [])}, current
+        emit(after_format=len(current), elapsed_ms=elapsed(start))
+        assert not scratch.exists() and not stable.exists() and main.read_text() == original
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("root", type=Path, nargs="?", default=Path.home() / "luna")
-    parser.add_argument("--phase", action="append", metavar="STAGE:MS")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--phase", action="append", metavar="STAGE:MS")
+    mode.add_argument("--multi-root", action="store_true",
+                      help="supersede unfinished diagnostics for three independent packages")
     parser.add_argument("--after", choices=("format", "retry", "edit"), default="format",
                         help="format immediately, during the retry, or after an edit")
     args = parser.parse_args()
     signal.signal(signal.SIGALRM, deadline)
-    if args.phase:
+    if args.multi_root:
+        multi_root(args.binary.resolve(), args.root.resolve())
+    elif args.phase:
         for phase in args.phase:
             name, _, delay = phase.partition(":")
             interrupt(args.binary.resolve(), args.root.resolve(), name, int(delay or 0), args.after)
