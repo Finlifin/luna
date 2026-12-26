@@ -7,8 +7,7 @@ Usage:
         [--] <luna-subcommand> [luna-args...]
 
 Guarantees:
-1. Serializes heavy `luna` invocations via a shared flock so concurrent callers
-   cannot amplify host RAM pressure.
+1. Admits at most three concurrent Luna tasks across worktrees via luna_slots.
 2. Requires host `MemAvailable >= --min-avail-mib` (default 6144 MiB) before launch.
 3. Caps `-j` / `--jobs` to `--max-jobs` (default 2) and injects `-j 1` for
    `check`/`build`/`test`/`run` when no `-j` flag is provided.
@@ -20,7 +19,6 @@ Guarantees:
 from __future__ import annotations
 
 import argparse
-import fcntl
 import os
 from pathlib import Path
 import signal
@@ -29,10 +27,13 @@ import sys
 import threading
 import time
 
+if __package__:
+    from .luna_slots import luna_slot
+else:
+    from luna_slots import luna_slot
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_LUNA_BIN = ROOT / "target" / "release" / "luna"
-LOCK_DIR = Path("/tmp/luna-dev-002")
-LOCK_PATH = LOCK_DIR / "luna-safe.lock"
 MEMINFO_PATH = Path("/proc/meminfo")
 POLL_INTERVAL_S = 0.25
 JOB_SUBCOMMANDS = frozenset({"check", "build", "test", "run"})
@@ -183,7 +184,6 @@ def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
         default=int(os.environ.get("LUNA_SAFE_MAX_JOBS", "2")),
     )
     parser.add_argument("--luna-bin", type=Path, default=DEFAULT_LUNA_BIN)
-    parser.add_argument("--no-lock", action="store_true")
     parser.add_argument("--quiet-summary", action="store_true")
     ns, rest = parser.parse_known_args(argv)
     if rest and rest[0] == "--":
@@ -200,17 +200,7 @@ def main(argv: list[str]) -> int:
         print(f"[luna-safe] error: luna binary not found: {ns.luna_bin}", file=sys.stderr)
         return 127
 
-    lock_file = None
-    if not ns.no_lock:
-        LOCK_DIR.mkdir(parents=True, exist_ok=True)
-        lock_file = LOCK_PATH.open("a+", encoding="utf-8")
-        try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("[luna-safe] waiting for shared luna-safe.lock...", file=sys.stderr)
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-
-    try:
+    with luna_slot():
         avail = mem_available_mib()
         if avail < ns.min_avail_mib:
             print(
@@ -318,13 +308,6 @@ def main(argv: list[str]) -> int:
                 file=sys.stderr,
             )
         return proc.returncode
-    finally:
-        if lock_file is not None:
-            try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-                lock_file.close()
-            except OSError:
-                pass
 
 
 if __name__ == "__main__":

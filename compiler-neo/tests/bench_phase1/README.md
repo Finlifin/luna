@@ -95,7 +95,7 @@ python3 -B compiler-neo/tests/bench_phase1/run_phase1_bench.py \
 
 ## Anti-OOM & Measurement Discipline
 
-- Every compilation acquires the shared `/tmp/luna-dev-002/luna-safe.lock` flock (strictly 1 compilation at a time), enforces `MemAvailable >= 6144 MiB` preflight (`--min-ram-mib`), defaults to `-j 1` (anti-OOM cap `<= 2`, matching `development/luna_safe.py` and `AGENTS.md` §6), and runs a 0.25s process-tree `/proc/<pid>/status` `VmRSS` + `MemAvailable` SIGKILL watchdog (`--max-rss-mib 6144`, `--kill-avail-mib 4096`).
+- Every compilation shares three host-wide slots with `development/luna_safe.py` (legacy exclusive holders of `/tmp/luna-dev-002/luna-safe.lock` still run alone), enforces `MemAvailable >= 6144 MiB` preflight (`--min-ram-mib`), defaults to `-j 1` (anti-OOM cap `<= 2`, matching `development/luna_safe.py` and `AGENTS.md` §6), and runs a 0.25s process-tree `/proc/<pid>/status` `VmRSS` + `MemAvailable` SIGKILL watchdog (`--max-rss-mib 6144`, `--kill-avail-mib 4096`).
 - Peak RSS combines per-child `os.wait4` (`ru_maxrss`) and sampled process-tree `VmRSS`, while blocking `os.wait4` keeps wall-clock measurements free of polling sleep quantization error (critical for `< 5 ms` hot-patch timing).
 - `max-opt-perf` interleaves `native` and `llvm` execution order across rounds (`A,B`, `B,A`, …) to neutralize CPU thermal throttling and turbo-boost drift, reporting median, `[min, max]`, IQR, and deterministic 95% bootstrap confidence intervals.
 

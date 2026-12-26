@@ -34,9 +34,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
-import fcntl
 import hashlib
 import json
 import math
@@ -55,11 +53,14 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Iterator
+from typing import Any
 
 HERE = Path(__file__).resolve().parent
 WORKLOADS_DIR = HERE / "workloads"
 REPO_ROOT = HERE.parents[2]
+sys.path.insert(0, str(REPO_ROOT / "development"))
+from luna_slots import luna_slot  # noqa: E402
+
 sys.path.insert(0, str(WORKLOADS_DIR))
 import compile_scale_gen  # noqa: E402
 
@@ -90,7 +91,6 @@ DEFAULT_MAX_JOBS = 2
 DEFAULT_MIN_RAM_MIB = 6144
 DEFAULT_MAX_RSS_MIB = 6144
 DEFAULT_KILL_AVAIL_MIB = 4096
-LUNA_SAFE_LOCK_PATH = Path("/tmp/luna-dev-002/luna-safe.lock")
 WATCHDOG_POLL_S = 0.25
 FLPATCH_MAGIC = b"LFLP"
 
@@ -256,29 +256,6 @@ def read_tree_rss_mib(root_pid: int) -> float:
             total_kb += rss_kb[pid]
             stack.extend(children.get(pid, ()))
     return total_kb / 1024.0
-
-
-@contextmanager
-def acquire_luna_lock(enabled: bool) -> Iterator[None]:
-    """Serialize heavy `luna` compilations via the shared `luna-safe.lock` flock."""
-    if not enabled:
-        yield
-        return
-    LUNA_SAFE_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    lock_file = LUNA_SAFE_LOCK_PATH.open("a+", encoding="utf-8")
-    try:
-        try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("[bench-safe] waiting for shared luna-safe.lock...", file=sys.stderr)
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            lock_file.close()
-        except OSError:
-            pass
 
 
 def run_with_rusage(
@@ -597,7 +574,6 @@ class HarnessConfig:
     min_ram_mib: int
     max_rss_mib: int
     kill_avail_mib: int
-    use_lock: bool
     runs: int
     warmups: int
     taskset: str | None
@@ -679,7 +655,7 @@ def compile_or_dry(
     if cfg.dry_run:
         print(f"[dry-run:{label}] {shlex.join(cmd)}")
         return RunResult(cmd=cmd, returncode=0, stdout="", stderr="", wall_ms=0.0, max_rss_mib=0.0)
-    with acquire_luna_lock(cfg.use_lock):
+    with luna_slot():
         check_ram_preflight(cfg.min_ram_mib, dry_run=False)
         res = run_with_rusage(
             cmd,
@@ -1467,11 +1443,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_KILL_AVAIL_MIB,
         help="Hard host MemAvailable SIGKILL floor in MiB during compilation (default 4096)",
     )
-    p.add_argument(
-        "--no-lock",
-        action="store_true",
-        help="Skip shared /tmp/luna-dev-002/luna-safe.lock flock serialization",
-    )
     p.add_argument("--runs", type=int, default=5, help="Timed rounds per workload in max-opt-perf")
     p.add_argument("--warmups", type=int, default=2, help="Warmup rounds per workload")
     p.add_argument("--taskset", type=str, default=None, help="Optional CPU core affinity list (e.g. '0')")
@@ -1533,7 +1504,6 @@ def main(argv: list[str] | None = None) -> int:
         min_ram_mib=args.min_ram_mib,
         max_rss_mib=args.max_rss_mib,
         kill_avail_mib=args.kill_avail_mib,
-        use_lock=not args.no_lock,
         runs=args.runs,
         warmups=args.warmups,
         taskset=args.taskset,
