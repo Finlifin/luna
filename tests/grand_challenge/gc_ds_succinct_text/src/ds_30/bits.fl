@@ -1,0 +1,51 @@
+use std.prelude.*;
+
+-- A field may start at any bit and straddle two consecutive words.
+-- The writer fills disjoint fields of initially zero storage.
+fn write(words: Slice<BitVec<64>>, offset: usize, width: usize, value: u32) {
+    return while width == 0usize;
+    let index = offset / 64usize;
+    let shift = offset % 64usize;
+    let field = value.as(u64)'bitvec and BitVec<64>.low_mask(width);
+    words[index].* = words[index].* or field.shl(shift.as(u32));
+    if shift + width > 64usize {
+        let right = field.shr((64usize - shift).as(u32));
+        words[index + 1usize].* = words[index + 1usize].* or right;
+    }
+}
+
+fn read_bits(words: Slice<BitVec<64>>, offset: usize, width: usize) -> BitVec<64> {
+    return BitVec<64>.zero() while width == 0usize;
+    let index = offset / 64usize;
+    let shift = offset % 64usize;
+    var bits = words[index].*.shr(shift.as(u32));
+    if shift + width > 64usize {
+        bits = bits or words[index + 1usize].*.shl((64usize - shift).as(u32));
+    }
+    bits and BitVec<64>.low_mask(width)
+}
+
+-- Find a zero delimiter or a one marker in a bounded unary stream.
+-- Skip whole words by popcount, and select the last match by clz.
+fn select_bit(words: Slice<BitVec<64>>, start: usize, size: usize, rank: usize, one: bool) -> ?usize {
+    var remaining = rank;
+    var offset = 0usize;
+    while offset < size {
+        let width = (size - offset).min(64usize);
+        let raw = read_bits(words, start + offset, width);
+        var bits = if one { raw } else { (not raw) and BitVec<64>.low_mask(width) }
+        let count = bits.count_ones().as(usize);
+        if remaining < count {
+            if remaining + 1usize == count {
+                return offset + 63usize - bits.leading_zeros().as(usize);
+            }
+            for k in 0usize..remaining {
+                bits = bits and (bits.to_uint() - 1u64)'bitvec;
+            }
+            return offset + bits.trailing_zeros().as(usize);
+        }
+        remaining -= count;
+        offset += width;
+    }
+    null
+}

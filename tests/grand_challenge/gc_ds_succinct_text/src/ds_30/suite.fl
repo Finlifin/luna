@@ -1,0 +1,301 @@
+use ds_30.{PostingErr, PostingList, PostingView, intersect}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- Four dense clusters separated by large gaps, followed by the largest
+-- possible document ID. The fixtures must exercise the SIMD directory.
+pure comptime fn fixture(step: u32) -> meta.List<u32> {
+    var values: meta.List<u32> = [];
+    for group in 0u32..4u32 {
+        for i in 0u32..12u32 {
+            values.push(group * 1073741824u32 + i * step);
+        }
+    }
+    values.push(4294967295u32);
+    values
+}
+
+pure comptime fn reference() -> u64 {
+    let a = fixture(1u32);
+    let b = fixture(2u32);
+    let c = fixture(3u32);
+    var code = 0u64;
+    for value in a {
+        if b.index_of(value) != null and c.index_of(value) != null {
+            code = code *% 257u64 +% value.as(u64);
+        }
+    }
+    code
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate(x: Slice<u32>, y: Slice<u32>, z: Slice<u32>) -> !DecideAllocErr(alloc) u64 where A :- Allocator, quote alloc: lift *A {
+    let a =
+        PostingList<.A = A, .allocator = alloc>.build(x)! {
+            PostingErr.Descending { index: _ } => abort(),
+        }!;
+    let b =
+        PostingList<.A = A, .allocator = alloc>.build(y)! {
+            PostingErr.Descending { index: _ } => abort(),
+        }!;
+    let c =
+        PostingList<.A = A, .allocator = alloc>.build(z)! {
+            PostingErr.Descending { index: _ } => abort(),
+        }!;
+    assert(a.verify_invariants() and b.verify_invariants() and c.verify_invariants());
+    assert(a.view().blocks_len() >= 4usize and b.view().blocks_len() >= 4usize and c.view().blocks_len() >= 4usize);
+    let lists: Array<PostingView, 3> = [a.view(), b.view(), c.view()];
+    let result = intersect<.A = A, .allocator = alloc>(lists.as_slice())!;
+    var code = 0u64;
+    for i in 0usize..result.len() {
+        code = code *% 257u64 +% result[i].*.as(u64);
+    }
+    code
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        const size: usize = fixture(1u32).len().as(usize);
+        let x = Array<u32, size>.from_comptime_list(fixture(1u32));
+        let y = Array<u32, size>.from_comptime_list(fixture(2u32));
+        let z = Array<u32, size>.from_comptime_list(fixture(3u32));
+        evaluate<A, allocator>(x.as_slice(), y.as_slice(), z.as_slice())
+    }
+}
+
+struct Input {
+    a: Array<u32, 64>,
+    b: Array<u32, 64>,
+    c: Array<u32, 64>,
+    n: usize,
+    m: usize,
+    k: usize,
+    index: usize,
+    target: u32,
+}
+
+fn key(mode: u64) -> #Random u32 {
+    let value = Random()#;
+    return (value % 31u64).as(u32) while mode == 0u64;
+    return (value % 4294967296u64).as(u32) while mode == 1u64;
+    (value % 4u64 * 1073741824u64 + value / 4u64 % 97u64).as(u32)
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let a = Array<u32, 64>.from_repeat(0u32);
+        let b = Array<u32, 64>.from_repeat(0u32);
+        let c = Array<u32, 64>.from_repeat(0u32);
+        let mode = Random()# % 3u64;
+        for i in 0usize..64usize {
+            let value = key(mode);
+            a[i].* = value;
+            b[i].* = if i % 2usize == 0usize { value } else { key(mode) }
+            c[i].* = if i % 3usize == 0usize { value } else { key(mode) }
+        }
+        a.as_slice().sort_unstable();
+        b.as_slice().sort_unstable();
+        c.as_slice().sort_unstable();
+        Self {
+            a: a,
+            b: b,
+            c: c,
+            n: (Random()# % 65u64).as(usize),
+            m: (Random()# % 65u64).as(usize),
+            k: (Random()# % 65u64).as(usize),
+            index: (Random()# % 65u64).as(usize),
+            target: key(mode),
+        }
+    }
+}
+
+struct Reply {
+    next: ?u32,
+    value: ?u32,
+    count: usize,
+    common: Array<u32, 64>,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Indexed {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Indexed {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, cmd: *Input) -> Reply {
+        let x = cmd.a.as_slice();
+        let y = cmd.b.as_slice();
+        let z = cmd.c.as_slice();
+        let a = PostingList.build(x.slice(0usize, cmd.n.*).unwrap()).unwrap();
+        let b = PostingList.build(y.slice(0usize, cmd.m.*).unwrap()).unwrap();
+        let c = PostingList.build(z.slice(0usize, cmd.k.*).unwrap()).unwrap();
+        self.valid.* = a.verify_invariants() and b.verify_invariants() and c.verify_invariants();
+        let views: Array<PostingView, 3> = [a.view(), b.view(), c.view()];
+        let matches_all = intersect(views.as_slice());
+        let common = Array<u32, 64>.from_repeat(0u32);
+        for i in 0usize..matches_all.len() {
+            common[i].* = matches_all[i].*;
+        }
+        Reply { next: a.next_geq(cmd.target.*), value: a.view().get(cmd.index.*), count: matches_all.len(), common: common }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {}
+
+impl NaiveOracle<Input, Reply> for Direct {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, cmd: *Input) -> Reply {
+        var next: ?u32 = null;
+        var value: ?u32 = null;
+        var count = 0usize;
+        let common = Array<u32, 64>.from_repeat(0u32);
+        for i in 0usize..cmd.n.* {
+            let x = cmd.a[i].*;
+            if next == null and x >= cmd.target.* {
+                next = x;
+            }
+            if i == cmd.index.* {
+                value = x;
+            }
+            continue while i > 0usize and cmd.a[i - 1usize].* == x;
+            var in_b = false;
+            var in_c = false;
+            for j in 0usize..cmd.m.* {
+                if cmd.b[j].* == x {
+                    in_b = true;
+                }
+            }
+            for j in 0usize..cmd.k.* {
+                if cmd.c[j].* == x {
+                    in_c = true;
+                }
+            }
+            if in_b and in_c {
+                common[count].* = x;
+                count += 1usize;
+            }
+        }
+        Reply { next: next, value: value, count: count, common: common }
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(16384usize);
+    let requests = check_allocators(Fixture, storage.as_slice()).unwrap();
+    assert(requests > 0usize);
+    let failure = check_oracle(Indexed, Direct, Input, Reply, .seed = 30u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test three_way_intersection {
+    let value = run();
+    assert(value == EXPECTED);
+}
+
+-- Independently try every low width, including the all-low encoding.
+fn cheapest(first: u32, last: u32, count: usize) -> usize {
+    let header = 16usize * Type.size_of(usize) + 64usize;
+    let span = (last - first).as(usize);
+    var best = 33usize * count;
+    var divisor = 1usize;
+    for low in 0usize..32usize {
+        best = best.min((low + 1usize) * count + span / divisor);
+        divisor *= 2usize;
+    }
+    header + best
+}
+
+test exact_optimum_among_all_cut_sets {
+    let data: Array<u32, 10> = [0, 1, 2, 3, 4, 5, 3000000001, 3000000004, 3000000005, 3000000013];
+    let index = PostingList.build(data.as_slice()).unwrap();
+    let unsplit = cheapest(data[0usize].*, data[9usize].*, 10usize);
+    var best = unsplit;
+    for mask in 0usize..512usize {
+        var cost = 0usize;
+        var start = 0usize;
+        for i in 0usize..10usize {
+            if i == 9usize or mask'bitvec[i] == 1 {
+                cost += cheapest(data[start].*, data[i].*, i + 1usize - start);
+                start = i + 1usize;
+            }
+        }
+        best = best.min(cost);
+    }
+    assert(best < unsplit and best.as(u128) == index.encoded_bits());
+    let first = index.block(0usize).unwrap();
+    let second = index.block(1usize).unwrap();
+    assert(first.len() == 6usize and first.get(5usize).contains(5u32));
+    assert(first.next_geq(6u32) matches null);
+    assert(second.len() == 4usize and second.next_geq(7u32).contains(3000000001u32));
+    assert(index.block(2usize) matches null);
+}
+
+test unaligned_values_and_high_stream {
+    let input = Array<u32, 89>.from_fn(|i| i.as(u32) * 47185921u32);
+    let index = PostingList.build(input.as_slice()).unwrap();
+    assert(index.verify_invariants() and index.view().blocks_len() == 1usize);
+    let block = index.block(0usize).unwrap();
+    for i in 0usize..89usize {
+        let x = input[i].*;
+        assert(block.get(i).contains(x));
+        assert(index.next_geq(x).contains(x));
+        if x != 0u32 {
+            assert(index.next_geq(x - 1u32).contains(x));
+        }
+    }
+    assert(index.next_geq(u32.MAX) matches null);
+}
+
+test large_directory_skips_blocks {
+    let data = Vec<u32>.with_capacity(336usize);
+    for group in 0u32..24u32 {
+        for i in 0u32..14u32 {
+            data.push(group * 100000000u32 + i);
+        }
+    }
+    let index = PostingList.build(data.as_slice()).unwrap();
+    assert(index.verify_invariants() and index.view().blocks_len() == 24usize);
+    for i in 1u32..24u32 {
+        let x = i * 100000000u32;
+        assert(index.next_geq(x - 1u32).contains(x));
+    }
+    assert(index.next_geq(u32.MAX) matches null);
+}
+
+test monotonicity_empty_and_duplicates {
+    let descending: Array<u32, 3> = [1, 4, 3];
+    let failed = PostingList.build(descending.as_slice());
+    assert(failed matches error PostingErr.Descending { index: 2usize });
+    let empty = PostingList.build(Slice<u32>.empty()).unwrap();
+    assert(empty.verify_invariants() and empty.encoded_bits() == 0u128);
+    assert(empty.next_geq(0u32) matches null);
+    assert(intersect(Slice<PostingView>.empty()).is_empty());
+    let data = Array<u32, 131>.from_repeat(u32.MAX);
+    let index = PostingList.build(data.as_slice()).unwrap();
+    assert(index.verify_invariants() and index.view().get(130usize).contains(u32.MAX));
+    let views: Array<PostingView, 2> = [index.view(), index.view()];
+    let common = intersect(views.as_slice());
+    assert(common.len() == 1usize and common[0usize].* == u32.MAX);
+}
