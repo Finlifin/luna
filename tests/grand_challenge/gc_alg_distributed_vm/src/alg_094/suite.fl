@@ -1,0 +1,214 @@
+use alg_094.{Change, Cursor, Document, Element, Slot, Stamp}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    let visible: meta.List<u64> = [1, 6, 3, 4, 5];
+    var x = 0u64;
+    for b in visible {
+        x = x * 10u64 + b;
+    }
+    x * 1000u64 + 30u64
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn stamp(i: usize) -> Stamp {
+    let ticks: Array<u64, 11> = [1, 2, 3, 2, 3, 4, 5, 6, 7, 8, 9];
+    let sites: Array<u32, 11> = [1, 1, 1, 2, 2, 1, 2, 1, 2, 3, 1];
+    Stamp { time: ticks[i].*, site: sites[i].* }
+}
+
+fn edit(i: usize, deleted: usize, parent: usize) -> Change {
+    i match {
+        0usize => Change.insert { parent: null, left: false, byte: 1u8 },
+        1usize => Change.insert { parent: stamp(0usize), left: false, byte: 2u8 },
+        2usize => Change.insert { parent: stamp(1usize), left: false, byte: 3u8 },
+        3usize => Change.insert { parent: stamp(0usize), left: false, byte: 4u8 },
+        4usize => Change.insert { parent: stamp(3usize), left: false, byte: 5u8 },
+        5usize => Change.insert { parent: stamp(1usize), left: true, byte: 6u8 },
+        6usize => Change.erase { target: stamp(deleted) },
+        7usize => Change.move_node { child: 1usize, parent: parent },
+        8usize => Change.move_node { child: 2usize, parent: 3usize },
+        9usize => Change.move_node { child: 3usize, parent: 1usize },
+        _ => Change.move_node { child: 1usize, parent: 0usize },
+    }
+}
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let d = Document<.A = A, .allocator = alloc>.try_new(4usize)!;
+    assert(Type.size_of(Element<Document<.A = A, .allocator = alloc>, d.ref>) == 4usize);
+    let order: Array<usize, 11> = [0, 6, 2, 5, 4, 9, 8, 7, 10, 1, 3];
+    for j in 0usize..11usize {
+        let i = order[j].*;
+        let accepted = d.try_deliver(stamp(i), edit(i, 1usize, 2usize))! {
+            _ as err => {
+                assert(d.len() == j and d.verify_invariants());
+                if j > 0usize {
+                    assert(d.byte_at(0usize).unwrap() == 1u8);
+                }
+                return error err;
+            },
+        }
+        assert(accepted and d.verify_invariants());
+        assert(not d.try_deliver(stamp(i), edit(i, 1usize, 2usize))!);
+        if j == 6usize {
+            assert(d.parent(3usize).unwrap() == 1usize);
+        }
+        if j == 7usize {
+            assert(d.parent(3usize).unwrap() == 0usize);
+        }
+    }
+    let first = d.element<d.ref>(0usize).unwrap();
+    assert(d.identity<d.ref>(first) == stamp(0usize));
+    var word = 0u64;
+    for i in 0usize..5usize {
+        word = word * 10u64 + d.byte_at(i).unwrap().as(u64);
+    }
+    assert(d.byte_at(5usize) matches null);
+    for i in 1usize..4usize {
+        word = word * 10u64 + d.parent(i).unwrap().as(u64);
+    }
+    word
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    order: Array<usize, 11>,
+    deleted: usize,
+    parent: usize,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let order = Array<usize, 11>.from_fn(|i| i);
+        for j in 1usize..11usize {
+            let k = (Random()# % (j + 1usize).as(u64)).as(usize);
+            let tmp = order[k].*;
+            order[k].* = order[j].*;
+            order[j].* = tmp;
+        }
+        Self { order: order, deleted: (Random()# % 6u64).as(usize), parent: (Random()# % 2u64).as(usize) * 2usize }
+    }
+}
+
+struct Replicas {}
+
+impl NaiveOracle<Step, u64> for Replicas {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, s: *Step) -> u64 {
+        let a = Document.new(4usize);
+        let b = Document.new(4usize);
+        for j in 0usize..11usize {
+            let i = s.order[j].*;
+            let k = s.order[10usize - j].*;
+            assert(a.deliver(stamp(i), edit(i, s.deleted.*, s.parent.*)));
+            assert(not a.deliver(stamp(i), edit(i, s.deleted.*, s.parent.*)));
+            assert(b.deliver(stamp(k), edit(k, s.deleted.*, s.parent.*)));
+            assert(a.verify_invariants() and b.verify_invariants());
+        }
+        var word = 0u64;
+        for j in 0usize..5usize {
+            let x = a.byte_at(j).unwrap();
+            assert(x == b.byte_at(j).unwrap());
+            assert(a.identity(a.element<a.ref>(j).unwrap()) == b.identity(b.element<b.ref>(j).unwrap()));
+            word = word * 10u64 + x.as(u64);
+        }
+        assert(a.byte_at(5usize) matches null);
+        assert(b.byte_at(5usize) matches null);
+        for j in 1usize..4usize {
+            let p = a.parent(j).unwrap();
+            assert(p == b.parent(j).unwrap());
+            word = word * 10u64 + p.as(u64);
+        }
+        word
+    }
+
+    fn verify_invariants(*self) -> bool {
+        stamp(1usize).before(stamp(3usize)) and stamp(3usize).before(stamp(2usize))
+    }
+}
+
+struct Direct {}
+
+impl NaiveOracle<Step, u64> for Direct {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, s: *Step) -> u64 {
+        -- Insertion 6 is immediately left of 2. The two concurrent
+        -- right subtrees occupy disjoint runs even after anchor erasure.
+        let text: Array<usize, 6> = [1, 6, 2, 3, 4, 5];
+        var word = 0u64;
+        for j in 0usize..6usize {
+            if text[j].* != s.deleted.* + 1usize {
+                word = word * 10u64 + text[j].*.as(u64);
+            }
+        }
+
+        -- At the third move, 3 -> 1 closes a cycle iff 1 points to 2.
+        -- The fourth move detaches 1 but cannot revive a rejected move.
+        let last = if s.parent.* == 2usize { 0u64 } else { 1u64 }
+        word * 1000u64 + 30u64 + last
+    }
+
+    fn verify_invariants(*self) -> bool = stamp(7usize).before(stamp(10usize));
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot) and Type.size_of(Cursor) == 4usize);
+    let storage = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Replicas, Direct, Step, u64, .seed = 94u64, .label = "ALG-094").unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test arbitrary_delivery_order_and_cycle_rollback {
+    assert(run() == 16345030u64);
+}
+
+test local_edits_use_left_descendants_and_keep_anchor_identity {
+    let d = Document.new(2usize);
+    assert(d.deliver(stamp(0usize), d.insertion(0usize, 8u8).unwrap()));
+    let anchor = d.element<d.ref>(0usize).unwrap();
+    assert(d.deliver(stamp(1usize), d.insertion(1usize, 9u8).unwrap()));
+    assert(d.deliver(stamp(2usize), d.insertion(1usize, 7u8).unwrap()));
+    assert(d.deliver(stamp(5usize), d.insertion(1usize, 6u8).unwrap()));
+    assert(d.deliver(stamp(6usize), d.insertion(0usize, 5u8).unwrap()));
+    assert(d.identity(anchor) == stamp(0usize));
+    assert(d.deliver(stamp(7usize), Change.erase { target: d.identity(anchor) }));
+    let expected: Array<u8, 4> = [5, 6, 7, 9];
+    for i in 0usize..4usize {
+        assert(d.byte_at(i).unwrap() == expected[i].*);
+    }
+    assert(d.byte_at(4usize) matches null);
+    assert(d.insertion(5usize, 8u8) matches null);
+    assert(d.verify_invariants());
+}
+
+test move_replay_can_enable_an_earlier_rejection {
+    let d = Document.new(4usize);
+    assert(d.deliver(stamp(7usize), edit(7usize, 1usize, 2usize)));
+    assert(d.deliver(stamp(9usize), Change.move_node { child: 2usize, parent: 1usize }));
+    assert(d.parent(2usize).unwrap() == 0usize);
+    assert(d.deliver(stamp(8usize), Change.move_node { child: 1usize, parent: 3usize }));
+    assert(d.parent(2usize).unwrap() == 1usize and d.parent(1usize).unwrap() == 3usize);
+    assert(d.verify_invariants());
+}
