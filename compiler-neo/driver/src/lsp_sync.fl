@@ -211,7 +211,9 @@ where
         -- Resolution failures can leave gaps in the source graph.
         root.known.* = checked.exit_code == 0i32 and not root.inputs.is_empty() and not engine.options.no_cache.*;
         if path == direct {
-            let items = diagnostics(checked.ref, primary, usize.MAX);
+            let items = diagnostics(
+                checked.ref, primary, usize.MAX, .ignore_resolve_errors = session.ignore_resolve_errors.*,
+            );
             if lsp.find(session, primary) is index? do {
                 session.documents[index].last.* = luna_base.Digest128.hash_str(items.as_str());
             }

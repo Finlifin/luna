@@ -522,6 +522,21 @@ async function testLiveLunaRoundtripIfAvailable() {
       `expected E4005 suppressed after ignoreNameResolutionErrors=true: ${JSON.stringify(diagIgnored.diagnostics)}`
     );
 
+    const filtered = await client.sendRequest("textDocument/diagnostic", {
+      textDocument: { uri: fileUri },
+    });
+    assert.deepStrictEqual(filtered.items, [], "pull and push must use the same filter");
+
+    const restoredPromise = waitForDiag(fileUri);
+    client.sendNotification("workspace/didChangeConfiguration", {
+      settings: { flurry: { diagnostics: { ignoreNameResolutionErrors: false } } },
+    });
+    const restored = await restoredPromise;
+    assert.ok(
+      restored.diagnostics.some((d) => d.code === "E4005"),
+      "disabling the display filter must restore errors without changing the buffer"
+    );
+
     console.log(
       `[smoke_test] verified live LspClient <-> luna lsp (${lunaBin}) round-trip (20x didChange + format in ${burstMs}ms)`
     );

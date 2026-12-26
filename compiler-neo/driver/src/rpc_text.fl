@@ -265,6 +265,7 @@ fn diagnostics(
     only_file: ?str,
     limit: usize,
     .indices: ?Slice<usize> = null,
+    .ignore_resolve_errors: bool = false,
 ) -> String {
     var out = String.from_str("[");
     var count = 0usize;
@@ -275,6 +276,8 @@ fn diagnostics(
         break while count == limit;
         let i = if indices is batch? do { batch[k].* } else { k }
         let d = reply.diagnostics[i];
+        continue while ignore_resolve_errors and d.code.prefix.* == .error_code
+            and (d.code.number.* matches 4000u16..=4999u16);
         let span = d.primary.*;
         let name = map.name(span.file).unwrap_or("");
         continue while only_file.is_some() and only_file != name;
@@ -485,4 +488,24 @@ test rpc_edits_reseek_after_backtracking_or_crlf_join {
         let updated = edits(changes.ref, 0usize, String.from_str("a😃\r\nb"));
         std.panic.assert(updated matches error RpcErr.InvalidParams);
     }
+}
+
+test lsp_resolution_filter_only_hides_e4xxx_and_preserves_the_snapshot {
+    var map = SourceMap.new();
+    let id = map.add("/a.fl", "x");
+    let span = luna_base.DiagSpan.new(id, 0u32, 1u32);
+    var diags = Vec<luna_base.CompilerDiag>.new();
+    let numbers = [3999u16, 4000u16, 4999u16, 5000u16];
+    for i in 0usize..numbers.len() {
+        let code = luna_base.DiagCode { prefix: .error_code, number: numbers[i].* }
+        diags.push(luna_base.CompilerDiag.new(code, .error_sev, span, "diagnostic"));
+    }
+    let warning = luna_base.DiagCode { prefix: .warning_code, number: 4005u16 }
+    diags.push(luna_base.CompilerDiag.new(warning, .warning, span, "warning"));
+    let result = DriverResponse { exit_code: 1i32, sources: map, diagnostics: diags, payload: String.new() }
+    let filtered = diagnostics(result.ref, "/a.fl", usize.MAX, .ignore_resolve_errors = true);
+    std.panic.assert(filtered.contains("E3999") and filtered.contains("E5000") and filtered.contains("W4005"));
+    std.panic.assert(not filtered.contains("E4000") and not filtered.contains("E4999"));
+    let all = diagnostics(result.ref, "/a.fl", usize.MAX);
+    std.panic.assert(all.contains("E4000") and all.contains("E4999"));
 }

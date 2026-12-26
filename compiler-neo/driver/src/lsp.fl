@@ -32,6 +32,48 @@ struct Document {
     last: ?luna_base.Digest128 = null,
 }
 
+-- Keep display policy outside the compiler and resident snapshots.
+-- Match the Stage-0 setting precedence, including older extension keys.
+fn resolution_setting(json: *Json, root: usize) -> ?bool {
+    let key = "ignoreNameResolutionErrors";
+    if json.field(root, "luna") is luna? do {
+        if json.field(luna, "diagnostics") is diagnostics? do {
+            if json.boolean(diagnostics, key) is value? do {
+                return value;
+            }
+        }
+        if json.boolean(luna, key) is value? do {
+            return value;
+        }
+    }
+    let groups = ["diagnostics", "lsp", "anar"];
+    for i in 0usize..groups.len() {
+        if json.field(root, groups[i].*) is group? do {
+            if json.boolean(group, key) is value? do {
+                return value;
+            }
+        }
+    }
+    json.boolean(root, key)
+}
+
+fn configure(session: *Session, json: *Json, params: ?usize, initial: bool) {
+    let p? = params else { return; }
+    let options? = json.field(p, if initial { "initializationOptions" } else { "settings" }) else {
+        return;
+    }
+    if json.field(options, "flurry") is flurry? do {
+        if resolution_setting(json, flurry) is ignore? do {
+            session.ignore_resolve_errors.* = ignore;
+        }
+    }
+    if initial {
+        if json.boolean(options, "ignoreNameResolutionErrors") is ignore? do {
+            session.ignore_resolve_errors.* = ignore;
+        }
+    }
+}
+
 fn initialize() -> String {
     String
         .from_str(
@@ -100,7 +142,11 @@ fn neighbors(session: *Session, checked: *requests.DriverResponse, changed: str,
     for i in 0usize..session.documents.len() {
         let doc = session.documents[i];
         continue while not open.contains_key_ref(doc.file);
-        let items = diagnostics(checked, doc.file.as_str(), usize.MAX, .indices = groups[i].as_slice());
+        let items = diagnostics(
+            checked, doc.file.as_str(), usize.MAX,
+            .indices = groups[i].as_slice(),
+            .ignore_resolve_errors = session.ignore_resolve_errors.*,
+        );
         let digest = luna_base.Digest128.hash_str(items.as_str());
         continue while doc.last.* == digest;
         doc.last.* = digest;
@@ -537,7 +583,9 @@ fn handle_pull_diagnostic(
         sysroot: session.sysroot.as_str(),
     }
     let items = engine.execute_semantic(.check_cmd, req) match {
-        checked! => diagnostics(checked.ref, file, usize.MAX),
+        checked! => diagnostics(
+            checked.ref, file, usize.MAX, .ignore_resolve_errors = session.ignore_resolve_errors.*,
+        ),
         error _ => String.from_str(lsp_sync.FAILED),
     }
     var out = String.from_str("{\"kind\":\"full\",\"items\":");
@@ -1023,6 +1071,9 @@ where
         return String.new();
     }
     if method matches "workspace/didChangeConfiguration" or "workspace/didChangeWorkspaceFolders" {
+        if method == "workspace/didChangeConfiguration" {
+            configure(session, json, params, false);
+        }
         engine.state.invalidate_inputs();
         session.workspace.invalidate();
         if not session.workspace.deferred.* {

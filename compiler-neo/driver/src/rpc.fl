@@ -38,6 +38,7 @@ struct Session {
     sysroot: String,
     cache_dir: String,
     initialized: bool = false,
+    ignore_resolve_errors: bool = false,
     label_offsets: bool = false,
     shutdown: bool = false,
     finished: bool = false,
@@ -87,6 +88,7 @@ impl Session {
             return if editor {
                 self.workspace.watches.enabled.* = lsp_watch.supported(packet, params);
                 self.label_offsets.* = lsp.label_offsets(packet, params);
+                lsp.configure(self, packet, params, true);
                 lsp.initialize()
             } else {
                 mcp.initialize(packet, params, self.protocol.as_str())
@@ -183,10 +185,17 @@ impl Session {
     }
 }
 
-pub fn serve_stdio(engine: *DriverEngine, protocol: str, .cache_dir: str = "", .sysroot: str = "") -> i32 {
+pub fn serve_stdio(
+    engine: *DriverEngine,
+    protocol: str,
+    .cache_dir: str = "",
+    .sysroot: str = "",
+    .ignore_resolve_errors: bool = false,
+) -> i32 {
     var session = Session {
         protocol: String.from_str(protocol),
         sysroot: String.from_str(sysroot),
+        ignore_resolve_errors: ignore_resolve_errors,
         cache_dir: String.from_str(cache_dir),
     }
 

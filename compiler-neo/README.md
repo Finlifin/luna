@@ -167,6 +167,11 @@ LSP 导航可在其他声明报错后继续使用已恢复的绑定，检查、�
 遇到符号链接等无法验证的清单路径时会重新发现工程。要让外部工具写盘后主动收到诊断，
 客户端应转发 `workspace/didChangeWatchedFiles`，覆盖新增、删除和修改的源文件与清单。
 
+默认显示全部诊断。显式传入 `luna lsp --ignore-resolve-errors` 或启用
+`flurry.diagnostics.ignoreNameResolutionErrors` 可以隐藏 E4000 至 E4999。
+该选项只影响 LSP 推送和拉取的诊断。通过 `workspace/didChangeConfiguration`
+关闭选项后，未经编辑的文档也会重新显示这些错误。编译器的检查结果不变。
+
 以下两个进程测试从仓库根目录运行，参数为待测编译器的路径。
 
 ```sh

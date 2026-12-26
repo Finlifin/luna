@@ -10,6 +10,7 @@ fn commands(tree: *Tree) -> !AllocErr void {
     cli.session(tree, serve)!;
     let rpc = tree.command("rpc", "Serve JSON-RPC over stdio", .run_serve(.rpc_json), .parent = serve)!;
     let lsp = tree.command("lsp", "Start the language server", .run_serve(.lsp_stdio))!;
+    tree.flag(lsp, "ignore-resolve-errors", "Hide E4000 through E4999 in editor diagnostics")!;
     let mcp = tree.command("mcp", "Start the MCP server", .run_serve(.mcp_stdio))!;
     let nodes = [rpc, lsp, mcp];
     for i in 0usize..3usize {
@@ -26,5 +27,11 @@ fn dispatch(protocol: ServeProtocol, args: *Arguments, engine: *DriverEngine) ->
         .mcp_stdio => "mcp",
         .rpc_json => "rpc",
     }
-    serve_stdio(engine, mode, .cache_dir = args.text("cache-dir"), .sysroot = args.text("sysroot"))
+    serve_stdio(
+        engine,
+        mode,
+        .cache_dir = args.text("cache-dir"),
+        .sysroot = args.text("sysroot"),
+        .ignore_resolve_errors = mode == "lsp" and args.has("ignore-resolve-errors"),
+    )
 }
