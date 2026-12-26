@@ -1,0 +1,382 @@
+use alg_019.{Plan, Rule}
+use std.prelude.*;
+
+const NIL: usize = usize.MAX;
+
+-- Live positions stay in original input order. Their outgoing edges
+-- also participate in doubly linked occurrence lists, one per pair.
+struct Position {
+    symbol: usize,
+    prev: usize,
+    next: usize,
+    pair: usize,
+    earlier: usize,
+    later: usize,
+}
+
+struct Pair {
+    first: usize,
+    last: usize,
+    count: usize,
+    prev: usize,
+    next: usize,
+}
+
+-- In round s, all new edges have the form (x,s) or (s,x). The stamp
+-- recycles two lookup slots per symbol without clearing them each round.
+struct Entry {
+    stamp: usize,
+    before: usize,
+    after: usize,
+}
+
+impl Entry {
+    fn empty(stamp: usize) -> Self = Self { stamp: stamp, before: NIL, after: NIL }
+}
+
+struct Builder
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<Position, .A = A, .allocator = allocator>,
+    pairs: Vec<Pair, .A = A, .allocator = allocator>,
+    buckets: Vec<usize, .A = A, .allocator = allocator>,
+    peak: usize,
+    dense: Array<usize, 256>,
+    sigma: usize,
+    lookup: Vec<Entry, .A = A, .allocator = allocator>,
+}
+
+impl Builder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn init(input: Slice<u8>) -> !AllocErr Self {
+        let n = input.len();
+        let state = Self {
+            nodes: Vec<Position, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            pairs: Vec<Pair, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            buckets: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            peak: 0usize,
+            dense: Array<usize, 256>.from_repeat(NIL),
+            sigma: 0usize,
+            lookup: Vec<Entry, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+        }
+        state.populate(input)!;
+        state
+    }
+
+    fn populate(*self, input: Slice<u8>) -> !AllocErr void {
+        let n = input.len();
+        for i in 0usize..n {
+            let symbol = input[i].*.as(usize);
+            if self.dense[symbol].* == NIL {
+                self.dense[symbol].* = self.lookup.len();
+                self.lookup.try_push(Entry.empty(NIL))!;
+            }
+            let prev = if i == 0usize { NIL } else { i - 1usize }
+            let next = if i + 1usize == n { NIL } else { i + 1usize }
+            self.nodes.try_push(Position { symbol: symbol, prev: prev, next: next, pair: NIL, earlier: NIL, later: NIL })!;
+            self.buckets.try_push(NIL)!;
+        }
+        self.sigma.* = self.lookup.len();
+
+        -- Group the initial pairs by first byte. While forming groups,
+        -- borrow the unused occurrence link to keep positions sorted.
+        let heads = Array<usize, 256>.from_repeat(NIL);
+        var end = n - 1usize;
+        while end > 0usize {
+            end -= 1usize;
+            let key = self.nodes[end].symbol.*;
+            self.nodes[end].later.* = heads[key].*;
+            heads[key].* = end;
+        }
+        for x in 0usize..256usize {
+            var at = heads[x].*;
+            while at != NIL {
+                let next = self.nodes[at].later.*;
+                self.add(at, x, false)!;
+                at = next;
+            }
+        }
+    }
+
+    -- Move an edge class between frequency buckets in constant time.
+    -- Two overlapping occurrences alone cannot pay for a new rule.
+    fn detach(*self, id: usize) {
+        let pair = self.pairs[id];
+        let count = pair.count.*;
+        return while count < 2usize;
+        let prev = pair.prev.*;
+        let next = pair.next.*;
+        if prev == NIL {
+            return while self.buckets[count].* != id;
+            self.buckets[count].* = next;
+        } else {
+            self.pairs[prev].next.* = next;
+        }
+        if next != NIL {
+            self.pairs[next].prev.* = prev;
+        }
+        pair.prev.* = NIL;
+        pair.next.* = NIL;
+    }
+
+    fn attach(*self, id: usize) {
+        let pair = self.pairs[id];
+        let count = pair.count.*;
+        return while count < 2usize;
+        return while count == 2usize and self.nodes[pair.first.*].next.* == pair.last.*;
+        let old = self.buckets[count].*;
+        pair.next.* = old;
+        if old != NIL {
+            self.pairs[old].prev.* = id;
+        }
+        self.buckets[count].* = id;
+        if self.peak.* < count {
+            self.peak.* = count;
+        }
+    }
+
+    -- Each insertion raises the peak by at most three (the case of
+    -- a pair becoming eligible after a self-overlap). Empty scans are
+    -- therefore linear over the whole lifetime of the builder.
+    fn best(*self) -> ?usize {
+        while self.peak.* >= 2usize {
+            let id = self.buckets[self.peak.*].*;
+            return id while id != NIL;
+            self.peak.* -= 1usize;
+        }
+        null
+    }
+
+    fn resolve(*self, stamp: usize, x: usize, before: bool) -> !AllocErr usize {
+        let index = if x < 256usize { self.dense[x].* } else { self.sigma.* + (x - 256usize) }
+        let entry = self.lookup[index];
+        if entry.stamp.* != stamp {
+            entry.* = Entry.empty(stamp);
+        }
+        let slot = if before { entry.before } else { entry.after }
+        if slot.* == NIL {
+            let id = self.pairs.len();
+            self.pairs.try_push(Pair { first: NIL, last: NIL, count: 0usize, prev: NIL, next: NIL })!;
+            slot.* = id;
+        }
+        slot.*
+    }
+
+    fn add(*self, pos: usize, stamp: usize, before: bool) -> !AllocErr void {
+        let node = self.nodes[pos];
+        let x = if before { node.symbol.* } else { self.nodes[node.next.*].symbol.* }
+        let id = self.resolve(stamp, x, before)!;
+        self.detach(id);
+        let pair = self.pairs[id];
+        node.pair.* = id;
+        node.earlier.* = pair.last.*;
+        node.later.* = NIL;
+        if pair.last.* == NIL {
+            pair.first.* = pos;
+        } else {
+            assert(pair.last.* < pos);
+            self.nodes[pair.last.*].later.* = pos;
+        }
+        pair.last.* = pos;
+        pair.count.* += 1usize;
+        self.attach(id);
+    }
+
+    fn remove(*self, pos: usize) {
+        let node = self.nodes[pos];
+        let id = node.pair.*;
+        self.detach(id);
+        let pair = self.pairs[id];
+        let prev = node.earlier.*;
+        let next = node.later.*;
+        if prev == NIL {
+            pair.first.* = next;
+        } else {
+            self.nodes[prev].later.* = next;
+        }
+        if next == NIL {
+            pair.last.* = prev;
+        } else {
+            self.nodes[next].earlier.* = prev;
+        }
+        node.pair.* = NIL;
+        pair.count.* -= 1usize;
+        self.attach(id);
+    }
+
+    -- Keep the first position as the replacement. Removing all three
+    -- old edges also unlinks any occurrence overlapping the chosen one.
+    fn replace(*self, pos: usize, symbol: usize) -> !AllocErr void {
+        let left = self.nodes[pos].prev.*;
+        let second = self.nodes[pos].next.*;
+        let right = self.nodes[second].next.*;
+        if left != NIL {
+            self.remove(left);
+        }
+        self.remove(pos);
+        if right != NIL {
+            self.remove(second);
+        }
+        self.nodes[pos].symbol.* = symbol;
+        self.nodes[pos].next.* = right;
+        if right != NIL {
+            self.nodes[right].prev.* = pos;
+        }
+        if left != NIL {
+            self.add(left, symbol, true)!;
+        }
+        if right != NIL {
+            self.add(pos, symbol, false)!;
+        }
+    }
+
+    fn finish(*self) -> !AllocErr Plan<.A = A, .allocator = alloc> {
+        let rules = Vec<Rule, .A = A, .allocator = alloc>.new();
+        var remaining = self.nodes.len();
+        while true {
+            let id? = self.best() else { break; }
+            let first = self.nodes[self.pairs[id].first.*];
+            let rule = Rule { left: first.symbol.*, right: self.nodes[first.next.*].symbol.* }
+            let symbol = 256usize + rules.len();
+            rules.try_push(rule)!;
+            self.lookup.try_push(Entry.empty(NIL))!;
+            let initial = remaining;
+            while self.pairs[id].first.* != NIL {
+                let pos = self.pairs[id].first.*;
+                self.replace(pos, symbol)!;
+                remaining -= 1usize;
+            }
+            assert(initial - remaining >= 2usize);
+        }
+        let body = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(remaining)!;
+        var at = 0usize;
+        while at != NIL {
+            body.try_push(self.nodes[at].symbol.*)!;
+            at = self.nodes[at].next.*;
+        }
+        assert(body.len() == remaining);
+        Plan<.A = A, .allocator = alloc> { rules: rules, body: body }
+    }
+}
+
+-- Ties use the most recently linked eligible class. Every replacement
+-- removes one position and creates at most two new classes. All lists,
+-- direct-address tables and bucket heads thus occupy O(n) words.
+pub fn compress(input: Slice<u8>) -> !AllocErr Plan<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    if input.len() < 2usize {
+        let body = Vec<usize, .A = A, .allocator = alloc>.new();
+        if input.len() == 1usize {
+            body.try_push(input[0usize].*.as(usize))!;
+        }
+        return Plan<.A = A, .allocator = alloc> { rules: Vec<Rule, .A = A, .allocator = alloc>.new(), body: body }
+    }
+    let state = Builder<.A = A, .allocator = alloc>.init(input)!;
+    state.finish()
+}
+
+test singleton_and_overlap {
+    let empty = compress<DefaultAllocator, DefaultAllocator.default>(Slice<u8>.empty()).unwrap();
+    assert(empty.rules.len() == 0usize and empty.body.len() == 0usize);
+    let bytes: Array<u8, 5> = [255, 255, 255, 255, 255];
+    let data = bytes.as_slice();
+    let single = compress<DefaultAllocator, DefaultAllocator.default>(data.slice(0usize, 1usize).unwrap()).unwrap();
+    assert(single.rules.len() == 0usize and single.body[0usize].* == 255usize);
+    let triple = compress<DefaultAllocator, DefaultAllocator.default>(data.slice(0usize, 3usize).unwrap()).unwrap();
+    assert(triple.rules.len() == 0usize and triple.body.len() == 3usize);
+    let five = compress<DefaultAllocator, DefaultAllocator.default>(data).unwrap();
+    assert(five.rules.len() == 1usize and five.body.len() == 3usize);
+    assert(five.rules[0usize].left.* == 255usize and five.rules[0usize].right.* == 255usize);
+    assert(five.body[0usize].* == 256usize and five.body[1usize].* == 256usize and five.body[2usize].* == 255usize);
+}
+
+test cascaded_nonterminals {
+    let data = Vec<u8>.with_capacity(4096usize);
+    for i in 0usize..4096usize {
+        data.push(0u8);
+    }
+    let plan = compress<DefaultAllocator, DefaultAllocator.default>(data.as_slice()).unwrap();
+    assert(plan.rules.len() == 11usize and plan.body.len() == 2usize);
+    var child = 0usize;
+    for i in 0usize..11usize {
+        assert(plan.rules[i].left.* == child and plan.rules[i].right.* == child);
+        child = 256usize + i;
+    }
+    assert(plan.body[0usize].* == child and plan.body[1usize].* == child);
+}
+
+test unique_byte_pairs {
+    let data = Array<u8, 256>.from_fn(|i| i.as(u8));
+    let plan = compress<DefaultAllocator, DefaultAllocator.default>(data.as_slice()).unwrap();
+    assert(plan.rules.len() == 0usize and plan.body.len() == data.len());
+    for i in 0usize..256usize {
+        assert(plan.body[i].* == i);
+    }
+}
+
+-- Independent small-input model. Count every overlapping occurrence,
+-- but require a disjoint first and last occurrence to select a rule.
+fn frequency(values: Slice<usize>, left: usize, right: usize) -> usize {
+    var first = values.len();
+    var last = 0usize;
+    var count = 0usize;
+    for i in 1usize..values.len() {
+        if values[i - 1usize].* == left and values[i].* == right {
+            first = first.min(i);
+            last = i;
+            count += 1usize;
+        }
+    }
+    if last > first + 1usize { count } else { 0usize }
+}
+
+test exhaustive_binary_rules {
+    let bytes = Array<u8, 11>.from_repeat(0u8);
+    let symbols = Array<usize, 11>.from_repeat(0usize);
+    let input = bytes.as_slice();
+    let current = symbols.as_slice();
+    var limit = 1usize;
+    for n in 0usize..=11usize {
+        for mask in 0usize..limit {
+            for i in 0usize..n {
+                bytes[i].* = mask'bitvec[i].as(u8);
+                symbols[i].* = bytes[i].*.as(usize);
+            }
+            let plan = compress<DefaultAllocator, DefaultAllocator.default>(input.slice(0usize, n).unwrap()).unwrap();
+            var len = n;
+            for s in 0usize..=plan.rules.len() {
+                let live = current.slice(0usize, len).unwrap();
+                var top = 0usize;
+                for i in 1usize..len {
+                    top = top.max(frequency(live, live[i - 1usize].*, live[i].*));
+                }
+                if s == plan.rules.len() {
+                    assert(top == 0usize);
+                    break;
+                }
+                let rule = plan.rules[s].*;
+                assert(top >= 2usize and frequency(live, rule.left, rule.right) == top);
+                var i = 0usize;
+                var written = 0usize;
+                while i < len {
+                    if i + 1usize < len and live[i].* == rule.left and live[i + 1usize].* == rule.right {
+                        live[written].* = 256usize + s;
+                        i += 2usize;
+                    } else {
+                        live[written].* = live[i].*;
+                        i += 1usize;
+                    }
+                    written += 1usize;
+                }
+                assert(written + 2usize <= len);
+                len = written;
+            }
+            assert(plan.body.len() == len);
+            for i in 0usize..len {
+                assert(plan.body[i].* == symbols[i].*);
+            }
+        }
+        limit *= 2usize;
+    }
+}

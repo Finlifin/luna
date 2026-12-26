@@ -1,0 +1,22 @@
+use std.prelude.*;
+
+pub struct Rule {
+    pub left: usize,
+    pub right: usize,
+}
+
+derive Clone, Copy, Eq for Rule;
+
+pub struct Plan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub rules: Vec<Rule, .A = A, .allocator = allocator>,
+    pub body: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+pub use builder.compress;
+pub use index.{Grammar, Span}
+pub use suite.{EXPECTED, run}

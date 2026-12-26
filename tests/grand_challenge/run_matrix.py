@@ -72,7 +72,7 @@ def check_output(stdout: bytes, expected: dict[str, str]):
         raise ValueError(f"unexpected stdout, expected {canonical!r}, received {stdout[:1024]!r}")
 
 
-def invoke(binary, *args, timeout=240, env=None):
+def invoke(binary, *args, timeout=240, env=None, expected_exit=0):
     # Timeouts and memory supervision start after host-wide slot admission.
     cmd = [sys.executable, "-B", SAFE, "--max-jobs", "1", "--timeout", str(timeout),
            "--luna-bin", binary, "--", *args]
@@ -87,7 +87,7 @@ def invoke(binary, *args, timeout=240, env=None):
             break
         time.sleep(delay)
         delay = min(10, delay * 2)
-    if result.returncode:
+    if result.returncode != expected_exit:
         diagnostic = (result.stderr + result.stdout).decode(errors="replace")
         raise ValueError(f"{binary} {args[0]} exit {result.returncode}\n{diagnostic[:4000]}")
     return result.stdout, result.stderr.decode(errors="replace")
@@ -109,8 +109,22 @@ def check_features(stage0, case):
     missing = case.features - scan(dumps)
     calls = {"check_allocators", "check_oracle"} - suite_calls(dumps)
     if missing or calls:
-        raise ValueError(f"{case.key} missing AST evidence {sorted(missing | calls)}")
+        raise ValueError(f"missing AST evidence {sorted(missing | calls)}")
     return sorted(case.features)
+
+
+def check_owner_rejection(stage0, case, cache):
+    fixture = HERE / case.package / "reject" / case.source.name
+    if not (fixture / "package.fl").is_file():
+        raise ValueError(f"missing owner rejection fixture {fixture}")
+    stdout, stderr = invoke(stage0, "check", fixture, "--sysroot", "library", "--cache-dir", cache,
+                            expected_exit=1)
+    log = stderr + stdout.decode(errors="replace")
+    codes = re.findall(r"^\[(E[0-9]+)\]", log, re.MULTILINE)
+    if (codes != ["E2237"] or "Id<_> == Id<_>" not in log
+            or str(fixture / "src/main.fl") not in log):
+        raise ValueError(f"expected only an owner mismatch at {fixture}, received {log[:2000]}")
+    return codes[0]
 
 
 def native_run(compiler, package, backend, arch, expected, work, sysroot, macos_host=None):
@@ -198,10 +212,10 @@ def main():
     missing = [c.key for c in selected if not (c.source / "mod.fl").is_file()]
     failures = []
     reports = []
-    tests, features = {}, {}
+    tests, features, rejections = {}, {}, {}
     if args.available:
         selected = [c for c in selected if c.key not in missing]
-        print(f"Partial run: {len(selected)} implemented, {len(missing)} not implemented", flush=True)
+        print(f"Partial run: {len(selected)} selected, {len(missing)} not implemented", flush=True)
         if not selected:
             failures.append("no challenges available")
     elif missing:
@@ -217,6 +231,8 @@ def main():
         for case in members:
             try:
                 features[case.key] = check_features(stage0, case)
+                if "F02" in case.features:
+                    rejections[case.key] = check_owner_rejection(stage0, case, cache)
             except (OSError, ValueError) as exc:
                 failures.append(f"{case.key}: {exc}")
         try:
@@ -241,7 +257,7 @@ def main():
                 except (OSError, ValueError) as exc:
                     failures.append(f"{tasks[task]}: {exc}")
     summary = {"scope": args.scope, "partial": args.available, "unimplemented": missing,
-               "tests": tests, "features": features, "selected": [c.key for c in selected],
+               "tests": tests, "features": features, "owner_rejections": rejections, "selected": [c.key for c in selected],
                "reports": sorted(reports, key=lambda r: (r["package"], r["isa"], r["backend"])),
                "failures": failures}
     (work / "matrix.json").write_text(json.dumps(summary, indent=2) + "\n")

@@ -6,6 +6,7 @@ use alg_015;
 use alg_016;
 use alg_017;
 use alg_018;
+pub use alg_019.{Grammar, Span}
 use alg_020;
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
 
@@ -42,6 +43,10 @@ pub fn main() -> i32 {
     let blocks = TraceDigest.new();
     blocks.record(alg_018.run());
     report("ALG-018", BWT_DIGEST, blocks.finish());
+    const REPAIR_DIGEST: Digest256 = expected_digest([alg_019.EXPECTED]);
+    let repair = TraceDigest.new();
+    repair.record(alg_019.run());
+    report("ALG-019", REPAIR_DIGEST, repair.finish());
     const CUTS_DIGEST: Digest256 = expected_digest([alg_020.EXPECTED]);
     let partitions = TraceDigest.new();
     partitions.record(alg_020.run());

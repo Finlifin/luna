@@ -26,6 +26,25 @@ class MatrixTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     matrix.invoke("luna", "test")
 
+    def test_owner_rejection_requires_the_right_failure(self):
+        case = matrix.catalog()["ALG-019"]
+        source = matrix.HERE / case.package / "reject" / case.source.name / "src/main.fl"
+        log = f"[E2237] Error: requires clause violated: Id<_> == Id<_> is false\n{source}:9"
+        with patch.object(matrix, "invoke") as run:
+            run.return_value = (b"", log)
+            self.assertEqual(matrix.check_owner_rejection("s0", case, "cache"), "E2237")
+            self.assertEqual(run.call_args.kwargs["expected_exit"], 1)
+            for diagnostic in [log.replace("2237", "2301"), log.replace("Id", "Int"),
+                               log + "\n[E2002] unrelated", log.replace(str(source), "other.fl")]:
+                run.return_value = (b"", diagnostic)
+                with self.assertRaises(ValueError):
+                    matrix.check_owner_rejection("s0", case, "cache")
+        with patch.object(matrix.subprocess, "run") as run:
+            for code in (0, 137):
+                run.return_value = subprocess.CompletedProcess([], code, b"", log.encode())
+                with self.assertRaises(ValueError):
+                    matrix.check_owner_rejection("s0", case, "cache")
+
     def test_lane_coverage(self):
         full = list(matrix.lanes("full", "x86_64", "s0", "s1"))
         self.assertEqual(len(full), 8)
