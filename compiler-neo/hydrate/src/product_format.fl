@@ -333,6 +333,7 @@ pub fn compute_canonical_section_hash(
                 or rkind == R_AARCH64_GLOB_DAT
                 or rkind == R_AARCH64_JUMP_SLOT
                 or rkind == R_AARCH64_RELATIVE
+                or rkind == 0x8000u32
         {
             8usize
         } else {

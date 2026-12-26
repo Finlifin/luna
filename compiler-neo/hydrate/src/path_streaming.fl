@@ -33,10 +33,14 @@ use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
 use flpack.{read_flpack_index_from_fd, read_flpack_range_from_fd}
 use luna_base.{Digest256, StringPool, deliver_domain_alloc}
 use luna_pipeline.{CguAtomKey, CguProduct, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, FlpackTocEntry}
+use macho64_emit.BinaryFormat;
+use macho64_link.link_macho64_streaming;
 use path_parallel.{
+    BinaryLayout,
     GlobalLinkPlan,
     LinkConfig,
     LinkedElfOutput,
+    LinkedImageOutput,
     compute_global_link_plan,
     emit_cgu_sections_and_relocs,
     plan_direct_products,
@@ -234,6 +238,49 @@ fn owned_strings_to_strs(src: *Vec<String>) -> &src !AllocErr Vec<str> {
         out.try_push(src.get_ref(i).unwrap().as_str())!;
     }
     out
+}
+
+{-
+    OS-dispatched streaming hydration entry point (`TargetOs.linux` -> ELF64,
+    `TargetOs.darwin` -> Mach-O 64).
+-}
+pub fn hydrate_link_streaming(
+    flprod_sources: Slice<Slice<u8>>,
+    strings: *StringPool,
+    cfg: StreamingLinkConfig,
+) -> ![AllocErr, HydrateErr] LinkedImageOutput
+where
+    outcomes strings.intern_io_outcomes() and read(flprod_sources, flprod_sources'reach, cfg'reach),
+{
+    cfg.link.os match {
+        .darwin => {
+            let out = link_macho64_streaming(flprod_sources, strings, cfg.link)!;
+            LinkedImageOutput {
+                format: BinaryFormat.macho64,
+                bytes: out.bytes,
+                layout: BinaryLayout.macho64(out.layout),
+                build_id: out.cdhash,
+                icf_folded_count: out.icf_folded_count,
+                gc_dead_count: out.gc_dead_count,
+                ipra_saved_bytes: out.ipra_saved_bytes,
+                live_cgu_count: out.live_cgu_count,
+            }
+        },
+        .linux => {
+            let out = link_path_streaming(flprod_sources, strings, cfg)!;
+            let elf = out.elf;
+            LinkedImageOutput {
+                format: BinaryFormat.elf64,
+                bytes: elf.bytes,
+                layout: BinaryLayout.elf64(elf.layout),
+                build_id: elf.build_id,
+                icf_folded_count: elf.icf_folded_count,
+                gc_dead_count: elf.gc_dead_count,
+                ipra_saved_bytes: elf.ipra_saved_bytes,
+                live_cgu_count: elf.live_cgu_count,
+            }
+        },
+    }
 }
 
 pub fn link_path_streaming(

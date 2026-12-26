@@ -1,0 +1,1338 @@
+{-
+    `luna_hydrate.macho64_link` — Full macOS Mach-O 64-bit hydration linker for
+    `aarch64-apple-darwin` (16 KiB pages) and `x86_64-apple-darwin` (4 KiB pages).
+
+    Reuses the shared Phase A collection graph (`collect_link_graph`: Zero-Flurry-TLS gate,
+    symbol resolution, GC reachability, Safe ICF, bottom-up IPRA) and supports:
+      - `MH_EXECUTE` (`MH_PIE`) executables with `__PAGEZERO`, `__TEXT` (`__text`,
+        optional `__stubs`/`__cstring`/`__const`), optional `__DATA_CONST` (`__got`),
+        optional `__DATA` (`__data`/`__bss`), `__LINKEDIT`, `LC_DYLD_CHAINED_FIXUPS`,
+        `LC_SYMTAB`, `LC_DYSYMTAB`, `LC_LOAD_DYLINKER` (`/usr/lib/dyld`), `LC_UUID`,
+        `LC_BUILD_VERSION`, `LC_SOURCE_VERSION`, `LC_MAIN`, `LC_LOAD_DYLIB`
+        (`/usr/lib/libSystem.B.dylib` + extras), and embedded SHA-256 ad-hoc
+        `LC_CODE_SIGNATURE` (valid for macOS kernel enforcement without external `codesign`).
+      - `MH_OBJECT` relocatable object files with per-section Mach-O `relocation_info`
+        entries and Darwin `_`-prefixed `nlist_64` symbols.
+      - Bit-for-bit identical output across Path 2 (`link_macho64_parallel`) and
+        Path 3 (`link_macho64_streaming`).
+-}
+use elf64_emit.{
+    ElfArch,
+    R_AARCH64_ABS64,
+    R_AARCH64_NONE,
+    R_X86_64_64,
+    R_X86_64_NONE,
+    align_up,
+    alloc_zeroed_bytes,
+    apply_reloc_for_arch,
+    compact_reloc_kind,
+    verify_zero_flurry_tls_for_arch,
+}
+use errors.{HydrateErr, elf_to_hydrate, macho_to_hydrate, product_to_hydrate}
+use ids.{GlobalSecId, GlobalSymId}
+use ipra.AppliedIpraPatch;
+use link_plan_collect.{CollectedLinkGraph, LinkConfig, collect_link_graph}
+use link_plan_layout.PlacedSection;
+use link_plan_reloc.fill_canonical_nops;
+use luna_base.{Digest256, StringPool, SymId, str_as_bytes}
+use luna_pipeline.{
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    FLPROD_FLAG_HAS_TLS_CFFI,
+    SectionKind,
+}
+use macho64_emit.{
+    ARM64_RELOC_BRANCH26,
+    ARM64_RELOC_GOT_LOAD_PAGE21,
+    ARM64_RELOC_PAGE21,
+    ARM64_RELOC_UNSIGNED,
+    DARWIN_LIBSYSTEM_PATH,
+    MachO64ImageLayout,
+    MachO64ObjReloc,
+    MachO64ObjSectionInput,
+    MachO64SymEntry,
+    MachOArch,
+    MachOImportEntry,
+    NO_SECT,
+    N_EXT,
+    N_SECT,
+    N_UNDF,
+    S_ATTR_PURE_INSTRUCTIONS,
+    S_ATTR_SOME_INSTRUCTIONS,
+    S_CSTRING_LITERALS,
+    S_REGULAR,
+    S_ZEROFILL,
+    TargetOs,
+    X86_64_RELOC_BRANCH,
+    X86_64_RELOC_GOT,
+    X86_64_RELOC_GOT_LOAD,
+    X86_64_RELOC_SIGNED,
+    X86_64_RELOC_SIGNED_1,
+    X86_64_RELOC_SIGNED_2,
+    X86_64_RELOC_SIGNED_4,
+    X86_64_RELOC_UNSIGNED,
+    apply_macho64_reloc_for_arch,
+    build_dyld_chained_fixups,
+    build_macho64_arm64_stub_bytes,
+    build_macho64_x86_64_stub_bytes,
+    compute_macho64_layout,
+    darwin_normalize_symbol,
+    decode_macho_compact_reloc,
+    elf_reloc_to_macho64_arm64,
+    elf_reloc_to_macho64_x86_64,
+    emit_macho64_object,
+    encode_chained_ptr_64_bind,
+    macho_write_u64_le,
+    stamp_macho64_uuid_and_codesig,
+    verify_zero_flurry_tls_macho64,
+    write_macho64_skeleton,
+}
+use product_format.{
+    DecodedRegion0,
+    decode_flprod_full,
+    decode_flprod_header,
+    decode_flprod_region0,
+    decode_flprod_region1,
+}
+use std.mem.AllocErr;
+use std.prelude.*;
+use symtab.{GlobalSymbolTable, GotSlotId, PltSlotId, RANK_SHARED, RANK_UNDEF, RANK_WEAK}
+
+pub struct LinkedMachO64Output {
+    pub bytes: Vec<u8>,
+    pub layout: MachO64ImageLayout,
+    pub uuid: Array<u8, 16usize>,
+    pub cdhash: Digest256,
+    pub icf_folded_count: usize,
+    pub gc_dead_count: usize,
+    pub ipra_saved_bytes: u64,
+    pub live_cgu_count: usize,
+}
+
+enum MachOSecBucket {
+    text,
+    cstring,
+    roconst,
+    data,
+    bss,
+}
+
+derive Clone, Copy, Eq, Debug for MachOSecBucket;
+
+fn classify_macho_section(kind: SectionKind, sec_name: str) -> MachOSecBucket {
+    kind match {
+        .text_hot or .text_normal or .text_cold => .text,
+        .rodata =>
+            if sec_name == ".cstring" or sec_name == "__cstring" or sec_name == ".rodata.str1.1" {
+                .cstring
+            } else {
+                .roconst
+            },
+        .eh_frame or .flurry_meta or .custom_named => .roconst,
+        .data_rw => .data,
+        .bss_zero => .bss,
+    }
+}
+
+fn sec_align_bytes(headers: Slice<*CguProductHeader>, p: PlacedSection, min_align: u64) -> u64 {
+    let toc = headers[p.cgu_idx].*.section_tocs.get(p.local_sec_idx.as(usize)).unwrap();
+    let clamped = if toc.align_log2 > 14u8 { 14u8 } else { toc.align_log2 }
+    builtin.math.wrapping_shl(1u64, clamped.as(u32)).max(min_align)
+}
+
+fn sort_cgu_indices(keys: Slice<CguAtomKey>) -> !AllocErr Vec<usize> {
+    let n = keys.len();
+    var order = Vec<usize>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        order.try_push(i)!;
+    }
+    order
+        .as_slice()
+        .sort_unstable_by(
+            |a, b| {
+                let ka = keys[a.*].*;
+                let kb = keys[b.*].*;
+                let c = ka.cmp(kb.ref);
+                if c matches .equal { a.*.cmp(b) } else { c }
+            },
+        );
+    order
+}
+
+struct MachO64LinkPlan {
+    arch: MachOArch,
+    elf_arch: ElfArch,
+    layout: MachO64ImageLayout,
+    placed_sections: Vec<PlacedSection>,
+    sec_buckets: Vec<MachOSecBucket>,
+    cgu_sec_base: Vec<usize>,
+    symtab: GlobalSymbolTable,
+    sym_vaddrs: Vec<u64>,
+    sym_got_vaddrs: Vec<u64>,
+    sym_stub_vaddrs: Vec<u64>,
+    got_base_vaddr: u64,
+
+    -- Each GOT entry: `(file_off, value_u64)` where external binds already encode `dyld_chained_ptr_64_bind`.
+    got_entries: Vec<Tuple<u64, u64>>,
+
+    -- Each dynamic stub: `(stub_file_off, stub_vaddr, got_slot_vaddr)`.
+    stub_entries: Vec<Tuple<u64, u64, u64>>,
+    fixups_bytes: Vec<u8>,
+    macho_syms: Vec<MachO64SymEntry>,
+    nlocalsym: u32,
+    nextdefsym: u32,
+    nundefsym: u32,
+    indirect_syms: Vec<u32>,
+    strtab: Vec<u8>,
+    dylib_paths: Vec<String>,
+    stubs_indirect_idx: u32,
+    got_indirect_idx: u32,
+    cgu_import_sym_ids: Vec<Vec<GlobalSymId>>,
+    applied_ipra_patches: Vec<AppliedIpraPatch>,
+    icf_folded_count: usize,
+    gc_dead_count: usize,
+    ipra_saved_bytes: u64,
+    live_cgu_count: usize,
+    codesig_ident: String,
+}
+
+fn collect_dylib_paths(strings: *StringPool, needed_sonames: Slice<SymId>) -> !AllocErr Vec<String> {
+    var dylibs = Vec<String>.new();
+    dylibs.try_push(String.try_from_str(DARWIN_LIBSYSTEM_PATH)!)!;
+    for i in 0usize..needed_sonames.len() {
+        let raw = strings.get(needed_sonames[i].*).unwrap_or("");
+        continue while raw.is_empty() or raw == DARWIN_LIBSYSTEM_PATH;
+        var dup = false;
+        for j in 0usize..dylibs.len() {
+            if dylibs.get_ref(j).unwrap().as_str() == raw {
+                dup = true;
+                break;
+            }
+        }
+        if not dup {
+            dylibs.try_push(String.try_from_str(raw)!)!;
+        }
+    }
+    dylibs
+}
+
+fn dylib_views(owned: *Vec<String>) -> &owned !AllocErr Vec<str> {
+    var out = Vec<str>.try_with_capacity(owned.len())!;
+    for i in 0usize..owned.len() {
+        out.try_push(owned.get_ref(i).unwrap().as_str())!;
+    }
+    out
+}
+
+fn compute_macho64_link_plan(
+    headers: Slice<*CguProductHeader>,
+    strings: *StringPool,
+    config: LinkConfig,
+) -> ![AllocErr, HydrateErr] MachO64LinkPlan {
+    var darwin_cfg = config;
+    darwin_cfg.os = TargetOs.darwin;
+    darwin_cfg.is_pie = true;
+    let collected = collect_link_graph(headers, strings, darwin_cfg)!;
+
+    let elf_arch = darwin_cfg.arch;
+    let macho_arch = MachOArch.from_elf_arch(elf_arch);
+    let page_size = macho_arch.page_size();
+    let stub_stride = macho_arch.stub_size();
+    let cgu_count = headers.len();
+    var symtab = collected.symtab;
+    let cgu_sec_base = collected.cgu_sec_base;
+    let total_secs = collected.total_secs;
+    let cgu_import_sym_ids = collected.cgu_import_sym_ids;
+    let entry_gid = collected.entry_gid;
+    let sec_alive = collected.sec_alive;
+    let live_sym_flags = collected.live_sym_flags;
+    let icf_leaders = collected.icf_leaders;
+
+    var placed = Vec<PlacedSection>.try_with_capacity(total_secs)!;
+    var sec_buckets = Vec<MachOSecBucket>.try_with_capacity(total_secs)!;
+    var gc_dead_count: usize = 0usize;
+    for cgu_i in 0usize..cgu_count {
+        let h = headers[cgu_i].*;
+        let sec_base = cgu_sec_base.get(cgu_i).unwrap();
+        for s in 0usize..h.section_tocs.len() {
+            let gidx = sec_base + s;
+            let toc = h.section_tocs.get(s).unwrap();
+            let alive = sec_alive.get(gidx).unwrap();
+            if not alive {
+                gc_dead_count += 1usize;
+            }
+            let sname = if s < h.section_names.len() {
+                strings.get(h.section_names.get(s).unwrap()).unwrap_or("")
+            } else {
+                ""
+            }
+            sec_buckets.try_push(classify_macho_section(toc.kind, sname))!;
+            placed
+                .try_push(
+                    PlacedSection {
+                        global_sec_id: GlobalSecId.from_index(gidx).unwrap(),
+                        cgu_idx: cgu_i,
+                        local_sec_idx: s.as(u32),
+                        kind: toc.kind,
+                        alive: alive,
+                        leader_sec: icf_leaders.get(gidx).unwrap(),
+                        vaddr: 0u64,
+                        file_off: 0u64,
+                        byte_len: toc.byte_len,
+                    },
+                )!;
+        }
+    }
+
+    -- Assign deterministic relative offsets per Mach-O bucket
+    var sec_rel_off = Vec<u64>.try_with_capacity(total_secs)!;
+    for _ in 0usize..total_secs {
+        sec_rel_off.try_push(0u64)!;
+    }
+    var text_cur: u64 = 0u64;
+    var cstring_cur: u64 = 0u64;
+    var const_cur: u64 = 0u64;
+    var data_cur: u64 = 0u64;
+    var bss_cur: u64 = 0u64;
+
+    -- Pass 1: text_hot -> text_normal -> text_cold
+    for pass in 0u8..3u8 {
+        for gidx in 0usize..total_secs {
+            let p = placed.get(gidx).unwrap();
+            continue while not p.alive or p.leader_sec.index() != gidx;
+            let matches_pass = pass match {
+                0u8 => p.kind matches .text_hot,
+                1u8 => p.kind matches .text_normal,
+                _ => p.kind matches .text_cold,
+            }
+            continue while not matches_pass;
+            let min_al: u64 = if elf_arch == .aarch64 { 4u64 } else { 16u64 }
+            let al = sec_align_bytes(headers, p, min_al);
+            text_cur = align_up(text_cur, al);
+            sec_rel_off.set(gidx, text_cur);
+            text_cur += p.byte_len.as(u64);
+        }
+    }
+
+    -- Pass 2: __cstring, __const, __data, __bss
+    for gidx in 0usize..total_secs {
+        let p = placed.get(gidx).unwrap();
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        let al = sec_align_bytes(headers, p, 1u64);
+        sec_buckets.get(gidx).unwrap() match {
+            .cstring => {
+                cstring_cur = align_up(cstring_cur, al);
+                sec_rel_off.set(gidx, cstring_cur);
+                cstring_cur += p.byte_len.as(u64);
+            },
+            .roconst => {
+                const_cur = align_up(const_cur, al);
+                sec_rel_off.set(gidx, const_cur);
+                const_cur += p.byte_len.as(u64);
+            },
+            .data => {
+                data_cur = align_up(data_cur, al);
+                sec_rel_off.set(gidx, data_cur);
+                data_cur += p.byte_len.as(u64);
+            },
+            .bss => {
+                bss_cur = align_up(bss_cur, al);
+                sec_rel_off.set(gidx, bss_cur);
+                bss_cur += p.byte_len.as(u64);
+            },
+            .text => {},
+        }
+    }
+
+    -- Identify dynamic external imports & GOT slots in `__DATA_CONST,__got`
+    var dyn_sym_indices = Vec<usize>.new();
+    var sym_dyn_ordinal = Vec<?usize>.try_with_capacity(symtab.len())!;
+    var sym_got_rel_off = Vec<?u64>.try_with_capacity(symtab.len())!;
+    var got_cur: u64 = 0u64;
+    var got_count: u32 = 0u32;
+    for i in 0usize..symtab.len() {
+        let gid = GlobalSymId.from_index(i).unwrap();
+        let slot = symtab.slot_ref(gid).unwrap();
+        let is_live = live_sym_flags.get(i).unwrap();
+        let is_shared = slot.winner_rank() == RANK_SHARED;
+        let is_unresolved_extern_c =
+            darwin_cfg.allow_dynamic_extern_c
+                and slot.winner_rank() <= RANK_UNDEF
+                and slot.is_extern_c_import.*;
+        let is_dyn_import = is_live and (is_shared or is_unresolved_extern_c);
+        if is_dyn_import {
+            let ord = dyn_sym_indices.len();
+            dyn_sym_indices.try_push(i)!;
+            sym_dyn_ordinal.try_push(ord)!;
+            slot.plt_slot_idx.* = PltSlotId.from_index(ord);
+        } else {
+            sym_dyn_ordinal.try_push(null)!;
+        }
+        let needs_got =
+            is_live
+                and (darwin_cfg.emit_got_for_globals
+                    or is_dyn_import
+                    or slot.winner_rank() == RANK_WEAK
+                    or not slot.is_flurry_cgu.*);
+        if needs_got {
+            got_cur = align_up(got_cur, 8u64);
+            sym_got_rel_off.try_push(got_cur)!;
+            slot.got_slot_idx.* = GotSlotId.new(got_count);
+            got_count += 1u32;
+            got_cur += 8u64;
+        } else {
+            sym_got_rel_off.try_push(null)!;
+        }
+    }
+
+    let dyn_count = dyn_sym_indices.len();
+    let stubs_size = dyn_count.as(u64) * stub_stride;
+    let got_size = got_cur;
+
+    -- Build Darwin `_`-normalized Mach-O string table & partitioned `nlist_64` symbol list:
+    --   [extdef symbols..., undef symbols...]
+    var strtab = Vec<u8>.try_with_capacity(16usize + symtab.len() * 24usize)!;
+
+    -- Standard Mach-O string table begins with `" \0"` (0x20, 0x00) so valid offsets start >= 2
+    strtab.try_push(0x20u8)!;
+    strtab.try_push(0x00u8)!;
+
+    var extdef_sym_indices = Vec<usize>.new();
+    var undef_sym_indices = Vec<usize>.new();
+    var sym_strx = Vec<u32>.try_with_capacity(symtab.len())!;
+    for i in 0usize..symtab.len() {
+        let slot = symtab.slot_ref(GlobalSymId.from_index(i).unwrap()).unwrap();
+        if slot.winner_rank() >= RANK_WEAK {
+            var is_alive_def = true;
+            if slot.winner_cgu() is wc? do {
+                let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+                if gidx < total_secs and not placed.get(gidx).unwrap().alive {
+                    is_alive_def = false;
+                }
+            }
+            if not is_alive_def {
+                sym_strx.try_push(0u32)!;
+                continue;
+            }
+            let raw_name = strings.get(slot.name.*).unwrap_or("");
+            let norm = darwin_normalize_symbol(raw_name)!;
+            let off = strtab.len().as(u32);
+            strtab.try_extend_from_slice(str_as_bytes(norm.as_str()))!;
+            strtab.try_push(0u8)!;
+            sym_strx.try_push(off)!;
+            extdef_sym_indices.try_push(i)!;
+        } else if sym_dyn_ordinal.get(i).unwrap().is_some() {
+            let raw_name = strings.get(slot.name.*).unwrap_or("");
+            let norm = darwin_normalize_symbol(raw_name)!;
+            let off = strtab.len().as(u32);
+            strtab.try_extend_from_slice(str_as_bytes(norm.as_str()))!;
+            strtab.try_push(0u8)!;
+            sym_strx.try_push(off)!;
+            undef_sym_indices.try_push(i)!;
+        } else {
+            sym_strx.try_push(0u32)!;
+        }
+    }
+    while (strtab.len() % 8usize) != 0usize {
+        strtab.try_push(0u8)!;
+    }
+
+    let nlocalsym: u32 = 0u32;
+    let nextdefsym: u32 = extdef_sym_indices.len().as(u32);
+    let nundefsym: u32 = undef_sym_indices.len().as(u32);
+    let total_nsyms: u32 = nlocalsym + nextdefsym + nundefsym;
+
+    -- Build `MachOImportEntry[]` for `LC_DYLD_CHAINED_FIXUPS`
+    var import_entries = Vec<MachOImportEntry>.try_with_capacity(dyn_count)!;
+    for dj in 0usize..dyn_count {
+        let sym_i = dyn_sym_indices.get(dj).unwrap();
+        let slot = symtab.slot_ref(GlobalSymId.from_index(sym_i).unwrap()).unwrap();
+        let raw_name = strings.get(slot.name.*).unwrap_or("");
+        let norm = darwin_normalize_symbol(raw_name)!;
+        let got_off = sym_got_rel_off.get(sym_i).unwrap().unwrap_or(0u64);
+        import_entries
+            .try_push(
+                MachOImportEntry {
+                    lib_ordinal: 1u8, -- libSystem.B.dylib
+                    weak_import: false,
+                    name: norm,
+                    got_slot_offset_in_seg: got_off,
+                },
+            )!;
+    }
+    var import_ptrs = Vec<*MachOImportEntry>.try_with_capacity(import_entries.len())!;
+    for i in 0usize..import_entries.len() {
+        import_ptrs.try_push(import_entries.get_ref(i).unwrap())!;
+    }
+
+    -- Build indirect symbol table (`__stubs` entries followed by `__got` entries)
+    var indirect_syms = Vec<u32>.new();
+    let stubs_indirect_idx: u32 = 0u32;
+    for dj in 0usize..dyn_count {
+        -- Every dynamic import corresponds 1-to-1 with `undef_sym_indices[dj]` at `nextdefsym + dj`
+        indirect_syms.try_push(nextdefsym + dj.as(u32))!;
+    }
+    let got_indirect_idx: u32 = indirect_syms.len().as(u32);
+    for i in 0usize..symtab.len() {
+        continue while sym_got_rel_off.get(i).unwrap().is_none();
+        if sym_dyn_ordinal.get(i).unwrap() is ord? do {
+            indirect_syms.try_push(nextdefsym + ord.as(u32))!;
+        } else {
+            indirect_syms.try_push(0x8000_0000u32)!; -- INDIRECT_SYMBOL_LOCAL
+        }
+    }
+
+    -- Determine total segment count & preliminary fixups size (size depends only on seg count, page count, imports)
+    let has_data_const = got_size > 0u64;
+    let has_data_seg = data_cur > 0u64 or bss_cur > 0u64;
+    var seg_count: usize = 3usize; -- __PAGEZERO, __TEXT, __LINKEDIT
+    var dc_seg_idx: ?usize = null;
+    if has_data_const {
+        dc_seg_idx = 2usize;
+        seg_count += 1usize;
+    }
+    if has_data_seg {
+        seg_count += 1usize;
+    }
+    let dc_vmsize = if has_data_const { align_up(got_size, page_size) } else { 0u64 }
+    let prelim_fixups =
+        build_dyld_chained_fixups(
+            macho_arch,
+            seg_count,
+            dc_seg_idx,
+            0u64,
+            dc_vmsize,
+            import_ptrs.as_slice(),
+        )!;
+
+    let needed_sonames = collected.needed_sonames;
+    let dylibs_owned = collect_dylib_paths(strings, needed_sonames.as_slice())!;
+    let dylib_strs = dylib_views(dylibs_owned.ref)!;
+
+    -- Entry offset inside `__text`
+    var entry_offset_in_text: u64 = 0u64;
+    if entry_gid is eg? do {
+        let slot = symtab.slot_ref(eg).unwrap();
+        if slot.winner_cgu() is wc? do {
+            let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+            if gidx < total_secs {
+                let leader = placed.get(gidx).unwrap().leader_sec.index();
+                entry_offset_in_text = sec_rel_off.get(leader).unwrap() + slot.def_offset.*.as(u64);
+            }
+        }
+    }
+
+    let ident_owned =
+        String
+            .try_from_str(
+                if darwin_cfg.codesig_ident.is_empty() { "a.out" } else { darwin_cfg.codesig_ident },
+            )!;
+    let layout =
+        compute_macho64_layout(
+            macho_arch,
+            text_cur,
+            stubs_size,
+            cstring_cur,
+            const_cur,
+            got_size,
+            data_cur,
+            bss_cur,
+            prelim_fixups.len().as(u64),
+            total_nsyms,
+            indirect_syms.len().as(u32),
+            strtab.len().as(u64),
+            entry_offset_in_text,
+            dylib_strs.as_slice(),
+            ident_owned.as_str(),
+        );
+
+    -- Rebuild final chained fixups with exact `data_const_vaddr - text_seg_vaddr`
+    let dc_seg_off = if layout.has_data_const {
+        layout.data_const_vaddr - layout.text_seg_vaddr
+    } else {
+        0u64
+    }
+    let fixups_bytes =
+        build_dyld_chained_fixups(
+            macho_arch,
+            layout.total_seg_count,
+            if layout.has_data_const { layout.data_const_seg_idx } else { null },
+            dc_seg_off,
+            layout.data_const_filesize,
+            import_ptrs.as_slice(),
+        )!;
+
+    -- Assign final frozen `(vaddr, file_off)` to every section
+    for gidx in 0usize..total_secs {
+        var p = placed.get(gidx).unwrap();
+        let leader = p.leader_sec.index();
+        let rel = sec_rel_off.get(leader).unwrap();
+        let (va, fo) = sec_buckets.get(leader).unwrap() match {
+            .text => (layout.text_vaddr + rel, layout.text_file_off + rel),
+            .cstring => (layout.cstring_vaddr + rel, layout.cstring_file_off + rel),
+            .roconst => (layout.const_vaddr + rel, layout.const_file_off + rel),
+            .data => (layout.data_vaddr + rel, layout.data_file_off + rel),
+            .bss => (layout.bss_vaddr + rel, 0u64),
+        }
+        p.vaddr = va;
+        p.file_off = fo;
+        placed.set(gidx, p);
+    }
+
+    -- Resolve symbol VAs, GOT slots, stub slots, and construct partitioned `nlist_64` table
+    var sym_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
+    var sym_sect_indices = Vec<u8>.try_with_capacity(symtab.len())!;
+    var sym_got_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
+    var sym_stub_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
+    var got_entries = Vec<Tuple<u64, u64>>.try_with_capacity(got_count.as(usize))!;
+    var stub_entries = Vec<Tuple<u64, u64, u64>>.try_with_capacity(dyn_count)!;
+    var got_base_vaddr: u64 = layout.got_vaddr;
+
+    for i in 0usize..symtab.len() {
+        let gid = GlobalSymId.from_index(i).unwrap();
+        let slot = symtab.slot_ref(gid).unwrap();
+        var va: u64 = 0u64;
+        var sect_idx: u8 = NO_SECT;
+        if slot.winner_cgu() is wc? do {
+            if slot.winner_rank() >= RANK_WEAK {
+                let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+                if gidx < total_secs {
+                    let p = placed.get(gidx).unwrap();
+                    va = p.vaddr + slot.def_offset.*.as(u64);
+                    sect_idx = sec_buckets.get(p.leader_sec.index()).unwrap() match {
+                        .text => layout.text_sect_idx,
+                        .cstring => layout.cstring_sect_idx,
+                        .roconst => layout.const_sect_idx,
+                        .data => layout.data_sect_idx,
+                        .bss => layout.bss_sect_idx,
+                    }
+                }
+            }
+        }
+        slot.final_vaddr.* = va;
+        sym_vaddrs.try_push(va)!;
+        sym_sect_indices.try_push(sect_idx)!;
+
+        if sym_got_rel_off.get(i).unwrap() is rel_off? do {
+            let got_va = layout.got_vaddr + rel_off;
+            let got_fo = layout.got_file_off + rel_off;
+            if got_base_vaddr == 0u64 {
+                got_base_vaddr = got_va;
+            }
+            sym_got_vaddrs.try_push(got_va)!;
+            if sym_dyn_ordinal.get(i).unwrap() is ord? do {
+                -- Compute next_stride_4b to next dynamic bind on the same VM page
+                var next_stride: u16 = 0u16;
+                if ord + 1usize < dyn_count {
+                    let next_sym = dyn_sym_indices.get(ord + 1usize).unwrap();
+                    let next_rel = sym_got_rel_off.get(next_sym).unwrap().unwrap_or(0u64);
+                    if (next_rel / page_size) == (rel_off / page_size) and next_rel > rel_off {
+                        next_stride = ((next_rel - rel_off) / 4u64).as(u16);
+                    }
+                }
+                let encoded_bind = encode_chained_ptr_64_bind(ord.as(u32), next_stride);
+                got_entries.try_push((got_fo, encoded_bind))!;
+            } else {
+                got_entries.try_push((got_fo, va))!;
+            }
+        } else {
+            sym_got_vaddrs.try_push(0u64)!;
+        }
+
+        if sym_dyn_ordinal.get(i).unwrap() is ord? do {
+            let stub_rel = ord.as(u64) * stub_stride;
+            let stub_va = layout.stubs_vaddr + stub_rel;
+            let stub_fo = layout.stubs_file_off + stub_rel;
+            let got_va = sym_got_vaddrs.get(i).unwrap();
+            sym_stub_vaddrs.try_push(stub_va)!;
+            stub_entries.try_push((stub_fo, stub_va, got_va))!;
+        } else {
+            sym_stub_vaddrs.try_push(0u64)!;
+        }
+    }
+
+    -- Populate `nlist_64` entries in strict `LC_DYSYMTAB` order (extdefs then undefs)
+    var macho_syms = Vec<MachO64SymEntry>.try_with_capacity(total_nsyms.as(usize))!;
+    for k in 0usize..extdef_sym_indices.len() {
+        let si = extdef_sym_indices.get(k).unwrap();
+        macho_syms
+            .try_push(
+                MachO64SymEntry {
+                    strx: sym_strx.get(si).unwrap(),
+                    n_type: builtin.math.bit_or(N_SECT, N_EXT),
+                    n_sect: sym_sect_indices.get(si).unwrap(),
+                    n_desc: 0u16,
+                    n_value: sym_vaddrs.get(si).unwrap(),
+                },
+            )!;
+    }
+    for k in 0usize..undef_sym_indices.len() {
+        let si = undef_sym_indices.get(k).unwrap();
+        macho_syms
+            .try_push(
+                MachO64SymEntry {
+                    strx: sym_strx.get(si).unwrap(),
+                    n_type: builtin.math.bit_or(N_UNDF, N_EXT),
+                    n_sect: NO_SECT,
+                    n_desc: 0x0100u16, -- library ordinal 1 (`libSystem.B.dylib`)
+                    n_value: 0u64,
+                },
+            )!;
+    }
+
+    var live_cgu_count: usize = 0usize;
+    for cgu_i in 0usize..cgu_count {
+        let sec_base = cgu_sec_base.get(cgu_i).unwrap();
+        let h = headers[cgu_i].*;
+        var alive = false;
+        for s in 0usize..h.section_tocs.len() {
+            if placed.get(sec_base + s).unwrap().alive {
+                alive = true;
+            }
+        }
+        if alive {
+            live_cgu_count += 1usize;
+        }
+    }
+
+    MachO64LinkPlan {
+        arch: macho_arch,
+        elf_arch: elf_arch,
+        layout: layout,
+        placed_sections: placed,
+        sec_buckets: sec_buckets,
+        cgu_sec_base: cgu_sec_base,
+        symtab: symtab,
+        sym_vaddrs: sym_vaddrs,
+        sym_got_vaddrs: sym_got_vaddrs,
+        sym_stub_vaddrs: sym_stub_vaddrs,
+        got_base_vaddr: got_base_vaddr,
+        got_entries: got_entries,
+        stub_entries: stub_entries,
+        fixups_bytes: fixups_bytes,
+        macho_syms: macho_syms,
+        nlocalsym: nlocalsym,
+        nextdefsym: nextdefsym,
+        nundefsym: nundefsym,
+        indirect_syms: indirect_syms,
+        strtab: strtab,
+        dylib_paths: dylibs_owned,
+        stubs_indirect_idx: stubs_indirect_idx,
+        got_indirect_idx: got_indirect_idx,
+        cgu_import_sym_ids: cgu_import_sym_ids,
+        applied_ipra_patches: collected.applied_ipra_patches,
+        icf_folded_count: collected.icf_folded_count,
+        gc_dead_count: gc_dead_count,
+        ipra_saved_bytes: collected.ipra_saved_bytes,
+        live_cgu_count: live_cgu_count,
+        codesig_ident: ident_owned,
+    }
+}
+
+fn emit_macho64_got_and_stubs(image: Slice<u8>, plan: *MachO64LinkPlan) -> !HydrateErr void {
+    for i in 0usize..plan.got_entries.len() {
+        let (file_off, val) = plan.got_entries.get(i).unwrap();
+        macho_write_u64_le(image, file_off.as(usize), val).use(macho_to_hydrate)!;
+    }
+    let arch = plan.arch.*;
+    for i in 0usize..plan.stub_entries.len() {
+        let (stub_fo, stub_va, got_va) = plan.stub_entries.get(i).unwrap();
+        let off = stub_fo.as(usize);
+        arch match {
+            .arm64 => {
+                let stub = build_macho64_arm64_stub_bytes(stub_va, got_va).use(macho_to_hydrate)!;
+                let end? = off.checked_add(12usize) else { return error HydrateErr.RelocationOverflow; }
+                return error HydrateErr.RelocationOverflow while end > image.len();
+                for b in 0usize..12usize {
+                    image[off + b].* = stub[b].*;
+                }
+            },
+            .x86_64 => {
+                let stub = build_macho64_x86_64_stub_bytes(stub_va, got_va).use(macho_to_hydrate)!;
+                let end? = off.checked_add(6usize) else { return error HydrateErr.RelocationOverflow; }
+                return error HydrateErr.RelocationOverflow while end > image.len();
+                for b in 0usize..6usize {
+                    image[off + b].* = stub[b].*;
+                }
+            },
+        }
+    }
+}
+
+fn relocate_macho64_section_slice(
+    sec_buf: Slice<u8>,
+    plan: *MachO64LinkPlan,
+    cgu_idx: usize,
+    local_sec_idx: u32,
+    is_flurry_cgu: bool,
+    relocs: Slice<CompactReloc>,
+) -> !HydrateErr void {
+    let sec_base = plan.cgu_sec_base.get(cgu_idx).unwrap();
+    let gidx = sec_base + local_sec_idx.as(usize);
+    return while gidx >= plan.placed_sections.len();
+    let p = plan.placed_sections.get(gidx).unwrap();
+    return while not p.alive or p.leader_sec.index() != gidx;
+
+    let imp_ids? = plan.cgu_import_sym_ids.get_ref(cgu_idx) else {
+        return error HydrateErr.CorruptProductFormat;
+    }
+    let macho_arch = plan.arch.*;
+    let elf_arch = plan.elf_arch.*;
+
+    for r_i in 0usize..relocs.len() {
+        let rel = relocs[r_i].*;
+        continue while rel.section_idx != local_sec_idx;
+
+        let macho_kind_opt = decode_macho_compact_reloc(rel);
+        if macho_kind_opt is mk? do {
+            verify_zero_flurry_tls_macho64(macho_arch, is_flurry_cgu, "", mk)!;
+        } else {
+            verify_zero_flurry_tls_for_arch(elf_arch, is_flurry_cgu, "", compact_reloc_kind(rel))!;
+        }
+
+        let (sym_va, got_va, stub_va, relax_got_local) = rel.target match {
+            .local { index } => {
+                let tgt_gidx = sec_base + index.as(usize);
+                if tgt_gidx < plan.placed_sections.len() {
+                    (plan.placed_sections.get(tgt_gidx).unwrap().vaddr, 0u64, 0u64, true)
+                } else {
+                    (0u64, 0u64, 0u64, true)
+                }
+            },
+            .imported { index } => {
+                let imp_idx = index.as(usize);
+                if imp_idx < imp_ids.len() {
+                    let gid = imp_ids.get(imp_idx).unwrap();
+                    let va = plan.sym_vaddrs.get(gid.index()).unwrap();
+                    let gva = plan.sym_got_vaddrs.get(gid.index()).unwrap();
+                    let sva = plan.sym_stub_vaddrs.get(gid.index()).unwrap();
+                    if va == 0u64 and sva != 0u64 { (sva, gva, sva, false) } else { (va, gva, sva, true) }
+                } else {
+                    (0u64, 0u64, 0u64, true)
+                }
+            },
+        }
+
+        let patch_off = rel.offset.as(usize);
+        let place_vaddr = p.vaddr + rel.offset.as(u64);
+        let addend = rel.addend.as(i64);
+
+        if macho_kind_opt is mk? do {
+            apply_macho64_reloc_for_arch(
+                macho_arch,
+                sec_buf,
+                patch_off,
+                mk,
+                sym_va,
+                addend,
+                place_vaddr,
+                got_va,
+                stub_va,
+                relax_got_local,
+            )
+                .use(macho_to_hydrate)!;
+        } else {
+            apply_reloc_for_arch(
+                elf_arch,
+                sec_buf,
+                patch_off,
+                compact_reloc_kind(rel),
+                sym_va,
+                addend,
+                place_vaddr,
+                got_va,
+                plan.got_base_vaddr.*,
+                stub_va,
+                relax_got_local,
+            )
+                .use(elf_to_hydrate)!;
+        }
+    }
+
+    -- Apply approved bottom-up IPRA NOP shrinks
+    for pi in 0usize..plan.applied_ipra_patches.len() {
+        let ap = plan.applied_ipra_patches.get(pi).unwrap();
+        continue while ap.cgu_idx != cgu_idx or ap.section_idx != local_sec_idx;
+        let ap_start = ap.offset.as(usize);
+        let ap_len = ap.byte_len.as(usize);
+        let ap_end? = ap_start.checked_add(ap_len) else { return error HydrateErr.RelocationOverflow; }
+        for r_i in 0usize..relocs.len() {
+            let rel = relocs[r_i].*;
+            continue while rel.section_idx != local_sec_idx;
+            let raw_start = rel.offset.as(usize);
+            let rel_width: usize = if decode_macho_compact_reloc(rel) is mk? do {
+                if mk == 0u8 { 8usize } else { 4usize }
+            } else {
+                let rk = compact_reloc_kind(rel);
+                if
+                    (elf_arch == .x86_64 and rk == R_X86_64_NONE.as(u32))
+                        or (elf_arch == .aarch64 and rk == R_AARCH64_NONE)
+                {
+                    continue;
+                }
+                if
+                    (elf_arch == .x86_64 and rk == R_X86_64_64.as(u32))
+                        or (elf_arch == .aarch64 and rk == R_AARCH64_ABS64)
+                {
+                    8usize
+                } else {
+                    4usize
+                }
+            }
+            let rel_end? = raw_start.checked_add(rel_width) else {
+                return error HydrateErr.RelocationOverflow;
+            }
+            return error HydrateErr.RelocationOverflow while ap_start < rel_end and raw_start < ap_end;
+        }
+        fill_canonical_nops(elf_arch, sec_buf, ap_start, ap_len)!;
+    }
+}
+
+fn emit_macho64_cgu_sections(
+    out_image: Slice<u8>,
+    plan: *MachO64LinkPlan,
+    cgu_idx: usize,
+    is_flurry_cgu: bool,
+    sections: Slice<*Vec<u8>>,
+    relocs: Slice<CompactReloc>,
+) -> !HydrateErr void {
+    let sec_base = plan.cgu_sec_base.get(cgu_idx).unwrap();
+    let img_base = unsafe { out_image.ptr().addr() }
+    let img_len = out_image.len();
+
+    for s in 0usize..sections.len() {
+        let gidx = sec_base + s;
+        let p = plan.placed_sections.get(gidx).unwrap();
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        continue while p.kind matches .bss_zero;
+        let src = sections[s].*.as_slice();
+        let copy_len = src.len();
+        return error HydrateErr.CorruptProductFormat while copy_len > p.byte_len.as(usize);
+        let dst_off = p.file_off.as(usize);
+        let dst_end? = dst_off.checked_add(copy_len) else { return error HydrateErr.RelocationOverflow; }
+        return error HydrateErr.RelocationOverflow while dst_end > img_len;
+        if copy_len > 0usize {
+            unsafe {
+                builtin
+                    .mem
+                    .copy_bytes_nonoverlapping(
+                        builtin.math.wrapping_add(img_base, dst_off),
+                        src.ptr().addr(),
+                        copy_len,
+                    );
+            }
+        }
+        let sec_slice? = out_image.slice(dst_off, dst_end) else {
+            return error HydrateErr.RelocationOverflow;
+        }
+        relocate_macho64_section_slice(sec_slice, plan, cgu_idx, s.as(u32), is_flurry_cgu, relocs)!;
+    }
+}
+
+-- ── Public Mach-O 64 Hydration Entry Points (Path 2, Path 3, MH_OBJECT) ─────
+pub fn link_macho64_parallel_products(
+    products: Slice<*CguProduct>,
+    strings: *StringPool,
+    config: LinkConfig,
+) -> ![AllocErr, HydrateErr] LinkedMachO64Output
+where
+    outcomes strings.intern_io_outcomes() and read(products, products'reach, config'reach),
+{
+    let n = products.len();
+    var keys = Vec<CguAtomKey>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        keys.try_push(products[i].*.header.key.*)!;
+    }
+    let order = sort_cgu_indices(keys.as_slice())!;
+    var hdr_ptrs = Vec<*CguProductHeader>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        hdr_ptrs.try_push(products[order.get(i).unwrap()].*.header)!;
+    }
+
+    let plan = compute_macho64_link_plan(hdr_ptrs.as_slice(), strings, config)!;
+    var image = alloc_zeroed_bytes(plan.layout.total_file_bytes.as(usize))!;
+    let dylibs = dylib_views(plan.dylib_paths.ref)!;
+
+    write_macho64_skeleton(
+        image.as_slice(),
+        plan.layout,
+        plan.fixups_bytes.as_slice(),
+        plan.macho_syms.as_slice(),
+        plan.nlocalsym,
+        plan.nextdefsym,
+        plan.nundefsym,
+        plan.indirect_syms.as_slice(),
+        plan.strtab.as_slice(),
+        dylibs.as_slice(),
+        plan.stubs_indirect_idx,
+        plan.got_indirect_idx,
+    )
+        .use(macho_to_hydrate)!;
+    emit_macho64_got_and_stubs(image.as_slice(), plan.ref)!;
+
+    for sorted_i in 0usize..n {
+        let orig_i = order.get(sorted_i).unwrap();
+        let prod = products[orig_i].*;
+        let is_flurry = builtin.math.bit_and(prod.header.wire.flags.*, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+        prod.payload match {
+            .native_sections { sections, relocs, debug_bytes: _ } => {
+                var sec_ptrs = Vec<*Vec<u8>>.try_with_capacity(sections.len())!;
+                for s in 0usize..sections.len() {
+                    sec_ptrs.try_push(sections.get_ref(s).unwrap().bytes)!;
+                }
+                emit_macho64_cgu_sections(
+                    image.as_slice(),
+                    plan.ref,
+                    sorted_i,
+                    is_flurry,
+                    sec_ptrs.as_slice(),
+                    relocs.as_slice(),
+                )!;
+            },
+            _ => {},
+        }
+    }
+
+    let (
+        uuid,
+        cdhash,
+    ) = stamp_macho64_uuid_and_codesig(image.as_slice(), plan.layout, plan.codesig_ident.as_str())! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+
+    LinkedMachO64Output {
+        bytes: image,
+        layout: plan.layout,
+        uuid: uuid,
+        cdhash: cdhash,
+        icf_folded_count: plan.icf_folded_count,
+        gc_dead_count: plan.gc_dead_count,
+        ipra_saved_bytes: plan.ipra_saved_bytes,
+        live_cgu_count: plan.live_cgu_count,
+    }
+}
+
+pub fn link_macho64_parallel(
+    flprod_buffers: Slice<Slice<u8>>,
+    strings: *StringPool,
+    config: LinkConfig,
+) -> ![AllocErr, HydrateErr] LinkedMachO64Output
+where
+    outcomes strings.intern_io_outcomes() and read(flprod_buffers, flprod_buffers'reach, config'reach),
+{
+    let n = flprod_buffers.len();
+    var products = Vec<CguProduct>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        products.try_push(decode_flprod_full(flprod_buffers[i].*, strings).use(product_to_hydrate)!)!;
+    }
+    var prod_ptrs = Vec<*CguProduct>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        prod_ptrs.try_push(products.get_ref(i).unwrap())!;
+    }
+    link_macho64_parallel_products(prod_ptrs.as_slice(), strings, config)
+}
+
+{-
+    Path 3 bounded-memory streaming Mach-O 64 linker:
+    Header-only Phase A (`decode_flprod_region0` ONLY) -> windowed Region 1 relocation ->
+    deterministic `LC_UUID` & SHA-256 ad-hoc `LC_CODE_SIGNATURE`.
+    Guaranteed 100% bit-for-bit identical to `link_macho64_parallel`!
+-}
+pub fn link_macho64_streaming(
+    flprod_sources: Slice<Slice<u8>>,
+    strings: *StringPool,
+    config: LinkConfig,
+) -> ![AllocErr, HydrateErr] LinkedMachO64Output
+where
+    outcomes strings.intern_io_outcomes() and read(flprod_sources, flprod_sources'reach, config'reach),
+{
+    let n = flprod_sources.len();
+    var decoded_r0 = Vec<DecodedRegion0>.try_with_capacity(n)!;
+    var keys = Vec<CguAtomKey>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let src = flprod_sources[i].*;
+        let wire = decode_flprod_header(src).use(product_to_hydrate)!;
+        let r0_only? = src.slice(0usize, wire.region0_bytes.as(usize)) else {
+            return error HydrateErr.CorruptProductFormat;
+        }
+        let r0 = decode_flprod_region0(r0_only, strings).use(product_to_hydrate)!;
+        keys.try_push(r0.header.key)!;
+        decoded_r0.try_push(r0)!;
+    }
+
+    let order = sort_cgu_indices(keys.as_slice())!;
+    var hdr_ptrs = Vec<*CguProductHeader>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        hdr_ptrs.try_push(decoded_r0.get_ref(order.get(i).unwrap()).unwrap().header)!;
+    }
+
+    let plan = compute_macho64_link_plan(hdr_ptrs.as_slice(), strings, config)!;
+    var image = alloc_zeroed_bytes(plan.layout.total_file_bytes.as(usize))!;
+    let dylibs = dylib_views(plan.dylib_paths.ref)!;
+
+    write_macho64_skeleton(
+        image.as_slice(),
+        plan.layout,
+        plan.fixups_bytes.as_slice(),
+        plan.macho_syms.as_slice(),
+        plan.nlocalsym,
+        plan.nextdefsym,
+        plan.nundefsym,
+        plan.indirect_syms.as_slice(),
+        plan.strtab.as_slice(),
+        dylibs.as_slice(),
+        plan.stubs_indirect_idx,
+        plan.got_indirect_idx,
+    )
+        .use(macho_to_hydrate)!;
+    emit_macho64_got_and_stubs(image.as_slice(), plan.ref)!;
+
+    for sorted_i in 0usize..n {
+        let orig_i = order.get(sorted_i).unwrap();
+        let r0_ref = decoded_r0.get_ref(orig_i).unwrap();
+        let wire = r0_ref.header.wire.*;
+        let src = flprod_sources[orig_i].*;
+        let r1_start = wire.region1_offset.as(usize);
+        let r1_end? = r1_start.checked_add(wire.region1_bytes.as(usize)) else {
+            return error HydrateErr.CorruptProductFormat;
+        }
+        let r1_slice? = src.slice(r1_start, r1_end) else { return error HydrateErr.CorruptProductFormat; }
+        let r1 = decode_flprod_region1(
+            r1_slice,
+            r0_ref.header.section_tocs.as_slice(),
+            r0_ref.reloc_count.*,
+            r0_ref.relocs_rel_off.*,
+        )! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+        var sec_ptrs = Vec<*Vec<u8>>.try_with_capacity(r1.sections.len())!;
+        for s in 0usize..r1.sections.len() {
+            sec_ptrs.try_push(r1.sections.get_ref(s).unwrap().bytes)!;
+        }
+        let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+        emit_macho64_cgu_sections(
+            image.as_slice(),
+            plan.ref,
+            sorted_i,
+            is_flurry,
+            sec_ptrs.as_slice(),
+            r1.relocs.as_slice(),
+        )!;
+    }
+
+    let (
+        uuid,
+        cdhash,
+    ) = stamp_macho64_uuid_and_codesig(image.as_slice(), plan.layout, plan.codesig_ident.as_str())! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+
+    LinkedMachO64Output {
+        bytes: image,
+        layout: plan.layout,
+        uuid: uuid,
+        cdhash: cdhash,
+        icf_folded_count: plan.icf_folded_count,
+        gc_dead_count: plan.gc_dead_count,
+        ipra_saved_bytes: plan.ipra_saved_bytes,
+        live_cgu_count: plan.live_cgu_count,
+    }
+}
+
+{-
+    Emit a relocatable Mach-O 64 object file (`MH_OBJECT`) from a single `CguProduct`
+    (with Darwin `_`-normalized `nlist_64` symbols and Mach-O `relocation_info` entries).
+-}
+pub fn link_macho64_object(
+    product: *CguProduct,
+    strings: *StringPool,
+    arch: MachOArch,
+) -> ![AllocErr, HydrateErr] Vec<u8> {
+    let .native_sections { sections, relocs, debug_bytes: _ } = product.payload else {
+        return error HydrateErr.CorruptProductFormat;
+    }
+    let h = product.header;
+    let nsects = sections.len();
+
+    -- Build Darwin `_`-normalized `nlist_64` symtab: [extdefs..., undefs...]
+    var strtab = Vec<u8>.new();
+    strtab.try_push(0u8)!;
+    var syms = Vec<MachO64SymEntry>.new();
+
+    -- Precompute section VM base offsets (matches `emit_macho64_object` layout)
+    var sec_vm_addrs = Vec<u64>.try_with_capacity(nsects)!;
+    var vm_cur: u64 = 0u64;
+    for s in 0usize..nsects {
+        let toc = h.section_tocs.get(s).unwrap();
+        let al_log = if toc.align_log2 > 14u8 { 14u8 } else { toc.align_log2 }
+        let al = builtin.math.wrapping_shl(1u64, al_log.as(u32));
+        vm_cur = align_up(vm_cur, al);
+        sec_vm_addrs.try_push(vm_cur)!;
+        let sz = if toc.kind matches .bss_zero {
+            toc.byte_len.as(u64)
+        } else {
+            sections.get_ref(s).unwrap().bytes.len().as(u64)
+        }
+        vm_cur += sz;
+    }
+
+    for i in 0usize..h.exports.len() {
+        let ex = h.exports.get(i).unwrap();
+        let raw = strings.get(ex.name).unwrap_or("");
+        let norm = darwin_normalize_symbol(raw)!;
+        let off = strtab.len().as(u32);
+        strtab.try_extend_from_slice(str_as_bytes(norm.as_str()))!;
+        strtab.try_push(0u8)!;
+        let s_idx = ex.section_idx.as(usize);
+        let base_va = if s_idx < sec_vm_addrs.len() { sec_vm_addrs.get(s_idx).unwrap() } else { 0u64 }
+        syms
+            .try_push(
+                MachO64SymEntry {
+                    strx: off,
+                    n_type: builtin.math.bit_or(N_SECT, N_EXT),
+                    n_sect: (ex.section_idx + 1u32).as(u8),
+                    n_desc: 0u16,
+                    n_value: base_va + ex.offset.as(u64),
+                },
+            )!;
+    }
+    let nextdef = h.exports.len().as(u32);
+    for i in 0usize..h.imports.len() {
+        let im = h.imports.get(i).unwrap();
+        let raw = strings.get(im.symbol).unwrap_or("");
+        let norm = darwin_normalize_symbol(raw)!;
+        let off = strtab.len().as(u32);
+        strtab.try_extend_from_slice(str_as_bytes(norm.as_str()))!;
+        strtab.try_push(0u8)!;
+        syms
+            .try_push(
+                MachO64SymEntry {
+                    strx: off,
+                    n_type: builtin.math.bit_or(N_UNDF, N_EXT),
+                    n_sect: NO_SECT,
+                    n_desc: 0u16,
+                    n_value: 0u64,
+                },
+            )!;
+    }
+    let nundef = h.imports.len().as(u32);
+
+    -- Convert per-section relocations into a single flat DOD `MachO64ObjReloc[]` slab
+    var all_relocs = Vec<MachO64ObjReloc>.new();
+    var sec_reloc_starts = Vec<usize>.try_with_capacity(nsects)!;
+    var sec_reloc_counts = Vec<usize>.try_with_capacity(nsects)!;
+    for s in 0usize..nsects {
+        let r_start = all_relocs.len();
+        for ri in 0usize..relocs.len() {
+            let rel = relocs.get(ri).unwrap();
+            continue while rel.section_idx.as(usize) != s;
+            let mkind: u8 = if decode_macho_compact_reloc(rel) is mk? do {
+                mk
+            } else {
+                let rk = compact_reloc_kind(rel);
+                let mapped? = arch match {
+                    .arm64 => elf_reloc_to_macho64_arm64(rk),
+                    .x86_64 =>
+                        if rk <= u8.MAX.as(u32) { elf_reloc_to_macho64_x86_64(rk.as(u8)) } else { null },
+                } else {
+                    return error HydrateErr.RelocationOverflow;
+                }
+                mapped
+            }
+            let (is_ext, symnum) = rel.target match {
+                .local { index } => (false, index.as(u32) + 1u32), -- 1-based section ordinal
+                .imported { index } => (true, nextdef + index.as(u32)),
+            }
+            let (pcrel, rlen): Tuple<bool, u8> = arch match {
+                .arm64 =>
+                    when {
+                        mkind == ARM64_RELOC_UNSIGNED => (false, 3u8),
+                        mkind == ARM64_RELOC_BRANCH26
+                            or mkind == ARM64_RELOC_PAGE21
+                            or mkind == ARM64_RELOC_GOT_LOAD_PAGE21 => (true, 2u8),
+                        else => (false, 2u8),
+                    },
+                .x86_64 =>
+                    when {
+                        mkind == X86_64_RELOC_UNSIGNED => (false, 3u8),
+                        mkind == X86_64_RELOC_SIGNED
+                            or mkind == X86_64_RELOC_SIGNED_1
+                            or mkind == X86_64_RELOC_SIGNED_2
+                            or mkind == X86_64_RELOC_SIGNED_4
+                            or mkind == X86_64_RELOC_BRANCH
+                            or mkind == X86_64_RELOC_GOT_LOAD
+                            or mkind == X86_64_RELOC_GOT => (true, 2u8),
+                        else => (false, 2u8),
+                    },
+            }
+            all_relocs
+                .try_push(
+                    MachO64ObjReloc {
+                        r_address: rel.offset.as(i32),
+                        r_symbolnum: symnum,
+                        r_pcrel: pcrel,
+                        r_length: rlen,
+                        r_extern: is_ext,
+                        r_type: mkind,
+                    },
+                )!;
+        }
+        sec_reloc_starts.try_push(r_start)!;
+        sec_reloc_counts.try_push(all_relocs.len() - r_start)!;
+    }
+
+    var sec_inputs = Vec<MachO64ObjSectionInput>.try_with_capacity(nsects)!;
+    let code_flags = builtin.math.bit_or(S_ATTR_PURE_INSTRUCTIONS, S_ATTR_SOME_INSTRUCTIONS);
+    for s in 0usize..nsects {
+        let sec = sections.get_ref(s).unwrap();
+        let toc = h.section_tocs.get(s).unwrap();
+        let sname = if s < h.section_names.len() {
+            strings.get(h.section_names.get(s).unwrap()).unwrap_or("")
+        } else {
+            ""
+        }
+        let (sectname, segname, flags) = classify_macho_section(toc.kind, sname) match {
+            .text => ("__text", "__TEXT", code_flags),
+            .cstring => ("__cstring", "__TEXT", S_CSTRING_LITERALS),
+            .roconst => ("__const", "__TEXT", S_REGULAR),
+            .data => ("__data", "__DATA", S_REGULAR),
+            .bss => ("__bss", "__DATA", S_ZEROFILL),
+        }
+        sec_inputs
+            .try_push(
+                MachO64ObjSectionInput {
+                    sectname: sectname,
+                    segname: segname,
+                    align_log2: toc.align_log2.as(u32),
+                    flags: flags,
+                    data: sec.bytes.as_slice(),
+                    zerofill_size: toc.byte_len.as(u64),
+                    reloc_start: sec_reloc_starts.get(s).unwrap(),
+                    reloc_count: sec_reloc_counts.get(s).unwrap(),
+                },
+            )!;
+    }
+
+    emit_macho64_object(
+        arch,
+        sec_inputs.as_slice(),
+        all_relocs.as_slice(),
+        syms.as_slice(),
+        0u32,
+        nextdef,
+        nundef,
+        strtab.as_slice(),
+    )! {
+        AllocErr.OutOfMemory => error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => error AllocErr.InvalidLayout,
+        _ => error HydrateErr.CorruptProductFormat,
+    }
+}

@@ -10,6 +10,7 @@
 use diag.CompilerDiag;
 use errors.BudgetErr;
 use std.prelude.*;
+use strings.str_as_bytes;
 use target_kit.{Architecture, Endian, Environment, ObjectFormat, OperatingSystem, Triple}
 
 pub enum BuildMode {
@@ -110,8 +111,28 @@ impl TargetSpec {
         }
     }
 
+    pub pure fn x86_64_apple_darwin() -> Self {
+        Self {
+            arch: .x86_64,
+            os: .macos,
+            env: .unspecified,
+            object_format: .mach_o,
+            endian: .little,
+            pointer_bits: 64u8,
+        }
+    }
+
+    pub pure fn is_macos(self) -> bool = self.os == .macos;
+
+    pub pure fn is_darwin(self) -> bool = self.os == .macos;
+
+    pub pure fn is_mach_o(self) -> bool = self.object_format == .mach_o;
+
+    pub pure fn is_elf(self) -> bool = self.object_format == .elf;
+
     pub fn from_triple(text: str) -> ?Self {
-        let parsed = Triple.parse(text)! {
+        let normalized = normalize_versioned_darwin_triple(text);
+        let parsed = Triple.parse(normalized)! {
             _ => return null,
         }
         let layout = parsed.layout();
@@ -126,6 +147,47 @@ impl TargetSpec {
     }
 
     pub pure fn pointer_bytes(self) -> u8 = self.pointer_bits / 8u8;
+}
+
+fn strip_darwin_version_suffix(text: str, marker: str) -> &text ?str {
+    let raw = str_as_bytes(text);
+    let mlen = marker.len();
+    return null while raw.len() <= mlen;
+    var pos: usize = 0usize;
+    while pos + mlen < raw.len() {
+        let cand? = text.slice(pos.as(u64), (pos + mlen).as(u64)) else { return null; }
+        if cand == marker {
+            let tail_start = pos + mlen;
+            var has_digit = false;
+            var valid = true;
+            for j in tail_start..raw.len() {
+                let b = raw[j].*;
+                if b >= 48u8 and b <= 57u8 {
+                    has_digit = true;
+                } else if b != 46u8 {
+                    valid = false;
+                    break;
+                }
+            }
+            return text.slice(0u64, tail_start.as(u64)) while valid and has_digit;
+            return null;
+        }
+        pos += 1usize;
+    }
+    null
+}
+
+fn normalize_versioned_darwin_triple(text: str) -> &text str {
+    if strip_darwin_version_suffix(text, "-darwin") is s? do {
+        return s;
+    }
+    if strip_darwin_version_suffix(text, "-macosx") is s? do {
+        return s;
+    }
+    if strip_darwin_version_suffix(text, "-macos") is s? do {
+        return s;
+    }
+    text
 }
 
 pub effect emit_diag(diag: CompilerDiag);

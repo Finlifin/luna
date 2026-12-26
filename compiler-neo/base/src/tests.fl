@@ -265,11 +265,26 @@ test target_spec_host_presets_and_triple_parsing {
     std.panic.assert_eq(arm_darwin.env, .unspecified);
     std.panic.assert_eq(arm_darwin.object_format, .mach_o);
     std.panic.assert_eq(arm_darwin.pointer_bits, 64u8);
+    std.panic.assert(arm_darwin.is_macos() and arm_darwin.is_darwin() and arm_darwin.is_mach_o());
+    std.panic.assert(not arm_darwin.is_elf());
+
+    let x64_darwin = effects.TargetSpec.x86_64_apple_darwin();
+    std.panic.assert_eq(x64_darwin.arch, .x86_64);
+    std.panic.assert_eq(x64_darwin.os, .macos);
+    std.panic.assert_eq(x64_darwin.env, .unspecified);
+    std.panic.assert_eq(x64_darwin.object_format, .mach_o);
+    std.panic.assert_eq(x64_darwin.pointer_bits, 64u8);
+    std.panic.assert(x64_darwin.is_macos() and x64_darwin.is_darwin() and x64_darwin.is_mach_o());
 
     std.panic.assert_eq(effects.TargetSpec.from_triple("aarch64-unknown-linux-gnu").unwrap(), arm_linux);
     std.panic.assert_eq(effects.TargetSpec.from_triple("aarch64-linux-gnu").unwrap(), arm_linux);
     std.panic.assert_eq(effects.TargetSpec.from_triple("aarch64-apple-darwin").unwrap(), arm_darwin);
     std.panic.assert_eq(effects.TargetSpec.from_triple("arm64-apple-darwin").unwrap(), arm_darwin);
+    std.panic.assert_eq(effects.TargetSpec.from_triple("aarch64-apple-darwin23").unwrap(), arm_darwin);
+    std.panic.assert_eq(effects.TargetSpec.from_triple("arm64-apple-macos14.0").unwrap(), arm_darwin);
+    std.panic.assert_eq(effects.TargetSpec.from_triple("x86_64-apple-darwin").unwrap(), x64_darwin);
+    std.panic.assert_eq(effects.TargetSpec.from_triple("x86_64-apple-darwin22.6.0").unwrap(), x64_darwin);
+    std.panic.assert_eq(effects.TargetSpec.from_triple("x86_64-apple-macosx13.5").unwrap(), x64_darwin);
     std
         .panic
         .assert_eq(
@@ -284,4 +299,5 @@ test target_spec_host_presets_and_triple_parsing {
     std.panic.assert(effects.TargetSpec.from_triple("").is_none());
     std.panic.assert(effects.TargetSpec.from_triple("bogus").is_none());
     std.panic.assert(effects.TargetSpec.from_triple("mips-unknown-linux-gnu").is_none());
+    std.panic.assert(effects.TargetSpec.from_triple("aarch64-apple-darwinabc").is_none());
 }

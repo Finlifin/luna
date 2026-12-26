@@ -28,6 +28,9 @@ pub enum MergeFormat {
     elf64_executable,
     elf64_shared,
     elf64_static_archive,
+    macho64_executable,
+    macho64_dylib,
+    macho64_object,
     wasm32_module,
 }
 

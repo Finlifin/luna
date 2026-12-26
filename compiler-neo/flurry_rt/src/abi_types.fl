@@ -321,6 +321,61 @@ impl RtTargetArch {
 }
 
 {-
+    Target operating system selector for `flurry_rt` startup & syscall stub emission.
+    Linux remains 100% zero-libc / zero-crt (`_start` + raw kernel syscalls);
+    macOS/Darwin uses `LC_MAIN` (`_main`) + BSD syscall conventions & 16 KiB ARM64 pages.
+-}
+pub enum RtTargetOs {
+    linux,
+    macos,
+}
+
+derive Clone, Copy, Eq, Debug for RtTargetOs;
+
+impl RtTargetOs {
+    pub pure comptime fn host() -> Self {
+        if build.target.is_macos() {
+            RtTargetOs.macos
+        } else {
+            RtTargetOs.linux
+        }
+    }
+
+    pub pure fn is_linux(self) -> bool = self matches .linux;
+
+    pub pure fn is_macos(self) -> bool = self matches .macos;
+
+    pub pure fn symbol_prefix(self) -> str {
+        self match {
+            .linux => "",
+            .macos => "_",
+        }
+    }
+
+    pub pure fn entry_symbol(self) -> str {
+        self match {
+            .linux => "_start",
+            .macos => "_main",
+        }
+    }
+
+    pub pure fn default_page_size(self, arch: RtTargetArch) -> usize {
+        self match {
+            .linux =>
+                arch match {
+                    .x86_64 => 4096usize,
+                    .aarch64 => 65536usize,
+                },
+            .macos =>
+                arch match {
+                    .x86_64 => 4096usize,
+                    .aarch64 => 16384usize,
+                },
+        }
+    }
+}
+
+{-
     Export descriptor for `flurry_rt` atomic CGU symbols (`EntryRole.rt_primitive`).
 -}
 pub struct RtSymbolSpec {

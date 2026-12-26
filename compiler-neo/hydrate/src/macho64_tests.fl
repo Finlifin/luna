@@ -1,0 +1,1366 @@
+{-
+    `luna_hydrate.macho64_tests` — Comprehensive macOS Mach-O 64-bit (`aarch64-apple-darwin`
+    & `x86_64-apple-darwin`) tests covering:
+      1. `MH_MAGIC_64`, `CPU_TYPE_ARM64` / `CPU_TYPE_X86_64`, `MH_EXECUTE`, `MH_PIE`,
+         16 KiB (`0x4000`) ARM64 & 4 KiB (`0x1000`) x86-64 segment alignment, and full
+         load command table validation (`__PAGEZERO`, `__TEXT`, `__DATA_CONST`, `__DATA`,
+         `__LINKEDIT`, `LC_DYLD_CHAINED_FIXUPS`, `LC_SYMTAB`, `LC_DYSYMTAB`,
+         `LC_LOAD_DYLINKER`, `LC_UUID`, `LC_BUILD_VERSION`, `LC_SOURCE_VERSION`,
+         `LC_MAIN`, `LC_LOAD_DYLIB`, `LC_CODE_SIGNATURE`).
+      2. ARM64 & x86-64 Mach-O relocations (`ARM64_RELOC_UNSIGNED`, `BRANCH26`, `PAGE21`,
+         `PAGEOFF12` across ADD/LDST8..128, `GOT_LOAD_PAGE21`, `GOT_LOAD_PAGEOFF12`,
+         `POINTER_TO_GOT`; `X86_64_RELOC_UNSIGNED`, `SIGNED`, `SIGNED_1/2/4`, `BRANCH`,
+         `GOT_LOAD` + `mov->lea` relaxation, `GOT`), range checks, and Zero-Flurry-TLS gate.
+      3. Big-endian SHA-256 ad-hoc `LC_CODE_SIGNATURE` (SuperBlob + CodeDirectory v0x20400):
+         exact multi-page SHA-256 slot verification + tamper detection.
+      4. Darwin `_` symbol mangling, `__TEXT,__stubs`, `__DATA_CONST,__got`, and
+         `LC_DYLD_CHAINED_FIXUPS` for dynamic external dylib imports on both ARM64 & x86-64.
+      5. Target OS dispatch (`Linux` -> ELF64, `Darwin` -> Mach-O 64) + Path 2 == Path 3
+         bit-for-bit determinism for both ARM64 and x86-64 Darwin targets.
+      6. Relocatable `MH_OBJECT` (`.o`) emission cross-verified by `object_kit.ObjectFile.parse`.
+-}
+use elf64_emit.{ElfArch, R_AARCH64_CALL26, R_X86_64_PLT32, make_compact_reloc, write_u32_le_at}
+use errors.{HydrateErr, MachOErr}
+use luna_base.{DeclId, Digest128, Digest256, DiskHandle, StringPool, TargetSpec}
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
+use luna_pipeline.{
+    AtomKind,
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    DomainId,
+    EntryRole,
+    ExportedSymbol,
+    FLPROD_PAGE_ALIGN,
+    HydrateGroupId,
+    IPRA_FLAG_FLURRY_FAST,
+    ImportedRef,
+    IpraFnSummary,
+    ProductPayload,
+    ProductPayloadKind,
+    SECTION_FLAG_EXECUTABLE,
+    SectionBlob,
+    SectionKind,
+    SectionToc,
+    SymbolVisibility,
+}
+use macho64_emit.{
+    ARM64_RELOC_BRANCH26,
+    ARM64_RELOC_GOT_LOAD_PAGE21,
+    ARM64_RELOC_GOT_LOAD_PAGEOFF12,
+    ARM64_RELOC_PAGE21,
+    ARM64_RELOC_PAGEOFF12,
+    ARM64_RELOC_POINTER_TO_GOT,
+    ARM64_RELOC_TLVP_LOAD_PAGE21,
+    ARM64_RELOC_TLVP_LOAD_PAGEOFF12,
+    ARM64_RELOC_UNSIGNED,
+    BinaryFormat,
+    CPU_SUBTYPE_ARM64_ALL,
+    CPU_SUBTYPE_X86_64_ALL,
+    CPU_TYPE_ARM64,
+    CPU_TYPE_X86_64,
+    CSMAGIC_CODEDIRECTORY,
+    CSMAGIC_EMBEDDED_SIGNATURE,
+    CS_ADHOC,
+    CS_EXECSEG_MAIN_BINARY,
+    CS_HASHTYPE_SHA256,
+    CS_LINKER_SIGNED,
+    CS_PAGE_SHIFT,
+    CS_SHA256_LEN,
+    CS_VERSION_EXECSEG,
+    DARWIN_DYLINKER_PATH,
+    DARWIN_LIBSYSTEM_PATH,
+    DYLD_CHAINED_IMPORT,
+    LC_BUILD_VERSION,
+    LC_CODE_SIGNATURE,
+    LC_DYLD_CHAINED_FIXUPS,
+    LC_DYSYMTAB,
+    LC_LOAD_DYLIB,
+    LC_LOAD_DYLINKER,
+    LC_MAIN,
+    LC_SEGMENT_64,
+    LC_SOURCE_VERSION,
+    LC_SYMTAB,
+    LC_UUID,
+    MACHO_ARM64_STUB_BYTES,
+    MACHO_DEFAULT_BASE_VADDR,
+    MACHO_PAGEZERO_SIZE,
+    MACHO_PAGE_SIZE_ARM64,
+    MACHO_PAGE_SIZE_X86_64,
+    MACHO_X86_64_STUB_BYTES,
+    MH_EXECUTE,
+    MH_MAGIC_64,
+    MH_PIE,
+    MachOArch,
+    PLATFORM_MACOS,
+    SG_READ_ONLY,
+    TargetOs,
+    X86_64_RELOC_BRANCH,
+    X86_64_RELOC_GOT,
+    X86_64_RELOC_GOT_LOAD,
+    X86_64_RELOC_SIGNED,
+    X86_64_RELOC_SIGNED_1,
+    X86_64_RELOC_SIGNED_2,
+    X86_64_RELOC_SIGNED_4,
+    X86_64_RELOC_TLV,
+    X86_64_RELOC_UNSIGNED,
+    apply_macho64_arm64_reloc,
+    apply_macho64_x86_64_reloc,
+    darwin_demangle_symbol,
+    darwin_mangle_symbol,
+    darwin_normalize_symbol,
+    macho_read_u32_be,
+    macho_read_u32_le,
+    macho_read_u64_be,
+    macho_read_u64_le,
+    make_macho_compact_reloc,
+    verify_macho64_adhoc_codesig,
+    verify_zero_flurry_tls_macho64,
+}
+use macho64_link.{link_macho64_object, link_macho64_parallel, link_macho64_streaming}
+use object_kit.{Format, ObjectFile}
+use path_parallel.{BinaryLayout, LinkConfig, hydrate_link_parallel}
+use path_streaming.{StreamingLinkConfig, hydrate_link_streaming}
+use product_format.{compute_canonical_section_hash, try_encode_flprod}
+use std.prelude.*;
+
+fn push_u32_insn(out: *Vec<u8>, insn: u32) {
+    let b = insn.to_le_bytes();
+    for i in 0usize..4usize {
+        out.push(b[i].*);
+    }
+}
+
+fn read_fixed_cstr(buf: Slice<u8>, off: usize, max_len: usize) -> &buf str {
+    var end = off;
+    let lim = (off + max_len).min(buf.len());
+    while end < lim and buf[end].* != 0u8 {
+        end += 1usize;
+    }
+    let slice = buf.slice(off, end).unwrap();
+    std.text.from_utf8(slice.ref).unwrap()
+}
+
+fn make_macho_cgu_product(
+    strings: *StringPool,
+    decl_raw: u32,
+    export_name: str,
+    sec_name_str: str,
+    code: Slice<u8>,
+    sec_kind: SectionKind,
+    align_log2: u8,
+    imports: Slice<str>,
+    relocs: Slice<CompactReloc>,
+    .extern_c_imports: bool = false,
+) -> CguProduct {
+    let exp_sym = strings.intern(export_name).unwrap();
+    let sec_name = strings.intern(sec_name_str).unwrap();
+    let flags: u8 = if sec_kind matches .text_hot or .text_normal or .text_cold {
+        SECTION_FLAG_EXECUTABLE
+    } else {
+        0u8
+    }
+    let key = CguAtomKey {
+        domain: DomainId.HOST_NATIVE,
+        role: EntryRole.normal_fn,
+        kind: AtomKind.fn_unit,
+        augment_hash: Digest128.ZERO,
+        physical: PhysicalCodegenKey {
+            decl: DeclId.new(decl_raw).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            dispatch_hash: Digest128.hash_str(export_name),
+        },
+    }
+    var bytes = Vec<u8>.with_capacity(code.len());
+    bytes.extend_from_slice(code);
+    var rel_vec = Vec<CompactReloc>.with_capacity(relocs.len());
+    for i in 0usize..relocs.len() {
+        rel_vec.push(relocs[i].*);
+    }
+    let digest = compute_canonical_section_hash(sec_kind, align_log2, flags, bytes.as_slice(), relocs);
+    let toc = SectionToc {
+        kind: sec_kind,
+        align_log2: align_log2,
+        icf_flags: flags,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: if sec_kind matches .bss_zero { code.len().as(u32) } else { bytes.len().as(u32) },
+        reloc_start: 0u32,
+        reloc_count: relocs.len().as(u32),
+        canonical_content_hash: digest,
+    }
+    var header = CguProductHeader.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    header.wire.region1_offset = FLPROD_PAGE_ALIGN;
+    header.wire.region1_bytes = bytes.len().as(u64);
+    header.wire.cgu_digest = digest;
+    header.wire.section_count = 1u32;
+    header.wire.export_count = 1u32;
+    header.wire.import_count = imports.len().as(u32);
+    header.ipra = IpraFnSummary.empty();
+    header.ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    header.section_tocs.push(toc);
+    header.section_names.push(sec_name);
+    header
+        .exports
+        .push(
+            ExportedSymbol {
+                name: exp_sym,
+                section_idx: 0u32,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: bytes.len().as(u32),
+                align: 1u32.wrapping_shl(align_log2.as(u32)),
+            },
+        );
+    for i in 0usize..imports.len() {
+        let imp_sym = strings.intern(imports[i].*).unwrap();
+        header
+            .imports
+            .push(
+                ImportedRef {
+                    symbol: imp_sym,
+                    expected_interface: null,
+                    is_extern_c: extern_c_imports,
+                    is_weak_extern: false,
+                },
+            );
+    }
+    var secs = Vec<SectionBlob>.new();
+    secs.push(SectionBlob { toc: toc, bytes: bytes });
+    CguProduct {
+        header: header,
+        payload: ProductPayload.native_sections {
+            sections: secs,
+            relocs: rel_vec,
+            debug_bytes: Vec<u8>.new(),
+        },
+    }
+}
+
+fn encode_cgu(prod: *CguProduct, strings: *StringPool) -> Vec<u8> {
+    try_encode_flprod(prod, strings)! {
+        _ => std.panic.panic("try_encode_flprod failed"),
+    }
+}
+
+fn verify_macho_executable_structure(
+    raw: Slice<u8>,
+    expected_cputype: u32,
+    expected_cpusubtype: u32,
+    expected_page_size: u64,
+    expect_data_const: bool,
+    expect_data_seg: bool,
+    expected_entry_off: u64,
+) {
+    -- Verify 32B Mach-O 64 header
+    std.panic.assert_eq(macho_read_u32_le(raw, 0usize).unwrap(), MH_MAGIC_64);
+    std.panic.assert_eq(macho_read_u32_le(raw, 4usize).unwrap(), expected_cputype);
+    std.panic.assert_eq(macho_read_u32_le(raw, 8usize).unwrap(), expected_cpusubtype);
+    std.panic.assert_eq(macho_read_u32_le(raw, 12usize).unwrap(), MH_EXECUTE);
+    let ncmds = macho_read_u32_le(raw, 16usize).unwrap();
+    let sizeofcmds = macho_read_u32_le(raw, 20usize).unwrap();
+    let flags = macho_read_u32_le(raw, 24usize).unwrap();
+    std.panic.assert(builtin.math.bit_and(flags, MH_PIE) != 0u32);
+    std.panic.assert_eq(macho_read_u32_le(raw, 28usize).unwrap(), 0u32);
+
+    var saw_pagezero = false;
+    var saw_text = false;
+    var saw_data_const = false;
+    var saw_data = false;
+    var saw_linkedit = false;
+    var saw_chained = false;
+    var saw_symtab = false;
+    var saw_dysymtab = false;
+    var saw_dylinker = false;
+    var saw_uuid = false;
+    var saw_build_ver = false;
+    var saw_source_ver = false;
+    var saw_main = false;
+    var saw_libsystem = false;
+    var saw_codesig = false;
+    var cs_off = 0u64;
+    var cs_size = 0u64;
+
+    var cur = 32usize;
+    for _ in 0u32..ncmds {
+        let cmd = macho_read_u32_le(raw, cur).unwrap();
+        let cmdsize = macho_read_u32_le(raw, cur + 4usize).unwrap();
+        std.panic.assert(cmdsize >= 8u32 and (cmdsize % 8u32) == 0u32);
+        when {
+            cmd == LC_SEGMENT_64 => {
+                let segname = read_fixed_cstr(raw, cur + 8usize, 16usize);
+                let vmaddr = macho_read_u64_le(raw, cur + 24usize).unwrap();
+                let vmsize = macho_read_u64_le(raw, cur + 32usize).unwrap();
+                let fileoff = macho_read_u64_le(raw, cur + 40usize).unwrap();
+                let filesize = macho_read_u64_le(raw, cur + 48usize).unwrap();
+                when {
+                    segname == "__PAGEZERO" => {
+                        saw_pagezero = true;
+                        std.panic.assert_eq(vmaddr, 0u64);
+                        std.panic.assert_eq(vmsize, MACHO_PAGEZERO_SIZE);
+                        std.panic.assert_eq(filesize, 0u64);
+                    },
+                    segname == "__TEXT" => {
+                        saw_text = true;
+                        std.panic.assert_eq(vmaddr, MACHO_DEFAULT_BASE_VADDR);
+                        std.panic.assert_eq(fileoff, 0u64);
+                        std.panic.assert_eq(vmsize % expected_page_size, 0u64);
+                        std.panic.assert_eq(filesize % expected_page_size, 0u64);
+                    },
+                    segname == "__DATA_CONST" => {
+                        saw_data_const = true;
+                        std.panic.assert_eq(vmaddr % expected_page_size, 0u64);
+                        std.panic.assert_eq(fileoff % expected_page_size, 0u64);
+                        std.panic.assert_eq(vmsize % expected_page_size, 0u64);
+                        std.panic.assert_eq(macho_read_u32_le(raw, cur + 68usize).unwrap(), SG_READ_ONLY);
+                    },
+                    segname == "__DATA" => {
+                        saw_data = true;
+                        std.panic.assert_eq(vmaddr % expected_page_size, 0u64);
+                        std.panic.assert_eq(fileoff % expected_page_size, 0u64);
+                        std.panic.assert_eq(vmsize % expected_page_size, 0u64);
+                    },
+                    segname == "__LINKEDIT" => {
+                        saw_linkedit = true;
+                        std.panic.assert_eq(vmaddr % expected_page_size, 0u64);
+                        std.panic.assert_eq(fileoff % expected_page_size, 0u64);
+                        std.panic.assert_eq(fileoff + filesize, raw.len().as(u64));
+                    },
+                    else => {},
+                }
+            },
+            cmd == LC_DYLD_CHAINED_FIXUPS => saw_chained = true,
+            cmd == LC_SYMTAB => saw_symtab = true,
+            cmd == LC_DYSYMTAB => saw_dysymtab = true,
+            cmd == LC_LOAD_DYLINKER => {
+                saw_dylinker = true;
+                let name_off = macho_read_u32_le(raw, cur + 8usize).unwrap().as(usize);
+                let path = read_fixed_cstr(raw, cur + name_off, cmdsize.as(usize) - name_off);
+                std.panic.assert_eq(path, DARWIN_DYLINKER_PATH);
+            },
+            cmd == LC_UUID => saw_uuid = true,
+            cmd == LC_BUILD_VERSION => {
+                saw_build_ver = true;
+                std.panic.assert_eq(macho_read_u32_le(raw, cur + 8usize).unwrap(), PLATFORM_MACOS);
+            },
+            cmd == LC_SOURCE_VERSION => saw_source_ver = true,
+            cmd == LC_MAIN => {
+                saw_main = true;
+                std.panic.assert_eq(macho_read_u64_le(raw, cur + 8usize).unwrap(), expected_entry_off);
+            },
+            cmd == LC_LOAD_DYLIB => {
+                let name_off = macho_read_u32_le(raw, cur + 8usize).unwrap().as(usize);
+                let path = read_fixed_cstr(raw, cur + name_off, cmdsize.as(usize) - name_off);
+                if path == DARWIN_LIBSYSTEM_PATH {
+                    saw_libsystem = true;
+                }
+            },
+            cmd == LC_CODE_SIGNATURE => {
+                saw_codesig = true;
+                cs_off = macho_read_u32_le(raw, cur + 8usize).unwrap().as(u64);
+                cs_size = macho_read_u32_le(raw, cur + 12usize).unwrap().as(u64);
+                std.panic.assert_eq(cs_off % 16u64, 0u64);
+                std.panic.assert_eq(cs_off + cs_size, raw.len().as(u64));
+            },
+            else => {},
+        }
+        cur += cmdsize.as(usize);
+    }
+
+    std.panic.assert_eq((cur - 32usize).as(u32), sizeofcmds);
+    std.panic.assert(saw_pagezero and saw_text and saw_linkedit);
+    std.panic.assert_eq(saw_data_const, expect_data_const);
+    std.panic.assert_eq(saw_data, expect_data_seg);
+    std.panic.assert(saw_chained and saw_symtab and saw_dysymtab and saw_dylinker);
+    std
+        .panic
+        .assert(
+            saw_uuid and saw_build_ver and saw_source_ver and saw_main and saw_libsystem and saw_codesig,
+        );
+
+    -- Verify every single SHA-256 hash slot inside LC_CODE_SIGNATURE
+    let _ = verify_macho64_adhoc_codesig(raw, cs_off, cs_size).unwrap();
+}
+
+test macho64_arm64_and_x86_64_header_segments_page_alignment_and_load_commands {
+    var strings = StringPool.new();
+
+    -- 1. `aarch64-apple-darwin` (16 KiB page alignment): `_main`, `__cstring`, `__const`, `__data`, `__bss`
+    var arm_main = Vec<u8>.new();
+    push_u32_insn(arm_main.ref, 0x9000_0001u32); -- adrp x1, msg@PAGE
+    push_u32_insn(arm_main.ref, 0x9100_0021u32); -- add  x1, x1, msg@PAGEOFF
+    push_u32_insn(arm_main.ref, 0xD280_0540u32); -- mov  x0, #42
+    push_u32_insn(arm_main.ref, 0xD65F_03C0u32); -- ret
+    let arm_rels =
+        [
+            make_macho_compact_reloc(
+                0u32,
+                ARM64_RELOC_PAGE21,
+                0u32,
+                DiskHandle.imported_at(0u32).unwrap(),
+                0i32,
+            ),
+            make_macho_compact_reloc(
+                0u32,
+                ARM64_RELOC_PAGEOFF12,
+                4u32,
+                DiskHandle.imported_at(0u32).unwrap(),
+                0i32,
+            ),
+        ];
+    let p_arm_main =
+        make_macho_cgu_product(
+            strings.ref,
+            101u32,
+            "main",
+            ".text",
+            arm_main.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            ["hello_msg"].as_slice(),
+            arm_rels.as_slice(),
+        );
+    let cstr_bytes = [72u8, 105u8, 0u8]; -- "Hi\0"
+    let p_cstr =
+        make_macho_cgu_product(
+            strings.ref,
+            102u32,
+            "hello_msg",
+            ".cstring",
+            cstr_bytes.as_slice(),
+            SectionKind.rodata,
+            0u8,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+        );
+    let const_bytes = [1u8, 2u8, 3u8, 4u8];
+    let p_const =
+        make_macho_cgu_product(
+            strings.ref,
+            103u32,
+            "const_val",
+            ".rodata",
+            const_bytes.as_slice(),
+            SectionKind.rodata,
+            2u8,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+        );
+    let data_bytes = [9u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    let p_data =
+        make_macho_cgu_product(
+            strings.ref,
+            104u32,
+            "global_counter",
+            ".data",
+            data_bytes.as_slice(),
+            SectionKind.data_rw,
+            3u8,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+        );
+    let bss_bytes = Array<u8, 64usize>.from_repeat(0u8);
+    let p_bss =
+        make_macho_cgu_product(
+            strings.ref,
+            105u32,
+            "zero_buf",
+            ".bss",
+            bss_bytes.as_slice(),
+            SectionKind.bss_zero,
+            4u8,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+        );
+
+    let arm_bufs =
+        [
+            encode_cgu(p_arm_main.ref, strings.ref),
+            encode_cgu(p_cstr.ref, strings.ref),
+            encode_cgu(p_const.ref, strings.ref),
+            encode_cgu(p_data.ref, strings.ref),
+            encode_cgu(p_bss.ref, strings.ref),
+        ];
+    let arm_slices =
+        [
+            arm_bufs[0usize].as_slice(),
+            arm_bufs[1usize].as_slice(),
+            arm_bufs[2usize].as_slice(),
+            arm_bufs[3usize].as_slice(),
+            arm_bufs[4usize].as_slice(),
+        ];
+    var arm_cfg = LinkConfig.default_macos_arm64();
+    arm_cfg.enable_gc = false; -- keep all sections (__cstring, __const, __data, __bss) live for inspection
+    let arm_out = link_macho64_parallel(arm_slices.as_slice(), strings.ref, arm_cfg)! {
+        _ => std.panic.panic("link_macho64_parallel arm64 failed"),
+    }
+
+    std.panic.assert_eq(arm_out.layout.page_size, MACHO_PAGE_SIZE_ARM64);
+    std.panic.assert(arm_out.layout.has_cstring and arm_out.layout.has_const);
+    std
+        .panic
+        .assert(
+            arm_out.layout.has_data_seg and arm_out.layout.has_data_sect and arm_out.layout.has_bss_sect,
+        );
+    verify_macho_executable_structure(
+        arm_out.bytes.as_slice(),
+        CPU_TYPE_ARM64,
+        CPU_SUBTYPE_ARM64_ALL,
+        MACHO_PAGE_SIZE_ARM64,
+        false,
+        true,
+        arm_out.layout.entry_off_in_text_seg,
+    );
+
+    -- Verify `add x1, x1, #lo12(hello_msg)` was patched with exact cstring_vaddr & 0xFFF
+    let patched_add =
+        macho_read_u32_le(arm_out.bytes.as_slice(), arm_out.layout.text_file_off.as(usize) + 4usize)
+            .unwrap();
+    let expected_lo12 = builtin.math.bit_and(arm_out.layout.cstring_vaddr, 0xFFFu64).as(u32);
+    std
+        .panic
+        .assert_eq(
+            patched_add,
+            builtin.math.bit_or(0x9100_0021u32, builtin.math.wrapping_shl(expected_lo12, 10u32)),
+        );
+
+    -- 2. `x86_64-apple-darwin` (4 KiB page alignment): `_main` calling `_helper` via `X86_64_RELOC_BRANCH`
+    let x64_main_code = [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]; -- call rel32; ret
+    let x64_rels =
+        [
+            make_macho_compact_reloc(
+                0u32,
+                X86_64_RELOC_BRANCH,
+                1u32,
+                DiskHandle.imported_at(0u32).unwrap(),
+                0i32,
+            ),
+        ];
+    let p_x64_main =
+        make_macho_cgu_product(
+            strings.ref,
+            201u32,
+            "_main",
+            ".text",
+            x64_main_code.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            ["helper"].as_slice(),
+            x64_rels.as_slice(),
+        );
+    let x64_helper_code = [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]; -- mov eax, 42; ret
+    let p_x64_helper =
+        make_macho_cgu_product(
+            strings.ref,
+            202u32,
+            "helper",
+            ".text",
+            x64_helper_code.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+        );
+    let x64_b0 = encode_cgu(p_x64_main.ref, strings.ref);
+    let x64_b1 = encode_cgu(p_x64_helper.ref, strings.ref);
+    let x64_cfg = LinkConfig.default_macos_x86_64();
+    let x64_out = link_macho64_parallel(
+        [x64_b0.as_slice(), x64_b1.as_slice()].as_slice(),
+        strings.ref,
+        x64_cfg,
+    )! {
+        _ => std.panic.panic("link_macho64_parallel x86_64 failed"),
+    }
+
+    std.panic.assert_eq(x64_out.layout.page_size, MACHO_PAGE_SIZE_X86_64);
+    verify_macho_executable_structure(
+        x64_out.bytes.as_slice(),
+        CPU_TYPE_X86_64,
+        CPU_SUBTYPE_X86_64_ALL,
+        MACHO_PAGE_SIZE_X86_64,
+        false,
+        false,
+        x64_out.layout.entry_off_in_text_seg,
+    );
+
+    -- Verify `call rel32` displacement equals `helper_va - (main_va + 5)` (16B aligned -> +11 bytes)
+    let call_disp =
+        macho_read_u32_le(x64_out.bytes.as_slice(), x64_out.layout.text_file_off.as(usize) + 1usize)
+            .unwrap();
+    std.panic.assert_eq(call_disp'bitvec.as(i32), 11i32);
+}
+
+test macho64_arm64_and_x86_64_relocations_range_checks_and_tls_gate {
+    -- ── ARM64 Mach-O Relocations ──
+    var b8 = Array<u8, 8usize>.from_repeat(0u8);
+    apply_macho64_arm64_reloc(
+        b8.as_slice(),
+        0usize,
+        ARM64_RELOC_UNSIGNED,
+        0x1_0000_4000u64,
+        16i64,
+        0x1_0000_0000u64,
+        0u64,
+        0u64,
+    )
+        .unwrap();
+    std.panic.assert_eq(macho_read_u64_le(b8.as_slice(), 0usize).unwrap(), 0x1_0000_4010u64);
+
+    var b4 = Array<u8, 4usize>.from_repeat(0u8);
+
+    -- BRANCH26 (`bl #delta`)
+    write_u32_le_at(b4.as_slice(), 0usize, 0x9400_0000u32).unwrap();
+    apply_macho64_arm64_reloc(
+        b4.as_slice(),
+        0usize,
+        ARM64_RELOC_BRANCH26,
+        0x1_0000_4020u64,
+        0i64,
+        0x1_0000_4000u64,
+        0u64,
+        0u64,
+    )
+        .unwrap();
+    std.panic.assert_eq(macho_read_u32_le(b4.as_slice(), 0usize).unwrap(), 0x9400_0008u32);
+    std
+        .panic
+        .assert(
+            apply_macho64_arm64_reloc(
+                b4.as_slice(),
+                0usize,
+                ARM64_RELOC_BRANCH26,
+                0x1_1000_0000u64,
+                0i64,
+                0x1_0000_0000u64,
+                0u64,
+                0u64,
+            )
+                matches error MachOErr.RelocationOverflow,
+        );
+
+    -- PAGE21 (`adrp x1, target@PAGE`, 4 KiB ISA page even on 16 KiB VM macOS!)
+    write_u32_le_at(b4.as_slice(), 0usize, 0x9000_0001u32).unwrap();
+    apply_macho64_arm64_reloc(
+        b4.as_slice(),
+        0usize,
+        ARM64_RELOC_PAGE21,
+        0x1_0001_0340u64,
+        0i64,
+        0x1_0000_0004u64,
+        0u64,
+        0u64,
+    )
+        .unwrap();
+
+    -- 16 4KiB pages -> immlo=0, immhi=4<<5=0x80
+    std.panic.assert_eq(macho_read_u32_le(b4.as_slice(), 0usize).unwrap(), 0x9000_0081u32);
+
+    -- PAGEOFF12 auto-scaling across ADD (shift 0), LDRB (0), LDRH (1), LDR W (2), LDR X (3), LDR Q (4)
+    let pageoff_cases =
+        [
+            (0x9100_0021u32, 0u32), -- add x1, x1, #0
+            (0x3940_0020u32, 0u32), -- ldrb w0, [x1, #0]
+            (0x7940_0020u32, 1u32), -- ldrh w0, [x1, #0]
+            (0xB940_0020u32, 2u32), -- ldr  w0, [x1, #0]
+            (0xF940_0020u32, 3u32), -- ldr  x0, [x1, #0]
+            (0x3DC0_0020u32, 4u32), -- ldr  q0, [x1, #0]
+        ];
+    for i in 0usize..pageoff_cases.len() {
+        let (base_insn, shift) = pageoff_cases[i].*;
+        write_u32_le_at(b4.as_slice(), 0usize, base_insn).unwrap();
+        apply_macho64_arm64_reloc(
+            b4.as_slice(),
+            0usize,
+            ARM64_RELOC_PAGEOFF12,
+            0x1_0001_0100u64,
+            0i64,
+            0x1_0000_0008u64,
+            0u64,
+            0u64,
+        )
+            .unwrap();
+        let expected_imm12 = 0x100u32.wrapping_shr(shift);
+        std
+            .panic
+            .assert_eq(
+                macho_read_u32_le(b4.as_slice(), 0usize).unwrap(),
+                builtin.math.bit_or(base_insn, expected_imm12.wrapping_shl(10u32)),
+            );
+    }
+
+    -- Unaligned 8-byte LDR X PAGEOFF12 must reject
+    write_u32_le_at(b4.as_slice(), 0usize, 0xF940_0020u32).unwrap();
+    std
+        .panic
+        .assert(
+            apply_macho64_arm64_reloc(
+                b4.as_slice(),
+                0usize,
+                ARM64_RELOC_PAGEOFF12,
+                0x1_0001_0104u64,
+                0i64,
+                0x1_0000_0008u64,
+                0u64,
+                0u64,
+            )
+                matches error MachOErr.RelocationOverflow,
+        );
+
+    -- GOT_LOAD_PAGE21, GOT_LOAD_PAGEOFF12, POINTER_TO_GOT
+    write_u32_le_at(b4.as_slice(), 0usize, 0x9000_0010u32).unwrap();
+    apply_macho64_arm64_reloc(
+        b4.as_slice(),
+        0usize,
+        ARM64_RELOC_GOT_LOAD_PAGE21,
+        0u64,
+        0i64,
+        0x1_0000_0000u64,
+        0x1_0000_4018u64,
+        0u64,
+    )
+        .unwrap();
+
+    -- 4 4KiB pages -> immlo=0, immhi=1<<5=0x20
+    std.panic.assert_eq(macho_read_u32_le(b4.as_slice(), 0usize).unwrap(), 0x9000_0030u32);
+    write_u32_le_at(b4.as_slice(), 0usize, 0xF940_0210u32).unwrap();
+    apply_macho64_arm64_reloc(
+        b4.as_slice(),
+        0usize,
+        ARM64_RELOC_GOT_LOAD_PAGEOFF12,
+        0u64,
+        0i64,
+        0x1_0000_0004u64,
+        0x1_0000_4018u64,
+        0u64,
+    )
+        .unwrap();
+    std
+        .panic
+        .assert_eq(
+            macho_read_u32_le(b4.as_slice(), 0usize).unwrap(),
+            builtin.math.bit_or(0xF940_0210u32, 3u32.wrapping_shl(10u32)),
+        );
+    apply_macho64_arm64_reloc(
+        b4.as_slice(),
+        0usize,
+        ARM64_RELOC_POINTER_TO_GOT,
+        0u64,
+        0i64,
+        0x1_0000_0100u64,
+        0x1_0000_4100u64,
+        0u64,
+    )
+        .unwrap();
+    std.panic.assert_eq(macho_read_u32_le(b4.as_slice(), 0usize).unwrap(), 0x4000u32);
+
+    -- ── x86-64 Mach-O Relocations ──
+    apply_macho64_x86_64_reloc(
+        b8.as_slice(),
+        0usize,
+        X86_64_RELOC_UNSIGNED,
+        0x1_0000_2000u64,
+        8i64,
+        0x1_0000_0000u64,
+        0u64,
+        0u64,
+        false,
+    )
+        .unwrap();
+    std.panic.assert_eq(macho_read_u64_le(b8.as_slice(), 0usize).unwrap(), 0x1_0000_2008u64);
+
+    -- SIGNED, SIGNED_1, SIGNED_2, SIGNED_4, BRANCH
+    apply_macho64_x86_64_reloc(
+        b4.as_slice(),
+        0usize,
+        X86_64_RELOC_SIGNED,
+        0x1_0000_1100u64,
+        0i64,
+        0x1_0000_1000u64,
+        0u64,
+        0u64,
+        false,
+    )
+        .unwrap();
+    std.panic.assert_eq(macho_read_u32_le(b4.as_slice(), 0usize).unwrap()'bitvec.as(i32), 0xFCi32);
+    apply_macho64_x86_64_reloc(
+        b4.as_slice(),
+        0usize,
+        X86_64_RELOC_SIGNED_1,
+        0x1_0000_1100u64,
+        0i64,
+        0x1_0000_1000u64,
+        0u64,
+        0u64,
+        false,
+    )
+        .unwrap();
+    std.panic.assert_eq(macho_read_u32_le(b4.as_slice(), 0usize).unwrap()'bitvec.as(i32), 0xFBi32);
+    apply_macho64_x86_64_reloc(
+        b4.as_slice(),
+        0usize,
+        X86_64_RELOC_SIGNED_2,
+        0x1_0000_1100u64,
+        0i64,
+        0x1_0000_1000u64,
+        0u64,
+        0u64,
+        false,
+    )
+        .unwrap();
+    std.panic.assert_eq(macho_read_u32_le(b4.as_slice(), 0usize).unwrap()'bitvec.as(i32), 0xFAi32);
+    apply_macho64_x86_64_reloc(
+        b4.as_slice(),
+        0usize,
+        X86_64_RELOC_SIGNED_4,
+        0x1_0000_1100u64,
+        0i64,
+        0x1_0000_1000u64,
+        0u64,
+        0u64,
+        false,
+    )
+        .unwrap();
+    std.panic.assert_eq(macho_read_u32_le(b4.as_slice(), 0usize).unwrap()'bitvec.as(i32), 0xF8i32);
+    apply_macho64_x86_64_reloc(
+        b4.as_slice(),
+        0usize,
+        X86_64_RELOC_BRANCH,
+        0x1_0000_1020u64,
+        0i64,
+        0x1_0000_1001u64,
+        0u64,
+        0u64,
+        false,
+    )
+        .unwrap();
+    std.panic.assert_eq(macho_read_u32_le(b4.as_slice(), 0usize).unwrap()'bitvec.as(i32), 0x1Bi32);
+
+    -- GOT_LOAD: relaxation `movq (%rip) -> leaq (%rip)` when local vs GOT access when external
+    var mov_insn = [0x48u8, 0x8Bu8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+    apply_macho64_x86_64_reloc(
+        mov_insn.as_slice(),
+        3usize,
+        X86_64_RELOC_GOT_LOAD,
+        0x1_0000_1200u64,
+        0i64,
+        0x1_0000_1003u64,
+        0x1_0000_2000u64,
+        0u64,
+        true,
+    )
+        .unwrap();
+    std.panic.assert_eq(mov_insn[1usize].*, 0x8Du8); -- relaxed to LEA!
+    std
+        .panic
+        .assert_eq(
+            macho_read_u32_le(mov_insn.as_slice(), 3usize).unwrap()'bitvec.as(i32),
+            (0x1_0000_1200u64 - 0x1_0000_1007u64).as(i32),
+        );
+
+    var mov_ext = [0x48u8, 0x8Bu8, 0x05u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+    apply_macho64_x86_64_reloc(
+        mov_ext.as_slice(),
+        3usize,
+        X86_64_RELOC_GOT,
+        0u64,
+        0i64,
+        0x1_0000_1003u64,
+        0x1_0000_2000u64,
+        0u64,
+        false,
+    )
+        .unwrap();
+    std.panic.assert_eq(mov_ext[1usize].*, 0x8Bu8); -- stays MOV
+    std
+        .panic
+        .assert_eq(
+            macho_read_u32_le(mov_ext.as_slice(), 3usize).unwrap()'bitvec.as(i32),
+            (0x1_0000_2000u64 - 0x1_0000_1007u64).as(i32),
+        );
+
+    -- Zero-Flurry-TLS gate on Darwin rejects Mach-O TLS relocs & sections on Flurry CGUs
+    std
+        .panic
+        .assert(
+            verify_zero_flurry_tls_macho64(.arm64, true, "__text", ARM64_RELOC_TLVP_LOAD_PAGE21)
+                matches error HydrateErr.FlurryTlsForbidden,
+        );
+    std
+        .panic
+        .assert(
+            verify_zero_flurry_tls_macho64(.arm64, true, "__text", ARM64_RELOC_TLVP_LOAD_PAGEOFF12)
+                matches error HydrateErr.FlurryTlsForbidden,
+        );
+    std
+        .panic
+        .assert(
+            verify_zero_flurry_tls_macho64(.x86_64, true, "__text", X86_64_RELOC_TLV)
+                matches error HydrateErr.FlurryTlsForbidden,
+        );
+    std
+        .panic
+        .assert(
+            verify_zero_flurry_tls_macho64(.arm64, true, "__thread_data", null)
+                matches error HydrateErr.FlurryTlsForbidden,
+        );
+    verify_zero_flurry_tls_macho64(.arm64, false, "__thread_data", ARM64_RELOC_TLVP_LOAD_PAGE21).unwrap();
+}
+
+test macho64_adhoc_code_signature_sha256_slots_and_tamper_detection {
+    var strings = StringPool.new();
+    var code = Vec<u8>.new();
+    push_u32_insn(code.ref, 0xD280_0000u32); -- mov x0, #0
+    push_u32_insn(code.ref, 0xD65F_03C0u32); -- ret
+    let prod =
+        make_macho_cgu_product(
+            strings.ref,
+            301u32,
+            "_main",
+            ".text",
+            code.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+        );
+    let buf = encode_cgu(prod.ref, strings.ref);
+    let cfg = LinkConfig.default_macos_arm64().with_codesig_ident("com.flurry.testbin");
+    var out = link_macho64_parallel([buf.as_slice()].as_slice(), strings.ref, cfg)! {
+        _ => std.panic.panic("link_macho64_parallel codesig test failed"),
+    }
+
+    let raw = out.bytes.as_slice();
+    let cs_off = out.layout.codesig_file_off.as(usize);
+    let cs_size = out.layout.codesig_size.as(usize);
+
+    -- Inspect big-endian SuperBlob & CodeDirectory fields directly
+    std.panic.assert_eq(macho_read_u32_be(raw, cs_off).unwrap(), CSMAGIC_EMBEDDED_SIGNATURE);
+    std.panic.assert_eq(macho_read_u32_be(raw, cs_off + 8usize).unwrap(), 1u32); -- 1 blob (CodeDirectory)
+    let cd_off = cs_off + macho_read_u32_be(raw, cs_off + 16usize).unwrap().as(usize);
+    std.panic.assert_eq(macho_read_u32_be(raw, cd_off).unwrap(), CSMAGIC_CODEDIRECTORY);
+    std.panic.assert_eq(macho_read_u32_be(raw, cd_off + 8usize).unwrap(), CS_VERSION_EXECSEG);
+    std
+        .panic
+        .assert_eq(
+            macho_read_u32_be(raw, cd_off + 12usize).unwrap(),
+            builtin.math.bit_or(CS_ADHOC, CS_LINKER_SIGNED),
+        );
+    let n_slots = macho_read_u32_be(raw, cd_off + 28usize).unwrap();
+
+    -- ARM64 __TEXT is 16 KiB (4 x 4 KiB pages) + __LINKEDIT prefix -> at least 5 SHA-256 hash slots
+    std.panic.assert(n_slots >= 5u32);
+    std
+        .panic
+        .assert_eq(macho_read_u32_be(raw, cd_off + 32usize).unwrap().as(u64), out.layout.codesig_file_off);
+    std.panic.assert_eq(raw[cd_off + 36usize].*, CS_SHA256_LEN);
+    std.panic.assert_eq(raw[cd_off + 37usize].*, CS_HASHTYPE_SHA256);
+    std.panic.assert_eq(raw[cd_off + 39usize].*, CS_PAGE_SHIFT);
+    std.panic.assert_eq(macho_read_u64_be(raw, cd_off + 64usize).unwrap(), 0u64);
+    std.panic.assert_eq(macho_read_u64_be(raw, cd_off + 72usize).unwrap(), out.layout.text_seg_filesize);
+    std.panic.assert_eq(macho_read_u64_be(raw, cd_off + 80usize).unwrap(), CS_EXECSEG_MAIN_BINARY);
+
+    -- Verify ident string inside CodeDirectory
+    let ident_off = cd_off + macho_read_u32_be(raw, cd_off + 20usize).unwrap().as(usize);
+    std.panic.assert_eq(read_fixed_cstr(raw, ident_off, 32usize), "com.flurry.testbin");
+
+    -- Full cryptographic verification of every SHA-256 page hash slot matches `out.cdhash`
+    let checked_cdhash =
+        verify_macho64_adhoc_codesig(raw, out.layout.codesig_file_off, out.layout.codesig_size).unwrap();
+    std.panic.assert_eq(checked_cdhash, out.cdhash);
+
+    -- Tamper with a single byte inside `__text` -> verification MUST fail with `CodeSignatureInvalid`
+    let text_off = out.layout.text_file_off.as(usize);
+    let orig_byte = out.bytes.get(text_off).unwrap();
+    out.bytes.set(text_off, builtin.math.bit_xor(orig_byte, 0xFFu8));
+    std
+        .panic
+        .assert(
+            verify_macho64_adhoc_codesig(
+                out.bytes.as_slice(),
+                out.layout.codesig_file_off,
+                out.layout.codesig_size,
+            )
+                matches error MachOErr.CodeSignatureInvalid,
+        );
+}
+
+test macho64_darwin_symbol_underscore_and_dynamic_chained_fixups_arm64_and_x86_64 {
+    -- Verify Darwin underscore mangling helpers
+    std.panic.assert_eq(darwin_mangle_symbol("main").unwrap().as_str(), "_main");
+    std.panic.assert_eq(darwin_mangle_symbol("_foo").unwrap().as_str(), "__foo");
+    std.panic.assert_eq(darwin_demangle_symbol("_main").unwrap(), "main");
+    std.panic.assert(darwin_demangle_symbol("main").is_none());
+    std.panic.assert_eq(darwin_normalize_symbol("puts").unwrap().as_str(), "_puts");
+    std.panic.assert_eq(darwin_normalize_symbol("_main").unwrap().as_str(), "_main");
+
+    -- 1. ARM64 Darwin binary calling external `puts` from libSystem
+    var strings = StringPool.new();
+    var arm_code = Vec<u8>.new();
+    push_u32_insn(arm_code.ref, 0x9400_0000u32); -- bl _puts@stub
+    push_u32_insn(arm_code.ref, 0xD65F_03C0u32); -- ret
+    let arm_rels =
+        [
+            make_macho_compact_reloc(
+                0u32,
+                ARM64_RELOC_BRANCH26,
+                0u32,
+                DiskHandle.imported_at(0u32).unwrap(),
+                0i32,
+            ),
+        ];
+    let p_arm =
+        make_macho_cgu_product(
+            strings.ref,
+            401u32,
+            "main",
+            ".text",
+            arm_code.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            ["puts"].as_slice(),
+            arm_rels.as_slice(),
+            .extern_c_imports = true,
+        );
+    let b_arm = encode_cgu(p_arm.ref, strings.ref);
+    let extra_dylibs = ["/usr/lib/libz.1.dylib"];
+    let arm_cfg = LinkConfig.default_macos_arm64().with_needed_libs(extra_dylibs.as_slice());
+    let arm_out = link_macho64_parallel([b_arm.as_slice()].as_slice(), strings.ref, arm_cfg)! {
+        _ => std.panic.panic("dynamic arm64 macho64 link failed"),
+    }
+
+    std.panic.assert(arm_out.layout.has_stubs and arm_out.layout.has_data_const);
+    std.panic.assert_eq(arm_out.layout.stubs_size, MACHO_ARM64_STUB_BYTES);
+    std.panic.assert_eq(arm_out.layout.got_size, 8u64);
+    verify_macho_executable_structure(
+        arm_out.bytes.as_slice(),
+        CPU_TYPE_ARM64,
+        CPU_SUBTYPE_ARM64_ALL,
+        MACHO_PAGE_SIZE_ARM64,
+        true,
+        false,
+        arm_out.layout.entry_off_in_text_seg,
+    );
+
+    -- Verify `__DATA_CONST,__got` carries a `dyld_chained_ptr_64_bind` (bit 63 == 1, ordinal == 0)
+    let raw_arm = arm_out.bytes.as_slice();
+    let got_word = macho_read_u64_le(raw_arm, arm_out.layout.got_file_off.as(usize)).unwrap();
+    std.panic.assert_eq(builtin.math.wrapping_shr(got_word, 63u32), 1u64);
+    std.panic.assert_eq(builtin.math.bit_and(got_word, 0x00FF_FFFFu64), 0u64);
+
+    -- Verify `LC_DYLD_CHAINED_FIXUPS` header & `_puts` symbol string inside fixups pool
+    let fx_off = arm_out.layout.fixups_file_off.as(usize);
+    std.panic.assert_eq(macho_read_u32_le(raw_arm, fx_off + 16usize).unwrap(), 1u32); -- imports_count == 1
+    std.panic.assert_eq(macho_read_u32_le(raw_arm, fx_off + 20usize).unwrap(), DYLD_CHAINED_IMPORT);
+    let syms_off = fx_off + macho_read_u32_le(raw_arm, fx_off + 12usize).unwrap().as(usize);
+    std.panic.assert_eq(read_fixed_cstr(raw_arm, syms_off + 1usize, 16usize), "_puts");
+
+    -- Verify Darwin `_main` & `_puts` appear in `LC_SYMTAB` string table
+    let strtab_slice =
+        raw_arm
+            .slice(
+                arm_out.layout.strtab_file_off.as(usize),
+                (arm_out.layout.strtab_file_off + arm_out.layout.strtab_size).as(usize),
+            )
+            .unwrap();
+    let strtab_text = std.text.from_utf8(strtab_slice.ref).unwrap();
+    std.panic.assert(strtab_text.contains("_main"));
+    std.panic.assert(strtab_text.contains("_puts"));
+
+    -- 2. x86-64 Darwin binary calling external `puts` from libSystem (6B `jmp [rip + disp32]` stub)
+    let x64_code = [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+    let x64_rels =
+        [
+            make_macho_compact_reloc(
+                0u32,
+                X86_64_RELOC_BRANCH,
+                1u32,
+                DiskHandle.imported_at(0u32).unwrap(),
+                0i32,
+            ),
+        ];
+    let p_x64 =
+        make_macho_cgu_product(
+            strings.ref,
+            402u32,
+            "main",
+            ".text",
+            x64_code.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            ["puts"].as_slice(),
+            x64_rels.as_slice(),
+            .extern_c_imports = true,
+        );
+    let b_x64 = encode_cgu(p_x64.ref, strings.ref);
+    let x64_out = link_macho64_parallel(
+        [b_x64.as_slice()].as_slice(),
+        strings.ref,
+        LinkConfig.default_macos_x86_64(),
+    )! {
+        _ => std.panic.panic("dynamic x86_64 macho64 link failed"),
+    }
+    std.panic.assert_eq(x64_out.layout.stubs_size, MACHO_X86_64_STUB_BYTES);
+    std.panic.assert_eq(x64_out.bytes.get(x64_out.layout.stubs_file_off.as(usize)).unwrap(), 0xFFu8);
+    std
+        .panic
+        .assert_eq(x64_out.bytes.get(x64_out.layout.stubs_file_off.as(usize) + 1usize).unwrap(), 0x25u8);
+    verify_macho_executable_structure(
+        x64_out.bytes.as_slice(),
+        CPU_TYPE_X86_64,
+        CPU_SUBTYPE_X86_64_ALL,
+        MACHO_PAGE_SIZE_X86_64,
+        true,
+        false,
+        x64_out.layout.entry_off_in_text_seg,
+    );
+}
+
+test macho64_os_dispatch_linux_elf64_vs_darwin_macho64_and_path2_equals_path3 {
+    var strings = StringPool.new();
+
+    -- Verify `TargetOs.from_target` & `LinkConfig.for_target` dispatch cleanly with zero hardcoding
+    let t_arm_mac = TargetSpec.aarch64_apple_darwin();
+    let t_x64_mac = TargetSpec.x86_64_apple_darwin();
+    let t_arm_lin = TargetSpec.aarch64_linux_gnu();
+    let t_x64_lin = TargetSpec.host_x86_64_linux();
+
+    std.panic.assert_eq(TargetOs.from_target(t_arm_mac), TargetOs.darwin);
+    std.panic.assert_eq(TargetOs.from_target(t_x64_mac), TargetOs.darwin);
+    std.panic.assert_eq(TargetOs.from_target(t_arm_lin), TargetOs.linux);
+    std.panic.assert_eq(TargetOs.from_target(t_x64_lin), TargetOs.linux);
+    std.panic.assert_eq(TargetOs.darwin.binary_format(), BinaryFormat.macho64);
+    std.panic.assert_eq(TargetOs.linux.binary_format(), BinaryFormat.elf64);
+
+    -- Build a shared ARM64 CGU (using standard backend ELF reloc `R_AARCH64_CALL26`!)
+    var arm_entry = Vec<u8>.new();
+    push_u32_insn(arm_entry.ref, 0x9400_0000u32); -- bl leaf
+    push_u32_insn(arm_entry.ref, 0xD65F_03C0u32); -- ret
+    let arm_rels =
+        [make_compact_reloc(0u32, R_AARCH64_CALL26, 0u32, DiskHandle.imported_at(0u32).unwrap(), 0i32)];
+    var arm_leaf = Vec<u8>.new();
+    push_u32_insn(arm_leaf.ref, 0xD280_0540u32); -- mov x0, #42
+    push_u32_insn(arm_leaf.ref, 0xD65F_03C0u32); -- ret
+
+    let p_darwin_main =
+        make_macho_cgu_product(
+            strings.ref,
+            501u32,
+            "_main",
+            ".text",
+            arm_entry.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            ["leaf_fn"].as_slice(),
+            arm_rels.as_slice(),
+        );
+    let p_linux_start =
+        make_macho_cgu_product(
+            strings.ref,
+            502u32,
+            "_start",
+            ".text",
+            arm_entry.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            ["leaf_fn"].as_slice(),
+            arm_rels.as_slice(),
+        );
+    let p_leaf =
+        make_macho_cgu_product(
+            strings.ref,
+            503u32,
+            "leaf_fn",
+            ".text",
+            arm_leaf.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+        );
+    let b_dmain = encode_cgu(p_darwin_main.ref, strings.ref);
+    let b_lstart = encode_cgu(p_linux_start.ref, strings.ref);
+    let b_leaf = encode_cgu(p_leaf.ref, strings.ref);
+
+    -- Darwin target -> Mach-O 64 via `hydrate_link_parallel` & `hydrate_link_streaming`
+    let cfg_mac = LinkConfig.for_target(t_arm_mac);
+    let mac_p2 = hydrate_link_parallel(
+        [b_dmain.as_slice(), b_leaf.as_slice()].as_slice(),
+        strings.ref,
+        cfg_mac,
+    )! {
+        _ => std.panic.panic("hydrate_link_parallel darwin arm64 failed"),
+    }
+    let mac_p3 = hydrate_link_streaming(
+        [b_dmain.as_slice(), b_leaf.as_slice()].as_slice(),
+        strings.ref,
+        StreamingLinkConfig { link: cfg_mac },
+    )! {
+        _ => std.panic.panic("hydrate_link_streaming darwin arm64 failed"),
+    }
+    std.panic.assert_eq(mac_p2.format, BinaryFormat.macho64);
+    std.panic.assert(mac_p2.layout matches BinaryLayout.macho64(_));
+    std.panic.assert_eq(macho_read_u32_le(mac_p2.bytes.as_slice(), 0usize).unwrap(), MH_MAGIC_64);
+
+    -- Path 2 == Path 3 bit-for-bit identical on Mach-O 64 ARM64!
+    std.panic.assert_eq(mac_p2.bytes.len(), mac_p3.bytes.len());
+    std.panic.assert_eq(mac_p2.build_id, mac_p3.build_id);
+    for i in 0usize..mac_p2.bytes.len() {
+        std.panic.assert_eq(mac_p2.bytes.get(i).unwrap(), mac_p3.bytes.get(i).unwrap());
+    }
+
+    -- Linux target -> ELF64 via the EXACT same `hydrate_link_parallel` dispatcher!
+    let cfg_lin = LinkConfig.for_target(t_arm_lin);
+    let lin_p2 = hydrate_link_parallel(
+        [b_lstart.as_slice(), b_leaf.as_slice()].as_slice(),
+        strings.ref,
+        cfg_lin,
+    )! {
+        _ => std.panic.panic("hydrate_link_parallel linux arm64 failed"),
+    }
+    std.panic.assert_eq(lin_p2.format, BinaryFormat.elf64);
+    std.panic.assert(lin_p2.layout matches BinaryLayout.elf64(_));
+    std.panic.assert_eq(lin_p2.bytes.get(0usize).unwrap(), 0x7Fu8);
+    std.panic.assert_eq(lin_p2.bytes.get(1usize).unwrap(), 0x45u8); -- 'E'
+    std.panic.assert_eq(lin_p2.bytes.get(2usize).unwrap(), 0x4Cu8); -- 'L'
+    std.panic.assert_eq(lin_p2.bytes.get(3usize).unwrap(), 0x46u8); -- 'F'
+
+    -- Verify Path 2 == Path 3 on x86_64-apple-darwin as well
+    let x64_entry = [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+    let x64_rels =
+        [
+            make_compact_reloc(
+                0u32,
+                R_X86_64_PLT32.as(u32),
+                1u32,
+                DiskHandle.imported_at(0u32).unwrap(),
+                -4i32,
+            ),
+        ];
+    let x64_leaf = [0x31u8, 0xC0u8, 0xC3u8]; -- xor eax, eax; ret
+    let p_xmain =
+        make_macho_cgu_product(
+            strings.ref,
+            504u32,
+            "_main",
+            ".text",
+            x64_entry.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            ["x_leaf"].as_slice(),
+            x64_rels.as_slice(),
+        );
+    let p_xleaf =
+        make_macho_cgu_product(
+            strings.ref,
+            505u32,
+            "x_leaf",
+            ".text",
+            x64_leaf.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+        );
+    let bx0 = encode_cgu(p_xmain.ref, strings.ref);
+    let bx1 = encode_cgu(p_xleaf.ref, strings.ref);
+    let cfg_xmac = LinkConfig.for_target(t_x64_mac);
+    let xmac_p2 = hydrate_link_parallel(
+        [bx0.as_slice(), bx1.as_slice()].as_slice(),
+        strings.ref,
+        cfg_xmac,
+    )! {
+        _ => std.panic.panic("hydrate_link_parallel darwin x86_64 failed"),
+    }
+    let xmac_p3 = hydrate_link_streaming(
+        [bx0.as_slice(), bx1.as_slice()].as_slice(),
+        strings.ref,
+        StreamingLinkConfig { link: cfg_xmac },
+    )! {
+        _ => std.panic.panic("hydrate_link_streaming darwin x86_64 failed"),
+    }
+    std.panic.assert_eq(xmac_p2.format, BinaryFormat.macho64);
+    std.panic.assert_eq(xmac_p2.bytes.len(), xmac_p3.bytes.len());
+    for i in 0usize..xmac_p2.bytes.len() {
+        std.panic.assert_eq(xmac_p2.bytes.get(i).unwrap(), xmac_p3.bytes.get(i).unwrap());
+    }
+}
+
+test macho64_relocatable_mh_object_emission_and_object_kit_parse {
+    var strings = StringPool.new();
+
+    -- 1. ARM64 Mach-O `MH_OBJECT` with `ARM64_RELOC_BRANCH26` + Darwin `_` symbol table
+    var arm_code = Vec<u8>.new();
+    push_u32_insn(arm_code.ref, 0x9400_0000u32); -- bl _callee
+    push_u32_insn(arm_code.ref, 0xD65F_03C0u32); -- ret
+    let arm_rels =
+        [
+            make_macho_compact_reloc(
+                0u32,
+                ARM64_RELOC_BRANCH26,
+                0u32,
+                DiskHandle.imported_at(0u32).unwrap(),
+                0i32,
+            ),
+        ];
+    let p_arm =
+        make_macho_cgu_product(
+            strings.ref,
+            601u32,
+            "entry_fn",
+            ".text",
+            arm_code.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            ["callee"].as_slice(),
+            arm_rels.as_slice(),
+        );
+    let obj_arm = link_macho64_object(p_arm.ref, strings.ref, MachOArch.arm64)! {
+        _ => std.panic.panic("link_macho64_object arm64 failed"),
+    }
+    std.panic.assert_eq(macho_read_u32_le(obj_arm.as_slice(), 0usize).unwrap(), MH_MAGIC_64);
+    std.panic.assert_eq(macho_read_u32_le(obj_arm.as_slice(), 4usize).unwrap(), CPU_TYPE_ARM64);
+
+    -- Independently parse emitted `MH_OBJECT` via `object_kit.ObjectFile.parse`!
+    let parsed_arm = ObjectFile.parse(obj_arm.as_slice()).unwrap();
+    std.panic.assert_eq(parsed_arm.format(), Format.mach64);
+    std.panic.assert_eq(parsed_arm.section_count(), 1usize);
+    std.panic.assert_eq(parsed_arm.symbol_slots(), 2usize); -- `_entry_fn` + `_callee`
+    let sec_arm = parsed_arm.find_section("__text").unwrap().unwrap();
+    std.panic.assert_eq(sec_arm.size(), 8usize);
+
+    -- 2. x86-64 Mach-O `MH_OBJECT` with `X86_64_RELOC_BRANCH` + `object_kit` parse
+    let x64_code = [0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+    let x64_rels =
+        [
+            make_macho_compact_reloc(
+                0u32,
+                X86_64_RELOC_BRANCH,
+                1u32,
+                DiskHandle.imported_at(0u32).unwrap(),
+                0i32,
+            ),
+        ];
+    let p_x64 =
+        make_macho_cgu_product(
+            strings.ref,
+            602u32,
+            "main",
+            ".text",
+            x64_code.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            ["puts"].as_slice(),
+            x64_rels.as_slice(),
+        );
+    let obj_x64 = link_macho64_object(p_x64.ref, strings.ref, MachOArch.x86_64)! {
+        _ => std.panic.panic("link_macho64_object x86_64 failed"),
+    }
+    std.panic.assert_eq(macho_read_u32_le(obj_x64.as_slice(), 4usize).unwrap(), CPU_TYPE_X86_64);
+    let parsed_x64 = ObjectFile.parse(obj_x64.as_slice()).unwrap();
+    std.panic.assert_eq(parsed_x64.format(), Format.mach64);
+    std.panic.assert_eq(parsed_x64.section_count(), 1usize);
+    std.panic.assert_eq(parsed_x64.symbol_slots(), 2usize); -- `_main` + `_puts`
+}

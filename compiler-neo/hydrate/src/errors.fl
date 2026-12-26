@@ -61,6 +61,24 @@ unsafe impl Send for ElfErr {}
 
 unsafe impl Sync for ElfErr {}
 
+pub enum MachOErr {
+    InvalidMagic,
+    UnsupportedCpuOrFormat,
+    InvalidLoadCommand,
+    RelocationOverflow,
+    UnsupportedRelocKind,
+    LayoutOverflow,
+    CodeSignatureInvalid,
+    EmptyImage,
+    IoFailed,
+}
+
+derive Clone, Copy, Eq, Debug for MachOErr;
+
+unsafe impl Send for MachOErr {}
+
+unsafe impl Sync for MachOErr {}
+
 pub enum CffiImportErr {
     InvalidObject,
     InvalidArchive,
@@ -99,6 +117,20 @@ impl HandleError<ElfErr, !HydrateErr T> for ElfToHydrate where T: Type {
 }
 
 pub const elf_to_hydrate: ElfToHydrate = ElfToHydrate {}
+
+pub struct MachOToHydrate {}
+
+impl HandleError<MachOErr, !HydrateErr T> for MachOToHydrate where T: Type {
+    fn handle_error(*self, err: MachOErr) -> !HydrateErr T {
+        err match {
+            MachOErr.RelocationOverflow => error HydrateErr.RelocationOverflow,
+            MachOErr.IoFailed => error HydrateErr.IoFailed,
+            _ => error HydrateErr.CorruptProductFormat,
+        }
+    }
+}
+
+pub const macho_to_hydrate: MachOToHydrate = MachOToHydrate {}
 
 pub struct CffiToHydrate {}
 

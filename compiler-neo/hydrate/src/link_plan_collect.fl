@@ -12,7 +12,15 @@ use errors.HydrateErr;
 use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
 use ids.{GlobalSecId, GlobalSymId, InputCguId}
 use ipra.{AppliedIpraPatch, CallGraphCsr, run_bottom_up_ipra}
-use luna_base.{StringPool, SymId}
+use luna_base.{StringPool, SymId, TargetSpec}
+use macho64_emit.{
+    MACHO_DEFAULT_BASE_VADDR,
+    MachOArch,
+    TargetOs,
+    darwin_demangle_symbol,
+    darwin_mangle_symbol,
+    verify_zero_flurry_tls_macho64,
+}
 use luna_pipeline.{
     CguProductHeader,
     FLPROD_FLAG_HAS_TLS_CFFI,
@@ -37,6 +45,7 @@ use symtab.{
 
 pub struct LinkConfig {
     pub arch: ElfArch = ElfArch.x86_64,
+    pub os: TargetOs = TargetOs.linux,
     pub base_vaddr: u64 = DEFAULT_BASE_VADDR,
     pub entry_symbol: str = "_start",
     pub is_pie: bool = false,
@@ -50,6 +59,7 @@ pub struct LinkConfig {
     pub needed_libs: Slice<str> = Slice<str>.empty(),
     pub extra_search_dirs: Slice<str> = Slice<str>.empty(),
     pub extra_libs: Slice<str> = Slice<str>.empty(),
+    pub codesig_ident: str = "a.out",
 }
 
 derive Clone, Copy, Eq, Debug for LinkConfig;
@@ -58,6 +68,7 @@ impl LinkConfig {
     pub pure fn default_exec() -> Self {
         Self {
             arch: ElfArch.x86_64,
+            os: TargetOs.linux,
             base_vaddr: DEFAULT_BASE_VADDR,
             entry_symbol: "_start",
             is_pie: false,
@@ -71,12 +82,14 @@ impl LinkConfig {
             needed_libs: Slice<str>.empty(),
             extra_search_dirs: Slice<str>.empty(),
             extra_libs: Slice<str>.empty(),
+            codesig_ident: "a.out",
         }
     }
 
     pub pure fn default_debug() -> Self {
         Self {
             arch: ElfArch.x86_64,
+            os: TargetOs.linux,
             base_vaddr: DEFAULT_BASE_VADDR,
             entry_symbol: "_start",
             is_pie: false,
@@ -90,12 +103,85 @@ impl LinkConfig {
             needed_libs: Slice<str>.empty(),
             extra_search_dirs: Slice<str>.empty(),
             extra_libs: Slice<str>.empty(),
+            codesig_ident: "a.out",
+        }
+    }
+
+    pub pure fn default_macos_arm64() -> Self {
+        Self {
+            arch: ElfArch.aarch64,
+            os: TargetOs.darwin,
+            base_vaddr: MACHO_DEFAULT_BASE_VADDR,
+            entry_symbol: "_main",
+            is_pie: true,
+            enable_gc: true,
+            enable_icf: true,
+            enable_ipra: true,
+            enable_ext_tsp: true,
+            emit_got_for_globals: false,
+            fast_debug_link: false,
+            allow_dynamic_extern_c: true,
+            needed_libs: Slice<str>.empty(),
+            extra_search_dirs: Slice<str>.empty(),
+            extra_libs: Slice<str>.empty(),
+            codesig_ident: "a.out",
+        }
+    }
+
+    pub pure fn default_macos_x86_64() -> Self {
+        Self {
+            arch: ElfArch.x86_64,
+            os: TargetOs.darwin,
+            base_vaddr: MACHO_DEFAULT_BASE_VADDR,
+            entry_symbol: "_main",
+            is_pie: true,
+            enable_gc: true,
+            enable_icf: true,
+            enable_ipra: true,
+            enable_ext_tsp: true,
+            emit_got_for_globals: false,
+            fast_debug_link: false,
+            allow_dynamic_extern_c: true,
+            needed_libs: Slice<str>.empty(),
+            extra_search_dirs: Slice<str>.empty(),
+            extra_libs: Slice<str>.empty(),
+            codesig_ident: "a.out",
+        }
+    }
+
+    pub pure fn for_target(target: TargetSpec) -> Self {
+        let arch = if target.arch == .aarch64 { ElfArch.aarch64 } else { ElfArch.x86_64 }
+        if target.is_macos() {
+            if arch == .aarch64 { Self.default_macos_arm64() } else { Self.default_macos_x86_64() }
+        } else {
+            Self.default_exec().with_arch(arch)
         }
     }
 
     pub pure fn with_arch(self, arch: ElfArch) -> &self Self {
         var next = self;
         next.arch = arch;
+        next
+    }
+
+    pub pure fn with_os(self, os: TargetOs) -> &self Self {
+        var next = self;
+        next.os = os;
+        if os == .darwin {
+            if next.base_vaddr == DEFAULT_BASE_VADDR {
+                next.base_vaddr = MACHO_DEFAULT_BASE_VADDR;
+            }
+            if next.entry_symbol == "_start" {
+                next.entry_symbol = "_main";
+            }
+            next.is_pie = true;
+        }
+        next
+    }
+
+    pub pure fn with_codesig_ident(self, ident: str) -> &(self, ident) Self {
+        var next = self;
+        next.codesig_ident = ident;
         next
     }
 
@@ -167,6 +253,36 @@ fn push_unique_sym(out: *Vec<SymId>, sym: SymId) -> !AllocErr void {
     out.try_push(sym)
 }
 
+fn lookup_entry_symbol(
+    strings: *StringPool,
+    symtab: *GlobalSymbolTable,
+    entry_name: str,
+    os: TargetOs,
+) -> !AllocErr ?GlobalSymId {
+    return null while entry_name.is_empty();
+    if strings.lookup(entry_name) is es? do {
+        if symtab.lookup(es, hash_sym_name(entry_name)) is gid? do {
+            return gid;
+        }
+    }
+    return null while os != .darwin;
+    -- On Darwin, accept both `_main` and `main` spellings seamlessly
+    if darwin_demangle_symbol(entry_name) is bare? do {
+        if strings.lookup(bare) is bs? do {
+            if symtab.lookup(bs, hash_sym_name(bare)) is gid? do {
+                return gid;
+            }
+        }
+    } else {
+        let mangled = darwin_mangle_symbol(entry_name)!;
+        let ms_str = mangled.as_str();
+        if strings.lookup(ms_str) is ms? do {
+            return symtab.lookup(ms, hash_sym_name(ms_str));
+        }
+    }
+    null
+}
+
 fn register_global_symbols(
     headers: Slice<*CguProductHeader>,
     strings: *StringPool,
@@ -185,7 +301,11 @@ fn register_global_symbols(
         let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
         for s in 0usize..h.section_names.len() {
             let sname = strings.get(h.section_names.get(s).unwrap()).unwrap_or("");
-            verify_zero_flurry_tls_for_arch(config.arch, is_flurry, sname, 0u32)!;
+            if config.os == .darwin {
+                verify_zero_flurry_tls_macho64(MachOArch.from_elf_arch(config.arch), is_flurry, sname, null)!;
+            } else {
+                verify_zero_flurry_tls_for_arch(config.arch, is_flurry, sname, 0u32)!;
+            }
         }
     }
 
@@ -311,12 +431,7 @@ fn register_global_symbols(
         }
     }
 
-    let entry_sym = strings.lookup(config.entry_symbol);
-    let entry_gid = if entry_sym is es? do {
-        symtab.lookup(es, hash_sym_name(config.entry_symbol))
-    } else {
-        null
-    }
+    let entry_gid = lookup_entry_symbol(strings, symtab.ref, config.entry_symbol, config.os)!;
     if not config.entry_symbol.is_empty() {
         let eg? = entry_gid else { return error HydrateErr.UnresolvedSymbol; }
         let eslot = symtab.slot_ref(eg).unwrap();
@@ -741,11 +856,7 @@ where
     }
 
     let entry_sym = strings.lookup(config.entry_symbol);
-    let entry_gid = if entry_sym is es? do {
-        symtab.lookup(es, hash_sym_name(config.entry_symbol))
-    } else {
-        null
-    }
+    let entry_gid = lookup_entry_symbol(strings, symtab.ref, config.entry_symbol, config.os)!;
     if not config.entry_symbol.is_empty() {
         let entry_ok = if entry_gid is eg? do {
             symtab.slot_ref(eg).unwrap().winner_rank() >= RANK_WEAK

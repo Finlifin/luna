@@ -1,0 +1,2239 @@
+{-
+    `luna_hydrate.macho64_emit` — Pure-Flurry macOS Mach-O 64-bit (`aarch64-apple-darwin`
+    & `x86_64-apple-darwin`) executable (`MH_EXECUTE` + `MH_PIE`) and relocatable object
+    (`MH_OBJECT`) binary emitter, ARM64 & x86-64 Mach-O relocation engines, Darwin
+    symbol underscore mangling, `LC_DYLD_CHAINED_FIXUPS` builder, deterministic `LC_UUID`,
+    and embedded big-endian SHA-256 ad-hoc `LC_CODE_SIGNATURE` (SuperBlob + CodeDirectory
+    v0x20400) generator & verifier.
+
+    Zero external `ld64` or `codesign` required: emitted `aarch64-apple-darwin` binaries
+    honor 16 KiB (`0x4000`) segment page alignment and carry a valid kernel-enforceable
+    ad-hoc SHA-256 CodeDirectory covering every 4 KiB page up to `codeLimit`.
+-}
+use binary_kit.Cursor;
+use elf64_emit.{
+    DEFAULT_BASE_VADDR,
+    ElfArch,
+    R_AARCH64_ABS64,
+    R_AARCH64_ADD_ABS_LO12_NC,
+    R_AARCH64_ADR_GOT_PAGE,
+    R_AARCH64_ADR_PREL_PG_HI21,
+    R_AARCH64_CALL26,
+    R_AARCH64_JUMP26,
+    R_AARCH64_LD64_GOT_LO12_NC,
+    R_AARCH64_LDST128_ABS_LO12_NC,
+    R_AARCH64_LDST16_ABS_LO12_NC,
+    R_AARCH64_LDST32_ABS_LO12_NC,
+    R_AARCH64_LDST64_ABS_LO12_NC,
+    R_AARCH64_LDST8_ABS_LO12_NC,
+    R_X86_64_64,
+    R_X86_64_GOTPCREL,
+    R_X86_64_GOTPCRELX,
+    R_X86_64_PC32,
+    R_X86_64_PLT32,
+    R_X86_64_REX_GOTPCRELX,
+    align_up,
+    compact_reloc_kind,
+    make_compact_reloc,
+    push_u16_le,
+    push_u32_le,
+    push_u64_le,
+}
+use errors.{HydrateErr, MachOErr}
+use luna_base.{Digest256, DiskHandle, Sha256Hasher, TargetSpec, str_as_bytes}
+use luna_pipeline.CompactReloc;
+use std.mem.AllocErr;
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+-- ── Target OS & Binary Format Dispatch Types ─────────────────────────────────
+pub enum BinaryFormat {
+    elf64,
+    macho64,
+}
+
+derive Clone, Copy, Eq, Debug for BinaryFormat;
+
+unsafe impl Send for BinaryFormat {}
+
+unsafe impl Sync for BinaryFormat {}
+
+pub enum TargetOs {
+    linux,
+    darwin,
+}
+
+derive Clone, Copy, Eq, Debug for TargetOs;
+
+unsafe impl Send for TargetOs {}
+
+unsafe impl Sync for TargetOs {}
+
+impl TargetOs {
+    pub pure fn from_target(target: TargetSpec) -> Self {
+        if target.is_macos() { TargetOs.darwin } else { TargetOs.linux }
+    }
+
+    pub pure fn is_linux(self) -> bool = self matches .linux;
+
+    pub pure fn is_darwin(self) -> bool = self matches .darwin;
+
+    pub pure fn binary_format(self) -> BinaryFormat {
+        self match {
+            .linux => .elf64,
+            .darwin => .macho64,
+        }
+    }
+
+    pub pure fn default_entry_symbol(self) -> str {
+        self match {
+            .linux => "_start",
+            .darwin => "_main",
+        }
+    }
+
+    pub pure fn default_base_vaddr(self) -> u64 {
+        self match {
+            .linux => DEFAULT_BASE_VADDR,
+            .darwin => MACHO_DEFAULT_BASE_VADDR,
+        }
+    }
+
+    pub pure fn symbol_prefix(self) -> str {
+        self match {
+            .linux => "",
+            .darwin => "_",
+        }
+    }
+}
+
+pub enum MachOArch {
+    x86_64,
+    arm64,
+}
+
+derive Clone, Copy, Eq, Debug for MachOArch;
+
+unsafe impl Send for MachOArch {}
+
+unsafe impl Sync for MachOArch {}
+
+impl MachOArch {
+    pub pure fn from_elf_arch(arch: ElfArch) -> Self {
+        arch match {
+            .x86_64 => .x86_64,
+            .aarch64 => .arm64,
+        }
+    }
+
+    pub pure fn to_elf_arch(self) -> ElfArch {
+        self match {
+            .x86_64 => .x86_64,
+            .arm64 => .aarch64,
+        }
+    }
+
+    pub pure fn cputype(self) -> u32 {
+        self match {
+            .x86_64 => CPU_TYPE_X86_64,
+            .arm64 => CPU_TYPE_ARM64,
+        }
+    }
+
+    pub pure fn cpusubtype(self) -> u32 {
+        self match {
+            .x86_64 => CPU_SUBTYPE_X86_64_ALL,
+            .arm64 => CPU_SUBTYPE_ARM64_ALL,
+        }
+    }
+
+    pub pure fn page_size(self) -> u64 {
+        self match {
+            .x86_64 => MACHO_PAGE_SIZE_X86_64,
+            .arm64 => MACHO_PAGE_SIZE_ARM64,
+        }
+    }
+
+    pub pure fn stub_size(self) -> u64 {
+        self match {
+            .x86_64 => MACHO_X86_64_STUB_BYTES,
+            .arm64 => MACHO_ARM64_STUB_BYTES,
+        }
+    }
+}
+
+-- ── Mach-O 64-bit Format Constants ───────────────────────────────────────────
+pub const MH_MAGIC_64: u32 = 0xFEED_FACFu32;
+pub const MACH_HEADER_64_SIZE: u64 = 32u64;
+pub const SEGMENT_COMMAND_64_SIZE: u64 = 72u64;
+pub const SECTION_64_SIZE: u64 = 80u64;
+pub const NLIST_64_SIZE: u64 = 16u64;
+pub const RELOC_INFO_SIZE: u64 = 8u64;
+
+pub const CPU_ARCH_ABI64: u32 = 0x0100_0000u32;
+pub const CPU_TYPE_X86_64: u32 = 0x0100_0007u32;
+pub const CPU_TYPE_ARM64: u32 = 0x0100_000Cu32;
+pub const CPU_SUBTYPE_X86_64_ALL: u32 = 3u32;
+pub const CPU_SUBTYPE_ARM64_ALL: u32 = 0u32;
+
+pub const MH_OBJECT: u32 = 1u32;
+pub const MH_EXECUTE: u32 = 2u32;
+pub const MH_DYLIB: u32 = 6u32;
+
+pub const MH_NOUNDEFS: u32 = 0x0000_0001u32;
+pub const MH_DYLDLINK: u32 = 0x0000_0004u32;
+pub const MH_TWOLEVEL: u32 = 0x0000_0080u32;
+pub const MH_SUBSECTIONS_VIA_SYMBOLS: u32 = 0x0000_2000u32;
+pub const MH_PIE: u32 = 0x0020_0000u32;
+pub const MH_EXECUTE_PIE_FLAGS: u32 = 0x0020_0085u32; -- NOUNDEFS | DYLDLINK | TWOLEVEL | PIE
+
+-- Load Command types
+pub const LC_REQ_DYLD: u32 = 0x8000_0000u32;
+pub const LC_SYMTAB: u32 = 0x0000_0002u32;
+pub const LC_DYSYMTAB: u32 = 0x0000_000Bu32;
+pub const LC_LOAD_DYLIB: u32 = 0x0000_000Cu32;
+pub const LC_LOAD_DYLINKER: u32 = 0x0000_000Eu32;
+pub const LC_SEGMENT_64: u32 = 0x0000_0019u32;
+pub const LC_UUID: u32 = 0x0000_001Bu32;
+pub const LC_CODE_SIGNATURE: u32 = 0x0000_001Du32;
+pub const LC_SOURCE_VERSION: u32 = 0x0000_002Au32;
+pub const LC_BUILD_VERSION: u32 = 0x0000_0032u32;
+pub const LC_MAIN: u32 = 0x8000_0028u32;
+pub const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034u32;
+
+-- VM protection & segment flags
+pub const VM_PROT_NONE: u32 = 0u32;
+pub const VM_PROT_READ: u32 = 1u32;
+pub const VM_PROT_WRITE: u32 = 2u32;
+pub const VM_PROT_EXECUTE: u32 = 4u32;
+pub const SG_READ_ONLY: u32 = 0x10u32;
+
+-- Section types & attributes
+pub const S_REGULAR: u32 = 0x0u32;
+pub const S_ZEROFILL: u32 = 0x1u32;
+pub const S_CSTRING_LITERALS: u32 = 0x2u32;
+pub const S_NON_LAZY_SYMBOL_POINTERS: u32 = 0x6u32;
+pub const S_SYMBOL_STUBS: u32 = 0x8u32;
+pub const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000u32;
+pub const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400u32;
+
+-- Standard macOS paths, page sizes, and base VM layout
+pub const DARWIN_DYLINKER_PATH: str = "/usr/lib/dyld";
+pub const DARWIN_LIBSYSTEM_PATH: str = "/usr/lib/libSystem.B.dylib";
+pub const PLATFORM_MACOS: u32 = 1u32;
+pub const MACOS_MINOS_11_0: u32 = 0x000B_0000u32; -- macOS 11.0.0 (first Apple Silicon release)
+pub const MACOS_SDK_14_0: u32 = 0x000E_0000u32;   -- macOS 14.0.0
+
+pub const MACHO_PAGE_SIZE_X86_64: u64 = 0x1000u64; -- 4 KiB
+pub const MACHO_PAGE_SIZE_ARM64: u64 = 0x4000u64;  -- 16 KiB
+pub const MACHO_PAGEZERO_SIZE: u64 = 0x0000_0001_0000_0000u64; -- 4 GiB
+pub const MACHO_DEFAULT_BASE_VADDR: u64 = 0x0000_0001_0000_0000u64;
+pub const MACHO_ARM64_STUB_BYTES: u64 = 12u64;
+pub const MACHO_X86_64_STUB_BYTES: u64 = 6u64;
+
+-- nlist_64 flags
+pub const N_UNDF: u8 = 0x00u8;
+pub const N_SECT: u8 = 0x0Eu8;
+pub const N_EXT: u8 = 0x01u8;
+pub const NO_SECT: u8 = 0u8;
+
+-- LC_DYLD_CHAINED_FIXUPS constants
+pub const DYLD_CHAINED_IMPORT: u32 = 1u32;
+pub const DYLD_CHAINED_PTR_64_OFFSET: u16 = 6u16;
+pub const DYLD_CHAINED_PTR_START_NONE: u16 = 0xFFFFu16;
+
+-- Ad-hoc Code Signature constants (`<kern/cs_blobs.h>`, big-endian on disk!)
+pub const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xFADE_0CC0u32;
+pub const CSMAGIC_CODEDIRECTORY: u32 = 0xFADE_0C02u32;
+pub const CSSLOT_CODEDIRECTORY: u32 = 0u32;
+pub const CS_VERSION_EXECSEG: u32 = 0x0002_0400u32;
+pub const CS_ADHOC: u32 = 0x0000_0002u32;
+pub const CS_LINKER_SIGNED: u32 = 0x0002_0000u32;
+pub const CS_HASHTYPE_SHA256: u8 = 2u8;
+pub const CS_SHA256_LEN: u8 = 32u8;
+pub const CS_PAGE_SHIFT: u8 = 12u8; -- 4 KiB hash pages (standard for macOS arm64 & x86_64)
+pub const CS_PAGE_SIZE: u64 = 4096u64;
+pub const CS_EXECSEG_MAIN_BINARY: u64 = 1u64;
+pub const CS_SUPERBLOB_HEADER_BYTES: u64 = 20u64; -- 12B SuperBlob + 1 * 8B BlobIndex
+pub const CS_CODEDIRECTORY_HEADER_BYTES: u64 = 88u64; -- v0x20400 header through execSegFlags
+
+-- ARM64 Mach-O Relocation Types (`<mach-o/arm64/reloc.h>`)
+pub const ARM64_RELOC_UNSIGNED: u8 = 0u8;
+pub const ARM64_RELOC_SUBTRACTOR: u8 = 1u8;
+pub const ARM64_RELOC_BRANCH26: u8 = 2u8;
+pub const ARM64_RELOC_PAGE21: u8 = 3u8;
+pub const ARM64_RELOC_PAGEOFF12: u8 = 4u8;
+pub const ARM64_RELOC_GOT_LOAD_PAGE21: u8 = 5u8;
+pub const ARM64_RELOC_GOT_LOAD_PAGEOFF12: u8 = 6u8;
+pub const ARM64_RELOC_POINTER_TO_GOT: u8 = 7u8;
+pub const ARM64_RELOC_TLVP_LOAD_PAGE21: u8 = 8u8;
+pub const ARM64_RELOC_TLVP_LOAD_PAGEOFF12: u8 = 9u8;
+pub const ARM64_RELOC_ADDEND: u8 = 10u8;
+
+-- x86-64 Mach-O Relocation Types (`<mach-o/x86_64/reloc.h>`)
+pub const X86_64_RELOC_UNSIGNED: u8 = 0u8;
+pub const X86_64_RELOC_SIGNED: u8 = 1u8;
+pub const X86_64_RELOC_BRANCH: u8 = 2u8;
+pub const X86_64_RELOC_GOT_LOAD: u8 = 3u8;
+pub const X86_64_RELOC_GOT: u8 = 4u8;
+pub const X86_64_RELOC_SUBTRACTOR: u8 = 5u8;
+pub const X86_64_RELOC_SIGNED_1: u8 = 6u8;
+pub const X86_64_RELOC_SIGNED_2: u8 = 7u8;
+pub const X86_64_RELOC_SIGNED_4: u8 = 8u8;
+pub const X86_64_RELOC_TLV: u8 = 9u8;
+
+-- High-bit tag in `CompactReloc` 16-bit code separating native Mach-O relocs from ELF relocs.
+pub const MACHO_RELOC_TAG: u32 = 0x8000u32;
+
+pub pure fn make_macho_compact_reloc(
+    section_idx: u32,
+    macho_kind: u8,
+    offset: u32,
+    target: DiskHandle,
+    addend: i32,
+) -> CompactReloc {
+    make_compact_reloc(
+        section_idx,
+        builtin.math.bit_or(MACHO_RELOC_TAG, macho_kind.as(u32)),
+        offset,
+        target,
+        addend,
+    )
+}
+
+pub pure fn is_macho_compact_reloc(rel: CompactReloc) -> bool {
+    builtin.math.bit_and(compact_reloc_kind(rel), MACHO_RELOC_TAG) != 0u32
+}
+
+pub pure fn decode_macho_compact_reloc(rel: CompactReloc) -> ?u8 {
+    let raw = compact_reloc_kind(rel);
+    return null while builtin.math.bit_and(raw, MACHO_RELOC_TAG) == 0u32;
+    builtin.math.bit_and(raw, 0xFFu32).as(u8)
+}
+
+-- ── Darwin Symbol Underscore Mangling Helpers ────────────────────────────────
+
+{-
+    Prepend the Mach-O / Darwin C ABI leading underscore (`main` -> `_main`, `_foo` -> `__foo`).
+-}
+pub fn darwin_mangle_symbol(name: str) -> !AllocErr String {
+    var out = String.try_with_capacity(name.len() + 1usize)!;
+    out.try_push_char('_')!;
+    out.try_push_str(name)!;
+    out
+}
+
+{-
+    Strip a single leading Darwin underscore (`_main` -> `main`), returning `null` if absent.
+-}
+pub pure fn darwin_demangle_symbol(name: str) -> &name ?str {
+    name.strip_prefix("_")
+}
+
+{-
+    Normalize a symbol for Mach-O `nlist_64` / chained fixups emission: ensures a leading `_`
+    without double-prefixing symbols that already arrive in Darwin form (like `_main` or `_puts`).
+-}
+pub fn darwin_normalize_symbol(name: str) -> !AllocErr String {
+    if name.starts_with("_") {
+        return String.try_from_str(name);
+    }
+    darwin_mangle_symbol(name)
+}
+
+-- ── Little-Endian & Big-Endian Buffer Primitives ─────────────────────────────
+pub fn macho_write_u16_le(buf: Slice<u8>, off: usize, v: u16) -> !MachOErr void {
+    var cur = Cursor.new(buf);
+    cur.write_at(off, 2usize, v.as(u64))! {
+        _ => return error MachOErr.LayoutOverflow,
+    }
+}
+
+pub fn macho_write_u32_le(buf: Slice<u8>, off: usize, v: u32) -> !MachOErr void {
+    var cur = Cursor.new(buf);
+    cur.write_at(off, 4usize, v.as(u64))! {
+        _ => return error MachOErr.LayoutOverflow,
+    }
+}
+
+pub fn macho_write_u64_le(buf: Slice<u8>, off: usize, v: u64) -> !MachOErr void {
+    var cur = Cursor.new(buf);
+    cur.write_at(off, 8usize, v)! {
+        _ => return error MachOErr.LayoutOverflow,
+    }
+}
+
+pub fn macho_read_u32_le(buf: Slice<u8>, off: usize) -> !MachOErr u32 {
+    var cur = Cursor.new(buf);
+    let v = cur.read_at(off, 4usize)! {
+        _ => return error MachOErr.LayoutOverflow,
+    }
+    v.as(u32)
+}
+
+pub fn macho_read_u64_le(buf: Slice<u8>, off: usize) -> !MachOErr u64 {
+    var cur = Cursor.new(buf);
+    cur.read_at(off, 8usize)! {
+        _ => return error MachOErr.LayoutOverflow,
+    }
+}
+
+pub fn macho_push_u32_be(out: *Vec<u8>, v: u32) -> !AllocErr void
+where
+    outcomes modify(out) and kill(out.buffer()) and heap_effect(),
+{
+    let b = v.to_be_bytes();
+    for i in 0usize..4usize {
+        out.try_push(b[i].*)!;
+    }
+}
+
+pub fn macho_push_u64_be(out: *Vec<u8>, v: u64) -> !AllocErr void
+where
+    outcomes modify(out) and kill(out.buffer()) and heap_effect(),
+{
+    let b = v.to_be_bytes();
+    for i in 0usize..8usize {
+        out.try_push(b[i].*)!;
+    }
+}
+
+pub fn macho_read_u32_be(buf: Slice<u8>, off: usize) -> !MachOErr u32 {
+    let end? = off.checked_add(4usize) else { return error MachOErr.LayoutOverflow; }
+    return error MachOErr.LayoutOverflow while end > buf.len();
+    let b0 = buf[off].*.as(u32);
+    let b1 = buf[off + 1usize].*.as(u32);
+    let b2 = buf[off + 2usize].*.as(u32);
+    let b3 = buf[off + 3usize].*.as(u32);
+    builtin
+        .math
+        .bit_or(
+            builtin.math.wrapping_shl(b0, 24u32),
+            builtin
+                .math
+                .bit_or(
+                    builtin.math.wrapping_shl(b1, 16u32),
+                    builtin.math.bit_or(builtin.math.wrapping_shl(b2, 8u32), b3),
+                ),
+        )
+}
+
+pub fn macho_read_u64_be(buf: Slice<u8>, off: usize) -> !MachOErr u64 {
+    let hi = macho_read_u32_be(buf, off)!.as(u64);
+    let lo = macho_read_u32_be(buf, off + 4usize)!.as(u64);
+    builtin.math.bit_or(builtin.math.wrapping_shl(hi, 32u32), lo)
+}
+
+fn macho_copy_bytes_at(dst: Slice<u8>, dst_off: usize, src: Slice<u8>) -> !MachOErr void {
+    return while src.is_empty();
+    let end? = dst_off.checked_add(src.len()) else { return error MachOErr.LayoutOverflow; }
+    return error MachOErr.LayoutOverflow while end > dst.len();
+    unsafe {
+        builtin
+            .mem
+            .copy_bytes_nonoverlapping(
+                builtin.math.wrapping_add(dst.ptr().addr(), dst_off),
+                src.ptr().addr(),
+                src.len(),
+            );
+    }
+}
+
+fn write_fixed_name16(buf: Slice<u8>, off: usize, name: str) -> !MachOErr void {
+    let end? = off.checked_add(16usize) else { return error MachOErr.LayoutOverflow; }
+    return error MachOErr.LayoutOverflow while end > buf.len();
+    let raw = str_as_bytes(name);
+    let copy_len = raw.len().min(16usize);
+    for i in 0usize..16usize {
+        buf[off + i].* = if i < copy_len { raw[i].* } else { 0u8 }
+    }
+}
+
+-- ── Mach-O 64 Relocation Engines (ARM64 & x86-64) ────────────────────────────
+
+-- ARM64 `ADRP` hardware ISA always computes 4 KiB (`0x1000`) page deltas even on 16 KiB VM macOS.
+pure fn arm64_adrp_page(addr: u64) -> u64 = builtin.math.bit_and(addr, 0xFFFF_FFFF_FFFF_F000u64);
+
+pure fn patch_arm64_adrp_imm21(insn: u32, imm21: i64) -> u32 {
+    let u = imm21'bitvec[0..32].as(u32);
+    let immlo = builtin.math.wrapping_shl(builtin.math.bit_and(u, 0x3u32), 29u32);
+    let immhi =
+        builtin
+            .math
+            .wrapping_shl(builtin.math.bit_and(builtin.math.wrapping_shr(u, 2u32), 0x7_FFFFu32), 5u32);
+    builtin.math.bit_or(builtin.math.bit_and(insn, 0x9F00_001Fu32), builtin.math.bit_or(immlo, immhi))
+}
+
+pure fn patch_arm64_imm12(insn: u32, imm12: u32) -> u32 {
+    let masked = builtin.math.wrapping_shl(builtin.math.bit_and(imm12, 0xFFFu32), 10u32);
+    builtin.math.bit_or(builtin.math.bit_and(insn, 0xFFC0_03FFu32), masked)
+}
+
+{-
+    Determine the AArch64 `ARM64_RELOC_PAGEOFF12` shift amount (`0..4`) directly from the
+    instruction opcode per Apple Mach-O ARM64 ABI:
+      - `ADD` immediate (`(insn & 0x1F80_0000) == 0x1100_0000`): unscaled (`shift = 0`).
+      - Unsigned-offset `LDR`/`STR` (`(insn & 0x3B00_0000) == 0x3900_0000`):
+          * 128-bit vector (`size == 0` and `(insn & 0x0480_0000) == 0x0480_0000`): `shift = 4` (16B)
+          * Otherwise: `shift = (insn >> 30) & 3` (0=1B, 1=2B, 2=4B, 3=8B).
+-}
+pub pure fn arm64_pageoff12_shift(insn: u32) -> ?u32 {
+    if builtin.math.bit_and(insn, 0x1F80_0000u32) == 0x1100_0000u32 {
+        return 0u32;
+    }
+    if builtin.math.bit_and(insn, 0x3B00_0000u32) == 0x3900_0000u32 {
+        let size = builtin.math.wrapping_shr(insn, 30u32);
+        if size == 0u32 and builtin.math.bit_and(insn, 0x0480_0000u32) == 0x0480_0000u32 {
+            return 4u32;
+        }
+        return size;
+    }
+    null
+}
+
+{-
+    Apply a native ARM64 Mach-O relocation (`ARM64_RELOC_*`) in-place inside `buf` at `patch_off`.
+-}
+pub fn apply_macho64_arm64_reloc(
+    buf: Slice<u8>,
+    patch_off: usize,
+    kind: u8,
+    sym_vaddr: u64,
+    addend: i64,
+    place_vaddr: u64,
+    got_slot_vaddr: u64,
+    stub_vaddr: u64,
+) -> !MachOErr void {
+    let s_plus_a = sym_vaddr.as(i64) +% addend;
+    let s_plus_a_u64 = s_plus_a'bitvec.as(u64);
+    when {
+        kind == ARM64_RELOC_UNSIGNED => {
+            macho_write_u64_le(buf, patch_off, s_plus_a_u64)!;
+        },
+        kind == ARM64_RELOC_BRANCH26 => {
+            let target = if stub_vaddr != 0u64 { stub_vaddr } else { sym_vaddr }
+            let delta = target.as(i64) +% addend -% place_vaddr.as(i64);
+            return error MachOErr.RelocationOverflow while builtin.math.bit_and(delta'bitvec.as(u64), 3u64)
+                != 0u64;
+            let imm26 = delta / 4i64;
+            return error MachOErr.RelocationOverflow while imm26 < -33_554_432i64 or imm26 > 33_554_431i64;
+            let insn = macho_read_u32_le(buf, patch_off)!;
+            let field = builtin.math.bit_and(imm26'bitvec[0..32].as(u32), 0x03FF_FFFFu32);
+            let patched = builtin.math.bit_or(builtin.math.bit_and(insn, 0xFC00_0000u32), field);
+            macho_write_u32_le(buf, patch_off, patched)!;
+        },
+        kind == ARM64_RELOC_PAGE21 => {
+            let page_delta = arm64_adrp_page(s_plus_a_u64).as(i64) -% arm64_adrp_page(place_vaddr).as(i64);
+            let imm21 = page_delta / 4096i64;
+            return error MachOErr.RelocationOverflow while imm21 < -1_048_576i64 or imm21 > 1_048_575i64;
+            let insn = macho_read_u32_le(buf, patch_off)!;
+            macho_write_u32_le(buf, patch_off, patch_arm64_adrp_imm21(insn, imm21))!;
+        },
+        kind == ARM64_RELOC_PAGEOFF12 => {
+            let insn = macho_read_u32_le(buf, patch_off)!;
+            let shift? = arm64_pageoff12_shift(insn) else { return error MachOErr.UnsupportedRelocKind; }
+            let lo12 = builtin.math.bit_and(s_plus_a_u64, 0xFFFu64).as(u32);
+            let align_mask = builtin.math.wrapping_shl(1u32, shift) - 1u32;
+            return error MachOErr.RelocationOverflow while builtin.math.bit_and(lo12, align_mask) != 0u32;
+            macho_write_u32_le(
+                buf,
+                patch_off,
+                patch_arm64_imm12(insn, builtin.math.wrapping_shr(lo12, shift)),
+            )!;
+        },
+        kind == ARM64_RELOC_GOT_LOAD_PAGE21 => {
+            return error MachOErr.RelocationOverflow while got_slot_vaddr == 0u64;
+            let page_delta =
+                arm64_adrp_page(got_slot_vaddr).as(i64) -% arm64_adrp_page(place_vaddr).as(i64);
+            let imm21 = page_delta / 4096i64;
+            return error MachOErr.RelocationOverflow while imm21 < -1_048_576i64 or imm21 > 1_048_575i64;
+            let insn = macho_read_u32_le(buf, patch_off)!;
+            macho_write_u32_le(buf, patch_off, patch_arm64_adrp_imm21(insn, imm21))!;
+        },
+        kind == ARM64_RELOC_GOT_LOAD_PAGEOFF12 => {
+            return error MachOErr.RelocationOverflow while got_slot_vaddr == 0u64;
+            let lo12 = builtin.math.bit_and(got_slot_vaddr, 0xFFFu64).as(u32);
+            return error MachOErr.RelocationOverflow while builtin.math.bit_and(lo12, 7u32) != 0u32;
+            let insn = macho_read_u32_le(buf, patch_off)!;
+            macho_write_u32_le(
+                buf,
+                patch_off,
+                patch_arm64_imm12(insn, builtin.math.wrapping_shr(lo12, 3u32)),
+            )!;
+        },
+        kind == ARM64_RELOC_POINTER_TO_GOT => {
+            return error MachOErr.RelocationOverflow while got_slot_vaddr == 0u64;
+            let val = got_slot_vaddr.as(i64) -% place_vaddr.as(i64);
+            return error MachOErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            macho_write_u32_le(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        else => return error MachOErr.UnsupportedRelocKind,
+    }
+}
+
+{-
+    Apply a native x86-64 Mach-O relocation (`X86_64_RELOC_*`) in-place inside `buf` at `patch_off`.
+    Mach-O x86-64 PC-relative relocations measure displacement from the end of the relocated
+    instruction (`place_vaddr + 4` for `SIGNED`/`BRANCH`/`GOT`, `+ 5/6/8` for `SIGNED_1/2/4`),
+    and support `X86_64_RELOC_GOT_LOAD` `movq (%rip) -> leaq (%rip)` relaxation for local definitions.
+-}
+pub fn apply_macho64_x86_64_reloc(
+    buf: Slice<u8>,
+    patch_off: usize,
+    kind: u8,
+    sym_vaddr: u64,
+    addend: i64,
+    place_vaddr: u64,
+    got_slot_vaddr: u64,
+    stub_vaddr: u64,
+    relax_got_local: bool,
+) -> !MachOErr void {
+    let s_plus_a = sym_vaddr.as(i64) +% addend;
+    when {
+        kind == X86_64_RELOC_UNSIGNED => {
+            macho_write_u64_le(buf, patch_off, s_plus_a'bitvec.as(u64))!;
+        },
+        kind == X86_64_RELOC_SIGNED => {
+            let val = s_plus_a -% (place_vaddr + 4u64).as(i64);
+            return error MachOErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            macho_write_u32_le(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        kind == X86_64_RELOC_SIGNED_1 => {
+            let val = s_plus_a -% (place_vaddr + 5u64).as(i64);
+            return error MachOErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            macho_write_u32_le(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        kind == X86_64_RELOC_SIGNED_2 => {
+            let val = s_plus_a -% (place_vaddr + 6u64).as(i64);
+            return error MachOErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            macho_write_u32_le(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        kind == X86_64_RELOC_SIGNED_4 => {
+            let val = s_plus_a -% (place_vaddr + 8u64).as(i64);
+            return error MachOErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            macho_write_u32_le(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        kind == X86_64_RELOC_BRANCH => {
+            let target = if stub_vaddr != 0u64 { stub_vaddr } else { sym_vaddr }
+            let val = target.as(i64) +% addend -% (place_vaddr + 4u64).as(i64);
+            return error MachOErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            macho_write_u32_le(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        kind == X86_64_RELOC_GOT_LOAD => {
+            if
+                relax_got_local
+                    and sym_vaddr != 0u64
+                    and patch_off >= 2usize
+                    and buf[patch_off - 2usize].* == 0x8Bu8
+            {
+                let rel = s_plus_a -% (place_vaddr + 4u64).as(i64);
+                if rel >= i32.MIN.as(i64) and rel <= i32.MAX.as(i64) {
+                    buf[patch_off - 2usize].* = 0x8Du8; -- mov -> lea
+                    macho_write_u32_le(buf, patch_off, rel.as(i32)'bitvec.as(u32))!;
+                    return;
+                }
+            }
+            return error MachOErr.RelocationOverflow while got_slot_vaddr == 0u64;
+            let val = got_slot_vaddr.as(i64) +% addend -% (place_vaddr + 4u64).as(i64);
+            return error MachOErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            macho_write_u32_le(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        kind == X86_64_RELOC_GOT => {
+            return error MachOErr.RelocationOverflow while got_slot_vaddr == 0u64;
+            let val = got_slot_vaddr.as(i64) +% addend -% (place_vaddr + 4u64).as(i64);
+            return error MachOErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            macho_write_u32_le(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        else => return error MachOErr.UnsupportedRelocKind,
+    }
+}
+
+pub fn apply_macho64_reloc_for_arch(
+    arch: MachOArch,
+    buf: Slice<u8>,
+    patch_off: usize,
+    kind: u8,
+    sym_vaddr: u64,
+    addend: i64,
+    place_vaddr: u64,
+    got_slot_vaddr: u64,
+    stub_vaddr: u64,
+    relax_got_local: bool,
+) -> !MachOErr void {
+    arch match {
+        .arm64 =>
+            apply_macho64_arm64_reloc(
+                buf,
+                patch_off,
+                kind,
+                sym_vaddr,
+                addend,
+                place_vaddr,
+                got_slot_vaddr,
+                stub_vaddr,
+            ),
+        .x86_64 =>
+            apply_macho64_x86_64_reloc(
+                buf,
+                patch_off,
+                kind,
+                sym_vaddr,
+                addend,
+                place_vaddr,
+                got_slot_vaddr,
+                stub_vaddr,
+                relax_got_local,
+            ),
+    }
+}
+
+pub pure fn verify_zero_flurry_tls_macho64(
+    arch: MachOArch,
+    is_flurry_cgu: bool,
+    sec_name: str,
+    macho_reloc_kind: ?u8,
+) -> !HydrateErr void {
+    return while not is_flurry_cgu;
+    return error HydrateErr.FlurryTlsForbidden while sec_name == ".tdata"
+        or sec_name == ".tbss"
+        or sec_name == "__thread_data"
+        or sec_name == "__thread_bss"
+        or sec_name == "__thread_vars";
+    if macho_reloc_kind is kind? do {
+        let is_tls = arch match {
+            .arm64 => kind == ARM64_RELOC_TLVP_LOAD_PAGE21 or kind == ARM64_RELOC_TLVP_LOAD_PAGEOFF12,
+            .x86_64 => kind == X86_64_RELOC_TLV,
+        }
+        return error HydrateErr.FlurryTlsForbidden while is_tls;
+    }
+}
+
+-- Map canonical backend ELF relocation codes to Mach-O relocation types (for `MH_OBJECT` emission).
+pub pure fn elf_reloc_to_macho64_arm64(elf_kind: u32) -> ?u8 {
+    when {
+        elf_kind == R_AARCH64_ABS64 => ARM64_RELOC_UNSIGNED,
+        elf_kind == R_AARCH64_CALL26 or elf_kind == R_AARCH64_JUMP26 => ARM64_RELOC_BRANCH26,
+        elf_kind == R_AARCH64_ADR_PREL_PG_HI21 => ARM64_RELOC_PAGE21,
+        elf_kind == R_AARCH64_ADD_ABS_LO12_NC
+            or elf_kind == R_AARCH64_LDST8_ABS_LO12_NC
+            or elf_kind == R_AARCH64_LDST16_ABS_LO12_NC
+            or elf_kind == R_AARCH64_LDST32_ABS_LO12_NC
+            or elf_kind == R_AARCH64_LDST64_ABS_LO12_NC
+            or elf_kind == R_AARCH64_LDST128_ABS_LO12_NC => ARM64_RELOC_PAGEOFF12,
+        elf_kind == R_AARCH64_ADR_GOT_PAGE => ARM64_RELOC_GOT_LOAD_PAGE21,
+        elf_kind == R_AARCH64_LD64_GOT_LO12_NC => ARM64_RELOC_GOT_LOAD_PAGEOFF12,
+        else => null,
+    }
+}
+
+pub pure fn elf_reloc_to_macho64_x86_64(elf_kind: u8) -> ?u8 {
+    when {
+        elf_kind == R_X86_64_64 => X86_64_RELOC_UNSIGNED,
+        elf_kind == R_X86_64_PC32 => X86_64_RELOC_SIGNED,
+        elf_kind == R_X86_64_PLT32 => X86_64_RELOC_BRANCH,
+        elf_kind == R_X86_64_GOTPCREL => X86_64_RELOC_GOT,
+        elf_kind == R_X86_64_GOTPCRELX or elf_kind == R_X86_64_REX_GOTPCRELX => X86_64_RELOC_GOT_LOAD,
+        else => null,
+    }
+}
+
+-- ── Dynamic Stub Synthesizers (`__TEXT,__stubs`) ─────────────────────────────
+
+{-
+    12-byte ARM64 Mach-O `__TEXT,__stubs` entry:
+      adrp x16, got_slot@PAGE
+      ldr  x16, [x16, got_slot@PAGEOFF]
+      br   x16
+-}
+pub fn build_macho64_arm64_stub_bytes(
+    stub_vaddr: u64,
+    got_slot_vaddr: u64,
+) -> !MachOErr Array<u8, 12usize> {
+    var out = Array<u8, 12usize>.from_repeat(0u8);
+    let s = out.as_slice();
+    macho_write_u32_le(s, 0usize, 0x9000_0010u32)!; -- adrp x16, #0
+    macho_write_u32_le(s, 4usize, 0xF940_0210u32)!; -- ldr  x16, [x16, #0]
+    macho_write_u32_le(s, 8usize, 0xD61F_0200u32)!; -- br   x16
+    apply_macho64_arm64_reloc(
+        s,
+        0usize,
+        ARM64_RELOC_GOT_LOAD_PAGE21,
+        got_slot_vaddr,
+        0i64,
+        stub_vaddr,
+        got_slot_vaddr,
+        0u64,
+    )!;
+    apply_macho64_arm64_reloc(
+        s,
+        4usize,
+        ARM64_RELOC_GOT_LOAD_PAGEOFF12,
+        got_slot_vaddr,
+        0i64,
+        stub_vaddr + 4u64,
+        got_slot_vaddr,
+        0u64,
+    )!;
+    out
+}
+
+{-
+    6-byte x86-64 Mach-O `__TEXT,__stubs` entry:
+      jmp qword ptr [rip + disp32]
+-}
+pub fn build_macho64_x86_64_stub_bytes(
+    stub_vaddr: u64,
+    got_slot_vaddr: u64,
+) -> !MachOErr Array<u8, 6usize> {
+    let disp = got_slot_vaddr.as(i64) -% (stub_vaddr + 6u64).as(i64);
+    return error MachOErr.RelocationOverflow while disp < i32.MIN.as(i64) or disp > i32.MAX.as(i64);
+    let db = disp.as(i32)'bitvec.as(u32).to_le_bytes();
+    [0xFFu8, 0x25u8, db[0].*, db[1].*, db[2].*, db[3].*]
+}
+
+-- ── Ad-Hoc SHA-256 Code Signature (`LC_CODE_SIGNATURE`, Big-Endian!) ─────────
+
+{-
+    Exact byte size of the embedded big-endian ad-hoc `LC_CODE_SIGNATURE` SuperBlob
+    (12B SuperBlob + 8B BlobIndex + 88B CodeDirectory v0x20400 + NUL-terminated `ident`
+    + `ceil(code_limit / 4096) * 32B` SHA-256 hash slots, padded to 16 bytes).
+-}
+pub fn compute_macho64_codesig_size(code_limit: u64, ident: str) -> u64 {
+    let ident_len = (ident.len() + 1usize).as(u64);
+    let n_code_slots = if code_limit == 0u64 {
+        0u64
+    } else {
+        (code_limit + CS_PAGE_SIZE - 1u64) / CS_PAGE_SIZE
+    }
+    let cd_len = CS_CODEDIRECTORY_HEADER_BYTES + ident_len + n_code_slots * CS_SHA256_LEN.as(u64);
+    align_up(CS_SUPERBLOB_HEADER_BYTES + cd_len, 16u64)
+}
+
+{-
+    Build an Apple-spec big-endian ad-hoc SHA-256 `LC_CODE_SIGNATURE` SuperBlob covering
+    `image_prefix[0 .. code_limit)` with `CS_ADHOC | CS_LINKER_SIGNED` and `CS_SUPPORTSEXECSEG`
+    (version `0x20400`). Returns `(superblob_bytes, cdhash_sha256)`.
+-}
+pub fn build_macho64_adhoc_codesig(
+    image_prefix: Slice<u8>,
+    exec_seg_base: u64,
+    exec_seg_limit: u64,
+    ident: str,
+) -> ![AllocErr, MachOErr] Tuple<Vec<u8>, Digest256> {
+    let code_limit = image_prefix.len().as(u64);
+    let ident_bytes = str_as_bytes(ident);
+    let ident_len_nul = (ident_bytes.len() + 1usize).as(u64);
+    let n_code_slots = if code_limit == 0u64 {
+        0u64
+    } else {
+        (code_limit + CS_PAGE_SIZE - 1u64) / CS_PAGE_SIZE
+    }
+    let hash_off = CS_CODEDIRECTORY_HEADER_BYTES + ident_len_nul;
+    let cd_len = hash_off + n_code_slots * CS_SHA256_LEN.as(u64);
+    let superblob_len = CS_SUPERBLOB_HEADER_BYTES + cd_len;
+    let padded_len = align_up(superblob_len, 16u64);
+
+    return error MachOErr.LayoutOverflow while cd_len > u32.MAX.as(u64) or superblob_len > u32.MAX.as(u64);
+
+    -- Build CodeDirectory blob first so we can hash it cleanly for CDHash
+    var cd = Vec<u8>.try_with_capacity(cd_len.as(usize))!;
+    macho_push_u32_be(cd.ref, CSMAGIC_CODEDIRECTORY)!;
+    macho_push_u32_be(cd.ref, cd_len.as(u32))!;
+    macho_push_u32_be(cd.ref, CS_VERSION_EXECSEG)!;
+    macho_push_u32_be(cd.ref, builtin.math.bit_or(CS_ADHOC, CS_LINKER_SIGNED))!;
+    macho_push_u32_be(cd.ref, hash_off.as(u32))!;
+    macho_push_u32_be(cd.ref, CS_CODEDIRECTORY_HEADER_BYTES.as(u32))!;
+    macho_push_u32_be(cd.ref, 0u32)!; -- nSpecialSlots
+    macho_push_u32_be(cd.ref, n_code_slots.as(u32))!;
+    let limit32: u32 = if code_limit <= u32.MAX.as(u64) { code_limit.as(u32) } else { 0u32 }
+    macho_push_u32_be(cd.ref, limit32)!;
+    cd.try_push(CS_SHA256_LEN)!;
+    cd.try_push(CS_HASHTYPE_SHA256)!;
+    cd.try_push(0u8)!; -- platform
+    cd.try_push(CS_PAGE_SHIFT)!;
+    macho_push_u32_be(cd.ref, 0u32)!; -- spare2
+    macho_push_u32_be(cd.ref, 0u32)!; -- scatterOffset
+    macho_push_u32_be(cd.ref, 0u32)!; -- teamOffset
+    macho_push_u32_be(cd.ref, 0u32)!; -- spare3
+    let limit64: u64 = if code_limit > u32.MAX.as(u64) { code_limit } else { 0u64 }
+    macho_push_u64_be(cd.ref, limit64)!;
+    macho_push_u64_be(cd.ref, exec_seg_base)!;
+    macho_push_u64_be(cd.ref, exec_seg_limit)!;
+    macho_push_u64_be(cd.ref, CS_EXECSEG_MAIN_BINARY)!;
+
+    -- Identifier string (NUL-terminated)
+    cd.try_extend_from_slice(ident_bytes)!;
+    cd.try_push(0u8)!;
+
+    -- Page-by-page SHA-256 hash slots (4 KiB pages across [0 .. code_limit))
+    var pos: usize = 0usize;
+    let total = image_prefix.len();
+    let cs_page = CS_PAGE_SIZE.as(usize);
+    while pos < total {
+        let end = (pos + cs_page).min(total);
+        let page = image_prefix.slice(pos, end).unwrap();
+        let dig = Digest256.sha256_bytes(page);
+        let dbytes = dig.bytes;
+        cd.try_extend_from_slice(dbytes.as_slice())!;
+        pos = end;
+    }
+
+    let cdhash = Digest256.sha256_bytes(cd.as_slice());
+
+    -- Wrap inside big-endian CS_SuperBlob
+    var out = Vec<u8>.try_with_capacity(padded_len.as(usize))!;
+    macho_push_u32_be(out.ref, CSMAGIC_EMBEDDED_SIGNATURE)!;
+    macho_push_u32_be(out.ref, superblob_len.as(u32))!;
+    macho_push_u32_be(out.ref, 1u32)!; -- count = 1 (CodeDirectory)
+    macho_push_u32_be(out.ref, CSSLOT_CODEDIRECTORY)!;
+    macho_push_u32_be(out.ref, CS_SUPERBLOB_HEADER_BYTES.as(u32))!;
+    out.try_extend_from_slice(cd.as_slice())!;
+    while out.len() < padded_len.as(usize) {
+        out.try_push(0u8)!;
+    }
+    (out, cdhash)
+}
+
+{-
+    Independently verify an embedded big-endian `LC_CODE_SIGNATURE` SuperBlob/CodeDirectory
+    against every 4 KiB page of `image[0 .. codesig_off)`. Returns the verified SHA-256 CDHash
+    or `MachOErr.CodeSignatureInvalid` if any header field or page hash slot mismatches.
+-}
+pub fn verify_macho64_adhoc_codesig(
+    image: Slice<u8>,
+    codesig_off: u64,
+    codesig_size: u64,
+) -> !MachOErr Digest256 {
+    let cs_off = codesig_off.as(usize);
+    let cs_size = codesig_size.as(usize);
+    let cs_end? = cs_off.checked_add(cs_size) else { return error MachOErr.CodeSignatureInvalid; }
+    return error MachOErr.CodeSignatureInvalid while cs_end > image.len() or cs_size < 20usize;
+
+    let sb? = image.slice(cs_off, cs_end) else { return error MachOErr.CodeSignatureInvalid; }
+    let sb_magic = macho_read_u32_be(sb, 0usize)!;
+    let sb_len = macho_read_u32_be(sb, 4usize)!;
+    let sb_count = macho_read_u32_be(sb, 8usize)!;
+    return error MachOErr.CodeSignatureInvalid while sb_magic != CSMAGIC_EMBEDDED_SIGNATURE
+        or sb_len.as(usize) > sb.len()
+        or sb_count == 0u32;
+
+    var cd_off: ?usize = null;
+    for i in 0usize..sb_count.as(usize) {
+        let idx_off = 12usize + i * 8usize;
+        let slot_type = macho_read_u32_be(sb, idx_off)!;
+        let slot_off = macho_read_u32_be(sb, idx_off + 4usize)!;
+        if slot_type == CSSLOT_CODEDIRECTORY {
+            cd_off = slot_off.as(usize);
+            break;
+        }
+    }
+    let cd_start? = cd_off else { return error MachOErr.CodeSignatureInvalid; }
+    let cd_magic = macho_read_u32_be(sb, cd_start)!;
+    let cd_len = macho_read_u32_be(sb, cd_start + 4usize)!.as(usize);
+    let cd_end? = cd_start.checked_add(cd_len) else { return error MachOErr.CodeSignatureInvalid; }
+    return error MachOErr.CodeSignatureInvalid while cd_magic != CSMAGIC_CODEDIRECTORY
+        or cd_len < CS_CODEDIRECTORY_HEADER_BYTES.as(usize)
+        or cd_end > sb.len();
+
+    let cd = sb.slice(cd_start, cd_end).unwrap();
+    let hash_off = macho_read_u32_be(cd, 16usize)!.as(usize);
+    let n_code_slots = macho_read_u32_be(cd, 28usize)!.as(usize);
+    let code_limit32 = macho_read_u32_be(cd, 32usize)!.as(u64);
+    let hash_size = cd[36usize].*;
+    let hash_type = cd[37usize].*;
+    let page_shift = cd[39usize].*;
+    let code_limit64 = macho_read_u64_be(cd, 56usize)!;
+    let code_limit = if code_limit64 != 0u64 { code_limit64 } else { code_limit32 }
+
+    return error MachOErr.CodeSignatureInvalid while hash_size != CS_SHA256_LEN
+        or hash_type != CS_HASHTYPE_SHA256
+        or page_shift == 0u8
+        or page_shift > 20u8
+        or code_limit != codesig_off;
+
+    let page_bytes = builtin.math.wrapping_shl(1u64, page_shift.as(u32)).as(usize);
+    let expected_slots = (code_limit.as(usize) + page_bytes - 1usize) / page_bytes;
+    return error MachOErr.CodeSignatureInvalid while n_code_slots != expected_slots;
+
+    for slot in 0usize..n_code_slots {
+        let p_start = slot * page_bytes;
+        let p_end = (p_start + page_bytes).min(cs_off);
+        let page = image.slice(p_start, p_end).unwrap();
+        let actual = Digest256.sha256_bytes(page);
+        let actual_bytes = actual.bytes;
+        let slot_off = hash_off + slot * 32usize;
+        return error MachOErr.CodeSignatureInvalid while slot_off + 32usize > cd.len();
+        for b in 0usize..32usize {
+            return error MachOErr.CodeSignatureInvalid while cd[slot_off + b].* != actual_bytes[b].*;
+        }
+    }
+    Digest256.sha256_bytes(cd)
+}
+
+-- ── Mach-O 64 Chained Fixups (`LC_DYLD_CHAINED_FIXUPS`) Builder ──────────────
+pub struct MachOImportEntry {
+    pub lib_ordinal: u8,
+    pub weak_import: bool,
+    pub name: String,
+    pub got_slot_offset_in_seg: u64,
+}
+
+{-
+    Encode an 8-byte `dyld_chained_ptr_64_bind` slot inside `__DATA_CONST,__got`:
+      bit 63:      bind = 1
+      bits 51..63: next_stride_4b (stride in 4B units to next fixup in same page, 0 if last)
+      bits 32..51: reserved = 0
+      bits 24..32: addend = 0
+      bits 0..24:  ordinal (index into `dyld_chained_import[]`)
+-}
+pub pure fn encode_chained_ptr_64_bind(ordinal: u32, next_stride_4b: u16) -> u64 {
+    let bind_bit = builtin.math.wrapping_shl(1u64, 63u32);
+    let next_bits =
+        builtin.math.wrapping_shl(builtin.math.bit_and(next_stride_4b.as(u64), 0xFFFu64), 51u32);
+    let ord_bits = builtin.math.bit_and(ordinal.as(u64), 0x00FF_FFFFu64);
+    builtin.math.bit_or(bind_bit, builtin.math.bit_or(next_bits, ord_bits))
+}
+
+{-
+    Build the `LC_DYLD_CHAINED_FIXUPS` payload for `__LINKEDIT`.
+    - `total_seg_count`: number of `LC_SEGMENT_64` load commands (including `__PAGEZERO` & `__LINKEDIT`).
+    - `data_const_seg_idx`: index of `__DATA_CONST` segment (or `null` when no GOT binds exist).
+    - `data_const_seg_offset`: `data_const.vmaddr - text.vmaddr`.
+    - `data_const_vmsize`: `__DATA_CONST` vmsize (page-aligned).
+-}
+pub fn build_dyld_chained_fixups(
+    arch: MachOArch,
+    total_seg_count: usize,
+    data_const_seg_idx: ?usize,
+    data_const_seg_offset: u64,
+    data_const_vmsize: u64,
+    imports: Slice<*MachOImportEntry>,
+) -> !AllocErr Vec<u8> {
+    var out = Vec<u8>.new();
+    let page_size = arch.page_size();
+
+    -- Build symbols pool first (`\0` followed by NUL-terminated `_`-prefixed names)
+    var sym_pool = Vec<u8>.new();
+    sym_pool.try_push(0u8)!;
+    var imp_name_offs = Vec<u32>.try_with_capacity(imports.len())!;
+    for i in 0usize..imports.len() {
+        imp_name_offs.try_push(sym_pool.len().as(u32))!;
+        sym_pool.try_extend_from_slice(str_as_bytes(imports[i].*.name.as_str()))!;
+        sym_pool.try_push(0u8)!;
+    }
+
+    -- Build `dyld_chained_starts_in_image` (relative to `starts_offset = 32`)
+    var starts = Vec<u8>.new();
+    push_u32_le(starts.ref, total_seg_count.as(u32))!;
+    let seg_offs_pos = starts.len();
+    for _ in 0usize..total_seg_count {
+        push_u32_le(starts.ref, 0u32)!;
+    }
+
+    if data_const_seg_idx is dc_idx? do {
+        if not imports.is_empty() and dc_idx < total_seg_count {
+            -- Align `dyld_chained_starts_in_segment` to 4 bytes
+            while (starts.len() % 4usize) != 0usize {
+                starts.try_push(0u8)!;
+            }
+            let dc_info_rel = starts.len().as(u32);
+            let dc_off_bytes = dc_info_rel.to_le_bytes();
+            for bi in 0usize..4usize {
+                starts.set(seg_offs_pos + dc_idx * 4usize + bi, dc_off_bytes[bi].*);
+            }
+
+            let page_count = ((data_const_vmsize + page_size - 1u64) / page_size).max(1u64).as(usize);
+            var page_starts = Vec<u16>.try_with_capacity(page_count)!;
+            for _ in 0usize..page_count {
+                page_starts.try_push(DYLD_CHAINED_PTR_START_NONE)!;
+            }
+            for i in 0usize..imports.len() {
+                let off_in_seg = imports[i].*.got_slot_offset_in_seg.*;
+                let p_idx = (off_in_seg / page_size).as(usize);
+                let in_page = (off_in_seg % page_size).as(u16);
+                if p_idx < page_count and page_starts.get(p_idx).unwrap() == DYLD_CHAINED_PTR_START_NONE {
+                    page_starts.set(p_idx, in_page);
+                }
+            }
+
+            let raw_seg_size = 22usize + page_count * 2usize;
+            let aligned_seg_size = align_up(raw_seg_size.as(u64), 4u64).as(usize);
+            push_u32_le(starts.ref, aligned_seg_size.as(u32))!;
+            push_u16_le(starts.ref, page_size.as(u16))!;
+            push_u16_le(starts.ref, DYLD_CHAINED_PTR_64_OFFSET)!;
+            push_u64_le(starts.ref, data_const_seg_offset)!;
+            push_u32_le(starts.ref, 0u32)!; -- max_valid_pointer
+            push_u16_le(starts.ref, page_count.as(u16))!;
+            for pi in 0usize..page_count {
+                push_u16_le(starts.ref, page_starts.get(pi).unwrap())!;
+            }
+            while starts.len() < dc_info_rel.as(usize) + aligned_seg_size {
+                starts.try_push(0u8)!;
+            }
+        }
+    }
+
+    let starts_offset: u32 = 32u32;
+    let imports_offset: u32 = align_up((starts_offset.as(usize) + starts.len()).as(u64), 4u64).as(u32);
+    let symbols_offset: u32 = imports_offset + (imports.len() * 4usize).as(u32);
+
+    -- 28B header + 4B pad = 32B
+    push_u32_le(out.ref, 0u32)!; -- fixups_version
+    push_u32_le(out.ref, starts_offset)!;
+    push_u32_le(out.ref, imports_offset)!;
+    push_u32_le(out.ref, symbols_offset)!;
+    push_u32_le(out.ref, imports.len().as(u32))!;
+    push_u32_le(out.ref, DYLD_CHAINED_IMPORT)!;
+    push_u32_le(out.ref, 0u32)!; -- symbols_format (uncompressed)
+    push_u32_le(out.ref, 0u32)!; -- pad to 32B
+
+    out.try_extend_from_slice(starts.as_slice())!;
+    while out.len() < imports_offset.as(usize) {
+        out.try_push(0u8)!;
+    }
+
+    for i in 0usize..imports.len() {
+        let imp = imports[i].*;
+        let lib_ord = imp.lib_ordinal.*.as(u32);
+        let weak_bit = if imp.weak_import.* { 1u32.wrapping_shl(8u32) } else { 0u32 }
+        let name_bits = builtin.math.wrapping_shl(imp_name_offs.get(i).unwrap(), 9u32);
+        let word = builtin.math.bit_or(lib_ord, builtin.math.bit_or(weak_bit, name_bits));
+        push_u32_le(out.ref, word)!;
+    }
+    out.try_extend_from_slice(sym_pool.as_slice())!;
+    while (out.len() % 8usize) != 0usize {
+        out.try_push(0u8)!;
+    }
+    out
+}
+
+-- ── Mach-O 64 `MH_EXECUTE` Layout & Skeleton Writer ──────────────────────────
+pub struct MachO64SymEntry {
+    pub strx: u32,
+    pub n_type: u8,
+    pub n_sect: u8,
+    pub n_desc: u16,
+    pub n_value: u64,
+}
+
+derive Clone, Copy, Eq, Debug for MachO64SymEntry;
+
+pub struct MachO64ImageLayout {
+    pub arch: MachOArch,
+    pub page_size: u64,
+    pub base_vaddr: u64,
+    pub ncmds: u32,
+    pub sizeofcmds: u32,
+    pub total_seg_count: usize,
+    pub entry_vaddr: u64,
+    pub entry_off_in_text_seg: u64,
+
+    -- __TEXT segment & sections
+    pub text_seg_vaddr: u64,
+    pub text_seg_file_off: u64,
+    pub text_seg_filesize: u64,
+    pub text_vaddr: u64,
+    pub text_file_off: u64,
+    pub text_size: u64,
+    pub text_sect_idx: u8,
+    pub has_stubs: bool,
+    pub stubs_vaddr: u64,
+    pub stubs_file_off: u64,
+    pub stubs_size: u64,
+    pub stubs_sect_idx: u8,
+    pub has_cstring: bool,
+    pub cstring_vaddr: u64,
+    pub cstring_file_off: u64,
+    pub cstring_size: u64,
+    pub cstring_sect_idx: u8,
+    pub has_const: bool,
+    pub const_vaddr: u64,
+    pub const_file_off: u64,
+    pub const_size: u64,
+    pub const_sect_idx: u8,
+
+    -- __DATA_CONST segment (`__got`, optional)
+    pub has_data_const: bool,
+    pub data_const_seg_idx: usize,
+    pub data_const_vaddr: u64,
+    pub data_const_file_off: u64,
+    pub data_const_filesize: u64,
+    pub got_vaddr: u64,
+    pub got_file_off: u64,
+    pub got_size: u64,
+    pub got_sect_idx: u8,
+
+    -- __DATA segment (`__data`, `__bss`, optional)
+    pub has_data_seg: bool,
+    pub data_seg_vaddr: u64,
+    pub data_seg_file_off: u64,
+    pub data_seg_filesize: u64,
+    pub data_seg_vmsize: u64,
+    pub has_data_sect: bool,
+    pub data_vaddr: u64,
+    pub data_file_off: u64,
+    pub data_size: u64,
+    pub data_sect_idx: u8,
+    pub has_bss_sect: bool,
+    pub bss_vaddr: u64,
+    pub bss_size: u64,
+    pub bss_sect_idx: u8,
+
+    -- __LINKEDIT segment & metadata tables
+    pub linkedit_vaddr: u64,
+    pub linkedit_file_off: u64,
+    pub linkedit_filesize: u64,
+    pub linkedit_vmsize: u64,
+    pub fixups_file_off: u64,
+    pub fixups_size: u64,
+    pub symtab_file_off: u64,
+    pub symtab_count: u32,
+    pub indirectsym_file_off: u64,
+    pub indirectsym_count: u32,
+    pub strtab_file_off: u64,
+    pub strtab_size: u64,
+    pub codesig_file_off: u64,
+    pub codesig_size: u64,
+    pub uuid_file_off: u64,
+    pub total_file_bytes: u64,
+}
+
+derive Clone, Copy, Eq, Debug for MachO64ImageLayout;
+
+pub fn load_dylib_cmd_size(path: str) -> u32 {
+    align_up((24usize + path.len() + 1usize).as(u64), 8u64).as(u32)
+}
+
+pub fn load_dylinker_cmd_size(path: str) -> u32 {
+    align_up((12usize + path.len() + 1usize).as(u64), 8u64).as(u32)
+}
+
+{-
+    Compute deterministic page-aligned Mach-O 64 `MH_EXECUTE` layout for ARM64 (16 KiB pages)
+    or x86-64 (4 KiB pages) with `__PAGEZERO`, `__TEXT` (`__text` [+ `__stubs`, `__cstring`,
+    `__const`]), optional `__DATA_CONST` (`__got`), optional `__DATA` (`__data`, `__bss`),
+    `__LINKEDIT`, `LC_DYLD_CHAINED_FIXUPS`, `LC_SYMTAB`, `LC_DYSYMTAB`, `LC_LOAD_DYLINKER`,
+    `LC_UUID`, `LC_BUILD_VERSION`, `LC_SOURCE_VERSION`, `LC_MAIN`, `LC_LOAD_DYLIB`, and
+    ad-hoc `LC_CODE_SIGNATURE`.
+-}
+pub fn compute_macho64_layout(
+    arch: MachOArch,
+    text_size: u64,
+    stubs_size: u64,
+    cstring_size: u64,
+    const_size: u64,
+    got_size: u64,
+    data_size: u64,
+    bss_size: u64,
+    fixups_size: u64,
+    symtab_count: u32,
+    indirectsym_count: u32,
+    strtab_size: u64,
+    entry_offset_in_text: u64,
+    dylib_paths: Slice<str>,
+    codesig_ident: str,
+) -> MachO64ImageLayout {
+    let page_size = arch.page_size();
+    let base_vaddr = MACHO_DEFAULT_BASE_VADDR;
+
+    let has_stubs = stubs_size > 0u64;
+    let has_cstring = cstring_size > 0u64;
+    let has_const = const_size > 0u64;
+    let has_data_const = got_size > 0u64;
+    let has_data_sect = data_size > 0u64;
+    let has_bss_sect = bss_size > 0u64;
+    let has_data_seg = has_data_sect or has_bss_sect;
+
+    -- Assign 1-based global Mach-O section ordinals across all segments
+    var next_sect: u8 = 1u8;
+    let text_sect_idx = next_sect;
+    next_sect += 1u8;
+    var text_nsects: u64 = 1u64;
+
+    var stubs_sect_idx: u8 = 0u8;
+    if has_stubs {
+        stubs_sect_idx = next_sect;
+        next_sect += 1u8;
+        text_nsects += 1u64;
+    }
+    var cstring_sect_idx: u8 = 0u8;
+    if has_cstring {
+        cstring_sect_idx = next_sect;
+        next_sect += 1u8;
+        text_nsects += 1u64;
+    }
+    var const_sect_idx: u8 = 0u8;
+    if has_const {
+        const_sect_idx = next_sect;
+        next_sect += 1u8;
+        text_nsects += 1u64;
+    }
+
+    var got_sect_idx: u8 = 0u8;
+    if has_data_const {
+        got_sect_idx = next_sect;
+        next_sect += 1u8;
+    }
+
+    var data_sect_idx: u8 = 0u8;
+    var data_nsects: u64 = 0u64;
+    if has_data_sect {
+        data_sect_idx = next_sect;
+        next_sect += 1u8;
+        data_nsects += 1u64;
+    }
+    var bss_sect_idx: u8 = 0u8;
+    if has_bss_sect {
+        bss_sect_idx = next_sect;
+        next_sect += 1u8;
+        data_nsects += 1u64;
+    }
+
+    -- Compute exact `ncmds`, `sizeofcmds`, and `uuid_file_off`
+    -- Segments: __PAGEZERO (0), __TEXT (1), [__DATA_CONST], [__DATA], __LINKEDIT
+    var total_seg_count: usize = 3usize;
+    var data_const_seg_idx: usize = 0usize;
+    var cmds_bytes: u64 = SEGMENT_COMMAND_64_SIZE; -- __PAGEZERO
+    cmds_bytes += SEGMENT_COMMAND_64_SIZE + text_nsects * SECTION_64_SIZE; -- __TEXT
+    if has_data_const {
+        data_const_seg_idx = 2usize;
+        total_seg_count += 1usize;
+        cmds_bytes += SEGMENT_COMMAND_64_SIZE + SECTION_64_SIZE; -- __DATA_CONST (__got)
+    }
+    if has_data_seg {
+        total_seg_count += 1usize;
+        cmds_bytes += SEGMENT_COMMAND_64_SIZE + data_nsects * SECTION_64_SIZE; -- __DATA
+    }
+    cmds_bytes += SEGMENT_COMMAND_64_SIZE; -- __LINKEDIT
+
+    -- Non-segment load commands:
+    -- LC_DYLD_CHAINED_FIXUPS (16), LC_SYMTAB (24), LC_DYSYMTAB (80),
+    -- LC_LOAD_DYLINKER (32), LC_UUID (24), LC_BUILD_VERSION (24),
+    -- LC_SOURCE_VERSION (16), LC_MAIN (24), LC_LOAD_DYLIB[], LC_CODE_SIGNATURE (16)
+    let dylinker_cmd_sz = load_dylinker_cmd_size(DARWIN_DYLINKER_PATH).as(u64);
+    cmds_bytes += 16u64; -- LC_DYLD_CHAINED_FIXUPS
+    cmds_bytes += 24u64; -- LC_SYMTAB
+    cmds_bytes += 80u64; -- LC_DYSYMTAB
+    cmds_bytes += dylinker_cmd_sz; -- LC_LOAD_DYLINKER
+    let uuid_file_off = MACH_HEADER_64_SIZE + cmds_bytes + 8u64; -- 16B UUID payload inside LC_UUID
+    cmds_bytes += 24u64; -- LC_UUID
+    cmds_bytes += 24u64; -- LC_BUILD_VERSION
+    cmds_bytes += 16u64; -- LC_SOURCE_VERSION
+    cmds_bytes += 24u64; -- LC_MAIN
+    let dylib_count = if dylib_paths.is_empty() { 1usize } else { dylib_paths.len() }
+    if dylib_paths.is_empty() {
+        cmds_bytes += load_dylib_cmd_size(DARWIN_LIBSYSTEM_PATH).as(u64);
+    } else {
+        for i in 0usize..dylib_paths.len() {
+            cmds_bytes += load_dylib_cmd_size(dylib_paths[i].*).as(u64);
+        }
+    }
+    cmds_bytes += 16u64; -- LC_CODE_SIGNATURE
+
+    let ncmds: u32 = (total_seg_count + 9usize + dylib_count).as(u32);
+    let headers_end = MACH_HEADER_64_SIZE + cmds_bytes;
+
+    -- Place `__TEXT` sections right after headers (16B aligned for `__text`)
+    let text_file_off = align_up(headers_end, 16u64);
+    let text_vaddr = base_vaddr + text_file_off;
+    let eff_text_size = text_size.max(4u64);
+    let entry_vaddr = text_vaddr + entry_offset_in_text;
+    let entry_off_in_text_seg = text_file_off + entry_offset_in_text;
+    var text_cur = text_file_off + eff_text_size;
+
+    var stubs_file_off: u64 = 0u64;
+    var stubs_vaddr: u64 = 0u64;
+    if has_stubs {
+        text_cur = align_up(text_cur, 16u64);
+        stubs_file_off = text_cur;
+        stubs_vaddr = base_vaddr + text_cur;
+        text_cur += stubs_size;
+    }
+
+    var cstring_file_off: u64 = 0u64;
+    var cstring_vaddr: u64 = 0u64;
+    if has_cstring {
+        text_cur = align_up(text_cur, 8u64);
+        cstring_file_off = text_cur;
+        cstring_vaddr = base_vaddr + text_cur;
+        text_cur += cstring_size;
+    }
+
+    var const_file_off: u64 = 0u64;
+    var const_vaddr: u64 = 0u64;
+    if has_const {
+        text_cur = align_up(text_cur, 16u64);
+        const_file_off = text_cur;
+        const_vaddr = base_vaddr + text_cur;
+        text_cur += const_size;
+    }
+
+    let text_seg_filesize = align_up(text_cur, page_size);
+    var cur_file_off = text_seg_filesize;
+    var cur_vaddr = base_vaddr + text_seg_filesize;
+
+    -- Place optional `__DATA_CONST` (`__got`) on next page boundary
+    var data_const_vaddr: u64 = 0u64;
+    var data_const_file_off: u64 = 0u64;
+    var data_const_filesize: u64 = 0u64;
+    var got_vaddr: u64 = 0u64;
+    var got_file_off: u64 = 0u64;
+    if has_data_const {
+        data_const_file_off = cur_file_off;
+        data_const_vaddr = cur_vaddr;
+        got_file_off = data_const_file_off;
+        got_vaddr = data_const_vaddr;
+        data_const_filesize = align_up(got_size, page_size);
+        cur_file_off += data_const_filesize;
+        cur_vaddr += data_const_filesize;
+    }
+
+    -- Place optional `__DATA` (`__data` + `__bss`) on next page boundary
+    var data_seg_vaddr: u64 = 0u64;
+    var data_seg_file_off: u64 = 0u64;
+    var data_seg_filesize: u64 = 0u64;
+    var data_seg_vmsize: u64 = 0u64;
+    var data_vaddr: u64 = 0u64;
+    var data_file_off: u64 = 0u64;
+    var bss_vaddr: u64 = 0u64;
+    if has_data_seg {
+        data_seg_file_off = cur_file_off;
+        data_seg_vaddr = cur_vaddr;
+        if has_data_sect {
+            data_file_off = data_seg_file_off;
+            data_vaddr = data_seg_vaddr;
+            data_seg_filesize = align_up(data_size, page_size);
+        } else {
+            data_seg_filesize = 0u64;
+        }
+        let bss_start = if has_data_sect { align_up(data_vaddr + data_size, 16u64) } else { data_seg_vaddr }
+        bss_vaddr = bss_start;
+        let data_vm_end = if has_bss_sect { bss_vaddr + bss_size } else { data_vaddr + data_size }
+        data_seg_vmsize = align_up(data_vm_end - data_seg_vaddr, page_size);
+        cur_file_off += data_seg_filesize;
+        cur_vaddr += data_seg_vmsize;
+    }
+
+    -- Place `__LINKEDIT` on next page boundary:
+    --   [chained_fixups] -> [symtab] -> [indirectsyms] -> [strtab] -> (16B align) -> [code_signature]
+    let linkedit_file_off = cur_file_off;
+    let linkedit_vaddr = cur_vaddr;
+    var le_cur = linkedit_file_off;
+
+    let fixups_file_off = le_cur;
+    le_cur = align_up(le_cur + fixups_size, 8u64);
+
+    let symtab_file_off = le_cur;
+    le_cur += symtab_count.as(u64) * NLIST_64_SIZE;
+
+    let indirectsym_file_off = le_cur;
+    le_cur = align_up(le_cur + indirectsym_count.as(u64) * 4u64, 4u64);
+
+    let strtab_file_off = le_cur;
+    le_cur += strtab_size;
+
+    let codesig_file_off = align_up(le_cur, 16u64);
+    let codesig_size = compute_macho64_codesig_size(codesig_file_off, codesig_ident);
+    let total_file_bytes = codesig_file_off + codesig_size;
+    let linkedit_filesize = total_file_bytes - linkedit_file_off;
+    let linkedit_vmsize = align_up(linkedit_filesize, page_size);
+
+    MachO64ImageLayout {
+        arch: arch,
+        page_size: page_size,
+        base_vaddr: base_vaddr,
+        ncmds: ncmds,
+        sizeofcmds: cmds_bytes.as(u32),
+        total_seg_count: total_seg_count,
+        entry_vaddr: entry_vaddr,
+        entry_off_in_text_seg: entry_off_in_text_seg,
+        text_seg_vaddr: base_vaddr,
+        text_seg_file_off: 0u64,
+        text_seg_filesize: text_seg_filesize,
+        text_vaddr: text_vaddr,
+        text_file_off: text_file_off,
+        text_size: eff_text_size,
+        text_sect_idx: text_sect_idx,
+        has_stubs: has_stubs,
+        stubs_vaddr: stubs_vaddr,
+        stubs_file_off: stubs_file_off,
+        stubs_size: stubs_size,
+        stubs_sect_idx: stubs_sect_idx,
+        has_cstring: has_cstring,
+        cstring_vaddr: cstring_vaddr,
+        cstring_file_off: cstring_file_off,
+        cstring_size: cstring_size,
+        cstring_sect_idx: cstring_sect_idx,
+        has_const: has_const,
+        const_vaddr: const_vaddr,
+        const_file_off: const_file_off,
+        const_size: const_size,
+        const_sect_idx: const_sect_idx,
+        has_data_const: has_data_const,
+        data_const_seg_idx: data_const_seg_idx,
+        data_const_vaddr: data_const_vaddr,
+        data_const_file_off: data_const_file_off,
+        data_const_filesize: data_const_filesize,
+        got_vaddr: got_vaddr,
+        got_file_off: got_file_off,
+        got_size: got_size,
+        got_sect_idx: got_sect_idx,
+        has_data_seg: has_data_seg,
+        data_seg_vaddr: data_seg_vaddr,
+        data_seg_file_off: data_seg_file_off,
+        data_seg_filesize: data_seg_filesize,
+        data_seg_vmsize: data_seg_vmsize,
+        has_data_sect: has_data_sect,
+        data_vaddr: data_vaddr,
+        data_file_off: data_file_off,
+        data_size: data_size,
+        data_sect_idx: data_sect_idx,
+        has_bss_sect: has_bss_sect,
+        bss_vaddr: bss_vaddr,
+        bss_size: bss_size,
+        bss_sect_idx: bss_sect_idx,
+        linkedit_vaddr: linkedit_vaddr,
+        linkedit_file_off: linkedit_file_off,
+        linkedit_filesize: linkedit_filesize,
+        linkedit_vmsize: linkedit_vmsize,
+        fixups_file_off: fixups_file_off,
+        fixups_size: fixups_size,
+        symtab_file_off: symtab_file_off,
+        symtab_count: symtab_count,
+        indirectsym_file_off: indirectsym_file_off,
+        indirectsym_count: indirectsym_count,
+        strtab_file_off: strtab_file_off,
+        strtab_size: strtab_size,
+        codesig_file_off: codesig_file_off,
+        codesig_size: codesig_size,
+        uuid_file_off: uuid_file_off,
+        total_file_bytes: total_file_bytes,
+    }
+}
+
+fn write_segment_64_cmd(
+    buf: Slice<u8>,
+    off: usize,
+    segname: str,
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+    maxprot: u32,
+    initprot: u32,
+    nsects: u32,
+    flags: u32,
+) -> !MachOErr usize {
+    let cmdsize = (SEGMENT_COMMAND_64_SIZE + nsects.as(u64) * SECTION_64_SIZE).as(u32);
+    macho_write_u32_le(buf, off, LC_SEGMENT_64)!;
+    macho_write_u32_le(buf, off + 4usize, cmdsize)!;
+    write_fixed_name16(buf, off + 8usize, segname)!;
+    macho_write_u64_le(buf, off + 24usize, vmaddr)!;
+    macho_write_u64_le(buf, off + 32usize, vmsize)!;
+    macho_write_u64_le(buf, off + 40usize, fileoff)!;
+    macho_write_u64_le(buf, off + 48usize, filesize)!;
+    macho_write_u32_le(buf, off + 56usize, maxprot)!;
+    macho_write_u32_le(buf, off + 60usize, initprot)!;
+    macho_write_u32_le(buf, off + 64usize, nsects)!;
+    macho_write_u32_le(buf, off + 68usize, flags)!;
+    off + SEGMENT_COMMAND_64_SIZE.as(usize)
+}
+
+fn write_section_64(
+    buf: Slice<u8>,
+    off: usize,
+    sectname: str,
+    segname: str,
+    addr: u64,
+    size: u64,
+    file_off: u32,
+    align_log2: u32,
+    reloff: u32,
+    nreloc: u32,
+    flags: u32,
+    reserved1: u32,
+    reserved2: u32,
+) -> !MachOErr usize {
+    write_fixed_name16(buf, off, sectname)!;
+    write_fixed_name16(buf, off + 16usize, segname)!;
+    macho_write_u64_le(buf, off + 32usize, addr)!;
+    macho_write_u64_le(buf, off + 40usize, size)!;
+    macho_write_u32_le(buf, off + 48usize, file_off)!;
+    macho_write_u32_le(buf, off + 52usize, align_log2)!;
+    macho_write_u32_le(buf, off + 56usize, reloff)!;
+    macho_write_u32_le(buf, off + 60usize, nreloc)!;
+    macho_write_u32_le(buf, off + 64usize, flags)!;
+    macho_write_u32_le(buf, off + 68usize, reserved1)!;
+    macho_write_u32_le(buf, off + 72usize, reserved2)!;
+    macho_write_u32_le(buf, off + 76usize, 0u32)!; -- reserved3
+    off + SECTION_64_SIZE.as(usize)
+}
+
+fn write_load_dylib_cmd(buf: Slice<u8>, off: usize, path: str) -> !MachOErr usize {
+    let cmdsize = load_dylib_cmd_size(path);
+    macho_write_u32_le(buf, off, LC_LOAD_DYLIB)!;
+    macho_write_u32_le(buf, off + 4usize, cmdsize)!;
+    macho_write_u32_le(buf, off + 8usize, 24u32)!; -- name.offset
+    macho_write_u32_le(buf, off + 12usize, 2u32)!; -- timestamp
+    macho_write_u32_le(buf, off + 16usize, 0x0547_0000u32)!; -- current_version
+    macho_write_u32_le(buf, off + 20usize, 0x0001_0000u32)!; -- compatibility_version
+    macho_copy_bytes_at(buf, off + 24usize, str_as_bytes(path))!;
+    off + cmdsize.as(usize)
+}
+
+{-
+    Write the complete Mach-O 64 `MH_EXECUTE` header, all load commands, chained fixups,
+    `nlist_64` symbol table, indirect symbol table, and string table into `image`.
+    Call `stamp_macho64_uuid_and_codesig` after populating section payloads and relocations!
+-}
+pub fn write_macho64_skeleton(
+    image: Slice<u8>,
+    layout: MachO64ImageLayout,
+    fixups_bytes: Slice<u8>,
+    syms: Slice<MachO64SymEntry>,
+    nlocalsym: u32,
+    nextdefsym: u32,
+    nundefsym: u32,
+    indirect_syms: Slice<u32>,
+    strtab: Slice<u8>,
+    dylib_paths: Slice<str>,
+    stubs_indirect_idx: u32,
+    got_indirect_idx: u32,
+) -> !MachOErr void {
+    return error MachOErr.LayoutOverflow while image.len() < layout.total_file_bytes.as(usize);
+
+    -- 1. `mach_header_64` (32 bytes)
+    macho_write_u32_le(image, 0usize, MH_MAGIC_64)!;
+    macho_write_u32_le(image, 4usize, layout.arch.cputype())!;
+    macho_write_u32_le(image, 8usize, layout.arch.cpusubtype())!;
+    macho_write_u32_le(image, 12usize, MH_EXECUTE)!;
+    macho_write_u32_le(image, 16usize, layout.ncmds)!;
+    macho_write_u32_le(image, 20usize, layout.sizeofcmds)!;
+    macho_write_u32_le(image, 24usize, MH_EXECUTE_PIE_FLAGS)!;
+    macho_write_u32_le(image, 28usize, 0u32)!; -- reserved
+
+    var cur = MACH_HEADER_64_SIZE.as(usize);
+
+    -- 2. `__PAGEZERO` (4 GiB guard at VM 0)
+    cur =
+        write_segment_64_cmd(
+            image,
+            cur,
+            "__PAGEZERO",
+            0u64,
+            MACHO_PAGEZERO_SIZE,
+            0u64,
+            0u64,
+            VM_PROT_NONE,
+            VM_PROT_NONE,
+            0u32,
+            0u32,
+        )!;
+
+    -- 3. `__TEXT` segment + sections (`__text`, optional `__stubs`, `__cstring`, `__const`)
+    var text_nsects: u32 = 1u32;
+    if layout.has_stubs {
+        text_nsects += 1u32;
+    }
+    if layout.has_cstring {
+        text_nsects += 1u32;
+    }
+    if layout.has_const {
+        text_nsects += 1u32;
+    }
+    let rx_prot = builtin.math.bit_or(VM_PROT_READ, VM_PROT_EXECUTE);
+    cur =
+        write_segment_64_cmd(
+            image,
+            cur,
+            "__TEXT",
+            layout.text_seg_vaddr,
+            layout.text_seg_filesize,
+            0u64,
+            layout.text_seg_filesize,
+            rx_prot,
+            rx_prot,
+            text_nsects,
+            0u32,
+        )!;
+    let code_flags = builtin.math.bit_or(S_ATTR_PURE_INSTRUCTIONS, S_ATTR_SOME_INSTRUCTIONS);
+    cur =
+        write_section_64(
+            image,
+            cur,
+            "__text",
+            "__TEXT",
+            layout.text_vaddr,
+            layout.text_size,
+            layout.text_file_off.as(u32),
+            4u32,
+            0u32,
+            0u32,
+            code_flags,
+            0u32,
+            0u32,
+        )!;
+    if layout.has_stubs {
+        let stub_flags = builtin.math.bit_or(S_SYMBOL_STUBS, code_flags);
+        cur =
+            write_section_64(
+                image,
+                cur,
+                "__stubs",
+                "__TEXT",
+                layout.stubs_vaddr,
+                layout.stubs_size,
+                layout.stubs_file_off.as(u32),
+                2u32,
+                0u32,
+                0u32,
+                stub_flags,
+                stubs_indirect_idx,
+                layout.arch.stub_size().as(u32),
+            )!;
+    }
+    if layout.has_cstring {
+        cur =
+            write_section_64(
+                image,
+                cur,
+                "__cstring",
+                "__TEXT",
+                layout.cstring_vaddr,
+                layout.cstring_size,
+                layout.cstring_file_off.as(u32),
+                0u32,
+                0u32,
+                0u32,
+                S_CSTRING_LITERALS,
+                0u32,
+                0u32,
+            )!;
+    }
+    if layout.has_const {
+        cur =
+            write_section_64(
+                image,
+                cur,
+                "__const",
+                "__TEXT",
+                layout.const_vaddr,
+                layout.const_size,
+                layout.const_file_off.as(u32),
+                4u32,
+                0u32,
+                0u32,
+                S_REGULAR,
+                0u32,
+                0u32,
+            )!;
+    }
+
+    -- 4. Optional `__DATA_CONST` (`__got`)
+    let rw_prot = builtin.math.bit_or(VM_PROT_READ, VM_PROT_WRITE);
+    if layout.has_data_const {
+        cur =
+            write_segment_64_cmd(
+                image,
+                cur,
+                "__DATA_CONST",
+                layout.data_const_vaddr,
+                layout.data_const_filesize,
+                layout.data_const_file_off,
+                layout.data_const_filesize,
+                rw_prot,
+                rw_prot,
+                1u32,
+                SG_READ_ONLY,
+            )!;
+        cur =
+            write_section_64(
+                image,
+                cur,
+                "__got",
+                "__DATA_CONST",
+                layout.got_vaddr,
+                layout.got_size,
+                layout.got_file_off.as(u32),
+                3u32,
+                0u32,
+                0u32,
+                S_NON_LAZY_SYMBOL_POINTERS,
+                got_indirect_idx,
+                0u32,
+            )!;
+    }
+
+    -- 5. Optional `__DATA` (`__data` + `__bss`)
+    if layout.has_data_seg {
+        var data_nsects: u32 = 0u32;
+        if layout.has_data_sect {
+            data_nsects += 1u32;
+        }
+        if layout.has_bss_sect {
+            data_nsects += 1u32;
+        }
+        cur =
+            write_segment_64_cmd(
+                image,
+                cur,
+                "__DATA",
+                layout.data_seg_vaddr,
+                layout.data_seg_vmsize,
+                layout.data_seg_file_off,
+                layout.data_seg_filesize,
+                rw_prot,
+                rw_prot,
+                data_nsects,
+                0u32,
+            )!;
+        if layout.has_data_sect {
+            cur =
+                write_section_64(
+                    image,
+                    cur,
+                    "__data",
+                    "__DATA",
+                    layout.data_vaddr,
+                    layout.data_size,
+                    layout.data_file_off.as(u32),
+                    3u32,
+                    0u32,
+                    0u32,
+                    S_REGULAR,
+                    0u32,
+                    0u32,
+                )!;
+        }
+        if layout.has_bss_sect {
+            cur =
+                write_section_64(
+                    image,
+                    cur,
+                    "__bss",
+                    "__DATA",
+                    layout.bss_vaddr,
+                    layout.bss_size,
+                    0u32, -- S_ZEROFILL has file offset 0
+                    4u32,
+                    0u32,
+                    0u32,
+                    S_ZEROFILL,
+                    0u32,
+                    0u32,
+                )!;
+        }
+    }
+
+    -- 6. `__LINKEDIT`
+    cur =
+        write_segment_64_cmd(
+            image,
+            cur,
+            "__LINKEDIT",
+            layout.linkedit_vaddr,
+            layout.linkedit_vmsize,
+            layout.linkedit_file_off,
+            layout.linkedit_filesize,
+            VM_PROT_READ,
+            VM_PROT_READ,
+            0u32,
+            0u32,
+        )!;
+
+    -- 7. `LC_DYLD_CHAINED_FIXUPS` (16B)
+    macho_write_u32_le(image, cur, LC_DYLD_CHAINED_FIXUPS)!;
+    macho_write_u32_le(image, cur + 4usize, 16u32)!;
+    macho_write_u32_le(image, cur + 8usize, layout.fixups_file_off.as(u32))!;
+    macho_write_u32_le(image, cur + 12usize, layout.fixups_size.as(u32))!;
+    cur += 16usize;
+
+    -- 8. `LC_SYMTAB` (24B)
+    macho_write_u32_le(image, cur, LC_SYMTAB)!;
+    macho_write_u32_le(image, cur + 4usize, 24u32)!;
+    macho_write_u32_le(image, cur + 8usize, layout.symtab_file_off.as(u32))!;
+    macho_write_u32_le(image, cur + 12usize, layout.symtab_count)!;
+    macho_write_u32_le(image, cur + 16usize, layout.strtab_file_off.as(u32))!;
+    macho_write_u32_le(image, cur + 20usize, layout.strtab_size.as(u32))!;
+    cur += 24usize;
+
+    -- 9. `LC_DYSYMTAB` (80B)
+    macho_write_u32_le(image, cur, LC_DYSYMTAB)!;
+    macho_write_u32_le(image, cur + 4usize, 80u32)!;
+    macho_write_u32_le(image, cur + 8usize, 0u32)!; -- ilocalsym
+    macho_write_u32_le(image, cur + 12usize, nlocalsym)!;
+    macho_write_u32_le(image, cur + 16usize, nlocalsym)!; -- iextdefsym
+    macho_write_u32_le(image, cur + 20usize, nextdefsym)!;
+    macho_write_u32_le(image, cur + 24usize, nlocalsym + nextdefsym)!; -- iundefsym
+    macho_write_u32_le(image, cur + 28usize, nundefsym)!;
+    macho_write_u32_le(
+        image,
+        cur + 56usize,
+        if layout.indirectsym_count > 0u32 { layout.indirectsym_file_off.as(u32) } else { 0u32 },
+    )!;
+    macho_write_u32_le(image, cur + 60usize, layout.indirectsym_count)!;
+    cur += 80usize;
+
+    -- 10. `LC_LOAD_DYLINKER` (`/usr/lib/dyld`)
+    let dylinker_sz = load_dylinker_cmd_size(DARWIN_DYLINKER_PATH);
+    macho_write_u32_le(image, cur, LC_LOAD_DYLINKER)!;
+    macho_write_u32_le(image, cur + 4usize, dylinker_sz)!;
+    macho_write_u32_le(image, cur + 8usize, 12u32)!; -- name.offset
+    macho_copy_bytes_at(image, cur + 12usize, str_as_bytes(DARWIN_DYLINKER_PATH))!;
+    cur += dylinker_sz.as(usize);
+
+    -- 11. `LC_UUID` (24B; 16B UUID payload stamped deterministically after section emission)
+    macho_write_u32_le(image, cur, LC_UUID)!;
+    macho_write_u32_le(image, cur + 4usize, 24u32)!;
+    cur += 24usize;
+
+    -- 12. `LC_BUILD_VERSION` (24B; macOS platform)
+    macho_write_u32_le(image, cur, LC_BUILD_VERSION)!;
+    macho_write_u32_le(image, cur + 4usize, 24u32)!;
+    macho_write_u32_le(image, cur + 8usize, PLATFORM_MACOS)!;
+    macho_write_u32_le(image, cur + 12usize, MACOS_MINOS_11_0)!;
+    macho_write_u32_le(image, cur + 16usize, MACOS_SDK_14_0)!;
+    macho_write_u32_le(image, cur + 20usize, 0u32)!; -- ntools
+    cur += 24usize;
+
+    -- 13. `LC_SOURCE_VERSION` (16B)
+    macho_write_u32_le(image, cur, LC_SOURCE_VERSION)!;
+    macho_write_u32_le(image, cur + 4usize, 16u32)!;
+    macho_write_u64_le(image, cur + 8usize, 0u64)!;
+    cur += 16usize;
+
+    -- 14. `LC_MAIN` (24B)
+    macho_write_u32_le(image, cur, LC_MAIN)!;
+    macho_write_u32_le(image, cur + 4usize, 24u32)!;
+    macho_write_u64_le(image, cur + 8usize, layout.entry_off_in_text_seg)!;
+    macho_write_u64_le(image, cur + 16usize, 0u64)!; -- stacksize (default)
+    cur += 24usize;
+
+    -- 15. `LC_LOAD_DYLIB` (`/usr/lib/libSystem.B.dylib` + any additional dylibs)
+    if dylib_paths.is_empty() {
+        cur = write_load_dylib_cmd(image, cur, DARWIN_LIBSYSTEM_PATH)!;
+    } else {
+        for i in 0usize..dylib_paths.len() {
+            cur = write_load_dylib_cmd(image, cur, dylib_paths[i].*)!;
+        }
+    }
+
+    -- 16. `LC_CODE_SIGNATURE` (16B)
+    macho_write_u32_le(image, cur, LC_CODE_SIGNATURE)!;
+    macho_write_u32_le(image, cur + 4usize, 16u32)!;
+    macho_write_u32_le(image, cur + 8usize, layout.codesig_file_off.as(u32))!;
+    macho_write_u32_le(image, cur + 12usize, layout.codesig_size.as(u32))!;
+    cur += 16usize;
+
+    return error MachOErr.InvalidLoadCommand while (cur - MACH_HEADER_64_SIZE.as(usize))
+        != layout.sizeofcmds.as(usize);
+
+    -- 17. Populate `__LINKEDIT` tables (`fixups`, `symtab`, `indirectsyms`, `strtab`)
+    macho_copy_bytes_at(image, layout.fixups_file_off.as(usize), fixups_bytes)!;
+
+    var sym_pos = layout.symtab_file_off.as(usize);
+    for i in 0usize..syms.len() {
+        let s = syms[i].*;
+        macho_write_u32_le(image, sym_pos, s.strx)!;
+        image[sym_pos + 4usize].* = s.n_type;
+        image[sym_pos + 5usize].* = s.n_sect;
+        macho_write_u16_le(image, sym_pos + 6usize, s.n_desc)!;
+        macho_write_u64_le(image, sym_pos + 8usize, s.n_value)!;
+        sym_pos += NLIST_64_SIZE.as(usize);
+    }
+
+    var ind_pos = layout.indirectsym_file_off.as(usize);
+    for i in 0usize..indirect_syms.len() {
+        macho_write_u32_le(image, ind_pos, indirect_syms[i].*)!;
+        ind_pos += 4usize;
+    }
+
+    macho_copy_bytes_at(image, layout.strtab_file_off.as(usize), strtab)!;
+}
+
+{-
+    Finalize a populated Mach-O 64 image:
+      1. Compute deterministic 16-byte `LC_UUID` from SHA-256 of `image[0 .. codesig_file_off)`
+         (with the UUID slot zeroed) and stamp it into `LC_UUID` (RFC 4122 v4/v5 bits).
+      2. Compute and write the big-endian SHA-256 ad-hoc `LC_CODE_SIGNATURE` SuperBlob
+         covering `image[0 .. codesig_file_off)` (INCLUDING the stamped `LC_UUID`!).
+    Returns `(uuid_16, cdhash_sha256)`.
+-}
+pub fn stamp_macho64_uuid_and_codesig(
+    image: Slice<u8>,
+    layout: MachO64ImageLayout,
+    ident: str,
+) -> ![AllocErr, MachOErr] Tuple<Array<u8, 16usize>, Digest256> {
+    let cs_off = layout.codesig_file_off.as(usize);
+    let cs_size = layout.codesig_size.as(usize);
+    let uuid_off = layout.uuid_file_off.as(usize);
+    return error MachOErr.LayoutOverflow while cs_off + cs_size > image.len()
+        or uuid_off + 16usize > cs_off;
+
+    -- Zero UUID slot, compute deterministic SHA-256 over [0 .. cs_off), stamp 16B UUID
+    for i in 0usize..16usize {
+        image[uuid_off + i].* = 0u8;
+    }
+    var h = Sha256Hasher.new();
+    h.write_str("luna.hydrate.macho64.uuid.v1");
+    h.write_bytes(image.slice(0usize, cs_off).unwrap());
+    let uuid_digest = h.finish_256();
+    let uuid_src = uuid_digest.bytes;
+    var uuid = Array<u8, 16usize>.from_repeat(0u8);
+    for i in 0usize..16usize {
+        uuid[i].* = uuid_src[i].*;
+    }
+
+    -- Set RFC 4122 variant & deterministic version 5 bits
+    uuid[6usize].* = builtin.math.bit_or(builtin.math.bit_and(uuid[6usize].*, 0x0Fu8), 0x50u8);
+    uuid[8usize].* = builtin.math.bit_or(builtin.math.bit_and(uuid[8usize].*, 0x3Fu8), 0x80u8);
+    for i in 0usize..16usize {
+        image[uuid_off + i].* = uuid[i].*;
+    }
+
+    -- Compute & write big-endian ad-hoc SHA-256 Code Signature over [0 .. cs_off)
+    let prefix = image.slice(0usize, cs_off).unwrap();
+    let (sig_bytes, cdhash) = build_macho64_adhoc_codesig(prefix, 0u64, layout.text_seg_filesize, ident)!;
+    return error MachOErr.LayoutOverflow while sig_bytes.len() != cs_size;
+    macho_copy_bytes_at(image, cs_off, sig_bytes.as_slice())!;
+    (uuid, cdhash)
+}
+
+-- ── Mach-O 64 Relocatable Object (`MH_OBJECT`) Emitter ───────────────────────
+pub struct MachO64ObjReloc {
+    pub r_address: i32,
+    pub r_symbolnum: u32,
+    pub r_pcrel: bool,
+    pub r_length: u8, -- 0=1B, 1=2B, 2=4B, 3=8B
+    pub r_extern: bool,
+    pub r_type: u8,
+}
+
+derive Clone, Copy, Eq, Debug for MachO64ObjReloc;
+
+impl MachO64ObjReloc {
+    pub pure fn pack_word1(self) -> u32 {
+        let sym24 = builtin.math.bit_and(self.r_symbolnum, 0x00FF_FFFFu32);
+        let pcrel = if self.r_pcrel { 1u32.wrapping_shl(24u32) } else { 0u32 }
+        let len = builtin.math.wrapping_shl(builtin.math.bit_and(self.r_length.as(u32), 0x3u32), 25u32);
+        let ext = if self.r_extern { 1u32.wrapping_shl(27u32) } else { 0u32 }
+        let rtype = builtin.math.wrapping_shl(builtin.math.bit_and(self.r_type.as(u32), 0xFu32), 28u32);
+        builtin
+            .math
+            .bit_or(
+                sym24,
+                builtin.math.bit_or(pcrel, builtin.math.bit_or(len, builtin.math.bit_or(ext, rtype))),
+            )
+    }
+}
+
+pub struct MachO64ObjSectionInput {
+    pub sectname: str,
+    pub segname: str,
+    pub align_log2: u32,
+    pub flags: u32,
+    pub data: Slice<u8>,
+    pub zerofill_size: u64,
+    pub reloc_start: usize,
+    pub reloc_count: usize,
+}
+
+derive Clone, Copy, Eq, Debug for MachO64ObjSectionInput;
+
+{-
+    Emit a standalone relocatable Mach-O 64 object file (`MH_OBJECT`) containing a single
+    unnamed `LC_SEGMENT_64`, `LC_BUILD_VERSION`, `LC_SYMTAB`, `LC_DYSYMTAB`, section data,
+    per-section `relocation_info` arrays, `nlist_64` symbol table, and string table.
+    Directly parseable by `object_kit` (`read_mach`) and Apple `ld64` / `lld`!
+-}
+pub fn emit_macho64_object(
+    arch: MachOArch,
+    sections: Slice<MachO64ObjSectionInput>,
+    all_relocs: Slice<MachO64ObjReloc>,
+    syms: Slice<MachO64SymEntry>,
+    nlocalsym: u32,
+    nextdefsym: u32,
+    nundefsym: u32,
+    strtab: Slice<u8>,
+) -> ![AllocErr, MachOErr] Vec<u8> {
+    let nsects = sections.len();
+    let seg_cmd_size = SEGMENT_COMMAND_64_SIZE + nsects.as(u64) * SECTION_64_SIZE;
+
+    -- Load commands: LC_SEGMENT_64 + LC_BUILD_VERSION (24) + LC_SYMTAB (24) + LC_DYSYMTAB (80)
+    let ncmds: u32 = 4u32;
+    let sizeofcmds: u64 = seg_cmd_size + 24u64 + 24u64 + 80u64;
+    let headers_end = MACH_HEADER_64_SIZE + sizeofcmds;
+
+    var sec_addrs = Vec<u64>.try_with_capacity(nsects)!;
+    var sec_file_offs = Vec<u64>.try_with_capacity(nsects)!;
+    var sec_sizes = Vec<u64>.try_with_capacity(nsects)!;
+    var sec_reloffs = Vec<u32>.try_with_capacity(nsects)!;
+
+    var vm_cursor: u64 = 0u64;
+    var file_cursor: u64 = align_up(headers_end, 16u64);
+    let data_start = file_cursor;
+    for i in 0usize..nsects {
+        let s = sections[i].*;
+        let al_log = if s.align_log2 > 14u32 { 14u32 } else { s.align_log2 }
+        let al = builtin.math.wrapping_shl(1u64, al_log);
+        vm_cursor = align_up(vm_cursor, al);
+        let is_zf = builtin.math.bit_and(s.flags, 0xFFu32) == S_ZEROFILL;
+        if is_zf {
+            sec_addrs.try_push(vm_cursor)!;
+            sec_file_offs.try_push(0u64)!;
+            sec_sizes.try_push(s.zerofill_size)!;
+            vm_cursor += s.zerofill_size;
+        } else {
+            file_cursor = align_up(file_cursor, al);
+            sec_addrs.try_push(vm_cursor)!;
+            sec_file_offs.try_push(file_cursor)!;
+            let sz = s.data.len().as(u64);
+            sec_sizes.try_push(sz)!;
+            file_cursor += sz;
+            vm_cursor += sz;
+        }
+    }
+    let seg_filesize = file_cursor - data_start;
+    let seg_vmsize = vm_cursor;
+
+    -- Place relocation tables after section data
+    file_cursor = align_up(file_cursor, 4u64);
+    for i in 0usize..nsects {
+        let rc = sections[i].*.reloc_count;
+        if rc > 0usize {
+            sec_reloffs.try_push(file_cursor.as(u32))!;
+            file_cursor += rc.as(u64) * RELOC_INFO_SIZE;
+        } else {
+            sec_reloffs.try_push(0u32)!;
+        }
+    }
+
+    -- Place `nlist_64` symtab + strtab
+    file_cursor = align_up(file_cursor, 8u64);
+    let symoff = file_cursor;
+    file_cursor += syms.len().as(u64) * NLIST_64_SIZE;
+    let stroff = file_cursor;
+    let strsize = strtab.len().as(u64);
+    let total_bytes = stroff + strsize;
+
+    var out = Vec<u8>.try_with_capacity(total_bytes.as(usize))!;
+    if total_bytes > 0u64 {
+        unsafe {
+            builtin.mem.set_bytes(out.ref.as_addr(), 0u8, total_bytes.as(usize));
+            out.ref.set_len(total_bytes.as(usize));
+        }
+    }
+    let buf = out.as_slice();
+
+    -- 1. `mach_header_64` (`MH_OBJECT`)
+    macho_write_u32_le(buf, 0usize, MH_MAGIC_64)!;
+    macho_write_u32_le(buf, 4usize, arch.cputype())!;
+    macho_write_u32_le(buf, 8usize, arch.cpusubtype())!;
+    macho_write_u32_le(buf, 12usize, MH_OBJECT)!;
+    macho_write_u32_le(buf, 16usize, ncmds)!;
+    macho_write_u32_le(buf, 20usize, sizeofcmds.as(u32))!;
+    macho_write_u32_le(buf, 24usize, MH_SUBSECTIONS_VIA_SYMBOLS)!;
+    macho_write_u32_le(buf, 28usize, 0u32)!;
+
+    var cur = MACH_HEADER_64_SIZE.as(usize);
+
+    -- 2. Unnamed `LC_SEGMENT_64`
+    let rwx = builtin.math.bit_or(VM_PROT_READ, builtin.math.bit_or(VM_PROT_WRITE, VM_PROT_EXECUTE));
+    cur =
+        write_segment_64_cmd(
+            buf,
+            cur,
+            "",
+            0u64,
+            seg_vmsize,
+            data_start,
+            seg_filesize,
+            rwx,
+            rwx,
+            nsects.as(u32),
+            0u32,
+        )!;
+    for i in 0usize..nsects {
+        let s = sections[i].*;
+        cur =
+            write_section_64(
+                buf,
+                cur,
+                s.sectname,
+                s.segname,
+                sec_addrs.get(i).unwrap(),
+                sec_sizes.get(i).unwrap(),
+                sec_file_offs.get(i).unwrap().as(u32),
+                s.align_log2,
+                sec_reloffs.get(i).unwrap(),
+                s.reloc_count.as(u32),
+                s.flags,
+                0u32,
+                0u32,
+            )!;
+    }
+
+    -- 3. `LC_BUILD_VERSION` (24B)
+    macho_write_u32_le(buf, cur, LC_BUILD_VERSION)!;
+    macho_write_u32_le(buf, cur + 4usize, 24u32)!;
+    macho_write_u32_le(buf, cur + 8usize, PLATFORM_MACOS)!;
+    macho_write_u32_le(buf, cur + 12usize, MACOS_MINOS_11_0)!;
+    macho_write_u32_le(buf, cur + 16usize, MACOS_SDK_14_0)!;
+    macho_write_u32_le(buf, cur + 20usize, 0u32)!;
+    cur += 24usize;
+
+    -- 4. `LC_SYMTAB` (24B)
+    macho_write_u32_le(buf, cur, LC_SYMTAB)!;
+    macho_write_u32_le(buf, cur + 4usize, 24u32)!;
+    macho_write_u32_le(buf, cur + 8usize, symoff.as(u32))!;
+    macho_write_u32_le(buf, cur + 12usize, syms.len().as(u32))!;
+    macho_write_u32_le(buf, cur + 16usize, stroff.as(u32))!;
+    macho_write_u32_le(buf, cur + 20usize, strsize.as(u32))!;
+    cur += 24usize;
+
+    -- 5. `LC_DYSYMTAB` (80B)
+    macho_write_u32_le(buf, cur, LC_DYSYMTAB)!;
+    macho_write_u32_le(buf, cur + 4usize, 80u32)!;
+    macho_write_u32_le(buf, cur + 8usize, 0u32)!;
+    macho_write_u32_le(buf, cur + 12usize, nlocalsym)!;
+    macho_write_u32_le(buf, cur + 16usize, nlocalsym)!;
+    macho_write_u32_le(buf, cur + 20usize, nextdefsym)!;
+    macho_write_u32_le(buf, cur + 24usize, nlocalsym + nextdefsym)!;
+    macho_write_u32_le(buf, cur + 28usize, nundefsym)!;
+    cur += 80usize;
+
+    -- 6. Copy section payloads & per-section relocation_info entries
+    for i in 0usize..nsects {
+        let s = sections[i].*;
+        if builtin.math.bit_and(s.flags, 0xFFu32) != S_ZEROFILL and not s.data.is_empty() {
+            macho_copy_bytes_at(buf, sec_file_offs.get(i).unwrap().as(usize), s.data)!;
+        }
+        if s.reloc_count > 0usize {
+            let r_end? = s.reloc_start.checked_add(s.reloc_count) else {
+                return error MachOErr.LayoutOverflow;
+            }
+            return error MachOErr.LayoutOverflow while r_end > all_relocs.len();
+            var rpos = sec_reloffs.get(i).unwrap().as(usize);
+            for ri in s.reloc_start..r_end {
+                let r = all_relocs[ri].*;
+                macho_write_u32_le(buf, rpos, r.r_address'bitvec.as(u32))!;
+                macho_write_u32_le(buf, rpos + 4usize, r.pack_word1())!;
+                rpos += RELOC_INFO_SIZE.as(usize);
+            }
+        }
+    }
+
+    -- 7. Write `nlist_64` symtab & strtab
+    var spos = symoff.as(usize);
+    for i in 0usize..syms.len() {
+        let sym = syms[i].*;
+        macho_write_u32_le(buf, spos, sym.strx)!;
+        buf[spos + 4usize].* = sym.n_type;
+        buf[spos + 5usize].* = sym.n_sect;
+        macho_write_u16_le(buf, spos + 6usize, sym.n_desc)!;
+        macho_write_u64_le(buf, spos + 8usize, sym.n_value)!;
+        spos += NLIST_64_SIZE.as(usize);
+    }
+    macho_copy_bytes_at(buf, stroff.as(usize), strtab)!;
+    out
+}

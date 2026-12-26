@@ -24,6 +24,8 @@ use link_plan_collect.{collect_link_graph, find_unresolved_symbols_in_headers}
 use link_plan_layout.{AArch64VeneerSite, layout_collected_link_graph}
 use luna_base.{Digest256, StringPool, SymId}
 use luna_pipeline.{CguAtomKey, CguProduct, CguProductHeader, CompactReloc, FLPROD_FLAG_HAS_TLS_CFFI}
+use macho64_emit.{BinaryFormat, MachO64ImageLayout, TargetOs}
+use macho64_link.{LinkedMachO64Output, link_macho64_parallel, link_macho64_parallel_products}
 use native_icf.fold_native_functions;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use product_format.decode_flprod_full;
@@ -286,6 +288,112 @@ pub struct LinkedElfOutput {
     pub live_cgu_count: usize,
 }
 
+pub enum BinaryLayout {
+    elf64(Elf64ImageLayout),
+    macho64(MachO64ImageLayout),
+}
+
+derive Clone, Copy, Eq, Debug for BinaryLayout;
+
+pub struct LinkedImageOutput {
+    pub format: BinaryFormat,
+    pub bytes: Vec<u8>,
+    pub layout: BinaryLayout,
+    pub build_id: Digest256,
+    pub icf_folded_count: usize,
+    pub gc_dead_count: usize,
+    pub ipra_saved_bytes: u64,
+    pub live_cgu_count: usize,
+}
+
+{-
+    OS-dispatched parallel hydration entry point over in-memory `CguProduct` pointers:
+    routes `TargetOs.linux` -> ELF64 and `TargetOs.darwin` -> Mach-O 64 with zero
+    x86-64/Linux hardcoding.
+-}
+pub fn hydrate_link_parallel_products(
+    products: Slice<*CguProduct>,
+    strings: *StringPool,
+    config: LinkConfig,
+    .jobs: usize = 1usize,
+    .native_icf: bool = false,
+) -> ![AllocErr, HydrateErr] LinkedImageOutput
+where
+    outcomes strings.intern_io_outcomes() and read(products, products'reach, config'reach),
+{
+    config.os match {
+        .darwin => {
+            let out = link_macho64_parallel_products(products, strings, config)!;
+            LinkedImageOutput {
+                format: BinaryFormat.macho64,
+                bytes: out.bytes,
+                layout: BinaryLayout.macho64(out.layout),
+                build_id: out.cdhash,
+                icf_folded_count: out.icf_folded_count,
+                gc_dead_count: out.gc_dead_count,
+                ipra_saved_bytes: out.ipra_saved_bytes,
+                live_cgu_count: out.live_cgu_count,
+            }
+        },
+        .linux => {
+            let out =
+                link_path_parallel_products(products, strings, config, .jobs = jobs, .native_icf = native_icf)!;
+            LinkedImageOutput {
+                format: BinaryFormat.elf64,
+                bytes: out.bytes,
+                layout: BinaryLayout.elf64(out.layout),
+                build_id: out.build_id,
+                icf_folded_count: out.icf_folded_count,
+                gc_dead_count: out.gc_dead_count,
+                ipra_saved_bytes: out.ipra_saved_bytes,
+                live_cgu_count: out.live_cgu_count,
+            }
+        },
+    }
+}
+
+{-
+    OS-dispatched parallel hydration entry point over encoded `.flprod` buffers:
+    routes `TargetOs.linux` -> ELF64 and `TargetOs.darwin` -> Mach-O 64.
+-}
+pub fn hydrate_link_parallel(
+    flprod_buffers: Slice<Slice<u8>>,
+    strings: *StringPool,
+    config: LinkConfig,
+) -> ![AllocErr, HydrateErr] LinkedImageOutput
+where
+    outcomes strings.intern_io_outcomes() and read(flprod_buffers, flprod_buffers'reach, config'reach),
+{
+    config.os match {
+        .darwin => {
+            let out = link_macho64_parallel(flprod_buffers, strings, config)!;
+            LinkedImageOutput {
+                format: BinaryFormat.macho64,
+                bytes: out.bytes,
+                layout: BinaryLayout.macho64(out.layout),
+                build_id: out.cdhash,
+                icf_folded_count: out.icf_folded_count,
+                gc_dead_count: out.gc_dead_count,
+                ipra_saved_bytes: out.ipra_saved_bytes,
+                live_cgu_count: out.live_cgu_count,
+            }
+        },
+        .linux => {
+            let out = link_path_parallel(flprod_buffers, strings, config)!;
+            LinkedImageOutput {
+                format: BinaryFormat.elf64,
+                bytes: out.bytes,
+                layout: BinaryLayout.elf64(out.layout),
+                build_id: out.build_id,
+                icf_folded_count: out.icf_folded_count,
+                gc_dead_count: out.gc_dead_count,
+                ipra_saved_bytes: out.ipra_saved_bytes,
+                live_cgu_count: out.live_cgu_count,
+            }
+        },
+    }
+}
+
 {-
     Path 2 direct in-memory linking over already-constructed `CguProduct` pointers
     (ZERO `.flprod` encode/decode round-trip — eliminates 4 KiB page-padding overhead on
@@ -319,6 +427,7 @@ where
     outcomes strings.intern_io_outcomes() and read(products, products'reach, config'reach),
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
+    let ident_copy = String.try_from_str(config.codesig_ident)!;
     let needed_owned = clone_str_slice_owned(config.needed_libs)!;
     let search_owned = clone_str_slice_owned(config.extra_search_dirs)!;
     let libs_owned = clone_str_slice_owned(config.extra_libs)!;
@@ -327,6 +436,7 @@ where
     let libs_views = owned_strings_to_strs(libs_owned.ref)!;
     let owned_cfg = LinkConfig {
         arch: config.arch,
+        os: config.os,
         base_vaddr: config.base_vaddr,
         entry_symbol: entry_copy.as_str(),
         is_pie: config.is_pie,
@@ -340,6 +450,7 @@ where
         needed_libs: needed_views.as_slice(),
         extra_search_dirs: search_views.as_slice(),
         extra_libs: libs_views.as_slice(),
+        codesig_ident: ident_copy.as_str(),
     }
 
     let n = products.len();
@@ -397,10 +508,12 @@ where
     outcomes strings.intern_io_outcomes() and read(flprod_buffers, config'reach),
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
+    let ident_copy = String.try_from_str(config.codesig_ident)!;
     let needed_owned = clone_str_slice_owned(config.needed_libs)!;
     let search_owned = clone_str_slice_owned(config.extra_search_dirs)!;
     let libs_owned = clone_str_slice_owned(config.extra_libs)!;
     let link_arch = config.arch;
+    let link_os = config.os;
     let base_vaddr = config.base_vaddr;
     let is_pie = config.is_pie;
     let enable_gc = config.enable_gc;
@@ -427,6 +540,7 @@ where
     let libs_views = owned_strings_to_strs(libs_owned.ref)!;
     let owned_cfg = LinkConfig {
         arch: link_arch,
+        os: link_os,
         base_vaddr: base_vaddr,
         entry_symbol: entry_copy.as_str(),
         is_pie: is_pie,
@@ -440,6 +554,7 @@ where
         needed_libs: needed_views.as_slice(),
         extra_search_dirs: search_views.as_slice(),
         extra_libs: libs_views.as_slice(),
+        codesig_ident: ident_copy.as_str(),
     }
     link_path_parallel_products(prod_ptrs.as_slice(), strings, owned_cfg)
 }

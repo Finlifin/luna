@@ -351,6 +351,15 @@ test target_triple_and_arm64_cpu_profile_cli_options {
     std.panic.assert_eq(m1_plan.opts.target, luna_base.TargetSpec.aarch64_apple_darwin());
     std.panic.assert_eq(m1_plan.opts.target_cpu, .apple_m1);
 
+    let x64_darwin = command(["build", "a.fl", "--target", "x86_64-apple-darwin"]);
+    let x64_darwin_plan = common.request(x64_darwin.ref).unwrap();
+    std.panic.assert_eq(x64_darwin_plan.opts.target, luna_base.TargetSpec.x86_64_apple_darwin());
+
+    let darwin_ver = command(["build", "a.fl", "--target=aarch64-apple-darwin23"]);
+    std.panic.assert_eq(common.request(darwin_ver.ref).unwrap().opts.target, luna_base.TargetSpec.aarch64_apple_darwin());
+
+    std.panic.assert(invalid(["build", "a.fl", "--target", "x86_64-apple-darwin", "--build-target", "x86_64", "macos", "64"]));
+
     let v82 = command(["build", "a.fl", "--target-cpu=armv8.2-a"]);
     std.panic.assert_eq(common.request(v82.ref).unwrap().opts.target_cpu, .armv8_2_a);
     let v84 = command(["build", "a.fl", "--target-cpu=armv8.4-a"]);

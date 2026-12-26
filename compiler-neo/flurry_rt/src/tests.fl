@@ -19,6 +19,7 @@ use abi_types.{
     EvidenceBinding,
     RtErr,
     RtTargetArch,
+    RtTargetOs,
     StackPoolVtable,
     StackReceipt,
     TaskContext,
@@ -1781,4 +1782,65 @@ test aarch64_minimal_runtime_stubs_encoding_and_arch_dispatch {
     std.panic.assert_eq(flurry_certified_slab_acquire_bytes_for_arch(.aarch64).len(), 108usize);
     std.panic.assert_eq(flurry_certified_slab_release_bytes_for_arch(.x86_64).len(), 38usize);
     std.panic.assert_eq(flurry_certified_slab_release_bytes_for_arch(.aarch64).len(), 44usize);
+}
+
+test darwin_arm64_and_x86_64_startup_and_syscall_stubs {
+    -- Verify RtTargetOs metadata for Linux vs macOS
+    std.panic.assert_eq(RtTargetOs.linux.symbol_prefix(), "");
+    std.panic.assert_eq(RtTargetOs.macos.symbol_prefix(), "_");
+    std.panic.assert_eq(RtTargetOs.linux.entry_symbol(), "_start");
+    std.panic.assert_eq(RtTargetOs.macos.entry_symbol(), "_main");
+    std.panic.assert_eq(RtTargetOs.macos.default_page_size(.aarch64), 16384usize);
+    std.panic.assert_eq(RtTargetOs.macos.default_page_size(.x86_64), 4096usize);
+    std.panic.assert_eq(RtTargetOs.linux.default_page_size(.aarch64), 65536usize);
+    std.panic.assert_eq(RtTargetOs.linux.default_page_size(.x86_64), 4096usize);
+
+    -- ARM64 Darwin `_main` trampoline, 16 KiB stack probe, abort, and BSD syscalls (`svc #0x80`)
+    let arm_start = start_darwin.flurry_start_stub_darwin_aarch64_bytes();
+    std.panic.assert_eq(arm_start.len(), 20usize);
+    std.panic.assert_eq(start_darwin.start_stub_call_reloc_off_for_target(.aarch64, .macos), 8u32);
+    std.panic.assert_eq(read_u32_le(arm_start.as_slice(), 8usize), 0x9400_0000u32);  -- bl #0
+    std.panic.assert_eq(read_u32_le(arm_start.as_slice(), 16usize), 0xD65F_03C0u32); -- ret
+
+    let arm_probe = start_darwin.flurry_stack_probe_darwin_aarch64_bytes();
+    std.panic.assert_eq(arm_probe.len(), 56usize);
+    std.panic.assert_eq(read_u32_le(arm_probe.as_slice(), 12usize), 0xF140_115Fu32); -- cmp x10, #0x4000
+
+    let arm_abort = start_darwin.flurry_runtime_abort_darwin_aarch64_bytes();
+    std.panic.assert_eq(arm_abort.len(), 16usize);
+    std.panic.assert_eq(read_u32_le(arm_abort.as_slice(), 4usize), 0xD280_0030u32);  -- mov x16, #1
+    std.panic.assert_eq(read_u32_le(arm_abort.as_slice(), 8usize), 0xD400_1001u32);  -- svc #0x80
+
+    let arm_write = start_darwin.flurry_sys_write_darwin_aarch64_bytes();
+    std.panic.assert_eq(arm_write.len(), 20usize);
+    std.panic.assert_eq(read_u32_le(arm_write.as_slice(), 0usize), 0xD280_0090u32);  -- mov x16, #4
+    std.panic.assert_eq(read_u32_le(arm_write.as_slice(), 4usize), 0xD400_1001u32);  -- svc #0x80
+    std.panic.assert_eq(read_u32_le(arm_write.as_slice(), 16usize), 0xD65F_03C0u32); -- ret
+
+    -- x86-64 Darwin `_main` trampoline, abort, and BSD syscalls (`0x0200_0000 | nr`)
+    let x64_start = start_darwin.flurry_start_stub_darwin_x86_64_bytes();
+    std.panic.assert_eq(x64_start.len(), 11usize);
+    std.panic.assert_eq(start_darwin.start_stub_call_reloc_off_for_target(.x86_64, .macos), 5u32);
+    std.panic.assert_eq(x64_start[4usize].*, 0xE8u8); -- call rel32
+    std.panic.assert_eq(x64_start[10usize].*, 0xC3u8); -- ret
+
+    let x64_write = start_darwin.flurry_sys_write_darwin_x86_64_bytes();
+    std.panic.assert_eq(x64_write.len(), 13usize);
+    std.panic.assert_eq(x64_write.get(0usize).unwrap(), 0xB8u8);
+    std.panic.assert_eq(read_u32_le(x64_write.as_slice(), 1usize), 0x0200_0004u32); -- DARWIN_SYS_WRITE
+    std.panic.assert_eq(x64_write.get(12usize).unwrap(), 0xC3u8);
+
+    let x64_mmap = start_darwin.flurry_sys_mmap_darwin_x86_64_bytes();
+    std.panic.assert_eq(x64_mmap.len(), 16usize);
+    std.panic.assert_eq(read_u32_le(x64_mmap.as_slice(), 4usize), 0x0200_00C5u32); -- DARWIN_SYS_MMAP
+
+    -- OS+Arch target dispatch preserves Linux zero-libc and routes macOS cleanly
+    std.panic.assert_eq(start_darwin.flurry_start_stub_bytes_for_target(.x86_64, .linux).len(), 36usize);
+    std.panic.assert_eq(start_darwin.flurry_start_stub_bytes_for_target(.aarch64, .linux).len(), 112usize);
+    std.panic.assert_eq(start_darwin.flurry_start_stub_bytes_for_target(.x86_64, .macos).len(), 11usize);
+    std.panic.assert_eq(start_darwin.flurry_start_stub_bytes_for_target(.aarch64, .macos).len(), 20usize);
+    std.panic.assert_eq(start_darwin.flurry_sys_exit_bytes_for_target(.aarch64, .macos).len(), 12usize);
+    std.panic.assert_eq(start_darwin.flurry_sys_exit_bytes_for_target(.x86_64, .macos).len(), 9usize);
+    std.panic.assert_eq(start_darwin.flurry_sys_gettid_bytes_for_target(.aarch64, .macos).len(), 20usize);
+    std.panic.assert_eq(start_darwin.flurry_sys_gettid_bytes_for_target(.x86_64, .macos).len(), 13usize);
 }
