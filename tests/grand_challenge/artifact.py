@@ -1,4 +1,4 @@
-"""Read static footprint evidence from a final Luna Linux executable.
+"""Read static footprint evidence from a final Luna Linux or macOS executable.
 
 The sizes are ELF file/virtual extents, not page-rounded RSS. PT_GNU_STACK
 describes the linker's stack request, never actual per-function stack usage.
@@ -130,3 +130,67 @@ def inspect_elf(path: Path, arch: str) -> dict:
             return dict(arch=arch, elf_type="ET_EXEC" if kind == 2 else "ET_DYN", entry=entry,
                         size_bytes=len(image), sha256=sha256(image).hexdigest(),
                         **segments, **sections)
+
+
+def inspect_macho(path: Path) -> dict:
+    """Check a thin arm64 macOS executable before sending it to the native runner."""
+    image = path.read_bytes()
+    header = Struct("<8I")
+    if len(image) < header.size:
+        raise ValueError("truncated Mach-O header")
+    magic, cpu, _, kind, count, length, _, _ = header.unpack_from(image)
+    if (magic, cpu, kind) != (0xFEEDFACF, 0x0100000C, 2):
+        raise ValueError("expected an arm64 Mach-O executable")
+    pos, end = header.size, header.size + length
+    if end > len(image) or count > length // 8:
+        raise ValueError("truncated Mach-O load commands")
+    text = entry = version = signature = None
+    for _ in range(count):
+        if pos + 8 > end:
+            raise ValueError("missing Mach-O command")
+        cmd, size = Struct("<II").unpack_from(image, pos)
+        if size < 8 or size % 8 or pos + size > end:
+            raise ValueError("invalid Mach-O command size")
+        if cmd == 0x19:  # LC_SEGMENT_64
+            if size < 72:
+                raise ValueError("short Mach-O segment")
+            name, addr, span, start, extent, _, prot, n = Struct("<16s4Q3I").unpack_from(image, pos + 8)
+            if size != 72 + n * 80 or extent > span or start + extent > len(image):
+                raise ValueError("invalid Mach-O segment extent")
+            if name.rstrip(b"\0") == b"__TEXT":
+                for i in range(n):
+                    section, segment, va, length, offset, align = Struct("<16s16sQQII").unpack_from(
+                        image, pos + 72 + i * 80)
+                    if section.rstrip(b"\0") != b"__text":
+                        continue
+                    if (text or segment != name or not prot & 4 or not length or align > 31
+                            or not 0 <= offset - start == va - addr or offset < end
+                            or offset + length > start + extent):
+                        raise ValueError("invalid Mach-O __text section")
+                    text = (offset, length, 1 << align)
+        elif cmd == 0x80000028:  # LC_MAIN
+            if size != 24 or entry is not None:
+                raise ValueError("invalid LC_MAIN")
+            entry, stack = Struct("<QQ").unpack_from(image, pos + 8)
+        elif cmd == 0x32:  # LC_BUILD_VERSION
+            if size < 24 or version is not None:
+                raise ValueError("invalid LC_BUILD_VERSION")
+            platform, version = Struct("<II").unpack_from(image, pos + 8)
+            if platform != 1:
+                raise ValueError("not a macOS executable")
+        elif cmd == 0x1D:  # LC_CODE_SIGNATURE
+            if size != 16 or signature is not None:
+                raise ValueError("invalid LC_CODE_SIGNATURE")
+            offset, signature = Struct("<II").unpack_from(image, pos + 8)
+            if not signature or offset + signature > len(image):
+                raise ValueError("truncated signature data")
+        pos += size
+    if pos != end or not text or version is None or entry is None:
+        raise ValueError("missing macOS version, entry or code section")
+    start, size, alignment = text
+    if not start <= entry < start + size:
+        raise ValueError("entry outside Mach-O __text")
+    return dict(arch="aarch64", min_macos=f"{version >> 16}.{version >> 8 & 255}.{version & 255}",
+                entry_offset=entry, stack_request=stack, signature_bytes=signature,
+                size_bytes=len(image), sha256=sha256(image).hexdigest(), text_bytes=size,
+                text_alignment=alignment, text_sha256=sha256(memoryview(image)[start:start + size]).hexdigest())

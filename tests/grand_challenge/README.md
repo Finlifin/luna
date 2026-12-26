@@ -9,11 +9,12 @@ Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列�
 
 在仓库根目录设置 `S0` 为当前 Stage-0 的路径，`S1` 为从同一版本
 `compiler-neo/luna` 构建的 Stage-1 路径。脚本需要 Python 3.11 以上和 Linux。
-交叉运行需要目标链接工具、QEMU 用户模式和目标动态库，默认从
+日常开发优先使用本机 `--scope stage0`。Linux 交叉运行需要目标链接工具、QEMU 用户模式和目标动态库，默认从
 `/usr/<guest>-linux-gnu` 加载，允许通过 `--qemu-root` 覆盖。
 
 ```sh
 python3 -B -m unittest discover -s tests/grand_challenge
+python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --available --scope stage0
 python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --available --scope stage0-cross
 python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --stage1 "$S1" --available --scope host
 python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --stage1 "$S1"
@@ -35,6 +36,16 @@ python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --stage1 "$S1"
 仅启动前的可用内存不足会在限时内重新排队，进程已运行后的熔断和测试失败直接记录。
 `--out` 指向新目录，默认生成临时目录。二进制、每条轨道独立的缓存及
 `matrix.json` 放在该目录下。重复测试可指定 `--test-cache` 复用原生测试缓存。
+
+### 可选的 Apple Silicon 原生验收
+
+仅在 x86-64 Linux 主机显式指定 `--macos-host "$HOST"` 时，`stage0-cross` 或
+`full` 的 ARM64 轨道会改用 `aarch64-apple-darwin`、`apple-m1` 和 SSH 原生执行。
+需要可交叉链接的工具链、已验证的 SSH 主机密钥与非交互登录。
+本地先检查 Mach-O 目标、系统版本、入口、代码段和签名数据范围。
+远端只接收这次生成的可执行文件，校验传输摘要，在独立临时目录执行并清理。
+运行记录的 `execution` 区分 macOS 原生、Linux 原生与 Linux QEMU。
+macOS 通过只能证明该目标的结果一致，Linux AArch64 ABI 仍需单独验收。
 
 ## 验收条件
 

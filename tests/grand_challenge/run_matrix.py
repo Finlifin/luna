@@ -6,6 +6,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import platform
 import re
@@ -17,10 +18,10 @@ import time
 import tomllib
 
 if __package__:
-    from .artifact import inspect_elf
+    from .artifact import inspect_elf, inspect_macho
     from .feature_scan import scan, suite_calls
 else:
-    from artifact import inspect_elf
+    from artifact import inspect_elf, inspect_macho
     from feature_scan import scan, suite_calls
 
 HERE = Path(__file__).resolve().parent
@@ -71,7 +72,7 @@ def check_output(stdout: bytes, expected: dict[str, str]):
         raise ValueError(f"unexpected stdout, expected {canonical!r}, received {stdout[:1024]!r}")
 
 
-def invoke(binary, *args, timeout=240):
+def invoke(binary, *args, timeout=240, env=None):
     # Timeouts and memory supervision start after host-wide slot admission.
     cmd = [sys.executable, "-B", SAFE, "--max-jobs", "1", "--timeout", str(timeout),
            "--luna-bin", binary, "--", *args]
@@ -80,7 +81,7 @@ def invoke(binary, *args, timeout=240):
     deadline = time.monotonic() + timeout
     delay = 1
     while True:
-        result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True)
+        result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, env=env)
         if (result.returncode != 99 or b"[luna-safe] ABORT: MemAvailable=" not in result.stderr
                 or b"[luna-safe] exit=" in result.stderr or time.monotonic() + delay > deadline):
             break
@@ -112,17 +113,31 @@ def check_features(stage0, case):
     return sorted(case.features)
 
 
-def native_run(compiler, package, backend, arch, expected, work, sysroot):
+def native_run(compiler, package, backend, arch, expected, work, sysroot, macos_host=None):
     label = f"{package}-{arch}-{backend}"
     folder = work / label
     folder.mkdir()
     exe = folder / "suite"
     cross = arch != platform.machine()
     options = [] if backend == "stage0" else ["--backend", backend, "--opt-level", str(BACKENDS[backend])]
-    if cross:
+    darwin = arch == "aarch64" and macos_host is not None
+    env = None
+    if darwin:
+        options.extend(["--target", "aarch64-apple-darwin", "--target-cpu", "apple-m1"])
+        env = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(work / "zig-global"),
+                   ZIG_LOCAL_CACHE_DIR=str(folder / "zig-local"))
+    elif cross:
         options.extend(["--target", f"{arch}-unknown-linux-gnu"])
     _, build_log = invoke(compiler, "build", HERE / package, "--sysroot", "library",
-                          "--cache-dir", folder / "cache", *options, "-o", exe)
+                          "--cache-dir", folder / "cache", *options, "-o", exe, env=env)
+    if darwin:
+        audit = inspect_macho(exe)
+        stdout, run_log = invoke(sys.executable, "-B", HERE / "macos_runner.py",
+                                 macos_host, exe, timeout=90)
+        check_output(stdout, expected)
+        return {"package": package, "backend": backend, "isa": arch, "macho": audit,
+                "execution": "macos-native", "build": build_log.strip(),
+                "run": run_log.strip(), "stdout": stdout.decode()}
     audit = inspect_elf(exe, arch)
     command = [exe]
     if cross:
@@ -134,6 +149,7 @@ def native_run(compiler, package, backend, arch, expected, work, sysroot):
     stdout, run_log = invoke("/usr/bin/env", *command, timeout=90)
     check_output(stdout, expected)
     return {"package": package, "backend": backend, "isa": arch, "elf": audit,
+            "execution": "linux-qemu" if cross else "linux-native",
             "build": build_log.strip(), "run": run_log.strip(), "stdout": stdout.decode()}
 
 
@@ -155,13 +171,18 @@ def main():
     parser.add_argument("--available", action="store_true",
                         help="Explicit partial run, require every implemented case in selected packages")
     parser.add_argument("--package", choices=sorted({c.package for c in cases.values()}), action="append")
-    parser.add_argument("--qemu-root", type=Path, help="QEMU guest sysroot (default /usr/<guest>-linux-gnu)")
+    guest = parser.add_mutually_exclusive_group()
+    guest.add_argument("--macos-host", help="Run the ARM64 lane on a trusted Apple Silicon SSH host")
+    guest.add_argument("--qemu-root", type=Path, help="QEMU guest sysroot (default /usr/<guest>-linux-gnu)")
     parser.add_argument("--test-cache", type=Path, help="Reuse a Stage-0 native test cache between runs")
     parser.add_argument("--out", type=Path, help="New directory for binaries, metrics and diagnostics")
     args = parser.parse_args()
     if args.scope in ("host", "full") and not args.stage1:
         parser.error("--stage1 is required for host and full matrix checks")
     host = platform.machine()
+    if args.macos_host is not None and (not args.macos_host or host != "x86_64"
+                                       or args.scope not in ("full", "stage0-cross")):
+        parser.error("--macos-host requires an x86_64 host and a cross-architecture scope")
     if host not in ARCHES:
         parser.error(f"unsupported host {host}")
     if args.out:
@@ -209,13 +230,14 @@ def main():
         expected = {c.key: golden[c.key] for c in members}
         with ThreadPoolExecutor(max_workers=len(SLOTS)) as pool:
             tasks = {pool.submit(native_run, compiler, package, backend, arch,
-                                 expected, work, args.qemu_root): f"{package}/{arch}/{backend}"
+                                 expected, work, args.qemu_root, args.macos_host): f"{package}/{arch}/{backend}"
                      for compiler, backend, arch in lanes(args.scope, host, stage0, stage1)}
             for task in as_completed(tasks):
                 try:
                     report = task.result()
                     reports.append(report)
-                    print(tasks[task], report["elf"]["text_bytes"], "text bytes", flush=True)
+                    artifact = report["macho"] if "macho" in report else report["elf"]
+                    print(tasks[task], report["execution"], artifact["text_bytes"], "text bytes", flush=True)
                 except (OSError, ValueError) as exc:
                     failures.append(f"{tasks[task]}: {exc}")
     summary = {"scope": args.scope, "partial": args.available, "unimplemented": missing,
