@@ -1,0 +1,133 @@
+use meta;
+use std.prelude.*;
+
+-- Compile-time Hopcroft. Keep the old index for the larger piece.
+-- If that index was pending it remains so. Otherwise only the new
+-- smaller piece enters the queue. The current splitter is a snapshot.
+pure comptime fn pack(outputs: meta.List<u8>, width: usize, rows: meta.List<usize>, start: usize) -> meta.List<u32> {
+    let n = outputs.len();
+    let k = width.as(Integer);
+    if n > 4294967295 or k == 0 or k > 256 or n * k != rows.len() or start.as(Integer) >= n {
+        meta.compilation.err("invalid lexical DFA dimensions")
+    }
+    for state in rows {
+        if state.as(Integer) >= n {
+            meta.compilation.err("invalid lexical DFA transition")
+        }
+    }
+    var reachable: meta.List<Integer> = [start.as(Integer)];
+    var i = 0;
+    while i < reachable.len() {
+        for c in 0..k {
+            let target = rows[reachable[i] * k + c].as(Integer);
+            if reachable.index_of(target) == null {
+                reachable.push(target);
+            }
+        }
+        i += 1;
+    }
+    var colors: meta.List<u8> = [];
+    var groups: meta.List<meta.List<Integer>> = [];
+    for u in reachable {
+        let color = outputs[u];
+        if colors.index_of(color) is b? do {
+            let _ = groups.set(b, groups[b].appended(u))! {
+                _ => meta.compilation.err("invalid lexical class"),
+            }
+        } else {
+            colors.push(color);
+            groups.push([u]);
+        }
+    }
+    var largest = 0;
+    for b in 0..groups.len() {
+        if groups[b].len() > groups[largest].len() {
+            largest = b;
+        }
+    }
+    var work: meta.List<Integer> = [];
+    for b in 0..groups.len() {
+        if b != largest {
+            work.push(b);
+        }
+    }
+    var head = 0;
+    while head < work.len() {
+        let splitter = groups[work[head]];
+        head += 1;
+        for c in 0..k {
+            let previous = groups.len();
+            for b in 0..previous {
+                var yes: meta.List<Integer> = [];
+                var no: meta.List<Integer> = [];
+                for u in groups[b] {
+                    let v = rows[u * k + c].as(Integer);
+                    if splitter.index_of(v) == null {
+                        no.push(u);
+                    } else {
+                        yes.push(u);
+                    }
+                }
+                continue while yes.len() == 0 or no.len() == 0;
+                let keep = if yes.len() < no.len() { no } else { yes }
+                let small = if yes.len() < no.len() { yes } else { no }
+                let _ = groups.set(b, keep)! {
+                    _ => meta.compilation.err("invalid lexical split"),
+                }
+                work.push(groups.len());
+                groups.push(small);
+            }
+        }
+    }
+    var ids: meta.List<u32> = [];
+    for u in 0..n {
+        ids.push(0u32);
+    }
+    for b in 0..groups.len() {
+        for u in groups[b] {
+            let _ = ids.set(u, b.as(u32))! {
+                _ => meta.compilation.err("invalid lexical state"),
+            }
+        }
+    }
+    var result: meta.List<u32> = [groups.len().as(u32), width.as(u32), ids[start.as(Integer)]];
+    for group in groups {
+        let state = group[0];
+        result.push(outputs[state].as(u32));
+        for c in 0..k {
+            result.push(ids[rows[state * k + c].as(Integer)]);
+        }
+    }
+    result
+}
+
+pub pure comptime fn lexical_size(outputs: meta.List<u8>, width: usize, rows: meta.List<usize>, start: usize) -> usize {
+    pack(outputs, width, rows, start).len().as(usize)
+}
+
+pub struct LexDfa where N: usize {
+    private cells: Array<u32, N>,
+}
+
+-- Static scanners share only a read-only array of integer words.
+unsafe impl Sync for LexDfa<N> where N: usize {}
+
+impl LexDfa<N> where N: usize {
+    pub pure comptime fn bake(outputs: meta.List<u8>, width: usize, rows: meta.List<usize>, start: usize) -> Self {
+        Self { cells: Array<u32, N>.from_comptime_list(pack(outputs, width, rows, start)) }
+    }
+
+    pub fn count(*self) -> usize = self.cells[0usize].*.as(usize);
+
+    pub fn scan(*self, symbols: Slice<u8>) -> ?u8 {
+        let width = self.cells[1usize].*.as(usize);
+        var row = 3usize + self.cells[2usize].*.as(usize) * (width + 1usize);
+        for i in 0usize..symbols.len() {
+            let c = symbols[i].*.as(usize);
+            return null while c >= width;
+            let next = self.cells[row + c + 1usize].*.as(usize);
+            row = 3usize + next * (width + 1usize);
+        }
+        self.cells[row].*.as(u8)
+    }
+}
