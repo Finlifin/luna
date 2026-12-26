@@ -1013,12 +1013,14 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
 
         if self.checking_inline.* {
+            -- Generic observation is the only proof of both arms, including
+            -- a statically untaken arm. Prune only in the deferred pass.
             -- Inside a deferred `inline for` body, a plain boolean `inline if`
             -- whose condition is already decided by `known_instance_bool` (such
             -- as `Self.is_byte_packed() and Type.align_of(fty) > 1usize` on a
             -- non-byte-packed generic struct) can still prune its dead branch
             -- without evaluating open loop variables in the comptime VM.
-            if self.checking_inline_loop.* and self.kind(id) == .if_expr {
+            if self.checking_inline_loop.* and not self.observing_inline.* and self.kind(id) == .if_expr {
                 let control = self.node(id);
                 let yes = self.child(control, 1usize)!;
                 if not (self.node(yes).element matches .pattern(_) or .clause(.match_arm)) {
