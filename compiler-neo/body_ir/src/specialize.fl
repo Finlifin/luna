@@ -28,7 +28,26 @@ use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
 impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
-    fn emit(*self, node: DecisionNode) -> ![AllocErr, BodyErr] DecisionIdx {
+    fn publish_path(*self, path: ExtraSlice) -> ![AllocErr, BodyErr] ExtraSlice {
+        return ExtraSlice.EMPTY while path.is_empty();
+        let slot = path.start_usize() - 1usize;
+        let saved = self.paths.get(slot).unwrap();
+        if saved != u32.MAX {
+            return ExtraSlice.new(saved, path.len()).ok_or(BodyErr.IndexOverflow);
+        }
+        let target = self.body.*.extra;
+        let copy = room(target.len(), path.len_usize())!;
+        target.try_reserve(path.len_usize())!;
+        for i in path.start_usize()..path.end_usize() {
+            target.try_push(self.paths.get(i).unwrap())!;
+        }
+        self.paths.set(slot, copy.start());
+        copy
+    }
+
+    fn emit(*self, raw: DecisionNode) -> ![AllocErr, BodyErr] DecisionIdx {
+        var node = raw;
+        node.path = self.publish_path(raw.path)!;
         let nodes = self.body.*.decisions;
         for i in self.base.*..nodes.len() {
             if nodes.get(i).unwrap() == node {
@@ -42,7 +61,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     fn same_path(*self, a: ExtraSlice, b: ExtraSlice) -> bool {
         return false while a.len() != b.len();
-        let words = self.body.*.extra;
+        let words = self.paths;
         for i in 0usize..a.len_usize() {
             return false while words.get(a.start_usize() + i) != words.get(b.start_usize() + i);
         }
