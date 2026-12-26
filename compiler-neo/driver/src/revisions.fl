@@ -119,6 +119,38 @@ fn synth_prefix(fc: *Fcu, base: usize) -> ?usize {
     prefix
 }
 
+-- The declaration is a plain top-level generic with an explicit
+-- signature, even if its visibility is private. As in Binder.expression, the
+-- direct expression other than the function body supplies its result.
+-- The transparency bit alone also includes inferred private signatures.
+fn explicit_generic(file: *FileHir, owner: luna_hir.HirOwnerRecord) -> bool {
+    return false while owner.item_tag != .fn_def or owner.lexical_parent.is_some()
+        or owner.mount_parent.is_some() or owner.template_module.is_some() or owner.body.is_none();
+    let edges? = file.child_range(owner.node) else { return false; }
+    var generic = false;
+    var result = false;
+    for i in 0usize..edges.len_usize() {
+        let id? = file.edge(edges, i) else { return false; }
+        continue while owner.body == id;
+        let node? = file.node(id) else { return false; }
+        node.element match {
+            .clause(.parameter) => {
+                return false while node.flags != 0u16 or node.children.len() != 1u32;
+            },
+            .clause(.clause_parameter) => {
+                return false while node.flags != 0u16;
+                generic = true;
+            },
+            .expr(_) => {
+                return false while result;
+                result = true;
+            },
+            _ => return false,
+        }
+    }
+    generic and result
+}
+
 -- Only ordinary inherent impls have an index made solely from the
 -- (unchanged) header. Trait matching and mount paths need their own
 -- invalidation evidence.
@@ -569,7 +601,11 @@ impl Revision {
                     or new.modifiers.is_spec
                     or new.modifiers.is_transparent_body()
                     or new.modifiers.is_open
-                    or (new.is_transparent_body and not generic_rename and not method);
+                    or (new.is_transparent_body and not generic_rename and not method
+                        -- take_hir invalidates the entire suffix. No retained
+                        -- upstream package can import this caller, and the
+                        -- synthesis checks below still cover implicit reads.
+                        and not (relinked_body and explicit_generic(file, new)));
             }
         }
         let prefix? = synth_prefix(fc, cursor) else { return reject("dense-range", cursor); }

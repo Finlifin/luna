@@ -405,6 +405,70 @@ test editor_renames_generic_functions_and_republishes_reexports {
     rename_across_buffers(true);
 }
 
+test editor_relinks_generic_callers_across_renames_but_keeps_signature_guards {
+    var engine = session();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let api = std.path.join_paths(root.as_str(), "api.fl");
+    let client = std.path.join_paths(root.as_str(), "client.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    let names = ["read", "fetch", "read"];
+    for i in 0usize..names.len() {
+        let name = names[i].*;
+        let def = std.fmt.format(
+            "pub fn {}(n: T) -> T where T {{ n }} pub fn other(n: T) -> T where T {{ n }}", name,
+        );
+        let entry = std.fmt.format(
+            "pub mod api; pub mod client; pub use api.{}; pub fn main() -> u32 {{ client.run() }}", name,
+        );
+        let call = std.fmt.format(
+            "fn forward(n: T) -> T where T {{ api.{}(n) }} pub fn run() -> u32 {{ forward(1u32) }}", name,
+        );
+        engine.set_overlay(main.as_str(), entry.as_str()).unwrap();
+        engine.set_overlay(api.as_str(), def.as_str()).unwrap();
+        engine.set_overlay(client.as_str(), call.as_str()).unwrap();
+        let before = engine.check_stats();
+        let ok = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(ok.exit_code, 0i32);
+        if i > 0usize {
+            std.panic.assert(engine.check_stats().reused_files > before.reused_files);
+        }
+        let target = SemanticRequest {
+            path: root.as_str(), file: client.as_str(),
+            offset: call.as_str().find("(n)").unwrap().as(usize) - 1usize,
+        }
+        let jump = engine.execute_semantic(.query_cmd(.def_q), target).unwrap();
+        std.panic.assert(jump.payload.contains("api.fl") and jump.payload.contains(name));
+    }
+
+    -- With no namespace change, the generic body edit has no evidence
+    -- that its entire downstream package suffix will be rechecked.
+    let before = engine.check_stats();
+    engine.set_overlay(client.as_str(),
+        "fn forward(n: T) -> T where T { api.other(n) } pub fn run() -> u32 { forward(1u32) }",
+    ).unwrap();
+    let switched = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(switched.exit_code, 0i32);
+    std.panic.assert_eq(engine.check_stats().reused_files, before.reused_files);
+    engine.set_overlay(api.as_str(),
+        "pub fn read(n: T) -> T where T { n } pub fn other(n: T) -> bool where T { true }",
+    ).unwrap();
+    let mismatch = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(mismatch.exit_code, 1i32);
+    let file = mismatch.ref.sources.latest(client.as_str()).unwrap();
+    var seen = false;
+    for i in 0usize..mismatch.diagnostics.len() {
+        if mismatch.diagnostics[i].primary.file.* == file { seen = true; }
+    }
+    std.panic.assert(seen);
+    engine.set_overlay(api.as_str(),
+        "pub fn read(n: T) -> T where T { n } pub fn other(n: T) -> T where T { n }",
+    ).unwrap();
+    let repaired = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(repaired.exit_code, 0i32);
+    std.panic.assert(repaired.diagnostics.is_empty());
+}
+
 fn rename_across_buffers(parametric: bool) {
     var engine = session();
     let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
