@@ -188,6 +188,10 @@ impl:exprs FlowLowerer {
             ftys.push(fty);
         }
 
+        if not is_enum and self.packed_record(target_core) {
+            return self.packed_make(rid, ty, fvals.as_slice(), ftys.as_slice(), span, origin);
+        }
+
         let agg_sz = flow_value_size_bytes(p, self.layouts.*, target_core);
         let tag_opt: ?u32 = if is_enum { variant_idx } else { null }
         let stride = sequence_stride(self.layouts.*, self.fc.*, self.info.*, target_core)!;

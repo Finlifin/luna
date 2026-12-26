@@ -499,7 +499,12 @@ impl:loops FlowLowerer {
                     continue;
                 }
                 if op == RawPatOp.variant_op {
-                    let member = layout_member_term(self.fc.*, self.info.*, t, tag.as(usize));
+                    let owner_term = if pool.tag_of(t) == RawTermTag.pointer {
+                        TermId.from_raw(pool.data_of(t)).ok_or(DriverErr.CompilationFailed)!
+                    } else {
+                        t
+                    }
+                    let member = layout_member_term(self.fc.*, self.info.*, owner_term, tag.as(usize));
                     v = self.emit_variant_payload(rid, v, t, tag, member, span, origin)!;
                     t = member;
                     if pool.tag_of(t) != RawTermTag.record {

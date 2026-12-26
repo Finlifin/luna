@@ -33,13 +33,13 @@ fn capture(diagnostics: *Vec<luna_base.CompilerDiag>, d: luna_base.CompilerDiag)
     diagnostics.push(d);
 }
 
-fn load_published_bc(fc: *Fcu, id: DeclId, has_instance: bool) -> ?HostObserveReply {
+fn load_published_bc(fc: *Fcu, id: DeclId, has_instance: bool, .allow_inline: bool = false) -> ?HostObserveReply {
     let source_meta = fc.decls.source(id);
     let loaded = fc.body_or_load(id)! {
         _ => return null,
     }
     let read = loaded?;
-    if not read.view().flags.*.has_inline_control {
+    if not read.view().flags.*.has_inline_control or (allow_inline and has_instance) {
         let bc = compile_body_to_bc(read.view())! {
             _ => return failed(),
         }
@@ -71,8 +71,18 @@ fn load_body(
     -- An enclosing signature can need an implementation before the
     -- declaration barrier. Only hand private bytecode to the requesting
     -- frame. A later FCU query still owns publication of the frozen body.
-    let source? = input else { return failed(); }
-    let file? = source.for_decl(id) else { return failed(); }
+    -- When source HIR is absent (e.g. a mounted upstream `.flimg` whose
+    -- comptime body uses executable open tuple iteration), fall back to
+    -- compiling the published `BodyIr` directly.
+    let file_opt: ?UnitInput = if input is source? do { source.for_decl(id) } else { null }
+    let file? = file_opt else {
+        if instance.is_some() {
+            if load_published_bc(fc, id, true, .allow_inline = true) is reply? do {
+                return reply;
+            }
+        }
+        return failed();
+    }
     var code = luna_base.diag_codes.E2502;
     var captured = Vec<luna_base.CompilerDiag>.new();
 

@@ -309,6 +309,25 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             let value = self.check(arg, if expected is t? do { ty(t) } else { null })!;
             let actual = self.value_type(value);
             return error ElabErr.InvalidType while actual.has_runtime_env();
+            if not command and i == 0usize {
+                var target_ty = self.value_operand(actual).ok_or(ElabErr.InvalidType)!.core;
+                while
+                    fc.pool.contains(target_ty)
+                        and (fc.pool.tag_of(target_ty) matches .pure_function or .comptime_function)
+                {
+                    let next? = TermId.from_raw(fc.pool.data_of(target_ty)) else { break; }
+                    target_ty = next;
+                }
+                if fc.pool.contains(target_ty) and fc.pool.tag_of(target_ty) == RawTermTag.unsafe_function {
+                    return error self
+                        .reject(
+                            .InvalidCall,
+                            luna_base.diag_codes.E2262,
+                            "cannot invoke an `unsafe` function through `meta.runtime`",
+                            .hint = "provide a safe runtime function as the invocation target",
+                        );
+                }
+            }
             return error ElabErr.TypeMismatch while command
                 and expected.is_none()
                 and self.list_element(actual) != ty(TermId.ty_str);

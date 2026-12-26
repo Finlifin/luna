@@ -3064,7 +3064,13 @@ fn impl_entry_has_memory_view_spec(
 -- True iff `raw_ty` (or any by-value subobject) declares a `spec fn -> MemoryView`
 -- protocol/inherent view or carries quote runtime parameters (fail-closed on
 -- depth overflow, open types, closures, or missing metadata).
-fn nominal_has_memory_view_spec(fc: *luna_fcu.Fcu, raw_ty: TermId, env: Slice<TermId>, depth: u32) -> bool {
+fn nominal_has_memory_view_spec(
+    fc: *luna_fcu.Fcu,
+    raw_ty: TermId,
+    env: Slice<TermId>,
+    depth: u32,
+    .ignore_trait: ?DeclId = null,
+) -> bool {
     return true while depth >= 24u32;
     let rt = resolve_in_env(fc.pool, raw_ty, env);
     let pool = fc.pool;
@@ -3095,6 +3101,9 @@ fn nominal_has_memory_view_spec(fc: *luna_fcu.Fcu, raw_ty: TermId, env: Slice<Te
                     _ => return true,
                 }
                 continue while entry.negative or luna_resolution.nominal_head(fc, entry.subject) != decl;
+                if ignore_trait is ig? do {
+                    continue while not entry.inherent and entry.trait_decl == ig;
+                }
                 return true while impl_entry_has_memory_view_spec(fc, entry.impl_decl);
             }
         }
@@ -3112,6 +3121,7 @@ fn nominal_has_memory_view_spec(fc: *luna_fcu.Fcu, raw_ty: TermId, env: Slice<Te
             step.items.get(i).unwrap(),
             child_env,
             depth + 1u32,
+            .ignore_trait = ignore_trait,
         );
     }
     false

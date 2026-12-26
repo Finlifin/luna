@@ -724,6 +724,40 @@ where
     rename_os_path_at(hal.linux.AT_FDCWD, from_bytes, hal.linux.AT_FDCWD, to_bytes)
 }
 
+pub fn read_link(path: P) -> !IoErr String
+where
+    P :- AsPath,
+{
+    let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
+    var out = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    let out_addr = unsafe { builtin.mem.ptr_addr(out.as_mut_ptr()) }
+    let n: usize = inline if hal.linux.is_linux_native_arch() {
+        var path_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+        let path_addr = unsafe { builtin.mem.ptr_addr(path_buf.as_mut_ptr()) }
+        let _ = unsafe { fs.file.copy_os_path_to_cstr(os_bytes, path_addr, 4096usize) }!;
+        let raw = check(unsafe { hal.linux.sys_readlinkat(hal.linux.AT_FDCWD, path_addr, out_addr, 4096usize) })!;
+        builtin.compiler.try_u64_to_usize(raw'bitvec.as(u64)) match {
+            len? => len,
+            null => return error IoErr.Os(5i64),
+        }
+    } else {
+        let s = os_bytes.as_str()! {
+            _ => return error IoErr.Os(22i64),
+        }
+        unsafe { hal.posix.read_link_raw(s, out_addr, 4096usize) }!
+    }
+    let slice = unsafe { Slice<u8>.from_raw_parts(out_addr, n) }
+    builtin.text.validate_utf8(slice)! {
+        _ => return error IoErr.Os(22i64),
+    }
+    let text = if n == 0usize {
+        ""
+    } else {
+        unsafe { builtin.mem.borrow_str<u8>(slice.as_ptr(), out_addr, n) }
+    }
+    String.from_str(text)
+}
+
 pub fn open_read_dir(path: P) -> !IoErr ReadDir<.A = A, .allocator = allocator>
 where
     P :- AsPath,

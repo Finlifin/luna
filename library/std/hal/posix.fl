@@ -107,6 +107,9 @@ mod c {
     pub unsafe fn rename(oldpath: usize, newpath: usize) -> i32;
 
     ^attrs.abi(.c)
+    pub unsafe fn readlink(path: usize, buf: usize, bufsiz: usize) -> isize;
+
+    ^attrs.abi(.c)
     pub unsafe fn mmap(addr: usize, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> usize;
 
     ^attrs.abi(.c)
@@ -415,6 +418,15 @@ pub fn remove_dir(path: str) -> !IoErr void {
     if unsafe { c.rmdir(buf_addr) } < 0i32 {
         return error last_io_err();
     }
+}
+
+pub unsafe fn read_link_raw(path: str, dst_addr: usize, dst_cap: usize) -> !IoErr usize {
+    var buf = builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit();
+    let buf_addr = builtin.mem.ptr_addr(buf.as_mut_ptr());
+    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
+    let n = c.readlink(buf_addr, dst_addr, dst_cap);
+    return error last_io_err() while n < 0isize;
+    n.as(usize)
 }
 
 pub fn rename_path(from: str, to: str) -> !IoErr void {

@@ -105,12 +105,10 @@ impl RollbackVec<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote a
     pub fn rollback(*self) -> !CheckpointErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.external)
-                and write(.external)
+            modify(self)
+                and alloc_effect(alloc)
                 and connect(self, self)
-                and kill(self.log.checkpoint_view(), self.items.live_view(), .external)
-                and system(),
+                and kill(self.log.checkpoint_view(), self.items.live_view()),
     {
         let start = self.log.finish_checkpoint()!;
         while self.log.pop_since(start) is change? do {

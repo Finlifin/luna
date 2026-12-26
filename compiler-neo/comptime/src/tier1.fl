@@ -1,4 +1,4 @@
-use bytecode.{CHARGE, CHECK, FALSE_JUMP, HALT, Inst, JUMP, RET, SNAPSHOT, TRUE_JUMP, raw, take}
+use bytecode.{CHARGE, CHECK, FALSE_JUMP, HALT, Inst, JUMP, RET, SNAPSHOT, TRUE_JUMP, TUPLE_STEP, raw, take}
 use engine.{ComptimeBc, ComptimeErr, comptime_host_observe, comptime_side_effect}
 use kernel.{Frame, Vm}
 use luna_pool.{SemanticPool, TermId}
@@ -203,6 +203,11 @@ fn advance(
                     }
                 },
                 op == SNAPSHOT => tier0.seal_snapshot(vm, f, x)!,
+                op == TUPLE_STEP => {
+                    return error ComptimeErr.InvalidBody while tail_slice.len() != 1usize;
+                    let more = vm.tuple_step(f, x, y, tail_slice[0usize].*)!;
+                    vm.put(f, dst, ComptimeVal.from_bool(more))!;
+                },
                 op == RET => {
                     let val = vm.get(f, x)!;
                     result = val;

@@ -13,7 +13,7 @@ fn register(input: UnitInput, pt: *PerThread<fc>) where quote fc: *Fcu {
     for i in 0usize..input.range.len_usize() {
         let id = input.decl(i).unwrap();
         let sig = elaborate_decl_sig(pt, input, id)# {
-            emit_diag(_) => std.panic.panic("unexpected diagnostic"),
+            emit_diag(d) => std.panic.panic("unexpected diagnostic {} {}", d.code.number, d.message.as_str()),
         }
         std
             .panic

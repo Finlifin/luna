@@ -122,6 +122,14 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         row.kind matches .packed_bit or .packed_byte
     }
 
+    fn packed_bit_field(*self, base: TypeRef) -> bool {
+        let decl? = self.nominal(base.core) else { return false; }
+        let row = fc.metadata(decl)! {
+            _ => return false,
+        }
+        row.kind == .packed_bit
+    }
+
     fn projects_packed_field(*self, id: ExprId) -> bool {
         let body = self.unit.*.body.body;
         var cur = id;
@@ -1648,15 +1656,21 @@ test base_type_unit_enum_casts_to_base_and_scalars {
                 matches error ElabErr.TypeMismatch,
         );
 
-    -- Negative 2: payload enum with base_type must NOT allow raw scalar bitcast.
+    -- Negative 2: payload enum with base_type is rejected at header time with E2105 (#0246).
+    code = 0u16;
     let bad_payload =
         "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
         "^attrs.base_type(u32) enum Tagged { a, b(u32) } "
         "fn run(t: Tagged) -> u32 { t.as(u32) }";
+    std.panic.assert(expr_tests.program(bad_payload, code.ref, .attrs_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2105.number);
+
+    -- Negative 2b: plain payload enum must NOT allow raw scalar bitcast.
+    let bad_tagged = "enum TaggedPlain { a, b(u32) } fn run(t: TaggedPlain) -> u32 { t.as(u32) }";
     std
         .panic
         .assert(
-            expr_tests.program(bad_payload, code.ref, .attrs_protocols = true)
+            expr_tests.program(bad_tagged, code.ref, .attrs_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
 

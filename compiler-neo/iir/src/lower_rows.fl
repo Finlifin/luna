@@ -6,6 +6,7 @@
 -}
 use lower.Lower;
 use luna_base.{DeclId, GlobalRuntimeId}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, RawOp}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{
     InferenceArena,
@@ -33,6 +34,7 @@ derive Clone, Copy, Eq, Debug for AllocationContract;
 struct Resolved {
     ty: TypeRef,
     abort_oom: bool = false,
+    row_emptied: bool = false,
 }
 
 derive Clone, Copy for Resolved;
@@ -41,9 +43,24 @@ struct Rewrite {
     core: TermId,
     changed: bool = false,
     abort_oom: bool = false,
+    row_emptied: bool = false,
 }
 
 derive Clone, Copy for Rewrite;
+
+struct RecipeOutcome {
+    abort_oom: bool = false,
+    emptied: bool = false,
+}
+
+derive Clone, Copy for RecipeOutcome;
+
+struct DeferredRowResolver {
+    fc: ?*Fcu = null,
+    allocation: ?AllocationContract = null,
+}
+
+derive Clone, Copy for DeferredRowResolver;
 
 fn item(pool: *SemanticPool, core: TermId, index: usize) -> !IirVerifyErr TermId {
     let raw = pool.extra_word(core, index).ok_or(IirVerifyErr.MalformedTypeRef)!;
@@ -60,6 +77,872 @@ fn replace_first(pool: *SemanticPool, core: TermId, tag: RawTermTag, first: Term
         words.push(pool.extra_word(core, i).unwrap());
     }
     pool.intern(tag, pool.data_of(core), words.as_slice())
+}
+
+fn subst_holes(term: TermId, repls: Slice<TermId>, depth: u32) -> !IirVerifyErr TermId
+where
+    quote fc: *Fcu,
+    requires separated(fc.pool, fc.pool.bindings_view(), repls),
+    outcomes
+        modify(fc.pool, .external)
+            and kill(fc.pool.bindings_view())
+            and read(repls)
+            and heap_effect(),
+{
+    let pool = fc.pool;
+    return error IirVerifyErr.MalformedTypeRef while depth >= 128u32;
+    let tag = pool.tag_of(term);
+    if tag == RawTermTag.hole {
+        let data = pool.data_of(term);
+        if data / 65_536u32 == 2u32 {
+            let idx = data'bitvec[0..16].as(usize);
+            return repls[idx].* while idx < repls.len();
+        }
+        return term;
+    }
+    if data_is_term(tag) {
+        let inner = TermId.from_raw(pool.data_of(term)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        let mapped = subst_holes<fc>(inner, repls, depth + 1u32)!;
+        return term while mapped == inner;
+        return pool.alloc_term(tag, mapped.raw_u32());
+    }
+    let count = pool.extra_slice(term).len_usize();
+    return term while count == 0usize;
+    var words = Vec<u32>.with_capacity(count);
+    var changed = false;
+    for i in 0usize..count {
+        let raw = pool.extra_word(term, i).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        if pool.extra_is_term(term, i) {
+            let child = TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            let mapped = subst_holes<fc>(child, repls, depth + 1u32)!;
+            changed = changed or mapped != child;
+            words.push(mapped.raw_u32());
+        } else {
+            words.push(raw);
+        }
+    }
+    return term while not changed;
+    pool.intern(tag, pool.data_of(term), words.as_slice())
+}
+
+fn merge_env_repls(
+    repls: Slice<TypeRef>,
+    cores: *Vec<TermId>,
+) -> !IirVerifyErr RuntimeEnvId where quote fc: *Fcu {
+    let pool = fc.pool;
+    var any_env = false;
+    for i in 0usize..repls.len() {
+        any_env = any_env or repls[i].*.has_runtime_env();
+    }
+    if not any_env {
+        for i in 0usize..repls.len() {
+            cores.push(repls[i].core.*);
+        }
+        return RuntimeEnvId.empty;
+    }
+    var atoms = Vec<RuntimeAtom>.new();
+    for i in 0usize..repls.len() {
+        let r = repls[i].*;
+        if not r.has_runtime_env() {
+            cores.push(r.core);
+            continue;
+        }
+        let n = pool.env_len(r.env);
+        var local_map = Vec<TermId>.with_capacity(n);
+        for j in 0usize..n {
+            let atom = pool.env_atom(r.env, j).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+            var slot = atoms.len();
+            for k in 0usize..atoms.len() {
+                if atoms.get(k) == atom {
+                    slot = k;
+                    break;
+                }
+            }
+            if slot == atoms.len() {
+                atoms.push(atom);
+            }
+            local_map.push(pool.runtime_hole(slot.as(u16)));
+        }
+        cores.push(subst_holes<fc>(r.core, local_map.as_slice(), 0u32)!);
+    }
+    pool.intern_env(atoms.as_slice())
+}
+
+fn canon_identity(t: TypeRef) -> !IirVerifyErr TypeRef where quote fc: *Fcu {
+    let pool = fc.pool;
+    return t while not t.has_runtime_env();
+    let n = pool.env_len(t.env);
+    var has_global = false;
+    for i in 0usize..n {
+        if pool.env_atom(t.env, i) is atom? do {
+            if atom.kind == .global_singleton {
+                has_global = true;
+                break;
+            }
+        }
+    }
+    return t while not has_global;
+    var repls = Vec<TypeRef>.with_capacity(n);
+    for i in 0usize..n {
+        let atom = pool.env_atom(t.env, i).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+        if atom.kind == .global_singleton {
+            repls.push(TypeRef.pure_core(pool.alloc_term(RawTermTag.runtime_global, atom.payload_a)));
+        } else {
+            let single = [atom];
+            let one_env = pool.intern_env(single.as_slice());
+            repls.push(TypeRef.with_env(pool.runtime_hole(0u16), one_env));
+        }
+    }
+    var cores = Vec<TermId>.new();
+    let merged_env = merge_env_repls<fc>(repls.as_slice(), cores.ref)!;
+    let mapped_core = subst_holes<fc>(t.core, cores.as_slice(), 0u32)!;
+    TypeRef.with_env(mapped_core, merged_env)
+}
+
+fn closed_concrete_identity(pool: *SemanticPool, t: TypeRef) -> bool {
+    var stack = Vec<Tuple<TermId, u32>>.new();
+    var seen = Vec<u64>.new();
+    stack.push((t.core, 0u32));
+    while stack.pop() is frame? do {
+        let (id, frames) = frame;
+        let key = (frames'bitvec ++ id.raw_u32()'bitvec).as(u64);
+        continue while seen.as_slice().contains(key.ref);
+        return false while seen.len() >= 4096usize;
+        seen.push(key);
+        return false while not pool.contains(id);
+        let tag = pool.tag_of(id);
+        if tag matches .bound or .bound_large {
+            let (level, _, _) = pool.bound_parts(id);
+            return false while level >= frames;
+            continue;
+        }
+        if tag == RawTermTag.hole {
+            let data = pool.data_of(id);
+            return false while data / 65_536u32 != 2u32;
+            let slot = data'bitvec[0..16].as(usize);
+            return false while pool.env_atom(t.env, slot).is_none();
+            continue;
+        }
+        return false while tag
+            matches .rigid_type
+                or .rigid_value
+                or .rigid_runtime
+                or .comptime_call
+                or .associated_type
+                or .associated_value
+                or .associated_type_call;
+        if data_is_term(tag) {
+            let child? = TermId.from_raw(pool.data_of(id)) else { return false; }
+            stack.push((child, frames));
+        }
+        let inner = frames + (tag == RawTermTag.function).select(1u32, 0u32);
+        for i in 0usize..pool.extra_slice(id).len_usize() {
+            continue while not pool.extra_is_term(id, i);
+            let raw? = pool.extra_word(id, i) else { return false; }
+            let child? = TermId.from_raw(raw) else { return false; }
+            stack.push((child, inner));
+        }
+    }
+    true
+}
+
+fn param_actual_index(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    slot: LocalIdx,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+) -> ?usize {
+    let locals = body.locals_slice();
+    return null while slot.index() >= locals.len();
+    let meta = locals[slot.index()].*;
+    if meta.is_env_param {
+        let env_params = body.env_params_slice();
+        for i in 0usize..env_params.len() {
+            continue while env_params[i].local.* != slot;
+            let hole = env_params[i].hole_index.*.as(u32);
+            var seen = 0u32;
+            for j in 0usize..actuals.len() {
+                continue while pool.sort(actuals[j].core.*) != .runtime_val;
+                return j while seen == hole;
+                seen += 1u32;
+            }
+            return null;
+        }
+        return null;
+    }
+    return null while not meta.is_param;
+    var ordinal = 0usize;
+    for i in 0usize..slot.index() {
+        let m = locals[i].*;
+        if m.is_param and not m.is_env_param {
+            ordinal += 1usize;
+        }
+    }
+    let pos = where_count + ordinal;
+    return pos while pos < actuals.len();
+    null
+}
+
+fn body_subst_type(
+    body: *BodyIr,
+    t: TypeRef,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+) -> !IirVerifyErr ?TypeRef where quote fc: *Fcu {
+    let pool = fc.pool;
+    return null while pool.sort(t.core) != .ty;
+    var cur = t;
+    if cur.has_runtime_env() {
+        let n = pool.env_len(cur.env);
+        var repls = Vec<TypeRef>.with_capacity(n);
+        for i in 0usize..n {
+            let atom? = pool.env_atom(cur.env, i) else { return null; }
+            let param_idx: ?usize = if atom.kind == .rigid_param and atom.payload_a == decl.raw_u32() {
+                var seen = 0u32;
+                var found: ?usize = null;
+                for j in 0usize..actuals.len() {
+                    continue while pool.sort(actuals[j].core.*) != .runtime_val;
+                    if seen == atom.payload_b {
+                        found = j;
+                        break;
+                    }
+                    seen += 1u32;
+                }
+                found
+            } else if atom.kind == .local_slot and atom.payload_b == 0u32 {
+                if LocalIdx.new(atom.payload_a) is local_id? do {
+                    param_actual_index(pool, body, local_id, actuals, where_count)
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            if param_idx is idx? do {
+                return null while idx >= actuals.len()
+                    or pool.sort(actuals[idx].core.*) != .runtime_val;
+                repls.push(actuals[idx].*);
+            } else {
+                let single = [atom];
+                let one_env = pool.intern_env(single.as_slice());
+                repls.push(TypeRef.with_env(pool.runtime_hole(0u16), one_env));
+            }
+        }
+        var cores = Vec<TermId>.new();
+        let merged_env = merge_env_repls<fc>(repls.as_slice(), cores.ref)!;
+        let mapped_core = subst_holes<fc>(cur.core, cores.as_slice(), 0u32)!;
+        cur = TypeRef.with_env(mapped_core, merged_env);
+    }
+    return cur while luna_pool.all_closed(pool, [cur.core].as_slice());
+    let inst = pool.try_instantiate(cur, actuals)! {
+        _ => return null,
+    }
+    inst
+}
+
+fn extract_frozen_list(pool: *SemanticPool, value: TermId, out: *Vec<TermId>) -> bool {
+    var stack = Vec<TermId>.new();
+    stack.push(value);
+    var fuel = 4096usize;
+    while stack.pop() is cur? do {
+        return false while fuel == 0usize or not pool.contains(cur);
+        fuel -= 1usize;
+        let tag = pool.tag_of(cur);
+        let concat = tag == RawTermTag.val_list_concat;
+        let nominal_list = tag == RawTermTag.val_nominal and pool.extra_word(cur, 1usize) == u32.MAX;
+        return false while not concat and not nominal_list;
+        let start = if nominal_list { 3usize } else { 2usize }
+        let end = pool.extra_slice(cur).len_usize();
+        if concat {
+            var i = end;
+            while i > start {
+                i -= 1usize;
+                let raw? = pool.extra_word(cur, i) else { return false; }
+                let child? = TermId.from_raw(raw) else { return false; }
+                stack.push(child);
+            }
+        } else {
+            for i in start..end {
+                let raw? = pool.extra_word(cur, i) else { return false; }
+                let child? = TermId.from_raw(raw) else { return false; }
+                return false while pool.sort(child) != .ty
+                    or not luna_pool.all_closed(pool, [child].as_slice());
+                out.push(child);
+            }
+        }
+    }
+    true
+}
+
+fn eval_type_app(
+    body: *BodyIr,
+    tag: RawTermTag,
+    head: DeclId,
+    arguments: luna_base.ExtraSlice,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+    depth: u32,
+) -> !IirVerifyErr ?TypeRef where quote fc: *Fcu {
+    return null while depth >= 32u32;
+    let pool = fc.pool;
+    var arg_vals = Vec<TypeRef>.new();
+    var at = arguments.start_usize();
+    let end = arguments.end_usize();
+    while at < end {
+        let kind? = body.extra_slice().get(at) else { return null; }
+        return null while kind != 0u32 and kind != 1u32;
+        let raw_expr? = body.extra_slice().get(at + 1usize) else { return null; }
+        let expr_id? = ExprId.new(raw_expr) else { return null; }
+        let val? = eval_arg_expr<fc>(body, expr_id, decl, actuals, where_count, .depth = depth + 1u32)! else {
+            return null;
+        }
+        arg_vals.push(val);
+        at += 2usize;
+    }
+    var cores = Vec<TermId>.with_capacity(arg_vals.len());
+    let merged_env = merge_env_repls<fc>(arg_vals.as_slice(), cores.ref)!;
+    if cores.is_empty() and tag == RawTermTag.nominal {
+        return TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, head.raw_u32()));
+    }
+    let app = pool.application(tag, head, cores.as_slice());
+    TypeRef.with_env(app, merged_env)
+}
+
+fn eval_type_expr(
+    body: *BodyIr,
+    id: ExprId,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+    .depth: u32 = 0u32,
+) -> !IirVerifyErr ?TypeRef where quote fc: *Fcu {
+    return null while depth >= 32u32;
+    let pool = fc.pool;
+    var cur = id;
+    for _ in 0usize..64usize {
+        return null while cur.index() >= body.expr_count();
+        let view = BodyExprView<.body = body> { id: cur }
+        view match {
+            .control_flow(.block { op: _, statements, result }) if statements.is_empty() => {
+                let tail? = result else { return null; }
+                cur = tail;
+            },
+            .residual(inner) => cur = inner,
+            .constant(.type_value(t)) or .constant(.comptime_value(t)) =>
+                return body_subst_type<fc>(body, t, decl, actuals, where_count),
+            .constant(.term(t)) =>
+                return body_subst_type<fc>(body, TypeRef.pure_core(t), decl, actuals, where_count),
+            .type_op(.nominal { decl: nom_decl, flags: _, preparations, bindings, order, arguments, body: alias_body }) => {
+                return null while alias_body.is_some()
+                    or preparations.len() != 0u32
+                    or bindings.len() != 0u32
+                    or order.len() != 0u32;
+                return eval_type_app<fc>(
+                    body,
+                    RawTermTag.nominal,
+                    nom_decl,
+                    arguments,
+                    decl,
+                    actuals,
+                    where_count,
+                    depth + 1u32,
+                );
+            },
+            .type_op(.normal_form { head, has_plan: _, arguments }) =>
+                return eval_type_app<fc>(
+                    body,
+                    RawTermTag.normal_form_type,
+                    head,
+                    arguments,
+                    decl,
+                    actuals,
+                    where_count,
+                    depth + 1u32,
+                ),
+            .local_read(slot) => {
+                let idx? = param_actual_index(pool, body, slot, actuals, where_count) else { return null; }
+                let val = actuals[idx].*;
+                return val while pool.sort(val.core) == .ty;
+                return null;
+            },
+            _ => return null,
+        }
+    }
+    null
+}
+
+fn eval_arg_expr(
+    body: *BodyIr,
+    id: ExprId,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+    .depth: u32 = 0u32,
+) -> !IirVerifyErr ?TypeRef where quote fc: *Fcu {
+    return null while depth >= 32u32;
+    let pool = fc.pool;
+    var cur = id;
+    for _ in 0usize..64usize {
+        return null while cur.index() >= body.expr_count();
+        let view = BodyExprView<.body = body> { id: cur }
+        view match {
+            .control_flow(.block { op: _, statements, result }) if statements.is_empty() => {
+                let tail? = result else { return null; }
+                cur = tail;
+            },
+            .residual(inner) => cur = inner,
+            .local_read(slot) => {
+                let idx? = param_actual_index(pool, body, slot, actuals, where_count) else { return null; }
+                return actuals[idx].*;
+            },
+            .constant(.boolean(b)) =>
+                return TypeRef.pure_core(if b { TermId.val_true } else { TermId.val_false }),
+            .constant(.type_value(t)) or .constant(.comptime_value(t)) => {
+                if pool.sort(t.core) == .ty {
+                    return body_subst_type<fc>(body, t, decl, actuals, where_count);
+                }
+                return t while not t.has_runtime_env() and luna_pool.all_closed(pool, [t.core].as_slice());
+                return null;
+            },
+            .constant(.term(t)) => {
+                if pool.sort(t) == .ty {
+                    return body_subst_type<fc>(body, TypeRef.pure_core(t), decl, actuals, where_count);
+                }
+                return TypeRef.pure_core(t) while pool.tag_of(t) == RawTermTag.runtime_global
+                    or luna_pool.all_closed(pool, [t].as_slice());
+                return null;
+            },
+            .type_op(.nominal { decl: nom_decl, flags: _, preparations, bindings, order, arguments, body: alias_body }) => {
+                return null while alias_body.is_some()
+                    or preparations.len() != 0u32
+                    or bindings.len() != 0u32
+                    or order.len() != 0u32;
+                return eval_type_app<fc>(
+                    body,
+                    RawTermTag.nominal,
+                    nom_decl,
+                    arguments,
+                    decl,
+                    actuals,
+                    where_count,
+                    depth + 1u32,
+                );
+            },
+            .type_op(.normal_form { head, has_plan: _, arguments }) =>
+                return eval_type_app<fc>(
+                    body,
+                    RawTermTag.normal_form_type,
+                    head,
+                    arguments,
+                    decl,
+                    actuals,
+                    where_count,
+                    depth + 1u32,
+                ),
+            _ => return null,
+        }
+    }
+    null
+}
+
+enum CondStep {
+    value(bool),
+    call_helper { decl: DeclId, args: Vec<TypeRef>, negated: bool },
+    unknown,
+}
+
+fn eval_cond_direct(
+    body: *BodyIr,
+    id: ExprId,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+) -> !IirVerifyErr CondStep where quote fc: *Fcu {
+    let pool = fc.pool;
+    var cur = id;
+    var negated = false;
+    for _ in 0usize..64usize {
+        return CondStep.unknown while cur.index() >= body.expr_count();
+        let view = BodyExprView<.body = body> { id: cur }
+        view match {
+            .control_flow(.block { op: _, statements, result }) if statements.is_empty() => {
+                let tail? = result else { return CondStep.unknown; }
+                cur = tail;
+            },
+            .residual(inner) => cur = inner,
+            .arithmetic(.unary { op: .not_op, value }) => {
+                negated = not negated;
+                cur = value;
+            },
+            .constant(.boolean(b)) => return CondStep.value(b != negated),
+            .constant(.comptime_value(v)) if not v.has_runtime_env() =>
+                return when {
+                    v.core == TermId.val_true => CondStep.value(not negated),
+                    v.core == TermId.val_false => CondStep.value(negated),
+                    else => CondStep.unknown,
+                },
+            .constant(.term(v)) =>
+                return when {
+                    v == TermId.val_true => CondStep.value(not negated),
+                    v == TermId.val_false => CondStep.value(negated),
+                    else => CondStep.unknown,
+                },
+            .local_read(slot) => {
+                let idx? = param_actual_index(pool, body, slot, actuals, where_count) else {
+                    return CondStep.unknown;
+                }
+                let val = actuals[idx].*;
+                return CondStep.unknown while val.has_runtime_env();
+                return when {
+                    val.core == TermId.val_true => CondStep.value(not negated),
+                    val.core == TermId.val_false => CondStep.value(negated),
+                    else => CondStep.unknown,
+                };
+            },
+            .type_op(.binary { op: .type_equal, left, right }) => {
+                let raw_l? = eval_type_expr<fc>(body, left, decl, actuals, where_count)! else {
+                    return CondStep.unknown;
+                }
+                let raw_r? = eval_type_expr<fc>(body, right, decl, actuals, where_count)! else {
+                    return CondStep.unknown;
+                }
+                let lhs = canon_identity<fc>(raw_l)!;
+                let rhs = canon_identity<fc>(raw_r)!;
+                return CondStep.unknown while not closed_concrete_identity(pool, lhs)
+                    or not closed_concrete_identity(pool, rhs);
+                return CondStep.value((lhs == rhs) != negated);
+            },
+            .call(.simple { callee, arguments }) => {
+                let target = BodyExprView<.body = body> { id: callee }
+                let .constant(.function(helper)) = target else { return CondStep.unknown; }
+                var helper_args = Vec<TypeRef>.new();
+                for i in arguments.start_usize()..arguments.end_usize() {
+                    let raw? = body.extra_slice().get(i) else { return CondStep.unknown; }
+                    let arg_id? = ExprId.new(raw) else { return CondStep.unknown; }
+                    let arg_val? = eval_arg_expr<fc>(body, arg_id, decl, actuals, where_count)! else {
+                        return CondStep.unknown;
+                    }
+                    helper_args.push(arg_val);
+                }
+                return CondStep.call_helper { decl: helper, args: helper_args, negated: negated };
+            },
+            _ => return CondStep.unknown,
+        }
+    }
+    CondStep.unknown
+}
+
+fn eval_cond_helper(
+    decl: DeclId,
+    args: Slice<TypeRef>,
+    depth: u32,
+) -> !IirVerifyErr ?bool where quote fc: *Fcu {
+    return null while depth >= 16u32;
+    let snap: ?BodyIr = do {
+        let loaded = fc.body_or_load(decl)! {
+            _ => return null,
+        }
+        let guard? = loaded else { return null; }
+        guard.view().try_snapshot()! {
+            _ => return null,
+        }
+    }
+    let owned? = snap else { return null; }
+    return null while owned.flags.has_inline_control;
+    let root? = owned.root else { return null; }
+    eval_cond_direct<fc>(owned.ref, root, decl, args, 0usize)! match {
+        .value(b) => b,
+        .call_helper { decl: next, args: next_args, negated } => {
+            let inner? = eval_cond_helper<fc>(next, next_args.as_slice(), depth + 1u32)! else {
+                return null;
+            }
+            inner != negated
+        },
+        .unknown => null,
+    }
+}
+
+fn eval_deferred_row_body(
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    where_count: usize,
+    depth: u32,
+    .start: ?ExprId = null,
+) -> !IirVerifyErr ?Vec<TermId> where quote fc: *Fcu {
+    return null while depth >= 16u32;
+    let snap: ?BodyIr = do {
+        let loaded = fc.body_or_load(decl)! {
+            _ => return null,
+        }
+        let guard? = loaded else { return null; }
+        guard.view().try_snapshot()! {
+            _ => return null,
+        }
+    }
+    let owned? = snap else { return null; }
+    return null while owned.flags.has_inline_control;
+    let entry? = (if start.is_some() { start } else { owned.root }) else { return null; }
+    var current = entry;
+    for _ in 0usize..128usize {
+        let view = BodyExprView<.body = owned.ref> { id: current }
+        view match {
+            .control_flow(.block { op: _, statements, result }) if statements.is_empty() => {
+                let tail? = result else { return null; }
+                current = tail;
+            },
+            .control_flow(.ret(value)) => {
+                let tail? = value else { return null; }
+                current = tail;
+            },
+            .residual(inner) => current = inner,
+            .control_flow(.branch { condition, yes, no }) => {
+                let alt? = no else { return null; }
+                eval_cond_direct<fc>(owned.ref, condition, decl, actuals, where_count)! match {
+                    .value(active) => current = if active { yes } else { alt },
+                    .call_helper { decl: helper, args: helper_args, negated } => {
+                        let inner? =
+                            eval_cond_helper<fc>(helper, helper_args.as_slice(), depth + 1u32)! else {
+                            return null;
+                        }
+                        let active = inner != negated;
+                        return eval_deferred_row_body<fc>(
+                            decl,
+                            actuals,
+                            where_count,
+                            depth + 1u32,
+                            .start = if active { yes } else { alt },
+                        );
+                    },
+                    .unknown => return null,
+                }
+            },
+            .aggregate(.sequence { op, items }) if op == RawOp.array or op == RawOp.type_list => {
+                var members = Vec<TermId>.new();
+                for i in items.start_usize()..items.end_usize() {
+                    let raw? = owned.ref.extra_slice().get(i) else { return null; }
+                    let elem_id? = ExprId.new(raw) else { return null; }
+                    let sub? = eval_type_expr<fc>(owned.ref, elem_id, decl, actuals, where_count)! else {
+                        return null;
+                    }
+                    return null while sub.has_runtime_env()
+                        or TypeId.from_term(fc.pool, sub.core).is_none()
+                        or not luna_pool.all_closed(fc.pool, [sub.core].as_slice());
+                    members.push(sub.core);
+                }
+                return members;
+            },
+            .constant(.comptime_value(v)) if not v.has_runtime_env() => {
+                var members = Vec<TermId>.new();
+                return null while not extract_frozen_list(fc.pool, v.core, members.ref);
+                return members;
+            },
+            .constant(.term(v)) => {
+                var members = Vec<TermId>.new();
+                return null while not extract_frozen_list(fc.pool, v, members.ref);
+                return members;
+            },
+            .call(.simple { callee, arguments }) => {
+                let target = BodyExprView<.body = owned.ref> { id: callee }
+                let .constant(.function(helper)) = target else { return null; }
+                var helper_args = Vec<TypeRef>.new();
+                for i in arguments.start_usize()..arguments.end_usize() {
+                    let raw? = owned.ref.extra_slice().get(i) else { return null; }
+                    let arg_id? = ExprId.new(raw) else { return null; }
+                    let arg_val? =
+                        eval_arg_expr<fc>(owned.ref, arg_id, decl, actuals, where_count)! else {
+                        return null;
+                    }
+                    helper_args.push(arg_val);
+                }
+                return eval_deferred_row_body<fc>(helper, helper_args.as_slice(), 0usize, depth + 1u32);
+            },
+            _ => return null,
+        }
+    }
+    null
+}
+
+impl DeferredRowResolver {
+    fn eval_recipe(
+        self,
+        pool: *SemanticPool,
+        recipe: TermId,
+        env: RuntimeEnvId,
+        out: *Vec<TermId>,
+    ) -> !IirVerifyErr RecipeOutcome {
+        return error IirVerifyErr.PendingComptimeType while pool.tag_of(recipe) != RawTermTag.comptime_call;
+        let span_len = pool.extra_slice(recipe).len_usize();
+        return error IirVerifyErr.PendingComptimeType while span_len < 4usize;
+        let decl =
+            DeclId.new(pool.extra_word(recipe, 0usize).unwrap()).ok_or(IirVerifyErr.PendingComptimeType)!;
+        let n_types = pool.extra_word(recipe, 2usize).unwrap().as(usize);
+        let n_args = pool.extra_word(recipe, 3usize).unwrap().as(usize);
+        return error IirVerifyErr.PendingComptimeType while span_len != 4usize + n_types + n_args;
+
+        if self.allocation is policy? do {
+            if decl == policy.decider and n_types == 0usize and n_args == 1usize {
+                let singleton = policy.defaulted(pool, recipe, env)!;
+                if singleton {
+                    return RecipeOutcome { abort_oom: true, emptied: true }
+                }
+                let alloc = policy.allocation_error.term();
+                return error IirVerifyErr.MalformedTypeRef while TypeId.from_term(pool, alloc).is_none();
+                out.push(alloc);
+                return RecipeOutcome {}
+            }
+        }
+
+        let fc? = self.fc else { return error IirVerifyErr.PendingComptimeType; }
+        let parent = TypeRef.with_env(recipe, env);
+        var actuals = Vec<TypeRef>.with_capacity(n_types + n_args);
+        for k in 0usize..n_types + n_args {
+            let raw_arg = item(pool, recipe, 4usize + k)!;
+            actuals.push(component_ref(pool, parent, raw_arg));
+        }
+
+        let resolved? = eval_deferred_row_body<fc>(decl, actuals.as_slice(), n_types, 0u32)! else {
+            return error IirVerifyErr.PendingComptimeType;
+        }
+        for i in 0usize..resolved.len() {
+            out.push(resolved.get(i).unwrap());
+        }
+        RecipeOutcome { abort_oom: false, emptied: resolved.is_empty() }
+    }
+
+    fn rewrite(
+        self,
+        pool: *SemanticPool,
+        core: TermId,
+        env: RuntimeEnvId,
+        depth: usize,
+    ) -> !IirVerifyErr Rewrite {
+        return error IirVerifyErr.MalformedTypeRef while depth >= 128usize;
+        let outer = pool.tag_of(core);
+        if outer == RawTermTag.effect_qualified {
+            let inner = item(pool, core, 0usize)!;
+            let next = self.rewrite(pool, inner, env, depth + 1usize)!;
+            return Rewrite { core: core } while not next.changed;
+            let rebuilt = replace_first(pool, core, RawTermTag.effect_qualified, next.core);
+            return Rewrite {
+                core: rebuilt,
+                changed: true,
+                abort_oom: next.abort_oom,
+                row_emptied: next.row_emptied,
+            }
+        }
+        if outer == RawTermTag.function {
+            let ret = item(pool, core, 0usize)!;
+            let next = self.rewrite(pool, ret, env, depth + 1usize)!;
+            return Rewrite { core: core } while not next.changed;
+            let rebuilt = replace_first(pool, core, RawTermTag.function, next.core);
+            return Rewrite { core: rebuilt, changed: true, abort_oom: false, row_emptied: false }
+        }
+        if outer matches .pure_function or .unsafe_function or .optional or .pointer {
+            let inner = TermId.from_raw(pool.data_of(core)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            return error IirVerifyErr.MalformedTypeRef while not pool.contains(inner);
+            let next = self.rewrite(pool, inner, env, depth + 1usize)!;
+            return Rewrite { core: core } while not next.changed;
+            let rebuilt = pool.alloc_term(outer, next.core.raw_u32());
+            return Rewrite { core: rebuilt, changed: true, abort_oom: false, row_emptied: false }
+        }
+
+        let row = outer == RawTermTag.error_row;
+        return Rewrite {
+            core: core,
+        } while not row
+            and outer != RawTermTag.error_qualified
+            and outer != RawTermTag.deferred_error_result;
+
+        var members = Vec<TermId>.new();
+        var base = core;
+        var alloc_removed = false;
+        var any_emptied = false;
+        var changed = false;
+
+        for _ in 0usize..128usize {
+            if not row {
+                base = value_core(pool, base)!;
+            }
+            let tag = pool.tag_of(base);
+            if tag == RawTermTag.deferred_error_result {
+                let recipe = item(pool, base, 0usize)!;
+                let outcome = self.eval_recipe(pool, recipe, env, members.ref)!;
+                alloc_removed = alloc_removed or outcome.abort_oom;
+                any_emptied = any_emptied or outcome.emptied;
+                changed = true;
+                base = item(pool, base, 1usize)!;
+                continue;
+            }
+
+            break while tag != RawTermTag.error_qualified and tag != RawTermTag.error_row;
+            let start = if row { 1usize } else { 2usize }
+            for i in start..pool.extra_slice(base).len_usize() {
+                let t = item(pool, base, i)!;
+
+                if row and pool.tag_of(t) == RawTermTag.comptime_call {
+                    let outcome = self.eval_recipe(pool, t, env, members.ref)!;
+                    alloc_removed = alloc_removed or outcome.abort_oom;
+                    any_emptied = any_emptied or outcome.emptied;
+                    changed = true;
+                } else {
+                    members.push(t);
+                }
+            }
+
+            break while row;
+            base = item(pool, base, 0usize)!;
+        }
+
+        if not row and pool.tag_of(base) == RawTermTag.effect_qualified {
+            let inner = self.rewrite(pool, base, env, depth + 1usize)!;
+            if inner.changed {
+                base = inner.core;
+                changed = true;
+                alloc_removed = alloc_removed or inner.abort_oom;
+                any_emptied = any_emptied or inner.row_emptied;
+            }
+        }
+
+        return Rewrite { core: core } while not changed;
+
+        var alloc_required = false;
+        if self.allocation is policy? do {
+            let alloc = policy.allocation_error.term();
+            for i in 0usize..members.len() {
+                if members.get(i).unwrap() == alloc {
+                    alloc_required = true;
+                    break;
+                }
+            }
+        }
+
+        let emptied = any_emptied and members.is_empty();
+        if row {
+            base = canonical_error_row(pool, members.as_slice());
+            return Rewrite { core: base, changed: true, abort_oom: false, row_emptied: emptied }
+        }
+
+        base = pool.error_result(base, members.as_slice());
+        Rewrite {
+            core: base,
+            changed: true,
+            abort_oom: alloc_removed and not alloc_required,
+            row_emptied: emptied,
+        }
+    }
+
+    fn resolve(self, pool: *SemanticPool, ty: TypeRef) -> !IirVerifyErr Resolved {
+        let next = self.rewrite(pool, ty.core, ty.env, 0usize)!;
+        return Resolved { ty: ty } while not next.changed;
+
+        -- Eliminating a quote hole may renumber remaining holes.
+        let result =
+            pool.try_instantiate(TypeRef.with_env(next.core, ty.env), Slice<TypeRef>.empty()).unwrap();
+        Resolved { ty: result, abort_oom: next.abort_oom, row_emptied: next.row_emptied }
+    }
 }
 
 impl AllocationContract {
@@ -80,134 +963,8 @@ impl AllocationContract {
         atom.kind == .global_singleton and atom.payload_a == self.default_allocator.raw_u32()
     }
 
-    fn rewrite(
-        self,
-        pool: *SemanticPool,
-        core: TermId,
-        env: RuntimeEnvId,
-        depth: usize,
-    ) -> !IirVerifyErr Rewrite {
-        return error IirVerifyErr.MalformedTypeRef while depth >= 128usize;
-        let outer = pool.tag_of(core);
-        if outer == RawTermTag.effect_qualified {
-            let inner = item(pool, core, 0usize)!;
-            let next = self.rewrite(pool, inner, env, depth + 1usize)!;
-            return Rewrite { core: core } while not next.changed;
-            let rebuilt = replace_first(pool, core, RawTermTag.effect_qualified, next.core);
-            return Rewrite { core: rebuilt, changed: true, abort_oom: next.abort_oom }
-        }
-        if outer == RawTermTag.function {
-            let ret = item(pool, core, 0usize)!;
-            let next = self.rewrite(pool, ret, env, depth + 1usize)!;
-            return Rewrite { core: core } while not next.changed;
-            let rebuilt = replace_first(pool, core, RawTermTag.function, next.core);
-            return Rewrite { core: rebuilt, changed: true, abort_oom: false }
-        }
-        if outer matches .pure_function or .unsafe_function or .optional or .pointer {
-            let inner = TermId.from_raw(pool.data_of(core)).ok_or(IirVerifyErr.MalformedTypeRef)!;
-            return error IirVerifyErr.MalformedTypeRef while not pool.contains(inner);
-            let next = self.rewrite(pool, inner, env, depth + 1usize)!;
-            return Rewrite { core: core } while not next.changed;
-            let rebuilt = pool.alloc_term(outer, next.core.raw_u32());
-            return Rewrite { core: rebuilt, changed: true, abort_oom: false }
-        }
-
-        let row = outer == RawTermTag.error_row;
-        return Rewrite {
-            core: core,
-        } while not row
-            and outer != RawTermTag.error_qualified
-            and outer != RawTermTag.deferred_error_result;
-        let alloc = self.allocation_error.term();
-        return error IirVerifyErr.MalformedTypeRef while TypeId.from_term(pool, alloc).is_none();
-
-        var members = Vec<TermId>.new();
-        var base = core;
-        var removed = false;
-        var required = false;
-        var changed = false;
-
-        for _ in 0usize..128usize {
-            if not row {
-                base = value_core(pool, base)!;
-            }
-            let tag = pool.tag_of(base);
-            if tag == RawTermTag.deferred_error_result {
-                let recipe = item(pool, base, 0usize)!;
-                let singleton = self.defaulted(pool, recipe, env)!;
-                required = required or not singleton;
-                removed = removed or singleton;
-                changed = true;
-                base = item(pool, base, 1usize)!;
-                continue;
-            }
-
-            break while tag != RawTermTag.error_qualified and tag != RawTermTag.error_row;
-            let start = if row { 1usize } else { 2usize }
-            for i in start..pool.extra_slice(base).len_usize() {
-                let t = item(pool, base, i)!;
-
-                if row and pool.tag_of(t) == RawTermTag.comptime_call {
-                    let singleton = self.defaulted(pool, t, env)!;
-                    required = required or not singleton;
-                    removed = removed or singleton;
-                    changed = true;
-                } else {
-                    if t == alloc {
-                        required = true;
-                    } else {
-                        members.push(t);
-                    }
-                }
-            }
-
-            break while row;
-            base = item(pool, base, 0usize)!;
-        }
-
-        if not row and pool.tag_of(base) == RawTermTag.effect_qualified {
-            let inner = self.rewrite(pool, base, env, depth + 1usize)!;
-            if inner.changed {
-                base = inner.core;
-                changed = true;
-                removed = removed or inner.abort_oom;
-            }
-        }
-
-        return Rewrite { core: core } while not changed;
-        if required {
-            members.push(alloc);
-        }
-
-        if row {
-            return Rewrite {
-                core: TermId.val_empty_error_row,
-                changed: true,
-                abort_oom: false,
-            } while members.is_empty();
-            var words = Vec<u32>.new();
-            words.push(members.len().as(u32));
-
-            for i in 0usize..members.len() {
-                words.push(members.get(i).unwrap().raw_u32());
-            }
-
-            base = pool.intern(RawTermTag.error_row, 0u32, words.as_slice());
-        } else {
-            base = pool.error_result(base, members.as_slice());
-        }
-
-        Rewrite { core: base, changed: true, abort_oom: removed and not required }
-    }
-
     fn resolve(self, pool: *SemanticPool, ty: TypeRef) -> !IirVerifyErr Resolved {
-        let next = self.rewrite(pool, ty.core, ty.env, 0usize)!;
-        return Resolved { ty: ty } while not next.changed;
-
-        -- Eliminating an allocator hole may renumber other holes.
-        let result =
-            pool.try_instantiate(TypeRef.with_env(next.core, ty.env), Slice<TypeRef>.empty()).unwrap();
-        Resolved { ty: result, abort_oom: next.abort_oom }
+        DeferredRowResolver { fc: null, allocation: self }.resolve(pool, ty)
     }
 }
 
@@ -313,6 +1070,291 @@ test allocation_contract_resolves_nested_effect_and_callable_carriers {
             unrelated.resolve(pool.ref, TypeRef.with_env(pure_fn, default_env))
                 matches error IirVerifyErr.PendingComptimeType,
         );
+}
+
+test general_deferred_row_resolver_evaluates_arbitrary_pure_comptime_deciders {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+
+    let id_decl = fc.ref.decls.add();
+    let decider_decl = fc.ref.decls.add();
+    let default_global = GlobalRuntimeId.new(777u32).unwrap();
+    let custom_global = GlobalRuntimeId.new(778u32).unwrap();
+    let err_decl = fc.ref.decls.add();
+    let err_ty = pool.alloc_term(RawTermTag.nominal_nullary, err_decl.raw_u32());
+
+    -- Build a frozen BodyIr equivalent to:
+    --   pure comptime fn DecideCustomErr(quote ctx: lift Any, E: Type) -> List<Type> {
+    --       if Id<ctx> == Id<DEFAULT> { [] } else { [E] }
+    --   }
+    var builder = luna_body_ir.BodyIrBuilder.new(decider_decl);
+    let _p0 =
+        builder
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: TypeRef.pure_core(TermId.ty_any),
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let p1 =
+        builder
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: TypeRef.pure_core(TermId.ty_type),
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_param: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+
+    let id_hole = pool.application(RawTermTag.nominal, id_decl, [pool.runtime_hole(0u16)].as_slice());
+    let ctx_env = pool.intern_env([RuntimeAtom.local_slot(0u32)].as_slice());
+    let id_default =
+        pool
+            .application(
+                RawTermTag.nominal,
+                id_decl,
+                [pool.alloc_term(RawTermTag.runtime_global, default_global.raw_u32())].as_slice(),
+            );
+    let lhs =
+        builder
+            .push_expr(
+                RawOp.type_value,
+                luna_body_ir.pack2(id_hole.raw_u32(), ctx_env.raw_u32()),
+                TypeRef.pure_core(TermId.ty_type),
+            );
+    let rhs =
+        builder
+            .push_expr(
+                RawOp.type_value,
+                luna_body_ir.pack2(id_default.raw_u32(), RuntimeEnvId.empty.raw_u32()),
+                TypeRef.pure_core(TermId.ty_type),
+            );
+    let cond = builder.binary(RawOp.type_equal, lhs, rhs, TypeRef.pure_core(TermId.ty_bool)).unwrap();
+    let empty_list =
+        builder
+            .packet_expr(
+                RawOp.type_list,
+                .word(0u32),
+                Slice<luna_body_ir.BodyOperand>.empty(),
+                TypeRef.pure_core(TermId.ty_error_row),
+            )
+            .unwrap();
+    let e_read = builder.push_expr(RawOp.local, p1.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_type));
+    let single_ops = [luna_body_ir.BodyOperand.expr(e_read)];
+    let single_list =
+        builder
+            .packet_expr(
+                RawOp.type_list,
+                .word(1u32),
+                single_ops.as_slice(),
+                TypeRef.pure_core(TermId.ty_error_row),
+            )
+            .unwrap();
+    let arms = [luna_body_ir.BodyOperand.expr(empty_list), .expr(single_list)];
+    let branch =
+        builder
+            .packet_expr(RawOp.if_op, .expr(cond), arms.as_slice(), TypeRef.pure_core(TermId.ty_error_row))
+            .unwrap();
+    let body = builder.finish(branch).unwrap();
+    std.panic.assert(fc.ref.decls.set_body(decider_decl, body));
+
+    -- Recipe: DecideCustomErr(hole(0), err_ty) -> deferred_error_result(recipe, void)
+    let hole = pool.runtime_hole(0u16);
+    let recipe_words = [
+        decider_decl.raw_u32(),
+        TermId.ty_error_row.raw_u32(),
+        0u32,
+        2u32,
+        hole.raw_u32(),
+        err_ty.raw_u32(),
+    ];
+    let recipe = pool.intern(RawTermTag.comptime_call, 0u32, recipe_words.as_slice());
+    let deferred =
+        pool.intern(RawTermTag.deferred_error_result, 0u32, [recipe.raw_u32(), TermId.ty_void.raw_u32()].as_slice());
+    let err_row = pool.intern(RawTermTag.error_row, 0u32, [1u32, recipe.raw_u32()].as_slice());
+
+    let resolver = DeferredRowResolver { fc: fc.ref, allocation: null }
+
+    -- Case 1: default global singleton eliminates the error row cleanly.
+    let def_env = pool.intern_env([RuntimeAtom.global(default_global)].as_slice());
+    let res_def = resolver.resolve(pool, TypeRef.with_env(deferred, def_env)).unwrap();
+    std.panic.assert_eq(res_def.ty, TypeRef.pure_core(TermId.ty_void));
+    std.panic.assert(res_def.row_emptied and not res_def.abort_oom);
+    let row_def = resolver.resolve(pool, TypeRef.with_env(err_row, def_env)).unwrap();
+    std.panic.assert_eq(row_def.ty, TypeRef.pure_core(TermId.val_empty_error_row));
+
+    -- Case 2: distinct global singleton retains [err_ty].
+    let other_env = pool.intern_env([RuntimeAtom.global(custom_global)].as_slice());
+    let res_other = resolver.resolve(pool, TypeRef.with_env(deferred, other_env)).unwrap();
+    std.panic.assert(not res_other.row_emptied);
+    std.panic.assert_eq(pool.tag_of(res_other.ty.core), RawTermTag.error_qualified);
+    std.panic.assert_eq(pool.extra_word(res_other.ty.core, 2usize), err_ty.raw_u32());
+
+    -- Case 3: non-global runtime carrier (rigid_param) retains [err_ty].
+    let runtime_env =
+        pool.intern_env([RuntimeAtom { kind: .rigid_param, payload_a: 99u32, payload_b: 0u32 }].as_slice());
+    let res_rt = resolver.resolve(pool, TypeRef.with_env(deferred, runtime_env)).unwrap();
+    std.panic.assert(not res_rt.row_emptied);
+    std.panic.assert_eq(pool.tag_of(res_rt.ty.core), RawTermTag.error_qualified);
+    std.panic.assert_eq(pool.extra_word(res_rt.ty.core, 2usize), err_ty.raw_u32());
+    let row_rt = resolver.resolve(pool, TypeRef.with_env(err_row, runtime_env)).unwrap();
+    std.panic.assert_eq(pool.tag_of(row_rt.ty.core), RawTermTag.error_row);
+    std.panic.assert_eq(pool.extra_word(row_rt.ty.core, 1usize), err_ty.raw_u32());
+
+    -- Case 4: uninstantiated type argument fails closed with PendingComptimeType.
+    let open_e = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let open_recipe =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [
+                    decider_decl.raw_u32(),
+                    TermId.ty_error_row.raw_u32(),
+                    0u32,
+                    2u32,
+                    hole.raw_u32(),
+                    open_e.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    let open_def =
+        pool
+            .intern(
+                RawTermTag.deferred_error_result,
+                0u32,
+                [open_recipe.raw_u32(), TermId.ty_void.raw_u32()].as_slice(),
+            );
+    std
+        .panic
+        .assert(
+            resolver.resolve(pool, TypeRef.with_env(open_def, runtime_env))
+                matches error IirVerifyErr.PendingComptimeType,
+        );
+
+    -- Case 5: elab emits RawOp.nominal_type for `Id<console>` when `console` is a formal quote param.
+    let nom_decl = fc.ref.decls.add();
+    var nb = luna_body_ir.BodyIrBuilder.new(nom_decl);
+    let np0 = nb
+        .push_local(
+            luna_body_ir.LocalMeta {
+                name: luna_base.SymId.empty,
+                ty: TypeRef.pure_core(TermId.ty_any),
+                is_mutable: false,
+                is_comptime: true,
+                is_param: true,
+                is_env_param: false,
+            },
+        )
+        .unwrap();
+    let np1 = nb
+        .push_local(
+            luna_body_ir.LocalMeta {
+                name: luna_base.SymId.empty,
+                ty: TypeRef.pure_core(TermId.ty_type),
+                is_mutable: false,
+                is_comptime: true,
+                is_param: true,
+                is_env_param: false,
+            },
+        )
+        .unwrap();
+    let np0_read = nb.push_expr(RawOp.local, np0.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_any));
+    let nom_words = [
+        luna_body_ir.BodyOperand.word(0u32),
+        .word(0u32),
+        .word(0u32),
+        .word(0u32),
+        .word(1u32),
+        .word(0u32),
+        .expr(np0_read),
+    ];
+    let n_lhs =
+        nb
+            .packet_expr(
+                RawOp.nominal_type,
+                .decl(id_decl),
+                nom_words.as_slice(),
+                TypeRef.pure_core(TermId.ty_type),
+            )
+            .unwrap();
+    let n_rhs =
+        nb
+            .push_expr(
+                RawOp.type_value,
+                luna_body_ir.pack2(id_default.raw_u32(), RuntimeEnvId.empty.raw_u32()),
+                TypeRef.pure_core(TermId.ty_type),
+            );
+    let n_cond =
+        nb.binary(RawOp.type_equal, n_lhs, n_rhs, TypeRef.pure_core(TermId.ty_bool)).unwrap();
+    let n_empty =
+        nb
+            .packet_expr(
+                RawOp.type_list,
+                .word(0u32),
+                Slice<luna_body_ir.BodyOperand>.empty(),
+                TypeRef.pure_core(TermId.ty_error_row),
+            )
+            .unwrap();
+    let ne_read = nb.push_expr(RawOp.local, np1.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_type));
+    let n_single =
+        nb
+            .packet_expr(
+                RawOp.type_list,
+                .word(1u32),
+                [luna_body_ir.BodyOperand.expr(ne_read)].as_slice(),
+                TypeRef.pure_core(TermId.ty_error_row),
+            )
+            .unwrap();
+    let n_branch =
+        nb
+            .packet_expr(
+                RawOp.if_op,
+                .expr(n_cond),
+                [luna_body_ir.BodyOperand.expr(n_empty), .expr(n_single)].as_slice(),
+                TypeRef.pure_core(TermId.ty_error_row),
+            )
+            .unwrap();
+    std.panic.assert(fc.ref.decls.set_body(nom_decl, nb.finish(n_branch).unwrap()));
+
+    let nom_recipe =
+        pool
+            .intern(
+                RawTermTag.comptime_call,
+                0u32,
+                [
+                    nom_decl.raw_u32(),
+                    TermId.ty_error_row.raw_u32(),
+                    0u32,
+                    2u32,
+                    hole.raw_u32(),
+                    err_ty.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    let nom_deferred =
+        pool
+            .intern(
+                RawTermTag.deferred_error_result,
+                0u32,
+                [nom_recipe.raw_u32(), TermId.ty_void.raw_u32()].as_slice(),
+            );
+    let n_res_def = resolver.resolve(pool, TypeRef.with_env(nom_deferred, def_env)).unwrap();
+    std.panic.assert_eq(n_res_def.ty, TypeRef.pure_core(TermId.ty_void));
+    std.panic.assert(n_res_def.row_emptied and not n_res_def.abort_oom);
+    let n_res_rt = resolver.resolve(pool, TypeRef.with_env(nom_deferred, runtime_env)).unwrap();
+    std.panic.assert(not n_res_rt.row_emptied);
+    std.panic.assert_eq(pool.tag_of(n_res_rt.ty.core), RawTermTag.error_qualified);
+    std.panic.assert_eq(pool.extra_word(n_res_rt.ty.core, 2usize), err_ty.raw_u32());
 }
 
 ^attrs.compilation.inline_always
@@ -605,9 +1647,6 @@ impl:rows Lower {
                 ty = normalize_associated_type<fc>(world, ty, 0usize)!;
             }
         }
-        if self.allocation.* is policy? do {
-            return policy.resolve(pool, ty);
-        }
-        Resolved { ty: ty }
+        DeferredRowResolver { fc: self.fc.*, allocation: self.allocation.* }.resolve(pool, ty)
     }
 }

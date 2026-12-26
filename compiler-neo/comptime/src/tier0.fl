@@ -78,9 +78,12 @@ fn run(
     comptime_host_observe,
     comptime_side_effect,
 ] !ComptimeErr ComptimeVal where A :- Allocator, quote a: lift *A {
-    -- Open inline loops carry a checked element scope, not executable
-    -- bytecode. The host re-elaborates with the concrete type arguments.
-    return error ComptimeErr.UnsupportedOp while expression.is_none() and body.flags.*.has_inline_control;
+    -- Open inline loops carry a checked element scope. Executable open
+    -- comptime tuple-iteration loops run directly; other inline controls
+    -- require the host to re-elaborate with concrete type arguments.
+    return error ComptimeErr.UnsupportedOp while expression.is_none()
+        and body.flags.*.has_inline_control
+        and not control.supports_inline_control(body);
 
     let root? = (if expression.is_some() { expression } else { body.root.* }) else {
         return error ComptimeErr.InvalidBody;
@@ -380,7 +383,8 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             or 32u8
             or 34u8..=37u8
             or 89u8
-            or 90u8 => self.control_op(i, projection.inputs, projection.other)#!,
+            or 90u8
+            or 166u8 => self.control_op(i, projection.inputs, projection.other)#!,
             _ => self.operands(i, projection.inputs, projection.other)#!,
         }
         self.depth.* -= 1u32;

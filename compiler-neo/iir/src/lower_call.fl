@@ -788,6 +788,8 @@ impl:calls Lower {
 
                         return self.emit(f, RawIirOp.block, p.ref);
                     }
+                }
+                if f.abort_oom or f.row_emptied {
                     return source while conversion != 1u8
                         and f.ty == ty
                         and f.env == self.out.*.env_of(source).unwrap();
@@ -802,13 +804,12 @@ impl:calls Lower {
             .propagate(source) => {
                 let value = self.visit(source)!;
                 if
-                    self.allocation.*.is_some()
-                        and self.out.*.ty_of(value) == f.ty
+                    self.out.*.ty_of(value) == f.ty
                         and self.out.*.env_of(value) == f.env
                 {
                     let original = self.body.*.ty_of(source).ok_or(IirVerifyErr.MalformedTypeRef)!;
                     let resolved = self.resolve_type(original)!;
-                    return value while resolved.abort_oom;
+                    return value while resolved.abort_oom or resolved.row_emptied;
                 }
 
                 self.error_edges(f, p.ref, source)!;
@@ -824,7 +825,8 @@ impl:calls Lower {
                 if self.fc.*.pool.tag_of(actual.term()) != .error_qualified {
                     let original = self.body.*.ty_of(value).ok_or(IirVerifyErr.MalformedTypeRef)!;
                     let checked = self.resolve_type(original)!;
-                    return error IirVerifyErr.ErrorEffectAbiMismatch while not checked.abort_oom
+                    return error IirVerifyErr.ErrorEffectAbiMismatch while not (checked.abort_oom
+                        or checked.row_emptied)
                         or actual != f.ty
                         or self.out.*.env_of(input) != f.env;
                     return input;

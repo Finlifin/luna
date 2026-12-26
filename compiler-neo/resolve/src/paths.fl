@@ -4,44 +4,78 @@
     root. Dependency paths, unlike entry paths, can name sibling packages.
 -}
 use manifest.ManifestErr;
-use std.ffi.{CStr, c, with_cstr}
 use std.path.{Path, PathBuf, join_paths}
 use std.prelude.*;
 
--- POSIX realpath never retains path. A supplied raw C destination is
--- external storage. With a null destination the caller owns a fresh buffer.
-^attrs.abi(.c)
-unsafe fn realpath(path: *u8, out: ?c.Ptr<u8>) -> &out'reach ?c.Ptr<u8>
-where outcomes read(path) and write(.external) and system();
-
-^attrs.abi(.c)
-unsafe fn free(buf: c.Ptr<u8>);
-
-struct CanonicalPath {
-    data: c.Ptr<u8>,
+fn build_canonical(parts: Slice<String>) -> String {
+    if parts.is_empty() {
+        return String.from_str("/");
+    }
+    var out = String.new();
+    for i in 0usize..parts.len() {
+        out.push_str("/");
+        out.push_str(parts[i].as_str());
+    }
+    out
 }
 
-impl Drop for CanonicalPath {
-    fn drop(*self) {
-        -- POSIX realpath(path, NULL) transfers one malloc allocation.
-        unsafe { free(self.data.*) }
+fn push_segments_rev(pending: *Vec<String>, raw: str) {
+    var segs = Vec<String>.new();
+    for part in raw.split("/") {
+        continue while part.is_empty() or part == ".";
+        segs.push(String.from_str(part));
+    }
+    while segs.pop() is seg? do {
+        pending.push(seg);
     }
 }
 
 fn canonical(path: str) -> !ManifestErr String {
-    -- The callback's NUL-terminated input stays live until realpath returns.
-    let ptr = with_cstr(path, |p| unsafe { realpath(p, null) })! {
-        _ => return error ManifestErr.InvalidPathEscape,
-    }
-    let data? = ptr else { return error ManifestErr.IoFailed; }
-    let owned = CanonicalPath { data: data }
+    return error ManifestErr.InvalidPathEscape while path.contains("\0");
+    return error ManifestErr.IoFailed while path.is_empty();
 
-    -- realpath succeeded and the owner is alive until after the UTF-8 copy.
-    let cstr = unsafe { CStr.from_ptr(owned.data.as_flurry_ptr()) }
-    let text = cstr.to_str()! {
-        _ => return error ManifestErr.InvalidPathEscape,
+    var resolved = Vec<String>.new();
+    var pending = Vec<String>.new();
+    if Path.new(path).is_absolute() {
+        push_segments_rev(pending.ref, path);
+    } else {
+        let cwd = std.env.current_dir()! {
+            _ => return error ManifestErr.IoFailed,
+        }
+        push_segments_rev(pending.ref, path);
+        push_segments_rev(pending.ref, cwd.as_str());
     }
-    String.from_str(text)
+
+    var symlinks: usize = 0usize;
+    while pending.pop() is part? do {
+        if part.as_str() == ".." {
+            let _ = resolved.pop();
+            continue;
+        }
+        resolved.push(part);
+        let current = build_canonical(resolved.as_slice());
+        let meta = std.fs.symlink_metadata(current.as_str())! {
+            _ => return error ManifestErr.IoFailed,
+        }
+        if meta.is_symlink() {
+            symlinks += 1usize;
+            return error ManifestErr.InvalidPathEscape while symlinks > 40usize;
+            let target = std.fs.read_link(current.as_str())! {
+                _ => return error ManifestErr.IoFailed,
+            }
+            let _ = resolved.pop();
+            if Path.new(target.as_str()).is_absolute() {
+                resolved.clear();
+            }
+            push_segments_rev(pending.ref, target.as_str());
+        }
+    }
+
+    let final_path = build_canonical(resolved.as_slice());
+    let _ = std.fs.symlink_metadata(final_path.as_str())! {
+        _ => return error ManifestErr.IoFailed,
+    }
+    final_path
 }
 
 fn parent(path: str) -> &path str {

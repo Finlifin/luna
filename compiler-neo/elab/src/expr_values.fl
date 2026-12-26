@@ -457,10 +457,11 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 err => return error err,
             }
 
-            -- Allow an immediate dereference (`p.field.*` / `p.field.* = v`)
-            -- to form a transient unaligned field address; reject escaping
-            -- packed-field pointers (`let q = p.field;`).
-            return error self.packed_address() while self.packed_field(object) and not allow_packed;
+            -- Bit-packed fields are never byte-addressable, even for transient
+            -- `p.field.*`; byte-packed fields allow immediate deref (`p.field.*`
+            -- / `p.field.* = v`) via `allow_packed` while rejecting escaping pointers.
+            return error self.packed_address() while self.packed_bit_field(object)
+                or (self.packed_field(object) and not allow_packed);
             let op = if field.decl.is_some() { RawOp.ptr_field } else { RawOp.ptr_anon_field }
             return self.emit(n, op, pack2(base.raw_u32(), field.index.as(u32)), self.pointer_to(field.t));
         }
@@ -514,6 +515,40 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         keys
     }
 
+    -- When a call expression `Enum.name(...)` cannot match `Enum`'s variant
+    -- constructor shape (for example a unit variant like `CursorPhase.fields`
+    -- called with `(.include_private = true)`, or a tuple variant called with
+    -- named arguments or mismatched arity) AND `Type` defines an inherent
+    -- method `name`, fall through to `plain_call` so `Type.name(Enum, ...)`
+    -- resolves cleanly instead of being hijacked by the variant.
+    fn prefers_type_method(
+        *self,
+        n: HirNode,
+        t: TypeRef,
+        name: SymId,
+        target: ?HirNodeId,
+    ) -> !ElabErr bool {
+        return false while self.inherent_member(ty(TermId.ty_type), name, false)!.is_none();
+        let receiver = self.value_operand(t).ok_or(ElabErr.InvalidType)!;
+        let (_, _, entry, _) = self.variant(receiver, name, .target = target)! {
+            _ => return false,
+        }
+        let count = entry.children.len();
+        return true while count == 0usize or n.children.len_usize() != count + 1usize;
+        for i in 0usize..count {
+            let arg = self.node(self.child(n, i + 1usize)!);
+            if entry.named {
+                let arg_name? = arg.name else { return true; }
+                let _ = self.payload_index(entry.ref, arg_name)! {
+                    _ => return true,
+                }
+            } else if arg.element matches .clause(.named_argument) {
+                return true;
+            }
+        }
+        false
+    }
+
     -- A qualified enum constructor and an associated function share
     -- projection syntax. Ask the nominal declaration for a variant
     -- before applying ordinary method lookup. A local shadows a type.
@@ -521,6 +556,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let head = self.child(n, 0usize)!;
         return null while self.kind(head) != .projection;
         if self.qualified_enum_constructor(head, want, .unit = false)! is (enum_ty, leaf, target)? do {
+            return null while self.prefers_type_method(n, enum_ty, leaf, target)!;
             return self.constructor(n, enum_ty, leaf, n, .target = target)!;
         }
         let member = self.node(head);
@@ -584,6 +620,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .InvalidPattern => return null,
             other => return error other,
         }
+        return null while self.prefers_type_method(n, t, name, null)!;
         self.constructor(n, t, name, n)!
     }
 

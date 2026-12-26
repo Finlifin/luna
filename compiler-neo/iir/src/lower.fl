@@ -33,6 +33,7 @@ struct Frame {
     env: RuntimeEnvId,
     elided: bool,
     abort_oom: bool,
+    row_emptied: bool,
 }
 
 derive Clone, Copy for Frame;
@@ -249,6 +250,7 @@ impl Lower {
         let frame = Frame {
             source: id,
             abort_oom: ready.abort_oom,
+            row_emptied: ready.row_emptied,
             span: body.spans_slice()[id.index()].*,
             ty: TypeId.from_term(self.fc.*.pool, t.core).ok_or(IirVerifyErr.MalformedTypeRef)!,
             env: t.env,

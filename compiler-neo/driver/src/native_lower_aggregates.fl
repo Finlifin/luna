@@ -763,6 +763,186 @@ impl:aggregates FlowLowerer {
         tag_v
     }
 
+    fn dst_unit_info(*self, repr: EnumRepr) -> !DriverErr Tuple<u32, i32, TypeId> {
+        let pool = self.fc.*.pool;
+        let base = repr.base;
+        let bits = if base == TermId.ty_usize {
+            64u32
+        } else if pool.tag_of(base) == RawTermTag.primitive_bitvec {
+            pool.data_of(base)
+        } else if pool.integer_shape(base) is shape? do {
+            shape.width.as(u32)
+        } else {
+            return error DriverErr.CompilationFailed;
+        }
+        bits match {
+            8u32 => (8u32, 1i32, self.ty_u8.*),
+            16u32 => (16u32, 2i32, TypeId.from_term(pool, TermId.ty_u16).unwrap_or(self.ty_u32.*)),
+            32u32 => (32u32, 4i32, self.ty_u32.*),
+            64u32 => (64u32, 8i32, self.ty_u64.*),
+            _ => error DriverErr.CompilationFailed,
+        }
+    }
+
+    fn emit_dst_leaf_matches(
+        *self,
+        rid: FlowRegionId,
+        ptr: FlowValId,
+        leaf: BitEncoding,
+        unit_bits: u32,
+        unit_bytes: i32,
+        unit_ty: TypeId,
+        unit_idx: u32,
+        total_units: u32,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> !DriverErr FlowValId {
+        let shift = leaf.var_width - (unit_idx + 1u32) * unit_bits;
+        let unit_mask = if unit_bits >= 64u32 { u64.MAX } else { 1u64.wrapping_shl(unit_bits) - 1u64 }
+        let mask_u = builtin.math.bit_and(leaf.mask.wrapping_shr(shift)'bitvec[0..64].as(u64), unit_mask);
+        let val_u = builtin.math.bit_and(leaf.value.wrapping_shr(shift)'bitvec[0..64].as(u64), unit_mask);
+        if mask_u == 0u64 {
+            return self.emit_const_int(rid, self.ty_bool.*, 1u64, span) while unit_idx + 1u32 >= total_units;
+            return self
+                .emit_dst_leaf_matches(
+                    rid,
+                    ptr,
+                    leaf,
+                    unit_bits,
+                    unit_bytes,
+                    unit_ty,
+                    unit_idx + 1u32,
+                    total_units,
+                    span,
+                    origin,
+                );
+        }
+        let raw_u =
+            self.emit_mem_load(rid, ptr, unit_idx.as(i32) * unit_bytes, unit_ty, false, span, origin);
+        let m_v = self.emit_const_int(rid, self.ty_u64.*, mask_u, span);
+        let masked =
+            self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_u64.*, raw_u, m_v, span, origin);
+        let v_v = self.emit_const_int(rid, self.ty_u64.*, val_u, span);
+        let ok = self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, masked, v_v, span, origin);
+        return ok while unit_idx + 1u32 >= total_units;
+        let yes_rid = self.alloc_child_region(rid, .gamma);
+        let no_rid = self.alloc_child_region(rid, .gamma);
+        let next_ok =
+            self
+                .emit_dst_leaf_matches(
+                    yes_rid,
+                    ptr,
+                    leaf,
+                    unit_bits,
+                    unit_bytes,
+                    unit_ty,
+                    unit_idx + 1u32,
+                    total_units,
+                    span,
+                    origin,
+                )!;
+        let yres = [next_ok];
+        self.set_region_results(yes_rid, yres.as_slice())!;
+        let f_v = self.emit_const_int(no_rid, self.ty_bool.*, 0u64, span);
+        let nres = [f_v];
+        self.set_region_results(no_rid, nres.as_slice())!;
+        let gnid =
+            self
+                .emit_gamma_branch(
+                    rid,
+                    ok,
+                    yes_rid,
+                    no_rid,
+                    false,
+                    span,
+                    origin,
+                    .result_ty = self.ty_bool.*,
+                )!;
+        FlowValId.out_at(gnid.raw_u32()).unwrap()
+    }
+
+    fn emit_dst_tag_chain(
+        *self,
+        rid: FlowRegionId,
+        ptr: FlowValId,
+        repr: EnumRepr,
+        unit_bits: u32,
+        unit_bytes: i32,
+        unit_ty: TypeId,
+        idx: usize,
+        count: usize,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> !DriverErr FlowValId {
+        return self.emit_const_int(rid, self.ty_u32.*, u32.MAX.as(u64), span) while idx >= count;
+        let leaf = repr.leaf(self.fc.*.pool, idx).ok_or(DriverErr.CompilationFailed)!;
+        return error DriverErr.CompilationFailed while leaf.var_width == 0u32
+            or leaf.var_width > 64u32
+            or leaf.var_width % unit_bits != 0u32;
+        let total_units = leaf.var_width / unit_bits;
+        let matched =
+            self
+                .emit_dst_leaf_matches(
+                    rid,
+                    ptr,
+                    leaf,
+                    unit_bits,
+                    unit_bytes,
+                    unit_ty,
+                    0u32,
+                    total_units,
+                    span,
+                    origin,
+                )!;
+        let yes_rid = self.alloc_child_region(rid, .gamma);
+        let no_rid = self.alloc_child_region(rid, .gamma);
+        let idx_v = self.emit_const_int(yes_rid, self.ty_u32.*, idx.as(u64), span);
+        let yres = [idx_v];
+        self.set_region_results(yes_rid, yres.as_slice())!;
+        let rest_v =
+            self
+                .emit_dst_tag_chain(
+                    no_rid,
+                    ptr,
+                    repr,
+                    unit_bits,
+                    unit_bytes,
+                    unit_ty,
+                    idx + 1usize,
+                    count,
+                    span,
+                    origin,
+                )!;
+        let nres = [rest_v];
+        self.set_region_results(no_rid, nres.as_slice())!;
+        let gnid =
+            self
+                .emit_gamma_branch(
+                    rid,
+                    matched,
+                    yes_rid,
+                    no_rid,
+                    false,
+                    span,
+                    origin,
+                    .result_ty = self.ty_u32.*,
+                )!;
+        FlowValId.out_at(gnid.raw_u32()).unwrap()
+    }
+
+    fn emit_dst_encoded_tag(
+        *self,
+        rid: FlowRegionId,
+        ptr: FlowValId,
+        repr: EnumRepr,
+        count: usize,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> !DriverErr FlowValId {
+        let (unit_bits, unit_bytes, unit_ty) = self.dst_unit_info(repr)!;
+        self.emit_dst_tag_chain(rid, ptr, repr, unit_bits, unit_bytes, unit_ty, 0usize, count, span, origin)
+    }
+
     fn emit_variant_payload(
         *self,
         rid: FlowRegionId,
@@ -774,16 +954,86 @@ impl:aggregates FlowLowerer {
         origin: ?IirInstId,
     ) -> !DriverErr FlowValId {
         let pool = self.fc.*.pool;
-        let decl = nominal_decl_for_term(self.fc.*, self.info.*, owner).ok_or(DriverErr.CompilationFailed)!;
+        let is_ptr = pool.tag_of(owner) == RawTermTag.pointer;
+        let enum_term = if is_ptr {
+            TermId.from_raw(pool.data_of(owner)).ok_or(DriverErr.CompilationFailed)!
+        } else {
+            owner
+        }
+        let decl =
+            nominal_decl_for_term(self.fc.*, self.info.*, enum_term).ok_or(DriverErr.CompilationFailed)!;
         let repr? = decl.encoding else {
-            let pay_off = layout_type_align_bytes(self.layouts.*, owner).as(i32);
-            return self.emit_extract_value(rid, input, owner, pay_off, member, span, origin);
+            let pay_off = layout_type_align_bytes(self.layouts.*, enum_term).as(i32);
+            if is_ptr {
+                let m_sz = flow_value_size_bytes(pool, self.layouts.*, member);
+                if m_sz > 8u32 {
+                    let off_v = self.emit_const_int(rid, self.ty_u64.*, pay_off.as(u64), span);
+                    return self
+                        .emit_int_binop(rid, .int_add, .wrapping, self.ty_u64.*, input, off_v, span, origin);
+                }
+                let m_ty = TypeId.from_term(pool, member).unwrap_or(self.ty_u64.*);
+                return self.emit_mem_load(rid, input, pay_off, m_ty, false, span, origin);
+            }
+            return self.emit_extract_value(rid, input, enum_term, pay_off, member, span, origin);
         }
         let leaf = repr.leaf(pool, tag.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+        var bits_val = input;
+        var bits_owner = enum_term;
+        if is_ptr {
+            if repr.is_dst(pool) {
+                let (unit_bits, unit_bytes, unit_ty) = self.dst_unit_info(repr)!;
+                return error DriverErr.CompilationFailed while leaf.var_width == 0u32
+                    or leaf.var_width > 64u32
+                    or leaf.var_width % unit_bits != 0u32;
+                let total_units = leaf.var_width / unit_bits;
+                var acc = self.emit_mem_load(rid, input, 0i32, unit_ty, false, span, origin);
+                for u in 1u32..total_units {
+                    let sh = self.emit_const_int(rid, self.ty_u64.*, unit_bits.as(u64), span);
+                    let shifted =
+                        self
+                            .emit_int_binop(
+                                rid,
+                                FlowIntBinOp.bit_shl,
+                                .wrapping,
+                                self.ty_u64.*,
+                                acc,
+                                sh,
+                                span,
+                                origin,
+                            );
+                    let next_u =
+                        self.emit_mem_load(rid, input, u.as(i32) * unit_bytes, unit_ty, false, span, origin);
+                    acc =
+                        self
+                            .emit_int_binop(
+                                rid,
+                                FlowIntBinOp.bit_or,
+                                .wrapping,
+                                self.ty_u64.*,
+                                shifted,
+                                next_u,
+                                span,
+                                origin,
+                            );
+                }
+                bits_val = acc;
+                bits_owner = TermId.ty_u64;
+            } else {
+                let bits_ty = when {
+                    repr.width <= 8u32 => self.ty_u8.*,
+                    repr.width <= 16u32 => TypeId.from_term(pool, TermId.ty_u16).unwrap_or(self.ty_u32.*),
+                    repr.width <= 32u32 => self.ty_u32.*,
+                    else => self.ty_u64.*,
+                }
+                bits_val = self.emit_mem_load(rid, input, 0i32, bits_ty, false, span, origin);
+                bits_owner = bits_ty.term();
+            }
+        }
         let is_rec = pool.tag_of(member) == RawTermTag.record;
         if leaf.is_range or (leaf.captures == 0u128 and member != TermId.ty_unit) {
             let member_ty = TypeId.from_term(pool, member).unwrap_or(self.ty_u64.*);
-            let raw = self.emit_mask_bits(rid, input, repr.width, member_ty, span, origin);
+            let width = if leaf.var_width > 0u32 { leaf.var_width } else { repr.width }
+            let raw = self.emit_mask_bits(rid, bits_val, width, member_ty, span, origin);
             return raw;
         }
         var remaining = CaptureFields.new(repr, leaf);
@@ -792,7 +1042,7 @@ impl:aggregates FlowLowerer {
             let offset = remaining.ref.consume(w).ok_or(DriverErr.CompilationFailed)!;
             return error DriverErr.CompilationFailed while not remaining.empty();
             let member_ty = TypeId.from_term(pool, member).unwrap_or(self.ty_u64.*);
-            return self.emit_extract_bits(rid, input, owner, offset, w, member_ty, span, origin);
+            return self.emit_extract_bits(rid, bits_val, bits_owner, offset, w, member_ty, span, origin);
         }
         let m_layout = self.layouts.*.layout_of(member)! {
             _ => return error DriverErr.CompilationFailed,
@@ -805,7 +1055,7 @@ impl:aggregates FlowLowerer {
             let w = bitvec_width_of_term(pool, child).ok_or(DriverErr.CompilationFailed)!;
             let offset = remaining.ref.consume(w).ok_or(DriverErr.CompilationFailed)!;
             let child_ty = TypeId.from_term(pool, child).unwrap_or(self.ty_u64.*);
-            fvals.push(self.emit_extract_bits(rid, input, owner, offset, w, child_ty, span, origin));
+            fvals.push(self.emit_extract_bits(rid, bits_val, bits_owner, offset, w, child_ty, span, origin));
             ftys.push(child_ty);
         }
         return error DriverErr.CompilationFailed while not remaining.empty();
@@ -985,6 +1235,17 @@ impl:aggregates FlowLowerer {
             if nominal_decl_for_term(self.fc.*, self.info.*, pointee) is decl? do {
                 if decl.kind == .enumeration and decl.fields.len() > 0u32 {
                     if decl.encoding is repr? do {
+                        if repr.is_dst(pool) {
+                            return self
+                                .emit_dst_encoded_tag(
+                                    rid,
+                                    input,
+                                    repr,
+                                    decl.fields.len().as(usize),
+                                    span,
+                                    origin,
+                                );
+                        }
                         let bits_ty = when {
                             repr.width <= 8u32 => self.ty_u8.*,
                             repr.width
@@ -2340,7 +2601,7 @@ impl:aggregates FlowLowerer {
         rhs: FlowValId,
         source: TermId,
         span: ItemRelSpan,
-        inst: IirInstId,
+        inst: ?IirInstId,
     ) -> !DriverErr void {
         return while width == 0u32;
         let size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, storage);
@@ -2377,7 +2638,7 @@ impl:aggregates FlowLowerer {
         fields: Slice<FlowValId>,
         types: Slice<TypeId>,
         span: ItemRelSpan,
-        inst: IirInstId,
+        inst: ?IirInstId,
     ) -> !DriverErr FlowValId {
         let size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term());
         return self.emit_const_unit(rid, span) while size == 0u32;

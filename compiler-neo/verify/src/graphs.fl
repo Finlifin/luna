@@ -51,6 +51,37 @@ fn struct_fields_return_allowed(
         let root_place = Place { root: p.root, ordinal: p.ordinal }
         lookup = if p.depth == 1u32 { root_place } else { p.tail(p.depth - 1u32, root_place, id)! }
     }
+    -- When a function returns a non-pointer value (e.g. derived `Clone.clone`
+    -- for a generic struct carrying view fields via `FieldOf.ptr`), a bare
+    -- pointer parameter root `*S` is covered if every view-carrying field of
+    -- `p.*` is covered by the declared return obligations. Pointer returns
+    -- (`*T` / `?*T`) never enter this fallback so returning `&self` itself is
+    -- still rejected.
+    if p.depth == 0u32 and (p.root matches .param or .env_param) {
+        if alias_domain.place_root_type_ref(ir, p) is param_ty? do {
+            let pcore = alias_domain.peel_type(unit.pool, param_ty.core);
+            if unit.pool.tag_of(pcore) == luna_pool.RawTermTag.pointer {
+                if ir.root.* is root_expr? do {
+                    if ir.ty_of(root_expr) is ret_ty? do {
+                        let rcore = alias_domain.peel_type(unit.pool, ret_ty.core, .unwrap_optional = true);
+                        if unit.pool.tag_of(rcore) != luna_pool.RawTermTag.pointer {
+                            if p.pointee(id) is deref! do {
+                                return true while (struct_fields_return_allowed(
+                                    obs,
+                                    explicit_return,
+                                    deref,
+                                    id,
+                                    fc,
+                                    body,
+                                    .depth = depth + 1u32,
+                                )!);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     return false while not alias_domain.resolve_place_storage(unit, ir, lookup, st.ref);
     let .direct_slot { ty, owner_ty: _ } = st.region else { return false; }
     let pool = unit.pool;
@@ -465,6 +496,9 @@ impl ResourceGraph {
                         if p.pointee(id) is deref! do {
                             let deref_fact = Fact { action: .returned, place: deref }
                             permitted = deref_fact.permits(self.obligations.as_slice());
+                            if not permitted {
+                                permitted = self.permits_struct_fields_return(deref, id, fc, body)!;
+                            }
                         }
                     }
                 }
@@ -474,6 +508,37 @@ impl ResourceGraph {
             }
             if not permitted {
                 permitted = self.permits_struct_fields_return(p, id, fc, body)!;
+            }
+            if not permitted and self.requirement.*.is_some() and p.root == .param {
+                var has_declared_return = false;
+                for i in 0usize..self.obligations.len() {
+                    if self.obligations.get(i).unwrap().action == .returned {
+                        has_declared_return = true;
+                        break;
+                    }
+                }
+                if not has_declared_return {
+                    if fc is unit? do {
+                        if self.default_signature.* is fn_sig? do {
+                            if unit.pool.tag_of(fn_sig) == luna_pool.RawTermTag.function {
+                                if signatures.term(unit.pool, fn_sig, 0usize) is ret_ty! do {
+                                    let rcore = alias_domain
+                                        .peel_type(unit.pool, ret_ty, .unwrap_optional = true);
+                                    if unit.pool.tag_of(rcore) != luna_pool.RawTermTag.pointer {
+                                        if element_origins.transport(unit, ret_ty, fn_sig) is roots! do {
+                                            for i in 0usize..roots.len() {
+                                                let r = roots.get(i).unwrap();
+                                                if r.root == .param and r.ordinal == p.ordinal {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if not permitted {
                 return error VerifyErr.UndeclaredReachability(issue) while not self.collect_returns.*;

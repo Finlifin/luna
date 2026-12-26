@@ -228,12 +228,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
         let method = lower.lower(self.body.*, child)!;
         record.kind match {
             .frozen_impl(_) or .mounted_named_impl(_) or .local_impl(_) => {
-                let body = self.body.*;
-                let view = luna_body_ir.BodyExprView<.A = A, .allocator = a, .body = body> { id: child }
-                var method_args = luna_base.ExtraSlice.EMPTY;
-                if view is .call(.method { method_arguments: ma?, ... }) do {
-                    method_args = ma;
-                }
+                let method_args = method.method_arguments;
                 if record.impl_subst.is_empty() and method_args.is_empty() {
                     i.x = method.instruction.x;
                 } else {
@@ -287,11 +282,7 @@ impl:operands Walk<A, a> where A :- Allocator, quote a: lift *A {
                 return error ComptimeErr.InvalidBody while child.raw_u32() >= inst.dst
                     or method.instruction.y != record.trait_decl.raw_u32()
                     or method.other != record.subject.core.raw_u32();
-                let body = self.body.*;
-                let view = luna_body_ir.BodyExprView<.A = A, .allocator = a, .body = body> { id: child }
-                if view is .call(.method { method_arguments: ma?, ... }) do {
-                    return error ComptimeErr.UnsupportedOp while not ma.is_empty();
-                }
+                return error ComptimeErr.UnsupportedOp while not method.method_arguments.is_empty();
 
                 -- A generic comptime caller assumption resolves its concrete
                 -- trait method against the active VM instance at call time.

@@ -23,6 +23,7 @@ struct Signature {
     transports_elements: bool = false,
     views: Vec<TermId> = Vec<TermId>.new(),
     returns: Vec<Place>,
+    specialized_views: Vec<Tuple<Place, Place>> = Vec<Tuple<Place, Place>>.new(),
     missing: Vec<Place> = Vec<Place>.new(),
 }
 
@@ -386,6 +387,38 @@ fn direct_projection(bound: Place, actual: Place) -> !VerifyErr bool {
 
 impl Signature {
     fn empty() -> Self = Self { returns: Vec<Place>.new() }
+
+    fn record_specialized_view(*self, original: Place, expanded: Place) {
+        for i in 0usize..self.specialized_views.len() {
+            let (orig, exp) = self.specialized_views.get(i).unwrap();
+            return while orig == original and exp == expanded;
+        }
+        self.specialized_views.push((original, expanded));
+    }
+
+    fn apply_specialized_views(*self, source: *Signature) {
+        return while source.specialized_views.is_empty();
+        var idx = 0usize;
+        while idx < self.returns.len() and idx < 256usize {
+            let base = self.returns.get(idx).unwrap();
+            idx += 1usize;
+            continue while base.projection.is_none();
+            for i in 0usize..source.specialized_views.len() {
+                let (orig, expanded) = source.specialized_views.get(i).unwrap();
+                continue while orig != base;
+                var dup = false;
+                for m in 0usize..self.returns.len() {
+                    if self.returns.get(m).unwrap() == expanded {
+                        dup = true;
+                        break;
+                    }
+                }
+                if not dup {
+                    self.returns.push(expanded);
+                }
+            }
+        }
+    }
 
     -- An implementation can narrow its result dependencies. Only a
     -- syntactically absent qualifier inherits the requirement. A spec
@@ -1033,4 +1066,199 @@ fn closure_origins(fc: *Fcu, result: TermId, callable: TermId) -> !VerifyErr Vec
         }
     }
     origins
+}
+
+-- Unwrap one pointer layer from a type while preserving its runtime
+-- environment (for specialized trait-view resolution on receivers such as
+-- `*String<.A = A, .allocator = a>` or `**P`).
+fn pointer_subject_ref(fc: *Fcu, ty: luna_pool.TypeRef) -> ?luna_pool.TypeRef {
+    let carrier = memory_flow.argument_carrier(fc.pool, ty.core)! {
+        _ => return null,
+    }
+    return null while fc.pool.tag_of(carrier) != RawTermTag.pointer;
+    let inner = TermId.from_raw(fc.pool.data_of(carrier))?;
+    fc
+        .pool
+        .try_instantiate(luna_pool.TypeRef.with_env(inner, ty.env), Slice<luna_pool.TypeRef>.empty())
+        .unwrap()
+}
+
+fn project_field_ref(fc: *Fcu, owner: luna_pool.TypeRef, index: u32) -> ?luna_pool.TypeRef {
+    let carrier = memory_flow.argument_carrier(fc.pool, owner.core)! {
+        _ => return null,
+    }
+    let cur =
+        fc
+            .pool
+            .try_instantiate(luna_pool.TypeRef.with_env(carrier, owner.env), Slice<luna_pool.TypeRef>.empty())
+            .unwrap();
+    if fc.pool.tag_of(cur.core) == RawTermTag.record {
+        return null while index >= fc.pool.extra_word(cur.core, 0usize)?;
+        let child = TermId.from_raw(fc.pool.extra_word(cur.core, 2usize + index.as(usize) * 2usize)?)?;
+        return fc
+            .pool
+            .try_instantiate(luna_pool.TypeRef.with_env(child, cur.env), Slice<luna_pool.TypeRef>.empty())
+            .unwrap();
+    }
+    let fields = luna_resolution.resource_fields(fc, cur, .all_layouts = true)! {
+        _ => return null,
+    }
+    fields.get(index.as(usize))
+}
+
+-- Follow a `Place`'s dereference and field-projection steps from a formal
+-- parameter's concrete type to obtain the receiver type passed to a trait
+-- spec view (e.g. `self.*` on `self: **P` yields `*P`).
+fn project_place_type(fc: *Fcu, base_ty: luna_pool.TypeRef, place: Place) -> ?luna_pool.TypeRef {
+    var cur = base_ty;
+    var offset = place.depth;
+    while offset > 0u32 {
+        offset -= 1u32;
+        if builtin.math.bit_and(place.indirect.wrapping_shr(offset), 1u32) != 0u32 {
+            cur = pointer_subject_ref(fc, cur)?;
+        } else {
+            cur = project_field_ref(fc, cur, place.field_from_end(offset))?;
+        }
+    }
+    cur
+}
+
+-- True iff all type-level constructors inside `ty` are closed (no open
+-- type binders, rigid type parameters, unevaluated type calls, or
+-- non-runtime holes). Runtime quote holes with valid atoms in `ty.env`
+-- are permitted so trait-impl selection can match runtime-dependent types
+-- such as `String<.A = CustomAlloc, .allocator = a>` while still verifying
+-- any `requires` predicates on the selected impl.
+fn types_closed_for_view(pool: *SemanticPool, ty: luna_pool.TypeRef) -> bool {
+    var stack = Vec<Tuple<TermId, u32>>.new();
+    var seen = Vec<u64>.new();
+    stack.push((ty.core, 0u32));
+    while stack.pop() is frame? do {
+        let (id, frames) = frame;
+        let key = (frames'bitvec ++ id.raw_u32()'bitvec).as(u64);
+        continue while seen.as_slice().contains(key.ref);
+        return false while seen.len() >= 4096usize;
+        seen.push(key);
+        return false while not pool.contains(id);
+        let tag = pool.tag_of(id);
+        if tag matches .bound or .bound_large {
+            let (level, _, _) = pool.bound_parts(id);
+            return false while level >= frames;
+            continue;
+        }
+        if tag == RawTermTag.hole {
+            let data = pool.data_of(id);
+            return false while data / 65_536u32 != 2u32;
+            let slot = data'bitvec[0..16].as(usize);
+            return false while pool.env_atom(ty.env, slot).is_none();
+            continue;
+        }
+        return false while tag
+            matches .rigid_type
+                or .rigid_value
+                or .comptime_call
+                or .associated_type
+                or .associated_value
+                or .associated_type_call;
+        if luna_pool.data_is_term(tag) {
+            let child? = TermId.from_raw(pool.data_of(id)) else { return false; }
+            stack.push((child, frames));
+        }
+        let inner = frames + (tag == RawTermTag.function).select(1u32, 0u32);
+        for i in 0usize..pool.extra_slice(id).len_usize() {
+            continue while not pool.extra_is_term(id, i);
+            let raw? = pool.extra_word(id, i) else { return false; }
+            let child? = TermId.from_raw(raw) else { return false; }
+            stack.push((child, inner));
+        }
+    }
+    true
+}
+
+test project_place_type_follows_derefs_and_fields_preserving_env {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let ptr_str = pool.alloc_term(RawTermTag.pointer, TermId.ty_str.raw_u32());
+    let ptr_ptr_str = pool.alloc_term(RawTermTag.pointer, ptr_str.raw_u32());
+
+    let self_place = Place { root: .param, ordinal: 0u32 }
+    let self_deref = self_place.pointee(site).unwrap();
+    let projected =
+        project_place_type(fc.ref, luna_pool.TypeRef.pure_core(ptr_ptr_str), self_deref).unwrap();
+    std.panic.assert_eq(projected, luna_pool.TypeRef.pure_core(ptr_str));
+    let subject = pointer_subject_ref(fc.ref, projected).unwrap();
+    std.panic.assert_eq(subject, luna_pool.TypeRef.pure_core(TermId.ty_str));
+    std.panic.assert(types_closed_for_view(pool, subject));
+
+    -- Global singleton carrier folds cleanly into runtime_global with empty env.
+    let container_decl = fc.ref.decls.add();
+    let hole = pool.runtime_hole(0u16);
+    let container = pool.application(RawTermTag.nominal, container_decl, [hole].as_slice());
+    let ptr_c = pool.alloc_term(RawTermTag.pointer, container.raw_u32());
+    let ptr_ptr_c = pool.alloc_term(RawTermTag.pointer, ptr_c.raw_u32());
+    let g_env =
+        pool
+            .intern_env(
+                [luna_pool.RuntimeAtom.global(luna_base.GlobalRuntimeId.new(7u32).unwrap())].as_slice(),
+            );
+    let projected_g =
+        project_place_type(fc.ref, luna_pool.TypeRef.with_env(ptr_ptr_c, g_env), self_deref).unwrap();
+    let subject_g = pointer_subject_ref(fc.ref, projected_g).unwrap();
+    let global_term = pool.alloc_term(RawTermTag.runtime_global, 7u32);
+    let expected_g = pool.application(RawTermTag.nominal, container_decl, [global_term].as_slice());
+    std.panic.assert_eq(subject_g, luna_pool.TypeRef.pure_core(expected_g));
+    std.panic.assert(types_closed_for_view(pool, subject_g));
+
+    -- Non-global runtime carrier preserves its environment through dereference.
+    let r_env =
+        pool
+            .intern_env(
+                [luna_pool.RuntimeAtom { kind: .rigid_param, payload_a: 42u32, payload_b: 0u32 }].as_slice(),
+            );
+    let projected_r =
+        project_place_type(fc.ref, luna_pool.TypeRef.with_env(ptr_ptr_c, r_env), self_deref).unwrap();
+    let subject_r = pointer_subject_ref(fc.ref, projected_r).unwrap();
+    std.panic.assert_eq(subject_r, luna_pool.TypeRef.with_env(container, r_env));
+    std.panic.assert(types_closed_for_view(pool, subject_r));
+
+    -- Open type parameter remains rejected.
+    let open_t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    std.panic.assert(not types_closed_for_view(pool, luna_pool.TypeRef.pure_core(open_t)));
+}
+
+test apply_specialized_views_expands_matching_projections_transitively_without_widening {
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let view_a = DeclId.new(10u32).unwrap();
+    let view_b = DeclId.new(11u32).unwrap();
+    let self_place = Place { root: .param, ordinal: 0u32 }
+    let deref1 = self_place.pointee(site).unwrap();
+    let deref2 = deref1.pointee(site).unwrap();
+    let leaf = deref2.project(0u32, site).unwrap();
+
+    var p1 = deref1;
+    p1.projection = view_a;
+    var p2 = deref2;
+    p2.projection = view_a;
+    var sibling = deref1;
+    sibling.projection = view_b;
+
+    var source = Signature.empty();
+    source.record_specialized_view(p1, p2);
+    source.record_specialized_view(p2, leaf);
+
+    -- Matching projection expands transitively to the concrete leaf without authorizing self.
+    var iface = Signature.empty();
+    iface.returns.push(p1);
+    iface.apply_specialized_views(source.ref);
+    std.panic.assert_eq(iface.returns.len(), 3usize);
+    std.panic.assert_eq(iface.returns.get(1usize).unwrap(), p2);
+    std.panic.assert_eq(iface.returns.get(2usize).unwrap(), leaf);
+
+    -- A different sibling projection on the same path is never expanded.
+    var other = Signature.empty();
+    other.returns.push(sibling);
+    other.apply_specialized_views(source.ref);
+    std.panic.assert_eq(other.returns.len(), 1usize);
+    std.panic.assert_eq(other.returns.get(0usize).unwrap(), sibling);
 }

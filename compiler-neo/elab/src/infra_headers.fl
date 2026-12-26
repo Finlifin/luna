@@ -516,6 +516,7 @@ fn header(
     decl: DeclId,
     failure: *?sigs.TypeFailure,
     calls: *infra_invocations.Invocations,
+    .bad_enum_base: ?*bool = null,
     .local: ?*PoolLocal = null,
 ) -> #ElabEnv !ElabErr TermId {
     let fc = ElabEnv.fcu()#;
@@ -568,6 +569,22 @@ fn header(
             if attrs.discrete and attrs.enum_base != TermId.ty_symbol {
                 var table = discrete.analyze(binder.ref, attrs.enum_base, attrs.enum_width, .is_dst = attrs.enum_dst)!;
                 encoding = table.freeze(fc.pool, attrs.enum_base.unwrap()).ok_or(ElabErr.InvalidType)!;
+            } else if owner.item_tag == .enum_def {
+                if attrs.enum_base is base? do {
+                    if base != TermId.ty_symbol {
+                        var vlist = Vec<HirNodeId>.new();
+                        leaves(input, owner.node, vlist.ref, 0u32)!;
+                        for vi in 0usize..vlist.len() {
+                            let vp = variant_payload(input, vlist.get(vi).unwrap())!;
+                            if not vp.children.is_empty() {
+                                if bad_enum_base is flag? do {
+                                    flag.* = true;
+                                }
+                                return error ElabErr.InvalidDeclaration;
+                            }
+                        }
+                    }
+                }
             }
             let nominal = fields(binder.ref, attrs.layout, encoding)!;
             return error ElabErr.InvalidDeclaration while attrs.intrinsic_enum
@@ -639,7 +656,8 @@ pub fn elaborate_decl_sig(
     var calls = infra_invocations.Invocations.new();
     while true {
         var failure: ?sigs.TypeFailure = null;
-        let result = header(input, decl, failure.ref, calls.ref, .local = pt.pool_local)# {
+        var bad_enum_base = false;
+        let result = header(input, decl, failure.ref, calls.ref, .bad_enum_base = bad_enum_base.ref, .local = pt.pool_local)# {
             ElabEnv.fcu() => fc,
             ElabEnv.pt() => worker,
             ElabEnv.target() => fc.target.*,
@@ -648,6 +666,18 @@ pub fn elaborate_decl_sig(
 
         return result! {
             err => {
+                if bad_enum_base {
+                    let name = fc.strings.get(owner.name).unwrap_or("_");
+                    let msg =
+                        std
+                            .fmt
+                            .format(
+                                "`^attrs.layout.base_type(...)` on enum `{}` is only valid for pattern or discrete-tag enums, not ordinary tagged data-carrying enums",
+                                name,
+                            );
+                    diagnostic(input, owner.node, luna_base.diag_codes.E2105, msg.as_str())#;
+                    return error err;
+                }
                 if err == ElabErr.UnresolvedMandatoryObligation and calls.pending.is_some() {
                     calls.evaluate(pt, input)#! {
                         reason => {

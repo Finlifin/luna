@@ -2059,3 +2059,97 @@ test mounted_upstream_callee_strips_comptime_params_on_demand {
     std.panic.assert_eq(direct_calls, 2usize);
     std.fs.remove_file(path.as_str()).unwrap();
 }
+
+test cross_allocator_env_param_maps_exact_hole_without_tail_fallback {
+    -- Issue #0202 regression: outer runtime allocator (hole 0 = rigid_param) alongside
+    -- inner static default allocator (hole 1 = global_singleton) must bind hole 0's local
+    -- directly to env_params[0] and never leave it uninitialized or map it to the global.
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.decls.add();
+    let global_alloc = GlobalRuntimeId.new(501u32).unwrap();
+    let ptr_u8 = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+    let ptr_u16 = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u16.raw_u32());
+    var b = BodyIrBuilder.new(decl);
+    let outer_local =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: TypeRef.pure_core(ptr_u8),
+                    is_mutable: false,
+                    is_env_param: true,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    let inner_local =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: TypeRef.pure_core(ptr_u16),
+                    is_mutable: false,
+                    is_env_param: true,
+                    is_comptime: false,
+                    is_param: true,
+                },
+            )
+            .unwrap();
+    b
+        .push_env_param(
+            luna_body_ir.RuntimeEnvParam {
+                local: outer_local,
+                hole_index: 0u16,
+                by_pointer: true,
+                ty: ptr_u8,
+            },
+        )
+        .unwrap();
+    b
+        .push_env_param(
+            luna_body_ir.RuntimeEnvParam {
+                local: inner_local,
+                hole_index: 1u16,
+                by_pointer: true,
+                ty: ptr_u16,
+            },
+        )
+        .unwrap();
+
+    let read_outer = b.local_read(outer_local, .span = origin()).unwrap();
+    let body = b.finish(read_outer).unwrap();
+    let incoming =
+        fc
+            .pool
+            .intern_env(
+                [
+                    RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: 0u32 },
+                    RuntimeAtom.global(global_alloc),
+                ]
+                    .as_slice(),
+            );
+    let summary = certificate();
+    let ir =
+        lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            logical(decl),
+            physical(decl),
+            Slice<TypeRef>.empty(),
+            .runtime = incoming,
+        )
+            .unwrap();
+    verify_iir.verify_iir_unit(ir.ref, fc.pool.ref).unwrap();
+
+    std.panic.assert_eq(ir.env_params.len(), 1usize);
+    let ep = ir.env_params.get(0usize).unwrap();
+    std.panic.assert_eq(ep.local, outer_local);
+    std.panic.assert_eq(ep.hole_index, 0u16);
+    std.panic.assert_eq(ep.ty, ptr_u8);
+    let root = ir.root.unwrap();
+    std.panic.assert_eq(ir.op_of(root), RawIirOp.local);
+    std.panic.assert_eq(ir.hot.col(.data)[root.index()].*, outer_local.raw_u32().as(u64));
+}

@@ -37,6 +37,8 @@ const PHASE: u8 = 252u8;
 
 const SNAPSHOT: u8 = 253u8;
 
+const TUPLE_STEP: u8 = 254u8;
+
 struct Inst {
     op: u8,
     dst: u32,

@@ -13,6 +13,7 @@ pub use meta.{
     open_read_dir,
     path_exists,
     read_dir,
+    read_link,
     remove_dir,
     rename,
     stat,

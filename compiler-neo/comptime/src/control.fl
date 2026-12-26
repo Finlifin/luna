@@ -1,8 +1,112 @@
-use bytecode.{FALSE_JUMP, Inst, JUMP, RET, TRUE_JUMP}
+use bytecode.{FALSE_JUMP, Inst, JUMP, RET, TRUE_JUMP, TUPLE_STEP, emit}
 use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
+use luna_body_ir.{BodyIr, ExprId, RawOp}
+use luna_pool.{RawTermTag, TermId}
 use std.mem.Allocator;
 use std.prelude.*;
 use tier0.{Loop, Walk}
+use val.ComptimeVal;
+
+struct TupleLoopPlan {
+    once_binding: u32,
+    once_local: u32,
+    slot_local: u32,
+    step_node: u32,
+    exit_label: ?u32,
+    next_label: ?u32,
+    rest_start: usize,
+    rest_end: usize,
+    branch: u32,
+}
+
+derive Clone, Copy for TupleLoopPlan;
+
+fn unwrap_exit_loop(
+    body: *BodyIr<.A = A, .allocator = a>,
+    expr: ExprId,
+) -> ?Tuple<u32, ExprId> where A :- Allocator, quote a: lift *A {
+    return null while body.op_of(expr)? != RawOp.loop_op;
+    let step = lower.lower(body, expr)! { _ => return null, }
+    let lbl = step.instruction.x;
+    let loop_body = ExprId.new(step.instruction.y)?;
+    return null while body.op_of(loop_body)? != RawOp.block;
+    let inner = lower.lower(body, loop_body)! { _ => return null, }
+    return null while inner.inputs.len_usize() != 2usize;
+    let extra = body.extra_slice();
+    let first_raw = extra.get(inner.inputs.start_usize())?;
+    let second_raw = extra.get(inner.inputs.start_usize() + 1usize)?;
+    let second = ExprId.new(second_raw)?;
+    return null while body.op_of(second)? != RawOp.break_op;
+    let br = lower.lower(body, second)! { _ => return null, }
+    return null while br.instruction.x != lbl;
+    (lbl, ExprId.new(first_raw)?)
+}
+
+fn decode_tuple_loop(
+    body: *BodyIr<.A = A, .allocator = a>,
+    child_raw: u32,
+) -> ?TupleLoopPlan where A :- Allocator, quote a: lift *A {
+    var cur = ExprId.new(child_raw)?;
+    var exit_label: ?u32 = null;
+    if unwrap_exit_loop(body, cur) is (lbl, inner)? do {
+        exit_label = lbl;
+        cur = inner;
+    }
+    return null while body.op_of(cur)? != RawOp.block;
+    let outer = lower.lower(body, cur)! { _ => return null, }
+    return null while outer.inputs.len_usize() != 2usize;
+    let extra = body.extra_slice();
+    let once_binding = extra.get(outer.inputs.start_usize())?;
+    let step_raw = extra.get(outer.inputs.start_usize() + 1usize)?;
+    let once_id = ExprId.new(once_binding)?;
+    return null while body.op_of(once_id)? != RawOp.let_op;
+    let once_step = lower.lower(body, once_id)! { _ => return null, }
+    let once_local = once_step.instruction.x;
+
+    var step_cur = ExprId.new(step_raw)?;
+    var next_label: ?u32 = null;
+    if unwrap_exit_loop(body, step_cur) is (adv, inner_step)? do {
+        next_label = adv;
+        step_cur = inner_step;
+    }
+    return null while body.op_of(step_cur)? != RawOp.block;
+    let body_block = lower.lower(body, step_cur)! { _ => return null, }
+    return null while body_block.inputs.is_empty() or body_block.instruction.x == u32.MAX;
+    let first_stmt = ExprId.new(extra.get(body_block.inputs.start_usize())?)?;
+    return null while body.op_of(first_stmt)? != RawOp.let_op;
+    let slot_let = lower.lower(body, first_stmt)! { _ => return null, }
+    let slot_local = slot_let.instruction.x;
+    let at_id = ExprId.new(slot_let.instruction.y)?;
+    return null while body.op_of(at_id)? != RawOp.comptime_value;
+    let at_step = lower.lower(body, at_id)! { _ => return null, }
+    let at_term = TermId.from_raw(at_step.instruction.x)?;
+    -- Verify the loop ordinal is a rigid_value naming `slot_local` (not a generic constant).
+    return null while at_term.raw_u32() < 40u32;
+    TupleLoopPlan {
+        once_binding: once_binding,
+        once_local: once_local,
+        slot_local: slot_local,
+        step_node: step_raw,
+        exit_label: exit_label,
+        next_label: next_label,
+        rest_start: body_block.inputs.start_usize() + 1usize,
+        rest_end: body_block.inputs.end_usize(),
+        branch: body_block.instruction.x,
+    }
+}
+
+fn supports_inline_control(
+    body: *BodyIr<.A = A, .allocator = a>,
+) -> bool where A :- Allocator, quote a: lift *A {
+    let ops = body.ops_slice();
+    for idx in 0usize..ops.len() {
+        continue while ops[idx].* != RawOp.inline_control;
+        let id? = ExprId.from_index(idx) else { return false; }
+        let step = lower.lower(body, id)! { _ => return false, }
+        return false while decode_tuple_loop(body, step.instruction.x).is_none();
+    }
+    true
+}
 
 impl:control Walk<A, a> where A :- Allocator, quote a: lift *A {
     fn control_op(
@@ -12,6 +116,13 @@ impl:control Walk<A, a> where A :- Allocator, quote a: lift *A {
         other: u32,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         let op = i.op;
+
+        if op == 166u8 {
+            let plan? = decode_tuple_loop(self.body.*, i.x) else {
+                return error ComptimeErr.UnsupportedOp;
+            }
+            return self.tuple_loop_op(i, plan)#;
+        }
 
         if op == 26u8 or op == 27u8 {
             for j in statements.start_usize()..statements.end_usize() {
@@ -150,5 +261,111 @@ impl:control Walk<A, a> where A :- Allocator, quote a: lift *A {
 
         let _ = self.loops.pop();
         return;
+    }
+
+    fn tuple_loop_op(
+        *self,
+        i: Inst,
+        plan: TupleLoopPlan,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        self.visit(plan.once_binding)#!;
+        return while self.flow.* != 0u8;
+
+        if self.vm.* is machine? do {
+            if plan.exit_label is lbl? do {
+                self.loops.push(Loop { label: lbl, reg: i.dst, start: 0u32 });
+            }
+            var more = machine.tuple_step(self.frame.*, plan.once_local, plan.slot_local, 0u32)!;
+            while more {
+                if plan.next_label is adv? do {
+                    self.loops.push(Loop { label: adv, reg: plan.step_node, start: 0u32 });
+                }
+                for j in plan.rest_start..plan.rest_end {
+                    let stmt = self.extra(j)!;
+                    self.visit(stmt)#!;
+                    break while self.flow.* != 0u8;
+                }
+                if self.flow.* == 0u8 {
+                    self.visit(plan.branch)#!;
+                }
+                if plan.next_label is adv? do {
+                    let _ = self.loops.pop();
+                    if self.flow.* == 35u8 and self.target.* == adv {
+                        self.flow.* = 0u8;
+                    }
+                }
+                if self.flow.* != 0u8 {
+                    break while self.flow.* == RET;
+                    if plan.exit_label is lbl? do {
+                        if self.target.* == lbl {
+                            let kind = self.flow.*;
+                            self.flow.* = 0u8;
+                            break while kind == 35u8;
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                more = machine.tuple_step(self.frame.*, plan.once_local, plan.slot_local, 1u32)!;
+            }
+            if plan.exit_label.is_some() {
+                let _ = self.loops.pop();
+            }
+            if self.flow.* == 0u8 {
+                machine.put(self.frame.*, i.dst, ComptimeVal.UNIT)!;
+            }
+            return;
+        }
+
+        emit(
+            self.bc.*,
+            Inst { op: TUPLE_STEP, dst: i.dst, x: plan.once_local, y: plan.slot_local },
+            [0u32].as_slice(),
+        )!;
+        let exit_init = self.jump(FALSE_JUMP, i.dst, 0u32)!;
+        let body_start = self.pos();
+        if plan.exit_label is lbl? do {
+            self.loops.push(Loop { label: lbl, reg: i.dst, start: body_start });
+        }
+        if plan.next_label is adv? do {
+            self.loops.push(Loop { label: adv, reg: plan.step_node, start: body_start });
+        }
+        for j in plan.rest_start..plan.rest_end {
+            let stmt = self.extra(j)!;
+            self.visit(stmt)#!;
+        }
+        self.visit(plan.branch)#!;
+        if plan.next_label.is_some() {
+            let _ = self.loops.pop();
+        }
+        if plan.exit_label.is_some() {
+            let _ = self.loops.pop();
+        }
+        if plan.next_label.is_some() {
+            for j in 0usize..self.exits.len() {
+                let (reg, pos) = self.exits.get(j).unwrap();
+                if reg == plan.step_node {
+                    self.patch(pos)!;
+                }
+            }
+        }
+        emit(
+            self.bc.*,
+            Inst { op: TUPLE_STEP, dst: i.dst, x: plan.once_local, y: plan.slot_local },
+            [1u32].as_slice(),
+        )!;
+        let _ = self.jump(TRUE_JUMP, i.dst, body_start)!;
+        self.patch(exit_init)!;
+        if plan.exit_label.is_some() {
+            for j in 0usize..self.exits.len() {
+                let (reg, pos) = self.exits.get(j).unwrap();
+                if reg == i.dst {
+                    self.patch(pos)!;
+                }
+            }
+        }
+        emit(self.bc.*, Inst { op: 0u8, dst: i.dst, ty: TermId.ty_unit }, Slice<u32>.empty())!;
     }
 }

@@ -922,12 +922,14 @@ fn inspect_body_stack(
                 }
                 var child_subst = mut_subst;
                 let head_view = BodyExprView<.body = body> { id: head }
-                if head_view is .call(.method { method_arguments: ma?, ... }) do {
-                    let method_args = luna_body_ir.InstanceArgs { types: ma, runtime: record.subject.env }
-                    let extra_subst? = instantiate_instance_args(fc, body, method_args, subst) else {
-                        return .unbounded;
+                if head_view is .call(.method { method_arguments, ... }) do {
+                    if method_arguments is ma? do {
+                        let method_args = luna_body_ir.InstanceArgs { types: ma, runtime: record.subject.env }
+                        let extra_subst? = instantiate_instance_args(fc, body, method_args, subst) else {
+                            return .unbounded;
+                        }
+                        child_subst.extend_from_slice(extra_subst.as_slice());
                     }
-                    child_subst.extend_from_slice(extra_subst.as_slice());
                 }
                 let sub =
                     stack_bound_of(pt, input, target, child_subst.as_slice(), visiting, memo, depth + 1u32);

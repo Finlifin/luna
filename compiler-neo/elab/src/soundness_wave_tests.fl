@@ -1055,3 +1055,415 @@ test same_named_exported_traits_across_packages_resolve_without_hiding_each_othe
         );
     std.panic.assert(both_bad.has_code(diag_codes.E2601.number));
 }
+
+test m2_enum_unit_variant_shadowing_type_method_falls_through_to_type_method {
+    -- Reproduces `csv_kit/src/cursor.fl:210` (`CursorPhase` with unit variant `fields`
+    -- inside an untaken `inline if Type.predicates.is_struct(Self)` branch calling
+    -- `Self.fields(.include_private = true)`).
+    let ok =
+        check_source(
+            "impl Type { pub pure comptime fn fields(self, .include_private: bool = false) -> usize { 0usize } } "
+            "enum CursorPhase { start, fields, row(usize), } "
+            "fn inspect_phase(p: *CursorPhase) -> usize { "
+            "    inline if Type.predicates.is_struct(CursorPhase) { "
+            "        const n = CursorPhase.fields(.include_private = true); "
+            "        n "
+            "    } else { 1usize } "
+            "}",
+            .builtin_protocols = true,
+        );
+    std.panic.assert_eq(ok.error_count, 0usize);
+
+    -- Calling a unit variant with no matching method on the enum or `Type` must still reject.
+    let bad =
+        check_source(
+            "enum CursorPhase { start, fields, row(usize), } "
+            "fn bad() -> CursorPhase { CursorPhase.start(1usize) }",
+        );
+    std.panic.assert(not bad.is_ok());
+}
+
+test m2_mounted_flimg_open_tuple_variadic_collector_evaluates_without_source_hir {
+    -- Reproduces `soa_kit/src/tuple_schema.fl` (`StructOfTuple` / `StructBuilder.new`):
+    -- an upstream `.flimg` package defines `VariadicCollector` for `List<T>` using
+    -- `for (_idx, elem) in args'tuple_indexed` (`has_inline_control == true`), and a
+    -- downstream consumer with ZERO upstream source HIR in `UnitInput` evaluates variadic
+    -- comptime calls during header elaboration (`typealias Chosen = make_ty()`).
+    let path = std.fmt.format("/tmp/luna-m2-variadic-collector-{}.flimg", std.process.id());
+    let target = TargetSpec.host_x86_64_linux();
+    let up_src =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "pub const compiler_list_length: comptime fn(comptime T: Type, List<T>) -> Integer = .list_length'builtin; "
+        "pub const compiler_list_concat: comptime fn(comptime T: Type, List<T>, List<T>) -> List<T> = .list_concat'builtin; "
+        "pub trait VariadicCollector { "
+        "    comptime fn comptime_variadic_collect(args: S) -> Self where S; "
+        "} "
+        "impl List<T> where T { "
+        "    pub pure comptime fn len(self) -> Integer { compiler_list_length(T, self) } "
+        "    pub comptime fn push(self, item: T) { self = compiler_list_concat(T, self, [item]); } "
+        "} "
+        "comptime impl VariadicCollector for List<T> where T { "
+        "    comptime fn comptime_variadic_collect(args: S) -> List<T> where S { "
+        "        var out: List<T> = []; "
+        "        if Type.predicates.is_tuple(S) { "
+        "            for (_idx, elem) in args'tuple_indexed { "
+        "                if elem'type == T { out.push(elem); } else { assumes false; } "
+        "            } "
+        "        } else { assumes false; } "
+        "        out "
+        "    } "
+        "}";
+    let down_src =
+        "use up.List; "
+        "pure comptime fn count_syms(...xs: List<Symbol>) -> Integer { xs.len() } "
+        "pub comptime fn make_ty() -> Type { "
+        "    let a = count_syms(); "
+        "    let b = count_syms(.x); "
+        "    let c = count_syms(.x, .y); "
+        "    if a == 0 and b == 1 and c == 2 { u64 } else { u8 } "
+        "} "
+        "typealias Chosen = make_ty(); "
+        "struct Boxed { v: Chosen, }";
+
+    var fc = Fcu.new(target);
+    var map = SourceMap.new();
+    let p_up = PackageId.new(0u16).unwrap();
+    let p_app = PackageId.new(1u16).unwrap();
+    let f_up = map.add("up/lib.fl", up_src)! { _ => std.panic.panic("up source"), }
+    let f_app = map.add("app/lib.fl", down_src)! { _ => std.panic.panic("app source"), }
+
+    let s_up = PackageSources.new(p_up, fc.ref.strings.intern("up").unwrap(), f_up);
+    var s_app = PackageSources.new(p_app, fc.ref.strings.intern("app").unwrap(), f_app);
+    s_app.add_dependency(fc.ref.strings.intern("up").unwrap(), p_up);
+    let pkgs = [s_up, s_app];
+    let base = build_package_set_base(pkgs.as_slice(), map.ref, fc.ref.strings)# {
+        emit_diag(_) => std.panic.panic("resolve failed"),
+    }! { _ => std.panic.panic("resolve err"), }
+    var resolved = ResolvedPackageSet { tree: base.tree, upstream_decl_end: 0u32 }
+    let m_up = resolved.tree.module_for_file(f_up).unwrap();
+    let m_app = resolved.tree.module_for_file(f_app).unwrap();
+
+    var tup = tokenize_file<map.ref, f_up>(fc.ref.strings)# { emit_diag(_) => std.panic.panic("lex up") }.unwrap();
+    var ast_up = parse_file(tup.ref, fc.ref.strings)# { emit_diag(_) => std.panic.panic("parse up") }
+    let hir_up = lower_file_to_hir(ast_up.ref, resolved.ref, fc.ref.strings, p_up, m_up)# {
+        emit_diag(_) => std.panic.panic("hir up"),
+    }
+
+    var tapp = tokenize_file<map.ref, f_app>(fc.ref.strings)# { emit_diag(_) => std.panic.panic("lex app") }.unwrap();
+    var ast_app = parse_file(tapp.ref, fc.ref.strings)# { emit_diag(_) => std.panic.panic("parse app") }
+    let hir_app = lower_file_to_hir(ast_app.ref, resolved.ref, fc.ref.strings, p_app, m_app)# {
+        emit_diag(_) => std.panic.panic("hir app"),
+    }
+
+    -- Build & export upstream `up` package into `.flimg` using a separate Fcu.
+    let (key, up_range_len, collect_decl) = do {
+        var up = Fcu.new(target);
+        let hir_u = frontend(up_src, up.ref.strings);
+        let range_u = ingest_file(up.ref, hir_u.ref);
+        var uin = UnitInput.new(hir_u.ref, range_u).unwrap();
+        uin.builtin_root = hir_u.module;
+        literals.prepare_literals(up.ref, uin);
+        do {
+            var pt = PerThread<up.ref>.new(0u16);
+            infra_tests.register(uin, pt.ref);
+            for i in 0usize..range_u.len_usize() {
+                let d = uin.decl(i).unwrap();
+                continue while uin.owner(d).unwrap().item_tag != .const_def;
+                let cv = infra_eval.elaborate_const_val(pt.ref, uin, d)# {
+                    emit_diag(diag) => std.panic.panic("up const {} {}", diag.code.number, diag.message.as_str()),
+                }
+                std
+                    .panic
+                    .assert(
+                        up
+                            .ref
+                            .decls
+                            .set_const_value(
+                                d,
+                                luna_pool.FrozenConstant.from_term(up.ref.pool, cv.unwrap()).unwrap(),
+                            ),
+                    );
+            }
+        }
+        var builder = ImplIndexBuilder.new();
+        let collected = infra_impls.collect_impls(up.ref, uin, builder.ref)# {
+            emit_diag(d) => std.panic.panic("up impl {} {}", d.code.number, d.message.as_str()),
+        }
+        collected.unwrap();
+        up.ref.impl_index.* = builder.freeze();
+        var pt = PerThread<up.ref>.new(0u16);
+        var cdecl: ?DeclId = null;
+        for i in 0usize..range_u.len_usize() {
+            let d = uin.decl(i).unwrap();
+            let o = uin.owner(d).unwrap();
+            continue while o.item_tag != .fn_def;
+            let done = elaborate_and_publish_body(pt.ref, uin, d)# {
+                emit_diag(d) => std.panic.panic("up body {} {}", d.code.number, d.message.as_str()),
+            }
+            done.unwrap();
+            if up.ref.strings.get(o.name) == "comptime_variadic_collect" {
+                cdecl = d;
+            }
+        }
+        let digest = up.export_flimg(hir_u.pkg, path.as_str(), .include_all_bodies = true).unwrap();
+        (digest, range_u.len_usize(), cdecl.unwrap())
+    }
+
+    -- Mount upstream `.flimg` and elaborate `hir_app` with ZERO upstream `FileHir` in `UnitInput`.
+    fc.mount_upstream_flimg(path.as_str(), key).unwrap();
+    var up_meta_in = UnitInput.new(hir_up.ref, luna_base.ExtraSlice.new(0u32, up_range_len.as(u32)).unwrap()).unwrap();
+    up_meta_in.builtin_root = m_up;
+    let up_items = ingest.LanguageItems.collect(fc.ref, up_meta_in);
+    let r_app = ingest_file(fc.ref, hir_app.ref);
+    let up_owners = hir_up.owners_slice();
+    let app_owners = hir_app.owners_slice();
+    std.panic.assert_eq(up_owners.len(), up_range_len);
+    var max_decl_idx = 0usize;
+    for i in 0usize..up_owners.len() {
+        let di = up_owners[i].decl_id.*.index();
+        if di + 1usize > max_decl_idx { max_decl_idx = di + 1usize; }
+    }
+    for i in 0usize..app_owners.len() {
+        let di = app_owners[i].decl_id.*.index();
+        if di + 1usize > max_decl_idx { max_decl_idx = di + 1usize; }
+    }
+    var links = Vec<?DeclId>.with_capacity(max_decl_idx);
+    for _ in 0usize..max_decl_idx { links.push(null); }
+    for i in 0usize..up_owners.len() {
+        links.set(up_owners[i].decl_id.*.index(), DeclId.new(i.as(u32)).unwrap());
+    }
+    for i in 0usize..app_owners.len() {
+        links.set(app_owners[i].decl_id.*.index(), DeclId.new(r_app.start() + i.as(u32)).unwrap());
+    }
+    var input = UnitInput.new(hir_app.ref, r_app).unwrap();
+    input.links = links.ref;
+    input.builtin_root = m_up;
+    input.language_items = up_items.ref;
+    std.panic.assert(input.for_decl(collect_decl).is_none());
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u16);
+    for i in 0usize..r_app.len_usize() {
+        let d = input.decl(i).unwrap();
+        continue while input.owner(d).unwrap().item_tag matches .mod_def or .use_stmt or .impl_use_stmt;
+        let sig = infra_headers.elaborate_decl_sig(pt.ref, input, d)# {
+            emit_diag(diag) => std.panic.panic(
+                "down sig {} (decl={}) {} {}",
+                fc.ref.strings.get(input.owner(d).unwrap().name).unwrap_or(""),
+                d.index(),
+                diag.code.number,
+                diag.message.as_str(),
+            ),
+        }
+        std.panic.assert(fc.ref.decls.set_signature(d, TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap()));
+    }
+    let boxed = infra_tests.find(fc.ref, input, "Boxed");
+    std.panic.assert_eq(fc.ref.field_type(boxed, 0usize), TermId.ty_u64);
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test issue_0200_native_union_safe_forgery_pattern_eq_and_recursion_rejected {
+    -- Vector 1: safe union field read / ptr_field write / nested field write all reject with E2272.
+    let v1_read =
+        "union Forge { bits: u64, ptr: *u64, } "
+        "fn bad(u: Forge) -> u64 { u.ref.ptr.*.* }";
+    let r1 = check_source(v1_read);
+    if not r1.has_code(diag_codes.E2272.number) {
+        std.panic.panic("issue_0200 v1_read err={} codes={}", r1.error_count, r1.codes.len());
+    }
+
+    let v1_write =
+        "union Forge { bits: u64, ptr: *u64, } "
+        "fn bad(u: *Forge, p: *u64) { u.ptr.* = p; }";
+    let r2 = check_source(v1_write);
+    if not r2.has_code(diag_codes.E2272.number) {
+        std.panic.panic("issue_0200 v1_write err={} codes={}", r2.error_count, r2.codes.len());
+    }
+
+    let v1_nested =
+        "struct Pair { x: u64, y: u64, } "
+        "union Forge { bits: u64, pair: Pair, } "
+        "fn bad(u: *Forge) { u.pair.x.* = 1u64; }";
+    let r3 = check_source(v1_nested);
+    if not r3.has_code(diag_codes.E2272.number) {
+        std.panic.panic("issue_0200 v1_nested err={} codes={}", r3.error_count, r3.codes.len());
+    }
+
+    -- Vector 2: safe union field destructuring pattern is rejected.
+    let v2_pat =
+        "union Forge { bits: u64, ptr: *u64, } "
+        "fn bad(u: Forge) -> u64 { let Forge { bits: addr } = u; addr }";
+    let r4 = check_source(v2_pat);
+    if r4.is_ok() {
+        std.panic.panic("issue_0200 v2_pat unexpectedly passed");
+    }
+
+    -- Vector 3: safe `==` on union without `Eq` rejects with E2269.
+    let v3_eq =
+        "union Forge { bits: u64, ptr: *u64, } "
+        "fn bad(a: Forge, b: Forge) -> bool { a == b }";
+    let r5 = check_source(v3_eq);
+    if not r5.has_code(diag_codes.E2269.number) {
+        std.panic.panic("issue_0200 v3_eq err={} codes={}", r5.error_count, r5.codes.len());
+    }
+
+    -- Vector 4: unreferenced recursive by-value union rejects with E2102.
+    let v4_rec =
+        "union RecUnion { me: RecUnion, x: i32, } "
+        "fn ok() -> i32 { 0i32 }";
+    let r6 = check_source(v4_rec);
+    if not r6.has_code(diag_codes.E2102.number) {
+        std.panic.panic("issue_0200 v4_rec err={} codes={}", r6.error_count, r6.codes.len());
+    }
+}
+
+test issue_0206_meta_runtime_invoke_rejects_unsafe_fn_at_elab {
+    let bad =
+        "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+        "unsafe fn evil(x: u32) -> u32 { x } "
+        "comptime fn try_escape() -> Tuple<i32, List<u8>, str> { "
+        "    .meta_runtime_invoke_fn'builtin(evil, 1u32, 100, u32, u32) "
+        "}";
+    let res = check_source(bad, .builtin_protocols = true);
+    std.panic.assert(res.has_code(diag_codes.E2262.number));
+}
+
+test issue_0216_and_0217_synth_impl_validation_rejects_trait_impl_and_bodyless_safe {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let origin = luna_base.DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
+    let pool = fc.ref.pool;
+
+    -- Issue 0216: 5-element `build_trait_impl` packet with `kind: .local_impl` must be
+    -- rejected by `synth_methods.validate` BEFORE `publish_definitions`.
+    let trait_packet =
+        pool
+            .intern(
+                RawTermTag.val_nominal,
+                0u32,
+                [
+                    TermId.ty_object.raw_u32(),
+                    u32.MAX,
+                    5u32,
+                    TermId.ty_u32.raw_u32(),
+                    TermId.ty_u32.raw_u32(),
+                    TermId.val_unit.raw_u32(),
+                    TermId.val_unit.raw_u32(),
+                    TermId.val_unit.raw_u32(),
+                ].as_slice(),
+            );
+    let trait_def = luna_fcu.SynthDefinition {
+        key: luna_fcu.SynthDeclKey {
+            owner_unit_id: 1u32,
+            site_seq: 0u32,
+            canonical_hash: luna_base.Digest128.ZERO,
+            kind: .local_impl,
+        },
+        packet: trait_packet,
+    }
+    let r_trait = synth_methods.validate(fc.ref, [trait_def].as_slice(), origin)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(r_trait matches error unit_elab.ElabErr.FreezeFailed);
+
+    -- Issue 0217: 2-element inherent impl packet with a bodyless non-`unsafe` method must
+    -- fail `validate`, whereas the same method with `is_unsafe` bit (8) passes `validate`.
+    let sym = fc.ref.strings.intern("ext_fn").unwrap();
+    let name_term = pool.alloc_term(RawTermTag.val_symbol, sym.raw_u32());
+    let empty_list =
+        pool.intern(RawTermTag.val_nominal, 0u32, [TermId.ty_object.raw_u32(), u32.MAX, 0u32].as_slice());
+    for (flags_u32, should_pass) in [(1u32, false), (9u32, true)] {
+        let flags_term = pool.alloc_term(RawTermTag.val_int, flags_u32);
+        let mterm =
+            pool
+                .intern(
+                    RawTermTag.val_nominal,
+                    0u32,
+                    [
+                        TermId.ty_object.raw_u32(),
+                        u32.MAX,
+                        10u32,
+                        name_term.raw_u32(),
+                        flags_term.raw_u32(),
+                        TermId.val_unit.raw_u32(),
+                        TermId.ty_void.raw_u32(),
+                        TermId.val_unit.raw_u32(),
+                        TermId.val_unit.raw_u32(),
+                        empty_list.raw_u32(),
+                        empty_list.raw_u32(),
+                        empty_list.raw_u32(),
+                        empty_list.raw_u32(),
+                    ].as_slice(),
+                );
+        let mlist =
+            pool
+                .intern(
+                    RawTermTag.val_nominal,
+                    0u32,
+                    [TermId.ty_object.raw_u32(), u32.MAX, 1u32, mterm.raw_u32()].as_slice(),
+                );
+        let pkt =
+            pool
+                .intern(
+                    RawTermTag.val_nominal,
+                    0u32,
+                    [TermId.ty_object.raw_u32(), u32.MAX, 2u32, TermId.ty_u32.raw_u32(), mlist.raw_u32()].as_slice(),
+                );
+        let def = luna_fcu.SynthDefinition {
+            key: luna_fcu.SynthDeclKey {
+                owner_unit_id: 2u32,
+                site_seq: 0u32,
+                canonical_hash: luna_base.Digest128.ZERO,
+                kind: .local_impl,
+            },
+            packet: pkt,
+        }
+        let r = synth_methods.validate(fc.ref, [def].as_slice(), origin)# {
+            emit_diag(_) => {},
+        }
+        if should_pass {
+            std.panic.assert(r.is_ok());
+        } else {
+            std.panic.assert(r matches error unit_elab.ElabErr.FreezeFailed);
+        }
+    }
+}
+
+test issue_0246_enum_base_type_rejects_non_discrete_payload_enum_with_e2105 {
+    let header = "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } ";
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}^attrs.base_type(u64) enum WideTagged {{ a(u8), b(u16), }} fn f(w: WideTagged) {{}}",
+                header,
+            );
+    std.panic.assert(check_source(bad.as_str(), .attrs_protocols = true).has_code(diag_codes.E2105.number));
+
+    let ok_unit =
+        std
+            .fmt
+            .format(
+                "{}^attrs.base_type(u32) enum UnitCode {{ zero = 0, one = 1, }} fn f(c: UnitCode) {{}}",
+                header,
+            );
+    std.panic.assert_eq(check_source(ok_unit.as_str(), .attrs_protocols = true).error_count, 0usize);
+}
+
+test issue_0283_bit_packed_struct_ptr_field_deref_rejected_with_e2211 {
+    let header =
+        "pub const bit = { __flurry_packed_mode: .bit } "
+        "^attrs.packed.bit struct BitPacked { a: u8, b: u16, } ";
+    let bad_read = std.fmt.format("{}fn bad_read(p: *BitPacked) -> u16 {{ p.b.* }}", header);
+    std
+        .panic
+        .assert(check_source(bad_read.as_str(), .attrs_protocols = true).has_code(diag_codes.E2211.number));
+
+    let bad_write = std.fmt.format("{}fn bad_write(p: *BitPacked) {{ p.b.* = 1u16; }}", header);
+    std
+        .panic
+        .assert(check_source(bad_write.as_str(), .attrs_protocols = true).has_code(diag_codes.E2211.number));
+
+    let ok_val = std.fmt.format("{}fn ok_read(p: *BitPacked) -> u16 {{ p.*.b }}", header);
+    std.panic.assert_eq(check_source(ok_val.as_str(), .attrs_protocols = true).error_count, 0usize);
+}

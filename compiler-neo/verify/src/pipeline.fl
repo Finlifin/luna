@@ -886,17 +886,20 @@ fn empty_override(
 -- the receiver may be concrete and calls through its witness then return actual
 -- field paths. Expand the very same view on the specialized formal without ever
 -- authorizing the full receiver or a sibling projection.
-fn specialize_return_views(
+fn specialize_return_views_into(
     pt: *PerThread<fc>,
     body: *BodyIr,
     overlay: *ImplOverlay,
+    returns: *Vec<Place>,
     sig: *Signature,
 ) -> !VerifyErr void where quote fc: *Fcu {
-    let original = sig.returns.len();
-    for i in 0usize..original {
-        var base = sig.returns.get(i).unwrap();
+    var idx = 0usize;
+    while idx < returns.len() and idx < 256usize {
+        let orig = returns.get(idx).unwrap();
+        var base = orig;
+        idx += 1usize;
         let member? = base.projection else { continue; }
-        continue while base.root != .param or base.depth != 0u32 or base.carried;
+        continue while base.root != .param or base.carried;
         let locals = body.locals_slice();
         var ordinal = 0u32;
         for j in 0usize..locals.len() {
@@ -906,15 +909,46 @@ fn specialize_return_views(
                 ordinal += 1u32;
                 continue;
             }
-            break while arg.ty.has_runtime_env();
-            let subject? = pointer_subject(fc, arg.ty.core) else { break; }
-            break while not luna_pool.all_closed(fc.pool, [subject.core].as_slice());
+            let receiver_ty? = signatures.project_place_type(fc, arg.ty, base) else { break; }
+            let subject? = signatures.pointer_subject_ref(fc, receiver_ty) else { break; }
+            break while not signatures.types_closed_for_view(fc.pool, subject);
             let iface? = owning_trait(fc, member) else { break; }
             let candidate? = view_override(pt, overlay, subject, iface, member)! else { break; }
             base.projection = null;
-            append_return_view(fc, candidate, base, sig.returns)!;
+            let before = returns.len();
+            append_return_view(fc, candidate, base, returns)!;
+            var k = before;
+            while k < returns.len() {
+                let added = returns.get(k).unwrap();
+                sig.record_specialized_view(orig, added);
+                var dup = false;
+                for m in 0usize..k {
+                    if returns.get(m).unwrap() == added {
+                        dup = true;
+                        break;
+                    }
+                }
+                if dup {
+                    let _ = returns.swap_remove(k);
+                } else {
+                    k += 1usize;
+                }
+            }
             break;
         }
+    }
+}
+
+fn specialize_return_views(
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
+    sig: *Signature,
+) -> !VerifyErr void where quote fc: *Fcu {
+    specialize_return_views_into(pt, body, overlay, sig.returns, sig)!;
+    if (conformance.requirement(fc, body.owner.*)!) is required? do {
+        var iface = Signature.read(fc, required, .implementation = body.owner.*)!;
+        specialize_return_views_into(pt, body, overlay, iface.returns.ref, sig)!;
     }
 }
 
@@ -1198,8 +1232,14 @@ fn owning_trait(fc: *Fcu, member: DeclId) -> ?DeclId {
 }
 
 fn pointer_subject(fc: *Fcu, ty: TermId) -> ?luna_pool.TypeRef {
-    let carrier = memory_flow.argument_carrier(fc.pool, ty)! {
+    var carrier = memory_flow.argument_carrier(fc.pool, ty)! {
         _ => return null,
+    }
+    if fc.pool.tag_of(carrier) == luna_pool.RawTermTag.lift_op {
+        let lifted = TermId.from_raw(fc.pool.data_of(carrier))?;
+        carrier = memory_flow.argument_carrier(fc.pool, lifted)! {
+            _ => return null,
+        }
     }
     return null while fc.pool.tag_of(carrier) != luna_pool.RawTermTag.pointer;
     let inner = TermId.from_raw(fc.pool.data_of(carrier))?;
@@ -1212,6 +1252,9 @@ fn global_subject(fc: *Fcu, raw: u32) -> !VerifyErr ?luna_pool.TypeRef {
         _ => return null,
     }
     let ty? = sig else { return null; }
+    if pointer_subject(fc, ty.term()) is pointee? do {
+        return pointee;
+    }
     luna_pool.TypeRef.pure_core(ty.term())
 }
 

@@ -393,6 +393,244 @@ fn private_carried_disjoint(
     true
 }
 
+struct TypeVarDepth {
+    var_term: TermId,
+    ptr_depth: u32,
+}
+
+derive Clone, Copy, Eq for TypeVarDepth;
+
+fn collect_type_params(
+    fc: *Fcu,
+    root: TermId,
+    start_depth: u32,
+    out: *Vec<TypeVarDepth>,
+) -> !VerifyErr void {
+    let pool = fc.pool;
+    var pending = Vec<TypeVarDepth>.new();
+    var seen = Vec<TypeVarDepth>.new();
+    pending.push(TypeVarDepth { var_term: root, ptr_depth: start_depth });
+    while pending.pop() is entry? do {
+        continue while seen.as_slice().contains(entry.ref);
+        break while seen.len() >= 256usize;
+        seen.push(entry);
+        let item = entry.var_term;
+        let pdepth = entry.ptr_depth;
+        if element_origins.open_parameter(pool, item) or pool.tag_of(item) == RawTermTag.rigid_type {
+            if not out.as_slice().contains(entry.ref) {
+                out.push(entry);
+            }
+            continue;
+        }
+        let tag = pool.tag_of(item);
+        if tag == RawTermTag.pointer {
+            if TermId.from_raw(pool.data_of(item)) is inner? do {
+                pending.push(TypeVarDepth { var_term: inner, ptr_depth: pdepth + 1u32 });
+            }
+            continue;
+        }
+        if tag matches .optional or .lift_op {
+            if TermId.from_raw(pool.data_of(item)) is inner? do {
+                pending.push(TypeVarDepth { var_term: inner, ptr_depth: pdepth });
+            }
+            continue;
+        }
+        if tag matches .nominal or .normal_form_type {
+            let skip_quote_pair = if luna_resolution.nominal_head(fc, item) is decl? do {
+                if fc.metadata(decl) is meta! do { meta.has_quote_params } else { false }
+            } else {
+                false
+            }
+            let n = pool.extra_slice(item).len_usize();
+            for i in 2usize..n.max(2usize) {
+                let arg = signatures.term(pool, item, i)!;
+                continue while pool.sort(arg) != .ty;
+                if skip_quote_pair and i + 1usize < n {
+                    let next = signatures.term(pool, item, i + 1usize)!;
+                    continue while pool.sort(next) == .runtime_val;
+                }
+                pending.push(TypeVarDepth { var_term: arg, ptr_depth: pdepth });
+            }
+        }
+        let children = element_origins.fields(fc, item)!;
+        for i in 0usize..children.len() {
+            pending.push(TypeVarDepth { var_term: children.get(i).unwrap(), ptr_depth: pdepth });
+        }
+    }
+}
+
+fn params_share_type_var(
+    fc: *Fcu,
+    fn_sig: TermId,
+    dst_slot: usize,
+    other_slot: usize,
+    .other_deref: bool = false,
+    .allow_value_dst: bool = false,
+) -> !VerifyErr bool {
+    let pool = fc.pool;
+    return false while pool.tag_of(fn_sig) != RawTermTag.function;
+    let count? = pool.extra_word(fn_sig, 1usize) else { return false; }
+    return false while dst_slot >= count.as(usize) or other_slot >= count.as(usize);
+    let raw_dst = signatures.term(pool, fn_sig, 2usize + dst_slot)!;
+    let dst_carrier = memory_flow.argument_carrier(pool, raw_dst)!;
+    let dst_pointee = if pool.tag_of(dst_carrier) == RawTermTag.pointer {
+        let inner? = TermId.from_raw(pool.data_of(dst_carrier)) else { return false; }
+        inner
+    } else if allow_value_dst {
+        dst_carrier
+    } else {
+        return false;
+    }
+    var other_ty = memory_flow.argument_carrier(pool, signatures.term(pool, fn_sig, 2usize + other_slot)!)!;
+    if other_deref and pool.tag_of(other_ty) == RawTermTag.pointer {
+        if TermId.from_raw(pool.data_of(other_ty)) is inner? do {
+            other_ty = inner;
+        }
+    }
+    var dst_vars = Vec<TypeVarDepth>.new();
+    var other_vars = Vec<TypeVarDepth>.new();
+    collect_type_params(fc, dst_pointee, 0u32, dst_vars.ref)!;
+    return false while dst_vars.is_empty();
+    collect_type_params(fc, other_ty, 0u32, other_vars.ref)!;
+    for i in 0usize..other_vars.len() {
+        let v = other_vars.get(i).unwrap();
+        return true while dst_vars.as_slice().contains(v.ref);
+    }
+    false
+}
+
+fn type_can_hold_views(
+    fc: *Fcu,
+    ty: luna_pool.TypeRef,
+    drop_trait: ?DeclId,
+    clone_trait: ?DeclId,
+    depth: u32,
+) -> !VerifyErr bool {
+    return true while depth >= 8u32;
+    let pool = fc.pool;
+    let tag = pool.tag_of(ty.core);
+    if tag matches .optional or .lift_op {
+        if TermId.from_raw(pool.data_of(ty.core)) is inner? do {
+            return type_can_hold_views(
+                fc,
+                luna_pool.TypeRef.with_env(inner, ty.env),
+                drop_trait,
+                clone_trait,
+                depth + 1u32,
+            );
+        }
+    }
+    return true while not element_origins.dependency_free(fc, ty, .transported = true);
+    let empty = Slice<TermId>.empty();
+    if tag matches .nominal or .nominal_nullary or .normal_form_type {
+        let mut_has_quote = if luna_resolution.nominal_head(fc, ty.core) is decl? do {
+            if fc.metadata(decl) is meta! do { meta.has_quote_params } else { false }
+        } else {
+            false
+        }
+        let has_drop = if drop_trait is dt? do {
+            alias_domain.nominal_has_drop_impl(fc, dt, ty.core)
+        } else {
+            false
+        }
+        if
+            not mut_has_quote
+                and not has_drop
+                and alias_domain
+                    .nominal_has_memory_view_spec(fc, ty.core, empty, 0u32, .ignore_trait = clone_trait)
+        {
+            return true;
+        }
+        if tag matches .nominal or .normal_form_type {
+            let n = pool.extra_slice(ty.core).len_usize();
+            for i in 2usize..n.max(2usize) {
+                let arg = signatures.term(pool, ty.core, i)!;
+                continue while pool.sort(arg) != .ty;
+                if mut_has_quote and i + 1usize < n {
+                    let next = signatures.term(pool, ty.core, i + 1usize)!;
+                    continue while pool.sort(next) == .runtime_val;
+                }
+                let arg_ty = luna_pool.TypeRef.with_env(arg, ty.env);
+                return true while (type_can_hold_views(fc, arg_ty, drop_trait, clone_trait, depth + 1u32)!);
+            }
+        }
+    }
+    false
+}
+
+fn callee_fn_signature(fc: *Fcu, body: *BodyIr, site: Call, d: *Draft) -> !VerifyErr ?TermId {
+    if d.default_signature.* is sig? do {
+        return sig;
+    }
+    if site.callee is decl? do {
+        let sig = Signature.declared(fc, decl)!;
+        return sig.function;
+    }
+    if site.function is func? do {
+        if body.ty_of(func) is t? do {
+            let sig = Signature.decode(fc.pool, t.core)!;
+            return sig.function;
+        }
+    }
+    null
+}
+
+fn enclosing_parametric_write(
+    fc: *Fcu,
+    body: *BodyIr,
+    resources: *ResourceGraph,
+    origin: Place,
+    target: Place,
+) -> !VerifyErr bool {
+    return false while (not resources.explicit.* and not resources.interface.*)
+        or resources.pure_call.*
+        or origin.root != .param
+        or target.root != .param
+        or origin.ordinal == target.ordinal;
+    if resources.explicit.* {
+        return false while not Fact { action: .write, place: target }
+            .permits_bound(resources.obligations.as_slice());
+    }
+    let owner_sig = if resources.default_signature.* is sig? do {
+        sig
+    } else {
+        let declared_sig = Signature.declared(fc, body.owner.*)!;
+        let fn_term? = declared_sig.function else { return false; }
+        fn_term
+    }
+    params_share_type_var(
+        fc,
+        owner_sig,
+        target.ordinal.as(usize),
+        origin.ordinal.as(usize),
+        .other_deref = origin.indirect != 0u32,
+        .allow_value_dst = true,
+    )
+}
+
+fn invalidate_block_locals(body: *BodyIr, graph: *DependencyGraph, id: ExprId) -> !VerifyErr void {
+    let op = body.ops_slice()[id.index()].*;
+    return while not (op == RawOp.block or op == RawOp.call_prep) or graph.edges.is_empty();
+    let v = BodyExprView<.body = body> { id: id }
+    if v is .control_flow(.block { statements, ... }) do {
+        let ops = body.ops_slice();
+        let datas = body.data_slice();
+        for i in 0usize..statements.len_usize() {
+            let statement = extra_expr(body, statements, i)!;
+            let st_idx = statement.index();
+            if ops[st_idx].* == RawOp.let_op {
+                let local =
+                    LocalIdx
+                        .new(datas[st_idx].*'bitvec[0..32].as(u32))
+                        .ok_or(VerifyErr.CfgMalformed)!;
+                return error VerifyErr.CfgMalformed while local.index() >= body.locals_slice().len();
+                graph.invalidate(Place { root: .stack, ordinal: local.raw_u32() }, id);
+                graph.reset(.local(local));
+            }
+        }
+    }
+}
+
 fn isolated_facts(facts: Slice<Fact>) -> bool {
     for i in 0usize..facts.len() {
         let act = facts[i].action.*;
@@ -1002,26 +1240,6 @@ impl Analysis {
         self.bind_source(graph, cfg, id)!;
         if self.root.* == id {
             returned(self, graph, id, id)!;
-        } else if (op == RawOp.block or op == RawOp.call_prep) and not graph.edges.is_empty() {
-            if v is .control_flow(.block { statements, ... }) do {
-                let block_body = self.body.*;
-                let ops = block_body.ops_slice();
-                let datas = block_body.data_slice();
-                for i in 0usize..statements.len_usize() {
-                    let statement = extra_expr(block_body, statements, i)!;
-                    let st_idx = statement.index();
-                    if ops[st_idx].* == RawOp.let_op {
-                        let local =
-                            LocalIdx
-                                .new(datas[st_idx].*'bitvec[0..32].as(u32))
-                                .ok_or(VerifyErr.CfgMalformed)!;
-                        return error VerifyErr.CfgMalformed while local.index()
-                            >= block_body.locals_slice().len();
-                        graph.invalidate(Place { root: .stack, ordinal: local.raw_u32() }, id);
-                        graph.reset(.local(local));
-                    }
-                }
-            }
         }
     }
 }
@@ -1980,8 +2198,13 @@ impl Analysis {
         }
         let empty_elements =
             (d.transports_elements
-                and element_origins
-                    .dependency_free(self.fc.*, self.body.*.ty_of(id).unwrap(), .transported = true))
+                and not (type_can_hold_views(
+                    self.fc.*,
+                    self.body.*.ty_of(id).unwrap(),
+                    self.output.resources.drop_trait.*,
+                    self.output.resources.clone_trait.*,
+                    0u32,
+                )!))
                 or ((not d.declared_bound or d.parametric_returns) and call_scalar_result);
         for i in 0usize..d.facts.len() {
             let fact = d.facts.get(i).unwrap();
@@ -2051,6 +2274,8 @@ impl Analysis {
                 )!;
         }
 
+        self.propagate_container_writes(graph, id, site, d.ref, pending.ref)!;
+
         -- Include newly connected dependencies in invalidation.
         -- The callee checks its own returned value for liveness. Attach
         -- that result only after invalidating the previous generation.
@@ -2117,6 +2342,174 @@ impl Analysis {
                 and isolated_facts(d.facts.as_slice())
         {
             self.isolated_exprs.set(id.index(), true);
+        }
+    }
+
+    -- Parametric container-write provenance (dual of parametric element
+    -- provenance for generic container mutators such as `Vec.push`,
+    -- `HashMap.insert`, `VecDeque.push_back`, `builtin.mem.write`):
+    -- when a call writes/kills any pointer parameter `dst_slot` whose pointee
+    -- can hold pointers/views and shares an element type parameter with
+    -- another argument `other_idx` (even when `dst_slot != 0` or `other_idx`
+    -- is also written), propagate `other_idx`'s dependency origins into ALL
+    -- resolved targets of `dst_slot` (`Stack`, `Param`, `Global`, etc.).
+    fn propagate_container_writes(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        site: Call,
+        d: *Draft,
+        pending: *Vec<Fact>,
+    ) -> !VerifyErr void {
+        let count = site.count();
+        return while d.behavior.*.flags.is_spec or count < 2usize;
+        let fc = self.fc.*;
+        let body = self.body.*;
+        let fn_sig? = callee_fn_signature(fc, body, site, d)! else { return; }
+
+        var written_slots = Vec<usize>.new();
+        for i in 0usize..d.facts.len() {
+            let f = d.facts.get(i).unwrap();
+            continue while not (f.action matches .write or .kill)
+                or f.place.root != .param
+                or f.place.carried;
+            let slot = f.place.ordinal.as(usize);
+            continue while slot >= count or written_slots.as_slice().contains(slot.ref);
+            written_slots.push(slot);
+        }
+        if d.default_bound.* {
+            for slot in 0usize..count {
+                continue while (slot == 0usize and d.read_only_receiver.*)
+                    or written_slots.as_slice().contains(slot.ref);
+                let actual = site.argument(body, slot)!;
+                let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+                let carrier = memory_flow.argument_carrier(fc.pool, ty.core)!;
+                if fc.pool.tag_of(carrier) == RawTermTag.pointer {
+                    written_slots.push(slot);
+                }
+            }
+        }
+        return while written_slots.is_empty();
+
+        for wi in 0usize..written_slots.len() {
+            let dst_slot = written_slots.get(wi).unwrap();
+            let dst_actual = site.argument(body, dst_slot)!;
+            let dst_ty = body.ty_of(dst_actual).ok_or(VerifyErr.CfgMalformed)!;
+            let dst_carrier = memory_flow.argument_carrier(fc.pool, dst_ty.core)!;
+            continue while fc.pool.tag_of(dst_carrier) != RawTermTag.pointer;
+            let pointee_core? = TermId.from_raw(fc.pool.data_of(dst_carrier)) else { continue; }
+            let pointee_ty = luna_pool.TypeRef.with_env(pointee_core, dst_ty.env);
+            continue while not (type_can_hold_views(
+                fc,
+                pointee_ty,
+                self.output.resources.drop_trait.*,
+                self.output.resources.clone_trait.*,
+                0u32,
+            )!);
+
+            let dst_origins =
+                self.origins(graph, site, id, Place { root: .param, ordinal: dst_slot.as(u32) })!;
+            continue while dst_origins.is_empty();
+
+            for other_idx in 0usize..count {
+                continue while other_idx == dst_slot;
+                continue while not (params_share_type_var(fc, fn_sig, dst_slot, other_idx)!);
+                let other_actual = site.argument(body, other_idx)!;
+                var other_origins = graph.origins(.register(other_actual), id)!;
+                if other_origins.is_empty() {
+                    let av = BodyExprView<.body = body> { id: other_actual }
+                    if av is .local_read(local) do {
+                        if body.locals_slice().get(local.index()) is meta? do {
+                            if
+                                not meta.is_comptime
+                                    and (meta.is_param or meta.is_env_param)
+                                    and (type_can_hold_views(
+                                        fc,
+                                        meta.ty,
+                                        self.output.resources.drop_trait.*,
+                                        self.output.resources.clone_trait.*,
+                                        0u32,
+                                    )!)
+                            {
+                                other_origins.push(Place.local(body, local)!);
+                            }
+                        }
+                    }
+                }
+                continue while other_origins.is_empty();
+
+                for oi in 0usize..other_origins.len() {
+                    let raw_origin = other_origins.get(oi).unwrap();
+                    var resolved_origins = Vec<Place>.new();
+                    var expanded_clone = false;
+                    if
+                        raw_origin.root == .stack
+                            and raw_origin.depth == 0u32
+                            and raw_origin.indirect == 0u32
+                            and raw_origin.projection.is_some()
+                    {
+                        if LocalIdx.new(raw_origin.ordinal) is slot_local? do {
+                            if
+                                graphs
+                                    .view_bounded_by_receiver(
+                                        fc,
+                                        raw_origin.projection.unwrap(),
+                                        self.output.resources.clone_trait.*,
+                                    )
+                            {
+                                expanded_clone = true;
+                                let carried = graph.origins(.local(slot_local), id)!;
+                                if not carried.is_empty() {
+                                    for ci in 0usize..carried.len() {
+                                        var c = carried.get(ci).unwrap();
+                                        if c.projection.is_none() {
+                                            c.projection = raw_origin.projection;
+                                        }
+                                        resolved_origins.push(c);
+                                    }
+                                } else if body.locals_slice().get(slot_local.index()) is meta? do {
+                                    if meta.is_param or meta.is_env_param {
+                                        var formal = Place.local(body, slot_local)!;
+                                        formal.projection = raw_origin.projection;
+                                        resolved_origins.push(formal);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if not expanded_clone {
+                        resolved_origins.push(raw_origin);
+                    }
+                    for ri in 0usize..resolved_origins.len() {
+                        let origin = resolved_origins.get(ri).unwrap();
+                        for di in 0usize..dst_origins.len() {
+                            let target = dst_origins.get(di).unwrap();
+                            let conn = Fact { action: .connect, place: origin, target: target }
+                            if
+                                not (enclosing_parametric_write(
+                                    fc,
+                                    body,
+                                    self.output.resources,
+                                    origin,
+                                    target,
+                                )!)
+                            {
+                                self
+                                    .output
+                                    .resources
+                                    .record(
+                                        conn,
+                                        id,
+                                        .created = graph.origin(.register(other_actual), raw_origin),
+                                        .fc = fc,
+                                        .body = body,
+                                    )!;
+                            }
+                            pending.push(conn);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2433,6 +2826,15 @@ fn run_region(
                             ctx.output.resources.record(permission, id, .verified_drop = true)!;
                         }
                     }
+                    site.kind match {
+                        .drop_local(x) or .drop_trait_object(x) => {
+                            let _ = state.origins(.local(x), id)!;
+                        },
+                        .drop_temporary(tmp) => {
+                            let _ = state.origins(.register(tmp), id)!;
+                        },
+                        .drop_field { ... } => {},
+                    }
                     let wi? = site.witness else {
                         drop_effects
                             .opaque_drop(
@@ -2459,6 +2861,9 @@ fn run_region(
                         .empty_views = ctx.empty_views.*,
                     )!;
                 }
+            }
+            if ctx.root.* != id {
+                invalidate_block_locals(ctx.body.*, state.ref, id)!;
             }
 
             let edges = cfg.outgoing(id);
@@ -2788,6 +3193,7 @@ fn analyze(
         body.root.*.ok_or(VerifyErr.CfgMalformed)!,
         ctx.ref.output.resources,
         .body = body,
+        .sig = sig,
     )!;
     ctx.output
 }

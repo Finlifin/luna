@@ -13,6 +13,7 @@ struct Step {
     instruction: Inst,
     inputs: ExtraSlice = ExtraSlice.EMPTY,
     captures: ExtraSlice = ExtraSlice.EMPTY,
+    method_arguments: ExtraSlice = ExtraSlice.EMPTY,
     other: u32 = u32.MAX,
     update: ?bitvec.Target = null,
     failure: u32 = u32.MAX,
@@ -259,6 +260,7 @@ fn lower_control_flow(inst: Inst, flow: luna_body_ir.ControlExpr) -> Step {
 fn lower_call(inst: Inst, op: RawOp, c: luna_body_ir.CallExpr) -> !ComptimeErr Step {
     var i = inst;
     var args = ExtraSlice.EMPTY;
+    var method_args = ExtraSlice.EMPTY;
     var other = u32.MAX;
 
     c match {
@@ -272,12 +274,13 @@ fn lower_call(inst: Inst, op: RawOp, c: luna_body_ir.CallExpr) -> !ComptimeErr S
             args = inputs;
         },
 
-        .method { member, iface, subject, interface_arguments, method_arguments: _ } => {
+        .method { member, iface, subject, interface_arguments, method_arguments } => {
             i.x = member.raw_u32();
             if (op matches .associated_value or .trait_method) {
                 return error ComptimeErr.PhaseMismatch while subject.has_runtime_env();
                 i.y = iface.raw_u32();
                 args = interface_arguments;
+                method_args = method_arguments.unwrap_or(ExtraSlice.EMPTY);
                 other = subject.core.raw_u32();
             }
         },
@@ -292,7 +295,7 @@ fn lower_call(inst: Inst, op: RawOp, c: luna_body_ir.CallExpr) -> !ComptimeErr S
         or .comptime_call { decl, statements: _, arguments: _, observations: _ } => i.x = decl.raw_u32(),
         _ => return error ComptimeErr.UnsupportedOp,
     }
-    Step { instruction: i, inputs: args, other: other }
+    Step { instruction: i, inputs: args, method_arguments: method_args, other: other }
 }
 
 fn lower_local_write(inst: Inst, w: luna_body_ir.LocalWriteExpr) -> Step {

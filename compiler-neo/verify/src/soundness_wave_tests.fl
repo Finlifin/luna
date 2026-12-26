@@ -13734,3 +13734,778 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
                 ),
         );
 }
+
+-- ── Wave 38 (Issues 0102, 0167, 0389, 0416, 0417, 0421) ──────────────────────
+
+test wave38_0416_empty_closure_carried_view_positive_and_capturing_negative {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let i32_t = ty(TermId.ty_i32);
+    let ptr_i32_t = ptr_of(fc, TermId.ty_i32);
+    let unit_t = ty(TermId.ty_unit);
+
+    let clo_fn = make_fn_sig_exact(fc, [TermId.ty_i32].as_slice(), TermId.ty_i32);
+    let empty_clo_ty =
+        ty(
+            pool
+                .intern(
+                    RawTermTag.contextual_closure,
+                    0u32,
+                    [TermId.val_empty_closure_ctx.raw_u32(), clo_fn.raw_u32()].as_slice(),
+                ),
+        );
+    let ptr_ctx =
+        pool.intern(RawTermTag.closure_context_value, 0u32, [1u32, ptr_i32_t.core.raw_u32()].as_slice());
+    let cap_clo_ty =
+        ty(pool.intern(RawTermTag.contextual_closure, 0u32, [ptr_ctx.raw_u32(), clo_fn.raw_u32()].as_slice()));
+
+    -- `pub fn call(p: *i32, f: %c fn(i32) -> i32) -> i32 where requires separated(p, carried_view(f))`
+    let callee = fc.decls.add(.exported = true);
+    let callee_sig = make_fn_sig_exact(fc, [ptr_i32_t.core, empty_clo_ty.core].as_slice(), TermId.ty_i32);
+    std.panic.assert(fc.decls.set_signature(callee, TypeId.from_term(pool, callee_sig).unwrap()));
+    var c_words = Vec<u32>.new();
+    Fact {
+        action: .separated,
+        place: Place { root: .param, ordinal: 0u32 },
+        target: Place { root: .param, ordinal: 1u32, carried: true },
+    }
+        .encode(c_words.ref);
+    Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } }.encode(c_words.ref);
+    std.panic.assert(fc.decls.set_contract(callee, c_words.as_slice()));
+
+    -- mode 0: zero-capture closure -> PASS
+    -- mode 1: scalar-capture closure (`k: i32`) -> PASS
+    -- mode 2: pointer-capture closure (`ptr = x.ref`) -> FAIL `SeparationUnproven` (E7307)
+    for mode in 0u32..3u32 {
+        let caller = fc.decls.add(.exported = true);
+        set_fn_sig(fc, caller, Slice<TermId>.empty(), TermId.ty_i32);
+        var b = BodyIrBuilder.new(caller);
+        let x = b.push_local(local_meta(i32_t)).unwrap();
+        let x_init = b.push_expr(RawOp.lit_i64, 21u64, i32_t);
+        let bind_x = b.push_expr(RawOp.let_op, pack2(x.raw_u32(), x_init.raw_u32()), unit_t);
+        let x_r1 = b.local_read(x).unwrap();
+        let x_addr = b.push_expr(RawOp.address_of, x_r1.raw_u32().as(u64), ptr_i32_t);
+        let clo_param = b.push_local(param_meta(i32_t)).unwrap();
+        let clo_body = b.local_read(clo_param).unwrap();
+        var stmts = Vec<ExprId>.new();
+        stmts.push(bind_x);
+        let clo = if mode == 0u32 {
+            let pkt = [BodyOperand.word(1u32), .word(0u32), .local(clo_param)];
+            b.packet_expr(RawOp.closure, .expr(clo_body), pkt.as_slice(), empty_clo_ty).unwrap()
+        } else if mode == 1u32 {
+            let k = b.push_local(local_meta(i32_t, .mutable = false)).unwrap();
+            let k_val = b.push_expr(RawOp.lit_i64, 1u64, i32_t);
+            stmts.push(b.push_expr(RawOp.let_op, pack2(k.raw_u32(), k_val.raw_u32()), unit_t));
+            let pkt =
+                [
+                    BodyOperand.word(1u32),
+                    .word(1u32),
+                    .local(clo_param),
+                    .local(k),
+                    .ty(i32_t),
+                    .absent,
+                ];
+            b.packet_expr(RawOp.closure, .expr(clo_body), pkt.as_slice(), empty_clo_ty).unwrap()
+        } else {
+            let ptr = b.push_local(local_meta(ptr_i32_t, .mutable = false)).unwrap();
+            let x_r2 = b.local_read(x).unwrap();
+            let ptr_init = b.push_expr(RawOp.address_of, x_r2.raw_u32().as(u64), ptr_i32_t);
+            stmts.push(b.push_expr(RawOp.let_op, pack2(ptr.raw_u32(), ptr_init.raw_u32()), unit_t));
+            let pkt =
+                [
+                    BodyOperand.word(1u32),
+                    .word(1u32),
+                    .local(clo_param),
+                    .local(ptr),
+                    .ty(ptr_i32_t),
+                    .absent,
+                ];
+            b.packet_expr(RawOp.closure, .expr(clo_body), pkt.as_slice(), cap_clo_ty).unwrap()
+        }
+        let fn_expr = b.push_expr(RawOp.function, callee.raw_u32().as(u64), ty(callee_sig));
+        let call_expr = b.call(fn_expr, [x_addr, clo].as_slice(), i32_t).unwrap();
+        let root = b.block(stmts.as_slice(), call_expr, i32_t).unwrap();
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+        if mode < 2u32 {
+            std.panic.assert(res.is_ok());
+        } else {
+            std.panic.assert(res matches error VerifyErr.SeparationUnproven(_));
+        }
+    }
+}
+
+test wave38_0417_empty_record_carried_view_positive_and_pointer_negative {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let u32_t = ty(TermId.ty_u32);
+    let ptr_u32_t = ptr_of(fc, TermId.ty_u32);
+    let unit_t = ty(TermId.ty_unit);
+
+    let pure_item_decl = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(pure_item_decl, [TermId.ty_u32].as_slice()));
+    let pure_item_t = ty(pool.alloc_term(RawTermTag.nominal_nullary, pure_item_decl.raw_u32()));
+
+    let ptr_item_decl = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(ptr_item_decl, [ptr_u32_t.core].as_slice()));
+    let ptr_item_t = ty(pool.alloc_term(RawTermTag.nominal_nullary, ptr_item_decl.raw_u32()));
+
+    for mode in 0u32..2u32 {
+        let item_decl = if mode == 0u32 { pure_item_decl } else { ptr_item_decl }
+        let item_t = if mode == 0u32 { pure_item_t } else { ptr_item_t }
+        let consume = fc.decls.add(.exported = true);
+        let consume_sig = make_fn_sig_exact(fc, [ptr_u32_t.core, item_t.core].as_slice(), TermId.ty_u32);
+        std.panic.assert(fc.decls.set_signature(consume, TypeId.from_term(pool, consume_sig).unwrap()));
+        var c_words = Vec<u32>.new();
+        Fact {
+            action: .separated,
+            place: Place { root: .param, ordinal: 0u32 },
+            target: Place { root: .param, ordinal: 1u32, carried: true },
+        }
+            .encode(c_words.ref);
+        Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } }.encode(c_words.ref);
+        std.panic.assert(fc.decls.set_contract(consume, c_words.as_slice()));
+
+        let caller = fc.decls.add(.exported = true);
+        set_fn_sig(fc, caller, Slice<TermId>.empty(), TermId.ty_u32);
+        var b = BodyIrBuilder.new(caller);
+        let n = b.push_local(local_meta(u32_t)).unwrap();
+        let n_init = b.push_expr(RawOp.lit_u64, 20u64, u32_t);
+        let bind_n = b.push_expr(RawOp.let_op, pack2(n.raw_u32(), n_init.raw_u32()), unit_t);
+        let n_r1 = b.local_read(n).unwrap();
+        let n_addr = b.push_expr(RawOp.address_of, n_r1.raw_u32().as(u64), ptr_u32_t);
+        let field_val = if mode == 0u32 {
+            b.push_expr(RawOp.lit_u64, 22u64, u32_t)
+        } else {
+            let n_r2 = b.local_read(n).unwrap();
+            b.push_expr(RawOp.address_of, n_r2.raw_u32().as(u64), ptr_u32_t)
+        }
+        let item_expr =
+            b
+                .packet_expr(
+                    RawOp.record,
+                    .decl(item_decl),
+                    [BodyOperand.word(1u32), .expr(field_val)].as_slice(),
+                    item_t,
+                )
+                .unwrap();
+        let fn_expr = b.push_expr(RawOp.function, consume.raw_u32().as(u64), ty(consume_sig));
+        let call_expr = b.call(fn_expr, [n_addr, item_expr].as_slice(), u32_t).unwrap();
+        let root = b.block([bind_n].as_slice(), call_expr, u32_t).unwrap();
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let res = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty());
+        if mode == 0u32 {
+            std.panic.assert(res.is_ok());
+        } else {
+            std.panic.assert(res matches error VerifyErr.SeparationUnproven(_));
+        }
+    }
+}
+
+test wave38_0421_quote_view_override_const_ptr_positive_and_nonempty_negative {
+    let target = TargetSpec.host_x86_64_linux();
+    let void_t = ty(TermId.ty_void);
+
+    -- mode 0 (`repro.fl`): trait default is `self`, `impl Store for Inert` overrides `region` to `empty_view()` -> PASS.
+    -- mode 1 (`write.fl`): trait default is `empty_view()`, `impl Store for Inert` overrides `region` to `self` -> FAIL `ReadOnlyWrite`.
+    for mode in 0u32..2u32 {
+        var unit = Fcu.new(target);
+        let fc = unit.ref;
+        let pool = fc.pool;
+        let region_name = fc.strings.intern("region").unwrap();
+
+        let store_tr = fc.decls.add(.exported = true);
+        let region_req = fc.decls.add(.exported = true, .name = region_name);
+        std.panic.assert(fc.decls.set_associated(store_tr, [region_req].as_slice()));
+        if mode == 1u32 {
+            -- Trait default `region` returns `empty_view()`; concrete impl MUST override this!
+            std.panic.assert(fc.decls.set_contract(region_req, Slice<u32>.empty(), .proved_empty = true));
+        }
+
+        let inert_decl = fc.decls.add(.exported = true);
+        std.panic.assert(fc.decls.set_fields(inert_decl, [TermId.ty_u32].as_slice()));
+        let inert_ty = pool.alloc_term(RawTermTag.nominal_nullary, inert_decl.raw_u32());
+        let ptr_inert = pool.alloc_term(RawTermTag.pointer, inert_ty.raw_u32());
+        let lift_ptr_inert = pool.alloc_term(RawTermTag.lift_op, ptr_inert.raw_u32());
+
+        -- Pointer-typed `const ptr: *Inert = inert.ref` (exercises `global_subject` + `pointer_subject`).
+        let ptr_const = fc.decls.add(.exported = true);
+        std.panic.assert(fc.decls.set_signature(ptr_const, TypeId.from_term(pool, ptr_inert).unwrap()));
+        let ro_val = luna_pool.FrozenConstant.from_term(pool, TermId.val_false).unwrap();
+        std.panic.assert(fc.decls.set_const_value(ptr_const, ro_val));
+        std.panic.assert_eq(pipeline.pointer_subject(fc, lift_ptr_inert), TypeRef.pure_core(inert_ty));
+        std.panic.assert_eq(pipeline.global_subject(fc, ptr_const.raw_u32()).unwrap(), TypeRef.pure_core(inert_ty));
+
+        let impl_inert = fc.decls.add();
+        let region_impl = fc.decls.add(.name = region_name);
+        std.panic.assert(fc.decls.set_associated(impl_inert, [region_impl].as_slice()));
+        if mode == 0u32 {
+            std.panic.assert(fc.decls.set_contract(region_impl, Slice<u32>.empty(), .proved_empty = true));
+        } else {
+            var self_words = Vec<u32>.new();
+            Fact { action: .returned, place: Place { root: .param, ordinal: 0u32 } }.encode(self_words.ref);
+            std.panic.assert(fc.decls.set_contract(region_impl, self_words.as_slice()));
+        }
+
+        var idx = ImplIndexBuilder.new();
+        std
+            .panic
+            .assert(
+                idx
+                    .add_for(
+                        pool,
+                        ImplEntry {
+                            impl_decl: impl_inert,
+                            trait_decl: store_tr,
+                            subject: inert_ty,
+                            phase: .runtime,
+                        },
+                    ),
+            );
+        fc.impl_index.* = idx.freeze();
+
+        -- `pub fn use_store() where S :- Store, quote p: lift *S, outcomes modify(S.as(Store).region(p))`
+        let use_store = fc.decls.add(.exported = true);
+        let use_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_void);
+        std.panic.assert(fc.decls.set_signature(use_store, TypeId.from_term(pool, use_sig).unwrap()));
+        var u_words = Vec<u32>.new();
+        Fact { action: .write, place: Place { root: .env_param, ordinal: 0u32 } }.encode(u_words.ref);
+        let u_views = [0u32, region_req.raw_u32(), store_tr.raw_u32()];
+        std
+            .panic
+            .assert(fc.decls.set_contract(use_store, u_words.as_slice(), .effect_views = u_views.as_slice()));
+
+        let run_decl = fc.decls.add(.exported = true);
+        set_fn_sig(fc, run_decl, Slice<TermId>.empty(), TermId.ty_void);
+        var b = BodyIrBuilder.new(run_decl);
+        let env_id =
+            pool
+                .intern_env(
+                    [RuntimeAtom { kind: .global_singleton, payload_a: ptr_const.raw_u32(), payload_b: 0u32 }]
+                        .as_slice(),
+                );
+        let fn_expr =
+            b
+                .packet_expr(
+                    RawOp.function_instance,
+                    .decl(use_store),
+                    [BodyOperand.word(0u32), .word(env_id.raw_u32())].as_slice(),
+                    ty(use_sig),
+                )
+                .unwrap();
+        let call_expr = b.call(fn_expr, Slice<ExprId>.empty(), void_t).unwrap();
+        let body = b.finish(call_expr).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+
+        var pt = PerThread<fc>.new(0u16);
+        var ov = ImplOverlay.new();
+        var ev = pipeline.select_empty_views(pt.ref, body.ref, ov.ref).unwrap();
+        var orc = oracle.Oracle {}
+        var sig = signatures.Signature.read(fc, run_decl).unwrap();
+        let res =
+            memory_effects
+                .analyze(
+                    fc,
+                    body.ref,
+                    cfg.ref,
+                    orc.ref,
+                    Slice<CleanupSite>.empty(),
+                    Slice<u32>.empty(),
+                    sig.ref,
+                    .empty_views = ev.ref,
+                );
+        if mode == 0u32 {
+            std.panic.assert(res.is_ok());
+        } else {
+            std.panic.assert(res matches error VerifyErr.ReadOnlyWrite(_));
+        }
+    }
+}
+
+test wave38_0102_container_write_provenance_param_global_slot1_and_dual_write {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let i32_t = ty(TermId.ty_i32);
+    let ptr_i32_t = ptr_of(fc, TermId.ty_i32);
+    let unit_t = ty(TermId.ty_unit);
+    let void_t = ty(TermId.ty_void);
+
+    -- Generic `struct Vec<T> { raw_addr: usize, raw_len: usize, raw_cap: usize }`
+    let vec_decl = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(
+            fc.decls.set_fields(vec_decl, [TermId.ty_usize, TermId.ty_usize, TermId.ty_usize].as_slice()),
+        );
+    let t_var = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let vec_t =
+        pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, t_var.raw_u32()].as_slice());
+    let ptr_vec_t = pool.alloc_term(RawTermTag.pointer, vec_t.raw_u32());
+
+    let vec_ptr_i32 =
+        ty(
+            pool
+                .intern(
+                    RawTermTag.nominal,
+                    0u32,
+                    [vec_decl.raw_u32(), 1u32, ptr_i32_t.core.raw_u32()].as_slice(),
+                ),
+        );
+    let ptr_vec_ptr_i32 = ptr_of(fc, vec_ptr_i32.core);
+    let vec_i32 =
+        ty(pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, TermId.ty_i32.raw_u32()].as_slice()));
+    let ptr_vec_i32 = ptr_of(fc, vec_i32.core);
+
+    -- `pub fn push<T>(*self: *Vec<T>, value: T)` with `outcomes write(self)` (NO explicit `connect`!).
+    let push_decl = fc.decls.add(.exported = true);
+    let push_sig = make_fn_sig_exact(fc, [ptr_vec_t, t_var].as_slice(), TermId.ty_void);
+    std.panic.assert(fc.decls.set_signature(push_decl, TypeId.from_term(pool, push_sig).unwrap()));
+    var w0 = Vec<u32>.new();
+    Fact { action: .write, place: Place { root: .param, ordinal: 0u32 } }.encode(w0.ref);
+    std.panic.assert(fc.decls.set_contract(push_decl, w0.as_slice()));
+
+    -- `pub fn push_slot1<T>(value: T, dst: *Vec<T>)` with `outcomes write(param(1))` (Defect B: `dst_slot == 1`!).
+    let push1_decl = fc.decls.add(.exported = true);
+    let push1_sig = make_fn_sig_exact(fc, [t_var, ptr_vec_t].as_slice(), TermId.ty_void);
+    std.panic.assert(fc.decls.set_signature(push1_decl, TypeId.from_term(pool, push1_sig).unwrap()));
+    var w1 = Vec<u32>.new();
+    Fact { action: .write, place: Place { root: .param, ordinal: 1u32 } }.encode(w1.ref);
+    std.panic.assert(fc.decls.set_contract(push1_decl, w1.as_slice()));
+
+    -- `pub fn init_and_push<T>(dst: *Vec<*T>, p: *T)` with `outcomes write(param(0)) and write(param(1))` (Defect C!).
+    let ptr_t = pool.alloc_term(RawTermTag.pointer, t_var.raw_u32());
+    let vec_ptr_t =
+        pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, ptr_t.raw_u32()].as_slice());
+    let ptr_vec_ptr_t = pool.alloc_term(RawTermTag.pointer, vec_ptr_t.raw_u32());
+    let dual_decl = fc.decls.add(.exported = true);
+    let dual_sig = make_fn_sig_exact(fc, [ptr_vec_ptr_t, ptr_t].as_slice(), TermId.ty_void);
+    std.panic.assert(fc.decls.set_signature(dual_decl, TypeId.from_term(pool, dual_sig).unwrap()));
+    var w_dual = Vec<u32>.new();
+    Fact { action: .write, place: Place { root: .param, ordinal: 0u32 } }.encode(w_dual.ref);
+    Fact { action: .write, place: Place { root: .param, ordinal: 1u32 } }.encode(w_dual.ref);
+    std.panic.assert(fc.decls.set_contract(dual_decl, w_dual.as_slice()));
+
+    -- `static mut GLOBAL_VEC: Vec<*i32>`
+    let global_vec = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_signature(global_vec, TypeId.from_term(pool, vec_ptr_i32.core).unwrap()));
+
+    -- 1. Negative A (`Param` target): `fn leak_param(out: *Vec<*i32>) { var x = 1; out.push(x.ref); }` -> `StackEscape` (E7306)
+    let _ = do {
+        let caller = fc.decls.add();
+        set_fn_sig(fc, caller, [ptr_vec_ptr_i32.core].as_slice(), TermId.ty_void);
+        var b = BodyIrBuilder.new(caller);
+        let out = b.push_local(param_meta(ptr_vec_ptr_i32)).unwrap();
+        let x = b.push_local(local_meta(i32_t)).unwrap();
+        let x_init = b.push_expr(RawOp.lit_i64, 42u64, i32_t);
+        let bind_x = b.push_expr(RawOp.let_op, pack2(x.raw_u32(), x_init.raw_u32()), unit_t);
+        let r_out = b.local_read(out).unwrap();
+        let r_x = b.local_read(x).unwrap();
+        let x_addr = b.push_expr(RawOp.address_of, r_x.raw_u32().as(u64), ptr_i32_t);
+        let fn_e = b.push_expr(RawOp.function, push_decl.raw_u32().as(u64), ty(push_sig));
+        let call_e = b.call(fn_e, [r_out, x_addr].as_slice(), void_t).unwrap();
+        let root = b.block([bind_x].as_slice(), call_e, void_t).unwrap();
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        std
+            .panic
+            .assert(
+                verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty())
+                    matches error VerifyErr.StackEscape(_),
+            );
+    };
+
+    -- 2. Negative B (`Global` target): `fn leak_global() { var x = 1; GLOBAL_VEC.push(x.ref); }` -> `StackEscape` (E7306)
+    let _ = do {
+        let caller = fc.decls.add();
+        set_fn_sig(fc, caller, Slice<TermId>.empty(), TermId.ty_void);
+        var b = BodyIrBuilder.new(caller);
+        let x = b.push_local(local_meta(i32_t)).unwrap();
+        let x_init = b.push_expr(RawOp.lit_i64, 42u64, i32_t);
+        let bind_x = b.push_expr(RawOp.let_op, pack2(x.raw_u32(), x_init.raw_u32()), unit_t);
+        let g_addr = b.push_expr(RawOp.static_address, global_vec.raw_u32().as(u64), ptr_vec_ptr_i32);
+        let r_x = b.local_read(x).unwrap();
+        let x_addr = b.push_expr(RawOp.address_of, r_x.raw_u32().as(u64), ptr_i32_t);
+        let fn_e = b.push_expr(RawOp.function, push_decl.raw_u32().as(u64), ty(push_sig));
+        let call_e = b.call(fn_e, [g_addr, x_addr].as_slice(), void_t).unwrap();
+        let root = b.block([bind_x].as_slice(), call_e, void_t).unwrap();
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        std
+            .panic
+            .assert(
+                verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty())
+                    matches error VerifyErr.StackEscape(_),
+            );
+    };
+
+    -- 3. Negative C (`dst_slot == 1` local container): `push_slot1(x.ref, holder.ref)` then `return holder` -> `StackEscape` (E7306)
+    let _ = do {
+        let caller = fc.decls.add();
+        set_fn_sig(fc, caller, Slice<TermId>.empty(), vec_ptr_i32.core);
+        var b = BodyIrBuilder.new(caller);
+        let holder = b.push_local(local_meta(vec_ptr_i32)).unwrap();
+        let x = b.push_local(local_meta(i32_t)).unwrap();
+        let z0 = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_usize));
+        let z1 = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_usize));
+        let z2 = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_usize));
+        let h_init =
+            b
+                .packet_expr(
+                    RawOp.record,
+                    .decl(vec_decl),
+                    [BodyOperand.word(3u32), .expr(z0), .expr(z1), .expr(z2)].as_slice(),
+                    vec_ptr_i32,
+                )
+                .unwrap();
+        let bind_h = b.push_expr(RawOp.let_op, pack2(holder.raw_u32(), h_init.raw_u32()), unit_t);
+        let x_init = b.push_expr(RawOp.lit_i64, 7u64, i32_t);
+        let bind_x = b.push_expr(RawOp.let_op, pack2(x.raw_u32(), x_init.raw_u32()), unit_t);
+        let r_x = b.local_read(x).unwrap();
+        let x_addr = b.push_expr(RawOp.address_of, r_x.raw_u32().as(u64), ptr_i32_t);
+        let r_h = b.local_read(holder).unwrap();
+        let h_addr = b.push_expr(RawOp.address_of, r_h.raw_u32().as(u64), ptr_vec_ptr_i32);
+        let fn_e = b.push_expr(RawOp.function, push1_decl.raw_u32().as(u64), ty(push1_sig));
+        let call_e = b.call(fn_e, [x_addr, h_addr].as_slice(), void_t).unwrap();
+        let ret_h = b.local_read(holder).unwrap();
+        let root = b.block([bind_h, bind_x, call_e].as_slice(), ret_h, vec_ptr_i32).unwrap();
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        std
+            .panic
+            .assert(
+                verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty())
+                    matches error VerifyErr.StackEscape(_),
+            );
+    };
+
+    -- 4. Negative D (Defect C — both `dst` and `p` written): `init_and_push(out, x.ref)` -> `StackEscape` (E7306)
+    let _ = do {
+        let caller = fc.decls.add();
+        set_fn_sig(fc, caller, [ptr_vec_ptr_i32.core].as_slice(), TermId.ty_void);
+        var b = BodyIrBuilder.new(caller);
+        let out = b.push_local(param_meta(ptr_vec_ptr_i32)).unwrap();
+        let x = b.push_local(local_meta(i32_t)).unwrap();
+        let x_init = b.push_expr(RawOp.lit_i64, 1u64, i32_t);
+        let bind_x = b.push_expr(RawOp.let_op, pack2(x.raw_u32(), x_init.raw_u32()), unit_t);
+        let r_out = b.local_read(out).unwrap();
+        let r_x = b.local_read(x).unwrap();
+        let x_addr = b.push_expr(RawOp.address_of, r_x.raw_u32().as(u64), ptr_i32_t);
+        let fn_e = b.push_expr(RawOp.function, dual_decl.raw_u32().as(u64), ty(dual_sig));
+        let call_e = b.call(fn_e, [r_out, x_addr].as_slice(), void_t).unwrap();
+        let root = b.block([bind_x].as_slice(), call_e, void_t).unwrap();
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        std
+            .panic
+            .assert(
+                verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty())
+                    matches error VerifyErr.StackEscape(_),
+            );
+    };
+
+    -- 5. Positive control: scalar `Vec<i32>.push(local_i32)` passes cleanly with zero false escape.
+    let _ = do {
+        let caller = fc.decls.add();
+        set_fn_sig(fc, caller, [ptr_vec_i32.core].as_slice(), TermId.ty_void);
+        var b = BodyIrBuilder.new(caller);
+        let out = b.push_local(param_meta(ptr_vec_i32)).unwrap();
+        let x = b.push_local(local_meta(i32_t)).unwrap();
+        let x_init = b.push_expr(RawOp.lit_i64, 42u64, i32_t);
+        let bind_x = b.push_expr(RawOp.let_op, pack2(x.raw_u32(), x_init.raw_u32()), unit_t);
+        let r_out = b.local_read(out).unwrap();
+        let r_x = b.local_read(x).unwrap();
+        let fn_e = b.push_expr(RawOp.function, push_decl.raw_u32().as(u64), ty(push_sig));
+        let call_e = b.call(fn_e, [r_out, r_x].as_slice(), void_t).unwrap();
+        let root = b.block([bind_x].as_slice(), call_e, void_t).unwrap();
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        std.panic.assert(verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty()).is_ok());
+    }
+}
+
+test wave38_0167_outer_effect_abort_emits_unwind_cleanup_for_live_inner_continuation {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let u32_t = ty(TermId.ty_u32);
+    let unit_t = ty(TermId.ty_unit);
+
+    let drop_tr = fc.decls.add();
+    let drop_req = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(drop_tr, [drop_req].as_slice()));
+    let cont_decl = fc.decls.add();
+    let cont_ty = ty(pool.alloc_term(RawTermTag.nominal_nullary, cont_decl.raw_u32()));
+    let inner_eff = fc.decls.add();
+    let outer_cap = fc.decls.add();
+    let outer_dir = fc.decls.add();
+    std.panic.assert(fc.decls.set_effect_abi(inner_eff, 2u8));
+    std.panic.assert(fc.decls.set_effect_abi(outer_cap, 2u8));
+    std.panic.assert(fc.decls.set_effect_abi(outer_dir, 0u8));
+
+    var ov = ImplOverlay.new();
+    ov.register(.resource(.drop), drop_tr);
+    ov.push_local_impl(local_impl_entry(cont_ty, drop_tr));
+    var pt = PerThread<fc>.new(0u16);
+    let op_sig = ty(make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_u32));
+
+    -- mode 0: outer capturing effect (`abi = 2`) while `k` is live -> unwind drop site for `k` at outer req!
+    -- mode 1: outer direct effect (`abi = 0`) handled outside inner arm while `k` is live -> unwind drop site for `k`!
+    -- mode 2: normal-resume control (`k` consumed BEFORE outer effect) -> ZERO unwind drop site for `k` at outer req!
+    for mode in 0u32..3u32 {
+        var b = BodyIrBuilder.new(fc.decls.add());
+        let _ = b.push_witness(witness_rec(cont_ty, drop_tr)).unwrap();
+        let k_local = b.push_local(local_meta(cont_ty, .mutable = false)).unwrap();
+        let k_wild = b.push_pattern(RawPatOp.wild, 0u64);
+        let k_pat = b.push_pattern(RawPatOp.binding, pack2(k_local.raw_u32(), k_wild.raw_u32()));
+
+        let inner_req_pkt = [BodyOperand.decl(inner_eff), .word(0u32), .ty(op_sig), .word(0u32)];
+        let inner_req = b.packet_expr(RawOp.effect_request, .word(2u32), inner_req_pkt.as_slice(), u32_t).unwrap();
+
+        let outer_op = if mode == 1u32 { outer_dir } else { outer_cap }
+        let outer_abi: u32 = if mode == 1u32 { 0u32 } else { 2u32 }
+        let outer_req_pkt = [BodyOperand.decl(outer_op), .word(0u32), .ty(op_sig), .word(0u32)];
+        let outer_req =
+            b.packet_expr(RawOp.effect_request, .word(outer_abi), outer_req_pkt.as_slice(), u32_t).unwrap();
+
+        let arm_body = if mode == 2u32 {
+            -- Consume `k` into a discard before invoking `outer_cap()#`.
+            let k_read = b.local_read(k_local).unwrap();
+            let k_disc = b.push_expr(RawOp.discard_op, k_read.raw_u32().as(u64), unit_t);
+            b.block([k_disc].as_slice(), outer_req, u32_t).unwrap()
+        } else {
+            outer_req
+        }
+        let inner_h_pkt =
+            [
+                BodyOperand.word(1u32),
+                .word(0u32),
+                .decl(inner_eff),
+                .word(0u32),
+                .word(2u32),
+                .absent,
+                .ty(u32_t),
+                .word(1u32),
+                .pat(k_pat),
+                .absent,
+                .expr(arm_body),
+            ];
+        let inner_handle =
+            b.packet_expr(RawOp.effect_handle, .expr(inner_req), inner_h_pkt.as_slice(), u32_t).unwrap();
+
+        let wild = b.push_pattern(RawPatOp.wild, 0u64);
+        let fallback = b.push_expr(RawOp.lit_u64, 40u64, u32_t);
+        let outer_h_pkt =
+            [
+                BodyOperand.word(1u32),
+                .word(0u32),
+                .decl(outer_op),
+                .word(0u32),
+                .word(outer_abi),
+                .absent,
+                .ty(u32_t),
+                .word(1u32),
+                .pat(wild),
+                .absent,
+                .expr(fallback),
+            ];
+        let root =
+            b.packet_expr(RawOp.effect_handle, .expr(inner_handle), outer_h_pkt.as_slice(), u32_t).unwrap();
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let plan = verify_affine_cleanup(pt.ref, body.ref, cfg.ref, ov.ref).unwrap();
+
+        var saw_unwind_k = false;
+        for i in 0usize..plan.sites.len() {
+            let s = plan.sites.get(i).unwrap();
+            if s.site_expr == outer_req and s.runs_on_unwind and (s.kind matches .drop_local(loc) if loc == k_local) {
+                saw_unwind_k = true;
+            }
+        }
+        if mode < 2u32 {
+            std.panic.assert(saw_unwind_k);
+            std.panic.assert(plan.has_drop_across_unwind);
+        } else {
+            std.panic.assert(not saw_unwind_k);
+        }
+    }
+}
+
+test wave38_0389_same_vector_guard_drop_rejects_after_buffer_kill_while_sibling_passes {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let u32_t = ty(TermId.ty_u32);
+    let unit_t = ty(TermId.ty_unit);
+    let void_t = ty(TermId.ty_void);
+
+    let vec_decl = fc.decls.add(.exported = true);
+    std
+        .panic
+        .assert(
+            fc.decls.set_fields(vec_decl, [TermId.ty_usize, TermId.ty_usize, TermId.ty_usize].as_slice()),
+        );
+    let mutex_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(mutex_decl, [TermId.ty_u32].as_slice()));
+    let mutex_u32 = pool.alloc_term(RawTermTag.nominal_nullary, mutex_decl.raw_u32());
+    let ptr_mutex_u32 = ptr_of(fc, mutex_u32);
+
+    let guard_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(guard_decl, [ptr_mutex_u32.core].as_slice()));
+    let guard_t = ty(pool.alloc_term(RawTermTag.nominal_nullary, guard_decl.raw_u32()));
+
+    let drop_tr = fc.decls.add(.exported = true);
+    let drop_req = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(drop_tr, [drop_req].as_slice()));
+    let drop_impl = fc.decls.add();
+    let guard_drop = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(drop_impl, [guard_drop].as_slice()));
+    set_fn_sig(fc, guard_drop, [ptr_of(fc, guard_t.core).core].as_slice(), TermId.ty_void);
+
+    let vec_mutex =
+        pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, mutex_u32.raw_u32()].as_slice());
+    let vec_u32 =
+        pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, TermId.ty_u32.raw_u32()].as_slice());
+    let vec_drop_impl = fc.decls.add();
+    var vidx = ImplIndexBuilder.new();
+    let tv0 = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let vec_generic = pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, tv0.raw_u32()].as_slice());
+    std
+        .panic
+        .assert(
+            vidx
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: vec_drop_impl,
+                        trait_decl: drop_tr,
+                        subject: vec_generic,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    fc.impl_index.* = vidx.freeze();
+    let store_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_fields(store_decl, [vec_mutex, vec_u32].as_slice()));
+    let store_ty = pool.alloc_term(RawTermTag.nominal_nullary, store_decl.raw_u32());
+    let ptr_store = ptr_of(fc, store_ty);
+
+    -- `get_gate(*Vec<Mutex<u32>>) -> &self.0.* *Mutex<u32>`
+    let formal0_rt = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let f0_rt = pool.intern(RawTermTag.runtime_field, 0u32, [formal0_rt.raw_u32(), 0u32].as_slice());
+    let f0_deref_rt = pool.intern(RawTermTag.runtime_field, 0u32, [f0_rt.raw_u32(), u32.MAX].as_slice());
+    let ret_gate_ty =
+        pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [ptr_mutex_u32.core.raw_u32(), TermId.ty_reachability.raw_u32(), f0_deref_rt.raw_u32()].as_slice(),
+            );
+    let get_gate = fc.decls.add(.exported = true);
+    let get_sig = make_fn_sig_exact(fc, [ptr_of(fc, vec_mutex).core].as_slice(), ret_gate_ty);
+    std.panic.assert(fc.decls.set_signature(get_gate, TypeId.from_term(pool, get_sig).unwrap()));
+    let site0 = ExprId.new(0u32).unwrap();
+    let buf_place = Place { root: .param, ordinal: 0u32 }.project(0u32, site0).unwrap().pointee(site0).unwrap();
+    var get_words = Vec<u32>.new();
+    Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } }.encode(get_words.ref);
+    std.panic.assert(fc.decls.set_contract(get_gate, get_words.as_slice()));
+
+    -- `lock(*Mutex<u32>) -> &self Guard`
+    let ret_guard_ty =
+        pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [guard_t.core.raw_u32(), TermId.ty_reachability.raw_u32(), formal0_rt.raw_u32()].as_slice(),
+            );
+    let lock_fn = fc.decls.add(.exported = true);
+    let lock_sig = make_fn_sig_exact(fc, [ptr_mutex_u32.core].as_slice(), ret_guard_ty);
+    std.panic.assert(fc.decls.set_signature(lock_fn, TypeId.from_term(pool, lock_sig).unwrap()));
+    var lock_words = Vec<u32>.new();
+    Fact { action: .write, place: Place { root: .param, ordinal: 0u32 } }.encode(lock_words.ref);
+    std.panic.assert(fc.decls.set_contract(lock_fn, lock_words.as_slice()));
+
+    -- `grow_gates(*Vec<Mutex<u32>>)` / `grow_items(*Vec<u32>)`: `kill(self.0.*, ALLOC_ONLY_KILL)`
+    let grow_gates = fc.decls.add(.exported = true);
+    let gg_sig = make_fn_sig_exact(fc, [ptr_of(fc, vec_mutex).core].as_slice(), TermId.ty_void);
+    std.panic.assert(fc.decls.set_signature(grow_gates, TypeId.from_term(pool, gg_sig).unwrap()));
+    let grow_items = fc.decls.add(.exported = true);
+    let gi_sig = make_fn_sig_exact(fc, [ptr_of(fc, vec_u32).core].as_slice(), TermId.ty_void);
+    std.panic.assert(fc.decls.set_signature(grow_items, TypeId.from_term(pool, gi_sig).unwrap()));
+    var grow_words = Vec<u32>.new();
+    Fact { action: .write, place: Place { root: .param, ordinal: 0u32 } }.encode(grow_words.ref);
+    Fact { action: .kill, place: buf_place, target: Place.ALLOC_ONLY_KILL }.encode(grow_words.ref);
+    std.panic.assert(fc.decls.set_contract(grow_gates, grow_words.as_slice()));
+    std.panic.assert(fc.decls.set_contract(grow_items, grow_words.as_slice()));
+
+    -- mode 0 (`0389/repro.fl`): grow sibling `self.items` while `guard` holds `self.gates` -> PASS.
+    -- mode 1 (`0389/same.fl`): grow same `self.gates` while `guard` holds `self.gates` -> FAIL `UseAfterKill` (E7302) at drop!
+    for mode in 0u32..2u32 {
+        let caller = fc.decls.add();
+        set_fn_sig(fc, caller, [ptr_store.core].as_slice(), TermId.ty_void);
+        var b = BodyIrBuilder.new(caller);
+        let wi =
+            b
+                .push_witness(
+                    BodyWitnessRecord {
+                        kind: .frozen_impl(drop_impl),
+                        trait_decl: drop_tr,
+                        phase: .runtime_phase,
+                        subject: guard_t,
+                        impl_subst: ExtraSlice.EMPTY,
+                        env_deliveries: ExtraSlice.EMPTY,
+                    },
+                )
+                .unwrap();
+        let p_self = b.push_local(param_meta(ptr_store)).unwrap();
+        let g_local = b.push_local(local_meta(guard_t, .mutable = false)).unwrap();
+
+        let s1 = b.local_read(p_self).unwrap();
+        let gates_p = b.push_expr(RawOp.ptr_field, pack2(s1.raw_u32(), 0u32), ptr_of(fc, vec_mutex));
+        let f_get = b.push_expr(RawOp.function, get_gate.raw_u32().as(u64), ty(get_sig));
+        let gate = b.call(f_get, [gates_p].as_slice(), ptr_mutex_u32).unwrap();
+        let f_lock = b.push_expr(RawOp.function, lock_fn.raw_u32().as(u64), ty(lock_sig));
+        let locked = b.call(f_lock, [gate].as_slice(), guard_t).unwrap();
+        let bind_g = b.push_expr(RawOp.let_op, pack2(g_local.raw_u32(), locked.raw_u32()), unit_t);
+
+        let s2 = b.local_read(p_self).unwrap();
+        let grow_call = if mode == 0u32 {
+            let items_p = b.push_expr(RawOp.ptr_field, pack2(s2.raw_u32(), 1u32), ptr_of(fc, vec_u32));
+            let f_gi = b.push_expr(RawOp.function, grow_items.raw_u32().as(u64), ty(gi_sig));
+            b.call(f_gi, [items_p].as_slice(), void_t).unwrap()
+        } else {
+            let gates_p2 = b.push_expr(RawOp.ptr_field, pack2(s2.raw_u32(), 0u32), ptr_of(fc, vec_mutex));
+            let f_gg = b.push_expr(RawOp.function, grow_gates.raw_u32().as(u64), ty(gg_sig));
+            b.call(f_gg, [gates_p2].as_slice(), void_t).unwrap()
+        }
+        let ret_unit = b.push_expr(RawOp.unit, 0u64, void_t);
+        let root = b.block([bind_g, grow_call].as_slice(), ret_unit, void_t).unwrap();
+        let body = b.finish(root).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let drop_site =
+            [CleanupSite { site_expr: root, kind: .drop_local(g_local), runs_on_unwind: false, witness: wi }];
+        var orc = oracle.Oracle {}
+        var sig = signatures.Signature.read(fc, caller).unwrap();
+        let res =
+            memory_effects
+                .analyze(
+                    fc,
+                    body.ref,
+                    cfg.ref,
+                    orc.ref,
+                    drop_site.as_slice(),
+                    Slice<u32>.empty(),
+                    sig.ref,
+                    .drop_trait = drop_tr,
+                );
+        if mode == 0u32 {
+            std.panic.assert(res.is_ok());
+        } else {
+            std.panic.assert(res matches error VerifyErr.UseAfterKill(_));
+        }
+    }
+}

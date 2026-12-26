@@ -181,6 +181,44 @@ test mono_term_nesting_depth_catches_deep_polymorphic_recursion {
         );
 }
 
+test mono_queue_allows_over_512_finite_horizontal_instances_and_rejects_recursion {
+    var fc = luna_fcu.Fcu.new(TargetSpec.host_x86_64_linux());
+    let decl = fc.ref.decls.add();
+    var body = luna_body_ir.BodyIr.new(decl);
+    body.root =
+        body
+            .push_expr(
+                luna_body_ir.RawOp.unit,
+                0u64,
+                luna_pool.TypeRef.pure_core(TermId.ty_unit),
+                luna_base.ItemRelSpan.SYNTHETIC,
+            );
+
+    var queue = mono.MonoQueue<fc.ref>.new();
+    for i in 0u32..600u32 {
+        let arg = luna_pool.TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.val_int, i));
+        let _ = queue.enqueue(body.ref, [arg].as_slice(), luna_pool.RuntimeEnvId.empty).unwrap();
+    }
+    std.panic.assert_eq(queue.len(), 600usize);
+
+    -- Deep nesting still triggers RecursionLimitExceeded.
+    var deep = TermId.ty_u32;
+    for _ in 0usize..mono.MAX_MONO_TYPE_DEPTH + 2usize {
+        deep = fc.ref.pool.alloc_term(RawTermTag.pointer, deep.raw_u32());
+    }
+    std
+        .panic
+        .assert(
+            queue
+                .enqueue(
+                    body.ref,
+                    [luna_pool.TypeRef.pure_core(deep)].as_slice(),
+                    luna_pool.RuntimeEnvId.empty,
+                )
+                matches error mono.MonoErr.RecursionLimitExceeded,
+        );
+}
+
 test cgu_digest_includes_target_cpu_features_and_build_mode {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();

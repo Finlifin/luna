@@ -177,6 +177,7 @@ fn check_method(
     root: ExprId,
     resources: *ResourceGraph,
     .body: ?*luna_body_ir.BodyIr = null,
+    .sig: ?*signatures.Signature = null,
 ) -> !VerifyErr void {
     let required? = requirement(fc, member)! else { return; }
 
@@ -184,7 +185,10 @@ fn check_method(
     -- Its implementation must make the same promise, but a runtime P4
     -- upper bound cannot be inferred from it. Keep explicit outcomes,
     -- separation requirements and return paths in the ordinary checker.
-    let interface = signatures.Signature.read(fc, required, .implementation = member)!;
+    var interface = signatures.Signature.read(fc, required, .implementation = member)!;
+    if sig is s? do {
+        interface.apply_specialized_views(s);
+    }
     let interface_pure = interface.pure_call;
     let explicit_return = interface.declares_reach;
     let trusted = interface.comptime_phase and interface_pure;

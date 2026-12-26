@@ -459,6 +459,13 @@ impl Vm {
         return term while tag == RawTermTag.primitive;
         self.tick()!;
         return self.bound_operand(f, term) while (tag matches .bound or .bound_large);
+        if tag == RawTermTag.rigid_value {
+            let slot = pool.data_of(term).as(usize);
+            let at = f.base + slot;
+            return error ComptimeErr.InvalidBody while at >= self.slots.cells.len();
+            let value = self.slots.read(at)!;
+            return self.arena.freeze_to_term(pool, value, TermId.ty_integer, .local = self.pool_local.*);
+        }
         return self.specialize(f, term) while tag == RawTermTag.function;
 
         if luna_pool.data_is_term(tag) {
@@ -484,6 +491,13 @@ impl Vm {
             } else {
                 words.push(raw);
             }
+        }
+
+        if tag == RawTermTag.field_type {
+            return error ComptimeErr.InvalidBody while count != 2usize;
+            let owner_ty = TermId.from_raw(words.get(0usize).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
+            let index_term = TermId.from_raw(words.get(1usize).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
+            return self.resolve_field_type(owner_ty, index_term);
         }
 
         if tag != RawTermTag.comptime_call {
@@ -599,13 +613,116 @@ impl Vm {
         tier1.run(self, bc.ref, args, .instance = instance)#
     }
 
+    fn list_type_at(*self, term: TermId, index: usize, depth: u32) -> !ComptimeErr Tuple<usize, ?TermId> {
+        return error ComptimeErr.CallDepthExceeded while depth >= 128u32;
+        let pool = self.pool.*;
+        let tag = pool.tag_of(term);
+        if tag == RawTermTag.val_nominal {
+            let count = pool.extra_word(term, 2usize).ok_or(ComptimeErr.InvalidValue)!.as(usize);
+            if index < count {
+                let raw = pool.extra_word(term, 3usize + index).ok_or(ComptimeErr.InvalidValue)!;
+                let item = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidValue)!;
+                return (count, item);
+            }
+            return (count, null);
+        }
+        if tag == RawTermTag.val_list_concat {
+            let parts = pool.extra_slice(term).len_usize();
+            var seen = 0usize;
+            for i in 2usize..parts {
+                let part_raw = pool.extra_word(term, i).ok_or(ComptimeErr.InvalidValue)!;
+                let part = TermId.from_raw(part_raw).ok_or(ComptimeErr.InvalidValue)!;
+                let (part_len, found) = self.list_type_at(part, index - seen, depth + 1u32)!;
+                if found is item? do {
+                    return (seen + part_len, item);
+                }
+                seen += part_len;
+            }
+            return (seen, null);
+        }
+        error ComptimeErr.InvalidValue
+    }
+
+    fn resolve_field_type(*self, owner_ty: TermId, index_term: TermId) -> !ComptimeErr TermId {
+        let pool = self.pool.*;
+        let thawed = self.arena.thaw_from_term(pool, index_term, TermId.ty_integer)!;
+        let num? = self.arena.int_value(thawed) else { return error ComptimeErr.InvalidValue; }
+        return error ComptimeErr.IndexOutOfBounds while num < 0i128 or num > usize.MAX.as(i128);
+        let idx = num.as(usize);
+        return error ComptimeErr.IndexOutOfBounds while owner_ty == TermId.ty_unit or owner_ty == TermId.ty_void;
+        let tag = pool.tag_of(owner_ty);
+        if tag == RawTermTag.normal_form_type {
+            return error ComptimeErr.InvalidValue while pool.extra_word(owner_ty, 1usize) != 1u32;
+            let list_raw = pool.extra_word(owner_ty, 2usize).ok_or(ComptimeErr.InvalidValue)!;
+            let list_term = TermId.from_raw(list_raw).ok_or(ComptimeErr.InvalidValue)!;
+            let (_, found) = self.list_type_at(list_term, idx, 0u32)!;
+            let item? = found else { return error ComptimeErr.IndexOutOfBounds; }
+            return error ComptimeErr.InvalidValue while pool.sort(item) != .ty;
+            return item;
+        }
+        if tag == RawTermTag.record {
+            let count = pool.extra_word(owner_ty, 0usize).ok_or(ComptimeErr.InvalidValue)!.as(usize);
+            return error ComptimeErr.IndexOutOfBounds while idx >= count;
+            let raw = pool.extra_word(owner_ty, 2usize + idx * 2usize).ok_or(ComptimeErr.InvalidValue)!;
+            let item = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidValue)!;
+            return error ComptimeErr.InvalidValue while pool.sort(item) != .ty;
+            return item;
+        }
+        error ComptimeErr.InvalidValue
+    }
+
+    fn tuple_step(*self, f: Frame, once_local: u32, slot_local: u32, mode: u32) -> !ComptimeErr bool {
+        let once_val = self.slots.read(f.base + once_local.as(usize))!;
+        let len: usize = if once_val == ComptimeVal.UNIT or once_val.as_term_id() == TermId.val_unit {
+            0usize
+        } else {
+            let obj = self.object(once_val)!;
+            let row = self.arena.row(obj)!;
+            return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.TUPLE
+                and row.kind != ArenaObjKind.STRUCT;
+            row.count
+        }
+        let next: i128 = if mode == 0u32 {
+            0i128
+        } else {
+            let cur = self.slots.read(f.base + slot_local.as(usize))!;
+            let n? = self.arena.int_value(cur) else { return error ComptimeErr.InvalidValue; }
+            n + 1i128
+        }
+        return false while next >= len.as(i128);
+        let boxed = self.arena.signed(next.as(i64), TermId.ty_integer)!;
+        self.slots.assign(f.base + slot_local.as(usize), boxed)!;
+        true
+    }
+
+    fn has_dynamic_tuple_term(*self, id: TermId, depth: u32) -> bool {
+        let pool = self.pool.*;
+        return false while depth >= 128u32 or not pool.contains(id);
+        let tag = pool.tag_of(id);
+        return true while tag == RawTermTag.rigid_value or tag == RawTermTag.field_type;
+        if luna_pool.data_is_term(tag) {
+            let inner? = TermId.from_raw(pool.data_of(id)) else { return false; }
+            return self.has_dynamic_tuple_term(inner, depth + 1u32);
+        }
+        let count = pool.extra_slice(id).len_usize();
+        for i in 0usize..count {
+            continue while not pool.extra_is_term(id, i);
+            let raw? = pool.extra_word(id, i) else { continue; }
+            let child? = TermId.from_raw(raw) else { continue; }
+            return true while self.has_dynamic_tuple_term(child, depth + 1u32);
+        }
+        false
+    }
+
     fn apply(
         *self,
         f: Frame,
         inst: Inst,
         tail: Slice<u32>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
-        if inst.ty.raw_u32() < 40u32 and f.instance.is_none() {
+        let is_term_const =
+            inst.op == RawOp.type_value.code() or inst.op == RawOp.comptime_value.code();
+        if inst.ty.raw_u32() < 40u32 and f.instance.is_none() and not is_term_const {
             let value = self.operation(f, inst, tail)#!;
             return self.put(f, inst.dst, value);
         }
@@ -614,25 +731,59 @@ impl Vm {
         return error ComptimeErr.InvalidBody while not pool.contains(inst.ty);
         let tag = pool.tag_of(inst.ty);
         let needs_instance_resolve = f.instance.is_some() or tag == RawTermTag.comptime_call;
+        let needs_term_const_resolve = if is_term_const {
+            let raw_x = TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!;
+            needs_instance_resolve or self.has_dynamic_tuple_term(raw_x, 0u32)
+        } else {
+            false
+        }
         if
             needs_instance_resolve
                 or (tag != RawTermTag.primitive and not luna_pool.all_closed(pool, [inst.ty].as_slice()))
+                or needs_term_const_resolve
         {
-            step.ty = self.resolve_operand(f, inst.ty, 0u32)#!;
-            if needs_instance_resolve {
-                if inst.op == RawOp.type_value.code() or inst.op == RawOp.comptime_value.code() {
-                    step.x =
-                        self
-                            .resolve_operand(f, TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!, 0u32)#!
-                            .raw_u32();
+            if
+                needs_instance_resolve
+                    or (tag != RawTermTag.primitive and not luna_pool.all_closed(pool, [inst.ty].as_slice()))
+            {
+                step.ty = self.resolve_operand(f, inst.ty, 0u32)#! {
+                    err => {
+                        if err == ComptimeErr.InvalidValue {
+                            std.panic.panic("DBG_IV_TY op={} ty={} tag={} prefix={}", inst.op, inst.ty.raw_u32(), pool.tag_of(inst.ty)'tag_name, f.impl_prefix);
+                        }
+                        return error err;
+                    },
                 }
+            }
+            if needs_term_const_resolve {
+                step.x =
+                    self
+                        .resolve_operand(f, TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!, 0u32)#! {
+                            err => {
+                                if err == ComptimeErr.InvalidValue {
+                                    let rx = TermId.from_raw(inst.x).unwrap();
+                                    std.panic.panic("DBG_IV_X op={} x={} xtag={} prefix={}", inst.op, inst.x, pool.tag_of(rx)'tag_name, f.impl_prefix);
+                                }
+                                return error err;
+                            },
+                        }
+                        .raw_u32();
+            }
+            if needs_instance_resolve {
                 if inst.op == RawOp.intrinsic_op.code() and not tail.is_empty() {
                     step.y =
                         self.specialize(f, TermId.from_raw(inst.y).ok_or(ComptimeErr.InvalidBody)!)!.raw_u32();
                 }
             }
         }
-        let value = self.operation(f, step, tail)#!;
+        let value = self.operation(f, step, tail)#! {
+            err => {
+                if err == ComptimeErr.InvalidValue {
+                    std.panic.panic("DBG_IV_OP op={} x={} y={} ty={} raw_ty={} prefix={}", step.op, step.x, step.y, step.ty.raw_u32(), inst.ty.raw_u32(), f.impl_prefix);
+                }
+                return error err;
+            },
+        }
         self.put(f, inst.dst, value)
     }
 

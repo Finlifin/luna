@@ -4,14 +4,35 @@
     of the declared type, or false when it does not grant the capability.
 -}
 use arena.ArenaObjKind;
-use engine.{ComptimeErr, comptime_side_effect}
+use engine.{ComptimeErr, comptime_host_observe, comptime_side_effect}
 use kernel.Vm;
-use luna_base.SymId;
+use luna_base.{DeclId, SymId}
 use luna_body_ir.IntrinsicOperation;
-use luna_pool.{RawTermTag, TermId}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
 use meta_session.{ProcessRequest, RuntimeInvocation}
 use std.prelude.*;
 use val.ComptimeVal;
+
+fn is_unsafe_fn_type(pool: *SemanticPool, term: TermId) -> bool {
+    var cur = term;
+    while pool.contains(cur) and (pool.tag_of(cur) matches .pure_function or .comptime_function) {
+        let next? = TermId.from_raw(pool.data_of(cur)) else { break; }
+        cur = next;
+    }
+    pool.contains(cur) and pool.tag_of(cur) == RawTermTag.unsafe_function
+}
+
+fn is_concrete_fn_type(pool: *SemanticPool, term: TermId) -> bool {
+    var cur = term;
+    while
+        pool.contains(cur)
+            and (pool.tag_of(cur) matches .pure_function or .comptime_function or .unsafe_function)
+    {
+        let next? = TermId.from_raw(pool.data_of(cur)) else { break; }
+        cur = next;
+    }
+    pool.contains(cur) and pool.tag_of(cur) == RawTermTag.function
+}
 
 impl:invocations Vm {
     fn invocation_failure(*self, domain: TermId, status: i64) -> !ComptimeErr ComptimeVal {
@@ -34,11 +55,32 @@ impl:invocations Vm {
         fun.body_sexpr.*
     }
 
-    fn invocation_target(*self, value: ComptimeVal) -> !ComptimeErr TermId {
+    fn invocation_target(*self, value: ComptimeVal) -> #comptime_host_observe !ComptimeErr TermId {
         let pool = self.pool.*;
+        var checked_safe_ty = false;
+        if value.is_arena_handle() {
+            let row = self.arena.row(value)!;
+            if row.kind == ArenaObjKind.FUNCTION {
+                return error ComptimeErr.InvalidValue while is_unsafe_fn_type(pool, row.ty);
+                checked_safe_ty = is_concrete_fn_type(pool, row.ty);
+            }
+        }
         let target = self.arena.freeze_to_term(pool, value, TermId.ty_any)!;
         return error ComptimeErr.InvalidValue while not (pool.tag_of(target)
             matches .val_fn or .val_fn_nullary);
+        if not checked_safe_ty {
+            let raw_decl = if pool.tag_of(target) == RawTermTag.val_fn_nullary {
+                pool.data_of(target)
+            } else {
+                pool.extra_word(target, 0usize).ok_or(ComptimeErr.InvalidValue)!
+            }
+            let decl = DeclId.new(raw_decl).ok_or(ComptimeErr.InvalidValue)!;
+            let .ready(sig_val) = comptime_host_observe(.decl_sig(decl))# else {
+                return error ComptimeErr.HostFailed;
+            }
+            let sig_term = sig_val.as_term_id().ok_or(ComptimeErr.InvalidValue)!;
+            return error ComptimeErr.InvalidValue while is_unsafe_fn_type(pool, sig_term);
+        }
         target
     }
 
@@ -118,7 +160,7 @@ impl:invocations Vm {
         op: IntrinsicOperation,
         domain: TermId,
         args: Slice<ComptimeVal>,
-    ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidBody while args.len() != op.arity() or not op.invokes_host();
         let pool = self.pool.*;
         let request: RuntimeInvocation = op match {
@@ -150,7 +192,7 @@ impl:invocations Vm {
             .invoke_fn => {
                 let t = self.invocation_type(args[3usize].*)!;
                 .function {
-                    target: self.invocation_target(args[0usize].*)!,
+                    target: self.invocation_target(args[0usize].*)#!,
                     input: self.arena.freeze_to_term(pool, args[1usize].*, t)!,
                     input_type: t,
                     output_type: self.invocation_type(args[4usize].*)!,
@@ -161,7 +203,7 @@ impl:invocations Vm {
                 let input = self.pipeline_input(args[1usize].*)!;
                 return self.invocation_failure(domain, 1i64) while input.is_none();
                 .pipeline {
-                    target: self.invocation_target(args[0usize].*)!,
+                    target: self.invocation_target(args[0usize].*)#!,
                     body: input.unwrap(),
                     fuel: self.identity(args[2usize].*)!,
                 }
