@@ -1,3 +1,4 @@
+pub use ds_09.{BrodalHandle, BrodalQueue, Priority}
 pub use ds_10.{Decrease, StrictHeap, Ticket}
 use ds_11;
 use ds_12;
@@ -7,6 +8,8 @@ pub use ds_15.{FrozenPgm, Pgm, PgmErr, baked_size}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
+    const BRODAL: Digest256 = expected_digest([ds_09.EXPECTED]);
+    report_word("DS-09", BRODAL, ds_09.run());
     const STRICT: Digest256 = expected_digest([ds_10.EXPECTED]);
     report_word("DS-10", STRICT, ds_10.run());
     const EXPECTED: Digest256 = expected_digest([ds_11.EXPECTED]);

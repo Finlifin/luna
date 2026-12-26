@@ -1,0 +1,10 @@
+use gc_ds_heaps_tries.BrodalQueue;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let first = BrodalQueue.new(2usize);
+    let t = first.insert<first.ref>(false, 20u128, 4usize).unwrap();
+    let second = BrodalQueue.new(2usize);
+    let _ = second.decrease_key(t, 11u128);
+    0i32
+}

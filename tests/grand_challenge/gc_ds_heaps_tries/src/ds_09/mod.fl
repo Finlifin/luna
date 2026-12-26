@@ -1,0 +1,1046 @@
+pub use suite.{EXPECTED, run}
+use std.mem.Id;
+use std.prelude.*;
+
+const RADIX: usize = 32usize;
+const FAST: usize = 4096usize;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum Rank {
+    at: 0..32,
+}
+
+impl Clone for Rank {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Rank {}
+
+impl Rank {
+    fn value(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum Violation {
+    small: 0,
+    large: 1,
+}
+
+derive Clone, Copy, Eq for Violation;
+
+pub struct Priority {
+    pub key: u128,
+    pub value: usize,
+}
+
+derive Clone, Copy, Eq for Priority;
+
+pub struct BrodalHandle where Owner, quote owner: *Owner {
+    private id: usize,
+    private serial: u64,
+}
+
+impl Clone for BrodalHandle<Owner, owner> where Owner, quote owner: *Owner {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for BrodalHandle<Owner, owner> where Owner, quote owner: *Owner {}
+
+struct Item {
+    node: ?usize,
+    priority: Priority,
+    serial: u64,
+    side: usize,
+}
+
+derive Clone, Copy for Item;
+
+-- A digit is represented by membership in one of two bit sets.
+-- A carry at j must be separated from every smaller carry by a zero.
+struct Guide {
+    ones: u64,
+    twos: u64,
+}
+
+derive Clone, Copy for Guide;
+
+fn bit(i: usize) -> u64 = 1u64'bitvec.shl(i.as(u32)).as(u64);
+
+fn set_bit(word: u64, i: usize, yes: bool) -> u64 {
+    var out = word'bitvec;
+    if yes {
+        out[i] = 1;
+    } else {
+        out[i] = 0;
+    }
+    out.as(u64)
+}
+
+impl Guide {
+    fn empty() -> Self = Self { ones: 0u64, twos: 0u64 }
+
+    fn set(*self, k: usize, one: bool, two: bool) {
+        self.ones.* = set_bit(self.ones.*, k, one);
+        self.twos.* = set_bit(self.twos.*, k, two);
+    }
+
+    fn carry(self, k: usize) -> bool = self.twos'bitvec[k] == 1;
+
+    fn above(self, k: usize) -> ?usize {
+        let lower = bit(k + 1usize) - 1u64;
+        let first = (not (self.ones'bitvec or lower'bitvec)).trailing_zeros().as(usize);
+        if first < RADIX and self.carry(first) { first } else { null }
+    }
+
+    fn valid(self) -> bool {
+        var open = false;
+        for i in 0usize..RADIX {
+            if self.carry(i) {
+                return false while not open;
+                open = false;
+            } else {
+                if self.ones'bitvec[i] == 0 {
+                    open = true;
+                }
+            }
+        }
+        true
+    }
+}
+
+struct Bin {
+    first: ?usize,
+    size: usize,
+    violations: ?usize,
+    count: usize,
+}
+
+derive Clone, Copy for Bin;
+
+impl Bin {
+    fn empty() -> Self = Self { first: null, size: 0usize, violations: null, count: 0usize }
+}
+
+struct Node {
+    item: usize,
+    rank: Rank,
+    mask: u64,
+    parent: ?usize,
+    prior: ?usize,
+    next: ?usize,
+    upper: Guide,
+    lower: Guide,
+    small: Guide,
+    large: ?usize,
+    large_count: usize,
+    vmask: u64,
+    owner: ?usize,
+    kind: ?Violation,
+    before: ?usize,
+    after: ?usize,
+    pending: bool,
+}
+
+derive Clone, Copy for Node;
+
+impl Node {
+    fn fresh(id: usize) -> Self =
+        Self {
+            item: id,
+            rank: Rank.at(0u8),
+            mask: 0u64,
+            parent: null,
+            prior: null,
+            next: null,
+            upper: Guide.empty(),
+            lower: Guide.empty(),
+            small: Guide.empty(),
+            large: null,
+            large_count: 0usize,
+            vmask: 0u64,
+            owner: null,
+            kind: null,
+            before: null,
+            after: null,
+            pending: false,
+        }
+}
+
+struct Trees {
+    first: ?usize,
+    second: ?usize,
+    count: usize,
+}
+
+derive Clone, Copy for Trees;
+
+impl Trees {
+    fn empty() -> Self = Self { first: null, second: null, count: 0usize }
+}
+
+pub struct BrodalQueue
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private items: Vec<Item, .A = A, .allocator = allocator>,
+    private nodes: Vec<Node, .A = A, .allocator = allocator>,
+    private bins: Vec<Bin, .A = A, .allocator = allocator>,
+    private todo: Vec<usize, .A = A, .allocator = allocator>,
+    private queues: Array<Trees, 2>,
+    private free_node: ?usize,
+    private free_item: ?usize,
+    private pending: usize,
+    private serial: u64,
+    private merged: u64,
+    private side: usize,
+    private steps: usize,
+    private reductions: usize,
+}
+
+impl BrodalQueue<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(capacity: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while capacity > 0x3fff_ffffusize;
+        var q = Self {
+            items: Vec<Item, .A = A, .allocator = alloc>.try_with_capacity(capacity)!,
+            nodes: Vec<Node, .A = A, .allocator = alloc>.try_with_capacity(capacity)!,
+            bins: Vec<Bin, .A = A, .allocator = alloc>.try_with_capacity(capacity * RADIX)!,
+            todo: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(capacity)!,
+            queues: [Trees.empty(), Trees.empty()],
+            free_node: null,
+            free_item: null,
+            pending: 0usize,
+            serial: 0u64,
+            merged: 0u64,
+            side: 0usize,
+            steps: 0usize,
+            reductions: 0usize,
+        }
+        for i in 0usize..capacity {
+            var n = Node.fresh(i);
+            n.parent = q.free_node;
+            q.nodes.try_push(n)!;
+            q.items.try_push(Item { node: q.free_item, serial: 0u64, priority: Priority { key: 0u128, value: 0usize }, side: 0usize })!;
+            q.todo.try_push(0usize)!;
+            for k in 0usize..RADIX {
+                q.bins.try_push(Bin.empty())!;
+            }
+            q.free_item = i;
+            q.free_node = i;
+        }
+        q
+    }
+
+    pub fn new(capacity: usize) -> !DecideAllocErr(alloc) Self
+    where
+        requires capacity <= 0x3fff_ffffusize,
+    {
+        deliver_alloc<alloc>(Self.try_new(capacity))
+    }
+
+    fn rank(*self, i: usize) -> usize = self.nodes[i].rank.*.value();
+    fn bin(*self, i: usize, k: usize) -> *Bin = self.bins[i * RADIX + k];
+    fn current(*self, i: usize) -> Item = self.items[self.nodes[i].item.*].*;
+
+    fn before(*self, x: usize, y: usize) -> bool {
+        let a = self.current(x);
+        let b = self.current(y);
+        a.priority.key < b.priority.key or (a.priority.key == b.priority.key and a.serial < b.serial)
+    }
+
+    fn primary(*self, q: usize) -> usize = self.queues[q].first.*.unwrap();
+
+    fn exchange(*self, x: usize, y: usize) {
+        let a = self.nodes[x].item.*;
+        let b = self.nodes[y].item.*;
+        self.nodes[x].item.* = b;
+        self.nodes[y].item.* = a;
+        self.items[a].node.* = y;
+        self.items[b].node.* = x;
+    }
+
+    fn drop_violation(*self, i: usize) {
+        let v = self.nodes[i];
+        let x? = v.owner.* else { return; }
+        let k = self.rank(i);
+        let first = v.before.* == null;
+        if not first {
+            self.nodes[v.before.*.unwrap()].after.* = v.after.*;
+        }
+        if v.after.* != null {
+            self.nodes[v.after.*.unwrap()].before.* = v.before.*;
+        }
+        if v.kind.*.unwrap() == Violation.large {
+            if first {
+                self.nodes[x].large.* = v.after.*;
+            }
+            self.nodes[x].large_count.* -= 1usize;
+        } else {
+            let b = self.bin(x, k);
+            if first {
+                b.violations.* = v.after.*;
+            }
+            b.count.* -= 1usize;
+            self.nodes[x].vmask.* = set_bit(self.nodes[x].vmask.*, k, b.count.* != 0usize);
+            self.nodes[x].small.set(k, b.count.* == 7usize, b.count.* >= 8usize);
+        }
+        v.owner.* = null;
+        v.kind.* = null;
+        v.before.* = null;
+        v.after.* = null;
+        self.steps.* += 1usize;
+    }
+
+    fn save(*self, x: usize, i: usize, large: bool) {
+        let v = self.nodes[i];
+        assert(v.owner.* == null);
+        v.owner.* = x;
+        if large {
+            v.kind.* = Violation.large;
+            v.after.* = self.nodes[x].large.*;
+            self.nodes[x].large.* = i;
+            self.nodes[x].large_count.* += 1usize;
+        } else {
+            let k = self.rank(i);
+            let b = self.bin(x, k);
+            v.kind.* = Violation.small;
+            v.after.* = b.violations.*;
+            b.violations.* = i;
+            b.count.* += 1usize;
+            self.nodes[x].vmask.* = set_bit(self.nodes[x].vmask.*, k, true);
+            self.nodes[x].small.set(k, b.count.* == 7usize, b.count.* >= 8usize);
+        }
+        if v.after.* != null {
+            self.nodes[v.after.*.unwrap()].before.* = i;
+        }
+        self.steps.* += 1usize;
+    }
+
+    fn schedule(*self, i: usize) {
+        self.drop_violation(i);
+        return while self.nodes[i].pending.*;
+        self.nodes[i].pending.* = true;
+        self.todo[self.pending.*].* = i;
+        self.pending.* += 1usize;
+        self.steps.* += 1usize;
+    }
+
+    fn mark_bin(*self, x: usize, k: usize) {
+        let n = self.bin(x, k).size.*;
+        let ordinary = k + 1usize < self.rank(x);
+        self.nodes[x].upper.set(k, ordinary and n == 9usize, ordinary and n >= 10usize);
+        self.nodes[x].lower.set(k, ordinary and n == 3usize, ordinary and n == 2usize);
+    }
+
+    fn degree_changed(*self, x: usize, k: usize) {
+        let v = self.nodes[x];
+        let old = self.rank(x);
+        v.mask.* = set_bit(v.mask.*, k, self.bin(x, k).size.* != 0usize);
+        let rank = 64usize - v.mask.*'bitvec.leading_zeros().as(usize);
+        v.rank.* = Rank.at(rank.as(u8));
+        self.mark_bin(x, k);
+        if old != rank {
+            if old > 0usize {
+                self.mark_bin(x, old - 1usize);
+            }
+            if rank > 0usize {
+                self.mark_bin(x, rank - 1usize);
+            }
+        }
+    }
+
+    fn attach(*self, x: usize, i: usize) {
+        let k = self.rank(i);
+        let b = self.bin(x, k);
+        let first = b.first.*;
+        self.nodes[i].parent.* = x;
+        self.nodes[i].next.* = first;
+        self.nodes[i].prior.* = null;
+        if first != null {
+            self.nodes[first].prior.* = i;
+        }
+        b.first.* = i;
+        b.size.* += 1usize;
+        self.degree_changed(x, k);
+        self.steps.* += 1usize;
+    }
+
+    fn detach(*self, i: usize) {
+        let t = self.nodes[i];
+        let x = t.parent.*.unwrap();
+        let k = self.rank(i);
+        let b = self.bin(x, k);
+        if t.prior.* == null {
+            b.first.* = t.next.*;
+        } else {
+            self.nodes[t.prior.*.unwrap()].next.* = t.next.*;
+        }
+        if t.next.* != null {
+            self.nodes[t.next.*.unwrap()].prior.* = t.prior.*;
+        }
+        t.parent.* = null;
+        t.prior.* = null;
+        t.next.* = null;
+        b.size.* -= 1usize;
+        self.degree_changed(x, k);
+        self.steps.* += 1usize;
+    }
+
+    fn violates(*self, i: usize) -> bool {
+        let p? = self.nodes[i].parent.* else { return false; }
+        self.before(i, p)
+    }
+
+    fn cut(*self, i: usize) {
+        self.drop_violation(i);
+        self.detach(i);
+    }
+
+    fn shift(*self, x: usize, k: usize) -> usize {
+        let t = self.bin(x, k).first.*.unwrap();
+        self.cut(t);
+        t
+    }
+
+    fn link(*self, a: usize, b: usize, c: usize) -> usize {
+        var x = a;
+        var y = b;
+        if self.before(b, a) {
+            x = b;
+            y = a;
+        }
+        if self.before(c, x) {
+            self.attach(c, x);
+            self.attach(c, y);
+            return c;
+        }
+        self.attach(x, y);
+        self.attach(x, c);
+        x
+    }
+
+    fn triple(*self, x: usize, k: usize) -> usize {
+        let a = self.shift(x, k);
+        let b = self.shift(x, k);
+        let c = self.shift(x, k);
+        self.link(a, b, c)
+    }
+
+    fn put(*self, x: usize, i: usize) {
+        self.attach(x, i);
+        if self.before(i, x) {
+            self.schedule(i);
+        }
+    }
+
+    -- The leading digit is handled separately. Two promoted trees leave
+    -- exactly four sons at the previous rank, neutral in both guides.
+    fn promote(*self, x: usize) {
+        let r = self.rank(x);
+        return while r == 0usize;
+        let k = r - 1usize;
+        return while self.bin(x, k).size.* < 10usize;
+        let a = self.triple(x, k);
+        let b = self.triple(x, k);
+        self.put(x, a);
+        self.put(x, b);
+    }
+
+    fn over(*self, x: usize, k: usize) {
+        self.reductions.* += 1usize;
+        let i = self.triple(x, k);
+        self.put(x, i);
+        self.promote(x);
+    }
+
+    fn add(*self, x: usize, i: usize) {
+        let k = self.rank(i);
+        assert(k <= self.rank(x));
+        if self.nodes[x].upper.*.carry(k) {
+            self.over(x, k);
+        }
+        self.nodes[x].upper.*.above(k) match {
+            j? => self.over(x, j),
+            null => (),
+        }
+        self.put(x, i);
+        if self.nodes[x].upper.*.carry(k) {
+            self.over(x, k);
+        }
+        self.promote(x);
+    }
+
+    -- Borrow two or three children of rank k without scanning their
+    -- siblings. Return the shortened tree to its new rank.
+    fn under(*self, x: usize, k: usize) {
+        self.reductions.* += 1usize;
+        let t = self.shift(x, k + 1usize);
+        let a = self.shift(t, k);
+        let b = self.shift(t, k);
+        self.put(x, a);
+        self.put(x, b);
+        if self.bin(t, k).size.* == 1usize {
+            let c = self.shift(t, k);
+            self.put(x, c);
+        }
+        if self.rank(t) >= k {
+            self.put(x, t);
+        } else {
+            self.add(x, t);
+        }
+    }
+
+    fn take(*self, x: usize, i: usize) {
+        let k = self.rank(i);
+        if self.nodes[x].lower.*.carry(k) {
+            self.under(x, k);
+        }
+        self.nodes[x].lower.*.above(k) match {
+            j? => self.under(x, j),
+            null => (),
+        }
+        self.cut(i);
+        if self.nodes[x].lower.*.carry(k) {
+            self.under(x, k);
+        }
+    }
+
+    -- Keeping an extra good node in a violation list is harmless.
+    -- Moving it between two parents preserves the list until its next repair.
+    fn transpose(*self, a: usize, b: usize) {
+        let p = self.nodes[a].parent.*.unwrap();
+        let q = self.nodes[b].parent.*.unwrap();
+        self.detach(a);
+        self.detach(b);
+        self.attach(p, b);
+        self.attach(q, a);
+    }
+
+    fn repair(*self, q: usize, k: usize) {
+        self.reductions.* += 1usize;
+        let root = self.primary(q);
+        var it = self.bin(root, k).violations.*;
+        var direct = 0usize;
+        var a = 0usize;
+        var b = 0usize;
+        var x = 0usize;
+        var y = 0usize;
+        while it != null {
+            let i = it.unwrap();
+            it = self.nodes[i].after.*;
+            self.steps.* += 1usize;
+            if not self.violates(i) {
+                self.drop_violation(i);
+            } else {
+                if self.nodes[i].parent.* == self.queues[q].second.* {
+                    direct += 1usize;
+                    b = a;
+                    a = i;
+                } else {
+                    y = x;
+                    x = i;
+                }
+            }
+        }
+        return while self.bin(root, k).count.* <= 6usize;
+        if direct >= 6usize {
+            self.cut(a);
+            self.cut(b);
+            self.add(root, a);
+            self.add(root, b);
+            return;
+        }
+        let px = self.nodes[x].parent.*.unwrap();
+        let py = self.nodes[y].parent.*.unwrap();
+        if px != py {
+            if self.before(py, px) {
+                let t = x;
+                x = y;
+                y = t;
+            }
+            let p = self.nodes[y].parent.*.unwrap();
+            let first = self.bin(p, k).first.*.unwrap();
+            let z = if first == y { self.nodes[first].next.*.unwrap() } else { first }
+            self.transpose(x, z);
+        }
+        let p = self.nodes[y].parent.*.unwrap();
+        let n = self.bin(p, k).size.*;
+        let shrink = n <= 3usize and self.rank(p) == k + 1usize;
+        if not shrink {
+            self.cut(x);
+            self.cut(y);
+            if n == 3usize {
+                let z = self.shift(p, k);
+                self.add(root, z);
+            }
+            self.add(root, x);
+            self.add(root, y);
+            return;
+        }
+        if self.nodes[p].parent.* == root {
+            self.take(root, p);
+            self.cut(x);
+            self.cut(y);
+            if n == 3usize {
+                let z = self.shift(p, k);
+                self.add(root, z);
+            }
+            self.add(root, x);
+            self.add(root, y);
+            self.add(root, p);
+            return;
+        }
+
+        -- A replacement of rank k+1 can be assembled from three trees of
+        -- rank k. If the parent's rank drops further, borrow the third tree.
+        var extra = p;
+        if n == 2usize and k != 0usize and self.bin(p, k - 1usize).size.* == 0usize {
+            let source = if self.rank(root) > k + 1usize { root } else { self.queues[q].second.*.unwrap() }
+            extra = self.bin(source, k).first.*.unwrap();
+            self.take(source, extra);
+        }
+        let g = self.nodes[p].parent.*.unwrap();
+        self.cut(p);
+        self.cut(x);
+        self.cut(y);
+        if n == 3usize {
+            extra = self.shift(p, k);
+        }
+        let t = self.link(x, y, extra);
+        self.attach(g, t);
+        if t != p and extra != p {
+            self.add(root, p);
+        }
+        if self.violates(t) {
+            self.save(root, t, self.rank(t) >= self.rank(root));
+        }
+    }
+
+    fn process(*self, q: usize) {
+        let r = self.primary(q);
+        while self.pending.* != 0usize {
+            self.pending.* -= 1usize;
+            let i = self.todo[self.pending.*].*;
+            self.nodes[i].pending.* = false;
+            self.steps.* += 1usize;
+            continue while not self.violates(i) or self.nodes[i].owner.* != null;
+            let k = self.rank(i);
+            if k >= self.rank(r) {
+                self.save(r, i, true);
+            } else {
+                if self.nodes[r].small.*.carry(k) {
+                    self.repair(q, k);
+                }
+                self.nodes[r].small.*.above(k) match {
+                    j? => self.repair(q, j),
+                    null => (),
+                }
+                continue while not self.violates(i) or self.nodes[i].owner.* != null;
+                self.save(r, i, false);
+                if self.nodes[r].small.*.carry(k) {
+                    self.repair(q, k);
+                }
+            }
+        }
+    }
+
+    fn join(*self, x: usize, t: usize) {
+        let r = self.rank(t);
+        assert(r <= self.rank(x));
+        if r > 0usize {
+            let k = r - 1usize;
+            if r == self.rank(x) or self.bin(t, k).size.* == 1usize {
+                while self.bin(t, k).size.* != 0usize {
+                    let i = self.shift(t, k);
+                    self.add(x, i);
+                }
+            }
+        }
+        self.add(x, t);
+    }
+
+    -- Advance the smaller rank by one, or finish the merge. Reinforce a
+    -- short leading digit before turning it into an ordinary digit.
+    fn lift_one(*self, q: usize) {
+        let t? = self.queues[q].second.* else { return; }
+        let x = self.primary(q);
+        let k = self.rank(x);
+        if k > 0usize {
+            while self.rank(t) > k and self.bin(x, k - 1usize).size.* < 4usize {
+                let i = self.bin(t, k - 1usize).first.*.unwrap();
+                self.take(t, i);
+                self.add(x, i);
+            }
+        }
+        if self.rank(t) > k {
+            let i = self.bin(t, k).first.*.unwrap();
+            self.take(t, i);
+            self.add(x, i);
+        }
+        if self.rank(t) <= self.rank(x) {
+            self.queues[q].second.* = null;
+            self.join(x, t);
+        }
+    }
+
+    fn finish(*self, q: usize) {
+        self.lift_one(q);
+        self.process(q);
+        assert(self.steps.* <= FAST);
+    }
+
+    pub fn steps(*self) -> usize = self.steps.*;
+    pub fn reductions(*self) -> usize = self.reductions.*;
+    pub fn len(*self, side: bool) -> usize = self.queues[side.select(1usize, 0usize)].count.*;
+
+    pub fn find_min(*self, side: bool) -> ?Priority {
+        let r? = self.queues[side.select(1usize, 0usize)].first.* else { return null; }
+        self.current(r).priority
+    }
+
+    fn home(*self, e: Item) -> usize = if e.serial <= self.merged.* { self.side.* } else { e.side }
+
+    pub fn insert(*self, side: bool, key: u128, value: usize) -> ?BrodalHandle<Self, owner>
+    where
+        quote owner: *BrodalQueue<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.steps.* = 0usize;
+        let i? = self.free_node.* else { return null; }
+        return null while self.serial.* == 0xffff_ffff_ffff_ffffu64;
+        let id = self.free_item.*.unwrap();
+        let q = side.select(1usize, 0usize);
+        self.serial.* += 1u64;
+        self.free_item.* = self.items[id].node.*;
+        self.free_node.* = self.nodes[i].parent.*;
+        self.items[id].* = Item { node: i, priority: Priority { key: key, value: value }, serial: self.serial.*, side: q }
+        self.nodes[i].* = Node.fresh(id);
+        self.queues[q].count.* += 1usize;
+        if self.queues[q].first.* == null {
+            self.queues[q].first.* = i;
+        } else {
+            let x = self.primary(q);
+            if self.before(i, x) {
+                self.exchange(i, x);
+            }
+            self.add(x, i);
+        }
+        self.finish(q);
+        BrodalHandle<Self, owner> { id: id, serial: self.serial.* }
+    }
+
+    pub fn decrease_key(*self, handle: BrodalHandle<Self, owner>, key: u128) -> bool
+    where
+        quote owner: *BrodalQueue<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.steps.* = 0usize;
+        let e = self.items[handle.id].*;
+        return false while e.serial != handle.serial or e.priority.key < key;
+        let i = e.node.unwrap();
+        let q = self.home(e);
+        let x = self.primary(q);
+        self.items[handle.id].priority.key.* = key;
+        self.drop_violation(i);
+        if self.before(i, x) {
+            self.exchange(i, x);
+        }
+        if self.violates(i) {
+            self.schedule(i);
+        }
+        self.finish(q);
+        true
+    }
+
+    pub fn meld(*self) -> bool {
+        self.steps.* = 0usize;
+        let side = self.len(true) > self.len(false);
+        let q = side.select(1usize, 0usize);
+        let p = 1usize - q;
+        return side while self.queues[p].count.* == 0usize;
+        var x = self.primary(q);
+        var y = self.primary(p);
+        if self.before(y, x) {
+            let tmp = x;
+            x = y;
+            y = tmp;
+        }
+        let a = self.queues[q].second.*;
+        let b = self.queues[p].second.*;
+        self.queues[q].* = Trees { first: x, second: null, count: self.len(true) + self.len(false) }
+        self.queues[p].* = Trees.empty();
+        self.merged.* = self.serial.*;
+        self.side.* = q;
+        var top = x;
+        let more: Array<?usize, 3> = [y, a, b];
+        for j in 0usize..3usize {
+            let i? = more[j].* else { continue; }
+            if self.rank(i) > self.rank(top) {
+                top = i;
+            }
+        }
+        if top != x {
+            self.queues[q].second.* = top;
+        }
+        for j in 0usize..3usize {
+            let i? = more[j].* else { continue; }
+            if i != top {
+                self.join(top, i);
+            }
+        }
+        self.finish(q);
+        side
+    }
+
+    fn drain(*self, x: usize, best: usize) -> usize {
+        var b = best;
+        while self.nodes[x].large.* != null {
+            let i = self.nodes[x].large.*.unwrap();
+            if self.before(i, b) {
+                b = i;
+            }
+            self.schedule(i);
+        }
+        while self.nodes[x].vmask.* != 0u64 {
+            let k = self.nodes[x].vmask.*'bitvec.trailing_zeros().as(usize);
+            let i = self.bin(x, k).violations.*.unwrap();
+            if self.before(i, b) {
+                b = i;
+            }
+            self.schedule(i);
+        }
+        b
+    }
+
+    fn replace_min(*self, q: usize, r: usize) -> usize {
+        var best = self.bin(r, 0usize).first.*.unwrap();
+        for k in 0usize..self.rank(r) {
+            var next = self.bin(r, k).first.*;
+            while next != null {
+                let i = next.unwrap();
+                if self.before(i, best) {
+                    best = i;
+                }
+                next = self.nodes[i].next.*;
+                self.steps.* += 1usize;
+            }
+        }
+        let x = self.drain(r, best);
+        let _ = self.drain(x, x);
+        if self.nodes[x].parent.* != r {
+            let other = self.bin(r, self.rank(x)).first.*.unwrap();
+            self.transpose(x, other);
+            self.schedule(other);
+        }
+        self.take(r, x);
+        self.exchange(r, x);
+        while self.rank(x) > 0usize {
+            let i = self.shift(x, self.rank(x) - 1usize);
+            self.add(r, i);
+        }
+        self.process(q);
+        x
+    }
+
+    pub fn pop_min(*self, side: bool) -> ?Priority {
+        self.steps.* = 0usize;
+        let q = side.select(1usize, 0usize);
+        let r? = self.queues[q].first.* else { return null; }
+        var height = self.rank(r);
+        if self.queues[q].second.* != null {
+            height = self.rank(self.queues[q].second.*.unwrap());
+            while self.queues[q].second.* != null {
+                self.lift_one(q);
+            }
+            self.process(q);
+        }
+        let out = self.current(r).priority;
+        let id = self.nodes[r].item.*;
+        self.queues[q].count.* -= 1usize;
+        var free = r;
+        if self.queues[q].count.* != 0usize {
+            free = self.replace_min(q, r);
+        } else {
+            self.queues[q].first.* = null;
+        }
+        self.nodes[free].parent.* = self.free_node.*;
+        self.items[id].node.* = self.free_item.*;
+        self.items[id].serial.* = 0u64;
+        self.free_node.* = free;
+        self.free_item.* = id;
+        assert(self.steps.* <= FAST * (height + 2usize));
+        out
+    }
+
+    pub fn ticket(*self, id: usize) -> ?BrodalHandle<Self, owner>
+    where
+        quote owner: *BrodalQueue<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while id >= self.items.len() or self.items[id].serial.* == 0u64;
+        BrodalHandle<Self, owner> { id: id, serial: self.items[id].serial.* }
+    }
+
+    fn verify_node(*self, q: usize, i: usize) -> bool {
+        let root = self.nodes[i].parent.* == null;
+        let n = self.nodes[i].*;
+        let e = self.current(i);
+        return false while self.home(e) != q or e.serial == 0u64 or e.node != i or n.pending;
+        return false while self.violates(i) and n.owner == null;
+        if n.owner != null {
+            let guard = n.owner.unwrap();
+            return false while self.home(self.current(guard)) != q or not self.before(guard, i);
+        }
+        if n.parent != null {
+            let p = n.parent.unwrap();
+            return false while self.rank(p) <= self.rank(i) or self.home(self.current(p)) != q;
+        }
+
+        return false while self.before(i, self.primary(q)) or not n.small.valid();
+        if root {
+            return false while not n.upper.valid() or not n.lower.valid();
+            return false while self.queues[q].first.* != i and self.queues[q].second.* != i;
+        }
+        var mask = 0u64;
+        var vmask = 0u64;
+        for k in 0usize..RADIX {
+            let b = self.bin(i, k).*;
+            let top = k + 1usize == self.rank(i);
+            return false while b.size > 10usize or b.count > 8usize;
+            return false while b.size == 1usize and not (root and top);
+            return false while root and b.size == 0usize and k < self.rank(i);
+            mask = set_bit(mask, k, b.size != 0usize);
+            vmask = set_bit(vmask, k, b.count != 0usize);
+            var prior: ?usize = null;
+            var it = b.first;
+            for j in 0usize..b.size {
+                let t? = it else { return false; }
+                let v = self.nodes[t].*;
+                return false while v.parent != i or v.prior != prior or self.rank(t) != k;
+                prior = t;
+                it = v.next;
+            }
+            return false while it != null;
+            prior = null;
+            it = b.violations;
+            for j in 0usize..b.count {
+                let t? = it else { return false; }
+                let v = self.nodes[t].*;
+                return false while v.owner != i or v.before != prior or self.rank(t) != k or v.kind != Violation.small;
+                prior = t;
+                it = v.after;
+            }
+            return false while it != null;
+        }
+        var prior: ?usize = null;
+        var it = n.large;
+        for j in 0usize..n.large_count {
+            let t? = it else { return false; }
+            let v = self.nodes[t].*;
+            return false while v.owner != i or v.before != prior or v.kind != Violation.large;
+            prior = t;
+            it = v.after;
+        }
+        it == null and n.mask == mask and n.vmask == vmask and self.rank(i) == 64usize - mask'bitvec.leading_zeros().as(usize)
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.pending.* != 0usize;
+        var count = [0usize, 0usize];
+        var free = 0usize;
+        for i in 0usize..self.items.len() {
+            let e = self.items[i].*;
+            if e.serial == 0u64 {
+                free += 1usize;
+            } else {
+                let q = self.home(e);
+                count[q].* += 1usize;
+                return false while self.nodes[e.node.unwrap()].item.* != i or not self.verify_node(q, e.node.unwrap());
+            }
+        }
+        var node = self.free_node.*;
+        var item = self.free_item.*;
+        for i in 0usize..free {
+            let n? = node else { return false; }
+            let t? = item else { return false; }
+            node = self.nodes[n].parent.*;
+            item = self.items[t].node.*;
+        }
+        node == null and item == null and self.len(false) == count[0usize].* and self.len(true) == count[1usize].*
+    }
+}
+
+test brodal_layout {
+    assert(Type.size_of(Rank) == 1usize);
+    assert(Type.size_of(?Rank) == Type.size_of(Rank));
+    assert(Type.size_of(?Violation) == Type.size_of(Violation));
+}
+
+test ranked_violations {
+    let h = BrodalQueue.new(2048usize);
+    for i in 0usize..2048usize {
+        let _ = h.insert<h.ref>(i == 2047usize, (4096usize - i).as(u128), i).unwrap();
+    }
+    let side = h.meld();
+    assert(h.verify_invariants());
+    let start = h.reductions();
+    for j in 0usize..2048usize {
+        let i = j * 577usize % 2048usize;
+        let t = h.ticket<h.ref>(2047usize - i).unwrap();
+        assert(h.decrease_key<h.ref>(t, (i % 5usize).as(u128)));
+        if j % 128usize == 0usize {
+            assert(h.verify_invariants());
+        }
+    }
+    assert(h.reductions() > start);
+    for k in 0usize..5usize {
+        var i = k;
+        while i < 2048usize {
+            let e = h.pop_min(side).unwrap();
+            assert(e.key == k.as(u128) and e.value == i);
+            if i % 128usize == 0usize {
+                assert(h.verify_invariants());
+            }
+            i += 5usize;
+        }
+    }
+    assert(h.verify_invariants());
+}
+
+test repeated_cycles {
+    let h = BrodalQueue.new(2048usize);
+    var stream = 101u64;
+    for cycle in 0usize..3usize {
+        for i in 0usize..2048usize {
+            stream = stream * 48271u64 % 2147483647u64;
+            let _ = h.insert<h.ref>(stream % 2u64 == 0u64, stream.as(u128), i).unwrap();
+            if stream % 151u64 == 0u64 {
+                let _ = h.meld();
+            }
+        }
+        for j in 0usize..2048usize {
+            stream = stream * 48271u64 % 2147483647u64;
+            let i = stream.as(usize) % 2048usize;
+            let t = h.ticket<h.ref>(i).unwrap();
+            let _ = h.decrease_key<h.ref>(t, (2048usize - j).as(u128));
+            if j % 128usize == 0usize {
+                assert(h.verify_invariants());
+            }
+        }
+        let side = h.meld();
+        var previous = 0u128;
+        for k in 0usize..2048usize {
+            let out = h.pop_min(side).unwrap();
+            assert(out.key >= previous);
+            previous = out.key;
+            if k % 128usize == 0usize {
+                assert(h.verify_invariants());
+            }
+        }
+    }
+}
