@@ -222,7 +222,7 @@ fn decode(engine: *DriverEngine, c: *Request, args: *Arguments) -> i32 {
         out.push_str("]\n");
     }
 
-    print("{}", out.as_str())! {
+    try_print("{}", out.as_str())! {
         _ => return EXIT_FAIL,
     }
     EXIT_OK

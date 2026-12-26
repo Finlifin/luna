@@ -10,7 +10,6 @@
 use diag.CompilerDiag;
 use errors.BudgetErr;
 use std.prelude.*;
-use strings.str_as_bytes;
 use target_kit.{Architecture, Endian, Environment, ObjectFormat, OperatingSystem, Triple}
 
 pub enum BuildMode {
@@ -36,9 +35,11 @@ derive Clone, Copy, Eq, Debug for TargetSpec;
 impl TargetSpec {
     pub pure fn host() -> Self {
         let arch: Architecture = inline when {
-            build.target.is_arch(.aarch64) => .aarch64,
-            build.target.is_arch(.x86_64) => .x86_64,
-            build.target.is_arch(.x86) => .x86,
+            build.target.is_arch(.aarch64) or build.target.is_arch(.arm64) => .aarch64,
+            build.target.is_arch(.x86_64) or build.target.is_arch(.amd64) => .x86_64,
+            build.target.is_arch(.x86)
+                or build.target.is_arch(.i686)
+                or build.target.is_arch(.i386) => .x86,
             build.target.is_arch(.riscv64) => .riscv64,
             build.target.is_arch(.powerpc64) => .powerpc64,
             build.target.is_arch(.powerpc64le) => .powerpc64le,
@@ -48,7 +49,7 @@ impl TargetSpec {
         }
         let os: OperatingSystem = inline when {
             build.target.is_linux() => .linux,
-            build.target.is_macos() => .macos,
+            build.target.is_macos() or build.target.is_os(.darwin) => .macos,
             build.target.is_windows() => .windows,
             build.target.is_os(.freebsd) => .freebsd,
             build.target.is_wasi() => .wasi,
@@ -62,7 +63,7 @@ impl TargetSpec {
         }
         let object_format: ObjectFormat = inline when {
             build.target.is_windows() => .coff,
-            build.target.is_macos() => .mach_o,
+            build.target.is_macos() or build.target.is_os(.darwin) => .mach_o,
             build.target.is_wasm() or build.target.is_wasi() => .wasm,
             else => .elf,
         }
@@ -130,9 +131,41 @@ impl TargetSpec {
 
     pub pure fn is_elf(self) -> bool = self.object_format == .elf;
 
+    pub fn normalize_triple(raw: str) -> ?String {
+        let trimmed = raw.trim();
+        return null while trimmed.is_empty();
+
+        var lower = String.new();
+        for b in trimmed.bytes() {
+            let valid_char =
+                (b matches 48u8..=57u8)
+                    or (b matches 65u8..=90u8)
+                    or (b matches 97u8..=122u8)
+                    or b == 45u8
+                    or b == 95u8
+                    or b == 46u8;
+            return null while not valid_char;
+            let lb = if b matches 65u8..=90u8 { b + 32u8 } else { b }
+            lower.push_char(lb.as(char));
+        }
+
+        normalize_darwin_lower(lower.as_str()) match {
+            .invalid => null,
+            .normalized(out) => out,
+            .pass_through => lower,
+        }
+    }
+
     pub fn from_triple(text: str) -> ?Self {
-        let normalized = normalize_versioned_darwin_triple(text);
-        let parsed = Triple.parse(normalized)! {
+        let normalized = Self.normalize_triple(text)?;
+        let canonical = normalized.as_str();
+        let parse_input = canonical match {
+            "wasm32-wasi" => "wasm32-unknown-wasi",
+            "wasm32-wasip1" => "wasm32-unknown-wasip1",
+            "wasm32-wasip2" => "wasm32-unknown-wasip2",
+            _ => canonical,
+        }
+        let parsed = Triple.parse(parse_input)! {
             _ => return null,
         }
         let layout = parsed.layout();
@@ -149,45 +182,98 @@ impl TargetSpec {
     pub pure fn pointer_bytes(self) -> u8 = self.pointer_bits / 8u8;
 }
 
-fn strip_darwin_version_suffix(text: str, marker: str) -> &text ?str {
-    let raw = str_as_bytes(text);
-    let mlen = marker.len();
-    return null while raw.len() <= mlen;
-    var pos: usize = 0usize;
-    while pos + mlen < raw.len() {
-        let cand? = text.slice(pos.as(u64), (pos + mlen).as(u64)) else { return null; }
-        if cand == marker {
-            let tail_start = pos + mlen;
-            var has_digit = false;
-            var valid = true;
-            for j in tail_start..raw.len() {
-                let b = raw[j].*;
-                if b >= 48u8 and b <= 57u8 {
-                    has_digit = true;
-                } else if b != 46u8 {
-                    valid = false;
-                    break;
-                }
-            }
-            return text.slice(0u64, tail_start.as(u64)) while valid and has_digit;
-            return null;
-        }
-        pos += 1usize;
-    }
-    null
+enum DarwinOsCheck {
+    not_darwin,
+    valid,
+    invalid,
 }
 
-fn normalize_versioned_darwin_triple(text: str) -> &text str {
-    if strip_darwin_version_suffix(text, "-darwin") is s? do {
-        return s;
+derive Clone, Copy, Eq, Debug for DarwinOsCheck;
+
+enum DarwinNorm {
+    pass_through,
+    invalid,
+    normalized(String),
+}
+
+fn normalize_darwin_lower(lowered: str) -> DarwinNorm {
+    var spans = Vec<Tuple<usize, usize>>.new();
+    var seg_start: usize = 0usize;
+    let total = lowered.len();
+    for i in 0usize..total {
+        if lowered.byte(i.as(u64)).unwrap() == 45u8 {
+            return .invalid while i == seg_start;
+            spans.push((seg_start, i));
+            seg_start = i + 1usize;
+        }
     }
-    if strip_darwin_version_suffix(text, "-macosx") is s? do {
-        return s;
+    return .invalid while seg_start == total;
+    spans.push((seg_start, total));
+    return .pass_through while spans.len() < 2usize;
+
+    var darwin_idx: ?usize = null;
+    for idx in 1usize..spans.len() {
+        let (s, e) = spans[idx].*;
+        let part = lowered.slice(s.as(u64), e.as(u64)).unwrap();
+        check_darwin_os_component(part) match {
+            .valid => {
+                darwin_idx = idx;
+                break;
+            },
+            .invalid => return .invalid,
+            .not_darwin => {},
+        }
     }
-    if strip_darwin_version_suffix(text, "-macos") is s? do {
-        return s;
+    let os_idx? = darwin_idx else { return .pass_through; }
+    return .invalid while os_idx > 2usize;
+
+    let (a0, a1) = spans[0usize].*;
+    let arch_raw = lowered.slice(a0.as(u64), a1.as(u64)).unwrap();
+    let norm_arch = arch_raw match {
+        "arm64" => "aarch64",
+        "amd64" => "x86_64",
+        _ => arch_raw,
     }
-    text
+    let vendor = if os_idx == 1usize {
+        "apple"
+    } else {
+        let (v0, v1) = spans[1usize].*;
+        lowered.slice(v0.as(u64), v1.as(u64)).unwrap()
+    }
+    var out = String.from_str(norm_arch);
+    out.push_char('-');
+    out.push_str(vendor);
+    out.push_str("-darwin");
+    for extra_idx in (os_idx + 1usize)..spans.len() {
+        let (x0, x1) = spans[extra_idx].*;
+        out.push_char('-');
+        out.push_str(lowered.slice(x0.as(u64), x1.as(u64)).unwrap());
+    }
+    .normalized(out)
+}
+
+fn check_darwin_os_component(part: str) -> DarwinOsCheck {
+    let suffix = if part.strip_prefix("macosx") is rest? do {
+        rest
+    } else if part.strip_prefix("macos") is rest? do {
+        rest
+    } else if part.strip_prefix("darwin") is rest? do {
+        rest
+    } else {
+        return .not_darwin;
+    }
+    return .valid while suffix.is_empty();
+    var prev_dot = true;
+    for b in suffix.bytes() {
+        if b matches 48u8..=57u8 {
+            prev_dot = false;
+        } else if b == 46u8 and not prev_dot {
+            prev_dot = true;
+        } else {
+            return .invalid;
+        }
+    }
+    if prev_dot { .invalid } else { .valid }
 }
 
 pub effect emit_diag(diag: CompilerDiag);

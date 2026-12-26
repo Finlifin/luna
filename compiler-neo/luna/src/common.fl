@@ -11,6 +11,7 @@ use luna_driver.{
     Json,
     OutputFormat,
     SessionOptions,
+    TargetCpuProfile,
     diagnostic_report,
     json_quote,
 }
@@ -151,13 +152,38 @@ fn parse_build_mode(name: str) -> ?luna_base.BuildMode {
     }
 }
 
+fn parse_target_cpu(value: str) -> ?TargetCpuProfile {
+    value match {
+        "baseline" or "generic" or "x86-64" or "x86_64" => .baseline,
+        "x86-64-v3" or "x86_64_v3" or "v3" => .x86_64_v3,
+        "x86-64-v4" or "x86_64_v4" or "v4" or "x86-64-v3-avx512f" or "x86_64_v3_avx512f" => .x86_64_v3_avx512f,
+        "native" => .native_cpu,
+        "armv8-a" or "armv8_a" or "armv8" => .armv8_a,
+        "armv8.2-a" or "armv8-2-a" or "armv8_2_a" => .armv8_2_a,
+        "armv8.4-a" or "armv8-4-a" or "armv8_4_a" => .armv8_4_a,
+        "neoverse-n1" or "neoverse_n1" => .neoverse_n1,
+        "neoverse-v2" or "neoverse_v2" => .neoverse_v2,
+        "apple-m1" or "apple_m1" => .apple_m1,
+        _ => null,
+    }
+}
+
 fn apply_build_feature_spec(text: str, enable: *u32, disable: *u32) -> bool {
     var any = false;
     for part in text.split(",") {
         let trimmed = part.trim();
         continue while trimmed.is_empty();
         any = true;
-        let (is_off, name) = if trimmed.strip_prefix("-") is rest? do {
+        let (is_off, name) = if trimmed.split_once("=") is (raw_name, raw_val)? do {
+            let n = raw_name.trim();
+            let v = raw_val.trim();
+            return false while n.is_empty();
+            v match {
+                "true" or "1" => (false, n),
+                "false" or "0" => (true, n),
+                _ => return false,
+            }
+        } else if trimmed.strip_prefix("-") is rest? do {
             (true, rest)
         } else if trimmed.strip_prefix("+") is rest? do {
             (false, rest)
@@ -184,6 +210,9 @@ fn options(args: *Arguments) -> ?SessionOptions {
     if args.value("target-triple") is triple? do {
         return null while args.has("build-target");
         opts.target = luna_base.TargetSpec.from_triple(triple)?;
+    }
+    if args.value("target-cpu") is cpu? do {
+        opts.target_cpu = parse_target_cpu(cpu)?;
     }
     if args.value("build-target") is bspec? do {
         opts.target = parse_build_target(bspec)?;
@@ -241,6 +270,7 @@ fn options(args: *Arguments) -> ?SessionOptions {
     opts.no_cache = args.has("no-cache");
     opts.no_sysroot = args.has("no-sysroot");
     opts.workspace_all = args.has("workspace");
+    return null while opts.workspace_all and args.has("package");
     return null while opts.no_cache and args.has("cache-dir");
     return null while opts.no_sysroot and args.has("sysroot");
     opts

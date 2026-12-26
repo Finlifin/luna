@@ -8,8 +8,8 @@ use std.prelude.*;
 fn commands(tree: *Tree) -> !AllocErr void {
     let fmt = tree.command("fmt", "Format Flurry source files", .run_driver(.format_cmd))!;
     tree.shared(fmt)!;
-    tree.positional(fmt, "path", "FILE|DIR", "Source files or directories", .required = true, .many = true)!;
-    tree.option(fmt, "emit", "MODE", "Emit write, stdout or check")!;
+    tree.positional(fmt, "path", "FILE|DIR", "Source files or directories", .many = true)!;
+    tree.option(fmt, "emit", "MODE", "Emit files, write, stdout or check")!;
     tree.flag(fmt, "check", "Report formatting differences without writing")!;
     tree.flag(fmt, "files-with-diff", "Only list changed files without writing", .short = 'l')
 }
@@ -19,8 +19,8 @@ fn parse(args: *Arguments, request: Request) -> &request ?Request {
     let check = args.has("check");
     let list = args.has("files-with-diff");
     let mode = args.text("emit");
-    return null while (mode matches "stdout" or "write") and (check or list);
-    return null while not (mode matches "" or "write" or "stdout" or "check");
+    return null while (mode matches "stdout" or "write" or "files") and (check or list);
+    return null while not (mode matches "" or "files" or "write" or "stdout" or "check");
     plan.mode = when {
         list => .list,
         check or mode == "check" => .check,

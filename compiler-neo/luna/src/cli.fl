@@ -176,8 +176,22 @@ impl Tree {
 
     fn session(*self, node: usize) -> !AllocErr void {
         self.option(node, "target", "TRIPLE", "Select the compilation target triple", .key = "target-triple")!;
+        self
+            .option(
+                node,
+                "target-cpu",
+                "CPU",
+                "Select target CPU profile: baseline, x86-64-v3, x86-64-v4, native, armv8-a, armv8.2-a, armv8.4-a, neoverse-n1, neoverse-v2 or apple-m1",
+            )!;
         self.option(node, "build-target", "ARCH OS BITS", "Set the build target arch, OS and pointer bits")!;
-        self.option(node, "build-feature", "SPEC", "Enable or disable a target feature", .many = true)!;
+        self
+            .option(
+                node,
+                "build-feature",
+                "SPEC",
+                "Enable or disable a target feature (name=true|false, +name, -name)",
+                .many = true,
+            )!;
         self.option(node, "build-mode", "MODE", "Select debug, release-safe, release-fast or release-small")!;
         self
             .option(
@@ -211,13 +225,15 @@ impl Tree {
         self.option(node, "jobs", "N", "Alias for --threads", .key = "threads")
     }
 
-    fn project(*self, node: usize) -> !AllocErr void {
+    fn project(*self, node: usize, .workspace: bool = true) -> !AllocErr void {
         self.shared(node)!;
         self.session(node)!;
         self.option(node, "package", "MEMBER", "Select a workspace member", .short = 'p')!;
         self.option(node, "member", "MEMBER", "Alias for --package", .key = "package")!;
         self.option(node, "package-name", "MEMBER", "Alias for --package", .key = "package")!;
-        self.flag(node, "workspace", "Select all workspace members")
+        if workspace {
+            self.flag(node, "workspace", "Select all workspace members")!;
+        }
     }
 
     fn help(*self, node: usize) -> !AllocErr String {

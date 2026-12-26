@@ -479,3 +479,161 @@ test cli_parity_rename_write_dry_run {
         std.panic.panic("ren_dry.req.write was true");
     }
 }
+
+test cli_parity_darwin_equals_syntax_and_malformed_suffix_rejection {
+    let arm_build =
+        command(
+            ["build", "input.fl", "-o", "out", "--target=aarch64-apple-darwin23", "--target-cpu=apple-m1"],
+        );
+    let arm_plan = common.request(arm_build.ref).unwrap();
+    std.panic.assert_eq(arm_plan.opts.target, luna_base.TargetSpec.aarch64_apple_darwin());
+    std.panic.assert_eq(arm_plan.opts.target_cpu, .apple_m1);
+    std.panic.assert_eq(arm_plan.req.output, "out");
+
+    -- `--target=` and `--target-cpu=` work across check, run, test, and build (Stage-0 parity)
+    let macos_check =
+        command(["check", "input.fl", "--target=arm64-apple-macos14.0", "--target-cpu=apple-m1"]);
+    let macos_plan = common.request(macos_check.ref).unwrap();
+    std.panic.assert_eq(macos_plan.opts.target, luna_base.TargetSpec.aarch64_apple_darwin());
+    std.panic.assert_eq(macos_plan.opts.target_cpu, .apple_m1);
+
+    let x64_run =
+        command(["run", "input.fl", "--target=x86_64-apple-macosx13.5", "--target-cpu=x86-64-v4"]);
+    let x64_run_plan = common.request(x64_run.ref).unwrap();
+    std.panic.assert_eq(x64_run_plan.opts.target, luna_base.TargetSpec.x86_64_apple_darwin());
+    std.panic.assert_eq(x64_run_plan.opts.target_cpu, .x86_64_v3_avx512f);
+
+    let x64_test = command(["test", "pkg", "--target=x86_64-apple-darwin22.6.0", "--target-cpu=native"]);
+    let x64_test_plan = common.request(x64_test.ref).unwrap();
+    std.panic.assert_eq(x64_test_plan.opts.target, luna_base.TargetSpec.x86_64_apple_darwin());
+    std.panic.assert_eq(x64_test_plan.opts.target_cpu, .native_cpu);
+
+    -- Malformed Darwin suffixes and empty `--target=` / `--target-cpu=` are rejected identically to Stage-0
+    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=aarch64-apple-darwinabc"]));
+    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=arm64-apple-macos14foo"]));
+    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=x86_64-apple-darwin."]));
+    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=aarch64-apple-darwin23."]));
+    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=aarch64-apple-darwin.23"]));
+    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=x86_64-apple-macos14..0"]));
+    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=-apple-darwin"]));
+    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target=aarch64--darwin"]));
+    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target="]));
+    std.panic.assert(invalid(["build", "input.fl", "-o", "out", "--target-cpu="]));
+    std.panic.assert(invalid(["check", "input.fl", "--target="]));
+    std.panic.assert(invalid(["check", "input.fl", "--target-cpu="]));
+}
+
+test cli_parity_workspace_filter_cache_sysroot_release_and_fmt_clean {
+    -- `--workspace` works across check/build/test/tree, rejects `-p`/`--member` conflict and `run --workspace`
+    let ws_check = command(["check", "--workspace", "--release", "--no-cache", "--sysroot=library", "ws"]);
+    let ws_check_plan = common.request(ws_check.ref).unwrap();
+    std.panic.assert(ws_check_plan.opts.workspace_all);
+    std.panic.assert(ws_check_plan.opts.no_cache);
+    std.panic.assert_eq(ws_check_plan.opts.build_mode, .release_safe);
+    std.panic.assert_eq(ws_check_plan.opts.opt_level, 0u8);
+    std.panic.assert_eq(ws_check_plan.req.sysroot, "library");
+
+    let ws_build =
+        command(
+            [
+                "build",
+                "--workspace",
+                "--release",
+                "--backend=max-opt",
+                "--opt-level=2",
+                "--cache-dir=tmp/cache",
+            ],
+        );
+    let ws_build_plan = common.request(ws_build.ref).unwrap();
+    std.panic.assert(ws_build_plan.opts.workspace_all);
+    std.panic.assert_eq(ws_build_plan.opts.backend, .max_opt);
+    std.panic.assert_eq(ws_build_plan.opts.opt_level, 2u8);
+    std.panic.assert_eq(ws_build_plan.opts.build_mode, .release_safe);
+    std.panic.assert_eq(ws_build_plan.req.cache_dir, "tmp/cache");
+
+    let ws_test =
+        command(
+            ["test", "--workspace", "--filter=darwin", "--cache-dir", "tmp/cache", "--sysroot", "library"],
+        );
+    let ws_test_plan = common.request(ws_test.ref).unwrap();
+    std.panic.assert(ws_test_plan.opts.workspace_all);
+    std.panic.assert_eq(ws_test_plan.req.filter, "darwin");
+    std.panic.assert_eq(ws_test_plan.req.cache_dir, "tmp/cache");
+    std.panic.assert_eq(ws_test_plan.req.sysroot, "library");
+
+    -- Empty `--filter ""` and `--filter=` are accepted identically to Stage-0
+    let empty_flt_sep = command(["test", "pkg", "--filter", ""]);
+    std.panic.assert_eq(common.request(empty_flt_sep.ref).unwrap().req.filter, "");
+    let empty_flt_eq = command(["test", "pkg", "--filter="]);
+    std.panic.assert_eq(common.request(empty_flt_eq.ref).unwrap().req.filter, "");
+    std.panic.assert(invalid(["test", "pkg", "--filter"]));
+
+    -- Conflicting workspace/member, cache, sysroot, and check-only flags are rejected
+    std.panic.assert(invalid(["check", "--workspace", "-p", "base", "ws"]));
+    std.panic.assert(invalid(["build", "--workspace", "--member", "base", "ws"]));
+    std.panic.assert(invalid(["test", "--workspace", "-p", "base", "ws"]));
+    std.panic.assert(invalid(["run", "--workspace", "ws"]));
+    std.panic.assert(invalid(["check", "--no-sysroot", "--sysroot", "library", "pkg"]));
+    std.panic.assert(invalid(["check", "--no-cache", "--cache-dir=tmp/cache", "pkg"]));
+    std.panic.assert(invalid(["check", "--opt-level", "2", "pkg"]));
+    std.panic.assert(invalid(["check", "-o", "out", "pkg"]));
+    std.panic.assert(invalid(["check", "--cache-dir=", "pkg"]));
+    std.panic.assert(invalid(["check", "--sysroot=", "pkg"]));
+
+    -- `--build-feature` equals form (`name=true|false|1|0`) matches Stage-0
+    let feat_eq =
+        command(["build", "a.fl", "--build-feature", "avx2=true", "--build-feature", "fma=false"]);
+    let feat_plan = common.request(feat_eq.ref).unwrap();
+    std.panic.assert(feat_plan.opts.feature_enable_mask != 0u32);
+    std.panic.assert(feat_plan.opts.feature_disable_mask != 0u32);
+    std.panic.assert(invalid(["build", "a.fl", "--build-feature", "avx2=maybe"]));
+    std.panic.assert(invalid(["build", "a.fl", "--build-feature", "=true"]));
+
+    -- `fmt` supports default current directory (no positional path) and `--emit files`
+    let fmt_default = command(["fmt"]);
+    let fmt_def_plan = common.request(fmt_default.ref).unwrap();
+    std.panic.assert_eq(fmt_def_plan.mode, .write);
+    std.panic.assert_eq(fmt_def_plan.req.path, ".");
+    let fmt_check_default = command(["fmt", "--check"]);
+    std.panic.assert_eq(common.request(fmt_check_default.ref).unwrap().mode, .check);
+    let fmt_files = command(["fmt", "--emit=files", "src"]);
+    std.panic.assert_eq(common.request(fmt_files.ref).unwrap().mode, .write);
+    std.panic.assert(invalid(["fmt", "--emit", "files", "--check", "src"]));
+
+    -- `clean` supports optional `--cache-dir` / `--cache-dir=` and rejects invalid forms
+    let clean_default = command(["clean"]);
+    std.panic.assert_eq(common.request(clean_default.ref).unwrap().req.cache_dir, "");
+    let clean_dir = command(["clean", "--cache-dir=tmp/c"]);
+    std.panic.assert_eq(common.request(clean_dir.ref).unwrap().req.cache_dir, "tmp/c");
+    std.panic.assert(invalid(["clean", "--cache-dir="]));
+    std.panic.assert(invalid(["clean", "extra_dir"]));
+    std.panic.assert(invalid(["clean", "--no-cache"]));
+
+    -- `new` / `init` flags parity
+    let new_bin = command(["new", "my_app", "--bin", "--name", "my_app", "--namespace", "local"]);
+    let new_plan = common.request(new_bin.ref).unwrap();
+    std.panic.assert_eq(new_plan.req.path, "my_app");
+    std.panic.assert_eq(new_plan.req.package.kind, .binary);
+    std.panic.assert_eq(new_plan.req.package.name, "my_app");
+    std.panic.assert_eq(new_plan.req.package.namespace, "local");
+    std.panic.assert(invalid(["new", "--bin"]));
+    let init_default = command(["init", "--bin"]);
+    let init_plan = common.request(init_default.ref).unwrap();
+    std.panic.assert_eq(init_plan.req.path, ".");
+    std.panic.assert_eq(init_plan.req.package.kind, .binary);
+
+    -- `-V` version flag and help text parity
+    let tree = Tree.new().unwrap();
+    std.panic.assert(parse(tree.ref, ["-V"]) matches .version);
+    let .help(check_node) = parse(tree.ref, ["check", "--help"]) else { std.panic.panic("check help"); }
+    let check_help = tree.ref.help(check_node).unwrap();
+    std.panic.assert(check_help.as_str().contains("--target-cpu"));
+    std.panic.assert(check_help.as_str().contains("--release"));
+    std.panic.assert(check_help.as_str().contains("--workspace"));
+    let .help(run_node) = parse(tree.ref, ["run", "--help"]) else { std.panic.panic("run help"); }
+    let run_help = tree.ref.help(run_node).unwrap();
+    std.panic.assert(not run_help.as_str().contains("--workspace"));
+    let .help(fmt_node) = parse(tree.ref, ["fmt", "--help"]) else { std.panic.panic("fmt help"); }
+    let fmt_help = tree.ref.help(fmt_node).unwrap();
+    std.panic.assert(fmt_help.as_str().contains("files"));
+}

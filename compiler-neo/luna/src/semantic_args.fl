@@ -3,13 +3,19 @@ use cli.Tree;
 use cli_kit.ArgSpec;
 use common.Request;
 use luna_base.str_as_bytes;
-use luna_driver.{ArtifactKind, BackendKind, DriverCommand, DumpStage, HydrateMode, TargetCpuProfile}
+use luna_driver.{ArtifactKind, BackendKind, DriverCommand, DumpStage, HydrateMode}
 use std.mem.AllocErr;
 use std.prelude.*;
 
-fn project(tree: *Tree, name: str, about: str, cmd: DriverCommand) -> !AllocErr usize {
+fn project(
+    tree: *Tree,
+    name: str,
+    about: str,
+    cmd: DriverCommand,
+    .workspace: bool = true,
+) -> !AllocErr usize {
     let node = tree.command(name, about, .run_driver(cmd))!;
-    tree.project(node)!;
+    tree.project(node, .workspace = workspace)!;
     tree.positional(node, "path", "FILE|DIR", "Input source or package")!;
     node
 }
@@ -20,13 +26,6 @@ fn optimize(tree: *Tree, node: usize) -> !AllocErr void {
 
 fn native(tree: *Tree, node: usize) -> !AllocErr void {
     tree.option(node, "backend", "KIND", "Select backend: tpde, max-opt, wasm or llvm")!;
-    tree
-        .option(
-            node,
-            "target-cpu",
-            "CPU",
-            "Select target CPU profile: baseline, x86-64-v3, native, armv8-a, armv8.2-a, armv8.4-a, neoverse-n1, neoverse-v2 or apple-m1",
-        )!;
     tree
         .option(
             node,
@@ -145,6 +144,7 @@ fn target_selectors(tree: *Tree, node: usize) -> !AllocErr void {
 fn commands(tree: *Tree) -> !AllocErr void {
     let check = project(tree, "check", "Check source files and packages", .check_cmd)!;
     target_selectors(tree, check)!;
+    tree.flag(check, "release", "Check in release build mode")!;
     let build = project(tree, "build", "Build a package or source file", .build_cmd(.native_object))!;
     target_selectors(tree, build)!;
     entry(tree, build)!;
@@ -157,7 +157,14 @@ fn commands(tree: *Tree) -> !AllocErr void {
             "Emit executable, object, bitcode, llvm, asm, flow-ir, mach-ir, flprod or wasm",
         )!;
 
-    let run = project(tree, "run", "Run a program and pass through all arguments after --", .run_cmd)!;
+    let run =
+        project(
+            tree,
+            "run",
+            "Run a program and pass through all arguments after --",
+            .run_cmd,
+            .workspace = false,
+        )!;
     target_selectors(tree, run)!;
     entry(tree, run)!;
     let suite = project(tree, "test", "Run tests", .test_cmd)!;
@@ -237,21 +244,6 @@ fn parse_hydrate_mode(value: str) -> ?HydrateMode {
     }
 }
 
-fn parse_target_cpu(value: str) -> ?TargetCpuProfile {
-    value match {
-        "baseline" or "generic" => .baseline,
-        "x86-64-v3" or "x86_64_v3" or "v3" => .x86_64_v3,
-        "native" => .native_cpu,
-        "armv8-a" or "armv8_a" or "armv8" => .armv8_a,
-        "armv8.2-a" or "armv8-2-a" or "armv8_2_a" => .armv8_2_a,
-        "armv8.4-a" or "armv8-4-a" or "armv8_4_a" => .armv8_4_a,
-        "neoverse-n1" or "neoverse_n1" => .neoverse_n1,
-        "neoverse-v2" or "neoverse_v2" => .neoverse_v2,
-        "apple-m1" or "apple_m1" => .apple_m1,
-        _ => null,
-    }
-}
-
 fn parse_byte_budget(text: str) -> ?u64 {
     let trimmed = text.trim();
     let bytes = str_as_bytes(trimmed);
@@ -288,7 +280,9 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
     return false while explicit_opt_count > 1usize or args.parsed.count("release") > 1usize;
 
     if args.has("release") {
-        plan.opts.opt_level.* = 3u8;
+        if plan.command.* != .check_cmd {
+            plan.opts.opt_level.* = 3u8;
+        }
         if not args.has("build-mode") {
             plan.opts.build_mode.* = .release_safe;
         }
@@ -312,7 +306,11 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
 
         plan.opts.opt_size.* = if level == "s" { 1u8 } else { (level == "z").select(2u8, 0u8) }
         if not args.has("build-mode") {
-            plan.opts.build_mode.* = if plan.opts.opt_size.* > 0u8 { .release_small } else { .release_safe }
+            plan.opts.build_mode.* = when {
+                plan.opts.opt_size.* > 0u8 => .release_small,
+                plan.opts.opt_level.* == 0u8 => .debug,
+                else => .release_safe,
+            }
         }
     }
 
@@ -337,11 +335,6 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
     if args.value("backend") is b? do {
         let kind? = parse_backend(b) else { return false; }
         plan.opts.backend.* = kind;
-    }
-
-    if args.value("target-cpu") is cpu? do {
-        let prof? = parse_target_cpu(cpu) else { return false; }
-        plan.opts.target_cpu.* = prof;
     }
 
     if args.value("hydrate-mode") is mode? do {

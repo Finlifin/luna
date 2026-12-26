@@ -234,8 +234,9 @@ impl Arguments {
             let binding = field.binding.as_str();
             continue while self.parsed.count(binding) == 0usize or self.loaded(binding);
             let items = self.parsed.get_many(binding)!;
+            let allow_empty = field.key.as_str() == "filter";
             for j in 0usize..items.len() {
-                return false while items[j].is_empty();
+                return false while items[j].is_empty() and not allow_empty;
             }
             self
                 .values

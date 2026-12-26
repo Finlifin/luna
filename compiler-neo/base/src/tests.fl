@@ -301,3 +301,132 @@ test target_spec_host_presets_and_triple_parsing {
     std.panic.assert(effects.TargetSpec.from_triple("mips-unknown-linux-gnu").is_none());
     std.panic.assert(effects.TargetSpec.from_triple("aarch64-apple-darwinabc").is_none());
 }
+
+test target_spec_host_reflects_compile_time_build_target {
+    let host = effects.TargetSpec.host();
+    inline when {
+        build.target.is_arch(.aarch64) or build.target.is_arch(.arm64) => {
+            std.panic.assert_eq(host.arch, .aarch64);
+            std.panic.assert(host != effects.TargetSpec.host_x86_64_linux());
+        },
+        build.target.is_arch(.x86_64) or build.target.is_arch(.amd64) => {
+            std.panic.assert_eq(host.arch, .x86_64);
+        },
+        build.target.is_arch(.x86) => std.panic.assert_eq(host.arch, .x86),
+        build.target.is_arch(.riscv64) => std.panic.assert_eq(host.arch, .riscv64),
+        else => {},
+    }
+    inline when {
+        build.target.is_linux() => {
+            std.panic.assert_eq(host.os, .linux);
+            std.panic.assert_eq(host.object_format, .elf);
+            std.panic.assert(host.is_elf() and not host.is_darwin());
+        },
+        build.target.is_macos() or build.target.is_os(.darwin) => {
+            std.panic.assert_eq(host.os, .macos);
+            std.panic.assert_eq(host.env, .unspecified);
+            std.panic.assert_eq(host.object_format, .mach_o);
+            std.panic.assert(host.is_macos() and host.is_darwin() and host.is_mach_o());
+        },
+        build.target.is_windows() => {
+            std.panic.assert_eq(host.os, .windows);
+            std.panic.assert_eq(host.object_format, .coff);
+        },
+        else => {},
+    }
+    inline if build.target.is_32_bit() {
+        std.panic.assert_eq(host.pointer_bits, 32u8);
+        std.panic.assert_eq(host.pointer_bytes(), 4u8);
+    } else {
+        std.panic.assert_eq(host.pointer_bits, 64u8);
+        std.panic.assert_eq(host.pointer_bytes(), 8u8);
+    }
+    inline if build.target.is_big_endian() {
+        std.panic.assert_eq(host.endian, .big);
+    } else {
+        std.panic.assert_eq(host.endian, .little);
+    }
+    inline if build.target.is_arch(.aarch64) and build.target.is_linux() and build.target.abi() == .gnu {
+        std.panic.assert_eq(host, effects.TargetSpec.aarch64_linux_gnu());
+    }
+    inline if build.target.is_arch(.aarch64) and (build.target.is_macos() or build.target.is_os(.darwin)) {
+        std.panic.assert_eq(host, effects.TargetSpec.aarch64_apple_darwin());
+    }
+    inline if build.target.is_arch(.x86_64) and (build.target.is_macos() or build.target.is_os(.darwin)) {
+        std.panic.assert_eq(host, effects.TargetSpec.x86_64_apple_darwin());
+    }
+}
+
+test target_spec_darwin_triple_normalization_and_malformed_suffix_parity {
+    let arm_darwin = effects.TargetSpec.aarch64_apple_darwin();
+    let x64_darwin = effects.TargetSpec.x86_64_apple_darwin();
+
+    let arm_cases =
+        [
+            "aarch64-apple-darwin",
+            "arm64-apple-darwin",
+            "aarch64-apple-darwin23",
+            "arm64-apple-macos14.0",
+            "arm64-apple-macosx14.2.1",
+            "arm64-darwin",
+            "aarch64-darwin23",
+            "arm64-macos14.0",
+            "  AARCH64-APPLE-DARWIN23  ",
+            "Arm64-Apple-MacOS14.0",
+        ];
+    for i in 0usize..arm_cases.len() {
+        let raw = arm_cases[i].*;
+        let norm = effects.TargetSpec.normalize_triple(raw).unwrap();
+        std.panic.assert_eq(norm.as_str(), "aarch64-apple-darwin");
+        std.panic.assert_eq(effects.TargetSpec.from_triple(raw).unwrap(), arm_darwin);
+    }
+
+    let x64_cases =
+        [
+            "x86_64-apple-darwin",
+            "amd64-apple-darwin",
+            "x86_64-apple-darwin22.6.0",
+            "x86_64-apple-macosx13.5",
+            "amd64-apple-macos14.0",
+            "x86_64-darwin22.6.0",
+            "  X86_64-Apple-MacOSX13.5  ",
+        ];
+    for i in 0usize..x64_cases.len() {
+        let raw = x64_cases[i].*;
+        let norm = effects.TargetSpec.normalize_triple(raw).unwrap();
+        std.panic.assert_eq(norm.as_str(), "x86_64-apple-darwin");
+        std.panic.assert_eq(effects.TargetSpec.from_triple(raw).unwrap(), x64_darwin);
+    }
+
+    -- Two-part WASI triples emitted by Stage-0 canonical_llvm_triple()
+    let wasi = effects.TargetSpec.from_triple("wasm32-wasip1").unwrap();
+    std.panic.assert_eq(wasi.arch, .wasm32);
+    std.panic.assert_eq(wasi.os, .wasi);
+    std.panic.assert_eq(wasi.object_format, .wasm);
+    std.panic.assert_eq(wasi.pointer_bits, 32u8);
+
+    -- Malformed Darwin version suffixes & structural errors matching Stage-0 build_context.rs
+    let invalid_triples =
+        [
+            "",
+            "   ",
+            "aarch64-apple-darwinabc",
+            "arm64-apple-macos14foo",
+            "x86_64-apple-darwin.",
+            "aarch64-apple-darwin23.",
+            "aarch64-apple-darwin.23",
+            "x86_64-apple-macos14..0",
+            "x86_64-apple-macosx.",
+            "arm64-apple-macosx..13",
+            "-apple-darwin",
+            "aarch64--darwin",
+            "aarch64-apple-darwin-",
+            "aarch64-apple-extra-darwin23",
+            "aarch64-apple-darwin23-gnu",
+            "aarch64 apple darwin",
+        ];
+    for i in 0usize..invalid_triples.len() {
+        let bad = invalid_triples[i].*;
+        std.panic.assert(effects.TargetSpec.from_triple(bad).is_none());
+    }
+}
