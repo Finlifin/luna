@@ -1,0 +1,734 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+const NONE: usize = usize.MAX;
+
+pub enum CnfErr {
+    Variable,
+    MissingTerminator,
+}
+
+derive Clone, Copy, Eq, Debug for CnfErr;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum Lit {
+    at: 0..0x8000_0000,
+}
+
+impl Clone for Lit {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Lit {}
+
+impl Lit {
+    fn raw(self) -> usize = self'bitvec.as(usize);
+    fn var_id(self) -> usize = self.raw() / 2usize;
+    fn flip(self) -> Self = Lit.at(self'bitvec.xor(1u32'bitvec).as(u32));
+
+    pub fn signed(self) -> i32 {
+        let v = self.var_id().as(i32) + 1i32;
+        if self.raw() % 2usize == 0usize { v } else { -v }
+    }
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Truth {
+    unset = 0,
+    yes = 1,
+    no = 2,
+}
+
+derive Clone, Copy, Eq, Debug for Truth;
+
+pub struct AtomId where T, quote owner: *T {
+    private variable: usize,
+}
+
+struct Variable {
+    level: usize,
+    reason: usize,
+    weight: f64,
+    mark: bool,
+    phase: bool,
+    position: usize,
+}
+
+derive Clone, Copy, SoaRecord for Variable;
+
+struct Clause {
+    start: usize,
+    size: usize,
+    removed: bool,
+}
+
+derive Clone, Copy for Clause;
+
+struct Watch {
+    next: usize,
+    blocker: Lit,
+}
+
+derive Clone, Copy for Watch;
+
+struct Reason {
+    index: usize,
+}
+
+enum Kind {
+    decision,
+    implied,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .decision => void,
+        .implied => usize,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Reason {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind = if self.index.* == NONE { .decision } else { .implied }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .implied { self.index.* } else { () }
+    }
+}
+
+-- SAFETY: a copied antecedent index never changes between the tag and payload reads.
+unsafe impl StableVariantPatternView for Reason {}
+
+struct Step {
+    index: usize,
+    deletion: bool,
+}
+
+derive Clone, Copy for Step;
+
+fn luby(index: usize) -> usize {
+    var x = index;
+    var size = 1usize;
+    while size < x {
+        size = 2usize * size + 1usize;
+    }
+    while x != size {
+        size /= 2usize;
+        if x > size {
+            x -= size;
+        }
+    }
+    (size + 1usize) / 2usize
+}
+
+pub struct Cdcl
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private vars: SoaVec<Variable, .A = A, .allocator = allocator>,
+    private values: Vec<i8, .A = A, .allocator = allocator>,
+    private heap: Vec<usize, .A = A, .allocator = allocator>,
+    private sizes: Array<usize, 2>,
+    private trail: Vec<Lit, .A = A, .allocator = allocator>,
+    private heads: Vec<usize, .A = A, .allocator = allocator>,
+    private watches: Vec<Watch, .A = A, .allocator = allocator>,
+    private clauses: Vec<Clause, .A = A, .allocator = allocator>,
+    private body: Vec<Lit, .A = A, .allocator = allocator>,
+    private proof: Vec<Step, .A = A, .allocator = allocator>,
+    private learned: Vec<Lit, .A = A, .allocator = allocator>,
+    private original: usize,
+    private level: usize,
+    private cursor: usize,
+    private increment: f64,
+    private satisfiable: bool,
+    private restarts: usize,
+}
+
+impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn solve(n: usize, input: Slice<i32>) -> !DecideAllocErr(a) !CnfErr Self {
+        deliver_domain_alloc<a>(CnfErr, Self.try_solve(n, input))
+    }
+
+    pub fn try_solve(n: usize, input: Slice<i32>) -> ![AllocErr, CnfErr] Self {
+        return error CnfErr.Variable while n > 1073741824usize;
+        let db = Self {
+            vars: SoaVec<Variable, .A = A, .allocator = a>.try_with_capacity(n)!,
+            values: Vec<i8, .A = A, .allocator = a>.try_with_capacity(n)!,
+            heap: Vec<usize, .A = A, .allocator = a>.try_with_capacity(n)!,
+            sizes: Array<usize, 2>.from_repeat(0usize),
+            trail: Vec<Lit, .A = A, .allocator = a>.try_with_capacity(n)!,
+            heads: Vec<usize, .A = A, .allocator = a>.try_with_capacity(2usize * n)!,
+            watches: Vec<Watch, .A = A, .allocator = a>.try_with_capacity(input.len())!,
+            clauses: Vec<Clause, .A = A, .allocator = a>.try_with_capacity(input.len())!,
+            body: Vec<Lit, .A = A, .allocator = a>.try_with_capacity(input.len())!,
+            proof: Vec<Step, .A = A, .allocator = a>.try_with_capacity(n)!,
+            learned: Vec<Lit, .A = A, .allocator = a>.try_with_capacity(n + 1usize)!,
+            original: 0usize,
+            level: 0usize,
+            cursor: 0usize,
+            increment: 1.0f64,
+            satisfiable: false,
+            restarts: 0usize,
+        }
+        for i in 0usize..n {
+            db.vars.try_push(Variable { level: 0usize, reason: NONE, weight: 0.0f64, mark: false, phase: false, position: i })!;
+            db.values.try_push(0i8)!;
+            db.heap.try_push(i)!;
+            db.sizes[i % 2usize].* += 1usize;
+            db.heads.try_push(NONE)!;
+            db.heads.try_push(NONE)!;
+        }
+        db.parse(n, input)!;
+        db.finish()!;
+        db
+    }
+
+    fn parse(*self, n: usize, input: Slice<i32>) -> ![AllocErr, CnfErr] void {
+        var tautology = false;
+        for i in 0usize..input.len() {
+            let raw = input[i].*.as(i64);
+            if raw == 0i64 {
+                if not tautology {
+                    let _ = self.install(false)!;
+                }
+                for j in 0usize..self.learned.len() {
+                    self.values[self.learned[j].*.var_id()].* = 0i8;
+                }
+                self.learned.truncate(0usize);
+                tautology = false;
+            } else {
+                let x = raw.max(-raw).as(usize) - 1usize;
+                return error CnfErr.Variable while x >= n;
+                let sign = if raw > 0i64 { 1i8 } else { -1i8 }
+                if self.values[x].* == 0i8 {
+                    let bit = if raw > 0i64 { 0usize } else { 1usize }
+                    self.learned.try_push(Lit.at((2usize * x + bit).as(u32)))!;
+                    self.values[x].* = sign;
+                } else if self.values[x].* != sign {
+                    tautology = true;
+                }
+            }
+        }
+        return error CnfErr.MissingTerminator while self.learned.len() != 0usize;
+    }
+
+    fn finish(*self) -> !AllocErr void {
+        self.original.* = self.clauses.len();
+        self.satisfiable.* = self.search()!;
+    }
+
+    fn attach(*self, w: usize, lit: Lit, blocker: Lit) {
+        let head = lit.raw();
+        self.watches[w].* = Watch { next: self.heads[head].*, blocker: blocker }
+        self.heads[head].* = w;
+    }
+
+    fn install(*self, trace: bool) -> !AllocErr usize {
+        let index = self.clauses.len();
+        let start = self.body.len();
+        let size = self.learned.len();
+        self.clauses.try_push(Clause { start: start, size: size, removed: false })!;
+        for i in 0usize..size {
+            self.body.try_push(self.learned[i].*)!;
+        }
+        let dummy = Watch { next: NONE, blocker: Lit.at(0u32) }
+        self.watches.try_push(dummy)!;
+        self.watches.try_push(dummy)!;
+        if size >= 2usize {
+            let l = self.learned[0usize].*;
+            let r = self.learned[1usize].*;
+            self.attach(2usize * index, l, r);
+            self.attach(2usize * index + 1usize, r, l);
+        }
+        if trace {
+            self.proof.try_push(Step { index: index, deletion: false })!;
+        }
+        index
+    }
+
+    fn value(*self, lit: Lit) -> i8 {
+        let s = self.values[lit.var_id()].*;
+        if lit.raw() % 2usize == 0usize { s } else { -s }
+    }
+
+    fn assign(*self, lit: Lit, reason: usize) -> !AllocErr bool {
+        let v = lit.var_id();
+        if self.values[v].* != 0i8 {
+            return self.value(lit) > 0i8;
+        }
+        let phase = lit.raw() % 2usize == 0usize;
+        self.values[v].* = if phase { 1i8 } else { -1i8 }
+        self.vars.col_ptr(.level, v).unwrap().* = self.level.*;
+        self.vars.col_ptr(.reason, v).unwrap().* = reason;
+        self.vars.col_ptr(.phase, v).unwrap().* = phase;
+        self.trail.try_push(lit)!;
+        true
+    }
+
+    fn propagate(*self) -> !AllocErr usize {
+        while self.cursor.* < self.trail.len() {
+            let bad = self.trail[self.cursor.*].*.flip();
+            self.cursor.* += 1usize;
+            var prev = NONE;
+            var w = self.heads[bad.raw()].*;
+            while w != NONE {
+                let link = self.watches[w].*;
+                let id = w / 2usize;
+                let row = self.clauses[id].*;
+                if row.removed or self.value(link.blocker) > 0i8 {
+                    prev = w;
+                    w = link.next;
+                    continue;
+                }
+                let here = row.start + w % 2usize;
+                let other = self.body[row.start + 1usize - w % 2usize].*;
+                self.watches[w].blocker.* = other;
+                if self.value(other) <= 0i8 {
+                    var j = row.start + 2usize;
+                    while j < row.start + row.size and self.value(self.body[j].*) < 0i8 {
+                        j += 1usize;
+                    }
+                    if j < row.start + row.size {
+                        if prev == NONE {
+                            self.heads[bad.raw()].* = link.next;
+                        } else {
+                            self.watches[prev].next.* = link.next;
+                        }
+                        let _ = self.body.swap(here, j);
+                        self.attach(w, self.body[here].*, other);
+                        w = link.next;
+                        continue;
+                    }
+                    let ok = self.assign(other, id)!;
+                    return id while not ok;
+                }
+                prev = w;
+                w = link.next;
+            }
+        }
+        NONE
+    }
+}
+
+impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    -- Two interleaved indexed heaps. A variable keeps its parity lane
+    -- throughout assignment, activity bumps and phase-saving backjumps.
+    fn score(*self, pos: usize) -> f64 = self.vars.col_get(.weight, self.heap[pos].*).unwrap();
+
+    fn exchange(*self, i: usize, j: usize) {
+        let x = self.heap[i].*;
+        let y = self.heap[j].*;
+        self.heap[i].* = y;
+        self.heap[j].* = x;
+        self.vars.col_ptr(.position, x).unwrap().* = j;
+        self.vars.col_ptr(.position, y).unwrap().* = i;
+    }
+
+    fn rise(*self, slot: usize) {
+        if slot == NONE {
+            return;
+        }
+        var i = slot;
+        while i >= 2usize {
+            let parent = (i / 2usize - 1usize) / 2usize * 2usize + i % 2usize;
+            break while self.score(i) <= self.score(parent);
+            self.exchange(i, parent);
+            i = parent;
+        }
+    }
+
+    fn take(*self, lane: usize) -> usize {
+        let v = self.heap[lane].*;
+        self.sizes[lane].* -= 1usize;
+        let size = self.sizes[lane].*;
+        self.exchange(lane, size * 2usize + lane);
+        self.vars.col_ptr(.position, v).unwrap().* = NONE;
+        var i = lane;
+        while i / 2usize * 2usize + 1usize < size {
+            var j = (i / 2usize * 2usize + 1usize) * 2usize + lane;
+            if j / 2usize + 1usize < size and self.score(j + 2usize) > self.score(j) {
+                j += 2usize;
+            }
+            break while self.score(i) >= self.score(j);
+            self.exchange(i, j);
+            i = j;
+        }
+        v
+    }
+
+    fn choose(*self) -> ?Lit {
+        while self.sizes[0usize].* + self.sizes[1usize].* > 0usize {
+            let odd = self.sizes[0usize].* == 0usize or (self.sizes[1usize].* != 0usize and self.score(1usize) > self.score(0usize));
+            let v = self.take(if odd { 1usize } else { 0usize });
+            continue while self.values[v].* != 0i8;
+            let sign = if self.vars.col_get(.phase, v).unwrap() { 0usize } else { 1usize }
+            return Lit.at((v * 2usize + sign).as(u32));
+        }
+        null
+    }
+
+    fn bump(*self, v: usize) {
+        self.vars.col_ptr(.weight, v).unwrap().* += self.increment.*;
+        if self.vars.col_get(.weight, v).unwrap() > 1.0e100f64 {
+            for j in 0usize..self.vars.len() {
+                self.vars.col_ptr(.weight, j).unwrap().* *= 1.0e-100f64;
+            }
+            self.increment.* *= 1.0e-100f64;
+        }
+        self.rise(self.vars.col_get(.position, v).unwrap());
+    }
+
+    fn backtrack(*self, level: usize) {
+        while self.trail.len() > 0usize {
+            let v = self.trail[self.trail.len() - 1usize].*.var_id();
+            let info = self.vars.get(v).unwrap();
+            break while info.level <= level;
+            let _ = self.trail.pop();
+            self.values[v].* = 0i8;
+            self.vars.col_ptr(.reason, v).unwrap().* = NONE;
+            if info.position == NONE {
+                let lane = v % 2usize;
+                let pos = self.sizes[lane].* * 2usize + lane;
+                self.sizes[lane].* += 1usize;
+                self.heap[pos].* = v;
+                self.vars.col_ptr(.position, v).unwrap().* = pos;
+                self.rise(pos);
+            }
+        }
+        self.level.* = level;
+        self.cursor.* = self.trail.len();
+    }
+
+    fn redundant(*self, v: usize) -> bool {
+        let reason = Reason { index: self.vars.col_get(.reason, v).unwrap() }
+        reason match {
+            .decision => false,
+            .implied(i) => {
+                let c = self.clauses[i].*;
+                for j in c.start..(c.start + c.size) {
+                    let x = self.vars.get(self.body[j].*.var_id()).unwrap();
+                    return false while x.level != 0usize and not x.mark;
+                }
+                true
+            },
+        }
+    }
+
+    fn analyze(*self, conflict: usize) -> !AllocErr usize {
+        self.learned.truncate(0usize);
+        self.learned.try_push(Lit.at(0u32))!;
+        var row = conflict;
+        var skipped = NONE;
+        var pending = 0usize;
+        var scan = self.trail.len();
+        while true {
+            let c = self.clauses[row].*;
+            for j in c.start..(c.start + c.size) {
+                let lit = self.body[j].*;
+                let v = lit.var_id();
+                let info = self.vars.get(v).unwrap();
+                continue while v == skipped or info.mark or info.level == 0usize;
+                self.bump(v);
+                self.vars.col_ptr(.mark, v).unwrap().* = true;
+                if info.level == self.level.* {
+                    pending += 1usize;
+                } else {
+                    self.learned.try_push(lit)!;
+                }
+            }
+            while true {
+                scan -= 1usize;
+                skipped = self.trail[scan].*.var_id();
+                break while self.vars.col_get(.mark, skipped).unwrap();
+            }
+            self.vars.col_ptr(.mark, skipped).unwrap().* = false;
+            pending -= 1usize;
+            if pending == 0usize {
+                self.learned[0usize].* = self.trail[scan].*.flip();
+                break;
+            }
+            row = self.vars.col_get(.reason, skipped).unwrap();
+        }
+        self.increment.* /= 0.95f64;
+        var back = 0usize;
+        var count = 1usize;
+        for j in 1usize..self.learned.len() {
+            let lit = self.learned[j].*;
+            let v = lit.var_id();
+            let level = self.vars.col_get(.level, v).unwrap();
+            let remove = self.redundant(v);
+            self.vars.col_ptr(.mark, v).unwrap().* = false;
+            continue while remove;
+            self.learned[count].* = lit;
+            if level > back {
+                back = level;
+                let _ = self.learned.swap(1usize, count);
+            }
+            count += 1usize;
+        }
+        self.learned.truncate(count);
+        back
+    }
+
+    fn reduce(*self) -> !AllocErr void {
+        for i in self.original.*..self.clauses.len() {
+            let c = self.clauses[i].*;
+            continue while c.removed or c.size <= 2usize or i % 2usize != 0usize;
+            var locked = false;
+            for j in c.start..(c.start + c.size) {
+                if self.vars.col_get(.reason, self.body[j].*.var_id()).unwrap() == i {
+                    locked = true;
+                    break;
+                }
+            }
+            continue while locked;
+            self.proof.try_push(Step { index: i, deletion: true })!;
+            self.clauses[i].removed.* = true;
+        }
+    }
+
+    fn refute(*self) -> !AllocErr bool {
+        self.learned.truncate(0usize);
+        let _ = self.install(true)!;
+        false
+    }
+
+    fn search(*self) -> !AllocErr bool {
+        for i in 0usize..self.original.* {
+            let c = self.clauses[i].*;
+            if c.size == 0usize {
+                return self.refute();
+            }
+            if c.size == 1usize {
+                let ok = self.assign(self.body[c.start].*, i)!;
+                if not ok {
+                    return self.refute();
+                }
+            }
+        }
+        var budget = 8usize;
+        while true {
+            let conflict = self.propagate()!;
+            if conflict != NONE {
+                if self.level.* == 0usize {
+                    return self.refute();
+                }
+                let jump = self.analyze(conflict)!;
+                self.backtrack(jump);
+                let id = self.install(true)!;
+                let ok = self.assign(self.learned[0usize].*, id)!;
+                assert(ok);
+                budget -= 1usize;
+                if budget == 0usize {
+                    self.restarts.* += 1usize;
+                    budget = 8usize * luby(self.restarts.* + 1usize);
+                    if self.level.* > 0usize {
+                        self.backtrack(0usize);
+                    }
+                    self.reduce()!;
+                }
+            } else {
+                let decision? = self.choose() else { return true; }
+                self.level.* += 1usize;
+                let ok = self.assign(decision, NONE)!;
+                assert(ok);
+            }
+        }
+        unreachable()
+    }
+
+    pub fn sat(*self) -> bool = self.satisfiable.*;
+
+    pub fn atom(*self, v: usize) -> ?AtomId<Self, owner>
+    where
+        quote owner: *Cdcl<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while v >= self.vars.len();
+        AtomId<Self, owner> { variable: v }
+    }
+
+    pub fn model(*self, atom: AtomId<Self, owner>) -> Truth
+    where
+        quote owner: *Cdcl<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        return .unset while not self.satisfiable.*;
+        if self.values[atom.variable].* > 0i8 { .yes } else { .no }
+    }
+}
+
+test small {
+    let xor: Array<i32, 12> = [1, 2, 0, -1, 2, 0, 1, -2, 0, -1, -2, 0];
+    let db = Cdcl.solve(2usize, xor.as_slice()).unwrap();
+    assert(not db.sat());
+}
+
+impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    -- Signed clause stream. Row boundaries are explicit, so a zero-length
+    -- addition denotes the empty clause, not the end of the trace.
+    pub fn steps(*self) -> usize = self.proof.len();
+
+    pub fn restart_count(*self) -> usize = self.restarts.*;
+
+    pub fn deletion(*self, i: usize) -> bool = self.proof[i].deletion.*;
+
+    pub fn proof_lit(*self, i: usize, j: usize) -> ?i32 {
+        return null while i >= self.steps();
+        let c = self.clauses[self.proof[i].index.*].*;
+        return null while j >= c.size;
+        self.body[c.start + j].*.signed()
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        if self.satisfiable.* {
+            return false while self.trail.len() != self.vars.len();
+            for i in 0usize..self.original.* {
+                let c = self.clauses[i].*;
+                var ok = false;
+                for j in c.start..(c.start + c.size) {
+                    if self.value(self.body[j].*) > 0i8 {
+                        ok = true;
+                        break;
+                    }
+                }
+                return false while not ok;
+            }
+        } else {
+            return false while self.steps() == 0usize;
+            let last = self.proof[self.steps() - 1usize].*;
+            return false while last.deletion or self.clauses[last.index].size.* != 0usize;
+        }
+        for i in 0usize..self.watches.len() {
+            let c = self.clauses[i / 2usize].*;
+            continue while c.size < 2usize;
+            let x = self.body[c.start + i % 2usize].*;
+            var head = self.heads[x.raw()].*;
+            var count = 0usize;
+            while head != i {
+                return false while head >= self.watches.len() or count >= self.watches.len();
+                count += 1usize;
+                head = self.watches[head].next.*;
+            }
+        }
+        true
+    }
+
+    -- Reverse unit propagation uses no trail, watch lists, activities or
+    -- solver valuations. Only original rows and previously verified steps
+    -- are available when testing the negation of a new clause.
+    fn rup(*self, id: usize, active: Slice<bool>, bits: Slice<i8>) -> bool {
+        for i in 0usize..bits.len() {
+            bits[i].* = 0i8;
+        }
+        let target = self.clauses[id].*;
+        for j in target.start..(target.start + target.size) {
+            let lit = self.body[j].*;
+            let x = lit.var_id();
+            let opposite = if lit.signed() > 0i32 { -1i8 } else { 1i8 }
+            return true while bits[x].* == -opposite;
+            bits[x].* = opposite;
+        }
+        var changed = true;
+        while changed {
+            changed = false;
+            for index in 0usize..id {
+                continue while not active[index].*;
+                let c = self.clauses[index].*;
+                var free = 0usize;
+                var need = 0i8;
+                var x = 0usize;
+                var satisfied = false;
+                for j in c.start..(c.start + c.size) {
+                    let lit = self.body[j].*;
+                    let v = lit.var_id();
+                    let sign = if lit.signed() > 0i32 { 1i8 } else { -1i8 }
+                    if bits[v].* == sign {
+                        satisfied = true;
+                        break;
+                    }
+                    if bits[v].* == 0i8 {
+                        free += 1usize;
+                        x = v;
+                        need = sign;
+                    }
+                }
+                continue while satisfied;
+                return true while free == 0usize;
+                if free == 1usize {
+                    bits[x].* = need;
+                    changed = true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn verify_proof(*self) -> !DecideAllocErr(a) bool {
+        let active = deliver_alloc<a>(Vec<bool, .A = A, .allocator = a>.try_with_capacity(self.clauses.len()))!;
+        let bits = Vec<i8, .A = A, .allocator = a>.with_capacity(self.vars.len())!;
+        for i in 0usize..self.clauses.len() {
+            active.push(i < self.original.*)!;
+        }
+        for i in 0usize..self.vars.len() {
+            bits.push(0i8)!;
+        }
+        var next = self.original.*;
+        for step in 0usize..self.steps() {
+            let event = self.proof[step].*;
+            if event.deletion {
+                return false while event.index >= next or not active[event.index].*;
+                active[event.index].* = false;
+            } else {
+                return false while event.index != next or next >= self.clauses.len();
+                return false while not self.rup(next, active.as_slice(), bits.as_slice());
+                active[next].* = true;
+                next += 1usize;
+            }
+        }
+        next == self.clauses.len() and self.verify_invariants()
+    }
+}
+
+test pigeonholes {
+    let clauses = Vec<i32>.new();
+    for i in 0i32..5i32 {
+        for j in 1i32..=4i32 {
+            clauses.push(i * 4i32 + j);
+        }
+        clauses.push(0i32);
+        for h in 0i32..i {
+            for j in 1i32..=4i32 {
+                clauses.push(-(h * 4i32 + j));
+                clauses.push(-(i * 4i32 + j));
+                clauses.push(0i32);
+            }
+        }
+    }
+    let db = Cdcl.solve(20usize, clauses.as_slice()).unwrap();
+    assert(not db.sat() and db.restart_count() > 0usize);
+    assert(db.verify_proof());
+    var deleted = false;
+    for i in 0usize..db.steps() {
+        if db.deletion(i) {
+            deleted = true;
+        }
+    }
+    assert(deleted);
+    let first = db.proof[0usize].index.*;
+    db.clauses[first].size.* = 0usize;
+    assert(not db.verify_proof());
+}
