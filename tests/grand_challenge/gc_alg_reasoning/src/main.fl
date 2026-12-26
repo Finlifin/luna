@@ -1,5 +1,6 @@
 pub use alg_051.{AtomId, Cdcl, CnfErr, Lit, Truth}
 pub use alg_052.{Equality, Ground, Scope, Theory, TheoryErr, on_atom}
+pub use alg_054.{BitSolver, BvErr, Compare, Op, Word}
 pub use alg_055.{Cube, Pdr, PdrErr}
 pub use alg_056.{Buchi, Formula, LtlErr, Operands, Run, State, Transition as LtlTransition}
 pub use alg_057.{LexDfa, RefineErr, Refinement, StateClass, Transition, lexical_size}
@@ -12,6 +13,8 @@ pub fn main() -> i32 {
     report_word("ALG-051", SAT, alg_051.run());
     const EUF: Digest256 = expected_digest([alg_052.EXPECTED]);
     report_word("ALG-052", EUF, alg_052.run());
+    const BIT_MODEL: Digest256 = expected_digest([alg_054.EXPECTED]);
+    report_word("ALG-054", BIT_MODEL, alg_054.run());
     const PDR: Digest256 = expected_digest([alg_055.EXPECTED]);
     report_word("ALG-055", PDR, alg_055.run());
     const FAIRNESS: Digest256 = expected_digest([alg_056.EXPECTED]);

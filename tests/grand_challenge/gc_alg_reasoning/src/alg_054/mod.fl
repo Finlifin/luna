@@ -1,0 +1,457 @@
+pub use suite.{EXPECTED, run}
+use alg_051.{Cdcl, CnfErr, Truth}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub enum BvErr {
+    Width,
+    Operand,
+    Capacity,
+}
+
+derive Clone, Copy, Eq, Debug for BvErr;
+
+pub enum Op {
+    variable,
+    constant,
+    plus,
+    times,
+    minus,
+    shift_left,
+    shift_right,
+    exclusive,
+    mask,
+    either,
+}
+
+derive Clone, Copy, Eq for Op;
+
+pub struct Word {
+    pub op: Op,
+    pub x: u32,
+    pub y: u32,
+}
+
+derive Clone, Copy for Word;
+
+pub struct Compare {
+    pub x: usize,
+    pub y: usize,
+    pub equal: bool,
+}
+
+derive Clone, Copy for Compare;
+
+pure fn both(x: u32, y: u32) -> u32 = (x'bitvec and y'bitvec).as(u32);
+pure fn union_bits(x: u32, y: u32) -> u32 = (x'bitvec or y'bitvec).as(u32);
+pure fn inverse(x: u32) -> u32 = (not x'bitvec).as(u32);
+pure fn exclusive(x: u32, y: u32) -> u32 = x'bitvec.xor(y'bitvec).as(u32);
+
+impl Word {
+    pub fn input() -> Self = Self { op: .variable, x: 0u32, y: 0u32 }
+    pub fn literal(n: u32) -> Self = Self { op: .constant, x: n, y: 0u32 }
+    pub fn binary(op: Op, x: u32, y: u32) -> Self = Self { op: op, x: x, y: y }
+
+    fn eval(self, x: u32, y: u32, mask: u32) -> u32 {
+        let value = self.op match {
+            .variable => x,
+            .constant => self.x,
+            .plus => x.wrapping_add(y),
+            .minus => x.wrapping_sub(y),
+            .times => x.wrapping_mul(y),
+            .mask => both(x, y),
+            .either => union_bits(x, y),
+            .exclusive => exclusive(x, y),
+            .shift_left => if self.y >= 32u32 { 0u32 } else { x.wrapping_shl(self.y) },
+            .shift_right => if self.y >= 32u32 { 0u32 } else { x.wrapping_shr(self.y) },
+        }
+        both(value, mask)
+    }
+
+    fn shift(self) -> bool = self.op == Op.shift_left or self.op == Op.shift_right;
+}
+
+struct Known {
+    zeros: u32,
+    ones: u32,
+}
+
+derive Clone, Copy, Eq for Known;
+
+impl Known {
+    fn top() -> Self = Self { zeros: 0u32, ones: 0u32 }
+    fn exact(x: u32, m: u32) -> Self = Self { zeros: both(inverse(x), m), ones: both(x, m) }
+    fn meet(self, t: Self) -> Self = Self { zeros: union_bits(self.zeros, t.zeros), ones: union_bits(self.ones, t.ones) }
+    fn hi(self, m: u32) -> u32 = both(inverse(self.zeros), m);
+    fn valid(self) -> bool = both(self.ones, self.zeros) == 0u32;
+
+    -- [lo,hi] modulo m + 1. A crossing through zero has no common
+    -- prefix. Separate carry-free low bits survive that loss.
+    fn interval(lo: u64, hi: u64, m: u32) -> Self {
+        let size = m.as(u64) + 1u64;
+        return Self.top() while hi / size != lo / size;
+        let start = (lo % size).as(u32);
+        var change = exclusive(start, (hi % size).as(u32));
+        var d = 1u32;
+        while d < 32u32 {
+            change = union_bits(change, change.wrapping_shr(d));
+            d *= 2u32;
+        }
+        let stable = both(inverse(change), m);
+        Self.exact(start, stable)
+    }
+
+    fn forward(self, w: Word, b: Self, m: u32) -> Self {
+        let lo = self.ones.as(u64);
+        let hi = self.hi(m).as(u64);
+        let low = b.ones.as(u64);
+        let high = b.hi(m).as(u64);
+        let ring = m.as(u64) + 1u64;
+        if w.shift() {
+            return Self.exact(0u32, m) while w.y >= 32u32;
+            return Self { zeros: both(inverse(w.eval(self.hi(m), 0u32, m)), m), ones: w.eval(self.ones, 0u32, m) }
+        }
+        if w.op == Op.mask {
+            return Self { zeros: union_bits(self.zeros, b.zeros), ones: both(self.ones, b.ones) }
+        }
+        if w.op == Op.either {
+            return Self { zeros: both(self.zeros, b.zeros), ones: union_bits(self.ones, b.ones) }
+        }
+        let known = both(union_bits(self.zeros, self.ones), union_bits(b.zeros, b.ones));
+        let value = w.eval(self.ones, b.ones, m);
+        return Self.exact(value, known) while w.op == Op.exclusive;
+        let prefix = w.op match {
+            .plus => Self.interval(lo + low, hi + high, m),
+            .minus => Self.interval(ring + lo - high, ring + hi - low, m),
+            .times => Self.interval(lo * low, hi * high, m),
+            _ => unreachable(),
+        }
+        let suffix = both(known, inverse(known.wrapping_add(1u32)));
+        prefix.meet(Self.exact(value, suffix))
+    }
+}
+
+struct Conjunction {
+    lhs: i32,
+    rhs: i32,
+    previous: ?usize,
+}
+
+derive Clone, Copy, SoaRecord for Conjunction;
+
+enum GateTag {
+    positive,
+    complemented,
+}
+
+derive Clone, Copy, Eq for GateTag;
+
+struct Edge {
+    lit: i32,
+}
+
+pure comptime fn Payload(tag: Symbol) -> Type = usize;
+
+impl VariantPatternView for Edge {
+    assoc Tag: Type = GateTag;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> GateTag = if self.lit.* < 0i32 { .complemented } else { .positive }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        self.lit.*.max(-self.lit.*).as(usize) - 1usize
+    }
+}
+
+-- SAFETY: the literal is immutable and both projections are total on AIG edges.
+unsafe impl StableVariantPatternView for Edge {}
+
+pub struct BitSolver
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private width: usize,
+    private mask: u32,
+    private first: i32,
+    private gates: SoaVec<Conjunction, .A = A, .allocator = allocator>,
+    private buckets: Vec<?usize, .A = A, .allocator = allocator>,
+    private wires: Vec<i32, .A = A, .allocator = allocator>,
+    private facts: Vec<Known, .A = A, .allocator = allocator>,
+    private clauses: Vec<i32, .A = A, .allocator = allocator>,
+    private values: Vec<u32, .A = A, .allocator = allocator>,
+    private feasible: bool,
+}
+
+impl BitSolver<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn solve(width: usize, program: Slice<Word>, tests: Slice<Compare>) -> !DecideAllocErr(a) !BvErr Self {
+        deliver_domain_alloc<a>(BvErr, Self.try_solve(width, program, tests))
+    }
+
+    pub fn try_solve(n: usize, p: Slice<Word>, cs: Slice<Compare>) -> ![AllocErr, BvErr] Self {
+        return error BvErr.Width while n == 0usize or n > 32usize;
+        return error BvErr.Capacity while p.len() > 1000000000usize / n;
+        let count = p.len() * n;
+        var db = Self {
+            width: n,
+            mask: BitVec<32>.low_mask(n).as(u32),
+            first: 2i32,
+            gates: SoaVec<Conjunction, .A = A, .allocator = a>.try_with_capacity(count)!,
+            buckets: Vec<?usize, .A = A, .allocator = a>.try_with_capacity(count + 1usize)!,
+            wires: Vec<i32, .A = A, .allocator = a>.try_with_capacity(count)!,
+            facts: Vec<Known, .A = A, .allocator = a>.try_with_capacity(p.len())!,
+            clauses: Vec<i32, .A = A, .allocator = a>.try_with_capacity(count * 4usize)!,
+            values: Vec<u32, .A = A, .allocator = a>.try_with_capacity(p.len())!,
+            feasible: false,
+        }
+        for i in 0usize..p.len() {
+            let w = p[i].*;
+            if w.op != Op.variable and w.op != Op.constant {
+                return error BvErr.Operand while w.x.as(usize) >= i or (not w.shift() and w.y.as(usize) >= i);
+            }
+            if w.op == Op.variable {
+                db.first += n.as(i32);
+            }
+            db.facts.try_push(if w.op == Op.constant { Known.exact(w.x, db.mask) } else { Known.top() })!;
+        }
+        for j in 0usize..cs.len() {
+            return error BvErr.Operand while cs[j].x.* >= p.len() or cs[j].y.* >= p.len();
+        }
+        if db.propagate(p, cs) {
+            for i in 0usize..(count + 1usize) {
+                db.buckets.try_push(null)!;
+            }
+            db.lower(p, cs)!;
+        }
+        db
+    }
+
+    fn propagate(*self, p: Slice<Word>, cs: Slice<Compare>) -> bool {
+        var changed = true;
+        while changed {
+            changed = false;
+            for i in 0usize..p.len() {
+                let w = p[i].*;
+                continue while w.op == Op.variable or w.op == Op.constant;
+                let x = self.facts[w.x.as(usize)].*;
+                let y = if w.shift() { Known.top() } else { self.facts[w.y.as(usize)].* }
+                let newer = self.facts[i].*.meet(x.forward(w, y, self.mask.*));
+                return false while not newer.valid();
+                if newer != self.facts[i].* {
+                    changed = true;
+                    self.facts[i].* = newer;
+                }
+            }
+            for i in 0usize..cs.len() {
+                let c = cs[i].*;
+                let x = self.facts[c.x].*;
+                let y = self.facts[c.y].*;
+                if c.equal {
+                    let z = x.meet(y);
+                    return false while not z.valid();
+                    if z != x or z != y {
+                        changed = true;
+                        self.facts[c.x].* = z;
+                        self.facts[c.y].* = z;
+                    }
+                } else {
+                    return false while c.x == c.y or (x == y and x.ones == x.hi(self.mask.*));
+                }
+            }
+        }
+        true
+    }
+
+    fn emit(*self, lit: i32) -> !AllocErr void {
+        self.clauses.try_push(lit)!;
+    }
+
+    fn gate(*self, x: i32, y: i32) -> ![AllocErr, BvErr] i32 {
+        return x while y == 1i32 or x == y;
+        return y while x == 1i32;
+        return -1i32 while x == -1i32 or y == -1i32 or x == -y;
+        let l = x.min(y);
+        let r = x.max(y);
+        let hash = l.as(i64).max(-l.as(i64)).as(usize) * 65537usize + r.as(i64).max(-r.as(i64)).as(usize);
+        let bucket = hash % self.buckets.len();
+        var link = self.buckets[bucket].*;
+        while link matches _? {
+            let i = link.unwrap();
+            let g = self.gates.get(i).unwrap();
+            return self.first.* + i.as(i32) while l == g.lhs and r == g.rhs;
+            link = g.previous;
+        }
+        let idx = self.gates.len();
+        return error BvErr.Capacity while idx + self.first.*.as(usize) >= 2147483647usize;
+        self.gates.try_push(Conjunction { lhs: l, rhs: r, previous: self.buckets[bucket].* })!;
+        self.buckets[bucket].* = idx;
+        let z = self.first.* + idx.as(i32);
+        self.emit(-z)!;
+        self.emit(l)!;
+        self.emit(0i32)!;
+        self.emit(-z)!;
+        self.emit(r)!;
+        self.emit(0i32)!;
+        self.emit(z)!;
+        self.emit(-l)!;
+        self.emit(-r)!;
+        self.emit(0i32)!;
+        z
+    }
+
+    fn xor_gate(*self, x: i32, y: i32) -> ![AllocErr, BvErr] i32 {
+        let same = self.gate(x, y)!;
+        let neither = self.gate(-x, -y)!;
+        self.gate(-same, -neither)
+    }
+
+    fn add_bit(*self, x: i32, y: i32, c: *i32) -> ![AllocErr, BvErr] i32
+    where
+        requires separated(self, c),
+    {
+        let diff = self.xor_gate(x, y)!;
+        let sum = self.xor_gate(diff, c.*)!;
+        let carry = self.gate(x, y)!;
+        let ripple = self.gate(diff, c.*)!;
+        c.* = -self.gate(-carry, -ripple)!;
+        sum
+    }
+
+    fn lower(*self, p: Slice<Word>, cs: Slice<Compare>) -> ![AllocErr, BvErr] void {
+        self.emit(1i32)!;
+        self.emit(0i32)!;
+        var fresh = 2i32;
+        let n = self.width.*;
+        for i in 0usize..p.len() {
+            let w = p[i].*;
+            let facts = self.facts[i].*;
+            let x = w.x.as(usize) * n;
+            let y = w.y.as(usize) * n;
+            let partial = Array<i32, 32>.from_repeat(-1i32);
+            if w.op == Op.times {
+                for j in 0usize..n {
+                    var carry = -1i32;
+                    for k in j..n {
+                        let term = self.gate(self.wires[x + k - j].*, self.wires[y + j].*)!;
+                        partial[k].* = self.add_bit(partial[k].*, term, carry.ref)!;
+                    }
+                }
+            }
+            var carry = if w.op == Op.minus { 1i32 } else { -1i32 }
+            for j in 0usize..n {
+                var lit = -1i32;
+                if w.op == Op.variable {
+                    lit = fresh;
+                    fresh += 1i32;
+                } else if w.op == Op.constant {
+                    if w.x'bitvec[j] == 1 {
+                        lit = 1i32;
+                    }
+                } else if w.shift() {
+                    if w.op == Op.shift_left {
+                        if j >= w.y.as(usize) {
+                            lit = self.wires[x + j - w.y.as(usize)].*;
+                        }
+                    } else if j + w.y.as(usize) < n {
+                        lit = self.wires[x + j + w.y.as(usize)].*;
+                    }
+                } else {
+                    let l = self.wires[x + j].*;
+                    let r = self.wires[y + j].*;
+                    lit = w.op match {
+                        .mask => self.gate(l, r)!,
+                        .either => -self.gate(-l, -r)!,
+                        .exclusive => self.xor_gate(l, r)!,
+                        .times => partial[j].*,
+                        .plus => self.add_bit(l, r, carry.ref)!,
+                        .minus => self.add_bit(l, -r, carry.ref)!,
+                        _ => unreachable(),
+                    }
+                }
+                if facts.ones'bitvec[j] == 1 or facts.zeros'bitvec[j] == 1 {
+                    let unit = if facts.ones'bitvec[j] == 1 { lit } else { -lit }
+                    if unit != 1i32 {
+                        self.emit(unit)!;
+                        self.emit(0i32)!;
+                    }
+                    lit = if facts.ones'bitvec[j] == 1 { 1i32 } else { -1i32 }
+                }
+                self.wires.try_push(lit)!;
+            }
+        }
+        for i in 0usize..cs.len() {
+            let c = cs[i].*;
+            var equal = 1i32;
+            for j in 0usize..n {
+                let diff = self.xor_gate(self.wires[c.x * n + j].*, self.wires[c.y * n + j].*)!;
+                equal = self.gate(equal, -diff)!;
+            }
+            self.emit(if c.equal { equal } else { -equal })!;
+            self.emit(0i32)!;
+        }
+        let solution =
+            Cdcl<.A = A, .allocator = a>.try_solve(self.first.*.as(usize) - 1usize + self.gates.len(), self.clauses.as_slice())! {
+                CnfErr.Variable or CnfErr.MissingTerminator => unreachable(),
+            }!;
+        return while not solution.sat();
+        self.feasible.* = true;
+        for i in 0usize..p.len() {
+            var word = BitVec<32>.zero();
+            for j in 0usize..n {
+                let e = Edge { lit: self.wires[i * n + j].* }
+                let on = e match {
+                    .positive(v) => solution.model<solution.ref>(solution.atom<solution.ref>(v).unwrap()) == Truth.yes,
+                    .complemented(v) => solution.model<solution.ref>(solution.atom<solution.ref>(v).unwrap()) != Truth.yes,
+                }
+                if on {
+                    word[j] = 1;
+                }
+            }
+            self.values.try_push(word.as(u32))!;
+        }
+    }
+
+    pub fn sat(*self) -> bool = self.feasible.*;
+
+    pub fn witness(*self) -> !DecideAllocErr(a) Vec<u32, .A = A, .allocator = a> {
+        let model = deliver_alloc<a>(Vec<u32, .A = A, .allocator = a>.try_with_capacity(self.values.len()))!;
+        for i in 0usize..self.values.len() {
+            model.push(self.values[i].*)!;
+        }
+        model
+    }
+
+    pub fn model(*self, i: usize) -> ?u32 = self.values.get(i);
+    pub fn gate_count(*self) -> usize = self.gates.len();
+
+    pub fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.gates.len() {
+            let g = self.gates.get(i).unwrap();
+            let limit = i.as(i32) + self.first.*;
+            return false while g.lhs >= g.rhs or g.lhs <= -limit or g.rhs >= limit;
+            if g.previous matches _? {
+                let j = g.previous.unwrap();
+                return false while j >= i;
+            }
+        }
+        return self.values.len() == 0usize while not self.sat();
+        return false while self.values.len() != self.facts.len();
+        for i in 0usize..self.facts.len() {
+            let v = self.values[i].*;
+            let k = self.facts[i].*;
+            return false while both(k.zeros, v) != 0u32 or both(k.ones, v) != k.ones;
+        }
+        true
+    }
+}
+
+test square {
+    let p: Array<Word, 3> = [Word.input(), Word.binary(.times, 0u32, 0u32), Word.literal(9u32)];
+    let cs: Array<Compare, 1> = [Compare { x: 1usize, y: 2usize, equal: true }];
+    let s = BitSolver.solve(4usize, p.as_slice(), cs.as_slice()).unwrap();
+    assert(s.verify_invariants() and s.sat());
+    let x = s.model(0usize).unwrap();
+    assert(x * x % 16u32 == 9u32);
+}
