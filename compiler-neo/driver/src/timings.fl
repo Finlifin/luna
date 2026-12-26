@@ -32,6 +32,20 @@ fn enabled_flag(state: *AtomicU32, key: str) -> bool {
 
 fn is_enabled() -> bool = enabled_flag(TIMINGS_ENV_CACHE.ref, "LUNA_TIMINGS");
 
+-- Use the same clock as external monotonic profilers. This is also
+-- Instant's clock, but here a process-independent origin is required.
+fn monotonic_us() -> u64 {
+    let (seconds, nanos) = std.hal.monotonic_now();
+    seconds * 1_000_000u64 + nanos.as(u64) / 1000u64
+}
+
+fn analysis_boundary(stage: str) {
+    return while not is_enabled();
+    eprintln("[analysis] stage={} monotonic_us={}", stage, monotonic_us())! {
+        _ => {},
+    }
+}
+
 -- Opt in separately: a clock read per member affects small functions.
 fn verify_enabled() -> bool = enabled_flag(VERIFY_ENV_CACHE.ref, "LUNA_VERIFY_TIMINGS");
 

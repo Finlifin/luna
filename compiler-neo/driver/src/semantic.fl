@@ -1146,6 +1146,7 @@ fn compile(
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
     .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr ?DeclId {
+    timings.analysis_boundary("resolve");
     let t_res = timings.mark_opt(prof);
     let scope = resolve_inputs(
         project, sources, fc.strings, diags,
@@ -1156,6 +1157,7 @@ fn compile(
     )!;
     origins_out.extend_from_slice(scope.tree.expansions.as_slice());
     timings.add_resolve_us(prof, t_res);
+    timings.analysis_boundary("hir");
     let t_hir = timings.mark_opt(prof);
     let files = lower_inputs(
         project, scope.ref, sources, fc.strings, diags,
@@ -1175,6 +1177,7 @@ fn compile(
             return error DriverErr.CompilationFailed;
         }
     }
+    timings.analysis_boundary("prepare");
     let t_elab = timings.mark_opt(prof);
     let sel =
         compile_resolved(
@@ -1610,6 +1613,7 @@ fn process(
     }
     prof.hotpatch_pre_read_us = timings.PhaseTimings.elapsed_us(t_pre_hp);
 
+    timings.analysis_boundary("project");
     let t_read = prof.ref.mark();
     let project = read_project(
         req,
@@ -1636,6 +1640,7 @@ fn process(
         err => return error err,
     }
     prof.project_read_us = timings.PhaseTimings.elapsed_us(t_read);
+    timings.analysis_boundary("returned");
 
     -- Wave-5 `< 5ms` Path-1 incremental hot-patch fast path: skip lexing/parsing/elaborating
     -- untouched modules when a verified `.flpatch` + workspace snapshot matches on disk.

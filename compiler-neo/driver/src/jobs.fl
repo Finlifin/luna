@@ -504,6 +504,7 @@ fn analyze(
     let workers = requests.effective_workers(jobs)!;
     if workers == 1usize {
         let result = analyze_inputs(fc, inputs, workers, null, cancel, fuel, discard, revision, inc_ctx);
+        timings.analysis_boundary("returned");
         cancellation.checkpoint(cancel)!;
         return result;
     }
@@ -511,6 +512,7 @@ fn analyze(
         _ => return error DriverErr.CompilationFailed,
     }
     let result = analyze_inputs(fc, inputs, workers, threads.ref, cancel, fuel, discard, revision, inc_ctx);
+    timings.analysis_boundary("returned");
     -- A cancelled wave deliberately leaves some job slots empty. Translate
     -- it only after all active workers have joined, before any diagnostics
     -- or incomplete analysis can be used as a resident result.
@@ -567,16 +569,17 @@ fn elaborate_skipped_bodies(
 -- Stage-level timings also cover failing checks. The last started
 -- phase identifies an early exit even if not all jobs published results.
 struct Progress {
-    started: ?std.time.Instant = null,
+    started: ?u64 = null,
 }
 
 impl Progress {
     fn start(*self, stage: str, tasks: usize) {
         return while not timings.is_enabled();
-        let elapsed = timings.PhaseTimings.elapsed_us(self.started.*);
-        self.started.* = std.time.Instant.now();
+        let now = timings.monotonic_us();
+        let elapsed = now.saturating_sub(self.started.*.unwrap_or(now));
+        self.started.* = now;
         eprintln(
-            "[analysis] stage={} count={} previous_us={}", stage, tasks, elapsed,
+            "[analysis] stage={} count={} previous_us={} monotonic_us={}", stage, tasks, elapsed, now,
         )! {
             _ => {},
         }
