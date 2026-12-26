@@ -365,9 +365,7 @@ impl:verified_products DenseDeclTable {
     pub fn effect_views(*self, id: DeclId, .trait_bound: bool = false) -> ?Vec<u32> {
         let row = self.published.get(id)?;
         let c = row.contract_ptr()?;
-        let src? = if trait_bound { c.trait_bound_views } else { c.effect_views } else {
-            return null;
-        }
+        let src? = if trait_bound { c.trait_bound_views } else { c.effect_views } else { return null; }
         var result = Vec<u32>.with_capacity(src.len());
         result.extend_from_slice(src.as_slice());
         result
@@ -440,13 +438,15 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
 
         if header {
             if self.units.lookup(anal_unit.AnalUnit.of(.decl_sig, id.raw_u32())) is slot? do {
-                return false while not slot.reset();
+                return false while not self.units.reset(slot);
             }
 
             cols.signatures[i].* = null;
         }
-        if not (next.owner.item_tag
-            matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def) {
+        if
+            not (next.owner.item_tag
+                matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def)
+        {
             self.decls.published.publish(cols, id);
             return true;
         }
@@ -457,7 +457,7 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
             ];
         for unit in units {
             if self.units.lookup(unit) is slot? do {
-                return false while not slot.reset();
+                return false while not self.units.reset(slot);
             }
         }
 

@@ -8,7 +8,7 @@ use dep_graph.{Dependee, Observation}
 use fcu.{Fcu, PerThread}
 use luna_base.{Blake3Hasher, CompilerDiag, DeclId, DiagCode, DiagSpan, sort_diagnostics}
 use luna_pool.TermId;
-use slot.{InFlightGuard, QueryErr, UnitResult, UnitSlot, decode}
+use slot.{InFlightGuard, MAX_SLOT_EPOCH, QueryErr, UnitResult, UnitSlot, decode, epoch}
 use source_map.SourceMap;
 use std.mem.Allocator;
 use std.prelude.*;
@@ -22,10 +22,27 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
     where
         outcomes modify(self) and kill(self.deps.state_view()) and io_effect(),
     {
+        -- The resident driver uses a false return as a cache miss.
+        -- begin_revision checks the epoch watermark before adoption.
+        self.try_verify_or_invalidate(unit, changed_inputs)! {
+            _ => false,
+        }
+    }
+
+    pub fn try_verify_or_invalidate(
+        *self,
+        unit: AnalUnit,
+        changed_inputs: Slice<Observation>,
+    ) -> !QueryErr bool
+    where
+        outcomes modify(self) and kill(self.deps.state_view()) and io_effect(),
+    {
         let clean = self.deps.verify_or_invalidate(unit, changed_inputs);
         let slot? = self.units.lookup(unit) else { return false; }
-        return true while slot.status() == .done and clean;
-        let _ = slot.reset();
+        let observed = slot.load();
+        return true while decode(observed) == .done and clean;
+        return error QueryErr.EpochExhausted while epoch(observed) >= MAX_SLOT_EPOCH;
+        return error QueryErr.Busy while not self.units.reset_if(slot, observed);
         false
     }
 
@@ -122,19 +139,22 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
             value! => {
                 -- A provider cannot swallow a detected cycle and commit
                 -- speculative edges after the slot was failed globally.
-                if guard.slot.status() != .in_progress {
+                if not guard.owns() {
                     let _ = guard.publish_failed();
 
                     return error QueryErr.Cycle;
                 }
 
+                -- Keep the slot in progress until the dependency graph
+                -- has committed the new observation set.
+                guard.slot.stage(value.digest);
                 if not fcu.deps.publish(unit, inputs, value.digest) {
                     let _ = guard.publish_failed();
 
                     return error QueryErr.Failed;
                 }
 
-                let ok = guard.publish_done(value.handle, .digest = value.digest);
+                let ok = guard.commit_staged(value.handle);
                 return error QueryErr.Cycle while not ok;
                 value
             },
@@ -166,7 +186,10 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                 },
 
                 .done if fcu.deps.maybe_dirty(unit) => {
-                    let _ = slot.reset_if(observed);
+                    return error QueryErr.EpochExhausted while epoch(observed) >= MAX_SLOT_EPOCH;
+                    if not fcu.units.reset_if(slot, observed) {
+                        continue;
+                    }
                 },
 
                 -- Only idle workers steal roots. A parked query keeps
@@ -183,7 +206,10 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                             observed,
                         )!,
 
-                _ => return .cached(slot.result(observed)!),
+                _ => {
+                    let hit? = slot.result(observed)! else { continue; }
+                    return .cached(hit);
+                },
             }
         }
 
