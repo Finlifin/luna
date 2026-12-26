@@ -90,6 +90,9 @@ fn early_member(row: HirOwnerRecord) -> bool {
 pub struct SourceNames {
     heads: HashMap<SymId, usize>,
     entries: Vec<NameEntry>,
+    -- Only complete local files have their top-level names in heads.
+    -- Mounted members and declarations synthesized later do not.
+    local_ranges: HashMap<u32, u32> = HashMap<u32, u32>.new(),
     member_heads: HashMap<SymId, usize> = HashMap<SymId, usize>.new(),
     members: Vec<MemberEntry> = Vec<MemberEntry>.new(),
     associated: HashMap<u64, Associated> = HashMap<u64, Associated>.new(),
@@ -103,6 +106,9 @@ impl SourceNames {
         for k in 0usize..files.len() {
             let i = files.len() - k - 1usize;
             let owners = files[i].owners_slice();
+            if i >= local_start and not owners.is_empty() {
+                let _ = index.local_ranges.insert(ranges[i].*.start(), ranges[i].*.len());
+            }
             for j in 0usize..owners.len() {
                 let ordinal = owners.len() - j - 1usize;
                 let row = owners[ordinal].*;
@@ -223,11 +229,32 @@ impl SourceNames {
     }
 }
 
-fn lookup(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
-    return null while name == SymId.empty;
+-- Resolve same-file names before consulting mounted or module exports.
+-- A negative lookup is useful only if this exact interval was indexed.
+fn local_name(input: UnitInput, name: SymId) -> ?DeclId {
+    if input.source_names is index? do {
+        if index.local_ranges.get(input.range.start()) == input.range.len() {
+            var cursor = index.heads.get(name);
+            while cursor is i? do {
+                let row = index.entries.get(i).unwrap();
+                let id = row.decl.index();
+                return row.decl while id >= input.range.start_usize() and id < input.range.end_usize();
+                cursor = row.next;
+            }
+            return null;
+        }
+    }
     for i in 0usize..input.range.len_usize() {
         let o = input.hir.owners_slice()[i].*;
         return input.decl(i) while o.name == name and o.lexical_parent.is_none();
+    }
+    null
+}
+
+fn lookup(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
+    return null while name == SymId.empty;
+    if local_name(input, name) is local? do {
+        return local;
     }
 
     var found: ?DeclId = null;
@@ -422,16 +449,21 @@ pub fn reference(fc: *Fcu, input: UnitInput, id: HirNodeId, name: SymId) -> ?Dec
 -- A static projection is an edge to the member, not a reference to the
 -- top-level declaration that happens to share the member's spelling.
 pub fn initializer_reference(fc: *Fcu, input: UnitInput, id: HirNodeId) -> ?DeclId {
-    let node = input.hir.node(id)?;
-    let .expr(e) = node.element else { return null; }
+    -- The dependency walk visits every HIR node. Read only columns
+    -- needed by a reference, never its span, token or take view.
+    let .expr(e) = input.hir.element(id)? else { return null; }
     let tag = input.hir.expr_tag(e)?;
-
+    if tag == .resolved_def {
+        if input.resolved(id) is target? do {
+            return target;
+        }
+    }
     if tag matches .resolved_def or .path {
-        return reference(fc, input, id, node.name.unwrap_or(SymId.empty));
+        return lookup(fc, input, input.hir.node_name(id)?);
     }
 
     return null while tag != .projection;
-    let name = node.name?;
+    let name = input.hir.node_name(id)?;
     let base = input.hir.child(id, 0usize)?;
     let .expr(receiver) = input.hir.element(base)? else { return null; }
     let kind = input.hir.expr_tag(receiver)?;
@@ -442,7 +474,7 @@ pub fn initializer_reference(fc: *Fcu, input: UnitInput, id: HirNodeId) -> ?Decl
 
     return null while not (kind matches .resolved_def or .path or .nf_call);
     let root = if kind == .nf_call { input.hir.child(base, 0usize)? } else { base }
-    let decl = reference(fc, input, root, input.hir.node(root)?.name.unwrap_or(SymId.empty))?;
+    let decl = reference(fc, input, root, input.hir.node_name(root).unwrap_or(SymId.empty))?;
     let file = input.for_decl(decl)?;
     let owner = file.owner(decl)?;
     return null while not (owner.item_tag

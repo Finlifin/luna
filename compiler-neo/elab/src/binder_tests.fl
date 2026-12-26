@@ -195,6 +195,34 @@ test dense_name_index_matches_lexical_and_export_lookup {
     std.panic.assert(sigs.lookup(fc.ref, fast, fc.ref.strings.lookup("hidden").unwrap()).is_none());
 }
 
+test local_name_index_shadows_earlier_exports_and_falls_back_outside_the_index {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir>.new();
+    files.push(frontend("pub struct Shared {} struct Mounted {}", fc.ref.strings));
+    files.push(frontend("struct Nested { const hidden = 1; } struct Shared {}", fc.ref.strings));
+    var ranges = Vec<luna_base.ExtraSlice>.new();
+    for i in 0usize..files.len() {
+        ranges.push(ingest_file(fc.ref, files[i]));
+    }
+    let full = sigs.SourceNames.collect(files.as_slice(), ranges.as_slice());
+    let partial = sigs.SourceNames.collect(files.as_slice(), ranges.as_slice(), .local_start = 1usize);
+    let shared = fc.ref.strings.lookup("Shared").unwrap();
+    let mounted = fc.ref.strings.lookup("Mounted").unwrap();
+    let first = UnitInput.new(files[0usize], ranges[0usize].*).unwrap();
+    var second = UnitInput.new(files[1usize], ranges[1usize].*).unwrap();
+    let expected = sigs.lookup(fc.ref, second, shared).unwrap();
+    std.panic.assert(second.owner(expected).is_some());
+    second.source_names = full.ref;
+    std.panic.assert_eq(sigs.lookup(fc.ref, second, shared), expected);
+    std.panic.assert(sigs.lookup(fc.ref, second, fc.ref.strings.lookup("hidden").unwrap()).is_none());
+    let unknown = fc.ref.strings.intern("unknown").unwrap();
+    std.panic.assert(sigs.lookup(fc.ref, second, unknown).is_none());
+    var unindexed = first;
+    unindexed.source_names = partial.ref;
+    std.panic.assert_eq(sigs.lookup(fc.ref, unindexed, shared), first.decl(0usize));
+    std.panic.assert_eq(sigs.lookup(fc.ref, unindexed, mounted), first.decl(1usize));
+}
+
 test method_index_keeps_distinct_traits_and_excludes_inherent_members {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     var files = Vec<luna_hir.FileHir>.new();
