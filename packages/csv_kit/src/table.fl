@@ -112,10 +112,14 @@ where
         spans: *Vec<CsvSpan, .A = A, .allocator = alloc>,
         start: usize,
         count: usize,
-    ) -> !W.Err void where W :- ByteWriter {
+    ) -> !W.Err void
+    where
+        W :- ByteWriter,
+        outcomes read(self, spans) and modify(writer, out) and heap_effect(),
+    {
         for i in 0usize..count {
             let slab = self.text_slab.as_str();
-            let text = spans[start + i].*.slice_from(slab).unwrap();
+            let text = spans.get(start + i).unwrap().slice_from(slab).unwrap();
             writer.write_field(text, out)!;
         }
         writer.end_record(out)
@@ -124,7 +128,7 @@ where
     pub fn write_csv_into(*self, out: *W, .delimiter: u8 = 44u8, .quote_char: u8 = 34u8, .crlf: bool = false) -> !W.Err void
     where
         W :- ByteWriter,
-        outcomes modify(out) and read(self) and io_effect(),
+        outcomes modify(out) and read(self) and heap_effect(),
     {
         var writer = CsvWriter.new(.delimiter = delimiter, .quote_char = quote_char, .crlf = crlf);
 
@@ -133,7 +137,7 @@ where
         }
 
         for r in 0usize..self.rows.len() {
-            let row = self.rows[r].*;
+            let row = self.rows.get(r).unwrap();
             self.write_span_range(writer.ref, out, self.cells, row.start_cell(), row.cell_count())!;
         }
     }
@@ -235,7 +239,7 @@ where
     fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void
     where
         W :- ByteWriter,
-        outcomes modify(writer) and read(self) and io_effect(),
+        outcomes modify(writer) and read(self) and heap_effect(),
     {
         self.write_csv_into(writer, .delimiter = 44u8, .quote_char = 34u8, .crlf = false)
     }

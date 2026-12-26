@@ -115,7 +115,10 @@ pub unsafe fn find_quote_or_lf(base: *u8, start: usize, len: usize, qch: u8) -> 
 }
 
 -- Scans `base[start..len]` for `needle` using `std.simd.bytes.find_byte_raw`.
-pub unsafe fn find_byte_from(base: *u8, start: usize, len: usize, needle: u8) -> usize {
+pub unsafe fn find_byte_from(base: *u8, start: usize, len: usize, needle: u8) -> usize
+where
+    outcomes read(base) and system(),
+{
     if start >= len {
         return len;
     }
