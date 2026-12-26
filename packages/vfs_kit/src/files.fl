@@ -154,6 +154,15 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
         OverlayPath.present(item.path.as_str())
     }
 
+    -- Let bounded readers check an unsaved input before copying its
+    -- bytes. A whiteout has no readable overlay and still masks disk.
+    pub fn overlay_size(*self, path: str) -> ?usize {
+        let i = self.overlay.find(path)?;
+        let entry = self.overlay.files[i];
+        return null while entry.hidden.*;
+        entry.data.len()
+    }
+
     -- Name resolution follows the same shadowing as read(), including
     -- whiteouts. A directory can exist only in the editor until first save.
     pub fn path_exists(*self, path: str) -> bool {

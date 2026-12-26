@@ -52,6 +52,7 @@ fn checkpoint() -> #stop_resolution !ResolveErr void {
 }
 
 struct Context {
+    vfs: ?*vfs_kit.Vfs = null,
     inputs: ?*Vec<String> = null,
     macro_limits: MacroBudget,
     strings: *StringPool,
@@ -453,6 +454,7 @@ impl Builder {
         budget: *MacroBudget,
         source: *PackageSources,
         inputs: ?*Vec<String>,
+        vfs: ?*vfs_kit.Vfs,
     ) -> #emit_diag !ResolveErr ?Changes
     where
         quote map: *SourceMap,
@@ -538,6 +540,7 @@ impl Builder {
             source,
             self.tree.files[self.tree.get(module).unwrap().files.start_usize()].*,
             .inputs = inputs,
+            .vfs = vfs,
         )#! {
             err => return error ResolveErr.MacroFailed(err),
         }
@@ -604,7 +607,7 @@ impl Builder {
                     let changes? = self
                         .process<
                             map,
-                            file>(ctx.strings, meta.id, depth, budget.ref, packages[index], ctx.inputs)#! else {
+                            file>(ctx.strings, meta.id, depth, budget.ref, packages[index], ctx.inputs, ctx.vfs)#! else {
                         break;
                     }
 
@@ -707,6 +710,7 @@ fn build_package_set_internal(
     retain_asts: bool,
     .previous: ast_cache.SyntaxCache = ast_cache.SyntaxCache {},
     .inputs: ?*Vec<String> = null,
+    .vfs: ?*vfs_kit.Vfs = null,
 ) -> #[emit_diag, stop_resolution] &previous !ResolveErr PackageSetBaseWithAsts {
     var b = Builder.new(ModuleTree.new());
     b.recover = recover;
@@ -716,7 +720,7 @@ fn build_package_set_internal(
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
     }
-    b.add_packages(packages, sources, Context { strings: strings, macro_limits: macro_limits, inputs: inputs })#!;
+    b.add_packages(packages, sources, Context { strings: strings, macro_limits: macro_limits, inputs: inputs, vfs: vfs })#!;
     let next_scope = b.ref.tree.module_count().as(u32);
     let next_decl = b.ref.tree.items.len().as(u32);
     var tree = b.tree;
@@ -775,9 +779,10 @@ pub fn build_package_set_base_with_asts(
     .macro_registry: MacroRegistry = MacroRegistry.new(),
     .previous: ast_cache.SyntaxCache = ast_cache.SyntaxCache {},
     .inputs: ?*Vec<String> = null,
+    .vfs: ?*vfs_kit.Vfs = null,
 ) -> #emit_diag &previous !ResolveErr PackageSetBaseWithAsts
 where
-    outcomes strings.intern_io_outcomes() and modify(sources, packages, inputs)
+    outcomes strings.intern_io_outcomes() and modify(sources, packages, inputs) and read(vfs)
         and kill(sources.buffer()) and kill(include_paths_view(inputs)),
 {
     build_package_set_observed(
@@ -787,6 +792,7 @@ where
         .macro_registry = macro_registry,
         .previous = previous,
         .inputs = inputs,
+        .vfs = vfs,
     )# {
         stop_resolution() => false,
     }
@@ -801,15 +807,17 @@ pub fn build_package_set_observed(
     .macro_registry: MacroRegistry = MacroRegistry.new(),
     .previous: ast_cache.SyntaxCache = ast_cache.SyntaxCache {},
     .inputs: ?*Vec<String> = null,
+    .vfs: ?*vfs_kit.Vfs = null,
 ) -> #[emit_diag, stop_resolution] &previous !ResolveErr PackageSetBaseWithAsts
 where
-    outcomes strings.intern_io_outcomes() and modify(sources, packages, inputs)
+    outcomes strings.intern_io_outcomes() and modify(sources, packages, inputs) and read(vfs)
         and kill(sources.buffer()) and kill(include_paths_view(inputs)),
 {
     build_package_set_internal(
         packages, sources, strings, recover, macro_limits, macro_registry, true,
         .previous = previous,
         .inputs = inputs,
+        .vfs = vfs,
     )#
 }
 

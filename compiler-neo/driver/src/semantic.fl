@@ -1146,6 +1146,7 @@ fn compile(
     bindings: ?*codegen.Bindings,
     origins_out: *Vec<luna_resolve.ExpansionRecord>,
     .inputs: ?*Vec<String> = null,
+    .vfs: ?*vfs_kit.Vfs = null,
     .revision: ?*Revision = null,
     .navigation: ?*outline.Builder = null,
     .keep_sources: bool = false,
@@ -1159,6 +1160,7 @@ fn compile(
         project, sources, fc.strings, diags,
         .recover = navigation.is_some(),
         .inputs = inputs,
+        .vfs = vfs,
         .revision = revision,
         .cancel = cancel,
     )!;
@@ -1714,7 +1716,7 @@ fn process(
 
     if checkable {
         if state is shared? do {
-            if (shared.lookup(req, cmd, project.ref)!) is hit? do {
+            if (shared.lookup(req, cmd, project.ref, vfs)!) is hit? do {
                 -- Identical source keys may now depend on different paths
                 -- (an empty workspace or a newly shadowed manifest).
                 if editor {
@@ -1758,7 +1760,7 @@ fn process(
 
             -- Persistent images need a fresh interner independent of edit
             -- history. An editor never serializes an adopted revision.
-            if shared.begin_revision(req, project.ref, .checked) is old? do {
+            if shared.begin_revision(req, project.ref, .checked, vfs) is old? do {
                 let epoch = shared.epochs.remove(old).unwrap();
                 if not cache or editor {
                     resident.adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref);
@@ -2032,6 +2034,7 @@ fn process(
             discard_bodies,
             maybe_bindings,
             expansions.ref,
+            .vfs = vfs,
             .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
             .navigation = if editor { navigation.ref } else { null },
             .inputs = if cmd == .check_cmd and state.is_some() { external_paths.ref } else { null },
@@ -2131,6 +2134,7 @@ fn process(
                     discard_bodies,
                     maybe_bindings,
                     expansions.ref,
+                    .vfs = vfs,
                     .revision = if checkable and cmd == .check_cmd and state.is_some() {
                         edit.ref
                     } else {
@@ -2214,6 +2218,7 @@ fn process(
             discard_bodies,
             maybe_bindings,
             expansions.ref,
+            .vfs = vfs,
             .keep_sources = use_p13_stack,
             .cancel = cancel,
             .prof = prof.ref,

@@ -1153,3 +1153,39 @@ test interrupted_resolution_discards_partial_modules_and_restarts_cleanly {
     let built = fresh.unwrap();
     std.panic.assert_eq(built.asts.retained_count(), 2usize);
 }
+
+test includes_read_overlay_bytes_and_revalidate_the_same_view {
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
+    var fs = Vfs.new();
+    let root = paths.canonical("compiler-neo/resolve").unwrap();
+    let asset = std.path.join_paths(root.as_str(), "virtual/data.txt");
+    let caller = std.path.join_paths(root.as_str(), "virtual.fl");
+    let code = "const text = @builtin.include_str(\"virtual/data.txt\"); "
+        "const bytes = @builtin.include_bytes(\"virtual/data.txt\");";
+    let file = sources.add(caller.as_str(), code);
+    let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "virtual"), file)];
+    fs.set_text(asset.as_str(), "ab").unwrap();
+    let attempt = build_package_set_base_with_asts(
+        inputs.as_slice(), sources.ref, strings.ref, .vfs = fs.ref,
+    )# {
+        emit_diag(_) => {},
+    }
+    let resolved = attempt! { _ => std.panic.panic("virtual include"), }
+    let tree = resolved.ref.base.tree;
+    let expanded = sources.text(tree.expanded_file(file)).unwrap();
+    std.panic.assert(expanded.contains("\"ab\"") and expanded.contains("[97u8, 98u8]"));
+    std.panic.assert_eq(tree.expansions.len(), 2usize);
+    for i in 0usize..2usize {
+        let item = tree.expansions.get(i).unwrap();
+        std.panic.assert(item.input_current(sources.ref, strings.ref, .vfs = fs.ref));
+        std.panic.assert(not item.input_current(sources.ref, strings.ref));
+        fs.set_text(asset.as_str(), "cd").unwrap();
+        std.panic.assert(not item.input_current(sources.ref, strings.ref, .vfs = fs.ref));
+        fs.set_text(asset.as_str(), "ab").unwrap();
+        std.panic.assert(item.input_current(sources.ref, strings.ref, .vfs = fs.ref));
+        fs.hide(asset.as_str()).unwrap();
+        std.panic.assert(not item.input_current(sources.ref, strings.ref, .vfs = fs.ref));
+        fs.set_text(asset.as_str(), "ab").unwrap();
+    }
+}

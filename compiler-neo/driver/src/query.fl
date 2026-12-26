@@ -280,12 +280,12 @@ fn semantic_query(
     var edit = revisions.Revision {}
     if reusable {
         let cache = state.unwrap();
-        if cache.matching_slot(settings, proj.ref, need) is slot? do {
+        if cache.matching_slot(settings, proj.ref, need, fs) is slot? do {
             cache.epochs[slot].watch.* = watch;
             return serve(cache, slot, cmd, req, opts, map, diags, path_hint, status, cancel);
         }
         cache.configure(edit.ref);
-        if cache.begin_revision(settings, proj.ref, need) is old? do {
+        if cache.begin_revision(settings, proj.ref, need, fs) is old? do {
             resident.adopt(cache.epochs.remove(old).unwrap(), proj.ref, map, fc, edit.ref);
         }
     }
@@ -297,7 +297,7 @@ fn semantic_query(
         file = file_id(map, path_hint).ok_or(DriverErr.InvalidRequest)!;
     }
     let scope = project.resolve_inputs(
-        proj.ref, map, pool, diags, .recover = recover,
+        proj.ref, map, pool, diags, .recover = recover, .vfs = fs,
         .revision = if reusable { edit.ref } else { null },
         .cancel = cancel,
     )!;

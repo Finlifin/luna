@@ -1134,6 +1134,7 @@ fn resolve_inputs(
     .revision: ?*revisions.Revision = null,
     .cancel: ?*cancellation.Token = null,
     .inputs: ?*Vec<String> = null,
+    .vfs: ?*Vfs = null,
 ) -> !DriverErr ResolvedPackageSet {
     cancellation.checkpoint(cancel)!;
     project.asts.clear();
@@ -1149,6 +1150,7 @@ fn resolve_inputs(
         .recover = recover,
         .previous = previous,
         .inputs = inputs,
+        .vfs = vfs,
     )# {
         luna_resolve.stop_resolution() => cancellation.stopped(cancel),
         emit_diag(d) => record(diags, d),

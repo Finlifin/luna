@@ -135,6 +135,39 @@ test editor_include_tracks_equal_size_rewrites_removal_and_recreation {
     std.fs.remove_dir(root.as_str()).unwrap();
 }
 
+test editor_include_rechecks_equal_length_overlays_and_close {
+    var engine = session();
+    let root = std.fmt.format("/tmp/neo-editor-include-{}", std.process.id());
+    std.fs.create_dir(root.as_str()).unwrap();
+    let path = std.path.join_paths(root.as_str(), "entry.fl");
+    let asset = std.path.join_paths(root.as_str(), "asset.txt");
+    let req = SemanticRequest { path: path.as_str() }
+    engine.set_overlay(path.as_str(), "pub const TEXT = @builtin.include_str(\"asset.txt\");").unwrap();
+    for text in ["one", "two", "one"] {
+        engine.set_overlay(asset.as_str(), text).unwrap();
+        let result = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(result.exit_code, 0i32);
+        std.panic.assert(contains_included(result.ref, path.as_str(), text));
+        let outline = engine.execute_semantic(.outline_cmd, req).unwrap();
+        std.panic.assert(contains_included(outline.ref, path.as_str(), text));
+    }
+    std.panic.assert(engine.clear_overlay(asset.as_str()));
+    let missing = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(missing.exit_code, 1i32);
+    std.panic.assert_eq(missing.diagnostics[0usize].code.number.*, luna_base.diag_codes.E3015.number);
+    std.fs.write_str(asset.as_str(), "old").unwrap();
+    let disk = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert(contains_included(disk.ref, path.as_str(), "old"));
+    engine.set_overlay(asset.as_str(), "new").unwrap();
+    let unsaved = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert(contains_included(unsaved.ref, path.as_str(), "new"));
+    std.panic.assert(engine.clear_overlay(asset.as_str()));
+    let restored = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert(contains_included(restored.ref, path.as_str(), "old"));
+    std.fs.remove_file(asset.as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}
+
 test editor_checks_reuse_clean_syntax_and_invalidate_reordered_bindings {
     var engine = session();
     let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();

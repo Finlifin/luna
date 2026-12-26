@@ -33,7 +33,7 @@ pub struct ExpansionRecord {
 derive Clone, Copy, Eq, Debug for ExpansionRecord;
 
 impl ExpansionRecord {
-    pub fn input_current(self, map: *SourceMap, pool: *StringPool) -> bool {
+    pub fn input_current(self, map: *SourceMap, pool: *StringPool, .vfs: ?*vfs_kit.Vfs = null) -> bool {
         let symbol? = self.included_path else { return true; }
         let argument? = self.included_argument else { return false; }
         let input? = map.slice_bytes(argument.file, argument.start.as(usize), argument.end().as(usize)) else {
@@ -41,11 +41,11 @@ impl ExpansionRecord {
         }
         let caller? = map.name(argument.file) else { return false; }
         -- Re-resolve the literal too: a symlink could point somewhere else.
-        let path = macros.include_path(caller, input)! {
+        let path = macros.include_path(caller, input, vfs)! {
             _ => return false,
         }
         return false while pool.get(symbol) != path.as_str();
-        let bytes = macros.read_included(path.as_str())! {
+        let bytes = macros.read_included(path.as_str(), vfs)! {
             _ => return false,
         }
         self.included_digest == luna_base.Digest128.hash_bytes(bytes.as_slice())
@@ -95,6 +95,7 @@ fn expand_file(
     package: *PackageSources,
     caller: FileId,
     .inputs: ?*Vec<String> = null,
+    .vfs: ?*vfs_kit.Vfs = null,
 ) -> #emit_diag !MacroErr ?Changes where quote map: *SourceMap, quote file: FileId {
     let source? = map.text(file) else { return error MacroErr.InvalidMacroArgument; }
     let path? = map.name(file) else { return error MacroErr.InvalidMacroArgument; }
@@ -290,6 +291,7 @@ fn expand_file(
                         .definition = definition,
                         .context = context.as_str(),
                         .caller_path = path,
+                        .vfs = vfs,
                         .depth = depth,
                         .budget = budget,
                         .registry = registry,
@@ -303,7 +305,7 @@ fn expand_file(
                     if included_argument.is_some()
                         and (err matches .IncludeFileMissing or .InvalidIncludeEncoding or .IncludeTooLarge)
                     {
-                        if macros.include_candidate(path, input) is candidate! do {
+                        if macros.include_candidate(path, input, vfs) is candidate! do {
                             let (_, requested) = candidate;
                             observed.push(std.path.Path.new(requested.as_str()).normalize().into_string());
                         }

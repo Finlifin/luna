@@ -17,6 +17,8 @@ test read_overlay_and_snapshot {
     fs.set_text("two", "水")! {
         _ => fail(),
     }
+    std.panic.assert(fs.overlay_size("two") == 3usize);
+    std.panic.assert(fs.overlay_size(path) == 12usize);
     let paths = [path, "two", path];
     let snap = fs.snapshot(paths.as_slice())! {
         _ => fail(),
@@ -25,6 +27,7 @@ test read_overlay_and_snapshot {
     fs.hide(path)! {
         _ => fail(),
     }
+    std.panic.assert(fs.overlay_size(path).is_none());
     std.panic.assert(fs.read(path) matches error VfsErr.Missing);
     fs.set_text("two", "changed")! {
         _ => fail(),

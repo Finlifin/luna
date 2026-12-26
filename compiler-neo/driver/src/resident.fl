@@ -253,10 +253,10 @@ fn has_external_inputs(expansions: Slice<luna_resolve.ExpansionRecord>) -> bool 
 }
 
 impl Epoch {
-    fn inputs_current(*self) -> bool {
+    fn inputs_current(*self, fs: ?*vfs_kit.Vfs) -> bool {
         let records = self.navigation.tree.expansions;
         for i in 0usize..records.len() {
-            return false while not records.get(i).unwrap().input_current(self.sources, self.world.strings);
+            return false while not records.get(i).unwrap().input_current(self.sources, self.world.strings, .vfs = fs);
         }
         true
     }
@@ -657,19 +657,19 @@ impl Session {
             next -= 1usize;
             let prev = self.epochs[next];
             continue while not prev.accepts(req, need);
-            continue while not prev.watch.current(req, opts, self.generation.*, fs) or not prev.inputs_current();
+            continue while not prev.watch.current(req, opts, self.generation.*, fs) or not prev.inputs_current(fs);
             self.stats.snapshot_hits.* += 1usize;
             return self.promote(next);
         }
         null
     }
 
-    fn matching_slot(*self, req: SemanticRequest, project: *Project, need: Product) -> ?usize {
+    fn matching_slot(*self, req: SemanticRequest, project: *Project, need: Product, fs: ?*vfs_kit.Vfs) -> ?usize {
         var next = self.epochs.len();
         while next != 0usize {
             next -= 1usize;
             let prev = self.epochs[next];
-            continue while not prev.accepts(req, need) or prev.key.* != project.key.* or not prev.inputs_current();
+            continue while not prev.accepts(req, need) or prev.key.* != project.key.* or not prev.inputs_current(fs);
             -- The content key already commits to every ordered file and
             -- configuration input. Re-hash individual files only on edits.
             return self.promote(next);
@@ -693,7 +693,7 @@ impl Session {
 
     -- Retire obsolete entries before allocating a new world. Only the
     -- selected revision leaves the cache, and only on a content change.
-    fn begin_revision(*self, req: SemanticRequest, project: *Project, need: Product) -> ?usize {
+    fn begin_revision(*self, req: SemanticRequest, project: *Project, need: Product, fs: ?*vfs_kit.Vfs) -> ?usize {
         var next = self.epochs.len();
         var picked = false;
         var candidate: ?usize = null;
@@ -702,11 +702,11 @@ impl Session {
             let prev = self.epochs[next];
             continue while prev.path.as_str() != req.path;
             let same = prev.key.* == project.key.*;
-            continue while same and not self.editor.* and prev.inputs_current();
+            continue while same and not self.editor.* and prev.inputs_current(fs);
             self.stats.invalidations.* += 1usize;
             -- An external include can change in the same transaction as
             -- a source edit without changing any package source digest.
-            if not picked and not same and prev.dir.as_str() == req.cache_dir and prev.inputs_current() {
+            if not picked and not same and prev.dir.as_str() == req.cache_dir and prev.inputs_current(fs) {
                 let product = prev.product.*;
                 let semantic = (need == .checked or need == .typed)
                     and (product == .editor or product == need or (self.editor.* and product == .typed));
@@ -734,9 +734,10 @@ impl Session {
         req: SemanticRequest,
         cmd: DriverCommand,
         project: *Project,
+        fs: ?*vfs_kit.Vfs,
     ) -> !DriverErr ?Hit {
         let primary = project.primary.*;
-        let slot? = self.matching_slot(req, project, .checked) else { return null; }
+        let slot? = self.matching_slot(req, project, .checked, fs) else { return null; }
         let epoch = self.epochs[slot];
         var payload = String.new();
         if cmd == .inspect_cmd(.verify_insp) {
