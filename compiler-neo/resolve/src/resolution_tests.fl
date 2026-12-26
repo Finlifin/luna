@@ -1051,15 +1051,16 @@ test raw_source_macros_use_qualified_names_aliases_and_globs {
     let broken = diagnostics_for("const s = @builtin.str.raw { { \" }");
     std.panic.assert_eq(broken[0usize].code.*, diag_codes.E3018);
 
-    let grouped_and_hash =
+    let grouped =
         "@use builtin.str.{raw, raw_aligned as aligned};\n"
-        "const a = @raw #{ unmatched } { \" }#;\n"
-        "const b = @aligned ##{\n"
-        "    one }# two\n"
+        "const a = @raw { balanced { inner } \" };\n"
+        "const b = @aligned {\n"
+        "    one two\n"
         "      three\n"
-        "}##;\n"
-        "const c = @builtin.str.raw #{}#;\n";
-    std.panic.assert(diagnostics_for(grouped_and_hash).is_empty());
+        "};\n";
+    std.panic.assert(diagnostics_for(grouped).is_empty());
+    let rejected_hash = diagnostics_for("const c = @builtin.str.raw #{ nope }#;");
+    std.panic.assert(not rejected_hash.is_empty());
 }
 
 test retained_asts_match_expanded_files_and_validate_identity {

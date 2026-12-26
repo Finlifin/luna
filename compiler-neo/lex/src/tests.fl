@@ -83,14 +83,14 @@ test identifiers_symbols_and_trivia {
     std.panic.assert_eq(strings.get(tokens.sym(TokenId.new(1u32).unwrap()).unwrap()), "你好");
 }
 
-test raw_source_hash_brace_delimiters_and_grouped_at_use {
+test raw_source_balanced_delimiters_and_grouped_at_use {
     let source =
         "@use builtin.str.{raw, raw_aligned as ra};\n"
-        "const a = @raw #{ unmatched } { \" }#;\n"
-        "const b = @ra ##{ inner }# kept }##;\n"
-        "const c = @builtin.str.raw #{}#;\n";
+        "const a = @raw { balanced { inner } \" };\n"
+        "const b = @ra { text };\n"
+        "const c = @builtin.str.raw #{ not_raw }#;\n";
     var map = SourceMap.new();
-    let file = map.add("raw_hash.fl", source)! {
+    let file = map.add("raw_grouped.fl", source)! {
         _ => std.panic.panic("add"),
     }
     var strings = StringPool.new();
@@ -106,6 +106,6 @@ test raw_source_hash_brace_delimiters_and_grouped_at_use {
         raw_texts.push(slice);
     }
     std.panic.assert_eq(raw_texts.len(), 2usize);
-    std.panic.assert_eq(raw_texts[0usize].*, " unmatched } { \" ");
-    std.panic.assert_eq(raw_texts[1usize].*, " inner }# kept ");
+    std.panic.assert_eq(raw_texts[0usize].*, " balanced { inner } \" ");
+    std.panic.assert_eq(raw_texts[1usize].*, " text ");
 }

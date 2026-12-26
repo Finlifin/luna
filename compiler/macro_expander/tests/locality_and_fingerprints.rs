@@ -5,7 +5,7 @@ use macro_expander::{
     DefineUsageIndex, ExpansionContext, MacroBudget, MacroDescriptor, MacroError, MacroErrorKind,
     MacroExecutor, MacroFingerprint, MacroFingerprintSet, MacroId, MacroInputMode, MacroRegistry,
     MacroToken, MacroVisibility, RawDelimiterKind, TokenSpacing, expand_source, expand_source_file,
-    expand_source_file_with_context, scan_referenced_macro_roots, scan_static_raw_macro_delimiter,
+    expand_source_file_with_context, scan_static_raw_macro_delimiter,
 };
 use parse::parser::Parser;
 use rustc_span::source_map::FilePathMapping;
@@ -162,53 +162,26 @@ $two_fns()
 }
 
 #[test]
-fn static_raw_macro_delimiters_support_balanced_and_explicit_hash_braces() {
+fn static_raw_macro_delimiters_require_balanced_braces() {
     let s1 = "{ hello { world } }";
     let d1 = scan_static_raw_macro_delimiter(s1, 0, BytePos(0)).unwrap();
     assert_eq!(d1.kind, RawDelimiterKind::BalancedBraces);
     assert_eq!(&s1[d1.content_start..d1.content_end], " hello { world } ");
     assert_eq!(d1.close_end, s1.len());
 
-    let s2 = "#{ unmatched } and { and \" }#";
-    let d2 = scan_static_raw_macro_delimiter(s2, 0, BytePos(0)).unwrap();
-    assert_eq!(d2.kind, RawDelimiterKind::HashBraces(1));
-    assert_eq!(
-        &s2[d2.content_start..d2.content_end],
-        " unmatched } and { and \" "
-    );
-    assert_eq!(d2.close_end, s2.len());
+    // Hash-brace delimiters are not part of the language syntax and must be rejected.
+    let err1 = scan_static_raw_macro_delimiter("#{ hello }#", 0, BytePos(0)).unwrap_err();
+    assert_eq!(err1.kind, MacroErrorKind::DelimiterMismatch);
 
-    let s3 = "##{ contains }# safely }##";
-    let d3 = scan_static_raw_macro_delimiter(s3, 0, BytePos(0)).unwrap();
-    assert_eq!(d3.kind, RawDelimiterKind::HashBraces(2));
-    assert_eq!(
-        &s3[d3.content_start..d3.content_end],
-        " contains }# safely "
-    );
-    assert_eq!(d3.close_end, s3.len());
-
-    // Unterminated explicit delimiter fails cleanly.
-    let err = scan_static_raw_macro_delimiter("##{ oops }#", 0, BytePos(0)).unwrap_err();
-    assert_eq!(err.kind, MacroErrorKind::UnterminatedMacroInput);
-
-    // End-to-end `@builtin.str.raw #{ ... }#` works without executing any macro to delimit it!
-    let src = r#"
-const RAW = @builtin.str.raw #{ unmatched } and { and @not_a_macro }#;
-"#;
-    let refs = scan_referenced_macro_roots(src);
-    assert!(!refs.has_non_builtin_macros, "{refs:?}");
+    let err2 = scan_static_raw_macro_delimiter("##{ hello }##", 0, BytePos(0)).unwrap_err();
+    assert_eq!(err2.kind, MacroErrorKind::DelimiterMismatch);
 
     let sm = SourceMap::new(FilePathMapping::empty());
+    let src = "const RAW = @builtin.str.raw #{ hello }#;\n";
     let sf = sm.new_source_file(FileName::Custom("raw_hash.fl".into()), src.to_string());
     let mut budget = MacroBudget::default();
-    let (expanded, lex_errs) = expand_source_file(&sm, &sf, &mut budget).unwrap();
-    assert!(lex_errs.is_empty());
-    assert!(expanded.expanded);
-    let out_src = expanded.source_text.as_deref().unwrap();
-    assert!(
-        out_src.contains("unmatched } and { and @not_a_macro"),
-        "{out_src}"
-    );
+    let err = expand_source_file(&sm, &sf, &mut budget).unwrap_err();
+    assert_eq!(err.kind, MacroErrorKind::DelimiterMismatch);
 }
 
 #[test]

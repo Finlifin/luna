@@ -752,17 +752,10 @@ test labeled_break_continue_and_prefix_diagnostics {
     std.panic.assert_eq(quote_cont[0usize].code.*, diag_codes.E2006);
 }
 
-test raw_macro_hash_brace_delimiters_parse_cleanly {
-    let source =
-        "const a = @builtin.str.raw #{ unmatched } { }#;\n"
-        "const b = @builtin.str.raw_aligned ##{ inner }# text }##;\n"
-        "const c = @builtin.str.raw #{}#;\n";
-    let expected = [AstTag.expr_macro_call, AstTag.expr_token_buffer];
-    check_tags(source, expected.as_slice());
-
-    let unterminated = issues("const a = @builtin.str.raw #{ unclosed");
-    std.panic.assert(not unterminated.is_empty());
-    std.panic.assert_eq(unterminated[0usize].code.*, diag_codes.E3018);
+test raw_macro_hash_brace_delimiters_rejected {
+    let bad = issues("const a = @builtin.str.raw #{ hello }#;\n");
+    std.panic.assert(not bad.is_empty());
+    std.panic.assert_eq(bad[0usize].code.*, diag_codes.E3012);
 }
 
 test omitted_trailing_semicolon_before_rbrace_and_eof {

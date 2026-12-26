@@ -141,7 +141,6 @@ where
 
             self.peek() match {
                 .punct_lbrace => self.buffer()!,
-                .punct_hash => self.hash_buffer()!,
                 .punct_lparen => {
                     let open = self.pos.*;
                     let before = self.issues.len();
@@ -255,60 +254,6 @@ where
     fn buffer(*self) -> !AllocErr void {
         let cp = self.mark();
         self.balanced()!;
-        self.finish(cp, .expr_token_buffer)
-    }
-
-    fn hash_buffer(*self) -> !AllocErr void {
-        let cp = self.mark();
-        let open = self.site(self.pos.*);
-        var hashes = 0usize;
-        while self.peek() == TokenKind.punct_hash {
-            if hashes > 0usize and self.at(self.pos.* - 1usize).end() != self.at(self.pos.*).start {
-                break;
-            }
-            hashes += 1usize;
-            self.bump();
-        }
-        if
-            self.peek() != TokenKind.punct_lbrace
-                or self.at(self.pos.* - 1usize).end() != self.at(self.pos.*).start
-        {
-            self
-                .complain(
-                    "expected '{' immediately after '#' in explicit raw macro delimiter",
-                    .code = diag_codes.E3011,
-                )!;
-            return self.finish(cp, .expr_token_buffer);
-        }
-        self.bump();
-        while self.peek() != TokenKind.eof {
-            if self.peek() == TokenKind.punct_rbrace {
-                var matched = true;
-                for k in 0usize..hashes {
-                    let prev_end = self.at(self.pos.* + k).end();
-                    let next_atom = self.at(self.pos.* + 1usize + k);
-                    if next_atom.kind != TokenKind.punct_hash or next_atom.start != prev_end {
-                        matched = false;
-                        break;
-                    }
-                }
-                if matched {
-                    self.pos.* += 1usize + hashes;
-                    return self.finish(cp, .expr_token_buffer);
-                }
-            }
-            self.bump();
-        }
-        var diag =
-            CompilerDiag
-                .new(
-                    diag_codes.E3018,
-                    .error_sev,
-                    self.site(self.pos.*),
-                    "unterminated explicit raw macro input",
-                );
-        diag.try_add_label(open, "raw macro delimiter opened here")!;
-        self.issues.try_push(diag)!;
         self.finish(cp, .expr_token_buffer)
     }
 

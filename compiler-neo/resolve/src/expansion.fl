@@ -191,70 +191,21 @@ fn expand_file(
                     kind = selected_kind;
 
                     if kind matches .builtin_raw or .builtin_raw_aligned {
-                        var open = offset(target, 1u32);
-                        var hashes = 0usize;
-                        while open.index() < last.index() and ast.token_kind(open) == TokenKind.punct_hash {
-                            if hashes > 0usize {
-                                let prev = TokenId.new(open.raw_u32() - 1u32).unwrap();
-                                break while tokens.span(prev).unwrap().end_offset()
-                                    != tokens.span(open).unwrap().start_offset();
-                            }
-                            hashes += 1usize;
-                            open = offset(open, 1u32);
+                        let open = offset(target, 1u32);
+                        if
+                            ast.token_kind(open) != TokenKind.punct_lbrace
+                                or ast.token_kind(last) != TokenKind.punct_rbrace
+                        {
+                            return error failure(.InvalidAstInput, span, null, trace)#;
                         }
-                        if hashes == 0usize {
-                            if
-                                ast.token_kind(open) != TokenKind.punct_lbrace
-                                    or ast.token_kind(last) != TokenKind.punct_rbrace
-                            {
-                                return error failure(.InvalidAstInput, span, null, trace)#;
-                            }
 
-                            input =
-                                source
-                                    .slice(
-                                        tokens.span(open).unwrap().end_offset(),
-                                        tokens.span(last).unwrap().start_offset(),
-                                    )
-                                    .unwrap();
-                        } else {
-                            let prev_hash = TokenId.new(open.raw_u32() - 1u32).unwrap();
-                            let valid_open =
-                                ast.token_kind(open) == TokenKind.punct_lbrace
-                                    and tokens.span(prev_hash).unwrap().end_offset()
-                                        == tokens.span(open).unwrap().start_offset();
-                            let valid_len = last.index() > open.index() + hashes;
-                            if not valid_open or not valid_len {
-                                return error failure(.InvalidAstInput, span, null, trace)#;
-                            }
-                            let close = TokenId.new(last.raw_u32() - hashes.as(u32)).unwrap();
-                            var valid_close = ast.token_kind(close) == TokenKind.punct_rbrace;
-                            if valid_close {
-                                for k in 0usize..hashes {
-                                    let left_tok = offset(close, k.as(u32));
-                                    let right_tok = offset(close, (k + 1usize).as(u32));
-                                    if
-                                        ast.token_kind(right_tok) != TokenKind.punct_hash
-                                            or tokens.span(left_tok).unwrap().end_offset()
-                                                != tokens.span(right_tok).unwrap().start_offset()
-                                    {
-                                        valid_close = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if not valid_close {
-                                return error failure(.InvalidAstInput, span, null, trace)#;
-                            }
-
-                            input =
-                                source
-                                    .slice(
-                                        tokens.span(open).unwrap().end_offset(),
-                                        tokens.span(close).unwrap().start_offset(),
-                                    )
-                                    .unwrap();
-                        }
+                        input =
+                            source
+                                .slice(
+                                    tokens.span(open).unwrap().end_offset(),
+                                    tokens.span(last).unwrap().start_offset(),
+                                )
+                                .unwrap();
                     } else {
                         if
                             last.index() != target.index() + 3usize
