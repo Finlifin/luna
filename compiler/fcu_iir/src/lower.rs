@@ -68,6 +68,255 @@ impl<'a> FcuLayoutWorld<'a> {
     }
 }
 
+/// Read-only [`comptime_vm::ComptimeHost`] over an immutable [`Fcu`], allowing IIR
+/// lowering to evaluate general comptime argument expressions (including bitwise ops,
+/// struct field access, control flow, and calls to `pure comptime fn`s) through the
+/// unified [`comptime_vm::ComptimeVm`] without duplicating interpreter logic.
+struct IirComptimeHost<'a> {
+    fcu: &'a Fcu,
+    tid: ThreadId,
+}
+
+impl<'a> IirComptimeHost<'a> {
+    #[inline]
+    fn new(fcu: &'a Fcu, tid: ThreadId) -> Self {
+        Self { fcu, tid }
+    }
+}
+
+impl comptime_vm::ComptimeHost for IirComptimeHost<'_> {
+    #[inline]
+    fn pool(&self) -> &SemanticPool {
+        &self.fcu.pool
+    }
+
+    #[inline]
+    fn tid(&self) -> ThreadId {
+        self.tid
+    }
+
+    #[inline]
+    fn fcu(&self) -> Option<&Fcu> {
+        Some(self.fcu)
+    }
+
+    #[inline]
+    fn target_data(&self) -> TargetData {
+        TargetData::for_arch_os(
+            &self.fcu.target_arch,
+            &self.fcu.target_os,
+            self.fcu.target_pointer_bits,
+        )
+        .unwrap_or_else(|_| TargetData::x86_64())
+    }
+
+    #[inline]
+    fn record_dep(&mut self, _dependee: fcu::Dependee) {}
+
+    fn ensure_decl_meta(&mut self, decl: DeclId) -> comptime_vm::VmResult<fcu::DeclMeta> {
+        self.fcu
+            .decls
+            .meta(decl)
+            .copied()
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_decl_sig(&mut self, decl: DeclId) -> comptime_vm::VmResult<fcu::DeclSigData> {
+        self.fcu
+            .decls
+            .sigs
+            .get(decl.0)
+            .copied()
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_decl_attrs(&mut self, decl: DeclId) -> comptime_vm::VmResult<fcu::DeclAttrBits> {
+        self.fcu
+            .decls
+            .sigs
+            .get(decl.0)
+            .map(|s| s.attrs)
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_comptime_body(
+        &mut self,
+        decl: DeclId,
+    ) -> comptime_vm::VmResult<std::sync::Arc<body_ir::BodyIr>> {
+        if let Some(meta) = self.fcu.decls.meta(decl).copied() {
+            let is_fn_like = matches!(meta.kind, DeclKind::Function | DeclKind::Method);
+            if is_fn_like && !meta.flags.contains(DeclFlags::IS_COMPTIME) {
+                let mut is_ct_sig = false;
+                if let Some(sig) = self.fcu.decls.sigs.get(decl.0).copied() {
+                    if sig.attrs.contains(fcu::DeclAttrBits::PURE_COMPTIME) {
+                        is_ct_sig = true;
+                    } else {
+                        let mut cur = sig.sig;
+                        for _ in 0..4 {
+                            match self.fcu.pool.view(cur) {
+                                TermData::ComptimeFunction(_)
+                                | TermData::NormalFormFunction { .. } => {
+                                    is_ct_sig = true;
+                                    break;
+                                }
+                                TermData::PureFunction(inner)
+                                | TermData::UnsafeFunction(inner)
+                                | TermData::AbiFunction { inner, .. } => {
+                                    cur = inner;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                }
+                if !is_ct_sig {
+                    return Err(comptime_vm::VmError::PhaseMismatch {
+                        op: "call",
+                        detail: "cannot call runtime function from comptime context",
+                    });
+                }
+            }
+        }
+        let handle = self.fcu.decls.bodies.get(decl.0);
+        if !handle.is_live() {
+            return Err(comptime_vm::VmError::UnresolvedDecl(decl));
+        }
+        let body = self
+            .fcu
+            .body_store
+            .get(handle)
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))?;
+        if body.header.phase() == Some(body_ir::FunctionPhase::Runtime) {
+            return Err(comptime_vm::VmError::PhaseMismatch {
+                op: "call",
+                detail: "cannot call runtime function from comptime context",
+            });
+        }
+        Ok(body)
+    }
+
+    fn ensure_const_val(&mut self, decl: DeclId) -> comptime_vm::VmResult<fcu::ConstValData> {
+        self.fcu
+            .decls
+            .consts
+            .get(decl.0)
+            .copied()
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_nominal_header(
+        &mut self,
+        decl: DeclId,
+    ) -> comptime_vm::VmResult<fcu::NominalHeaderData> {
+        self.fcu
+            .decls
+            .nominals
+            .get(decl.0)
+            .copied()
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_nominal_layout(
+        &mut self,
+        decl: DeclId,
+    ) -> comptime_vm::VmResult<fcu::NominalLayoutData> {
+        self.fcu
+            .decls
+            .layouts
+            .get(decl.0)
+            .copied()
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_alias_def(&mut self, decl: DeclId) -> comptime_vm::VmResult<fcu::AliasDefData> {
+        self.fcu
+            .decls
+            .aliases
+            .get(decl.0)
+            .copied()
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_trait_header(&mut self, decl: DeclId) -> comptime_vm::VmResult<fcu::TraitHeaderData> {
+        self.fcu
+            .decls
+            .traits
+            .get(decl.0)
+            .copied()
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_impl_bucket(
+        &mut self,
+        trait_id: DeclId,
+        head: fcu::TypeHeadKey,
+    ) -> comptime_vm::VmResult<Vec<DeclId>> {
+        Ok(self.fcu.impl_index.lookup_bucket(trait_id, head))
+    }
+
+    fn ensure_impl_header(
+        &mut self,
+        impl_decl: DeclId,
+    ) -> comptime_vm::VmResult<fcu::ImplHeaderData> {
+        self.fcu
+            .decls
+            .impls
+            .get(impl_decl.0)
+            .copied()
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(impl_decl))
+    }
+
+    fn ensure_trait_assoc(
+        &mut self,
+        decl: DeclId,
+    ) -> comptime_vm::VmResult<fcu::AssociatedRecipeData> {
+        self.fcu
+            .decls
+            .assoc_recipes
+            .get(decl.0)
+            .copied()
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_fn_verify(&mut self, decl: DeclId) -> comptime_vm::VmResult<FnVerificationSummary> {
+        self.fcu
+            .decls
+            .verify_summaries
+            .get(decl.0)
+            .and_then(|sid| self.fcu.summaries.get(*sid))
+            .copied()
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_code_generator(&mut self, decl: DeclId) -> comptime_vm::VmResult<fcu::GeneratorData> {
+        self.fcu
+            .decls
+            .generators
+            .get(decl.0)
+            .copied()
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+    }
+
+    fn ensure_pattern_generator(
+        &mut self,
+        decl: DeclId,
+    ) -> comptime_vm::VmResult<fcu::GeneratorData> {
+        self.fcu
+            .decls
+            .generators
+            .get(decl.0)
+            .copied()
+            .ok_or(comptime_vm::VmError::UnresolvedDecl(decl))
+    }
+
+    fn decl_path(&self, decl: DeclId) -> Option<String> {
+        self.fcu.cold_meta.decl_path(decl).or_else(|| {
+            let meta = self.fcu.decls.meta(decl)?;
+            Some(self.fcu.pool.sym_str(meta.name).to_string())
+        })
+    }
+}
+
 /// Canonical backend layout role for compiler-bound normal-form storage heads.
 ///
 /// Resolved via `fcu.protocols.*`, builtin `.X'builtin` constant bindings, and
@@ -3269,6 +3518,7 @@ impl<'a> UnitLowerer<'a> {
                 | IirInstView::AnonField { value, .. }
                 | IirInstView::PtrField { pointer: value, .. }
                 | IirInstView::PtrAnonField { pointer: value, .. }
+                | IirInstView::EnumVariantIndex { pointer: value }
                 | IirInstView::OptionalPresent(value)
                 | IirInstView::ErrorWrap { value, .. }
                 | IirInstView::EffectComputation { body: value, .. }
@@ -6625,6 +6875,18 @@ impl<'a> UnitLowerer<'a> {
                                 ));
                             }
                         }
+                    } else if bname == "enum_variant_index" {
+                        if inputs.len() == 1
+                            && let Some(ptr_e) = inputs.iter().next()
+                        {
+                            let ptr_v = self.lower_expr(ptr_e)?;
+                            return Ok(self.unit.push_inst(
+                                IirOp::EnumVariantIndex,
+                                ptr_v.0 as u64,
+                                ty,
+                                span,
+                            ));
+                        }
                     } else if bname == "enum_variant_field_ptr" {
                         let mut inp_it = inputs.iter();
                         if let (Some(e_e), Some(ptr_e), Some(v_e), Some(f_e)) =
@@ -8104,166 +8366,98 @@ impl<'a> UnitLowerer<'a> {
                 .iter()
                 .next()
                 .map(|inp| self.subst_term_concrete(self.body.ty(inp).core)),
-            ExprView::Local(l) => {
-                if let Some(&ct_val) = self.comptime_param_values.get(&l) {
-                    return Some(ct_val);
-                }
-                // Fallback: if `l` is a `COMPTIME_REF` param not in `comptime_param_values`,
-                // forward its bound comptime value from `self.type_args`.
-                let param_count =
-                    (self.body.header.param_count as usize).min(self.body.locals.len());
-                if l.index() < param_count
-                    && self.body.locals[l.index()]
-                        .flags
-                        .contains(LocalFlags::COMPTIME_REF)
-                {
-                    let ct_ord_idx = self.body.locals[..l.index()]
-                        .iter()
-                        .filter(|loc| loc.flags.contains(LocalFlags::COMPTIME_REF))
-                        .count();
-                    let caller_clauses = self
-                        .fcu
-                        .decls
-                        .sigs
-                        .get(self.key.decl.0)
-                        .map_or(0, |s| self.fcu.pool.extra_slice(s.type_params).len() / 4);
-                    return self.type_args.get(caller_clauses + ct_ord_idx).copied();
-                }
-                None
-            }
-            ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
-                let bv = self.extract_comptime_arg_term(value)?;
-                match pool.view(bv) {
-                    TermData::ValNominal { fields, .. } => fields.into_iter().nth(index as usize),
-                    TermData::ValTuple(fields) => fields.into_iter().nth(index as usize),
-                    _ => None,
-                }
-            }
-            ExprView::IntNeg(inner) => {
-                let v = self.extract_comptime_int_val(inner)?;
-                let neg = v.checked_neg()?;
-                Some(self.intern_comptime_i128(neg))
-            }
-            ExprView::IntBinary { op, left, right } => {
-                let lv = self.extract_comptime_int_val(left)?;
-                let rv = self.extract_comptime_int_val(right)?;
-                match op {
-                    body_ir::IntegerOp::Add | body_ir::IntegerOp::WrappingAdd => {
-                        Some(self.intern_comptime_i128(lv.wrapping_add(rv)))
-                    }
-                    body_ir::IntegerOp::Subtract | body_ir::IntegerOp::WrappingSubtract => {
-                        Some(self.intern_comptime_i128(lv.wrapping_sub(rv)))
-                    }
-                    body_ir::IntegerOp::Multiply | body_ir::IntegerOp::WrappingMultiply => {
-                        Some(self.intern_comptime_i128(lv.wrapping_mul(rv)))
-                    }
-                    body_ir::IntegerOp::DivideTrunc | body_ir::IntegerOp::WrappingDivideTrunc => {
-                        if rv == 0 {
-                            return None;
-                        }
-                        Some(self.intern_comptime_i128(lv.wrapping_div(rv)))
-                    }
-                    body_ir::IntegerOp::RemainderTrunc => {
-                        if rv == 0 {
-                            return None;
-                        }
-                        Some(self.intern_comptime_i128(lv.wrapping_rem(rv)))
-                    }
-                    body_ir::IntegerOp::Equal => {
-                        Some(pool.intern_term(self.tid, &TermKey::ValBool(lv == rv)))
-                    }
-                    body_ir::IntegerOp::NotEqual => {
-                        Some(pool.intern_term(self.tid, &TermKey::ValBool(lv != rv)))
-                    }
-                    body_ir::IntegerOp::Less => {
-                        Some(pool.intern_term(self.tid, &TermKey::ValBool(lv < rv)))
-                    }
-                    body_ir::IntegerOp::LessEqual => {
-                        Some(pool.intern_term(self.tid, &TermKey::ValBool(lv <= rv)))
-                    }
-                    body_ir::IntegerOp::Greater => {
-                        Some(pool.intern_term(self.tid, &TermKey::ValBool(lv > rv)))
-                    }
-                    body_ir::IntegerOp::GreaterEqual => {
-                        Some(pool.intern_term(self.tid, &TermKey::ValBool(lv >= rv)))
-                    }
-                }
-            }
-            ExprView::Not(inner) => {
-                let iv = self.extract_comptime_arg_term(inner)?;
-                match pool.view(iv) {
-                    TermData::ValBool(b) => Some(pool.intern_term(self.tid, &TermKey::ValBool(!b))),
-                    _ => None,
-                }
-            }
-            ExprView::UnaryConv {
-                op: body_ir::UnaryConvOp::PrimitiveConvert,
-                operand,
-            } => {
-                let iv = self.extract_comptime_arg_term(operand)?;
-                match pool.view(iv) {
-                    TermData::ValInt(_) => Some(iv),
-                    TermData::ValBool(b) => Some(self.intern_comptime_i128(i128::from(b))),
-                    TermData::ValChar(c) => Some(self.intern_comptime_i128(i128::from(c as u32))),
-                    _ => None,
-                }
-            }
-            ExprView::Block { statements, result } if statements.is_empty() && result.is_some() => {
-                self.extract_comptime_arg_term(result)
-            }
-            ExprView::If {
-                condition,
-                then_branch,
-                else_branch,
-            } => {
-                let cv = self.extract_comptime_arg_term(condition)?;
-                match pool.view(cv) {
-                    TermData::ValBool(true) if then_branch.is_some() => {
-                        self.extract_comptime_arg_term(then_branch)
-                    }
-                    TermData::ValBool(false) if else_branch.is_some() => {
-                        self.extract_comptime_arg_term(else_branch)
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
+            ExprView::Local(l) => self.resolve_comptime_local_term(l),
+            _ => self.eval_comptime_arg_via_vm(expr),
         }
     }
 
-    fn extract_comptime_int_val(&self, expr: ExprId) -> Option<i128> {
-        let term = self.extract_comptime_arg_term(expr)?;
-        match self.fcu.pool.view(term) {
-            TermData::ValInt(bi) => {
-                let mut mag = 0u128;
-                for &limb in bi.limbs.iter().rev() {
-                    mag = mag.checked_shl(32)? | u128::from(limb);
-                }
-                if bi.negative {
-                    i128::try_from(mag).ok().and_then(i128::checked_neg)
-                } else {
-                    i128::try_from(mag).ok()
-                }
-            }
-            _ => None,
+    fn resolve_comptime_local_term(&self, l: LocalIdx) -> Option<TermId> {
+        if let Some(&ct_val) = self.comptime_param_values.get(&l) {
+            return Some(self.subst_term_concrete(ct_val));
         }
+        // Fallback: if `l` is a `COMPTIME_REF` param not in `comptime_param_values`,
+        // forward its bound comptime value from `self.type_args`.
+        let param_count = (self.body.header.param_count as usize).min(self.body.locals.len());
+        if l.index() < param_count
+            && self.body.locals[l.index()]
+                .flags
+                .contains(LocalFlags::COMPTIME_REF)
+        {
+            let ct_ord_idx = self.body.locals[..l.index()]
+                .iter()
+                .filter(|loc| loc.flags.contains(LocalFlags::COMPTIME_REF))
+                .count();
+            let caller_clauses = self
+                .fcu
+                .decls
+                .sigs
+                .get(self.key.decl.0)
+                .map_or(0, |s| self.fcu.pool.extra_slice(s.type_params).len() / 4);
+            return self
+                .type_args
+                .get(caller_clauses + ct_ord_idx)
+                .copied()
+                .map(|t| self.subst_term_concrete(t));
+        }
+        None
     }
 
-    fn intern_comptime_i128(&self, v: i128) -> TermId {
-        let bi = semantic_pool::BigIntData::from_i128(v);
-        if let Some(i32_v) = bi.to_i32() {
-            self.fcu
-                .pool
-                .intern_term(self.tid, &TermKey::ValIntI32(i32_v))
-        } else {
-            self.fcu.pool.intern_term(
-                self.tid,
-                &TermKey::ValIntBig {
-                    negative: bi.negative,
-                    limbs: &bi.limbs,
-                },
-            )
+    /// Evaluate any general comptime argument expression in `self.body` through the
+    /// unified [`comptime_vm::ComptimeVm`] (Tier-0 for the sub-expression, auto-tier for
+    /// called `pure comptime fn`s), injecting the active instantiation's comptime parameter
+    /// bindings and generic type arguments into the VM frame.
+    fn eval_comptime_arg_via_vm(&self, expr: ExprId) -> Option<TermId> {
+        let mut sub_body = self.body.to_owned();
+        sub_body.root = expr;
+        // Enclosing runtime function contracts belong to the full function, not this sub-expression.
+        sub_body.contracts.preconditions = body_ir::SmallRange::EMPTY;
+        sub_body.contracts.postconditions = body_ir::SmallRange::EMPTY;
+        sub_body.contracts.entry_snapshots.clear();
+
+        if !self.type_args.is_empty() || !self.comptime_param_values.is_empty() {
+            for core in &mut sub_body.tys.cores {
+                if core.0 >= 64 {
+                    *core = self.subst_term_concrete(*core);
+                }
+            }
+            for loc in &mut sub_body.locals {
+                if loc.ty.core.0 >= 64 {
+                    loc.ty.core = self.subst_term_concrete(loc.ty.core);
+                }
+            }
         }
+
+        let local_count = sub_body.locals.len();
+        let mut args = vec![comptime_vm::VmVal::UNINIT; local_count];
+        for i in 0..local_count {
+            if let Some(ct_val) = self.resolve_comptime_local_term(LocalIdx(i as u32)) {
+                args[i] = comptime_vm::VmVal::term(ct_val);
+            }
+        }
+
+        let owner_unit = AnalUnit::fn_body(self.key.decl);
+        let (pkg, file, module) = self
+            .fcu
+            .decls
+            .meta(self.key.decl)
+            .map(|m| (m.pkg, m.file, m.module))
+            .unwrap_or((PackageId(0), FileId(0), ModuleId(0)));
+        let mut host = IirComptimeHost::new(self.fcu, self.tid);
+        let mut staged_synth = comptime_vm::StagedSynthDefs::new(owner_unit, pkg, file, module);
+        let mut vm_diags = Vec::new();
+        let mut vm = comptime_vm::ComptimeVm::new(
+            &mut host,
+            owner_unit,
+            comptime_vm::VmBudget::default(),
+            &mut staged_synth,
+            &mut vm_diags,
+        );
+        if !self.type_args.is_empty() {
+            vm.push_call_type_args(self.key.decl, self.type_args.iter().copied().collect());
+        }
+        let body_arc = std::sync::Arc::new(sub_body);
+        let term = vm.eval_body_tier0(&body_arc, &args).ok()?;
+        Some(self.subst_term_concrete(term))
     }
 
     fn infer_missing_clause_args(

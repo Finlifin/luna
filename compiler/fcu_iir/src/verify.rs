@@ -1979,6 +1979,7 @@ impl<'a> VerifyCtx<'a> {
                 self.check_inst_ref(id, *pointer);
                 self.check_inst_ref(id, *index);
             }
+            IirInstView::EnumVariantIndex { pointer } => self.check_inst_ref(id, *pointer),
             IirInstView::DropTraitObject { local, .. } => self.check_local(id, *local),
             IirInstView::StaticAddr(decl) => {
                 if !self.fcu.decls.meta(*decl).is_some_and(|m| {
@@ -2546,7 +2547,9 @@ fn direct_child_insts(view: &IirInstView) -> Vec<IirId> {
         | IirInstView::AnonRecord(items)
         | IirInstView::Record { fields: items, .. }
         | IirInstView::Variant { fields: items, .. } => out.extend_from_slice(items),
-        IirInstView::UnionInit { value, .. } => out.push(*value),
+        IirInstView::UnionInit { value, .. } | IirInstView::EnumVariantIndex { pointer: value } => {
+            out.push(*value)
+        }
         IirInstView::IntBinary { left, right, .. }
         | IirInstView::FloatBinary { left, right, .. }
         | IirInstView::ScalarCmp { left, right, .. }

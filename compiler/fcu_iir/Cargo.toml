@@ -8,6 +8,7 @@ bitflags = "2.9.4"
 bitvec_opt = { path = "../bitvec_opt" }
 body_ir = { path = "../body_ir" }
 comptime_runtime = { path = "../comptime_runtime" }
+comptime_vm = { path = "../comptime_vm" }
 fcu = { path = "../fcu" }
 flurry_hash = { workspace = true }
 rustc-hash = "1.1.0"

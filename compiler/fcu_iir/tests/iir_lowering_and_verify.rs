@@ -1397,3 +1397,254 @@ fn issue_0310_continuation_storage_follows_instantiated_fields_and_array_length(
     assert!(!carries(array(builtin, 0)));
     assert!(!carries(array(user, 2)));
 }
+
+#[test]
+fn extract_comptime_arg_uses_unified_comptime_vm_for_pure_comptime_fn_and_struct_field() {
+    use semantic_pool::ParamSpec;
+    use std::sync::Arc;
+
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+
+    let publish_sig = |decl: DeclId, sig: TermId, attrs: DeclAttrBits| {
+        fcu.decls.sigs.publish(
+            decl.0,
+            DeclSigData {
+                sig,
+                type_params: ExtraSlice::EMPTY,
+                normal_params: ExtraSlice::EMPTY,
+                param_domains: ExtraSlice::EMPTY,
+                capabilities: ExtraSlice::EMPTY,
+                requirements: ExtraSlice::EMPTY,
+                result_guarantees: ExtraSlice::EMPTY,
+                defaults: ExtraSlice::EMPTY,
+                lexical_plan_id: 0,
+                safety_level: SafetyLevel::Safe,
+                attrs,
+            },
+        );
+    };
+
+    // 1. Register `pure comptime fn next_width(w: usize) -> usize { bit_shr(w, 1usize) }`.
+    let nw_sym = fcu.pool.intern_sym(tid, "next_width");
+    let mut nw_hash = [0u8; 16];
+    nw_hash.copy_from_slice(&flurry_hash::Sha256::digest(b"app.next_width")[..16]);
+    let next_width_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Function,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::IS_PUBLIC | DeclFlags::IS_COMPTIME | DeclFlags::IS_PURE,
+        hir_item: 0,
+        name: nw_sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128(nw_hash),
+    });
+    fcu.cold_meta
+        .set_decl_path(next_width_decl, "app.next_width".to_string());
+    let nw_fn_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[ParamSpec {
+                ty: TermId::USIZE,
+                sort: Sort::ComptimeValue,
+            }],
+            result: TermId::USIZE,
+        },
+    );
+    let nw_ct_ty = fcu
+        .pool
+        .intern_term(tid, &TermKey::ComptimeFunction(nw_fn_ty));
+    publish_sig(next_width_decl, nw_ct_ty, DeclAttrBits::PURE_COMPTIME);
+
+    let mut nw_b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        next_width_decl,
+        FunctionPhase::Comptime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 60),
+    );
+    let usize_tr = TypeRef::from_closed(TermId::USIZE);
+    let p_w = nw_b.push_param(usize_tr, OptSymId::NONE, false);
+    let w_local = nw_b.emit_local(p_w, usize_tr, span(1, 2));
+    let one_lit = nw_b.emit_lit_u64(1, usize_tr, span(3, 4));
+    let bit_shr_sym = fcu.pool.intern_sym(tid, "wrapping_shr");
+    let shifted = nw_b.emit_intrinsic(
+        DeclId(0x494E_5452),
+        bit_shr_sym.0,
+        None,
+        &[w_local, one_lit],
+        usize_tr,
+        span(5, 15),
+    );
+    let nw_body = nw_b.finish(shifted);
+    let nw_handle = fcu.body_store.insert(Arc::new(nw_body));
+    fcu.decls.bodies.set(next_width_decl.0, nw_handle);
+
+    // 2. Register `struct Config { width: usize }` and `fn descend(comptime width: usize, rem: usize) -> usize`.
+    let cfg_decl = register_fn_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "Config",
+        "app.Config",
+        DeclKind::Struct,
+        DeclAttrBits::empty(),
+    );
+    let width_sym = fcu.pool.intern_sym(tid, "width");
+    let cfg_fields = fcu.pool.alloc_extra(tid, &[width_sym.0, TermId::USIZE.0]);
+    fcu.decls.nominals.publish(
+        cfg_decl.0,
+        fcu::NominalHeaderData {
+            kind: DeclKind::Struct,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: cfg_fields,
+            variants: ExtraSlice::EMPTY,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+    let cfg_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::Nominal {
+            decl: cfg_decl,
+            args: &[],
+        },
+    );
+
+    let descend_sym = fcu.pool.intern_sym(tid, "descend");
+    let mut desc_hash = [0u8; 16];
+    desc_hash.copy_from_slice(&flurry_hash::Sha256::digest(b"app.descend")[..16]);
+    let descend_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Function,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::IS_PUBLIC,
+        hir_item: 0,
+        name: descend_sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128(desc_hash),
+    });
+    fcu.cold_meta
+        .set_decl_path(descend_decl, "app.descend".to_string());
+    let descend_sig = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[
+                ParamSpec {
+                    ty: TermId::USIZE,
+                    sort: Sort::ComptimeValue,
+                },
+                ParamSpec {
+                    ty: TermId::USIZE,
+                    sort: Sort::Runtime,
+                },
+            ],
+            result: TermId::USIZE,
+        },
+    );
+    publish_sig(descend_decl, descend_sig, DeclAttrBits::empty());
+
+    // Caller `run(comptime cfg: Config, rem: usize) -> usize`:
+    //   descend(next_width(cfg.width), rem)
+    let run_sym = fcu.pool.intern_sym(tid, "run");
+    let mut run_hash = [0u8; 16];
+    run_hash.copy_from_slice(&flurry_hash::Sha256::digest(b"app.run")[..16]);
+    let run_decl = fcu.decls.alloc_static_decl(DeclMeta {
+        pkg: PackageId(0),
+        kind: DeclKind::Function,
+        boundary: ContractBoundary::Public,
+        file: FileId(0),
+        module: ModuleId(0),
+        flags: DeclFlags::IS_PUBLIC,
+        hir_item: 0,
+        name: run_sym,
+        parent: OptDeclId::NONE,
+        stable_hash: StableDefHash128(run_hash),
+    });
+    fcu.cold_meta.set_decl_path(run_decl, "app.run".to_string());
+    let run_sig = fcu.pool.intern_term(
+        tid,
+        &TermKey::Function {
+            params: &[
+                ParamSpec {
+                    ty: cfg_ty,
+                    sort: Sort::ComptimeValue,
+                },
+                ParamSpec {
+                    ty: TermId::USIZE,
+                    sort: Sort::Runtime,
+                },
+            ],
+            result: TermId::USIZE,
+        },
+    );
+    publish_sig(run_decl, run_sig, DeclAttrBits::empty());
+
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        run_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 80),
+    );
+    let p_cfg = b.push_param(TypeRef::from_closed(cfg_ty), OptSymId::NONE, false);
+    let p_rem = b.push_param(usize_tr, OptSymId::NONE, false);
+    let cfg_e = b.emit_local(p_cfg, TypeRef::from_closed(cfg_ty), span(1, 4));
+    let cfg_w = b.emit_field(cfg_e, OptDeclId::some(cfg_decl), 0, usize_tr, span(1, 10));
+    let nw_fn_e = b.emit_function(
+        next_width_decl,
+        TypeRef::from_closed(nw_ct_ty),
+        span(11, 21),
+    );
+    let next_w = b.emit_call_simple(nw_fn_e, &[cfg_w], usize_tr, span(11, 32));
+    let rem_e = b.emit_local(p_rem, usize_tr, span(34, 37));
+    let desc_fn_e = b.emit_function(
+        descend_decl,
+        TypeRef::from_closed(descend_sig),
+        span(40, 47),
+    );
+    let call_desc = b.emit_call_simple(desc_fn_e, &[next_w, rem_e], usize_tr, span(40, 60));
+    let mut run_body = b.finish(call_desc);
+    run_body.locals[p_cfg.index()].flags |= LocalFlags::COMPTIME_REF;
+
+    let val_64 = fcu.pool.intern_term(tid, &TermKey::ValIntI32(64));
+    let val_32 = fcu.pool.intern_term(tid, &TermKey::ValIntI32(32));
+    let cfg_val = fcu.pool.intern_term(
+        tid,
+        &TermKey::ValNominal {
+            ty: cfg_ty,
+            variant: None,
+            fields: &[val_64],
+        },
+    );
+    let type_args = fcu.pool.alloc_term_slice(tid, &[cfg_val]);
+    let mono_key = MonoKey::new(run_decl, type_args, RuntimeEnvShapeId::EMPTY);
+    let summary = FnVerificationSummary::zeroed();
+    let mut pt = fcu.per_thread(tid);
+    let unit = lower_mono_unit(&mut pt, mono_key, run_body.as_ref(), &summary)
+        .expect("lowering call with pure comptime fn + bitwise op + struct field must succeed");
+
+    assert_eq!(unit.callees.len(), 1);
+    let discovered = unit.callees[0];
+    assert_eq!(discovered.decl, descend_decl);
+    let callee_args: Vec<TermId> = fcu
+        .pool
+        .extra_slice(discovered.type_args)
+        .iter()
+        .map(|&raw| TermId(raw))
+        .collect();
+    assert_eq!(
+        callee_args,
+        vec![val_32],
+        "ComptimeVm must evaluate next_width(cfg.width) = bit_shr(64, 1) -> 32"
+    );
+}

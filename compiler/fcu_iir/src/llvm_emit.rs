@@ -9563,140 +9563,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.build_load(inst_ty, byte, "repr_byte")
                     });
                 }
-                if (family == DeclId(0x4249_4C54) || op_short == "enum_variant_index")
-                    && op_short == "enum_variant_index"
-                    && inputs.len() == 1
-                {
-                    let ptr_val = self.emit_inst(ctx, inputs[0])?;
-                    let ptr_term = ctx.unit.tys[inputs[0].index()].core;
-                    let enum_term = match self.fcu.pool.view(ptr_term) {
-                        TermData::Pointer(inner) => inner,
-                        _ => ptr_term,
-                    };
-                    if let TermData::Nominal { decl, .. } = self.fcu.pool.view(enum_term)
-                        && let Some(pe) = self.fcu.pattern_enums.read().get(&decl).cloned()
-                        && !pe.is_dst
-                    {
-                        let width = pe.bit_width.max(1);
-                        let raw_ty = self.sink.define_type(LlvmTypeDesc::Int(width));
-                        let raw_val = self.sink.build_load(raw_ty, ptr_val, "pe_raw");
-                        let full_mask = if width >= 128 {
-                            u128::MAX
-                        } else {
-                            (1u128 << width) - 1
-                        };
-                        let mut acc = self
-                            .sink
-                            .const_int(inst_ty, pe.variants.len() as u64, false);
-                        for (v_idx, var) in pe.variants.iter().enumerate().rev() {
-                            let matched = if !var.ranges.is_empty() {
-                                let mut any_range: Option<LlvmValId> = None;
-                                for &(lo, hi) in &var.ranges {
-                                    let lo_c = self.const_int_u128(raw_ty, width, lo);
-                                    let in_r = if lo == hi {
-                                        self.sink.build_int_binop_signedness(
-                                            IntegerOp::Equal,
-                                            raw_val,
-                                            lo_c,
-                                            true,
-                                            "pe_eq",
-                                        )
-                                    } else {
-                                        let hi_c = self.const_int_u128(raw_ty, width, hi);
-                                        let ge = self.sink.build_int_binop_signedness(
-                                            IntegerOp::GreaterEqual,
-                                            raw_val,
-                                            lo_c,
-                                            true,
-                                            "pe_ge",
-                                        );
-                                        let le = self.sink.build_int_binop_signedness(
-                                            IntegerOp::LessEqual,
-                                            raw_val,
-                                            hi_c,
-                                            true,
-                                            "pe_le",
-                                        );
-                                        self.sink.build_and(ge, le, "pe_in_r")
-                                    };
-                                    any_range = Some(match any_range {
-                                        Some(prev) => self.sink.build_or(prev, in_r, "pe_or_r"),
-                                        None => in_r,
-                                    });
-                                }
-                                any_range.unwrap_or_else(|| {
-                                    let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
-                                    self.sink.const_int(i1_ty, 0, false)
-                                })
-                            } else {
-                                let lhs = if (var.fixed_mask & full_mask) == full_mask {
-                                    raw_val
-                                } else {
-                                    let mask_c = self.const_int_u128(
-                                        raw_ty,
-                                        width,
-                                        var.fixed_mask & full_mask,
-                                    );
-                                    self.sink.build_and(raw_val, mask_c, "pe_masked")
-                                };
-                                let val_c = self.const_int_u128(
-                                    raw_ty,
-                                    width,
-                                    var.fixed_value & var.fixed_mask & full_mask,
-                                );
-                                self.sink.build_int_binop_signedness(
-                                    IntegerOp::Equal,
-                                    lhs,
-                                    val_c,
-                                    true,
-                                    "pe_meq",
-                                )
-                            };
-                            let idx_c = self.sink.const_int(inst_ty, v_idx as u64, false);
-                            acc = self.sink.build_select(matched, idx_c, acc, "pe_vidx");
-                        }
-                        return Ok(acc);
-                    }
-                    let tag_bits_opt = match self.fcu.pool.view(enum_term) {
-                        TermData::Nominal { decl, args } => {
-                            let arg_vec: Vec<TermId> = args.into_iter().collect();
-                            match enum_physical_repr(self.fcu, decl, &arg_vec) {
-                                EnumPhysicalRepr::ZeroSized
-                                | EnumPhysicalRepr::SingleVariantPayload { .. } => None,
-                                EnumPhysicalRepr::UnitTag { tag_bits }
-                                | EnumPhysicalRepr::TaggedUnion { tag_bits } => Some(tag_bits),
-                            }
-                        }
-                        _ => {
-                            let enum_phys = lower_term_with_subst(self.fcu, enum_term, &[], 0);
-                            match &enum_phys {
-                                PhysicalLlvmType::Int(bits) => Some(*bits),
-                                PhysicalLlvmType::Struct { fields, .. } if fields.is_empty() => {
-                                    None
-                                }
-                                PhysicalLlvmType::Struct { fields, .. } => match fields.first() {
-                                    Some(PhysicalLlvmType::Int(bits)) => Some(*bits),
-                                    _ => Some(32),
-                                },
-                                PhysicalLlvmType::Void => None,
-                                _ => Some(32),
-                            }
-                        }
-                    };
-                    let Some(tag_bits) = tag_bits_opt else {
-                        return Ok(self.sink.const_int(inst_ty, 0, false));
-                    };
-                    let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(tag_bits));
-                    let tag_val = self.sink.build_load(tag_ty, ptr_val, "ev_tag");
-                    return Ok(self.sink.build_conv_signedness(
-                        UnaryConvOp::PrimitiveConvert,
-                        tag_val,
-                        true,
-                        inst_ty,
-                        true,
-                        "ev_idx",
-                    ));
-                }
                 if family == DeclId(0x4249_4C54)
                     && canon_name == "enum_variant_field_ptr"
                     && inputs.len() == 3
@@ -12598,6 +12464,132 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
                 let elem_ty = self.lower_type(elem_term);
                 Ok(self.sink.build_gep(elem_ty, ptr, &[idx], "ptr_elem"))
+            }
+            IirInstView::EnumVariantIndex { pointer } => {
+                let ptr_val = self.emit_inst(ctx, pointer)?;
+                let ptr_term = ctx.unit.tys[pointer.index()].core;
+                let enum_term = match self.fcu.pool.view(ptr_term) {
+                    TermData::Pointer(inner) => inner,
+                    _ => ptr_term,
+                };
+                if let TermData::Nominal { decl, .. } = self.fcu.pool.view(enum_term)
+                    && let Some(pe) = self.fcu.pattern_enums.read().get(&decl).cloned()
+                    && !pe.is_dst
+                {
+                    let width = pe.bit_width.max(1);
+                    let raw_ty = self.sink.define_type(LlvmTypeDesc::Int(width));
+                    let raw_val = self.sink.build_load(raw_ty, ptr_val, "pe_raw");
+                    let full_mask = if width >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << width) - 1
+                    };
+                    let mut acc = self
+                        .sink
+                        .const_int(inst_ty, pe.variants.len() as u64, false);
+                    for (v_idx, var) in pe.variants.iter().enumerate().rev() {
+                        let matched = if !var.ranges.is_empty() {
+                            let mut any_range: Option<LlvmValId> = None;
+                            for &(lo, hi) in &var.ranges {
+                                let lo_c = self.const_int_u128(raw_ty, width, lo);
+                                let in_r = if lo == hi {
+                                    self.sink.build_int_binop_signedness(
+                                        IntegerOp::Equal,
+                                        raw_val,
+                                        lo_c,
+                                        true,
+                                        "pe_eq",
+                                    )
+                                } else {
+                                    let hi_c = self.const_int_u128(raw_ty, width, hi);
+                                    let ge = self.sink.build_int_binop_signedness(
+                                        IntegerOp::GreaterEqual,
+                                        raw_val,
+                                        lo_c,
+                                        true,
+                                        "pe_ge",
+                                    );
+                                    let le = self.sink.build_int_binop_signedness(
+                                        IntegerOp::LessEqual,
+                                        raw_val,
+                                        hi_c,
+                                        true,
+                                        "pe_le",
+                                    );
+                                    self.sink.build_and(ge, le, "pe_in_r")
+                                };
+                                any_range = Some(match any_range {
+                                    Some(prev) => self.sink.build_or(prev, in_r, "pe_or_r"),
+                                    None => in_r,
+                                });
+                            }
+                            any_range.unwrap_or_else(|| {
+                                let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
+                                self.sink.const_int(i1_ty, 0, false)
+                            })
+                        } else {
+                            let lhs = if (var.fixed_mask & full_mask) == full_mask {
+                                raw_val
+                            } else {
+                                let mask_c =
+                                    self.const_int_u128(raw_ty, width, var.fixed_mask & full_mask);
+                                self.sink.build_and(raw_val, mask_c, "pe_masked")
+                            };
+                            let val_c = self.const_int_u128(
+                                raw_ty,
+                                width,
+                                var.fixed_value & var.fixed_mask & full_mask,
+                            );
+                            self.sink.build_int_binop_signedness(
+                                IntegerOp::Equal,
+                                lhs,
+                                val_c,
+                                true,
+                                "pe_meq",
+                            )
+                        };
+                        let idx_c = self.sink.const_int(inst_ty, v_idx as u64, false);
+                        acc = self.sink.build_select(matched, idx_c, acc, "pe_vidx");
+                    }
+                    return Ok(acc);
+                }
+                let tag_bits_opt = match self.fcu.pool.view(enum_term) {
+                    TermData::Nominal { decl, args } => {
+                        let arg_vec: Vec<TermId> = args.into_iter().collect();
+                        match enum_physical_repr(self.fcu, decl, &arg_vec) {
+                            EnumPhysicalRepr::ZeroSized
+                            | EnumPhysicalRepr::SingleVariantPayload { .. } => None,
+                            EnumPhysicalRepr::UnitTag { tag_bits }
+                            | EnumPhysicalRepr::TaggedUnion { tag_bits } => Some(tag_bits),
+                        }
+                    }
+                    _ => {
+                        let enum_phys = lower_term_with_subst(self.fcu, enum_term, &[], 0);
+                        match &enum_phys {
+                            PhysicalLlvmType::Int(bits) => Some(*bits),
+                            PhysicalLlvmType::Struct { fields, .. } if fields.is_empty() => None,
+                            PhysicalLlvmType::Struct { fields, .. } => match fields.first() {
+                                Some(PhysicalLlvmType::Int(bits)) => Some(*bits),
+                                _ => Some(32),
+                            },
+                            PhysicalLlvmType::Void => None,
+                            _ => Some(32),
+                        }
+                    }
+                };
+                let Some(tag_bits) = tag_bits_opt else {
+                    return Ok(self.sink.const_int(inst_ty, 0, false));
+                };
+                let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(tag_bits));
+                let tag_val = self.sink.build_load(tag_ty, ptr_val, "ev_tag");
+                Ok(self.sink.build_conv_signedness(
+                    UnaryConvOp::PrimitiveConvert,
+                    tag_val,
+                    true,
+                    inst_ty,
+                    true,
+                    "ev_idx",
+                ))
             }
             IirInstView::DropTraitObject { local, .. } => {
                 self.emit_osdc_clear_drop_live(ctx, local, None);
@@ -17006,6 +16998,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 | IirInstView::AnonField { value, .. }
                 | IirInstView::PtrField { pointer: value, .. }
                 | IirInstView::PtrAnonField { pointer: value, .. }
+                | IirInstView::EnumVariantIndex { pointer: value }
                 | IirInstView::UnionInit { value, .. }
                 | IirInstView::OptionalPresent(value)
                 | IirInstView::ErrorWrap { value, .. }
@@ -17277,6 +17270,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             | IirInstView::AnonField { value, .. }
             | IirInstView::PtrField { pointer: value, .. }
             | IirInstView::PtrAnonField { pointer: value, .. }
+            | IirInstView::EnumVariantIndex { pointer: value }
             | IirInstView::UnionInit { value, .. }
             | IirInstView::OptionalPresent(value)
             | IirInstView::ErrorWrap { value, .. }
@@ -18533,6 +18527,7 @@ fn collect_bound_locals_in_inst(unit: &IirUnit, root: IirId, out: &mut FxHashSet
             | IirInstView::AnonField { value: body, .. }
             | IirInstView::PtrField { pointer: body, .. }
             | IirInstView::PtrAnonField { pointer: body, .. }
+            | IirInstView::EnumVariantIndex { pointer: body }
             | IirInstView::UnionInit { value: body, .. }
             | IirInstView::DropCallPtr { ptr: body, .. }
             | IirInstView::AddressOf(body)
@@ -18727,6 +18722,7 @@ fn inst_references_local(unit: &IirUnit, root: IirId, target: LocalIdx) -> bool 
             | IirInstView::AnonField { value: body, .. }
             | IirInstView::PtrField { pointer: body, .. }
             | IirInstView::PtrAnonField { pointer: body, .. }
+            | IirInstView::EnumVariantIndex { pointer: body }
             | IirInstView::UnionInit { value: body, .. }
             | IirInstView::DropCallPtr { ptr: body, .. }
             | IirInstView::AddressOf(body)
@@ -19010,6 +19006,7 @@ fn inst_contains_nonlocal_exit(unit: &IirUnit, root: IirId, enclosing_loops: &[L
             | IirInstView::AnonField { value: body, .. }
             | IirInstView::PtrField { pointer: body, .. }
             | IirInstView::PtrAnonField { pointer: body, .. }
+            | IirInstView::EnumVariantIndex { pointer: body }
             | IirInstView::UnionInit { value: body, .. }
             | IirInstView::DropCallPtr { ptr: body, .. }
             | IirInstView::AddressOf(body)

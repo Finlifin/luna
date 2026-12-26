@@ -20,6 +20,7 @@ pub const PACKAGE = {
         luna_body_ir: { path: "../body_ir" },
         luna_fcu: { path: "../fcu" },
         luna_resolution: { path: "../resolution" },
+        luna_comptime: { path: "../comptime" },
         luna_verify: { path: "../verify" },
         graph_kit: { path: "../../packages/graph_kit" },
         parallel_kit: { path: "../../packages/parallel_kit" },

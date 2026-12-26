@@ -330,6 +330,7 @@ dependencies = [
  "bitvec_opt",
  "body_ir",
  "comptime_runtime",
+ "comptime_vm",
  "fcu",
  "flurry_hash",
  "rustc-hash",

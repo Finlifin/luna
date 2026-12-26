@@ -191,6 +191,7 @@ pub enum IirOp {
     DropCallPtr = 0x4F,
     PtrElem = 0x50,
     UnionInit = 0x51,
+    EnumVariantIndex = 0x52,
 }
 
 impl IirOp {
@@ -284,6 +285,7 @@ impl IirOp {
             0x4F => Some(Self::DropCallPtr),
             0x50 => Some(Self::PtrElem),
             0x51 => Some(Self::UnionInit),
+            0x52 => Some(Self::EnumVariantIndex),
             _ => None,
         }
     }
@@ -373,6 +375,7 @@ impl IirOp {
             Self::DropCallPtr => "drop-call-ptr",
             Self::PtrElem => "ptr-elem",
             Self::UnionInit => "union-init",
+            Self::EnumVariantIndex => "enum-variant-index",
         }
     }
 
@@ -1499,6 +1502,9 @@ pub enum IirInstView {
         pointer: IirId,
         index: IirId,
     },
+    EnumVariantIndex {
+        pointer: IirId,
+    },
     DropTraitObject {
         local: LocalIdx,
         interface: DeclId,
@@ -2499,6 +2505,9 @@ impl IirUnit {
                     index: IirId(i),
                 }
             }
+            IirOp::EnumVariantIndex => IirInstView::EnumVariantIndex {
+                pointer: IirId(data as u32),
+            },
         };
         Some(view)
     }
@@ -2994,9 +3003,7 @@ fn hash_match_plan_structural(fcu: &Fcu, mp: &CompactMatchPlan, h: &mut Sha256) 
                         h.update_u32(on_present);
                     }
                     CompactSwitchView::Error {
-                        on_ok,
-                        default_err,
-                        ..
+                        on_ok, default_err, ..
                     } => {
                         h.update_u32(on_ok);
                         h.update_u32(default_err.unwrap_or(u32::MAX));
@@ -3662,6 +3669,9 @@ fn hash_inst_view_structural(fcu: &Fcu, view: &IirInstView, h: &mut Sha256) {
         IirInstView::PtrElem { pointer, index } => {
             h.update_u32(pointer.0);
             h.update_u32(index.0);
+        }
+        IirInstView::EnumVariantIndex { pointer } => {
+            h.update_u32(pointer.0);
         }
         IirInstView::DropTraitObject { local, interface } => {
             h.update_u32(local.0);

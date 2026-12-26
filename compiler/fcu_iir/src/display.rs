@@ -832,6 +832,9 @@ fn fmt_inst(f: &mut fmt::Formatter<'_>, fcu: &Fcu, u: &IirUnit, id: IirId) -> fm
             fmt_inst(f, fcu, u, index)?;
             f.write_str(")")
         }
+        IirInstView::EnumVariantIndex { pointer } => {
+            fmt_unary(f, fcu, u, "enum-variant-index", pointer)
+        }
         IirInstView::DropTraitObject { local, interface } => {
             write!(f, "(drop-trait-object %{} {})", local.0, interface.0)
         }

@@ -4534,7 +4534,8 @@ fn collect_mutated_locals_in_subtree(unit: &IirUnit, root: IirId, out: &mut FxHa
             | IirInstView::Record { fields: xs, .. }
             | IirInstView::AnonRecord(xs)
             | IirInstView::Variant { fields: xs, .. } => stack.extend(xs),
-            IirInstView::UnionInit { value, .. } => stack.push(value),
+            IirInstView::UnionInit { value, .. }
+            | IirInstView::EnumVariantIndex { pointer: value } => stack.push(value),
             _ => {}
         }
     }

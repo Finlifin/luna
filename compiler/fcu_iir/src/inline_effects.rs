@@ -2801,6 +2801,18 @@ impl<'a> RewriteCtx<'a> {
                     span,
                 )
             }
+            IirInstView::EnumVariantIndex { pointer } => {
+                let np = f(self, pointer);
+                if np == pointer {
+                    return orig_id;
+                }
+                push_inst_view(
+                    self.unit,
+                    IirInstView::EnumVariantIndex { pointer: np },
+                    ty,
+                    span,
+                )
+            }
             IirInstView::OptionalPresent(v) => {
                 let nv = f(self, v);
                 if nv == v {
@@ -3929,6 +3941,9 @@ impl<'a> UnitCloner<'a> {
                 pointer: self.clone_inst(pointer),
                 index: self.clone_inst(index),
             },
+            IirInstView::EnumVariantIndex { pointer } => IirInstView::EnumVariantIndex {
+                pointer: self.clone_inst(pointer),
+            },
             IirInstView::OptionalPresent(v) => IirInstView::OptionalPresent(self.clone_inst(v)),
             IirInstView::OptionalAbsent => IirInstView::OptionalAbsent,
             IirInstView::ErrorWrap { conversion, value } => IirInstView::ErrorWrap {
@@ -4437,7 +4452,9 @@ pub(crate) fn visit_inst_children(view: &IirInstView, f: &mut impl FnMut(IirId))
                 f(i);
             }
         }
-        IirInstView::UnionInit { value, .. } => f(*value),
+        IirInstView::UnionInit { value, .. } | IirInstView::EnumVariantIndex { pointer: value } => {
+            f(*value)
+        }
         IirInstView::Closure { body, captures, .. } => {
             for c in captures {
                 f(c.initializer);
@@ -4935,6 +4952,9 @@ pub(crate) fn push_inst_view(
         IirInstView::PtrElem { pointer, index } => {
             unit.push_inst(IirOp::PtrElem, pack2(pointer.0, index.0), ty, span)
         }
+        IirInstView::EnumVariantIndex { pointer } => {
+            unit.push_inst(IirOp::EnumVariantIndex, pointer.0 as u64, ty, span)
+        }
         IirInstView::OptionalPresent(v) => {
             unit.push_inst(IirOp::OptionalPresent, v.0 as u64, ty, span)
         }
@@ -5155,8 +5175,13 @@ mod tests {
         });
         let sum: FnVerificationSummary = *fcu.summaries.get(id).expect("summary");
         let mut pt = fcu.per_thread(ThreadId::MAIN);
-        lower_mono_unit(&mut pt, crate::MonoKey::monomorphic(decl), body.as_ref(), &sum)
-            .expect("lower empty unit")
+        lower_mono_unit(
+            &mut pt,
+            crate::MonoKey::monomorphic(decl),
+            body.as_ref(),
+            &sum,
+        )
+        .expect("lower empty unit")
     }
 
     #[test]

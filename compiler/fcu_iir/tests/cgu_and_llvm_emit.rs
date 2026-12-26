@@ -4043,3 +4043,146 @@ fn o1_inline_import_is_optimizer_only_and_tracks_callee_body() {
             .is_empty()
     );
 }
+
+#[test]
+fn enum_variant_index_lowers_to_structured_iir_op_and_maps_discrete_tags_to_ordinals() {
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+
+    // Register `^attrs.layout.discrete_tag enum Rank { point = 1, segment = 2, triangle = 3, tetrahedron = 4 }`.
+    let rank_decl = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "Rank",
+        "app.Rank",
+        DeclKind::Enum,
+        DeclAttrBits::empty(),
+    );
+    let v_syms = [
+        fcu.pool.intern_sym(tid, "point"),
+        fcu.pool.intern_sym(tid, "segment"),
+        fcu.pool.intern_sym(tid, "triangle"),
+        fcu.pool.intern_sym(tid, "tetrahedron"),
+    ];
+    let mut v_words = Vec::new();
+    for s in v_syms {
+        v_words.push(s.0);
+        v_words.push(0); // 0 fields per unit variant
+    }
+    let variants = fcu.pool.alloc_extra(tid, &v_words);
+    fcu.decls.nominals.publish(
+        rank_decl.0,
+        fcu::NominalHeaderData {
+            kind: DeclKind::Enum,
+            packed_mode: 0,
+            is_sized: true,
+            is_comptime_only: false,
+            align_override: 0,
+            type_params: ExtraSlice::EMPTY,
+            fields: ExtraSlice::EMPTY,
+            variants,
+            nf_result_ty: fcu::OptTermId::NONE,
+        },
+    );
+    fcu.pattern_enums.write().insert(
+        rank_decl,
+        fcu::PatternEnumLayout {
+            bit_width: 8,
+            is_dst: false,
+            variants: (1u128..=4u128)
+                .map(|raw| fcu::PatternEnumVariantSpec {
+                    bit_width: 8,
+                    fixed_mask: 0xFF,
+                    fixed_value: raw,
+                    ranges: vec![(raw, raw)],
+                    fields: Vec::new(),
+                })
+                .collect(),
+        },
+    );
+
+    let rank_ty = fcu.pool.intern_term(
+        tid,
+        &semantic_pool::TermKey::Nominal {
+            decl: rank_decl,
+            args: &[],
+        },
+    );
+    let ptr_rank_ty = fcu
+        .pool
+        .intern_term(tid, &semantic_pool::TermKey::Pointer(rank_ty));
+
+    let fn_decl = reg_decl(
+        &fcu,
+        PackageId(0),
+        ModuleId(0),
+        "rank_index",
+        "app.rank_index",
+        DeclKind::Function,
+        DeclAttrBits::empty(),
+    );
+    let mut b = BodyIrBuilder::new(
+        AnalUnitId::ZERO,
+        fn_decl,
+        FunctionPhase::Runtime,
+        BodySafety::Safe,
+        BodyBoundary::Public,
+        span(0, 40),
+    );
+    let p0 = b.push_param(TypeRef::from_closed(ptr_rank_ty), OptSymId::NONE, false);
+    let ptr_e = b.emit_local(p0, TypeRef::from_closed(ptr_rank_ty), span(1, 4));
+    let evi_sym = fcu.pool.intern_sym(tid, "enum_variant_index");
+    let evi = b.emit_intrinsic(
+        DeclId(0x4249_4C54),
+        evi_sym.0,
+        None,
+        &[ptr_e],
+        TypeRef::from_closed(TermId::USIZE),
+        span(5, 30),
+    );
+    let body = b.finish(evi);
+
+    let summary = publish_pure_summary(&fcu);
+    let mut pt = fcu.per_thread(tid);
+    let unit = lower_mono_unit(
+        &mut pt,
+        MonoKey::monomorphic(fn_decl),
+        body.as_ref(),
+        &summary,
+    )
+    .expect("enum_variant_index must lower to structured IirOp::EnumVariantIndex");
+
+    assert!(
+        unit.ops.contains(&fcu_iir::IirOp::EnumVariantIndex.raw()),
+        "expected structured IirOp::EnumVariantIndex in lowered IIR"
+    );
+    assert!(
+        !unit.ops.contains(&fcu_iir::IirOp::Intrinsic.raw()),
+        "enum_variant_index must not remain as a string-dispatched IirOp::Intrinsic"
+    );
+
+    let mut sink = RecordingLlvmSink::new();
+    IirToLlvmEmitter::new(&fcu, &mut sink)
+        .emit_unit(&unit, "x86_64-unknown-linux-gnu")
+        .expect("IirOp::EnumVariantIndex must emit cleanly");
+    let func = sink
+        .functions
+        .iter()
+        .find(|f| f.symbol == unit.symbol)
+        .expect("emitted function present");
+    let ops: Vec<&fcu_iir::RecordedOp> = func.blocks.iter().flat_map(|bb| bb.2.iter()).collect();
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(op, fcu_iir::RecordedOp::Intrinsic { .. })),
+        "structured IirOp::EnumVariantIndex must emit direct LLVM load/cmp/select with zero intrinsic fallback"
+    );
+    let eq_count = ops
+        .iter()
+        .filter(|op| matches!(op, fcu_iir::RecordedOp::IntBinop(IntegerOp::Equal, _, _)))
+        .count();
+    assert_eq!(
+        eq_count, 4,
+        "4 discrete variants (1..=4) must emit 4 equality comparisons mapping raw tags to 0-based ordinals 0..=3"
+    );
+}
