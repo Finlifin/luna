@@ -286,6 +286,13 @@ impl Revision {
                 continue while relink and new.item_tag == .use_stmt;
                 continue while not renamed and new.item_tag == .test_def and old.header_hash == new.header_hash;
 
+                -- A public generic function carries an exported body even
+                -- without inline, quote or comptime modifiers. Its unchanged
+                -- body can move with a renamed declaration when the entire
+                -- package suffix is relinked. Private return inference and
+                -- edits to transparent code still require a fresh world.
+                let generic_rename = relink and renamed and new.visibility == luna_base.Visibility.public
+                    and old.body_hash == new.body_hash;
                 -- A changed impl, generator, type, or initializer may affect
                 -- implicit lookups outside the direct file reference graph.
                 return reject("implicit-input", i) while new.item_tag != .fn_def
@@ -294,7 +301,7 @@ impl Revision {
                     or new.modifiers.is_spec
                     or new.modifiers.is_transparent_body()
                     or new.modifiers.is_open
-                    or new.is_transparent_body;
+                    or (new.is_transparent_body and not generic_rename);
             }
         }
         cursor == fc.decls.len() or reject("dense-range", cursor)

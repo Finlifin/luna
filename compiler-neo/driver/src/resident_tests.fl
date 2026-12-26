@@ -320,6 +320,14 @@ test editor_expanded_inputs_and_frontend_warnings_validate_across_revisions {
 }
 
 test editor_renames_three_buffers_and_preserves_the_dependency_package {
+    rename_across_buffers(false);
+}
+
+test editor_renames_generic_functions_and_republishes_reexports {
+    rename_across_buffers(true);
+}
+
+fn rename_across_buffers(parametric: bool) {
     var engine = session();
     let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
     let main = std.path.join_paths(root.as_str(), "main.fl");
@@ -329,9 +337,11 @@ test editor_renames_three_buffers_and_preserves_the_dependency_package {
     let names = ["load", "fetch", "load"];
     for i in 0usize..names.len() {
         let name = names[i].*;
-        let definition = std.fmt.format(
-            "use numbers.answer; pub fn {}(n: u32) -> u32 {{ answer(n) }}", name,
-        );
+        let definition = if parametric {
+            std.fmt.format("pub fn {}(n: T) -> T where T {{ n }}", name)
+        } else {
+            std.fmt.format("use numbers.answer; pub fn {}(n: u32) -> u32 {{ answer(n) }}", name)
+        }
         let exports = std.fmt.format(
             "pub mod api; pub mod client; pub use api.{}; pub fn main() -> u32 {{ client.read() }}", name,
         );
