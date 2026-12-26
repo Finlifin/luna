@@ -2159,3 +2159,41 @@ ELF 输出的 147 条摘要逐字节一致，另从磁盘复核各产物 SHA-256
 
 [ALG-009 产物对照](gc-array-footprint/README.md) 记录三份构造函数合计减少 393483 字节。
 [ALG-052 构造歧义](gc-euf-term-kind/README.md) 在测试包内已修复，前后对照另行运行。
+
+## 2026-12-26 · @hydrogen · Kit 公共接口分支待集成
+
+`luna` 的 `codex/kit-apis` 从 `dev` 基线 `8558ade5` 建立，工作目录为
+`/home/fin/.codex/worktrees/kit-apis/luna`。本地提交如下，尚未合入或推送。
+
+- `6185d435` 带偏移日期时间读写，`3a104c29` 双组件联查及 slot_map 借用查询，
+  `51c4b6aa` 按资源名声明读写的串行调度和延迟命令。
+- `cc26101c` JSON 数字写入从指针推断类型。调用时移除显式类型实参。
+  `32e34c6b` 日志、指标及 span 的具名字段。
+- `c6d88c5d` 以通用配置解码取代 TOML 业务示例导出，`77698f8b` CSV 类型化逐行读写，
+  `52b2e383` CLI 结构体声明、解析及借用读取。
+- `65d5415d` SQLite 连接与事务共用 Schema，移除执行器子句，支持声明主键和游标。
+  `4bf342dd` Web 注册函数、按名称取参。底层 add_route 现在要求编译期模式并返回错误。
+  `a6aedc74` 独立消费包及无效接口用例。
+
+在上述工作目录使用以下命令逐项验收。13 个入口合计 124 项通过，两个拒绝脚本
+各验证 11 项与 7 项诊断，均退出 0。未运行整个编译器工作区测试。
+
+```bash
+S0=/home/fin/luna/target/cargo/release/luna
+for p in packages/{cli_kit,sql_kit,chrono_kit,csv_kit,toml_cfg,observability,slot_map,ecs_core,ecs_schedule,json_kit_neo,web_kit} tests/{sql_kit,kit_apis}; do
+  python3 -B development/luna_safe.py --quiet-summary --max-jobs 1 --timeout 110 \
+    --luna-bin "$S0" -- test "$p" --sysroot library --no-cache
+done
+python3 -B tests/sql_kit/reject.py "$S0"
+python3 -B tests/kit_apis/reject.py "$S0"
+```
+
+请跟进以下编译器问题，复现与预期见各条记录。
+
+- [Web 热缓存测试崩溃](kit-web-cache/README.md) 默认缓存下仍有 1 项失败，
+  冷缓存和禁用缓存下 HTTP、JSON、SSE 回环均通过。
+- [同名生成类型的泛型链接冲突](kit-schema-symbols/README.md) 目前 SQL 层用不同生成名区分。
+- [JSON 扩容效应的环境洞](kit-grow-effect/README.md) 基线及 overlay 均报 E7301。
+
+类型化 CLI 目前覆盖单层命令，嵌套命令仍用 CommandSpec。CLI 与 CSV 便捷层使用默认存储。
+调度器串行执行，依赖调用者声明至多 64 个资源的访问集合。
