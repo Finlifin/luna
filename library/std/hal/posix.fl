@@ -77,13 +77,13 @@ mod c {
     pub unsafe fn write(fd: i32, buf: usize, count: usize) -> isize;
 
     ^attrs.abi(.c)
-    pub unsafe fn open(path: usize, flags: i32, mode: u32) -> i32;
+    pub unsafe fn open(path: usize, flags: i32, ...args: Any) -> i32;
 
     ^attrs.abi(.c)
     pub unsafe fn close(fd: i32) -> i32;
 
     ^attrs.abi(.c)
-    pub unsafe fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32;
+    pub unsafe fn fcntl(fd: i32, cmd: i32, ...args: Any) -> i32;
 
     ^attrs.abi(.c)
     pub unsafe fn fsync(fd: i32) -> i32;
@@ -153,6 +153,27 @@ mod c {
 
     ^attrs.abi(.c)
     pub unsafe fn ___errno() -> *i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn _NSGetArgc() -> *i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn _NSGetArgv() -> usize;
+}
+
+pub fn macos_argc_argv() -> Tuple<usize, usize> {
+    inline if build.target.is_macos() {
+        let argc_ptr = unsafe { c._NSGetArgc() }
+        let argc_i32 = unsafe { argc_ptr.* }
+        let argv_ptr_addr = unsafe { c._NSGetArgv() }
+        if argc_i32 <= 0i32 or argv_ptr_addr == 0usize {
+            return (0usize, 0usize);
+        }
+        let argv_addr = unsafe { builtin.mem.raw_read(usize, argv_ptr_addr) };
+        (argc_i32.as(usize), argv_addr)
+    } else {
+        (0usize, 0usize)
+    }
 }
 
 fn last_os_errno() -> i32 {

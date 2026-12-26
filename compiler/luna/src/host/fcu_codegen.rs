@@ -117,6 +117,11 @@ impl FcuCodegenConfig {
     /// triple, CPU, attributes, pointer width, and LLVM major version.
     pub fn planner_config(&self, engine: &LlvmBuilderEngine) -> Result<CguPlannerConfig, String> {
         let (target, cpu, attrs) = resolve_target_and_cpu(engine, &self.toolchain)?;
+        let lto_mode = if is_cross_unix_target(self.toolchain.target_triple.as_deref()).is_some() {
+            LtoMode::None
+        } else {
+            self.lto_mode
+        };
         Ok(CguPlannerConfig {
             compiler_codegen_abi: COMPILER_CODEGEN_ABI_VERSION,
             llvm_major_version: engine.llvm_major_version(),
@@ -127,7 +132,7 @@ impl FcuCodegenConfig {
                 pointer_bits: target.pointer_bits,
             },
             opt_level: self.opt_level,
-            lto_mode: self.lto_mode,
+            lto_mode,
             ..CguPlannerConfig::default()
         })
     }
@@ -787,6 +792,7 @@ pub fn link_cgu_artifacts(
         .target_triple
         .as_deref()
         .is_some_and(|t| TargetTripleInfo::parse(t).is_wasm);
+    let cross_unix = is_cross_unix_target(config.toolchain.target_triple.as_deref());
 
     if target_is_wasm {
         let triple = config
@@ -982,6 +988,105 @@ pub fn link_cgu_artifacts(
             },
             ArtifactKind::Executable,
         )?;
+        return Ok(output_path.to_path_buf());
+    }
+
+    if let Some((cross_arch, is_darwin)) = cross_unix {
+        let default_linker = config.toolchain.linker == Path::new("cc");
+        let (prog, mut args): (PathBuf, Vec<OsString>) = if is_darwin {
+            let zt = if cross_arch == "aarch64" || cross_arch == "arm64" {
+                "aarch64-macos"
+            } else {
+                "x86_64-macos"
+            };
+            if default_linker && has_executable_on_path("zig") {
+                (
+                    PathBuf::from("zig"),
+                    vec!["cc".into(), "-target".into(), zt.into()],
+                )
+            } else {
+                (config.toolchain.linker.clone(), Vec::new())
+            }
+        } else if default_linker && has_executable_on_path("aarch64-linux-gnu-gcc") {
+            (PathBuf::from("aarch64-linux-gnu-gcc"), Vec::new())
+        } else if default_linker && has_executable_on_path("zig") {
+            (
+                PathBuf::from("zig"),
+                vec!["cc".into(), "-target".into(), "aarch64-linux-gnu".into()],
+            )
+        } else {
+            (config.toolchain.linker.clone(), Vec::new())
+        };
+        if kind == LinkOutputKind::SharedLibrary {
+            args.push("-shared".into());
+        }
+        if !is_darwin {
+            args.push("-Wl,-z,now".into());
+        }
+        let cross_link_dir = cache_dir.join("cross_link");
+        let _ = std::fs::create_dir_all(&cross_link_dir);
+        let mut staged_objs: Vec<PathBuf> = Vec::with_capacity(artifacts.len());
+        for (idx, art) in artifacts.iter().enumerate() {
+            let ext = art.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if matches!(ext, "o" | "obj" | "a") {
+                args.push(art.as_os_str().to_owned());
+            } else {
+                let stem = art.file_stem().and_then(|s| s.to_str()).unwrap_or("cgu");
+                let staged = cross_link_dir.join(format!("{stem}_{idx}.o"));
+                let _ = std::fs::remove_file(&staged);
+                if std::fs::hard_link(art, &staged).is_err() {
+                    std::fs::copy(art, &staged).map_err(|e| {
+                        format!(
+                            "cannot stage cross object {} -> {}: {e}",
+                            art.display(),
+                            staged.display()
+                        )
+                    })?;
+                }
+                args.push(staged.as_os_str().to_owned());
+                staged_objs.push(staged);
+            }
+        }
+        for extra in &config.extra_link_args {
+            args.push(extra.clone());
+        }
+        if !is_darwin {
+            args.push("-lm".into());
+        }
+        args.push("-o".into());
+        args.push(output_path.as_os_str().to_owned());
+        let output = Command::new(&prog)
+            .args(&args)
+            .output()
+            .map_err(|e| format!("failed to invoke cross linker `{}`: {e}", prog.display()))?;
+        for staged in staged_objs {
+            let _ = std::fs::remove_file(staged);
+        }
+        if !output.status.success() {
+            return Err(format!(
+                "cross linker `{}` failed ({}):\nstdout: {}\nstderr: {}",
+                prog.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+        let linked_bytes = std::fs::read(output_path)
+            .map_err(|e| format!("cannot read linked artifact {}: {e}", output_path.display()))?;
+        validate_artifact_bytes(
+            &linked_bytes,
+            match kind {
+                LinkOutputKind::Executable => "linked CGU cross executable",
+                LinkOutputKind::SharedLibrary => "linked CGU cross shared library",
+            },
+            ArtifactKind::Executable,
+        )?;
+        #[cfg(unix)]
+        if kind == LinkOutputKind::Executable {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(output_path, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("cannot mark {} executable: {e}", output_path.display()))?;
+        }
         return Ok(output_path.to_path_buf());
     }
 
@@ -1235,4 +1340,28 @@ pub fn build_test_suite_with_shared_libs(
         shared_lib_reused,
         test_shard_outputs,
     })
+}
+
+fn is_cross_unix_target(triple: Option<&str>) -> Option<(&str, bool)> {
+    let triple = triple?;
+    let info = TargetTripleInfo::parse(triple);
+    if info.is_wasm || info.is_windows {
+        return None;
+    }
+    let is_darwin = triple
+        .split('-')
+        .any(|p| p.starts_with("darwin") || p.starts_with("macos"));
+    if is_darwin {
+        if cfg!(target_os = "macos") {
+            return None;
+        }
+        return Some((info.arch, true));
+    }
+    if info.is_linux
+        && (info.arch == "aarch64" || info.arch == "arm64")
+        && !cfg!(target_arch = "aarch64")
+    {
+        return Some(("aarch64", false));
+    }
+    None
 }
