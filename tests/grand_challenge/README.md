@@ -8,7 +8,7 @@ Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列�
 
 | 挑战包 | 已接入编号 |
 | --- | --- |
-| [动态图与支配树](gc_ds_graphs/README.md) | DS-01、DS-03、DS-04、DS-06、DS-07、DS-08 |
+| [动态图与支配树](gc_ds_graphs/README.md) | DS-01、DS-02、DS-03、DS-04、DS-06、DS-07、DS-08 |
 | [有序集合](gc_ds_heaps_tries/README.md) | DS-10、DS-11、DS-12、DS-13、DS-14、DS-15 |
 | [持久化结构](gc_ds_persistent/README.md) | DS-16、DS-17、DS-18、DS-19、DS-20、DS-21、DS-22 |
 | [简洁索引与字符串结构](gc_ds_succinct_text/README.md) | DS-23、DS-24、DS-25、DS-26、DS-27、DS-28、DS-29、DS-30 |
