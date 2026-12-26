@@ -408,6 +408,27 @@ struct Address {
 derive Serialize<.json>.use(without_allocation) for Address;
 derive Deserialize<.json>.use(from_json) for Address;
 
+test derived_text_preserves_the_following_field_at_the_raw_write_limit {
+    let exact = Address {
+        city: String.from_str("012345678901234567890123456789")! { _ => fail(), },
+        zip: 42u32,
+    }
+    let longer = Address {
+        city: String.from_str("0123456789012345678901234567890")! { _ => fail(), },
+        zip: 43u32,
+    }
+    let escaped = Address {
+        city: String.from_str("line\n\"two\"")! { _ => fail(), },
+        zip: 44u32,
+    }
+    let a = to_json_string(exact.ref)! { _ => fail(), }
+    let b = to_json_string(longer.ref)! { _ => fail(), }
+    let c = to_json_string(escaped.ref)! { _ => fail(), }
+    expect(a.equals_str("{\"city\":\"012345678901234567890123456789\",\"zip\":42}"));
+    expect(b.equals_str("{\"city\":\"0123456789012345678901234567890\",\"zip\":43}"));
+    expect(c.equals_str("{\"city\":\"line\\n\\\"two\\\"\",\"zip\":44}"));
+}
+
 struct UserRecord
 where
     .A: Type = std.mem.DefaultAllocator,
@@ -1184,4 +1205,30 @@ test json_cursor_in_place_and_batch_protocols {
     let p3 = unsafe { builtin.mem.read(buf.as_ptr().cast_ptr(CursorPoint)) }
     expect(p3.x == 5i64 and p3.y == 6i64);
     expect(r3.as(DecodeCursor).is_eof());
+}
+
+test document_derivation_consumes_one_value_with_the_callers_budget {
+    var input = JsonRawReader.from_str("{\"city\":\"SF\",\"zip\":42},false");
+    let parsed = Address.as(Deserialize<.json>).try_deserialize_cursor(input.ref, DecodeBudget.new()).unwrap().unwrap();
+    expect(parsed.zip == 42u32 and parsed.city.equals_str("SF"));
+    expect(input.as(DecodeCursor).remaining_bytes() == 6usize);
+
+    let wire = "[{\"host\":\"test\",\"port\":1,\"addr\":{\"city\":\"SF\",\"zip\":2}}]";
+    expect(from_json_str(Vec<StrictConfig>, wire, .max_depth = 2usize).contains_err(DeserializeErr.DepthLimitExceeded));
+    let values = from_json_str(Vec<StrictConfig>, wire, .max_depth = 3usize).unwrap();
+    expect(values.len() == 1usize);
+    let unknown = "[{\"host\":\"test\",\"port\":1,\"addr\":{\"city\":\"SF\",\"zip\":2},\"extra\":1}]";
+    expect(from_json_str(Vec<StrictConfig>, unknown).contains_err(DeserializeErr.UnknownField));
+}
+
+test document_batch_resumes_after_growth_and_rejects_trailing_separator {
+    let wire = "[[{\"city\":\"a\",\"zip\":1},{\"city\":\"b\",\"zip\":2},{\"city\":\"c\",\"zip\":3},{\"city\":\"d\",\"zip\":4},{\"city\":\"e\",\"zip\":5}],[]]";
+    let groups = from_json_str(Vec<Vec<Address>>, wire).unwrap();
+    expect(groups.len() == 2usize);
+    expect(groups.get_ref(0usize).unwrap().len() == 5usize);
+    expect(groups.get_ref(1usize).unwrap().is_empty());
+    let encoded = to_json_string(groups.ref, .initial_capacity = 1usize).unwrap();
+    expect(encoded.equals_str(wire));
+    let bad = "[{\"city\":\"a\",\"zip\":1},{\"city\":\"b\",\"zip\":2},]";
+    expect(from_json_str(Vec<Address>, bad).contains_err(DeserializeErr.SyntaxError));
 }

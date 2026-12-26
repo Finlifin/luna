@@ -117,8 +117,8 @@ where
         W :- ByteWriter,
         outcomes read(self, spans) and modify(writer, out) and heap_effect(),
     {
-        let slab = self.text_slab.as_str();
         for i in 0usize..count {
+            let slab = self.text_slab.as_str();
             let text = spans.get(start + i).unwrap().slice_from(slab).unwrap();
             writer.write_field(text, out)!;
         }

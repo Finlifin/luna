@@ -49,6 +49,7 @@ where
     -- never invalidates views held by another worker. Only the shared
     -- index and tail descriptors need synchronization.
     gate: Mutex<u8>,
+    sealed: bool = false,
     generated: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     generated_bytes: usize = 0usize,
     bytes: Vec<u8, .A = A, .allocator = allocator>,
@@ -122,6 +123,13 @@ where
     pub fn byte_len(*self) -> usize {
         let guard = self.gate.lock();
         self.bytes.len() + self.generated_bytes.*
+    }
+
+    -- The coordinator calls this before sharing the pool with readers.
+    -- The prefix is immutable from then on, even when no generated text
+    -- has been interned yet. Never inspect the growing tail without gate.
+    pub fn seal_source(*self) {
+        self.sealed.* = true;
     }
 
     -- Only the compact source prefix is contiguous.
@@ -255,7 +263,7 @@ where
     where
         outcomes realloc_effect(self, self.insertion_view(), alloc) and read(text),
     {
-        return self.try_generated(text) while not self.generated.is_empty();
+        return self.try_generated(text) while self.sealed.* or not self.generated.is_empty();
         if self.find(text) is existing? do {
             return existing;
         }
@@ -313,4 +321,22 @@ test published_text_preserves_existing_views_and_dense_identity {
     std.panic.assert_eq(strings.get(after).unwrap(), "after");
     std.panic.assert_eq(unsafe { strings.get(made).unwrap().ptr().addr() }, published);
     std.panic.assert_eq(strings.len(), 260usize);
+}
+
+test sealing_before_first_synthesized_name_preserves_source_views {
+    var strings = StringPool.new();
+    let source = strings.intern("source").unwrap();
+    let address = unsafe { strings.get(source).unwrap().ptr().addr() }
+    strings.ref.seal_source();
+    let first = strings.intern("first").unwrap();
+    strings.ref.seal_source();
+    for i in 0usize..256usize {
+        let name = std.fmt.format("member-{}", i);
+        let id = strings.intern(name.as_str()).unwrap();
+        std.panic.assert_eq(strings.intern_generated(name.as_str()).unwrap(), id);
+    }
+    std.panic.assert_eq(strings.source_bytes().len(), 6usize);
+    std.panic.assert_eq(unsafe { strings.get(source).unwrap().ptr().addr() }, address);
+    std.panic.assert_eq(strings.lookup("first").unwrap(), first);
+    std.panic.assert_eq(strings.len(), 259usize);
 }

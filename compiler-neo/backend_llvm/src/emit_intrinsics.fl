@@ -83,7 +83,7 @@ impl IntrinsicCall {
         let op = self.op.*;
         return self.vector_operation() while op.simd_signature().is_some();
         op match {
-            .abort => {
+            .abort or .control_panic => {
                 self.writer.*.trap();
                 null
             },
@@ -311,4 +311,29 @@ test wrapping_intrinsics_reduce_counts_before_native_shifts {
     let data = u.encode(inputs.as_slice(), shift.as_slice());
     u.root = u.append(RawIirOp.intrinsic_op, data, u.return_ty, RuntimeEnvId.empty, span);
     emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
+}
+
+test control_panic_traps_after_evaluating_the_message {
+    var strings = StringPool.new();
+    let message = strings.intern("panic from control").unwrap();
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    let family = DeclId.new(1u32).unwrap();
+    info.intrinsics.push(CodegenIntrinsic { family: family, variant: 0u32, operation: .control_panic });
+    var pool = SemanticPool.new();
+    var u = emit_data.test_unit(pool.ref);
+    u.unsafe_function = true;
+    let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let text = luna_pool.TypeId.from_term(pool.ref, TermId.ty_str).unwrap();
+    let never = luna_pool.TypeId.from_term(pool.ref, TermId.ty_noreturn).unwrap();
+    let msg = u.append(RawIirOp.lit_str, message.raw_u32().as(u64), text, RuntimeEnvId.empty, span);
+    let args = [msg];
+    let aux = [family.raw_u32(), 0u32, IntrinsicOperation.control_panic.code(), 0u32];
+    let data = u.encode(args.as_slice(), aux.as_slice());
+    u.root = u.append(RawIirOp.intrinsic_op, data, never, RuntimeEnvId.empty, span);
+    emit_data.execute(pool.ref, u, 132i32, .info = info.ref);
 }

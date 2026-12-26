@@ -53,6 +53,10 @@ impl:arithmetic Vm {
         b: ComptimeVal,
         ty: TermId,
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        if self.structural.* {
+            self.require_concrete(a)!;
+            self.require_concrete(b)!;
+        }
         if floating.kind(a) is k? do {
             return self.floating(k, op, a, b)#;
         }

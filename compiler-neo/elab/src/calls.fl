@@ -647,7 +647,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         impl_level: u32,
         n: usize,
         terms: Slice<TermId>,
+        .depth: u32 = 0u32,
     ) -> ?TermId {
+        return null while depth >= 128u32;
         let pool = fc.pool;
         var cur = id;
         for _ in 0usize..16usize {
@@ -667,6 +669,33 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     return null while idx >= terms.len() or idx >= body.locals_slice().len();
                     return null while not body.locals_slice()[idx].is_param.*;
                     return terms[idx].*;
+                },
+                -- A pure type accessor may forward a field from a frozen
+                -- value. Return the leaf in its caller's namespace, including
+                -- any open type or length binders, without evaluating an NF.
+                .aggregate(.field { op, value, index }) => {
+                    return null while value.index() >= cur.index()
+                        or not body.contracts.requires_exprs.*.is_empty()
+                        or not body.contracts.ensures_exprs.*.is_empty();
+                    let base = self.forwarding_expr_term(
+                        body, value, impl_args, impl_level, n, terms, .depth = depth + 1u32,
+                    )?;
+                    let size = pool.extra_slice(base).len_usize();
+                    let offset = pool.tag_of(base) match {
+                        .val_nominal if op == RawOp.field => {
+                            return null while pool.extra_word(base, 1usize)? != u32.MAX;
+                            let count = pool.extra_word(base, 2usize)?;
+                            return null while index >= count or size != 3usize + count.as(usize);
+                            3usize + index.as(usize)
+                        },
+                        .val_record if op == RawOp.anon_field => {
+                            let count = pool.extra_word(base, 0usize)?;
+                            return null while index >= count or size != 1usize + 2usize * count.as(usize);
+                            2usize + 2usize * index.as(usize)
+                        },
+                        _ => return null,
+                    }
+                    return TermId.from_raw(pool.extra_word(base, offset)?);
                 },
                 .constant(.type_value(v) or .comptime_value(v)) if not v.has_runtime_env() => {
                     return self.subst_forwarding_impl(v.core, impl_args, impl_level, n);

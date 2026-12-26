@@ -583,6 +583,32 @@
       "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
     },
     {
+      "id": "fcu_trait_coherence_and_copy_e2e::derive_clone_for_open_pointer_and_array_fields",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pub struct RefBox where T: Type { value: *T, }\nderive Clone, Copy for RefBox<T> where T: Type;\n\npub struct Block where N: usize { data: Array<u8, N>, }\nderive Clone, Copy for Block<N> where N: usize;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Check the derived clone_view before instantiation. Field enumeration preserves the pointee type and array length without requiring either to be concrete."
+    },
+    {
       "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_legal_copy_ok",
       "mode": "check_ok",
       "files": {

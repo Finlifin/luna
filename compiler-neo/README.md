@@ -209,6 +209,10 @@ examples=compiler-neo/driver/fixtures/wave5
 - `build --emit` 可选 `object`、`bitcode`、`llvm`、`asm`，每次生成单个文件。独立产物按需嵌入续体运行时。
   可执行文件按 CGU 并行编译。用 `--cache-dir DIR` 选择缓存位置，`--no-cache` 禁用缓存。
   驱动用内容摘要核验 `.flobj` 和 `.flbc`，通过临时目录链接后再替换目标。
+- 单根项目用 TPDE 或 max-opt 构建无调试信息的可执行文件时，默认复用输出校验记录和
+  增量包（`.flinc`）。输出被删除或换用新的 `-o` 路径时，可从匹配的增量包重新生成。
+  产物目录按 `--cache-dir`、`LUNA_CACHE_DIR`、`$XDG_CACHE_HOME/luna/objects`、
+  `$HOME/.cache/luna/objects` 的顺序选取。省略 `--cache-dir` 时仍共享 sysroot 镜像。
 - TPDE 和 max-opt 可从 `LUNA_PREBUILT_DIR` 指向的独立目录只读挂载依赖镜像。
   用相同工具链、sysroot 路径和目标特性执行一次 `build --cache-dir DIR`，保留配套的
   `.up.flimg` 与 `.up.flres`。后续构建将 `LUNA_PREBUILT_DIR` 设为该目录，另选可写的

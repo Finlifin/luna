@@ -808,6 +808,15 @@ struct Link {
     -- A complete formal still has its own field order. A new aggregate
     -- merely inherits its operands' origins, not their field numbering.
     structural: bool = false,
+
+    -- A constructed value inherits the origins of its operands, not the
+    -- layout of their storage. A copy or a spill cannot restore that layout.
+    repacked: bool = false,
+
+    -- The destination of a store through an address field is the
+    -- pointed-to storage, not the field holding that address. The owner
+    -- retains the stored dependencies until it is overwritten or killed.
+    indirect_storage: bool = false,
     slot: Slot,
     place: Place,
     layout_owner: ?Place = null,
@@ -821,20 +830,29 @@ derive Clone, Copy, Eq, Debug for Link;
 
 impl Link {
     fn same_origin(self, other: Link) -> bool {
-        self.slot == other.slot and self.structural == other.structural
-            and self.place == other.place and self.layout_owner == other.layout_owner
+        self.slot == other.slot
+            and self.structural == other.structural
+            and self.repacked == other.repacked
+            and self.place == other.place
+            and self.layout_owner == other.layout_owner
     }
 
-    -- A bucket is only a prefilter. Keep alias, layout and projection
-    -- comparisons in same_origin, including exact slot variants.
+    -- A bucket is only a prefilter. Mix high path bytes as well as the
+    -- low ones, since projections may share a suffix and differ at the root.
     fn bucket(self, count: usize) -> usize {
         let slot = self.slot match {
             .register(id) => id.index() *% 3usize,
             .local(id) => id.index() *% 3usize +% 1usize,
             .payload(id) => id.index() *% 3usize +% 2usize,
         }
-        let key = slot *% 16777619usize +% self.place.ordinal.as(usize);
-        (key *% 65599usize +% self.place.path.as(usize)) % count
+        var key = slot.as(u64) *% 16777619u64 +% self.place.ordinal.as(u64);
+        key = key *% 65599u64 +% self.place.path;
+        key = key *% 65599u64 +% self.place.indirect.as(u64) +% self.place.depth.as(u64);
+        if self.layout_owner is owner? do {
+            key = key *% 65599u64 +% owner.path +% owner.ordinal.as(u64);
+        }
+        key = builtin.math.bit_xor(key, key.wrapping_shr(31u32)) *% 0x9e3779b97f4a7c15u64;
+        builtin.math.bit_xor(key, key.wrapping_shr(32u32)).as(usize) % count
     }
 
     fn validate(self, at: ExprId) -> !VerifyErr void {
@@ -861,6 +879,11 @@ impl Link {
     }
 }
 
+struct SlotChain {
+    first: usize = usize.MAX,
+    last: usize = usize.MAX,
+}
+
 struct DependencyGraph {
     -- True only when every incoming path preserves the entry memory
     -- snapshot used by conditional outcomes. Joins can only lose it.
@@ -879,8 +902,12 @@ struct DependencyGraph {
     edges: Vec<Link> = Vec<Link>.new(),
     -- Links are ordered by row, even after swap removal. Place projection
     -- and invalidation never change a slot. Copies build this lazily.
-    heads: Vec<usize> = Vec<usize>.new(),
+    slots: Vec<SlotChain> = Vec<SlotChain>.new(),
     next: Vec<usize> = Vec<usize>.new(),
+
+    -- Only materialize a second index for wide slots. It is valid until
+    -- a projection changes a key or a removal changes row numbering.
+    origins_index: JoinScratch = JoinScratch {},
 }
 
 impl DependencyGraph {
@@ -967,6 +994,7 @@ impl DependencyGraph {
         merged.projected_result = existing.projected_result and link.projected_result;
         merged.transported_element = existing.transported_element and link.transported_element;
         merged.whole_element = existing.whole_element and link.whole_element;
+        merged.indirect_storage = existing.indirect_storage and link.indirect_storage;
         if
             existing.killed.is_none()
                 and (link.killed.is_some()
@@ -988,14 +1016,14 @@ impl DependencyGraph {
 
     fn ensure_slots(*self) {
         let n = self.edges.len();
-        return while n < 24usize or (self.next.len() == n and n <= self.heads.len());
+        return while n < 24usize or (self.next.len() == n and n <= self.slots.len());
         let size = n + n / 2usize;
-        self.heads.clear();
+        self.slots.clear();
         self.next.clear();
-        self.heads.reserve(size);
+        self.slots.reserve(size);
         self.next.reserve(size);
         for _ in 0usize..size {
-            self.heads.push(usize.MAX);
+            self.slots.push(SlotChain {});
         }
         for _ in 0usize..n {
             self.next.push(usize.MAX);
@@ -1004,8 +1032,11 @@ impl DependencyGraph {
         while i > 0usize {
             i -= 1usize;
             let key = self.edges[i].slot.*.bucket(size);
-            self.next[i].* = self.heads[key].*;
-            self.heads[key].* = i;
+            self.next[i].* = self.slots[key].first.*;
+            if self.slots[key].last.* == usize.MAX {
+                self.slots[key].last.* = i;
+            }
+            self.slots[key].first.* = i;
         }
     }
 
@@ -1013,7 +1044,7 @@ impl DependencyGraph {
     -- grow the directory between iterations. Its saved row stays valid.
     ^attrs.compilation.inline_always
     fn find_slot(*self, slot: Slot, prev: usize) -> usize {
-        if self.heads.is_empty() {
+        if self.slots.is_empty() {
             var pos = prev +% 1usize;
             while pos < self.edges.len() {
                 return pos while self.edges[pos].slot.* == slot;
@@ -1022,7 +1053,7 @@ impl DependencyGraph {
             return usize.MAX;
         }
         var at = if prev == usize.MAX {
-            self.heads[slot.bucket(self.heads.len())].*
+            self.slots[slot.bucket(self.slots.len())].first.*
         } else {
             self.next[prev].*
         }
@@ -1034,30 +1065,42 @@ impl DependencyGraph {
     }
 
     fn splice_row(*self, row: usize, adding: bool) {
-        let key = self.edges[row].slot.*.bucket(self.heads.len());
+        let key = self.edges[row].slot.*.bucket(self.slots.len());
         var prev = usize.MAX;
-        var at = self.heads[key].*;
+        var at = self.slots[key].first.*;
         while at < row {
             prev = at;
             at = self.next[at].*;
         }
         let dest = if adding { row } else { self.next[row].* }
         if prev == usize.MAX {
-            self.heads[key].* = dest;
+            self.slots[key].first.* = dest;
         } else {
             self.next[prev].* = dest;
         }
         if adding {
             self.next[row].* = at;
+            if at == usize.MAX {
+                self.slots[key].last.* = row;
+            }
+        } else if dest == usize.MAX {
+            self.slots[key].last.* = prev;
         }
     }
 
     fn push_row(*self, link: Link) {
         let row = self.edges.len();
         self.edges.push(link);
-        return while self.heads.is_empty();
+        return while self.slots.is_empty();
         self.next.push(usize.MAX);
-        self.splice_row(row, true);
+        let key = link.slot.bucket(self.slots.len());
+        let tail = self.slots[key].last.*;
+        if tail == usize.MAX {
+            self.slots[key].first.* = row;
+        } else {
+            self.next[tail].* = row;
+        }
+        self.slots[key].last.* = row;
     }
 
     fn remove_row(*self, row: usize) {
@@ -1073,16 +1116,59 @@ impl DependencyGraph {
         }
     }
 
+    fn index_origins(*self) {
+        let count = self.slots.len();
+        self.origins_index.heads.clear();
+        self.origins_index.next.clear();
+        self.origins_index.heads.reserve(count);
+        self.origins_index.next.reserve(count);
+        for _ in 0usize..count {
+            self.origins_index.heads.push(usize.MAX);
+        }
+        for i in 0usize..self.edges.len() {
+            let key = self.edges[i].*.bucket(count);
+            self.origins_index.next.push(self.origins_index.heads[key].*);
+            self.origins_index.heads[key].* = i;
+        }
+    }
+
     fn insert(*self, link: Link) -> bool {
         self.ensure_slots();
-        var i = self.find_slot(link.slot, usize.MAX);
-        while i != usize.MAX {
-            let existing = self.edges[i].*;
-            if existing.same_origin(link) {
-                return self.merge_at(i, existing, link);
+        if self.origins_index.heads.is_empty() {
+            var i = self.find_slot(link.slot, usize.MAX);
+            var probes = 0usize;
+            while i != usize.MAX {
+                let existing = self.edges[i].*;
+                if existing.same_origin(link) {
+                    return self.merge_at(i, existing, link);
+                }
+                i = self.find_slot(link.slot, i);
+                probes += 1usize;
             }
-            i = self.find_slot(link.slot, i);
+            if probes < 16usize or self.slots.is_empty() {
+                self.push_row(link);
+                return true;
+            }
+            self.index_origins();
+        } else if self.origins_index.heads.len() < self.edges.len() {
+            self.index_origins();
         }
+        let key = link.bucket(self.origins_index.heads.len());
+        var at = self.origins_index.heads[key].*;
+        -- Projection can make two existing origins equal. Retain the
+        -- earliest row, just like the ordered slot walk.
+        var first = usize.MAX;
+        while at != usize.MAX {
+            if self.edges[at].*.same_origin(link) {
+                first = at;
+            }
+            at = self.origins_index.next[at].*;
+        }
+        if first != usize.MAX {
+            return self.merge_at(first, self.edges[first].*, link);
+        }
+        self.origins_index.next.push(self.origins_index.heads[key].*);
+        self.origins_index.heads[key].* = self.edges.len();
         self.push_row(link);
         true
     }
@@ -1152,7 +1238,8 @@ impl DependencyGraph {
             }
         }
         if self.edges.len() != prior_count {
-            self.heads.clear();
+            self.origins_index.heads.clear();
+            self.slots.clear();
             self.next.clear();
         }
         changed
@@ -1161,7 +1248,7 @@ impl DependencyGraph {
     fn reset(*self, slot: Slot) {
         return while self.edges.is_empty();
         self.ensure_slots();
-        if self.heads.is_empty() {
+        if self.slots.is_empty() {
             var i = self.edges.len();
             while i != 0usize {
                 i -= 1usize;
@@ -1172,10 +1259,28 @@ impl DependencyGraph {
             return;
         }
 
-        -- Remove matching rows in-place from the bucket without temporary heap allocation.
         var row = self.find_slot(slot, usize.MAX);
+        return while row == usize.MAX;
+        self.origins_index.heads.clear();
+        -- A wide slot makes repeatedly unlinking the last row quadratic.
+        -- Scan forward from the first match, rechecking each swapped row.
+        -- This preserves the exact sequence of indexed swap removals.
+        var removed = 0usize;
         while row != usize.MAX {
+            if removed == 8usize {
+                self.slots.clear();
+                self.next.clear();
+                while row < self.edges.len() {
+                    if self.edges[row].slot.* == slot {
+                        let _ = self.edges.swap_remove(row);
+                    } else {
+                        row += 1usize;
+                    }
+                }
+                return;
+            }
             self.remove_row(row);
+            removed += 1usize;
             row = self.find_slot(slot, usize.MAX);
         }
     }
@@ -1185,6 +1290,8 @@ impl DependencyGraph {
         slot: Slot,
         place: Place,
         .structural: bool = false,
+        .repacked: bool = false,
+        .indirect_storage: bool = false,
         .capture_entry: bool = false,
         .projected_result: bool = false,
         .transported_element: bool = false,
@@ -1207,6 +1314,8 @@ impl DependencyGraph {
                         transported_element: transported_element,
                         whole_element: transported_element and whole_element,
                         structural: structural,
+                        repacked: repacked,
+                        indirect_storage: indirect_storage,
                         layout_owner: layout_owner,
                         created: origin,
                     },
@@ -1251,7 +1360,10 @@ impl DependencyGraph {
         .component: ?Place = null,
         .sum_payload: bool = false,
         .project: ?u32 = null,
+        .pack: bool = false,
+        .value_field: bool = false,
         .layout: bool = false,
+        .indirect_store: bool = false,
     ) -> !VerifyErr void {
         return while self.edges.is_empty();
         self.ensure_slots();
@@ -1263,10 +1375,17 @@ impl DependencyGraph {
             let link = self.edges[i].*;
             link.validate(id)!;
             var p = link.place;
-            if project is idx? do {
-                p = p.project(idx, id)! {
-                    .MemoryBudgetExceeded(_) => p,
-                    err => return error err,
+
+            -- Projecting a field address always descends into storage.
+            -- Extracting a value from a repacked record instead retains
+            -- every possible source. Appending the new field ordinal to
+            -- those sources invents subobjects on every loop iteration.
+            if not (value_field and link.repacked) {
+                if project is idx? do {
+                    p = p.project(idx, id)! {
+                        .MemoryBudgetExceeded(_) => p,
+                        err => return error err,
+                    }
                 }
             }
             if link.structural {
@@ -1291,10 +1410,12 @@ impl DependencyGraph {
                         and not fresh
                         and project.is_none()
                         and not (link.structural and component.is_some()),
-                    .whole_element = link.whole_element and preserve
-                        and (component.is_none()
-                            or (sum_payload and component.unwrap().depth == 2u32)),
+                    .whole_element = link.whole_element
+                        and preserve
+                        and (component.is_none() or (sum_payload and component.unwrap().depth == 2u32)),
                     .structural = preserve and link.structural,
+                    .repacked = pack or (link.repacked and (project.is_none() or value_field)),
+                    .indirect_storage = indirect_store,
                     .layout_owner = region,
                     .created = if fresh { id } else { link.created },
                 );
@@ -1323,6 +1444,7 @@ impl DependencyGraph {
         id: ExprId,
         list: *Vec<Place>,
         .component: ?Place = null,
+        .address_field: bool = false,
     ) -> !VerifyErr void {
         list.clear();
         return while self.edges.is_empty();
@@ -1334,6 +1456,7 @@ impl DependencyGraph {
             row = self.find_slot(source, i);
             let link = self.edges[i].*;
             link.validate(id)!;
+            continue while address_field and link.indirect_storage;
             if link.structural {
                 if component is path? do {
                     let rebased = path.rebase(link.place, id)! {
@@ -1348,9 +1471,15 @@ impl DependencyGraph {
         }
     }
 
-    fn origins(*self, source: Slot, id: ExprId, .component: ?Place = null) -> !VerifyErr Vec<Place> {
+    fn origins(
+        *self,
+        source: Slot,
+        id: ExprId,
+        .component: ?Place = null,
+        .address_field: bool = false,
+    ) -> !VerifyErr Vec<Place> {
         var list = Vec<Place>.new();
-        self.origins_into(source, id, list.ref, .component = component)!;
+        self.origins_into(source, id, list.ref, .component = component, .address_field = address_field)!;
         list
     }
 
@@ -1367,6 +1496,9 @@ impl DependencyGraph {
         self.ensure_slots();
         let limit = self.edges.len();
         var row = self.find_slot(slot, usize.MAX);
+        if row < limit {
+            self.origins_index.heads.clear();
+        }
         while row < limit {
             let i = row;
             row = self.find_slot(slot, i);
@@ -1384,6 +1516,9 @@ impl DependencyGraph {
         self.ensure_slots();
         let limit = self.edges.len();
         var row = self.find_slot(slot, usize.MAX);
+        if row < limit {
+            self.origins_index.heads.clear();
+        }
         while row < limit {
             let i = row;
             row = self.find_slot(slot, i);
@@ -1539,7 +1674,16 @@ impl DependencyGraph {
                 {
                     self.clear_isolated_place(fact.target);
                     let slot = LocalIdx.new(fact.target.ordinal).ok_or(VerifyErr.CfgMalformed)!;
-                    self.depend(.local(slot), fact.place, .created = at);
+
+                    -- A callee connects an origin to the destination, but
+                    -- gives no correspondence between their field numbers.
+                    self.depend(
+                        .local(slot),
+                        fact.place,
+                        .repacked = true,
+                        .indirect_storage = fact.target.indirect != 0u32,
+                        .created = at,
+                    );
                 }
             },
             _ => {},
@@ -1824,4 +1968,98 @@ test slot_chains_follow_order_through_growth_projection_and_swap_removal {
     std.panic.assert_eq(graph.origins(sink, site).unwrap().len(), 78usize);
     graph.reset(sink);
     std.panic.assert(graph.edges.is_empty());
+}
+
+test wide_slot_lookups_retain_origins_after_projection_join_and_reset {
+    let site = ExprId.new(17u32).unwrap();
+    let a = Slot.local(LocalIdx.new(1u32).unwrap());
+    let b = Slot.local(LocalIdx.new(2u32).unwrap());
+    var graph = DependencyGraph {}
+    var incoming = DependencyGraph {}
+    for i in 0u32..128u32 {
+        let parent = Place { root: .param, ordinal: i }
+        graph.depend(a, parent);
+        graph.depend(b, parent);
+        incoming.depend(a, parent);
+    }
+    graph.payload_view(a, 0u32, site).unwrap();
+    graph.project(b, 1u32, site).unwrap();
+    for i in 0u32..128u32 {
+        let parent = Place { root: .param, ordinal: i }
+        graph.depend(a, parent.project(0u32, site).unwrap(), .layout_owner = parent);
+        graph.depend(b, parent.project(1u32, site).unwrap());
+    }
+    std.panic.assert_eq(graph.edges.len(), 256usize);
+    std.panic.assert(graph.join(incoming.ref));
+    std.panic.assert(not graph.join(incoming.ref));
+    std.panic.assert_eq(graph.edges.len(), 384usize);
+    graph.reset(a);
+    std.panic.assert(not graph.has_origin(a));
+    std.panic.assert_eq(graph.edges.len(), 128usize);
+    for i in 0u32..128u32 {
+        let parent = Place { root: .param, ordinal: i }
+        graph.depend(b, parent.project(1u32, site).unwrap());
+    }
+    std.panic.assert_eq(graph.edges.len(), 128usize);
+    let kill = Place { root: .param, ordinal: 42u32 }
+    graph.invalidate(kill, site);
+    std.panic.assert(graph.origins(b, site) matches error VerifyErr.UseAfterKill(_));
+}
+
+test repacked_value_fields_keep_operand_origins_across_loop_joins {
+    let site = ExprId.new(17u32).unwrap();
+    let source = Slot.local(LocalIdx.new(0u32).unwrap());
+    let record = Slot.register(ExprId.new(1u32).unwrap());
+    let stored = Slot.local(LocalIdx.new(2u32).unwrap());
+    let a = Slot.register(ExprId.new(3u32).unwrap());
+    let b = Slot.register(ExprId.new(4u32).unwrap());
+    let root = Place { root: .param, ordinal: 0u32 }
+    let first = root.project(2u32, site).unwrap().pointee(site).unwrap();
+    let second = root.project(4u32, site).unwrap().pointee(site).unwrap();
+    var flow = DependencyGraph {}
+    flow.depend(source, first);
+    flow.depend(source, second);
+    flow.transfer(source, record, site, .pack = true).unwrap();
+    flow.transfer(record, stored, site, .preserve = true).unwrap();
+
+    -- A second route reaches the same storage through a callee's
+    -- connect effect. It must not restore a field correspondence either.
+    var resources = ResourceGraph {}
+    let target = Place { root: .stack, ordinal: 2u32 }
+    flow.apply(Fact { action: .connect, place: first, target: target }, site, resources.ref).unwrap();
+    flow.apply(Fact { action: .connect, place: second, target: target }, site, resources.ref).unwrap();
+    var back = flow.copy();
+    back.transfer(stored, a, site, .project = 0u32, .value_field = true).unwrap();
+    back.transfer(stored, b, site, .project = 1u32, .value_field = true).unwrap();
+    back.reset(record);
+    back.transfer(a, record, site, .pack = true).unwrap();
+    back.transfer(b, record, site, .pack = true).unwrap();
+    std.panic.assert(flow.join(back.ref));
+    std.panic.assert(not flow.join(back.ref));
+    let origins = flow.origins(record, site).unwrap();
+    std.panic.assert_eq(origins.len(), 2usize);
+    std.panic.assert_eq(origins.get(0usize).unwrap(), first);
+    std.panic.assert_eq(origins.get(1usize).unwrap(), second);
+
+    -- Field addresses and fields of an intact parameter still project.
+    let ptr = Slot.register(ExprId.new(5u32).unwrap());
+    flow.transfer(a, ptr, site, .project = 3u32).unwrap();
+    std
+        .panic
+        .assert_eq(
+            flow.origins(ptr, site).unwrap().get(0usize).unwrap(),
+            first.project(3u32, site).unwrap(),
+        );
+    let formal = Slot.local(LocalIdx.new(6u32).unwrap());
+    let field = Slot.register(ExprId.new(7u32).unwrap());
+    flow.depend(formal, root, .structural = true);
+    flow.transfer(formal, field, site, .project = 5u32, .value_field = true).unwrap();
+    std
+        .panic
+        .assert_eq(
+            flow.origins(field, site).unwrap().get(0usize).unwrap(),
+            root.project(5u32, site).unwrap(),
+        );
+    flow.invalidate(second, site);
+    std.panic.assert(flow.origins(record, site) matches error VerifyErr.UseAfterKill(_));
 }

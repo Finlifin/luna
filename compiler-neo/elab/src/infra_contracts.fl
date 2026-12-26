@@ -33,7 +33,12 @@ pub fn body_assumptions(
     }
     ingest.register_protocols<fc>(input, unit.ref);
     bind<fc>(unit.ref, input, owner)!;
-    luna_resolution.BodyAssumptions { owner: owner, overlay: unit.overlay, ptc: unit.ptc }
+    luna_resolution.BodyAssumptions {
+        owner: owner,
+        overlay: unit.overlay,
+        ptc: unit.ptc,
+        frame_base: infra_rows.frame_base(input, owner).ok(),
+    }
 }
 
 fn op(file: UnitInput, node: HirNodeId) -> str where quote fc: *Fcu {
