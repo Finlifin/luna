@@ -64,6 +64,25 @@ fn reject(reason: str, index: usize) -> bool {
     false
 }
 
+-- Only ordinary inherent impls have an index made solely from the
+-- (unchanged) header. Trait matching and mount paths need their own
+-- invalidation evidence.
+fn ordinary_impl(item: luna_hir.HirOwnerRecord) -> bool =
+    item.item_tag == .impl_def and item.lexical_parent.is_none() and item.body.is_none()
+        and item.named_impl_or_derive.is_none() and item.template_module.is_none()
+        and item.mount_parent.is_none();
+
+fn own_method(file: *FileHir, item: luna_hir.HirOwnerRecord) -> bool {
+    let parent? = item.lexical_parent else { return false; }
+    let owners = file.owners_slice();
+    for i in 0usize..owners.len() {
+        if owners[i].decl_id.* == parent {
+            return ordinary_impl(owners[i].*);
+        }
+    }
+    false
+}
+
 impl Revision {
     fn physical(*self, file: source_map.FileId) -> usize {
         let index = file.index();
@@ -301,15 +320,24 @@ impl Revision {
                 -- edits to transparent code still require a fresh world.
                 let generic_rename = relink and renamed and new.visibility == luna_base.Visibility.public
                     and old.body_hash == new.body_hash;
+                -- A renamed target changes the canonical hash of a caller,
+                -- even for a method of an unrelated generic container.
+                -- Parent bodies here are only aggregates of member hashes.
+                -- Every child is checked separately, and the whole suffix
+                -- (including all method consumers) is scheduled again.
+                let relinked_body = relink and not renamed and old.header_hash == new.header_hash;
+                continue while relinked_body and ordinary_impl(new) and ordinary_impl(old);
+                let method = relinked_body and new.visibility == luna_base.Visibility.public
+                    and own_method(file, new);
                 -- A changed impl, generator, type, or initializer may affect
                 -- implicit lookups outside the direct file reference graph.
                 return reject("implicit-input", i) while new.item_tag != .fn_def
-                    or new.lexical_parent.is_some()
+                    or (new.lexical_parent.is_some() and not method)
                     or new.modifiers.is_comptime
                     or new.modifiers.is_spec
                     or new.modifiers.is_transparent_body()
                     or new.modifiers.is_open
-                    or (new.is_transparent_body and not generic_rename);
+                    or (new.is_transparent_body and not generic_rename and not method);
             }
         }
         cursor == fc.decls.len() or reject("dense-range", cursor)

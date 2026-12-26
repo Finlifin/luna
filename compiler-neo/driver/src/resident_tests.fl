@@ -333,6 +333,7 @@ fn rename_across_buffers(parametric: bool) {
     let main = std.path.join_paths(root.as_str(), "main.fl");
     let api = std.path.join_paths(root.as_str(), "api.fl");
     let client = std.path.join_paths(root.as_str(), "client.fl");
+    let adapter = std.path.join_paths(root.as_str(), "adapter.fl");
     let req = SemanticRequest { path: root.as_str() }
     let names = ["load", "fetch", "load"];
     for i in 0usize..names.len() {
@@ -343,8 +344,17 @@ fn rename_across_buffers(parametric: bool) {
             std.fmt.format("use numbers.answer; pub fn {}(n: u32) -> u32 {{ answer(n) }}", name)
         }
         let exports = std.fmt.format(
-            "pub mod api; pub mod client; pub use api.{}; pub fn main() -> u32 {{ client.read() }}", name,
+            "pub mod api; pub mod client; {}pub use api.{}; pub fn main() -> u32 {{ client.read() }}",
+            if parametric { "pub mod adapter; " } else { "" }, name,
         );
+        if parametric {
+            let method = std.fmt.format(
+                "use api.{}; pub struct Adapter where T {{}} "
+                "impl Adapter<T> where T {{ pub fn route(n:T)->T {{ {}(n) }} }}",
+                name, name,
+            );
+            engine.set_overlay(adapter.as_str(), method.as_str()).unwrap();
+        }
         let caller = std.fmt.format(
             "use api.{}; pub fn read() -> u32 {{ {}(21u32) }}", name, name,
         );
@@ -356,7 +366,10 @@ fn rename_across_buffers(parametric: bool) {
         std.panic.assert_eq(checked.exit_code, 0i32);
         if i > 0usize {
             std.panic.assert(engine.check_stats().reused_hirs > prior.reused_hirs);
-            std.panic.assert(engine.check_stats().reused_files > prior.reused_files);
+            std.panic.assert(
+                engine.check_stats().reused_files > prior.reused_files,
+                .message = "renaming a function rebuilt the dependency package",
+            );
         }
         let call = SemanticRequest {
             path: root.as_str(), file: client.as_str(),
@@ -378,18 +391,33 @@ fn rename_across_buffers(parametric: bool) {
 
     -- A later signature change must reach the renamed caller, and
     -- diagnostics from the failed revision must disappear after repair.
-    engine.set_overlay(api.as_str(), "use numbers.answer; pub fn load(n: u32) -> bool { true }").unwrap();
+    let invalid = if parametric {
+        "pub fn load(n: T) -> bool where T { true }"
+    } else {
+        "use numbers.answer; pub fn load(n: u32) -> bool { true }"
+    }
+    engine.set_overlay(api.as_str(), invalid).unwrap();
     let broken = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(broken.exit_code, 1i32);
     let caller_file = broken.ref.sources.latest(client.as_str()).unwrap();
     var at_caller = false;
+    var at_method = not parametric;
     for i in 0usize..broken.diagnostics.len() {
         if broken.diagnostics[i].primary.file.* == caller_file {
             at_caller = true;
         }
+        if broken.ref.sources.name(broken.diagnostics[i].primary.file.*).unwrap_or("") == adapter.as_str() {
+            at_method = true;
+        }
     }
     std.panic.assert(at_caller);
-    engine.set_overlay(api.as_str(), "use numbers.answer; pub fn load(n: u32) -> u32 { answer(n) }").unwrap();
+    std.panic.assert(at_method, .message = "the changed signature did not reach the generic method");
+    let valid = if parametric {
+        "pub fn load(n: T) -> T where T { n }"
+    } else {
+        "use numbers.answer; pub fn load(n: u32) -> u32 { answer(n) }"
+    }
+    engine.set_overlay(api.as_str(), valid).unwrap();
     let fixed = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(fixed.exit_code, 0i32);
     std.panic.assert(fixed.diagnostics.is_empty());
