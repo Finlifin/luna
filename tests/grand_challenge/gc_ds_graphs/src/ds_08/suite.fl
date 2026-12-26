@@ -1,0 +1,366 @@
+use ds_08.{CfgArc, CfgErr, DjKind, Dominators, Incoming, Slot, Vertex}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- The two possible entrances to the 2 <-> 3 loop give exactly two
+-- candidate simple paths to each vertex. Count vertices common to every
+-- remaining path, or zero when the loop has been cut off completely.
+pure comptime fn count_paths(a: meta.List<Integer>, b: meta.List<Integer>, left: bool, right: bool) -> u64 {
+    var count = 0u64;
+    for x in a {
+        if left and not right {
+            count += 1u64;
+        }
+        if left and right {
+            for y in b {
+                if x == y {
+                    count += 1u64;
+                }
+            }
+        }
+    }
+    if right and not left {
+        for x in b {
+            count += 1u64;
+        }
+    }
+    count
+}
+
+pure comptime fn depths(left: bool, right: bool) -> u64 {
+    let x = count_paths([0, 1, 2], [0, 1, 4, 3, 2], left, right);
+    let y = count_paths([0, 1, 2, 3], [0, 1, 4, 3], left, right);
+    x * 10u64 + y
+}
+
+pub const EXPECTED: u64 = ((depths(true, false) * 100u64 + depths(true, true)) * 100u64 + depths(false, true)) * 100u64 + depths(false, false);
+
+struct Fixture {}
+
+fn edge(x: usize, y: usize) -> CfgArc = CfgArc { tail: x, head: y }
+
+fn pair(left: ?usize, right: ?usize) -> u64 {
+    let a = if left == null { 0u64 } else { left.as(u64) + 1u64 }
+    let b = if right == null { 0u64 } else { right.as(u64) + 1u64 }
+    a * 10u64 + b
+}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let edges: Array<CfgArc, 8> = [edge(0, 1), edge(1, 2), edge(2, 3), edge(3, 2), edge(1, 4), edge(4, 5), edge(4, 6), edge(1, 2)];
+    let g =
+        Dominators<.A = A, .allocator = alloc>.try_build(7usize, 0usize, edges.as_slice())! {
+            CfgErr.BadEntry => abort(),
+            CfgErr.IndexSpace => abort(),
+            CfgErr.BadEndpoint => abort(),
+        }!;
+    assert(Type.size_of(Vertex<Dominators<.A = A, .allocator = alloc>, g.ref>) == 4usize);
+    assert(g.verify_invariants());
+    let a = g.vertex<g.ref>(1usize).unwrap();
+    let b = g.vertex<g.ref>(2usize).unwrap();
+    let c = g.vertex<g.ref>(3usize).unwrap();
+    let d = g.vertex<g.ref>(4usize).unwrap();
+    assert(g.insert_reserved<g.ref>(d, d) matches null);
+    assert(g.verify_invariants());
+    let inserted = g.try_insert<g.ref>(d, d)! {
+        _ as err => {
+            assert(not g.has_edge<g.ref>(d, d) and g.verify_invariants());
+            return error err;
+        },
+    }
+    assert(inserted and g.verify_invariants());
+    assert(g.delete<g.ref>(d, d) and g.verify_invariants());
+    g.try_reserve_blocks(8usize)! {
+        _ as err => {
+            assert(not g.has_edge<g.ref>(d, c));
+            assert(g.verify_invariants());
+            assert(g.idom<g.ref>(c).unwrap() == 2usize);
+            return error err;
+        },
+    }
+    let subtree = g.subtree<g.ref>(d);
+    assert(subtree.contains(6usize) and not subtree.contains(3usize));
+    var result = pair(g.level<g.ref>(b), g.level<g.ref>(c));
+    let changed = g.insert_reserved<g.ref>(d, c).unwrap();
+    assert(changed and g.affected_count() == 2usize);
+    assert(g.verify_invariants());
+    assert(g.dj<g.ref>(d, c).unwrap() == DjKind.join and g.frontier_contains<g.ref>(d, c));
+    result = result * 100u64 + pair(g.level<g.ref>(b), g.level<g.ref>(c));
+    assert(g.delete<g.ref>(a, b));
+    assert(g.verify_invariants());
+    assert(g.dj<g.ref>(d, c).unwrap() == DjKind.tree and subtree.contains(2usize));
+    result = result * 100u64 + pair(g.level<g.ref>(b), g.level<g.ref>(c));
+    assert(g.delete<g.ref>(d, c));
+    assert(g.verify_invariants());
+    assert(not subtree.contains(2usize));
+    result = result * 100u64 + pair(g.level<g.ref>(b), g.level<g.ref>(c));
+    assert(g.try_insert<g.ref>(a, b)!);
+    assert(g.verify_invariants());
+    assert(g.idom<g.ref>(c).unwrap() == 2usize);
+    result
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot));
+    assert(Type.size_of(Incoming) == 4usize);
+    let storage = scratch_bytes(32768usize);
+    let requests = check_allocators(Fixture, storage.as_slice()).unwrap();
+    assert(requests > 0usize);
+    let failure = check_oracle(Dynamic, Plain, Step, Reply, .label = "DS-08", .seed = 8u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test dynamic_dominators {
+    assert(run() == 34335400u64);
+}
+
+struct Step {
+    x: usize,
+    y: usize,
+    insert: bool,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self { x: (Random()# % 6u64).as(usize), y: (Random()# % 6u64).as(usize), insert: Random()# % 2u64 == 1u64 }
+    }
+}
+
+-- Full relation matrices fit in 36 bits. The base-seven level vector
+-- also distinguishes the entry (1) from disconnected vertices (0).
+struct Reply {
+    changed: bool,
+    arcs: u64,
+    dom: u64,
+    below: u64,
+    tree: u64,
+    join: u64,
+    idom: u64,
+    frontier: u64,
+    levels: u64,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+impl Reply {
+    fn new(changed: bool) -> Self {
+        Self { changed: changed, arcs: 0, dom: 0, below: 0, tree: 0, join: 0, idom: 0, frontier: 0, levels: 0 }
+    }
+}
+
+fn flag(x: usize, y: usize) -> u64 = BitVec<64>.from_bit(6usize * x + y).to_uint();
+
+struct Dynamic {
+    graph: Dominators,
+}
+
+impl NaiveOracle<Step, Reply> for Dynamic {
+    fn initial() -> Self {
+        let edges: Array<CfgArc, 4> = [edge(0, 1), edge(1, 2), edge(2, 1), edge(3, 4)];
+        Self { graph: Dominators.build(6usize, 0usize, edges.as_slice()).unwrap() }
+    }
+
+    fn apply(*self, cmd: *Step) -> Reply {
+        let g = self.graph;
+        let a = g.vertex<g>(cmd.x.*).unwrap();
+        let b = g.vertex<g>(cmd.y.*).unwrap();
+        let changed = if cmd.insert.* { g.insert(a, b) } else { g.delete(a, b) }
+        var reply = Reply.new(changed);
+        for y in 0usize..6usize {
+            let v = g.vertex<g>(y).unwrap();
+            let parent = g.idom(v);
+            let depth = g.level(v);
+            reply.levels *= 7u64;
+            if depth != null {
+                reply.levels += depth.as(u64) + 1u64;
+            }
+            if parent != null {
+                reply.idom += flag(parent, y);
+            }
+            let view = g.subtree(v);
+            for x in 0usize..6usize {
+                let u = g.vertex<g>(x).unwrap();
+                let mask = flag(x, y);
+                if g.has_edge(u, v) {
+                    reply.arcs += mask;
+                }
+                if g.dominates(u, v) {
+                    reply.dom += mask;
+                }
+                if view.contains(x) {
+                    reply.below += flag(y, x);
+                }
+                if g.frontier_contains(u, v) {
+                    reply.frontier += mask;
+                }
+                let kind? = g.dj(u, v) else { continue; }
+                kind match {
+                    .tree => reply.tree += mask,
+                    .join => reply.join += mask,
+                }
+            }
+        }
+        reply
+    }
+
+    fn verify_invariants(*self) -> bool = self.graph.verify_invariants();
+}
+
+struct Plain {
+    edges: Array<bool, 36>,
+}
+
+impl Plain {
+    fn reachable(*self, banned: ?usize) -> Array<bool, 6> {
+        let seen = Array<bool, 6>.from_repeat(false);
+        return seen while banned != null and banned.unwrap() == 0usize;
+        seen[0usize].* = true;
+        for round in 0usize..5usize {
+            for x in 0usize..6usize {
+                continue while not seen[x].*;
+                for y in 0usize..6usize {
+                    continue while banned != null and banned.unwrap() == y;
+                    if self.edges[x * 6usize + y].* {
+                        seen[y].* = true;
+                    }
+                }
+            }
+        }
+        seen
+    }
+}
+
+impl NaiveOracle<Step, Reply> for Plain {
+    fn initial() -> Self {
+        let edges = Array<bool, 36>.from_repeat(false);
+        edges[1usize].* = true;
+        edges[8usize].* = true;
+        edges[13usize].* = true;
+        edges[22usize].* = true;
+        Self { edges: edges }
+    }
+
+    fn apply(*self, cmd: *Step) -> Reply {
+        let i = cmd.x.* * 6usize + cmd.y.*;
+        var reply = Reply.new(self.edges[i].* != cmd.insert.*);
+        self.edges[i].* = cmd.insert.*;
+        let live = self.reachable(null);
+        let dominates = Array<bool, 36>.from_repeat(false);
+        for x in 0usize..6usize {
+            -- Remove a vertex and observe which entry paths disappear.
+            let after = self.reachable(x);
+            for y in 0usize..6usize {
+                dominates[6usize * x + y].* = live[y].* and not after[y].*;
+            }
+        }
+        for y in 0usize..6usize {
+            reply.levels *= 7u64;
+            for x in 0usize..6usize {
+                let slot = 6usize * x + y;
+                let mask = flag(x, y);
+                if self.edges[slot].* {
+                    reply.arcs += mask;
+                }
+                let above = dominates[slot].*;
+                if above {
+                    reply.levels += 1u64;
+                    reply.dom += mask;
+                    reply.below += mask;
+                }
+                var direct = above and x != y;
+                var boundary = false;
+                for z in 0usize..6usize {
+                    if dominates[6usize * x + z].* {
+                        if z != x and z != y and dominates[6usize * z + y].* {
+                            direct = false;
+                        }
+                        if self.edges[6usize * z + y].* and (not above or x == y) {
+                            boundary = true;
+                        }
+                    }
+                }
+                if boundary {
+                    reply.frontier += mask;
+                }
+                if direct {
+                    reply.idom += mask;
+                    reply.tree += mask;
+                } else if live[x].* and self.edges[slot].* {
+                    reply.join += mask;
+                }
+            }
+        }
+        reply
+    }
+
+    fn verify_invariants(*self) -> bool {
+        let seen = self.reachable(null);
+        for i in 0usize..36usize {
+            return false while self.edges[i].* and seen[i / 6usize].* and not seen[i % 6usize].*;
+        }
+        seen[0usize].*
+    }
+}
+
+test cross_word_buckets_and_dynamic_block_recycling {
+    let arcs = Array<CfgArc, 129>.from_fn(|i| edge(i, i + 1usize));
+    let g = Dominators.build(130usize, 0usize, arcs.as_slice()).unwrap();
+    let root = g.vertex<g.ref>(0usize).unwrap();
+    let a = g.vertex<g.ref>(7usize).unwrap();
+    let b = g.vertex<g.ref>(64usize).unwrap();
+    let c = g.vertex<g.ref>(128usize).unwrap();
+    let end = g.vertex<g.ref>(129usize).unwrap();
+    assert(g.verify_invariants());
+    assert(g.targets(.tree, 129usize, 2usize).unwrap() == BitVec<64>.from_bit(1usize));
+    assert(g.targets(.join, 0usize, 3usize) matches null);
+    assert(g.subtree(b).next(1usize).unwrap() == 64usize);
+    assert(g.subtree(c).next(129usize).unwrap() == 129usize);
+    assert(g.subtree(end).next(130usize) matches null);
+    assert(g.insert(a, root) and g.verify_invariants());
+    assert(g.frontier_contains(root, root) and g.affected_count() == 0usize);
+    assert(g.insert(a, b) and g.verify_invariants());
+    assert(g.insert(a, c) and g.verify_invariants());
+    assert(g.affected_count() == 2usize and g.level(end).unwrap() == 9usize);
+    assert(g.idom(c).unwrap() == 7usize);
+    assert(g.targets(.join, 8usize, 2usize).unwrap() == BitVec<64>.from_bit(0usize));
+    assert(g.delete(a, b) and g.verify_invariants());
+    assert(g.insert_reserved(end, root).unwrap() and g.verify_invariants());
+    assert(g.delete(a, root) and g.verify_invariants());
+    assert(g.delete(a, c) and g.verify_invariants());
+    assert(g.level(end).unwrap() == 129usize and g.frontier_contains(end, root));
+}
+
+test entry_and_disconnected_cycles {
+    let arcs: Array<CfgArc, 3> = [edge(1, 0), edge(0, 1), edge(2, 2)];
+    assert(Dominators.build(3usize, 3usize, arcs.as_slice()) matches error CfgErr.BadEntry);
+    assert(Dominators.build(2usize, 0usize, arcs.as_slice()) matches error CfgErr.BadEndpoint);
+    let g = Dominators.build(4usize, 2usize, arcs.as_slice()).unwrap();
+    let root = g.vertex<g.ref>(2usize).unwrap();
+    let a = g.vertex<g.ref>(0usize).unwrap();
+    let b = g.vertex<g.ref>(1usize).unwrap();
+    assert(g.verify_invariants() and g.frontier_contains(root, root));
+    assert(g.insert(b, root) and g.verify_invariants());
+    assert(g.affected_count() == 0usize and (g.dj(b, root) matches null));
+    assert(g.insert(root, b) and g.verify_invariants());
+    assert(g.idom(a).unwrap() == 1usize and g.frontier_contains(b, root));
+    assert(g.delete(root, b) and g.verify_invariants());
+    assert((g.level(a) matches null) and not g.frontier_contains(b, root));
+    assert(not g.delete(root, b) and g.verify_invariants());
+    assert(g.vertex<g.ref>(4usize) matches null);
+}

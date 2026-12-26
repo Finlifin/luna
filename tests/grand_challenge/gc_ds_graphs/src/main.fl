@@ -1,6 +1,7 @@
 pub use ds_01.{Affine, DynamicTreeErr, LinkCut, Node}
 pub use ds_04.{EulerForest, ForestEdge, Tour, TourErr, visit_vertex}
 pub use ds_06.{Cut, CutTree, Partition, crossing}
+pub use ds_08.{CfgArc, CfgErr, DjKind, Dominated, Dominators, Vertex}
 pub use gc_alg_graph_flow.Arc;
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
 
@@ -17,5 +18,9 @@ pub fn main() -> i32 {
     let cuts = TraceDigest.new();
     cuts.record(ds_06.run());
     report("DS-06", CUTS, cuts.finish());
+    const DOMINATORS: Digest256 = expected_digest([ds_08.EXPECTED]);
+    let dominators = TraceDigest.new();
+    dominators.record(ds_08.run());
+    report("DS-08", DOMINATORS, dominators.finish());
     0i32
 }
