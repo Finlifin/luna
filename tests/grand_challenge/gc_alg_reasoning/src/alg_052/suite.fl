@@ -165,3 +165,10 @@ test nested {
     let bad: Array<i32, 2> = [7, 0];
     assert(d.check(bad.as_slice()) matches error TheoryErr.InvalidFormula);
 }
+
+test invalid_application_is_never_a_constant {
+    let t = terms();
+    let p = pairs();
+    t[2usize].* = Ground.app(2u32, usize.MAX, usize.MAX);
+    assert(Theory.new(t.as_slice(), p.as_slice()) matches error TheoryErr.InvalidTerm);
+}

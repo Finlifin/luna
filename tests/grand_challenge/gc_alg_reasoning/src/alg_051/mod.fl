@@ -3,8 +3,6 @@ use std.mem.{Id, deliver_domain_alloc}
 use std.prelude.*;
 pub use suite.{EXPECTED, run}
 
-const NONE: usize = usize.MAX;
-
 pub enum CnfErr {
     Variable,
     MissingTerminator,
@@ -53,11 +51,11 @@ pub struct AtomId where T, quote owner: *T {
 
 struct Variable {
     level: usize,
-    reason: usize,
+    reason: ?usize,
     weight: f64,
     mark: bool,
     phase: bool,
-    position: usize,
+    position: ?usize,
 }
 
 derive Clone, Copy, SoaRecord for Variable;
@@ -71,14 +69,14 @@ struct Clause {
 derive Clone, Copy for Clause;
 
 struct Watch {
-    next: usize,
+    next: ?usize,
     blocker: Lit,
 }
 
 derive Clone, Copy for Watch;
 
 struct Reason {
-    index: usize,
+    index: ?usize,
 }
 
 enum Kind {
@@ -100,10 +98,10 @@ impl VariantPatternView for Reason {
     assoc Tag: Type = Kind;
     assoc View: pure comptime fn(Symbol) -> Type = Payload;
 
-    fn variant_pattern_view_tag(*self) -> Kind = if self.index.* == NONE { .decision } else { .implied }
+    fn variant_pattern_view_tag(*self) -> Kind = if self.index.* == null { .decision } else { .implied }
 
     fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
-        inline if tag == .implied { self.index.* } else { () }
+        inline if tag == .implied { self.index.*.unwrap() } else { () }
     }
 }
 
@@ -143,7 +141,7 @@ where
     private heap: Vec<usize, .A = A, .allocator = allocator>,
     private sizes: Array<usize, 2>,
     private trail: Vec<Lit, .A = A, .allocator = allocator>,
-    private heads: Vec<usize, .A = A, .allocator = allocator>,
+    private heads: Vec<?usize, .A = A, .allocator = allocator>,
     private watches: Vec<Watch, .A = A, .allocator = allocator>,
     private clauses: Vec<Clause, .A = A, .allocator = allocator>,
     private body: Vec<Lit, .A = A, .allocator = allocator>,
@@ -170,7 +168,7 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
             heap: Vec<usize, .A = A, .allocator = a>.try_with_capacity(n)!,
             sizes: Array<usize, 2>.from_repeat(0usize),
             trail: Vec<Lit, .A = A, .allocator = a>.try_with_capacity(n)!,
-            heads: Vec<usize, .A = A, .allocator = a>.try_with_capacity(2usize * n)!,
+            heads: Vec<?usize, .A = A, .allocator = a>.try_with_capacity(2usize * n)!,
             watches: Vec<Watch, .A = A, .allocator = a>.try_with_capacity(input.len())!,
             clauses: Vec<Clause, .A = A, .allocator = a>.try_with_capacity(input.len())!,
             body: Vec<Lit, .A = A, .allocator = a>.try_with_capacity(input.len())!,
@@ -184,12 +182,12 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
             restarts: 0usize,
         }
         for i in 0usize..n {
-            db.vars.try_push(Variable { level: 0usize, reason: NONE, weight: 0.0f64, mark: false, phase: false, position: i })!;
+            db.vars.try_push(Variable { level: 0usize, reason: null, weight: 0.0f64, mark: false, phase: false, position: i })!;
             db.values.try_push(0i8)!;
             db.heap.try_push(i)!;
             db.sizes[i % 2usize].* += 1usize;
-            db.heads.try_push(NONE)!;
-            db.heads.try_push(NONE)!;
+            db.heads.try_push(null)!;
+            db.heads.try_push(null)!;
         }
         db.parse(n, input)!;
         db.finish()!;
@@ -244,7 +242,7 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         for i in 0usize..size {
             self.body.try_push(self.learned[i].*)!;
         }
-        let dummy = Watch { next: NONE, blocker: Lit.at(0u32) }
+        let dummy = Watch { next: null, blocker: Lit.at(0u32) }
         self.watches.try_push(dummy)!;
         self.watches.try_push(dummy)!;
         if size >= 2usize {
@@ -264,7 +262,7 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         if lit.raw() % 2usize == 0usize { s } else { -s }
     }
 
-    fn assign(*self, lit: Lit, reason: usize) -> !AllocErr bool {
+    fn assign(*self, lit: Lit, reason: ?usize) -> !AllocErr bool {
         let v = lit.var_id();
         if self.values[v].* != 0i8 {
             return self.value(lit) > 0i8;
@@ -278,19 +276,20 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         true
     }
 
-    fn propagate(*self) -> !AllocErr usize {
+    fn propagate(*self) -> !AllocErr ?usize {
         while self.cursor.* < self.trail.len() {
             let bad = self.trail[self.cursor.*].*.flip();
             self.cursor.* += 1usize;
-            var prev = NONE;
-            var w = self.heads[bad.raw()].*;
-            while w != NONE {
+            var prev: ?usize = null;
+            var link_id = self.heads[bad.raw()].*;
+            while true {
+                let w? = link_id else { break; }
                 let link = self.watches[w].*;
                 let id = w / 2usize;
                 let row = self.clauses[id].*;
                 if row.removed or self.value(link.blocker) > 0i8 {
                     prev = w;
-                    w = link.next;
+                    link_id = link.next;
                     continue;
                 }
                 let here = row.start + w % 2usize;
@@ -302,24 +301,24 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
                         j += 1usize;
                     }
                     if j < row.start + row.size {
-                        if prev == NONE {
+                        if prev == null {
                             self.heads[bad.raw()].* = link.next;
                         } else {
                             self.watches[prev].next.* = link.next;
                         }
                         let _ = self.body.swap(here, j);
                         self.attach(w, self.body[here].*, other);
-                        w = link.next;
+                        link_id = link.next;
                         continue;
                     }
                     let ok = self.assign(other, id)!;
                     return id while not ok;
                 }
                 prev = w;
-                w = link.next;
+                link_id = link.next;
             }
         }
-        NONE
+        null
     }
 }
 
@@ -337,11 +336,9 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         self.vars.col_ptr(.position, y).unwrap().* = i;
     }
 
-    fn rise(*self, slot: usize) {
-        if slot == NONE {
-            return;
-        }
-        var i = slot;
+    fn rise(*self, slot: ?usize) {
+        let start? = slot else { return; }
+        var i = start;
         while i >= 2usize {
             let parent = (i / 2usize - 1usize) / 2usize * 2usize + i % 2usize;
             break while self.score(i) <= self.score(parent);
@@ -355,7 +352,7 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         self.sizes[lane].* -= 1usize;
         let size = self.sizes[lane].*;
         self.exchange(lane, size * 2usize + lane);
-        self.vars.col_ptr(.position, v).unwrap().* = NONE;
+        self.vars.col_ptr(.position, v).unwrap().* = null;
         var i = lane;
         while i / 2usize * 2usize + 1usize < size {
             var j = (i / 2usize * 2usize + 1usize) * 2usize + lane;
@@ -398,8 +395,8 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
             break while info.level <= level;
             let _ = self.trail.pop();
             self.values[v].* = 0i8;
-            self.vars.col_ptr(.reason, v).unwrap().* = NONE;
-            if info.position == NONE {
+            self.vars.col_ptr(.reason, v).unwrap().* = null;
+            if info.position == null {
                 let lane = v % 2usize;
                 let pos = self.sizes[lane].* * 2usize + lane;
                 self.sizes[lane].* += 1usize;
@@ -431,7 +428,7 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         self.learned.truncate(0usize);
         self.learned.try_push(Lit.at(0u32))!;
         var row = conflict;
-        var skipped = NONE;
+        var skipped: ?usize = null;
         var pending = 0usize;
         var scan = self.trail.len();
         while true {
@@ -440,7 +437,7 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
                 let lit = self.body[j].*;
                 let v = lit.var_id();
                 let info = self.vars.get(v).unwrap();
-                continue while v == skipped or info.mark or info.level == 0usize;
+                continue while skipped == v or info.mark or info.level == 0usize;
                 self.bump(v);
                 self.vars.col_ptr(.mark, v).unwrap().* = true;
                 if info.level == self.level.* {
@@ -451,16 +448,17 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
             }
             while true {
                 scan -= 1usize;
-                skipped = self.trail[scan].*.var_id();
-                break while self.vars.col_get(.mark, skipped).unwrap();
+                break while self.vars.col_get(.mark, self.trail[scan].*.var_id()).unwrap();
             }
-            self.vars.col_ptr(.mark, skipped).unwrap().* = false;
+            let pivot = self.trail[scan].*.var_id();
+            skipped = pivot;
+            self.vars.col_ptr(.mark, pivot).unwrap().* = false;
             pending -= 1usize;
             if pending == 0usize {
                 self.learned[0usize].* = self.trail[scan].*.flip();
                 break;
             }
-            row = self.vars.col_get(.reason, skipped).unwrap();
+            row = self.vars.col_get(.reason, pivot).unwrap().unwrap();
         }
         self.increment.* /= 0.95f64;
         var back = 0usize;
@@ -522,7 +520,7 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         var budget = 8usize;
         while true {
             let conflict = self.propagate()!;
-            if conflict != NONE {
+            if conflict != null {
                 if self.level.* == 0usize {
                     return self.refute();
                 }
@@ -543,7 +541,7 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
             } else {
                 let decision? = self.choose() else { return true; }
                 self.level.* += 1usize;
-                let ok = self.assign(decision, NONE)!;
+                let ok = self.assign(decision, null)!;
                 assert(ok);
             }
         }
@@ -618,10 +616,12 @@ impl Cdcl<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
             let x = self.body[c.start + i % 2usize].*;
             var head = self.heads[x.raw()].*;
             var count = 0usize;
-            while head != i {
-                return false while head >= self.watches.len() or count >= self.watches.len();
+            while true {
+                let index? = head else { return false; }
+                break while index == i;
+                return false while index >= self.watches.len() or count >= self.watches.len();
                 count += 1usize;
-                head = self.watches[head].next.*;
+                head = self.watches[index].next.*;
             }
         }
         true

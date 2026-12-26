@@ -22,7 +22,8 @@ SAT 时直接核对所有原始子句，UNSAT 时不交付赋值。
 
 ## ALG-052 · 惰性 DPLL(T) 和等式同余闭包
 
-`Ground` 按拓扑序存常量和二元函数应用，`Equality` 将相等谓词映射到
+`Ground` 按拓扑序存常量和二元函数应用。`children` 为可选的实参下标对，
+使用 `Ground.constant` 或 `Ground.app` 构造。`Equality` 将相等谓词映射到
 ALG-051 的 1 起始文字。Theory.check 逐次求出布尔模型，用 on_atom 效应传递
 候选等式和不等式。正等式以按大小合并的森林传播，应用节点按函数和两个实参等价类
 扫描至不动点。撤销时逆序拆除合并边，恢复类大小。begin 和 rollback 配对消费

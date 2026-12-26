@@ -3,19 +3,16 @@ use std.mem.{Id, alloc_effect, deliver_domain_alloc}
 use std.prelude.*;
 pub use suite.{EXPECTED, run}
 
-const NIL: usize = usize.MAX;
-
 pub struct Ground {
     pub symbol: u32,
-    pub left: usize,
-    pub right: usize,
+    pub children: ?Tuple<usize, usize>,
 }
 
 derive Clone, Copy for Ground;
 
 impl Ground {
-    pub fn constant(symbol: u32) -> Self = Self { symbol: symbol, left: NIL, right: NIL }
-    pub fn app(symbol: u32, x: usize, y: usize) -> Self = Self { symbol: symbol, left: x, right: y }
+    pub fn constant(symbol: u32) -> Self = Self { symbol: symbol, children: null }
+    pub fn app(symbol: u32, x: usize, y: usize) -> Self = Self { symbol: symbol, children: (x, y) }
 }
 
 pub struct Equality {
@@ -59,7 +56,7 @@ derive Clone, Copy for Class;
 struct Evidence {
     left: usize,
     right: usize,
-    assumption: usize,
+    assumption: ?usize,
     child: usize,
 }
 
@@ -102,7 +99,10 @@ impl Theory<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         }
         for i in 0usize..n {
             let term = terms[i].*;
-            return error TheoryErr.InvalidTerm while not ((term.left == NIL and term.right == NIL) or (term.left < i and term.right < i));
+            if term.children matches _? {
+                let (left, right) = term.children.unwrap();
+                return error TheoryErr.InvalidTerm while left >= i or right >= i;
+            }
             t.terms.try_push(term)!;
             t.classes.try_push(Class { parent: i, size: 1usize })!;
         }
@@ -159,7 +159,7 @@ impl Theory<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         u < self.terms.len() and v < self.terms.len() and self.root(u) == self.root(v)
     }
 
-    fn merge(*self, left: usize, right: usize, index: usize) -> !AllocErr bool {
+    fn merge(*self, left: usize, right: usize, index: ?usize) -> !AllocErr bool {
         let u = self.root(left);
         let v = self.root(right);
         return false while u == v;
@@ -174,10 +174,11 @@ impl Theory<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
 
     fn congruent(*self, u: Ground, v: Ground) -> bool {
         return false while u.symbol != v.symbol;
-        if u.left == NIL or v.left == NIL {
-            return u.left == v.left;
-        }
-        self.same(u.left, v.left) and self.same(u.right, v.right)
+        let a? = u.children else { return v.children matches null; }
+        let b? = v.children else { return false; }
+        let (x, y) = a;
+        let (l, r) = b;
+        self.same(x, l) and self.same(y, r)
     }
 
     fn close(*self) -> !AllocErr void {
@@ -188,7 +189,7 @@ impl Theory<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
                 for j in 0usize..i {
                     continue while self.same(i, j);
                     if self.congruent(self.terms[i].*, self.terms[j].*) {
-                        changed = self.merge(i, j, NIL)!;
+                        changed = self.merge(i, j, null)!;
                     }
                 }
             }
@@ -254,15 +255,15 @@ impl Theory<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
             self.used[j].* = self.positive[j].*;
         }
         self.rebuild(mark)!;
-        var target = NIL;
+        var selected: ?usize = null;
         for j in 0usize..n {
             let e = self.atoms[j].*;
             if not self.positive[j].* and self.same(e.lhs, e.rhs) {
-                target = j;
+                selected = j;
                 break;
             }
         }
-        return true while target == NIL;
+        let target? = selected else { return true; }
         let conflict = self.atoms[target].*;
 
         -- First remove assumptions that never merged two classes.
@@ -271,7 +272,7 @@ impl Theory<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         }
         for i in mark..self.forest.len() {
             let id = self.forest[i].assumption.*;
-            if id != NIL {
+            if id != null {
                 self.used[id].* = true;
             }
         }
