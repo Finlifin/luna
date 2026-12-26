@@ -6,6 +6,7 @@ use alg_015;
 use alg_016;
 use alg_017;
 use alg_018;
+use alg_020;
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
 
 pub fn main() -> i32 {
@@ -41,5 +42,9 @@ pub fn main() -> i32 {
     let blocks = TraceDigest.new();
     blocks.record(alg_018.run());
     report("ALG-018", BWT_DIGEST, blocks.finish());
+    const CUTS_DIGEST: Digest256 = expected_digest([alg_020.EXPECTED]);
+    let partitions = TraceDigest.new();
+    partitions.record(alg_020.run());
+    report("ALG-020", CUTS_DIGEST, partitions.finish());
     0i32
 }
