@@ -159,6 +159,84 @@ mod c {
 
     ^attrs.abi(.c)
     pub unsafe fn _NSGetArgv() -> usize;
+
+    ^attrs.abi(.c)
+    pub unsafe fn stat(path: usize, buf: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn lstat(path: usize, buf: usize) -> i32;
+
+    ^attrs.abi(.c)
+    pub unsafe fn fstat(fd: i32, buf: usize) -> i32;
+}
+
+pub struct DarwinArm64Stat {
+    raw_dev: u64,
+    raw_ino: u64,
+    raw_nlink: u64,
+    raw_mode: u32,
+    raw_uid: u32,
+    raw_gid: u32,
+    raw_size: i64,
+    raw_atime_sec: i64,
+    raw_mtime_sec: i64,
+    raw_ctime_sec: i64,
+}
+
+derive Clone, Copy, Eq for DarwinArm64Stat;
+
+impl DarwinArm64Stat {
+    pub fn dev(*self) -> u64 = self.raw_dev.*;
+    pub fn ino(*self) -> u64 = self.raw_ino.*;
+    pub fn nlink(*self) -> u64 = self.raw_nlink.*;
+    pub fn mode(*self) -> u32 = self.raw_mode.*;
+    pub fn uid(*self) -> u32 = self.raw_uid.*;
+    pub fn gid(*self) -> u32 = self.raw_gid.*;
+    pub fn size(*self) -> i64 = self.raw_size.*;
+    pub fn atime_sec(*self) -> i64 = self.raw_atime_sec.*;
+    pub fn mtime_sec(*self) -> i64 = self.raw_mtime_sec.*;
+    pub fn ctime_sec(*self) -> i64 = self.raw_ctime_sec.*;
+}
+
+unsafe fn parse_darwin_arm64_stat(raw_addr: usize) -> DarwinArm64Stat {
+    let dev_i32 = builtin.mem.raw_read(i32, raw_addr);
+    let mode_u16 = builtin.mem.raw_read(u16, raw_addr +% 4usize);
+    let nlink_u16 = builtin.mem.raw_read(u16, raw_addr +% 6usize);
+    let ino_u64 = builtin.mem.raw_read(u64, raw_addr +% 8usize);
+    let uid_u32 = builtin.mem.raw_read(u32, raw_addr +% 16usize);
+    let gid_u32 = builtin.mem.raw_read(u32, raw_addr +% 20usize);
+    let atime_i64 = builtin.mem.raw_read(i64, raw_addr +% 32usize);
+    let mtime_i64 = builtin.mem.raw_read(i64, raw_addr +% 48usize);
+    let ctime_i64 = builtin.mem.raw_read(i64, raw_addr +% 64usize);
+    let size_i64 = builtin.mem.raw_read(i64, raw_addr +% 96usize);
+    DarwinArm64Stat {
+        raw_dev: if dev_i32 < 0i32 { 0u64 } else { dev_i32.as(u64) },
+        raw_ino: ino_u64,
+        raw_nlink: nlink_u16.as(u64),
+        raw_mode: mode_u16.as(u32),
+        raw_uid: uid_u32,
+        raw_gid: gid_u32,
+        raw_size: size_i64,
+        raw_atime_sec: atime_i64,
+        raw_mtime_sec: mtime_i64,
+        raw_ctime_sec: ctime_i64,
+    }
+}
+
+pub unsafe fn darwin_stat_cstr(path_addr: usize, follow_symlinks: bool) -> !IoErr DarwinArm64Stat {
+    var raw = builtin.mem.MaybeUninit<Array<u64, 18>>.uninit();
+    let raw_addr = builtin.mem.ptr_addr(raw.as_mut_ptr());
+    let rc = if follow_symlinks { c.stat(path_addr, raw_addr) } else { c.lstat(path_addr, raw_addr) }
+    return error last_io_err() while rc < 0i32;
+    parse_darwin_arm64_stat(raw_addr)
+}
+
+pub unsafe fn darwin_fstat_fd(fd: i32) -> !IoErr DarwinArm64Stat {
+    var raw = builtin.mem.MaybeUninit<Array<u64, 18>>.uninit();
+    let raw_addr = builtin.mem.ptr_addr(raw.as_mut_ptr());
+    let rc = c.fstat(fd, raw_addr);
+    return error last_io_err() while rc < 0i32;
+    parse_darwin_arm64_stat(raw_addr)
 }
 
 pub fn macos_argc_argv() -> Tuple<usize, usize> {

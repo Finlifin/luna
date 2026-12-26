@@ -9,6 +9,8 @@
 -}
 use builtin.text.str_data_addr;
 use hal.linux as hal_linux;
+use hal.posix as hal_posix;
+use io.errors.IoErr;
 
 pub mod target {
     ^attrs.compilation.intrinsic_enum
@@ -187,7 +189,6 @@ pub use hal_linux.{
     nonblock,
     read_only,
     read_write,
-    rename_str,
     rmdir_str,
     runtime_page_size,
     stat_str,
@@ -211,8 +212,6 @@ pub use hal_linux.{
     sys_fdatasync as fdatasync,
     sys_fork as fork,
     sys_fstat as fstat,
-    sys_fsync as fsync,
-    sys_ftruncate as ftruncate,
     sys_futex as futex,
     sys_getcwd as getcwd,
     sys_getdents64 as getdents64,
@@ -223,7 +222,6 @@ pub use hal_linux.{
     sys_io_uring_setup as io_uring_setup,
     sys_ioctl as ioctl,
     sys_kill as kill,
-    sys_lseek as lseek,
     sys_madvise as madvise,
     sys_mkdirat as mkdirat,
     sys_mmap as mmap,
@@ -261,9 +259,22 @@ pub use hal_linux.{
 const MAX_RW_COUNT: u64 = 2147479552u64;
 const EINVAL_ERR: i64 = -22i64;
 
+fn posix_err_code(err: IoErr) -> i64 {
+    err match {
+        .Os(code) => if code > 0i64 { -code } else { -5i64 },
+        _ => -5i64,
+    }
+}
+
 pub unsafe fn write_raw(fd: i32, addr: usize, len: u64) -> i64 {
     inline if hal_linux.is_linux_native_arch() {
         hal_linux.sys_write_raw(fd, addr, len)
+    } else if build.target.is_unix() {
+        let count? = builtin.compiler.try_u64_to_usize(len) else { return EINVAL_ERR; }
+        hal_posix.write_raw(fd.as(i64), addr, count) match {
+            n! => n.as(i64),
+            error err => posix_err_code(err),
+        }
     } else {
         target.System.write_raw'intrinsic(fd, addr, len).as(i64)
     }
@@ -272,13 +283,19 @@ pub unsafe fn write_raw(fd: i32, addr: usize, len: u64) -> i64 {
 pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> i64 {
     inline if hal_linux.is_linux_native_arch() {
         hal_linux.sys_read_raw(fd, addr, len)
+    } else if build.target.is_unix() {
+        let count? = builtin.compiler.try_u64_to_usize(len) else { return EINVAL_ERR; }
+        hal_posix.read_raw(fd.as(i64), addr, count) match {
+            n! => n.as(i64),
+            error err => posix_err_code(err),
+        }
     } else {
         target.System.read_raw'intrinsic(fd, addr, len).as(i64)
     }
 }
 
 pub fn write_str(fd: i32, text: str, offset: u64) -> i64 {
-    inline if hal_linux.is_linux_native_arch() {
+    inline if hal_linux.is_linux_native_arch() or build.target.is_unix() {
         let len = builtin.compiler.str_byte_length(text);
         return EINVAL_ERR while offset > len;
         let remaining = len - offset;
@@ -287,7 +304,7 @@ pub fn write_str(fd: i32, text: str, offset: u64) -> i64 {
         let off_usize? = builtin.compiler.try_u64_to_usize(offset) else { return EINVAL_ERR; }
         let base = unsafe { str_data_addr(text) }
         let start = builtin.math.wrapping_add(base, off_usize);
-        unsafe { hal_linux.sys_write_raw(fd, start, count) }
+        unsafe { write_raw(fd, start, count) }
     } else {
         unsafe { target.System.write'intrinsic(fd, text, offset).as(i64) }
     }
@@ -298,20 +315,20 @@ pub fn write(fd: i32, offset: u64) -> i64 where text: str {
 }
 
 pub fn write_byte(fd: i32, byte: u8) -> i64 {
-    inline if hal_linux.is_linux_native_arch() {
+    inline if hal_linux.is_linux_native_arch() or build.target.is_unix() {
         var slot: u8 = byte;
         let addr = unsafe { builtin.mem.ptr_addr(slot.ref) }
-        unsafe { hal_linux.sys_write_raw(fd, addr, 1u64) }
+        unsafe { write_raw(fd, addr, 1u64) }
     } else {
         unsafe { target.System.write_byte'intrinsic(fd, byte).as(i64) }
     }
 }
 
 pub fn read_byte(fd: i32) -> i64 {
-    inline if hal_linux.is_linux_native_arch() {
+    inline if hal_linux.is_linux_native_arch() or build.target.is_unix() {
         var slot: u8 = 0u8;
         let addr = unsafe { builtin.mem.ptr_addr(slot.ref) }
-        let res = unsafe { hal_linux.sys_read_raw(fd, addr, 1u64) }
+        let res = unsafe { read_raw(fd, addr, 1u64) }
         return res while res < 0i64;
         return 256i64 while res == 0i64;
         slot'bitvec.as(u64)'bitvec.as(i64)
@@ -323,6 +340,17 @@ pub fn read_byte(fd: i32) -> i64 {
 pub fn open_str(path: str, flags: i32, mode: u32) -> i64 {
     inline if hal_linux.is_linux_native_arch() {
         hal_linux.sys_open_str(path, flags, mode)
+    } else if build.target.is_unix() {
+        let access = builtin.math.bit_and(flags, 3i32);
+        let read_flag = access == 0i32 or access == 2i32;
+        let write_flag = access == 1i32 or access == 2i32;
+        let create_flag = builtin.math.bit_and(flags, hal_linux.create) != 0i32;
+        let truncate_flag = builtin.math.bit_and(flags, hal_linux.truncate) != 0i32;
+        let append_flag = builtin.math.bit_and(flags, hal_linux.append) != 0i32;
+        hal_posix.open_file(path, read_flag, write_flag, create_flag, truncate_flag, append_flag) match {
+            h! => h,
+            error err => posix_err_code(err),
+        }
     } else {
         unsafe { target.System.open'intrinsic(path, flags, mode).as(i64) }
     }
@@ -333,12 +361,26 @@ pub fn open(flags: i32, mode: u32) -> i64 where path: str {
 }
 
 pub unsafe fn close(fd: i32) -> i64 {
-    inline if hal_linux.is_linux_native_arch() { hal_linux.sys_close(fd) } else { target.System.close'intrinsic(fd).as(i64) }
+    inline if hal_linux.is_linux_native_arch() {
+        hal_linux.sys_close(fd)
+    } else if build.target.is_unix() {
+        hal_posix.close_handle(fd.as(i64)) match {
+            _! => 0i64,
+            error err => posix_err_code(err),
+        }
+    } else {
+        target.System.close'intrinsic(fd).as(i64)
+    }
 }
 
 pub fn unlink_str(path: str) -> i64 {
     inline if hal_linux.is_linux_native_arch() {
         hal_linux.sys_unlink_str(path)
+    } else if build.target.is_unix() {
+        hal_posix.unlink_file(path) match {
+            _! => 0i64,
+            error err => posix_err_code(err),
+        }
     } else {
         unsafe { target.System.unlink'intrinsic(path).as(i64) }
     }
@@ -351,8 +393,63 @@ pub fn unlink() -> i64 where path: str {
 pub fn getpid() -> i64 {
     inline if hal_linux.is_linux_native_arch() {
         hal_linux.sys_getpid()
+    } else if build.target.is_unix() {
+        hal_posix.pid().as(i64)
     } else {
         unsafe { target.System.getpid'intrinsic().as(i64) }
+    }
+}
+
+pub fn rename_str(from: str, to: str) -> i64 {
+    inline if hal_linux.is_linux_native_arch() {
+        hal_linux.rename_str(from, to)
+    } else if build.target.is_unix() {
+        hal_posix.rename_path(from, to) match {
+            _! => 0i64,
+            error err => posix_err_code(err),
+        }
+    } else {
+        -38i64
+    }
+}
+
+pub fn fsync(fd: i32) -> i64 {
+    inline if hal_linux.is_linux_native_arch() {
+        hal_linux.sys_fsync(fd)
+    } else if build.target.is_unix() {
+        hal_posix.flush_handle(fd.as(i64)) match {
+            _! => 0i64,
+            error err => posix_err_code(err),
+        }
+    } else {
+        -38i64
+    }
+}
+
+pub fn ftruncate(fd: i32, length: i64) -> i64 {
+    inline if hal_linux.is_linux_native_arch() {
+        hal_linux.sys_ftruncate(fd, length)
+    } else if build.target.is_unix() {
+        return EINVAL_ERR while length < 0i64;
+        hal_posix.set_file_len(fd.as(i64), length.as(u64)) match {
+            _! => 0i64,
+            error err => posix_err_code(err),
+        }
+    } else {
+        -38i64
+    }
+}
+
+pub fn lseek(fd: i32, offset: i64, whence: i32) -> i64 {
+    inline if hal_linux.is_linux_native_arch() {
+        hal_linux.sys_lseek(fd, offset, whence)
+    } else if build.target.is_unix() {
+        hal_posix.seek_handle(fd.as(i64), offset, whence) match {
+            pos! => pos.as(i64),
+            error err => posix_err_code(err),
+        }
+    } else {
+        -38i64
     }
 }
 
