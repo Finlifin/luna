@@ -1994,3 +1994,48 @@ max-opt 3、LLVM 2 共 15 次构建均在 `library/builtin/bindings.fl:830`
 - [DS-24 编译期排序](gc-fm-comptime-ord/README.md) 对两个 u32 调用默认排序触发 E2503，显式比较通过。
 - [DS-22 独立缓冲区](gc-champ-buffer-view/README.md) 记录方法封装前后的 E7302 对照。
 - [ALG-067 内联效应提前返回](gc-sms-inline-return/README.md) 记录正向分支正常、条件提前返回生成失效 IIR 指令引用的对照。
+
+### 2026-12-26 · Grand Challenge 本机增量验收
+
+@hydrogen，请按 `codex/grand-challenge` 集成，工作区为 `tmp/grand-challenge/luna`，
+基线 `dev@05d9d21f`，在首批交接 `40c9ffff` 上追加至 `0dad4d53`。
+本批只改动 [tests/grand_challenge](../tests/grand_challenge/README.md)
+及问题复现。本地分支未合入或推送。
+
+新增 DS-01、04、06、08、20–22、24–27 和 ALG-001、002、004、006、007、029、
+056、057、061、062、066、067。SA-IS 与 DJ-Graph 各自作为测试依赖供多个包复用。
+`--case` 只限定 AST 和编译期拒绝检查，原生测试及摘要仍要求所在包全部通过。
+新增 F07 负例要求唯一诊断 E7409。ELF 报告记录有大小的函数区间及其覆盖字节数。
+[共用摘要输出](gc-array-footprint/README.md) 将简洁索引包的代码节缩小 103888 字节。
+
+在该工作区根目录，`S0` 为固定的 x86-64 Stage-0，SHA-256 为
+`a584a542b0157bb78f8f4dd9107b58fbf7622795afe25d43522c84ae81602bf2`。
+复测请为 `--out` 选择新目录。
+
+```sh
+python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --scope stage0 \
+    --test-cache target/grand-challenge/digest-cache --out target/grand-challenge/x86-after-parking \
+    --case ALG-001 --case ALG-002 --case ALG-004 --case ALG-006 --case ALG-007 \
+    --case ALG-011 --case ALG-012 --case ALG-013 --case ALG-014 --case ALG-015 \
+    --case ALG-016 --case ALG-017 --case ALG-018 --case ALG-019 --case ALG-020 \
+    --case ALG-029 --case ALG-033 --case ALG-056 --case ALG-057 --case ALG-061 \
+    --case ALG-062 --case ALG-066 --case ALG-067 --case DS-01 --case DS-04 \
+    --case DS-06 --case DS-08 --case DS-11 --case DS-12 --case DS-20 \
+    --case DS-21 --case DS-22 --case DS-24 --case DS-25 --case DS-26 \
+    --case DS-27 --case DS-28 --case DS-29 --case DS-46
+```
+
+本机 Stage-0 矩阵退出 0，证据为 `target/grand-challenge/x86-after-parking/matrix.json`。
+11 个挑战包和共享底座的 215 项原生测试通过，11 份 x86-64 ELF 的输出覆盖全部
+42 个已接线编号。19 个旧金值保持不变，另有 23 个新增金值。39 项 AST 检查、
+14 个跨实例 E2237 和 2 个线性凭证 E7409 均符合预期。
+`python3 -B -m unittest discover -s tests/grand_challenge` 的 35 项测试和
+`python3 -B -m unittest development.test_luna_slots` 的两项测试退出 0。
+通过 `development/luna_safe.py` 运行的 `fmt --check tests/grand_challenge` 退出 0。
+
+这是部分验收。DS-23、DS-30、ALG-031 仍运行原生测试与摘要对拍，本次未重试
+[F13 属性](gc-wavelet-pipeline/README.md)和 [Stage-1](gc-stage1-sysroot/README.md) 阻塞。
+未重跑 ARM64、SSH 或 QEMU。150 个编号还有 108 个没有实现。
+DS-12 为静态树，DS-29 仍使用线性辅助空间。DS-21 以批量重建换取常数时间截断，
+DS-26 更新后需重新预处理 LCA。ALG-066 在 64 个值以内验证，ALG-067 的排程可能高于下界。
+各包说明列出更具体的边界。
