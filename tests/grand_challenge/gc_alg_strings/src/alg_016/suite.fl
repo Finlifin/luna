@@ -1,5 +1,5 @@
 use alg_016.{Alignment, WIDTHS}
-use gc_harness.{AllocationCase, Digest256, Draw, NaiveOracle, TraceDigest, check_allocators, check_oracle, expected_digest}
+use gc_harness.{AllocationCase, Digest256, Draw, NaiveOracle, TraceDigest, check_allocators, check_oracle, expected_digest, scratch_bytes}
 use meta;
 use prng.Random;
 use property_test.TestErr;
@@ -165,7 +165,7 @@ impl NaiveOracle<Input, u64> for WagnerFischer {
 pub fn run() -> u64 {
     let value: u64 = Fixture.run();
     assert(value == EXPECTED);
-    let scratch = Array<u8, 8192>.from_repeat(0u8);
+    let scratch = scratch_bytes(8192usize);
     assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
     let failure = check_oracle(Search, WagnerFischer, Input, u64, .seed = 16u64).unwrap();
     assert(failure matches null);

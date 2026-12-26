@@ -1,5 +1,5 @@
 use alg_011.{Suffix, bake, suffix_array, try_suffix_array, verify_invariants as valid_order}
-use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
 use meta;
 use prng.Random;
 use property_test.TestErr;
@@ -122,7 +122,7 @@ impl NaiveOracle<Input, u64> for Lexicographic {
 
 pub fn run() -> u64 {
     assert(Type.size_of(?Suffix) == Type.size_of(Suffix));
-    let storage = Array<u8, 8192>.from_repeat(0u8);
+    let storage = scratch_bytes(8192usize);
     assert(check_allocators(Example, storage.as_slice()).unwrap() > 0usize);
     let failure = check_oracle(Induced, Lexicographic, Input, u64, .seed = 11u64)! {
         _ => abort(),

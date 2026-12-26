@@ -1,6 +1,6 @@
 use alg_014.array.LyndonArray;
 use alg_014.duval.{for_each_factor, minimum_rotation, on_factor}
-use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
 use meta;
 use prng.Random;
 use property_test.TestErr;
@@ -213,7 +213,7 @@ impl NaiveOracle<Sample, u64> for Exhaustive {
 pub fn run() -> u64 {
     let value: u64 = Suite.run();
     assert(value == EXPECTED);
-    let scratch = Array<u8, 8192>.from_repeat(0u8);
+    let scratch = scratch_bytes(8192usize);
     assert(check_allocators(Suite, scratch.as_slice()).unwrap() > 0usize);
     let witness = check_oracle(Subject, Exhaustive, Sample, u64, .seed = 14u64).unwrap();
     assert(witness == null);

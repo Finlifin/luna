@@ -1,5 +1,5 @@
 use alg_012.LcpIndex;
-use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
 use prng.Random;
 use property_test.TestErr;
 use std.prelude.*;
@@ -119,7 +119,7 @@ impl NaiveOracle<Input, u64> for Direct {
 }
 
 pub fn run() -> u64 {
-    let storage = Array<u8, 8192>.from_repeat(0u8);
+    let storage = scratch_bytes(8192usize);
     assert(check_allocators(Example, storage.as_slice()).unwrap() > 0usize);
     let failure = check_oracle(Indexed, Direct, Input, u64, .seed = 12u64)! {
         _ => abort(),

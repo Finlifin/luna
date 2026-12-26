@@ -1,3 +1,4 @@
+use allocators.scratch_bytes;
 use oracle.{Draw, NaiveOracle, check_oracle}
 use prng.Random;
 use property_test.TestErr;
@@ -173,7 +174,7 @@ use allocators.FailingFixedAllocator;
 use std.mem.AllocErr;
 
 test oracle_releases_trace_on_oom {
-    let storage = Array<u8, 8192>.from_repeat(0u8);
+    let storage = scratch_bytes(8192usize);
     var fixed = FailingFixedAllocator.new(storage.as_slice(), .fail_at = 1usize);
     do {
         let result = check_oracle<.A = FailingFixedAllocator, .allocator = fixed.ref>(Divergent, OddCount, Word, bool, .seed = 42u64);

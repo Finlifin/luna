@@ -140,3 +140,18 @@ where
     }
     points
 }
+
+-- Reserve the trial's backing storage once, outside the injected trace.
+-- A runtime length also avoids materializing a large array by value.
+pub fn scratch_bytes(count: usize) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let buffer = Vec<u8, .A = A, .allocator = allocator>.with_capacity(count)!;
+    for i in 0usize..count {
+        buffer.push(0u8)!;
+    }
+    buffer
+}

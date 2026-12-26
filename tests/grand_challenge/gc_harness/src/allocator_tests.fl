@@ -1,4 +1,4 @@
-use allocators.{AllocationCase, AllocatorGateErr, FailingFixedAllocator, check_allocators}
+use allocators.{AllocationCase, AllocatorGateErr, FailingFixedAllocator, check_allocators, scratch_bytes}
 use std.mem.Layout;
 use std.prelude.*;
 
@@ -87,7 +87,7 @@ impl AllocationCase for Trial {
 test rollback_each_request_and_drop_in_reverse {
     let default_value: u64 = Trial.run();
     assert(default_value == 25u64);
-    let storage = Array<u8, 8192>.from_repeat(0u8);
+    let storage = scratch_bytes(8192usize);
     assert(check_allocators(Trial, storage.as_slice()).unwrap() == 3usize);
 }
 
@@ -135,4 +135,22 @@ test recovered_oom_does_not_count_as_propagated {
     let storage = Array<u8, 64>.from_repeat(0u8);
     let result = check_allocators(LostFailure, storage.as_slice());
     assert(result matches error AllocatorGateErr.WrongOutcome { point: 1usize });
+}
+
+test scratch_respects_allocator_and_initializes_bytes {
+    let empty = scratch_bytes(0usize);
+    assert(empty.len() == 0usize);
+    let storage = Array<u8, 64>.from_repeat(255u8);
+    let fixed = FailingFixedAllocator.new(storage.as_slice(), .fail_at = 1usize);
+    let failed = scratch_bytes<.A = FailingFixedAllocator, .allocator = fixed.ref>(16usize);
+    assert(failed matches error AllocErr.OutOfMemory);
+    assert(fixed.live_allocations() == 0usize);
+    do {
+        let bytes = scratch_bytes<.A = FailingFixedAllocator, .allocator = fixed.ref>(16usize).unwrap();
+        assert(bytes.len() == 16usize and fixed.live_allocations() == 1usize);
+        for i in 0usize..bytes.len() {
+            assert(bytes[i].* == 0u8);
+        }
+    }
+    assert(fixed.live_allocations() == 0usize);
 }

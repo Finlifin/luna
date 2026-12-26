@@ -1,5 +1,5 @@
 use alg_013.{Run, Runs, on_run}
-use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
 use meta;
 use prng.Random;
 use property_test.TestErr;
@@ -143,10 +143,7 @@ impl NaiveOracle<Word, u64> for Brute {
 pub fn run() -> u64 {
     let result: u64 = Example.run();
     assert(result == EXPECTED);
-    let scratch = Vec<u8>.with_capacity(16384usize);
-    for i in 0usize..16384usize {
-        scratch.push(0u8);
-    }
+    let scratch = scratch_bytes(16384usize);
     assert(check_allocators(Example, scratch.as_slice()).unwrap() > 0usize);
     let witness = check_oracle(Search, Brute, Word, u64, .seed = 13u64).unwrap();
     assert(witness matches null);

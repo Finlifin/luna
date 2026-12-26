@@ -11,7 +11,7 @@ python3 -B development/luna_safe.py --max-jobs 1 --timeout 120 --luna-bin "$S0" 
 
 每个 `AllocationCase.run` 从空状态开始，检查每次变异及失败后的结构不变量，释放资源并返回可比较的逻辑值。
 `check_allocators(Case, scratch.as_slice())` 比较默认分配器、同一 arena 在
-`reset_retain` 前后的两次执行及成功的固定缓冲区执行。提供足够容纳一次运行的空间。
+`reset_retain` 前后的两次执行及成功的固定缓冲区执行。可用 `scratch_bytes(n)` 提前分配足够容纳一次运行的空间。
 随后依次在第 1 到 K 个非空请求上注入一次 OOM，包括清零和增长请求。
 门禁检查失败交付与活块计数，返回 K。预计会分配的用例须断言 K 大于零。
 [示例](src/allocator_tests.fl) 还检验了跨列回滚和析构顺序。
