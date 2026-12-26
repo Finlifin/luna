@@ -34,7 +34,8 @@ python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --stage1 "$S1"
 | full（默认） | 必须 | 双架构 | 双架构 |
 
 每个任务经 `development/luna_safe.py` 取全机共享名额，最多四个任务并行，
-每次编译一个 worker。旧工作区持有的 `/tmp/luna-dev-002/luna-safe.lock` 占一个名额。
+每次编译一个 worker。使用同一测试缓存的原生测试和拒绝例依次执行，
+独立输出目录的构建轨道按目标和包统一排队，本机单目标也能并行构建多个包。旧工作区持有的 `/tmp/luna-dev-002/luna-safe.lock` 占一个名额。
 仅启动前的可用内存不足会在限时内重新排队，进程已运行后的熔断和测试失败直接记录。
 `--out` 指向新目录，默认生成临时目录。二进制、每条轨道独立的缓存及
 `matrix.json` 放在该目录下。重复测试可指定 `--test-cache` 复用原生测试缓存。

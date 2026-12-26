@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 import subprocess
 import unittest
+from threading import Barrier
 from unittest.mock import patch
 
 if __package__:
@@ -44,6 +45,33 @@ class MatrixTests(unittest.TestCase):
                 run.return_value = subprocess.CompletedProcess([], code, b"", log.encode())
                 with self.assertRaises(ValueError):
                     matrix.check_owner_rejection("s0", case, "cache")
+
+    def test_one_target_can_fill_all_slots_across_packages(self):
+        barrier = Barrier(4, timeout=5)
+        cases = matrix.catalog()
+        subset = {key: cases[key] for key in ("DS-11", "DS-23", "DS-46", "ALG-011")}
+
+        def run(compiler, package, backend, arch, expected, *args):
+            self.assertEqual({subset[key].package for key in expected}, {package})
+            barrier.wait()
+            if package == subset["DS-23"].package:
+                raise ValueError("deliberate lane failure")
+            return dict(package=package, backend=backend, isa=arch,
+                        execution="linux-native", elf={"text_bytes": 1})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run"
+            argv = ["driver", "--stage0", "s0", "--scope", "stage0", "--out", str(out)]
+            with patch.object(matrix.sys, "argv", argv), patch.object(matrix, "catalog", return_value=subset), \
+                    patch.object(matrix, "check_tests", return_value="ok"), \
+                    patch.object(matrix, "check_features", return_value=[]), \
+                    patch.object(matrix, "native_run", run), contextlib.redirect_stderr(io.StringIO()), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(matrix.main(), 1)
+            summary = json.loads((out / "matrix.json").read_text())
+            self.assertEqual(len(summary["reports"]), 3)
+            self.assertEqual(len(summary["failures"]), 1)
+            self.assertIn("deliberate lane failure", summary["failures"][0])
 
     def test_lane_coverage(self):
         full = list(matrix.lanes("full", "x86_64", "s0", "s1"))

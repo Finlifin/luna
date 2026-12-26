@@ -226,6 +226,9 @@ def main():
         tests["gc_harness"] = check_tests(stage0, "gc_harness", cache)
     except (OSError, ValueError) as exc:
         failures.append(str(exc))
+    # Test and rejection commands share one Stage-0 cache. Only build
+    # lanes with private output directories can run concurrently.
+    package_goldens = {}
     for package in packages:
         members = [c for c in selected if c.package == package and c.key not in missing]
         for case in members:
@@ -243,23 +246,26 @@ def main():
         if absent:
             failures.append(f"missing golden digests {absent}")
             continue
-        expected = {c.key: golden[c.key] for c in members}
-        with ThreadPoolExecutor(max_workers=len(SLOTS)) as pool:
-            tasks = {pool.submit(native_run, compiler, package, backend, arch,
-                                 expected, work, args.qemu_root, args.macos_host): f"{package}/{arch}/{backend}"
-                     for compiler, backend, arch in lanes(args.scope, host, stage0, stage1)}
-            for task in as_completed(tasks):
-                try:
-                    report = task.result()
-                    reports.append(report)
-                    artifact = report["macho"] if "macho" in report else report["elf"]
-                    print(tasks[task], report["execution"], artifact["text_bytes"], "text bytes", flush=True)
-                except (OSError, ValueError) as exc:
-                    failures.append(f"{tasks[task]}: {exc}")
+        package_goldens[package] = {c.key: golden[c.key] for c in members}
+    with ThreadPoolExecutor(max_workers=len(SLOTS)) as pool:
+        tasks = {
+            pool.submit(native_run, compiler, package, backend, arch,
+                        expected, work, args.qemu_root, args.macos_host): f"{package}/{arch}/{backend}"
+            for compiler, backend, arch in lanes(args.scope, host, stage0, stage1)
+            for package, expected in package_goldens.items()
+        }
+        for task in as_completed(tasks):
+            try:
+                report = task.result()
+                reports.append(report)
+                artifact = report["macho"] if "macho" in report else report["elf"]
+                print(tasks[task], report["execution"], artifact["text_bytes"], "text bytes", flush=True)
+            except (OSError, ValueError) as exc:
+                failures.append(f"{tasks[task]}: {exc}")
     summary = {"scope": args.scope, "partial": args.available, "unimplemented": missing,
                "tests": tests, "features": features, "owner_rejections": rejections, "selected": [c.key for c in selected],
                "reports": sorted(reports, key=lambda r: (r["package"], r["isa"], r["backend"])),
-               "failures": failures}
+               "failures": sorted(failures)}
     (work / "matrix.json").write_text(json.dumps(summary, indent=2) + "\n")
     for failure in failures:
         print(failure, file=sys.stderr)
