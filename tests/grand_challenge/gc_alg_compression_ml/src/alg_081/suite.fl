@@ -1,0 +1,219 @@
+use alg_081.{Ans, AnsErr, Coder, HEAD}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var bits = 0u64;
+    for i in 0u64..32u64 {
+        let rank = i % 8u64;
+        bits += if rank == 7u64 { 7u64 } else { rank + 1u64 }
+    }
+    bits
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let model = Ans<.A = A, .allocator = alloc>.try_new()!;
+    let data = Array<u8, 32>.from_fn(|i| (i % 8usize).as(u8));
+    assert(model.verify_invariants());
+    var bits = 0u64;
+    for kind in 0usize..2usize {
+        let mode: Coder = if kind == 0usize { .table } else { .range }
+        let out =
+            model.try_encode(data.as_slice(), mode)! {
+                AnsErr.BadModel => unreachable(),
+                AnsErr.TooLong => unreachable(),
+                AnsErr.UnknownSymbol => unreachable(),
+                AnsErr.Malformed => unreachable(),
+            }!;
+        let decoded =
+            model.try_decode(out.as_slice(), 32usize, mode)! {
+                AnsErr.BadModel => unreachable(),
+                AnsErr.TooLong => unreachable(),
+                AnsErr.UnknownSymbol => unreachable(),
+                AnsErr.Malformed => unreachable(),
+            }!;
+        if mode == .table {
+            bits = out[8usize].*.as(u64);
+        }
+        assert(decoded.as_slice() == data.as_slice());
+    }
+    bits
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Block {
+    bytes: Array<u8, 48>,
+    n: usize,
+}
+
+impl Draw for Block {
+    fn draw() -> #Random !TestErr Self {
+        let data = Array<u8, 48>.from_repeat(0u8);
+        for i in 0usize..48usize {
+            data[i].* = (Random()# % 8u64).as(u8);
+        }
+        Self { bytes: data, n: (Random()# % 49u64).as(usize) }
+    }
+}
+
+struct Answer {
+    table_bits: usize,
+    range_size: usize,
+    states: Array<u32, 4>,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+struct Parallel {
+    valid: bool,
+}
+
+impl NaiveOracle<Block, Answer> for Parallel {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, b: *Block) -> Answer {
+        let m = Ans.new();
+        let data = b.bytes.as_slice();
+        let input = data.slice(0usize, b.n.*).unwrap();
+        let r = m.encode(input, .range).unwrap();
+        let t = m.encode(input, .table).unwrap();
+        let states = Array<u32, 4>.from_repeat(0u32);
+        for j in 0usize..4usize {
+            states[j].* = r[j].*.as(u32) + r[4usize + j].*.as(u32) * 256u32;
+        }
+        let a = m.decode(r.as_slice(), b.n.*, .range).unwrap();
+        let v = m.decode(t.as_slice(), b.n.*, .table).unwrap();
+        self.valid.* = m.verify_invariants() and input == a.as_slice() and input == v.as_slice();
+        Answer { table_bits: t[8usize].*.as(usize) + t[9usize].*.as(usize) * 256usize, range_size: r.len() - HEAD, states: states }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Scalar {
+    valid: bool,
+}
+
+impl NaiveOracle<Block, Answer> for Scalar {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, b: *Block) -> Answer {
+        let weights: Array<u32, 8> = [128, 64, 32, 16, 8, 4, 2, 2];
+        let states = Array<u32, 4>.from_repeat(256u32);
+        var bytes = 0usize;
+        var bits = 0usize;
+        for lane in 0usize..4usize {
+            var remaining = b.n.*;
+            while remaining > lane {
+                remaining -= 1usize;
+                continue while remaining % 4usize != lane;
+                let symbol = b.bytes[remaining].*.as(usize);
+                let f = weights[symbol].*;
+                var offset = 0u32;
+                for j in 0usize..symbol {
+                    offset += weights[j].*;
+                }
+                var x = states[lane].*;
+                while x / f >= 256u32 {
+                    x /= 256u32;
+                    bytes += 1usize;
+                }
+                states[lane].* = x / f * 256u32 + offset + x % f;
+                bits += (symbol + 1usize).min(7usize);
+            }
+            if states[lane].* < 256u32 or states[lane].* >= 65536u32 {
+                self.valid.* = false;
+            }
+        }
+        Answer { table_bits: bits, range_size: bytes, states: states }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Parallel, Scalar, Block, Answer, .label = "ALG-081", .seed = 81u64).unwrap() matches null);
+    let ans: u64 = Fixture.run();
+    assert(ans == EXPECTED);
+    ans
+}
+
+test interleaved_four_lanes {
+    assert(run() == 140u64);
+}
+
+test learned_models_and_tail_bits {
+    let m = Ans.new();
+    let bytes = Array<u8, 300>.from_fn(|i| (i % 256usize).as(u8));
+    assert(m.encode(bytes.as_slice(), .range) matches error AnsErr.UnknownSymbol);
+    for n in 0usize..301usize {
+        let data = bytes.as_slice();
+        let source = data.slice(0usize, n).unwrap();
+        m.learn(source).unwrap();
+        assert(m.verify_invariants());
+        for kind in 0usize..2usize {
+            let mode: Coder = if kind == 0usize { .table } else { .range }
+            check_prefix(m.ref, source, n, mode);
+        }
+    }
+}
+
+test degenerate_and_bad_headers {
+    let m = Ans.new();
+    let single = Array<u8, 13>.from_repeat(9u8);
+    m.learn(single.as_slice()).unwrap();
+    let b = m.encode(single.as_slice(), .table).unwrap();
+    assert(b.len() == HEAD);
+    let original = m.decode(b.as_slice(), 13usize, .table).unwrap();
+    assert(original.as_slice() == single.as_slice());
+    b[0usize].* = 1u8;
+    assert(m.decode(b.as_slice(), 13usize, .table) matches error AnsErr.Malformed);
+    assert(m.restore(Slice<u32>.empty()) matches error AnsErr.BadModel);
+}
+
+fn check_prefix(m: *Ans, source: Slice<u8>, n: usize, mode: Coder) {
+    let stream = m.encode(source, mode).unwrap();
+    let out = m.decode(stream.as_slice(), n, mode).unwrap();
+    assert(out.len() == n);
+    for i in 0usize..n {
+        assert(out[i].* == source[i].*);
+    }
+    let frame = stream.as_slice();
+    assert(m.decode(frame.slice(0usize, frame.len() - 1usize).unwrap(), n, mode) matches error AnsErr.Malformed);
+}
+
+test non_dyadic_tables {
+    let m = Ans.new();
+    let data = Array<u8, 97>.from_fn(|i| ((i * i + i / 7usize) % 17usize).as(u8));
+    m.learn(data.as_slice()).unwrap();
+    let weights = Array<u32, 256>.from_repeat(0u32);
+    for i in 0usize..256usize {
+        weights[i].* = m.weight(i.as(u8));
+    }
+    let copy = Ans.new();
+    copy.restore(weights.as_slice()).unwrap();
+    for kind in 0usize..2usize {
+        let mode: Coder = if kind == 0usize { .range } else { .table }
+        let frame = m.encode(data.as_slice(), mode).unwrap();
+        let plain = copy.decode(frame.as_slice(), 97usize, mode).unwrap();
+        assert(plain.as_slice() == data.as_slice());
+    }
+}
