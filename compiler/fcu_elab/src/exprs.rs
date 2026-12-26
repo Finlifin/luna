@@ -994,11 +994,12 @@ pub fn elaborate_expr(
     // Check before the enclosing block erases the source type, including
     // individual branch results and explicit returns.
     if expected.is_some_and(|ty| ty.core == TermId::MEMORY_VIEW)
-        && elab.body.header.safety() == Some(SafetyLevel::Spec)
-        && let Ok((_, actual)) = res
+        && (elab.body.header.safety() == Some(SafetyLevel::Spec)
+            || elab.modal.contains(UnitModalFlags::IN_SPEC))
+        && let Ok((operand, actual)) = res
         && !matches!(actual.core, TermId::MEMORY_VIEW | TermId::NEVER)
     {
-        check_view_argument(exec, elab, actual, file.expr(expr_id).span)?;
+        check_view_input(exec, elab, operand, actual, file.expr(expr_id).span)?;
     }
     res
 }
@@ -17741,15 +17742,7 @@ fn finish_decl_call_with_carried_env(
                         // MemoryView target applies to each input before packing.
                         if target_ty_opt == Some(TermId::MEMORY_VIEW) {
                             for &(expr, ty) in pos_tail {
-                                if let body_ir::ExprView::LitSym(sym) = elab.body.expr_view(expr)
-                                    && body_ir::MemoryRootKind::from_symbol(
-                                        elab.pool().sym_str(sym),
-                                    )
-                                    .is_some()
-                                {
-                                    continue;
-                                }
-                                check_view_argument(exec, elab, ty, span)?;
+                                check_view_input(exec, elab, expr, ty, span)?;
                             }
                         }
                         let tail_exprs: SmallVec<[ExprId; 8]> =
@@ -18837,6 +18830,23 @@ fn finish_decl_call_with_carried_env(
                 (norm_core, norm_env)
             };
             let (arg_e, arg_ty) = pre_args[arg_idx];
+            // A predicate in a runtime function's contract is elaborated
+            // in specification mode too. Resolve AsCell on the actual
+            // type before ordinary unification can lose that evidence.
+            if inst_pt == TermId::MEMORY_VIEW
+                && elab.modal.contains(UnitModalFlags::IN_SPEC)
+                && !matches!(arg_ty.core, TermId::NEVER | TermId::ANY_TYPE)
+            {
+                let site = elab.body.expr_span(arg_e);
+                check_view_input(
+                    exec,
+                    elab,
+                    arg_e,
+                    arg_ty,
+                    SourceSpan::new(site.start, site.end),
+                )?;
+                continue;
+            }
             if inst_pt == TermId::ANY_TYPE
                 || arg_ty.core == TermId::ANY_TYPE
                 || arg_ty.core == TermId::NEVER
@@ -32748,6 +32758,21 @@ pub(crate) fn unify_binding_type(
     unify_expected_inner(elab, found, expected, span, false)
 }
 
+fn check_view_input(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    expr: ExprId,
+    ty: TypeRef,
+    span: fcu::SourceSpan,
+) -> ElabResult<()> {
+    if let body_ir::ExprView::LitSym(sym) = elab.body.expr_view(expr)
+        && body_ir::MemoryRootKind::from_symbol(elab.pool().sym_str(sym)).is_some()
+    {
+        return Ok(());
+    }
+    check_view_argument(exec, elab, ty, span)
+}
+
 fn check_view_argument(
     exec: &FcuElabExecutor,
     elab: &mut UnitElab<'_, '_, '_>,
@@ -33640,19 +33665,15 @@ fn unify_expected_inner(
     if found_unwrapped == expected_unwrapped {
         return Ok(());
     }
-    // In `outcomes` / `spec` clauses, any `AsCell`-implementing type (`*T`, `str`, `?T` with `T :- AsCell`,
-    // root-region `Symbol` literals like `.external`/`.heap`/`.global`, or spec-mode `AsCell` subjects)
-    // coerces implicitly to `MemoryView`.
+    // In specification mode the expression boundary checks AsCell
+    // before losing the operand's concrete type. Keep MemoryView as
+    // the contextual type for each arm of a conditional expression.
     if allow_value_lifting
         && expected_unwrapped.core == TermId::MEMORY_VIEW
         && (matches!(
             elab.pool().view(found_unwrapped.core),
             TermData::Pointer(_) | TermData::Primitive(semantic_pool::Primitive::Str)
-        ) || (elab.modal.contains(UnitModalFlags::IN_SPEC)
-            && matches!(
-                elab.pool().view(found_unwrapped.core),
-                TermData::Primitive(semantic_pool::Primitive::Symbol) | TermData::ValSymbol(_)
-            ))
+        ) || elab.modal.contains(UnitModalFlags::IN_SPEC)
             || elab.body.header.safety() == Some(SafetyLevel::Spec))
     {
         return Ok(());
