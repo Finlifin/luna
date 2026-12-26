@@ -439,6 +439,7 @@ fn certify(
     private_group: bool,
     checks: ?*luna_verify.CallbackChecks,
     pool: ?*ThreadPool<jobs.Job>,
+    cancel: ?*cancellation.Token,
 ) -> #emit_diag !QueryErr Vec<VerifyOutput> where quote fc: *Fcu {
     var hirs = Vec<*luna_hir.FileHir>.with_capacity(batch.len());
     var scopes = Vec<luna_resolution.BodyAssumptions>.with_capacity(batch.len());
@@ -447,7 +448,7 @@ fn certify(
         for _ in 0usize..batch.len() {
             slots.push(AssumptionsSlot {});
         }
-        return error QueryErr.Failed while not jobs.assumptions_wave(pool, fc, inputs, batch, slots.as_slice());
+        return error QueryErr.Failed while not jobs.assumptions_wave(pool, cancel, fc, inputs, batch, slots.as_slice());
         for i in 0usize..batch.len() {
             if slots[i].diag.take() is d? do {
                 emit_diag(d)#;
@@ -497,7 +498,7 @@ fn certify(
                 .checks = checks,
                 .assumptions = scopes.as_slice(),
             )# {
-            run_verification(tasks) => jobs.verify_wave(pool, tasks),
+            run_verification(tasks) => jobs.verify_wave(pool, cancel, tasks),
         }
 
         return checked! {
@@ -532,8 +533,9 @@ fn provide(
     private_group: bool,
     checks: ?*luna_verify.CallbackChecks,
     pool: ?*ThreadPool<jobs.Job>,
+    cancel: ?*cancellation.Token,
 ) -> !QueryErr UnitResult where quote fc: *Fcu {
-    let candidate = certify(pt, inputs, batch, private_group, checks, pool)# {
+    let candidate = certify(pt, inputs, batch, private_group, checks, pool, cancel)# {
         emit_diag(d) => fc.report(d),
     }
     let results = candidate!;
@@ -562,11 +564,12 @@ fn publish(
     discard: bool,
     .checks: ?*luna_verify.CallbackChecks = null,
     .pool: ?*ThreadPool<jobs.Job> = null,
+    .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr void where quote fc: *Fcu {
     let first = batch[0usize].decl.*;
     let leader = AnalUnit.of(.fn_verify, first.raw_u32());
     let _ = pt
-        .ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group, checks, pool))! {
+        .ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group, checks, pool, cancel))! {
         _ => return error DriverErr.CompilationFailed,
     }
 

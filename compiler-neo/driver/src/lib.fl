@@ -28,7 +28,7 @@ pub use requests.{
     SessionOptions,
     TargetCpuProfile,
 }
-pub use resident.CheckStats;
+pub use resident.{CheckStats, ResidentWatermarks}
 pub use rpc.serve_stdio;
 pub use rpc_json.{Json, Overlay}
 pub use rpc_text.query_offset;
@@ -51,13 +51,16 @@ pub use target_backend.{
     start_call_reloc_spec,
 }
 
+use cancellation;
 use editor_members;
 use editor_queries;
+use editor_signatures;
 use hir_units;
 use inc_cache_tests;
 use layer_tests;
 use lsp_sync;
 use lsp_transport;
+use lsp_watch;
 use snapshots;
 use tests;
 

@@ -14,6 +14,7 @@ use std.sync.{Arc, AtomicU64}
 
 struct Root {
     name: String,
+    includes: Vec<String> = Vec<String>.new(),
     inputs: HashSet<String> = HashSet<String>.new(),
     known: bool = false,
     dirty: bool = true,
@@ -25,7 +26,8 @@ impl Root {
         checked: *DriverResponse,
         state: *resident.Session,
         name: str,
-    ) -> HashSet<String> {
+    ) -> Tuple<HashSet<String>, Vec<String>> {
+        var includes = Vec<String>.new();
         var paths = HashSet<String>.new();
         for i in 0usize..checked.sources.len() {
             let id = source_map.FileId.from_raw(i.as(u32)).unwrap();
@@ -36,8 +38,8 @@ impl Root {
                 let _ = paths.insert(String.from_str(project_root(file)));
             }
         }
-        -- Enumerated directories need not contain a source yet. Includes
-        -- can live outside every package, even outside the workspace.
+        -- Enumerated directories need not contain a source yet. Include
+        -- dependencies can have arbitrary names outside the *.fl glob.
         for i in 0usize..state.epochs.len() {
             let epoch = state.epochs[i];
             continue while epoch.path.as_str() != name;
@@ -50,10 +52,11 @@ impl Root {
                 let id? = records[j].included_path.* else { continue; }
                 let file? = epoch.world.strings.get(id) else { continue; }
                 let parent? = Path.new(file).parent() else { continue; }
+                includes.push(String.from_str(file));
                 let _ = paths.insert(String.from_str(parent.as_str()));
             }
         }
-        paths
+        return (paths, includes);
     }
 
     fn affected(*self, path: str, changed_root: str) -> bool {
@@ -68,6 +71,7 @@ impl Root {
 }
 
 struct Workspace {
+    watches: lsp_watch.Subscriptions = lsp_watch.Subscriptions {},
     roots: Vec<Root> = Vec<Root>.new(),
     pending: bool = false,
     deferred: bool = false,
@@ -130,6 +134,9 @@ where
     let state = session.workspace;
     return result while not state.pending.*;
     state.pending.* = false;
+    let began = if timings.is_enabled() { std.time.Instant.now() } else { null }
+    let before = session.notifications.len();
+    var checks = 0usize;
     for i in 0usize..state.roots.len() {
         state.roots[i].active.* = false;
     }
@@ -155,7 +162,18 @@ where
             cache_dir: session.cache_dir.as_str(),
             sysroot: session.sysroot.as_str(),
         }
+        if latest is counter? do {
+            if counter.as_ref().load(.acquire) != applied {
+                root.dirty.* = true;
+                state.pending.* = true;
+                break;
+            }
+            engine.state.cancel.latest.* = Arc<AtomicU64>.as(Clone).clone(counter);
+            engine.state.cancel.applied.* = applied;
+        }
+        checks += 1usize;
         let analysis = engine.execute_semantic(.check_cmd, req);
+        engine.state.cancel.latest.* = null;
         if latest is counter? do {
             -- A newer edit arrived while this check was running. Keep
             -- the root dirty so it observes the updated overlay on retry.
@@ -182,7 +200,13 @@ where
                 continue;
             },
         }
-        root.inputs.* = Root.input_paths(checked.ref, engine.state, path);
+        let (inputs, includes) = Root.input_paths(checked.ref, engine.state, path);
+        root.inputs.* = inputs;
+        -- A missing include must remain watched for recreation. A clean
+        -- analysis supersedes its previous subscription list completely.
+        if checked.exit_code == 0i32 or root.includes.is_empty() {
+            root.includes.* = includes;
+        }
         -- Resolution failures can leave gaps in the source graph.
         root.known.* = checked.exit_code == 0i32 and not root.inputs.is_empty() and not engine.options.no_cache.*;
         if path == direct {
@@ -201,6 +225,17 @@ where
             let _ = state.roots.swap_remove(next);
         }
     }
+    if began.is_some() {
+        eprintln(
+            "[lsp] roots={} checks={} superseded={} publications={} flush_us={}",
+            state.roots.len(), checks, state.pending.*, session.notifications.len() - before,
+            timings.PhaseTimings.elapsed_us(began),
+        );
+    }
+    let registration = state.watches.refresh(state.roots);
+    if not registration.is_empty() {
+        session.notifications.push(registration);
+    }
     result
 }
 
@@ -214,6 +249,7 @@ where
 }
 
 test deferred_open_and_edits_publish_only_the_final_document {
+    let latest = Arc<AtomicU64>.new(AtomicU64.new(2u64));
     var engine = DriverEngine.new(requests.SessionOptions.default_options());
     var session = Session {
         protocol: String.from_str("lsp"),
@@ -237,7 +273,6 @@ test deferred_open_and_edits_publish_only_the_final_document {
     );
     std.panic.assert(opened.is_empty() and updated.is_empty() and session.notifications.is_empty());
     std.panic.assert(session.workspace.pending);
-    let latest = Arc<AtomicU64>.new(AtomicU64.new(2u64));
     let _ = flush(session.ref, engine.ref, .latest = latest.ref, .applied = 1u64);
     std.panic.assert(session.workspace.pending and session.notifications.is_empty());
     let _ = flush(session.ref, engine.ref, .latest = latest.ref, .applied = 2u64);

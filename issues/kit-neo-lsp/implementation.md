@@ -69,3 +69,34 @@ perf 输出路径须为空。性能数据为本机单次观测或注明次数的
 复核时可连续两次运行 `python3 -B issues/kit-neo-lsp/repro.py target/luna-kit-p1 ~/luna --kit --open-only`，
 对比两行 `cache digest`。后续应核对 `flimg_terms` 按 `content_hash` 排序时用到的进程内符号序号、
 首次访问分配的磁盘符号序号，并分别检查依赖边集合与顺序。不要省略依赖或校验来消除差异。
+
+## 第二轮，区分交互、重验和内存
+
+仓库的 dev 和未提交的源文件在本轮中继续变化。为了能复测同一个输入，在临时目录解开本地提交中的工程文件。
+这份输入没有额外的工作树或构建目录。涉及实时文件变化的实验另行注明。
+
+```sh
+I=$(mktemp -d)
+git archive a95f9e08 compiler-neo library packages ecosystem | tar -xf - -C "$I"
+P=issues/kit-neo-lsp
+B=target/luna-kit-opt
+LUNA_TIMINGS=1 python3 -B "$P/repro.py" "$B" "$I" --kit --omit-cache-dir --hot 100 --edits 4
+LUNA_TIMINGS=1 python3 -B "$P/repro.py" "$B" "$I" --omit-cache-dir --hot 100 --edits 2
+LUNA_TIMINGS=1 python3 -B "$P/repro.py" "$B" "$I" --kit --omit-cache-dir --rename-rounds 2
+LUNA_TIMINGS=1 python3 -B "$P/repro.py" "$B" "$I" --kit --omit-cache-dir --open-only --page-faults --profile "$I/kit.perf" >"$I/kit.trace" 2>&1
+python3 -B "$P/samples.py" "$I/kit.trace" "$I/kit.perf"
+```
+
+第二轮非优化版 `efb2e58f737c` 和发布版 `2fdb68b1df36` 均使用修补后的 Stage-0，尚未包含类型池分页。
+以下耗时含 stdio，热查询 P95 分别为定义、补全、悬停，各交替 100 次。
+
+| 输入和构建 | 打开文档至诊断 | 热查询 P95（毫秒） | 空格插入和撤回（毫秒） | 打开后 RSS |
+| --- | ---: | ---: | ---: | ---: |
+| 实时 cli_kit，非优化 | 11.15 秒 | 25.20 / 25.67 / 26.38 | 1060 / 848 / 854 | 2342 MiB |
+| 固定 cli_kit，发布 | 1.58 秒 | 2.36 / 2.15 / 2.48 | 129 / 96 / 97 / 96 | 2337 MiB |
+| 固定 Neo，发布 | 13.20 秒 | 3.06 / 3.00 / 3.04 | 13095 / 14070 | 8052 MiB |
+
+- cli_kit 的 307 个物理文件和 339 个派生输入中，单文件改动复用 306 份 AST 和 HIR。三文件同时改名、复原时两轮各复用 304 份 AST，绑定变动令 HIR 和语义退回全量，非优化版耗时 11.20 和 11.63 秒。回放按版本核对每个文档仅发布一次，核对返回定义的 URI 和 UTF-16 名称范围。
+- Neo 主文件发布 0 条和全项目检查通过是两件事。固定输入在独立 CLI 检查中有 24 个错误和 43 个警告，第二轮拒绝增量复用失败的语义结果。另一次直接打开实时目录时恰逢磁盘源码改写，首次定义耗时 19.92 秒，随后的悬停重建类型快照，编辑时旧快照未及时回收，触发 10 GiB 测量保护，结果无效。这是需要重现的生命周期问题。
+- 用户态缺页事件每 37 次采一条。非优化版 30,835 个样本中的 36.98% 落在初始化 RowEntry，发布版 20,928 个样本中的 56.13% 落在分配 RowChunk。线程局部游标实际按任务构造，每次只写几行也会初始化 16,384 行。按需分页保留原来的 ID 布局和每块的发布协议。缺页分布不能直接当成堆内存占比。
+- 非优化版第二轮，33 个缓冲区同时改写 100 批。3,300 次发布、末版本 101、0 条瞬时错误。P50 / P95 / 最大耗时 13.46 / 14.49 / 16.19 ms。首末十批的 RSS 都为 45.2 MiB。另在检查途中覆盖旧版本，只有新版本被发布。900 个函数的冷悬停在第 80 ms 发取消，82.92 ms 收到 -32800，后续请求正常。

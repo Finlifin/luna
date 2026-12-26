@@ -1,0 +1,80 @@
+{-
+    Each run sees a stable pair of owned atomic handles. The editor may
+    invalidate a background check by advancing the input revision. A request
+    pins its inputs and only its own cancellation flag can interrupt it.
+-}
+use requests.DriverErr;
+use std.prelude.*;
+use std.sync.{Arc, AtomicBool, AtomicU64}
+
+struct Token {
+    request: ?Arc<AtomicBool> = null,
+    latest: ?Arc<AtomicU64> = null,
+    applied: u64 = 0u64,
+}
+
+impl Token {
+    fn active(*self) -> &self ?*Self {
+        if self.request is _? do { return self; }
+        if self.latest is _? do { return self; }
+        null
+    }
+
+    fn stopped(*self) -> bool {
+        if self.request is flag? do {
+            return true while flag.as_ref().load(.acquire);
+        }
+        if self.latest is revision? do {
+            return revision.as_ref().load(.acquire) != self.applied.*;
+        }
+        false
+    }
+}
+
+fn capture(state: ?*resident.Session) -> Token {
+    var result = Token {}
+    if state is owner? do {
+        if owner.cancel.request is flag? do {
+            result.request = Arc<AtomicBool>.as(Clone).clone(flag);
+        }
+        if owner.cancel.latest is revision? do {
+            result.latest = Arc<AtomicU64>.as(Clone).clone(revision);
+            result.applied = owner.cancel.applied.*;
+        }
+    }
+    result
+}
+
+fn stopped(token: ?*Token) -> bool {
+    if token is active? do {
+        return active.stopped();
+    }
+    false
+}
+
+fn checkpoint(token: ?*Token) -> !DriverErr void {
+    return error DriverErr.Cancelled while stopped(token);
+}
+
+test cancelled_checks_never_replace_a_complete_epoch {
+    var engine = engine.DriverEngine.new(requests.SessionOptions.default_options());
+    let path = "compiler-neo/driver/fixtures/wave6_query";
+    engine.ref.state.editor.* = true;
+    let initial = engine.execute(.check_cmd, path).unwrap();
+    std.panic.assert(initial.exit_code == 0i32);
+    let prior = engine.check_stats().retained_roots;
+    std.panic.assert(prior > 0usize);
+    let revision = Arc<AtomicU64>.new(AtomicU64.new(4u64));
+    engine.ref.state.cancel.applied.* = 4u64;
+    engine.ref.state.cancel.latest.* = revision.clone();
+    let snapshot = capture(engine.ref.state);
+    std.panic.assert(not stopped(snapshot.active()));
+    revision.as_ref().store(5u64, .release);
+    std.panic.assert(stopped(snapshot.active()));
+    std.panic.assert(engine.execute(.check_cmd, path) matches error DriverErr.Cancelled);
+    std.panic.assert_eq(engine.check_stats().retained_roots, prior);
+    engine.ref.state.cancel.latest.* = null;
+    let current = engine.execute(.check_cmd, path).unwrap();
+    std.panic.assert(current.exit_code == 0i32);
+    std.panic.assert_eq(engine.check_stats().retained_roots, prior);
+}

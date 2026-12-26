@@ -2,7 +2,7 @@
 use editor_queries.Candidates;
 use luna_base.{DeclId, ModuleId, StringPool, SymId, Visibility}
 use luna_fcu.Fcu;
-use luna_hir.{FileHir, HirNodeId}
+use luna_hir.{FileHir, HirNodeId, LocalUse}
 use luna_resolve.{ModuleTree, ResolvedPackageSet}
 use outline.Hit;
 use source_map.FileId;
@@ -15,7 +15,7 @@ struct Member {
     visibility: Visibility,
     kind: u32,
     instance: bool,
-    field_type: ?DeclId = null,
+    result: ?DeclId = null,
 }
 
 derive Clone, Copy for Member;
@@ -23,6 +23,7 @@ derive Clone, Copy for Member;
 struct Site {
     file: usize,
     start: u32,
+    projection: bool = false,
 }
 
 derive Clone, Copy, Eq, Hash for Site;
@@ -67,26 +68,102 @@ fn impl_subject(h: *FileHir, owner: luna_hir.HirOwnerRecord) -> ?DeclId {
     null
 }
 
+-- Keep unresolved call sites separate from nominal types. A callee
+-- may be declared later or in another file. Only a unique visible
+-- associated function with an explicit result can supply a fallback.
+enum Receiver {
+    nominal(DeclId),
+    returned(DeclId),
+    associated(DeclId, SymId),
+}
+
+derive Clone, Copy for Receiver;
+
+fn declared_result(h: *FileHir, owner: luna_hir.HirOwnerRecord, subject: ?DeclId) -> ?DeclId {
+    let children = h.child_range(owner.node)?;
+    for i in 0usize..children.len_usize() {
+        let id = h.edge(children, i)?;
+        continue while owner.body == id;
+        let .expr(e)? = h.element(id) else { continue; }
+        return subject while h.expr_tag(e) == .ty_self;
+        return head(h, id);
+    }
+    null
+}
+
+fn constructed(h: *FileHir, id: HirNodeId) -> ?Receiver {
+    let .expr(e)? = h.element(id) else { return null; }
+    h.expr_tag(e) match {
+        .ext_call? => .nominal(head(h, id)?),
+        .call? => {
+            let callee = h.child(id, 0usize)?;
+            let .expr(f)? = h.element(callee) else { return null; }
+            if h.expr_tag(f) == .projection {
+                let parent = h.child(callee, 0usize)?;
+                return .associated(head(h, parent)?, h.node_name(callee)?);
+            }
+            .returned(head(h, callee)?)
+        },
+        _ => null,
+    }
+}
+
 struct Index {
     scopes: HashMap<usize, Vec<CursorScope>>,
+    uses: HashMap<usize, Vec<LocalUse>>,
     members: HashMap<DeclId, Vec<Member>>,
-    receivers: HashMap<Site, DeclId>,
+    returns: HashMap<DeclId, DeclId>,
+    receivers: HashMap<Site, Receiver>,
 }
 
 impl Index {
     fn new() -> Self =
         Self {
             scopes: HashMap<usize, Vec<CursorScope>>.new(),
+            uses: HashMap<usize, Vec<LocalUse>>.new(),
             members: HashMap<DeclId, Vec<Member>>.new(),
-            receivers: HashMap<Site, DeclId>.new(),
+            returns: HashMap<DeclId, DeclId>.new(),
+            receivers: HashMap<Site, Receiver>.new(),
         }
 
+    -- Count allocated key/value slots and owned vector columns. Control
+    -- bytes and allocator metadata are outside the resident payload budget.
+    fn storage_bytes(*self) -> usize {
+        var bytes = self.scopes.bucket_count() * (Type.size_of(usize) + Type.size_of(Vec<CursorScope>))
+            + self.uses.bucket_count() * (Type.size_of(usize) + Type.size_of(Vec<LocalUse>))
+            + self.members.bucket_count() * (Type.size_of(DeclId) + Type.size_of(Vec<Member>))
+            + self.returns.bucket_count() * (Type.size_of(DeclId) + Type.size_of(DeclId))
+            + self.receivers.bucket_count() * (Type.size_of(Site) + Type.size_of(Receiver));
+        for rows in self.scopes.values() {
+            bytes += rows.capacity() * Type.size_of(CursorScope);
+        }
+        for rows in self.uses.values() {
+            bytes += rows.capacity() * Type.size_of(LocalUse);
+        }
+        for rows in self.members.values() {
+            bytes += rows.capacity() * Type.size_of(Member);
+        }
+        bytes
+    }
+
     fn add(*self, h: *FileHir, scope: *ResolvedPackageSet, strings: *StringPool) {
+        let local = h.local_uses_slice();
+        if not local.is_empty() {
+            var rows = Vec<LocalUse>.with_capacity(local.len());
+            rows.extend_from_slice(local);
+            let _ = self.uses.insert(h.file.*.index(), rows);
+        }
         let owners = h.owners_slice();
         var contexts = Vec<CursorScope>.new();
         for i in 0usize..owners.len() {
             let owner = owners[i].*;
             let decl = owner.item_tag match {
+                .fn_def or .fn_decl => {
+                    if declared_result(h, owner, null) is result? do {
+                        let _ = self.returns.insert(owner.decl_id, result);
+                    }
+                    continue;
+                },
                 .struct_def or .union_def or .enum_def => owner.decl_id,
                 .mod_def => {
                     let slot? = scope.tree.local(owner.module, owner.name) else { continue; }
@@ -140,7 +217,7 @@ impl Index {
                         entry.kind = 5u32;
                         entry.instance = true;
                         if h.child(id, 0usize) is ty? do {
-                            entry.field_type = head(h, ty);
+                            entry.result = head(h, ty);
                         }
                         entry.visibility = child.flags match {
                             1u16 => .public,
@@ -163,6 +240,9 @@ impl Index {
                             .fn_def or .fn_decl => 2u32,
                             .const_def => 21u32,
                             _ => continue,
+                        }
+                        if entry.kind == 2u32 {
+                            entry.result = declared_result(h, method, decl);
                         }
                         for k in 0usize..child.children.len_usize() {
                             let arg = h.node(h.edge(child.children, k).unwrap()).unwrap();
@@ -188,24 +268,54 @@ impl Index {
             let id = HirNodeId.new(i).unwrap();
             let node = h.element(id).unwrap();
             var binding = id;
-            var ty: ?DeclId = null;
-            node match {
+            var projection = false;
+            let ty: Receiver = node match {
                 .clause(.parameter) => {
                     let ann? = h.child(id, 0usize) else { continue; }
-                    ty = head(h, ann);
+                    let nominal? = head(h, ann) else { continue; }
+                    .nominal(nominal)
                 },
                 .expr(e) if h.expr_tag(e).unwrap() matches .let_stmt or .var_stmt => {
                     let pattern? = h.child(id, 0usize) else { continue; }
                     binding = pattern;
                     let expr? = h.child(id, 1usize) else { continue; }
-                    ty = head(h, expr);
+                    if h.child(id, 2usize).is_some() {
+                        let nominal? = head(h, expr) else { continue; }
+                        .nominal(nominal)
+                    } else {
+                        let init? = constructed(h, expr) else { continue; }
+                        init
+                    }
+                },
+                .expr(e) if h.expr_tag(e) == .projection => {
+                    let parent? = h.child(id, 0usize) else { continue; }
+                    let call? = constructed(h, parent) else { continue; }
+                    projection = true;
+                    binding = parent;
+                    call
                 },
                 _ => continue,
             }
-            let decl? = ty else { continue; }
             let span? = h.diag_span(binding) else { continue; }
-            let _ = self.receivers.insert(Site { file: span.file.index(), start: span.start }, decl);
+            let site = Site {
+                file: span.file.index(),
+                start: if projection { span.end() } else { span.start },
+                projection: projection,
+            }
+            let _ = self.receivers.insert(site, ty);
         }
+    }
+
+    fn imports(*self, file: FileId, cursor: usize) -> HashMap<SymId, LocalUse> {
+        var result = HashMap<SymId, LocalUse>.new();
+        let key = file.index();
+        let entries? = self.uses.get_ptr(key.ref) else { return result; }
+        for i in 0usize..entries.len() {
+            let row = entries[i].*;
+            continue while row.begin.as(usize) > cursor or cursor >= row.end.as(usize);
+            let _ = result.insert(row.name, row);
+        }
+        result
     }
 
     fn context(*self, file: FileId, cursor: usize) -> ?CursorScope {
@@ -231,9 +341,10 @@ impl Index {
         for i in 0usize..entries.len() {
             let member = entries[i].*;
             continue while member.name != name
+                or member.kind != 5u32
                 or not member.instance
                 or not Self.visible(tree, caller, member);
-            return member.field_type;
+            return member.result;
         }
         null
     }
@@ -258,6 +369,30 @@ impl Index {
         }
     }
 
-    fn receiver(*self, row: Hit) -> ?DeclId =
-        self.receivers.get(Site { file: row.span.file.index(), start: row.body.start });
+    fn receiver(*self, tree: *ModuleTree, caller: ModuleId, site: Site) -> ?DeclId {
+        let candidate = self.receivers.get(site)?;
+        candidate match {
+            .nominal(decl) => decl,
+            .returned(callee) => self.returns.get(callee),
+            .associated(parent, name) => {
+                let entries? = self.members.get_ptr(parent.ref) else { return null; }
+                var found: ?DeclId = null;
+                for i in 0usize..entries.len() {
+                    let member = entries[i].*;
+                    continue while member.name != name
+                        or member.instance
+                        or not Self.visible(tree, caller, member);
+                    return null while found.is_some() or member.kind != 2u32 or member.result.is_none();
+                    found = member.result;
+                }
+                found
+            },
+        }
+    }
+
+    fn local_type(*self, tree: *ModuleTree, caller: ModuleId, row: Hit) -> ?DeclId =
+        self.receiver(tree, caller, Site { file: row.span.file.index(), start: row.body.start });
+
+    fn call_type(*self, tree: *ModuleTree, caller: ModuleId, file: FileId, end: usize) -> ?DeclId =
+        self.receiver(tree, caller, Site { file: file.index(), start: end.as(u32), projection: true });
 }

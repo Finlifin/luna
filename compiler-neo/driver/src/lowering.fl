@@ -31,8 +31,9 @@ fn lower(
     package: PackageId,
     module: ModuleId,
     diagnostics: *Vec<CompilerDiag>,
+    .editor: bool = false,
 ) -> FileHir where quote map: *SourceMap, quote file: FileId {
-    lower_file_to_hir(tree, resolved, pool, package, module)# {
+    lower_file_to_hir(tree, resolved, pool, package, module, .editor = editor)# {
         emit_diag(diag) => record(diagnostics, diag),
     }
 }

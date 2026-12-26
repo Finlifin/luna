@@ -15,8 +15,6 @@ use luna_fcu.{
     UnitResult,
 }
 use project.Project;
-use std.mem.Arc;
-use std.sync.AtomicBool;
 use requests.{DriverCommand, DriverErr, SemanticRequest}
 use resident_tests;
 use revisions.Revision;
@@ -30,6 +28,11 @@ pub struct CheckStats {
     pub mounts: usize = 0usize,
     pub snapshot_hits: usize = 0usize,
     pub index_hits: usize = 0usize,
+    pub reused_syntax: usize = 0usize,
+    pub reused_hirs: usize = 0usize,
+    pub retained_bytes: usize = 0usize,
+    pub retained_roots: usize = 0usize,
+    pub evictions: usize = 0usize,
     pub reused_files: usize = 0usize,
     pub traced_files: usize = 0usize,
     pub reused_bodies: usize = 0usize,
@@ -40,6 +43,9 @@ pub struct CheckStats {
 derive Copy, Clone, Eq, Debug for CheckStats;
 
 pub struct ResidentWatermarks {
+    pub max_retained_bytes: usize = 536_870_912usize,
+    pub max_syntax_bytes: usize = 134_217_728usize,
+    pub max_hir_bytes: usize = 201_326_592usize,
     pub max_local_terms: usize = 8_000_000usize,
     pub max_string_bytes: usize = 536_870_912usize,
     pub max_body_ratio: usize = 4usize,
@@ -135,11 +141,24 @@ impl Watch {
         self.directories.push(WatchedDirectory { path: String.from_str(path), stamp: meta });
     }
 
-    fn sources(*self, paths: Slice<str>) {
+    fn sources(*self, paths: Slice<str>, fs: *vfs_kit.Vfs) {
         return while not self.enabled.*;
         for i in 0usize..paths.len() {
             let stamp = project.stat_file(paths[i].*)! {
                 _ => {
+                    -- A newly created editor document has no disk identity.
+                    -- Its VFS generation and the containing directory are
+                    -- the complete inputs until the overlay is closed.
+                    var overlaid = false;
+                    for j in 0usize..fs.overlay_len() {
+                        if fs.overlay_path(j) is .present(path)? do {
+                            if path == paths[i].* {
+                                overlaid = true;
+                                break;
+                            }
+                        }
+                    }
+                    continue while overlaid;
                     self.enabled.* = false;
                     return;
                 },
@@ -157,16 +176,27 @@ impl Watch {
     fn current(*self, req: SemanticRequest, opts: requests.SessionOptions, generation: u64) -> bool {
         return false while not self.enabled.* or self.generation.* != generation
             or self.opts.* != opts or not req.expression.is_empty();
+        let clock = timings.PhaseTimings.from_env();
+        let started = clock.ref.mark();
         var scratch = SourceMap.new();
         let (graph, single) = project.read_graph(req, opts, scratch.ref, false, null)! {
             _ => return false,
         }
         return false while self.key.* != graph_key(graph.ref, single, req.fuel);
+        let graph_us = timings.PhaseTimings.elapsed_us(started);
         for i in 0usize..self.directories.len() {
             let dir = self.directories[i];
             return false while native_hotpatch.stat_dir_meta(dir.path.as_str()) != dir.stamp.*;
         }
-        project.stamps_match(self.files.as_slice())
+        let matches_all = project.stamps_match(self.files.as_slice());
+        if timings.is_enabled() {
+            eprintln(
+                "[resident] graph_us={} stamps_us={} directories={} files={}",
+                graph_us, timings.PhaseTimings.elapsed_us(started) - graph_us,
+                self.directories.len(), self.files.len(),
+            );
+        }
+        matches_all
     }
 }
 
@@ -180,6 +210,10 @@ enum Product {
 derive Clone, Copy, Eq for Product;
 
 struct Epoch {
+    front_only: bool = false,
+    syntax: luna_resolve.SyntaxCache,
+    hirs: Vec<luna_hir.FileHir>,
+    bytes: usize,
     product: Product,
     navigation: outline.Builder,
     sources: SourceMap,
@@ -188,13 +222,37 @@ struct Epoch {
     dir: String,
     key: Digest256,
     configuration: Digest256,
-    index_keys: Vec<Digest128>,
     expanded: bool,
     root: AnalUnit,
     world: Fcu,
     warm_revisions: usize = 0usize,
     code: i32,
     messages: Vec<CompilerDiag>,
+}
+
+-- Measured payload rather than process RSS. This includes live source
+-- buffers, navigation, local IR and the FCU's public column counts.
+-- Allocator metadata, locked tables and spare FCU slots are additional.
+fn snapshot_bytes(fc: *Fcu, map: *SourceMap, nav: *outline.Builder, revision: *Revision) -> usize {
+    let usage = fc.capacity_telemetry();
+    var bytes = usage.string_bytes
+        + usage.local_terms * Type.size_of(luna_pool.TermId)
+        + usage.decl_count * Type.size_of(luna_fcu.DeclSource)
+        + usage.summary_extra_words * Type.size_of(u32)
+        + nav.hits.capacity() * Type.size_of(outline.Hit)
+        + nav.lookup.definitions.capacity() * Type.size_of(?usize)
+        + nav.lookup.names.storage_bytes()
+        + nav.lookup.members.storage_bytes()
+        + nav.lookup.calls.storage_bytes()
+        + (if usage.decl_count == 0usize { 0usize } else { nav.lookup.body_bytes.* })
+        + revision.syntax.bytes.*
+        + revision.hir_bytes.*;
+    for i in 0usize..map.len() {
+        let file = FileId.from_raw(i.as(u32)).unwrap();
+        bytes += map.text(file).unwrap().len();
+        bytes += map.line_count(file).unwrap() * Type.size_of(source_map.Line);
+    }
+    bytes
 }
 
 fn has_external_inputs(expansions: Slice<luna_resolve.ExpansionRecord>) -> bool {
@@ -237,7 +295,7 @@ struct Hit {
 }
 
 struct Session {
-    cancel: ?Arc<AtomicBool> = null,
+    cancel: cancellation.Token = cancellation.Token {},
     editor: bool = false,
     payload_only: bool = false,
     generation: u64 = 0u64,
@@ -361,17 +419,51 @@ fn register(
 }
 
 fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revision) {
-    return while not compatible(epoch.ref, project, fc);
-    rev.collect(epoch.ref.world, map.len());
+    if not compatible(epoch.ref, project, fc) {
+        if timings.is_enabled() {
+            eprintln("[resident] rebuild=configuration epochs={}", epoch.warm_revisions);
+        }
+        return;
+    }
+    rev.warm_revisions.* = epoch.warm_revisions + 1usize;
+    rev.previous_syntax.* = epoch.syntax;
+    let world = epoch.world;
+    if epoch.front_only or epoch.expanded or epoch.code != 0i32 or not epoch.messages.is_empty() {
+        if timings.is_enabled() {
+            eprintln(
+                "[resident] rebuild=unstable expanded={} code={} messages={}",
+                epoch.expanded, epoch.code, epoch.messages.len(),
+            );
+        }
+        -- Semantic errors never publish a reusable semantic world. A clean
+        -- front end can still supply HIR under the same binding guard.
+        if rev.syntax_budget.* != 0usize {
+            revisions.clear_products(world.ref);
+            fc.* = world;
+            if not epoch.expanded and epoch.navigation.ready
+                and epoch.navigation.front_messages.is_empty() and not epoch.hirs.is_empty()
+            {
+                let nav = epoch.navigation;
+                rev.previous_tree.* = nav.tree;
+                rev.previous.* = nav.hits;
+                rev.hirs.* = epoch.hirs;
+            }
+        }
+        return;
+    }
+    let inputs = dependencies(project.configuration.*, map, project.original_files.*);
+    let _ = world.verify_or_invalidate(epoch.root, inputs.as_slice());
+    rev.collect(world.ref, map.len());
     let navigation = epoch.navigation;
     rev.previous.* = navigation.hits;
-    rev.previous_keys.* = epoch.index_keys;
-    rev.warm_revisions.* = epoch.warm_revisions;
-    fc.* = epoch.world;
+    if navigation.ready {
+        rev.previous_tree.* = navigation.tree;
+        rev.hirs.* = epoch.hirs;
+    }
+    fc.* = world;
 }
 
 fn compatible(prev: *Epoch, project: *Project, fc: *Fcu) -> bool {
-    return false while prev.expanded.* or prev.code.* != 0i32 or not prev.messages.is_empty();
     return false while prev.configuration.* != project.configuration.*
         or prev.world.mounted_image_count() != 0usize;
 
@@ -398,14 +490,33 @@ fn local_summary(world: *Fcu, primary: PackageId, name: str) -> !DriverErr ?Stri
 }
 
 impl Session {
-    fn cancelled(*self) -> bool {
-        if self.cancel is signal? do {
-            return signal.as_ref().load(.acquire);
+    fn new() -> Self = Self { epochs: Vec<Epoch>.new(), stats: CheckStats {} }
+
+    fn summary_stats(*self) -> CheckStats {
+        var stats = self.stats.*;
+        for i in 0usize..self.epochs.len() {
+            stats.retained_bytes += self.epochs[i].bytes.*;
         }
-        false
+        stats.retained_roots = self.epochs.len();
+        stats
     }
 
-    fn new() -> Self = Self { epochs: Vec<Epoch>.new(), stats: CheckStats {} }
+    fn configure(*self, revision: *Revision) {
+        return while not self.editor.*;
+        revision.syntax_budget.* = self.watermarks.max_syntax_bytes.*;
+        revision.hir_budget.* = self.watermarks.max_hir_bytes.*;
+    }
+
+    fn make_room(*self, bytes: usize) {
+        -- Keep the most recent root even if it alone exceeds the target.
+        let budget = self.watermarks.max_retained_bytes.*.saturating_sub(bytes);
+        var used = self.summary_stats().retained_bytes;
+        while not self.epochs.is_empty() and (used > budget or self.epochs.len() >= 4usize) {
+            used -= self.epochs[0usize].bytes.*;
+            let _ = self.epochs.remove(0usize);
+            self.stats.evictions.* += 1usize;
+        }
+    }
 
     fn retire(*self, path: str) {
         var next = self.epochs.len();
@@ -474,28 +585,41 @@ impl Session {
         *self,
         req: SemanticRequest,
         project: *Project,
-        map: *SourceMap,
+        _map: *SourceMap,
         need: Product,
     ) -> ?Epoch {
         var next = self.epochs.len();
+        var picked = false;
+        var candidate: ?Epoch = null;
         while next != 0usize {
             next -= 1usize;
             let prev = self.epochs[next];
-            continue while prev.path.as_str() != req.path
-                or prev.dir.as_str() != req.cache_dir
-                or prev.key.* == project.key.*;
-            continue while prev.product.* != need and not (need == .checked and prev.product.* == .editor);
-            let inputs = dependencies(project.configuration.*, map, project.original_files.*);
-            let epoch = self.epochs.remove(next).unwrap();
+            continue while prev.path.as_str() != req.path;
+            let same = prev.key.* == project.key.*;
+            let directory = prev.dir.as_str() == req.cache_dir;
+            let product = prev.product.*;
+            -- Exact replay failed. Retire obsolete products *before* making
+            -- another world, including name-only and failed type queries.
+            continue while same and not self.editor.* and prev.inputs_current();
+            let prior = self.epochs.remove(next).unwrap();
             self.stats.invalidations.* += 1usize;
-            if self.watermarks.*.exceeded(epoch.ref.world.capacity_telemetry(), epoch.warm_revisions) {
-                self.stats.watermark_rebuilds.* += 1usize;
-                return null;
-            }
-            let _ = epoch.world.verify_or_invalidate(epoch.root, inputs.as_slice());
-            return epoch;
+            continue while picked or not directory or same;
+            let semantic = (need == .checked or need == .typed)
+                and (product == .editor or product == need or (self.editor.* and product == .typed));
+            continue while not semantic and product != need and not self.editor.*;
+            prior.ref.front_only.* = not semantic and product != need;
+            candidate = prior;
+            picked = true;
         }
-        null
+        let epoch? = candidate else { return null; }
+        if self.watermarks.*.exceeded(epoch.ref.world.capacity_telemetry(), epoch.warm_revisions) {
+            if timings.is_enabled() {
+                eprintln("[resident] rebuild=watermark revisions={}", epoch.warm_revisions);
+            }
+            self.stats.watermark_rebuilds.* += 1usize;
+            return null;
+        }
+        epoch
     }
 
     fn lookup(
@@ -574,9 +698,16 @@ impl Session {
         for i in 0usize..diags.len() {
             return while diags[i].code.* == luna_base.diag_codes.E3015;
         }
+        -- Failed editor queries expose diagnostics and navigation only.
+        -- Preserve interned names, but do not pin unfinished semantic data.
+        if self.editor.* and code != 0i32 {
+            revisions.clear_products(fc.ref);
+        }
         let root = AnalUnit.of(.package_attrs, project.primary.*.index().as(u32), .sub = 1u16);
         let inputs = dependencies(project.configuration.*, map, project.original_files.*);
         register(fc.ref, root, inputs.as_slice(), code, project.key.*, revision.ref)!;
+        self.stats.reused_syntax.* += revision.reused_syntax;
+        self.stats.reused_hirs.* += revision.reused_hirs;
         self.stats.traced_files.* += revision.traced_files;
         self.stats.reused_files.* += revision.reused_files;
         self.stats.reused_bodies.* += revision.reused_bodies;
@@ -585,7 +716,12 @@ impl Session {
         var messages = Vec<CompilerDiag>.new();
         copy_diagnostics(diags, messages.ref);
         let expanded = map.len() != project.original_files.*;
-        let sources = map.duplicate();
+        let sources = if expanded or self.editor.* { map.duplicate() } else { SourceMap.new() }
+        let bytes = if self.editor.* {
+            snapshot_bytes(fc.ref, sources.ref, navigation.ref, revision.ref)
+        } else {
+            0usize
+        }
         -- A more complete snapshot supersedes an earlier name-only index.
         if product == .editor or product == .typed {
             var next = self.epochs.len();
@@ -598,15 +734,27 @@ impl Session {
                 }
             }
         }
-        if self.epochs.len() >= 4usize {
-            let _ = self.epochs.remove(0usize);
+        self.make_room(bytes);
+        if self.editor.* and timings.is_enabled() {
+            eprintln(
+                "[resident] status={} diagnostics={} retained_bytes={} ast_bytes={} hir_bytes={} bodies={} roots={} evictions={}",
+                code, messages.len(), bytes, revision.syntax.bytes, revision.hir_bytes,
+                if fc.decls.len() == 0usize { 0usize } else { navigation.lookup.body_bytes },
+                self.epochs.len() + 1usize, self.stats.evictions.*,
+            );
         }
-
-        let next_warm = if revision.incremental { revision.warm_revisions + 1usize } else { 0usize }
+        let next_warm = if revision.incremental or revision.syntax_budget != 0usize {
+            revision.warm_revisions
+        } else {
+            0usize
+        }
         self
             .epochs
             .push(
                 Epoch {
+                    syntax: revision.syntax,
+                    hirs: revision.hirs,
+                    bytes: bytes,
                     product: product,
                     navigation: navigation,
                     sources: sources,
@@ -615,7 +763,6 @@ impl Session {
                     dir: String.from_str(req.cache_dir),
                     key: project.key.*,
                     configuration: project.configuration.*,
-                    index_keys: revision.keys,
                     expanded: expanded,
                     root: root,
                     world: fc,

@@ -2,6 +2,9 @@
 import argparse
 from collections import Counter
 import json
+import math
+import statistics
+import threading
 from pathlib import Path
 import shutil
 import signal
@@ -58,6 +61,8 @@ class Client:
             command,
             cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.latest = {}
+        self.watches = {}
+        self.dynamic = False
         self.writer = ThreadPoolExecutor(max_workers=1)
 
     def exchange(self, name, events, method, params):
@@ -77,6 +82,21 @@ class Client:
                 assert "error" not in response, response
                 result = response["result"]
                 break
+            if response.get("method") in ("client/registerCapability", "client/unregisterCapability"):
+                assert self.dynamic, response
+                pending.result()
+                packet = response["params"]
+                for entry in packet.get("registrations", []):
+                    assert entry["id"] not in self.watches
+                    assert entry["method"] == "workspace/didChangeWatchedFiles"
+                    self.watches[entry["id"]] = entry["registerOptions"]["watchers"]
+                for entry in packet.get("unregisterations", []):
+                    assert entry["method"] == "workspace/didChangeWatchedFiles"
+                    self.watches.pop(entry["id"])
+                data = json.dumps(dict(jsonrpc="2.0", id=response["id"], result=None)).encode()
+                self.proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+                self.proc.stdin.flush()
+                continue
             assert response.get("method") == "textDocument/publishDiagnostics", response
             p = response["params"]
             codes = [d.get("code") for d in p["diagnostics"]]
@@ -106,8 +126,13 @@ class Client:
         return self.exchange(name, [], "textDocument/diagnostic",
                              dict(textDocument=document(file)))[1]["items"]
 
-    def start(self, root):
-        self.exchange(None, [], "initialize", dict(rootUri=root.as_uri(), capabilities={}))
+    def start(self, root, dynamic=False):
+        self.dynamic = dynamic
+        capabilities = {}
+        if dynamic:
+            capabilities["workspace"] = dict(didChangeWatchedFiles=dict(
+                dynamicRegistration=True, relativePatternSupport=True))
+        self.exchange(None, [], "initialize", dict(rootUri=root.as_uri(), capabilities=capabilities))
         self.proc.stdin.write(frame("initialized", {}))
 
     def finish(self):
@@ -118,7 +143,7 @@ class Client:
         assert code == 0, code
 
 
-def same_package(client, root, count):
+def make_package(root, count):
     src = root / "src"
     src.mkdir()
     shutil.copyfile(FIXTURES / "wave6_query/package.fl", root / "package.fl")
@@ -131,6 +156,12 @@ def same_package(client, root, count):
     b = "pub fn value() -> bool { true }\n"
     for f in files:
         f.write_text(a)
+    return caller, files, imports, body, a, b
+
+
+def same_package(client, root, count):
+    caller, files, imports, body, a, b = make_package(root, count)
+    src = caller.parent
     first = client.barrier("open-caller", [opened(caller)], caller)
     assert first and not first[0][2], first
     for together in [True, False, False, True, True, False]:
@@ -334,6 +365,102 @@ def file_lifecycle(client, root):
 
 
 
+def include_lifecycle(client, root):
+    source = root / "lib.fl"
+    extra = root / "assets" / "config.txt"
+    extra.parent.mkdir()
+    extra.write_bytes(b"ok")
+    source.write_text('pub const text = @builtin.include_str("assets/config.txt");\n')
+    first = client.barrier("include-open", [opened(source)], source)
+    client.expect(first, source, 1, [])
+    expected = [[dict(globPattern=dict(baseUri=extra.parent.as_uri(), pattern=extra.name))]]
+    assert list(client.watches.values()) == expected, client.watches
+    for name, data, kind in [("delete", None, 3), ("create", b"ok", 1),
+                             ("bad-utf8", b"\xff", 2), ("restore", b"ok", 2)]:
+        if data is None:
+            extra.unlink()
+        else:
+            extra.write_bytes(data)
+        changes = [frame("workspace/didChangeWatchedFiles",
+                         dict(changes=[document(extra, type=kind)]))]
+        pushed = client.barrier("include-" + name, changes, source)
+        codes = [] if data == b"ok" else ["E3015"]
+        client.expect(pushed, source, 1, codes)
+        assert [d.get("code") for d in client.pull("include-pull-" + name, source)] == codes
+        assert list(client.watches.values()) == expected, client.watches
+    client.exchange("include-close", [frame("textDocument/didClose",
+                    dict(textDocument=document(source)))], "workspace/symbol", dict(query="text"))
+    assert not client.watches, client.watches
+
+
+def resident_kib(proc):
+    values = {}
+    for line in Path(f"/proc/{proc.pid}/status").read_text().splitlines():
+        key, _, rest = line.partition(":")
+        if key in ("VmRSS", "VmHWM"):
+            values[key] = int(rest.split()[0])
+    return values["VmRSS"], values["VmHWM"]
+
+
+def stress(client, root, count, rounds, max_p95_ms):
+    # Linux exposes the process high-water mark directly. Sample resident
+    # memory after responses as well, to separate the peak from steady state.
+    stopped = threading.Event()
+    failures = []
+
+    def guard():
+        while not stopped.wait(0.025):
+            try:
+                rss, _ = resident_kib(client.proc)
+            except (FileNotFoundError, KeyError, ProcessLookupError):
+                return
+            available = next(int(line.split()[1]) for line in Path("/proc/meminfo").read_text().splitlines()
+                             if line.startswith("MemAvailable:"))
+            if rss > 1024 * 1024 or available < 4096 * 1024:
+                failures.append(f"stress stopped at RSS={rss} KiB, MemAvailable={available} KiB")
+                client.proc.kill()
+                return
+
+    watcher = threading.Thread(target=guard, daemon=True)
+    watcher.start()
+    try:
+        caller, files, imports, body, a, b = make_package(root, count)
+        docs = files + [caller]
+        initial = client.barrier("stress-open", [opened(p) for p in docs], caller)
+        assert sorted(initial) == sorted((p.name, 1, []) for p in docs), initial
+        before, _ = resident_kib(client.proc)
+        durations, samples = [], []
+        for version in range(2, rounds + 2):
+            to_bool = version % 2 == 0
+            events = [changed(f, version, b if to_bool else a) for f in files]
+            source = imports + (body.replace("u32", "bool") if to_bool else body)
+            events.append(changed(caller, version, source))
+            start = time.monotonic()
+            seen = client.barrier(None, events, caller)
+            durations.append((time.monotonic() - start) * 1000)
+            assert sorted(seen) == sorted((p.name, version, []) for p in docs), (version, seen)
+            rss, peak = resident_kib(client.proc)
+            samples.append(rss)
+        assert not client.pull("stress-final", caller)
+        width = min(10, max(1, rounds // 4))
+        p95 = sorted(durations)[math.ceil(0.95 * rounds) - 1]
+        report = dict(name="stress", rounds=rounds, files=count + 1, final_version=rounds + 1,
+                      publications=rounds * len(docs), intermediate_errors=0,
+                      p50_ms=round(statistics.median(durations), 2), p95_ms=round(p95, 2),
+                      max_ms=round(max(durations), 2), open_rss_mib=round(before / 1024, 2),
+                      window=width, first_rss_mib=round(statistics.median(samples[:width]) / 1024, 2),
+                      last_rss_mib=round(statistics.median(samples[-width:]) / 1024, 2),
+                      peak_rss_mib=round(peak / 1024, 2))
+        print(json.dumps(report), flush=True)
+        if max_p95_ms is not None:
+            assert p95 <= max_p95_ms, (p95, max_p95_ms)
+    finally:
+        stopped.set()
+        watcher.join()
+        if failures:
+            raise MemoryError(failures[0])
+
+
 def timeout(signum, frame):
     raise TimeoutError("burst probe exceeded 60 seconds")
 
@@ -370,13 +497,21 @@ if __name__ == "__main__":
     parser.add_argument("--report-only", action="store_true",
                         help="record an older server's publications without enforcing batch guarantees")
     parser.add_argument("--cache-cases", action="store_true", help="isolate warnings and macro expansion")
+    parser.add_argument("--rounds", type=int, help="repeat a synchronized edit burst (Linux RSS monitoring)")
+    parser.add_argument("--max-p95-ms", type=float, help="require --rounds response P95 at most this many ms")
     args = parser.parse_args()
+    if args.rounds is not None and (args.rounds < 1 or args.cache_cases or args.report_only):
+        parser.error("--rounds requires a positive count and runs strict batch validation separately")
+    if args.max_p95_ms is not None and (args.rounds is None or args.max_p95_ms <= 0):
+        parser.error("--max-p95-ms must be positive and requires --rounds")
     signal.signal(signal.SIGALRM, timeout)
     cases = [(same_package, (args.count,)), (cross_package, ()), (ranges, ())]
     if not args.report_only:
-        cases.extend([(scheduling, ()), (file_lifecycle, ())])
+        cases.extend([(scheduling, ()), (file_lifecycle, ()), (include_lifecycle, ())])
     if args.cache_cases:
         cases = [(cache_case, (warn, expand)) for warn in (False, True) for expand in (False, True)]
+    if args.rounds is not None:
+        cases = [(stress, (args.count, args.rounds, args.max_p95_ms))]
     for case, params in cases:
         if args.cache_cases:
             print(f"case warning={params[0]} expansion={params[1]}", flush=True)
@@ -386,7 +521,7 @@ if __name__ == "__main__":
                             verify=not args.report_only)
             signal.alarm(60)
             try:
-                client.start(root)
+                client.start(root, dynamic=case is include_lifecycle)
                 case(client, root, *params)
                 client.finish()
             finally:

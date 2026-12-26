@@ -38,6 +38,7 @@ struct Session {
     sysroot: String,
     cache_dir: String,
     initialized: bool = false,
+    label_offsets: bool = false,
     shutdown: bool = false,
     finished: bool = false,
     status: i32 = 0i32,
@@ -84,6 +85,8 @@ impl Session {
             self.initialized.* = true;
 
             return if editor {
+                self.workspace.watches.enabled.* = lsp_watch.supported(packet, params);
+                self.label_offsets.* = lsp.label_offsets(packet, params);
                 lsp.initialize()
             } else {
                 mcp.initialize(packet, params, self.protocol.as_str())
@@ -134,7 +137,12 @@ impl Session {
             .InvalidRequest,
         ) while packet.kind(top) != .object or packet.text(top, "jsonrpc") != "2.0";
 
-        let method? = packet.text(top, "method") else { return failure("null", .InvalidRequest); }
+        let method? = packet.text(top, "method") else {
+            if self.workspace.watches.accept(packet) {
+                return self.workspace.watches.refresh(self.workspace.roots);
+            }
+            return failure("null", .InvalidRequest);
+        }
         let mut_id = packet.field(top, "id");
         let notify = mut_id.is_none();
         var id = String.new();

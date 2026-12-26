@@ -47,6 +47,7 @@ struct UnitJob {
     decl: DeclId,
     stage: Stage,
     failed: Failures,
+    cancel: ?*cancellation.Token = null,
 }
 
 struct Pending {
@@ -61,11 +62,13 @@ derive Clone, Copy for Pending;
 
 enum Job {
     unit(UnitJob),
-    member { task: *luna_verify.VerificationTask, trace: bool },
-    assumptions(verify_units.AssumptionsTask),
+    member { task: *luna_verify.VerificationTask, trace: bool, cancel: ?*cancellation.Token },
+    assumptions { task: verify_units.AssumptionsTask, cancel: ?*cancellation.Token },
 }
 
--- SAFETY: run joins before any input or slot is released. Every member
+-- SAFETY: the coordinator keeps the immutable cancellation token alive
+-- until the pool joins. Only its atomics can change across threads.
+-- The same barrier protects every input and slot. Every member
 -- job has a distinct proof, PTC scope, result slot and timing cell.
 unsafe impl Send for Job {}
 
@@ -73,11 +76,13 @@ impl Task for Job {
     fn run(self, worker: usize) -> Control {
         self match {
             .unit(job) => job.run(worker),
-            .member { task, trace } => {
+            .member { task, trace, cancel } => {
+                return Control.cancel while cancellation.stopped(cancel);
                 task.run(worker, .trace = trace);
                 Control.proceed
             },
-            .assumptions(task) => {
+            .assumptions { task, cancel } => {
+                return Control.cancel while cancellation.stopped(cancel);
                 task.run(worker);
                 Control.proceed
             },
@@ -124,8 +129,10 @@ fn dispatch(pool: ?*ThreadPool<Job>, group: TaskGroup<Job>, count: usize) -> boo
 
 fn verify_wave(
     pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
     tasks: Slice<luna_verify.VerificationTask>,
 ) -> !luna_verify.VerifyErr void {
+    return error luna_verify.VerifyErr.CfgMalformed while cancellation.stopped(cancel);
     let trace = timings.verify_enabled();
     let started = if trace { std.time.Instant.now() } else { null }
 
@@ -147,7 +154,7 @@ fn verify_wave(
     var group = TaskGroup<Job>.new();
     for i in 0usize..slots.len() {
         let task = tasks[slots[i].index.*];
-        group.push(Job.member { task: task, trace: trace });
+        group.push(Job.member { task: task, trace: trace, cancel: cancel });
     }
     return error luna_verify.VerifyErr.CfgMalformed while not dispatch(pool, group, tasks.len());
     if trace {
@@ -157,6 +164,7 @@ fn verify_wave(
 
 fn assumptions_wave(
     pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     batch: Slice<Pending>,
@@ -167,24 +175,15 @@ fn assumptions_wave(
         let item = batch[i].*;
         var src = inputs[item.source].*;
         src.synth_decls = fc.decls;
-        group
-            .push(
-                Job
-                    .assumptions(
-                        verify_units.AssumptionsTask {
-                            fc: fc,
-                            input: src,
-                            decl: item.decl,
-                            slot: slots[i],
-                        },
-                    ),
-            );
+        let task = verify_units.AssumptionsTask { fc: fc, input: src, decl: item.decl, slot: slots[i] }
+        group.push(Job.assumptions { task: task, cancel: cancel });
     }
     dispatch(pool, group, batch.len())
 }
 
 impl UnitJob {
     fn run(self, worker: usize) -> Control {
+        return Control.cancel while cancellation.stopped(self.cancel);
         let fc = self.root;
         var pt = PerThread<fc>.new(worker.as(u16));
         let result = self.stage match {
@@ -201,7 +200,10 @@ impl UnitJob {
                 let inputs = [self.source];
                 let batch =
                     [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
-                verify_units.publish(pt.ref, inputs.as_slice(), batch.as_slice(), false, discard)! {
+                verify_units.publish(
+                    pt.ref, inputs.as_slice(), batch.as_slice(), false, discard,
+                    .cancel = self.cancel,
+                )! {
                     _ => self.failed.report(),
                 }
                 return Control.proceed;
@@ -220,7 +222,10 @@ impl UnitJob {
                 let inputs = [self.source];
                 let batch =
                     [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
-                verify_units.publish(pt.ref, inputs.as_slice(), batch.as_slice(), false, discard)! {
+                verify_units.publish(
+                    pt.ref, inputs.as_slice(), batch.as_slice(), false, discard,
+                    .cancel = self.cancel,
+                )! {
                     _ => self.failed.report(),
                 }
                 return Control.proceed;
@@ -240,10 +245,12 @@ fn run_units(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
     batch: Slice<Pending>,
     stage: Stage,
     failed: Failures,
 ) -> !DriverErr void {
+    cancellation.checkpoint(cancel)!;
     return while batch.is_empty();
     var slots = Vec<Slot>.with_capacity(batch.len());
     for i in 0usize..batch.len() {
@@ -268,6 +275,7 @@ fn run_units(
                             decl: item.decl,
                             stage: stage,
                             failed: failed.share(),
+                            cancel: cancel,
                         },
                     ),
             );
@@ -279,6 +287,7 @@ fn signatures(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
     .dirty: ?Slice<bool> = null,
 ) -> !DriverErr void {
     let failed = Failures.new();
@@ -313,7 +322,7 @@ fn signatures(
                     );
             }
         }
-        run_units(fc, inputs, pool, batch.as_slice(), .signatures, failed.share())!;
+        run_units(fc, inputs, pool, cancel, batch.as_slice(), .signatures, failed.share())!;
         for i in 0usize..batch.len() {
             if fc.decls.signature(batch[i].decl.*).is_none() {
                 failed.report();
@@ -324,7 +333,12 @@ fn signatures(
     return error DriverErr.CompilationFailed while failed.any();
 }
 
-fn index_impls(fc: *Fcu, inputs: Slice<UnitInput>, pool: ?*ThreadPool<Job>) -> !DriverErr void {
+fn index_impls(
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void {
     var builder = ImplIndexBuilder.new();
     var pending = Vec<luna_elab.SignatureObligation>.new();
     var failed = false;
@@ -348,7 +362,7 @@ fn index_impls(fc: *Fcu, inputs: Slice<UnitInput>, pool: ?*ThreadPool<Job>) -> !
     }
     if not trait_jobs.is_empty() {
         let trait_failed = Failures.new();
-        run_units(fc, inputs, pool, trait_jobs.as_slice(), .signatures, trait_failed.share())!;
+        run_units(fc, inputs, pool, cancel, trait_jobs.as_slice(), .signatures, trait_failed.share())!;
         if trait_failed.any() {
             failed = true;
         }
@@ -476,18 +490,27 @@ fn analyze(
     discard: bool,
     .revision: ?*revisions.Revision = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
+    .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr void {
+    cancellation.checkpoint(cancel)!;
     -- Header, contract and body workers can all synthesize names. Finish
     -- exclusive prefix construction before the first worker sees the FCU.
     fc.strings.seal_source();
     let workers = requests.effective_workers(jobs)!;
     if workers == 1usize {
-        return analyze_inputs(fc, inputs, workers, null, fuel, discard, revision, inc_ctx);
+        let result = analyze_inputs(fc, inputs, workers, null, cancel, fuel, discard, revision, inc_ctx);
+        cancellation.checkpoint(cancel)!;
+        return result;
     }
     var threads = ThreadPool<Job>.new(workers)! {
         _ => return error DriverErr.CompilationFailed,
     }
-    analyze_inputs(fc, inputs, workers, threads.ref, fuel, discard, revision, inc_ctx)
+    let result = analyze_inputs(fc, inputs, workers, threads.ref, cancel, fuel, discard, revision, inc_ctx);
+    -- A cancelled wave deliberately leaves some job slots empty. Translate
+    -- it only after all active workers have joined, before any diagnostics
+    -- or incomplete analysis can be used as a resident result.
+    cancellation.checkpoint(cancel)!;
+    result
 }
 
 -- Materialize skipped local declaration bodies in parallel when an incremental
@@ -541,6 +564,7 @@ fn analyze_inputs(
     inputs: Slice<UnitInput>,
     workers: usize,
     pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
     fuel: u64,
     discard: bool,
     revision: ?*revisions.Revision,
@@ -555,14 +579,14 @@ fn analyze_inputs(
     let dirty = if refreshing { revision.unwrap().changed.as_slice() } else { null }
     if refreshing {
         -- The revision barrier verified all impl and initializer inputs.
-        signatures(fc, inputs, pool, .dirty = dirty)!;
+        signatures(fc, inputs, pool, cancel, .dirty = dirty)!;
     } else {
-        let indexed = index_impls(fc, inputs, pool);
+        let indexed = index_impls(fc, inputs, pool, cancel);
 
         -- A failed method obligation does not erase unrelated impl heads.
         -- Keep the fully collected index through the diagnostic pass, then
         -- discard it before any body, constant or layout can consume it.
-        let checked = signatures(fc, inputs, pool);
+        let checked = signatures(fc, inputs, pool, cancel);
         indexed! {
             err => {
                 fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
@@ -572,10 +596,12 @@ fn analyze_inputs(
         checked!;
     }
 
+    cancellation.checkpoint(cancel)!;
     check_layouts<fc>(inputs, dirty)!;
 
     -- A dirty file may also contain unchanged generator bodies. Demand
     -- them before submitting their consumers, reusing clean FCU slots.
+    cancellation.checkpoint(cancel)!;
     constants.initializers(fc, inputs, fuel, .dirty = dirty)!;
 
     var pt = PerThread<fc>.new(0u16);
@@ -674,8 +700,8 @@ fn analyze_inputs(
     -- own declaration. The failure flag lives until the group joins.
     -- Consumer contracts expand calls through the published spec paths.
     -- Joining the first group makes that lookup independent of worker order.
-    run_units(fc, inputs, pool, specs.as_slice(), .spec_views, invalid_contract.share())!;
-    run_units(fc, inputs, pool, contracts.as_slice(), .contracts, invalid_contract.share())!;
+    run_units(fc, inputs, pool, cancel, specs.as_slice(), .spec_views, invalid_contract.share())!;
+    run_units(fc, inputs, pool, cancel, contracts.as_slice(), .contracts, invalid_contract.share())!;
     return error DriverErr.CompilationFailed while invalid_contract.any();
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
     verify_synthesized(fc, inputs)!;
@@ -732,6 +758,7 @@ fn analyze_inputs(
     var checks = luna_verify.CallbackChecks.new();
     var unavailable = Vec<usize>.new();
     while start < local.len() {
+        cancellation.checkpoint(cancel)!;
         let pkg = local[start].pkg.*;
         let start_module = local[start].module.*;
         var end = start + 1usize;
@@ -746,7 +773,7 @@ fn analyze_inputs(
 
         let batch = locals.slice(start, end).unwrap();
         let body_failures = Failures.new();
-        run_units(fc, inputs, pool, batch, .bodies, body_failures.share())!;
+        run_units(fc, inputs, pool, cancel, batch, .bodies, body_failures.share())!;
         var complete = not body_failures.any();
         for i in 0usize..batch.len() {
             if fc.decls.body(batch[i].decl.*).is_none() {
@@ -756,7 +783,7 @@ fn analyze_inputs(
         }
         if complete {
             verify_units
-                .publish(pt.ref, inputs, batch, true, discard, .checks = checks.ref, .pool = pool)! {
+                .publish(pt.ref, inputs, batch, true, discard, .checks = checks.ref, .pool = pool, .cancel = cancel)! {
                 .CompilationFailed => complete = false,
                 err => return error err,
             }
@@ -824,14 +851,14 @@ fn analyze_inputs(
     -- `<= workers` (hot in L1/L2 cache during verify, then immediately freed).
     let failed = Failures.new();
     if unavailable.is_empty() {
-        run_units(fc, inputs, pool, public_jobs, .body_and_verify_public(discard), failed.share())!;
+        run_units(fc, inputs, pool, cancel, public_jobs, .body_and_verify_public(discard), failed.share())!;
     } else {
         start = 0usize;
         let batch_width = workers * 8usize;
         while start < interfaces.len() {
             let end = (start + batch_width).min(interfaces.len());
             let batch = public_jobs.slice(start, end).unwrap();
-            run_units(fc, inputs, pool, batch, .bodies, failed.share())!;
+            run_units(fc, inputs, pool, cancel, batch, .bodies, failed.share())!;
             var ready = Vec<Pending>.with_capacity(batch.len());
             for i in start..end {
                 if fc.decls.body(public_jobs[i].decl.*).is_none() {
@@ -850,7 +877,7 @@ fn analyze_inputs(
             }
 
             -- Join before elaborating more bodies to bound live IR storage.
-            run_units(fc, inputs, pool, ready.as_slice(), .verify_public(discard), failed.share())!;
+            run_units(fc, inputs, pool, cancel, ready.as_slice(), .verify_public(discard), failed.share())!;
             start = end;
         }
     }

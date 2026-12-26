@@ -11,10 +11,21 @@ use luna_hir.{FileHir, HirNodeId}
 use std.prelude.*;
 
 struct Revision {
+    source_count: usize = 0usize,
+    previous_syntax: ?luna_resolve.SyntaxCache = null,
+    syntax: luna_resolve.SyntaxCache = luna_resolve.SyntaxCache.new(),
+    syntax_budget: usize = 0usize,
+    previous_tree: ?luna_resolve.ModuleTree = null,
+    hirs: Vec<FileHir> = Vec<FileHir>.new(),
+    hir_budget: usize = 0usize,
+    hir_bytes: usize = 0usize,
+    reuse_lowering: bool = false,
+    bindings_changed: bool = false,
+    reuse_index: bool = false,
+    reused_syntax: usize = 0usize,
+    reused_hirs: usize = 0usize,
     changed: Vec<bool> = Vec<bool>.new(),
     previous: Vec<outline.Hit> = Vec<outline.Hit>.new(),
-    previous_keys: Vec<Digest128> = Vec<Digest128>.new(),
-    keys: Vec<Digest128> = Vec<Digest128>.new(),
     references: Vec<Vec<usize>> = Vec<Vec<usize>>.new(),
     reused_files: usize = 0usize,
     traced_files: usize = 0usize,
@@ -24,7 +35,76 @@ struct Revision {
     incremental: bool = false,
 }
 
+-- Refresh and failed editor transactions both retain the original
+-- StringPool but release all products built against an obsolete graph.
+fn clear_products(fc: *Fcu) {
+    fc.decls.* = luna_fcu.DenseDeclTable.new();
+    fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
+    fc.units.* = luna_fcu.UnitTable.new();
+    fc.deps.* = luna_fcu.DepGraph.new();
+    fc.pool.* = luna_pool.SemanticPool.new();
+}
+
+fn reject(reason: str, index: usize) -> bool {
+    if timings.is_enabled() {
+        eprintln("[resident] rebuild={} index={}", reason, index);
+    }
+    false
+}
+
 impl Revision {
+    fn begin_lowering(*self, tree: *luna_resolve.ModuleTree, count: usize, previous: ?luna_resolve.ModuleTree) {
+        let old? = previous else { return; }
+        if not tree.same_bindings(old.ref) {
+            -- Imports can retarget existing names without changing owner
+            -- IDs, source text, or previously observed reference edges.
+            self.bindings_changed.* = true;
+            self.hirs.clear();
+            self.previous.clear();
+            return;
+        }
+        self.reuse_index.* = true;
+        return while self.hirs.is_empty() or self.hirs.len() > count;
+        -- Carry the over-approximation of absent lookups made while
+        -- lowering reused files. New lookups can only add dependencies.
+        for i in 0usize..old.negative_deps.len() {
+            let key = old.negative_deps.key_at(i).unwrap();
+            let _ = tree.negative_deps.insert(key, true);
+        }
+        self.hirs.reverse();
+        self.reuse_lowering.* = true;
+    }
+
+    fn take_hir(*self, file: source_map.FileId, module: luna_base.ModuleId, unchanged: bool) -> ?FileHir {
+        if unchanged {
+            self.reused_syntax.* += 1usize;
+        }
+        return null while not self.reuse_lowering.*;
+        let cached? = self.hirs.pop() else { return null; }
+        return null while not unchanged or cached.file != file or cached.module != module;
+        self.reused_hirs.* += 1usize;
+        cached
+    }
+
+    fn retain_hirs(*self, files: Vec<FileHir>, count: usize) {
+        return while self.hir_budget.* == 0usize or count > files.len();
+        -- Keep a dense prefix (including upstream packages) even if the
+        -- whole workspace does not fit. No generated input is retained.
+        var bytes = 0usize;
+        var retained = 0usize;
+        for i in 0usize..count {
+            break while files[i].file.*.index() != i;
+            let amount = files[i].storage_bytes() + Type.size_of(FileHir);
+            break while amount > self.hir_budget.* - bytes;
+            bytes += amount;
+            retained += 1usize;
+        }
+        return while retained == 0usize;
+        files.truncate(retained);
+        self.hir_bytes.* = bytes;
+        self.hirs.* = files;
+    }
+
     fn collect(*self, world: *Fcu, count: usize) {
         var queue = Vec<usize>.new();
         for i in 0usize..count {
@@ -47,86 +127,115 @@ impl Revision {
     }
 
     fn trace(*self, fc: *Fcu, inputs: Slice<UnitInput>) {
+        -- Dependencies are between physical files, not HIR inputs. A single
+        -- file can own many appended implementations from derive applications.
+        let count = self.source_count.*;
+        var references = Vec<Vec<usize>>.new();
         var owners = Vec<usize>.new();
+        var seen = Vec<std.collections.HashSet<usize>>.new();
+        for i in 0usize..count {
+            references.push(Vec<usize>.new());
+            seen.push(std.collections.HashSet<usize>.new());
+            if not self.incremental.* or self.changed[i].* {
+                self.traced_files.* += 1usize;
+            }
+        }
         for i in 0usize..inputs.len() {
+            let file = inputs[i].hir.*.file.*.index();
             for _ in 0usize..inputs[i].range.*.len_usize() {
-                owners.push(i);
+                owners.push(file);
             }
         }
 
         for i in 0usize..inputs.len() {
             let source = inputs[i].*;
-            var refs = Vec<usize>.new();
-            if self.incremental.* and not self.changed[i].* {
-                -- Clean modules keep the previous FCU dependency edges.
-                self.references.push(refs);
-                continue;
-            }
-            self.traced_files.* += 1usize;
-            var seen = std.collections.HashSet<usize>.new();
-
+            let file = source.hir.file.*.index();
+            -- Expanded snapshots have a distinct FileId and only support
+            -- exact-epoch replay. They never enter incremental refresh.
+            continue while file >= count or (self.incremental.* and not self.changed[i].*);
             for j in 0usize..source.hir.node_count() {
                 let node = HirNodeId.new(j).unwrap();
-
-                -- Both a bare import and a qualified module projection
-                -- depend on the target body. Its private verification
-                -- obligations can change without a signature edit.
                 let id? = luna_elab.initializer_reference(fc, source, node) else { continue; }
                 let origin? = owners.get(id.index()) else { continue; }
-                continue while origin == i or origin >= inputs.len() or seen.contains(origin);
-                let _ = seen.insert(origin);
-                refs.push(origin);
+                continue while origin == file or origin >= count or seen[file].contains(origin);
+                let _ = seen[file].insert(origin);
+                references[file].push(origin);
             }
-
-            self.references.push(refs);
         }
+        self.references.* = references;
     }
 
     fn can_refresh(*self, fc: *Fcu, files: *Vec<FileHir>) -> bool {
-        return false while files.len() != self.changed.len();
+        let count = self.source_count.*;
+        return reject("bindings", count) while self.bindings_changed.*;
+        return reject("file-count", count) while self.changed.len() != count or files.len() < count;
         var cursor = 0usize;
         for i in 0usize..files.len() {
             let file = files[i];
-            let expected_file? = source_map.FileId.from_raw(i.as(u32)) else { return false; }
-            return false while i >= u32.MAX.as(usize) or file.file.* != expected_file;
+            let origin = file.file.*.index();
+            return reject("origin", i) while origin >= count or (i < count and origin != i);
+            let dirty = self.changed[origin].*;
 
             let owners = file.owners_slice();
             for j in 0usize..owners.len() {
                 let id? = DeclId.from_index(cursor) else { return false; }
                 cursor += 1usize;
 
-                let prior? = fc.decls.source(id) else { return false; }
+                let prior? = fc.decls.source(id) else { return reject("owner-source", i); }
                 let old = prior.owner;
                 let new = owners[j].*;
-                return false while prior.file != file.file.*
+                return reject("owner-identity", i) while prior.pkg != file.pkg.* or prior.file != file.file.*
                     or old.module != new.module
                     or old.name != new.name
                     or old.decl_id != new.decl_id
                     or old.lexical_parent != new.lexical_parent
                     or old.item_tag != new.item_tag
                     or old.visibility != new.visibility
-                    or old.modifiers != new.modifiers;
+                    or old.modifiers != new.modifiers
+                    or old.repr_visibility != new.repr_visibility
+                    or old.named_impl_or_derive != new.named_impl_or_derive
+                    or old.template_module != new.template_module
+                    or old.mount_parent != new.mount_parent
+                    or old.is_transparent_body != new.is_transparent_body;
+                if not dirty {
+                    -- This also verifies that a generated product has not
+                    -- moved between applications, slots or source locations.
+                    return reject("stable-owner", i) while old != new or prior.declaration != file.diag_span(new.node);
+                    continue;
+                }
                 let different = old.header_hash != new.header_hash or old.body_hash != new.body_hash;
-                return false while different and not self.changed[i].*;
                 continue while not different;
+                -- A strategy or application changed its expansion. Rebuild
+                -- the impl index and all implicit consumers in this case.
+                return reject("derived-owner", i) while i >= count;
+                continue while new.item_tag == .test_def and old.header_hash == new.header_hash;
 
                 -- A changed impl, generator, type, or initializer may affect
                 -- implicit lookups outside the direct file reference graph.
-                return false while new.item_tag != .fn_def
+                return reject("implicit-input", i) while new.item_tag != .fn_def
                     or new.lexical_parent.is_some()
+                    or new.modifiers.is_comptime
                     or new.modifiers.is_spec
                     or new.modifiers.is_transparent_body()
                     or new.modifiers.is_open
                     or new.is_transparent_body;
             }
         }
-        cursor == fc.decls.len()
+        cursor == fc.decls.len() or reject("dense-range", cursor)
     }
 
-    fn prepare(*self, fc: *Fcu, files: *Vec<FileHir>) {
+    fn prepare(*self, fc: *Fcu, files: *Vec<FileHir>, count: usize) {
+        self.source_count.* = count;
         return while self.changed.is_empty();
         self.incremental.* = self.can_refresh(fc, files);
         if self.incremental.* {
+            -- Jobs consume an input-indexed mask. Each generated HIR
+            -- inherits the dirty bit of the file containing its application.
+            for i in count..files.len() {
+                let file = files[i].file.*.index();
+                let dirty = self.changed[file].*;
+                self.changed.push(dirty);
+            }
             -- The previous synchronous analysis has joined all workers.
             unsafe {
                 fc.decls.reclaim_headers();
@@ -136,16 +245,15 @@ impl Revision {
 
         -- All HIR symbols were interned against this world. Keep that
         -- interner, but drop products whose declaration namespace changed.
-        fc.decls.* = luna_fcu.DenseDeclTable.new();
-        fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
-        fc.units.* = luna_fcu.UnitTable.new();
-        fc.deps.* = luna_fcu.DepGraph.new();
-        fc.pool.* = luna_pool.SemanticPool.new();
+        clear_products(fc);
     }
 
-    fn refresh(*self, fc: *Fcu, file: *FileHir, i: usize, range: ExtraSlice) -> bool {
+    fn refresh(*self, fc: *Fcu, file: *FileHir, i: usize, range: ExtraSlice) -> bool
+    where
+        outcomes modify(self, file) and fc.decls_outcomes() and io_effect(),
+    {
         let dirty = self.changed[i].*;
-        if not dirty {
+        if not dirty and i < self.source_count.* {
             self.reused_files.* += 1usize;
         }
 

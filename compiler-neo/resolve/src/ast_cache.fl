@@ -147,14 +147,14 @@ pub struct SyntaxCache {
 }
 
 impl SyntaxCache {
-    pub fn remember(*self, ast: AstTree<map, file>, budget: usize)
+    pub fn new() -> Self = Self {}
+
+    pub fn remember(*self, file: FileId, tree: luna_syntax.RetainedTree, budget: usize)
     where
-        quote map: *SourceMap,
-        quote file: FileId,
-        outcomes modify(self) and read(map, ast'cell) and kill(self.trees.buffer()) and connect(ast'cell, self) and io_effect(),
+        outcomes modify(self) and read(tree'cell) and kill(self.trees.buffer())
+            and connect(tree'cell, self) and io_effect(),
     {
         return while self.bytes.* >= budget;
-        let tree? = luna_syntax.RetainedTree.capture<map, file>(ast) else { return; }
         let bytes = tree.ref.storage_bytes();
         return while bytes > budget - self.bytes.*;
         while self.trees.len() <= file.index() {

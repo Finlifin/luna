@@ -58,7 +58,11 @@ where
         }
     }
 
-    pub fn check_stats(*self) -> resident.CheckStats = self.state.stats.*;
+    pub fn check_stats(*self) -> resident.CheckStats = self.state.summary_stats();
+
+    pub fn set_resident_watermarks(*self, limits: resident.ResidentWatermarks) {
+        self.state.watermarks.* = limits;
+    }
 
     pub fn overlay_count(*self) -> usize = self.overlay_count.*;
 

@@ -102,36 +102,91 @@ fn scope_of(h: *FileHir, links: *Vec<?HirNodeId>, id: HirNodeId, hit: *Hit) {
     var current = id;
     while links.get(current.index()).unwrap() is parent? do {
         let span = h.diag_span(parent).unwrap();
-        let kind = h.kind_name(parent);
-        if kind matches "let_stmt" or "var_stmt" or "const_stmt" {
-            hit.begin.* = span.start + span.len;
-            if kind != "const_stmt" and current == id and h.node(parent).unwrap().children.len() == 2u32 {
-                hit.inferred_local.* = true;
-            }
-        }
-        if
-            (h.element(parent) matches .item(_)?)
-                or (kind matches "block_expr" or "match_arm" or "catch_arm" or "lambda")
-        {
-            hit.end.* = span.start + span.len;
-            return;
+        h.element(parent) match {
+            .item(_)? => {
+                -- Clause parameters are introduced before the signature.
+                if h.element(id) matches .clause(.clause_parameter)? {
+                    hit.begin.* = span.start;
+                }
+                hit.end.* = span.end();
+                return;
+            },
+            .clause(.match_arm)? or .clause(.catch_arm)? => {
+                hit.end.* = span.end();
+                return;
+            },
+            .expr(e)? => {
+                let kind = h.expr_tag(e).unwrap();
+                kind match {
+                    .let_stmt or .var_stmt or .const_stmt => {
+                        hit.begin.* = span.end();
+                        hit.inferred_local.* = kind != .const_stmt and current == id
+                            and h.node(parent).unwrap().children.len() == 2u32;
+                    },
+                    .if_expr or .loop_expr if h.child(parent, 1usize) == current => {
+                        -- The pattern is visible in the success arm only.
+                        if h.child(parent, 2usize) is arm? do {
+                            hit.end.* = h.diag_span(arm).unwrap().end();
+                        } else {
+                            hit.end.* = span.end();
+                        }
+                        return;
+                    },
+                    .for_expr => {
+                        -- The iterator expression still sees the outer name.
+                        if h.child(parent, 0usize) == current {
+                            if h.child(parent, 1usize) is source? do {
+                                hit.begin.* = h.diag_span(source).unwrap().end();
+                            }
+                        }
+                        hit.end.* = span.end();
+                        return;
+                    },
+                    .block_expr or .unsafe_block or .comptime_block or .async_block
+                    or .atomic_block or .closure or .ty_fn => {
+                        hit.end.* = span.end();
+                        return;
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
         }
         current = parent;
     }
 }
 
-fn lookup_local(hits: *Vec<Hit>, name: SymId, here: DiagSpan) -> ?Target {
-    var i = hits.len();
-    while i != 0usize {
-        i -= 1usize;
-        let row = hits.get(i).unwrap();
-        break while row.span.file != here.file;
-        continue while not row.definition
-            or row.spelling != name
-            or not (row.target matches .lexical(_, _));
-        return row.target while row.begin <= here.start and here.start < row.end;
+struct Local {
+    target: Target,
+    begin: u32,
+    end: u32,
+    previous: ?usize,
+}
+
+derive Clone, Copy for Local;
+
+-- Keep declaration order for shadowing, but walk only definitions with
+-- the same spelling. Each file owns one temporary set of local chains.
+struct Locals {
+    heads: std.collections.HashMap<SymId, usize> = std.collections.HashMap<SymId, usize>.new(),
+    rows: Vec<Local> = Vec<Local>.new(),
+}
+
+impl Locals {
+    fn add_local(*self, hit: Hit) {
+        let previous = self.heads.insert(hit.spelling, self.rows.len());
+        self.rows.push(Local { target: hit.target, begin: hit.begin, end: hit.end, previous: previous });
     }
-    null
+
+    fn find(*self, name: SymId, pos: u32) -> ?Target {
+        var head = self.heads.get(name);
+        while head is index? do {
+            let row = self.rows.get(index).unwrap();
+            return row.target while row.begin <= pos and pos < row.end;
+            head = row.previous;
+        }
+        null
+    }
 }
 
 fn import_target(scope: *ResolvedPackageSet, module: ModuleId, name: SymId) -> ?Target {
@@ -163,6 +218,7 @@ fn collect(
     primary: bool,
 ) -> !DriverErr void {
     let links = parents(h);
+    var locals = Locals {}
     for i in 0usize..h.node_count() {
         let id = HirNodeId.new(i).unwrap();
         let node = h.node(id).unwrap();
@@ -215,13 +271,15 @@ fn collect(
             .clause(.parameter) or .clause(.clause_parameter) or .pattern(_)
                 if kind matches "parameter" or "clause_parameter" or "binding" or "as_bind" => {
                 hit.definition = true;
-                hit.begin = span.start + span.len;
+                -- A parameter cannot shadow a module in its own annotation.
+                hit.begin = if kind == "parameter" { full.end() } else { span.end() }
                 hit.end = u32.MAX;
                 scope_of(h, links.ref, id, hit.ref);
+                locals.ref.add_local(hit);
             },
 
             .expr(_) if kind matches "resolved_local" or "resolved_param" or "resolved_clause_param" => {
-                let key? = lookup_local(hits, name, span) else { continue; }
+                let key? = locals.ref.find(name, span.start) else { continue; }
                 hit.target = key;
             },
 
@@ -231,37 +289,11 @@ fn collect(
     }
 }
 
--- A byte-identical file can still have different binding targets
--- after import or declaration edits in a sibling module.
-fn index_key(h: *FileHir, scope: *ResolvedPackageSet) -> luna_base.Digest128 {
-    var hash = luna_base.Blake3Hasher.new();
-    hash.write_u32(h.module.*.raw_u32());
-    for i in 0usize..h.node_count() {
-        let id = HirNodeId.new(i).unwrap();
-        let node = h.node(id).unwrap();
-        let name? = node.name else { continue; }
-        hash.write_u32(i.as(u32));
-        hash.write_u32(name.raw_u32());
-        project.feed(hash.ref, h.kind_name(id));
-        node.element match {
-            .item(index) => hash.write_u32(h.owner(index).unwrap().decl_id.raw_u32()),
-            .expr(e) => {
-                if h.expr_tag(e) == .resolved_def {
-                    hash.write_u64(h.expr_raw_data(e).unwrap());
-                }
-                if import_target(scope, h.module.*, name) is .declared(decl)? do {
-                    hash.write_u32(decl.raw_u32());
-                }
-            },
-            _ => {},
-        }
-    }
-    hash.finish_128()
-}
-
 struct Lookup {
+    body_bytes: usize = 0usize,
     names: luna_resolve.BindingIndex = luna_resolve.BindingIndex.new(),
     members: editor_members.Index = editor_members.Index.new(),
+    calls: editor_signatures.Index = editor_signatures.Index {},
     files: Vec<Tuple<usize, usize>> = Vec<Tuple<usize, usize>>.new(),
     definitions: Vec<?usize> = Vec<?usize>.new(),
     owners: Vec<Vec<DeclId>> = Vec<Vec<DeclId>>.new(),
@@ -303,6 +335,9 @@ impl Lookup {
                 self.owners.push(Vec<DeclId>.new());
             }
             self.owners[file].push(id);
+            if fc.decls.body(id) is guard? do {
+                self.body_bytes.* += guard.view().estimated_bytes();
+            }
         }
     }
 }
@@ -328,6 +363,7 @@ impl Builder {
         original: usize,
         primary: luna_base.PackageId,
         revision: ?*revisions.Revision,
+        reused_hir: bool,
     ) -> !DriverErr void
     where
         quote map: *SourceMap,
@@ -335,19 +371,20 @@ impl Builder {
     {
         let start = self.hits.len();
         self.lookup.members.add(h, scope, strings);
+        self.lookup.calls.add<map, file>(tree, h);
 
         -- On expansion the original and generated file IDs are not
         -- interchangeable. Only exact-epoch requests can share their rows.
         if revision is edit? do {
-            if original == map.len() {
-                let i = edit.keys.len();
-                let key = index_key(h, scope);
-                edit.keys.push(key);
+            -- Reuse only after the complete resolver namespace and
+            -- symbol interner have been validated. Identical source
+            -- inputs then have the same HIR targets and byte positions.
+            if edit.reuse_index.* and original == map.len() {
                 let first = self.cursor.*;
                 while self.cursor.* < edit.previous.len() and edit.previous[self.cursor.*].span.file.* == file {
                     self.cursor.* += 1usize;
                 }
-                if edit.changed.get(i) == false and edit.previous_keys.get(i) == key {
+                if reused_hir or edit.changed.get(file.index()) == false {
                     self.hits.extend_from_slice(edit.previous.as_slice().slice(first, self.cursor.*).unwrap());
                     edit.reused_indices.* += 1usize;
                     self.lookup.add_file(self.hits, file, start);

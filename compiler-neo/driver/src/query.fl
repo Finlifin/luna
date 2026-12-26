@@ -175,6 +175,7 @@ fn serve_epoch(
     path_hint: str,
     status: *i32,
     payload_only: bool,
+    cancel: ?*cancellation.Token,
 ) -> !DriverErr String {
     -- The LSP consumes only the serialized projection and exit code.
     -- Other driver clients retain independent source snapshots.
@@ -199,6 +200,7 @@ fn serve_epoch(
     var response = String.new();
     render(
         cmd, req, opts, map, epoch.world, nav.hits, file, nav.tree, nav.lookup, response.ref,
+        .cancel = cancel,
         .infer_types = epoch.product.* != .indexed and epoch.code.* == 0i32,
     )!;
     response
@@ -214,20 +216,20 @@ fn serve(
     diags: *Vec<CompilerDiag>,
     path_hint: str,
     status: *i32,
+    cancel: ?*cancellation.Token,
 ) -> !DriverErr String {
     let payload_only = cache.payload_only.* and (cmd matches .query_cmd(_) or .outline_cmd);
-    let result = serve_epoch(epoch.ref, cmd, req, opts, map, diags, path_hint, status, payload_only);
+    -- Only the name buckets can grow after publishing the snapshot.
+    -- Count their allocation once, when a warm request first needs them.
+    let lazy_names = epoch.bytes != 0usize and not epoch.ref.navigation.lookup.names.is_prepared();
+    let result = serve_epoch(epoch.ref, cmd, req, opts, map, diags, path_hint, status, payload_only, cancel);
+    if lazy_names and epoch.ref.navigation.lookup.names.is_prepared() {
+        epoch.ref.bytes.* += epoch.ref.navigation.lookup.names.storage_bytes();
+        cache.make_room(epoch.bytes);
+    }
     cache.stats.index_hits.* += 1usize;
     cache.epochs.push(epoch);
     result
-}
-
--- Cancellation belongs to the current editor request. Never publish an
--- unfinished epoch. The transport maps the interrupted request to -32800.
-fn checkpoint(state: ?*resident.Session) -> !DriverErr void {
-    if state is cache? do {
-        return error DriverErr.InvalidRequest while cache.cancelled();
-    }
 }
 
 fn semantic_query(
@@ -240,6 +242,8 @@ fn semantic_query(
     state: ?*resident.Session,
     status: *i32,
 ) -> !DriverErr String {
+    let token = cancellation.capture(state);
+    let cancel = token.active();
     let path = root(fs, req.path)!;
     var settings = req;
     settings.path = path.as_str();
@@ -250,14 +254,14 @@ fn semantic_query(
     } else {
         ""
     }
-    checkpoint(state)!;
+    cancellation.checkpoint(cancel)!;
     let reusable = not opts.no_cache and cmd != .expand_cmd and state.is_some();
     let need: resident.Product = if cmd == .query_cmd(.type_q) { .typed } else { .indexed }
     var watch = resident.Watch {}
     if reusable {
         let cache = state.unwrap();
         if cache.take_current(settings, opts, need) is epoch? do {
-            return serve(cache, epoch, cmd, req, opts, map, diags, path_hint, status);
+            return serve(cache, epoch, cmd, req, opts, map, diags, path_hint, status, cancel);
         }
         watch = cache.watch();
     }
@@ -269,15 +273,17 @@ fn semantic_query(
     let fc = pending[0usize];
     let proj = project.read_project(
         settings, opts, map, fc.strings, .vfs = fs, .diagnostics = diags, .watch = watch.ref,
+        .cancel = cancel,
     )!;
-    checkpoint(state)!;
+    cancellation.checkpoint(cancel)!;
     var edit = revisions.Revision {}
     if reusable {
         let cache = state.unwrap();
         if cache.take(settings, proj.ref, need) is epoch? do {
             epoch.ref.watch.* = watch;
-            return serve(cache, epoch, cmd, req, opts, map, diags, path_hint, status);
+            return serve(cache, epoch, cmd, req, opts, map, diags, path_hint, status, cancel);
         }
+        cache.configure(edit.ref);
         if cache.begin_revision(settings, proj.ref, map, need) is old? do {
             resident.adopt(old, proj.ref, map, fc, edit.ref);
         }
@@ -289,14 +295,19 @@ fn semantic_query(
     if not path_hint.is_empty() {
         file = file_id(map, path_hint).ok_or(DriverErr.InvalidRequest)!;
     }
-    let scope = project.resolve_inputs(proj.ref, map, pool, diags, .recover = recover)!;
-    checkpoint(state)!;
+    let scope = project.resolve_inputs(
+        proj.ref, map, pool, diags, .recover = recover,
+        .revision = if reusable { edit.ref } else { null },
+        .cancel = cancel,
+    )!;
+    cancellation.checkpoint(cancel)!;
     var nav = outline.Builder {}
     let files = project.lower_inputs(
         proj.ref, scope.ref, map, pool, diags,
         .recover = recover,
         .navigation = if cmd != .expand_cmd { nav.ref } else { null },
         .revision = if reusable { edit.ref } else { null },
+        .cancel = cancel,
     )!;
     if file is raw? do {
         file = scope.ref.tree.expanded_file(raw);
@@ -306,7 +317,7 @@ fn semantic_query(
         luna_resolve.restore_expansion_diagnostics(nav.ref.front_messages, scope.tree.expansions.as_slice());
     }
 
-    checkpoint(state)!;
+    cancellation.checkpoint(cancel)!;
     let items = if cmd == .expand_cmd {
         expand.items(files.ref, proj.primary)
     } else {
@@ -333,6 +344,7 @@ fn semantic_query(
                     scope.ref,
                     files,
                     .revision = if reusable and state.is_some() { edit.ref } else { null },
+                    .cancel = cancel,
                 );
         var diagnostics = fc.take_diagnostics().sorted(map);
         diags.append(diagnostics.ref);
@@ -348,6 +360,8 @@ fn semantic_query(
                 return error e;
             },
         }
+    } else if complete and reusable {
+        edit.ref.retain_hirs(files, proj.original_files);
     }
     luna_resolve.restore_expansion_diagnostics(diags, scope.tree.expansions.as_slice());
 
@@ -366,7 +380,7 @@ fn semantic_query(
             );
     }
 
-    checkpoint(state)!;
+    cancellation.checkpoint(cancel)!;
     complete = complete and not frontend.has_errors(diags);
     nav.tree = scope.tree;
     nav.ready = true;
@@ -375,9 +389,10 @@ fn semantic_query(
     var response = String.new();
     let result = render(
         cmd, req, opts, map, pending[0usize], nav.ref.hits, file, nav.ref.tree, nav.ref.lookup, response.ref,
+        .cancel = cancel,
         .infer_types = complete and need == .typed,
     );
-    checkpoint(state)!;
+    cancellation.checkpoint(cancel)!;
     if reusable {
         state.unwrap().remember(
             settings, proj.ref, map, pending.pop().unwrap(), complete.select(0i32, 1i32),
@@ -421,12 +436,13 @@ fn render(
     tree: *luna_resolve.ModuleTree,
     lookup: *outline.Lookup,
     out: *String,
+    .cancel: ?*cancellation.Token = null,
     .infer_types: bool = true,
 ) -> !DriverErr void {
     let req = map_request(input, file, tree)!;
     if req.editor is editor? do {
         return editor_queries.render(
-            editor, req, map, fc, hits, file.ok_or(DriverErr.InvalidRequest)!, tree, lookup, out, infer_types,
+            editor, req, map, fc, hits, file.ok_or(DriverErr.InvalidRequest)!, tree, lookup, out, infer_types, cancel,
         );
     }
     let pool = fc.strings;

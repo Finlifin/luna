@@ -135,7 +135,9 @@ fn publish_upstream_cache(
     fuel: u64,
     tier: UpstreamTier,
     cache_dir: str,
+    .cancel: ?*cancellation.Token = null,
 ) -> bool {
+    return false while cancellation.stopped(cancel);
     std.fs.create_dir_all(cache_dir)! {
         _ => return false,
     }
@@ -326,7 +328,7 @@ fn publish_upstream_cache(
             inputs.push(input);
         }
 
-        analyze(up_fc.ref, inputs.as_slice(), opts.jobs, fuel, false)! {
+        analyze(up_fc.ref, inputs.as_slice(), opts.jobs, fuel, false, .cancel = cancel)! {
             _ => return false,
         }
         if standard is spkg? do {
@@ -456,10 +458,12 @@ fn compile_mounted(
     .read_only: bool = false,
     .prof: ?*timings.PhaseTimings = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
+    .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr MountAttempt
 where
     requires separated(fc, union_view(project, sources, diags, origins_out)),
 {
+    cancellation.checkpoint(cancel)!;
     let flres_path = upstream_flres_path(cache_dir, tier.key);
     let flimg_path = upstream_flimg_path(cache_dir, tier.key);
     return .miss while not std.fs.path_exists(flres_path.as_str())
@@ -538,6 +542,7 @@ where
             fc.strings,
             diags,
             .upstream_count = tier.upstream_count,
+            .cancel = cancel,
         )!;
     timings.add_hir_us(prof, t_hir);
 
@@ -921,7 +926,7 @@ where
             user_inputs.push(input);
         }
 
-        analyze(fc, user_inputs.as_slice(), jobs, fuel, discard, .inc_ctx = inc_ctx)! {
+        analyze(fc, user_inputs.as_slice(), jobs, fuel, discard, .inc_ctx = inc_ctx, .cancel = cancel)! {
             err => {
                 timings.add_elab_us(prof, t_elab);
                 return error err;
@@ -1138,9 +1143,15 @@ fn compile(
     .keep_sources: bool = false,
     .prof: ?*timings.PhaseTimings = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
+    .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr ?DeclId {
     let t_res = timings.mark_opt(prof);
-    let scope = resolve_inputs(project, sources, fc.strings, diags, .recover = navigation.is_some())!;
+    let scope = resolve_inputs(
+        project, sources, fc.strings, diags,
+        .recover = navigation.is_some(),
+        .revision = revision,
+        .cancel = cancel,
+    )!;
     origins_out.extend_from_slice(scope.tree.expansions.as_slice());
     timings.add_resolve_us(prof, t_res);
     let t_hir = timings.mark_opt(prof);
@@ -1149,6 +1160,7 @@ fn compile(
         .recover = navigation.is_some(),
         .navigation = navigation,
         .revision = revision,
+        .cancel = cancel,
     )!;
     timings.add_hir_us(prof, t_hir);
     if navigation is builder? do {
@@ -1176,6 +1188,7 @@ fn compile(
             scope.ref,
             files,
             .revision = revision,
+            .cancel = cancel,
             .keep_sources = keep_sources,
             .inc_ctx = inc_ctx,
         );
@@ -1203,8 +1216,11 @@ fn compile_resolved(
     .revision: ?*Revision = null,
     .keep_sources: bool = false,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
+    .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr ?DeclId {
+    cancellation.checkpoint(cancel)!;
     var files = Vec<luna_hir.FileHir>.new();
+    let source_count = project.original_files.*;
     files.append(lowered.ref);
     var attrs_root: ?ModuleId = null;
     var builtin_root: ?ModuleId = null;
@@ -1258,10 +1274,24 @@ fn compile_resolved(
     var cursor = 0u32;
 
     if revision is edit? do {
-        edit.prepare(fc, files.ref);
+        let before = fc.decls.len();
+        let synthetic = fc.decls.synth_count();
+        edit.prepare(fc, files.ref, project.original_files.*);
+        if timings.is_enabled() {
+            var dirty = 0usize;
+            for k in 0usize..edit.changed.len() {
+                if edit.changed[k].* { dirty += 1usize; }
+            }
+            eprintln(
+                "[resident] refresh={} sources={} derived={} dirty={} previous={} synth={} ast={} hir={}",
+                edit.incremental.*, project.original_files.*, files.len().saturating_sub(project.original_files.*),
+                dirty, before, synthetic, edit.reused_syntax.*, edit.reused_hirs.*,
+            );
+        }
     }
 
     for i in 0usize..files.len() {
+        cancellation.checkpoint(cancel)!;
         let range = if revision is edit? do {
             if edit.incremental.* {
                 let existing = luna_base.ExtraSlice.new(cursor, files[i].owner_count().as(u32)).unwrap();
@@ -1277,7 +1307,17 @@ fn compile_resolved(
         cursor += range.len();
         let input = UnitInput.new(files[i], range).unwrap();
         link_owners(input, links.ref)!;
-        luna_elab.prepare_literals(fc, input);
+        -- The interner is carried forward whenever a revision is
+        -- refreshed. Tokens, operator suffixes and decoded strings in
+        -- clean HIR inputs are already interned against that same pool.
+        let prepare = if revision is edit? do {
+            not edit.incremental.* or edit.changed[i].*
+        } else {
+            true
+        }
+        if prepare {
+            luna_elab.prepare_literals(fc, input);
+        }
 
         if not entry.is_empty() and input.hir.pkg.* == primary {
             for j in 0usize..range.len_usize() {
@@ -1337,6 +1377,7 @@ fn compile_resolved(
     let projections = do {
         var inputs = Vec<UnitInput>.new();
         for i in 0usize..files.len() {
+            cancellation.checkpoint(cancel)!;
             var input = UnitInput.new(files[i], ranges[i].*).unwrap();
             input.build_inputs = snapshot;
             input.source_names = source_names.ref;
@@ -1365,7 +1406,17 @@ fn compile_resolved(
             edit.trace(fc, inputs.as_slice());
         }
 
-        analyze(fc, inputs.as_slice(), jobs, fuel, discard, .revision = revision, .inc_ctx = inc_ctx)!;
+        analyze(
+            fc, inputs.as_slice(), jobs, fuel, discard,
+            .revision = revision, .inc_ctx = inc_ctx, .cancel = cancel,
+        )! {
+            err => {
+                if revision is edit? do {
+                    edit.retain_hirs(files, source_count);
+                }
+                return error err;
+            },
+        }
         if inc_ctx is ctx? do {
             if ctx.private_summary_drifted.* {
                 return null;
@@ -1405,6 +1456,8 @@ fn compile_resolved(
                         fuel,
                     );
         }
+    } else if revision is edit? do {
+        edit.retain_hirs(files, source_count);
     }
     selected
 }
@@ -1501,6 +1554,9 @@ fn process(
     .vfs: ?*vfs_kit.Vfs = null,
     .state: ?*resident.Session = null,
 ) -> !DriverErr DriverResponse {
+    let token = cancellation.capture(state);
+    let cancel = token.active();
+    cancellation.checkpoint(cancel)!;
     let opts = native_attrs.resolve_cpu(options);
     var watch = resident.Watch {}
     if cmd == .check_cmd and not opts.no_cache {
@@ -1562,6 +1618,7 @@ fn process(
         .tests = cmd == .test_cmd,
         .diagnostics = diags.ref,
         .watch = if editor { watch.ref } else { null },
+        .cancel = cancel,
     )! {
         .CompilationFailed
             if has_errors(
@@ -1580,6 +1637,7 @@ fn process(
 
     -- Wave-5 `< 5ms` Path-1 incremental hot-patch fast path: skip lexing/parsing/elaborating
     -- untouched modules when a verified `.flpatch` + workspace snapshot matches on disk.
+    cancellation.checkpoint(cancel)!;
     let input_files = sources.len();
     let cache_executable =
         vfs.is_none()
@@ -1667,10 +1725,12 @@ fn process(
         }
     }
 
+    cancellation.checkpoint(cancel)!;
     var edit = Revision {}
     if checkable and cmd == .check_cmd {
         if state is shared? do {
             shared.stats.checks.* += 1usize;
+            shared.configure(edit.ref);
 
             if shared.begin_revision(req, project.ref, sources.ref, .checked) is epoch? do {
                 resident.adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref);
@@ -1805,6 +1865,7 @@ fn process(
                     opts.target,
                     .read_only = mount_ro,
                     .keep_sources = use_p13_stack,
+                    .cancel = cancel,
                     .prof = prof.ref,
                     .inc_ctx = maybe_inc_ctx,
                 )! {
@@ -1857,6 +1918,7 @@ fn process(
                                     req.fuel,
                                     sys_tier,
                                     sys_dir.as_str(),
+                                    .cancel = cancel,
                                 )
                             {
                                 published = true;
@@ -1875,6 +1937,7 @@ fn process(
                                     req.fuel,
                                     tier,
                                     udir.as_str(),
+                                    .cancel = cancel,
                                 );
                         }
                         prof.upstream_publish_us += timings.PhaseTimings.elapsed_us(t_upstream);
@@ -1895,6 +1958,7 @@ fn process(
                                 opts.target,
                                 .read_only = published_ro,
                                 .keep_sources = use_p13_stack,
+                                .cancel = cancel,
                                 .prof = prof.ref,
                                 .inc_ctx = maybe_inc_ctx,
                             )! {
@@ -1941,6 +2005,7 @@ fn process(
             .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
             .navigation = if editor { navigation.ref } else { null },
             .keep_sources = use_p13_stack,
+            .cancel = cancel,
             .prof = prof.ref,
             .inc_ctx = maybe_inc_ctx,
         )! {
@@ -2007,6 +2072,7 @@ fn process(
                         opts.target,
                         .read_only = active_mount_ro,
                         .keep_sources = use_p13_stack,
+                        .cancel = cancel,
                         .prof = prof.ref,
                         .inc_ctx = maybe_inc_ctx,
                     )! {
@@ -2040,6 +2106,7 @@ fn process(
                         null
                     },
                     .keep_sources = use_p13_stack,
+                    .cancel = cancel,
                     .prof = prof.ref,
                     .inc_ctx = maybe_inc_ctx,
                 )! {
@@ -2117,6 +2184,7 @@ fn process(
             maybe_bindings,
             expansions.ref,
             .keep_sources = use_p13_stack,
+            .cancel = cancel,
             .prof = prof.ref,
         )! {
             .CompilationFailed => {
@@ -2239,6 +2307,7 @@ fn process(
                     ),
             );
     }
+    cancellation.checkpoint(cancel)!;
     code = finish_analysis(sources.ref, diags.ref, expansions.as_slice(), code, native);
 
     if cache_executable and code == 0i32 and payload.is_empty() and bindings.pipeline.artifacts.is_empty() {

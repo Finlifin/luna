@@ -279,17 +279,6 @@ fn render(cmd: DriverCommand, file: str, payload: str, replacement: str, include
         return workspace_edit(json.ref, list, replacement);
     }
 
-    if cmd == .query_cmd(.type_q) {
-        let i? = json.first(list) else { return String.from_str("null"); }
-        var result = String.from_str("{\"contents\":{\"kind\":\"markdown\",\"value\":");
-        let detail = json.text(i, "detail").unwrap_or("");
-        let body = if detail.is_empty() { json.text(i, "name").unwrap_or("") } else { detail }
-        let fenced = std.fmt.format("```flurry\n{}\n```", body);
-        json_quote(result.ref, fenced.as_str());
-        result.push_str("}}");
-
-        return result;
-    }
     var out = String.from_str("[");
     var item = json.first(list);
     var first = true;
@@ -789,88 +778,33 @@ fn handle_completion(
     String.from_str("{\"isIncomplete\":true,\"items\":[]}")
 }
 
+fn label_offsets(packet: *Json, params: ?usize) -> bool {
+    let root? = params else { return false; }
+    var cursor = root;
+    for name in ["capabilities", "textDocument", "signatureHelp", "signatureInformation", "parameterInformation"] {
+        cursor = packet.field(cursor, name).unwrap_or(usize.MAX);
+        return false while cursor == usize.MAX;
+    }
+    packet.boolean(cursor, "labelOffsetSupport").unwrap_or(false)
+}
+
 fn handle_signature_help(
     session: *Session,
     engine: *DriverEngine,
     file: str,
-    current: str,
     byte_off: usize,
 ) -> !RpcErr String {
-    let bytes = luna_base.str_as_bytes(current);
-    var pos = byte_off.min(bytes.len());
-    var depth = 0i32;
-    var active_param = 0usize;
-    var open_paren: ?usize = null;
-    while pos > 0usize {
-        pos -= 1usize;
-        let b = bytes[pos].*;
-        if b == 41u8 {
-            depth += 1i32;
-        } else if b == 40u8 {
-            if depth == 0i32 {
-                open_paren = pos;
-                break;
-            }
-            depth -= 1i32;
-        } else if b == 44u8 and depth == 0i32 {
-            active_param += 1usize;
-        }
-    }
-    let paren? = open_paren else { return String.from_str("null"); }
-    var name_end = paren;
-    while name_end > 0usize and (bytes[name_end - 1usize].* matches 32u8 or 9u8 or 10u8 or 13u8) {
-        name_end -= 1usize;
-    }
-    var name_start = name_end;
-    while name_start > 0usize and is_ident_byte(bytes[name_start - 1usize].*) {
-        name_start -= 1usize;
-    }
-    return String.from_str("null") while name_start == name_end;
-    let callee = current.slice(name_start.as(u64), name_end.as(u64)).unwrap_or("");
-
-    var req = SemanticRequest {
+    let req = SemanticRequest {
         path: project_root(file),
         file: file,
-        filter: "private",
+        offset: byte_off,
+        editor: .signature_help(session.label_offsets.*),
         recover_index: true,
         cache_dir: session.cache_dir.as_str(),
         sysroot: session.sysroot.as_str(),
     }
-    let reply = engine.execute_semantic(.outline_cmd, req)! {
-        _ => return String.from_str("null"),
-    }
-    let j? = Json.parse(reply.payload.as_str()) else { return String.from_str("null"); }
-    let list? = j.field(0usize, "items") else { return String.from_str("null"); }
-    var item = j.first(list);
-    while item is i? do {
-        item = j.next(list, i);
-        continue while j.text(i, "name") != callee;
-        let detail = j.text(i, "detail").unwrap_or(callee);
-        let label_end = detail.find("{").map(|idx| idx.as(u64)).unwrap_or(detail.byte_length());
-        let label = detail.slice(0u64, label_end).unwrap_or(detail).trim();
-        var out = String.from_str("{\"signatures\":[{\"label\":");
-        json_quote(out.ref, label);
-        out.push_str(",\"parameters\":[");
-        if label.split_once("(") is (_, after_open)? do {
-            if after_open.split_once(")") is (params_str, _)? do {
-                var pfirst = true;
-                for param in params_str.split(",") {
-                    let pt = param.trim();
-                    continue while pt.is_empty();
-                    if not pfirst {
-                        out.push_str(",");
-                    }
-                    pfirst = false;
-                    out.push_str("{\"label\":");
-                    json_quote(out.ref, pt);
-                    out.push_str("}");
-                }
-            }
-        }
-        out.push_str("]}],\"activeSignature\":0,\"activeParameter\":");
-        std.fmt.format_into(out.ref, "{}", active_param);
-        out.push_str("}");
-        return out;
+    if engine.execute_semantic(.outline_cmd, req) is reply! do {
+        return reply.payload while not reply.payload.is_empty();
     }
     String.from_str("null")
 }
@@ -1161,7 +1095,7 @@ where
         if method == "textDocument/completion" {
             return handle_completion(session, engine, file.as_str(), off);
         }
-        return handle_signature_help(session, engine, file.as_str(), current.as_str(), off);
+        return handle_signature_help(session, engine, file.as_str(), off);
     }
 
     let is_highlight = method == "textDocument/documentHighlight";
@@ -1194,6 +1128,9 @@ where
         sysroot: session.sysroot.as_str(),
     }
 
+    if method == "textDocument/hover" {
+        req.editor = .hover;
+    }
     req.recover_index =
         cmd matches .outline_cmd or .query_cmd(.def_q) or .query_cmd(.refs_q) or .query_cmd(.type_q) or .query_cmd(.impls_q);
     if cmd != .outline_cmd and cmd != .format_cmd {
@@ -1218,6 +1155,9 @@ where
         return format_edits(current.as_str(), reply.payload.as_str());
     }
 
+    if method == "textDocument/hover" {
+        return reply.payload;
+    }
     if is_highlight {
         return render_document_highlights(file.as_str(), reply.payload.as_str());
     }

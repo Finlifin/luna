@@ -90,6 +90,7 @@ impl Inbox {
 
 struct Frame {
     packet: Json,
+    queued: ?Instant,
     signal: ?Arc<AtomicBool>,
     revision: u64,
 }
@@ -182,6 +183,7 @@ fn read_loop(reader: Reader) -> i32 {
         }
         let frame = Frame {
             packet: packet,
+            queued: if timings.is_enabled() { Instant.now() } else { null },
             signal: signal,
             revision: reader.inbox.revision.as_ref().load(.acquire),
         }
@@ -218,16 +220,41 @@ where
 {
     if frame.signal is flag? do {
         let mut_id = request_id(frame.packet, 0usize);
-        engine.state.cancel.* = Arc<AtomicBool>.as(Clone).clone(flag);
+        engine.state.cancel.request.* = Arc<AtomicBool>.as(Clone).clone(flag);
         var output = String.new();
-        if not engine.state.cancelled() {
+        if not engine.state.cancel.stopped() {
             output = session.handle_packet(engine, frame.packet);
         }
-        engine.state.cancel.* = null;
-        return rpc.failure(mut_id.as_str(), .RequestCancelled) while inbox.finish(flag);
+        engine.state.cancel.request.* = null;
+        if inbox.finish(flag) {
+            if timings.is_enabled() {
+                eprintln("[lsp] cancelled revision={}", frame.revision.*);
+            }
+            return rpc.failure(mut_id.as_str(), .RequestCancelled);
+        }
         return output;
     }
     session.handle_packet(engine, frame.packet)
+}
+
+-- Log known method names only. Never log IDs, URIs or arbitrary input.
+fn operation(packet: *Json) -> str {
+    let method = packet.text(0usize, "method").unwrap_or("");
+    if mutation(method) {
+        return "sync";
+    }
+    method match {
+        "textDocument/hover" => "hover",
+        "textDocument/definition" => "definition",
+        "textDocument/completion" => "completion",
+        "textDocument/inlayHint" => "inlayHint",
+        "textDocument/diagnostic" => "diagnostic",
+        "textDocument/formatting" => "formatting",
+        "textDocument/documentSymbol" => "documentSymbol",
+        "textDocument/foldingRange" => "foldingRange",
+        "workspace/symbol" => "workspaceSymbol",
+        _ => "other",
+    }
 }
 
 fn serve(session: *Session, engine: *DriverEngine) -> i32
@@ -267,9 +294,10 @@ where
                 continue;
             },
         }
+        let queue_us = timings.PhaseTimings.elapsed_us(frame.queued);
         -- Requests pin preceding input. Consecutive sync notifications
         -- (including didOpen immediately followed by edits) share a check.
-        if frame.packet.field(0usize, "id").is_some() {
+        if frame.packet.field(0usize, "id").is_some() and frame.packet.field(0usize, "method").is_some() {
             let _ = lsp_sync.flush(session, engine);
             send_updates(session)! { _ => return 1i32, }
         }
@@ -278,6 +306,13 @@ where
         }
         applied = frame.revision;
         let output = dispatch(session, engine, inbox.ref, frame.ref);
+        if frame.queued.is_some() {
+            eprintln(
+                "[lsp] op={} applied={} latest={} queue_us={} serve_us={}",
+                operation(frame.packet.ref), applied, inbox.revision.as_ref().load(.acquire), queue_us,
+                timings.PhaseTimings.elapsed_us(frame.queued).saturating_sub(queue_us),
+            );
+        }
         rpc_wire.send(output.ref, true)! { _ => return 1i32, }
         send_updates(session)! { _ => return 1i32, }
     }
