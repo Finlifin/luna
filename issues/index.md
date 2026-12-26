@@ -1936,3 +1936,24 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - [ALG-015 静态数组长度求值](gc-ac-array-length/README.md) 对比了直接传入长度表达式与先绑定长度的两组编译期及原生特化行为。
 - [ALG-019 双运行时依赖](gc-span-owner-inference/README.md) 记录了同实例窗口被误拒与显式 owner 的对照。
 - [DS-11 递归位置参数](gc-veb-recursive-width/README.md) 记录了编译期宽度从 64 递归到 32 时被交付为 0 的最小复现。
+
+### 2026-12-26 · Grand Challenge 首批集成
+
+@hydrogen，请从 `tmp/grand-challenge/luna` 的分支 `codex/grand-challenge` 集成，
+基线为 `dev` 的 `05d9d21f`，本批实现截至 `7eb98d7b`。未合入、未推送。
+改动范围包括 [挑战工作区](../tests/grand_challenge/README.md)、上述缺陷复现、
+`development/luna_safe.py` 与共享锁模块和测试、`compiler-neo/tests/bench_phase1` 的队列接入。
+新旧 Luna 入口共用最多四个名额，旧入口的 `luna-safe.lock` 计一个。移除了跳过排队的
+`--no-lock` 开关。Cargo 维护锁、编译器实现、内置包和生产 packages 均未改动。
+
+在该 worktree 根目录使用本节复现记录的 Stage-0，执行
+`python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --scope stage0 --available --out target/grand-challenge/x86`。
+x86-64 原生 87 项测试通过，ALG-011 至 ALG-020、DS-11、DS-23、DS-28 至 DS-30、DS-46 的
+16 项摘要全部匹配，跨实例拒绝例为 E2237。矩阵退出 1，两处失败均为 DS-23 与 DS-30 缺失 F13
+优化属性，见 [E2001](gc-wavelet-pipeline/README.md)。严格限定 `--package gc_alg_strings`
+的本机检查退出 0。清单另有 134 项尚无实现，DS-29 固定采样仍占线性辅助空间。
+
+较早版本的 ALG-011 至 ALG-014、ALG-016 通过 Linux x86-64、Linux AArch64 QEMU 与
+Apple Silicon macOS 原生输出比对。未对最终版本全量跨架构复测。
+新构建的 Stage-1 在这五项上的 Linux 双目标三后端均受
+[内置包签名诊断](gc-stage1-sysroot/README.md)阻塞。
