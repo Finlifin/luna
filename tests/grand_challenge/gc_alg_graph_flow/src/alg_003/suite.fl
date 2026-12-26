@@ -18,7 +18,7 @@ const GRAPH: meta.List<CostArc> =
 -- Eliminate the tree variables by conservation. The remaining free
 -- variables are the indirect flow, reverse circulation and self-loop.
 pure comptime fn reference() -> u64 {
-    var best = 100i64;
+    var best = 28i64; -- Feasible plan sending all four units directly.
     for x in 0i64..=3i64 {
         for y in 0i64..=2i64 {
             continue while x + y > 4i64;
@@ -89,13 +89,13 @@ struct Optimize {
     valid: bool,
 }
 
-impl NaiveOracle<Instance, i128> for Optimize {
+impl NaiveOracle<Instance, ?i128> for Optimize {
     fn initial() -> Self = Self { valid: true }
 
-    fn apply(*self, x: *Instance) -> i128 {
+    fn apply(*self, x: *Instance) -> ?i128 {
         let tree = Basis.start(x.b.as_slice(), x.arcs.as_slice()).unwrap();
         let result = tree.solve<tree.ref>()! {
-            SimplexFlowErr.Infeasible => return i128.MAX,
+            SimplexFlowErr.Infeasible => return null,
             _ => unreachable(),
         }
         let f = Array<u64, 6>.from_repeat(0u64);
@@ -114,16 +114,16 @@ struct Exhaust {
     visited: usize,
 }
 
-impl NaiveOracle<Instance, i128> for Exhaust {
+impl NaiveOracle<Instance, ?i128> for Exhaust {
     fn initial() -> Self = Self { visited: 1usize }
 
-    fn apply(*self, x: *Instance) -> i128 {
+    fn apply(*self, x: *Instance) -> ?i128 {
         var total = 1u64;
         for i in 0usize..6usize {
             total *= x.arcs[i].capacity.* + 1u64;
         }
         self.visited.* = 0usize;
-        var best = i128.MAX;
+        var best: ?i128 = null;
         for mask in 0u64..total {
             var rest = mask;
             let b = x.b.*;
@@ -137,7 +137,9 @@ impl NaiveOracle<Instance, i128> for Exhaust {
                 cost += f.as(i128) * e.cost.as(i128);
             }
             if b[0usize].* == 0i64 and b[1usize].* == 0i64 and b[2usize].* == 0i64 {
-                best = best.min(cost);
+                if best == null or cost < best.unwrap() {
+                    best = cost;
+                }
             }
             self.visited.* += 1usize;
         }
@@ -150,7 +152,7 @@ impl NaiveOracle<Instance, i128> for Exhaust {
 pub fn run() -> u64 {
     let scratch = scratch_bytes(32768usize);
     assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
-    assert(check_oracle(Optimize, Exhaust, Instance, i128, .seed = 3u64, .label = "ALG-003").unwrap() matches null);
+    assert(check_oracle(Optimize, Exhaust, Instance, ?i128, .seed = 3u64, .label = "ALG-003").unwrap() matches null);
     let word = Fixture.run();
     assert(word == EXPECTED);
     word
@@ -170,4 +172,12 @@ test artificial_tree {
     assert(Basis.start(b.as_slice(), e.as_slice()) matches error SimplexFlowErr.Imbalanced);
     e[0usize].head.* = 3usize;
     assert(Basis.start(b.as_slice(), e.as_slice()) matches error SimplexFlowErr.BadEndpoint);
+}
+
+test no_pivot {
+    let tree = Basis.start(Slice<i64>.empty(), Slice<CostArc>.empty()).unwrap();
+    let probe = tree.begin<tree.ref>();
+    assert(not tree.commit<tree.ref>(probe));
+    assert(tree.pivots() == 0usize and tree.solve<tree.ref>().unwrap() == 0i128);
+    assert(tree.verify_invariants());
 }

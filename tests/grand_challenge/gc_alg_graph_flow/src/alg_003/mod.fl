@@ -13,8 +13,6 @@ pub enum SimplexFlowErr {
 
 derive Clone, Copy, Eq, Debug for SimplexFlowErr;
 
-const NIL: usize = usize.MAX;
-
 struct Column {
     u: usize,
     v: usize,
@@ -58,10 +56,10 @@ unsafe impl StableVariantPatternView for Column {}
 
 struct Vertex {
     parent: usize,
-    edge: usize,
-    first: usize,
-    sibling: usize,
-    next: usize,
+    edge: ?usize,
+    first: ?usize,
+    sibling: ?usize,
+    next: ?usize,
     depth: usize,
     price: i128,
     balance: i128,
@@ -71,13 +69,13 @@ struct Vertex {
 derive Clone, Copy for Vertex;
 
 pub struct Pivot where T, quote owner: *T {
-    private entering: usize,
+    private entering: ?usize,
 }
 
 impl Linear for Pivot<T, owner> where T, quote owner: *T {}
 
 impl Pivot<T, owner> where T, quote owner: *T {
-    fn consume(self) -> usize {
+    fn consume(self) -> ?usize {
         let Pivot { entering } = self;
         entering
     }
@@ -124,7 +122,17 @@ impl Basis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
             sum += b;
             nodes
                 .try_push(
-                    Vertex { parent: n, edge: m + i, first: NIL, sibling: NIL, next: NIL, depth: 0usize, price: 0i128, balance: b, residual: 0i128 },
+                    Vertex {
+                        parent: n,
+                        edge: if i == n { null } else { m + i },
+                        first: null,
+                        sibling: null,
+                        next: null,
+                        depth: 0usize,
+                        price: 0i128,
+                        balance: b,
+                        residual: 0i128,
+                    },
                 )!;
             if i < n {
                 let u = if b >= 0i128 { i } else { n }
@@ -142,38 +150,39 @@ impl Basis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
     fn thread(*self) {
         let root = self.nodes.len() - 1usize;
         for i in 0usize..=root {
-            self.nodes[i].first.* = NIL;
+            self.nodes[i].first.* = null;
         }
         for i in 0usize..root {
             let p = self.nodes[i].parent.*;
             self.nodes[i].sibling.* = self.nodes[p].first.*;
             self.nodes[p].first.* = i;
         }
-        var v = root;
+        var current: ?usize = root;
         for step in 0usize..=root {
+            let v = current.unwrap();
             if v != root {
                 let p = self.nodes[v].parent.*;
-                let e = self.columns.get(self.nodes[v].edge.*).unwrap();
+                let e = self.columns.get(self.nodes[v].edge.*.unwrap()).unwrap();
                 self.nodes[v].depth.* = self.nodes[p].depth.* + 1usize;
                 self.nodes[v].price.* = self.nodes[p].price.* + if e.v == v { e.cost } else { -e.cost }
             }
             var next = self.nodes[v].first.*;
             var up = v;
-            while next == NIL and up != root {
+            while next == null and up != root {
                 next = self.nodes[up].sibling.*;
                 up = self.nodes[up].parent.*;
             }
             self.nodes[v].next.* = next;
-            v = next;
+            current = next;
         }
-        assert(v == NIL);
+        assert(current == null);
     }
 
     fn reduced(*self, e: Column) -> i128 = e.cost + self.nodes[e.u].price.* - self.nodes[e.v].price.*;
 
-    fn price(*self) -> usize {
+    fn price(*self) -> ?usize {
         let size = self.columns.len();
-        var at = NIL;
+        var at: ?usize = null;
         var best = 0i128;
         for offset in 0usize..size {
             let i = self.cursor.*;
@@ -188,7 +197,7 @@ impl Basis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
                 best = r;
                 at = i;
             }
-            break while offset % 32usize == 31usize and at != NIL;
+            break while offset % 32usize == 31usize and at != null;
         }
         at
     }
@@ -209,7 +218,7 @@ impl Basis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
     fn update(*self, x: usize, top: usize, up: bool, amount: i128) {
         var u = x;
         while u != top {
-            let index = self.nodes[u].edge.*;
+            let index = self.nodes[u].edge.*.unwrap();
             let e = self.columns.get(index).unwrap();
             self.columns.col_ptr(.sent, index).unwrap().* += if e.u == u == up { amount } else { -amount }
             u = self.nodes[u].parent.*;
@@ -222,14 +231,14 @@ impl Basis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         let end = if e.sent == 0i128 { e.v } else { e.u }
         let top = self.lca(start, end);
         var amount = e.cap;
-        var leaving = NIL;
+        var leaving: ?usize = null;
         var right = false;
 
         -- Last blocking arc on the cycle starting at its apex.
         -- Scan the descending part backwards, then the ascending part.
         var v = start;
         while v != top {
-            let f = self.columns.get(self.nodes[v].edge.*).unwrap();
+            let f = self.columns.get(self.nodes[v].edge.*.unwrap()).unwrap();
             let room = if f.v == v { f.cap - f.sent } else { f.sent }
             if room < amount {
                 amount = room;
@@ -239,7 +248,7 @@ impl Basis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         }
         v = end;
         while v != top {
-            let f = self.columns.get(self.nodes[v].edge.*).unwrap();
+            let f = self.columns.get(self.nodes[v].edge.*.unwrap()).unwrap();
             let room = if f.u == v { f.cap - f.sent } else { f.sent }
             if room <= amount {
                 amount = room;
@@ -251,10 +260,8 @@ impl Basis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         self.update(start, top, false, amount);
         self.update(end, top, true, amount);
         self.columns.col_ptr(.sent, index).unwrap().* += if e.sent == 0i128 { amount } else { -amount }
-        if leaving == NIL {
-            return;
-        }
-        self.columns.col_ptr(.basic, self.nodes[leaving].edge.*).unwrap().* = false;
+        let outgoing? = leaving else { return; }
+        self.columns.col_ptr(.basic, self.nodes[outgoing].edge.*.unwrap()).unwrap().* = false;
         self.columns.col_ptr(.basic, index).unwrap().* = true;
         var parent = if right { start } else { end }
         var child = if right { end } else { start }
@@ -263,10 +270,10 @@ impl Basis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
             let old = self.nodes[child].*;
             self.nodes[child].parent.* = parent;
             self.nodes[child].edge.* = edge;
-            break while child == leaving;
+            break while child == outgoing;
             parent = child;
             child = old.parent;
-            edge = old.edge;
+            edge = old.edge.unwrap();
         }
         self.thread();
     }
@@ -289,13 +296,13 @@ impl Basis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         assert(self.busy.*);
         let i = pending.consume();
         self.busy.* = false;
-        self.optimal.* = i == NIL;
-        if i != NIL {
+        self.optimal.* = i == null;
+        if i != null {
             self.rotate(i);
             self.steps.* += 1usize;
         }
         assert(self.verify_invariants());
-        i != NIL
+        i != null
     }
 
     pub fn solve(*self) -> !SimplexFlowErr i128
@@ -336,13 +343,15 @@ impl Basis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
 
     pub fn verify_invariants(*self) -> bool {
         let n = self.nodes.len() - 1usize;
-        var v = n;
+        var current: ?usize = n;
         for j in 0usize..=n {
+            let v? = current else { return false; }
             return false while v > n;
             let node = self.nodes[v].*;
             self.nodes[v].residual.* = node.balance;
             if v != n {
-                let e = self.columns.get(node.edge).unwrap();
+                let edge? = node.edge else { return false; }
+                let e? = self.columns.get(edge) else { return false; }
                 return false while not e.basic or self.reduced(e) != 0i128;
                 return false while node.depth != self.nodes[node.parent].depth.* + 1usize;
                 if e.u == v {
@@ -351,9 +360,9 @@ impl Basis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
                     return false while e.v != v or e.u != node.parent or e.sent <= 0i128;
                 }
             }
-            v = node.next;
+            current = node.next;
         }
-        return false while v != NIL;
+        return false while current != null;
         var count = 0usize;
         for j in 0usize..self.columns.len() {
             let e = self.columns.get(j).unwrap();

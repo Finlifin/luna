@@ -1,4 +1,4 @@
-use queue.{Agenda, NONE}
+use queue.Agenda;
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.deliver_domain_alloc;
 use std.prelude.*;
@@ -83,18 +83,18 @@ struct Node {
 derive Clone, Copy, SoaRecord for Node;
 
 struct Vertex {
-    distance: u64,
-    tree: usize,
-    first: usize,
-    outgoing: usize,
+    distance: ?u64,
+    tree: ?usize,
+    first: ?usize,
+    outgoing: ?usize,
     heap: ?Slot,
 }
 
 derive Clone, Copy for Vertex;
 
 struct Link {
-    incoming: usize,
-    outgoing: usize,
+    incoming: ?usize,
+    outgoing: ?usize,
 }
 
 derive Clone, Copy for Link;
@@ -111,7 +111,7 @@ where
     private vertices: Vec<Vertex, .A = A, .allocator = allocator>,
     private queue: Agenda<.A = A, .allocator = allocator>,
     private remaining: usize,
-    private last: usize,
+    private last: ?usize,
 }
 
 impl Walks<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
@@ -125,7 +125,7 @@ impl Walks<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         let v = Vec<Vertex, .A = A, .allocator = a>.try_with_capacity(n)!;
         let links = Vec<Link, .A = A, .allocator = a>.try_with_capacity(edges.len())!;
         for i in 0usize..n {
-            v.try_push(Vertex { distance: u64.MAX, tree: NONE, first: NONE, outgoing: NONE, heap: null })!;
+            v.try_push(Vertex { distance: null, tree: null, first: null, outgoing: null, heap: null })!;
         }
         for i in 0usize..edges.len() {
             let e = edges[i].*;
@@ -137,23 +137,25 @@ impl Walks<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         let order = Vec<usize, .A = A, .allocator = a>.try_with_capacity(n)!;
         let work = Agenda<.A = A, .allocator = a>.create(edges.len() + 1usize)!;
         v[sink].distance.* = 0u64;
-        work.push(0u128, sink, NONE);
+        work.push(0u128, sink, null);
         while true {
             let index? = work.pop() else { break; }
             let event = work.get(index);
-            let to = event.item;
+            let to = event.item.unwrap();
             continue while v[to].distance.* != event.cost.as(u64);
             order.try_push(to)!;
-            var i = v[to].first.*;
-            while i != NONE {
+            var cursor = v[to].first.*;
+            while true {
+                let i? = cursor else { break; }
                 let e = edges[i].*;
                 let cost = event.cost.as(u64) + e.weight.as(u64);
-                if cost < v[e.start].distance.* {
+                let old = v[e.start].distance.*;
+                if old == null or cost < old.unwrap() {
                     v[e.start].distance.* = cost;
                     v[e.start].tree.* = i;
-                    work.push(cost.as(u128), e.start, NONE);
+                    work.push(cost.as(u128), e.start, null);
                 }
-                i = links[i].incoming.*;
+                cursor = links[i].incoming.*;
             }
         }
         let result = Self {
@@ -161,13 +163,13 @@ impl Walks<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
             vertices: v,
             queue: Agenda<.A = A, .allocator = a>.create(limit * 3usize + 1usize)!,
             remaining: limit,
-            last: NONE,
+            last: null,
         }
         for p in 0usize..order.len() {
             result.build_heap(order[p].*, edges, links.as_slice())!;
         }
-        if result.vertices[source].distance.* != u64.MAX {
-            result.queue.push(result.vertices[source].distance.*.as(u128), NONE, source);
+        if result.vertices[source].distance.* != null {
+            result.queue.push(result.vertices[source].distance.*.unwrap().as(u128), null, source);
         }
         result
     }
@@ -208,12 +210,13 @@ impl Walks<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
     fn build_heap(*self, v: usize, edges: Slice<Lane>, links: Slice<Link>) -> ![AllocErr, WalkErr] void {
         let vertex = self.vertices[v].*;
         let bins = Array<?Slot, 32>.from_repeat(null);
-        var i = vertex.outgoing;
-        while i != NONE {
+        var cursor = vertex.outgoing;
+        while true {
+            let i? = cursor else { break; }
             let edge = edges[i].*;
             let d = self.vertices[edge.end].distance.*;
-            if i != vertex.tree and d != u64.MAX {
-                let delta = d + edge.weight.as(u64) - vertex.distance;
+            if (vertex.tree == null or i != vertex.tree.unwrap()) and d != null {
+                let delta = d + edge.weight.as(u64) - vertex.distance.unwrap();
                 let leaf = self.store(Node { edge: i, to: edge.end, delta: delta, left: null, right: null, rank: 1usize })!;
                 var carry: ?Slot = leaf;
                 var level = 0usize;
@@ -224,20 +227,20 @@ impl Walks<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
                 }
                 bins[level].* = carry;
             }
-            i = links[i].outgoing.*;
+            cursor = links[i].outgoing.*;
         }
         var root: ?Slot = null;
         for j in 0usize..32usize {
             root = self.meld(root, bins[j].*)!;
         }
-        if vertex.tree != NONE {
-            let next = edges[vertex.tree].end.*;
+        if vertex.tree != null {
+            let next = edges[vertex.tree.unwrap()].end.*;
             root = self.meld(root, self.vertices[next].heap.*)!;
         }
         self.vertices[v].heap.* = root;
     }
 
-    fn offer(*self, child: ?Slot, base: u128, prefix: usize) {
+    fn offer(*self, child: ?Slot, base: u128, prefix: ?usize) {
         let link = Branch { root: child }
         link match {
             .present(i) => self.queue.push(base + self.nodes.get(i).unwrap().delta.as(u128), i, prefix),
@@ -252,10 +255,10 @@ impl Walks<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
         self.last.* = id;
         let current = self.queue.get(id);
         if self.remaining.* > 0usize {
-            if current.item == NONE {
-                self.offer(self.vertices[current.prefix].heap.*, current.cost, NONE);
+            if current.item == null {
+                self.offer(self.vertices[current.prefix.unwrap()].heap.*, current.cost, null);
             } else {
-                let h = self.nodes.get(current.item).unwrap();
+                let h = self.nodes.get(current.item.unwrap()).unwrap();
                 let base = current.cost - h.delta.as(u128);
                 self.offer(h.left, base, current.prefix);
                 self.offer(h.right, base, current.prefix);
@@ -269,10 +272,10 @@ impl Walks<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
     pub fn deviation(*self, offset: usize) -> ?usize {
         var id = self.last.*;
         var i = 0usize;
-        while id != NONE {
-            let event = self.queue.get(id);
-            return null while event.item == NONE;
-            return self.nodes.get(event.item).unwrap().edge while offset == i;
+        while id != null {
+            let event = self.queue.get(id.unwrap());
+            return null while event.item == null;
+            return self.nodes.get(event.item.unwrap()).unwrap().edge while offset == i;
             id = event.prefix;
             i += 1usize;
         }
@@ -280,7 +283,7 @@ impl Walks<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
     }
 
     pub fn tree_edge(*self, v: usize) -> ?usize {
-        return null while v >= self.vertices.len() or self.vertices[v].tree.* == NONE;
+        return null while v >= self.vertices.len();
         self.vertices[v].tree.*
     }
 
@@ -330,4 +333,15 @@ test paths {
     assert(stream.next().unwrap() == 7u128);
     assert(stream.deviation(3usize).unwrap() == 2usize);
     assert(stream.next() matches null);
+}
+
+test unreachable_and_zero_index {
+    let edge: Array<Lane, 1> = [Lane { start: 0usize, end: 1usize, weight: u32.MAX }];
+    let forward = Walks.build(3usize, edge.as_slice(), 0usize, 1usize, 1usize).unwrap();
+    assert(forward.tree_edge(0usize) == 0usize);
+    assert(forward.tree_edge(1usize) matches null);
+    assert(forward.next().unwrap() == u32.MAX.as(u128));
+    let isolated = Walks.build(3usize, edge.as_slice(), 2usize, 1usize, 1usize).unwrap();
+    assert(isolated.next() matches null);
+    assert(isolated.deviation(0usize) matches null);
 }

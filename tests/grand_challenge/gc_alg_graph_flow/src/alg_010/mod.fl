@@ -4,8 +4,6 @@ use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{Id, deliver_domain_alloc}
 use std.prelude.*;
 
-const NONE: usize = usize.MAX;
-
 pub enum EmbeddingErr {
     TooLarge,
     Endpoint,
@@ -38,7 +36,7 @@ impl Copy for Dart<T, owner> where T, quote owner: *T {}
 struct Arc {
     u: usize,
     v: usize,
-    next: usize,
+    next: ?usize,
 }
 
 derive Clone, Copy, SoaRecord for Arc;
@@ -46,17 +44,17 @@ derive Clone, Copy, SoaRecord for Arc;
 -- Unordered links between neighboring outgoing darts allow either end
 -- of an open rotation to be spliced in constant time.
 struct Ends {
-    a: usize,
-    b: usize,
+    a: ?usize,
+    b: ?usize,
 }
 
 derive Clone, Copy for Ends;
 
 impl Ends {
-    fn empty() -> Self = Self { a: NONE, b: NONE }
-    fn at(self, p: usize) -> usize = if p == 0usize { self.a } else { self.b }
+    fn empty() -> Self = Self { a: null, b: null }
+    fn at(self, p: usize) -> ?usize = if p == 0usize { self.a } else { self.b }
 
-    fn put(*self, p: usize, x: usize) {
+    fn put(*self, p: usize, x: ?usize) {
         if p == 0usize {
             self.a.* = x;
         } else {
@@ -64,13 +62,13 @@ impl Ends {
         }
     }
 
-    fn other(self, x: usize) -> usize = if self.a == x { self.b } else { self.a }
+    fn other(self, x: ?usize) -> ?usize = if self.a == x { self.b } else { self.a }
 
     fn connect(*self, x: usize) {
-        if self.a.* == NONE {
+        if self.a.* == null {
             self.a.* = x;
         } else {
-            assert(self.b.* == NONE);
+            assert(self.b.* == null);
             self.b.* = x;
         }
     }
@@ -79,47 +77,37 @@ impl Ends {
 struct Turn {
     vertex: usize,
     entry: usize,
-    dart: usize,
+    dart: ?usize,
 }
 
 derive Clone, Copy for Turn;
 
-impl Turn {
-    fn null_link() -> Self = Self { vertex: NONE, entry: 0usize, dart: NONE }
-}
-
 struct Face {
-    fast: Array<Turn, 2>,
-    actual: Array<Turn, 2>,
+    fast: Array<?Turn, 2>,
+    actual: Array<?Turn, 2>,
     ends: Ends,
-    visit: usize,
+    visit: ?usize,
 }
 
 derive Clone, Copy for Face;
 
 impl Face {
-    fn blank() -> Self =
-        Self {
-            fast: Array<Turn, 2>.from_repeat(Turn.null_link()),
-            actual: Array<Turn, 2>.from_repeat(Turn.null_link()),
-            ends: Ends.empty(),
-            visit: NONE,
-        }
+    fn blank() -> Self = Self { fast: Array<?Turn, 2>.from_repeat(null), actual: Array<?Turn, 2>.from_repeat(null), ends: Ends.empty(), visit: null }
 }
 
 struct Vertex {
-    rank: usize,
-    last: usize,
-    tree: usize,
-    ancestor: usize,
-    low: usize,
-    low_arc: usize,
-    first: usize,
-    prev: usize,
-    next: usize,
+    rank: ?usize,
+    last: ?usize,
+    tree: ?usize,
+    ancestor: ?usize,
+    low: ?usize,
+    low_arc: ?usize,
+    first: ?usize,
+    prev: ?usize,
+    next: ?usize,
     roots: Ends,
-    sibling: usize,
-    adjacent: usize,
+    sibling: ?usize,
+    adjacent: ?usize,
     joined: bool,
     flip: bool,
 }
@@ -129,18 +117,18 @@ derive Clone, Copy for Vertex;
 impl Vertex {
     fn blank() -> Self =
         Self {
-            rank: NONE,
-            last: NONE,
-            tree: NONE,
-            ancestor: NONE,
-            low: NONE,
-            low_arc: NONE,
-            first: NONE,
-            prev: NONE,
-            next: NONE,
+            rank: null,
+            last: null,
+            tree: null,
+            ancestor: null,
+            low: null,
+            low_arc: null,
+            first: null,
+            prev: null,
+            next: null,
             roots: Ends.empty(),
-            sibling: NONE,
-            adjacent: NONE,
+            sibling: null,
+            adjacent: null,
             joined: false,
             flip: false,
         }
@@ -154,9 +142,13 @@ struct Merge {
 
 derive Clone, Copy for Merge;
 
-impl Merge {
-    fn blank() -> Self = Self { child: NONE, entry: NONE, exit: NONE }
+struct Chord {
+    left: usize,
+    right: usize,
+    group: ?usize,
 }
+
+derive Clone, Copy for Chord;
 
 struct Crossing {
     current: usize,
@@ -171,30 +163,30 @@ struct EdgeState {
     embedded: bool,
     active: bool,
     marked: bool,
-    start: usize,
-    next: usize,
+    start: ?usize,
+    next: ?usize,
     visited: bool,
 }
 
 derive Clone, Copy for EdgeState;
 
 impl EdgeState {
-    fn blank() -> Self = Self { active: true, embedded: false, marked: false, start: NONE, next: NONE, visited: false }
+    fn blank() -> Self = Self { active: true, embedded: false, marked: false, start: null, next: null, visited: false }
 }
 
 struct Work {
-    index: usize,
-    prev: usize,
-    tag: usize,
+    index: ?usize,
+    prev: ?usize,
+    tag: ?usize,
     degree: usize,
     on_path: bool,
-    branch: usize,
+    branch: ?usize,
 }
 
 derive Clone, Copy for Work;
 
 impl Work {
-    fn blank() -> Self = Self { index: NONE, prev: NONE, tag: NONE, degree: 0usize, on_path: false, branch: NONE }
+    fn blank() -> Self = Self { index: null, prev: null, tag: null, degree: 0usize, on_path: false, branch: null }
 }
 
 pub struct Embedding
@@ -204,16 +196,16 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     private arcs: SoaVec<Arc, .A = A, .allocator = allocator>,
-    private head: Vec<usize, .A = A, .allocator = allocator>,
+    private head: Vec<?usize, .A = A, .allocator = allocator>,
     private edge_state: Vec<EdgeState, .A = A, .allocator = allocator>,
     private links: Vec<Ends, .A = A, .allocator = allocator>,
-    private clockwise: Vec<usize, .A = A, .allocator = allocator>,
+    private clockwise: Vec<?usize, .A = A, .allocator = allocator>,
     private vertices: Vec<Vertex, .A = A, .allocator = allocator>,
     private face: Vec<Face, .A = A, .allocator = allocator>,
-    private order: Vec<usize, .A = A, .allocator = allocator>,
-    private bucket: Vec<usize, .A = A, .allocator = allocator>,
-    private queue: Vec<usize, .A = A, .allocator = allocator>,
-    private stack: Vec<Merge, .A = A, .allocator = allocator>,
+    private order: Vec<?usize, .A = A, .allocator = allocator>,
+    private bucket: Vec<?usize, .A = A, .allocator = allocator>,
+    private queue: Vec<?usize, .A = A, .allocator = allocator>,
+    private stack: Vec<?Merge, .A = A, .allocator = allocator>,
     private work: Vec<Work, .A = A, .allocator = allocator>,
     private result: Topology,
     private components: usize,
@@ -235,29 +227,29 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         let m = edges.len().min(bound);
         let q = Self {
             arcs: SoaVec<Arc, .A = A, .allocator = alloc>.try_with_capacity(2usize * m)!,
-            head: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            head: Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
             edge_state: Vec<EdgeState, .A = A, .allocator = alloc>.try_with_capacity(m)!,
             links: Vec<Ends, .A = A, .allocator = alloc>.try_with_capacity(2usize * m)!,
-            clockwise: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(2usize * m)!,
+            clockwise: Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(2usize * m)!,
             vertices: Vec<Vertex, .A = A, .allocator = alloc>.try_with_capacity(n)!,
             face: Vec<Face, .A = A, .allocator = alloc>.try_with_capacity(2usize * n)!,
-            order: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
-            bucket: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
-            queue: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
-            stack: Vec<Merge, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            order: Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            bucket: Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            queue: Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            stack: Vec<?Merge, .A = A, .allocator = alloc>.try_with_capacity(n)!,
             work: Vec<Work, .A = A, .allocator = alloc>.try_with_capacity(n)!,
             result: .planar,
             components: 0usize,
         }
         for i in 0usize..n {
-            q.head.try_push(NONE)!;
+            q.head.try_push(null)!;
             q.vertices.try_push(Vertex.blank())!;
             q.face.try_push(Face.blank())!;
             q.face.try_push(Face.blank())!;
-            q.order.try_push(NONE)!;
-            q.bucket.try_push(NONE)!;
-            q.queue.try_push(NONE)!;
-            q.stack.try_push(Merge.blank())!;
+            q.order.try_push(null)!;
+            q.bucket.try_push(null)!;
+            q.queue.try_push(null)!;
+            q.stack.try_push(null)!;
             q.work.try_push(Work.blank())!;
         }
         for i in 0usize..m {
@@ -271,13 +263,14 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
                 q.arcs.try_push(Arc { u: u, v: v, next: q.head[u].* })!;
                 q.head[u].* = i * 2usize + side;
                 q.links.try_push(Ends.empty())!;
-                q.clockwise.try_push(NONE)!;
+                q.clockwise.try_push(null)!;
             }
         }
         for u in 0usize..n {
             var d = q.head[u].*;
-            while d != NONE {
-                let a = q.arc(d);
+            while d != null {
+                let dart = d.unwrap();
+                let a = q.arc(dart);
                 return error EmbeddingErr.NotSimple while q.queue[a.v].* == u;
                 q.queue[a.v].* = u;
                 d = a.next;
@@ -290,10 +283,11 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
     fn n(*self) -> usize = self.vertices.len();
     fn arc(*self, i: usize) -> Arc = self.arcs.get(i).unwrap();
     fn enabled(*self, i: usize) -> bool = self.edge_state[i / 2usize].active.*;
-    fn rank(*self, v: usize) -> usize = self.vertices[v].rank.*;
-    fn parent(*self, v: usize) -> usize = self.arc(self.vertices[v].tree.*).v;
-    fn first(*self, u: usize) -> usize = self.head[u].*;
-    fn next(*self, d: usize) -> usize = self.arc(d).next;
+    fn rank(*self, v: usize) -> usize = self.vertices[v].rank.*.unwrap();
+    fn low(*self, v: usize) -> usize = self.vertices[v].low.*.unwrap();
+    fn parent(*self, v: usize) -> usize = self.arc(self.vertices[v].tree.*.unwrap()).v;
+    fn first(*self, u: usize) -> ?usize = self.head[u].*;
+    fn next(*self, d: usize) -> ?usize = self.arc(d).next;
     fn vertex(*self, d: usize) -> usize = self.arc(d).v;
     fn root(*self, v: usize) -> usize = self.n() + v;
     fn root_child(*self, r: usize) -> usize = r - self.n();
@@ -303,7 +297,7 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         self.enabled(d) and self.rank(a.u) < self.rank(a.v) and self.vertices[a.v].tree.* != twin(d)
     }
 
-    fn discover(*self, u: usize, d: usize, k: usize) {
+    fn discover(*self, u: usize, d: ?usize, k: usize) {
         self.vertices[u].rank.* = k;
         self.vertices[u].tree.* = d;
         self.vertices[u].low.* = k;
@@ -321,25 +315,24 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
             self.vertices[i].* = Vertex.blank();
             self.face[i].* = Face.blank();
             self.face[self.root(i)].* = Face.blank();
-            self.bucket[i].* = NONE;
+            self.bucket[i].* = null;
         }
         for i in 0usize..self.links.len() {
             self.links[i].* = Ends.empty();
         }
         var k = 0usize;
         for root in 0usize..n {
-            continue while self.rank(root) != NONE;
+            continue while self.vertices[root].rank.* != null;
             self.components.* += 1usize;
             var u = root;
-            self.discover(u, NONE, k);
+            self.discover(u, null, k);
             k += 1usize;
             while true {
-                let d = self.queue[u].*;
-                if d == NONE {
+                let d? = self.queue[u].* else {
                     self.vertices[u].last.* = k;
                     break while u == root;
                     let p = self.parent(u);
-                    if self.vertices[u].low.* < self.vertices[p].low.* {
+                    if self.low(u) < self.low(p) {
                         self.vertices[p].low.* = self.vertices[u].low.*;
                         self.vertices[p].low_arc.* = self.vertices[u].low_arc.*;
                     }
@@ -347,18 +340,18 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
                     continue;
                 }
                 self.queue[u].* = self.next(d);
-                continue while not self.enabled(d) or d == self.vertices[u].tree.*;
+                continue while not self.enabled(d) or self.vertices[u].tree.* == d;
                 let v = self.vertex(d);
-                if self.rank(v) == NONE {
+                if self.vertices[v].rank.* == null {
                     self.discover(v, twin(d), k);
                     k += 1usize;
                     u = v;
                 } else if self.rank(v) < self.rank(u) {
                     let old = self.vertices[u].ancestor.*;
-                    if old == NONE or self.rank(v) < self.rank(self.vertex(old)) {
+                    if old == null or self.rank(v) < self.rank(self.vertex(old.unwrap())) {
                         self.vertices[u].ancestor.* = d;
                     }
-                    if self.rank(v) < self.vertices[u].low.* {
+                    if self.rank(v) < self.low(u) {
                         self.vertices[u].low.* = self.rank(v);
                         self.vertices[u].low_arc.* = d;
                     }
@@ -366,9 +359,8 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
             }
         }
         for x in 0usize..n {
-            let d = self.vertices[x].tree.*;
-            continue while d == NONE;
-            let lo = self.vertices[x].low.*;
+            let d? = self.vertices[x].tree.* else { continue; }
+            let lo = self.low(x);
             self.vertices[x].next.* = self.bucket[lo].*;
             self.bucket[lo].* = x;
             let r = self.root(x);
@@ -381,15 +373,16 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         }
         for i in 0usize..n {
             var x = self.bucket[n - 1usize - i].*;
-            while x != NONE {
-                let y = self.vertices[x].next.*;
-                let p = self.parent(x);
+            while x != null {
+                let child = x.unwrap();
+                let y = self.vertices[child].next.*;
+                let p = self.parent(child);
                 let old = self.vertices[p].first.*;
-                if old != NONE {
-                    self.vertices[old].prev.* = x;
+                if old != null {
+                    self.vertices[old].prev.* = child;
                 }
-                self.vertices[x].next.* = old;
-                self.vertices[p].first.* = x;
+                self.vertices[child].next.* = old;
+                self.vertices[p].first.* = child;
                 x = y;
             }
         }
@@ -402,7 +395,7 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
 
     fn attach(*self, v: usize, p: usize, d: usize) {
         let last = self.face[v].ends.*.at(p);
-        if last == NONE {
+        if last == null {
             self.face[v].ends.* = Ends { a: d, b: d }
         } else {
             self.join(last, d);
@@ -411,8 +404,8 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
     }
 
     fn shortcut(*self, r: usize, p: usize, w: usize, q: usize) {
-        self.face[r].fast[p].* = Turn { vertex: w, entry: q, dart: NONE }
-        self.face[w].fast[q].* = Turn { vertex: r, entry: p, dart: NONE }
+        self.face[r].fast[p].* = Turn { vertex: w, entry: q, dart: null }
+        self.face[w].fast[q].* = Turn { vertex: r, entry: p, dart: null }
     }
 
     fn connect(*self, r: usize, p: usize, w: usize, q: usize, d: usize) {
@@ -421,18 +414,18 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         self.face[w].actual[q].* = Turn { vertex: r, entry: p, dart: twin(d) }
     }
 
-    fn walk(*self, u: usize, p: usize) -> Turn = self.face[u].fast[p].*;
-    fn exact(*self, u: usize, p: usize) -> Turn = self.face[u].actual[p].*;
+    fn walk(*self, u: usize, p: usize) -> Turn = self.face[u].fast[p].*.unwrap();
+    fn exact(*self, u: usize, p: usize) -> Turn = self.face[u].actual[p].*.unwrap();
 
     fn separate(*self, x: usize, v: usize) {
         let a = self.vertices[x].prev.*;
         let b = self.vertices[x].next.*;
-        if a == NONE {
+        if a == null {
             self.vertices[v].first.* = b;
         } else {
             self.vertices[a].next.* = b;
         }
-        if b != NONE {
+        if b != null {
             self.vertices[b].prev.* = a;
         }
     }
@@ -447,10 +440,10 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         self.vertices[x].joined.* = true;
         let ends = self.face[r].ends.*;
         let last = self.face[v].ends.*.at(p);
-        if last == NONE {
+        if last == null {
             self.face[v].ends.put(1usize - p, ends.at(q));
         } else {
-            self.join(last, ends.at(q));
+            self.join(last, ends.at(q).unwrap());
         }
         self.face[v].ends.put(p, ends.at(1usize - q));
     }
@@ -461,33 +454,33 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         let v = self.parent(x);
         let r = self.root(x);
         self.vertices[v].roots.a.* = self.vertices[x].sibling.*;
-        if self.vertices[v].roots.a.* == NONE {
-            self.vertices[v].roots.b.* = NONE;
+        if self.vertices[v].roots.a.* == null {
+            self.vertices[v].roots.b.* = null;
         }
         self.separate(x, v);
         let old = self.walk(r, 1usize - m.exit);
         let real = self.exact(r, 1usize - m.exit);
         self.face[v].actual[m.entry].* = real;
-        self.face[real.vertex].actual[real.entry].* = Turn { vertex: v, entry: m.entry, dart: twin(real.dart) }
+        self.face[real.vertex].actual[real.entry].* = Turn { vertex: v, entry: m.entry, dart: twin(real.dart.unwrap()) }
         self.shortcut(v, m.entry, old.vertex, old.entry);
     }
 
     fn external(*self, u: usize, v: usize) -> bool {
         let arc = self.vertices[u].ancestor.*;
-        return true while arc != NONE and self.rank(self.vertex(arc)) < self.rank(v);
+        return true while arc != null and self.rank(self.vertex(arc.unwrap())) < self.rank(v);
         let s = self.vertices[u].first.*;
-        s != NONE and self.vertices[s].low.* < self.rank(v)
+        s != null and self.low(s.unwrap()) < self.rank(v)
     }
 
-    fn pertinent(*self, u: usize) -> bool = self.vertices[u].adjacent.* != NONE or self.vertices[u].roots.a.* != NONE;
+    fn pertinent(*self, u: usize) -> bool = self.vertices[u].adjacent.* != null or self.vertices[u].roots.a.* != null;
 
     fn add_root(*self, v: usize, u: usize, x: usize) {
         let q = self.vertices[u].roots.*;
-        self.vertices[x].sibling.* = NONE;
-        if q.a == NONE {
+        self.vertices[x].sibling.* = null;
+        if q.a == null {
             self.vertices[u].roots.* = Ends { a: x, b: x }
-        } else if self.vertices[x].low.* < self.rank(v) {
-            self.vertices[q.b].sibling.* = x;
+        } else if self.low(x) < self.rank(v) {
+            self.vertices[q.b.unwrap()].sibling.* = x;
             self.vertices[u].roots.b.* = x;
         } else {
             self.vertices[x].sibling.* = q.a;
@@ -500,8 +493,8 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
     fn walkup(*self, v: usize, d: usize) {
         let u = self.vertex(d);
         self.vertices[u].adjacent.* = d;
-        var a = Turn { vertex: u, entry: 0usize, dart: NONE }
-        var b = Turn { vertex: u, entry: 1usize, dart: NONE }
+        var a = Turn { vertex: u, entry: 0usize, dart: null }
+        var b = Turn { vertex: u, entry: 1usize, dart: null }
         while a.vertex != v {
             if self.face[a.vertex].visit.* == v or self.face[b.vertex].visit.* == v {
                 break;
@@ -514,8 +507,8 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
                 if cut != v {
                     self.add_root(v, cut, x);
                 }
-                a = Turn { vertex: cut, entry: 0usize, dart: NONE }
-                b = Turn { vertex: cut, entry: 1usize, dart: NONE }
+                a = Turn { vertex: cut, entry: 0usize, dart: null }
+                b = Turn { vertex: cut, entry: 1usize, dart: null }
             } else {
                 a = self.walk(a.vertex, 1usize - a.entry);
                 b = self.walk(b.vertex, 1usize - b.entry);
@@ -523,14 +516,14 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         }
     }
 
-    fn choice(*self, v: usize, r: usize) -> usize {
+    fn choice(*self, v: usize, r: usize) -> ?usize {
         let a = self.walk(r, 0usize).vertex;
         let b = self.walk(r, 1usize).vertex;
         return 0usize while self.pertinent(a) and not self.external(a, v);
         return 1usize while self.pertinent(b) and not self.external(b, v);
         return 0usize while self.pertinent(a);
         return 1usize while self.pertinent(b);
-        NONE
+        null
     }
 
     fn walkdown(*self, v: usize, r: usize) -> ?Crossing {
@@ -540,22 +533,21 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
             while current.vertex != r {
                 let u = current.vertex;
                 let d = self.vertices[u].adjacent.*;
-                if d != NONE {
+                if d != null {
                     while depth > 0usize {
                         depth -= 1usize;
-                        self.merge(self.stack[depth].*);
+                        self.merge(self.stack[depth].*.unwrap());
                     }
                     self.attach(r, p, d);
                     self.edge_state[d / 2usize].embedded.* = true;
                     self.attach(u, current.entry, twin(d));
                     self.connect(r, p, u, current.entry, d);
-                    self.vertices[u].adjacent.* = NONE;
+                    self.vertices[u].adjacent.* = null;
                 }
                 let child = self.vertices[u].roots.a.*;
-                if child != NONE {
+                if child != null {
                     let next = self.root(child);
-                    let side = self.choice(v, next);
-                    if side == NONE {
+                    let side? = self.choice(v, next) else {
                         return Crossing { current: v, root: next, left: self.walk(next, 0usize).vertex, right: self.walk(next, 1usize).vertex }
                     }
                     self.stack[depth].* = Merge { child: child, entry: current.entry, exit: side }
@@ -577,31 +569,34 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         self.dfs();
         let n = self.n();
         for i in 0usize..n {
-            let v = self.order[n - 1usize - i].*;
+            let v = self.order[n - 1usize - i].*.unwrap();
             var d = self.first(v);
-            while d != NONE {
-                if self.back(d) {
-                    self.walkup(v, d);
+            while d != null {
+                let dart = d.unwrap();
+                if self.back(dart) {
+                    self.walkup(v, dart);
                 }
-                d = self.next(d);
+                d = self.next(dart);
             }
             var child = self.vertices[v].first.*;
-            while child != NONE {
-                let result = self.walkdown(v, self.root(child));
+            while child != null {
+                let subtree = child.unwrap();
+                let result = self.walkdown(v, self.root(subtree));
                 return result while result matches _?;
-                child = self.vertices[child].next.*;
+                child = self.vertices[subtree].next.*;
             }
             d = self.first(v);
-            while d != NONE {
-                if self.back(d) and self.vertices[self.vertex(d)].adjacent.* != NONE {
-                    var y = self.vertex(d);
+            while d != null {
+                let dart = d.unwrap();
+                if self.back(dart) and self.vertices[self.vertex(dart)].adjacent.* != null {
+                    var y = self.vertex(dart);
                     while self.parent(y) != v {
                         y = self.parent(y);
                     }
                     let r = self.root(y);
                     return Crossing { current: v, root: r, left: self.walk(r, 0usize).vertex, right: self.walk(r, 1usize).vertex }
                 }
-                d = self.next(d);
+                d = self.next(dart);
             }
         }
         null
@@ -609,8 +604,8 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
 
     fn orient(*self) {
         for i in 0usize..self.n() {
-            let x = self.order[i].*;
-            if self.vertices[x].tree.* != NONE {
+            let x = self.order[i].*.unwrap();
+            if self.vertices[x].tree.* != null {
                 if not self.vertices[x].joined.* {
                     self.splice(Merge { child: x, entry: 1usize, exit: 0usize });
                 }
@@ -623,11 +618,12 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
             let ends = self.face[v].ends.*;
             let start = if self.vertices[v].flip.* { ends.b } else { ends.a }
             var at = start;
-            var prev = NONE;
-            while at != NONE {
-                let next = self.links[at].*.other(prev);
-                self.clockwise[at].* = if next == NONE { start } else { next }
-                prev = at;
+            var prev: ?usize = null;
+            while at != null {
+                let dart = at.unwrap();
+                let next = self.links[dart].*.other(prev);
+                self.clockwise[dart].* = if next == null { start } else { next }
+                prev = dart;
                 at = next;
             }
         }
@@ -679,57 +675,60 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         let n = self.n();
         for i in 0usize..n {
             self.queue[i].* = 0usize;
-            self.bucket[i].* = NONE;
+            self.bucket[i].* = null;
         }
         for d in 0usize..self.arcs.len() {
             let v = self.arc(d).u;
-            self.queue[v].* += 1usize;
+            self.queue[v].* = self.queue[v].*.unwrap() + 1usize;
             self.links[d].* = Ends.empty();
         }
         var faces = 0usize;
         var components = 0usize;
         for i in 0usize..n {
             let start = self.first(i);
-            if start == NONE {
+            if start == null {
                 faces += 1usize;
             } else {
                 var a = start;
-                for j in 0usize..self.queue[i].* {
-                    return false while a >= self.arcs.len() or self.arc(a).u != i or self.links[a].a.* != NONE;
+                for j in 0usize..self.queue[i].*.unwrap() {
+                    return false while a >= self.arcs.len() or self.arc(a).u != i or self.links[a].a.* != null;
                     self.links[a].a.* = i;
-                    a = self.clockwise[a].*;
+                    let next? = self.clockwise[a].* else { return false; }
+                    a = next;
                 }
                 return false while a != start;
             }
         }
         for v in 0usize..n {
-            continue while self.bucket[v].* != NONE;
+            continue while self.bucket[v].* != null;
             self.bucket[v].* = v;
             components += 1usize;
             var count = 1usize;
             self.queue[0usize].* = v;
             var pos = 0usize;
             while pos < count {
-                var d = self.first(self.queue[pos].*);
+                var d = self.first(self.queue[pos].*.unwrap());
                 pos += 1usize;
-                while d != NONE {
-                    let w = self.vertex(d);
-                    if self.bucket[w].* == NONE {
+                while d != null {
+                    let dart = d.unwrap();
+                    let w = self.vertex(dart);
+                    if self.bucket[w].* == null {
                         self.bucket[w].* = v;
                         self.queue[count].* = w;
                         count += 1usize;
                     }
-                    d = self.next(d);
+                    d = self.next(dart);
                 }
             }
         }
         for d in 0usize..self.arcs.len() {
-            continue while self.links[d].b.* != NONE;
+            continue while self.links[d].b.* != null;
             faces += 1usize;
             var a = d;
-            while self.links[a].b.* == NONE {
+            while self.links[a].b.* == null {
                 self.links[a].b.* = d;
-                a = self.clockwise[twin(a)].*;
+                let next? = self.clockwise[twin(a)].* else { return false; }
+                a = next;
             }
             return false while a != d;
         }
@@ -750,14 +749,15 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         }
     }
 
-    fn onward(*self, d: usize) -> usize {
+    fn onward(*self, d: usize) -> ?usize {
         let x = self.vertex(d);
         var k = self.first(x);
-        while k != NONE {
-            return k while k != twin(d) and self.enabled(k);
-            k = self.next(k);
+        while k != null {
+            let candidate = k.unwrap();
+            return candidate while candidate != twin(d) and self.enabled(candidate);
+            k = self.next(candidate);
         }
-        NONE
+        null
     }
 
     -- Suppress entire degree-two paths. Five simple four-regular
@@ -765,33 +765,34 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
     fn classify(*self) -> ?Topology {
         self.degrees();
         var branches = 0usize;
-        var width = 0usize;
+        var width: ?usize = null;
         for v in 0usize..self.n() {
             let d = self.work[v].degree.*;
             continue while d == 0usize or d == 2usize;
-            return null while d < 3usize or d > 4usize or (width != 0usize and width != d);
+            return null while d < 3usize or d > 4usize or (width != null and width != d);
             self.work[v].branch.* = branches;
             branches += 1usize;
             width = d;
         }
-        return null while branches + width != 9usize or width == 0usize;
+        let degree? = width else { return null; }
+        return null while branches + degree != 9usize;
         var rows = Array<BitVec<8>, 6>.from_repeat(BitVec<8>.zero());
         for v in 0usize..self.n() {
-            let i = self.work[v].branch.*;
-            continue while i == NONE;
+            let i? = self.work[v].branch.* else { continue; }
             var d = self.first(v);
-            while d != NONE {
-                let first = d;
-                d = self.next(d);
+            while d != null {
+                let first = d.unwrap();
+                d = self.next(first);
                 continue while not self.enabled(first) or self.edge_state[first / 2usize].visited.*;
                 var a = first;
                 while true {
-                    return null while a == NONE or self.edge_state[a / 2usize].visited.*;
+                    return null while self.edge_state[a / 2usize].visited.*;
                     self.edge_state[a / 2usize].visited.* = true;
                     break while self.work[self.vertex(a)].degree.* != 2usize;
-                    a = self.onward(a);
+                    let next? = self.onward(a) else { return null; }
+                    a = next;
                 }
-                let j = self.work[self.vertex(a)].branch.*;
+                let j? = self.work[self.vertex(a)].branch.* else { return null; }
                 let bit = BitVec<8>.from_bit(j);
                 return null while i == j or (rows[i].* and bit).any();
                 rows[i].* = rows[i].* or bit;
@@ -828,40 +829,42 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
     fn path(*self, from: usize, ancestor: usize) {
         var u = from;
         while u != ancestor {
-            self.mark(self.vertices[u].tree.*);
+            self.mark(self.vertices[u].tree.*.unwrap());
             u = self.parent(u);
         }
     }
 
-    fn outside(*self, v: usize, x: usize, specific: usize) {
+    fn outside(*self, v: usize, x: usize, specific: ?usize) {
         var d = self.vertices[x].ancestor.*;
-        if specific != NONE {
+        if specific != null {
             d = self.vertices[specific].low_arc.*;
-        } else if d == NONE or self.rank(self.vertex(d)) >= self.rank(v) {
-            let child = self.vertices[x].first.*;
+        } else if d == null or self.rank(self.vertex(d.unwrap())) >= self.rank(v) {
+            let child = self.vertices[x].first.*.unwrap();
             d = self.vertices[child].low_arc.*;
         }
-        self.mark(d);
-        self.path(self.arc(d).u, x);
-        self.path(v, self.vertex(d));
+        let edge = d.unwrap();
+        self.mark(edge);
+        self.path(self.arc(edge).u, x);
+        self.path(v, self.vertex(edge));
     }
 
-    fn incoming(*self, v: usize, x: usize, child: usize) {
-        if child == NONE {
-            self.mark(self.vertices[x].adjacent.*);
+    fn incoming(*self, v: usize, x: usize, branch: ?usize) {
+        let child? = branch else {
+            self.mark(self.vertices[x].adjacent.*.unwrap());
             return;
         }
         let lo = self.rank(child);
-        let hi = self.vertices[child].last.*;
+        let hi = self.vertices[child].last.*.unwrap();
         var d = self.first(v);
-        while d != NONE {
-            let u = self.vertex(d);
-            if self.rank(u) >= lo and self.rank(u) < hi and self.vertices[u].adjacent.* == d {
-                self.mark(d);
+        while d != null {
+            let dart = d.unwrap();
+            let u = self.vertex(dart);
+            if self.rank(u) >= lo and self.rank(u) < hi and self.vertices[u].adjacent.* == dart {
+                self.mark(dart);
                 self.path(u, x);
                 return;
             }
-            d = self.next(d);
+            d = self.next(dart);
         }
         unreachable()
     }
@@ -877,115 +880,123 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         self.work[top].index.* = 0usize;
         var a = self.exact(r, 0usize);
         var n = 1usize;
-        self.mark(a.dart);
+        self.mark(a.dart.unwrap());
         while a.vertex != r {
             self.bucket[n].* = a.vertex;
             self.work[a.vertex].index.* = n;
             n += 1usize;
             a = self.exact(a.vertex, 1usize - a.entry);
-            self.mark(a.dart);
+            self.mark(a.dart.unwrap());
         }
         n
     }
 
-    fn spans(*self, left: usize, right: usize, best: Ends) -> Ends {
-        if left != NONE and right != NONE and (left < best.a or (left == best.a and right > best.b)) { Ends { a: left, b: right } } else { best }
+    fn wider(*self, left: usize, right: usize, best: ?Chord) -> ?Chord {
+        let candidate = Chord { left: left, right: right, group: null }
+        let old? = best else { return candidate; }
+        if left < old.left or (left == old.left and right > old.right) { candidate } else { old }
     }
 
-    fn highest(*self, mid: usize) -> Tuple<Ends, usize> {
+    fn highest(*self, mid: usize) -> ?Chord {
         let n = self.n();
-        var best = Ends.empty();
+        var best: ?Chord = null;
         for v in 0usize..n {
             let p = self.work[v].index.*;
-            if p != NONE {
+            if p != null {
                 if p > 0usize and p < mid {
                     var e = self.first(v);
-                    while e != NONE {
-                        let q = self.work[self.vertex(e)].index.*;
-                        if self.edge_state[e / 2usize].embedded.* and q != NONE and q > mid {
-                            best = self.spans(p, q, best);
+                    while e != null {
+                        let edge = e.unwrap();
+                        let q = self.work[self.vertex(edge)].index.*;
+                        if self.edge_state[edge / 2usize].embedded.* and q != null and q.unwrap() > mid {
+                            best = self.wider(p, q, best);
                         }
-                        e = self.next(e);
+                        e = self.next(edge);
                     }
                 }
                 continue;
             }
-            continue while self.work[v].tag.* != NONE;
+            continue while self.work[v].tag.* != null;
             self.work[v].tag.* = v;
             self.queue[0usize].* = v;
             var pos = 0usize;
             var count = 1usize;
-            var low = NONE;
-            var high = 0usize;
+            var low: ?usize = null;
+            var high: ?usize = null;
             var touches = false;
             while pos < count {
-                var d = self.first(self.queue[pos].*);
+                var d = self.first(self.queue[pos].*.unwrap());
                 pos += 1usize;
-                while d != NONE {
-                    let x = self.vertex(d);
-                    let live = self.edge_state[d / 2usize].embedded.*;
-                    d = self.next(d);
+                while d != null {
+                    let dart = d.unwrap();
+                    let x = self.vertex(dart);
+                    let live = self.edge_state[dart / 2usize].embedded.*;
+                    d = self.next(dart);
                     continue while not live;
                     let at = self.work[x].index.*;
-                    if at != NONE {
+                    if at != null {
                         if at == 0usize {
                             touches = true;
                         }
                         if at > 0usize and at < mid {
-                            low = low.min(at);
+                            if low == null or at < low.unwrap() {
+                                low = at;
+                            }
                         }
                         if at > mid {
-                            high = high.max(at);
+                            if high == null or at > high.unwrap() {
+                                high = at;
+                            }
                         }
-                    } else if self.work[x].tag.* == NONE {
+                    } else if self.work[x].tag.* == null {
                         self.work[x].tag.* = v;
                         self.queue[count].* = x;
                         count += 1usize;
                     }
                 }
             }
-            if high > 0usize {
-                if touches and low != NONE {
-                    return (Ends { a: low, b: high }, v);
-                }
-                best = self.spans(low, high, best);
+            let left? = low else { continue; }
+            let right? = high else { continue; }
+            if touches {
+                return Chord { left: left, right: right, group: v }
             }
+            best = self.wider(left, right, best);
         }
-        (best, NONE)
+        best
     }
 
     -- Find either an interior chord or a connector from the upper
     -- attachment into a chord interior. Boundary vertices cannot transit.
-    fn interior(*self, start: usize, end: usize, group: usize) -> bool {
+    fn interior(*self, start: usize, end: ?usize, group: ?usize) -> bool {
         for i in 0usize..self.n() {
-            self.work[i].prev.* = NONE;
+            self.work[i].prev.* = null;
         }
         self.queue[0usize].* = start;
         var pos = 0usize;
         var count = 1usize;
         while pos < count {
-            var d = self.first(self.queue[pos].*);
+            var d = self.first(self.queue[pos].*.unwrap());
             pos += 1usize;
-            while d != NONE {
-                let e = d;
-                d = self.next(d);
+            while d != null {
+                let e = d.unwrap();
+                d = self.next(e);
                 let x = self.vertex(e);
-                continue while not self.edge_state[e / 2usize].embedded.* or x == start or self.work[x].prev.* != NONE;
-                if group != NONE and self.arc(e).u == start and self.work[x].tag.* != group {
+                continue while not self.edge_state[e / 2usize].embedded.* or x == start or self.work[x].prev.* != null;
+                if group != null and self.arc(e).u == start and self.work[x].tag.* != group {
                     continue;
                 }
-                if x == end or (end == NONE and self.work[x].on_path.*) {
+                if end == x or (end == null and self.work[x].on_path.*) {
                     self.mark(e);
                     var u = self.arc(e).u;
                     while u != start {
                         self.work[u].on_path.* = true;
-                        let a = self.work[u].prev.*;
+                        let a = self.work[u].prev.*.unwrap();
                         self.mark(a);
                         u = self.arc(a).u;
                     }
                     return true;
                 }
-                if self.work[x].index.* == NONE {
+                if self.work[x].index.* == null {
                     self.work[x].prev.* = e;
                     self.queue[count].* = x;
                     count += 1usize;
@@ -999,20 +1010,20 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         let v = c.current;
         let top = self.parent(self.root_child(c.root));
         let n = self.boundary(c.root);
-        let x = self.work[c.left].index.*;
-        let y = self.work[c.right].index.*;
+        let x = self.work[c.left].index.*.unwrap();
+        let y = self.work[c.right].index.*.unwrap();
         assert(0usize < x and x < y and y < n);
         var mid = x + 1usize;
-        while mid < y and not self.pertinent(self.bucket[mid].*) {
+        while mid < y and not self.pertinent(self.bucket[mid].*.unwrap()) {
             mid += 1usize;
         }
         assert(mid < y);
-        let w = self.bucket[mid].*;
-        self.outside(v, c.left, NONE);
-        self.outside(v, c.right, NONE);
+        let w = self.bucket[mid].*.unwrap();
+        self.outside(v, c.left, null);
+        self.outside(v, c.right, null);
         let last = self.vertices[w].roots.b.*;
-        let shared = last != NONE and self.vertices[last].low.* < self.rank(v);
-        let child = if shared or self.vertices[w].adjacent.* == NONE { last } else { NONE }
+        let shared = last != null and self.low(last.unwrap()) < self.rank(v);
+        let child: ?usize = if shared or self.vertices[w].adjacent.* == null { last } else { null }
         self.incoming(v, w, child);
 
         -- Minor A has a lower root. Minor B shares the pertinent child
@@ -1025,18 +1036,17 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
             self.outside(v, w, last);
             return;
         }
-        let (chord, group) = self.highest(mid);
-        assert(chord.a != NONE and chord.b != NONE);
-        assert(self.interior(self.bucket[chord.a].*, self.bucket[chord.b].*, group));
+        let chord = self.highest(mid).unwrap();
+        assert(self.interior(self.bucket[chord.left].*.unwrap(), self.bucket[chord.right].*, chord.group));
 
         -- A high endpoint gives C. A path from the root to the chord
         -- gives D. Otherwise E has another lower external attachment.
-        return while chord.a < x or chord.b > y;
-        return while self.interior(v, NONE, NONE);
-        for i in (chord.a + 1usize)..chord.b {
-            let z = self.bucket[i].*;
+        return while chord.left < x or chord.right > y;
+        return while self.interior(v, null, null);
+        for i in (chord.left + 1usize)..chord.right {
+            let z = self.bucket[i].*.unwrap();
             if self.external(z, v) {
-                self.outside(v, z, NONE);
+                self.outside(v, z, null);
                 return;
             }
         }
@@ -1053,16 +1063,17 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
             let i = e / 2usize;
             self.edge_state[i].start.* = start;
             break while self.work[self.vertex(e)].degree.* != 2usize;
-            e = self.onward(e);
+            e = self.onward(e).unwrap();
             self.edge_state[i].next.* = e / 2usize;
         }
     }
 
     fn activate(*self, start: usize, enabled: bool) {
-        var i = start;
-        while i != NONE {
-            self.edge_state[i].active.* = enabled;
-            i = self.edge_state[i].next.*;
+        var i: ?usize = start;
+        while i != null {
+            let edge = i.unwrap();
+            self.edge_state[edge].active.* = enabled;
+            i = self.edge_state[edge].next.*;
         }
     }
 
@@ -1075,11 +1086,12 @@ impl Embedding<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: li
         for v in 0usize..self.n() {
             continue while self.work[v].degree.* == 2usize;
             var d = self.first(v);
-            while d != NONE {
-                if self.enabled(d) and self.edge_state[d / 2usize].start.* == NONE {
-                    self.trace_chain(d);
+            while d != null {
+                let dart = d.unwrap();
+                if self.enabled(dart) and self.edge_state[dart / 2usize].start.* == null {
+                    self.trace_chain(dart);
                 }
-                d = self.next(d);
+                d = self.next(dart);
             }
         }
         for i in 0usize..self.edge_state.len() {
@@ -1129,7 +1141,7 @@ impl VariantPatternView
     }
 
     fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
-        inline if tag == .rotation { graph.clockwise[self.id.*.as(usize)].*.as(u32) } else { () }
+        inline if tag == .rotation { graph.clockwise[self.id.*.as(usize)].*.unwrap().as(u32) } else { () }
     }
 }
 
