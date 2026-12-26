@@ -59,6 +59,7 @@ impl LcpIndex<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     }
 
     pub fn len(*self) -> usize = self.ranks.len();
+    pub fn rank(*self, i: usize) -> ?usize = self.ranks.get(i);
 
     pub fn try_build(input: Slice<u8>) -> !AllocErr Self {
         let n = input.len();

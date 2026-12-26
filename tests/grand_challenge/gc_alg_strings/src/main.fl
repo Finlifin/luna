@@ -3,6 +3,7 @@ use alg_012;
 use alg_013;
 use alg_014;
 use alg_016;
+use alg_017;
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
 
 pub fn main() -> i32 {
@@ -26,5 +27,9 @@ pub fn main() -> i32 {
     let edits = TraceDigest.new();
     edits.record(alg_016.run());
     report("ALG-016", MYERS_DIGEST, edits.finish());
+    const LZ_DIGEST: Digest256 = expected_digest([alg_017.EXPECTED]);
+    let lz = TraceDigest.new();
+    lz.record(alg_017.run());
+    report("ALG-017", LZ_DIGEST, lz.finish());
     0i32
 }

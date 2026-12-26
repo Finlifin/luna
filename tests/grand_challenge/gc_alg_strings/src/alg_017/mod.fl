@@ -1,0 +1,176 @@
+use alg_012.LcpIndex;
+use soa_kit.{SoaRecord, SoaVec}
+use std.prelude.*;
+
+pub use suite.{EXPECTED, run}
+
+pub struct Phrase {
+    pub start: usize,
+    pub source: usize,
+    pub len: usize,
+}
+
+derive Clone, Copy, SoaRecord for Phrase;
+
+pub enum Kind {
+    literal,
+    copy,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .literal => usize,
+        .copy => Phrase,
+        _ => NoReturn,
+    }
+}
+
+-- A self-reference represents a literal. For a match the source always
+-- precedes the destination, even if the two windows overlap.
+impl VariantPatternView for Phrase {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        if self.source.* == self.start.* { .literal } else { .copy }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .literal { self.start.* } else { self.* }
+    }
+}
+
+-- The tag and payload read only the three immutable indices of this row.
+unsafe impl StableVariantPatternView for Phrase {}
+
+impl Phrase {
+    pub fn bytes(self, input: Slice<u8>) -> &input ?Slice<u8>
+    where
+        outcomes read(input) and system(),
+    {
+        let end? = self.source.checked_add(self.len) else { return null; }
+        input.slice(self.source, end)
+    }
+}
+
+struct Match {
+    source: usize,
+    length: usize,
+}
+
+derive Clone, Copy for Match;
+
+pub struct Parse
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    reverse: SoaVec<Phrase, .A = A, .allocator = allocator>,
+    previous: Vec<Match, .A = A, .allocator = allocator>,
+}
+
+impl Parse<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- In suffix order it suffices to test the nearest smaller suffix
+    -- position on either side. Every farther candidate has a common
+    -- prefix bounded by that of the nearer one.
+    fn prefixes(*self, input: Slice<u8>) -> !AllocErr void {
+        let n = input.len();
+        let index = LcpIndex<.A = A, .allocator = alloc>.try_build(input)!;
+        let order = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            order.try_push(0usize)!;
+            self.previous.try_push(Match { source: i, length: 0usize })!;
+        }
+        for i in 0usize..n {
+            order[index.rank(i).unwrap()].* = i;
+        }
+        let stack = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for rank in 0usize..n {
+            let i = order[rank].*;
+            while stack.last() is top? do {
+                break while top < i;
+                let j = stack.pop().unwrap();
+                let lcp = index.lcp(i, j).unwrap();
+                if lcp > self.previous[j].length.* {
+                    self.previous[j].* = Match { source: i, length: lcp }
+                }
+            }
+            if stack.last() is j? do {
+                self.previous[i].* = Match { source: j, length: index.lcp(i, j).unwrap() }
+            }
+            stack.try_push(i)!;
+        }
+    }
+
+    pub fn try_build(input: Slice<u8>) -> !AllocErr Self {
+        let n = input.len();
+        let result = Self {
+            reverse: SoaVec<Phrase, .A = A, .allocator = alloc>.new(),
+            previous: Vec<Match, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+        }
+        result.prefixes(input)!;
+
+        -- Edges from i form a contiguous interval starting at i + 1.
+        -- Process vertices in BFS discovery order and set each incoming
+        -- edge exactly once, including one-byte literal edges.
+        let parent = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            let end = i + result.previous[i].length.*.max(1usize);
+            while parent.len() < end {
+                parent.try_push(i)!;
+            }
+        }
+        var end = n;
+        while end > 0usize {
+            let start = parent[end - 1usize].*;
+            let source = if start + 1usize == end { start } else { result.previous[start].source.* }
+            result.reverse.try_push(Phrase { start: start, source: source, len: end - start })!;
+            end = start;
+        }
+        result
+    }
+
+    pub fn build(input: Slice<u8>) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_build(input));
+
+    pub fn len(*self) -> usize = self.reverse.len();
+
+    pub fn get(*self, i: usize) -> ?Phrase {
+        return null while i >= self.len();
+        self.reverse.get(self.len() - i - 1usize)
+    }
+
+    pub fn lpf(*self, i: usize) -> ?usize {
+        let row? = self.previous.get(i) else { return null; }
+        row.length
+    }
+
+    pub fn verify_invariants(*self, text: Slice<u8>) -> bool {
+        return false while text.len() != self.previous.len();
+        for i in 0usize..text.len() {
+            let m = self.previous[i].*;
+            return false while m.length > text.len() - i or (m.length > 0usize and m.source >= i);
+        }
+        var cursor = 0usize;
+        for i in 0usize..self.len() {
+            let item = self.get(i).unwrap();
+            return false while item.start != cursor or item.len > text.len() - cursor;
+            item match {
+                .literal(at) => {
+                    return false while at != cursor or item.len != 1usize;
+                },
+                .copy(m) => {
+                    return false while m.source >= cursor or m.len < 2usize or m.len > self.lpf(cursor).unwrap();
+                    let view? = m.bytes(text) else { return false; }
+                    for j in 0usize..m.len {
+                        return false while view[j].* != text[cursor + j].*;
+                    }
+                },
+            }
+            cursor += item.len;
+        }
+        cursor == text.len()
+    }
+}
