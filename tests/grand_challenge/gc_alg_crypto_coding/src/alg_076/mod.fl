@@ -1,0 +1,256 @@
+use builtin.math;
+use builtin.math.bit_xor;
+use prng.{Random, Xoshiro256PlusPlus}
+use std.mem.alloc_effect;
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub enum FountainErr {
+    Width,
+    Inconsistent,
+    RankDeficient,
+}
+
+derive Clone, Copy, Eq, Debug for FountainErr;
+
+pub struct Droplet {
+    pub seed: u64,
+    pub payload: u64,
+}
+
+derive Clone, Copy for Droplet;
+
+struct Equation {
+    mask: u64,
+    value: u64,
+}
+
+derive Clone, Copy for Equation;
+
+impl Equation {
+    fn cancel(*self, pivot: Equation) {
+        self.mask.* = bit_xor(self.mask.*, pivot.mask);
+        self.value.* = bit_xor(self.value.*, pivot.value);
+    }
+}
+
+fn bit(i: usize) -> u64 = BitVec<64>.from_bit(i).as(u64);
+
+-- Robust Soliton, c = 0.1 and delta = 0.05. Build cumulative masses
+-- without converting the last bucket into a rounded probability.
+fn sample(n: usize) -> #Random u64 {
+    let width = n.as(f64);
+    let r = 0.1f64 * math.log(width / 0.05f64) * math.sqrt(width);
+    let spike = (width / r).as(usize).min(n).max(1usize);
+    let cdf = Array<f64, 64>.from_repeat(0.0f64);
+    var total = 0.0f64;
+    for j in 1usize..=n {
+        let d = j.as(f64);
+        total += if j == 1usize { 1.0f64 / width } else { 1.0f64 / (d * (d - 1.0f64)) }
+        if j < spike {
+            total += r / (width * d);
+        } else if j == spike {
+            total += r * math.log(r / 0.05f64) / width;
+        }
+        cdf[j - 1usize].* = total;
+    }
+    let q = (Random()# / 2048u64).as(f64) / 9007199254740992.0f64 * total;
+    var degree = 1usize;
+    while degree < n and q >= cdf[degree - 1usize].* {
+        degree += 1usize;
+    }
+
+    -- Floyd sampling without replacement. Rejection avoids modulo bias.
+    var mask = BitVec<64>.zero();
+    for j in (n - degree)..n {
+        let base = j.as(u64) + 1u64;
+        let threshold = (u64.MAX % base + 1u64) % base;
+        var raw = Random()#;
+        while raw < threshold {
+            raw = Random()#;
+        }
+        let i = (raw % base).as(usize);
+        if mask[i] == 1 {
+            mask[j] = 1;
+        } else {
+            mask[i] = 1;
+        }
+    }
+    mask.as(u64)
+}
+
+fn row(n: usize, seed: u64) -> u64 {
+    let rng = Xoshiro256PlusPlus.from_seed(seed);
+    let ptr = rng.ref;
+    sample(n)# {
+        Random() => ptr.next_u64(),
+    }
+}
+
+-- Two sparse parity packets extend k source symbols to k + 2 intermediates.
+fn stripe(k: usize, lane: usize) -> u64 {
+    var result = BitVec<64>.zero();
+    for j in 0usize..k {
+        if j % 2usize == lane {
+            result[j] = 1;
+        }
+    }
+    result.as(u64)
+}
+
+fn fold(data: Slice<u64>, mask: u64) -> u64 {
+    var total = 0u64;
+    var pending = mask'bitvec;
+    while pending.any() {
+        let i = pending.trailing_zeros().as(usize);
+        total = bit_xor(total, data[i].*);
+        pending[i] = 0;
+    }
+    total
+}
+
+pub fn emit_packet(input: Slice<u64>, seed: u64) -> !FountainErr Droplet {
+    let k = input.len();
+    return error FountainErr.Width while k < 2usize or k > 62usize;
+    let mask = row(k + 2usize, seed);
+    var payload = fold(input, (mask'bitvec and BitVec<64>.low_mask(k)).as(u64));
+    for lane in 0usize..2usize {
+        if mask'bitvec[k + lane] == 1 {
+            payload = bit_xor(payload, fold(input, stripe(k, lane)));
+        }
+    }
+    Droplet { seed: seed, payload: payload }
+}
+
+pub struct Fountain
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private width: usize,
+    private received: Vec<Equation, .A = A, .allocator = allocator>,
+    private work: Vec<Equation, .A = A, .allocator = allocator>,
+    private inactive: ?usize,
+}
+
+impl Fountain<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn new(k: usize) -> !DecideAllocErr(a) !FountainErr Self {
+        return error FountainErr.Width while k < 2usize or k > 62usize;
+        let received = deliver_alloc<a>(Vec<Equation, .A = A, .allocator = a>.try_with_capacity(k + 2usize))!;
+        let work = Vec<Equation, .A = A, .allocator = a>.with_capacity(k + 2usize)!;
+        for lane in 0usize..2usize {
+            received.push(Equation { mask: stripe(k, lane) + bit(k + lane), value: 0u64 })!;
+        }
+        Self { width: k + 2usize, received: received, work: work, inactive: null }
+    }
+
+    pub fn accept(*self, packet: Droplet) -> !DecideAllocErr(a) void
+    where
+        outcomes modify(self, .heap) and system() and alloc_effect(a) and kill(.heap, self.received.buffer()),
+    {
+        let q = Equation { mask: row(self.width.*, packet.seed), value: packet.payload }
+        self.received.push(q)!;
+        self.inactive.* = null;
+    }
+
+    pub fn inactive_count(*self) -> ?usize = self.inactive.*;
+
+    fn pivot(*self, first: usize, at: usize, col: usize) {
+        let p = self.work[at].*;
+        self.work[at].* = self.work[first].*;
+        self.work[first].* = p;
+        for i in 0usize..self.work.len() {
+            if i != first and self.work[i].mask.*'bitvec[col] == 1 {
+                self.work[i].cancel(p);
+            }
+        }
+    }
+
+    pub fn recover(*self, output: Slice<u64>) -> !DecideAllocErr(a) !FountainErr void
+    where
+        outcomes modify(self, output, .heap) and system() and alloc_effect(a) and kill(.heap, self.work.buffer()),
+    {
+        let n = self.width.*;
+        return error FountainErr.Width while output.len() != n - 2usize;
+        self.work.truncate(0usize);
+        for i in 0usize..self.received.len() {
+            self.work.push(self.received[i].*)!;
+        }
+        var active = BitVec<64>.low_mask(n);
+        var frozen = BitVec<64>.zero();
+        var rank = 0usize;
+        while active.any() {
+            var best = 65u32;
+            var at = 0usize;
+            var col = 0usize;
+            for i in rank..self.work.len() {
+                let candidates = self.work[i].mask.*'bitvec and active;
+                let d = candidates.count_ones();
+                if d > 0u32 and d < best {
+                    best = d;
+                    at = i;
+                    col = candidates.trailing_zeros().as(usize);
+                    break while d == 1u32;
+                }
+            }
+            return error FountainErr.RankDeficient while best == 65u32;
+            active[col] = 0;
+            if best == 1u32 {
+                self.pivot(rank, at, col);
+                rank += 1usize;
+            } else {
+                frozen[col] = 1;
+            }
+        }
+
+        -- The residual system contains only inactivated variables.
+        -- Pivots eliminate into the peeled rows too, so no external
+        -- output is touched until every equation has been checked.
+        let inactive = frozen.count_ones().as(usize);
+        while frozen.any() {
+            let col = frozen.trailing_zeros().as(usize);
+            frozen[col] = 0;
+            var at = rank;
+            while at < self.work.len() and self.work[at].mask.*'bitvec[col] == 0 {
+                at += 1usize;
+            }
+            return error FountainErr.RankDeficient while at == self.work.len();
+            self.pivot(rank, at, col);
+            rank += 1usize;
+        }
+        for i in rank..self.work.len() {
+            return error FountainErr.Inconsistent while self.work[i].value.* != 0u64;
+        }
+        self.inactive.* = inactive;
+        for i in 0usize..rank {
+            let col = self.work[i].mask.*'bitvec.trailing_zeros().as(usize);
+            if col < output.len() {
+                output[col].* = self.work[i].value.*;
+            }
+        }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.width.*;
+        return false while n < 4usize or n > 64usize or self.received.len() < 2usize;
+        for i in 0usize..self.received.len() {
+            let m = self.received[i].mask.*'bitvec;
+            return false while not m.any() or (m and not BitVec<64>.low_mask(n)).any();
+        }
+        let count? = self.inactive.* else { return true; }
+        count <= n and self.work.len() == self.received.len()
+    }
+}
+
+test round_trip {
+    let data: Array<u64, 6> = [7, 11, 13, 17, 19, 23];
+    let channel = Fountain.new(6usize).unwrap();
+    let out = Array<u64, 6>.from_repeat(0u64);
+    assert(channel.recover(out.as_slice()) matches error FountainErr.RankDeficient);
+    for seed in 0u64..32u64 {
+        channel.accept(emit_packet(data.as_slice(), seed).unwrap());
+    }
+    channel.recover(out.as_slice()).unwrap();
+    assert(data.as_slice() == out.as_slice());
+}
