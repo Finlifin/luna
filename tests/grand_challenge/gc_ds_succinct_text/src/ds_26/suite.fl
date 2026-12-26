@@ -1,0 +1,369 @@
+use ds_26.{Limit, Slot, SuffixNode, SuffixTree}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const TEXT: str = "bananabandanaananas";
+
+-- Independent byte comparisons for every prefix, a fixed suffix and
+-- every substring of the first document.
+pure comptime fn reference() -> u64 {
+    let text = TEXT.bytes();
+    var trace = 0u64;
+    var best = 0;
+    for j in 0..text.len() {
+        for i in 0..j {
+            var d = 0;
+            while d <= i and text[i - d] == text[j - d] {
+                d += 1;
+            }
+            if d > best {
+                best = d;
+            }
+        }
+        trace = trace *% 257u64 +% best.as(u64);
+    }
+    for i in 0..(text.len() + 1) {
+        var d = 0;
+        while i + d < text.len() and 1 + d < text.len() and text[i + d] == text[1 + d] {
+            d += 1;
+        }
+        trace = trace *% 257u64 +% d.as(u64);
+    }
+    var common = 0;
+    for i in 0..6 {
+        for j in 6..13 {
+            for k in 13..text.len() {
+                var d = 0;
+                while i + d < 6 and j + d < 13 and k + d < text.len() and text[i + d] == text[j + d] and text[i + d] == text[k + d] {
+                    d += 1;
+                }
+                if d > common {
+                    common = d;
+                }
+            }
+        }
+    }
+    trace *% 257u64 +% common.as(u64)
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let tree = SuffixTree<.A = A, .allocator = alloc>.try_new()!;
+        assert(Type.size_of(SuffixNode<SuffixTree<.A = A, .allocator = alloc>, tree.ref>) == 4usize);
+        const bytes = Array<u8, 19>.from_comptime_list(TEXT.bytes());
+        let input = bytes;
+        let source = input.as_slice();
+        var trace = 0u64;
+        for i in 0usize..source.len() {
+            let before = tree.nodes();
+            let longest = tree.longest_repeat();
+            let advanced = tree.try_append(source.slice(0usize, i + 1usize).unwrap())! {
+                _ as err => {
+                    assert(tree.len() == i and tree.nodes() == before and tree.longest_repeat() == longest);
+                    assert(tree.verify_invariants() and input == bytes);
+                    return error err;
+                },
+            }
+            assert(advanced and tree.len() == i + 1usize and tree.verify_invariants());
+            trace = trace *% 257u64 +% tree.longest_repeat().as(u64);
+        }
+        let sealed = tree.try_finish(source)! {
+            _ as err => {
+                assert(not tree.complete() and tree.len() == source.len() and tree.verify_invariants());
+                return error err;
+            },
+        }
+        assert(sealed and tree.verify_invariants());
+        tree.try_prepare()! {
+            _ as err => {
+                assert(tree.verify_invariants() and tree.lcp(1usize, 3usize) == null);
+                return error err;
+            },
+        }
+        assert(tree.verify_invariants());
+        let anchor = tree.suffix<tree.ref>(1usize).unwrap();
+        for i in 0usize..(source.len() + 1usize) {
+            let leaf = tree.suffix<tree.ref>(i).unwrap();
+            let ancestor = tree.lca<tree.ref>(leaf, anchor).unwrap();
+            let depth = tree.depth<tree.ref>(ancestor);
+            assert(tree.lcp(i, 1usize).contains(depth));
+            trace = trace *% 257u64 +% depth.as(u64);
+        }
+        let ends: Array<usize, 3> = [6, 13, 19];
+        let span = tree.try_common(ends.as_slice())! {
+            _ as err => {
+                assert(tree.verify_invariants() and input == bytes and tree.lcp(1usize, 3usize).contains(3usize));
+                return error err;
+            },
+        }
+        let match_bytes = span.unwrap().label(source).unwrap();
+        assert(match_bytes.len() == 3usize and match_bytes[0usize].* == 97u8 and match_bytes[1usize].* == 110u8 and match_bytes[2usize].* == 97u8);
+        trace *% 257u64 +% match_bytes.len().as(u64)
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+struct Input {
+    text: Array<u8, 32>,
+    ends: Array<usize, 3>,
+    anchor: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let text = Array<u8, 32>.from_repeat(0u8);
+        let n = (Random()# % 33u64).as(usize);
+        let sigma = (Random()# % 4u64) match {
+            0u64 => 1u64,
+            1u64 => 2u64,
+            2u64 => 5u64,
+            _ => 256u64,
+        }
+        for i in 0usize..n {
+            text[i].* = (Random()# % sigma).as(u8);
+        }
+        let x = Random()#.as(usize) % (n + 1usize);
+        let y = Random()#.as(usize) % (n + 1usize);
+        let ends: Array<usize, 3> = [x.min(y), x.max(y), n];
+        Self { text: text, ends: ends, anchor: Random()#.as(usize) % (n + 1usize) }
+    }
+}
+
+struct Reply {
+    longest: Array<u8, 32>,
+    prefixes: Array<u8, 33>,
+    common: usize,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Subject {
+    valid: bool,
+}
+
+fn occurs(source: Slice<u8>, from: usize, stop: usize, pattern: Slice<u8>) -> bool {
+    return false while pattern.len() > stop - from;
+    for i in from..(stop + 1usize - pattern.len()) {
+        var j = 0usize;
+        while j < pattern.len() and pattern[j].* == source[i + j].* {
+            j += 1usize;
+        }
+        return true while j == pattern.len();
+    }
+    false
+}
+
+impl NaiveOracle<Input, Reply> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let source = step.text.as_slice();
+        let n = step.ends[2usize].*;
+        let longest = Array<u8, 32>.from_repeat(0u8);
+        let prefixes = Array<u8, 33>.from_repeat(0u8);
+        let tree = SuffixTree.new();
+        for i in 0usize..n {
+            let ok = tree.append(source.slice(0usize, i + 1usize).unwrap());
+            self.valid.* = self.valid.* and ok and tree.verify_invariants();
+            longest[i].* = tree.longest_repeat().as(u8);
+        }
+        let ok = tree.finish(source.slice(0usize, n).unwrap());
+        self.valid.* = self.valid.* and ok and tree.verify_invariants();
+        tree.prepare();
+        self.valid.* = self.valid.* and tree.verify_invariants();
+        for i in 0usize..(n + 1usize) {
+            prefixes[i].* = tree.lcp(i, step.anchor.*).unwrap().as(u8);
+        }
+        let span = tree.common(step.ends.as_slice()).unwrap();
+        let pattern = span.label(source).unwrap();
+        var left = 0usize;
+        for i in 0usize..3usize {
+            self.valid.* = self.valid.* and occurs(source, left, step.ends[i].*, pattern);
+            left = step.ends[i].*;
+        }
+        Reply { longest: longest, prefixes: prefixes, common: pattern.len() }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Direct {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let data = step.text.as_slice();
+        let n = step.ends[2usize].*;
+        let longest = Array<u8, 32>.from_repeat(0u8);
+        let prefixes = Array<u8, 33>.from_repeat(0u8);
+        var best = 0usize;
+        for j in 0usize..n {
+            for i in 0usize..j {
+                var d = 0usize;
+                while d <= i and data[i - d].* == data[j - d].* {
+                    d += 1usize;
+                }
+                best = best.max(d);
+            }
+            longest[j].* = best.as(u8);
+        }
+        let anchor = step.anchor.*;
+        for i in 0usize..(n + 1usize) {
+            var d = 0usize;
+            while i + d < n and anchor + d < n and data[i + d].* == data[anchor + d].* {
+                d += 1usize;
+            }
+            prefixes[i].* = d.as(u8);
+        }
+        let x = step.ends[0usize].*;
+        let y = step.ends[1usize].*;
+        var common = 0usize;
+        for i in 0usize..x {
+            for j in x..y {
+                for k in y..n {
+                    var d = 0usize;
+                    while i + d < x and j + d < y and k + d < n and data[i + d].* == data[j + d].* and data[i + d].* == data[k + d].* {
+                        d += 1usize;
+                    }
+                    common = common.max(d);
+                }
+            }
+        }
+        self.valid.* = best <= n and common <= x and common <= y - x and common <= n - y;
+        Reply { longest: longest, prefixes: prefixes, common: common }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot) and Type.size_of(Limit) == 4usize);
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Direct, Input, Reply, .label = "DS-26", .seed = 26u64).unwrap();
+    assert(failure matches null);
+    let trace: u64 = Fixture.run();
+    assert(trace == EXPECTED);
+    trace
+}
+
+test online {
+    assert(run() == EXPECTED);
+}
+
+test labels_and_links {
+    let tree = SuffixTree.new();
+    let input: Array<u8, 6> = [98, 97, 110, 97, 110, 97];
+    let source = input.as_slice();
+    assert(tree.append(source) and tree.append(source));
+    tree.prepare();
+    let a = tree.suffix<tree.ref>(1usize).unwrap();
+    let label = tree.edge_span(a).label(source).unwrap();
+    assert(tree.lcp(0usize, 1usize).contains(0usize));
+    for i in 2usize..6usize {
+        assert(tree.append(source) and tree.verify_invariants());
+        assert(tree.lcp(0usize, 1usize) == null);
+    }
+    let active = tree.active<tree.ref>();
+    assert(active.offset == 3usize and tree.depth(tree.origin(active)) == 0usize);
+    assert(not tree.append(source));
+    assert(tree.finish(source) and tree.verify_invariants());
+    assert(not tree.append(source) and not tree.finish(source));
+    tree.prepare();
+    assert(label.len() == 1usize and label[0usize].* == 97u8);
+    let other = tree.suffix<tree.ref>(3usize).unwrap();
+    let ana = tree.lca(a, other).unwrap();
+    let na = tree.suffix_link(ana).unwrap();
+    assert(tree.depth(ana) == 3usize and tree.depth(na) == 2usize);
+    let bytes = tree.edge_span(na).label(source).unwrap();
+    assert(bytes.len() == 2usize and bytes[0usize].* == 110u8 and bytes[1usize].* == 97u8);
+    assert(tree.depth(tree.parent_node(ana).unwrap()) == 1usize);
+    assert(tree.suffix_link(a) matches null);
+    assert(tree.repeated(source).unwrap().len() == 3usize);
+}
+
+test document_cuts {
+    let input: Array<u8, 8> = [0, 255, 0, 255, 0, 255, 0, 255];
+    let source = input.as_slice();
+    let tree = SuffixTree.new();
+    let docs: Array<usize, 4> = [2, 4, 6, 8];
+    for i in 0usize..8usize {
+        assert(tree.append(source));
+    }
+    tree.prepare();
+    assert(tree.common(docs.as_slice()) matches null);
+    assert(tree.finish(source));
+    tree.prepare();
+    assert(tree.common(docs.as_slice()).unwrap().label(source).unwrap().len() == 2usize);
+    docs[0usize].* = 1usize;
+    assert(tree.common(docs.as_slice()).unwrap().label(source).unwrap().len() == 1usize);
+    docs[0usize].* = 0usize;
+    assert(tree.common(docs.as_slice()).unwrap().label(source).unwrap().len() == 0usize);
+    docs[0usize].* = 6usize;
+    assert(tree.common(docs.as_slice()) matches null);
+    docs[0usize].* = 2usize;
+    docs[3usize].* = 7usize;
+    assert(tree.common(docs.as_slice()) matches null);
+    docs[3usize].* = 9usize;
+    assert(tree.common(docs.as_slice()) matches null);
+    assert(tree.common(Slice<usize>.empty()) matches null);
+}
+
+test unary_depth {
+    let input = Vec<u8>.with_capacity(2048usize);
+    let tree = SuffixTree.new();
+    for j in 0usize..2048usize {
+        input.push(255u8);
+        assert(tree.append(input.as_slice()));
+        assert(tree.longest_repeat() == j and tree.nodes() == 2usize);
+    }
+    assert(tree.finish(input.as_slice()));
+    tree.prepare();
+    assert(tree.verify_invariants() and tree.nodes() == 4097usize);
+    for i in 0usize..2049usize {
+        let j = i * 173usize % 2049usize;
+        assert(tree.lcp(i, j).contains(2048usize - i.max(j)));
+    }
+    assert(tree.lcp(0usize, 2049usize) == null);
+}
+
+test all_pairs {
+    let text = Vec<u8>.with_capacity(193usize);
+    let tree = SuffixTree.new();
+    for i in 0usize..193usize {
+        text.push(((i * i + i / 11usize) % 5usize).as(u8));
+        assert(tree.append(text.as_slice()));
+    }
+    assert(tree.finish(text.as_slice()));
+    tree.prepare();
+    assert(tree.verify_invariants());
+    for i in 0usize..194usize {
+        for j in 0usize..194usize {
+            var d = 0usize;
+            while i + d < text.len() and j + d < text.len() and text[i + d].* == text[j + d].* {
+                d += 1usize;
+            }
+            assert(tree.lcp(i, j).contains(d));
+        }
+    }
+}

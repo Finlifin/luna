@@ -1,0 +1,148 @@
+use std.prelude.*;
+
+-- Euler heights differ by exactly one. The micro table enumerates
+-- every +/-1 walk of width b, independent of the actual tree.
+pure fn power(i: usize) -> usize = BitVec<64>.from_bit(i).to_uint().as(usize);
+
+struct Layout {
+    nodes: usize,
+    visits: usize,
+    width: usize,
+    blocks: usize,
+    shapes: usize,
+    micro: usize,
+    sparse: usize,
+    cells: usize,
+}
+
+derive Clone, Copy for Layout;
+
+impl Layout {
+    fn new(n: usize) -> Self {
+        let visits = 2usize * n - 1usize;
+        let b = (visits.checked_ilog2().unwrap().as(usize) / 2usize).max(1usize);
+        let blocks = (visits + b - 1usize) / b;
+        let levels = blocks.checked_ilog2().unwrap().as(usize) + 1usize;
+        let shapes = 2usize * n + visits;
+        let micro = shapes + blocks;
+        let sparse = micro + power(b - 1usize) * b * b;
+        Self { nodes: n, visits: visits, width: b, blocks: blocks, shapes: shapes, micro: micro, sparse: sparse, cells: sparse + levels * blocks }
+    }
+}
+
+struct Rmq {
+    layout: Layout,
+    data: Slice<usize>,
+}
+
+derive Clone, Copy for Rmq;
+
+impl AsCell for Rmq {
+    spec fn as_cell(self) -> MemoryView = self.data;
+}
+
+impl Rmq {
+    fn first(self, id: usize) -> usize = self.data[id].*;
+    fn height(self, id: usize) -> usize = self.data[self.layout.nodes + id].*;
+    fn visit(self, pos: usize) -> usize = self.data[2usize * self.layout.nodes + pos].*;
+
+    fn record(self, pos: usize, id: usize, level: usize, entering: bool) {
+        if entering {
+            self.data[id].* = pos;
+            self.data[self.layout.nodes + id].* = level;
+        }
+        self.data[2usize * self.layout.nodes + pos].* = id;
+    }
+
+    fn lower(self, a: usize, b: usize) -> usize {
+        if self.height(a) <= self.height(b) { a } else { b }
+    }
+
+    fn micro(self, shape: usize, left: usize, right: usize) -> usize {
+        let b = self.layout.width;
+        self.layout.micro + (shape * b + left) * b + right
+    }
+
+    fn local(self, block: usize, left: usize, right: usize) -> usize {
+        let shape = self.data[self.layout.shapes + block].*;
+        let at = self.data[self.micro(shape, left, right)].*;
+        self.visit(block * self.layout.width + at)
+    }
+
+    fn build(self) {
+        let b = self.layout.width;
+        for shape in 0usize..power(b - 1usize) {
+            for i in 0usize..b {
+                var best = i;
+                var level = b;
+                var low = b;
+                self.data[self.micro(shape, i, i)].* = i;
+                for j in (i + 1usize)..b {
+                    let step = BitVec<64>.from_bit(j - 1usize);
+                    if (shape.as(u64)'bitvec and step).any() {
+                        level += 1usize;
+                    } else {
+                        level -= 1usize;
+                    }
+                    if level < low {
+                        low = level;
+                        best = j;
+                    }
+                    self.data[self.micro(shape, i, j)].* = best;
+                }
+            }
+        }
+        let blocks = self.layout.blocks;
+        for block in 0usize..blocks {
+            let start = block * b;
+            let stop = (start + b).min(self.layout.visits);
+            var shape = BitVec<64>.zero();
+            for i in (start + 1usize)..stop {
+                if self.height(self.visit(i)) > self.height(self.visit(i - 1usize)) {
+                    shape = shape or BitVec<64>.from_bit(i - start - 1usize);
+                }
+            }
+            self.data[self.layout.shapes + block].* = shape.to_uint().as(usize);
+            self.data[self.layout.sparse + block].* = self.local(block, 0usize, stop - start - 1usize);
+        }
+        var half = 1usize;
+        var row = self.layout.sparse;
+        while half * 2usize <= blocks {
+            for j in 0usize..(blocks + 1usize - half * 2usize) {
+                self.data[row + blocks + j].* = self.lower(self.data[row + j].*, self.data[row + j + half].*);
+            }
+            row += blocks;
+            half *= 2usize;
+        }
+    }
+
+    -- Two partial blocks and two overlapping powers of two cover the
+    -- whole interval. Minima are node IDs, not Euler indices.
+    fn lca(self, x: usize, y: usize) -> usize {
+        let i = self.first(x).min(self.first(y));
+        let j = self.first(x).max(self.first(y));
+        let b = self.layout.width;
+        let left = i / b;
+        let right = j / b;
+        return self.local(left, i % b, j % b) while left == right;
+        let border = self.lower(self.local(left, i % b, b - 1usize), self.local(right, 0usize, j % b));
+        return border while right == left + 1usize;
+        let level = (right - left - 1usize).checked_ilog2().unwrap().as(usize);
+        let row = self.layout.sparse + level * self.layout.blocks;
+        let middle = self.lower(self.data[row + left + 1usize].*, self.data[row + right - power(level)].*);
+        self.lower(border, middle)
+    }
+
+    fn valid(self) -> bool {
+        return false while self.visit(0usize) != 0usize or self.visit(self.layout.visits - 1usize) != 0usize;
+        for i in 0usize..self.layout.nodes {
+            return false while self.visit(self.first(i)) != i or self.lca(i, i) != i or self.lca(0usize, i) != 0usize;
+        }
+        for i in 1usize..self.layout.visits {
+            let prev = self.height(self.visit(i - 1usize));
+            let current = self.height(self.visit(i));
+            return false while prev + 1usize != current and current + 1usize != prev;
+        }
+        true
+    }
+}
