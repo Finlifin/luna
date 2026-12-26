@@ -1,0 +1,311 @@
+pub use suite.{EXPECTED, run}
+use builtin.math;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+use std.simd.Simd;
+
+pub enum ConvergenceTimeoutErr {
+    Shape,
+    Numerical,
+    IterationLimit,
+}
+
+derive Clone, Copy, Eq, Debug for ConvergenceTimeoutErr;
+
+pub struct DenseView {
+    pub data: Slice<f64>,
+    pub rows: usize,
+    pub cols: usize,
+    pub row_stride: usize,
+    pub col_stride: usize,
+}
+
+derive Clone, Copy for DenseView;
+
+impl DenseView {
+    pub fn packed(data: Slice<f64>, rows: usize, cols: usize) -> &data Self
+    where
+        outcomes read(data) and system(),
+    {
+        Self { data: data, rows: rows, cols: cols, row_stride: cols, col_stride: 1usize }
+    }
+
+    pub fn verify_invariants(*self) -> bool
+    where
+        outcomes read(self) and system(),
+    {
+        let r = self.rows.*;
+        let c = self.cols.*;
+        return false while r == 0usize or c == 0usize or self.row_stride.* == 0usize or self.col_stride.* == 0usize;
+        let a? = self.row_stride.*.checked_mul(r - 1usize) else { return false; }
+        let b? = self.col_stride.*.checked_mul(c - 1usize) else { return false; }
+        let end? = a.checked_add(b) else { return false; }
+        end < self.data.len()
+    }
+
+    pub fn get(*self, i: usize, j: usize) -> ?f64 {
+        return null while i >= self.rows.* or j >= self.cols.* or not self.verify_invariants();
+        self.data[self.row_stride.* * i + self.col_stride.* * j].*
+    }
+
+    pub fn submatrix(*self, i: usize, j: usize, rows: usize, cols: usize) -> &self ?Self
+    where
+        outcomes read(self) and system(),
+    {
+        return null while rows == 0usize or cols == 0usize or rows > self.rows.* or cols > self.cols.*;
+        return null while i > self.rows.* - rows or j > self.cols.* - cols or not self.verify_invariants();
+        let data = self.data.*;
+        let start = i * self.row_stride.* + j * self.col_stride.*;
+        let part? = data.subslice_from(start) else { return null; }
+        Self { data: part, rows: rows, cols: cols, row_stride: self.row_stride.*, col_stride: self.col_stride.* }
+    }
+}
+
+pub struct Eigenvalue {
+    pub real: f64,
+    pub imag: f64,
+}
+
+derive Clone, Copy for Eigenvalue;
+
+fn finite(x: f64) -> bool = x - x == 0.0f64;
+
+fn reflect(v: Slice<f64>, m: usize) -> bool {
+    var scale = 0.0f64;
+    for i in 0usize..m {
+        scale = scale.max(math.abs(v[i].*));
+    }
+    return false while scale == 0.0f64;
+    var ss = 0.0f64;
+    for i in 0usize..m {
+        v[i].* /= scale;
+        ss += v[i].* * v[i].*;
+    }
+    let alpha = if v[0usize].* < 0.0f64 { -math.sqrt(ss) } else { math.sqrt(ss) }
+    let norm = math.sqrt(2.0f64 * (ss + alpha * v[0usize].*));
+    v[0usize].* += alpha;
+    for i in 0usize..m {
+        v[i].* /= norm;
+    }
+    true
+}
+
+fn pair(a: Slice<f64>, i: usize) -> Simd<f64, 2> = Simd<f64, 2>.from_slice(a.subslice_from(i).unwrap()).unwrap();
+
+struct Hessenberg {
+    a: Slice<f64>,
+    n: usize,
+    v: Slice<f64>,
+}
+
+impl Hessenberg {
+    fn apply(*self, first: usize, length: usize, col: usize, end: usize) {
+        let a = self.a.*;
+        let v = self.v.*;
+        let n = self.n.*;
+        return while not reflect(v, length);
+        var j = col;
+        while j + 1usize < n {
+            var p = Simd<f64, 2>.zero();
+            for i in 0usize..length {
+                p = p.add(pair(a, (first + i) * n + j).mul(Simd<f64, 2>.splat(v[i].*)));
+            }
+            for i in 0usize..length {
+                let at = (first + i) * n + j;
+                let updated = pair(a, at).sub(p.mul(Simd<f64, 2>.splat(2.0f64 * v[i].*)));
+                assert(updated.copy_to_slice(a.subslice_from(at).unwrap()));
+            }
+            j += 2usize;
+        }
+        if j < n {
+            var x = 0.0f64;
+            for i in 0usize..length {
+                x += a[(first + i) * n + j].* * v[i].*;
+            }
+            for i in 0usize..length {
+                a[(first + i) * n + j].* -= 2.0f64 * x * v[i].*;
+            }
+        }
+        for i in 0usize..end {
+            let base = i * n + first;
+            var x = 0.0f64;
+            for k in 0usize..length {
+                x += a[base + k].* * v[k].*;
+            }
+            for k in 0usize..length {
+                a[base + k].* -= 2.0f64 * x * v[k].*;
+            }
+        }
+    }
+
+    fn reduce(*self) {
+        let n = self.n.*;
+        for k in 1usize..n {
+            for i in k..n {
+                self.v[i - k].* = self.a[i * n + k - 1usize].*;
+            }
+            self.apply(k, n - k, k - 1usize, n);
+            for i in (k + 1usize)..n {
+                self.a[i * n + k - 1usize].* = 0.0f64;
+            }
+        }
+    }
+
+    fn francis(*self, lo: usize, hi: usize, iteration: usize) {
+        let n = self.n.*;
+        let last = hi - 1usize;
+        let p = (last - 1usize) * n + last - 1usize;
+        let a = self.a.*;
+        let v = self.v.*;
+        let d = a[p + n + 1usize].*;
+        var trace = a[p].* + d;
+        var det = a[p].* * d - a[p + 1usize].* * a[p + n].*;
+        if iteration % 16usize == 15usize {
+            let t = d + 0.75f64 * math.abs(a[p + n].*);
+            trace = 2.0f64 * t;
+            det = t * t;
+        }
+        let at = lo * n + lo;
+        let lead = a[at].*;
+        let sub = a[at + n].*;
+        v[0usize].* = lead * (lead - trace) + a[at + 1usize].* * sub + det;
+        v[1usize].* = sub * (lead + a[at + n + 1usize].* - trace);
+        v[2usize].* = sub * a[at + 2usize * n + 1usize].*;
+        self.apply(lo, 3usize, lo, hi.min(lo + 4usize));
+        for k in (lo + 1usize)..last {
+            let m = 3usize.min(hi - k);
+            for j in 0usize..m {
+                v[j].* = a[(k + j) * n + k - 1usize].*;
+            }
+            self.apply(k, m, k - 1usize, hi.min(k + m + 1usize));
+            for j in 1usize..m {
+                a[(k + j) * n + k - 1usize].* = 0.0f64;
+            }
+        }
+    }
+
+    fn split(*self, hi: usize) -> usize {
+        let n = self.n.*;
+        var k = hi - 1usize;
+        while k > 0usize {
+            let index = k * n + k;
+            let scale = math.abs(self.a[index].*) + math.abs(self.a[index - n - 1usize].*);
+            if math.abs(self.a[index - 1usize].*) <= 1.0e-14f64 * scale + 1.0e-300f64 {
+                self.a[index - 1usize].* = 0.0f64;
+                break;
+            }
+            k -= 1usize;
+        }
+        k
+    }
+
+    fn extract(*self, hi: usize, roots: Slice<Eigenvalue>) {
+        let n = self.n.*;
+        let i = hi - 2usize;
+        let p = i * n + i;
+        let a = self.a[p].*;
+        let b = self.a[p + 1usize].*;
+        let c = self.a[p + n].*;
+        let d = self.a[p + n + 1usize].*;
+        let mean = (a + d) * 0.5f64;
+        let half = (a - d) * 0.5f64;
+        let discr = half * half + b * c;
+        if discr < 0.0f64 {
+            let im = math.sqrt(-discr);
+            roots[i].* = Eigenvalue { real: mean, imag: im }
+            roots[i + 1usize].* = Eigenvalue { real: mean, imag: -im }
+        } else {
+            let r = math.sqrt(discr);
+            let large = if mean < 0.0f64 { mean - r } else { mean + r }
+            let small = if large == 0.0f64 { 0.0f64 } else { (a * d - b * c) / large }
+            roots[i].* = Eigenvalue { real: large, imag: 0.0f64 }
+            roots[i + 1usize].* = Eigenvalue { real: small, imag: 0.0f64 }
+        }
+    }
+}
+
+pub struct Francis
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private roots: Vec<Eigenvalue, .A = A, .allocator = allocator>,
+    private count: usize,
+}
+
+impl Francis<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn solve(input: DenseView, budget: usize) -> !DecideAllocErr(alloc) !ConvergenceTimeoutErr Self {
+        deliver_domain_alloc<alloc>(ConvergenceTimeoutErr, Self.try_solve(input, budget))
+    }
+
+    pub fn try_solve(input: DenseView, budget: usize) -> ![AllocErr, ConvergenceTimeoutErr] Self {
+        let n = input.rows;
+        return error ConvergenceTimeoutErr.Shape while n != input.cols or n > 0x0FFF_FFFFusize or not input.verify_invariants();
+        let work = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(n * n + n)!;
+        let output = Vec<Eigenvalue, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        var scale = 0.0f64;
+        for i in 0usize..n {
+            output.try_push(Eigenvalue { real: 0.0f64, imag: 0.0f64 })!;
+            for j in 0usize..n {
+                let a = input.get(i, j).unwrap();
+                return error ConvergenceTimeoutErr.Numerical while not finite(a);
+                work.try_push(a)!;
+                scale = scale.max(math.abs(a));
+            }
+        }
+        for i in 0usize..n {
+            work.try_push(0.0f64)!;
+        }
+        if scale != 0.0f64 {
+            for i in 0usize..(n * n) {
+                work[i].* /= scale;
+            }
+        }
+        let w = work.as_slice();
+        let h = Hessenberg { a: w.slice(0usize, n * n).unwrap(), n: n, v: w.subslice_from(n * n).unwrap() }
+        h.reduce();
+        var steps = 0usize;
+        var hi = n;
+        while hi > 0usize {
+            let lo = h.split(hi);
+            if lo + 1usize == hi {
+                output[lo].* = Eigenvalue { real: h.a[lo * n + lo].*, imag: 0.0f64 }
+                hi = lo;
+            } else if lo + 2usize == hi {
+                h.extract(hi, output.as_slice());
+                hi = lo;
+            } else {
+                return error ConvergenceTimeoutErr.IterationLimit while steps >= budget;
+                h.francis(lo, hi, steps);
+                steps += 1usize;
+            }
+        }
+        for i in 0usize..n {
+            output[i].real.* *= scale;
+            output[i].imag.* *= scale;
+            return error ConvergenceTimeoutErr.Numerical while not finite(output[i].real.*) or not finite(output[i].imag.*);
+        }
+        Self { roots: output, count: steps }
+    }
+
+    pub fn eigenvalue(*self, k: usize) -> ?Eigenvalue = self.roots.get(k);
+    pub fn iterations(*self) -> usize = self.count.*;
+
+    pub fn verify_invariants(*self, a: DenseView, tol: f64) -> bool {
+        return false while a.rows != self.roots.len() or a.cols != a.rows or not a.verify_invariants() or not finite(tol) or tol < 0.0f64;
+        var trace = 0.0f64;
+        var real = 0.0f64;
+        var imaginary = 0.0f64;
+        var magnitude = 1.0f64;
+        for i in 0usize..a.rows {
+            let d = a.get(i, i).unwrap();
+            let z = self.roots[i].*;
+            trace += d;
+            real += z.real;
+            imaginary += z.imag;
+            magnitude += math.abs(d) + math.abs(z.real) + math.abs(z.imag);
+        }
+        finite(magnitude) and math.abs(real - trace) <= tol * magnitude and math.abs(imaginary) <= tol * magnitude
+    }
+}

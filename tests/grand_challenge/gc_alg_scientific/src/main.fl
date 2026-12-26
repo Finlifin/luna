@@ -1,3 +1,4 @@
+pub use alg_041.{ConvergenceTimeoutErr, DenseView, Eigenvalue, Francis}
 pub use alg_044.{EliminationColumn, LowerCsc, NotPositiveDefiniteErr, SparseCholesky}
 pub use alg_045.{Budget, Csr, Krylov, KrylovErr, KrylovMethod, krylov_budget, on_iteration_residual}
 pub use alg_047.{ComptimeDualOps, Crossing, Dual, DualOps, Dynamics, Integrator, Interval, OdeErr, Scheme, Trajectory, on_trajectory_point}
@@ -7,6 +8,8 @@ pub use alg_050.{BoxConstraints, Lbfgsb, Minimum, Objective, OptimizeErr}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
+    const QR: Digest256 = expected_digest([alg_041.EXPECTED]);
+    report_word("ALG-041", QR, alg_041.run());
     const SPARSE: Digest256 = expected_digest([alg_044.EXPECTED]);
     report_word("ALG-044", SPARSE, alg_044.run());
     const SOLVER: Digest256 = expected_digest([alg_045.EXPECTED]);
