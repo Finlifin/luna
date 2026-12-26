@@ -1,0 +1,634 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.alloc_effect;
+use std.prelude.*;
+use std.simd.Simd;
+pub use suite.{EXPECTED, run}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Code {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for Code {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Code {}
+
+struct Ref {
+    value: Code,
+}
+
+enum Kind {
+    small,
+    vector,
+    indexed,
+    dense,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(t: Symbol) -> Type {
+    t match {
+        .small => usize,
+        .vector => usize,
+        .indexed => usize,
+        .dense => usize,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Ref {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        self.value.*'bitvec[30..32].as(u8) match {
+            0u8 => .small,
+            1u8 => .vector,
+            2u8 => .indexed,
+            _ => .dense,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime t: Symbol) -> View(t) {
+        inline if t == .small or t == .vector or t == .indexed or t == .dense { self.value.*'bitvec[0..30].as(usize) } else { abort() }
+    }
+}
+
+-- All variant information lives in a single immutable packed word.
+unsafe impl StableVariantPatternView for Ref {}
+
+impl Code {
+    fn pack(tier: usize, i: usize) -> Self {
+        Self.at((tier'bitvec[0..2] ++ i'bitvec[0..30]).as(u32))
+    }
+
+    fn index(self) -> usize = self'bitvec[0..30].as(usize);
+    fn tier(self) -> usize = self'bitvec[30..32].as(usize);
+}
+
+struct Header {
+    depth: usize,
+    sample: usize,
+    value: ?u64,
+    count: usize,
+    free: ?usize,
+    live: bool,
+}
+
+derive Clone, Copy, SoaRecord for Header;
+
+impl Header {
+    fn empty(depth: usize, sample: usize, value: ?u64) -> Self =
+        Self { depth: depth, sample: sample, value: value, count: 0usize, free: null, live: true }
+}
+
+fn capacity(t: usize) -> usize {
+    t match {
+        0usize => 4usize,
+        1usize => 16usize,
+        2usize => 48usize,
+        _ => 256usize,
+    }
+}
+
+fn labels(t: usize) -> usize {
+    t match {
+        0usize => 4usize,
+        1usize => 16usize,
+        2usize => 256usize,
+        _ => 0usize,
+    }
+}
+
+struct Pool
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    rows: SoaVec<Header, .A = A, .allocator = allocator>,
+    edge: Vec<u8, .A = A, .allocator = allocator>,
+    children: Vec<?Code, .A = A, .allocator = allocator>,
+    tier: usize,
+    free: ?usize,
+    active: usize,
+}
+
+impl Pool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new(t: usize) -> Self =
+        Self {
+            rows: SoaVec<Header, .A = A, .allocator = alloc>.new(),
+            edge: Vec<u8, .A = A, .allocator = alloc>.new(),
+            children: Vec<?Code, .A = A, .allocator = alloc>.new(),
+            tier: t,
+            free: null,
+            active: 0usize,
+        }
+
+    fn ensure(*self, extra: usize) -> !AllocErr void
+    where
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.rows.buffer(), self.edge.buffer(), self.children.buffer()),
+    {
+        let n = self.rows.len();
+        let free = n - self.active.*;
+        return while free >= extra;
+        let add = extra - free;
+        return error AllocErr.InvalidLayout while n + add > 1073741823usize;
+        self.rows.try_reserve(add)!;
+        self.edge.try_reserve(add * labels(self.tier.*))!;
+        self.children.try_reserve(add * capacity(self.tier.*))!
+    }
+
+    fn allocate(*self, h: Header) -> Code
+    where
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.rows.buffer(), self.edge.buffer(), self.children.buffer()),
+    {
+        let t = self.tier.*;
+        self.active.* += 1usize;
+        if self.free.* != null {
+            let i = self.free.*.unwrap();
+            self.free.* = self.rows.col_get(.free, i).unwrap();
+            assert(self.rows.set(i, h));
+            for j in 0usize..capacity(t) {
+                self.children[i * capacity(t) + j].* = null;
+            }
+            for j in 0usize..labels(t) {
+                self.edge[i * labels(t) + j].* = 0u8;
+            }
+            return Code.pack(t, i);
+        }
+        let i = self.rows.len();
+        self.rows.try_push(h).unwrap();
+        for j in 0usize..labels(t) {
+            self.edge.try_push(0u8).unwrap();
+        }
+        for j in 0usize..capacity(t) {
+            self.children.try_push(null).unwrap();
+        }
+        Code.pack(t, i)
+    }
+
+    fn recycle(*self, i: usize) {
+        assert(self.rows.col_set(.free, i, self.free.*));
+        assert(self.rows.col_set(.live, i, false));
+        self.free.* = i;
+        self.active.* -= 1usize;
+    }
+
+    fn slot(*self, node: Code, key: u8) -> ?usize {
+        let view = Ref { value: node }
+        view match {
+            .small(i) => {
+                let n = self.rows.col_get(.count, i).unwrap();
+                for j in 0usize..n {
+                    return i * 4usize + j while self.edge[i * 4usize + j].* == key;
+                }
+                null
+            },
+            .vector(i) => {
+                let base = i * 16usize;
+                let bytes = self.edge.as_slice();
+                let v = Simd<u8, 16>.from_slice(bytes.slice(base, base + 16usize).unwrap()).unwrap();
+                let mask = v.eq(Simd<u8, 16>.splat(key));
+                let lane? = mask.first_set() else { return null; }
+                return null while lane >= self.rows.col_get(.count, i).unwrap();
+                base + lane
+            },
+            .indexed(i) => {
+                let b = self.edge[i * 256usize + key.as(usize)].*;
+                return null while b == 0u8;
+                i * 48usize + b.as(usize) - 1usize
+            },
+            .dense(i) => {
+                let j = i * 256usize + key.as(usize);
+                if self.children[j].* matches null { null } else { j }
+            },
+        }
+    }
+
+    fn get(*self, code: Code, key: u8) -> ?Code {
+        let j? = self.slot(code, key) else { return null; }
+        self.children[j].*
+    }
+
+    fn add(*self, code: Code, key: u8, value: Code) {
+        let i = code.index();
+        let n = self.rows.col_get(.count, i).unwrap();
+        let t = self.tier.*;
+        let offset = i * labels(t);
+        if t < 2usize {
+            self.edge[offset + n].* = key;
+        }
+        if t == 2usize {
+            self.edge[offset + key.as(usize)].* = (n + 1usize).as(u8);
+        }
+        let lane = if t == 3usize { key.as(usize) } else { n }
+        self.children[i * capacity(t) + lane].* = value;
+        assert(self.rows.col_set(.count, i, n + 1usize));
+    }
+
+    fn unlink(*self, code: Code, key: u8) {
+        let i = code.index();
+        let t = self.tier.*;
+        let slot = self.slot(code, key).unwrap();
+        let n = self.rows.col_get(.count, i).unwrap() - 1usize;
+        assert(self.rows.col_set(.count, i, n));
+        if t == 3usize {
+            self.children[slot].* = null;
+            return;
+        }
+        let end = i * capacity(t) + n;
+        self.children[slot].* = self.children[end].*;
+        self.children[end].* = null;
+        if t < 2usize {
+            self.edge[slot].* = self.edge[end].*;
+        }
+        if t == 2usize {
+            self.edge[i * 256usize + key.as(usize)].* = 0u8;
+            for b in 0usize..256usize {
+                let pos = i * 256usize + b;
+                if self.edge[pos].*.as(usize) == n + 1usize {
+                    self.edge[pos].* = (slot % 48usize + 1usize).as(u8);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct Link {
+    parent: Code,
+    label: u8,
+}
+
+derive Clone, Copy for Link;
+
+pub struct Art
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private small: Pool<.A = A, .allocator = allocator>,
+    private vector: Pool<.A = A, .allocator = allocator>,
+    private indexed: Pool<.A = A, .allocator = allocator>,
+    private dense: Pool<.A = A, .allocator = allocator>,
+    private bytes: Vec<u8, .A = A, .allocator = allocator>,
+    private root: ?Code,
+    private length: usize,
+}
+
+impl Art<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self =
+        Self {
+            small: Pool<.A = A, .allocator = alloc>.new(0usize),
+            vector: Pool<.A = A, .allocator = alloc>.new(1usize),
+            indexed: Pool<.A = A, .allocator = alloc>.new(2usize),
+            dense: Pool<.A = A, .allocator = alloc>.new(3usize),
+            bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
+            root: null,
+            length: 0usize,
+        }
+
+    fn pool(*self, t: usize) -> &self *Pool<.A = A, .allocator = alloc> {
+        t match {
+            0usize => self.small,
+            1usize => self.vector,
+            2usize => self.indexed,
+            _ => self.dense,
+        }
+    }
+
+    fn header(*self, node: Code) -> Header = self.pool(node.tier()).rows.get(node.index()).unwrap();
+    fn child(*self, node: Code, b: u8) -> ?Code = self.pool(node.tier()).get(node, b);
+
+    fn redirect(*self, p: ?Link, node: Code) {
+        let link? = p else {
+            self.root.* = node;
+            return;
+        }
+        let pool = self.pool(link.parent.tier());
+        let j = pool.slot(link.parent, link.label).unwrap();
+        pool.children[j].* = node;
+    }
+
+    fn migrate(*self, old: Code, tier: usize) -> Code {
+        let h = self.header(old);
+        let info = Header.empty(h.depth, h.sample, h.value);
+        let id = tier match {
+            0usize => self.small.allocate(info),
+            1usize => self.vector.allocate(info),
+            2usize => self.indexed.allocate(info),
+            _ => self.dense.allocate(info),
+        }
+        for i in 0usize..256usize {
+            let b = i.as(u8);
+            let v? = self.child(old, b) else { continue; }
+            self.pool(tier).add(id, b, v);
+        }
+        self.pool(old.tier()).recycle(old.index());
+        id
+    }
+
+    fn matches_prefix(*self, h: Header, key: Slice<u8>, start: usize) -> usize {
+        var j = start;
+        while j < h.depth and j < key.len() and self.bytes[h.sample + j].* == key[j].* {
+            j += 1usize;
+        }
+        j
+    }
+
+    -- Skip compressed paths optimistically and validate the complete key once.
+    fn locate(*self, key: Slice<u8>) -> ?Code {
+        var cursor = self.root.*;
+        while true {
+            let node? = cursor else { return null; }
+            let h = self.header(node);
+            return null while h.depth > key.len();
+            if h.depth == key.len() {
+                return null while h.value == null or self.matches_prefix(h, key, 0usize) != h.depth;
+                return node;
+            }
+            cursor = self.child(node, key[h.depth].*);
+        }
+        null
+    }
+
+    pub fn get(*self, key: Slice<u8>) -> ?u64 {
+        let node? = self.locate(key) else { return null; }
+        self.header(node).value
+    }
+
+    pub spec fn key_view(*self) -> MemoryView = self.bytes.buffer();
+
+    pub fn stored_key(*self, key: Slice<u8>) -> &self.key_view() ?Slice<u8> {
+        let node? = self.locate(key) else { return null; }
+        let h = self.header(node);
+        let data = self.bytes.as_slice();
+        data.slice(h.sample, h.sample + h.depth)
+    }
+
+    fn prepare(*self, tier: usize) -> !AllocErr void {
+        tier match {
+            0usize => self.small.ensure(1usize),
+            1usize => self.vector.ensure(1usize),
+            2usize => self.indexed.ensure(1usize),
+            _ => self.dense.ensure(1usize),
+        }
+    }
+
+    pub fn len(*self) -> usize = self.length.*;
+}
+
+impl Art<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn put(*self, key: Slice<u8>, value: u64) -> !DecideAllocErr(alloc) ?u64
+    where
+        outcomes
+            read(key)
+                and modify(self)
+                and alloc_effect(alloc)
+                and kill(
+                    self.small.rows.buffer(),
+                    self.small.edge.buffer(),
+                    self.small.children.buffer(),
+                    self.vector.rows.buffer(),
+                    self.vector.edge.buffer(),
+                    self.vector.children.buffer(),
+                    self.indexed.rows.buffer(),
+                    self.indexed.edge.buffer(),
+                    self.indexed.children.buffer(),
+                    self.dense.rows.buffer(),
+                    self.dense.edge.buffer(),
+                    self.dense.children.buffer(),
+                    self.bytes.buffer(),
+                ),
+    {
+        deliver_alloc<alloc>(self.try_put(key, value))
+    }
+
+    pub fn try_put(*self, key: Slice<u8>, value: u64) -> !AllocErr ?u64
+    where
+        outcomes
+            read(key)
+                and modify(self)
+                and alloc_effect(alloc)
+                and kill(
+                    self.small.rows.buffer(),
+                    self.small.edge.buffer(),
+                    self.small.children.buffer(),
+                    self.vector.rows.buffer(),
+                    self.vector.edge.buffer(),
+                    self.vector.children.buffer(),
+                    self.indexed.rows.buffer(),
+                    self.indexed.edge.buffer(),
+                    self.indexed.children.buffer(),
+                    self.dense.rows.buffer(),
+                    self.dense.edge.buffer(),
+                    self.dense.children.buffer(),
+                    self.bytes.buffer(),
+                ),
+    {
+        var cursor = self.root.*;
+        var parent: ?Link = null;
+        var start = 0usize;
+        while true {
+            let node? = cursor else { break; }
+            let h = self.header(node);
+            let j = self.matches_prefix(h, key, start);
+            if j < h.depth {
+                self.small.ensure(if j == key.len() { 1usize } else { 2usize })!;
+                let pos = self.bytes.len();
+                self.bytes.try_extend_from_slice(key)!;
+                let terminal: ?u64 = if j == key.len() { value } else { null }
+                let split = self.small.allocate(Header.empty(j, pos, terminal));
+                self.small.add(split, self.bytes[h.sample + j].*, node);
+                if j < key.len() {
+                    let leaf = self.small.allocate(Header.empty(key.len(), pos, value));
+                    self.small.add(split, key[j].*, leaf);
+                }
+                self.redirect(parent, split);
+                self.length.* += 1usize;
+                return null;
+            }
+            if h.depth == key.len() {
+                if h.value == null {
+                    self.length.* += 1usize;
+                }
+                assert(self.pool(node.tier()).rows.col_set(.value, node.index(), value));
+                return h.value;
+            }
+            let b = key[h.depth].*;
+            cursor = self.child(node, b);
+            if cursor matches null {
+                self.small.ensure(1usize)!;
+                let grow = h.count == capacity(node.tier());
+                if grow {
+                    self.prepare(node.tier() + 1usize)!;
+                }
+                let pos = self.bytes.len();
+                self.bytes.try_extend_from_slice(key)!;
+                let leaf = self.small.allocate(Header.empty(key.len(), pos, value));
+                var owner = node;
+                if grow {
+                    owner = self.migrate(node, node.tier() + 1usize);
+                    self.redirect(parent, owner);
+                }
+                self.pool(owner.tier()).add(owner, b, leaf);
+                self.length.* += 1usize;
+                return null;
+            }
+            parent = Link { parent: node, label: b }
+            start = h.depth + 1usize;
+        }
+        self.small.ensure(1usize)!;
+        let pos = self.bytes.len();
+        self.bytes.try_extend_from_slice(key)!;
+        self.root.* = self.small.allocate(Header.empty(key.len(), pos, value));
+        self.length.* += 1usize;
+        null
+    }
+
+    fn collapse(*self, node: Code, owner: ?Link) {
+        for i in 0usize..256usize {
+            let child? = self.child(node, i.as(u8)) else { continue; }
+            self.redirect(owner, child);
+            self.pool(node.tier()).recycle(node.index());
+            return;
+        }
+        unreachable()
+    }
+
+    pub fn remove(*self, key: Slice<u8>) -> !DecideAllocErr(alloc) ?u64
+    where
+        outcomes
+            read(key)
+                and modify(self)
+                and alloc_effect(alloc)
+                and kill(
+                    self.small.rows.buffer(),
+                    self.small.edge.buffer(),
+                    self.small.children.buffer(),
+                    self.vector.rows.buffer(),
+                    self.vector.edge.buffer(),
+                    self.vector.children.buffer(),
+                    self.indexed.rows.buffer(),
+                    self.indexed.edge.buffer(),
+                    self.indexed.children.buffer(),
+                    self.dense.rows.buffer(),
+                    self.dense.edge.buffer(),
+                    self.dense.children.buffer(),
+                ),
+    {
+        deliver_alloc<alloc>(self.try_remove(key))
+    }
+
+    pub fn try_remove(*self, key: Slice<u8>) -> !AllocErr ?u64
+    where
+        outcomes
+            read(key)
+                and modify(self)
+                and alloc_effect(alloc)
+                and kill(
+                    self.small.rows.buffer(),
+                    self.small.edge.buffer(),
+                    self.small.children.buffer(),
+                    self.vector.rows.buffer(),
+                    self.vector.edge.buffer(),
+                    self.vector.children.buffer(),
+                    self.indexed.rows.buffer(),
+                    self.indexed.edge.buffer(),
+                    self.indexed.children.buffer(),
+                    self.dense.rows.buffer(),
+                    self.dense.edge.buffer(),
+                    self.dense.children.buffer(),
+                ),
+    {
+        var cursor = self.root.*;
+        var parent: ?Link = null;
+        var grand: ?Link = null;
+        while true {
+            let node? = cursor else { return null; }
+            let h = self.header(node);
+            return null while h.depth > key.len();
+            if h.depth < key.len() {
+                let b = key[h.depth].*;
+                grand = parent;
+                parent = Link { parent: node, label: b }
+                cursor = self.child(node, b);
+                continue;
+            }
+            return null while h.value == null or self.matches_prefix(h, key, 0usize) != h.depth;
+            if h.count > 0usize {
+                assert(self.pool(node.tier()).rows.col_set(.value, node.index(), null));
+                if h.count == 1usize {
+                    self.collapse(node, parent);
+                }
+            } else {
+                if parent == null {
+                    self.root.* = null;
+                } else {
+                    let link = parent;
+                    let p = link.parent;
+                    let ph = self.header(p);
+                    let tier = p.tier();
+                    let shrink = tier > 0usize and ph.count - 1usize == capacity(tier - 1usize);
+                    if shrink {
+                        self.prepare(tier - 1usize)!;
+                    }
+                    self.pool(tier).unlink(p, link.label);
+                    if ph.count == 2usize and ph.value == null {
+                        self.collapse(p, grand);
+                    } else if shrink {
+                        let moved = self.migrate(p, tier - 1usize);
+                        self.redirect(grand, moved);
+                    }
+                }
+                self.pool(node.tier()).recycle(node.index());
+            }
+            self.length.* -= 1usize;
+            return h.value;
+        }
+        null
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var entries = 0usize;
+        var nodes = 0usize;
+        var links = 0usize;
+        for t in 0usize..4usize {
+            let p = self.pool(t);
+            var active = 0usize;
+            for i in 0usize..p.rows.len() {
+                let h = p.rows.get(i).unwrap();
+                continue while not h.live;
+                active += 1usize;
+                if h.value != null {
+                    entries += 1usize;
+                }
+                return false while h.sample + h.depth > self.bytes.len() or h.count > capacity(t);
+                return false while t > 0usize and h.count <= capacity(t - 1usize);
+                return false while h.count < 2usize and h.value == null;
+                continue while h.count == 0usize;
+                var degrees = 0usize;
+                for j in 0usize..256usize {
+                    let child? = p.get(Code.pack(t, i), j.as(u8)) else { continue; }
+                    let c = self.header(child);
+                    return false while not c.live or c.depth <= h.depth or self.bytes[c.sample + h.depth].* != j.as(u8);
+                    for k in 0usize..h.depth {
+                        return false while self.bytes[h.sample + k].* != self.bytes[c.sample + k].*;
+                    }
+                    degrees += 1usize;
+                }
+                return false while h.count != degrees;
+                links += degrees;
+            }
+            return false while active != p.active.*;
+            nodes += active;
+        }
+        entries == self.len() and (if self.root.* matches null { nodes == 0usize } else { nodes == links + 1usize })
+    }
+}
