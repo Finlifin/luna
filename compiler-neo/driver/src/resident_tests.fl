@@ -469,6 +469,77 @@ test editor_relinks_generic_callers_across_renames_but_keeps_signature_guards {
     std.panic.assert(repaired.diagnostics.is_empty());
 }
 
+test editor_relinked_generic_callers_preserve_only_unchanged_generated_types {
+    var engine = synthesis_fixture();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let upstream = project.absolute("compiler-neo/driver/fixtures/wave5/numbers/lib.fl").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let api = std.path.join_paths(root.as_str(), "api.fl");
+    let caller = std.path.join_paths(root.as_str(), "caller.fl");
+    let req = SemanticRequest {
+        path: root.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
+    }
+    let entry = "pub mod api; pub mod caller; use numbers.Row; pub fn get(x:Row)->u32 { caller.run(x.code) }";
+    let names = ["load", "fetch", "load", "fetch"];
+    for i in 0usize..names.len() {
+        let name = names[i].*;
+        let generator = std.fmt.format(
+            "pub comptime fn BuildRow()->Type {{ meta.CompilerBuildStruct(.Row,[.code],[{}],0usize,false) }} "
+            "pub typealias Row = BuildRow();", if i == 2usize { "bool" } else { "u32" },
+        );
+        let def = std.fmt.format("pub fn {}(n:u32)->u32 {{ n }}", name);
+        let target = std.fmt.format(
+            "use builtin.Array; fn forward(n:u32, tail:Array<str,N>)->u32 where N:usize {{ api.{}(n) }} "
+            "pub fn run(x:u32)->u32 {{ forward(x,[\"hello\"]) }}", name,
+        );
+        engine.set_overlay(upstream.as_str(), generator.as_str()).unwrap();
+        engine.set_overlay(main.as_str(), entry).unwrap();
+        engine.set_overlay(api.as_str(), def.as_str()).unwrap();
+        engine.set_overlay(caller.as_str(), target.as_str()).unwrap();
+        let prior = engine.check_stats().reused_files;
+        let actual = engine.execute_semantic(.check_cmd, req).unwrap();
+        var cold = synthesis_fixture();
+        cold.set_overlay(upstream.as_str(), generator.as_str()).unwrap();
+        cold.set_overlay(main.as_str(), entry).unwrap();
+        cold.set_overlay(api.as_str(), def.as_str()).unwrap();
+        cold.set_overlay(caller.as_str(), target.as_str()).unwrap();
+        let fresh = cold.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(actual.exit_code, if i == 2usize { 1i32 } else { 0i32 });
+        std.panic.assert_eq(actual.exit_code, fresh.exit_code);
+        std.panic.assert_eq(actual.diagnostics.len(), fresh.diagnostics.len());
+        for j in 0usize..actual.diagnostics.len() {
+            std.panic.assert_eq(actual.diagnostics[j].code.number.*, fresh.diagnostics[j].code.number.*);
+            std.panic.assert_eq(actual.diagnostics[j].primary.*, fresh.diagnostics[j].primary.*);
+        }
+        std.panic.assert_eq(engine.ref.state.epochs[0usize].world.decls.synth_count(), 1usize);
+        std.panic.assert_eq(engine.check_stats().reused_files > prior, i == 1usize);
+    }
+}
+
+test editor_relinked_generic_callers_exclude_inferred_signatures_and_private_methods {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    for method in [false, true] {
+        var engine = session();
+        for name in ["load", "fetch"] {
+            let def = std.fmt.format("pub fn {}(n:T)->T where T {{ n }} ", name);
+            let body = if method {
+                std.fmt.format("pub struct Probe where T {{}} impl Probe<T> where T {{ "
+                    "fn route(n:T)->T {{ {}(n) }} }}", name)
+            } else {
+                std.fmt.format("fn route(n:T) where T {{ let _ = {}(n); }}", name)
+            }
+            let entry = std.fmt.format("{}{}", def.as_str(), body.as_str());
+            engine.set_overlay(main.as_str(), entry.as_str()).unwrap();
+            let prior = engine.check_stats().reused_files;
+            let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+            std.panic.assert_eq(checked.exit_code, 0i32);
+            std.panic.assert_eq(engine.check_stats().reused_files, prior);
+        }
+    }
+}
+
 fn rename_across_buffers(parametric: bool) {
     var engine = session();
     let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
