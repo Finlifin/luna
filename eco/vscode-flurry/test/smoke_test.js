@@ -600,6 +600,7 @@ async function main() {
   verifyStaticAssets();
   testEditorEvents();
   testWatcherRegistrations();
+  await require("./edit_snapshots")();
   await testExtensionModuleLoadsWithStubVscode();
   await testChunkedMockJsonRpcAndCancellation();
   await testLiveLunaRoundtripIfAvailable();
