@@ -1,0 +1,250 @@
+use alg_034.{FactorErr, Factorization}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.{Random, Xoshiro256PlusPlus}
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var score = 1u64;
+    for x in 0..5 {
+        if x * x * x * x * x % 5 == x {
+            score += 100u64 + 10u64 * ((5 - x) % 5).as(u64);
+        }
+    }
+    score
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let data = [0u64, 4u64, 0u64, 0u64, 0u64, 1u64];
+    let source = Xoshiro256PlusPlus.from_seed(34u64);
+    let outcome = Factorization<.A = A, .allocator = alloc>.try_factor(5u64, data.as_slice())# {
+        Random() => source.next_u64(),
+    }
+    let result = outcome! {
+        FactorErr.InvalidPrime or FactorErr.TooLong or FactorErr.NotReduced or FactorErr.Zero or FactorErr.Exhausted => unreachable(),
+    }
+    assert(result.verify_invariants() and result.len() == 5usize);
+    var score = result.leading;
+    for i in 0usize..result.len() {
+        let f = result.get(i).unwrap();
+        assert(f.degree() == 1usize and f.multiplicity == 1usize);
+        score += 100u64 + 10u64 * f.coefficient(0usize).unwrap();
+    }
+    score
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    p: u64,
+    data: Array<u64, 7>,
+    seed: u64,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let primes = [2u64, 3u64, 5u64];
+        let p = primes[(Random()# % 3u64).as(usize)].*;
+        let data = Array<u64, 7>.from_repeat(0u64);
+        for i in 0usize..6usize {
+            data[i].* = Random()# % p;
+        }
+        data[6usize].* = 1u64 + Random()# % (p - 1u64);
+        Self { p: p, data: data, seed: Random()# }
+    }
+}
+
+-- A self-delimiting encoding of a sorted factor list. At degree six
+-- at most eighteen digits in base p+1 are required, including repeats.
+fn append_factor(start: u64, label: u64, multiplicity: usize, p: u64) -> u64 {
+    var word = start;
+    for i in 0usize..multiplicity {
+        var value = label;
+        while value != 0u64 {
+            word = word * (p + 1u64) + 1u64 + value % p;
+            value /= p;
+        }
+        word *= p + 1u64;
+    }
+    word
+}
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let source = Xoshiro256PlusPlus.from_seed(s.seed.*);
+        let outcome = Factorization.factor(s.p.*, s.data.as_slice())# {
+            Random() => source.next_u64(),
+        }
+        let result = outcome.unwrap();
+        self.valid.* = result.verify_invariants();
+        var total = result.leading;
+        let labels = Array<u64, 6>.from_repeat(0u64);
+        let copies = Array<usize, 6>.from_repeat(0usize);
+        for i in 0usize..result.len() {
+            let f = result.get(i).unwrap();
+            var label = 1u64;
+            var j = f.degree();
+            while j > 0usize {
+                j -= 1usize;
+                label = label * s.p.* + f.coefficient(j).unwrap();
+            }
+            var pos = i;
+            while pos > 0usize and labels[pos - 1usize].* > label {
+                labels[pos].* = labels[pos - 1usize].*;
+                copies[pos].* = copies[pos - 1usize].*;
+                pos -= 1usize;
+            }
+            labels[pos].* = label;
+            copies[pos].* = f.multiplicity;
+        }
+        for i in 0usize..result.len() {
+            total = append_factor(total, labels[i].*, copies[i].*, s.p.*);
+        }
+        total
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Trial {
+    degree: usize,
+}
+
+impl NaiveOracle<Step, u64> for Trial {
+    fn initial() -> Self = Self { degree: 0usize }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let p = s.p.*;
+        var rest = s.data.*;
+        var n = 6usize;
+        var start = p;
+        var total = rest[n].*;
+        self.degree.* = 0usize;
+        for d in 1usize..4usize {
+            for key in start..(2u64 * start) {
+                break while 2usize * d > n;
+                let test_poly = Array<u64, 4>.from_repeat(0u64);
+                var code = key;
+                for j in 0usize..(d + 1usize) {
+                    test_poly[j].* = code % p;
+                    code /= p;
+                }
+                var copies = 0usize;
+                while n >= d {
+                    let q = Array<u64, 7>.from_repeat(0u64);
+                    let r = rest;
+                    var size = n + 1usize;
+                    while size > d {
+                        size -= 1usize;
+                        let k = size - d;
+                        q[k].* = r[size].*;
+                        for i in 0usize..(d + 1usize) {
+                            r[k + i].* = (r[k + i].* + p * p - q[k].* * test_poly[i].*) % p;
+                        }
+                    }
+                    var exact = true;
+                    for j in 0usize..d {
+                        if r[j].* != 0u64 {
+                            exact = false;
+                        }
+                    }
+                    break while not exact;
+                    rest = q;
+                    n -= d;
+                    copies += 1usize;
+                }
+                if copies > 0usize {
+                    total = append_factor(total, key, copies, p);
+                    self.degree.* += d * copies;
+                }
+            }
+            start *= p;
+        }
+        if n > 0usize {
+            var inverse = 1u64;
+            while inverse * rest[n].* % p != 1u64 {
+                inverse += 1u64;
+            }
+            var label = 1u64;
+            self.degree.* += n;
+            while n > 0usize {
+                n -= 1usize;
+                label = label * p + (rest[n].* * inverse % p);
+            }
+            total = append_factor(total, label, 1usize, p);
+        }
+        total
+    }
+
+    fn verify_invariants(*self) -> bool = self.degree.* == 0usize or self.degree.* == 6usize;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Subject, Trial, Step, u64, .label = "ALG-034", .seed = 34u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_polynomial_splits_with_trial_division {
+    assert(run() == 601u64);
+}
+
+fn seeded(p: u64, data: Slice<u64>) -> !FactorErr Factorization {
+    let rng = Xoshiro256PlusPlus.from_seed(341u64);
+    Factorization.factor(p, data)# {
+        Random() => rng.next_u64(),
+    }
+}
+
+test characteristic_two_trace_and_frobenius_root {
+    let both = Array<u64, 7>.from_repeat(1u64);
+    let result = seeded(2u64, both.as_slice()).unwrap();
+    assert(result.verify_invariants() and result.len() == 2usize);
+    for i in 0usize..2usize {
+        assert(result.get(i).unwrap().degree() == 3usize);
+    }
+    let fourth = [1u64, 0u64, 0u64, 0u64, 1u64, 0u64, 0u64, 0u64, 1u64];
+    let power = seeded(2u64, fourth.as_slice()).unwrap();
+    assert(power.len() == 1usize and power.verify_invariants());
+    let f = power.get(0usize).unwrap();
+    assert(f.degree() == 2usize and f.multiplicity == 4usize);
+}
+
+test invalid_fields_constants_and_exhaustion {
+    let a = [1u64, 0u64, 1u64];
+    assert(seeded(9u64, a.as_slice()) matches error FactorErr.InvalidPrime);
+    let zero = [0u64, 0u64];
+    assert(seeded(5u64, zero.as_slice()) matches error FactorErr.Zero);
+    let bad = [3u64, 4u64];
+    assert(seeded(3u64, bad.as_slice()) matches error FactorErr.NotReduced);
+    let scalar = [4u64, 0u64];
+    let constant = seeded(5u64, scalar.as_slice()).unwrap();
+    assert(constant.len() == 0usize and constant.verify_invariants());
+    let both = [0u64, 1u64, 1u64];
+    let failed = Factorization.factor(3u64, both.as_slice())# {
+        Random() => 0u64,
+    }
+    assert(failed matches error FactorErr.Exhausted);
+}

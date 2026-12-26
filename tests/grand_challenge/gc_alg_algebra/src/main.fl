@@ -1,6 +1,7 @@
 use alg_031;
 pub use alg_032.{Function, Series, SeriesErr}
 use alg_033;
+pub use alg_034.{Factor, FactorErr, Factorization}
 pub use alg_039.{IntegerMatrix, NormalForm, Solutions}
 pub use alg_040.{IntervalStream, RootInterval, RootSet, SignedWords, isolated}
 use gc_harness.{Digest256, expected_digest, report_word}
@@ -12,6 +13,8 @@ pub fn main() -> i32 {
     report_word("ALG-032", FPS, alg_032.run());
     const EXPECTED: Digest256 = expected_digest([alg_033.EXPECTED]);
     report_word("ALG-033", EXPECTED, alg_033.run());
+    const FACTORS: Digest256 = expected_digest([alg_034.EXPECTED]);
+    report_word("ALG-034", FACTORS, alg_034.run());
     const SMITH: Digest256 = expected_digest([alg_039.EXPECTED]);
     report_word("ALG-039", SMITH, alg_039.run());
     const STURM: Digest256 = expected_digest([alg_040.EXPECTED]);
