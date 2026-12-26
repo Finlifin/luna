@@ -109,15 +109,47 @@ where
     -- ========================================================================
     -- Public Inspection & Query APIs
     -- ========================================================================
-    pub fn doc_count(*self) -> usize = self.roots.len();
-    pub fn is_empty(*self) -> bool = self.roots.is_empty();
-    pub fn node_count(*self) -> usize = self.nodes.len();
+    pub fn doc_count(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.roots.len()
+    }
 
-    pub fn root_id(*self) -> ?YamlNodeId = self.roots.get(0usize);
+    pub fn is_empty(*self) -> bool
+    where
+        outcomes read(self),
+    {
+        self.roots.is_empty()
+    }
 
-    pub fn doc_root(*self, doc_index: usize) -> ?YamlNodeId = self.roots.get(doc_index);
+    pub fn node_count(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.nodes.len()
+    }
 
-    pub fn node(*self, id: YamlNodeId) -> ?YamlNode = self.nodes.get(id.index());
+    pub fn root_id(*self) -> ?YamlNodeId
+    where
+        outcomes read(self) and read(.heap),
+    {
+        self.roots.get(0usize)
+    }
+
+    pub fn doc_root(*self, doc_index: usize) -> ?YamlNodeId
+    where
+        outcomes read(self) and read(.heap),
+    {
+        self.roots.get(doc_index)
+    }
+
+    pub fn node(*self, id: YamlNodeId) -> ?YamlNode
+    where
+        outcomes read(self) and read(.heap),
+    {
+        self.nodes.get(id.index())
+    }
 
     pub fn is_null(*self, id: YamlNodeId) -> bool {
         self.node(id) match {
@@ -205,7 +237,10 @@ where
         }
     }
 
-    pub fn seq_get(*self, id: YamlNodeId, index: usize) -> ?YamlNodeId {
+    pub fn seq_get(*self, id: YamlNodeId, index: usize) -> ?YamlNodeId
+    where
+        outcomes read(self) and read(.heap),
+    {
         let n? = self.node(id) else { return null; }
         n match {
             .seq_val(start, len) => {
@@ -217,7 +252,10 @@ where
         }
     }
 
-    pub fn map_len(*self, id: YamlNodeId) -> ?usize {
+    pub fn map_len(*self, id: YamlNodeId) -> ?usize
+    where
+        outcomes read(self) and read(.heap),
+    {
         let n? = self.node(id) else { return null; }
         n match {
             .map_val(_, len) => len.as(usize),
@@ -225,7 +263,10 @@ where
         }
     }
 
-    pub fn map_entry_raw(*self, id: YamlNodeId, index: usize) -> ?YamlEntry {
+    pub fn map_entry_raw(*self, id: YamlNodeId, index: usize) -> ?YamlEntry
+    where
+        outcomes read(self) and read(.heap),
+    {
         let n? = self.node(id) else { return null; }
         n match {
             .map_val(start, len) => {
@@ -237,7 +278,10 @@ where
         }
     }
 
-    pub fn map_entry(*self, id: YamlNodeId, index: usize) -> &self.buffer() ?Tuple<str, YamlNodeId> {
+    pub fn map_entry(*self, id: YamlNodeId, index: usize) -> &self.buffer() ?Tuple<str, YamlNodeId>
+    where
+        outcomes read(self) and read(.heap) and system(),
+    {
         let entry? = self.map_entry_raw(id, index) else { return null; }
         let key? = self.string_at(entry.key_index()) else { return null; }
         (key, entry.value_id())

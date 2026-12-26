@@ -187,6 +187,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(doc) and read(.heap),
 {
     let n? = doc.node(id) else { return false; }
     n match {
@@ -219,6 +220,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     W :- ByteWriter,
+    outcomes read(doc) and modify(out) and heap_effect(),
 {
     if node_is_nonempty_block(doc, child) {
         out.write_byte(YamlByte.nl.lf.as(u8))!;
@@ -244,6 +246,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     W :- ByteWriter,
+    outcomes read(doc) and modify(out) and heap_effect(),
 {
     return error SerializeErr.DepthLimitExceeded while depth > max_depth;
     let n? = doc.node(id) else { return error SerializeErr.InvalidValue; }
@@ -300,6 +303,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     W :- ByteWriter,
+    outcomes read(doc) and modify(out) and heap_effect(),
 {
     let step = if indent == 0usize { 2usize } else { indent }
     let docs = doc.doc_count();
