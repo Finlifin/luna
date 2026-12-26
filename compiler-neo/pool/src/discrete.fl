@@ -396,7 +396,12 @@ impl EncodingTable {
             put(words.ref, leaf.captures, count);
         }
         let bits = pool.intern(RawTermTag.val_bitvec, 0u32, words.as_slice());
-        EnumRepr { base: base, bits: bits, width: width, exhaustive: if dst { false } else { self.complete.* } }
+        EnumRepr {
+            base: base,
+            bits: bits,
+            width: width,
+            exhaustive: if dst { false } else { self.complete.* },
+        }
     }
 }
 
@@ -609,7 +614,10 @@ pub struct CaptureFields {
 
 impl CaptureFields {
     pub fn new(repr: EnumRepr, leaf: BitEncoding) -> Self =
-        Self { bits: leaf.captures, cursor: if leaf.var_width > 0u32 { leaf.var_width } else { repr.width } }
+        Self {
+            bits: leaf.captures,
+            cursor: if leaf.var_width > 0u32 { leaf.var_width } else { repr.width },
+        }
 
     pub fn empty(*self) -> bool = self.bits.* == 0u128;
 
@@ -649,9 +657,11 @@ fn int_or_bit_value(pool: *SemanticPool, term: TermId, expected_width: u32) -> ?
             value
         },
         .val_int => {
-            let raw = pool.data_of(term).as(u128);
-            return null while raw > limit;
-            raw
+            -- A short integer is a signed i32. Check its sign before
+            -- widening the bits into the unsigned representation domain.
+            let raw = pool.data_of(term);
+            return null while raw > i32.MAX.as(u32) or raw.as(u128) > limit;
+            raw.as(u128)
         },
         .val_int_big => {
             let count = pool.extra_word(term, 0usize)?.as(usize);
@@ -704,6 +714,32 @@ impl EnumRepr {
             raw += value;
         }
         raw
+    }
+}
+
+test unsigned_discriminants_distinguish_negative_integers_from_bit_patterns {
+    var pool = SemanticPool.new();
+    let core = pool.alloc_term(RawTermTag.nominal_nullary, 0u32);
+    let negative = pool.alloc_term(RawTermTag.val_int, u32.MAX);
+    let minimum = pool.alloc_term(RawTermTag.val_int, 0x8000_0000u32);
+    let nonnegative = pool.alloc_term(RawTermTag.val_int, i32.MAX.as(u32));
+    let large = pool.intern(RawTermTag.val_int_big, 0u32, [1u32, u32.MAX].as_slice());
+    let bits = pool.intern(RawTermTag.val_bitvec, 0u32, [32u32, u32.MAX].as_slice());
+    var table = EncodingTable.new(32u32).unwrap();
+    std.panic.assert(table.append(BitEncoding.range(32u32, 0u128, u32.MAX.as(u128)).unwrap()));
+    let repr = table.freeze(pool.ref, TermId.ty_u32).unwrap();
+    for value in [negative, minimum, nonnegative, large, bits] {
+        let fields = [core.raw_u32(), 0u32, 1u32, value.raw_u32()];
+        let frozen = pool.intern(RawTermTag.val_nominal, 0u32, fields.as_slice());
+        let word = repr.frozen_word(pool.ref, frozen);
+        if value == negative or value == minimum {
+            std.panic.assert(word.is_none());
+            std.panic.assert(int_or_bit_value(pool.ref, value, 64u32).is_none());
+            std.panic.assert(int_or_bit_value(pool.ref, value, 128u32).is_none());
+        } else {
+            let expected = if value == nonnegative { i32.MAX.as(u32) } else { u32.MAX }
+            std.panic.assert_eq(word.unwrap(), expected.as(u128));
+        }
     }
 }
 
