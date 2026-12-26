@@ -223,7 +223,15 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let body = checked_body!;
 
         let frame = self.frames.pop().unwrap();
-        let output = result.unwrap_or(self.value_type(body));
+
+        -- A tail call's reachability path is relative to its own arguments.
+        -- Infer the carried value just as for a local binding, and leave the
+        -- complete call type in the body for verification of its origins.
+        let output = if result is required? do {
+            required
+        } else {
+            self.value_operand(self.value_type(body)).ok_or(ElabErr.InvalidType)!
+        }
         for i in 0usize..frame.pending.len() {
             let obligation = frame.pending.get_ref(i).unwrap();
             self.accepts_row(output, obligation.row.*)! {
@@ -323,6 +331,36 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             _ => return error ElabErr.InvalidExpression,
         }
     }
+}
+
+test trailing_closures_share_explicit_capture_and_result_inference {
+    var code = 0u16;
+    let prelude =
+        "enum ParseErr { Missing } "
+        "fn scan(input:str) -> &input !ParseErr str { input } "
+        "fn step(lambda cb:%c fn() -> !E T) -> &cb !E T where T,E,c:Type.vars.Closure { cb() } ";
+    let cases = ["step() do { scan(input) }", "step() do || scan(input)", "step(|| scan(input))"];
+    for i in 0usize..cases.len() {
+        let text =
+            std
+                .fmt
+                .format(
+                    "{}fn run(input:str) -> &input !ParseErr str {{ let v = {}; v }}",
+                    prelude,
+                    cases[i].*,
+                );
+        let body = expr_tests.program(text.as_str(), code.ref).unwrap();
+        std.panic.assert(expr_tests.contains(body.ref, RawOp.closure));
+        std.panic.assert(expr_tests.contains(body.ref, RawOp.function_instance));
+    }
+
+    let plain = "fn plain(lambda cb:fn() -> u32) -> u32 { cb() } ";
+    let simple = std.fmt.format("{}fn run() -> u32 {{ plain() do {{ 7u32 }} }}", plain);
+    let value = expr_tests.program(simple.as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(value.ref, RawOp.closure));
+    let captured = std.fmt.format("{}fn run(y:u32) -> u32 {{ plain() do {{ y }} }}", plain);
+    std.panic.assert(expr_tests.program(captured.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, 2260u16);
 }
 
 test plain_function_requires_an_empty_capture_context {
