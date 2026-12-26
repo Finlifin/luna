@@ -1,0 +1,19 @@
+pub const PACKAGE = {
+    name: "kit_consumer",
+    namespace: "example",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        cli: { namespace: "lang.flurry", path: "../../ecosystem/cli", version: "^0.1.0" },
+        telemetry: { namespace: "lang.flurry", path: "../../ecosystem/telemetry", version: "^0.1.0" },
+        cli_kit: { namespace: "lang.flurry.packages", path: "../../packages/cli_kit", version: "^0.1.0" },
+        toml_cfg: { namespace: "lang.flurry.packages", path: "../../packages/toml_cfg", version: "^0.1.0" },
+        csv_kit: { namespace: "lang.flurry.packages", path: "../../packages/csv_kit", version: "^0.1.0" },
+        observability: { namespace: "lang.flurry.packages", path: "../../packages/observability", version: "^0.1.0" },
+        chrono_kit: { namespace: "lang.flurry.packages", path: "../../packages/chrono_kit", version: "^0.1.0" },
+        web_kit: { namespace: "lang.flurry.packages", path: "../../packages/web_kit", version: "^0.1.0" },
+        ecs_core: { namespace: "lang.flurry.packages", path: "../../packages/ecs_core", version: "^0.1.0" },
+        ecs_schedule: { namespace: "lang.flurry.packages", path: "../../packages/ecs_schedule", version: "^0.1.0" },
+    },
+}
