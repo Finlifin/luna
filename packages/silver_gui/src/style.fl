@@ -191,6 +191,7 @@ where
 
     pub fn add(*self, selector: Selector<R>, patch: Appearance) -> !DecideAllocErr(alloc) void
     where
+        requires separated(self.rules.buffer(), selector'reach),
         outcomes realloc_effect(self, self.rules.buffer(), alloc),
     {
         deliver_alloc<alloc>(self.try_add(selector, patch))
@@ -199,6 +200,7 @@ where
     -- Stable insertion preserves source order. No per-frame sorting or allocation.
     pub fn try_add(*self, selector: Selector<R>, patch: Appearance) -> !AllocErr void
     where
+        requires separated(self.rules.buffer(), selector'reach),
         outcomes realloc_effect(self, self.rules.buffer(), alloc),
     {
         var condition = selector;

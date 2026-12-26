@@ -228,7 +228,13 @@ impl ReorderableList {
         outcomes modify(source, dest) and kill(source.buffer(), dest.buffer()) and heap_effect(),
     {
         let item? = source.remove(index) else { return false; }
-        let _ = dest.insert(slot.min(dest.len()), item);
+        let target = slot.min(dest.len());
+        dest.push(item);
+        var i = dest.len() - 1usize;
+        while i > target {
+            let _ = dest.swap(i - 1usize, i);
+            i -= 1usize;
+        }
         true
     }
 }

@@ -1,5 +1,5 @@
 use builtin.atomics.{atomic_fetch_sub, atomic_load, atomic_store, atomic_swap}
-use builtin.mem.{MaybeUninit, NonNull, align_of, size_of}
+use builtin.mem.{MaybeUninit, NonNull, align_of, drop as retire_value, size_of, stride_of}
 use builtin.{
     ASYNC_SLOT_CANCELLED,
     ASYNC_SLOT_COMPLETED,
@@ -14,8 +14,7 @@ use builtin.{
     async_slot_cancel,
     async_slot_complete,
 }
-use std.collections.VecDeque;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, RawBlock, deliver_alloc, is_default_allocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, RawBlock, alloc_effect, deliver_alloc, is_default_allocator}
 use std.prelude.*;
 
 const ORDER_ACQUIRE: u8 = 1u8;
@@ -348,6 +347,189 @@ impl Drop for OneshotReceiver<T> where T {
 }
 
 -- ── Zero-Busy-Wait Cooperative Channel<T> (Bounded + Rendezvous cap == 0) ────
+pure fn ring_slot_addr(comptime T: Type, base: usize, index: usize) -> usize {
+    let size = size_of(T);
+    return align_of(T) while size == 0usize;
+    return base +% index while size == 1usize;
+    base +% (index *% stride_of(T))
+}
+
+fn ring_layout(comptime T: Type, cap: usize) -> ?Layout {
+    let count_u64? = builtin.compiler.try_usize_to_u64(cap) else { return null; }
+    let layout? = Layout.array(T, count_u64) else { return null; }
+    let _? = layout.byte_size_usize() else { return null; }
+    layout
+}
+
+pure fn ring_index(head: usize, offset: usize, cap: usize) -> usize {
+    return 0usize while cap == 0usize;
+    let rem = cap - head;
+    if offset < rem { head + offset } else { offset - rem }
+}
+
+pure fn ring_inc(index: usize, cap: usize) -> usize {
+    return 0usize while cap == 0usize;
+    let next = index + 1usize;
+    if next < cap { next } else { 0usize }
+}
+
+{-
+    Encapsulated bounded FIFO ring buffer owned exclusively by `ChannelState`.
+    Because `ChannelRing` never hands out borrowed views into its backing
+    storage, growing the ring during a send can never invalidate a view carried
+    by the incoming value.
+-}
+struct ChannelRing
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    raw_addr: usize,
+    head: usize,
+    len: usize,
+    cap: usize,
+}
+
+impl ChannelRing<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new() -> Self {
+        ChannelRing<T, .A = A, .allocator = alloc> { raw_addr: 0usize, head: 0usize, len: 0usize, cap: 0usize }
+    }
+
+    spec fn buffer(*self) -> MemoryView {
+        ptr_from_addr<T>(self.raw_addr.*)'refcell
+    }
+
+    fn len(*self) -> usize = self.len.*;
+
+    fn try_reserve_one(*self, max_cap: usize) -> !AllocErr void
+    where
+        outcomes modify(self) and alloc_effect(alloc),
+    {
+        let len = self.len.*;
+        let required? = builtin.mem.checked_add_usize(len, 1usize) else { return error AllocErr.InvalidLayout; }
+        if size_of(T) == 0usize {
+            let _? = Layout.of(T) else { return error AllocErr.InvalidLayout; }
+            return;
+        }
+        let cap = self.cap.*;
+        return while required <= cap;
+        let floor_cap: usize = if size_of(T) == 1usize { 8usize } else { 4usize }
+        var target_cap = if cap == 0usize { floor_cap } else { builtin.mem.checked_mul_usize(cap, 2usize).unwrap_or(required) }
+        if target_cap < required {
+            target_cap = required;
+        }
+        if max_cap > 0usize and target_cap > max_cap {
+            target_cap = max_cap;
+        }
+        if target_cap < required {
+            target_cap = required;
+        }
+        let new_layout? = ring_layout(T, target_cap) else { return error AllocErr.InvalidLayout; }
+        let head = self.head.*;
+        if len > 0usize and (cap == 0usize or head >= cap or len > cap) {
+            return error AllocErr.InvalidLayout;
+        }
+        let block = alloc.allocate(new_layout)!;
+        let new_addr = block.address();
+        let old_addr = self.raw_addr.*;
+        if len > 0usize {
+            let stride = stride_of(T);
+            let rem = cap - head;
+            if len <= rem {
+                unsafe {
+                    builtin.mem.copy_bytes_nonoverlapping(new_addr, ring_slot_addr(T, old_addr, head), len *% stride);
+                }
+            } else {
+                let second_count = len - rem;
+                unsafe {
+                    builtin.mem.copy_bytes_nonoverlapping(new_addr, ring_slot_addr(T, old_addr, head), rem *% stride);
+                    builtin
+                        .mem
+                        .copy_bytes_nonoverlapping(ring_slot_addr(T, new_addr, rem), ring_slot_addr(T, old_addr, 0usize), second_count *% stride);
+                }
+            }
+        }
+        self.raw_addr.* = new_addr;
+        self.head.* = 0usize;
+        self.cap.* = target_cap;
+        if old_addr != 0usize and cap != 0usize {
+            if ring_layout(T, cap) is old_layout? do {
+                unsafe {
+                    alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(old_addr, old_layout));
+                }
+            }
+        }
+    }
+
+    fn try_push_back(*self, value: T, max_cap: usize) -> !AllocErr void
+    where
+        outcomes modify(self) and alloc_effect(alloc),
+    {
+        let len = self.len.*;
+        let next_len? = builtin.mem.checked_add_usize(len, 1usize) else { return error AllocErr.InvalidLayout; }
+        self.try_reserve_one(max_cap)!;
+        let idx = ring_index(self.head.*, len, self.cap.*);
+        unsafe {
+            builtin.mem.raw_write(ring_slot_addr(T, self.raw_addr.*, idx), value);
+        }
+        self.len.* = next_len;
+    }
+
+    fn pop_front(*self) -> ?T
+    where
+        outcomes modify(self) and heap_effect(),
+    {
+        let len = self.len.*;
+        return null while len == 0usize;
+        let cap = self.cap.*;
+        let head = self.head.*;
+        let slot = if cap > 0usize and head < cap { head } else { 0usize }
+        let value = unsafe { builtin.mem.raw_read(T, ring_slot_addr(T, self.raw_addr.*, slot)) }
+        self.head.* = ring_inc(slot, cap);
+        self.len.* = len - 1usize;
+        value
+    }
+}
+
+impl Drop for ChannelRing<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn drop(*self) {
+        let len = self.len.*;
+        let cap = self.cap.*;
+        let head = self.head.*;
+        let addr = self.raw_addr.*;
+        self.raw_addr.* = 0usize;
+        self.head.* = 0usize;
+        self.len.* = 0usize;
+        self.cap.* = 0usize;
+        for i in 0usize..len {
+            let slot = ring_index(head, i, cap);
+            let value = unsafe { builtin.mem.raw_read(T, ring_slot_addr(T, addr, slot)) }
+            retire_value(value);
+        }
+        if size_of(T) != 0usize and addr != 0usize and cap != 0usize {
+            if ring_layout(T, cap) is layout? do {
+                unsafe {
+                    alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
+                }
+            }
+        }
+    }
+}
+
 struct RendezvousSendNode where T {
     waiter: SyncWaitNode,
     value: MaybeUninit<T>,
@@ -406,6 +588,43 @@ impl Drop for RendezvousRecvGuard<T> where T {
     }
 }
 
+fn rendezvous_send_wait(q: *IntrusiveWaitQueue, value: T) -> #AsyncRuntimeOps !ChannelErr void where T {
+    var snode = RendezvousSendNode<T> { waiter: SyncWaitNode.new(0usize), value: MaybeUninit<T>.new(value), delivered: false }
+    let q_nn = unsafe { NonNull<IntrusiveWaitQueue>.new_unchecked(q) }
+    let n_nn = unsafe { NonNull<u8>.new_unchecked(snode.ref.cast_ptr(u8)) }
+    let waiter_ptr = unsafe { snode.ref.cast_ptr(SyncWaitNode) }
+    unsafe { q.push_back(n_nn.addr()) }
+    var guard = RendezvousSendGuard<T> { queue: q_nn, node: n_nn }
+    AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(n_nn.addr()))#;
+    guard.queue = null;
+    guard.node = null;
+    q.unlink(waiter_ptr);
+    if snode.delivered {
+        return;
+    }
+    unsafe {
+        snode.value.assume_init_drop();
+    }
+    error ChannelErr.Closed
+}
+
+fn rendezvous_recv_wait(q: *IntrusiveWaitQueue) -> #AsyncRuntimeOps !ChannelErr T where T {
+    var rnode = RendezvousRecvNode<T> { waiter: SyncWaitNode.new(0usize), value: unsafe { MaybeUninit<T>.uninit() }, received: false }
+    let q_nn = unsafe { NonNull<IntrusiveWaitQueue>.new_unchecked(q) }
+    let n_nn = unsafe { NonNull<u8>.new_unchecked(rnode.ref.cast_ptr(u8)) }
+    let waiter_ptr = unsafe { rnode.ref.cast_ptr(SyncWaitNode) }
+    unsafe { q.push_back(n_nn.addr()) }
+    var guard = RendezvousRecvGuard<T> { queue: q_nn, node: n_nn }
+    AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(n_nn.addr()))#;
+    guard.queue = null;
+    guard.node = null;
+    q.unlink(waiter_ptr);
+    if rnode.received {
+        return unsafe { rnode.value.assume_init_read() }
+    }
+    error ChannelErr.Closed
+}
+
 struct ChannelState
 where
     T,
@@ -413,7 +632,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    buf: VecDeque<T, .A = A, .allocator = allocator>,
+    buf: ChannelRing<T, .A = A, .allocator = allocator>,
     capacity: usize,
     senders: usize,
     receiver_alive: bool,
@@ -456,14 +675,14 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     let st = ChannelState<T, .A = A, .allocator = allocator> {
-        buf: VecDeque<T, .A = A, .allocator = allocator>.new(),
+        buf: ChannelRing<T, .A = A, .allocator = allocator>.new(),
         capacity: capacity,
         senders: 1,
         receiver_alive: true,
         send_waiters: IntrusiveWaitQueue.new(),
         recv_waiters: IntrusiveWaitQueue.new(),
     }
-    let state_nn = try_alloc_box<ChannelState<T, .A = A, .allocator = allocator>, A, allocator>(st)!.cast<u8>();
+    let state_nn = try_alloc_box<ChannelState<T, .A = A, .allocator = allocator>, A, allocator>(st)!;
     (Sender<T, .A = A, .allocator = allocator> { state: state_nn.addr() }, Receiver<T, .A = A, .allocator = allocator> { state: state_nn.addr() })
 }
 
@@ -491,19 +710,33 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn clone_sender(*self) -> Self {
-        let state_nn? = NonNull<u8>.from_addr(self.state.*) else { return Sender<T, .A = A, .allocator = alloc> { state: 0usize } }
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
-        st.senders.* += 1;
-        Sender<T, .A = A, .allocator = alloc> { state: state_nn.addr() }
+    pub spec fn buffer(*self) -> MemoryView {
+        ptr_from_addr<ChannelState<T, .A = A, .allocator = alloc>>(self.state.*)'refcell
     }
 
-    pub fn try_send(*self, value: T) -> !DecideAllocErr(alloc) !ChannelErr void {
-        let state_nn? = NonNull<u8>.from_addr(self.state.*) else {
+    fn state_ptr(*self) -> &self ?*ChannelState<T, .A = A, .allocator = alloc>
+    where
+        outcomes verification.read(self),
+    {
+        let addr = self.state.*;
+        return null while addr == 0usize;
+        unsafe { builtin.mem.raw_ptr(ChannelState<T, .A = A, .allocator = alloc>, addr) }
+    }
+
+    pub fn clone_sender(*self) -> Self {
+        let st? = self.state_ptr() else { return Sender<T, .A = A, .allocator = alloc> { state: 0usize } }
+        st.senders.* += 1;
+        Sender<T, .A = A, .allocator = alloc> { state: self.state.* }
+    }
+
+    pub fn try_send(*self, value: T) -> !DecideAllocErr(alloc) !ChannelErr void
+    where
+        outcomes modify(self, value'cell, .external) and alloc_effect(alloc) and connect(value'cell, .external) and system(),
+    {
+        let st? = self.state_ptr() else {
             let _ = value;
             return error ChannelErr.Closed;
         }
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         if not st.receiver_alive.* {
             let _ = value;
             return error ChannelErr.Closed;
@@ -523,26 +756,29 @@ where
                 }
             }
         }
-        if st.buf.len() >= st.capacity.* {
+        let max_cap = st.capacity.*;
+        if st.buf.len() >= max_cap {
             let _ = value;
             return error ChannelErr.Full;
         }
         inline if is_default_allocator(alloc) {
-            st.buf.try_push_back(value)! {
+            st.buf.try_push_back(value, max_cap)! {
                 _ => builtin.control.runtime_abort(),
             }
         } else {
-            st.buf.try_push_back(value)!;
+            st.buf.try_push_back(value, max_cap)!;
         }
         let _ = st.recv_waiters.wake_one();
     }
 
-    pub fn send(*self, value: T) -> #AsyncRuntimeOps !DecideAllocErr(alloc) !ChannelErr void {
-        let state_nn? = NonNull<u8>.from_addr(self.state.*) else {
+    pub fn send(*self, value: T) -> #AsyncRuntimeOps !DecideAllocErr(alloc) !ChannelErr void
+    where
+        outcomes modify(self, value'cell, .external) and alloc_effect(alloc) and connect(value'cell, .external) and system(),
+    {
+        let st? = self.state_ptr() else {
             let _ = value;
             return error ChannelErr.Closed;
         }
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
         if st.capacity.* == 0usize {
             if not st.receiver_alive.* {
                 let _ = value;
@@ -561,40 +797,34 @@ where
             }
 
             -- Park on stack-resident `RendezvousSendNode` until a receiver takes `value` or closes.
-            var snode = RendezvousSendNode<T> { waiter: SyncWaitNode.new(0usize), value: MaybeUninit<T>.new(value), delivered: false }
-            let q_nn = unsafe { NonNull<IntrusiveWaitQueue>.new_unchecked(st.send_waiters) }
-            let n_nn = unsafe { NonNull<u8>.new_unchecked(snode.ref.cast_ptr(u8)) }
-            let waiter_ptr = unsafe { snode.ref.cast_ptr(SyncWaitNode) }
-            unsafe { st.send_waiters.push_back(n_nn.addr()) }
-            var guard = RendezvousSendGuard<T> { queue: q_nn, node: n_nn }
-            AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(n_nn.addr()))#;
-            guard.queue = null;
-            guard.node = null;
-            st.send_waiters.unlink(waiter_ptr);
-            if snode.delivered {
-                return;
-            }
-            unsafe {
-                snode.value.assume_init_drop();
-            }
-            return error ChannelErr.Closed;
+            return rendezvous_send_wait<T>(st.send_waiters, value)#;
         }
 
-        while st.receiver_alive.* and st.buf.len() >= st.capacity.* {
-            park_on_queue(st.send_waiters, 0usize)#;
+        while true {
+            let cur? = self.state_ptr() else {
+                let _ = value;
+                return error ChannelErr.Closed;
+            }
+            break while not cur.receiver_alive.* or cur.buf.len() < cur.capacity.*;
+            park_on_queue(cur.send_waiters, 0usize)#;
         }
-        if not st.receiver_alive.* {
+        let st_ready? = self.state_ptr() else {
             let _ = value;
             return error ChannelErr.Closed;
         }
+        if not st_ready.receiver_alive.* {
+            let _ = value;
+            return error ChannelErr.Closed;
+        }
+        let max_cap = st_ready.capacity.*;
         inline if is_default_allocator(alloc) {
-            st.buf.try_push_back(value)! {
+            st_ready.buf.try_push_back(value, max_cap)! {
                 _ => builtin.control.runtime_abort(),
             }
         } else {
-            st.buf.try_push_back(value)!;
+            st_ready.buf.try_push_back(value, max_cap)!;
         }
-        let _ = st.recv_waiters.wake_one();
+        let _ = st_ready.recv_waiters.wake_one();
     }
 }
 
@@ -606,16 +836,20 @@ where
     quote alloc: lift *A,
 {
     fn drop(*self) {
-        let state_nn? = NonNull<u8>.from_addr(self.state.*) else { return; }
+        let addr = self.state.*;
+        return while addr == 0usize;
         self.state.* = 0usize;
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
+        let st = unsafe { builtin.mem.raw_ptr(ChannelState<T, .A = A, .allocator = alloc>, addr) }
         if st.senders.* > 0 {
             st.senders.* -= 1;
         }
         if st.senders.* == 0 {
             st.recv_waiters.wake_all();
             if not st.receiver_alive.* {
-                free_box<ChannelState<T, .A = A, .allocator = alloc>, A, alloc>(state_nn.cast<ChannelState<T, .A = A, .allocator = alloc>>());
+                free_box<
+                    ChannelState<T, .A = A, .allocator = alloc>,
+                    A,
+                    alloc>(unsafe { NonNull<ChannelState<T, .A = A, .allocator = alloc>>.new_unchecked(st) });
             }
         }
     }
@@ -628,9 +862,24 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn try_recv(*self) -> !ChannelErr T {
-        let state_nn? = NonNull<u8>.from_addr(self.state.*) else { return error ChannelErr.Closed; }
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
+    pub spec fn buffer(*self) -> MemoryView {
+        ptr_from_addr<ChannelState<T, .A = A, .allocator = alloc>>(self.state.*)'refcell
+    }
+
+    fn state_ptr(*self) -> &self ?*ChannelState<T, .A = A, .allocator = alloc>
+    where
+        outcomes verification.read(self),
+    {
+        let addr = self.state.*;
+        return null while addr == 0usize;
+        unsafe { builtin.mem.raw_ptr(ChannelState<T, .A = A, .allocator = alloc>, addr) }
+    }
+
+    pub fn try_recv(*self) -> !ChannelErr T
+    where
+        outcomes modify(self, .external) and heap_effect() and system(),
+    {
+        let st? = self.state_ptr() else { return error ChannelErr.Closed; }
         if st.capacity.* == 0usize {
             while true {
                 let s_nn? = st.send_waiters.pop_front() else {
@@ -657,9 +906,11 @@ where
         }
     }
 
-    pub fn recv(*self) -> #AsyncRuntimeOps !ChannelErr T {
-        let state_nn? = NonNull<u8>.from_addr(self.state.*) else { return error ChannelErr.Closed; }
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
+    pub fn recv(*self) -> #AsyncRuntimeOps !ChannelErr T
+    where
+        outcomes modify(self, .external) and heap_effect() and system(),
+    {
+        let st? = self.state_ptr() else { return error ChannelErr.Closed; }
         if st.capacity.* == 0usize {
             -- Try immediate handoff from a waiting sender.
             while true {
@@ -673,33 +924,21 @@ where
             if st.senders.* == 0 {
                 return error ChannelErr.Closed;
             }
-            var rnode = RendezvousRecvNode<T> { waiter: SyncWaitNode.new(0usize), value: unsafe { MaybeUninit<T>.uninit() }, received: false }
-            let q_nn = unsafe { NonNull<IntrusiveWaitQueue>.new_unchecked(st.recv_waiters) }
-            let n_nn = unsafe { NonNull<u8>.new_unchecked(rnode.ref.cast_ptr(u8)) }
-            let waiter_ptr = unsafe { rnode.ref.cast_ptr(SyncWaitNode) }
-            unsafe { st.recv_waiters.push_back(n_nn.addr()) }
-            var guard = RendezvousRecvGuard<T> { queue: q_nn, node: n_nn }
-            AsyncRuntimeOps.suspend(builtin.TaskSuspension.waiter(n_nn.addr()))#;
-            guard.queue = null;
-            guard.node = null;
-            st.recv_waiters.unlink(waiter_ptr);
-            if rnode.received {
-                return unsafe { rnode.value.assume_init_read() }
-            }
-            return error ChannelErr.Closed;
+            return rendezvous_recv_wait<T>(st.recv_waiters)#;
         }
 
         while true {
-            st.buf.pop_front() match {
+            let cur? = self.state_ptr() else { return error ChannelErr.Closed; }
+            cur.buf.pop_front() match {
                 v? => {
-                    let _ = st.send_waiters.wake_one();
+                    let _ = cur.send_waiters.wake_one();
                     return v;
                 },
                 null => {
-                    if st.senders.* == 0 {
+                    if cur.senders.* == 0 {
                         return error ChannelErr.Closed;
                     }
-                    park_on_queue(st.recv_waiters, 0usize)#;
+                    park_on_queue(cur.recv_waiters, 0usize)#;
                 },
             }
         }
@@ -715,13 +954,17 @@ where
     quote alloc: lift *A,
 {
     fn drop(*self) {
-        let state_nn? = NonNull<u8>.from_addr(self.state.*) else { return; }
+        let addr = self.state.*;
+        return while addr == 0usize;
         self.state.* = 0usize;
-        let st = unsafe { state_nn.as_ptr().cast_ptr(ChannelState<T, .A = A, .allocator = alloc>) }
+        let st = unsafe { builtin.mem.raw_ptr(ChannelState<T, .A = A, .allocator = alloc>, addr) }
         st.receiver_alive.* = false;
         st.send_waiters.wake_all();
         if st.senders.* == 0 {
-            free_box<ChannelState<T, .A = A, .allocator = alloc>, A, alloc>(state_nn.cast<ChannelState<T, .A = A, .allocator = alloc>>());
+            free_box<
+                ChannelState<T, .A = A, .allocator = alloc>,
+                A,
+                alloc>(unsafe { NonNull<ChannelState<T, .A = A, .allocator = alloc>>.new_unchecked(st) });
         }
     }
 }

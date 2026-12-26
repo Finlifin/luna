@@ -82,6 +82,7 @@ impl Outline<T> where T :- Copy {
 
     pub fn append(*self, parent: ?usize, data: T, .folder: bool = false) -> ?usize
     where
+        requires separated(self.items.buffer(), data'reach),
         outcomes modify(self) and kill(self.items.buffer()) and connect(data'cell, self) and heap_effect(),
     {
         var at = self.len();

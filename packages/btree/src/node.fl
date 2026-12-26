@@ -71,9 +71,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(vec.buffer(), value'reach),
     outcomes vec.grow_effect(alloc) and modify(value'cell) and connect(value'cell, vec),
 {
-    let inserted = vec.insert(index, value)!;
+    let inserted = vec.try_insert(index, value)!;
     return error AllocErr.InvalidLayout while not inserted;
 }
 

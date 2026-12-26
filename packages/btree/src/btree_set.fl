@@ -55,7 +55,10 @@ where
         self.inner.contains(value)
     }
 
-    fn insert_raw(*self, value: T) -> !AllocErr bool {
+    fn insert_raw(*self, value: T) -> !AllocErr bool
+    where
+        requires separated(self.inner.all_buffers(), value'reach),
+    {
         let prev = self.inner.insert_raw(value, ())!;
         prev.is_none()
     }
@@ -63,6 +66,7 @@ where
     -- Inserts `value` into the set; returns `true` if newly inserted, `false` if already present.
     pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) bool
     where
+        requires separated(self.inner.all_buffers(), value'reach),
         outcomes self.mutate_effect(alloc) and modify(value'cell) and connect(value'cell, self),
     {
         deliver_alloc<alloc>(self.insert_raw(value))

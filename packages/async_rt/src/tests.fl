@@ -19,7 +19,8 @@ use combinators.{
 use runtime.{BoundedRuntime, LocalRuntime}
 use std.collections.Vec;
 use std.prelude.*;
-use sync.{AsyncMutex, AsyncRwLock, Barrier, BarrierErr, ChannelErr, OnceCell, OneshotSender, Semaphore, Sender, channel, oneshot}
+use std.string.String;
+use sync.{AsyncMutex, AsyncRwLock, Barrier, BarrierErr, ChannelErr, OnceCell, OneshotSender, Semaphore, Sender, channel, oneshot, try_channel}
 
 fn check(cond: bool) {
     if not cond {
@@ -845,4 +846,114 @@ test empty_io_poll_preserves_pending_timer {
     check_eq_u32(result, 42u32);
     check(count >= 2usize);
     check(rt.active_tasks() == 0usize);
+}
+
+test channel_ring_wraparound_growth_drop_zst_and_string {
+    -- 1. Wrap-around growth across non-power-of-two capacity bound + clone_sender close semantics.
+    let (tx, rx) = try_channel<u32>(12usize).unwrap();
+    let tx2 = tx.clone_sender();
+    for i in 0u32..4u32 {
+        tx.try_send(i)! {
+            _ => builtin.control.runtime_abort(),
+        };
+    }
+
+    -- Advance head to 3 before growing so growth must linearize a wrapped ring.
+    for expected in 0u32..3u32 {
+        let got = rx.try_recv()! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check_eq_u32(got, expected);
+    }
+    for i in 4u32..15u32 {
+        tx2.try_send(i)! {
+            _ => builtin.control.runtime_abort(),
+        };
+    }
+
+    -- 12 items buffered (3..15); 13th send must report ChannelErr.Full.
+    let is_full = tx.try_send(999u32) match {
+        _! => false,
+        error .Full => true,
+        error _ => false,
+    }
+    check(is_full);
+    let _ = tx;
+    let _ = tx2;
+    for expected in 3u32..15u32 {
+        let got = rx.try_recv()! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check_eq_u32(got, expected);
+    }
+    let is_closed = rx.try_recv() match {
+        _! => false,
+        error .Closed => true,
+        error _ => false,
+    }
+    check(is_closed);
+
+    -- 2. Dropping a channel with unread affine items drops every buffered item exactly once.
+    rendezvous_drops.store(0u32, std.sync.AtomicOrdering.relaxed);
+    do {
+        let (ptx, prx) = channel<RendezvousProbe>(6usize);
+        ptx.try_send(RendezvousProbe { id: 1u32 })! {
+            _ => builtin.control.runtime_abort(),
+        }
+        ptx.try_send(RendezvousProbe { id: 2u32 })! {
+            _ => builtin.control.runtime_abort(),
+        }
+        ptx.try_send(RendezvousProbe { id: 3u32 })! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let first = prx.try_recv()! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check_eq_u32(first.id, 1u32);
+    }
+    check_eq_u32(rendezvous_drops.load(std.sync.AtomicOrdering.relaxed), 3u32);
+
+    -- 3. Owned String (allocator-parametric) payloads transfer cleanly.
+    let (stx, srx) = channel<String>(4usize);
+    stx.try_send(String.from_str("alpha"))! {
+        _ => builtin.control.runtime_abort(),
+    }
+    stx.try_send(String.from_str("beta"))! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let s1 = srx.try_recv()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let s2 = srx.try_recv()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(s1.equals_str("alpha"));
+    check(s2.equals_str("beta"));
+
+    -- 4. Zero-sized payloads track length and capacity without heap allocation.
+    let (ztx, zrx) = channel<void>(2usize);
+    ztx.try_send(())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    ztx.try_send(())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let z_full = ztx.try_send(()) match {
+        _! => false,
+        error .Full => true,
+        error _ => false,
+    }
+    check(z_full);
+    zrx.try_recv()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    zrx.try_recv()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let z_empty = zrx.try_recv() match {
+        _! => false,
+        error .Empty => true,
+        error _ => false,
+    }
+    check(z_empty);
 }

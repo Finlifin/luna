@@ -236,7 +236,11 @@ where
         old.into_value()
     }
 
-    fn insert_raw(*self, key: K, value: V) -> !AllocErr ?V {
+    fn insert_raw(*self, key: K, value: V) -> !AllocErr ?V
+    where
+        requires separated(self.all_buffers(), key'reach),
+        requires separated(self.all_buffers(), value'reach),
+    {
         let max_keys = self.max_keys_per_node();
 
         if self.root.* == NO_NODE {
@@ -299,6 +303,8 @@ where
 
     pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
     where
+        requires separated(self.all_buffers(), key'reach),
+        requires separated(self.all_buffers(), value'reach),
         outcomes self.mutate_effect(alloc) and modify(key'cell, value'cell) and connect(key'cell, self) and connect(value'cell, self),
     {
         deliver_alloc<alloc>(self.insert_raw(key, value))
