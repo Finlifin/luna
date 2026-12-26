@@ -158,7 +158,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
             let id = DeclId.new(table.first_local() + i.as(u32)).unwrap();
             if include_all_bodies {
                 if table.body(id) is body? do {
-                    out.append(body, self.pool)!;
+                    out.append(unsafe { body.as_ptr() }, self.pool)!;
                 } else if row.transparent {
                     return error FlimgErr.InvalidRecord;
                 } else {
@@ -170,7 +170,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
                     continue;
                 }
                 let body? = table.body(id) else { return error FlimgErr.InvalidRecord; }
-                out.append(body, self.pool)!;
+                out.append(unsafe { body.as_ptr() }, self.pool)!;
             }
         }
         out.finish()

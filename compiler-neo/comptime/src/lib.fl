@@ -2,8 +2,17 @@
     `luna_comptime` — ComptimeVm v2 显式导出入口。
 -}
 pub use arena.{ArenaObjKind, ComptimeArena}
+pub use decimal.DecimalValue;
 pub use reflection.{
     SEL_ARRAY_FROM_LIST,
+    SEL_BUILD_ENUM,
+    SEL_BUILD_FUNCTION,
+    SEL_BUILD_MODULE,
+    SEL_BUILD_NEWTYPE,
+    SEL_BUILD_TRAIT,
+    SEL_BUILD_TRAIT_IMPL,
+    SEL_BUILD_TYPE_ALIAS,
+    SEL_BUILD_UNION,
     SEL_DECLARATION_SPAN,
     SEL_EMIT_DIAGNOSTIC,
     SEL_ENUM_BIT_BASE_TYPE,
@@ -72,3 +81,4 @@ use meta_tests;
 use object_tests;
 use soundness_wave_tests;
 use text_tests;
+use wave2_tests;

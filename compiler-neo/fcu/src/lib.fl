@@ -56,4 +56,20 @@ use relocation_tests;
 pub use cache.{evict_mounted_entry, mount_cache_entry, publish_cache_entry}
 pub use flimg_writer.{publish_image as publish_artifact}
 pub use publication.{Certificate, VerificationRecord}
-pub use synth.{SynthDeclKey, SynthDeclKind, SynthDefinition}
+pub use synth.{
+    EnumSpec,
+    ImplSpec,
+    ModuleSpec,
+    NewtypeSpec,
+    Structure,
+    SynthAssocSpec,
+    SynthDeclKey,
+    SynthDeclKind,
+    SynthDefinition,
+    SynthEnumEncoding,
+    SynthEnumVariant,
+    SynthMethodSpec,
+    TraitSpec,
+    TypeAliasSpec,
+    UnionSpec,
+}

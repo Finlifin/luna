@@ -10,7 +10,7 @@ use luna_hir.{FileHir, HirOwnerRecord}
 use luna_pool.{NominalKind, TermId, TypeLayout}
 use std.mem.{AllocErr, Allocator, Box}
 use std.prelude.*;
-use std.sync.{AtomicUsize, Send, Sync}
+use std.sync.{Arc, AtomicUsize, Send, Sync}
 use synth.SynthDefinition;
 use verify_summary.FnVerificationSummary;
 
@@ -110,7 +110,7 @@ struct DeclColumns {
     layouts: Vec<?TypeLayout>,
     offsets: Vec<u64>,
     body_indices: Vec<?BodySlotId>,
-    bodies: Vec<BodyIr>,
+    bodies: Vec<?Arc<BodyIr>>,
     reusable_body_slots: Vec<BodySlotId>,
     upstream_body_indices: Vec<?BodySlotId>,
     fields: Vec<TermId>,
@@ -139,7 +139,7 @@ impl DeclColumns {
             layouts: Vec<?TypeLayout>.new(),
             offsets: Vec<u64>.new(),
             body_indices: Vec<?BodySlotId>.new(),
-            bodies: Vec<BodyIr>.new(),
+            bodies: Vec<?Arc<BodyIr>>.new(),
             reusable_body_slots: Vec<BodySlotId>.new(),
             upstream_body_indices: Vec<?BodySlotId>.new(),
             fields: Vec<TermId>.new(),
@@ -477,22 +477,31 @@ impl DeclColumns {
         true
     }
 
-    fn body(*self, id: DeclId) -> &self ?*BodyIr {
+    fn body(*self, id: DeclId) -> ?Arc<BodyIr> {
         let i? = self.local_index(id) else { return null; }
-        let k? = self.body_indices.get(i).unwrap() else { return null; }
-        self.bodies.get_ref(k.index())
+        let slot_opt? = self.body_indices.get(i) else { return null; }
+        let k? = slot_opt else { return null; }
+        self.body_arc(k)
+    }
+
+    fn body_arc(*self, slot: BodySlotId) -> ?Arc<BodyIr> {
+        let cell? = self.bodies.get_ref(slot.index()) else { return null; }
+        if cell is present? do {
+            return Arc<BodyIr>.as(Clone).clone(present);
+        }
+        null
     }
 
     -- Vacate a dirty body slot for in-place overwrite on incremental refresh.
-    -- Frees old BodyIr buffers immediately while preserving dense slot indices
-    -- for unaffected declarations.
+    -- Releases the table's `Arc<BodyIr>` immediately without invalidating live
+    -- `BodyRead` readers on other threads.
     fn vacate_body_for_reuse(*self, id: DeclId) -> bool
     where
         outcomes self.mutate_io(self.body_buffers()),
     {
         let i? = self.local_index(id) else { return false; }
         let slot? = self.body_indices.get(i).unwrap() else { return true; }
-        self.bodies[slot.index()].* = BodyIr.new(id);
+        self.bodies[slot.index()].* = null;
         self.body_indices[i].* = null;
         self.reusable_body_slots.push(slot);
         true
@@ -512,18 +521,20 @@ impl DeclColumns {
         return false while body.owner != id;
         if self.body_indices.get(i).unwrap() is existing? do {
             return false while not replace;
-            self.bodies[existing.index()].* = body;
+            let shared = Arc<BodyIr>.try_new(body)!;
+            self.bodies[existing.index()].* = shared;
             self.meta[i].transparent.* = transparent;
             return true;
         }
+        let shared = Arc<BodyIr>.try_new(body)!;
         if self.reusable_body_slots.pop() is slot? do {
-            self.bodies[slot.index()].* = body;
+            self.bodies[slot.index()].* = shared;
             self.body_indices[i].* = slot;
             self.meta[i].transparent.* = transparent;
             return true;
         }
         let slot? = BodySlotId.from_index(self.bodies.len()) else { return error AllocErr.OutOfMemory; }
-        self.bodies.try_push(body)!;
+        self.bodies.try_push(shared)!;
         self.body_indices[i].* = slot;
         self.meta[i].transparent.* = transparent;
         true
@@ -553,13 +564,14 @@ impl DeclColumns {
         if self.upstream_body_indices.get(i).unwrap() is existing? do {
             return existing;
         }
+        let shared = Arc<BodyIr>.try_new(body)!;
         if self.reusable_body_slots.pop() is slot? do {
-            self.bodies[slot.index()].* = body;
+            self.bodies[slot.index()].* = shared;
             self.upstream_body_indices[i].* = slot;
             return slot;
         }
         let slot? = BodySlotId.from_index(self.bodies.len()) else { return error AllocErr.OutOfMemory; }
-        self.bodies.try_push(body)!;
+        self.bodies.try_push(shared)!;
         self.upstream_body_indices[i].* = slot;
         slot
     }

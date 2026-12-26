@@ -145,23 +145,23 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
             }
         }
 
-        for i in row.fields..nf {
-            if i < self.fields.len() {
-                self.fields[i].* = null;
-            } else {
-                self.fields.try_push(null)! {
-                    _ => return error ComptimeErr.AllocationFailed,
-                }
+        let reuse_f = nf.min(self.fields.len());
+        for i in row.fields..reuse_f {
+            self.fields[i].* = null;
+        }
+        for _ in reuse_f..nf {
+            self.fields.try_push(null)! {
+                _ => return error ComptimeErr.AllocationFailed,
             }
         }
 
-        for i in row.words..nw {
-            if i < self.data.len() {
-                self.data[i].* = 0u32;
-            } else {
-                self.data.try_push(0u32)! {
-                    _ => return error ComptimeErr.AllocationFailed,
-                }
+        let reuse_w = nw.min(self.data.len());
+        for i in row.words..reuse_w {
+            self.data[i].* = 0u32;
+        }
+        for _ in reuse_w..nw {
+            self.data.try_push(0u32)! {
+                _ => return error ComptimeErr.AllocationFailed,
             }
         }
 
@@ -190,12 +190,48 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     where
         outcomes realloc_effect(self, self.storage(), alloc) and read(fields),
     {
-        let value = self.allocate(kind, ty, aux, fields.len(), 0usize)!;
-        let row = self.row(value)!;
-        for i in 0usize..fields.len() {
-            self.fields[row.fields + i].* = fields[i].*;
+        let count = fields.len();
+        let bytes = Type.size_of(Object).saturating_add(count.saturating_mul(8usize));
+        return error ComptimeErr.ArenaBudgetExhausted while self.objects.* >= u32.MAX.as(usize)
+            or bytes > self.limit.* - self.live_bytes.*;
+        let start = self.values.*;
+        let nf = start + count;
+        if nf > self.fields.len() {
+            self.fields.try_reserve(nf - self.fields.len())! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
         }
-        value
+        let idx = self.objects.*;
+        let row = Object {
+            kind: kind,
+            ty: ty,
+            aux: aux,
+            fields: start,
+            count: count,
+            words: self.words.*,
+            width: 0usize,
+        }
+        if idx < self.rows.len() {
+            self.rows[idx].* = row;
+        } else {
+            self.rows.try_push(row)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        }
+        let reuse_f = nf.min(self.fields.len());
+        let reuse_count = reuse_f - start;
+        for i in 0usize..reuse_count {
+            self.fields[start + i].* = fields[i].*;
+        }
+        for i in reuse_count..count {
+            self.fields.try_push(fields[i].*)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        }
+        self.live_bytes.* += bytes;
+        self.values.* = nf;
+        self.objects.* += 1usize;
+        ComptimeVal.from_arena_handle(kind.raw, (idx + 1usize).as(u32)).unwrap()
     }
 
     pub fn field(*self, value: ComptimeVal, index: usize) -> !ComptimeErr ComptimeVal {

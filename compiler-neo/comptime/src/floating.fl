@@ -1,7 +1,9 @@
 use apfloat.{APFloat, BFLOAT16, BINARY16, BINARY32, BINARY64, Format, Operation}
 use arena.ArenaObjKind;
-use engine.ComptimeErr;
+use decimal.DecimalValue;
+use engine.{ComptimeErr, comptime_host_observe}
 use kernel.Vm;
+use luna_base.SymId;
 use luna_pool.TermId;
 use num_big.BigInt;
 use std.prelude.*;
@@ -12,6 +14,7 @@ fn kind(v: ComptimeVal) -> ?u8 {
     if v.narrow_kind() is k? do {
         return k while k >= 6u8;
     }
+    return 10u8 while v.arena_kind() == ArenaObjKind.DECIMAL_FLOAT.raw;
     return 9u8 while v.as_f64_bits().is_some() or v.arena_kind() == ArenaObjKind.BOXED_F64.raw;
     null
 }
@@ -27,6 +30,7 @@ fn encoding(k: u8) -> Format {
 
 fn target(ty: TermId) -> ?u8 {
     ty.raw_u32() match {
+        7u32 => 10u8,
         26u32 => 7u8,
         27u32 => 8u8,
         28u32 => 6u8,
@@ -52,6 +56,109 @@ impl:floating Vm {
         ComptimeVal.from_narrow(k, bits.magnitude_word(0usize)).unwrap()
     }
 
+    fn decode_decimal(*self, v: ComptimeVal) -> #comptime_host_observe !ComptimeErr DecimalValue {
+        let row = self.arena.row(v)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.DECIMAL_FLOAT
+            or row.width < 1usize;
+        let sym = SymId.new(row.aux).ok_or(ComptimeErr.InvalidValue)!;
+        let .text(digits_text) = comptime_host_observe(.read_text(sym))# else {
+            return error ComptimeErr.HostFailed;
+        }
+        let flags_exp = self.arena.data.get(row.words).unwrap();
+        let negative = flags_exp >= 0x8000_0000u32;
+        let exp_negative = flags_exp'bitvec[30..31].as(u32) != 0u32;
+        let exp_len = flags_exp'bitvec[0..30].as(usize);
+        return error ComptimeErr.InvalidValue while row.width != 1usize + exp_len;
+
+        var limbs = Vec<u32>.with_capacity(exp_len);
+        for j in 0usize..exp_len {
+            limbs.push(self.arena.data.get(row.words + 1usize + j).unwrap());
+        }
+        let exp = BigInt.from_words(limbs.as_slice(), .negative = exp_negative and exp_len > 0usize)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        DecimalValue.from_parts(digits_text.as_str(), exp, negative)
+    }
+
+    fn store_decimal(*self, dec: *DecimalValue) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        let .symbol(sym) = comptime_host_observe(.intern_text(dec.digits()))# else {
+            return error ComptimeErr.HostFailed;
+        }
+        let exp = dec.exponent();
+        let exp_len = if exp.is_zero() { 0usize } else { exp.limb_count() }
+        return error ComptimeErr.ArenaBudgetExhausted while exp_len > 0x3FFF_FFFFusize;
+        let exp_neg = exp.is_negative() and exp_len > 0usize;
+        let flags_exp =
+            dec.is_negative().select(0x8000_0000u32, 0u32)
+                + exp_neg.select(0x4000_0000u32, 0u32)
+                + exp_len.as(u32);
+        let out = self.arena.allocate(ArenaObjKind.DECIMAL_FLOAT, TermId.ty_float, sym.raw_u32(), 0usize, 1usize + exp_len)!;
+        let row = self.arena.row(out)!;
+        self.arena.data[row.words].* = flags_exp;
+        for j in 0usize..exp_len {
+            self.arena.data[row.words + 1usize + j].* = exp.magnitude_word(j);
+        }
+        out
+    }
+
+    fn decimal_neg(*self, a: ComptimeVal) -> !ComptimeErr ComptimeVal {
+        let row = self.arena.row(a)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.DECIMAL_FLOAT
+            or row.width < 1usize;
+        let out = self.arena.allocate(ArenaObjKind.DECIMAL_FLOAT, TermId.ty_float, row.aux, 0usize, row.width)!;
+        let dst = self.arena.row(out)!;
+        let flags_exp = self.arena.data.get(row.words).unwrap();
+        let flipped = if flags_exp >= 0x8000_0000u32 {
+            flags_exp - 0x8000_0000u32
+        } else {
+            flags_exp + 0x8000_0000u32
+        }
+        self.arena.data[dst.words].* = flipped;
+        for j in 1usize..row.width {
+            self.arena.data[dst.words + j].* = self.arena.data.get(row.words + j).unwrap();
+        }
+        out
+    }
+
+    fn decimal_op(
+        *self,
+        op: u8,
+        a: ComptimeVal,
+        b: ComptimeVal,
+    ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
+        return self.decimal_neg(a) while op == 75u8;
+        let da = self.decode_decimal(a)#!;
+        let db = self.decode_decimal(b)#!;
+
+        if op == 87u8 {
+            return ComptimeVal.from_bool(da.exact_eq(db.ref));
+        }
+
+        if (op >= 69u8 and op <= 74u8) or (op >= 81u8 and op <= 86u8) or op == 117u8 {
+            let ord = da.compare(db.ref)!;
+            let ans = op match {
+                69u8 or 81u8 or 82u8 or 117u8 => ord == .equal,
+                70u8 => ord != .equal,
+                71u8 or 84u8 => ord == .less,
+                72u8 or 83u8 => ord != .greater,
+                73u8 or 85u8 => ord == .greater,
+                74u8 or 86u8 => ord != .less,
+                _ => return error ComptimeErr.InvalidBody,
+            }
+            return ComptimeVal.from_bool(ans);
+        }
+
+        let res = op match {
+            76u8 => da.add(db.ref)!,
+            77u8 => da.sub(db.ref)!,
+            78u8 => da.mul(db.ref)!,
+            79u8 => da.div(db.ref)!,
+            80u8 => da.rem(db.ref)!,
+            _ => return error ComptimeErr.InvalidBody,
+        }
+        self.store_decimal(res.ref)#
+    }
+
     fn promoted(*self, k: u8, v: ComptimeVal) -> !ComptimeErr f64 {
         return f64.from_bits(self.float_bits(v)!) while k == 9u8;
         let src = self.decoded(k, v)!;
@@ -62,8 +169,15 @@ impl:floating Vm {
         f64.from_bits(low(bits.ref))
     }
 
-    fn floating(*self, k: u8, op: u8, a: ComptimeVal, b: ComptimeVal) -> !ComptimeErr ComptimeVal {
+    fn floating(
+        *self,
+        k: u8,
+        op: u8,
+        a: ComptimeVal,
+        b: ComptimeVal,
+    ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidValue while kind(b) != k;
+        return self.decimal_op(op, a, b)# while k == 10u8;
         if op == 87u8 {
             return ComptimeVal.from_bool(self.float_bits(a)! == self.float_bits(b)!) while k == 9u8;
 
@@ -123,9 +237,29 @@ impl:floating Vm {
         self.store_float(k, result.ref)
     }
 
-    fn convert_numeric(*self, v: ComptimeVal, ty: TermId) -> !ComptimeErr ComptimeVal {
+    fn convert_numeric(
+        *self,
+        v: ComptimeVal,
+        ty: TermId,
+    ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         if target(ty) is k? do {
+            if k == 10u8 {
+                if kind(v) is src? do {
+                    return v while src == 10u8;
+                    let x = self.decoded(src, v)!;
+                    let dec = DecimalValue.from_apfloat(x.ref)!;
+                    return self.store_decimal(dec.ref)#;
+                }
+                let n = self.big(v)!;
+                let dec = DecimalValue.from_bigint(n.ref)!;
+                return self.store_decimal(dec.ref)#;
+            }
             if kind(v) is src? do {
+                if src == 10u8 {
+                    let dec = self.decode_decimal(v)#!;
+                    let converted = dec.to_apfloat(encoding(k))!;
+                    return self.store_float(k, converted.ref);
+                }
                 let x = self.decoded(src, v)!;
                 let converted = x.convert(encoding(k))! {
                     _ => return error ComptimeErr.InvalidValue,
@@ -141,6 +275,11 @@ impl:floating Vm {
             return self.store_float(k, num.ref);
         }
         if kind(v) is k? do {
+            if k == 10u8 {
+                let dec = self.decode_decimal(v)#!;
+                let n = dec.to_bigint_trunc()!;
+                return self.store_number(n.ref, ty);
+            }
             let num = self.decoded(k, v)!;
             let n = num.to_int()! {
                 _ => return error ComptimeErr.IntegerOverflow,

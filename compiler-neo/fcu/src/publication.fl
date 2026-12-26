@@ -65,15 +65,17 @@ where
             }
         }
         if not repaired_free {
-            let moved = cols.bodies[slot.index()].owner.*;
+            if cols.bodies[slot.index()] is moved_arc? do {
+                let moved = unsafe { moved_arc.as_ptr() }.owner.*;
 
-            -- The dense arena is shared. Repair the moved owner's original
-            -- index even when the last row was demand-loaded from an image.
-            if moved.raw_u32() < cols.first_local() {
-                cols.upstream_body_indices[moved.index()].* = slot;
-            } else {
-                let index = cols.local_index(moved).unwrap();
-                cols.body_indices[index].* = slot;
+                -- The dense arena is shared. Repair the moved owner's original
+                -- index even when the last row was demand-loaded from an image.
+                if moved.raw_u32() < cols.first_local() {
+                    cols.upstream_body_indices[moved.index()].* = slot;
+                } else {
+                    let index = cols.local_index(moved).unwrap();
+                    cols.body_indices[index].* = slot;
+                }
             }
         }
     }

@@ -5,7 +5,7 @@ use kernel.{Frame, Vm}
 use luna_base.{Blake3Hasher, ItemRelSpan, SymId}
 use luna_body_ir.RawOp;
 use luna_fcu.{SynthDeclKey, SynthDeclKind}
-use luna_pool.{PoolTypeIdWorld, RawTermTag, TermId, TypeRef}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use std.prelude.*;
 use val.ComptimeVal;
 
@@ -36,14 +36,53 @@ pub const SEL_ENUM_VARIANT_SPANS: u8 = 63u8;
 pub const SEL_ENUM_VARIANT_FIELD_SPANS: u8 = 64u8;
 pub const SEL_IMPLICIT_SRC: u8 = 65u8;
 pub const SEL_EMIT_DIAGNOSTIC: u8 = 66u8;
+pub const SEL_BUILD_NEWTYPE: u8 = 67u8;
+pub const SEL_BUILD_ENUM: u8 = 68u8;
+pub const SEL_BUILD_UNION: u8 = 69u8;
+pub const SEL_BUILD_TRAIT: u8 = 70u8;
+pub const SEL_BUILD_FUNCTION: u8 = 71u8;
+pub const SEL_BUILD_TYPE_ALIAS: u8 = 72u8;
+pub const SEL_BUILD_MODULE: u8 = 73u8;
+pub const SEL_BUILD_TRAIT_IMPL: u8 = 74u8;
 
 struct Staged {
     key: ComptimeVal,
     payload: ComptimeVal,
     definition: ?luna_fcu.SynthDefinition = null,
+    item_name: u32 = u32.MAX,
 }
 
 derive Clone, Copy for Staged;
+
+-- Deterministic structural hash over frozen descriptor terms without
+-- constructing a session-local `PoolTypeIdWorld`. Supports staged
+-- `rigid_type` placeholders (`>= 0x8000_0000`) cleanly.
+fn hash_frozen_term(pool: *SemanticPool, term: TermId, h: *Blake3Hasher, depth: u32) -> !ComptimeErr void {
+    return error ComptimeErr.InvalidValue while depth > 256u32 or not pool.contains(term);
+    let tag = pool.tag_of(term);
+    let data = pool.data_of(term);
+    let n = pool.extra_slice(term).len_usize();
+    h.write_u32(tag.code().as(u32));
+    h.write_u32(n.as(u32));
+    if n == 0usize {
+        if luna_pool.data_is_term(tag) {
+            let child = TermId.from_raw(data).ok_or(ComptimeErr.InvalidValue)!;
+            hash_frozen_term(pool, child, h, depth + 1u32)!;
+        } else {
+            h.write_u32(data);
+        }
+        return;
+    }
+    for i in 0usize..n {
+        let word = pool.extra_word(term, i).ok_or(ComptimeErr.InvalidValue)!;
+        if pool.extra_is_term(term, i) {
+            let child = TermId.from_raw(word).ok_or(ComptimeErr.InvalidValue)!;
+            hash_frozen_term(pool, child, h, depth + 1u32)!;
+        } else {
+            h.write_u32(word);
+        }
+    }
+}
 
 impl:reflection Vm {
     fn index_of(*self, v: ComptimeVal) -> !ComptimeErr u32 {
@@ -276,6 +315,33 @@ impl:reflection Vm {
         if i.op == RawOp.reflect_unary.code() and selector == RawOp.BUILD_IMPL.as(u32) {
             return self.build_impl(mut_input, i.ty)#;
         }
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_BUILD_TRAIT_IMPL.as(u32) {
+            return self.build_trait_impl(mut_input, i.ty)#;
+        }
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_BUILD_NEWTYPE.as(u32) {
+            return self.build_newtype(mut_input, i.ty)#;
+        }
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_BUILD_ENUM.as(u32) {
+            return self.build_enum(mut_input, i.ty)#;
+        }
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_BUILD_UNION.as(u32) {
+            return self.build_union(mut_input, i.ty)#;
+        }
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_BUILD_TRAIT.as(u32) {
+            return self.build_trait(mut_input, i.ty)#;
+        }
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_BUILD_FUNCTION.as(u32) {
+            return self.build_function(mut_input, i.ty)#;
+        }
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_BUILD_TYPE_ALIAS.as(u32) {
+            return self.build_type_alias(mut_input, i.ty)#;
+        }
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_BUILD_MODULE.as(u32) {
+            return self.build_module(mut_input, i.ty)#;
+        }
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_BUILD_TRAIT_IMPL.as(u32) {
+            return self.build_trait_impl(mut_input, i.ty)#;
+        }
 
         if i.op == RawOp.reflect_unary.code() and selector == SEL_ARRAY_FROM_LIST.as(u32) {
             return self.eval_array_from_list(f, i, mut_input)#;
@@ -481,6 +547,26 @@ impl:reflection Vm {
             }
         }
 
+        -- `Type.type_id` (selector 11) MUST delegate to the host Fcu-backed canonical
+        -- world (with package/version/stable_since/global bindings), never a local empty
+        -- `PoolTypeIdWorld`. Reject non-type subjects and non-u128 destinations, and
+        -- validate that the canonical type ID is non-zero (`NonZeroU128`).
+        if i.op == RawOp.reflect_unary.code() and selector == 11u32 {
+            return error ComptimeErr.InvalidBody while i.ty != TermId.ty_u128;
+            return error ComptimeErr.InvalidValue while pool.sort(subject) != .ty;
+            let req = HostObserveReq.reflect {
+                op: i.op,
+                selector: selector,
+                subject: subject,
+                key: u32.MAX,
+                variant: u32.MAX,
+            }
+            let result = self.observed(req, i.ty)#!;
+            let id_num = self.big(result)!;
+            return error ComptimeErr.InvalidValue while id_num.is_zero() or id_num.is_negative();
+            return result;
+        }
+
         let req: HostObserveReq = if i.op == 123u8 and selector == 0u32 {
             .type_layout(subject)
         } else {
@@ -516,10 +602,26 @@ impl:reflection Vm {
                 if v.as_term_id() is term? do {
                     return error ComptimeErr.InvalidValue while not pool.contains(term);
 
-                    if pool.tag_of(term) matches .val_record or .val_opt_some or .val_nominal {
+                    let tag = pool.tag_of(term);
+                    if tag matches .val_record or .val_opt_some or .val_nominal {
                         return self.arena.materialize(pool, term);
                     }
-                    if pool.tag_of(term) == RawTermTag.val_opt_none {
+                    if
+                        tag
+                            matches .val_opt_none
+                            or .val_unit
+                            or .val_bool
+                            or .val_char
+                            or .val_f16
+                            or .val_bf16
+                            or .val_f32
+                            or .val_f64
+                            or .val_int
+                            or .val_int_big
+                            or .val_decimal
+                            or .val_bitvec
+                            or .val_list_concat
+                    {
                         return self.arena.thaw(pool, term, ty);
                     }
                 }
@@ -739,6 +841,30 @@ impl:reflection Vm {
         return error ComptimeErr.SynthDefLimitExceeded while self.staged.len()
             >= self.budget.max_synth_defs.*.as(usize);
         let local = i.op == 143u8;
+        if not local {
+            let input_val = self.get(f, i.y)!;
+            let raw_val = self.object(input_val)!;
+            let raw_row = self.arena.row(raw_val)!;
+            if i.x == 1u32 and raw_row.kind == ArenaObjKind.TUPLE {
+                return self.build_newtype(raw_val, i.ty)#;
+            }
+            if i.x == 2u32 and raw_row.kind == ArenaObjKind.TUPLE {
+                return self.build_enum(raw_val, i.ty)#;
+            }
+            if i.x == 5u32 and raw_row.kind == ArenaObjKind.TUPLE {
+                return self.build_union(raw_val, i.ty)#;
+            }
+            if i.x == 6u32 and raw_row.kind == ArenaObjKind.TUPLE {
+                return self.build_trait(raw_val, i.ty)#;
+            }
+            if i.x == 7u32 and raw_row.kind == ArenaObjKind.TUPLE {
+                return self.build_type_alias(raw_val, i.ty)#;
+            }
+            if i.x == 8u32 and raw_row.kind == ArenaObjKind.TUPLE {
+                return self.build_module(raw_val, i.ty)#;
+            }
+        }
+
         let kind: SynthDeclKind = if local {
             .local_fn
         } else {
@@ -746,6 +872,10 @@ impl:reflection Vm {
                 0u32 => .structure,
                 1u32 => .new_type,
                 2u32 => .enumeration,
+                5u32 => .union_def,
+                6u32 => .trait_def,
+                7u32 => .type_alias,
+                8u32 => .module_def,
                 _ => return error ComptimeErr.InvalidBody,
             }
         }
@@ -779,17 +909,11 @@ impl:reflection Vm {
         let pool = self.pool.*;
         let descriptor = if structure { self.structure_packet(value)! } else { value }
         let frozen = self.arena.freeze_to_term(pool, descriptor, row.ty)!;
-        var world = PoolTypeIdWorld.new(pool);
-        let hash = world.abi_type_id(TypeRef.pure_core(frozen))! {
-            _ => return error ComptimeErr.InvalidValue,
-        }
 
         var h = Blake3Hasher.new();
         h.write_str("luna.comptime.synth.v1");
         h.write_u32(i.x);
-
-        let bytes = hash.bytes;
-        h.write_bytes(bytes.as_slice());
+        hash_frozen_term(pool, frozen, h.ref, 0u32)!;
         let key = SynthDeclKey {
             owner_unit_id: self.owner.*,
             site_seq: self.staged.len().as(u32),
@@ -927,6 +1051,583 @@ impl:reflection Vm {
         self.pool.*.intern(RawTermTag.val_nominal, 0u32, words.as_slice(), .local = self.pool_local.*)
     }
 
+    fn unwrap_erased(*self, v: ComptimeVal) -> !ComptimeErr ComptimeVal {
+        let obj = self.object(v)!;
+        let row = self.arena.row(obj)!;
+        if row.kind == ArenaObjKind.ERASED and row.count == 1usize {
+            return self.arena.field(obj, 0usize);
+        }
+        obj
+    }
+
+    fn encode_sym_list(*self, v: ComptimeVal, require_unique: bool) -> !ComptimeErr TermId {
+        let list = self.object(v)!;
+        let row = self.arena.row(list)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.LIST;
+        let pool = self.pool.*;
+        var items = Vec<TermId>.with_capacity(row.count);
+        for k in 0usize..row.count {
+            let sym = self.index_of(self.arena.field(list, k)!)!;
+            return error ComptimeErr.InvalidValue while sym == SymId.empty.raw_u32();
+            let term = pool.alloc_term(RawTermTag.val_symbol, sym, .local = self.pool_local.*);
+            if require_unique {
+                for p in 0usize..items.len() {
+                    return error ComptimeErr.InvalidValue while items[p].* == term;
+                }
+            }
+            items.push(term);
+        }
+        self.pack_term_list(items.as_slice())
+    }
+
+    fn encode_type_list(*self, v: ComptimeVal) -> !ComptimeErr TermId {
+        let list = self.object(v)!;
+        let row = self.arena.row(list)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.LIST;
+        var items = Vec<TermId>.with_capacity(row.count);
+        for k in 0usize..row.count {
+            items.push(self.impl_type_term(self.arena.field(list, k)!)!);
+        }
+        self.pack_term_list(items.as_slice())
+    }
+
+    fn encode_path_list(*self, v: ComptimeVal) -> !ComptimeErr TermId {
+        let list = self.object(v)!;
+        let row = self.arena.row(list)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.LIST;
+        var items = Vec<TermId>.with_capacity(row.count);
+        for k in 0usize..row.count {
+            let path = self.encode_sym_list(self.arena.field(list, k)!, false)!;
+            let plen = self.pool.*.extra_word(path, 2usize).unwrap_or(0u32);
+            return error ComptimeErr.InvalidValue while plen == 0u32;
+            for p in 0usize..items.len() {
+                return error ComptimeErr.InvalidValue while items[p].* == path;
+            }
+            items.push(path);
+        }
+        self.pack_term_list(items.as_slice())
+    }
+
+    fn encode_uint_term(*self, v: ComptimeVal) -> !ComptimeErr TermId {
+        let n = self.big(v)!;
+        return error ComptimeErr.InvalidValue while n.is_negative();
+        let pool = self.pool.*;
+        if n.bit_len() <= 31usize {
+            return pool.alloc_term(RawTermTag.val_int, n.magnitude_word(0usize), .local = self.pool_local.*);
+        }
+        let limbs = n.limb_count();
+        var words = Vec<u32>.with_capacity(limbs + 1usize);
+        words.push(limbs.as(u32));
+        for j in 0usize..limbs {
+            words.push(n.magnitude_word(j));
+        }
+        pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice(), .local = self.pool_local.*)
+    }
+
+    fn encode_uint_list(*self, v: ComptimeVal) -> !ComptimeErr TermId {
+        let list = self.object(v)!;
+        let row = self.arena.row(list)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.LIST;
+        var items = Vec<TermId>.with_capacity(row.count);
+        for k in 0usize..row.count {
+            items.push(self.encode_uint_term(self.arena.field(list, k)!)!);
+        }
+        self.pack_term_list(items.as_slice())
+    }
+
+    -- Shared encoder for `meta.definitions.FunctionBuilder` (19 or 20 fields).
+    -- Returns `null` on semantic draft rejections (e.g. `module_private`,
+    -- invalid stage, pending builder error, or Issue 0217 bodyless safe fn).
+    fn encode_method_spec(
+        *self,
+        raw: ComptimeVal,
+        require_unsafe_when_bodyless: bool,
+    ) -> !ComptimeErr ?Tuple<u32, TermId> {
+        let pool = self.pool.*;
+        let mv = self.object(raw)!;
+        let frow = self.arena.row(mv)!;
+        return error ComptimeErr.InvalidValue while frow.kind != ArenaObjKind.STRUCT
+            or (frow.count != 19usize and frow.count != 20usize);
+
+        if frow.count == 20usize {
+            let pending = self.arena.field(mv, 19usize)!;
+            if pending.null_type().is_none() and pending.imm_subtag() != ComptimeVal.IMM_NULL {
+                return null;
+            }
+        }
+
+        let m_name = self.index_of(self.arena.field(mv, 0usize)!)!;
+        return null while m_name == SymId.empty.raw_u32();
+
+        let vis_val = self.object(self.arena.field(mv, 1usize)!)!;
+        let vis_row = self.arena.row(vis_val)!;
+        return error ComptimeErr.InvalidValue while vis_row.kind != ArenaObjKind.ENUM;
+        -- Visibility: 0 = public, 1 = package, 2 = module_private (rejected).
+        return null while vis_row.aux > 1u32;
+        let is_public = vis_row.aux == 0u32;
+
+        let stage_val = self.object(self.arena.field(mv, 2usize)!)!;
+        let stage_row = self.arena.row(stage_val)!;
+        return error ComptimeErr.InvalidValue while stage_row.kind != ArenaObjKind.ENUM;
+        -- FunctionStage: 0 = runtime_fn, 1 = comptime_fn, 2 = pure_comptime_fn.
+        return null while stage_row.aux > 2u32;
+        let is_comptime = stage_row.aux >= 1u32;
+        let is_pure = stage_row.aux == 2u32;
+
+        let is_inline = self.impl_bool(self.arena.field(mv, 3usize)!)!;
+        let is_unsafe = self.impl_bool(self.arena.field(mv, 4usize)!)!;
+        let abi_term = self.impl_opt_sym(self.arena.field(mv, 5usize)!)!;
+
+        let plist = self.object(self.arena.field(mv, 7usize)!)!;
+        let prow = self.arena.row(plist)!;
+        return error ComptimeErr.InvalidValue while prow.kind != ArenaObjKind.LIST;
+        var pnames = Vec<TermId>.with_capacity(prow.count);
+        var ptypes = Vec<TermId>.with_capacity(prow.count);
+        for p in 0usize..prow.count {
+            let pv = self.object(self.arena.field(plist, p)!)!;
+            let psrow = self.arena.row(pv)!;
+            return error ComptimeErr.InvalidValue while psrow.kind != ArenaObjKind.STRUCT
+                or psrow.count != 4usize;
+            let pn = self.index_of(self.arena.field(pv, 0usize)!)!;
+            let pt = self.impl_type_term(self.arena.field(pv, 1usize)!)!;
+            let pterm = pool.alloc_term(RawTermTag.val_symbol, pn, .local = self.pool_local.*);
+            for prev in 0usize..pnames.len() {
+                return null while pnames[prev].* == pterm;
+            }
+            pnames.push(pterm);
+            ptypes.push(pt);
+        }
+
+        let ret_ty = self.impl_type_term(self.arena.field(mv, 8usize)!)!;
+        let err_row = self.impl_opt_type(self.arena.field(mv, 10usize)!)!;
+        let body_src = self.impl_opt_str(self.arena.field(mv, 12usize)!)!;
+        let is_variadic = self.impl_bool(self.arena.field(mv, 14usize)!)!;
+        let is_weak = self.impl_bool(self.arena.field(mv, 15usize)!)!;
+
+        -- Issue 0217: Bodyless declarations invoke unverified external code and MUST be `unsafe`.
+        return null while require_unsafe_when_bodyless and body_src == TermId.val_unit and not is_unsafe;
+
+        let tbn_list = self.object(self.arena.field(mv, 17usize)!)!;
+        let tbn_row = self.arena.row(tbn_list)!;
+        let tbv_list = self.object(self.arena.field(mv, 18usize)!)!;
+        let tbv_row = self.arena.row(tbv_list)!;
+        return error ComptimeErr.InvalidValue while tbn_row.kind != ArenaObjKind.LIST
+            or tbv_row.kind != ArenaObjKind.LIST;
+        let tb_count = tbn_row.count.min(tbv_row.count);
+        var tb_names = Vec<TermId>.with_capacity(tb_count);
+        var tb_vals = Vec<TermId>.with_capacity(tb_count);
+        for b in 0usize..tb_count {
+            let bn = self.index_of(self.arena.field(tbn_list, b)!)!;
+            let bv = self.impl_type_term(self.arena.field(tbv_list, b)!)!;
+            tb_names.push(pool.alloc_term(RawTermTag.val_symbol, bn, .local = self.pool_local.*));
+            tb_vals.push(bv);
+        }
+
+        let flags =
+            is_public.select(1u32, 0u32)
+                + is_comptime.select(2u32, 0u32)
+                + is_pure.select(4u32, 0u32)
+                + is_unsafe.select(8u32, 0u32)
+                + is_inline.select(16u32, 0u32)
+                + is_variadic.select(32u32, 0u32)
+                + is_weak.select(64u32, 0u32);
+        let fields =
+            [
+                pool.alloc_term(RawTermTag.val_symbol, m_name, .local = self.pool_local.*),
+                pool.alloc_term(RawTermTag.val_int, flags, .local = self.pool_local.*),
+                abi_term,
+                ret_ty,
+                err_row,
+                body_src,
+                self.pack_term_list(pnames.as_slice()),
+                self.pack_term_list(ptypes.as_slice()),
+                self.pack_term_list(tb_names.as_slice()),
+                self.pack_term_list(tb_vals.as_slice()),
+            ];
+        (m_name, self.pack_term_list(fields.as_slice()))
+    }
+
+    fn has_staged_named_item(*self, kind: SynthDeclKind, name: u32) -> bool {
+        for j in 0usize..self.staged.len() {
+            let entry = self.staged.get(j).unwrap();
+            continue while entry.item_name != name;
+            if entry.definition is def? do {
+                return true while def.key.kind == kind;
+            }
+        }
+        false
+    }
+
+    fn opt_single_symbol_path(*self, out_ty: TermId, name: u32) -> !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while pool.tag_of(out_ty) != RawTermTag.optional;
+        let inner_ty = TermId.from_raw(pool.data_of(out_ty)).ok_or(ComptimeErr.InvalidBody)!;
+        let sym = self.arena.allocate(ArenaObjKind.SYMBOL, TermId.ty_symbol, name, 0usize, 0usize)!;
+        let list = self.arena.aggregate(ArenaObjKind.LIST, inner_ty, u32.MAX, [sym].as_slice())!;
+        self.arena.aggregate(ArenaObjKind.OPTIONAL, out_ty, u32.MAX, [list].as_slice())
+    }
+
+    fn stage_packet(
+        *self,
+        domain: str,
+        kind: SynthDeclKind,
+        packet: TermId,
+        payload: ComptimeVal,
+        .item_name: u32 = u32.MAX,
+    ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
+        return error ComptimeErr.SynthDefLimitExceeded while self.staged.len()
+            >= self.budget.max_synth_defs.*.as(usize);
+        let pool = self.pool.*;
+        var h = Blake3Hasher.new();
+        h.write_str(domain);
+        hash_frozen_term(pool, packet, h.ref, 0u32)!;
+        let key = SynthDeclKey {
+            owner_unit_id: self.owner.*,
+            site_seq: self.staged.len().as(u32),
+            kind: kind,
+            canonical_hash: h.finish_128(),
+        }
+        self.replayable.* = false;
+        let definition = luna_fcu.SynthDefinition { key: key, packet: packet }
+        let handle = comptime_side_effect(.stage_definition(definition))#!;
+        return error ComptimeErr.InvalidValue while handle.as_abstract_param().is_none();
+        self
+            .staged
+            .push(Staged { key: handle, payload: payload, definition: definition, item_name: item_name });
+        handle
+    }
+
+    fn build_newtype(
+        *self,
+        input: ComptimeVal,
+        out_ty: TermId,
+    ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidBody while out_ty != TermId.ty_type;
+        let tuple = self.object(input)!;
+        let row = self.arena.row(tuple)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.TUPLE or row.count != 2usize;
+        let name = self.index_of(self.arena.field(tuple, 0usize)!)!;
+        return error ComptimeErr.InvalidValue while name == SymId.empty.raw_u32();
+        let rep = self.impl_type_term(self.arena.field(tuple, 1usize)!)!;
+        let pool = self.pool.*;
+        let packet =
+            self
+                .pack_term_list(
+                    [pool.alloc_term(RawTermTag.val_symbol, name, .local = self.pool_local.*), rep].as_slice(),
+                );
+        self.stage_packet("luna.comptime.synth.newtype.v1", .new_type, packet, ComptimeVal.UNIT)#
+    }
+
+    fn build_enum(
+        *self,
+        input: ComptimeVal,
+        out_ty: TermId,
+    ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidBody while out_ty != TermId.ty_type;
+        let tuple = self.object(input)!;
+        let row = self.arena.row(tuple)!;
+        let arity = row.count;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.TUPLE
+            or (arity != 6usize and arity != 7usize and arity != 11usize);
+
+        let pool = self.pool.*;
+        let name = self.index_of(self.arena.field(tuple, 0usize)!)!;
+        return error ComptimeErr.InvalidValue while name == SymId.empty.raw_u32();
+        let groups = self.encode_path_list(self.arena.field(tuple, 1usize)!)!;
+        let paths = self.encode_path_list(self.arena.field(tuple, 2usize)!)!;
+        let vcount = pool.extra_word(paths, 2usize).unwrap_or(0u32).as(usize);
+        let shapes = self.encode_sym_list(self.arena.field(tuple, 3usize)!, false)!;
+        return error ComptimeErr.InvalidValue while pool.extra_word(shapes, 2usize) != vcount.as(u32);
+
+        let fn_outer = self.object(self.arena.field(tuple, 4usize)!)!;
+        let fn_row = self.arena.row(fn_outer)!;
+        let ft_outer = self.object(self.arena.field(tuple, 5usize)!)!;
+        let ft_row = self.arena.row(ft_outer)!;
+        return error ComptimeErr.InvalidValue while fn_row.kind != ArenaObjKind.LIST
+            or ft_row.kind != ArenaObjKind.LIST
+            or fn_row.count != vcount
+            or ft_row.count != vcount;
+
+        var fnames_items = Vec<TermId>.with_capacity(vcount);
+        var ftypes_items = Vec<TermId>.with_capacity(vcount);
+        for k in 0usize..vcount {
+            let nl = self.encode_sym_list(self.arena.field(fn_outer, k)!, true)!;
+            let tl = self.encode_type_list(self.arena.field(ft_outer, k)!)!;
+            let nc = pool.extra_word(nl, 2usize).unwrap_or(0u32);
+            let tc = pool.extra_word(tl, 2usize).unwrap_or(0u32);
+            return error ComptimeErr.InvalidValue while nc != 0u32 and nc != tc;
+            fnames_items.push(nl);
+            ftypes_items.push(tl);
+        }
+
+        var parts = Vec<TermId>.with_capacity(arity);
+        parts.push(pool.alloc_term(RawTermTag.val_symbol, name, .local = self.pool_local.*));
+        parts.push(groups);
+        parts.push(paths);
+        parts.push(shapes);
+        parts.push(self.pack_term_list(fnames_items.as_slice()));
+        parts.push(self.pack_term_list(ftypes_items.as_slice()));
+
+        if arity == 7usize {
+            let codes = self.encode_sym_list(self.arena.field(tuple, 6usize)!, true)!;
+            return error ComptimeErr.InvalidValue while pool.extra_word(codes, 2usize) != vcount.as(u32);
+            for k in 0usize..vcount {
+                return error ComptimeErr.InvalidValue while pool.extra_word(ftypes_items[k].*, 2usize) != 0u32;
+            }
+            parts.push(codes);
+        } else if arity == 11usize {
+            let width_term = self.encode_uint_term(self.arena.field(tuple, 6usize)!)!;
+            let base_ty = self.impl_opt_type(self.arena.field(tuple, 7usize)!)!;
+            let masks = self.encode_uint_list(self.arena.field(tuple, 8usize)!)!;
+            let values = self.encode_uint_list(self.arena.field(tuple, 9usize)!)!;
+            return error ComptimeErr.InvalidValue while pool.extra_word(masks, 2usize) != vcount.as(u32)
+                or pool.extra_word(values, 2usize) != vcount.as(u32);
+
+            let off_outer = self.object(self.arena.field(tuple, 10usize)!)!;
+            let off_row = self.arena.row(off_outer)!;
+            return error ComptimeErr.InvalidValue while off_row.kind != ArenaObjKind.LIST
+                or off_row.count != vcount;
+            var off_items = Vec<TermId>.with_capacity(vcount);
+            for k in 0usize..vcount {
+                let row_term = self.encode_uint_list(self.arena.field(off_outer, k)!)!;
+                let expected = pool.extra_word(ftypes_items[k].*, 2usize).unwrap_or(0u32);
+                return error ComptimeErr.InvalidValue while pool.extra_word(row_term, 2usize) != expected;
+                off_items.push(row_term);
+            }
+            parts.push(width_term);
+            parts.push(base_ty);
+            parts.push(masks);
+            parts.push(values);
+            parts.push(self.pack_term_list(off_items.as_slice()));
+        }
+
+        let packet = self.pack_term_list(parts.as_slice());
+        self.stage_packet("luna.comptime.synth.enum.v1", .enumeration, packet, ComptimeVal.UNIT)#
+    }
+
+    fn build_union(
+        *self,
+        input: ComptimeVal,
+        out_ty: TermId,
+    ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidBody while out_ty != TermId.ty_type;
+        let tuple = self.object(input)!;
+        let row = self.arena.row(tuple)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.TUPLE or row.count != 4usize;
+
+        let pool = self.pool.*;
+        let name = self.index_of(self.arena.field(tuple, 0usize)!)!;
+        return error ComptimeErr.InvalidValue while name == SymId.empty.raw_u32();
+        let names = self.encode_sym_list(self.arena.field(tuple, 1usize)!, true)!;
+        let types = self.encode_type_list(self.arena.field(tuple, 2usize)!)!;
+        let is_c_abi = self.impl_bool(self.arena.field(tuple, 3usize)!)!;
+        let fcount = pool.extra_word(names, 2usize).unwrap_or(0u32).as(usize);
+        return error ComptimeErr.InvalidValue while fcount == 0usize
+            or pool.extra_word(types, 2usize) != fcount.as(u32);
+
+        let packet =
+            self
+                .pack_term_list(
+                    [
+                        pool.alloc_term(RawTermTag.val_symbol, name, .local = self.pool_local.*),
+                        names,
+                        types,
+                        if is_c_abi { TermId.val_true } else { TermId.val_false },
+                    ]
+                        .as_slice(),
+                );
+
+        -- Expose field metadata on the staged union handle just like structs.
+        let payload = self.arena.allocate(ArenaObjKind.OBJECT, TermId.ty_object, 0u32, fcount, 2usize * fcount)!;
+        let prow = self.arena.row(payload)!;
+        for k in 0usize..fcount {
+            let fname_term = TermId.from_raw(pool.extra_word(names, 3usize + k).unwrap()).unwrap();
+            let fty_term = TermId.from_raw(pool.extra_word(types, 3usize + k).unwrap()).unwrap();
+            self.arena.data[prow.words + k].* = pool.data_of(fname_term);
+            self.arena.data[prow.words + fcount + k].* = TermId.ty_type.raw_u32();
+            self.arena.replace(payload, k, ComptimeVal.from_term_id(fty_term))!;
+        }
+        self.stage_packet("luna.comptime.synth.union.v1", .union_def, packet, payload)#
+    }
+
+    fn build_trait(
+        *self,
+        input: ComptimeVal,
+        out_ty: TermId,
+    ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidBody while out_ty != TermId.ty_type;
+        let tuple = self.object(input)!;
+        let row = self.arena.row(tuple)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.TUPLE or row.count != 5usize;
+
+        let pool = self.pool.*;
+        let name = self.index_of(self.arena.field(tuple, 0usize)!)!;
+        return error ComptimeErr.InvalidValue while name == SymId.empty.raw_u32();
+        let is_pure_comptime = self.impl_bool(self.arena.field(tuple, 1usize)!)!;
+        let supers = self.encode_type_list(self.arena.field(tuple, 2usize)!)!;
+
+        let alist = self.unwrap_erased(self.arena.field(tuple, 3usize)!)!;
+        let arow = self.arena.row(alist)!;
+        return error ComptimeErr.InvalidValue while arow.kind != ArenaObjKind.LIST;
+        var seen_assocs = Vec<u32>.with_capacity(arow.count);
+        var encoded_assocs = Vec<TermId>.with_capacity(arow.count);
+        for k in 0usize..arow.count {
+            let av = self.object(self.arena.field(alist, k)!)!;
+            let asrow = self.arena.row(av)!;
+            return error ComptimeErr.InvalidValue while asrow.kind != ArenaObjKind.STRUCT
+                or asrow.count != 3usize;
+            let aname = self.index_of(self.arena.field(av, 0usize)!)!;
+            return error ComptimeErr.InvalidValue while aname == SymId.empty.raw_u32();
+            for prev in 0usize..seen_assocs.len() {
+                return error ComptimeErr.InvalidValue while seen_assocs[prev].* == aname;
+            }
+            seen_assocs.push(aname);
+            let is_type = self.impl_bool(self.arena.field(av, 1usize)!)!;
+            let item_ty = self.impl_opt_type(self.arena.field(av, 2usize)!)!;
+            let packed =
+                self
+                    .pack_term_list(
+                        [
+                            pool.alloc_term(RawTermTag.val_symbol, aname, .local = self.pool_local.*),
+                            if is_type { TermId.val_true } else { TermId.val_false },
+                            item_ty,
+                        ]
+                            .as_slice(),
+                    );
+            encoded_assocs.push(packed);
+        }
+
+        let mlist = self.unwrap_erased(self.arena.field(tuple, 4usize)!)!;
+        let mrow = self.arena.row(mlist)!;
+        return error ComptimeErr.InvalidValue while mrow.kind != ArenaObjKind.LIST;
+        var seen_methods = Vec<u32>.with_capacity(mrow.count);
+        var encoded_methods = Vec<TermId>.with_capacity(mrow.count);
+        for k in 0usize..mrow.count {
+            let (mname, mterm)? = self.encode_method_spec(self.arena.field(mlist, k)!, false)! else {
+                return error ComptimeErr.InvalidValue;
+            }
+            for prev in 0usize..seen_methods.len() {
+                return error ComptimeErr.InvalidValue while seen_methods[prev].* == mname;
+            }
+            seen_methods.push(mname);
+            encoded_methods.push(mterm);
+        }
+
+        let packet =
+            self
+                .pack_term_list(
+                    [
+                        pool.alloc_term(RawTermTag.val_symbol, name, .local = self.pool_local.*),
+                        if is_pure_comptime { TermId.val_true } else { TermId.val_false },
+                        supers,
+                        self.pack_term_list(encoded_assocs.as_slice()),
+                        self.pack_term_list(encoded_methods.as_slice()),
+                    ]
+                        .as_slice(),
+                );
+        self.stage_packet("luna.comptime.synth.trait.v1", .trait_def, packet, ComptimeVal.UNIT)#
+    }
+
+    fn build_function(
+        *self,
+        input: ComptimeVal,
+        out_ty: TermId,
+    ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while pool.tag_of(out_ty) != RawTermTag.optional;
+        let unwrapped = self.unwrap_erased(input)!;
+        let (fn_name, packet)? = self.encode_method_spec(unwrapped, true)! else {
+            return ComptimeVal.null_of(out_ty);
+        }
+        return ComptimeVal.null_of(out_ty) while self.has_staged_named_item(.local_fn, fn_name);
+        let _ =
+            self
+                .stage_packet(
+                    "luna.comptime.synth.fn.v1",
+                    .local_fn,
+                    packet,
+                    ComptimeVal.UNIT,
+                    .item_name = fn_name,
+                )#!;
+        self.opt_single_symbol_path(out_ty, fn_name)
+    }
+
+    fn build_type_alias(
+        *self,
+        input: ComptimeVal,
+        out_ty: TermId,
+    ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while pool.tag_of(out_ty) != RawTermTag.optional;
+        let tuple = self.object(input)!;
+        let row = self.arena.row(tuple)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.TUPLE or row.count != 3usize;
+        let name = self.index_of(self.arena.field(tuple, 0usize)!)!;
+        return ComptimeVal.null_of(out_ty) while name == SymId.empty.raw_u32()
+            or self.has_staged_named_item(.type_alias, name);
+        let target_ty = self.impl_type_term(self.arena.field(tuple, 1usize)!)!;
+        let is_public = self.impl_bool(self.arena.field(tuple, 2usize)!)!;
+        let packet =
+            self
+                .pack_term_list(
+                    [
+                        pool.alloc_term(RawTermTag.val_symbol, name, .local = self.pool_local.*),
+                        target_ty,
+                        if is_public { TermId.val_true } else { TermId.val_false },
+                    ]
+                        .as_slice(),
+                );
+        let _ =
+            self
+                .stage_packet(
+                    "luna.comptime.synth.alias.v1",
+                    .type_alias,
+                    packet,
+                    ComptimeVal.UNIT,
+                    .item_name = name,
+                )#!;
+        self.opt_single_symbol_path(out_ty, name)
+    }
+
+    fn build_module(
+        *self,
+        input: ComptimeVal,
+        out_ty: TermId,
+    ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while pool.tag_of(out_ty) != RawTermTag.optional;
+        let tuple = self.object(input)!;
+        let row = self.arena.row(tuple)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.TUPLE or row.count != 4usize;
+        let name = self.index_of(self.arena.field(tuple, 0usize)!)!;
+        return ComptimeVal.null_of(out_ty) while name == SymId.empty.raw_u32()
+            or self.has_staged_named_item(.module_def, name);
+        let is_public = self.impl_bool(self.arena.field(tuple, 1usize)!)!;
+        let item_paths = self.encode_path_list(self.arena.field(tuple, 2usize)!)!;
+        let sub_paths = self.encode_path_list(self.arena.field(tuple, 3usize)!)!;
+        let packet =
+            self
+                .pack_term_list(
+                    [
+                        pool.alloc_term(RawTermTag.val_symbol, name, .local = self.pool_local.*),
+                        if is_public { TermId.val_true } else { TermId.val_false },
+                        item_paths,
+                        sub_paths,
+                    ]
+                        .as_slice(),
+                );
+        let _ =
+            self
+                .stage_packet(
+                    "luna.comptime.synth.module.v1",
+                    .module_def,
+                    packet,
+                    ComptimeVal.UNIT,
+                    .item_name = name,
+                )#!;
+        self.opt_single_symbol_path(out_ty, name)
+    }
+
     fn build_impl(
         *self,
         input: ComptimeVal,
@@ -959,138 +1660,110 @@ impl:reflection Vm {
             t
         }
 
-        var methods_val = self.arena.field(tuple, 1usize)!;
-        let unwrapped = self.object(methods_val)!;
-        let mrow = self.arena.row(unwrapped)!;
-        if mrow.kind == ArenaObjKind.ERASED and mrow.count == 1usize {
-            methods_val = self.arena.field(unwrapped, 0usize)!;
-        }
-        let mlist = self.object(methods_val)!;
+        let mlist = self.unwrap_erased(self.arena.field(tuple, 1usize)!)!;
         let lrow = self.arena.row(mlist)!;
         return error ComptimeErr.InvalidValue while lrow.kind != ArenaObjKind.LIST;
 
-        var encoded_methods = Vec<TermId>.new();
+        var seen_names = Vec<u32>.with_capacity(lrow.count);
+        var encoded_methods = Vec<TermId>.with_capacity(lrow.count);
         for k in 0usize..lrow.count {
-            let mv = self.object(self.arena.field(mlist, k)!)!;
-            let frow = self.arena.row(mv)!;
-            return error ComptimeErr.InvalidValue while frow.kind != ArenaObjKind.STRUCT
-                or frow.count != 19usize;
-
-            let m_name = self.index_of(self.arena.field(mv, 0usize)!)!;
-            let vis_val = self.object(self.arena.field(mv, 1usize)!)!;
-            let vis_row = self.arena.row(vis_val)!;
-            return error ComptimeErr.InvalidValue while vis_row.kind != ArenaObjKind.ENUM;
-
-            -- Visibility: 0 = public, 1 = package, 2 = module_private (rejected).
-            if vis_row.aux > 1u32 {
+            let (m_name, m_term)? = self.encode_method_spec(self.arena.field(mlist, k)!, true)! else {
                 return self
                     .arena
                     .aggregate(ArenaObjKind.OPTIONAL, out_ty, u32.MAX, [ComptimeVal.FALSE].as_slice());
             }
-            let is_public = vis_row.aux == 0u32;
-
-            let stage_val = self.object(self.arena.field(mv, 2usize)!)!;
-            let stage_row = self.arena.row(stage_val)!;
-            return error ComptimeErr.InvalidValue while stage_row.kind != ArenaObjKind.ENUM;
-
-            -- FunctionStage: 0 = runtime_fn, 1 = comptime_fn, 2 = pure_comptime_fn.
-            if stage_row.aux > 2u32 {
-                return self
-                    .arena
-                    .aggregate(ArenaObjKind.OPTIONAL, out_ty, u32.MAX, [ComptimeVal.FALSE].as_slice());
+            for prev in 0usize..seen_names.len() {
+                if seen_names[prev].* == m_name {
+                    return self
+                        .arena
+                        .aggregate(ArenaObjKind.OPTIONAL, out_ty, u32.MAX, [ComptimeVal.FALSE].as_slice());
+                }
             }
-            let is_comptime = stage_row.aux >= 1u32;
-            let is_pure = stage_row.aux == 2u32;
-
-            let is_inline = self.impl_bool(self.arena.field(mv, 3usize)!)!;
-            let is_unsafe = self.impl_bool(self.arena.field(mv, 4usize)!)!;
-            let abi_term = self.impl_opt_sym(self.arena.field(mv, 5usize)!)!;
-
-            let plist = self.object(self.arena.field(mv, 7usize)!)!;
-            let prow = self.arena.row(plist)!;
-            return error ComptimeErr.InvalidValue while prow.kind != ArenaObjKind.LIST;
-            var pnames = Vec<TermId>.with_capacity(prow.count);
-            var ptypes = Vec<TermId>.with_capacity(prow.count);
-            for p in 0usize..prow.count {
-                let pv = self.object(self.arena.field(plist, p)!)!;
-                let psrow = self.arena.row(pv)!;
-                return error ComptimeErr.InvalidValue while psrow.kind != ArenaObjKind.STRUCT
-                    or psrow.count != 4usize;
-                let pn = self.index_of(self.arena.field(pv, 0usize)!)!;
-                let pt = self.impl_type_term(self.arena.field(pv, 1usize)!)!;
-                pnames.push(pool.alloc_term(RawTermTag.val_symbol, pn, .local = self.pool_local.*));
-                ptypes.push(pt);
-            }
-
-            let ret_ty = self.impl_type_term(self.arena.field(mv, 8usize)!)!;
-            let err_row = self.impl_opt_type(self.arena.field(mv, 10usize)!)!;
-            let body_src = self.impl_opt_str(self.arena.field(mv, 12usize)!)!;
-            let is_variadic = self.impl_bool(self.arena.field(mv, 14usize)!)!;
-
-            let tbn_list = self.object(self.arena.field(mv, 17usize)!)!;
-            let tbn_row = self.arena.row(tbn_list)!;
-            let tbv_list = self.object(self.arena.field(mv, 18usize)!)!;
-            let tbv_row = self.arena.row(tbv_list)!;
-            return error ComptimeErr.InvalidValue while tbn_row.kind != ArenaObjKind.LIST
-                or tbv_row.kind != ArenaObjKind.LIST;
-            let tb_count = tbn_row.count.min(tbv_row.count);
-            var tb_names = Vec<TermId>.with_capacity(tb_count);
-            var tb_vals = Vec<TermId>.with_capacity(tb_count);
-            for b in 0usize..tb_count {
-                let bn = self.index_of(self.arena.field(tbn_list, b)!)!;
-                let bv = self.impl_type_term(self.arena.field(tbv_list, b)!)!;
-                tb_names.push(pool.alloc_term(RawTermTag.val_symbol, bn, .local = self.pool_local.*));
-                tb_vals.push(bv);
-            }
-
-            let flags =
-                is_public.select(1u32, 0u32)
-                    + is_comptime.select(2u32, 0u32)
-                    + is_pure.select(4u32, 0u32)
-                    + is_unsafe.select(8u32, 0u32)
-                    + is_inline.select(16u32, 0u32)
-                    + is_variadic.select(32u32, 0u32);
-            let fields =
-                [
-                    pool.alloc_term(RawTermTag.val_symbol, m_name, .local = self.pool_local.*),
-                    pool.alloc_term(RawTermTag.val_int, flags, .local = self.pool_local.*),
-                    abi_term,
-                    ret_ty,
-                    err_row,
-                    body_src,
-                    self.pack_term_list(pnames.as_slice()),
-                    self.pack_term_list(ptypes.as_slice()),
-                    self.pack_term_list(tb_names.as_slice()),
-                    self.pack_term_list(tb_vals.as_slice()),
-                ];
-            encoded_methods.push(self.pack_term_list(fields.as_slice()));
+            seen_names.push(m_name);
+            encoded_methods.push(m_term);
         }
 
         let top = [target_ty, self.pack_term_list(encoded_methods.as_slice())];
         let packet = self.pack_term_list(top.as_slice());
 
-        var h = Blake3Hasher.new();
-        h.write_str("luna.comptime.synth.impl.v1");
-        h.write_u32(self.owner.*);
-        h.write_u32(self.staged.len().as(u32));
-        h.write_u64(encoded_methods.len().as(u64));
-        for k in 0usize..encoded_methods.len() {
-            let mterm = encoded_methods[k].*;
-            for w in 0usize..pool.extra_slice(mterm).len_usize() {
-                h.write_u32(pool.extra_word(mterm, w).unwrap_or(0u32));
+        let _ = self.stage_packet("luna.comptime.synth.impl.v1", .local_impl, packet, ComptimeVal.UNIT)#!;
+        self.arena.aggregate(ArenaObjKind.OPTIONAL, out_ty, u32.MAX, [ComptimeVal.TRUE].as_slice())
+    }
+
+    fn build_trait_impl(
+        *self,
+        input: ComptimeVal,
+        out_ty: TermId,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        return error ComptimeErr.SynthDefLimitExceeded while self.staged.len()
+            >= self.budget.max_synth_defs.*.as(usize);
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while pool.tag_of(out_ty) != RawTermTag.optional
+            or pool.data_of(out_ty) != TermId.ty_bool.raw_u32();
+
+        let tuple = self.object(input)!;
+        let row = self.arena.row(tuple)!;
+        return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.TUPLE or row.count != 4usize;
+
+        let target_ty = self.impl_type_term(self.arena.field(tuple, 0usize)!)!;
+        let trait_ty = self.impl_type_term(self.arena.field(tuple, 1usize)!)!;
+
+        let assoc_obj = self.object(self.arena.field(tuple, 2usize)!)!;
+        let arow = self.arena.row(assoc_obj)!;
+        return error ComptimeErr.InvalidValue while arow.kind != ArenaObjKind.OBJECT;
+        var assoc_names = Vec<TermId>.with_capacity(arow.count);
+        var assoc_types = Vec<TermId>.with_capacity(arow.count);
+        for k in 0usize..arow.count {
+            let aname = self.arena.data.get(arow.words + k).unwrap();
+            return error ComptimeErr.InvalidValue while aname == u32.MAX or aname == SymId.empty.raw_u32();
+            let aterm = pool.alloc_term(RawTermTag.val_symbol, aname, .local = self.pool_local.*);
+            for prev in 0usize..assoc_names.len() {
+                if assoc_names[prev].* == aterm {
+                    return self
+                        .arena
+                        .aggregate(ArenaObjKind.OPTIONAL, out_ty, u32.MAX, [ComptimeVal.FALSE].as_slice());
+                }
             }
+            let aty = self.impl_type_term(self.arena.field(assoc_obj, k)!)!;
+            assoc_names.push(aterm);
+            assoc_types.push(aty);
         }
-        let key = SynthDeclKey {
-            owner_unit_id: self.owner.*,
-            site_seq: self.staged.len().as(u32),
-            kind: .local_impl,
-            canonical_hash: h.finish_128(),
+
+        let mlist = self.unwrap_erased(self.arena.field(tuple, 3usize)!)!;
+        let lrow = self.arena.row(mlist)!;
+        return error ComptimeErr.InvalidValue while lrow.kind != ArenaObjKind.LIST;
+        var seen_names = Vec<u32>.with_capacity(lrow.count);
+        var encoded_methods = Vec<TermId>.with_capacity(lrow.count);
+        for k in 0usize..lrow.count {
+            let (m_name, m_term)? = self.encode_method_spec(self.arena.field(mlist, k)!, true)! else {
+                return self
+                    .arena
+                    .aggregate(ArenaObjKind.OPTIONAL, out_ty, u32.MAX, [ComptimeVal.FALSE].as_slice());
+            }
+            for prev in 0usize..seen_names.len() {
+                if seen_names[prev].* == m_name {
+                    return self
+                        .arena
+                        .aggregate(ArenaObjKind.OPTIONAL, out_ty, u32.MAX, [ComptimeVal.FALSE].as_slice());
+                }
+            }
+            seen_names.push(m_name);
+            encoded_methods.push(m_term);
         }
-        self.replayable.* = false;
-        let definition = luna_fcu.SynthDefinition { key: key, packet: packet }
-        let handle = comptime_side_effect(.stage_definition(definition))#!;
-        return error ComptimeErr.InvalidValue while handle.as_abstract_param().is_none();
-        self.staged.push(Staged { key: handle, payload: ComptimeVal.UNIT, definition: definition });
+
+        let packet =
+            self
+                .pack_term_list(
+                    [
+                        target_ty,
+                        trait_ty,
+                        self.pack_term_list(assoc_names.as_slice()),
+                        self.pack_term_list(assoc_types.as_slice()),
+                        self.pack_term_list(encoded_methods.as_slice()),
+                    ]
+                        .as_slice(),
+                );
+        let _ = self.stage_packet("luna.comptime.synth.trait_impl.v1", .local_impl, packet, ComptimeVal.UNIT)#!;
         self.arena.aggregate(ArenaObjKind.OPTIONAL, out_ty, u32.MAX, [ComptimeVal.TRUE].as_slice())
     }
 }

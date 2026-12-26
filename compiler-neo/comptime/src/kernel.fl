@@ -146,10 +146,14 @@ impl Vm {
     }
 
     fn check_phase(*self, ty: TermId, source: TermId) -> !ComptimeErr void {
+        -- Pre-interned primitive types 0..40 are always present and non-pointer.
+        return while ty.raw_u32() < 40u32 and source.raw_u32() < 40u32;
         let pool = self.pool.*;
-        return error ComptimeErr.InvalidBody while not pool.contains(ty) or not pool.contains(source);
-        return error ComptimeErr.PhaseMismatch while pool.tag_of(ty) == RawTermTag.pointer
-            or pool.tag_of(source) == RawTermTag.pointer;
+        return error ComptimeErr.InvalidBody while not pool.contains(ty);
+        return error ComptimeErr.PhaseMismatch while pool.tag_of(ty) == RawTermTag.pointer;
+        return while ty == source;
+        return error ComptimeErr.InvalidBody while not pool.contains(source);
+        return error ComptimeErr.PhaseMismatch while pool.tag_of(source) == RawTermTag.pointer;
     }
 
     fn tick(*self) -> !ComptimeErr void {
@@ -162,6 +166,7 @@ impl Vm {
             or self.depth.* >= 65535u32;
         self.depth.* += 1u32;
         let f = Frame { base: self.slots.len(), first: self.regs.len(), count: n }
+        self.regs.reserve(n);
         for _ in 0usize..n {
             self.regs.push(null);
         }
@@ -206,7 +211,7 @@ impl Vm {
     }
 
     fn arguments(*self, f: Frame, regs: Slice<u32>) -> !ComptimeErr Vec<ComptimeVal> {
-        var values = Vec<ComptimeVal>.new();
+        var values = Vec<ComptimeVal>.with_capacity(regs.len());
         for i in 0usize..regs.len() {
             values.push(self.get(f, regs[i].*)!);
         }
@@ -288,13 +293,14 @@ impl Vm {
     }
 
     fn specialize(*self, f: Frame, term: TermId) -> !ComptimeErr TermId {
+        return term while term.raw_u32() < 40u32;
         let pool = self.pool.*;
         return error ComptimeErr.InvalidBody while not pool.contains(term);
         let instance? = f.instance else { return term; }
         return term while pool.tag_of(term) == RawTermTag.primitive;
         let n = pool.extra_word(instance, 1usize).ok_or(ComptimeErr.InvalidBody)!.as(usize);
         return error ComptimeErr.InvalidBody while n + 2usize != pool.extra_slice(instance).len_usize();
-        var args = Vec<TypeRef>.new();
+        var args = Vec<TypeRef>.with_capacity(n);
         for j in 0usize..n {
             let t =
                 TermId
@@ -599,11 +605,19 @@ impl Vm {
         inst: Inst,
         tail: Slice<u32>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        if inst.ty.raw_u32() < 40u32 and f.instance.is_none() {
+            let value = self.operation(f, inst, tail)#!;
+            return self.put(f, inst.dst, value);
+        }
         var step = inst;
-        return error ComptimeErr.InvalidBody while not self.pool.*.contains(inst.ty);
-        let tag = self.pool.*.tag_of(inst.ty);
+        let pool = self.pool.*;
+        return error ComptimeErr.InvalidBody while not pool.contains(inst.ty);
+        let tag = pool.tag_of(inst.ty);
         let needs_instance_resolve = f.instance.is_some() or tag == RawTermTag.comptime_call;
-        if needs_instance_resolve or not luna_pool.all_closed(self.pool.*, [inst.ty].as_slice()) {
+        if
+            needs_instance_resolve
+                or (tag != RawTermTag.primitive and not luna_pool.all_closed(pool, [inst.ty].as_slice()))
+        {
             step.ty = self.resolve_operand(f, inst.ty, 0u32)#!;
             if needs_instance_resolve {
                 if inst.op == RawOp.type_value.code() or inst.op == RawOp.comptime_value.code() {
@@ -633,7 +647,7 @@ impl Vm {
         let bits = (y'bitvec ++ x'bitvec).as(u64);
         let op = i.op;
         return self.get(f, x) while op == COPY;
-        return self.pattern(f, i, tail) while op == bytecode.MATCH_TEST or op == bytecode.MATCH_BIND;
+        return self.pattern(f, i, tail)# while op == bytecode.MATCH_TEST or op == bytecode.MATCH_BIND;
         return error ComptimeErr.PhaseMismatch while op == PHASE;
         return error ComptimeErr.NonExhaustiveMatch while op == FAIL;
         return self.receiver(f, i, tail) while op == REF_ARG;
@@ -757,7 +771,7 @@ impl Vm {
             63u8..=87u8 or 117u8 => {
                 let a = self.get(f, x)!;
                 let b = if op == 63u8 or op == 75u8 { a } else { self.get(f, y)! }
-                self.binary(op, a, b, i.ty)
+                self.binary(op, a, b, i.ty)#
             },
 
             88u8 if i.ty == TermId.ty_bool => ComptimeVal.from_bool(not self.truth(f, x)!),
@@ -776,7 +790,7 @@ impl Vm {
                 if is_bits {
                     return self.convert_bits(src, dest);
                 }
-                self.convert_numeric(src, dest)
+                self.convert_numeric(src, dest)#
             },
 
             20u8 => self.error_result(f, i, tail),

@@ -72,7 +72,7 @@ impl ComptimeMemo {
         reset.reset();
         let guard = self.entries.write();
         let storage = guard.as_ptr();
-        if storage.idle.is_empty() {
+        if storage.idle.len() < 32usize {
             storage.idle.push(reset);
         }
     }
@@ -160,7 +160,7 @@ impl Query {
         let storage = unsafe { guard.as_ptr() }
         let i = self.find(storage, hash)?;
         let entry = storage.calls.get_ref(i).unwrap();
-        var observed = Vec<Observation>.new();
+        var observed = Vec<Observation>.with_capacity(entry.observed.len());
         observed.extend_from_slice(entry.observed.as_slice());
         Hit { result: entry.result.*, cost: entry.steps.*, observed: observed }
     }
@@ -178,7 +178,7 @@ impl Query {
     }
 
     fn insert(*self, storage: *Entries, hash: u64, result: TermId, steps: u64, edges: Slice<Observation>) {
-        var observed = Vec<Observation>.new();
+        var observed = Vec<Observation>.with_capacity(edges.len());
         observed.extend_from_slice(edges);
         if self.find(storage, hash) is i? do {
             let entry = storage.calls.get_ref(i).unwrap();
@@ -190,10 +190,10 @@ impl Query {
 
         let mut_args = self.args.*;
         let mut_deps = self.deps.*;
-        var args = Vec<TermId>.new();
+        var args = Vec<TermId>.with_capacity(mut_args.len());
         args.extend_from_slice(mut_args);
 
-        var deps = Vec<Observation>.new();
+        var deps = Vec<Observation>.with_capacity(mut_deps.len());
         deps.extend_from_slice(mut_deps);
         let n = storage.calls.len();
         let prev = storage.heads.insert(hash, n);

@@ -1,0 +1,919 @@
+{-
+    Exact arbitrary-precision base-ten floating-point arithmetic (`DecimalValue`),
+    matching Stage-0 `compiler/comptime_runtime/src/decimal.rs` plus exact
+    terminating / ties-to-even division, exact remainder, IEEE 754 conversions
+    via `apfloat.APFloat.try_ratio`, and canonical formatting.
+
+    Canonical invariants:
+    - `digits` is non-empty ASCII decimal digits with no leading or trailing `'0'`,
+      except zero which is always `"0"`.
+    - Zero always carries `exponent == 0`, while preserving `negative` (`-0.0` vs `+0.0`).
+    - Numeric comparison treats `-0.0 == +0.0`; structural identity (`exact_eq`)
+      preserves the sign of zero so IEEE rounding sees the exact sign.
+-}
+use apfloat.{APFloat, BFLOAT16, BINARY16, BINARY32, BINARY64, Format, Rounding}
+use engine.ComptimeErr;
+use num_big.BigInt;
+use std.prelude.*;
+use wide.low;
+
+pub const DEFAULT_MAX_DECIMAL_LIMBS: usize = 256usize;
+pub const DEFAULT_DIV_PRECISION: usize = 34usize;
+
+pub struct DecimalValue {
+    digits: String,
+    exponent: BigInt,
+    negative: bool,
+}
+
+fn alloc_err(_e: std.mem.AllocErr) -> ComptimeErr = ComptimeErr.AllocationFailed;
+
+fn check_digits_spelling(text: str) -> bool {
+    let n = text.len();
+    return false while n == 0usize;
+    return false while text.byte(0u64) == 95u8 or text.byte((n - 1usize).as(u64)) == 95u8;
+    for i in 0usize..n {
+        let b = text.byte(i.as(u64)).unwrap();
+        let ok = (b >= 48u8 and b <= 57u8) or b == 95u8;
+        return false while not ok;
+    }
+    true
+}
+
+fn check_pure_digits(text: str) -> bool {
+    let n = text.len();
+    return false while n == 0usize;
+    for i in 0usize..n {
+        let b = text.byte(i.as(u64)).unwrap();
+        return false while b < 48u8 or b > 57u8;
+    }
+    true
+}
+
+fn pow10(exp: u32) -> !ComptimeErr BigInt {
+    let ten = BigInt.from_u64(10u64)! {
+        _ => return error ComptimeErr.AllocationFailed,
+    }
+    ten.pow(exp)! {
+        _ => error ComptimeErr.AllocationFailed,
+    }
+}
+
+fn pow_u64(base: u64, exp: u32) -> !ComptimeErr BigInt {
+    let b = BigInt.from_u64(base)! {
+        _ => return error ComptimeErr.AllocationFailed,
+    }
+    b.pow(exp)! {
+        _ => error ComptimeErr.AllocationFailed,
+    }
+}
+
+fn bigint_to_i64(n: *BigInt) -> ?i64 {
+    return null while n.bit_len() > 64usize;
+    let mag = low(n);
+    if not n.is_negative() {
+        return null while mag > i64.MAX.as(u64);
+        return mag.as(i64);
+    }
+    return i64.MIN while mag == 0x8000_0000_0000_0000u64;
+    return null while mag > i64.MAX.as(u64);
+    -mag.as(i64)
+}
+
+fn bigint_to_u64(n: *BigInt) -> ?u64 {
+    return null while n.is_negative() or n.bit_len() > 64usize;
+    low(n)
+}
+
+fn canonicalize_digits(
+    raw_digits: str,
+    exponent: BigInt,
+    negative: bool,
+    max_limbs: usize,
+) -> !ComptimeErr DecimalValue {
+    return error ComptimeErr.InvalidValue while not check_pure_digits(raw_digits);
+    return error ComptimeErr.ArenaBudgetExhausted while exponent.limb_count() > max_limbs;
+
+    let n = raw_digits.len();
+    var start = 0usize;
+    while start < n and raw_digits.byte(start.as(u64)) == 48u8 {
+        start += 1usize;
+    }
+    if start == n {
+        return DecimalValue {
+            digits: String.from_str("0"),
+            exponent: BigInt.zero(),
+            negative: negative,
+        };
+    }
+
+    var end = n;
+    while end > start and raw_digits.byte((end - 1usize).as(u64)) == 48u8 {
+        end -= 1usize;
+    }
+
+    let trimmed_zeros = n - end;
+    let canonical = raw_digits.slice(start.as(u64), end.as(u64)).ok_or(ComptimeErr.InvalidValue)!;
+    return error ComptimeErr.ArenaBudgetExhausted while canonical.len() > max_limbs.saturating_mul(10usize);
+
+    let adj = BigInt.from_u64(trimmed_zeros.as(u64))! {
+        _ => return error ComptimeErr.AllocationFailed,
+    }
+    let final_exp = exponent.add(adj.ref)! {
+        _ => return error ComptimeErr.AllocationFailed,
+    }
+    return error ComptimeErr.ArenaBudgetExhausted while final_exp.limb_count() > max_limbs;
+
+    DecimalValue {
+        digits: String.from_str(canonical),
+        exponent: final_exp,
+        negative: negative,
+    }
+}
+
+impl DecimalValue {
+    pub fn zero(.negative: bool = false) -> Self {
+        Self { digits: String.from_str("0"), exponent: BigInt.zero(), negative: negative }
+    }
+
+    pub fn digits(*self) -> &self str = self.digits.as_str();
+
+    pub fn exponent(*self) -> &self *BigInt = self.exponent;
+
+    pub fn is_negative(*self) -> bool = self.negative.*;
+
+    pub fn is_zero(*self) -> bool = self.digits.as_str() == "0";
+
+    pub fn try_clone(*self) -> !ComptimeErr Self {
+        let exp = self.exponent.try_clone()! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        Self {
+            digits: String.from_str(self.digits.as_str()),
+            exponent: exp,
+            negative: self.negative.*,
+        }
+    }
+
+    pub fn from_parts(
+        digits: str,
+        exponent: BigInt,
+        negative: bool,
+        .max_limbs: usize = DEFAULT_MAX_DECIMAL_LIMBS,
+    ) -> !ComptimeErr Self {
+        canonicalize_digits(digits, exponent, negative, max_limbs)
+    }
+
+    pub fn from_coefficient(
+        value: *BigInt,
+        exponent: BigInt,
+        negative_zero: bool,
+        .max_limbs: usize = DEFAULT_MAX_DECIMAL_LIMBS,
+    ) -> !ComptimeErr Self {
+        if value.is_zero() {
+            return Self.zero(.negative = negative_zero);
+        }
+        return error ComptimeErr.ArenaBudgetExhausted while value.limb_count() > max_limbs
+            or exponent.limb_count() > max_limbs;
+        let text = value.to_dec_str()! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let s = text.as_str();
+        let mag = if s.starts_with("-") {
+            s.slice(1u64, s.len().as(u64)).ok_or(ComptimeErr.InvalidValue)!
+        } else {
+            s
+        }
+        canonicalize_digits(mag, exponent, value.is_negative(), max_limbs)
+    }
+
+    pub fn from_bigint(
+        value: *BigInt,
+        .max_limbs: usize = DEFAULT_MAX_DECIMAL_LIMBS,
+    ) -> !ComptimeErr Self {
+        Self.from_coefficient(value, BigInt.zero(), false, .max_limbs = max_limbs)
+    }
+
+    -- Parse a decimal literal spelling such as "0.1", "-0.0", "1.25e-3", "1_000.5", or "42".
+    pub fn parse(
+        text: str,
+        .max_limbs: usize = DEFAULT_MAX_DECIMAL_LIMBS,
+    ) -> !ComptimeErr Self {
+        let len = text.len();
+        return error ComptimeErr.InvalidValue while len == 0usize;
+
+        var negative = false;
+        var pos = 0usize;
+        let first = text.byte(0u64).unwrap();
+        if first == 45u8 {
+            negative = true;
+            pos = 1usize;
+        } else if first == 43u8 {
+            pos = 1usize;
+        }
+        return error ComptimeErr.InvalidValue while pos >= len;
+
+        -- Split optional exponent on 'e' or 'E'.
+        var exp_idx = len;
+        for i in pos..len {
+            let b = text.byte(i.as(u64)).unwrap();
+            if b == 101u8 or b == 69u8 {
+                exp_idx = i;
+                break;
+            }
+        }
+
+        let mantissa = text.slice(pos.as(u64), exp_idx.as(u64)).ok_or(ComptimeErr.InvalidValue)!;
+        var exp_neg = false;
+        var exp_digits_str = "0";
+        if exp_idx < len {
+            var epos = exp_idx + 1usize;
+            return error ComptimeErr.InvalidValue while epos >= len;
+            let eb = text.byte(epos.as(u64)).unwrap();
+            if eb == 45u8 {
+                exp_neg = true;
+                epos += 1usize;
+            } else if eb == 43u8 {
+                epos += 1usize;
+            }
+            exp_digits_str = text.slice(epos.as(u64), len.as(u64)).ok_or(ComptimeErr.InvalidValue)!;
+            return error ComptimeErr.InvalidValue while not check_digits_spelling(exp_digits_str);
+        }
+
+        -- Split optional decimal point inside mantissa.
+        let mlen = mantissa.len();
+        var dot_idx = mlen;
+        for i in 0usize..mlen {
+            if mantissa.byte(i.as(u64)) == 46u8 {
+                dot_idx = i;
+                break;
+            }
+        }
+
+        var whole = mantissa;
+        var frac = "";
+        if dot_idx < mlen {
+            whole = mantissa.slice(0u64, dot_idx.as(u64)).ok_or(ComptimeErr.InvalidValue)!;
+            frac = mantissa.slice((dot_idx + 1usize).as(u64), mlen.as(u64)).ok_or(ComptimeErr.InvalidValue)!;
+            return error ComptimeErr.InvalidValue while not check_digits_spelling(whole)
+                or not check_digits_spelling(frac);
+        } else {
+            return error ComptimeErr.InvalidValue while not check_digits_spelling(whole);
+        }
+
+        -- Collect raw decimal digits without underscores.
+        var digits = String.new();
+        for i in 0usize..whole.len() {
+            let b = whole.byte(i.as(u64)).unwrap();
+            if b != 95u8 {
+                digits.push_char(char.from_u32(b.as(u32)).unwrap());
+            }
+        }
+        var frac_digits = 0u64;
+        for i in 0usize..frac.len() {
+            let b = frac.byte(i.as(u64)).unwrap();
+            if b != 95u8 {
+                digits.push_char(char.from_u32(b.as(u32)).unwrap());
+                frac_digits += 1u64;
+            }
+        }
+
+        var exp_clean = String.new();
+        for i in 0usize..exp_digits_str.len() {
+            let b = exp_digits_str.byte(i.as(u64)).unwrap();
+            if b != 95u8 {
+                exp_clean.push_char(char.from_u32(b.as(u32)).unwrap());
+            }
+        }
+        var parsed_exp = BigInt.from_dec_str(exp_clean.as_str())! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        if exp_neg {
+            parsed_exp = parsed_exp.neg_cloned()! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        }
+        let frac_big = BigInt.from_u64(frac_digits)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let final_exp = parsed_exp.sub(frac_big.ref)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+
+        canonicalize_digits(digits.as_str(), final_exp, negative, max_limbs)
+    }
+
+    pub fn negate(*self) -> !ComptimeErr Self {
+        let exp = self.exponent.try_clone()! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        Self {
+            digits: String.from_str(self.digits.as_str()),
+            exponent: exp,
+            negative: not self.negative.*,
+        }
+    }
+
+    fn coefficient(*self, max_limbs: usize) -> !ComptimeErr BigInt {
+        return error ComptimeErr.ArenaBudgetExhausted while self.exponent.limb_count() > max_limbs;
+        let mag = BigInt.from_dec_str(self.digits.as_str())! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        return error ComptimeErr.ArenaBudgetExhausted while mag.limb_count() > max_limbs;
+        if self.negative.* {
+            mag.neg_cloned()! {
+                _ => error ComptimeErr.AllocationFailed,
+            }
+        } else {
+            mag
+        }
+    }
+
+    fn aligned_coefficient(*self, target_exp: *BigInt, max_limbs: usize) -> !ComptimeErr BigInt {
+        let diff = self.exponent.sub(target_exp)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let shift_u64? = bigint_to_u64(diff.ref) else { return error ComptimeErr.ArenaBudgetExhausted; }
+        let shift = shift_u64.as(usize);
+        let width = self.digits.len().checked_add(shift).ok_or(ComptimeErr.ArenaBudgetExhausted)!;
+        return error ComptimeErr.ArenaBudgetExhausted while width > max_limbs.saturating_mul(10usize);
+
+        var spelling = String.new();
+        spelling.push_str(self.digits.as_str());
+        for _ in 0usize..shift {
+            spelling.push_str("0");
+        }
+        let mag = BigInt.from_dec_str(spelling.as_str())! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        return error ComptimeErr.ArenaBudgetExhausted while mag.limb_count() > max_limbs;
+        if self.negative.* {
+            mag.neg_cloned()! {
+                _ => error ComptimeErr.AllocationFailed,
+            }
+        } else {
+            mag
+        }
+    }
+
+    -- Exact finite addition. Cancellation yields +0; -0 + -0 retains -0.
+    pub fn add(
+        *self,
+        other: *Self,
+        .max_limbs: usize = DEFAULT_MAX_DECIMAL_LIMBS,
+    ) -> !ComptimeErr Self {
+        let _ = self.coefficient(max_limbs)!;
+        let _ = other.coefficient(max_limbs)!;
+        if self.is_zero() and other.is_zero() {
+            return Self.zero(.negative = self.negative.* and other.negative.*);
+        }
+        return other.try_clone() while self.is_zero();
+        return self.try_clone() while other.is_zero();
+
+        let min_exp = if self.exponent.cmp_ref(other.exponent) == .less {
+            self.exponent
+        } else {
+            other.exponent
+        }
+        let left = self.aligned_coefficient(min_exp, max_limbs)!;
+        let right = other.aligned_coefficient(min_exp, max_limbs)!;
+        let sum = left.add(right.ref)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let out_exp = min_exp.try_clone()! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        Self.from_coefficient(sum.ref, out_exp, false, .max_limbs = max_limbs)
+    }
+
+    pub fn sub(
+        *self,
+        other: *Self,
+        .max_limbs: usize = DEFAULT_MAX_DECIMAL_LIMBS,
+    ) -> !ComptimeErr Self {
+        let neg = other.negate()!;
+        self.add(neg.ref, .max_limbs = max_limbs)
+    }
+
+    -- Exact finite multiplication. Zero signs multiply by exclusive-or.
+    pub fn mul(
+        *self,
+        other: *Self,
+        .max_limbs: usize = DEFAULT_MAX_DECIMAL_LIMBS,
+    ) -> !ComptimeErr Self {
+        let left = self.coefficient(max_limbs)!;
+        let right = other.coefficient(max_limbs)!;
+        let prod = left.mul(right.ref)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let neg_zero = self.negative.* != other.negative.*;
+        if prod.is_zero() {
+            return Self.zero(.negative = neg_zero);
+        }
+        let exp = self.exponent.add(other.exponent)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        Self.from_coefficient(prod.ref, exp, neg_zero, .max_limbs = max_limbs)
+    }
+
+    -- Exact terminating decimal division when the reduced denominator has only
+    -- factors 2 and 5; otherwise IEEE decimal ties-to-even rounding to `precision`
+    -- significant decimal digits (default 34, matching IEEE 754 decimal128).
+    pub fn div(
+        *self,
+        other: *Self,
+        .max_limbs: usize = DEFAULT_MAX_DECIMAL_LIMBS,
+        .precision: usize = DEFAULT_DIV_PRECISION,
+    ) -> !ComptimeErr Self {
+        return error ComptimeErr.DivideByZero while other.is_zero();
+        let result_neg = self.negative.* != other.negative.*;
+        return Self.zero(.negative = result_neg) while self.is_zero();
+
+        let num_mag = BigInt.from_dec_str(self.digits.as_str())! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        let den_mag = BigInt.from_dec_str(other.digits.as_str())! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        let g = num_mag.gcd(den_mag.ref)! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        let (p, _) = num_mag.div_rem(g.ref)! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        let (q, _) = den_mag.div_rem(g.ref)! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+
+        let base_exp = self.exponent.sub(other.exponent)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+
+        -- Factor out powers of 2 and 5 from reduced denominator `q`.
+        var rem_q = q.try_clone()! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let two = BigInt.from_u64(2u64)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let five = BigInt.from_u64(5u64)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let one = BigInt.one()! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+
+        var k2 = 0u32;
+        while rem_q.is_even() and not rem_q.is_zero() {
+            rem_q = rem_q.try_shr(1usize)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            k2 += 1u32;
+        }
+
+        var k5 = 0u32;
+        while true {
+            let (next_q, r) = rem_q.div_rem(five.ref)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            break while not r.is_zero();
+            rem_q = next_q;
+            k5 += 1u32;
+        }
+
+        if rem_q.equals(one.ref) {
+            -- Terminating decimal: p / (2^k2 * 5^k5) = (p * 2^(k-k2) * 5^(k-k5)) * 10^(-k).
+            let k = if k2 >= k5 { k2 } else { k5 }
+            return error ComptimeErr.ArenaBudgetExhausted while k.as(usize) > max_limbs.saturating_mul(10usize);
+            let scale = if k > k2 {
+                pow_u64(2u64, k - k2)!
+            } else if k > k5 {
+                pow_u64(5u64, k - k5)!
+            } else {
+                one
+            }
+            let exact_mag = p.mul(scale.ref)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let k_big = BigInt.from_u64(k.as(u64))! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let exact_exp = base_exp.sub(k_big.ref)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let signed_mag = if result_neg {
+                exact_mag.neg_cloned()! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+            } else {
+                exact_mag
+            }
+            return Self.from_coefficient(signed_mag.ref, exact_exp, result_neg, .max_limbs = max_limbs);
+        }
+
+        -- Non-terminating decimal: compute `precision` significant digits with ties-to-even rounding.
+        let prec = if precision == 0usize { 1usize } else { precision }
+        let p_str = p.to_dec_str()! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let q_str = q.to_dec_str()! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let p_len = p_str.len().as(i64);
+        let q_len = q_str.len().as(i64);
+
+        -- Choose scale `s` so that floor(p * 10^s / q) has `prec` digits.
+        var shift_i = prec.as(i64) + q_len - p_len;
+        let scaled_p = if shift_i >= 0i64 {
+            let factor = pow10(shift_i.as(u32))!;
+            p.mul(factor.ref)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        } else {
+            p
+        }
+        let scaled_q = if shift_i < 0i64 {
+            let factor = pow10((-shift_i).as(u32))!;
+            q.mul(factor.ref)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        } else {
+            q
+        }
+
+        var (quot, rem) = scaled_p.div_rem(scaled_q.ref)! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+
+        -- Trim one digit if quotient overshot `10^prec`.
+        let upper = pow10(prec.as(u32))!;
+        var den_used = scaled_q;
+        if quot.cmp_ref(upper.ref) != .less {
+            let ten = BigInt.from_u64(10u64)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            den_used = den_used.mul(ten.ref)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            shift_i -= 1i64;
+            let (q2, r2) = scaled_p.div_rem(den_used.ref)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            quot = q2;
+            rem = r2;
+        }
+
+        -- Ties-to-even rounding using exact remainder `2 * rem vs den_used`.
+        let twice_rem = rem.mul(two.ref)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let cmp_half = twice_rem.cmp_ref(den_used.ref);
+        let round_up = cmp_half == .greater or (cmp_half == .equal and not quot.is_even());
+        if round_up {
+            quot = quot.add(one.ref)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        }
+
+        let shift_big = BigInt.from_i64(shift_i)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let out_exp = base_exp.sub(shift_big.ref)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let signed_quot = if result_neg {
+            quot.neg_cloned()! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        } else {
+            quot
+        }
+        Self.from_coefficient(signed_quot.ref, out_exp, result_neg, .max_limbs = max_limbs)
+    }
+
+    -- Exact decimal remainder `self - trunc(self / other) * other`.
+    -- Always exact because aligning both operands to `min(e_a, e_b)` reduces
+    -- to exact integer `div_rem` with the same scale.
+    pub fn rem(
+        *self,
+        other: *Self,
+        .max_limbs: usize = DEFAULT_MAX_DECIMAL_LIMBS,
+    ) -> !ComptimeErr Self {
+        return error ComptimeErr.DivideByZero while other.is_zero();
+        return Self.zero(.negative = self.negative.*) while self.is_zero();
+
+        let min_exp = if self.exponent.cmp_ref(other.exponent) == .less {
+            self.exponent
+        } else {
+            other.exponent
+        }
+        let left = self.aligned_coefficient(min_exp, max_limbs)!;
+        let right = other.aligned_coefficient(min_exp, max_limbs)!;
+        let (_, r) = left.div_rem(right.ref)! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        let out_exp = min_exp.try_clone()! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        Self.from_coefficient(r.ref, out_exp, self.negative.*, .max_limbs = max_limbs)
+    }
+
+    -- Exact numeric comparison without materializing 10^exponent.
+    -- Treats `-0.0 == +0.0`.
+    pub fn compare(*self, other: *Self) -> !ComptimeErr Order {
+        return .equal while self.is_zero() and other.is_zero();
+        let left_neg = self.negative.* and not self.is_zero();
+        let right_neg = other.negative.* and not other.is_zero();
+        if left_neg != right_neg {
+            return if left_neg { .less } else { .greater };
+        }
+
+        let magnitude: Order = when {
+            self.is_zero() => .less,
+            other.is_zero() => .greater,
+            else => {
+                let l_len = BigInt.from_u64(self.digits.len().as(u64))! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                let r_len = BigInt.from_u64(other.digits.len().as(u64))! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                let l_order = self.exponent.add(l_len.ref)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                let r_order = other.exponent.add(r_len.ref)! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+                l_order.cmp_ref(r_order.ref) match {
+                    .equal => {
+                        let ls = self.digits.as_str();
+                        let rs = other.digits.as_str();
+                        let width = ls.len().max(rs.len());
+                        var ord = Order.equal;
+                        for i in 0usize..width {
+                            let lb = ls.byte(i.as(u64)).unwrap_or(48u8);
+                            let rb = rs.byte(i.as(u64)).unwrap_or(48u8);
+                            if lb != rb {
+                                ord = if lb < rb { .less } else { .greater }
+                                break;
+                            }
+                        }
+                        ord
+                    },
+                    diff => diff,
+                }
+            },
+        }
+        if left_neg {
+            magnitude match {
+                .less => .greater,
+                .greater => .less,
+                .equal => .equal,
+            }
+        } else {
+            magnitude
+        }
+    }
+
+    -- Structural identity preserving signed zero (`-0.0 != +0.0`).
+    pub fn exact_eq(*self, other: *Self) -> bool =
+        self.negative.* == other.negative.*
+            and self.digits.as_str() == other.digits.as_str()
+            and self.exponent.equals(other.exponent);
+
+    -- Lossless scientific spelling (`[-]digits.0e<exp>`), matching Stage-0 `DecimalValue::to_literal`.
+    pub fn to_literal(*self) -> !ComptimeErr String {
+        let exp_str = self.exponent.to_dec_str()! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        var out = String.new();
+        if self.negative.* {
+            out.push_str("-");
+        }
+        out.push_str(self.digits.as_str());
+        out.push_str(".0e");
+        out.push_str(exp_str.as_str());
+        out
+    }
+
+    -- Human-readable decimal formatting (plain decimal for moderate exponents,
+    -- scientific notation otherwise).
+    pub fn to_display_str(*self) -> !ComptimeErr String {
+        if self.is_zero() {
+            return String.from_str(if self.negative.* { "-0.0" } else { "0.0" });
+        }
+        let exp_i? = bigint_to_i64(self.exponent) else { return self.to_literal(); }
+        let d = self.digits.as_str();
+        let dlen = d.len().as(i64);
+        let point = dlen + exp_i;
+
+        -- Use scientific notation when plain rendering would exceed reasonable display width.
+        if point > 20i64 or point < -6i64 {
+            return self.to_literal();
+        }
+
+        var out = String.new();
+        if self.negative.* {
+            out.push_str("-");
+        }
+        if exp_i >= 0i64 {
+            out.push_str(d);
+            for _ in 0i64..exp_i {
+                out.push_str("0");
+            }
+            out.push_str(".0");
+        } else if point > 0i64 {
+            let split = point.as(u64);
+            out.push_str(d.slice(0u64, split).unwrap());
+            out.push_str(".");
+            out.push_str(d.slice(split, d.len().as(u64)).unwrap());
+        } else {
+            out.push_str("0.");
+            for _ in 0i64..(-point) {
+                out.push_str("0");
+            }
+            out.push_str(d);
+        }
+        out
+    }
+
+    -- Truncate toward zero to exact arbitrary-precision `BigInt`.
+    pub fn to_bigint_trunc(
+        *self,
+        .max_limbs: usize = DEFAULT_MAX_DECIMAL_LIMBS,
+    ) -> !ComptimeErr BigInt {
+        return BigInt.zero() while self.is_zero();
+        let exp_i? = bigint_to_i64(self.exponent) else {
+            return BigInt.zero() while self.exponent.is_negative();
+            return error ComptimeErr.IntegerOverflow;
+        }
+        let d = self.digits.as_str();
+        let dlen = d.len().as(i64);
+        if exp_i >= 0i64 {
+            let width = d.len().checked_add(exp_i.as(usize)).ok_or(ComptimeErr.IntegerOverflow)!;
+            return error ComptimeErr.ArenaBudgetExhausted while width > max_limbs.saturating_mul(10usize);
+            var text = String.new();
+            text.push_str(d);
+            for _ in 0i64..exp_i {
+                text.push_str("0");
+            }
+            let mag = BigInt.from_dec_str(text.as_str())! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+            return if self.negative.* {
+                mag.neg_cloned()! {
+                    _ => error ComptimeErr.AllocationFailed,
+                }
+            } else {
+                mag
+            };
+        }
+        let keep = dlen + exp_i;
+        return BigInt.zero() while keep <= 0i64;
+        let prefix = d.slice(0u64, keep.as(u64)).ok_or(ComptimeErr.InvalidValue)!;
+        let mag = BigInt.from_dec_str(prefix)! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        if self.negative.* {
+            mag.neg_cloned()! {
+                _ => error ComptimeErr.AllocationFailed,
+            }
+        } else {
+            mag
+        }
+    }
+
+    -- Exact nearest-ties-to-even conversion directly to any IEEE binary format
+    -- without routing through a host float. Reports finite overflow cleanly and
+    -- preserves signed zero on underflow.
+    pub fn to_apfloat(*self, fmt: Format) -> !ComptimeErr APFloat {
+        if self.is_zero() {
+            return APFloat.special(fmt, .zero, .negative = self.negative.*)! {
+                _ => error ComptimeErr.InvalidValue,
+            };
+        }
+
+        let exp_i? = bigint_to_i64(self.exponent) else {
+            if self.exponent.is_negative() {
+                return APFloat.special(fmt, .zero, .negative = self.negative.*)! {
+                    _ => error ComptimeErr.InvalidValue,
+                };
+            }
+            return error ComptimeErr.IntegerOverflow;
+        }
+        let order = exp_i.saturating_add(self.digits.len().as(i64));
+        if order > 400i64 {
+            return error ComptimeErr.IntegerOverflow;
+        }
+        if order < -400i64 {
+            return APFloat.special(fmt, .zero, .negative = self.negative.*)! {
+                _ => error ComptimeErr.InvalidValue,
+            };
+        }
+
+        let coeff_mag = BigInt.from_dec_str(self.digits.as_str())! {
+            _ => return error ComptimeErr.InvalidValue,
+        }
+        let signed_coeff = if self.negative.* {
+            coeff_mag.neg_cloned()! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        } else {
+            coeff_mag
+        }
+
+        let one = BigInt.one()! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let result = if exp_i >= 0i64 {
+            let scale = pow10(exp_i.as(u32))!;
+            let num = signed_coeff.mul(scale.ref)! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            APFloat.try_ratio(fmt, num.ref, one.ref, .mode = .nearest_even)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+        } else {
+            let den = pow10((-exp_i).as(u32))!;
+            APFloat.try_ratio(fmt, signed_coeff.ref, den.ref, .mode = .nearest_even)! {
+                _ => return error ComptimeErr.InvalidValue,
+            }
+        }
+
+        return error ComptimeErr.IntegerOverflow while result.class() == .infinity;
+        if result.class() == .zero and self.negative.* {
+            return APFloat.special(fmt, .zero, .negative = true)! {
+                _ => error ComptimeErr.InvalidValue,
+            };
+        }
+        result
+    }
+
+    pub fn to_f16_bits(*self) -> !ComptimeErr u16 {
+        let f = self.to_apfloat(BINARY16)!;
+        let bits = f.to_bits();
+        bits.magnitude_word(0usize).as(u16)
+    }
+
+    pub fn to_bf16_bits(*self) -> !ComptimeErr u16 {
+        let f = self.to_apfloat(BFLOAT16)!;
+        let bits = f.to_bits();
+        bits.magnitude_word(0usize).as(u16)
+    }
+
+    pub fn to_f32_bits(*self) -> !ComptimeErr u32 {
+        let f = self.to_apfloat(BINARY32)!;
+        let bits = f.to_bits();
+        bits.magnitude_word(0usize)
+    }
+
+    pub fn to_f64_bits(*self) -> !ComptimeErr u64 {
+        let f = self.to_apfloat(BINARY64)!;
+        let bits = f.to_bits();
+        low(bits.ref)
+    }
+
+    -- Convert any finite IEEE binary float `(-1)^neg * sig * 2^scale` to its exact
+    -- decimal value (`sig * 5^(-scale) * 10^scale` for `scale < 0`). Rejects NaN/Inf.
+    pub fn from_apfloat(
+        num: *APFloat,
+        .max_limbs: usize = DEFAULT_MAX_DECIMAL_LIMBS,
+    ) -> !ComptimeErr Self {
+        let cls = num.class();
+        return error ComptimeErr.InvalidValue while cls == .nan or cls == .infinity;
+        return Self.zero(.negative = num.is_negative()) while cls == .zero;
+
+        let scale = num.scale();
+        let sig = num.significand();
+        if scale >= 0i64 {
+            let shifted = sig.try_shl(scale.as(usize))! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+            let signed_val = if num.is_negative() {
+                shifted.neg_cloned()! {
+                    _ => return error ComptimeErr.AllocationFailed,
+                }
+            } else {
+                shifted
+            }
+            return Self.from_coefficient(signed_val.ref, BigInt.zero(), num.is_negative(), .max_limbs = max_limbs);
+        }
+
+        let shift = (-scale).as(u32);
+        let factor = pow_u64(5u64, shift)!;
+        let prod = sig.mul(factor.ref)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        let signed_val = if num.is_negative() {
+            prod.neg_cloned()! {
+                _ => return error ComptimeErr.AllocationFailed,
+            }
+        } else {
+            prod
+        }
+        let exp = BigInt.from_i64(scale)! {
+            _ => return error ComptimeErr.AllocationFailed,
+        }
+        Self.from_coefficient(signed_val.ref, exp, num.is_negative(), .max_limbs = max_limbs)
+    }
+}

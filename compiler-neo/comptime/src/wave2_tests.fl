@@ -1,0 +1,585 @@
+use decimal.DecimalValue;
+use engine.{
+    ComptimeErr,
+    HostObserveReply,
+    HostObserveReq,
+    VmBudget,
+    compile_body_to_bc,
+    comptime_host_observe,
+    comptime_side_effect,
+    eval_bytecode,
+    eval_tier0,
+}
+use execution_tests.{builder, ty}
+use luna_base.{DeclId, StringPool, SymId}
+use luna_body_ir.{BodyIr, BodyIrBuilder, BodyOperand, ExprId, RawOp, pack_sub}
+use luna_fcu.{SynthDeclKind, SynthDefinition}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use num_big.BigInt;
+use reflection.{
+    SEL_BUILD_ENUM,
+    SEL_BUILD_FUNCTION,
+    SEL_BUILD_MODULE,
+    SEL_BUILD_NEWTYPE,
+    SEL_BUILD_TRAIT,
+    SEL_BUILD_TRAIT_IMPL,
+    SEL_BUILD_TYPE_ALIAS,
+    SEL_BUILD_UNION,
+}
+use std.prelude.*;
+use val.ComptimeVal;
+
+fn intern_decimal_term(pool: *SemanticPool, strings: *StringPool, dec: *DecimalValue) -> TermId {
+    let sym = strings.intern_generated(dec.digits()).unwrap();
+    let exp = dec.exponent();
+    let exp_len = if exp.is_zero() { 0usize } else { exp.limb_count() }
+    let exp_neg = exp.is_negative() and exp_len > 0usize;
+    let flags_exp =
+        dec.is_negative().select(0x8000_0000u32, 0u32)
+            + exp_neg.select(0x4000_0000u32, 0u32)
+            + exp_len.as(u32);
+    var words = Vec<u32>.with_capacity(2usize + exp_len);
+    words.push(sym.raw_u32());
+    words.push(flags_exp);
+    for i in 0usize..exp_len {
+        words.push(exp.magnitude_word(i));
+    }
+    pool.intern(RawTermTag.val_decimal, 0u32, words.as_slice())
+}
+
+fn eval_with_text(
+    strings: *StringPool,
+    pool: *SemanticPool,
+    body: *BodyIr,
+    bytecode: bool,
+) -> !ComptimeErr TermId {
+    var budget = VmBudget.default_budget();
+    let args = Slice<TermId>.empty();
+    if bytecode {
+        let code = compile_body_to_bc(body)!;
+        return eval_bytecode(pool, code.ref, args, budget.ref)# {
+            comptime_host_observe(req, _k) => {
+                let reply: HostObserveReply = req match {
+                    .read_text(id) => .text(String.from_str(strings.get(id).unwrap())),
+                    .intern_text(text) => .symbol(strings.intern_generated(text).unwrap()),
+                    _ => return error ComptimeErr.HostFailed,
+                }
+                resume reply;
+            },
+            comptime_side_effect(_) => error ComptimeErr.HostFailed,
+        };
+    }
+    eval_tier0(pool, body, args, budget.ref)# {
+        comptime_host_observe(req, _k) => {
+            let reply: HostObserveReply = req match {
+                .read_text(id) => .text(String.from_str(strings.get(id).unwrap())),
+                .intern_text(text) => .symbol(strings.intern_generated(text).unwrap()),
+                _ => return error ComptimeErr.HostFailed,
+            }
+            resume reply;
+        },
+        comptime_side_effect(_) => error ComptimeErr.HostFailed,
+    }
+}
+
+fn eval_with_synth(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    table: *synth.StagedSynthDefs,
+    bytecode: bool,
+    .generated: ?*?SynthDefinition = null,
+) -> !ComptimeErr TermId {
+    var budget = VmBudget.default_budget();
+    let args = Slice<TermId>.empty();
+    if bytecode {
+        let code = compile_body_to_bc(body)!;
+        return eval_bytecode(pool, code.ref, args, budget.ref, .generated = generated)# {
+            comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+            comptime_side_effect(op) => {
+                let id = table.stage(op, budget.max_synth_defs)!;
+                ComptimeVal.from_abstract_param(id)
+            },
+        };
+    }
+    eval_tier0(pool, body, args, budget.ref, .generated = generated)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(op) => {
+            let id = table.stage(op, budget.max_synth_defs)!;
+            ComptimeVal.from_abstract_param(id)
+        },
+    }
+}
+
+test decimal_exact_arithmetic_rounding_conversions_and_formatting {
+    -- 0.1 + 0.2 == 0.3 exactly (no binary float rounding error).
+    let d01 = DecimalValue.parse("0.1").unwrap();
+    let d02 = DecimalValue.parse("0.2").unwrap();
+    let d03 = DecimalValue.parse("0.3").unwrap();
+    let sum = d01.add(d02.ref).unwrap();
+    std.panic.assert(sum.compare(d03.ref).unwrap() matches .equal);
+    std.panic.assert(sum.exact_eq(d03.ref));
+    std.panic.assert_eq(sum.to_literal().unwrap().as_str(), "3.0e-1");
+    std.panic.assert_eq(sum.to_display_str().unwrap().as_str(), "0.3");
+
+    -- Cancellation and signed zero rules.
+    let zero_pos = d03.sub(d03.ref).unwrap();
+    let zero_neg = DecimalValue.parse("-0.0").unwrap();
+    std.panic.assert(zero_pos.is_zero() and not zero_pos.is_negative());
+    std.panic.assert(zero_neg.is_zero() and zero_neg.is_negative());
+    std.panic.assert(zero_pos.compare(zero_neg.ref).unwrap() matches .equal);
+    std.panic.assert(not zero_pos.exact_eq(zero_neg.ref));
+    let neg_zero_sum = zero_neg.add(zero_neg.ref).unwrap();
+    std.panic.assert(neg_zero_sum.is_zero() and neg_zero_sum.is_negative());
+    let mixed_zero_sum = zero_neg.add(zero_pos.ref).unwrap();
+    std.panic.assert(mixed_zero_sum.is_zero() and not mixed_zero_sum.is_negative());
+
+    -- Exact multiplication and zero sign XOR.
+    let prod = d01.mul(d02.ref).unwrap();
+    std.panic.assert_eq(prod.to_display_str().unwrap().as_str(), "0.02");
+    let nz_mul = zero_neg.mul(d02.ref).unwrap();
+    std.panic.assert(nz_mul.is_zero() and nz_mul.is_negative());
+    let nn_mul = zero_neg.mul(zero_neg.ref).unwrap();
+    std.panic.assert(nn_mul.is_zero() and not nn_mul.is_negative());
+
+    -- Exact terminating division.
+    let one = DecimalValue.parse("1.0").unwrap();
+    let eight = DecimalValue.parse("8.0").unwrap();
+    let eighth = one.div(eight.ref).unwrap();
+    std.panic.assert_eq(eighth.to_display_str().unwrap().as_str(), "0.125");
+    let three = d03.div(d01.ref).unwrap();
+    std.panic.assert_eq(three.to_display_str().unwrap().as_str(), "3.0");
+
+    -- Non-terminating division ties-to-even rounding and divide-by-zero.
+    let d3 = DecimalValue.parse("3.0").unwrap();
+    let d2 = DecimalValue.parse("2.0").unwrap();
+    let third = one.div(d3.ref, .precision = 6usize).unwrap();
+    std.panic.assert_eq(third.to_display_str().unwrap().as_str(), "0.333333");
+    let two_thirds = d2.div(d3.ref, .precision = 6usize).unwrap();
+    std.panic.assert_eq(two_thirds.to_display_str().unwrap().as_str(), "0.666667");
+    std.panic.assert(one.div(zero_pos.ref) matches error ComptimeErr.DivideByZero);
+
+    -- Exact remainder.
+    let rem_pos = d03.rem(d02.ref).unwrap();
+    std.panic.assert(rem_pos.exact_eq(d01.ref));
+    let neg_55 = DecimalValue.parse("-5.5").unwrap();
+    let rem_neg = neg_55.rem(d2.ref).unwrap();
+    std.panic.assert_eq(rem_neg.to_display_str().unwrap().as_str(), "-1.5");
+    std.panic.assert(d03.rem(zero_pos.ref) matches error ComptimeErr.DivideByZero);
+
+    -- Huge exponent comparisons never materialize 10^exponent.
+    let huge_a = DecimalValue.parse("1.0e1000000").unwrap();
+    let huge_b = DecimalValue.parse("1.0e999999").unwrap();
+    std.panic.assert(huge_a.compare(huge_b.ref).unwrap() matches .greater);
+    std.panic.assert(huge_b.compare(huge_a.ref).unwrap() matches .less);
+
+    -- Exact IEEE 754 binary conversions & reverse conversion.
+    std.panic.assert_eq(d03.to_f64_bits().unwrap(), 0.3f64.to_bits());
+    std.panic.assert_eq(d03.to_f32_bits().unwrap(), 0.3f32.to_bits());
+    std.panic.assert_eq(zero_neg.to_f64_bits().unwrap(), (-0.0f64).to_bits());
+    std.panic.assert_eq(zero_neg.to_f32_bits().unwrap(), (-0.0f32).to_bits());
+    std.panic.assert_eq(eighth.to_f16_bits().unwrap(), 0x3000u16);
+    std.panic.assert(huge_a.to_f64_bits() matches error ComptimeErr.IntegerOverflow);
+
+    let ap_eighth = eighth.to_apfloat(apfloat.BINARY64).unwrap();
+    let roundtrip = DecimalValue.from_apfloat(ap_eighth.ref).unwrap();
+    std.panic.assert(roundtrip.exact_eq(eighth.ref));
+
+    -- Truncation to BigInt.
+    let neg_tr = neg_55.to_bigint_trunc().unwrap();
+    std.panic.assert_eq(neg_tr.to_dec_str().unwrap().as_str(), "-5");
+}
+
+test decimal_vm_both_tiers_and_pool_roundtrip {
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
+
+    let t01 = intern_decimal_term(pool.ref, strings.ref, DecimalValue.parse("0.1").unwrap().ref);
+    let t02 = intern_decimal_term(pool.ref, strings.ref, DecimalValue.parse("0.2").unwrap().ref);
+    let t03 = intern_decimal_term(pool.ref, strings.ref, DecimalValue.parse("0.3").unwrap().ref);
+    let t_zero = intern_decimal_term(pool.ref, strings.ref, DecimalValue.parse("0.0").unwrap().ref);
+    let tf = ty(TermId.ty_float);
+
+    -- Build `((0.1 + 0.2) == 0.3)` and evaluate in both Tier-0 and Tier-1.
+    var b_eq = builder();
+    let e01 = b_eq.push_expr(RawOp.lit_term, t01.raw_u32().as(u64), tf);
+    let e02 = b_eq.push_expr(RawOp.lit_term, t02.raw_u32().as(u64), tf);
+    let e03 = b_eq.push_expr(RawOp.lit_term, t03.raw_u32().as(u64), tf);
+    let sum = b_eq.binary(RawOp.float_add, e01, e02, tf).unwrap();
+    let eq_expr = b_eq.binary(RawOp.scalar_eq, sum, e03, ty(TermId.ty_bool)).unwrap();
+    let body_eq = b_eq.finish(eq_expr).unwrap();
+
+    for tier in [false, true] {
+        let res = eval_with_text(strings.ref, pool.ref, body_eq.ref, tier).unwrap();
+        std.panic.assert_eq(res, TermId.val_true);
+    }
+
+    -- Build `(0.1 + 0.2)` returning frozen `val_decimal` TermId, verify exact pool identity with `0.3`.
+    var b_sum = builder();
+    let s01 = b_sum.push_expr(RawOp.lit_term, t01.raw_u32().as(u64), tf);
+    let s02 = b_sum.push_expr(RawOp.lit_term, t02.raw_u32().as(u64), tf);
+    let s_root = b_sum.binary(RawOp.float_add, s01, s02, tf).unwrap();
+    let body_sum = b_sum.finish(s_root).unwrap();
+
+    for tier in [false, true] {
+        let frozen = eval_with_text(strings.ref, pool.ref, body_sum.ref, tier).unwrap();
+        std.panic.assert_eq(pool.tag_of(frozen), RawTermTag.val_decimal);
+        std.panic.assert_eq(frozen, t03);
+    }
+
+    -- Division by zero in both tiers produces `ComptimeErr.DivideByZero`.
+    var b_div0 = builder();
+    let d_num = b_div0.push_expr(RawOp.lit_term, t01.raw_u32().as(u64), tf);
+    let d_den = b_div0.push_expr(RawOp.lit_term, t_zero.raw_u32().as(u64), tf);
+    let d_root = b_div0.binary(RawOp.float_div, d_num, d_den, tf).unwrap();
+    let body_div0 = b_div0.finish(d_root).unwrap();
+    for tier in [false, true] {
+        std.panic.assert(eval_with_text(strings.ref, pool.ref, body_div0.ref, tier) matches error ComptimeErr.DivideByZero);
+    }
+
+    -- Conversion `0.3` (val_decimal) -> `f64` produces exact IEEE 754 `0.3f64` bits in both tiers.
+    var b_conv = builder();
+    let c_in = b_conv.push_expr(RawOp.lit_term, t03.raw_u32().as(u64), tf);
+    let c_root = b_conv.push_expr(RawOp.unary_conv, pack_sub(1u8, c_in.raw_u32()), ty(TermId.ty_f64));
+    let body_conv = b_conv.finish(c_root).unwrap();
+    for tier in [false, true] {
+        let f64_term = eval_with_text(strings.ref, pool.ref, body_conv.ref, tier).unwrap();
+        std.panic.assert_eq(pool.tag_of(f64_term), RawTermTag.val_f64);
+        let lo = pool.extra_word(f64_term, 0usize).unwrap();
+        let hi = pool.extra_word(f64_term, 1usize).unwrap();
+        std.panic.assert_eq((hi'bitvec ++ lo'bitvec).as(u64), 0.3f64.to_bits());
+    }
+}
+
+test snd2_type_id_delegates_to_host_world_and_thaws_u128 {
+    var pool = SemanticPool.new();
+    let d_a = DeclId.new(10u32).unwrap();
+    let d_b = DeclId.new(11u32).unwrap();
+    let ty_a = pool.alloc_term(RawTermTag.nominal_nullary, d_a.raw_u32());
+    let ty_b = pool.alloc_term(RawTermTag.nominal_nullary, d_b.raw_u32());
+
+    -- Host provides canonical 128-bit IDs (distinct from empty local PoolTypeIdWorld).
+    let id_a_words = [4u32, 0x1111_2222u32, 0x3333_4444u32, 0x5555_6666u32, 0x7777_8888u32];
+    let id_a_term = pool.intern(RawTermTag.val_int_big, 0u32, id_a_words.as_slice());
+    let id_b_words = [4u32, 0x9999_AAAAu32, 0xBBBB_CCCCu32, 0xDDDD_EEEEu32, 0x1234_5678u32];
+    let id_b_term = pool.intern(RawTermTag.val_int_big, 0u32, id_b_words.as_slice());
+
+    -- Build `Type.type_id(A) != Type.type_id(B)` and verify host delegation in both tiers.
+    var b = builder();
+    let ea = b.push_expr(RawOp.type_value, ty_a.raw_u32().as(u64), ty(TermId.ty_type));
+    let eb = b.push_expr(RawOp.type_value, ty_b.raw_u32().as(u64), ty(TermId.ty_type));
+    let qa = b.push_expr(RawOp.reflect_unary, pack_sub(11u8, ea.raw_u32()), ty(TermId.ty_u128));
+    let qb = b.push_expr(RawOp.reflect_unary, pack_sub(11u8, eb.raw_u32()), ty(TermId.ty_u128));
+    let neq = b.binary(RawOp.int_ne, qa, qb, ty(TermId.ty_bool)).unwrap();
+    let body = b.finish(neq).unwrap();
+
+    for tier in [false, true] {
+        var host_calls = 0usize;
+        var budget = VmBudget.default_budget();
+        let res = if tier {
+            let code = compile_body_to_bc(body.ref).unwrap();
+            eval_bytecode(pool.ref, code.ref, Slice<TermId>.empty(), budget.ref)# {
+                comptime_host_observe(req, _k) => {
+                    host_calls += 1usize;
+                    let reply: HostObserveReply = req match {
+                        .reflect { op: 118u8, selector: 11u32, subject, key: _, variant: _ } =>
+                            if subject == ty_a {
+                                .ready(ComptimeVal.from_term_id(id_a_term))
+                            } else if subject == ty_b {
+                                .ready(ComptimeVal.from_term_id(id_b_term))
+                            } else {
+                                .rejected(ComptimeErr.HostFailed)
+                            },
+                        _ => .rejected(ComptimeErr.HostFailed),
+                    }
+                    resume reply;
+                },
+                comptime_side_effect(_) => error ComptimeErr.HostFailed,
+            }
+        } else {
+            eval_tier0(pool.ref, body.ref, Slice<TermId>.empty(), budget.ref)# {
+                comptime_host_observe(req, _k) => {
+                    host_calls += 1usize;
+                    let reply: HostObserveReply = req match {
+                        .reflect { op: 118u8, selector: 11u32, subject, key: _, variant: _ } =>
+                            if subject == ty_a {
+                                .ready(ComptimeVal.from_term_id(id_a_term))
+                            } else if subject == ty_b {
+                                .ready(ComptimeVal.from_term_id(id_b_term))
+                            } else {
+                                .rejected(ComptimeErr.HostFailed)
+                            },
+                        _ => .rejected(ComptimeErr.HostFailed),
+                    }
+                    resume reply;
+                },
+                comptime_side_effect(_) => error ComptimeErr.HostFailed,
+            }
+        }
+        std.panic.assert_eq(res.unwrap(), TermId.val_true);
+        std.panic.assert_eq(host_calls, 2usize);
+    }
+
+    -- Host returning zero u128 MUST be rejected (NonZeroU128 soundness guard).
+    var b0 = builder();
+    let e0 = b0.push_expr(RawOp.type_value, ty_a.raw_u32().as(u64), ty(TermId.ty_type));
+    let q0 = b0.push_expr(RawOp.reflect_unary, pack_sub(11u8, e0.raw_u32()), ty(TermId.ty_u128));
+    let body0 = b0.finish(q0).unwrap();
+    var budget0 = VmBudget.default_budget();
+    let zero_res = eval_tier0(pool.ref, body0.ref, Slice<TermId>.empty(), budget0.ref)# {
+        comptime_host_observe(_req, _k) => {
+            resume HostObserveReply.ready(ComptimeVal.from_term_id(TermId.val_int_0));
+        },
+        comptime_side_effect(_) => error ComptimeErr.HostFailed,
+    }
+    std.panic.assert(zero_res matches error ComptimeErr.InvalidValue);
+}
+
+fn push_list_expr(b: *BodyIrBuilder, items: Slice<ExprId>, list_ty: TermId) -> ExprId {
+    var ops = Vec<BodyOperand>.with_capacity(items.len());
+    for i in 0usize..items.len() {
+        ops.push(.expr(items[i].*));
+    }
+    b.packet_expr(RawOp.type_list, .word(items.len().as(u32)), ops.as_slice(), ty(list_ty)).unwrap()
+}
+
+fn push_tuple_expr(b: *BodyIrBuilder, items: Slice<ExprId>) -> ExprId {
+    var ops = Vec<BodyOperand>.with_capacity(items.len());
+    for i in 0usize..items.len() {
+        ops.push(.expr(items[i].*));
+    }
+    b.packet_expr(RawOp.tuple, .word(items.len().as(u32)), ops.as_slice(), ty(TermId.ty_any)).unwrap()
+}
+
+fn push_fn_builder_struct(
+    b: *BodyIrBuilder,
+    pool: *SemanticPool,
+    name: u32,
+    is_unsafe: bool,
+    body_str_sym: ?u32,
+) -> ExprId {
+    let opt_sym = pool.alloc_term(RawTermTag.optional, TermId.ty_symbol.raw_u32());
+    let opt_ty = pool.alloc_term(RawTermTag.optional, TermId.ty_type.raw_u32());
+    let opt_str = pool.alloc_term(RawTermTag.optional, TermId.ty_str.raw_u32());
+    let empty_list = push_list_expr(b, Slice<ExprId>.empty(), TermId.ty_any);
+
+    let f_name = b.push_expr(RawOp.lit_sym, name.as(u64), ty(TermId.ty_symbol));
+    let vis_decl = DeclId.new(200u32).unwrap();
+    let vis_ty = pool.alloc_term(RawTermTag.nominal_nullary, vis_decl.raw_u32());
+    let f_vis =
+        b
+            .packet_expr(
+                RawOp.variant_op,
+                .decl(vis_decl),
+                [BodyOperand.word(0u32), BodyOperand.word(0u32)].as_slice(),
+                ty(vis_ty),
+            )
+            .unwrap();
+    let stg_decl = DeclId.new(201u32).unwrap();
+    let stg_ty = pool.alloc_term(RawTermTag.nominal_nullary, stg_decl.raw_u32());
+    let f_stage =
+        b
+            .packet_expr(
+                RawOp.variant_op,
+                .decl(stg_decl),
+                [BodyOperand.word(0u32), BodyOperand.word(0u32)].as_slice(),
+                ty(stg_ty),
+            )
+            .unwrap();
+    let f_false = b.push_expr(RawOp.lit_bool, 0u64, ty(TermId.ty_bool));
+    let f_unsafe = b.push_expr(RawOp.lit_bool, is_unsafe.select(1u64, 0u64), ty(TermId.ty_bool));
+    let f_none_sym = b.push_expr(RawOp.optional_absent, 0u64, ty(opt_sym));
+    let f_none_ty = b.push_expr(RawOp.optional_absent, 0u64, ty(opt_ty));
+    let f_none_str = b.push_expr(RawOp.optional_absent, 0u64, ty(opt_str));
+    let f_ret = b.push_expr(RawOp.type_value, TermId.ty_u32.raw_u32().as(u64), ty(TermId.ty_type));
+    let f_body = body_str_sym match {
+        s? => {
+            let str_e = b.push_expr(RawOp.lit_str, s.as(u64), ty(TermId.ty_str));
+            b.push_expr(RawOp.optional_present, str_e.raw_u32().as(u64), ty(opt_str))
+        },
+        null => f_none_str,
+    }
+    let f_none_err = b.push_expr(RawOp.optional_absent, 0u64, ty(opt_sym));
+
+    let fields =
+        [
+            BodyOperand.word(20u32),       -- field count
+            BodyOperand.expr(f_name),      -- 0: name
+            BodyOperand.expr(f_vis),       -- 1: visibility (public)
+            BodyOperand.expr(f_stage),     -- 2: stage (runtime_fn)
+            BodyOperand.expr(f_false),     -- 3: is_inline
+            BodyOperand.expr(f_unsafe),    -- 4: is_unsafe
+            BodyOperand.expr(f_none_sym),  -- 5: abi
+            BodyOperand.expr(empty_list),  -- 6: clauses
+            BodyOperand.expr(empty_list),  -- 7: params
+            BodyOperand.expr(f_ret),       -- 8: return_type
+            BodyOperand.expr(empty_list),  -- 9: return_reach_params
+            BodyOperand.expr(f_none_ty),   -- 10: error_row
+            BodyOperand.expr(f_none_ty),   -- 11: effect_row
+            BodyOperand.expr(f_body),      -- 12: body_source
+            BodyOperand.expr(empty_list),  -- 13: attributes
+            BodyOperand.expr(f_false),     -- 14: is_variadic
+            BodyOperand.expr(f_false),     -- 15: is_weak
+            BodyOperand.expr(f_none_str),  -- 16: link_name
+            BodyOperand.expr(empty_list),  -- 17: type_binding_names
+            BodyOperand.expr(empty_list),  -- 18: type_binding_values
+            BodyOperand.expr(f_none_err),  -- 19: pending_error (20-field FunctionBuilder!)
+        ];
+    let fn_decl = DeclId.new(202u32).unwrap();
+    let fn_ty = pool.alloc_term(RawTermTag.nominal_nullary, fn_decl.raw_u32());
+    b.packet_expr(RawOp.record, .decl(fn_decl), fields.as_slice(), ty(fn_ty)).unwrap()
+}
+
+test cmp2_all_seven_builders_stage_and_decode_in_both_tiers {
+    var pool = SemanticPool.new();
+    let opt_path = pool.alloc_term(RawTermTag.optional, TermId.ty_any.raw_u32());
+    let opt_bool = pool.alloc_term(RawTermTag.optional, TermId.ty_bool.raw_u32());
+
+    -- 1. NewtypeBuilder via SEL_BUILD_NEWTYPE
+    var b_nt = builder();
+    let nt_name = b_nt.push_expr(RawOp.lit_sym, 10u64, ty(TermId.ty_symbol));
+    let nt_rep = b_nt.push_expr(RawOp.type_value, TermId.ty_u64.raw_u32().as(u64), ty(TermId.ty_type));
+    let nt_tup = push_tuple_expr(b_nt.ref, [nt_name, nt_rep].as_slice());
+    let nt_root = b_nt.push_expr(RawOp.reflect_unary, pack_sub(SEL_BUILD_NEWTYPE, nt_tup.raw_u32()), ty(TermId.ty_type));
+    let body_nt = b_nt.finish(nt_root).unwrap();
+
+    -- 2. EnumBuilder via SEL_BUILD_ENUM
+    var b_en = builder();
+    let en_name = b_en.push_expr(RawOp.lit_sym, 11u64, ty(TermId.ty_symbol));
+    let en_empty = push_list_expr(b_en.ref, Slice<ExprId>.empty(), TermId.ty_any);
+    let en_v0 = b_en.push_expr(RawOp.lit_sym, 12u64, ty(TermId.ty_symbol));
+    let en_p0 = push_list_expr(b_en.ref, [en_v0].as_slice(), TermId.ty_any);
+    let en_paths = push_list_expr(b_en.ref, [en_p0].as_slice(), TermId.ty_any);
+    let en_sh0 = b_en.push_expr(RawOp.lit_sym, 13u64, ty(TermId.ty_symbol));
+    let en_shapes = push_list_expr(b_en.ref, [en_sh0].as_slice(), TermId.ty_any);
+    let en_fnames = push_list_expr(b_en.ref, [en_empty].as_slice(), TermId.ty_any);
+    let en_ftypes = push_list_expr(b_en.ref, [en_empty].as_slice(), TermId.ty_any);
+    let en_tup =
+        push_tuple_expr(
+            b_en.ref,
+            [en_name, en_empty, en_paths, en_shapes, en_fnames, en_ftypes].as_slice(),
+        );
+    let en_root = b_en.push_expr(RawOp.reflect_unary, pack_sub(SEL_BUILD_ENUM, en_tup.raw_u32()), ty(TermId.ty_type));
+    let body_en = b_en.finish(en_root).unwrap();
+
+    -- 3. UnionBuilder via SEL_BUILD_UNION
+    var b_un = builder();
+    let un_name = b_un.push_expr(RawOp.lit_sym, 14u64, ty(TermId.ty_symbol));
+    let un_f0 = b_un.push_expr(RawOp.lit_sym, 15u64, ty(TermId.ty_symbol));
+    let un_f1 = b_un.push_expr(RawOp.lit_sym, 16u64, ty(TermId.ty_symbol));
+    let un_names = push_list_expr(b_un.ref, [un_f0, un_f1].as_slice(), TermId.ty_any);
+    let un_t0 = b_un.push_expr(RawOp.type_value, TermId.ty_u32.raw_u32().as(u64), ty(TermId.ty_type));
+    let un_t1 = b_un.push_expr(RawOp.type_value, TermId.ty_f32.raw_u32().as(u64), ty(TermId.ty_type));
+    let un_types = push_list_expr(b_un.ref, [un_t0, un_t1].as_slice(), TermId.ty_any);
+    let un_cabi = b_un.push_expr(RawOp.lit_bool, 1u64, ty(TermId.ty_bool));
+    let un_tup = push_tuple_expr(b_un.ref, [un_name, un_names, un_types, un_cabi].as_slice());
+    let un_root = b_un.push_expr(RawOp.reflect_unary, pack_sub(SEL_BUILD_UNION, un_tup.raw_u32()), ty(TermId.ty_type));
+    let body_un = b_un.finish(un_root).unwrap();
+
+    -- 4. TraitBuilder via SEL_BUILD_TRAIT
+    var b_tr = builder();
+    let tr_name = b_tr.push_expr(RawOp.lit_sym, 17u64, ty(TermId.ty_symbol));
+    let tr_pure = b_tr.push_expr(RawOp.lit_bool, 0u64, ty(TermId.ty_bool));
+    let tr_empty = push_list_expr(b_tr.ref, Slice<ExprId>.empty(), TermId.ty_any);
+    let tr_m0 = push_fn_builder_struct(b_tr.ref, pool.ref, 18u32, false, null);
+    let tr_methods = push_list_expr(b_tr.ref, [tr_m0].as_slice(), TermId.ty_any);
+    let tr_tup = push_tuple_expr(b_tr.ref, [tr_name, tr_pure, tr_empty, tr_empty, tr_methods].as_slice());
+    let tr_root = b_tr.push_expr(RawOp.reflect_unary, pack_sub(SEL_BUILD_TRAIT, tr_tup.raw_u32()), ty(TermId.ty_type));
+    let body_tr = b_tr.finish(tr_root).unwrap();
+
+    -- 5. FunctionBuilder via SEL_BUILD_FUNCTION (20-field struct, bodied safe)
+    var b_fn = builder();
+    let fn_s = push_fn_builder_struct(b_fn.ref, pool.ref, 19u32, false, 20u32);
+    let fn_root = b_fn.push_expr(RawOp.reflect_unary, pack_sub(SEL_BUILD_FUNCTION, fn_s.raw_u32()), ty(opt_path));
+    let body_fn = b_fn.finish(fn_root).unwrap();
+
+    -- 6. TypeAliasBuilder via SEL_BUILD_TYPE_ALIAS
+    var b_ta = builder();
+    let ta_name = b_ta.push_expr(RawOp.lit_sym, 21u64, ty(TermId.ty_symbol));
+    let ta_target = b_ta.push_expr(RawOp.type_value, TermId.ty_u64.raw_u32().as(u64), ty(TermId.ty_type));
+    let ta_pub = b_ta.push_expr(RawOp.lit_bool, 1u64, ty(TermId.ty_bool));
+    let ta_tup = push_tuple_expr(b_ta.ref, [ta_name, ta_target, ta_pub].as_slice());
+    let ta_root = b_ta.push_expr(RawOp.reflect_unary, pack_sub(SEL_BUILD_TYPE_ALIAS, ta_tup.raw_u32()), ty(opt_path));
+    let body_ta = b_ta.finish(ta_root).unwrap();
+
+    -- 7. ModuleBuilder via SEL_BUILD_MODULE
+    var b_md = builder();
+    let md_name = b_md.push_expr(RawOp.lit_sym, 22u64, ty(TermId.ty_symbol));
+    let md_pub = b_md.push_expr(RawOp.lit_bool, 1u64, ty(TermId.ty_bool));
+    let md_empty = push_list_expr(b_md.ref, Slice<ExprId>.empty(), TermId.ty_any);
+    let md_tup = push_tuple_expr(b_md.ref, [md_name, md_pub, md_empty, md_empty].as_slice());
+    let md_root = b_md.push_expr(RawOp.reflect_unary, pack_sub(SEL_BUILD_MODULE, md_tup.raw_u32()), ty(opt_path));
+    let body_md = b_md.finish(md_root).unwrap();
+
+    -- 8. TraitImpl via SEL_BUILD_TRAIT_IMPL
+    var b_ti = builder();
+    let ti_tgt = b_ti.push_expr(RawOp.type_value, TermId.ty_u64.raw_u32().as(u64), ty(TermId.ty_type));
+    let ti_tr = b_ti.push_expr(RawOp.type_value, TermId.ty_u32.raw_u32().as(u64), ty(TermId.ty_type));
+    let ti_assoc =
+        b_ti.packet_expr(RawOp.object, .word(0u32), Slice<BodyOperand>.empty(), ty(TermId.ty_object)).unwrap();
+    let ti_m0 = push_fn_builder_struct(b_ti.ref, pool.ref, 23u32, false, 24u32);
+    let ti_mlist = push_list_expr(b_ti.ref, [ti_m0].as_slice(), TermId.ty_any);
+    let ti_tup = push_tuple_expr(b_ti.ref, [ti_tgt, ti_tr, ti_assoc, ti_mlist].as_slice());
+    let ti_root = b_ti.push_expr(RawOp.reflect_unary, pack_sub(SEL_BUILD_TRAIT_IMPL, ti_tup.raw_u32()), ty(opt_bool));
+    let body_ti = b_ti.finish(ti_root).unwrap();
+
+    for tier in [false, true] {
+        var table = synth.StagedSynthDefs.new();
+        var gen: ?SynthDefinition = null;
+
+        let _ = eval_with_synth(pool.ref, body_nt.ref, table.ref, tier, .generated = gen.ref).unwrap();
+        std.panic.assert_eq(gen.unwrap().new_type(pool.ref).unwrap().representation, TermId.ty_u64);
+        std.panic.assert_eq(table.count_kind(.new_type), 1usize);
+
+        let mark = table.checkpoint();
+        table.rollback(mark);
+
+        var t_en = synth.StagedSynthDefs.new();
+        var gen_en: ?SynthDefinition = null;
+        let _ = eval_with_synth(pool.ref, body_en.ref, t_en.ref, tier, .generated = gen_en.ref).unwrap();
+        std.panic.assert_eq(gen_en.unwrap().enumeration(pool.ref).unwrap().variants.len(), 1usize);
+
+        var t_un = synth.StagedSynthDefs.new();
+        var gen_un: ?SynthDefinition = null;
+        let _ = eval_with_synth(pool.ref, body_un.ref, t_un.ref, tier, .generated = gen_un.ref).unwrap();
+        let u = gen_un.unwrap().union_def(pool.ref).unwrap();
+        std.panic.assert_eq(u.fields.len(), 2usize);
+        std.panic.assert(u.is_c_abi);
+
+        var t_tr = synth.StagedSynthDefs.new();
+        var gen_tr: ?SynthDefinition = null;
+        let _ = eval_with_synth(pool.ref, body_tr.ref, t_tr.ref, tier, .generated = gen_tr.ref).unwrap();
+        std.panic.assert_eq(gen_tr.unwrap().trait_def(pool.ref).unwrap().methods.len(), 1usize);
+
+        var t_fn = synth.StagedSynthDefs.new();
+        let fn_res = eval_with_synth(pool.ref, body_fn.ref, t_fn.ref, tier).unwrap();
+        std.panic.assert_eq(pool.tag_of(fn_res), RawTermTag.val_opt_some);
+        std.panic.assert_eq(t_fn.definition(0usize).unwrap().function_def(pool.ref).unwrap().name.raw_u32(), 19u32);
+
+        var t_ta = synth.StagedSynthDefs.new();
+        let ta_res = eval_with_synth(pool.ref, body_ta.ref, t_ta.ref, tier).unwrap();
+        std.panic.assert_eq(pool.tag_of(ta_res), RawTermTag.val_opt_some);
+        std.panic.assert_eq(t_ta.definition(0usize).unwrap().type_alias(pool.ref).unwrap().target_ty, TermId.ty_u64);
+
+        var t_md = synth.StagedSynthDefs.new();
+        let md_res = eval_with_synth(pool.ref, body_md.ref, t_md.ref, tier).unwrap();
+        std.panic.assert_eq(pool.tag_of(md_res), RawTermTag.val_opt_some);
+        std.panic.assert_eq(t_md.definition(0usize).unwrap().module_def(pool.ref).unwrap().name.raw_u32(), 22u32);
+
+        var t_ti = synth.StagedSynthDefs.new();
+        let ti_res = eval_with_synth(pool.ref, body_ti.ref, t_ti.ref, tier).unwrap();
+        std.panic.assert_eq(pool.tag_of(ti_res), RawTermTag.val_opt_some);
+        let imp = t_ti.definition(0usize).unwrap().impl_def(pool.ref).unwrap();
+        std.panic.assert_eq(imp.trait_ty, TermId.ty_u32);
+        std.panic.assert_eq(imp.methods.len(), 1usize);
+    }
+
+    -- Issue 0217: bodyless non-unsafe FunctionBuilder returns typed `null` and stages nothing.
+    var b_bad_fn = builder();
+    let bad_s = push_fn_builder_struct(b_bad_fn.ref, pool.ref, 30u32, false, null);
+    let bad_root = b_bad_fn.push_expr(RawOp.reflect_unary, pack_sub(SEL_BUILD_FUNCTION, bad_s.raw_u32()), ty(opt_path));
+    let body_bad_fn = b_bad_fn.finish(bad_root).unwrap();
+    var t_bad = synth.StagedSynthDefs.new();
+    let bad_res = eval_with_synth(pool.ref, body_bad_fn.ref, t_bad.ref, false).unwrap();
+    std.panic.assert_eq(pool.tag_of(bad_res), RawTermTag.val_opt_none);
+    std.panic.assert(t_bad.is_empty());
+}

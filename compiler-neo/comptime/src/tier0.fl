@@ -110,6 +110,9 @@ fn run(
     } else {
         bc.impl_prefix.* = prefix;
         bc.frame_slots.* = n.as(u32);
+        bc.code.reserve(n.saturating_mul(6usize));
+        bc.consts.reserve(body.locals_slice().len() + 1usize);
+        bc.cold_spans.reserve(n);
         bc.consts.push(body.ty_of(root).unwrap().core);
         bc.code.push(word(body.param_count.*.as(u32)));
     }
@@ -192,8 +195,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
 
     fn jump(*self, op: u8, x: u32, to: u32) -> !ComptimeErr u32 {
         let pos = self.pos();
-        let tail = Vec<u32>.new();
-        emit(self.bc.*, Inst { op: op, dst: 0u32, x: x, y: to }, tail.as_slice())!;
+        emit(self.bc.*, Inst { op: op, dst: 0u32, x: x, y: to }, Slice<u32>.empty())!;
         pos + 2u32
     }
 
@@ -263,8 +265,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             let v = machine.get(self.frame.*, reg)!;
             machine.put(self.frame.*, dst, v)!;
         } else {
-            let tail = Vec<u32>.new();
-            emit(self.bc.*, Inst { op: COPY, dst: dst, x: reg }, tail.as_slice())!;
+            emit(self.bc.*, Inst { op: COPY, dst: dst, x: reg }, Slice<u32>.empty())!;
         }
     }
 

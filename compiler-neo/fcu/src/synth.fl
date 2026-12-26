@@ -20,6 +20,10 @@ pub enum SynthDeclKind {
     enumeration,
     local_impl,
     local_fn,
+    union_def,
+    trait_def,
+    type_alias,
+    module_def,
 }
 
 derive Clone, Copy, Eq, Debug for SynthDeclKind;
@@ -61,6 +65,114 @@ pub struct Structure {
     pub byte_packed: bool,
 }
 
+pub struct NewtypeSpec {
+    pub name: SymId,
+    pub representation: TermId,
+}
+
+derive Clone, Copy, Eq, Debug for NewtypeSpec;
+
+pub struct SynthEnumVariant {
+    pub path: Vec<SymId>,
+    pub shape: SymId,
+    pub field_names: Vec<SymId>,
+    pub field_types: Vec<TermId>,
+}
+
+pub enum SynthEnumEncoding {
+    standard,
+    symbol_codes(Vec<SymId>),
+    bits {
+        width: u32,
+        base_type: ?TermId,
+        masks: Vec<u64>,
+        values: Vec<u64>,
+        offsets: Vec<Vec<u32>>,
+    },
+}
+
+pub struct EnumSpec {
+    pub name: SymId,
+    pub groups: Vec<Vec<SymId>>,
+    pub variants: Vec<SynthEnumVariant>,
+    pub encoding: SynthEnumEncoding,
+}
+
+pub struct UnionSpec {
+    pub name: SymId,
+    pub names: TermId,
+    pub fields: Vec<TermId>,
+    pub is_c_abi: bool,
+}
+
+pub struct SynthAssocSpec {
+    pub name: SymId,
+    pub is_type: bool,
+    pub item_type: ?TermId,
+}
+
+derive Clone, Copy, Eq, Debug for SynthAssocSpec;
+
+pub struct SynthMethodSpec {
+    pub name: SymId,
+    pub flags: u32,
+    pub abi: ?SymId,
+    pub return_type: TermId,
+    pub error_row: ?TermId,
+    pub body_source: ?SymId,
+    pub param_names: Vec<SymId>,
+    pub param_types: Vec<TermId>,
+    pub type_binding_names: Vec<SymId>,
+    pub type_binding_values: Vec<TermId>,
+}
+
+impl SynthMethodSpec {
+    pub fn is_public(*self) -> bool = self.flags.* % 2u32 != 0u32;
+
+    pub fn is_comptime(*self) -> bool = self.flags.* / 2u32 % 2u32 != 0u32;
+
+    pub fn is_pure(*self) -> bool = self.flags.* / 4u32 % 2u32 != 0u32;
+
+    pub fn is_unsafe(*self) -> bool = self.flags.* / 8u32 % 2u32 != 0u32;
+
+    pub fn is_inline(*self) -> bool = self.flags.* / 16u32 % 2u32 != 0u32;
+
+    pub fn is_variadic(*self) -> bool = self.flags.* / 32u32 % 2u32 != 0u32;
+
+    pub fn is_weak(*self) -> bool = self.flags.* / 64u32 % 2u32 != 0u32;
+}
+
+pub struct TraitSpec {
+    pub name: SymId,
+    pub is_pure_comptime: bool,
+    pub supertraits: Vec<TermId>,
+    pub assoc_items: Vec<SynthAssocSpec>,
+    pub methods: Vec<SynthMethodSpec>,
+}
+
+pub struct TypeAliasSpec {
+    pub name: SymId,
+    pub target_ty: TermId,
+    pub is_public: bool,
+}
+
+derive Clone, Copy, Eq, Debug for TypeAliasSpec;
+
+pub struct ModuleSpec {
+    pub name: SymId,
+    pub is_public: bool,
+    pub item_paths: Vec<Vec<SymId>>,
+    pub submodule_paths: Vec<Vec<SymId>>,
+}
+
+pub struct ImplSpec {
+    pub target_ty: TermId,
+    pub trait_ty: ?TermId,
+    pub assoc_names: Vec<SymId>,
+    pub assoc_types: Vec<TermId>,
+    pub methods: Vec<SynthMethodSpec>,
+}
+
 fn entry(pool: *SemanticPool, term: TermId, pos: usize) -> ?TermId {
     let child = TermId.from_raw(pool.extra_word(term, pos + 3usize)?)?;
     return null while not pool.contains(child);
@@ -81,6 +193,180 @@ fn symbol(pool: *SemanticPool, term: TermId) -> ?SymId {
     let name = SymId.new(pool.data_of(term))?;
     return null while name == SymId.empty;
     name
+}
+
+fn string_sym(pool: *SemanticPool, term: TermId) -> ?SymId {
+    return null while pool.tag_of(term) != RawTermTag.val_str;
+    SymId.new(pool.data_of(term))
+}
+
+fn boolean(term: TermId) -> ?bool {
+    return true while term == TermId.val_true;
+    return false while term == TermId.val_false;
+    null
+}
+
+fn uint32(pool: *SemanticPool, term: TermId) -> ?u32 {
+    when {
+        pool.tag_of(term) == RawTermTag.val_int and pool.data_of(term) <= i32.MAX.as(u32) =>
+            pool.data_of(term),
+        pool.tag_of(term) == RawTermTag.val_int_big
+            and pool.extra_word(term, 0usize) == 1u32 => pool.extra_word(term, 1usize),
+        else => null,
+    }
+}
+
+fn uint64(pool: *SemanticPool, term: TermId) -> ?u64 {
+    when {
+        pool.tag_of(term) == RawTermTag.val_int and pool.data_of(term) <= i32.MAX.as(u32) =>
+            pool.data_of(term).as(u64),
+        pool.tag_of(term) == RawTermTag.val_int_big and pool.extra_word(term, 0usize) == 1u32 =>
+            pool.extra_word(term, 1usize)?.as(u64),
+        pool.tag_of(term) == RawTermTag.val_int_big and pool.extra_word(term, 0usize) == 2u32 => {
+            let lo = pool.extra_word(term, 1usize)?;
+            let hi = pool.extra_word(term, 2usize)?;
+            (hi'bitvec ++ lo'bitvec).as(u64)
+        },
+        else => null,
+    }
+}
+
+fn opt_type(pool: *SemanticPool, term: TermId) -> ?(?TermId) {
+    return null while not pool.contains(term);
+    if term == TermId.val_unit or pool.tag_of(term) == RawTermTag.val_opt_none {
+        let none: ?TermId = null;
+        return none;
+    }
+    if pool.tag_of(term) == RawTermTag.val_opt_some {
+        let inner = TermId.from_raw(pool.extra_word(term, 1usize)?)?;
+        return null while not pool.contains(inner) or pool.sort(inner) != .ty;
+        let some: ?TermId = inner;
+        return some;
+    }
+    return null while pool.sort(term) != .ty;
+    let some: ?TermId = term;
+    some
+}
+
+fn symbol_path(pool: *SemanticPool, term: TermId) -> ?Vec<SymId> {
+    let n = count(pool, term)?;
+    return null while n == 0usize;
+    var path = Vec<SymId>.with_capacity(n);
+    for i in 0usize..n {
+        path.push(symbol(pool, entry(pool, term, i)?)?);
+    }
+    path
+}
+
+fn paths_equal(a: *Vec<SymId>, b: *Vec<SymId>) -> bool {
+    return false while a.len() != b.len();
+    for i in 0usize..a.len() {
+        return false while a.get(i).unwrap() != b.get(i).unwrap();
+    }
+    true
+}
+
+fn symbol_path_list(pool: *SemanticPool, term: TermId) -> ?Vec<Vec<SymId>> {
+    let n = count(pool, term)?;
+    var paths = Vec<Vec<SymId>>.with_capacity(n);
+    for i in 0usize..n {
+        let path = symbol_path(pool, entry(pool, term, i)?)?;
+        for j in 0usize..paths.len() {
+            return null while paths_equal(paths.get_ref(j).unwrap(), path.ref);
+        }
+        paths.push(path);
+    }
+    paths
+}
+
+fn decode_method(pool: *SemanticPool, mterm: TermId, require_unsafe_when_bodyless: bool) -> ?SynthMethodSpec {
+    return null while count(pool, mterm) != 10usize;
+    let name = symbol(pool, entry(pool, mterm, 0usize)?)?;
+    let flags = uint32(pool, entry(pool, mterm, 1usize)?)?;
+    let abi_term = entry(pool, mterm, 2usize)?;
+    let abi: ?SymId = if abi_term == TermId.val_unit { null } else { symbol(pool, abi_term)? }
+
+    let ret_ty = entry(pool, mterm, 3usize)?;
+    return null while pool.sort(ret_ty) != .ty;
+
+    let err_term = entry(pool, mterm, 4usize)?;
+    let error_row: ?TermId = if err_term == TermId.val_unit {
+        null
+    } else {
+        return null while pool.sort(err_term) != .ty;
+        err_term
+    }
+
+    let body_term = entry(pool, mterm, 5usize)?;
+    let body_source: ?SymId = if body_term == TermId.val_unit { null } else { string_sym(pool, body_term)? }
+
+    let is_unsafe = flags / 8u32 % 2u32 != 0u32;
+    return null while require_unsafe_when_bodyless and body_source.is_none() and not is_unsafe;
+
+    let pnames_list = entry(pool, mterm, 6usize)?;
+    let ptypes_list = entry(pool, mterm, 7usize)?;
+    let pcount = count(pool, pnames_list)?;
+    return null while count(pool, ptypes_list) != pcount;
+    var seen_params = std.collections.HashSet<SymId>.new();
+    var pnames = Vec<SymId>.with_capacity(pcount);
+    var ptypes = Vec<TermId>.with_capacity(pcount);
+    for p in 0usize..pcount {
+        let pname = symbol(pool, entry(pool, pnames_list, p)?)?;
+        return null while seen_params.contains(pname);
+        let _ = seen_params.try_insert(pname)! {
+            _ => return null,
+        }
+        let pty = entry(pool, ptypes_list, p)?;
+        return null while pool.sort(pty) != .ty;
+        pnames.push(pname);
+        ptypes.push(pty);
+    }
+
+    let tbn_list = entry(pool, mterm, 8usize)?;
+    let tbv_list = entry(pool, mterm, 9usize)?;
+    let tb_count = count(pool, tbn_list)?;
+    return null while count(pool, tbv_list) != tb_count;
+    var tb_names = Vec<SymId>.with_capacity(tb_count);
+    var tb_vals = Vec<TermId>.with_capacity(tb_count);
+    for b in 0usize..tb_count {
+        let bname = symbol(pool, entry(pool, tbn_list, b)?)?;
+        let bty = entry(pool, tbv_list, b)?;
+        return null while pool.sort(bty) != .ty;
+        tb_names.push(bname);
+        tb_vals.push(bty);
+    }
+
+    SynthMethodSpec {
+        name: name,
+        flags: flags,
+        abi: abi,
+        return_type: ret_ty,
+        error_row: error_row,
+        body_source: body_source,
+        param_names: pnames,
+        param_types: ptypes,
+        type_binding_names: tb_names,
+        type_binding_values: tb_vals,
+    }
+}
+
+fn decode_methods(
+    pool: *SemanticPool,
+    list: TermId,
+    require_unsafe_when_bodyless: bool,
+) -> ?Vec<SynthMethodSpec> {
+    let mcount = count(pool, list)?;
+    var seen = std.collections.HashSet<SymId>.new();
+    var out = Vec<SynthMethodSpec>.with_capacity(mcount);
+    for i in 0usize..mcount {
+        let method = decode_method(pool, entry(pool, list, i)?, require_unsafe_when_bodyless)?;
+        return null while seen.contains(method.name);
+        let _ = seen.try_insert(method.name)! {
+            _ => return null,
+        }
+        out.push(method);
+    }
+    out
 }
 
 impl SynthDefinition {
@@ -131,6 +417,281 @@ impl SynthDefinition {
             byte_packed: packed == TermId.val_true,
         }
     }
+
+    pub fn new_type(self, pool: *SemanticPool) -> ?NewtypeSpec {
+        let packet = self.packet?;
+        return null while self.key.kind != .new_type or count(pool, packet) != 2usize;
+        let name = symbol(pool, entry(pool, packet, 0usize)?)?;
+        let rep = entry(pool, packet, 1usize)?;
+        return null while pool.sort(rep) != .ty;
+        NewtypeSpec { name: name, representation: rep }
+    }
+
+    pub fn enumeration(self, pool: *SemanticPool) -> ?EnumSpec {
+        let packet = self.packet?;
+        return null while self.key.kind != .enumeration;
+        let arity = count(pool, packet)?;
+        return null while arity != 6usize and arity != 7usize and arity != 11usize;
+
+        let name = symbol(pool, entry(pool, packet, 0usize)?)?;
+        let groups = symbol_path_list(pool, entry(pool, packet, 1usize)?)?;
+        let paths = symbol_path_list(pool, entry(pool, packet, 2usize)?)?;
+        let shapes_term = entry(pool, packet, 3usize)?;
+        let fnames_term = entry(pool, packet, 4usize)?;
+        let ftypes_term = entry(pool, packet, 5usize)?;
+
+        let n = paths.len();
+        return null while count(pool, shapes_term) != n
+            or count(pool, fnames_term) != n
+            or count(pool, ftypes_term) != n;
+
+        var variants = Vec<SynthEnumVariant>.with_capacity(n);
+        for i in 0usize..n {
+            let shape = symbol(pool, entry(pool, shapes_term, i)?)?;
+            let fn_list = entry(pool, fnames_term, i)?;
+            let ft_list = entry(pool, ftypes_term, i)?;
+            let fn_len = count(pool, fn_list)?;
+            let ft_len = count(pool, ft_list)?;
+            return null while fn_len != 0usize and fn_len != ft_len;
+
+            var seen = std.collections.HashSet<SymId>.new();
+            var fnames = Vec<SymId>.with_capacity(fn_len);
+            for j in 0usize..fn_len {
+                let sym = symbol(pool, entry(pool, fn_list, j)?)?;
+                return null while seen.contains(sym);
+                let _ = seen.try_insert(sym)! {
+                    _ => return null,
+                }
+                fnames.push(sym);
+            }
+
+            var ftypes = Vec<TermId>.with_capacity(ft_len);
+            for j in 0usize..ft_len {
+                let fty = entry(pool, ft_list, j)?;
+                return null while pool.sort(fty) != .ty;
+                ftypes.push(fty);
+            }
+
+            var vpath = Vec<SymId>.with_capacity(paths.get_ref(i).unwrap().len());
+            vpath.extend_from_slice(paths.get_ref(i).unwrap().as_slice());
+            variants
+                .push(
+                    SynthEnumVariant {
+                        path: vpath,
+                        shape: shape,
+                        field_names: fnames,
+                        field_types: ftypes,
+                    },
+                );
+        }
+
+        let encoding: SynthEnumEncoding = when {
+            arity == 6usize => .standard,
+            arity == 7usize => {
+                let codes_term = entry(pool, packet, 6usize)?;
+                return null while count(pool, codes_term) != n;
+                var seen_codes = std.collections.HashSet<SymId>.new();
+                var codes = Vec<SymId>.with_capacity(n);
+                for i in 0usize..n {
+                    return null while not variants.get_ref(i).unwrap().field_types.is_empty();
+                    let code = symbol(pool, entry(pool, codes_term, i)?)?;
+                    return null while seen_codes.contains(code);
+                    let _ = seen_codes.try_insert(code)! {
+                        _ => return null,
+                    }
+                    codes.push(code);
+                }
+                .symbol_codes(codes)
+            },
+            else => {
+                let width = uint32(pool, entry(pool, packet, 6usize)?)?;
+                return null while width == 0u32;
+                let base_type = opt_type(pool, entry(pool, packet, 7usize)?)?;
+                let masks_term = entry(pool, packet, 8usize)?;
+                let values_term = entry(pool, packet, 9usize)?;
+                let offsets_term = entry(pool, packet, 10usize)?;
+                return null while count(pool, masks_term) != n
+                    or count(pool, values_term) != n
+                    or count(pool, offsets_term) != n;
+
+                var masks = Vec<u64>.with_capacity(n);
+                var values = Vec<u64>.with_capacity(n);
+                var offsets = Vec<Vec<u32>>.with_capacity(n);
+                for i in 0usize..n {
+                    masks.push(uint64(pool, entry(pool, masks_term, i)?)?);
+                    values.push(uint64(pool, entry(pool, values_term, i)?)?);
+                    let off_list = entry(pool, offsets_term, i)?;
+                    let expected_fields = variants.get_ref(i).unwrap().field_types.len();
+                    return null while count(pool, off_list) != expected_fields;
+                    var row = Vec<u32>.with_capacity(expected_fields);
+                    for j in 0usize..expected_fields {
+                        let off = uint32(pool, entry(pool, off_list, j)?)?;
+                        return null while off >= width;
+                        row.push(off);
+                    }
+                    offsets.push(row);
+                }
+                .bits {
+                    width: width,
+                    base_type: base_type,
+                    masks: masks,
+                    values: values,
+                    offsets: offsets,
+                }
+            },
+        }
+
+        EnumSpec { name: name, groups: groups, variants: variants, encoding: encoding }
+    }
+
+    pub fn union_def(self, pool: *SemanticPool) -> ?UnionSpec {
+        let packet = self.packet?;
+        return null while self.key.kind != .union_def or count(pool, packet) != 4usize;
+        let name = symbol(pool, entry(pool, packet, 0usize)?)?;
+        let names = entry(pool, packet, 1usize)?;
+        let types = entry(pool, packet, 2usize)?;
+        let is_c_abi = boolean(entry(pool, packet, 3usize)?)?;
+        let n = count(pool, names)?;
+        return null while n == 0usize or count(pool, types) != n;
+
+        var seen = std.collections.HashSet<SymId>.new();
+        var fields = Vec<TermId>.with_capacity(n);
+        for i in 0usize..n {
+            let field = symbol(pool, entry(pool, names, i)?)?;
+            return null while seen.contains(field);
+            let _ = seen.try_insert(field)! {
+                _ => return null,
+            }
+            let ty = entry(pool, types, i)?;
+            return null while pool.sort(ty) != .ty;
+            fields.push(ty);
+        }
+
+        UnionSpec { name: name, names: names, fields: fields, is_c_abi: is_c_abi }
+    }
+
+    pub fn trait_def(self, pool: *SemanticPool) -> ?TraitSpec {
+        let packet = self.packet?;
+        return null while self.key.kind != .trait_def or count(pool, packet) != 5usize;
+        let name = symbol(pool, entry(pool, packet, 0usize)?)?;
+        let is_pure_comptime = boolean(entry(pool, packet, 1usize)?)?;
+
+        let supers_term = entry(pool, packet, 2usize)?;
+        let scount = count(pool, supers_term)?;
+        var supertraits = Vec<TermId>.with_capacity(scount);
+        for i in 0usize..scount {
+            let st = entry(pool, supers_term, i)?;
+            return null while pool.sort(st) != .ty;
+            supertraits.push(st);
+        }
+
+        let assocs_term = entry(pool, packet, 3usize)?;
+        let acount = count(pool, assocs_term)?;
+        var seen_assoc = std.collections.HashSet<SymId>.new();
+        var assoc_items = Vec<SynthAssocSpec>.with_capacity(acount);
+        for i in 0usize..acount {
+            let item = entry(pool, assocs_term, i)?;
+            return null while count(pool, item) != 3usize;
+            let aname = symbol(pool, entry(pool, item, 0usize)?)?;
+            return null while seen_assoc.contains(aname);
+            let _ = seen_assoc.try_insert(aname)! {
+                _ => return null,
+            }
+            let is_type = boolean(entry(pool, item, 1usize)?)?;
+            let item_type = opt_type(pool, entry(pool, item, 2usize)?)?;
+            assoc_items.push(SynthAssocSpec { name: aname, is_type: is_type, item_type: item_type });
+        }
+
+        -- Trait method signatures may omit default bodies.
+        let methods = decode_methods(pool, entry(pool, packet, 4usize)?, false)?;
+        TraitSpec {
+            name: name,
+            is_pure_comptime: is_pure_comptime,
+            supertraits: supertraits,
+            assoc_items: assoc_items,
+            methods: methods,
+        }
+    }
+
+    pub fn function_def(self, pool: *SemanticPool) -> ?SynthMethodSpec {
+        let packet = self.packet?;
+        return null while self.key.kind != .local_fn;
+        decode_method(pool, packet, true)
+    }
+
+    pub fn type_alias(self, pool: *SemanticPool) -> ?TypeAliasSpec {
+        let packet = self.packet?;
+        return null while self.key.kind != .type_alias or count(pool, packet) != 3usize;
+        let name = symbol(pool, entry(pool, packet, 0usize)?)?;
+        let target_ty = entry(pool, packet, 1usize)?;
+        return null while pool.sort(target_ty) != .ty;
+        let is_public = boolean(entry(pool, packet, 2usize)?)?;
+        TypeAliasSpec { name: name, target_ty: target_ty, is_public: is_public }
+    }
+
+    pub fn module_def(self, pool: *SemanticPool) -> ?ModuleSpec {
+        let packet = self.packet?;
+        return null while self.key.kind != .module_def or count(pool, packet) != 4usize;
+        let name = symbol(pool, entry(pool, packet, 0usize)?)?;
+        let is_public = boolean(entry(pool, packet, 1usize)?)?;
+        let item_paths = symbol_path_list(pool, entry(pool, packet, 2usize)?)?;
+        let submodule_paths = symbol_path_list(pool, entry(pool, packet, 3usize)?)?;
+        ModuleSpec {
+            name: name,
+            is_public: is_public,
+            item_paths: item_paths,
+            submodule_paths: submodule_paths,
+        }
+    }
+
+    pub fn impl_def(self, pool: *SemanticPool) -> ?ImplSpec {
+        let packet = self.packet?;
+        return null while self.key.kind != .local_impl;
+        let arity = count(pool, packet)?;
+        return null while arity != 2usize and arity != 5usize;
+        let target_ty = entry(pool, packet, 0usize)?;
+        return null while pool.sort(target_ty) != .ty;
+
+        if arity == 2usize {
+            let methods = decode_methods(pool, entry(pool, packet, 1usize)?, true)?;
+            return ImplSpec {
+                target_ty: target_ty,
+                trait_ty: null,
+                assoc_names: Vec<SymId>.new(),
+                assoc_types: Vec<TermId>.new(),
+                methods: methods,
+            };
+        }
+
+        let trait_ty = entry(pool, packet, 1usize)?;
+        return null while pool.sort(trait_ty) != .ty;
+        let anames_term = entry(pool, packet, 2usize)?;
+        let atypes_term = entry(pool, packet, 3usize)?;
+        let acount = count(pool, anames_term)?;
+        return null while count(pool, atypes_term) != acount;
+        var seen_assoc = std.collections.HashSet<SymId>.new();
+        var assoc_names = Vec<SymId>.with_capacity(acount);
+        var assoc_types = Vec<TermId>.with_capacity(acount);
+        for i in 0usize..acount {
+            let aname = symbol(pool, entry(pool, anames_term, i)?)?;
+            return null while seen_assoc.contains(aname);
+            let _ = seen_assoc.try_insert(aname)! {
+                _ => return null,
+            }
+            let aty = entry(pool, atypes_term, i)?;
+            return null while pool.sort(aty) != .ty;
+            assoc_names.push(aname);
+            assoc_types.push(aty);
+        }
+        let methods = decode_methods(pool, entry(pool, packet, 4usize)?, true)?;
+        ImplSpec {
+            target_ty: target_ty,
+            trait_ty: trait_ty,
+            assoc_names: assoc_names,
+            assoc_types: assoc_types,
+            methods: methods,
+        }
+    }
 }
 
 fn identities(keys: Slice<SynthDeclKey>) -> Vec<SynthDefinition> {
@@ -152,8 +713,28 @@ impl SynthDeclKey {
             .enumeration => 2u32,
             .local_impl => 3u32,
             .local_fn => 4u32,
+            .union_def => 5u32,
+            .trait_def => 6u32,
+            .type_alias => 7u32,
+            .module_def => 8u32,
         }
     }
+}
+
+fn find_sorted_site(entries: Slice<SynthDefinition>, owner: u32, site_seq: u32) -> ?usize {
+    var lo = 0usize;
+    var hi = entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        let k = entries[mid].key.*;
+        when {
+            k.owner_unit_id < owner or (k.owner_unit_id == owner and k.site_seq < site_seq) =>
+                lo = mid + 1usize,
+            k.owner_unit_id > owner or k.site_seq > site_seq => hi = mid,
+            else => return mid,
+        }
+    }
+    null
 }
 
 fn publish(cols: *DeclColumns, owner: ?DeclId, keys: Slice<SynthDefinition>) -> bool
@@ -172,17 +753,31 @@ where
         }
 
         var replay = false;
-        for j in 0usize..cols.synth.len() {
-            let prior = cols.synth[j].*;
-            continue while not key.same_site(prior.key);
-
-            if entry != prior {
-                cols.synth.truncate(mark);
-                return false;
+        if mark > 0usize {
+            let all_synth = cols.synth.as_slice();
+            let prefix = all_synth.slice(0usize, mark).unwrap();
+            if find_sorted_site(prefix, key.owner_unit_id, key.site_seq) is at? do {
+                let prior = cols.synth[at].*;
+                if entry != prior {
+                    cols.synth.truncate(mark);
+                    return false;
+                }
+                replay = true;
             }
+        }
+        if not replay {
+            for j in mark..cols.synth.len() {
+                let prior = cols.synth[j].*;
+                continue while not key.same_site(prior.key);
 
-            replay = true;
-            break;
+                if entry != prior {
+                    cols.synth.truncate(mark);
+                    return false;
+                }
+
+                replay = true;
+                break;
+            }
         }
 
         if not replay {
@@ -319,7 +914,20 @@ impl:synth_products DenseDeclTable {
         let cols = unsafe { guard.as_ptr() }
         for i in 0usize..cols.generated.len() {
             let g = cols.generated.get(i).unwrap();
-            return g.names while g.decl == d;
+            if g.decl == d {
+                return null while g.names == TermId.val_unit;
+                return g.names;
+            }
+        }
+        null
+    }
+
+    pub fn generated_decl(*self, key: SynthDeclKey) -> ?DeclId {
+        let guard = self.storage.read();
+        let cols = unsafe { guard.as_ptr() }
+        for i in 0usize..cols.generated.len() {
+            let g = cols.generated.get(i).unwrap();
+            return g.decl while g.key == key;
         }
         null
     }
@@ -350,6 +958,241 @@ impl:synth_products DenseDeclTable {
         let owner = DeclId.new(key.owner_unit_id)?;
         let guard = self.storage.write();
         materialize(guard, self.published, pool, keys, owner, key, descriptor, layout, offsets)
+    }
+
+    pub fn publish_newtype(
+        *self,
+        pool: *SemanticPool,
+        keys: Slice<SynthDefinition>,
+        index: usize,
+        .layout: ?luna_pool.TypeLayout = null,
+    ) -> ?TermId
+    where
+        outcomes self.mutate_outcomes() and modify(pool) and read(keys),
+    {
+        return null while index >= keys.len();
+        let def = keys[index].*;
+        let desc = def.new_type(pool)?;
+        let key = def.key;
+        let owner = DeclId.new(key.owner_unit_id)?;
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let module = cols.metadata(owner)?.module;
+        for i in 0usize..cols.generated.len() {
+            let g = cols.generated.get(i).unwrap();
+            continue while g.key != key;
+            return null while not publish(cols, owner, keys);
+            return cols.signature(g.decl)?.term();
+        }
+        let _ = ExtraSlice.new(cols.fields.len().as(u32), 1u32)?;
+        let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
+        return null while not publish(cols, owner, keys);
+        let id = cols.add(.name = desc.name, .module = module)! {
+            _ => return null,
+        }
+        std.panic.assert_eq(id, next);
+        let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
+        std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
+        let fields = [desc.representation];
+        std.panic.assert(cols.set_fields(id, fields.as_slice(), .kind = .transparent));
+        if layout is info? do {
+            std.panic.assert(cols.set_layout(id, info, Slice<u64>.empty()));
+        }
+        cols.generated.push(Generated { key: key, decl: id, names: TermId.val_unit });
+        self.published.publish(cols, id);
+        ty
+    }
+
+    pub fn publish_enumeration(
+        *self,
+        pool: *SemanticPool,
+        keys: Slice<SynthDefinition>,
+        index: usize,
+        .layout: ?luna_pool.TypeLayout = null,
+    ) -> ?TermId
+    where
+        outcomes self.mutate_outcomes() and modify(pool) and read(keys),
+    {
+        return null while index >= keys.len();
+        let def = keys[index].*;
+        let desc = def.enumeration(pool)?;
+        let key = def.key;
+        let owner = DeclId.new(key.owner_unit_id)?;
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let module = cols.metadata(owner)?.module;
+        for i in 0usize..cols.generated.len() {
+            let g = cols.generated.get(i).unwrap();
+            continue while g.key != key;
+            return null while not publish(cols, owner, keys);
+            return cols.signature(g.decl)?.term();
+        }
+        let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
+        return null while not publish(cols, owner, keys);
+        let id = cols.add(.name = desc.name, .module = module)! {
+            _ => return null,
+        }
+        std.panic.assert_eq(id, next);
+        let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
+        std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
+        std.panic.assert(cols.set_fields(id, Slice<TermId>.empty(), .kind = .enumeration));
+        if layout is info? do {
+            std.panic.assert(cols.set_layout(id, info, Slice<u64>.empty()));
+        }
+        cols.generated.push(Generated { key: key, decl: id, names: TermId.val_unit });
+        self.published.publish(cols, id);
+        ty
+    }
+
+    pub fn publish_union(
+        *self,
+        pool: *SemanticPool,
+        keys: Slice<SynthDefinition>,
+        index: usize,
+        .layout: ?luna_pool.TypeLayout = null,
+    ) -> ?TermId
+    where
+        outcomes self.mutate_outcomes() and modify(pool) and read(keys),
+    {
+        return null while index >= keys.len();
+        let def = keys[index].*;
+        let desc = def.union_def(pool)?;
+        let key = def.key;
+        let owner = DeclId.new(key.owner_unit_id)?;
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let module = cols.metadata(owner)?.module;
+        for i in 0usize..cols.generated.len() {
+            let g = cols.generated.get(i).unwrap();
+            continue while g.key != key;
+            return null while not publish(cols, owner, keys);
+            return cols.signature(g.decl)?.term();
+        }
+        let _ = ExtraSlice.new(cols.fields.len().as(u32), desc.fields.len().as(u32))?;
+        let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
+        return null while not publish(cols, owner, keys);
+        let id = cols.add(.name = desc.name, .module = module)! {
+            _ => return null,
+        }
+        std.panic.assert_eq(id, next);
+        let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
+        std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
+        std.panic.assert(cols.set_fields(id, desc.fields.as_slice(), .kind = .shared_storage));
+        if layout is info? do {
+            std.panic.assert(cols.set_layout(id, info, Slice<u64>.empty()));
+        }
+        cols.generated.push(Generated { key: key, decl: id, names: desc.names });
+        self.published.publish(cols, id);
+        ty
+    }
+
+    pub fn publish_trait(
+        *self,
+        pool: *SemanticPool,
+        keys: Slice<SynthDefinition>,
+        index: usize,
+    ) -> ?TermId
+    where
+        outcomes self.mutate_outcomes() and modify(pool) and read(keys),
+    {
+        return null while index >= keys.len();
+        let def = keys[index].*;
+        let desc = def.trait_def(pool)?;
+        let key = def.key;
+        let owner = DeclId.new(key.owner_unit_id)?;
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let module = cols.metadata(owner)?.module;
+        for i in 0usize..cols.generated.len() {
+            let g = cols.generated.get(i).unwrap();
+            continue while g.key != key;
+            return null while not publish(cols, owner, keys);
+            return cols.signature(g.decl)?.term();
+        }
+        let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
+        return null while not publish(cols, owner, keys);
+        let id = cols.add(.name = desc.name, .module = module)! {
+            _ => return null,
+        }
+        std.panic.assert_eq(id, next);
+        let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
+        std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
+        let idx = cols.local_index(id).unwrap();
+        cols.meta[idx].comptime_phase.* = desc.is_pure_comptime;
+        cols.generated.push(Generated { key: key, decl: id, names: TermId.val_unit });
+        self.published.publish(cols, id);
+        ty
+    }
+
+    pub fn publish_type_alias(
+        *self,
+        pool: *SemanticPool,
+        keys: Slice<SynthDefinition>,
+        index: usize,
+    ) -> ?DeclId
+    where
+        outcomes self.mutate_outcomes() and read(pool, keys),
+    {
+        return null while index >= keys.len();
+        let def = keys[index].*;
+        let desc = def.type_alias(pool)?;
+        let key = def.key;
+        let owner = DeclId.new(key.owner_unit_id)?;
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let module = cols.metadata(owner)?.module;
+        for i in 0usize..cols.generated.len() {
+            let g = cols.generated.get(i).unwrap();
+            continue while g.key != key;
+            return null while not publish(cols, owner, keys);
+            return g.decl;
+        }
+        let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
+        return null while not publish(cols, owner, keys);
+        let id = cols.add(.name = desc.name, .module = module, .exported = desc.is_public)! {
+            _ => return null,
+        }
+        std.panic.assert_eq(id, next);
+        std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, desc.target_ty).unwrap()));
+        cols.generated.push(Generated { key: key, decl: id, names: TermId.val_unit });
+        self.published.publish(cols, id);
+        id
+    }
+
+    pub fn publish_module(
+        *self,
+        pool: *SemanticPool,
+        keys: Slice<SynthDefinition>,
+        index: usize,
+    ) -> ?DeclId
+    where
+        outcomes self.mutate_outcomes() and read(pool, keys),
+    {
+        return null while index >= keys.len();
+        let def = keys[index].*;
+        let desc = def.module_def(pool)?;
+        let key = def.key;
+        let owner = DeclId.new(key.owner_unit_id)?;
+        let guard = self.storage.write();
+        let cols = guard.as_ptr();
+        let module = cols.metadata(owner)?.module;
+        for i in 0usize..cols.generated.len() {
+            let g = cols.generated.get(i).unwrap();
+            continue while g.key != key;
+            return null while not publish(cols, owner, keys);
+            return g.decl;
+        }
+        let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
+        return null while not publish(cols, owner, keys);
+        let id = cols.add(.name = desc.name, .module = module, .exported = desc.is_public)! {
+            _ => return null,
+        }
+        std.panic.assert_eq(id, next);
+        let idx = cols.local_index(id).unwrap();
+        cols.meta[idx].is_module.* = true;
+        cols.generated.push(Generated { key: key, decl: id, names: TermId.val_unit });
+        self.published.publish(cols, id);
+        id
     }
 
     pub fn set_frozen_body(
@@ -432,6 +1275,10 @@ impl:read_synth MappedFlimg {
             2u32 => .enumeration,
             3u32 => .local_impl,
             4u32 => .local_fn,
+            5u32 => .union_def,
+            6u32 => .trait_def,
+            7u32 => .type_alias,
+            8u32 => .module_def,
             _ => return error FlimgErr.InvalidRecord,
         }
         let data = self.view(.cold_meta, at + 12usize, 16usize)!;
@@ -533,4 +1380,506 @@ test synth_packet_follows_relocated_fields_and_rejects_conflicting_replay {
     std.panic.assert_eq(client.ref.strings.get(symbol).unwrap(), "size");
     std.panic.assert_eq(client.ref.pool.extra_word(term, 2usize).unwrap(), TermId.ty_u64.raw_u32());
     std.fs.remove_file(path.as_str()).unwrap();
+}
+
+fn test_pack_list(pool: *SemanticPool, items: Slice<TermId>) -> TermId {
+    var words = Vec<u32>.with_capacity(items.len() + 3usize);
+    words.push(TermId.ty_unit.raw_u32());
+    words.push(u32.MAX);
+    words.push(items.len().as(u32));
+    for i in 0usize..items.len() {
+        words.push(items[i].*.raw_u32());
+    }
+    pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+}
+
+fn test_sym_term(pool: *SemanticPool, sym: SymId) -> TermId =
+    pool.alloc_term(RawTermTag.val_symbol, sym.raw_u32());
+
+fn test_str_term(pool: *SemanticPool, sym: SymId) -> TermId =
+    pool.alloc_term(RawTermTag.val_str, sym.raw_u32());
+
+fn test_int_term(pool: *SemanticPool, n: u32) -> TermId = pool.alloc_term(RawTermTag.val_int, n);
+
+fn test_method_term(
+    pool: *SemanticPool,
+    name: SymId,
+    flags: u32,
+    ret_ty: TermId,
+    body_src: ?SymId,
+    param_names: Slice<SymId>,
+    param_types: Slice<TermId>,
+) -> TermId {
+    var pns = Vec<TermId>.with_capacity(param_names.len());
+    for i in 0usize..param_names.len() {
+        pns.push(test_sym_term(pool, param_names[i].*));
+    }
+    let body_term = body_src match {
+        s? => test_str_term(pool, s),
+        null => TermId.val_unit,
+    }
+    let empty = test_pack_list(pool, Slice<TermId>.empty());
+    let fields =
+        [
+            test_sym_term(pool, name),
+            test_int_term(pool, flags),
+            TermId.val_unit,
+            ret_ty,
+            TermId.val_unit,
+            body_term,
+            test_pack_list(pool, pns.as_slice()),
+            test_pack_list(pool, param_types),
+            empty,
+            empty,
+        ];
+    test_pack_list(pool, fields.as_slice())
+}
+
+test synth_all_seven_builders_decode_materialize_replay_and_roundtrip_flimg {
+    let path = std.fmt.format("/tmp/luna-synth-all7-{}.flimg", std.process.id());
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    var fc = fcu.Fcu.new(target);
+    let owner = fc.ref.decls.add();
+    let pool = fc.ref.pool;
+
+    -- 1. Struct
+    let s_name = fc.ref.strings.intern("Point").unwrap();
+    let f_x = fc.ref.strings.intern("x").unwrap();
+    let f_y = fc.ref.strings.intern("y").unwrap();
+    let s_names = test_pack_list(pool, [test_sym_term(pool, f_x), test_sym_term(pool, f_y)].as_slice());
+    let s_types = test_pack_list(pool, [TermId.ty_f64, TermId.ty_f64].as_slice());
+    let s_pkt =
+        test_pack_list(
+            pool,
+            [test_sym_term(pool, s_name), s_names, s_types, test_int_term(pool, 0u32), TermId.val_false]
+                .as_slice(),
+        );
+    let s_def = SynthDefinition {
+        key: SynthDeclKey {
+            owner_unit_id: owner.raw_u32(),
+            site_seq: 0u32,
+            kind: .structure,
+            canonical_hash: Digest128.hash_str("struct:Point"),
+        },
+        packet: s_pkt,
+    }
+
+    -- 2. Newtype
+    let nt_name = fc.ref.strings.intern("Meter").unwrap();
+    let nt_pkt = test_pack_list(pool, [test_sym_term(pool, nt_name), TermId.ty_u64].as_slice());
+    let nt_def = SynthDefinition {
+        key: SynthDeclKey {
+            owner_unit_id: owner.raw_u32(),
+            site_seq: 1u32,
+            kind: .new_type,
+            canonical_hash: Digest128.hash_str("newtype:Meter"),
+        },
+        packet: nt_pkt,
+    }
+
+    -- 3. Enum (standard, symbol-coded, and bits-encoded)
+    let e_name = fc.ref.strings.intern("Color").unwrap();
+    let v_red = fc.ref.strings.intern("red").unwrap();
+    let v_rgb = fc.ref.strings.intern("rgb").unwrap();
+    let sh_unit = fc.ref.strings.intern("unit").unwrap();
+    let sh_tuple = fc.ref.strings.intern("tuple").unwrap();
+    let empty_list = test_pack_list(pool, Slice<TermId>.empty());
+    let p_red = test_pack_list(pool, [test_sym_term(pool, v_red)].as_slice());
+    let p_rgb = test_pack_list(pool, [test_sym_term(pool, v_rgb)].as_slice());
+    let e_paths = test_pack_list(pool, [p_red, p_rgb].as_slice());
+    let e_shapes = test_pack_list(pool, [test_sym_term(pool, sh_unit), test_sym_term(pool, sh_tuple)].as_slice());
+    let e_fnames = test_pack_list(pool, [empty_list, empty_list].as_slice());
+    let e_ftypes =
+        test_pack_list(
+            pool,
+            [empty_list, test_pack_list(pool, [TermId.ty_u8, TermId.ty_u8, TermId.ty_u8].as_slice())]
+                .as_slice(),
+        );
+    let e_pkt =
+        test_pack_list(
+            pool,
+            [test_sym_term(pool, e_name), empty_list, e_paths, e_shapes, e_fnames, e_ftypes].as_slice(),
+        );
+    let e_def = SynthDefinition {
+        key: SynthDeclKey {
+            owner_unit_id: owner.raw_u32(),
+            site_seq: 2u32,
+            kind: .enumeration,
+            canonical_hash: Digest128.hash_str("enum:Color"),
+        },
+        packet: e_pkt,
+    }
+
+    -- 4. Union
+    let u_name = fc.ref.strings.intern("RawWord").unwrap();
+    let u_u32 = fc.ref.strings.intern("as_u32").unwrap();
+    let u_f32 = fc.ref.strings.intern("as_f32").unwrap();
+    let u_names = test_pack_list(pool, [test_sym_term(pool, u_u32), test_sym_term(pool, u_f32)].as_slice());
+    let u_types = test_pack_list(pool, [TermId.ty_u32, TermId.ty_f32].as_slice());
+    let u_pkt =
+        test_pack_list(pool, [test_sym_term(pool, u_name), u_names, u_types, TermId.val_true].as_slice());
+    let u_def = SynthDefinition {
+        key: SynthDeclKey {
+            owner_unit_id: owner.raw_u32(),
+            site_seq: 3u32,
+            kind: .union_def,
+            canonical_hash: Digest128.hash_str("union:RawWord"),
+        },
+        packet: u_pkt,
+    }
+
+    -- 5. Trait
+    let tr_name = fc.ref.strings.intern("Metric").unwrap();
+    let assoc_name = fc.ref.strings.intern("Scalar").unwrap();
+    let m_measure = fc.ref.strings.intern("measure").unwrap();
+    let p_self = fc.ref.strings.intern("self").unwrap();
+    let assoc_item =
+        test_pack_list(pool, [test_sym_term(pool, assoc_name), TermId.val_true, TermId.ty_f64].as_slice());
+    let tr_method =
+        test_method_term(
+            pool,
+            m_measure,
+            1u32,
+            TermId.ty_f64,
+            null,
+            [p_self].as_slice(),
+            [TermId.ty_u64].as_slice(),
+        );
+    let tr_pkt =
+        test_pack_list(
+            pool,
+            [
+                test_sym_term(pool, tr_name),
+                TermId.val_false,
+                empty_list,
+                test_pack_list(pool, [assoc_item].as_slice()),
+                test_pack_list(pool, [tr_method].as_slice()),
+            ]
+                .as_slice(),
+        );
+    let tr_def = SynthDefinition {
+        key: SynthDeclKey {
+            owner_unit_id: owner.raw_u32(),
+            site_seq: 4u32,
+            kind: .trait_def,
+            canonical_hash: Digest128.hash_str("trait:Metric"),
+        },
+        packet: tr_pkt,
+    }
+
+    -- 6. Function (bodied safe)
+    let fn_name = fc.ref.strings.intern("add_u32").unwrap();
+    let p_a = fc.ref.strings.intern("a").unwrap();
+    let p_b = fc.ref.strings.intern("b").unwrap();
+    let fn_body = fc.ref.strings.intern("a + b").unwrap();
+    let fn_pkt =
+        test_method_term(
+            pool,
+            fn_name,
+            1u32,
+            TermId.ty_u32,
+            fn_body,
+            [p_a, p_b].as_slice(),
+            [TermId.ty_u32, TermId.ty_u32].as_slice(),
+        );
+    let fn_def = SynthDefinition {
+        key: SynthDeclKey {
+            owner_unit_id: owner.raw_u32(),
+            site_seq: 5u32,
+            kind: .local_fn,
+            canonical_hash: Digest128.hash_str("fn:add_u32"),
+        },
+        packet: fn_pkt,
+    }
+
+    -- 7. TypeAlias
+    let ta_name = fc.ref.strings.intern("Word").unwrap();
+    let ta_pkt =
+        test_pack_list(pool, [test_sym_term(pool, ta_name), TermId.ty_u64, TermId.val_true].as_slice());
+    let ta_def = SynthDefinition {
+        key: SynthDeclKey {
+            owner_unit_id: owner.raw_u32(),
+            site_seq: 6u32,
+            kind: .type_alias,
+            canonical_hash: Digest128.hash_str("typealias:Word"),
+        },
+        packet: ta_pkt,
+    }
+
+    -- 8. Module
+    let mod_name = fc.ref.strings.intern("generated_mod").unwrap();
+    let mod_item = test_pack_list(pool, [test_sym_term(pool, mod_name), test_sym_term(pool, fn_name)].as_slice());
+    let mod_sub = test_pack_list(pool, [test_sym_term(pool, mod_name), test_sym_term(pool, ta_name)].as_slice());
+    let mod_pkt =
+        test_pack_list(
+            pool,
+            [
+                test_sym_term(pool, mod_name),
+                TermId.val_true,
+                test_pack_list(pool, [mod_item].as_slice()),
+                test_pack_list(pool, [mod_sub].as_slice()),
+            ]
+                .as_slice(),
+        );
+    let mod_def = SynthDefinition {
+        key: SynthDeclKey {
+            owner_unit_id: owner.raw_u32(),
+            site_seq: 7u32,
+            kind: .module_def,
+            canonical_hash: Digest128.hash_str("mod:generated_mod"),
+        },
+        packet: mod_pkt,
+    }
+
+    -- 9. Trait Impl
+    let impl_body = fc.ref.strings.intern("1.0").unwrap();
+    let impl_method =
+        test_method_term(
+            pool,
+            m_measure,
+            1u32,
+            TermId.ty_f64,
+            impl_body,
+            [p_self].as_slice(),
+            [TermId.ty_u64].as_slice(),
+        );
+    let impl_pkt =
+        test_pack_list(
+            pool,
+            [
+                TermId.ty_u64,
+                TermId.ty_f64,
+                test_pack_list(pool, [test_sym_term(pool, assoc_name)].as_slice()),
+                test_pack_list(pool, [TermId.ty_f64].as_slice()),
+                test_pack_list(pool, [impl_method].as_slice()),
+            ]
+                .as_slice(),
+        );
+    let impl_def = SynthDefinition {
+        key: SynthDeclKey {
+            owner_unit_id: owner.raw_u32(),
+            site_seq: 8u32,
+            kind: .local_impl,
+            canonical_hash: Digest128.hash_str("impl:Metric_u64"),
+        },
+        packet: impl_pkt,
+    }
+
+    let all = [s_def, nt_def, e_def, u_def, tr_def, fn_def, ta_def, mod_def, impl_def];
+
+    -- Validate every decoder before publication.
+    std.panic.assert_eq(s_def.structure(pool).unwrap().fields.len(), 2usize);
+    std.panic.assert_eq(nt_def.new_type(pool).unwrap().representation, TermId.ty_u64);
+    let dec_enum = e_def.enumeration(pool).unwrap();
+    std.panic.assert_eq(dec_enum.variants.len(), 2usize);
+    std.panic.assert_eq(dec_enum.variants.get_ref(1usize).unwrap().field_types.len(), 3usize);
+    let dec_union = u_def.union_def(pool).unwrap();
+    std.panic.assert_eq(dec_union.fields.len(), 2usize);
+    std.panic.assert(dec_union.is_c_abi);
+    let dec_trait = tr_def.trait_def(pool).unwrap();
+    std.panic.assert_eq(dec_trait.assoc_items.len(), 1usize);
+    std.panic.assert_eq(dec_trait.methods.len(), 1usize);
+    let dec_fn = fn_def.function_def(pool).unwrap();
+    std.panic.assert_eq(dec_fn.param_names.len(), 2usize);
+    std.panic.assert_eq(dec_fn.body_source, fn_body);
+    let dec_ta = ta_def.type_alias(pool).unwrap();
+    std.panic.assert_eq(dec_ta.target_ty, TermId.ty_u64);
+    std.panic.assert(dec_ta.is_public);
+    let dec_mod = mod_def.module_def(pool).unwrap();
+    std.panic.assert_eq(dec_mod.item_paths.len(), 1usize);
+    std.panic.assert_eq(dec_mod.submodule_paths.len(), 1usize);
+    let dec_impl = impl_def.impl_def(pool).unwrap();
+    std.panic.assert_eq(dec_impl.trait_ty, TermId.ty_f64);
+    std.panic.assert_eq(dec_impl.assoc_names.len(), 1usize);
+    std.panic.assert_eq(dec_impl.methods.len(), 1usize);
+
+    -- Materialize all builders and verify idempotent replay returns identical DeclIds / TermIds.
+    let s_ty = fc.ref.decls.publish_structure(pool, all.as_slice(), 0usize).unwrap();
+    std.panic.assert_eq(fc.ref.decls.publish_structure(pool, all.as_slice(), 0usize).unwrap(), s_ty);
+    let nt_ty = fc.ref.decls.publish_newtype(pool, all.as_slice(), 1usize).unwrap();
+    std.panic.assert_eq(fc.ref.decls.publish_newtype(pool, all.as_slice(), 1usize).unwrap(), nt_ty);
+    let e_ty = fc.ref.decls.publish_enumeration(pool, all.as_slice(), 2usize).unwrap();
+    std.panic.assert_eq(fc.ref.decls.publish_enumeration(pool, all.as_slice(), 2usize).unwrap(), e_ty);
+    let u_ty = fc.ref.decls.publish_union(pool, all.as_slice(), 3usize).unwrap();
+    std.panic.assert_eq(fc.ref.decls.publish_union(pool, all.as_slice(), 3usize).unwrap(), u_ty);
+    let tr_ty = fc.ref.decls.publish_trait(pool, all.as_slice(), 4usize).unwrap();
+    std.panic.assert_eq(fc.ref.decls.publish_trait(pool, all.as_slice(), 4usize).unwrap(), tr_ty);
+    let ta_id = fc.ref.decls.publish_type_alias(pool, all.as_slice(), 6usize).unwrap();
+    std.panic.assert_eq(fc.ref.decls.publish_type_alias(pool, all.as_slice(), 6usize).unwrap(), ta_id);
+    let mod_id = fc.ref.decls.publish_module(pool, all.as_slice(), 7usize).unwrap();
+    std.panic.assert_eq(fc.ref.decls.publish_module(pool, all.as_slice(), 7usize).unwrap(), mod_id);
+    std.panic.assert(fc.ref.decls.metadata(mod_id).unwrap().is_module);
+    std.panic.assert_eq(fc.ref.decls.synth_count(), 9usize);
+
+    -- Conflicting replay at an existing site must fail atomically without modifying journal.
+    var bad_ta = ta_def;
+    bad_ta.key.canonical_hash = Digest128.hash_str("conflict");
+    std.panic.assert(not fc.ref.decls.publish_definitions([bad_ta].as_slice()));
+    std.panic.assert_eq(fc.ref.decls.synth_count(), 9usize);
+
+    -- Round-trip all 9 kinds through .flimg export/mount with shifted symbol table.
+    let digest = fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap();
+    var client = fcu.Fcu.new(target);
+    let _ = client.ref.strings.intern("relocation_shift_sentinel").unwrap();
+    client.mount_upstream_flimg(path.as_str(), digest).unwrap();
+    let img = client.image(128u32).unwrap();
+    std.panic.assert_eq(img.synth_count().unwrap(), 9usize);
+    let expected_kinds =
+        [
+            SynthDeclKind.structure,
+            .new_type,
+            .enumeration,
+            .union_def,
+            .trait_def,
+            .local_fn,
+            .type_alias,
+            .module_def,
+            .local_impl,
+        ];
+    for i in 0usize..9usize {
+        let loaded = img.synth_definition(client.ref.pool, i).unwrap();
+        std.panic.assert_eq(loaded.key.kind, expected_kinds[i].*);
+        std.panic.assert(loaded.packet.is_some());
+    }
+    let loaded_union = img.synth_definition(client.ref.pool, 3usize).unwrap().union_def(client.ref.pool).unwrap();
+    std.panic.assert_eq(client.ref.strings.get(loaded_union.name).unwrap(), "RawWord");
+    std.panic.assert_eq(loaded_union.fields.len(), 2usize);
+    let loaded_ta = img.synth_definition(client.ref.pool, 6usize).unwrap().type_alias(client.ref.pool).unwrap();
+    std.panic.assert_eq(client.ref.strings.get(loaded_ta.name).unwrap(), "Word");
+    std.panic.assert_eq(loaded_ta.target_ty, TermId.ty_u64);
+    let loaded_mod = img.synth_definition(client.ref.pool, 7usize).unwrap().module_def(client.ref.pool).unwrap();
+    std.panic.assert_eq(client.ref.strings.get(loaded_mod.name).unwrap(), "generated_mod");
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test synth_decoders_reject_invalid_descriptors {
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    var fc = fcu.Fcu.new(target);
+    let owner = fc.ref.decls.add();
+    let pool = fc.ref.pool;
+    let empty_list = test_pack_list(pool, Slice<TermId>.empty());
+    let name = fc.ref.strings.intern("Bad").unwrap();
+    let dup = fc.ref.strings.intern("x").unwrap();
+
+    -- Empty union rejected.
+    let empty_union = SynthDefinition {
+        key: SynthDeclKey {
+            owner_unit_id: owner.raw_u32(),
+            site_seq: 0u32,
+            kind: .union_def,
+            canonical_hash: Digest128.hash_str("empty_union"),
+        },
+        packet: test_pack_list(
+            pool,
+            [test_sym_term(pool, name), empty_list, empty_list, TermId.val_true].as_slice(),
+        ),
+    }
+    std.panic.assert(empty_union.union_def(pool).is_none());
+
+    -- Duplicate union field names rejected.
+    let dup_union = SynthDefinition {
+        key: empty_union.key,
+        packet: test_pack_list(
+            pool,
+            [
+                test_sym_term(pool, name),
+                test_pack_list(pool, [test_sym_term(pool, dup), test_sym_term(pool, dup)].as_slice()),
+                test_pack_list(pool, [TermId.ty_u32, TermId.ty_f32].as_slice()),
+                TermId.val_true,
+            ]
+                .as_slice(),
+        ),
+    }
+    std.panic.assert(dup_union.union_def(pool).is_none());
+
+    -- Bodyless safe function rejected (Issue 0217), bodyless unsafe accepted.
+    let bad_fn = SynthDefinition {
+        key: SynthDeclKey {
+            owner_unit_id: owner.raw_u32(),
+            site_seq: 1u32,
+            kind: .local_fn,
+            canonical_hash: Digest128.hash_str("bad_fn"),
+        },
+        packet: test_method_term(
+            pool,
+            name,
+            1u32,
+            TermId.ty_u32,
+            null,
+            Slice<SymId>.empty(),
+            Slice<TermId>.empty(),
+        ),
+    }
+    std.panic.assert(bad_fn.function_def(pool).is_none());
+    let unsafe_fn = SynthDefinition {
+        key: bad_fn.key,
+        packet: test_method_term(
+            pool,
+            name,
+            9u32,
+            TermId.ty_u32,
+            null,
+            Slice<SymId>.empty(),
+            Slice<TermId>.empty(),
+        ),
+    }
+    std.panic.assert(unsafe_fn.function_def(pool).unwrap().is_unsafe());
+
+    -- Symbol-coded and bits-encoded enum validation (valid + invalid).
+    let sh_unit = fc.ref.strings.intern("unit").unwrap();
+    let v_a = fc.ref.strings.intern("a").unwrap();
+    let v_b = fc.ref.strings.intern("b").unwrap();
+    let pa = test_pack_list(pool, [test_sym_term(pool, v_a)].as_slice());
+    let pb = test_pack_list(pool, [test_sym_term(pool, v_b)].as_slice());
+    let paths = test_pack_list(pool, [pa, pb].as_slice());
+    let shapes = test_pack_list(pool, [test_sym_term(pool, sh_unit), test_sym_term(pool, sh_unit)].as_slice());
+    let fnames = test_pack_list(pool, [empty_list, empty_list].as_slice());
+    let ftypes = test_pack_list(pool, [empty_list, empty_list].as_slice());
+    let dup_codes = test_pack_list(pool, [test_sym_term(pool, v_a), test_sym_term(pool, v_a)].as_slice());
+    let bad_sym_enum = SynthDefinition {
+        key: SynthDeclKey {
+            owner_unit_id: owner.raw_u32(),
+            site_seq: 2u32,
+            kind: .enumeration,
+            canonical_hash: Digest128.hash_str("bad_sym_enum"),
+        },
+        packet: test_pack_list(
+            pool,
+            [test_sym_term(pool, name), empty_list, paths, shapes, fnames, ftypes, dup_codes].as_slice(),
+        ),
+    }
+    std.panic.assert(bad_sym_enum.enumeration(pool).is_none());
+
+    let ok_codes = test_pack_list(pool, [test_sym_term(pool, v_a), test_sym_term(pool, v_b)].as_slice());
+    let ok_sym_enum = SynthDefinition {
+        key: bad_sym_enum.key,
+        packet: test_pack_list(
+            pool,
+            [test_sym_term(pool, name), empty_list, paths, shapes, fnames, ftypes, ok_codes].as_slice(),
+        ),
+    }
+    std.panic.assert(ok_sym_enum.enumeration(pool).unwrap().encoding matches .symbol_codes(_));
+
+    let ok_bits_enum = SynthDefinition {
+        key: bad_sym_enum.key,
+        packet: test_pack_list(
+            pool,
+            [
+                test_sym_term(pool, name),
+                empty_list,
+                paths,
+                shapes,
+                fnames,
+                ftypes,
+                test_int_term(pool, 8u32),
+                TermId.ty_u8,
+                test_pack_list(pool, [test_int_term(pool, 0xFFu32), test_int_term(pool, 0xFFu32)].as_slice()),
+                test_pack_list(pool, [test_int_term(pool, 1u32), test_int_term(pool, 2u32)].as_slice()),
+                test_pack_list(pool, [empty_list, empty_list].as_slice()),
+            ]
+                .as_slice(),
+        ),
+    }
+    let decoded_bits = ok_bits_enum.enumeration(pool).unwrap();
+    std.panic.assert(decoded_bits.encoding matches .bits { width: 8u32, ... });
 }

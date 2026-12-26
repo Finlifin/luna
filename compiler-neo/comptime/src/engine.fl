@@ -164,7 +164,7 @@ pub effect comptime_host_observe(req: HostObserveReq, catch k: builtin.Continuat
 pub effect comptime_side_effect(op: ComptimeSideEffect) -> !ComptimeErr ComptimeVal;
 
 fn values(args: Slice<TermId>) -> Vec<ComptimeVal> {
-    var out = Vec<ComptimeVal>.new();
+    var out = Vec<ComptimeVal>.with_capacity(args.len());
     for i in 0usize..args.len() {
         out.push(ComptimeVal.from_term_id(args[i].*));
     }

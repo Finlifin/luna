@@ -216,7 +216,12 @@ impl:decisions Walk<A, a> where A :- Allocator, quote a: lift *A {
 }
 
 impl:tests Vm {
-    fn pattern(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+    fn pattern(
+        *self,
+        f: Frame,
+        i: Inst,
+        tail: Slice<u32>,
+    ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidBody while tail.len() < 3usize;
         var v = self.get(f, i.x)!;
         for j in 3usize..tail.len() {
@@ -265,7 +270,7 @@ impl:tests Vm {
             let term? = TermId.from_raw(raw) else { return error ComptimeErr.InvalidBody; }
             let rhs = self.unpack(ComptimeVal.from_term_id(term), TermId.ty_any)!;
 
-            return self.binary(81u8, value, rhs, TermId.ty_bool);
+            return self.binary(81u8, value, rhs, TermId.ty_bool)#;
         }
         if (op matches .nominal_type or .normal_form) {
             let term? = value.as_term_id() else { return ComptimeVal.FALSE; }

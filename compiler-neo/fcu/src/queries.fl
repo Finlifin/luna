@@ -399,15 +399,14 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
 
     fn cached_body(*self, id: DeclId) -> &self.decls.storage ?BodyRead {
         let guard = self.decls.storage.read();
-        let slot = do {
-            let cols = unsafe { guard.as_ptr() }
-            if cols.local_index(id) is index? do {
-                cols.body_indices.get(index).unwrap()?
-            } else {
-                cols.upstream_body_slot(id)?
-            }
+        let cols = unsafe { guard.as_ptr() }
+        let slot = if cols.local_index(id) is index? do {
+            cols.body_indices.get(index).unwrap()?
+        } else {
+            cols.upstream_body_slot(id)?
         }
-        BodyRead { guard: guard, slot: slot.index() }
+        let body = cols.body_arc(slot)?;
+        BodyRead { body: body }
     }
 
     fn install_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr decl_columns.BodySlotId

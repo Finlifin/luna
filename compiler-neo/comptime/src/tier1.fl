@@ -1,4 +1,4 @@
-use bytecode.{CHARGE, CHECK, FALSE_JUMP, HALT, Inst, JUMP, RET, SNAPSHOT, TRUE_JUMP, take}
+use bytecode.{CHARGE, CHECK, FALSE_JUMP, HALT, Inst, JUMP, RET, SNAPSHOT, TRUE_JUMP, raw, take}
 use engine.{ComptimeBc, ComptimeErr, comptime_host_observe, comptime_side_effect}
 use kernel.{Frame, Vm}
 use luna_pool.{SemanticPool, TermId}
@@ -136,27 +136,6 @@ fn run(
     error ComptimeErr.InvalidBody
 }
 
-fn read_instruction(bc: *ComptimeBc, cursor: *usize, tail: *Vec<u32>) -> !ComptimeErr Inst {
-    var pc = cursor.*;
-    let header = bc.code.get(pc).unwrap();
-    pc += 1usize;
-    let op = header.op;
-    let x = take(bc, pc.ref)!;
-    let y = take(bc, pc.ref)!;
-    let ty? = TermId.from_raw(take(bc, pc.ref)!) else { return error ComptimeErr.InvalidBody; }
-    let dst = header.payload.as(u32);
-    let count = take(bc, pc.ref)!.as(usize);
-    return error ComptimeErr.InvalidBody while count > bc.code.len() - pc;
-    tail.clear();
-
-    for _ in 0usize..count {
-        tail.push(take(bc, pc.ref)!);
-    }
-
-    cursor.* = pc;
-    Inst { op: op, dst: dst, x: x, y: y, ty: ty }
-}
-
 fn advance(
     vm: *Vm,
     bc: *ComptimeBc,
@@ -167,74 +146,102 @@ fn advance(
     var result = active.result.*;
     var tail = Vec<u32>.new();
     var fuel = active.fuel.*;
+    let code = bc.code.as_slice();
+    let code_len = code.len();
 
-    while pc < bc.code.len() {
+    while pc < code_len {
         return error ComptimeErr.StepBudgetExhausted while fuel == 0u64;
         fuel -= 1u64;
 
-        let inst = read_instruction(bc, pc.ref, tail.ref)!;
-        let op = inst.op;
-        let x = inst.x;
-        let y = inst.y;
-        when {
-            op == CHARGE => {
-                vm.tick()!;
+        return error ComptimeErr.InvalidBody while code_len - pc < 5usize;
+        let header = code[pc].*;
+        let op = header.op;
+        let dst = header.payload.as(u32);
+        let x = raw(code[pc + 1usize].*);
+        let y = raw(code[pc + 2usize].*);
+        let ty? = TermId.from_raw(raw(code[pc + 3usize].*)) else { return error ComptimeErr.InvalidBody; }
+        let count = raw(code[pc + 4usize].*).as(usize);
+        pc += 5usize;
+        return error ComptimeErr.InvalidBody while count > code_len - pc;
 
-                let lhs? = TermId.from_raw(x) else { return error ComptimeErr.InvalidBody; }
-                let rhs? = TermId.from_raw(y) else { return error ComptimeErr.InvalidBody; }
-                vm.check_phase(vm.specialize(f, lhs)!, vm.specialize(f, rhs)!)!;
-            },
-
-            op == CHECK => {
-                let ok = vm.truth(f, x)!;
-                return error ComptimeErr.ContractViolation while not ok;
-            },
-
-            op == JUMP => pc = y.as(usize),
-            op == FALSE_JUMP or op == TRUE_JUMP => {
-                let flag = vm.truth(f, x)!;
-
-                if flag == (op == TRUE_JUMP) {
-                    pc = y.as(usize);
-                }
-            },
-
-            op == SNAPSHOT => tier0.seal_snapshot(vm, f, x)!,
-            op == RET => {
-                let val = vm.get(f, x)!;
-                result = val;
-                return error ComptimeErr.InvalidBody while tail.len() > 1usize;
-                if tail.get(0usize) is slot? do {
-                    vm.slots.assign(f.base + slot.as(usize), val)!;
-                }
-                pc = y.as(usize);
-            },
-
-            op == HALT => return Boundary.finished(result.ok_or(ComptimeErr.InvalidBody)!),
-            op == 40u8 or op == 41u8 or op == 155u8 => {
-                let closure = vm.is_closure(f, inst)!;
-                let argv = vm.arguments(f, tail.as_slice())!;
-                let target = if closure is value? do {
-                    vm.closure_owner(value)!
-                } else {
-                    vm.callable(f, inst)!
-                }
-
-                let bound: ?TermId = if closure.is_some() { null } else { vm.instance_of(f, inst)! }
-                active.pc.* = pc;
-                active.result.* = result;
-                active.fuel.* = fuel;
-
-                return Boundary.invoke {
-                    target: target,
-                    instance: bound,
-                    closure: closure,
-                    arguments: argv,
-                    destination: inst.dst,
-                }
-            },
-            else => vm.apply(f, inst, tail.as_slice())#!,
+        let tail_slice = if count == 0usize {
+            Slice<u32>.empty()
+        } else {
+            tail.clear();
+            for j in 0usize..count {
+                tail.push(raw(code[pc + j].*));
+            }
+            pc += count;
+            tail.as_slice()
         }
+
+        if op >= 240u8 {
+            when {
+                op == CHARGE => {
+                    vm.tick()!;
+                    let lhs? = TermId.from_raw(x) else { return error ComptimeErr.InvalidBody; }
+                    let rhs? = TermId.from_raw(y) else { return error ComptimeErr.InvalidBody; }
+                    if lhs.raw_u32() >= 40u32 or rhs.raw_u32() >= 40u32 {
+                        vm.check_phase(vm.specialize(f, lhs)!, vm.specialize(f, rhs)!)!;
+                    }
+                },
+                op == CHECK => {
+                    let ok = vm.truth(f, x)!;
+                    return error ComptimeErr.ContractViolation while not ok;
+                },
+                op == JUMP => pc = y.as(usize),
+                op == FALSE_JUMP => {
+                    let flag = vm.truth(f, x)!;
+                    if not flag {
+                        pc = y.as(usize);
+                    }
+                },
+                op == TRUE_JUMP => {
+                    let flag = vm.truth(f, x)!;
+                    if flag {
+                        pc = y.as(usize);
+                    }
+                },
+                op == SNAPSHOT => tier0.seal_snapshot(vm, f, x)!,
+                op == RET => {
+                    let val = vm.get(f, x)!;
+                    result = val;
+                    return error ComptimeErr.InvalidBody while tail_slice.len() > 1usize;
+                    if tail_slice.len() == 1usize {
+                        vm.slots.assign(f.base + tail_slice[0usize].*.as(usize), val)!;
+                    }
+                    pc = y.as(usize);
+                },
+                op == HALT => return Boundary.finished(result.ok_or(ComptimeErr.InvalidBody)!),
+                else => vm.apply(f, Inst { op: op, dst: dst, x: x, y: y, ty: ty }, tail_slice)#!,
+            }
+            continue;
+        }
+
+        let inst = Inst { op: op, dst: dst, x: x, y: y, ty: ty }
+        if op == 40u8 or op == 41u8 or op == 155u8 {
+            let closure = vm.is_closure(f, inst)!;
+            let argv = vm.arguments(f, tail_slice)!;
+            let target = if closure is value? do {
+                vm.closure_owner(value)!
+            } else {
+                vm.callable(f, inst)!
+            }
+
+            let bound: ?TermId = if closure.is_some() { null } else { vm.instance_of(f, inst)! }
+            active.pc.* = pc;
+            active.result.* = result;
+            active.fuel.* = fuel;
+
+            return Boundary.invoke {
+                target: target,
+                instance: bound,
+                closure: closure,
+                arguments: argv,
+                destination: dst,
+            }
+        }
+        vm.apply(f, inst, tail_slice)#!;
     }
     error ComptimeErr.InvalidBody
 }

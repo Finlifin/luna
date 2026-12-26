@@ -214,8 +214,27 @@ impl DepGraph {
     }
 
     fn publish(*self, unit: AnalUnit, inputs: Slice<Observation>, digest: Digest128) -> bool {
+        let input_len = inputs.len();
+        if input_len <= 1usize {
+            let guard = self.lock.write();
+            var old = self.heads.get(unit).unwrap_or(null);
+            while old is id? do {
+                old = self.edges[id.index()].next.*;
+                self.detach(id);
+            }
+            var head: ?DepEdgeId = null;
+            if input_len == 1usize {
+                head = self.attach(unit, head, inputs[0usize].*);
+            }
+            let _ = self.heads.insert(unit, head);
+            let output = Dependee.of(unit);
+            let _ = self.dirty_inputs.remove(output);
+            self.propagate(output, digest);
+            self.dirty.store(not self.dirty_inputs.is_empty(), .release);
+            return true;
+        }
         var seen = OrderedMap<Dependee, Digest128>.new();
-        for j in 0usize..inputs.len() {
+        for j in 0usize..input_len {
             let row = inputs[j].*;
             if seen.insert(row.dependee, row.digest) is previous? do {
                 return false while previous != row.digest;

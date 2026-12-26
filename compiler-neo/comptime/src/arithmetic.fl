@@ -1,5 +1,5 @@
 use arena.ArenaObjKind;
-use engine.ComptimeErr;
+use engine.{ComptimeErr, comptime_host_observe}
 use kernel.Vm;
 use luna_pool.TermId;
 use std.prelude.*;
@@ -46,9 +46,15 @@ impl:arithmetic Vm {
         (kind'bitvec ++ key'bitvec).as(u64)
     }
 
-    fn binary(*self, op: u8, a: ComptimeVal, b: ComptimeVal, ty: TermId) -> !ComptimeErr ComptimeVal {
+    fn binary(
+        *self,
+        op: u8,
+        a: ComptimeVal,
+        b: ComptimeVal,
+        ty: TermId,
+    ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         if floating.kind(a) is k? do {
-            return self.floating(k, op, a, b);
+            return self.floating(k, op, a, b)#;
         }
 
         if

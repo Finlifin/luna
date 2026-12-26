@@ -17,9 +17,31 @@ impl StagedSynthDefs {
 
     pub fn len(*self) -> usize = self.entries.len();
 
+    pub fn is_empty(*self) -> bool = self.entries.is_empty();
+
     pub fn get(*self, index: usize) -> ?SynthDeclKey = self.entries.get(index)?.key;
 
     pub fn definition(*self, index: usize) -> ?SynthDefinition = self.entries.get(index);
+
+    pub fn as_slice(*self) -> &self Slice<SynthDefinition> = self.entries.as_slice();
+
+    pub fn count_kind(*self, kind: SynthDeclKind) -> usize {
+        var total = 0usize;
+        for i in 0usize..self.entries.len() {
+            if self.entries.get(i).unwrap().key.kind == kind {
+                total += 1usize;
+            }
+        }
+        total
+    }
+
+    pub fn find_site(*self, owner_unit_id: u32, site_seq: u32) -> ?SynthDefinition {
+        for i in 0usize..self.entries.len() {
+            let saved = self.entries.get(i).unwrap();
+            return saved while saved.key.owner_unit_id == owner_unit_id and saved.key.site_seq == site_seq;
+        }
+        null
+    }
 
     pub fn checkpoint(*self) -> usize = self.entries.len();
 
@@ -30,6 +52,13 @@ impl StagedSynthDefs {
         outcomes modify(self) and kill(self.state_view()) and heap_effect(),
     {
         self.entries.truncate(mark);
+    }
+
+    pub fn stage_def(*self, def: SynthDefinition, limit: u32) -> !ComptimeErr u32
+    where
+        outcomes modify(self) and kill(self.state_view()) and heap_effect(),
+    {
+        self.stage(.stage_definition(def), limit)
     }
 
     pub fn stage(*self, op: ComptimeSideEffect, limit: u32) -> !ComptimeErr u32

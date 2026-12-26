@@ -1031,3 +1031,115 @@ test lockfree_headers_and_unit_table_scale_across_16_workers {
     }
     std.panic.assert(checksum.load(.acquire) > 0u64);
 }
+
+struct BodyReadContentionJob {
+    fc: *Fcu,
+    decl_count: u32,
+    gate: *Barrier,
+    reads_done: *std.sync.AtomicU64,
+    writes_done: *std.sync.AtomicU64,
+}
+
+unsafe impl Send for BodyReadContentionJob {}
+
+impl Task for BodyReadContentionJob {
+    fn run(self, worker: usize) -> Control {
+        let fc = self.fc;
+        let _ = self.gate.wait();
+        let n = self.decl_count.as(usize);
+        if worker % 2usize == 0usize {
+            -- Hold an outer `BodyRead` live across nested `fc.decls.body(...)` calls while
+            -- writer workers hammer `publish_verified` (`storage.write()`). With the old
+            -- `RwLockReadGuard` design this deterministically deadlocked under writer-preferring
+            -- `RwLock`; with `Arc<BodyIr>` it is 100% lock-free and deadlock-free.
+            var count = 0u64;
+            for r in 0usize..32usize {
+                let id_a = luna_base.DeclId.new(((worker + r) % n).as(u32)).unwrap();
+                let id_b = luna_base.DeclId.new(((worker + r + 1usize) % n).as(u32)).unwrap();
+                if fc.decls.body(id_a) is outer? do {
+                    let root_a = outer.root().unwrap();
+                    let val_a = outer.raw_data_of(root_a).unwrap();
+                    if fc.decls.body(id_b) is inner? do {
+                        let root_b = inner.root().unwrap();
+                        let val_b = inner.raw_data_of(root_b).unwrap();
+                        count = count.wrapping_add(val_a).wrapping_add(val_b);
+                    }
+                    std.panic.assert_eq(outer.view().owner.*, id_a);
+                }
+            }
+            let _ = self.reads_done.fetch_add(count + 1u64, .acq_rel);
+        } else {
+            let slot = (worker / 2usize).as(u32);
+            let mut_id = luna_base.DeclId.new(slot).unwrap();
+            let summary =
+                verify_summary
+                    .FnVerificationSummary
+                    .new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY)
+                    .seal(fc.pool, Slice<u32>.empty())
+                    .unwrap();
+            let rec = publication.VerificationRecord {
+                decl: mut_id,
+                summary: summary,
+                words: Slice<u32>.empty(),
+            }
+            let ok = fc.decls.publish_verified(fc.pool, [rec].as_slice());
+            std.panic.assert(ok);
+            -- Also exercise concurrent `replace_body` while readers hold `BodyRead` to old `Arc`.
+            var b = luna_body_ir.BodyIrBuilder.new(mut_id);
+            let e =
+                b.push_expr(
+                    luna_body_ir.RawOp.lit_i64,
+                    (slot + 100u32).as(u64),
+                    luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_i64),
+                );
+            std.panic.assert(fc.decls.replace_body(mut_id, b.finish(e).unwrap()));
+            let _ = self.writes_done.fetch_add(1u64, .acq_rel);
+        }
+        Control.proceed
+    }
+}
+
+test lockfree_body_read_with_concurrent_publish_verified_never_deadlocks {
+    std.panic.assert_eq(Type.size_of(decl_table.BodyRead), 8usize);
+
+    let workers = 16usize;
+    let decl_count = 16u32;
+    let gate = Barrier.new(workers);
+    let reads_done = std.sync.AtomicU64.new(0u64);
+    let writes_done = std.sync.AtomicU64.new(0u64);
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    for i in 0u32..decl_count {
+        let id = fc.ref.decls.add();
+        var b = luna_body_ir.BodyIrBuilder.new(id);
+        let e =
+            b.push_expr(
+                luna_body_ir.RawOp.lit_i64,
+                (i + 1u32).as(u64),
+                luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_i64),
+            );
+        std.panic.assert(fc.ref.decls.set_body(id, b.finish(e).unwrap()));
+    }
+
+    do {
+        var threads = ThreadPool<BodyReadContentionJob>.new(workers)! {
+            _ => std.panic.panic("worker startup"),
+        }
+        var group = TaskGroup<BodyReadContentionJob>.new();
+        for _ in 0usize..workers {
+            group
+                .push(
+                    BodyReadContentionJob {
+                        fc: fc.ref,
+                        decl_count: decl_count,
+                        gate: gate.ref,
+                        reads_done: reads_done.ref,
+                        writes_done: writes_done.ref,
+                    },
+                );
+        }
+        std.panic.assert_eq(threads.run(group).unwrap().completed(), workers);
+    }
+
+    std.panic.assert(reads_done.load(.acquire) > 0u64);
+    std.panic.assert_eq(writes_done.load(.acquire), (workers / 2usize).as(u64));
+}
