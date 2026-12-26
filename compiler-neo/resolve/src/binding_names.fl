@@ -16,6 +16,19 @@ pub struct BindingIndex {
 impl BindingIndex {
     pub fn new() -> Self = Self { names: Vec<Vec<SymId>>.new(), fallback: Vec<Vec<SymId>>.new() }
 
+    pub fn is_prepared(*self) -> bool = not self.names.is_empty();
+
+    pub fn storage_bytes(*self) -> usize {
+        var bytes = (self.names.capacity() + self.fallback.capacity()) * Type.size_of(Vec<SymId>);
+        for i in 0usize..self.names.len() {
+            bytes += self.names[i].capacity() * Type.size_of(SymId);
+        }
+        for i in 0usize..self.fallback.len() {
+            bytes += self.fallback[i].capacity() * Type.size_of(SymId);
+        }
+        bytes
+    }
+
     fn prepare(*self, tree: *ModuleTree) {
         return while not self.names.is_empty();
         for i in 0usize..tree.module_count() {

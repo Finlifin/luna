@@ -151,7 +151,13 @@ where
         target
     }
 
-    fn bind_local_target(*self, name: SymId, target: BindingTarget) -> !AllocErr void {
+    fn bind_local_target(
+        *self,
+        name: SymId,
+        target: BindingTarget,
+        stmt: AstId,
+        block: AstId,
+    ) -> !AllocErr void {
         let (tag, raw) = target match {
             .decl(d) or .macro_def(d) => (HirExprTag.resolved_def, d.raw_u32()),
             .named_impl(d) or .named_derive(d) => {
@@ -163,6 +169,15 @@ where
                 let root? = self.resolved.*.tree.package_root(pkg) else { return; }
                 (HirExprTag.resolved_module, root.raw_u32())
             },
+        }
+        if self.editor.* {
+            let binding = ir.LocalUse {
+                name: name,
+                target: target,
+                begin: self.location(stmt).end(),
+                end: self.location(block).end(),
+            }
+            self.hir.*.local_uses.try_push(binding)!;
         }
         self.storage.try_push(Storage { name: name, tag: tag, raw: raw, local_start: self.locals.len() })
     }
@@ -276,14 +291,14 @@ where
                         _ => continue,
                     }
                     if member is found? do {
-                        self.bind_local_target(sym, found)!;
+                        self.bind_local_target(sym, found, stmt, frame.node)!;
                     }
                 }
                 continue;
             }
 
             let bind_name = alias.unwrap_or(route[route.len() - 1usize].*);
-            self.bind_local_target(bind_name, target)!;
+            self.bind_local_target(bind_name, target, stmt, frame.node)!;
         }
     }
 
