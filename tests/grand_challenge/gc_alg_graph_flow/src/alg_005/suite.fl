@@ -1,0 +1,258 @@
+use alg_005.{BlossomErr, Side, WeightedEdge, WeightedMatching}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const U: meta.List<usize> = [0, 0, 1, 1, 2, 3, 4, 3];
+const V: meta.List<usize> = [1, 2, 2, 3, 4, 4, 5, 5];
+const W: meta.List<i32> = [9, 9, 10, 8, 8, 10, 1, -5];
+
+pure comptime fn reference() -> u64 {
+    var best = 0u64;
+    var full = 0u64;
+    for mask in 0u16..256u16 {
+        var valid = true;
+        var score = 0i64;
+        var used = 0usize;
+        for i in 0..8 {
+            if mask'bitvec[i] == 1 {
+                for j in 0..i {
+                    if mask'bitvec[j] == 1 and (U[i] == U[j] or U[i] == V[j] or V[i] == U[j] or V[i] == V[j]) {
+                        valid = false;
+                    }
+                }
+                score += W[i].as(i64);
+                used += 2usize;
+            }
+        }
+        if valid and score > best.as(i64) {
+            best = score.as(u64);
+        }
+        if valid and used == 6usize and score > full.as(i64) {
+            full = score.as(u64);
+        }
+    }
+    best * 100u64 + full
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn edge(u: usize, v: usize, w: i32) -> WeightedEdge = WeightedEdge { u: u, v: v, weight: w }
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let u = Array<usize, 8>.from_comptime_list(U);
+        let v = Array<usize, 8>.from_comptime_list(V);
+        let w = Array<i32, 8>.from_comptime_list(W);
+        let edges = Array<WeightedEdge, 8>.from_fn(|i| edge(u[i].*, v[i].*, w[i].*));
+        let g =
+            WeightedMatching<.A = A, .allocator = alloc>.try_new(6usize, edges.as_slice())! {
+                BlossomErr.TooMany => abort(),
+                BlossomErr.Endpoint => abort(),
+                BlossomErr.Active => abort(),
+                BlossomErr.NoPerfect => abort(),
+            }!;
+        let t = g.begin<g.ref>(false)! {
+            _ => abort(),
+        }
+        let best = t.weight();
+        assert(g.nested() > 0usize);
+        assert(g.verify_invariants());
+        g.finish<g.ref>(t, true);
+        let second = g.begin<g.ref>(true)! {
+            _ => abort(),
+        }
+        let full = second.weight();
+        assert(g.verify_invariants());
+        g.finish<g.ref>(second, false);
+        assert(g.weight() == best);
+        best.as(u64) * 100u64 + full.as(u64)
+    }
+}
+
+struct Graph {
+    n: usize,
+    count: usize,
+    edges: Array<WeightedEdge, 32>,
+    perfect: bool,
+}
+
+impl Draw for Graph {
+    fn draw() -> #Random !TestErr Self {
+        let n = 2usize + (Random()# % 7u64).as(usize);
+        let count = (Random()# % 33u64).as(usize);
+        let edges = Array<WeightedEdge, 32>.from_repeat(edge(0usize, 0usize, 0i32));
+        for i in 0usize..count {
+            let a = Random()#.as(usize) % n;
+            let b = Random()#.as(usize) % n;
+            let w = (Random()# % 23u64).as(i32) - 5i32;
+            edges[i].* = edge(a, b, w);
+        }
+        Self { n: n, count: count, edges: edges, perfect: Random()# % 2u64 == 0u64 }
+    }
+}
+
+struct Solver {
+    valid: bool,
+}
+
+impl NaiveOracle<Graph, i64> for Solver {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, d: *Graph) -> i64 {
+        let all = d.edges.as_slice();
+        let edges = all.slice(0usize, d.count.*).unwrap();
+        let h = WeightedMatching.new(d.n.*, edges).unwrap();
+        let t = h.begin<h.ref>(d.perfect.*)! {
+            BlossomErr.NoPerfect => {
+                self.valid.* = h.verify_invariants();
+                return i64.MIN;
+            },
+            _ => abort(),
+        }
+        h.finish<h.ref>(t, true);
+        self.valid.* = h.verify_invariants();
+        var total = 0i64;
+        for i in 0usize..d.n.* {
+            let j? = h.mate(i) else {
+                if d.perfect.* {
+                    self.valid.* = false;
+                }
+                continue;
+            }
+            if h.mate(j) != i {
+                self.valid.* = false;
+            }
+            if i < j {
+                var w = i32.MIN;
+                for k in 0usize..d.count.* {
+                    let e = d.edges[k].*;
+                    if (e.u == i and e.v == j) or (e.u == j and e.v == i) {
+                        w = w.max(e.weight);
+                    }
+                }
+                total += w.as(i64);
+            }
+        }
+        self.valid.* = self.valid.* and total == h.weight();
+        total
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- Exhaustive recurrence: leave the first remaining vertex free, or
+-- choose any incident input edge. Parallel edges remain separate.
+struct Exhaustive {
+    n: usize,
+}
+
+impl Exhaustive {
+    fn best(*self, d: *Graph, rest: BitVec<8>) -> i64 {
+        return 0i64 while not rest.any();
+        var x = 0usize;
+        while rest[x] == 0 {
+            x += 1usize;
+        }
+        var left = rest;
+        left[x] = 0;
+        var value = if d.perfect.* { i64.MIN } else { self.best(d, left) }
+        for i in 0usize..d.count.* {
+            let e = d.edges[i].*;
+            continue while e.u != x and e.v != x;
+            let y = if e.u == x { e.v } else { e.u }
+            continue while left[y] == 0;
+            var tail = left;
+            tail[y] = 0;
+            let other = self.best(d, tail);
+            if other != i64.MIN {
+                value = value.max(other + e.weight.as(i64));
+            }
+        }
+        value
+    }
+}
+
+impl NaiveOracle<Graph, i64> for Exhaustive {
+    fn initial() -> Self = Self { n: 0usize }
+
+    fn apply(*self, d: *Graph) -> i64 {
+        self.n.* = d.n.*;
+        self.best(d, BitVec<8>.low_mask(d.n.*))
+    }
+
+    fn verify_invariants(*self) -> bool = self.n.* <= 8usize;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Side) == Type.size_of(Side));
+    let bytes = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, bytes.as_slice()).unwrap() > 0usize);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    assert(check_oracle(Solver, Exhaustive, Graph, i64, .seed = 5u64, .label = "ALG-005").unwrap() matches null);
+    value
+}
+
+test dual_certificate {
+    assert(run() == EXPECTED);
+}
+
+test expansion_after_a_dual_shift {
+    let edges: Array<WeightedEdge, 8> =
+        [
+            edge(0usize, 1usize, 23i32),
+            edge(0usize, 4usize, 22i32),
+            edge(0usize, 5usize, 15i32),
+            edge(1usize, 2usize, 25i32),
+            edge(2usize, 3usize, 22i32),
+            edge(3usize, 4usize, 25i32),
+            edge(3usize, 7usize, 14i32),
+            edge(4usize, 6usize, 13i32),
+        ];
+    let h = WeightedMatching.new(8usize, edges.as_slice()).unwrap();
+    let t = h.begin<h.ref>(false)! {
+        _ => abort(),
+    }
+    h.finish<h.ref>(t, true);
+    assert(h.verify_invariants());
+    assert(h.weight() == 67i64 and h.expansions() > 0usize);
+}
+
+test signed_and_infeasible {
+    let edges: Array<WeightedEdge, 3> = [edge(0usize, 1usize, i32.MIN), edge(1usize, 2usize, i32.MAX), edge(2usize, 3usize, i32.MIN)];
+    let h = WeightedMatching.new(4usize, edges.as_slice()).unwrap();
+    let t = h.begin<h.ref>(false)! {
+        _ => abort(),
+    }
+    h.finish<h.ref>(t, true);
+    assert(h.weight() == i32.MAX.as(i64) and h.mate(0usize) == null);
+    let trial = h.begin<h.ref>(true)! {
+        _ => abort(),
+    }
+    assert(trial.weight() == -4294967296i64 and h.verify_invariants());
+    h.finish<h.ref>(trial, false);
+    assert(h.mate(1usize) == 2usize and h.weight() == i32.MAX.as(i64));
+    let z = WeightedMatching.new(5usize, edges.as_slice()).unwrap();
+    let impossible = z.begin<z.ref>(true)! {
+        BlossomErr.NoPerfect => return,
+        _ => abort(),
+    }
+    z.finish<z.ref>(impossible, false);
+    abort()
+}

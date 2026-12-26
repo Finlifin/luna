@@ -13,7 +13,7 @@ Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列�
 | [持久化结构](gc_ds_persistent/README.md) | DS-16、DS-17、DS-18、DS-19、DS-20、DS-21、DS-22 |
 | [简洁索引与字符串结构](gc_ds_succinct_text/README.md) | DS-23、DS-24、DS-25、DS-26、DS-27、DS-28、DS-29、DS-30 |
 | [存储与逻辑](gc_ds_storage_logic/README.md) | DS-45、DS-46、DS-47、DS-48、DS-49、DS-50 |
-| [图与网络流](gc_alg_graph_flow/README.md) | ALG-001、ALG-002、ALG-003、ALG-004、ALG-006、ALG-007、ALG-009 |
+| [图与网络流](gc_alg_graph_flow/README.md) | ALG-001、ALG-002、ALG-003、ALG-004、ALG-005、ALG-006、ALG-007、ALG-009 |
 | [字符串算法](gc_alg_strings/README.md) | ALG-011、ALG-012、ALG-013、ALG-014、ALG-015、ALG-016、ALG-017、ALG-018、ALG-019、ALG-020 |
 | [计算几何](gc_alg_geometry/README.md) | ALG-021、ALG-022、ALG-023、ALG-024、ALG-025、ALG-026、ALG-027、ALG-028、ALG-029、ALG-030 |
 | [代数](gc_alg_algebra/README.md) | ALG-031、ALG-032、ALG-033 |

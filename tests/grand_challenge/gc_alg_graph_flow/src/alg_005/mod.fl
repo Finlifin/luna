@@ -1,0 +1,664 @@
+pub use suite.{EXPECTED, run}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+
+pub struct WeightedEdge {
+    pub u: usize,
+    pub v: usize,
+    pub weight: i32,
+}
+
+derive Clone, Copy for WeightedEdge;
+
+pub enum BlossomErr {
+    TooMany,
+    Endpoint,
+    Active,
+    NoPerfect,
+}
+
+derive Clone, Copy, Eq, Debug for BlossomErr;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum Side {
+    free = 0,
+    outer = 1,
+    inner = 2,
+}
+
+derive Clone, Copy, Eq for Side;
+
+struct Label {
+    side: Side,
+    mate: usize,
+    head: usize,
+    parent: usize,
+    slack: usize,
+    seen: usize,
+    degree: usize,
+    dual: i64,
+    queued: bool,
+}
+
+derive Clone, Copy for Label;
+
+impl Label {
+    fn new(head: usize, dual: i64) -> Self =
+        Self { side: .free, mate: 0usize, head: head, parent: 0usize, slack: 0usize, seen: 0usize, degree: 0usize, dual: dual, queued: false }
+}
+
+-- Matrix entries always name the two ORIGINAL endpoints. Contracted
+-- rows retain the edge minimizing dual slack, not the largest weight.
+struct Link {
+    x: usize,
+    y: usize,
+    reward: i64,
+}
+
+derive Clone, Copy, SoaRecord for Link;
+
+impl Link {
+    fn absent() -> Self = Self { x: 0usize, y: 0usize, reward: 0i64 }
+    fn reverse(self) -> Self = Self { x: self.y, y: self.x, reward: self.reward }
+}
+
+enum State {
+    missing,
+    edge,
+}
+
+derive Clone, Copy, Eq for State;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .missing => void,
+        .edge => i64,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Link {
+    assoc Tag: Type = State;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> State = if self.reward.* > 0i64 { .edge } else { .missing }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .edge { self.reward.* } else { () }
+    }
+}
+
+-- Immutable projection of one matrix value, independent of later pivots.
+unsafe impl StableVariantPatternView for Link {}
+
+pub struct Candidate where T, quote owner: *T {
+    private score: i64,
+}
+
+impl Linear for Candidate<T, owner> where T, quote owner: *T {}
+
+impl Candidate<T, owner> where T, quote owner: *T {
+    pub fn weight(*self) -> i64 = self.score.*;
+
+    fn consume(self) -> i64 {
+        let Candidate { score } = self;
+        score
+    }
+}
+
+pub struct WeightedMatching
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private n: usize,
+    private limit: usize,
+    private cost: Vec<?i32, .A = A, .allocator = allocator>,
+    private links: SoaVec<Link, .A = A, .allocator = allocator>,
+    private forest: Vec<Label, .A = A, .allocator = allocator>,
+    private ring: Vec<usize, .A = A, .allocator = allocator>,
+    private members: Vec<usize, .A = A, .allocator = allocator>,
+    private queue: Vec<usize, .A = A, .allocator = allocator>,
+    private saved: Vec<usize, .A = A, .allocator = allocator>,
+    private head: usize,
+    private tail: usize,
+    private clock: usize,
+    private active: bool,
+    private contractions: usize,
+    private nested: usize,
+    private expansions: usize,
+    private score: i64,
+}
+
+impl WeightedMatching<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(n: usize, edges: Slice<WeightedEdge>) -> !DecideAllocErr(alloc) !BlossomErr Self {
+        deliver_domain_alloc<alloc>(BlossomErr, Self.try_new(n, edges))
+    }
+
+    pub fn try_new(n: usize, edges: Slice<WeightedEdge>) -> ![AllocErr, BlossomErr] Self {
+        return error BlossomErr.TooMany while n > 512usize;
+        let size = 2usize * n + 1usize;
+        let block = size * (n + 1usize);
+        let h = Self {
+            n: n,
+            limit: n,
+            cost: Vec<?i32, .A = A, .allocator = alloc>.try_with_capacity(n * n)!,
+            links: SoaVec<Link, .A = A, .allocator = alloc>.try_with_capacity(size * size)!,
+            forest: Vec<Label, .A = A, .allocator = alloc>.try_with_capacity(size)!,
+            ring: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(block)!,
+            members: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(block)!,
+            queue: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n + 1usize)!,
+            saved: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n + 1usize)!,
+            head: 0usize,
+            tail: 0usize,
+            clock: 0usize,
+            active: false,
+            contractions: 0usize,
+            expansions: 0usize,
+            nested: 0usize,
+            score: 0i64,
+        }
+        for i in 0usize..(n * n) {
+            h.cost.try_push(null)!;
+        }
+        for i in 0usize..edges.len() {
+            let e = edges[i].*;
+            return error BlossomErr.Endpoint while e.u >= n or e.v >= n;
+            continue while e.u == e.v;
+            let idx = e.u * n + e.v;
+            if h.cost[idx].* == null or h.cost[idx].*.unwrap() < e.weight {
+                h.cost[idx].* = e.weight;
+                h.cost[e.v * n + e.u].* = e.weight;
+            }
+        }
+        for i in 0usize..(size * size) {
+            h.links.try_push(Link.absent())!;
+        }
+        for i in 0usize..size {
+            h.forest.try_push(Label.new(0usize, 0i64))!;
+        }
+        for i in 0usize..block {
+            h.ring.try_push(0usize)!;
+            h.members.try_push(0usize)!;
+        }
+        for i in 0usize..(n + 1usize) {
+            h.queue.try_push(0usize)!;
+            h.saved.try_push(0usize)!;
+        }
+        h
+    }
+
+    fn cell(*self, x: usize, y: usize) -> usize = x * (self.n.* + 1usize) + y;
+    fn child(*self, b: usize, i: usize) -> usize = self.ring[self.cell(b, i)].*;
+
+    fn add(*self, b: usize, x: usize) {
+        let k = self.forest[b].degree.*;
+        self.ring[self.cell(b, k)].* = x;
+        self.forest[b].degree.* += 1usize;
+    }
+
+    fn reverse(*self, b: usize, lo: usize, hi: usize) {
+        for i in 0usize..((hi - lo) / 2usize) {
+            let l = self.cell(b, lo + i);
+            let r = self.cell(b, hi - i - 1usize);
+            let x = self.ring[l].*;
+            self.ring[l].* = self.ring[r].*;
+            self.ring[r].* = x;
+        }
+    }
+
+    fn orient(*self, b: usize, x: usize) -> usize {
+        let n = self.forest[b].degree.*;
+        var i = 0usize;
+        while self.child(b, i) != x {
+            i += 1usize;
+            assert(i < n);
+        }
+        if i % 2usize == 1usize {
+            self.reverse(b, 1usize, n);
+            return n - i;
+        }
+        i
+    }
+
+    fn top(*self, x: usize) -> usize = self.forest[x].head.*;
+    fn side(*self, x: usize) -> Side = self.forest[x].side.*;
+    fn mate_id(*self, x: usize) -> usize = self.forest[x].mate.*;
+    fn edge(*self, x: usize, y: usize) -> Link = self.links.get(x * (self.n.* * 2usize + 1usize) + y).unwrap();
+
+    fn store(*self, x: usize, y: usize, e: Link) {
+        let w = self.n.* * 2usize + 1usize;
+        assert(self.links.set(x * w + y, e));
+        assert(self.links.set(y * w + x, e.reverse()));
+    }
+
+    fn delta(*self, e: Link) -> i64 = self.forest[e.x].dual.* + self.forest[e.y].dual.* - 2i64 * e.reward;
+
+    fn relax(*self, u: usize, v: usize) {
+        let old = self.forest[v].slack.*;
+        if old == 0usize or self.delta(self.edge(u, v)) < self.delta(self.edge(old, v)) {
+            self.forest[v].slack.* = u;
+        }
+    }
+
+    fn refresh(*self, x: usize) {
+        self.forest[x].slack.* = 0usize;
+        for i in 1usize..(self.n.* + 1usize) {
+            let h = self.top(i);
+            if h != x and self.side(h) == .outer and self.edge(i, x).reward > 0i64 {
+                self.relax(i, x);
+            }
+        }
+    }
+
+    fn enqueue(*self, b: usize) {
+        if b > self.n.* {
+            for i in 0usize..self.forest[b].degree.* {
+                self.enqueue(self.child(b, i));
+            }
+        } else if not self.forest[b].queued.* {
+            self.forest[b].queued.* = true;
+            self.queue[self.tail.*].* = b;
+            self.tail.* = (self.tail.* + 1usize) % (self.n.* + 1usize);
+        }
+    }
+
+    fn set_head(*self, b: usize, h: usize) {
+        self.forest[b].head.* = h;
+        if b > self.n.* {
+            for i in 0usize..self.forest[b].degree.* {
+                self.set_head(self.child(b, i), h);
+            }
+        }
+    }
+
+    -- Route through the even side of each nested odd cycle. Rotating
+    -- the ring makes the newly exposed constituent its next base.
+    fn assign(*self, u: usize, v: usize) {
+        let e = self.edge(u, v);
+        self.forest[u].mate.* = e.y;
+        if u > self.n.* {
+            let x = self.members[self.cell(u, e.x)].*;
+            let p = self.orient(u, x);
+            var i = 0usize;
+            while i < p {
+                let a = self.child(u, i);
+                let b = self.child(u, i + 1usize);
+                self.assign(a, b);
+                self.assign(b, a);
+                i += 2usize;
+            }
+            self.assign(x, v);
+            let n = self.forest[u].degree.*;
+            self.reverse(u, 0usize, p);
+            self.reverse(u, p, n);
+            self.reverse(u, 0usize, n);
+        }
+    }
+
+    fn augment(*self, u: usize, v: usize) {
+        let next = self.top(self.mate_id(u));
+        self.assign(u, v);
+        if next != 0usize {
+            let p = self.top(self.forest[next].parent.*);
+            self.assign(next, p);
+            self.augment(p, next);
+        }
+    }
+
+    fn ancestor(*self, u: usize, v: usize) -> usize {
+        self.clock.* += 1usize;
+        var a = u;
+        var b = v;
+        while a != 0usize or b != 0usize {
+            if a != 0usize {
+                return a while self.forest[a].seen.* == self.clock.*;
+                self.forest[a].seen.* = self.clock.*;
+                let x = self.top(self.mate_id(a));
+                a = self.top(self.forest[x].parent.*);
+            }
+            let swap = a;
+            a = b;
+            b = swap;
+        }
+        0usize
+    }
+
+    fn half_cycle(*self, b: usize, u: usize, base: usize) {
+        var x = u;
+        while x != base {
+            self.add(b, x);
+            let inner = self.top(self.mate_id(x));
+            self.add(b, inner);
+            self.enqueue(inner);
+            x = self.top(self.forest[inner].parent.*);
+        }
+    }
+
+    fn contract(*self, u: usize, v: usize, base: usize) {
+        var b = self.n.* + 1usize;
+        while b <= self.limit.* and self.top(b) != 0usize {
+            b += 1usize;
+        }
+        if b > self.limit.* {
+            self.limit.* = b;
+        }
+        self.contractions.* += 1usize;
+        self.forest[b].* = Label.new(b, 0i64);
+        self.forest[b].side.* = .outer;
+        self.forest[b].mate.* = self.mate_id(base);
+        self.add(b, base);
+        self.half_cycle(b, u, base);
+        self.reverse(b, 1usize, self.forest[b].degree.*);
+        self.half_cycle(b, v, base);
+        self.set_head(b, b);
+        for i in 1usize..(self.limit.* + 1usize) {
+            self.store(b, i, Link.absent());
+        }
+        for i in 1usize..(self.n.* + 1usize) {
+            self.members[self.cell(b, i)].* = 0usize;
+        }
+        for i in 0usize..self.forest[b].degree.* {
+            let x = self.child(b, i);
+            if x > self.n.* {
+                self.nested.* += 1usize;
+            }
+            for j in 1usize..(self.limit.* + 1usize) {
+                continue while j == b;
+                let e = self.edge(x, j);
+                continue while e.reward == 0i64;
+                let old = self.edge(b, j);
+                if old.reward == 0i64 or self.delta(e) < self.delta(old) {
+                    self.store(b, j, e);
+                }
+            }
+            for j in 1usize..(self.n.* + 1usize) {
+                if self.members[self.cell(x, j)].* != 0usize {
+                    self.members[self.cell(b, j)].* = x;
+                }
+            }
+        }
+        self.refresh(b);
+    }
+
+    -- An inner blossom whose dual vanishes splits. Rebuild the
+    -- alternating prefix toward the entry edge, freeing the other arc.
+    fn expand(*self, b: usize) {
+        self.expansions.* += 1usize;
+        let n = self.forest[b].degree.*;
+        for i in 0usize..n {
+            let x = self.child(b, i);
+            self.set_head(x, x);
+        }
+        let parent = self.forest[b].parent.*;
+        let x = self.members[self.cell(b, self.edge(b, parent).x)].*;
+        let stop = self.orient(b, x);
+        var i = 0usize;
+        while i < stop {
+            let a = self.child(b, i);
+            let c = self.child(b, i + 1usize);
+            self.forest[a].parent.* = self.edge(c, a).x;
+            self.forest[a].side.* = .inner;
+            self.forest[c].side.* = .outer;
+            self.forest[a].slack.* = 0usize;
+            self.refresh(c);
+            self.enqueue(c);
+            i += 2usize;
+        }
+        self.forest[x].side.* = .inner;
+        self.forest[x].parent.* = parent;
+        for j in (stop + 1usize)..n {
+            let y = self.child(b, j);
+            self.forest[y].side.* = .free;
+            self.refresh(y);
+        }
+        self.forest[b].head.* = 0usize;
+    }
+
+    fn tight(*self, e: Link) -> bool {
+        let u = self.top(e.x);
+        let v = self.top(e.y);
+        if self.side(v) == .free {
+            self.forest[v].parent.* = e.x;
+            self.forest[v].side.* = .inner;
+            let x = self.top(self.mate_id(v));
+            self.forest[x].side.* = .outer;
+            self.forest[x].slack.* = 0usize;
+            self.forest[v].slack.* = 0usize;
+            self.enqueue(x);
+        } else if self.side(v) == .outer {
+            let base = self.ancestor(u, v);
+            if base == 0usize {
+                self.augment(u, v);
+                self.augment(v, u);
+                return true;
+            }
+            self.contract(u, v, base);
+        }
+        false
+    }
+
+    fn shift(*self) -> bool {
+        var d1 = i64.MAX;
+        var d2 = i64.MAX;
+        var d3 = i64.MAX;
+        var d4 = i64.MAX;
+        for i in 1usize..(self.n.* + 1usize) {
+            if self.side(self.top(i)) == .outer {
+                d1 = d1.min(self.forest[i].dual.*);
+            }
+        }
+        for i in 1usize..(self.limit.* + 1usize) {
+            continue while self.top(i) != i;
+            if i > self.n.* and self.side(i) == .inner {
+                d4 = d4.min(self.forest[i].dual.* / 2i64);
+            }
+            let x = self.forest[i].slack.*;
+            if x != 0usize {
+                let gap = self.delta(self.edge(x, i));
+                if self.side(i) == .free {
+                    d2 = d2.min(gap);
+                }
+                if self.side(i) == .outer {
+                    d3 = d3.min(gap / 2i64);
+                }
+            }
+        }
+        let step = d1.min(d2).min(d3).min(d4);
+        assert(step >= 0i64 and step < i64.MAX);
+        for i in 1usize..(self.n.* + 1usize) {
+            let s = self.side(self.top(i));
+            if s == .outer {
+                self.forest[i].dual.* -= step;
+            }
+            if s == .inner {
+                self.forest[i].dual.* += step;
+            }
+        }
+        for i in (self.n.* + 1usize)..(self.limit.* + 1usize) {
+            continue while self.top(i) != i;
+            if self.side(i) == .outer {
+                self.forest[i].dual.* += 2i64 * step;
+            }
+            if self.side(i) == .inner {
+                self.forest[i].dual.* -= 2i64 * step;
+            }
+        }
+        step < d1
+    }
+
+    fn improve(*self) -> bool {
+        self.head.* = 0usize;
+        self.tail.* = 0usize;
+        for x in 1usize..(self.limit.* + 1usize) {
+            self.forest[x].queued.* = false;
+            self.forest[x].side.* = .free;
+            self.forest[x].slack.* = 0usize;
+        }
+        for x in 1usize..(self.limit.* + 1usize) {
+            if self.top(x) == x and self.mate_id(x) == 0usize {
+                self.forest[x].parent.* = 0usize;
+                self.forest[x].side.* = .outer;
+                self.enqueue(x);
+            }
+        }
+        return false while self.tail.* == 0usize;
+        while true {
+            while self.head.* != self.tail.* {
+                let i = self.queue[self.head.*].*;
+                self.head.* = (self.head.* + 1usize) % (self.n.* + 1usize);
+                self.forest[i].queued.* = false;
+                continue while self.side(self.top(i)) == .inner;
+                for j in 1usize..(self.n.* + 1usize) {
+                    let e = self.edge(i, j);
+                    continue while e.reward == 0i64 or self.top(i) == self.top(j);
+                    if self.delta(e) == 0i64 {
+                        return true while self.tight(e);
+                    } else {
+                        self.relax(i, self.top(j));
+                    }
+                }
+            }
+            return false while not self.shift();
+            for x in 1usize..(self.limit.* + 1usize) {
+                let u = self.forest[x].slack.*;
+                if self.top(x) == x and u != 0usize and self.top(u) != x {
+                    let e = self.edge(u, x);
+                    return true while self.delta(e) == 0i64 and self.tight(e);
+                }
+            }
+            for x in (self.n.* + 1usize)..(self.limit.* + 1usize) {
+                if self.top(x) == x and self.side(x) == .inner and self.forest[x].dual.* == 0i64 {
+                    self.expand(x);
+                }
+            }
+        }
+        false
+    }
+
+    fn initialize(*self, perfect: bool) {
+        let n = self.n.*;
+        let bonus = if perfect { (n.as(i64) + 1i64) * 4294967296i64 } else { 0i64 }
+        var high = 0i64;
+        self.limit.* = n;
+        self.clock.* = 0usize;
+        self.contractions.* = 0usize;
+        self.expansions.* = 0usize;
+        self.nested.* = 0usize;
+        for i in 0usize..n {
+            for j in i..n {
+                let w = self.cost[i * n + j].*;
+                let reward = if w == null { 0i64 } else { 0i64.max(w.as(i64) + bonus) }
+                high = high.max(reward);
+                self.store(i + 1usize, j + 1usize, Link { x: i + 1usize, y: j + 1usize, reward: reward });
+            }
+        }
+        for i in 1usize..(n + 1usize) {
+            self.forest[i].* = Label.new(i, high);
+            self.members[self.cell(i, i)].* = i;
+        }
+    }
+
+    pub fn begin(*self, perfect: bool) -> !BlossomErr Candidate<Self, owner>
+    where
+        quote owner: *WeightedMatching<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return error BlossomErr.Active while self.active.*;
+        self.initialize(perfect);
+        var edges = 0usize;
+        while self.improve() {
+            edges += 1usize;
+        }
+        return error BlossomErr.NoPerfect while perfect and edges * 2usize != self.n.*;
+        self.active.* = true;
+        var value = 0i64;
+        for x in 1usize..(self.n.* + 1usize) {
+            let y = self.mate_id(x);
+            if y > x {
+                value += self.cost[(x - 1usize) * self.n.* + y - 1usize].*.unwrap().as(i64);
+            }
+        }
+        Candidate<Self, owner> { score: value }
+    }
+
+    pub fn finish(*self, t: Candidate<Self, owner>, commit: bool)
+    where
+        quote owner: *WeightedMatching<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let value = t.consume();
+        if commit {
+            self.score.* = value;
+            for i in 1usize..(self.n.* + 1usize) {
+                self.saved[i].* = self.mate_id(i);
+            }
+        }
+        self.active.* = false;
+    }
+
+    pub fn weight(*self) -> i64 = self.score.*;
+
+    pub fn mate(*self, x: usize) -> ?usize {
+        return null while x >= self.n.*;
+        let y = self.saved[x + 1usize].*;
+        if y == 0usize { null } else { y - 1usize }
+    }
+
+    pub fn blossoms(*self) -> usize = self.contractions.*;
+    pub fn nested(*self) -> usize = self.nested.*;
+    pub fn expansions(*self) -> usize = self.expansions.*;
+
+    -- Complementary slackness is checked on original edges, including
+    -- all enclosing odd sets (not only top-level representatives).
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.n.*;
+        var primal = 0i64;
+        var dual = 0i64;
+        for i in 1usize..(n + 1usize) {
+            let j = self.mate_id(i);
+            return false while j > n or (j != 0usize and self.mate_id(j) != i);
+            let y = self.forest[i].dual.*;
+            return false while y < 0i64 or (j == 0usize and y != 0i64);
+            dual += y;
+            for k in (i + 1usize)..(n + 1usize) {
+                let e = self.edge(i, k);
+                e match {
+                    .missing => {
+                        return false while j == k;
+                    },
+                    .edge(w) => {
+                        var gap = self.delta(e);
+                        for b in (n + 1usize)..(self.limit.* + 1usize) {
+                            if self.top(b) != 0usize and self.members[self.cell(b, i)].* != 0usize and self.members[self.cell(b, k)].* != 0usize {
+                                gap += self.forest[b].dual.*;
+                            }
+                        }
+                        return false while gap < 0i64 or (j == k and gap != 0i64);
+                        if j == k {
+                            primal += 2i64 * w;
+                        }
+                    },
+                }
+            }
+        }
+        for b in (n + 1usize)..(self.limit.* + 1usize) {
+            continue while self.top(b) == 0usize;
+            let z = self.forest[b].dual.*;
+            return false while z < 0i64 or self.forest[b].degree.* % 2usize != 1usize;
+            var count = 0usize;
+            for i in 1usize..(n + 1usize) {
+                if self.members[self.cell(b, i)].* != 0usize {
+                    count += 1usize;
+                }
+            }
+            return false while count < 3usize or count % 2usize == 0usize;
+            dual += (count / 2usize).as(i64) * z;
+        }
+        primal == dual
+    }
+}
