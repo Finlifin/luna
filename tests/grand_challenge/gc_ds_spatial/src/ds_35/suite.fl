@@ -1,0 +1,246 @@
+use ds_35.{Action, Beats, Edit, Statistics, Track}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn equal(a: Track, b: Track) -> bool {
+    a.fixed == b.fixed and a.delta == b.delta and a.down == b.down and a.up == b.up and a.floor == b.floor and a.peak == b.peak
+}
+
+pure comptime fn reference() -> u64 {
+    let ops: meta.List<Track> =
+        [
+            Track { delta: 0, down: 0, up: 0, fixed: false, floor: 0, peak: 0 },
+            Track { delta: 7, down: 0, up: 7, fixed: false, floor: 0, peak: 0 },
+            Track { delta: -3, down: -3, up: 0, fixed: false, floor: 0, peak: 0 },
+            Track { delta: -6, down: 0, up: 0, fixed: true, floor: -6, peak: -6 },
+        ];
+    for a in ops {
+        for b in ops {
+            for c in ops {
+                let ab = Track.as(Action).join(a, b);
+                let bc = Track.as(Action).join(b, c);
+                if not equal(Track.as(Action).join(ab, c), Track.as(Action).join(a, bc)) {
+                    meta.compilation.err("non-associative history action")
+                }
+            }
+        }
+    }
+    let initial: meta.List<u64> = [1, 9, 4, 2, 8, 2, 7];
+    var value = 4u64 * (9u64 - 4u64);
+    for i in [4, 0, 6] {
+        var x = initial[i];
+        if x > 7u64 {
+            x = 7u64;
+        }
+        x = x + 10u64;
+        if x < 13u64 {
+            x = 13u64;
+        }
+        value = value * 100u64 + x;
+    }
+    value
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let a: Array<i32, 7> = [1, 9, 4, 2, 8, 2, 7];
+        let t = Beats<.A = A, .allocator = allocator>.try_new(a.as_slice())! {
+            _ as err => {
+                return deliver_alloc<allocator>(error err);
+            },
+        }
+        assert(t.update(0usize, 7usize, .chmin, 7i32));
+        assert(t.update(0usize, 7usize, .add, 10i32));
+        assert(t.update(0usize, 7usize, .chmax, 13i32));
+        assert(t.update(0usize, 7usize, .assign, -4i32));
+        assert(t.verify_invariants());
+        assert(t.update(2usize, 6usize, .add, 9i32));
+        let r = t.query(2usize, 6usize).unwrap();
+        assert(r.lowest == -4i64 and r.hi == 5i64 and r.lo == 5i64 and t.verify_invariants());
+        let first = t.query(0usize, 1usize).unwrap();
+        let last = t.query(6usize, 7usize).unwrap();
+        r.sum.as(u64) * 1000000u64 + r.highest.as(u64) * 10000u64 + first.highest.as(u64) * 100u64 + last.highest.as(u64)
+    }
+}
+
+struct Step {
+    l: usize,
+    r: usize,
+    edit: Edit,
+    value: i32,
+    start: usize,
+    end: usize,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let i = (Random()# % 17u64).as(usize);
+        let j = (Random()# % 17u64).as(usize);
+        let a = (Random()# % 17u64).as(usize);
+        let b = (Random()# % 17u64).as(usize);
+        let all = Random()# % 4u64 == 0u64;
+        let edit: Edit = (Random()# % 7u64) match {
+            0u64 => .assign,
+            1u64 => .chmin,
+            2u64 => .chmin,
+            3u64 => .chmax,
+            4u64 => .chmax,
+            _ => .add,
+        }
+        Self {
+            l: if all { 0usize } else { i.min(j) },
+            r: if all { 17usize } else { i.max(j) + 1usize },
+            edit: edit,
+            value: (Random()# % 51u64).as(i32) - 25i32,
+            start: a.min(b),
+            end: a.max(b) + 1usize,
+        }
+    }
+}
+
+struct Dynamic {
+    tree: Beats,
+}
+
+impl NaiveOracle<Step, Statistics> for Dynamic {
+    fn initial() -> Self {
+        let values = Array<i32, 17>.from_fn(|i| i.as(i32) - 8i32);
+        Self { tree: Beats.new(values.as_slice()) }
+    }
+
+    fn apply(*self, s: *Step) -> Statistics {
+        assert(self.tree.update(s.l.*, s.r.*, s.edit.*, s.value.*));
+        self.tree.query(s.start.*, s.end.*).unwrap()
+    }
+
+    fn verify_invariants(*self) -> bool = self.tree.verify_invariants();
+}
+
+struct Model {
+    now: Array<i64, 17>,
+    lows: Array<i64, 17>,
+    highs: Array<i64, 17>,
+}
+
+impl NaiveOracle<Step, Statistics> for Model {
+    fn initial() -> Self {
+        Self {
+            now: Array<i64, 17>.from_fn(|i| i.as(i64) - 8i64),
+            lows: Array<i64, 17>.from_fn(|i| i.as(i64) - 8i64),
+            highs: Array<i64, 17>.from_fn(|i| i.as(i64) - 8i64),
+        }
+    }
+
+    fn apply(*self, s: *Step) -> Statistics {
+        let x = s.value.*.as(i64);
+        for i in s.l.*..s.r.* {
+            let old = self.now[i].*;
+            let y = s.edit.* match {
+                .assign => x,
+                .chmin => old.min(x),
+                .chmax => old.max(x),
+                .add => old + x,
+            }
+            self.now[i].* = y;
+            self.lows[i].* = self.lows[i].*.min(y);
+            self.highs[i].* = self.highs[i].*.max(y);
+        }
+        var r = Statistics { lo: i64.MAX, hi: i64.MIN, sum: 0i128, lowest: i64.MAX, highest: i64.MIN }
+        for j in s.start.*..s.end.* {
+            r.lo = r.lo.min(self.now[j].*);
+            r.hi = r.hi.max(self.now[j].*);
+            r.sum += self.now[j].*.as(i128);
+            r.lowest = r.lowest.min(self.lows[j].*);
+            r.highest = r.highest.max(self.highs[j].*);
+        }
+        r
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 0usize..17usize {
+            return false while self.lows[i].* > self.now[i].* or self.highs[i].* < self.now[i].*;
+        }
+        true
+    }
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Dynamic, Model, Step, Statistics, .label = "DS-35", .seed = 35u64).unwrap() matches null);
+    let x: u64 = Fixture.run();
+    assert(x == EXPECTED);
+    x
+}
+
+test compare_segment_history_with_per_point_extrema {
+    assert(run() == 20171317u64);
+}
+
+test track_composition_preserves_both_envelopes {
+    let ops: Array<Track, 5> = [Track.shift(0i64), Track.shift(7i64), Track.shift(-3i64), Track.set(-6i64), Track.set(28i64)];
+    for i in 0usize..5usize {
+        for j in 0usize..5usize {
+            for k in 0usize..5usize {
+                let a = ops[i].*;
+                let b = ops[j].*;
+                let c = ops[k].*;
+                let t = a.then(b).then(c);
+                assert(t == a.then(b.then(c)));
+                for h in 0usize..51usize {
+                    let x = h.as(i64) - 25i64;
+                    let y = a.value(x);
+                    let z = b.value(y);
+                    let w = c.value(z);
+                    assert(t.value(x) == w and t.lowest(x) == x.min(y).min(z).min(w) and t.highest(x) == x.max(y).max(z).max(w));
+                }
+            }
+        }
+    }
+}
+
+test strict_second_values_and_repeated_assignment {
+    let values: Array<i32, 8> = [1, 1, 4, 4, 5, 5, 9, 9];
+    let t = Beats.new(values.as_slice());
+    assert(t.update(0usize, 8usize, .chmin, 5i32));
+    assert(t.update(0usize, 8usize, .chmax, 4i32));
+    assert(t.query(0usize, 8usize).unwrap().sum == 36i128);
+    assert(t.update(0usize, 8usize, .add, 21i32));
+    assert(t.update(0usize, 8usize, .assign, 7i32));
+    assert(t.update(0usize, 8usize, .add, -23i32));
+    assert(t.update(0usize, 8usize, .assign, 10i32));
+    assert(t.update(0usize, 8usize, .chmin, 6i32));
+    assert(t.verify_invariants());
+    for i in 0usize..8usize {
+        let s = t.query(i, i + 1usize).unwrap();
+        assert(s.sum == 6i128 and s.lowest == -16i64);
+        assert(s.highest == if i < 4usize { 25i64 } else { 26i64 });
+    }
+}
+
+test empty_ranges_and_widened_addition {
+    let one: Array<i32, 1> = [i32.MAX];
+    let empty = Beats.new(one.as_slice().slice(0usize, 0usize).unwrap());
+    assert(empty.query(0usize, 0usize) matches null);
+    assert(empty.update(0usize, 0usize, .assign, 42i32) and empty.verify_invariants());
+    let t = Beats.new(one.as_slice());
+    assert(not t.update(1usize, 0usize, .add, 3i32));
+    assert(not t.update(0usize, 2usize, .add, 3i32));
+    assert(t.query(0usize, 2usize) matches null);
+    assert(t.update(0usize, 1usize, .add, i32.MAX));
+    assert(t.update(0usize, 1usize, .add, i32.MIN));
+    let r = t.query(0usize, 1usize).unwrap();
+    assert(r.highest == 4294967294i64 and r.sum == 2147483646i128);
+}

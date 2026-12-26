@@ -1,0 +1,8 @@
+pub use ds_35.{Beats, Edit, Statistics}
+use gc_harness.{Digest256, expected_digest, report_word}
+
+pub fn main() -> i32 {
+    const BEATS: Digest256 = expected_digest([ds_35.EXPECTED]);
+    report_word("DS-35", BEATS, ds_35.run());
+    0i32
+}
