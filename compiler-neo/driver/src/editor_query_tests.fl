@@ -1,0 +1,175 @@
+use engine.DriverEngine;
+use requests.{SemanticRequest, SessionOptions}
+use std.prelude.*;
+
+fn complete(engine: *DriverEngine, path: str, text: str, marker: str, prefix: usize) -> String {
+    let req = SemanticRequest {
+        path: path,
+        file: path,
+        offset: text.find(marker).unwrap().as(usize) + prefix,
+        editor: .completion,
+        recover_index: true,
+    }
+    engine.execute_semantic(.outline_cmd, req).unwrap().payload
+}
+
+test editor_completion_respects_import_scope_aliases_and_local_lifetimes {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let root = project.absolute("compiler-neo/driver/fixtures/wave6_query").unwrap();
+    let path = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let src =
+        "pub mod api; use api.load as fetch;\n"
+        "fn unrelated(other: u32) -> u32 { other }\n"
+        "pub fn caller(arg: u32) -> u32 {\n"
+        "    let first = fetch(arg);\n"
+        "    let next = api.load(first);\n"
+        "    next\n"
+        "}\n";
+    engine.set_overlay(path.as_str(), src).unwrap();
+    engine
+        .set_overlay(api.as_str(), "pub fn load(x: u32) -> u32 { x } private fn local_only() {}")
+        .unwrap();
+
+    let init = complete(engine.ref, path.as_str(), src, "fetch(arg)", 0usize);
+    std.panic.assert(init.contains("\"label\":\"fetch\""));
+    std.panic.assert(init.contains("\"label\":\"arg\""));
+    std.panic.assert(not init.contains("\"label\":\"load\""));
+    std.panic.assert(not init.contains("\"label\":\"first\""));
+    std.panic.assert(not init.contains("\"label\":\"other\""));
+    std.panic.assert(not init.contains("\"label\":\"next\""));
+
+    let qualified = complete(engine.ref, path.as_str(), src, "api.load(first)", 6usize);
+    std.panic.assert(qualified.contains("\"label\":\"load\""));
+    std.panic.assert(not qualified.contains("\"label\":\"local_only\""));
+    std.panic.assert(not qualified.contains("\"label\":\"loop\""));
+
+    let arg = complete(engine.ref, path.as_str(), src, "first);", 2usize);
+    std.panic.assert(arg.contains("\"label\":\"first\""));
+    std.panic.assert(not arg.contains("\"label\":\"fetch\""));
+}
+
+test editor_completion_distinguishes_value_and_type_members {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let path = "/tmp/neo-editor-member-completion.fl";
+    let src =
+        "struct Point { x: u32, y: u32, }\n"
+        "struct Pair { first: Point, second: Point, }\n"
+        "fn project(pair: Pair) -> u32 { pair.first.x }\n"
+        "impl Point {\n"
+        "    fn origin() -> Point { Point { x: 0, y: 0 } }\n"
+        "    fn sum(self) -> u32 { self.x + self.y }\n"
+        "}\n"
+        "fn demo(point: Point) -> u32 { point.sum() }\n"
+        "fn make() -> Point { Point.origin() }\n"
+        "fn use_local() -> u32 { let p = Point { x: 1, y: 2 } p.x }\n";
+    engine.set_overlay(path, src).unwrap();
+    let value = complete(engine.ref, path, src, "point.sum", 6usize);
+    std.panic.assert(value.contains("\"label\":\"x\",\"kind\":5"));
+    std.panic.assert(value.contains("\"label\":\"sum\",\"kind\":2"));
+    std.panic.assert(not value.contains("\"label\":\"origin\""));
+    std.panic.assert(not value.contains("\"label\":\"fn\""));
+
+    let receiver = complete(engine.ref, path, src, "self.x", 5usize);
+    std.panic.assert(receiver.contains("\"label\":\"sum\""));
+    let field = complete(engine.ref, path, src, "pair.first.x", 11usize);
+    std.panic.assert(field.contains("\"label\":\"x\""));
+    std.panic.assert(not field.contains("\"label\":\"first\""));
+    let ty = complete(engine.ref, path, src, "Point.origin", 6usize);
+    std.panic.assert(ty.contains("\"label\":\"origin\""));
+    std.panic.assert(not ty.contains("\"label\":\"x\""));
+    let local = complete(engine.ref, path, src, "p.x", 3usize);
+    std.panic.assert(local.contains("\"label\":\"x\""));
+    std.panic.assert(not local.contains("\"label\":\"y\""));
+}
+
+test editor_batch_hints_match_binding_slots_and_half_open_ranges {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let path = "/tmp/neo-editor-hints.fl";
+    let src =
+        "fn a() -> bool { let value = true; value }\n"
+        "fn b() -> u32 { let value = 2u32; let typed: u32 = value; var count = typed; count }\n";
+    engine.set_overlay(path, src).unwrap();
+    var req = SemanticRequest {
+        path: path,
+        file: path,
+        editor: .hints(0usize, src.len().as(usize)),
+        recover_index: true,
+    }
+    let all = engine.execute_semantic(.query_cmd(.type_q), req).unwrap();
+    std.panic.assert_eq(all.exit_code, 0i32);
+    std.panic.assert(all.payload.contains("\"label\":\": bool\""));
+    std.panic.assert(all.payload.contains("\"label\":\": u32\""));
+    let start = src.find("value = 2").unwrap().as(usize) + 5usize;
+    let end = src.find("count = typed").unwrap().as(usize) + 5usize;
+    req.editor = .hints(start, end);
+    let one = engine.execute_semantic(.query_cmd(.type_q), req).unwrap();
+    std
+        .panic
+        .assert_eq(
+            one.payload.as_str(),
+            "[{\"position\":{\"line\":1,\"character\":25},\"label\":\": u32\",\"kind\":1,\"paddingLeft\":false}]",
+        );
+}
+
+test editor_type_definition_preserves_module_identity_for_homonyms {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let root = project.absolute("compiler-neo/driver/fixtures/wave6_query").unwrap();
+    let path = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let src =
+        "pub mod api; use api.Point as Remote;\n"
+        "struct Point { y: u32, }\n"
+        "fn read(p: Remote) -> u32 { p.x }\n";
+    engine.set_overlay(path.as_str(), src).unwrap();
+    engine.set_overlay(api.as_str(), "pub struct Point { pub x: u32, }").unwrap();
+    let req = SemanticRequest {
+        path: path.as_str(),
+        file: path.as_str(),
+        offset: src.find("p.x").unwrap().as(usize),
+        editor: .type_definition,
+        recover_index: true,
+    }
+    let result = engine.execute_semantic(.query_cmd(.type_q), req).unwrap();
+    std.panic.assert_eq(result.exit_code, 0i32);
+    std.panic.assert(result.payload.contains("/api.fl"));
+    std.panic.assert(not result.payload.contains("/lib.fl"));
+}
+
+test editor_hint_ranges_use_utf16_and_exclude_the_end {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    var session = rpc.Session {
+        protocol: String.from_str("lsp"),
+        cache_dir: String.new(),
+        sysroot: String.new(),
+    }
+    let path = "/tmp/neo-editor-hints-utf16.fl";
+    let src = "fn demo() -> u32 { {- 🙂 -} let x = 7u32; let y = x; y }";
+    engine.set_overlay(path, src).unwrap();
+    let packet =
+        rpc_json
+            .Json
+            .parse(
+                "{\"textDocument\":{\"uri\":\"file:///tmp/neo-editor-hints-utf16.fl\"},"
+                "\"range\":{\"start\":{\"line\":0,\"character\":33},\"end\":{\"line\":0,\"character\":47}}}",
+            )
+            .unwrap();
+    let result =
+        lsp.route(session.ref, engine.ref, packet.ref, "textDocument/inlayHint", 0usize, false).unwrap();
+    std
+        .panic
+        .assert_eq(
+            result.as_str(),
+            "[{\"position\":{\"line\":0,\"character\":33},\"label\":\": u32\",\"kind\":1,\"paddingLeft\":false}]",
+        );
+}

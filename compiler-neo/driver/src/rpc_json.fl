@@ -6,6 +6,7 @@
 use luna_base.str_as_bytes;
 use std.collections.HashSet;
 use std.prelude.*;
+use std.sync.Send;
 
 enum Kind {
     object,
@@ -17,7 +18,7 @@ enum Kind {
     nil,
 }
 
-derive Clone, Copy, Eq for Kind;
+derive Clone, Copy, Eq, Send for Kind;
 
 struct Token {
     kind: Kind,
@@ -26,7 +27,7 @@ struct Token {
     end: usize,
 }
 
-derive Clone, Copy for Token;
+derive Clone, Copy, Send for Token;
 
 pub struct Overlay {
     pub path: String,
@@ -37,6 +38,8 @@ pub struct Json {
     tokens: Vec<Token>,
     strings: Vec<String>,
 }
+
+derive Send for Json;
 
 impl Json {
     pub fn parse(text: str) -> ?Self {

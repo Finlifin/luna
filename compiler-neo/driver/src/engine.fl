@@ -75,6 +75,7 @@ where
         outcomes modify(self) and kill(self.fs) and read(path, text) and io_effect(),
     {
         let full = project.absolute(path)!;
+        self.state.invalidate_inputs();
         let existed = self.fs.clear_overlay(full.as_str());
         self.fs.set_text(full.as_str(), text)! {
             _ => {
@@ -97,6 +98,9 @@ where
             _ => return false,
         }
         let removed = self.fs.clear_overlay(full.as_str());
+        if removed {
+            self.state.invalidate_inputs();
+        }
         if removed and self.overlay_count.* > 0usize {
             self.overlay_count.* -= 1usize;
         }

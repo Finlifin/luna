@@ -15,7 +15,10 @@ use luna_fcu.{
     UnitResult,
 }
 use project.Project;
+use std.mem.Arc;
+use std.sync.AtomicBool;
 use requests.{DriverCommand, DriverErr, SemanticRequest}
+use resident_tests;
 use revisions.Revision;
 use source_map.{FileId, SourceMap}
 use std.prelude.*;
@@ -25,6 +28,7 @@ pub struct CheckStats {
     pub hits: usize = 0usize,
     pub invalidations: usize = 0usize,
     pub mounts: usize = 0usize,
+    pub snapshot_hits: usize = 0usize,
     pub index_hits: usize = 0usize,
     pub reused_files: usize = 0usize,
     pub traced_files: usize = 0usize,
@@ -58,17 +62,128 @@ impl ResidentWatermarks {
     }
 }
 
+struct WatchedDirectory {
+    path: String,
+    stamp: native_hotpatch.WatchDirMeta,
+}
+
+-- Project discovery is independent of snapshot identity. Re-read manifests
+-- on the fast path, then validate all contributing directories and files.
+-- A VFS event or an unverifiable stamp falls back to the full content key.
+struct Watch {
+    enabled: bool = false,
+    generation: u64 = 0u64,
+    key: Digest256 = Digest256.ZERO,
+    opts: requests.SessionOptions = requests.SessionOptions.default_options(),
+    files: Vec<project.FileStamp> = Vec<project.FileStamp>.new(),
+    directories: Vec<WatchedDirectory> = Vec<WatchedDirectory>.new(),
+    before_sec: i64 = 0i64,
+    before_nsec: i64 = 0i64,
+}
+
+fn graph_key(graph: *luna_resolve.WorkspaceGraph, single: bool, fuel: u64) -> Digest256 {
+    var hash = luna_base.Blake3Hasher.new();
+    hash.write_u64(fuel);
+    hash.write_u32(single.select(1u32, 0u32));
+    hash.write_u64(graph.primary_index.*.as(u64));
+    hash.write_u64(graph.sysroot_count.*.as(u64));
+    hash.write_u64(graph.packages.len().as(u64));
+    var empty = SourceMap.new();
+    for i in 0usize..graph.packages.len() {
+        let pkg = graph.packages[i];
+        project.feed_package_tier(hash.ref, pkg, empty.ref, 0usize, 0usize);
+        project.feed(hash.ref, pkg.root_dir.as_str());
+        hash.write_u32(pkg.id.*.raw_u16().as(u32));
+        hash.write_u32(pkg.is_sysroot.*.select(1u32, 0u32));
+        hash.write_u32(pkg.selected_root.*.select(1u32, 0u32));
+        hash.write_u32(pkg.default_member.*.select(1u32, 0u32));
+        hash.write_u32(pkg.builtin_impl_exempt.*.select(1u32, 0u32));
+        hash.write_u64(pkg.dep_dev.len().as(u64));
+        for j in 0usize..pkg.dep_dev.len() {
+            hash.write_u32(pkg.dep_dev[j].*.select(1u32, 0u32));
+        }
+    }
+    hash.finish_256()
+}
+
+impl Watch {
+    fn begin(*self, graph: *luna_resolve.WorkspaceGraph, single: bool, opts: requests.SessionOptions, req: SemanticRequest) {
+        return while not self.enabled.*;
+        self.enabled.* = false;
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            return while not req.expression.is_empty() or req.path.is_empty();
+            -- A nested manifest can disappear in a skipped subtree.
+            return while single and project.is_package_root_entry_name(req.path);
+            let now? = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).ok() else { return; }
+            self.before_sec.* = now.as_secs().as(i64);
+            self.before_nsec.* = now.subsec_nanos().as(i64);
+            self.key.* = graph_key(graph, single, req.fuel);
+            self.opts.* = opts;
+            self.enabled.* = true;
+        }
+    }
+
+    fn directory(*self, path: str) {
+        return while not self.enabled.*;
+        let meta? = native_hotpatch.stat_dir_meta(path) else {
+            self.enabled.* = false;
+            return;
+        }
+        self.enabled.* = native_hotpatch.stamp_older_than(
+            meta.ctime_sec, meta.ctime_nsec, self.before_sec.*, self.before_nsec.*,
+        );
+        self.directories.push(WatchedDirectory { path: String.from_str(path), stamp: meta });
+    }
+
+    fn sources(*self, paths: Slice<str>) {
+        return while not self.enabled.*;
+        for i in 0usize..paths.len() {
+            let stamp = project.stat_file(paths[i].*)! {
+                _ => {
+                    self.enabled.* = false;
+                    return;
+                },
+            }
+            if not native_hotpatch.stamp_older_than(
+                stamp.ctime_secs, stamp.ctime_nanos, self.before_sec.*, self.before_nsec.*,
+            ) {
+                self.enabled.* = false;
+                return;
+            }
+            self.files.push(stamp);
+        }
+    }
+
+    fn current(*self, req: SemanticRequest, opts: requests.SessionOptions, generation: u64) -> bool {
+        return false while not self.enabled.* or self.generation.* != generation
+            or self.opts.* != opts or not req.expression.is_empty();
+        var scratch = SourceMap.new();
+        let (graph, single) = project.read_graph(req, opts, scratch.ref, false, null)! {
+            _ => return false,
+        }
+        return false while self.key.* != graph_key(graph.ref, single, req.fuel);
+        for i in 0usize..self.directories.len() {
+            let dir = self.directories[i];
+            return false while native_hotpatch.stat_dir_meta(dir.path.as_str()) != dir.stamp.*;
+        }
+        project.stamps_match(self.files.as_slice())
+    }
+}
+
 enum Product {
     checked,
     indexed,
     typed,
+    editor,
 }
 
 derive Clone, Copy, Eq for Product;
 
 struct Epoch {
     product: Product,
-    index: Vec<outline.Hit>,
+    navigation: outline.Builder,
+    sources: SourceMap,
+    watch: Watch,
     path: String,
     dir: String,
     key: Digest256,
@@ -82,13 +197,50 @@ struct Epoch {
     messages: Vec<CompilerDiag>,
 }
 
+fn has_external_inputs(expansions: Slice<luna_resolve.ExpansionRecord>) -> bool {
+    for i in 0usize..expansions.len() {
+        return true while expansions[i].included_path.*.is_some();
+    }
+    false
+}
+
+impl Epoch {
+    fn inputs_current(*self) -> bool {
+        let records = self.navigation.tree.expansions;
+        for i in 0usize..records.len() {
+            return false while not records.get(i).unwrap().input_current(self.sources, self.world.strings);
+        }
+        true
+    }
+
+    fn accepts(*self, req: SemanticRequest, need: Product) -> bool {
+        return false while self.path.as_str() != req.path or self.dir.as_str() != req.cache_dir;
+        let product = self.product.*;
+        if need == .checked {
+            -- Type queries do not publish a disk image or a failed check.
+            return product == .checked or product == .editor
+                or (product == .typed and self.code.* == 0i32 and req.cache_dir.is_empty());
+        }
+        return false while product == .checked;
+        return false while need == .typed and product == .indexed;
+        return true while self.code.* == 0i32 or req.recover_index;
+        -- A strict navigation query only depends on a clean front end.
+        need == .indexed and not frontend.has_errors(self.navigation.front_messages)
+    }
+}
+
 struct Hit {
     diagnostics: Vec<CompilerDiag>,
+    sources: ?SourceMap,
     status: i32,
     text: String,
 }
 
 struct Session {
+    cancel: ?Arc<AtomicBool> = null,
+    editor: bool = false,
+    payload_only: bool = false,
+    generation: u64 = 0u64,
     epochs: Vec<Epoch>,
     stats: CheckStats,
     watermarks: ResidentWatermarks = ResidentWatermarks.default_watermarks(),
@@ -145,10 +297,10 @@ fn source(i: usize, digest: Digest128) -> Observation =
 
 fn module(i: usize) -> AnalUnit = AnalUnit.of(.module_exports, i.as(u32), .sub = 1u16);
 
-fn dependencies(key: Digest256, map: *SourceMap) -> Vec<Observation> {
+fn dependencies(key: Digest256, map: *SourceMap, count: usize) -> Vec<Observation> {
     var observations = Vec<Observation>.new();
     observations.push(Observation.new(.build_config_key, 0u64, Digest128.from_blake3_256(key.bytes)));
-    for i in 0usize..map.len() {
+    for i in 0usize..count {
         let file = FileId.from_raw(i.as(u32)).unwrap();
         observations.push(source(i, Digest128.hash_str(map.text(file).unwrap())));
     }
@@ -211,7 +363,8 @@ fn register(
 fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revision) {
     return while not compatible(epoch.ref, project, fc);
     rev.collect(epoch.ref.world, map.len());
-    rev.previous.* = epoch.index;
+    let navigation = epoch.navigation;
+    rev.previous.* = navigation.hits;
     rev.previous_keys.* = epoch.index_keys;
     rev.warm_revisions.* = epoch.warm_revisions;
     fc.* = epoch.world;
@@ -245,30 +398,74 @@ fn local_summary(world: *Fcu, primary: PackageId, name: str) -> !DriverErr ?Stri
 }
 
 impl Session {
+    fn cancelled(*self) -> bool {
+        if self.cancel is signal? do {
+            return signal.as_ref().load(.acquire);
+        }
+        false
+    }
+
     fn new() -> Self = Self { epochs: Vec<Epoch>.new(), stats: CheckStats {} }
 
-    fn take(*self, req: SemanticRequest, project: *Project, map: *SourceMap, need: Product) -> ?Epoch {
+    fn retire(*self, path: str) {
+        var next = self.epochs.len();
+        while next > 0usize {
+            next -= 1usize;
+            if self.epochs[next].path.as_str() == path {
+                let _ = self.epochs.remove(next);
+            }
+        }
+    }
+
+    fn invalidate_inputs(*self)
+    where
+        outcomes modify(self),
+    {
+        self.generation.* = self.generation.* +% 1u64;
+    }
+
+    fn watch(*self) -> Watch = Watch { enabled: self.editor.*, generation: self.generation.* }
+
+    fn take_current(*self, req: SemanticRequest, opts: requests.SessionOptions, need: Product) -> ?Epoch {
+        return null while not self.editor.*;
         var next = self.epochs.len();
         while next != 0usize {
             next -= 1usize;
-            let i = next;
-            let prev = self.epochs[i];
-            continue while prev.path.as_str() != req.path or prev.dir.as_str() != req.cache_dir;
-            let product = prev.product.*;
-            continue while product != need and product != .typed;
-
-            -- A typed index has gone through verification, but does not
-            -- by itself fulfill a request to publish a disk image.
-            continue while need == .checked and product == .typed and not req.cache_dir.is_empty();
-            continue while prev.key.* != project.key.*;
-            let epoch = self.epochs.remove(i).unwrap();
-            let inputs = dependencies(project.configuration.*, map);
-            if epoch.world.verify_or_invalidate(epoch.root, inputs.as_slice()) {
-                return epoch;
-            }
-            self.stats.invalidations.* += 1usize;
+            let prev = self.epochs[next];
+            continue while not prev.accepts(req, need);
+            continue while not prev.watch.current(req, opts, self.generation.*) or not prev.inputs_current();
+            self.stats.snapshot_hits.* += 1usize;
+            return self.epochs.remove(next);
         }
         null
+    }
+
+    fn take(*self, req: SemanticRequest, project: *Project, need: Product) -> ?Epoch {
+        var next = self.epochs.len();
+        while next != 0usize {
+            next -= 1usize;
+            let prev = self.epochs[next];
+            continue while not prev.accepts(req, need) or prev.key.* != project.key.* or not prev.inputs_current();
+            -- The content key already commits to every ordered file and
+            -- configuration input. Re-hash individual files only on edits.
+            return self.epochs.remove(next);
+        }
+        null
+    }
+
+    fn current_check(*self, req: SemanticRequest, opts: requests.SessionOptions) -> ?requests.DriverResponse {
+        let epoch? = self.take_current(req, opts, .checked) else { return null; }
+        var diagnostics = Vec<CompilerDiag>.new();
+        copy_diagnostics(epoch.ref.messages, diagnostics.ref);
+        let response = requests.DriverResponse {
+            exit_code: epoch.code,
+            payload: String.new(),
+            sources: epoch.ref.sources.duplicate(),
+            diagnostics: diagnostics,
+        }
+        self.epochs.push(epoch);
+        self.stats.hits.* += 1usize;
+        response
     }
 
     -- Move an older world into the private compilation transaction.
@@ -287,14 +484,14 @@ impl Session {
             continue while prev.path.as_str() != req.path
                 or prev.dir.as_str() != req.cache_dir
                 or prev.key.* == project.key.*;
-            continue while prev.product.* != need;
+            continue while prev.product.* != need and not (need == .checked and prev.product.* == .editor);
+            let inputs = dependencies(project.configuration.*, map, project.original_files.*);
             let epoch = self.epochs.remove(next).unwrap();
             self.stats.invalidations.* += 1usize;
             if self.watermarks.*.exceeded(epoch.ref.world.capacity_telemetry(), epoch.warm_revisions) {
                 self.stats.watermark_rebuilds.* += 1usize;
                 return null;
             }
-            let inputs = dependencies(project.configuration.*, map);
             let _ = epoch.world.verify_or_invalidate(epoch.root, inputs.as_slice());
             return epoch;
         }
@@ -306,10 +503,9 @@ impl Session {
         req: SemanticRequest,
         cmd: DriverCommand,
         project: *Project,
-        map: *SourceMap,
     ) -> !DriverErr ?Hit {
         let primary = project.primary.*;
-        let epoch? = self.take(req, project, map, .checked) else { return null; }
+        let epoch? = self.take(req, project, .checked) else { return null; }
         var payload = String.new();
 
         if cmd == .inspect_cmd(.verify_insp) {
@@ -334,10 +530,14 @@ impl Session {
 
         var diagnostics = Vec<CompilerDiag>.new();
         copy_diagnostics(epoch.ref.messages, diagnostics.ref);
+        let restored: ?SourceMap = if epoch.expanded { epoch.ref.sources.duplicate() } else { null }
+        -- The full read verified the ordered content key after a VFS
+        -- event. Existing disk stamps are checked again on every fast hit.
+        epoch.ref.watch.generation.* = self.generation.*;
         let status = epoch.code;
         self.epochs.push(epoch);
         self.stats.hits.* += 1usize;
-        return Hit { status: status, text: payload, diagnostics: diagnostics }
+        return Hit { status: status, text: payload, diagnostics: diagnostics, sources: restored }
     }
 
     fn store(
@@ -349,8 +549,11 @@ impl Session {
         code: i32,
         diags: *Vec<CompilerDiag>,
         .revision: Revision = Revision {},
+        .navigation: outline.Builder = outline.Builder {},
+        .watch: Watch = Watch {},
     ) -> !DriverErr void {
-        self.remember(req, project, map, fc, code, diags, .checked, Vec<outline.Hit>.new(), revision)
+        let product: Product = if navigation.ready { .editor } else { .checked }
+        self.remember(req, project, map, fc, code, diags, product, navigation, revision, watch)
     }
 
     fn remember(
@@ -362,13 +565,17 @@ impl Session {
         code: i32,
         diags: *Vec<CompilerDiag>,
         product: Product,
-        index: Vec<outline.Hit>,
+        navigation: outline.Builder,
         revision: Revision,
+        watch: Watch,
     ) -> !DriverErr void {
-        -- Expanded sources require their generated source map for diagnostics.
-        return while map.len() != project.original_files.* and not diags.is_empty();
+        -- Failed includes have no successful input record. Retry to
+        -- observe creation, permission changes or corrected encoding.
+        for i in 0usize..diags.len() {
+            return while diags[i].code.* == luna_base.diag_codes.E3015;
+        }
         let root = AnalUnit.of(.package_attrs, project.primary.*.index().as(u32), .sub = 1u16);
-        let inputs = dependencies(project.configuration.*, map);
+        let inputs = dependencies(project.configuration.*, map, project.original_files.*);
         register(fc.ref, root, inputs.as_slice(), code, project.key.*, revision.ref)!;
         self.stats.traced_files.* += revision.traced_files;
         self.stats.reused_files.* += revision.reused_files;
@@ -377,6 +584,20 @@ impl Session {
 
         var messages = Vec<CompilerDiag>.new();
         copy_diagnostics(diags, messages.ref);
+        let expanded = map.len() != project.original_files.*;
+        let sources = map.duplicate();
+        -- A more complete snapshot supersedes an earlier name-only index.
+        if product == .editor or product == .typed {
+            var next = self.epochs.len();
+            while next != 0usize {
+                next -= 1usize;
+                let prev = self.epochs[next];
+                continue while prev.path.as_str() != req.path or prev.dir.as_str() != req.cache_dir;
+                if prev.product.* == .indexed or product == .editor {
+                    let _ = self.epochs.remove(next);
+                }
+            }
+        }
         if self.epochs.len() >= 4usize {
             let _ = self.epochs.remove(0usize);
         }
@@ -387,13 +608,15 @@ impl Session {
             .push(
                 Epoch {
                     product: product,
-                    index: index,
+                    navigation: navigation,
+                    sources: sources,
+                    watch: watch,
                     path: String.from_str(req.path),
                     dir: String.from_str(req.cache_dir),
                     key: project.key.*,
                     configuration: project.configuration.*,
                     index_keys: revision.keys,
-                    expanded: map.len() != project.original_files.*,
+                    expanded: expanded,
                     root: root,
                     world: fc,
                     warm_revisions: next_warm,

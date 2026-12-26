@@ -116,15 +116,64 @@ pub fn query_offset(text: str, line: usize, column: usize) -> ?usize {
     offset(text, Position { line: line - 1usize, column: column - 1usize })
 }
 
-fn offset(text: str, position: Position) -> ?usize {
-    var map = SourceMap.new(.line_breaks = .editor);
-    let file = map.add("editor", text);
-    utf16_to_byte(map.ref, file, position)
+fn before(pos: Position, other: Position) -> bool {
+    pos.line < other.line or (pos.line == other.line and pos.column < other.column)
 }
 
+-- Scan from a known UTF-16 position. Both values are character boundaries,
+-- never a half-surrogate or the midpoint of CRLF.
+fn advance(text: str, start: Position, end: Position) -> ?usize {
+    var pos = start;
+    var at = 0usize;
+    var cr = false;
+    for ch in text.chars() {
+        if cr and ch == '\n' {
+            cr = false;
+            at += 1usize;
+            continue;
+        }
+        break while not before(pos, end);
+        cr = ch == '\r';
+        if cr or ch == '\n' {
+            pos.line += 1usize;
+            pos.column = 0usize;
+        } else {
+            pos.column += units(ch);
+        }
+        at += ch.len_utf8();
+    }
+    return null while pos != end;
+    at
+}
+
+fn offset(text: str, position: Position) -> ?usize = advance(text, origin(), position);
+
+fn inserted(start: Position, text: str) -> Position {
+    var pos = start;
+    var cr = false;
+    for ch in text.chars() {
+        if ch == '\n' or ch == '\r' {
+            if ch != '\n' or not cr {
+                pos.line += 1usize;
+            }
+            pos.column = 0usize;
+        } else {
+            pos.column += units(ch);
+        }
+        cr = ch == '\r';
+    }
+    pos
+}
+
+-- A batch of forward edits builds a prefix and keeps the original suffix
+-- untouched. Backward/overlapping edits materialize the intermediate text
+-- before seeking again. Each range still refers to the preceding version.
 fn edits(json: *Json, changes: usize, original: String) -> !RpcErr String {
     return error RpcErr.InvalidParams while json.kind(changes) != .array or json.first(changes).is_none();
     var current = original;
+    var prefix = String.new();
+    var used = 0usize;
+    var cursor = origin();
     var item = json.first(changes);
 
     while item is i? do {
@@ -133,38 +182,58 @@ fn edits(json: *Json, changes: usize, original: String) -> !RpcErr String {
 
         let range? = json.field(i, "range") else {
             current = String.from_str(insert);
+            prefix.clear();
+            used = 0usize;
+            cursor = origin();
             continue;
         }
-
         let begin =
             position(json, json.field(range, "start").ok_or(RpcErr.InvalidParams)!)
                 .ok_or(RpcErr.InvalidParams)!;
         let end =
             position(json, json.field(range, "end").ok_or(RpcErr.InvalidParams)!)
                 .ok_or(RpcErr.InvalidParams)!;
-        var map = SourceMap.new(.line_breaks = .editor);
-        let file = map.add("editor", current.as_str());
-        let left = utf16_to_byte(map.ref, file, begin).ok_or(RpcErr.InvalidParams)!;
-        let right = utf16_to_byte(map.ref, file, end).ok_or(RpcErr.InvalidParams)!;
-        return error RpcErr.InvalidParams while left > right;
+        return error RpcErr.InvalidParams while before(end, begin);
 
-        let s = current.as_str();
+        if before(begin, cursor) {
+            prefix.push_str(current.as_str().slice(used.as(u64), current.len().as(u64)).unwrap());
+            current = prefix;
+            prefix = String.new();
+            used = 0usize;
+            cursor = origin();
+        }
+
+        let s = current.as_str().slice(used.as(u64), current.len().as(u64)).unwrap();
+        let left = advance(s, cursor, begin).ok_or(RpcErr.InvalidParams)!;
+        let rest = s.slice(left.as(u64), s.byte_length()).unwrap();
+        let length = advance(rest, begin, end).ok_or(RpcErr.InvalidParams)!;
         if json.field(i, "rangeLength").is_some() {
             let n = json.natural(i, "rangeLength").ok_or(RpcErr.InvalidParams)!;
             var count = 0usize;
-
-            for ch in s.slice(left.as(u64), right.as(u64)).unwrap().chars() {
-                count += if ch.as_u32() > 0xffffu32 { 2usize } else { 1usize }
+            for ch in rest.slice(0u64, length.as(u64)).unwrap().chars() {
+                count += units(ch);
             }
-
             return error RpcErr.InvalidParams while count != n;
         }
-        var next = String.from_str(s.slice(0u64, left.as(u64)).unwrap());
-        next.push_str(insert);
-        next.push_str(s.slice(right.as(u64), s.byte_length()).unwrap());
-        current = next;
+
+        prefix.push_str(s.slice(0u64, left.as(u64)).unwrap());
+        let join_cr = prefix.as_str().ends_with("\r") and insert.starts_with("\n");
+        prefix.push_str(insert);
+        used += left + length;
+        cursor = inserted(begin, insert);
+        if join_cr or prefix.as_str().ends_with("\r") {
+            -- A CRLF created across either splice boundary changes line
+            -- numbers. Re-establish the cursor from the resulting text.
+            prefix.push_str(rest.slice(length.as(u64), rest.byte_length()).unwrap());
+            current = prefix;
+            prefix = String.new();
+            used = 0usize;
+            cursor = origin();
+        }
     }
-    current
+    return current while used == 0usize and prefix.is_empty();
+    prefix.push_str(current.as_str().slice(used.as(u64), current.len().as(u64)).unwrap());
+    prefix
 }
 
 fn point(out: *String, p: Position) {
@@ -185,13 +254,20 @@ fn range(out: *String, start: Position, end: Position) {
 
 fn origin() -> Position = Position { line: 0usize, column: 0usize }
 
-fn diagnostics(reply: *DriverResponse, only_file: ?str, limit: usize) -> String {
+fn diagnostics(
+    reply: *DriverResponse,
+    only_file: ?str,
+    limit: usize,
+    .indices: ?Slice<usize> = null,
+) -> String {
     var out = String.from_str("[");
     var count = 0usize;
     let map = reply.sources;
 
-    for i in 0usize..reply.diagnostics.len() {
+    let n = if indices is batch? do { batch.len() } else { reply.diagnostics.len() }
+    for k in 0usize..n {
         break while count == limit;
+        let i = if indices is batch? do { batch[k].* } else { k }
         let d = reply.diagnostics[i];
         let span = d.primary.*;
         let name = map.name(span.file).unwrap_or("");
@@ -334,4 +410,73 @@ test one_based_query_columns_respect_surrogates_and_crlf {
     std.panic.assert_eq(query_offset(text, 2usize, 3usize), 8usize);
     std.panic.assert(query_offset(text, 2usize, 2usize).is_none());
     std.panic.assert(query_offset(text, 1usize, 0usize).is_none());
+}
+
+test rpc_edits_reseek_after_backtracking_or_crlf_join {
+    do {
+        let changes = Json.parse(
+            "["
+                "{\"range\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":7}},\"rangeLength\":3,\"text\":\"😃\"}"
+                ","
+                "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":3}},\"rangeLength\":3,\"text\":\"xyz\"}"
+                ","
+                "{\"range\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":6}},\"rangeLength\":2,\"text\":\"end\"}"
+            "]",
+        ).unwrap();
+        let updated = edits(changes.ref, 0usize, String.from_str("abc def"));
+        std.panic.assert(updated.unwrap().as_str() == "xyz end");
+    };
+    do {
+        let changes = Json.parse(
+            "["
+                "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":1,\"text\":\"\"}"
+                ","
+                "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":1,\"text\":\"c\"}"
+            "]",
+        ).unwrap();
+        let updated = edits(changes.ref, 0usize, String.from_str("a\rX\nb"));
+        std.panic.assert(updated.unwrap().as_str() == "a\r\nc");
+    };
+    do {
+        let changes = Json.parse(
+            "["
+                "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":0}},\"rangeLength\":0,\"text\":\"\\n\"}"
+                ","
+                "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":1,\"text\":\"c\"}"
+            "]",
+        ).unwrap();
+        let updated = edits(changes.ref, 0usize, String.from_str("a\rb"));
+        std.panic.assert(updated.unwrap().as_str() == "a\r\nc");
+    };
+    do {
+        let changes = Json.parse(
+            "["
+                "{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":1,\"character\":0}},\"rangeLength\":4,\"text\":\"\\n\"}"
+                ","
+                "{\"range\":{\"start\":{\"line\":1,\"character\":1},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":0,\"text\":\"!\"}"
+            "]",
+        ).unwrap();
+        let updated = edits(changes.ref, 0usize, String.from_str("a😃\r\nb"));
+        std.panic.assert(updated.unwrap().as_str() == "a\nb!");
+    };
+    do {
+        let changes = Json.parse(
+            "["
+                "{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":3}},\"rangeLength\":1,\"text\":\"hi\"}"
+            "]",
+        ).unwrap();
+        let updated = edits(changes.ref, 0usize, String.from_str("a😃\r\nb"));
+        std.panic.assert(updated matches error RpcErr.InvalidParams);
+    };
+    do {
+        let changes = Json.parse(
+            "["
+                "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"rangeLength\":1,\"text\":\"xx\"}"
+                ","
+                "{\"range\":{\"start\":{\"line\":0,\"character\":2},\"end\":{\"line\":0,\"character\":3}},\"rangeLength\":1,\"text\":\"\"}"
+            "]",
+        ).unwrap();
+        let updated = edits(changes.ref, 0usize, String.from_str("a😃\r\nb"));
+        std.panic.assert(updated matches error RpcErr.InvalidParams);
+    }
 }

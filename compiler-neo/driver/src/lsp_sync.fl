@@ -1,0 +1,246 @@
+{-
+    Open roots own the transitive source directories from their last check.
+    Every sync notification changes the overlay immediately. Only the work
+    scheduled against that overlay can be coalesced.
+-}
+use engine.DriverEngine;
+use requests.{DriverResponse, SemanticRequest}
+use rpc.Session;
+use rpc_text.{diagnostics, project_root}
+use std.collections.HashSet;
+use std.path.Path;
+use std.prelude.*;
+use std.sync.{Arc, AtomicU64}
+
+struct Root {
+    name: String,
+    inputs: HashSet<String> = HashSet<String>.new(),
+    known: bool = false,
+    dirty: bool = true,
+    active: bool = true,
+}
+
+impl Root {
+    fn input_paths(
+        checked: *DriverResponse,
+        state: *resident.Session,
+        name: str,
+    ) -> HashSet<String> {
+        var paths = HashSet<String>.new();
+        for i in 0usize..checked.sources.len() {
+            let id = source_map.FileId.from_raw(i.as(u32)).unwrap();
+            let file? = checked.sources.name(id) else { continue; }
+            let parent? = Path.new(file).parent() else { continue; }
+            if paths.insert(String.from_str(parent.as_str())) {
+                -- Covers new siblings of a previously nested source.
+                let _ = paths.insert(String.from_str(project_root(file)));
+            }
+        }
+        -- Enumerated directories need not contain a source yet. Includes
+        -- can live outside every package, even outside the workspace.
+        for i in 0usize..state.epochs.len() {
+            let epoch = state.epochs[i];
+            continue while epoch.path.as_str() != name;
+            let dirs = epoch.watch.directories;
+            for j in 0usize..dirs.len() {
+                let _ = paths.insert(String.from_str(dirs[j].path.as_str()));
+            }
+            let records = epoch.navigation.tree.expansions;
+            for j in 0usize..records.len() {
+                let id? = records[j].included_path.* else { continue; }
+                let file? = epoch.world.strings.get(id) else { continue; }
+                let parent? = Path.new(file).parent() else { continue; }
+                let _ = paths.insert(String.from_str(parent.as_str()));
+            }
+        }
+        paths
+    }
+
+    fn affected(*self, path: str, changed_root: str) -> bool {
+        return true while not self.known.* or self.name.as_str() == changed_root;
+        var dir = Path.new(path).parent();
+        while dir is parent? do {
+            return true while self.inputs.contains(String.from_str(parent.as_str()));
+            dir = parent.parent();
+        }
+        false
+    }
+}
+
+struct Workspace {
+    roots: Vec<Root> = Vec<Root>.new(),
+    pending: bool = false,
+    deferred: bool = false,
+}
+
+impl Workspace {
+    fn activate(*self, path: str) {
+        for i in 0usize..self.roots.len() {
+            if self.roots[i].name.as_str() == path {
+                self.roots[i].active.* = true;
+                return;
+            }
+        }
+        self.roots.push(Root { name: String.from_str(path) });
+    }
+
+    fn invalidate(*self) {
+        self.pending.* = true;
+        for i in 0usize..self.roots.len() {
+            self.roots[i].dirty.* = true;
+        }
+    }
+
+    fn changed(*self, path: str) {
+        let leaf = Path.new(path).file_name().unwrap_or("");
+        if leaf matches "package.fl" or "umbrella.fl" or "luna.lock" or "flurry.toml" {
+            self.invalidate();
+            return;
+        }
+        self.pending.* = true;
+        let root = project_root(path);
+        for i in 0usize..self.roots.len() {
+            let watched = self.roots[i];
+            if not watched.dirty.* and watched.affected(path, root) {
+                watched.dirty.* = true;
+            }
+        }
+    }
+}
+
+const FAILED: str =
+    "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,"
+    "\"character\":0}},\"severity\":1,\"source\":\"luna\",\"message\":\"Cannot analyze document or project\"}]";
+
+-- A direct caller can request its own notification as the return value.
+-- Stdio batches instead enqueue all affected documents in Session order.
+fn flush(
+    session: *Session,
+    engine: *DriverEngine,
+    .primary: str = "",
+    .client_uri: str = "",
+    .version: ?i64 = null,
+    .latest: ?*Arc<AtomicU64> = null,
+    .applied: u64 = 0u64,
+) -> String
+where
+    requires separated(session, engine),
+{
+    var result = String.new();
+    let state = session.workspace;
+    return result while not state.pending.*;
+    state.pending.* = false;
+    for i in 0usize..state.roots.len() {
+        state.roots[i].active.* = false;
+    }
+    for i in 0usize..session.documents.len() {
+        state.activate(project_root(session.documents[i].file.as_str()));
+    }
+    let direct = if primary.is_empty() { "" } else { project_root(primary) }
+    if not direct.is_empty() {
+        state.activate(direct);
+    }
+    for i in 0usize..state.roots.len() {
+        if not state.roots[i].active.* {
+            engine.state.retire(state.roots[i].name.as_str());
+        }
+    }
+    for i in 0usize..state.roots.len() {
+        let root = state.roots[i];
+        continue while not root.active.* or not root.dirty.*;
+        root.dirty.* = false;
+        let path = root.name.as_str();
+        let req = SemanticRequest {
+            path: path,
+            cache_dir: session.cache_dir.as_str(),
+            sysroot: session.sysroot.as_str(),
+        }
+        let analysis = engine.execute_semantic(.check_cmd, req);
+        if latest is counter? do {
+            -- A newer edit arrived while this check was running. Keep
+            -- the root dirty so it observes the updated overlay on retry.
+            if counter.as_ref().load(.acquire) != applied {
+                root.dirty.* = true;
+                state.pending.* = true;
+                break;
+            }
+        }
+        let checked = analysis! {
+            _ => {
+                root.known.* = false;
+                for j in 0usize..session.documents.len() {
+                    let doc = session.documents[j];
+                    continue while project_root(doc.file.as_str()) != path or doc.file.as_str() == primary;
+                    let digest = luna_base.Digest128.hash_str(FAILED);
+                    continue while doc.last.* == digest;
+                    doc.last.* = digest;
+                    session.notifications.push(lsp.publish(doc.client_uri.as_str(), doc.version.*, FAILED));
+                }
+                if path == direct {
+                    result = lsp.publish(client_uri, version, FAILED);
+                }
+                continue;
+            },
+        }
+        root.inputs.* = Root.input_paths(checked.ref, engine.state, path);
+        -- Resolution failures can leave gaps in the source graph.
+        root.known.* = checked.exit_code == 0i32 and not root.inputs.is_empty() and not engine.options.no_cache.*;
+        if path == direct {
+            let items = diagnostics(checked.ref, primary, usize.MAX);
+            if lsp.find(session, primary) is index? do {
+                session.documents[index].last.* = luna_base.Digest128.hash_str(items.as_str());
+            }
+            result = lsp.publish(client_uri, version, items.as_str());
+        }
+        lsp.neighbors(session, checked.ref, primary, path);
+    }
+    var next = state.roots.len();
+    while next > 0usize {
+        next -= 1usize;
+        if not state.roots[next].active.* {
+            let _ = state.roots.swap_remove(next);
+        }
+    }
+    result
+}
+
+fn update(session: *Session, engine: *DriverEngine, file: str, name: str, version: ?i64) -> String
+where
+    requires separated(session, engine),
+{
+    session.workspace.changed(file);
+    return String.new() while session.workspace.deferred.*;
+    flush(session, engine, .primary = file, .client_uri = name, .version = version)
+}
+
+test deferred_open_and_edits_publish_only_the_final_document {
+    var engine = DriverEngine.new(requests.SessionOptions.default_options());
+    var session = Session {
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
+        initialized: true,
+        workspace: Workspace { deferred: true },
+    }
+    let opened = session.handle(
+        engine.ref,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-edit-batch.fl\","
+        "\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn f(\"}}}",
+    );
+    let updated = session.handle(
+        engine.ref,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-edit-batch.fl\","
+        "\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":9},"
+        "\"end\":{\"line\":0,\"character\":9}},\"text\":\") -> u32 { 42u32 }\"}]}}",
+    );
+    std.panic.assert(opened.is_empty() and updated.is_empty() and session.notifications.is_empty());
+    std.panic.assert(session.workspace.pending);
+    let latest = Arc<AtomicU64>.new(AtomicU64.new(2u64));
+    let _ = flush(session.ref, engine.ref, .latest = latest.ref, .applied = 1u64);
+    std.panic.assert(session.workspace.pending and session.notifications.is_empty());
+    let _ = flush(session.ref, engine.ref, .latest = latest.ref, .applied = 2u64);
+    std.panic.assert(not session.workspace.pending and session.notifications.len() == 1usize);
+    std.panic.assert(session.notifications[0usize].contains("\"version\":2,\"diagnostics\":[]"));
+}

@@ -1,0 +1,136 @@
+-- The editor owns one coherent snapshot per checked revision. Replay
+-- errors, warnings and source coordinates through real driver requests.
+use engine.DriverEngine;
+use requests.{SemanticRequest, SessionOptions}
+use std.prelude.*;
+
+fn session() -> DriverEngine {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    engine.ref.state.editor.* = true;
+    engine
+}
+
+test editor_checked_epoch_supplies_names_and_types_across_files {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let path = std.path.join_paths(root.as_str(), "src/unrelated.fl");
+    let source = "pub fn other() -> bool { let value = true; value }\n"
+        "fn different() -> u32 { let value = 42u32; value }\n";
+    var engine = session();
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: root.as_str(), file: path.as_str() }
+    let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(checked.exit_code, 0i32);
+    var ask = req;
+    ask.offset = source.find("value = true").unwrap().as(usize);
+    let typed = engine.execute_semantic(.query_cmd(.type_q), ask).unwrap();
+    std.panic.assert(typed.payload.contains("\"detail\":\"bool\""));
+    ask.offset = source.find("value = 42").unwrap().as(usize);
+    let next = engine.execute_semantic(.query_cmd(.type_q), ask).unwrap();
+    std.panic.assert(next.payload.contains("\"detail\":\"u32\""));
+    let names = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert(names.payload.contains("other") and not names.payload.contains("load"));
+    std.panic.assert_eq(engine.check_stats().index_hits, 3usize);
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        std.panic.assert_eq(engine.check_stats().snapshot_hits, 3usize);
+    }
+    engine.set_overlay(path.as_str(), "pub fn fresh() -> bool { false }").unwrap();
+    let updated = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert(updated.payload.contains("fresh") and not updated.payload.contains("other"));
+    std.panic.assert_eq(engine.check_stats().index_hits, 3usize);
+}
+
+test editor_epoch_replays_warnings_and_separates_recovery_from_strict_checks {
+    let path = "/tmp/neo-editor-epoch-replay.fl";
+    let req = SemanticRequest { path: path }
+    let source = "pub fn ready(x: bool) -> bool { if (x) { true } else { false } }";
+    var engine = session();
+    engine.set_overlay(path, source).unwrap();
+    let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(checked.exit_code, 0i32);
+    std.panic.assert(not checked.diagnostics.is_empty());
+    let names = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert_eq(names.diagnostics.len(), checked.diagnostics.len());
+    std.panic.assert(names.diagnostics[0usize].code.* == luna_base.diag_codes.W2901);
+    std.panic.assert_eq(names.diagnostics[0usize].suggestions.len(), checked.diagnostics[0usize].suggestions.len());
+    std.panic.assert_eq(engine.check_stats().index_hits, 1usize);
+
+    engine.set_overlay(path, "pub fn ready() -> bool { 23u32 }").unwrap();
+    std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 1i32);
+    let clean_front = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert_eq(clean_front.exit_code, 0i32);
+    std.panic.assert(clean_front.payload.contains("ready"));
+    var ask = SemanticRequest { path: path, offset: 8usize, recover_index: true }
+    let recovered = engine.execute_semantic(.query_cmd(.type_q), ask).unwrap();
+    std.panic.assert(recovered.exit_code != 0i32 and recovered.payload.contains("bool"));
+    std.panic.assert_eq(engine.check_stats().index_hits, 3usize);
+
+    engine.set_overlay(path, "pub fn valid() -> bool { true } pub fn incomplete(").unwrap();
+    let broken = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(broken.exit_code, 1i32);
+    let partial = engine.execute_semantic(.query_cmd(.type_q), ask).unwrap();
+    std.panic.assert(partial.exit_code != 0i32 and partial.payload.contains("valid"));
+    std.panic.assert_eq(engine.check_stats().index_hits, 4usize);
+    ask.recover_index = false;
+    let strict = engine.execute_semantic(.query_cmd(.type_q), ask).unwrap();
+    std.panic.assert(strict.exit_code != 0i32 and strict.payload.is_empty());
+    engine.set_overlay(path, "pub fn fixed() -> bool { false }").unwrap();
+    let fixed = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(fixed.exit_code, 0i32);
+    std.panic.assert(fixed.diagnostics.is_empty());
+}
+
+test editor_replayed_expansion_maps_queries_to_original_bytes {
+    var engine = session();
+    let path = "/tmp/neo-editor-epoch-expansion.fl";
+    let source =
+        "define one 1 { pub const \$0 = 1u32; } \$one GENERATED\n"
+        "pub fn after() -> u32 { GENERATED }\n"
+        "pub fn caller() -> u32 { after() }\n";
+    engine.set_overlay(path, source).unwrap();
+    let req = SemanticRequest { path: path }
+    let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(checked.exit_code, 0i32);
+    let offset = source.find("after() }").unwrap().as(usize);
+    let ask = SemanticRequest { path: path, offset: offset }
+    let def = engine.execute_semantic(.query_cmd(.def_q), ask).unwrap();
+    let expected = std.fmt.format("\"start\":{},", source.find("after() ->").unwrap());
+    std.panic.assert(def.payload.contains("\"name\":\"after\""));
+    std.panic.assert(def.payload.contains(expected.as_str()));
+    std.panic.assert(def.payload.contains("\"generated\":false"));
+    std.panic.assert_eq(def.sources.len(), checked.sources.len());
+    std.panic.assert_eq(engine.check_stats().index_hits, 1usize);
+}
+
+fn contains_included(response: *requests.DriverResponse, path: str, text: str) -> bool {
+    let latest? = response.sources.latest(path) else { return false; }
+    response.sources.text(latest).unwrap_or("").contains(text)
+}
+
+test editor_include_tracks_equal_size_rewrites_removal_and_recreation {
+    var engine = session();
+    let root = std.fmt.format("/tmp/neo-resident-include-{}", std.process.id());
+    std.fs.create_dir(root.as_str()).unwrap();
+    let path = std.path.join_paths(root.as_str(), "entry.fl");
+    let asset = std.path.join_paths(root.as_str(), "asset.txt");
+    let req = SemanticRequest { path: path.as_str() }
+    engine.set_overlay(path.as_str(), "pub const TEXT = @builtin.include_str(\"asset.txt\");").unwrap();
+    std.fs.write_str(asset.as_str(), "one").unwrap();
+    let first = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert(contains_included(first.ref, path.as_str(), "one"));
+    let again = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert_eq(first.payload.as_str(), again.payload.as_str());
+    std.panic.assert_eq(engine.check_stats().index_hits, 1usize);
+    std.fs.write_str(asset.as_str(), "two").unwrap();
+    let next = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert(contains_included(next.ref, path.as_str(), "two") and not contains_included(next.ref, path.as_str(), "one"));
+    std.fs.remove_file(asset.as_str()).unwrap();
+    let missing = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert_eq(missing.exit_code, 1i32);
+    std.fs.write_str(asset.as_str(), "new").unwrap();
+    let restored = engine.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert(contains_included(restored.ref, path.as_str(), "new") and not contains_included(restored.ref, path.as_str(), "two"));
+    std.fs.remove_file(asset.as_str()).unwrap();
+    std.fs.remove_dir(root.as_str()).unwrap();
+}

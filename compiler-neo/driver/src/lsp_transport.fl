@@ -1,0 +1,301 @@
+{-
+    Only the reader owns stdin. The driver and stdout stay on the serving
+    thread. A bounded channel preserves frame order and provides backpressure.
+    Cancellation can arrive while the driver is busy, so publish its flag
+    before enqueueing the request and retire it when the reply is committed.
+-}
+use engine.DriverEngine;
+use json_output.json_quote;
+use rpc.Session;
+use rpc_json.Json;
+use std.io.{BufReader, IoErr, Stdin}
+use std.prelude.*;
+use std.sync.{Arc, AtomicBool, AtomicU64, MpscReceiver, MpscSender, Mutex, Send, mpsc_sync_channel}
+use std.time.{Duration, Instant}
+
+struct Pending {
+    id: String,
+    signal: Arc<AtomicBool>,
+}
+
+derive Send for Pending;
+
+struct Inbox {
+    active: Arc<Mutex<Vec<Pending>>>,
+    revision: Arc<AtomicU64>,
+}
+
+derive Send for Inbox;
+
+fn request_id(packet: *Json, parent: usize) -> String {
+    let index? = packet.field(parent, "id") else { return String.new(); }
+    if packet.number(index) is raw? do {
+        return String.from_str(raw);
+    }
+    var result = String.new();
+    if packet.string(index) is value? do {
+        json_quote(result.ref, value);
+    }
+    result
+}
+
+impl Inbox {
+    fn new() -> Self {
+        Self {
+            active: Arc<Mutex<Vec<Pending>>>.new(Mutex<Vec<Pending>>.new(Vec<Pending>.new())),
+            revision: Arc<AtomicU64>.new(AtomicU64.new(0u64)),
+        }
+    }
+
+    fn share(*self) -> Self {
+        Self {
+            active: Arc<Mutex<Vec<Pending>>>.as(Clone).clone(self.active),
+            revision: Arc<AtomicU64>.as(Clone).clone(self.revision),
+        }
+    }
+
+    fn register(*self, id: String) -> Arc<AtomicBool> {
+        let flag = Arc<AtomicBool>.new(AtomicBool.new(false));
+        let view = self.active.as_ref();
+        let guard = view.lock();
+        guard.as_ptr().push(Pending { id: id, signal: flag.clone() });
+        flag
+    }
+
+    fn cancel(*self, id: str) {
+        let view = self.active.as_ref();
+        let guard = view.lock();
+        let pending = guard.as_ptr();
+        for i in 0usize..pending.len() {
+            if pending[i].id.as_str() == id {
+                pending[i].signal.as_ref().store(true, .release);
+                return;
+            }
+        }
+    }
+
+    fn finish(*self, flag: *Arc<AtomicBool>) -> bool {
+        let view = self.active.as_ref();
+        let guard = view.lock();
+        let pending = guard.as_ptr();
+        for i in 0usize..pending.len() {
+            if pending[i].signal.as_const_addr() == flag.as_const_addr() {
+                let _ = pending.swap_remove(i);
+                break;
+            }
+        }
+        flag.as_ref().load(.acquire)
+    }
+}
+
+struct Frame {
+    packet: Json,
+    signal: ?Arc<AtomicBool>,
+    revision: u64,
+}
+
+derive Send for Frame;
+
+enum Event {
+    message(Frame),
+    malformed,
+    truncated,
+    eof,
+    failed,
+    idle,
+}
+
+derive Send for Event;
+
+struct Reader {
+    inbox: Inbox,
+    tx: MpscSender<Event>,
+}
+
+derive Send for Reader;
+
+fn mutation(method: str) -> bool {
+    method matches "textDocument/didOpen"
+        or "textDocument/didChange"
+        or "textDocument/didSave"
+        or "textDocument/didClose"
+        or "workspace/didChangeWorkspaceFolders"
+        or "workspace/didChangeConfiguration"
+        or "workspace/didChangeWatchedFiles"
+}
+
+fn read_loop(reader: Reader) -> i32 {
+    var stream = BufReader<Stdin>.new(std.io.stdin());
+    while true {
+        let raw = rpc_wire.read(stream.ref, true)! {
+            _ => {
+                let _ = reader.tx.send(.failed);
+                return 1i32;
+            },
+        }
+        let text = raw match {
+            .eof => {
+                let _ = reader.tx.send(.eof);
+                return 0i32;
+            },
+            .truncated => {
+                let _ = reader.tx.send(.truncated);
+                return 1i32;
+            },
+            .malformed => {
+                reader.tx.send(.malformed)! { _ => return 1i32, }
+                continue;
+            },
+            .message(body) => body,
+        }
+        let packet? = Json.parse(text.as_str()) else {
+            reader.tx.send(.malformed)! { _ => return 1i32, }
+            continue;
+        }
+        var exit = false;
+        var signal: ?Arc<AtomicBool> = null;
+        if packet.text(0usize, "jsonrpc") == "2.0" {
+            let method = packet.text(0usize, "method").unwrap_or("");
+            if packet.field(0usize, "id").is_none() {
+                if method == "$/cancelRequest" {
+                    if packet.field(0usize, "params") is params? do {
+                        let id = request_id(packet.ref, params);
+                        reader.inbox.cancel(id.as_str());
+                    }
+                    continue;
+                }
+                if method == "exit" {
+                    exit = true;
+                    if packet.field(0usize, "params") is params? do {
+                        exit = packet.kind(params) matches .object? or .nil?;
+                    }
+                }
+                if mutation(method) {
+                    let _ = reader.inbox.revision.as_ref().fetch_add(1u64, .acq_rel);
+                }
+            } else if not method.is_empty() and method != "initialize" and method != "shutdown" {
+                let id = request_id(packet.ref, 0usize);
+                if not id.is_empty() {
+                    signal = reader.inbox.register(id);
+                }
+            }
+        }
+        let frame = Frame {
+            packet: packet,
+            signal: signal,
+            revision: reader.inbox.revision.as_ref().load(.acquire),
+        }
+        reader.tx.send(.message(frame))! { _ => return 1i32, }
+        break while exit;
+    }
+    0i32
+}
+
+fn next(rx: *MpscReceiver<Event>, pending: bool, started: Instant) -> Event {
+    if not pending {
+        return rx.recv()! { _ => return .failed, }
+    }
+    let age = started.elapsed().as_millis();
+    return .idle while age >= 200u128;
+    let remaining = 200u64 - age.as(u64);
+    let quiet = if remaining < 35u64 { remaining } else { 35u64 }
+    rx.recv_timeout(Duration.from_millis(quiet))! {
+        .Timeout => .idle,
+        _ => .failed,
+    }
+}
+
+fn send_updates(session: *Session) -> !IoErr void {
+    for i in 0usize..session.notifications.len() {
+        rpc_wire.send(session.notifications[i], true)!;
+    }
+    session.notifications.clear();
+}
+
+fn dispatch(session: *Session, engine: *DriverEngine, inbox: *Inbox, frame: *Frame) -> String
+where
+    requires separated(session, engine),
+{
+    if frame.signal is flag? do {
+        let mut_id = request_id(frame.packet, 0usize);
+        engine.state.cancel.* = Arc<AtomicBool>.as(Clone).clone(flag);
+        var output = String.new();
+        if not engine.state.cancelled() {
+            output = session.handle_packet(engine, frame.packet);
+        }
+        engine.state.cancel.* = null;
+        return rpc.failure(mut_id.as_str(), .RequestCancelled) while inbox.finish(flag);
+        return output;
+    }
+    session.handle_packet(engine, frame.packet)
+}
+
+fn serve(session: *Session, engine: *DriverEngine) -> i32
+where
+    requires separated(session, engine),
+{
+    let (tx, rx) = mpsc_sync_channel<Event>(16usize);
+    let inbox = Inbox.new();
+    let worker = std.sync.thread.spawn_with(Reader { tx: tx, inbox: inbox.share() }, read_loop)! {
+        _ => return 1i32,
+    }
+    session.workspace.deferred.* = true;
+    var started = Instant.now();
+    var applied = 0u64;
+    while not session.finished.* {
+        let event = next(rx.ref, session.workspace.pending.*, started);
+        let frame = event match {
+            .message(f) => f,
+            .malformed => {
+                rpc_wire.send(rpc.failure("null", .Parse).ref, true)! { _ => return 1i32, }
+                continue;
+            },
+            .truncated => {
+                let _ = rpc_wire.send(rpc.failure("null", .Parse).ref, true);
+                return 1i32;
+            },
+            .failed => return 1i32,
+            .eof => {
+                let _ = lsp_sync.flush(session, engine);
+                send_updates(session)! { _ => return 1i32, }
+                break;
+            },
+            .idle => {
+                let _ = lsp_sync.flush(session, engine, .latest = inbox.ref.revision, .applied = applied);
+                send_updates(session)! { _ => return 1i32, }
+                started = Instant.now();
+                continue;
+            },
+        }
+        -- Requests pin preceding input. Consecutive sync notifications
+        -- (including didOpen immediately followed by edits) share a check.
+        if frame.packet.field(0usize, "id").is_some() {
+            let _ = lsp_sync.flush(session, engine);
+            send_updates(session)! { _ => return 1i32, }
+        }
+        if not session.workspace.pending.* {
+            started = Instant.now();
+        }
+        applied = frame.revision;
+        let output = dispatch(session, engine, inbox.ref, frame.ref);
+        rpc_wire.send(output.ref, true)! { _ => return 1i32, }
+        send_updates(session)! { _ => return 1i32, }
+    }
+    let reader_status = worker.join()! { _ => return 1i32, }
+    return reader_status while reader_status != 0i32;
+    session.status.*
+}
+
+test cancellation_is_scoped_to_an_active_typed_id {
+    let inbox = Inbox.new();
+    let string_id = Json.parse("{\"id\":\"31\"}").unwrap();
+    let number_id = Json.parse("{\"id\":31}").unwrap();
+    let text = inbox.register(request_id(string_id.ref, 0usize));
+    let number = inbox.register(request_id(number_id.ref, 0usize));
+    inbox.cancel("31");
+    std.panic.assert(inbox.finish(number.ref));
+    std.panic.assert(not inbox.finish(text.ref));
+    inbox.cancel("31");
+    let reused = inbox.register(String.from_str("31"));
+    std.panic.assert(not inbox.finish(reused.ref));
+}

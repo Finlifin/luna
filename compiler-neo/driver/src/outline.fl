@@ -26,6 +26,7 @@ struct Hit {
     kind: ?SymId,
     definition: bool,
     generated: bool,
+    inferred_local: bool = false,
     implementation: bool = false,
     exported: bool = false,
     primary: bool = false,
@@ -43,18 +44,18 @@ struct Word {
 
 derive Clone, Copy for Word;
 
-fn identifiers(pool: *StringPool) -> !DriverErr Vec<Word> where quote map: *SourceMap, quote file: FileId {
-    var diagnostics = Vec<CompilerDiag>.new();
-    let tokens = frontend.scan<map, file>(pool, diagnostics.ref)! {
-        _ => return error DriverErr.CompilationFailed,
-    }
+fn identifiers(tree: *luna_syntax.AstTree<map, file>, pool: *StringPool) -> Vec<Word>
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+{
     var words = Vec<Word>.new();
-    for i in 0usize..tokens.len() {
+    for i in 0usize..tree.token_count() {
         let id = TokenId.new(i.as(u32)).unwrap();
-        let sym? = tokens.sym(id) else { continue; }
-        let span = tokens.span(id).unwrap();
+        let sym? = tree.token_symbol(id) else { continue; }
+        let span = tree.token_span(id).unwrap();
         let width = pool.get(sym).unwrap().len().as(u32);
-        let end = span.end_offset().as(u32);
+        let end = span.end();
         continue while width > end;
         words.push(Word { spelling: sym, start: end - width, size: width });
     }
@@ -104,6 +105,9 @@ fn scope_of(h: *FileHir, links: *Vec<?HirNodeId>, id: HirNodeId, hit: *Hit) {
         let kind = h.kind_name(parent);
         if kind matches "let_stmt" or "var_stmt" or "const_stmt" {
             hit.begin.* = span.start + span.len;
+            if kind != "const_stmt" and current == id and h.node(parent).unwrap().children.len() == 2u32 {
+                hit.inferred_local.* = true;
+            }
         }
         if
             (h.element(parent) matches .item(_)?)
@@ -255,47 +259,105 @@ fn index_key(h: *FileHir, scope: *ResolvedPackageSet) -> luna_base.Digest128 {
     hash.finish_128()
 }
 
-fn index(
-    files: *Vec<FileHir>,
-    scope: *ResolvedPackageSet,
-    map: *SourceMap,
-    strings: *StringPool,
-    original: usize,
-    primary: luna_base.PackageId,
-    .revision: ?*revisions.Revision = null,
-) -> !DriverErr Vec<Hit> {
-    var hits = Vec<Hit>.new();
-    var cursor = 0usize;
-    for i in 0usize..files.len() {
-        let h = files[i];
-        let id = h.file.*;
+struct Lookup {
+    names: luna_resolve.BindingIndex = luna_resolve.BindingIndex.new(),
+    members: editor_members.Index = editor_members.Index.new(),
+    files: Vec<Tuple<usize, usize>> = Vec<Tuple<usize, usize>>.new(),
+    definitions: Vec<?usize> = Vec<?usize>.new(),
+    owners: Vec<Vec<DeclId>> = Vec<Vec<DeclId>>.new(),
+}
 
-        if revision is edit? do {
-            let key = index_key(h, scope);
-            edit.keys.push(key);
+impl Lookup {
+    fn range(*self, file: FileId) -> Tuple<usize, usize> =
+        self.files.get(file.index()).unwrap_or((0usize, 0usize));
 
-            let start = cursor;
-            while cursor < edit.previous.len() and edit.previous[cursor].span.file.* == id {
-                cursor += 1usize;
+    fn definition(*self, id: DeclId) -> ?usize {
+        let row? = self.definitions.get(id.index()) else { return null; }
+        row
+    }
+
+    fn add_file(*self, hits: *Vec<Hit>, file: FileId, start: usize) {
+        while self.files.len() <= file.index() {
+            self.files.push((0usize, 0usize));
+        }
+        self.files[file.index()].* = (start, hits.len());
+        for i in start..hits.len() {
+            let hit = hits.get(i).unwrap();
+            continue while not hit.definition;
+            let .declared(id) = hit.target else { continue; }
+            while self.definitions.len() <= id.index() {
+                self.definitions.push(null);
             }
+            if self.definitions[id.index()].*.is_none() {
+                self.definitions[id.index()].* = i;
+            }
+        }
+    }
 
-            if original == map.len() and edit.changed.get(i) == false and edit.previous_keys.get(i) == key {
-                hits.extend_from_slice(edit.previous.as_slice().slice(start, cursor).unwrap());
-                edit.reused_indices.* += 1usize;
-                continue;
+    fn add_owners(*self, fc: *luna_fcu.Fcu) {
+        for i in 0usize..fc.decls.len() {
+            let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+            let src? = fc.decls.source(id) else { continue; }
+            let file = src.file.index();
+            while self.owners.len() <= file {
+                self.owners.push(Vec<DeclId>.new());
+            }
+            self.owners[file].push(id);
+        }
+    }
+}
+
+-- Build alongside lowering. Each retained AST is released immediately
+-- after its tokens and bindings have been consumed.
+struct Builder {
+    hits: Vec<Hit> = Vec<Hit>.new(),
+    lookup: Lookup = Lookup {},
+    tree: luna_resolve.ModuleTree = luna_resolve.ModuleTree.new(),
+    front_messages: Vec<CompilerDiag> = Vec<CompilerDiag>.new(),
+    ready: bool = false,
+    cursor: usize = 0usize,
+}
+
+impl Builder {
+    fn add(
+        *self,
+        tree: *luna_syntax.AstTree<map, file>,
+        h: *FileHir,
+        scope: *ResolvedPackageSet,
+        strings: *StringPool,
+        original: usize,
+        primary: luna_base.PackageId,
+        revision: ?*revisions.Revision,
+    ) -> !DriverErr void
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+    {
+        let start = self.hits.len();
+        self.lookup.members.add(h, scope, strings);
+
+        -- On expansion the original and generated file IDs are not
+        -- interchangeable. Only exact-epoch requests can share their rows.
+        if revision is edit? do {
+            if original == map.len() {
+                let i = edit.keys.len();
+                let key = index_key(h, scope);
+                edit.keys.push(key);
+                let first = self.cursor.*;
+                while self.cursor.* < edit.previous.len() and edit.previous[self.cursor.*].span.file.* == file {
+                    self.cursor.* += 1usize;
+                }
+                if edit.changed.get(i) == false and edit.previous_keys.get(i) == key {
+                    self.hits.extend_from_slice(edit.previous.as_slice().slice(first, self.cursor.*).unwrap());
+                    edit.reused_indices.* += 1usize;
+                    self.lookup.add_file(self.hits, file, start);
+                    return;
+                }
             }
         }
 
-        let words = identifiers<map, id>(strings)!;
-        collect(
-            strings,
-            h,
-            scope,
-            hits.ref,
-            words.ref,
-            i >= original or FileId.from_raw(i.as(u32)) != id,
-            h.pkg.* == primary,
-        )!;
+        let words = identifiers<map, file>(tree, strings);
+        collect(strings, h, scope, self.hits, words.ref, file.index() >= original, h.pkg.* == primary)!;
+        self.lookup.add_file(self.hits, file, start);
     }
-    hits
 }

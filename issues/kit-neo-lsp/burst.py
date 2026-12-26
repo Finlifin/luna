@@ -48,7 +48,8 @@ def read_packet(pipe):
 
 
 class Client:
-    def __init__(self, binary, root, *, explicit_cache=True):
+    def __init__(self, binary, root, *, explicit_cache=True, verify=True):
+        self.verify = verify
         self.seq = 0
         command = [binary, "lsp", "--stdio"]
         if explicit_cache:
@@ -88,13 +89,18 @@ class Client:
                                   errors=dict(Counter(c for _, _, codes in seen for c in codes)),
                                   latest_errors=sum(map(len, self.latest.values())),
                                   first=seen[:2], last=seen[-1:],
-                                  pull=[d["code"] for d in result["items"]]
+                                  pull=[d.get("code") for d in result["items"]]
                                   if method == "textDocument/diagnostic" else None)), flush=True)
         return seen, result
 
     def barrier(self, name, events, file):
         return self.exchange(name, events, "textDocument/foldingRange",
                              dict(textDocument=document(file)))[0]
+
+    def expect(self, seen, file, version, codes):
+        if self.verify:
+            actual = [item for item in seen if item[0] == file.name]
+            assert actual == [(file.name, version, codes)], actual
 
     def pull(self, name, file):
         return self.exchange(name, [], "textDocument/diagnostic",
@@ -133,21 +139,31 @@ def same_package(client, root, count):
                 f.write_text(text)
             events = [watched(files)] if together else [watched([f]) for f in files]
             name = ("batch-" if together else "separate-") + label
-            client.barrier(name, events, caller)
+            seen = client.barrier(name, events, caller)
+            client.expect(seen, caller, 1, ["E2202"] * count if label == "break" else [])
 
-    client.barrier("open-all", [opened(f) for f in files], caller)
+    opened_files = client.barrier("open-all", [opened(f) for f in files], caller)
+    if client.verify:
+        assert sorted(opened_files) == sorted((f.name, 1, []) for f in files), opened_files
     # All new sources together are valid. The caller's version advances last.
     events = [changed(f, 2, b) for f in files]
     events.append(changed(caller, 2, imports + body.replace("u32", "bool")))
-    client.barrier("change-all", events, caller)
+    seen = client.barrier("change-all", events, caller)
+    if client.verify:
+        assert sorted(seen) == sorted((f.name, 2, []) for f in files + [caller]), seen
     final = client.pull("final-caller", caller)
     assert not final, final
-    client.barrier("stale", [changed(files[0], 1, a)], caller)
-    client.barrier("disk-vs-overlay", [watched(files)], caller)
+    stale = client.barrier("stale", [changed(files[0], 1, a)], caller)
+    watched_overlay = client.barrier("disk-vs-overlay", [watched(files)], caller)
+    if client.verify:
+        assert not stale and not watched_overlay, (stale, watched_overlay)
     overlay = client.pull("overlay-caller", caller)
     assert not overlay, overlay
-    client.barrier("close-all", [frame("textDocument/didClose", dict(textDocument=document(f)))
+    closed = client.barrier("close-all", [frame("textDocument/didClose", dict(textDocument=document(f)))
                                  for f in files], caller)
+    client.expect(closed, caller, 2, ["E2202"] * count)
+    for f in files:
+        client.expect(closed, f, None, [])
     disk = client.pull("disk-caller", caller)
     assert disk and all(d["code"] == "E2202" for d in disk), disk
 
@@ -156,9 +172,12 @@ def same_package(client, root, count):
     extra = src / "extra.fl"
     generated = "pub mod extra;\npub fn call_extra() -> u32 { extra.value() }\n" + imports + body
     new_doc = document(extra, version=1, languageId="flurry", text=a)
-    client.barrier("new-unsaved", [frame("textDocument/didOpen", dict(textDocument=new_doc)),
+    added = client.barrier("new-unsaved", [frame("textDocument/didOpen", dict(textDocument=new_doc)),
                                   changed(caller, 3, generated)], caller)
-    client.pull("new-unsaved-pull", caller)
+    client.expect(added, caller, 3, [])
+    unsaved = client.pull("new-unsaved-pull", caller)
+    if client.verify:
+        assert not unsaved, unsaved
     extra.write_text(a)
     client.barrier("new-created", [frame("workspace/didChangeWatchedFiles",
                    dict(changes=[document(extra, type=1)]))], caller)
@@ -172,6 +191,10 @@ def same_package(client, root, count):
     client.proc.stdin.flush()
     reply = read_packet(client.proc.stdout)
     assert reply["id"] == client.seq, reply
+    # A fast request may legitimately complete before the reader observes
+    # cancellation. Any interrupted request must carry the LSP error.
+    if "error" in reply:
+        assert reply["error"]["code"] == -32800, reply
     print(json.dumps(dict(name="cancel-after-request", error=reply.get("error"),
                           result=reply.get("result"))))
 
@@ -209,20 +232,106 @@ def cross_package(client, root):
     assert first and not first[0][2], first
     for source, name in [(changed_api, "break"), (original, "restore")]:
         api.write_text(source)
-        client.barrier("dependency-watch-" + name, [watched([api])], caller)
+        pushed = client.barrier("dependency-watch-" + name, [watched([api])], caller)
+        client.expect(pushed, caller, 1, ["E2202"] if name == "break" else [])
         actual = client.pull("dependency-pull-" + name, caller)
         assert [d["code"] for d in actual] == (["E2202"] if name == "break" else []), actual
         if name == "break":
             client.barrier("save-broken-app", [frame("textDocument/didSave",
                            dict(textDocument=document(caller), text=caller.read_text()))], caller)
     client.barrier("open-dependency", [opened(api)], caller)
-    client.barrier("dependency-overlay", [changed(api, 2, changed_api)], caller)
+    pushed = client.barrier("dependency-overlay", [changed(api, 2, changed_api)], caller)
+    client.expect(pushed, caller, 1, ["E2202"])
     mismatch = client.pull("dependency-overlay-pull", caller)
     assert [d["code"] for d in mismatch] == ["E2202"], mismatch
-    client.barrier("close-dependency", [frame("textDocument/didClose",
+    closed = client.barrier("close-dependency", [frame("textDocument/didClose",
                    dict(textDocument=document(api)))], caller)
+    client.expect(closed, caller, 1, [])
     restored = client.pull("dependency-close-pull", caller)
     assert not restored, restored
+
+
+def scheduling(client, root):
+    # Leave a partial second frame in stdin. The bounded idle timer must
+    # deliver the first publication without waiting for that body.
+    source = root / "idle.fl"
+    text = "pub fn value() -> u32 { 7u32 }\n"
+    source.write_text(text)
+    client.seq += 1
+    at = dict(textDocument=document(source))
+    request = frame("textDocument/foldingRange", at, id=client.seq)
+    half = request.index(b"\r\n\r\n") + 5
+    client.proc.stdin.write(opened(source) + request[:half])
+    client.proc.stdin.flush()
+    pushed = read_packet(client.proc.stdout)
+    assert pushed["method"] == "textDocument/publishDiagnostics", pushed
+    assert pushed["params"] == dict(uri=source.as_uri(), version=1, diagnostics=[]), pushed
+    client.proc.stdin.write(request[half:])
+    client.proc.stdin.flush()
+    assert read_packet(client.proc.stdout)["id"] == client.seq
+
+    # The middle notification is stale and the last combines an invalid
+    # second range with a valid first range. Neither may replace version 3.
+    invalid = frame("textDocument/didChange", dict(
+        textDocument=document(source, version=4),
+        contentChanges=[dict(text="invalid"),
+                        dict(range=dict(start=dict(line=1, character=0),
+                                        end=dict(line=1, character=0)), text="")]))
+    seen = client.barrier("same-buffer", [changed(source, 2, "invalid"),
+                          changed(source, 3, text), changed(source, 2, "invalid"),
+                          invalid], source)
+    assert seen == [(source.name, 3, [])], seen
+
+    # No read barrier between reopen and edit, including a burst longer
+    # than the server queue. No expired version may reach the client.
+    edited = [frame("textDocument/didClose", dict(textDocument=document(source))),
+              opened(source)]
+    edited.extend(changed(source, n, "invalid") for n in range(2, 64))
+    edited.append(changed(source, 64, text))
+    seen = client.barrier("reopen-burst", edited, source)
+    assert seen == [(source.name, None, []), (source.name, 64, [])], seen
+
+    # A cancellation after a committed response must never poison a new
+    # request with the same ID, or its counterpart in another JSON type.
+    for request_id in ("42", 42, 'id"quoted'):
+        batch = (frame("$/cancelRequest", dict(id=request_id)) +
+                 frame("textDocument/foldingRange", at, id=request_id))
+        client.proc.stdin.write(batch)
+        client.proc.stdin.flush()
+        reply = read_packet(client.proc.stdout)
+        assert reply.get("id") == request_id and "result" in reply, reply
+
+
+def file_lifecycle(client, root):
+    src = root / "src"
+    src.mkdir()
+    shutil.copyfile(FIXTURES / "wave6_query/package.fl", root / "package.fl")
+    caller = src / "lib.fl"
+    dep = src / "api.fl"
+    original = "pub fn value() -> u32 { 1u32 }\n"
+    caller.write_text("pub mod api;\npub fn call() -> u32 { api.value() }\n")
+    dep.write_text(original)
+    first = client.barrier("lifecycle-open", [opened(caller)], caller)
+    client.expect(first, caller, 1, [])
+    moved = src / "moved.fl"
+    for old, new in [(dep, moved), (moved, dep)]:
+        old.rename(new)
+        events = [frame("workspace/didChangeWatchedFiles",
+                        dict(changes=[document(old, type=3), document(new, type=1)]))]
+        pushed = client.barrier("move-" + new.name, events, caller)
+        pulled = client.pull("move-pull-" + new.name, caller)
+        assert bool(pulled) == (new == moved), pulled
+        client.expect(pushed, caller, 1, [d.get("code") for d in pulled])
+
+    # didClose and a new didOpen may reuse a version number. The old
+    # lifecycle clears once, then only the reopened overlay is checked.
+    client.barrier("lifecycle-overlay", [opened(dep)], caller)
+    events = [changed(dep, 2, "pub fn value() -> bool { true }\n"),
+              frame("textDocument/didClose", dict(textDocument=document(dep))),
+              opened(dep)]
+    seen = client.barrier("reopen", events, caller)
+    assert seen == [(dep.name, None, []), (dep.name, 1, [])], seen
+
 
 
 def timeout(signum, frame):
@@ -258,10 +367,14 @@ if __name__ == "__main__":
     parser.add_argument("--omit-cache-dir", action="store_true",
                         help="omit --cache-dir while keeping in-process reuse enabled")
     parser.add_argument("--count", type=int, default=8, choices=range(1, 33))
+    parser.add_argument("--report-only", action="store_true",
+                        help="record an older server's publications without enforcing batch guarantees")
     parser.add_argument("--cache-cases", action="store_true", help="isolate warnings and macro expansion")
     args = parser.parse_args()
     signal.signal(signal.SIGALRM, timeout)
     cases = [(same_package, (args.count,)), (cross_package, ()), (ranges, ())]
+    if not args.report_only:
+        cases.extend([(scheduling, ()), (file_lifecycle, ())])
     if args.cache_cases:
         cases = [(cache_case, (warn, expand)) for warn in (False, True) for expand in (False, True)]
     for case, params in cases:
@@ -269,7 +382,8 @@ if __name__ == "__main__":
             print(f"case warning={params[0]} expansion={params[1]}", flush=True)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            client = Client(args.binary.resolve(), root, explicit_cache=not args.omit_cache_dir)
+            client = Client(args.binary.resolve(), root, explicit_cache=not args.omit_cache_dir,
+                            verify=not args.report_only)
             signal.alarm(60)
             try:
                 client.start(root)

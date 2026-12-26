@@ -431,6 +431,13 @@ where
         row.focus.*
     }
 
+    pub fn token_count(*self) -> usize = self.atoms.len();
+
+    pub fn token_symbol(*self, tok: TokenId) -> ?SymId {
+        let atom = self.atoms.get_ref(tok.index())?;
+        atom.sym.*
+    }
+
     pub fn token_kind(*self, tok: TokenId) -> ?TokenKind {
         let atom = self.atoms.get_ref(tok.index())?;
         atom.kind.*

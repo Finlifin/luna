@@ -240,9 +240,19 @@ where
         .allocator = allocator> = Vec<ProjectionArtifact, .A = A, .allocator = allocator>.new(),
 }
 
+-- Editor projections of a single navigation or typed snapshot.
+pub enum EditorQuery {
+    completion,
+    type_definition,
+    hints(usize, usize),
+}
+
+derive Clone, Copy for EditorQuery;
+
 -- Borrow CLI strings for the duration of one request. SessionOptions
 -- carries only the scalar settings shared with resident clients.
 pub struct SemanticRequest {
+    pub editor: ?EditorQuery = null,
     pub package: package_options.PackageOptions = package_options.PackageOptions {},
     pub recover_index: bool = false,
     pub offset: ?usize = null,

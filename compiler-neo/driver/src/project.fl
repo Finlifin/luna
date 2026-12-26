@@ -1,6 +1,6 @@
 {-
     Resolve the selected dependency closure against one set of snapshots.
-    Only the evaluator adds an overlay, and only to the primary entry.
+    File discovery merges disk members with editor overlays before capture.
     Traversal order never contributes to symbol IDs or the cache key.
 -}
 use frontend.{has_errors, parse, record, scan}
@@ -340,6 +340,106 @@ fn should_exclude_bin_dir(entry_path: str) -> bool {
     std.fs.path_exists(manifest.as_str())
 }
 
+fn source_name(name: str, depth: usize, include_manifests: bool) -> bool {
+    name.ends_with(".fl")
+        and (include_manifests or depth > 0usize or (name != "package.fl" and name != "umbrella.fl"))
+}
+
+fn included_directory(
+    path: str,
+    name: str,
+    depth: usize,
+    exclude_scripts: bool,
+    exclude_bin: bool,
+    exclude_subpackages: bool,
+    exclusions: Slice<str>,
+) -> bool {
+    return false while exclude_scripts and depth == 0usize and name == "scripts";
+    return false while exclude_bin and depth == 0usize and name == "bin";
+    return false while is_excluded_path(path, exclusions);
+    return true while not exclude_subpackages;
+    not std.fs.path_exists(join_paths(path, "package.fl").as_str())
+        and not std.fs.path_exists(join_paths(path, "umbrella.fl").as_str())
+}
+
+-- Overlay entries are normalized absolute paths. Apply the same package
+-- boundaries as the disk walk, including for unsaved nested directories.
+fn overlay_member(
+    file: str,
+    root: str,
+    include_manifests: bool,
+    exclude_bin: bool,
+    exclude_subpackages: bool,
+    exclusions: Slice<str>,
+) -> bool {
+    var path = Path.new(file);
+    let relative? = path.strip_prefix(root) else { return false; }
+    return false while relative.is_empty() or not file.ends_with(".fl") or is_excluded_path(file, exclusions);
+    var depth = 0usize;
+    while path.as_str() != root {
+        return false while depth > 128usize;
+        let name? = path.file_name() else { return false; }
+        return false while name.starts_with(".");
+        if std.fs.symlink_metadata(path.as_str()) is metadata! do {
+            return false while metadata.is_symlink() or metadata.is_dir() != (depth > 0usize);
+        }
+        let parent? = path.parent() else { return false; }
+        let at_root = parent.as_str() == root;
+        if depth == 0usize {
+            return false while not source_name(name, if at_root { 0usize } else { 1usize }, include_manifests);
+        } else {
+            return false while not included_directory(
+                path.as_str(),
+                name,
+                if at_root { 0usize } else { 1usize },
+                true,
+                exclude_bin,
+                exclude_subpackages,
+                exclusions,
+            );
+        }
+        path = parent;
+        depth += 1usize;
+    }
+    true
+}
+
+fn merge_overlays(
+    fs: *Vfs,
+    paths: *Vec<String>,
+    root: str,
+    include_manifests: bool,
+    exclude_bin: bool,
+    exclude_subpackages: bool,
+    exclusions: Slice<str>,
+) {
+    for i in 0usize..fs.overlay_len() {
+        let item? = fs.overlay_path(i) else { continue; }
+        let (file, hidden) = item match {
+            .present(path) => (path, false),
+            .hidden(path) => (path, true),
+        }
+        continue while Path.new(file).strip_prefix(root).is_none();
+        var existing: ?usize = null;
+        for j in 0usize..paths.len() {
+            if paths[j].as_str() == file {
+                existing = j;
+                break;
+            }
+        }
+        if existing is index? do {
+            if hidden {
+                let _ = paths.swap_remove(index);
+            }
+            continue;
+        }
+        continue while hidden;
+        if overlay_member(file, root, include_manifests, exclude_bin, exclude_subpackages, exclusions) {
+            paths.push(String.from_str(file));
+        }
+    }
+}
+
 fn directory(
     root: str,
     paths: *Vec<String>,
@@ -349,8 +449,12 @@ fn directory(
     .exclude_bin: bool = false,
     .exclude_subpackages: bool = false,
     .exclusions: Slice<str> = Slice<str>.empty(),
+    .watch: ?*resident.Watch = null,
 ) -> !DriverErr void {
     return error DriverErr.ManifestError while depth > 128usize;
+    if watch is tracking? do {
+        tracking.directory(root);
+    }
     let entries = std.fs.read_dir(root)! {
         _ => return error DriverErr.IoFailed,
     }
@@ -362,14 +466,15 @@ fn directory(
         continue while entry.is_symlink() or name.starts_with(".");
         let path = join_paths(root, name);
         if entry.is_dir() {
-            continue while exclude_scripts and depth == 0usize and name == "scripts";
-            continue while exclude_bin and depth == 0usize and name == "bin";
-            continue while is_excluded_path(path.as_str(), exclusions);
-            if exclude_subpackages {
-                let sub_pkg = join_paths(path.as_str(), "package.fl");
-                let sub_umb = join_paths(path.as_str(), "umbrella.fl");
-                continue while std.fs.path_exists(sub_pkg.as_str()) or std.fs.path_exists(sub_umb.as_str());
-            }
+            continue while not included_directory(
+                path.as_str(),
+                name,
+                depth,
+                exclude_scripts,
+                exclude_bin,
+                exclude_subpackages,
+                exclusions,
+            );
             directory(
                 path.as_str(),
                 paths,
@@ -379,15 +484,11 @@ fn directory(
                 .exclude_bin = exclude_bin,
                 .exclude_subpackages = exclude_subpackages,
                 .exclusions = exclusions,
+                .watch = watch,
             )!;
         } else {
             continue while is_excluded_path(path.as_str(), exclusions);
-            if
-                name.ends_with(".fl")
-                    and (include_manifests
-                        or depth > 0usize
-                        or (name != "package.fl" and name != "umbrella.fl"))
-            {
+            if source_name(name, depth, include_manifests) {
                 paths.push(path.into_string());
             }
         }
@@ -431,6 +532,7 @@ fn load_package(
     hash: *Blake3Hasher,
     vfs: ?*Vfs,
     exclusions: Slice<str>,
+    .watch: ?*resident.Watch = null,
 ) -> !DriverErr PackageSources {
     var scratch = Vfs.new();
     var disk = Vfs.new();
@@ -467,6 +569,7 @@ fn load_package(
             .exclude_bin = exclude_bin,
             .exclude_subpackages = discover_standalone_siblings,
             .exclusions = exclusions,
+            .watch = watch,
         )!;
         if discover_standalone_siblings {
             var has_entry = false;
@@ -480,6 +583,15 @@ fn load_package(
                 owned.push(String.from_str(entry.as_str()));
             }
         }
+        merge_overlays(
+            base,
+            owned.ref,
+            root.as_str(),
+            include_manifests,
+            exclude_bin,
+            discover_standalone_siblings,
+            exclusions,
+        );
         owned.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
     }
 
@@ -506,6 +618,9 @@ fn load_package(
     }
 
     let fs = if eval.is_empty() { base } else { scratch.ref }
+    if watch is tracking? do {
+        tracking.sources(files.as_slice());
+    }
     let snap = fs.snapshot(files.as_slice())! {
         _ => return error DriverErr.IoFailed,
     }
@@ -623,15 +738,15 @@ fn resolve_named_target_path(base: str, bin_target: str, example_target: str) ->
     ex_sub
 }
 
-fn read_project(
+-- Even a warm editor request must rediscover manifest and workspace
+-- membership. Only immutable source snapshots can bypass the full read.
+fn read_graph(
     req: SemanticRequest,
     opts: SessionOptions,
     map: *SourceMap,
-    strings: *StringPool,
-    .vfs: ?*Vfs = null,
-    .tests: bool = false,
-    .diagnostics: ?*Vec<CompilerDiag> = null,
-) -> !DriverErr Project {
+    tests: bool,
+    diagnostics: ?*Vec<CompilerDiag>,
+) -> !DriverErr Tuple<luna_resolve.WorkspaceGraph, bool> {
     let target_override = resolve_named_target_path(req.path, req.bin_target, req.example_target);
     let effective_input = if target_override is ov? do { ov.as_str() } else { req.path }
     let leaf = Path.new(effective_input).file_name().unwrap_or("");
@@ -699,8 +814,26 @@ fn read_project(
 
         reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str()),
     }
+    return (graph, single);
+}
+
+fn read_project(
+    req: SemanticRequest,
+    opts: SessionOptions,
+    map: *SourceMap,
+    strings: *StringPool,
+    .vfs: ?*Vfs = null,
+    .tests: bool = false,
+    .diagnostics: ?*Vec<CompilerDiag> = null,
+    .watch: ?*resident.Watch = null,
+) -> !DriverErr Project {
+    let (graph, single) = read_graph(req, opts, map, tests, diagnostics)!;
+    if watch is tracking? do {
+        tracking.begin(graph.ref, single, opts, req);
+    }
     var hash = Blake3Hasher.new();
-    hash.write_str("semantic-input/v5");
+    -- v6 does not publish a primary flimg with untracked macro inputs.
+    hash.write_str("semantic-input/v6");
 
     let abi = compiler_abi_hash(opts.target).bytes;
     hash.write_bytes(abi.as_slice());
@@ -797,6 +930,7 @@ fn read_project(
             hash.ref,
             vfs,
             excl_slices.as_slice(),
+            .watch = watch,
         )! {
             .IoFailed or .ManifestError => {
                 let messages? = diagnostics else { return error DriverErr.IoFailed; }
@@ -975,6 +1109,8 @@ fn lower_inputs(
     diags: *Vec<CompilerDiag>,
     .recover: bool = false,
     .upstream_count: usize = 0usize,
+    .navigation: ?*outline.Builder = null,
+    .revision: ?*revisions.Revision = null,
 ) -> !DriverErr Vec<FileHir> {
     var files = Vec<FileHir>.new();
     for i in 0usize..project.original_files.* {
@@ -990,17 +1126,28 @@ fn lower_inputs(
 
         -- Reuse the AST retained during resolution; fall back to reparsing
         -- only when a caller constructed a Project without retained ASTs.
-        if project.asts.take<sources, file>(module) is cached? do {
-            var tree = cached;
-            files.push(lowering.lower(tree.ref, scope, pool, pkg, module, diags));
-            continue;
+        var tree = if project.asts.take<sources, file>(module) is cached? do {
+            cached
+        } else {
+            var parsed = Vec<CompilerDiag>.new();
+            var tokens = scan<sources, file>(pool, parsed.ref)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            parse(tokens.ref, pool, parsed.ref)
         }
-        var parsed = Vec<CompilerDiag>.new();
-        var tokens = scan<sources, file>(pool, parsed.ref)! {
-            _ => return error DriverErr.CompilationFailed,
+        let lowered = lowering.lower(tree.ref, scope, pool, pkg, module, diags);
+        if navigation is builder? do {
+            builder.add<sources, file>(
+                tree.ref,
+                lowered.ref,
+                scope,
+                pool,
+                project.original_files.*,
+                project.primary.*,
+                revision,
+            )!;
         }
-        var tree = parse(tokens.ref, pool, parsed.ref);
-        files.push(lowering.lower(tree.ref, scope, pool, pkg, module, diags));
+        files.push(lowered);
     }
     project.asts.clear();
     return error DriverErr.CompilationFailed while not recover and has_errors(diags);
@@ -1431,4 +1578,29 @@ test two_tier_keys_and_file_stamps_track_upstream_independently_of_primary {
     let _ = std.fs.remove_dir(std.fmt.format("{}/dep", root.as_str()).as_str());
     let _ = std.fs.remove_dir(std.fmt.format("{}/app", root.as_str()).as_str());
     let _ = std.fs.remove_dir(root.as_str());
+}
+
+test project_overlay_members_obey_source_boundaries {
+    let root = absolute("compiler-neo/driver/fixtures/wave6_query/src").unwrap();
+    let disk = join_paths(root.as_str(), "api.fl");
+    let nested = join_paths(root.as_str(), "new/unsaved.fl");
+    let hidden = join_paths(root.as_str(), ".hidden/thing.fl");
+    let script = join_paths(root.as_str(), "scripts/tool.fl");
+    let other = join_paths(root.as_str(), "other");
+    let excluded = join_paths(other.as_str(), "extra.fl");
+    let entry = join_paths(root.as_str(), "lib.fl");
+    var fs = Vfs.new();
+    fs.hide(disk.as_str()).unwrap();
+    fs.set_text(entry.as_str(), "").unwrap();
+    for path in [nested.as_str(), hidden.as_str(), script.as_str(), excluded.as_str()] {
+        fs.set_text(path, "").unwrap();
+    }
+    var files = Vec<String>.new();
+    files.push(String.from_str(disk.as_str()));
+    files.push(String.from_str(entry.as_str()));
+    let exclusions = [other.as_str()];
+    merge_overlays(fs.ref, files.ref, root.as_str(), false, true, false, exclusions.as_slice());
+    std.panic.assert_eq(files.len(), 2usize);
+    std.panic.assert_eq(files[0usize].as_str(), entry.as_str());
+    std.panic.assert_eq(files[1usize].as_str(), nested.as_str());
 }

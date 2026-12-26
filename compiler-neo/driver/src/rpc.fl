@@ -41,6 +41,7 @@ struct Session {
     shutdown: bool = false,
     finished: bool = false,
     status: i32 = 0i32,
+    workspace: lsp_sync.Workspace = lsp_sync.Workspace {},
     documents: Vec<lsp.Document> = Vec<lsp.Document>.new(),
     notifications: Vec<String> = Vec<String>.new(),
     cancelled_ids: Vec<String> = Vec<String>.new(),
@@ -50,8 +51,7 @@ impl Session {
     fn take_cancelled(*self, raw_id: str) -> bool {
         for i in 0usize..self.cancelled_ids.len() {
             let entry = self.cancelled_ids[i].as_str();
-            let mut_quoted = std.fmt.format("\"{}\"", entry);
-            if entry == raw_id or mut_quoted.as_str() == raw_id {
+            if entry == raw_id {
                 let _ = self.cancelled_ids.swap_remove(i);
                 return true;
             }
@@ -66,7 +66,10 @@ impl Session {
         method: str,
         params: ?usize,
         notification: bool,
-    ) -> !RpcErr String {
+    ) -> !RpcErr String
+    where
+        requires separated(self, engine),
+    {
         let editor = self.protocol.as_str() == "lsp";
         if method == "exit" and notification {
             self.status.* = if editor and not self.shutdown.* { 1i32 } else { 0i32 }
@@ -107,8 +110,24 @@ impl Session {
         mcp.route(self, engine, packet, method, params)
     }
 
-    fn handle(*self, engine: *DriverEngine, input: str) -> String {
+    fn handle(*self, engine: *DriverEngine, input: str) -> String
+    where
+        requires separated(self, engine),
+    {
         let packet? = Json.parse(input) else { return failure("null", .Parse); }
+        if self.protocol.as_str() == "lsp" and not self.cancelled_ids.is_empty() {
+            let id = lsp_transport.request_id(packet.ref, 0usize);
+            if not id.is_empty() and self.take_cancelled(id.as_str()) {
+                return failure(id.as_str(), .RequestCancelled);
+            }
+        }
+        self.handle_packet(engine, packet.ref)
+    }
+
+    fn handle_packet(*self, engine: *DriverEngine, packet: *Json) -> String
+    where
+        requires separated(self, engine),
+    {
         let top = 0usize;
         return failure(
             "null",
@@ -138,11 +157,7 @@ impl Session {
             }
         }
 
-        if not notify and self.protocol.as_str() == "lsp" and self.take_cancelled(id.as_str()) {
-            return failure(id.as_str(), .RequestCancelled);
-        }
-
-        let result = self.route(engine, packet.ref, method, params, notify)! {
+        let result = self.route(engine, packet, method, params, notify)! {
             e => {
                 return String.new() while notify;
 
@@ -168,6 +183,14 @@ pub fn serve_stdio(engine: *DriverEngine, protocol: str, .cache_dir: str = "", .
     }
 
     let editor = protocol == "lsp";
+    engine.state.editor.* = editor;
+    engine.state.payload_only.* = editor;
+    if editor {
+        let status = lsp_transport.serve(session.ref, engine);
+        engine.state.editor.* = false;
+        engine.state.payload_only.* = false;
+        return status;
+    }
     var stream = BufReader<Stdin>.new(std.io.stdin());
     while not session.finished {
         let packet = rpc_wire.read(stream.ref, editor)! {
