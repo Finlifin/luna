@@ -457,6 +457,20 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.unfold_open_forwarding_body(body.ref, n, all.as_slice(), all.as_slice().subslice_from(n)?)
     }
 
+    -- A suspended call is never itself a closed value. Replay is
+    -- useful only when a future substitution can change its operands.
+    fn open_call_inputs(*self, call: TermId) -> bool {
+        let pool = fc.pool;
+        return false while pool.tag_of(call) != RawTermTag.comptime_call;
+        let end = pool.extra_slice(call).len_usize();
+        for i in 4usize..end {
+            let raw? = pool.extra_word(call, i) else { return false; }
+            let term? = TermId.from_raw(raw) else { return false; }
+            return true while not luna_pool.closed_identity(pool, term);
+        }
+        false
+    }
+
     -- A generic inline body is checked with a symbolic index, then
     -- elaborated again with each concrete substitution. Preserve the
     -- operand and its required type as non-executable inline control.
@@ -485,12 +499,8 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 continue;
             }
 
-            let a_open =
-                a_tag == RawTermTag.comptime_call
-                    and not luna_pool.all_closed(fc.pool, [a.core].as_slice());
-            let t_open =
-                t_tag == RawTermTag.comptime_call
-                    and not luna_pool.all_closed(fc.pool, [t.core].as_slice());
+            let a_open = self.open_call_inputs(a.core);
+            let t_open = self.open_call_inputs(t.core);
             return false while not a_open and not t_open;
             if a_open and t_tag == RawTermTag.pointer and self.open_pointer_cycle(a.core, t.core) {
                 return false;
@@ -1414,6 +1424,17 @@ test deferred_open_type_computations_preserve_a_replay_obligation {
     );
     std.panic.assert(expr_tests.program(shape.as_str(), code.ref) matches error ElabErr.TypeMismatch);
     std.panic.assert_eq(code, luna_base.diag_codes.E6002.number);
+}
+
+test deferred_comparison_does_not_wait_on_closed_opaque_operands {
+    var code = 0u16;
+    let src =
+        "pure comptime fn First() -> Type; "
+        "pure comptime fn Second() -> Type; "
+        "fn read() -> *First(); "
+        "fn bad() -> *defer Second() { defer read() }";
+    std.panic.assert(expr_tests.program(src, code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
 }
 
 test generator_type_alias_preserves_pure_receiver_identity_inside_quotes {
