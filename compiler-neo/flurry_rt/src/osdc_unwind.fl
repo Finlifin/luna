@@ -70,7 +70,10 @@ derive Clone, Copy, Eq, Debug for UnwindStep;
 pub unsafe fn flurry_osdc_unwind_next(
     ctx: *TaskContext,
     stop_node: ?NonNull<DropNode>,
-) -> !RtErr ?UnwindStep {
+) -> !RtErr ?UnwindStep
+where
+    outcomes modify(ctx, .external) and read(stop_node),
+{
     while ctx.cleanup_head.* != stop_node {
         let node? = ctx.cleanup_head.* else { return error RtErr.MissingCleanupNode; }
         let node_ptr = builtin.mem.raw_ptr(DropNode, node.addr());
@@ -115,6 +118,7 @@ where
     c: Type.vars.Closure,
     requires repeatable(invoke_thunk),
     requires nonescaping_args(invoke_thunk),
+    outcomes modify(ctx, .external) and read(head, stop) and connect(head'cell, ctx.cleanup_head) and system(),
 {
     ctx.cleanup_head.* = head;
     var executed: usize = 0usize;
