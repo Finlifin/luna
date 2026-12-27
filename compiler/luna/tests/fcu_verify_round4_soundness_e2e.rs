@@ -970,6 +970,67 @@ fn assignments(w: *Writer, values: *P) where P {
 }
 
 #[test]
+fn owned_element_allocations_are_disjoint_from_a_distinct_local_slot() {
+    let dir = fresh_temp_dir("owned-element-direct-slot");
+    let source = r#"use std.prelude.*;
+
+struct Item { value: String, }
+struct Row { slots: Vec<Item>, notes: Vec<String>, }
+struct Batch { rows: Vec<Row>, }
+
+fn emit(row: *Row, out: *W)
+where
+    W,
+    requires separated(.constant, out),
+    requires separated(row, out),
+    requires separated(row.slots.buffer(), out),
+    requires separated(row.slots.elements().value.buffer(), out),
+    requires separated(row.notes.buffer(), out),
+    requires separated(row.notes.elements().buffer(), out),
+{}
+
+fn run(batch: Batch) {
+    var writer = String.new();
+    let row = batch.rows.get_ref(0usize).unwrap();
+    emit(row, writer.ref);
+}
+"#;
+    let indexed = source.replace("batch.rows.get_ref(0usize).unwrap()", "batch.rows[0usize]");
+    for (name, case) in [("borrow", source), ("index", indexed.as_str())] {
+        let (errors, diagnostics) = check_case(&dir, name, case);
+        assert_eq!(errors, 0, "{name}: {diagnostics}");
+    }
+    for (name, invalid) in [
+        (
+            "alias",
+            source.replace("writer.ref", "row.notes.get_ref(0usize).unwrap()"),
+        ),
+        (
+            "pointer_member",
+            source
+                .replace("value: String", "value: *String")
+                .replace("value.buffer()", "value.*.buffer()"),
+        ),
+        (
+            "other_region",
+            source
+                .replace("out: *W", "out: *String")
+                .replace("    W,", "")
+                .replace(
+                    "notes.elements().buffer(), out",
+                    "notes.elements().buffer(), out.buffer()",
+                ),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn projected_range_requires_an_independent_inline_owner() {
     let dir = fresh_temp_dir("projected-range-separation");
     let base = r#"use std.prelude.*;

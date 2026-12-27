@@ -2205,6 +2205,13 @@ struct ElementBase {
     element: TermId,
 }
 
+#[derive(Clone, Copy)]
+enum RangeSource {
+    Direct,
+    ForwardedElement,
+    OwnedElement(TermId),
+}
+
 struct MemoryVerifier<'a, 'fcu> {
     pt: &'a mut PerThread<'fcu>,
     unit: AnalUnit,
@@ -16636,7 +16643,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             view_formal,
             owner_formal,
             carried,
-            allocation
+            if allocation
                 && !carried
                 && explicit
                 && self.allocation_element_pointer(
@@ -16647,7 +16654,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     } else {
                         c.arg_b_expr
                     },
-                ),
+                )
+            {
+                RangeSource::ForwardedElement
+            } else {
+                RangeSource::Direct
+            },
             |verifier, path, nested| {
                 let target = RangeView {
                     slot: owner,
@@ -16690,12 +16702,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         view_formal: u16,
         owner_formal: u16,
         carried: bool,
-        element: bool,
+        source: RangeSource,
         mut prove: impl FnMut(&Self, RangeView, Option<&Projection>) -> bool,
     ) -> bool {
         let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(decl)) else {
             return false;
         };
+        let element = !matches!(source, RangeSource::Direct);
         let callee = arc.as_ref().as_ref();
         let mut found = false;
         for (idx, &op) in callee.ops.iter().enumerate() {
@@ -16740,8 +16753,44 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     if inner_fields.is_empty() {
                         continue;
                     }
+                } else if let RangeSource::OwnedElement(root) = source
+                    && let Some((base, path)) = self.element_allocation(callee, view)
+                {
+                    if base.slot != view_formal as u32 {
+                        continue;
+                    }
+                    // This is a buffer inside an element of a nested container.
+                    // Every hop must be through inline owners. A loaded pointer
+                    // is not a proof of ownership of its referent.
+                    let Some(storage) = base
+                        .owner
+                        .indices()
+                        .and_then(|p| inline_projection_type(self.pt, root, p))
+                    else {
+                        return false;
+                    };
+                    if !has_owned_storage(self.pt.fcu, storage, 0)
+                        || !container_owns_buffer_of_elem(
+                            self.pt.fcu,
+                            storage,
+                            base.element,
+                            &[],
+                            0,
+                        )
+                        || !path
+                            .indices()
+                            .and_then(|p| inline_projection_type(self.pt, base.element, p))
+                            .is_some_and(|ty| has_owned_storage(self.pt.fcu, ty, 0))
+                    {
+                        return false;
+                    }
                 } else {
                     if element
+                        && !(matches!(source, RangeSource::OwnedElement(_))
+                            && matches!(
+                                callee.expr_view(view),
+                                ExprView::MemoryViewRoot(body_ir::MemoryRootKind::Constant)
+                            ))
                         && Self::extract_direct_param_field_path(
                             callee,
                             region,
@@ -16869,6 +16918,53 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         else {
             return false;
         };
+        // An address into an owned local allocation cannot point at another
+        // local's descriptor slot. Check every callee condition before using
+        // that fact. It says nothing about a pointer loaded from the element
+        // or a buffer reachable through the destination.
+        if !carried
+            && matches!(source, Some(ResourceOrigin::Local(_)))
+            && let Some(ResourceOrigin::Local(slot)) = destination
+            && slot != local
+            && self.inline_address_local(owner_arg) == Some(slot)
+            && self.inline_address_local(range.origin_expr) == Some(local)
+            && range.indirect_deref
+            && range.buffer_depth == 1
+            && meta.ty.is_closed()
+            && self
+                .body
+                .locals
+                .get(slot.index())
+                .is_some_and(|target| target.ty.core == owner && target.ty.is_closed())
+            && let semantic_pool::TermData::Pointer(element) =
+                self.pt.fcu.pool.view(self.body.ty(range_arg).core)
+            && element != TermId::ANY_TYPE
+            && has_owned_storage(self.pt.fcu, storage, 0)
+            && container_owns_buffer_of_elem(self.pt.fcu, storage, element, &[], 0)
+        {
+            let (src, dst) = if ctx.arg_a_expr == range_arg {
+                (ctx.param_a, ctx.param_b)
+            } else {
+                (ctx.param_b, ctx.param_a)
+            };
+            return self.check_required_regions(
+                ctx.callee,
+                src,
+                dst,
+                false,
+                RangeSource::OwnedElement(element),
+                |verifier, path, nested| {
+                    path.path == Projection::Whole
+                        && path.target == RangeTarget::Direct
+                        && nested.is_none_or(|inner| {
+                            inner
+                                .indices()
+                                .and_then(|p| inline_projection_type(verifier.pt, element, p))
+                                .is_some_and(|ty| has_owned_storage(verifier.pt.fcu, ty, 0))
+                        })
+                },
+            );
+        }
         // A carried buffer may occur within a descriptor aggregate.
         // Check the original owner and exact allocation, not the type
         // of the aggregate. Pointer loads need an explicit allocation
@@ -17010,9 +17106,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             (false, true) => (ctx.param_b, ctx.param_a),
             _ => return false,
         };
-        self.check_required_regions(ctx.callee, src, dst, true, false, |_, path, _| {
-            path.path == Projection::Whole && path.target == RangeTarget::Direct
-        })
+        self.check_required_regions(
+            ctx.callee,
+            src,
+            dst,
+            true,
+            RangeSource::Direct,
+            |_, path, _| path.path == Projection::Whole && path.target == RangeTarget::Direct,
+        )
     }
 
     fn verify_separated(
@@ -18084,8 +18185,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     // Resolve a full allocation or an unindexed element accessor.
     // A subrange, indexed observation, pointer supplied by the caller,
     // or arbitrary pointer-returning helper cannot stand in for it.
-    fn element_base(&mut self, expr: ExprId, allocation: bool) -> Option<ElementBase> {
-        let body = self.body;
+    fn element_base(
+        &mut self,
+        body: BodyIrRef<'_>,
+        expr: ExprId,
+        allocation: bool,
+    ) -> Option<ElementBase> {
         let (ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }) =
             body.expr_view(expr)
         else {
@@ -18178,8 +18283,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         None
     }
 
-    fn element_allocation(&mut self, expr: ExprId) -> Option<(ElementBase, Projection)> {
-        let body = self.body;
+    fn element_allocation(
+        &mut self,
+        body: BodyIrRef<'_>,
+        expr: ExprId,
+    ) -> Option<(ElementBase, Projection)> {
         let (ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }) =
             body.expr_view(expr)
         else {
@@ -18200,7 +18308,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 _ => break,
             }
         }
-        let base = self.element_base(recv, false)?;
+        let base = self.element_base(body, recv, false)?;
         let (_, arc) = self.load_spec_callee_body(body, callee, &[])?;
         let spec = arc.as_ref().as_ref();
         fields.reverse();
@@ -18243,9 +18351,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         path: Projection::Whole,
                         target: RangeTarget::Direct,
                     };
-                    if let Some(base) = self.element_base(view, true) {
+                    if let Some(base) = self.element_base(self.body, view, true) {
                         self.separate_bases.insert((target, base));
-                    } else if let Some((base, field)) = self.element_allocation(view) {
+                    } else if let Some((base, field)) = self.element_allocation(self.body, view) {
                         self.separate_elements.insert((target, base, field));
                     }
                 }
