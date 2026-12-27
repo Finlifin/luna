@@ -869,7 +869,23 @@ test partial_direct_handlers_forward_original_tuple_cells {
     tuple_handler(true);
 }
 
-fn tuple_handler(forward: bool) {
+enum ArmResult {
+    deliver,
+    return_to_caller,
+    break_outer,
+}
+
+derive Clone, Copy for ArmResult;
+
+test direct_void_arm_returns_to_lexical_owner_through_fallback {
+    tuple_handler(true, .exit_kind = .return_to_caller);
+}
+
+test direct_void_arm_breaks_lexical_loop_with_value {
+    tuple_handler(false, .exit_kind = .break_outer);
+}
+
+fn tuple_handler(forward: bool, .exit_kind: ArmResult = .deliver) {
     var pool = SemanticPool.new();
     var strings = StringPool.new();
     var info = CodegenInfo {
@@ -910,8 +926,12 @@ fn tuple_handler(forward: bool) {
     let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     let op_decl = DeclId.new(2u32).unwrap();
 
-    -- Effect operation signature: fn(pair: (u32, u32)) -> u32
-    let op_sig_words = [TermId.ty_u32.raw_u32(), 1u32, pair_term.raw_u32(), 10u32];
+    -- Nonlocal cases deliberately give the operation and source
+    -- function distinct return ABIs.
+    let output = if exit_kind matches .deliver { TermId.ty_u32 } else { TermId.ty_void }
+    let op_ty = TypeId.from_term(pool.ref, output).unwrap();
+    let never = TypeId.from_term(pool.ref, TermId.ty_noreturn).unwrap();
+    let op_sig_words = [output.raw_u32(), 1u32, pair_term.raw_u32(), 10u32];
     let op_sig = pool.intern(RawTermTag.function, 0u32, op_sig_words.as_slice());
 
     let e = RuntimeEnvId.empty;
@@ -945,7 +965,7 @@ fn tuple_handler(forward: bool) {
     -- effect_request aux: [op_decl, abi(0 = direct), allowed_index(0), op_args(0), sig_core, sig_env(0)]
     let req_aux = [op_decl.raw_u32(), 0u32, 0u32, 0u32, op_sig.raw_u32(), 0u32];
     let req_pkt = u.encode(req_in.as_slice(), req_aux.as_slice());
-    let req = u.append(RawIirOp.effect_request, req_pkt, u32_ty, e, s);
+    let req = u.append(RawIirOp.effect_request, req_pkt, op_ty, e, s);
 
     -- Arm body: local 0 + local 1 (= 19 + 23 = 42)
     let loc_a = u.append(RawIirOp.local, 0u64, u32_ty, e, s);
@@ -953,7 +973,19 @@ fn tuple_handler(forward: bool) {
     let add_in = [loc_a, loc_b];
     let add_aux = [RawOp.int_add.code().as(u32), 0u32];
     let add_pkt = u.encode(add_in.as_slice(), add_aux.as_slice());
-    let arm_body = u.append(RawIirOp.int_binary, add_pkt, u32_ty, e, s);
+    let sum = u.append(RawIirOp.int_binary, add_pkt, u32_ty, e, s);
+    let arm_body = exit_kind match {
+        .deliver => sum,
+        .return_to_caller => {
+            let packet = u.encode([sum].as_slice(), Slice<u32>.empty());
+            u.append(.return_op, packet, never, e, s)
+        },
+        .break_outer => {
+            u.locals.push(TypeRef.pure_core(TermId.ty_void));
+            let packet = u.encode([sum].as_slice(), [2u32].as_slice());
+            u.append(.break_op, packet, never, e, s)
+        },
+    }
 
     -- effect_handle inputs: [computation=req, handler_0=arm_body]
     -- aux: [slot_count=1, forwarded=0,
@@ -965,7 +997,11 @@ fn tuple_handler(forward: bool) {
         let args = push_pat(u.ref, RawPatOp.tuple, pack_u32_pair(1u32, fields), s);
         let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
         let guard = u.append(.lit_bool, 0u64, flag, e, s);
-        let rejected = u.append(.lit_u64, 17u64, u32_ty, e, s);
+        let rejected = if exit_kind matches .deliver {
+            u.append(.lit_u64, 17u64, u32_ty, e, s)
+        } else {
+            u.append(.unit, 0u64, op_ty, e, s)
+        }
         let partial =
             [
                 1u32,
@@ -984,7 +1020,7 @@ fn tuple_handler(forward: bool) {
                 0u32,
             ];
         let inner = u.encode([req, guard, rejected].as_slice(), partial.as_slice());
-        u.append(.effect_handle, inner, u32_ty, e, s)
+        u.append(.effect_handle, inner, op_ty, e, s)
     } else {
         req
     }
@@ -1005,7 +1041,23 @@ fn tuple_handler(forward: bool) {
             1u32,
         ];
     let h_pkt = u.encode(h_in.as_slice(), h_aux.as_slice());
-    u.root = u.append(RawIirOp.effect_handle, h_pkt, u32_ty, e, s);
+    let handled = u.append(RawIirOp.effect_handle, h_pkt, op_ty, e, s);
+    u.root = if exit_kind matches .deliver {
+        handled
+    } else {
+        -- Reaching the producer tail would return 17 instead of 42.
+        let wrong = u.append(.lit_u64, 17u64, u32_ty, e, s);
+        let result = u.encode([wrong].as_slice(), Slice<u32>.empty());
+        let tail = u.append(.return_op, result, never, e, s);
+        let packet = u.encode([handled, tail].as_slice(), [1u32].as_slice());
+        let block = u.append(.block, packet, never, e, s);
+        if exit_kind matches .break_outer {
+            let body = u.encode([block].as_slice(), [2u32, 0u32].as_slice());
+            u.append(.loop_op, body, u32_ty, e, s)
+        } else {
+            block
+        }
+    }
     u.refresh_hash(pool.ref);
 
     let verify_res = luna_iir.verify_iir_unit(u.ref, pool.ref, .info = info.ref);

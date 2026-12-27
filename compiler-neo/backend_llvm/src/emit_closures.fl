@@ -86,9 +86,9 @@ impl:closures Writer {
             self.ir.put(self.ir.number(k, 0u64), code, self.function_offset(core)!, false)!
         }
 
-        var child = Writer.new(u, m, f);
+        var child = Writer.new(u, m, f, wire_ret);
         child.frame.returns = result;
-        child.frame.result_wire = wire_ret;
+
 
         -- A propagated failure exits the lambda using its own error row.
         -- An effect context is a separate trailing argument.

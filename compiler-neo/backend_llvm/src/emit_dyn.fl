@@ -73,9 +73,9 @@ impl:dynamic Writer {
         }
 
         let f = m.declare(adapter.as_str(), wire_ret, params.as_slice(), .fast, .local = true)!;
-        var thunk = Writer.new(self.frame.unit.*, m, f);
+        var thunk = Writer.new(self.frame.unit.*, m, f, wire_ret);
         thunk.frame.returns = out;
-        thunk.frame.result_wire = wire_ret;
+
         var param_idx = 0u32;
         if indirect_ret {
             thunk.frame.result_address = addr_of(thunk.ir.param(.pointer, 0u32));
@@ -122,7 +122,9 @@ impl:dynamic Writer {
         }
 
         if ctx {
-            args.push(thunk.ir.param(.pointer, param_idx));
+            let context = thunk.ir.param(.pointer, param_idx);
+            thunk.rt.active = addr_of(context);
+            args.push(context);
             reps.push(abi.direct(.pointer));
         }
 

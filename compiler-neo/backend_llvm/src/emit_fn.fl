@@ -68,7 +68,18 @@ impl FnCtx {
     }
 }
 
+struct Destination {
+    local: ?usize,
+    again: bool,
+    slot: SlotRef,
+    used: bool = false,
+}
+
+derive Clone, Copy for Destination;
+
 struct RtAbi {
+    destinations: Vec<Destination> = Vec<Destination>.new(),
+    inherited: usize = 0usize,
     types: runtime_abi.RuntimeTypes,
     handlers: Vec<HandlerScope> = Vec<HandlerScope>.new(),
     active: ?PtrRef = null,
@@ -120,12 +131,17 @@ struct Writer {
 }
 
 impl Writer {
-    fn new(unit: *IirUnit, module: *Program, f: llvm_kit.Function) -> &(unit, module, f) Self
+    fn new(
+        unit: *IirUnit,
+        module: *Program,
+        f: llvm_kit.Function,
+        wire: LlvmTypeKind,
+    ) -> &(unit, module, f) Self
     where
         outcomes read(unit, module, f) and io_effect(),
     {
         Self {
-            frame: FnCtx { unit: unit, module: module },
+            frame: FnCtx { unit: unit, module: module, returns: wire, result_wire: wire },
             ir: ir_helpers.IrEmit.new(f, module.ctx.*, module.bits()),
             rt: RtAbi.new(module.ctx.*),
             drops: emit_drop.DropTracker { unit: unit },
@@ -226,9 +242,9 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
 
     let f =
         module.declare(name.as_str(), wire, layout.params.as_slice(), cc, .variadic = link.is_variadic)!;
-    var w = Writer.new(unit, module, f);
+    var w = Writer.new(unit, module, f, wire);
     w.frame.returns = ret;
-    w.frame.result_wire = wire;
+
 
     if unit.error_row.*.term() != TermId.val_empty_error_row {
         w.frame.error_return = result_type;
@@ -817,7 +833,7 @@ where
     let status_ty = LlvmTypeKind.integer(32u32);
 
     let entry = module.declare("main", status_ty, Slice<LlvmTypeKind>.empty(), .c)!;
-    var main_writer = Writer.new(unit, module, entry);
+    var main_writer = Writer.new(unit, module, entry, status_ty);
     let status =
         main_writer
             .invoke_abi(
@@ -899,7 +915,7 @@ impl Writer {
         if value is expr? do {
             self.consume_local(expr);
         }
-        self.finish(out);
+        self.lexical_exit(null, false, out)!;
         null
     }
 

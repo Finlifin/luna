@@ -147,7 +147,7 @@ impl:errors Writer {
         if e.propagates {
             let target = self.frame.error_return.*.ok_or(LlvmBackendErr.VerificationFailed)!;
             let out = if target == row { source } else { self.retag(source, row, target, false)! }
-            self.finish(out);
+            self.lexical_exit(null, false, out)!;
         } else {
             let state = CatchDispatch { source: source, tag: tag, row: row, slot: slot, end: end }
             self.catch_handlers(id, e, state)!;
@@ -279,7 +279,7 @@ impl:errors Writer {
             } else {
                 let target = self.frame.error_return.*.ok_or(LlvmBackendErr.VerificationFailed)!;
                 let out = self.pack_error(target, self.frame.error_tag(target, payload)!, inner)!;
-                self.finish(out);
+                self.lexical_exit(null, false, out)!;
             }
             self.mark(next);
         }

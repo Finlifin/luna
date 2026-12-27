@@ -5,7 +5,7 @@
     Direct passing evaluates its zero-argument arm exactly once.
 -}
 use backend.LlvmBackendErr;
-use emit_fn.{HandlerScope, Writer, pointer}
+use emit_fn.{Destination, HandlerScope, Writer, pointer}
 use ir_helpers.{Operand, PtrRef, SlotRef, addr_of, kind_of}
 use luna_body_ir.{PatId, RawPatOp}
 use luna_iir.{EffectAbi, EffectRequest, EffectSlot, Handler, IirInstId}
@@ -34,8 +34,120 @@ impl:effects Writer {
         self.simple(.pointer, "flurry_find_operation", args.as_slice(), .c)
     }
 
+    {-
+        A direct handler executes in a separate ABI function. Its lexical
+        return belongs to the installing function, unlike resume or a
+        normal arm result. Each possible non-local destination owns a
+        distinct stack slot, even for void. The slot address identifies an
+        activation, not just a source label (which can recur).
+
+        Captured destinations are a prefix. Only the remaining, locally
+        owned destinations can be consumed here. On every intervening
+        frame we restore evidence and run cleanups before propagating.
+    -}
+    fn add_destination(*self, local: ?usize, again: bool, ty: LlvmTypeKind) {
+        for i in 0usize..self.rt.destinations.len() {
+            let row = self.rt.destinations.get(i).unwrap();
+            return while row.local == local and row.again == again;
+        }
+        let slot = self.ir.alloc_slot(ty);
+        self.rt.destinations.push(Destination { local: local, again: again, slot: slot });
+    }
+
+    fn install_destinations(*self) {
+        if self.rt.destinations.is_empty() {
+            self.add_destination(null, false, self.frame.returns.*);
+        }
+        for i in 0usize..self.loops.len() {
+            let target = self.loops.get(i).unwrap();
+            self.add_destination(target.local, false, target.slot.ty);
+            self.add_destination(target.local, true, .unit_type);
+        }
+    }
+
+    fn transfer_field(*self, ctx: PtrRef) -> PtrRef {
+        self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).direct_exit().unwrap())
+    }
+
+    fn propagate_exit(*self, token: Operand) -> !LlvmBackendErr void {
+        let ctx = self.rt.active.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+        self.flush(0usize);
+        self.ir.store(self.transfer_field(ctx), token);
+
+        -- This is a transport return. Its caller inspects the transfer
+        -- before interpreting any wire result or reading an sret slot.
+        if self.frame.result_wire.* == .unit_type {
+            self.ir.builder.ret_void()! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        } else {
+            let wire = self.ir.ty(self.frame.result_wire.*);
+            let zero = self.ir.f.*.zero(wire)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            self.ir.builder.ret(zero)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        }
+        self.ir.terminated.* = true;
+    }
+
+    fn lexical_exit(*self, local: ?usize, again: bool, value: Operand) -> !LlvmBackendErr void {
+        return while self.ir.terminated.*;
+        if local.is_none() and self.rt.inherited.* == 0usize {
+            return error LlvmBackendErr.VerificationFailed while kind_of(value) != self.frame.returns.*;
+            self.finish(value);
+            return;
+        }
+        for i in 0usize..self.rt.inherited.* {
+            let row = self.rt.destinations.get(i).unwrap();
+            continue while row.local != local or row.again != again;
+            return error LlvmBackendErr.VerificationFailed while kind_of(value) != row.slot.ty;
+            self.rt.destinations[i].used.* = true;
+            self.ir.store_slot(row.slot, value);
+            return self.propagate_exit(pointer(row.slot.ptr));
+        }
+        error LlvmBackendErr.VerificationFailed
+    }
+
+    fn check_transfer(*self, ctx: PtrRef) -> !LlvmBackendErr void {
+        let field = self.transfer_field(ctx);
+        let pending = self.ir.load(.pointer, field);
+        let empty = self.ir.number(.pointer, 0u64);
+        let next = self.fresh();
+        let exit = self.fresh();
+        self.branch(self.ir.cmp(.eq, pending, empty), next, exit);
+        self.mark(exit);
+        -- A destructor can itself use effects. Keep the transport clear
+        -- until the next frame is ready to receive the pending transfer.
+        self.ir.store(field, empty);
+        for i in self.rt.inherited.*..self.rt.destinations.len() {
+            let row = self.rt.destinations.get(i).unwrap();
+            continue while not row.used;
+            let landing = self.fresh();
+            let miss = self.fresh();
+            self.branch(self.ir.cmp(.eq, pending, pointer(row.slot.ptr)), landing, miss);
+            self.mark(landing);
+            let value = self.ir.load_slot(row.slot);
+            if row.local is label? do {
+                self.land_loop(label, row.again, value)!;
+            } else {
+                self.finish(value);
+            }
+            self.mark(miss);
+        }
+        self.propagate_exit(pending)!;
+        self.mark(next);
+    }
+
     fn capture_frame(*self) -> PtrRef {
-        let frame = self.effect_array(self.frame.locals.len() + 2usize * self.drops.cells.len());
+        let start = self.frame.locals.len() + 2usize * self.drops.cells.len();
+        let frame = self.effect_array(start + self.rt.destinations.len());
+        for i in 0usize..self.rt.destinations.len() {
+            let offset = (start + i).as(u32) * 8u32;
+            let slot = self.rt.destinations.get(i).unwrap().slot;
+            self.ir.store(self.ir.at_offset(frame, offset), pointer(slot.ptr));
+        }
         for i in 0usize..self.frame.locals.len() {
             let ptr = self.ir.at_offset(frame, i.as(u32) * 8u32);
             self.ir.store(ptr, emit_fn.pointer(self.frame.locals.get(i).unwrap().ptr));
@@ -149,10 +261,12 @@ impl:effects Writer {
             full.push(pointer(out.ptr));
             let _ = self.call_ptr(.unit_type, entry, full.as_slice(), .c)!;
             self.ir.store(head, saved);
+            self.check_transfer(ctx)!;
             return self.ir.slot_value(out);
         }
         let v = self.call_ptr(result, entry, args, .c)!;
         self.ir.store(head, saved);
+        self.check_transfer(ctx)!;
         v
     }
 
@@ -203,12 +317,12 @@ impl:effects Writer {
         let wire_ret = if indirect_ret { LlvmTypeKind.unit_type } else { ret }
         let f = m.declare(label.as_str(), wire_ret, params.as_slice(), .c, .local = true)!;
 
-        var arm = Writer.new(self.frame.unit.*, m, f);
+        var arm = Writer.new(self.frame.unit.*, m, f, wire_ret);
         let frame = arm.ir.param(.pointer, 0u32);
         arm.rt.active = addr_of(arm.ir.param(.pointer, 1u32));
         let args = arm.ir.param(.pointer, 2u32);
         arm.frame.returns = ret;
-        arm.frame.result_wire = wire_ret;
+
         if indirect_ret {
             arm.frame.result_address = addr_of(arm.ir.param(.pointer, 4u32));
         }
@@ -217,6 +331,17 @@ impl:effects Writer {
         }
 
         arm.recover_frame(addr_of(frame), self);
+        if slot.abi == .direct or slot.abi == .direct_passing {
+            arm.frame.error_return = self.frame.error_return.*;
+            let start = self.frame.locals.len() + 2usize * self.drops.cells.len();
+            arm.rt.inherited = self.rt.destinations.len();
+            for i in 0usize..arm.rt.inherited {
+                var row = self.rt.destinations.get(i).unwrap();
+                let offset = (start + i).as(u32) * 8u32;
+                row.slot.ptr = addr_of(arm.ir.load(.pointer, arm.ir.at_offset(addr_of(frame), offset)));
+                arm.rt.destinations.push(row);
+            }
+        }
         for j in 0usize..slot.arms.len_usize() / 3usize {
             let row = self.frame.unit.*.handler_arm(h, slot, j).ok_or(LlvmBackendErr.VerificationFailed)!;
             let failed = arm.fresh();
@@ -247,6 +372,11 @@ impl:effects Writer {
             arm.finish_resumption(token);
         } else {
             arm.trap();
+        }
+        for i in 0usize..arm.rt.inherited {
+            if arm.rt.destinations.get(i).unwrap().used {
+                self.rt.destinations[i].used.* = true;
+            }
         }
         addr_of(self.ir.function_ptr(f))
     }
@@ -288,7 +418,7 @@ impl:effects Writer {
         let label = std.fmt.format("flurry_body_{}", m.serial());
         let params = [LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer];
         let f = m.declare(label.as_str(), .unit_type, params.as_slice(), .c, .local = true)!;
-        var child = Writer.new(self.frame.unit.*, m, f);
+        var child = Writer.new(self.frame.unit.*, m, f, .unit_type);
         let frame = child.ir.param(.pointer, 0u32);
         let out = child.ir.param(.pointer, 1u32);
         child.rt.active = addr_of(child.ir.param(.pointer, 2u32));
@@ -384,6 +514,7 @@ impl:effects Writer {
         let _ = self.simple(.unit_type, "flurry_cont_abort", cancel.as_slice(), .c)!;
         self.jump(complete);
         self.mark(complete);
+        self.check_transfer(ctx)!;
         self.ir.load(result, slot)
     }
 
@@ -418,7 +549,7 @@ impl:effects Writer {
         let params = [ptr, if acquire { word } else { ptr }, if acquire { ptr } else { word }, ptr];
         let name = std.fmt.format(".pool.callback{}", m.serial());
         let bridge = m.declare(name.as_str(), result, params.as_slice(), .c, .local = true)!;
-        var child = Writer.new(unit, m, bridge);
+        var child = Writer.new(unit, m, bridge, result);
         let target = child.frame.reference(child.ir.ref, id, decl)!;
         var args = Vec<Operand>.new();
         for i in 0usize..4usize {
@@ -491,6 +622,7 @@ impl:effects Writer {
                 let val = self.call_ptr(result, pointer(name), args.as_slice(), .c)!;
                 self.ir.store(addr, val);
             }
+            self.check_transfer(parent)!;
             addr
         } else {
             name
@@ -503,6 +635,9 @@ impl:effects Writer {
         let saved = self.rt.active.*;
         let parent = if saved is current? do { current } else { self.root_context() }
         let ctx = parent;
+        let saved_destinations = self.rt.destinations.len();
+        self.install_destinations();
+        self.rt.active.* = ctx;
         let frame = self.capture_frame();
         let head = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).evidence_head().unwrap());
 
@@ -568,14 +703,13 @@ impl:effects Writer {
                     installation: .handler { flags: flags, busy: busy },
                 },
             );
-        self.rt.active.* = ctx;
-
         let value = if capturing {
             self.capture(h, output, ctx, frame)!
         } else {
             self.visit(h.computation)!
         }
         self.rt.active.* = saved;
+        self.rt.destinations.truncate(saved_destinations);
         let scope = self.rt.handlers.pop().unwrap();
         self.restore_handler(scope);
         return error LlvmBackendErr.VerificationFailed while not self.ir.terminated.*

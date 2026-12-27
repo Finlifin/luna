@@ -469,7 +469,7 @@ fn emit_discrete_niche_probe(
         std.panic.assert_eq(program.kind(opt_slot_core).unwrap(), LlvmTypeKind.integer(16u32));
         std.panic.assert_eq(program.kind(opt_pair_core).unwrap(), LlvmTypeKind.aggregate(64u32));
         let f = program.declare("main", .integer(32u32), Slice<LlvmTypeKind>.empty(), .c).unwrap();
-        var w = Writer.new(group.units[0usize], program.ref, f);
+        var w = Writer.new(group.units[0usize], program.ref, f, .integer(32u32));
 
         -- 1. ?SlotId null -> raw == 0xFFFF and tag_value == 0.
         let slot_none = w.optional_image(opt_slot_core, null).unwrap();

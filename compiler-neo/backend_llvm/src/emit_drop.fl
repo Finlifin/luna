@@ -466,7 +466,7 @@ impl:drops Writer {
         let sig = [LlvmTypeKind.pointer, LlvmTypeKind.integer(32u32), LlvmTypeKind.pointer];
         let callback = m.declare(label.as_str(), .unit_type, sig.as_slice(), cc, .local = true)!;
         callback.attribute(.cold).unwrap();
-        var thunk = Writer.new(u, m, callback);
+        var thunk = Writer.new(u, m, callback, .unit_type);
         let record = thunk.ir.param(.pointer, 0u32);
         thunk.rt.active = addr_of(thunk.ir.param(.pointer, 2u32));
         let bit = thunk.ir.load(.pointer, thunk.ir.at_offset(addr_of(record), LIVE_WORD * WORD_BYTES));

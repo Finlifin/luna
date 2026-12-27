@@ -281,6 +281,10 @@ impl:calls Writer {
         }
 
         self.pop_barrier(barrier);
+        if m.pool.*.tag_of(core) == RawTermTag.effect_qualified {
+            let ctx = self.rt.active.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+            self.check_transfer(ctx)!;
+        }
         if indirect {
             self.ir.load_slot(storage.unwrap())
         } else {
@@ -396,9 +400,9 @@ impl:references FnCtx {
         }
         let f =
             m.declare(label.as_str(), adapter_ret_wire, adapter_params.as_slice(), .fast, .local = true)!;
-        var thunk = Writer.new(u, m, f);
+        var thunk = Writer.new(u, m, f, adapter_ret_wire);
         thunk.frame.returns = k;
-        thunk.frame.result_wire = adapter_ret_wire;
+
         var param_off = 0u32;
         if adapter_sret {
             thunk.frame.result_address = ir_helpers.addr_of(thunk.ir.param(.pointer, 0u32));
@@ -414,6 +418,9 @@ impl:references FnCtx {
                 thunk.ir.load(inputs.get(i).unwrap(), ir_helpers.addr_of(raw_p))
             } else {
                 thunk.ir.transfer(raw_p, inputs.get(i).unwrap())
+            }
+            if ctx and i + 1usize == inputs.len() {
+                thunk.rt.active = ir_helpers.addr_of(val);
             }
             args.push(val);
         }

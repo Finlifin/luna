@@ -43,7 +43,7 @@ impl RuntimeTypes {
         let wide = ctx.integer(64u32)!;
         let pool_ty = ctx.structure([ptr, ptr, ptr].as_slice())!;
         let receipt_ty = ctx.structure([wide, wide, wide].as_slice())!;
-        let ctx_ty = ctx.structure([ptr, ptr, ptr, word, word, ptr, wide, ptr, ptr].as_slice())!;
+        let ctx_ty = ctx.structure([ptr, ptr, ptr, word, word, ptr, wide, ptr, ptr, ptr].as_slice())!;
         let node_ty = ctx.structure([ptr, ptr, ptr, word, word].as_slice())!;
         let binding_ty = ctx.structure([ptr, wide, ptr, ptr, ptr, ptr].as_slice())!;
         let cont_ty =
@@ -153,6 +153,9 @@ impl ExecCtx {
     fn abort_payload(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 5u32);
     fn task_id(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 6u32);
     fn evidence_head(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 7u32);
+    -- Pending direct transfers are independent of cancellation and
+    -- continuation aborts. Zeroed in a fresh root or suspended context.
+    fn direct_exit(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 9u32);
     fn ancestor(self) -> &self !LlvmErr StackSlot = self.b.field_address(self.base, 8u32);
 }
 

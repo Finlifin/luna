@@ -193,22 +193,29 @@ impl:control Writer {
     }
 
     fn leave(*self, local: usize, result: ?IirInstId, again: bool) -> !LlvmBackendErr Operand {
+        let value = if result is expr? do { self.visit(expr)! } else { null }
+        return null while self.ir.terminated.*;
+        if result is expr? do {
+            self.consume_local(expr);
+        }
+        self.land_loop(local, again, value)!;
+        null
+    }
+
+    fn land_loop(*self, local: usize, again: bool, value: Operand) -> !LlvmBackendErr void {
         var i = self.loops.len();
         while i > 0usize {
             i -= 1usize;
             let target = self.loops.get(i).unwrap();
             continue while target.local != local;
-            if result is value? do {
-                let v = self.visit(value)!;
-                self.consume_local(value);
-                if target.slot.ty != .unit_type {
-                    self.ir.store_slot(target.slot, v);
-                }
+            if not again {
+                return error LlvmBackendErr.VerificationFailed while target.slot.ty != kind_of(value);
+                self.ir.store_slot(target.slot, value);
             }
             self.flush(target.depth, .handlers = target.handlers);
             self.jump(again.select(target.repeat, target.end));
-            return null;
+            return;
         }
-        error LlvmBackendErr.VerificationFailed
+        self.lexical_exit(local, again, value)
     }
 }

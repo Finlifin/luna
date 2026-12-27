@@ -608,7 +608,7 @@ fn emit_slot_probe(context: *llvm_kit.Context, module: *llvm_kit.Module, cfg: lu
             world: world.ref,
         }
         let f = program.declare("main", .integer(32u32), Slice<LlvmTypeKind>.empty(), .c).unwrap();
-        var w = Writer.new(group.units[0usize], program.ref, f);
+        var w = Writer.new(group.units[0usize], program.ref, f, .integer(32u32));
         let word = LlvmTypeKind.integer(32u32);
         let data = w.ir.alloc_slot(word);
         std.panic.assert_eq(data.ptr.id.index(), 0usize);

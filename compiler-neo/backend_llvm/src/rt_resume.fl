@@ -19,6 +19,8 @@ fn build_drive(
     let bb_entry = f.entry();
     let bb_pending = f.block();
     let bb_done = f.block();
+    let bb_copy = f.block();
+    let bb_retire = f.block();
     let bb_abort = f.block();
     let bb_relay = f.block();
     let bb_unwind = f.block();
@@ -46,15 +48,30 @@ fn build_drive(
     b_pending.ret(v_k)!;
 
     let b_done = bb_done.builder();
-    let v_bp = t.cont_frame(b_done.ref, v_k)!.output()!;
-    let v_np = t.cont_frame(b_done.ref, v_k)!.output_bytes()!;
-    let v_b = b_done.load(v_bp)!;
-    let v_n = b_done.load(v_np)!;
+    -- An outer direct operation can be invoked inside a suspended
+    -- computation. Move the token to its caller before retiring this
+    -- stack. The normal result is uninitialized on that path.
+    let inner_ptr = t.cont_frame(b_done.ref, v_k)!.inner()!.address();
+    let inner = t.exec_ctx(b_done.ref, inner_ptr)!;
+    let outer = t.exec_ctx(b_done.ref, v_ctx)!;
+    let token = b_done.load(inner.direct_exit()!)!;
+    b_done.store(outer.direct_exit()!, token)!;
+    let normal = b_done.compare(.eq, token, f.zero(t.ptr)!)!;
+    b_done.cond_branch(normal, bb_copy, bb_retire)!;
+
+    let b_copy = bb_copy.builder();
+    let v_bp = t.cont_frame(b_copy.ref, v_k)!.output()!;
+    let v_np = t.cont_frame(b_copy.ref, v_k)!.output_bytes()!;
+    let v_b = b_copy.load(v_bp)!;
+    let v_n = b_copy.load(v_np)!;
     let copy_bytes_args = [v_out, v_b, v_n, f.boolean(false)];
-    b_done.call_void(copy_bytes, copy_bytes_args.as_slice())!;
+    b_copy.call_void(copy_bytes, copy_bytes_args.as_slice())!;
+    b_copy.branch(bb_retire)!;
+
+    let b_retire = bb_retire.builder();
     let retire_args = [v_k];
-    b_done.call_void(fn_retire, retire_args.as_slice())!;
-    b_done.ret(f.zero(t.ptr)!)!;
+    b_retire.call_void(fn_retire, retire_args.as_slice())!;
+    b_retire.ret(f.zero(t.ptr)!)!;
 
     let b_abort = bb_abort.builder();
     let v_payload = abort_payload(t, b_abort.ref, v_k)!;

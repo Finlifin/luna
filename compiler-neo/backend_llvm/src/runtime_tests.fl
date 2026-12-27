@@ -177,7 +177,7 @@ fn forward_callback(program: *Program, ir: *IirUnit, name: str, acquire: bool) {
     let ret = if acquire { ptr } else { LlvmTypeKind.unit_type }
     let args = [ptr, if acquire { word } else { ptr }, if acquire { ptr } else { word }, ptr];
     let f = program.declare(name, ret, args.as_slice(), .c).unwrap();
-    var b = Writer.new(ir, program, f);
+    var b = Writer.new(ir, program, f, ret);
     let state = b.ir.param(ptr, 0u32);
     let callback = if acquire { BridgeWord.acquire_fn } else { BridgeWord.release_fn }
     let count = if acquire { BridgeWord.acquired } else { BridgeWord.released }
@@ -312,7 +312,7 @@ fn compile_scope(program: Program, ir: *IirUnit) {
     let parameters = [ptr, ptr, ptr];
     let f = program.declare("flurry_probe", .integer(32u32), parameters.as_slice(), .c).unwrap();
 
-    var w = Writer.new(ir, program.ref, f);
+    var w = Writer.new(ir, program.ref, f, .integer(32u32));
     let state = w.effect_array(5usize);
     w.ir.store(w.ir.at_offset(state, BridgeWord.owner.bytes()), w.ir.param(ptr, 2u32));
     w.ir.store(w.ir.at_offset(state, BridgeWord.acquire_fn.bytes()), w.ir.param(ptr, 0u32));

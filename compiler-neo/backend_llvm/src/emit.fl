@@ -281,7 +281,7 @@ fn emit_global_ctors(module: *Program) -> !LlvmBackendErr void {
     let f =
         module
             .declare(ctor_name.as_str(), .unit_type, Slice<LlvmTypeKind>.empty(), .c, .local = true)!;
-    var w = Writer.new(module.cgu.*.units[0usize], module, f);
+    var w = Writer.new(module.cgu.*.units[0usize], module, f, .unit_type);
     for i in 0usize..module.pending_ctors.len() {
         let item = module.pending_ctors.get(i).unwrap();
         var found: ?llvm_kit.Global = null;
