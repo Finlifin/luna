@@ -789,8 +789,14 @@ test a_refined_scalar_does_not_borrow_the_generic_parameter {
 test global_address_constness_follows_the_storage_declaration {
     negative_tests
         .repair(
+            2202u16,
+            "static var SLOT:u8=42u8; const PTR:*u8=SLOT.ref; fn get()->*u8 { unsafe { PTR } }",
+            "static var SLOT:u8=42u8; const PTR:*u8=unsafe { SLOT.ref }; fn get()->*u8 { PTR }",
+        );
+    negative_tests
+        .repair(
             7301u16,
-            "static var SLOT:u8=42u8; const PTR:*u8=SLOT.ref; "
+            "static var SLOT:u8=42u8; const PTR:*u8=unsafe { SLOT.ref }; "
             "fn read_slot(p:*u8)->u8 { p.* } pub fn get()->u8 { read_slot(PTR) }",
             "const SLOT:u8=42u8; const PTR:*u8=SLOT.ref; "
             "fn read_slot(p:*u8)->u8 { p.* } pub fn get()->u8 { read_slot(PTR) }",
@@ -800,7 +806,7 @@ test global_address_constness_follows_the_storage_declaration {
             7301u16,
             "const SLOT:u8=42u8; const PTR:*u8=SLOT.ref; "
             "fn put(p:*u8) { p.* = 1u8; } fn store() { put(PTR); }",
-            "static var SLOT:u8=42u8; const PTR:*u8=SLOT.ref; "
+            "static var SLOT:u8=42u8; const PTR:*u8=unsafe { SLOT.ref }; "
             "fn put(p:*u8) { p.* = 1u8; } fn store() { put(PTR); }",
         );
 }
