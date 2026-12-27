@@ -395,7 +395,7 @@ where
     -- index. It never retires the source assumptions or guard trees.
     pub spec fn proof_view(*self) -> MemoryView {
         union_view(
-            self.active.uf,
+            self.active.uf.storage_view(),
             self.active.facts.storage_view(),
             self.active.graph.terms.storage_view(),
             self.active.graph.ids.buffer(),
@@ -727,9 +727,18 @@ where
     }
 
     fn prove_in(*self, prop: PtcProp, pool: ?*SemanticPool, fuel: u32) -> Evidence {
+        self.prove_using(self.active, prop, pool, fuel)
+    }
+
+    fn prove_using(
+        *self,
+        active: *Active<A, alloc>,
+        prop: PtcProp,
+        pool: ?*SemanticPool,
+        fuel: u32,
+    ) -> Evidence {
         if prop.is_pure_euf() and not self.has_extended_theories() {
-            return self
-                .active
+            return active
                 .prove(
                     self.assumptions.as_slice(),
                     self.args.as_slice(),
@@ -938,6 +947,27 @@ where
                 and read(pool),
     {
         self.prove_in(prop, pool, fuel).outcome
+    }
+
+    -- Independent queries share a scratch forest without retiring the
+    -- caller's active proof graph. Each query gets its own fuel.
+    pub fn prove_batch(
+        *self,
+        props: Slice<PtcProp>,
+        .pool: ?*SemanticPool = null,
+        .fuel: u32 = 65536u32,
+    ) -> !DecideAllocErr(alloc) Vec<PtcOutcome, .A = A, .allocator = alloc>
+    where
+        outcomes
+            read(self, props, pool) and modify(A.as(Allocator).alloc_state_view(alloc)) and io_effect(),
+    {
+        var results = Vec<PtcOutcome, .A = A, .allocator = alloc>.with_capacity(props.len())!;
+        var scratch = Active<A, alloc>.new();
+        for i in 0usize..props.len() {
+            let answer = self.prove_using(scratch.ref, props[i].*, pool, fuel);
+            results.push(answer.outcome)!;
+        }
+        results
     }
 
     pub fn prove_formula(

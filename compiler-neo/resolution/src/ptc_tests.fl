@@ -1354,3 +1354,22 @@ test primitive_width_congruence_injectivity_and_rollback {
     solver.assume(.bitvec_width_eq(open, TermId.ty_bv8));
     std.panic.assert(solver.prove(.val_eq(w, n), .pool = pool.ref) matches .proved(_));
 }
+
+test batch_queries_preserve_checkpoint_scope_and_independent_budgets {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let x = pool.alloc_term(RawTermTag.rigid_type, 11u32);
+    let y = pool.alloc_term(RawTermTag.rigid_type, 12u32);
+    let pair = [ptc.PtcProp.ty_eq(x, y), ptc.PtcProp.ty_neq(x, y)];
+    let mark = solver.checkpoint();
+    solver.assume(.ty_eq(x, y));
+    let exhausted = solver.prove_batch(pair.as_slice(), .pool = pool.ref, .fuel = 0u32);
+    std.panic.assert(exhausted[0usize].* matches .unknown(.budget_exhausted));
+    let live = solver.prove_batch(pair.as_slice(), .pool = pool.ref);
+    std.panic.assert(live[0usize].* matches .proved(_));
+    std.panic.assert(live[1usize].* matches .refuted(_));
+    solver.rollback(mark);
+    let next = solver.prove_batch(pair.as_slice(), .pool = pool.ref);
+    std.panic.assert(next[0usize].* matches .unknown(.unprovable));
+    std.panic.assert(solver.prove(.ty_eq(x, y), .pool = pool.ref) matches .unknown(.unprovable));
+}

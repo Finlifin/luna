@@ -348,6 +348,7 @@ fn collect_open_trait_bounds(
         }
     }
     let solver? = ptc else { return; }
+    var queries = Vec<luna_resolution.PtcProp>.new();
     var seen = std.collections.HashSet<DeclId>.new();
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
@@ -376,10 +377,15 @@ fn collect_open_trait_bounds(
                 args: luna_base.ExtraSlice.EMPTY,
                 phase: .runtime_phase,
             }
-            if solver.prove(prop, .pool = fc.pool, .fuel = 4096u32) matches .proved(_) {
-                out.push(tr);
-            }
+            queries.push(prop);
         }
+    }
+    return while queries.is_empty();
+    let results = solver.prove_batch(queries.as_slice(), .pool = fc.pool, .fuel = 4096u32);
+    for i in 0usize..queries.len() {
+        continue while not (results[i].* matches .proved(_));
+        let .trait_sat { trait_decl, ... } = queries[i].* else { continue; }
+        out.push(trait_decl);
     }
 }
 
