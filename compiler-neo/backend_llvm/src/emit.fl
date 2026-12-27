@@ -208,6 +208,7 @@ fn render(
     cgu: *CguUnit,
     pool: *SemanticPool,
     cfg: *CodegenConfig,
+    .failed_decl: ?*?DeclId = null,
 ) -> !LlvmBackendErr void {
     return error LlvmBackendErr.UnsupportedTarget while cfg.target.endian.* != .little;
 
@@ -254,22 +255,32 @@ fn render(
         let debug = ir.debug_info(primary, ".", detail, cfg.opt_level.* != 0u8 or cfg.opt_size.* != 0u8)! {
             _ => return error LlvmBackendErr.EmitFailed,
         }
-        definitions(module.ref, debug.ref)!;
+        definitions(module.ref, debug.ref, failed_decl)!;
         debug.annotate_all()! {
             _ => return error LlvmBackendErr.EmitFailed,
         }
     } else {
-        definitions(module.ref, null)!;
+        definitions(module.ref, null, failed_decl)!;
     }
 }
 
-fn definitions(module: *Program, session: ?*llvm_kit.DebugInfo) -> !LlvmBackendErr void {
+fn definitions(
+    module: *Program,
+    session: ?*llvm_kit.DebugInfo,
+    failed_decl: ?*?DeclId,
+) -> !LlvmBackendErr void {
     for i in 0usize..module.cgu.*.units.len() {
         let unit = module.cgu.*.units[i];
+        if failed_decl is out? do {
+            out.* = unit.key.decl.*;
+        }
         luna_iir.verify_iir_unit(unit, module.pool.*, .info = module.cfg.*.info.*)! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
         emit_fn.function(unit, module, .debug = session)!;
+    }
+    if failed_decl is out? do {
+        out.* = null;
     }
     emit_global_ctors(module)!;
 }

@@ -1,4 +1,4 @@
-use backend.{LLVM_BACKEND_ABI_VERSION, LlvmBackend}
+use backend.{LLVM_BACKEND_ABI_VERSION, LlvmBackend, LlvmBackendErr}
 use cf_builder.BlockRef;
 use ir_helpers.{Operand, PtrRef, ValIdx, ValRef}
 use luna_base.Digest128;
@@ -134,6 +134,34 @@ fn run(object: Slice<u8>, .runtime: Slice<u8> = Slice<u8>.empty()) -> i32 {
     }
     std.fs.remove_dir(path.as_str()).unwrap();
     status.code().unwrap_or(128i32 + status.signal().unwrap_or(0i32))
+}
+
+test codegen_attributes_rejected_definition_and_clears_stale_owner {
+    var pool = SemanticPool.new();
+    let backend = LlvmBackend.open().unwrap();
+    var cfg = config(0u8, .llvm_ir_text);
+    var module = plan(pool.ref, cfg);
+    let cgu = module.groups[0usize];
+    let second = DeclId.new(17u32).unwrap();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let invalid = IirUnit.new(
+        MonoKey { decl: second, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
+        PhysicalCodegenKey {
+            decl: second,
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: .empty_env,
+            dispatch_hash: Digest128.ZERO,
+        },
+        ty,
+    );
+    cgu.units.push(invalid);
+    var owner: ?DeclId = cfg.entry;
+    let result = backend.compile_cgu(cgu, pool.ref, cfg.ref, .failed_decl = owner.ref);
+    std.panic.assert(result matches error LlvmBackendErr.VerificationFailed);
+    std.panic.assert_eq(owner.unwrap(), second);
+    let _ = cgu.units.pop().unwrap();
+    let _ = backend.compile_cgu(cgu, pool.ref, cfg.ref, .failed_decl = owner.ref).unwrap();
+    std.panic.assert(owner.is_none());
 }
 
 test compile_link_and_execute_cgu {

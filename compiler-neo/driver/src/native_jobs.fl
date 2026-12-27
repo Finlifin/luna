@@ -3,6 +3,7 @@
     slot. The parent collects in CGU order after all workers join.
 -}
 use luna_backend_llvm.{LlvmBackend, LlvmBackendErr}
+use luna_base.{CompilerDiag, DeclId, DiagSpan, diag_codes}
 use luna_fcu.Fcu;
 use luna_iir.{CguPlan, CguUnit, CodegenBackend, CodegenConfig}
 use luna_pool.SemanticPool;
@@ -14,6 +15,7 @@ use std.sync.{OnceLock, Send}
 struct Product {
     bytes: Vec<u8> = Vec<u8>.new(),
     fault: ?LlvmBackendErr = null,
+    failed_decl: ?DeclId = null,
     write_failed: bool = false,
 }
 
@@ -47,13 +49,14 @@ impl Compile {
             return Product { bytes: hit }
         }
 
+        var owner: ?DeclId = null;
         let generated = unit.kind.* match {
             .continuation_runtime => view.host.*.compile_cont_runtime(view.config.*),
-            _ => view.host.*.compile_cgu(unit, view.pool.*, view.config.*),
+            _ => view.host.*.compile_cgu(unit, view.pool.*, view.config.*, .failed_decl = owner.ref),
         }
 
         let bytes = generated! {
-            e => return Product { fault: e },
+            e => return Product { fault: e, failed_decl: owner },
         }
         let failed = codegen_cache.publish(path.as_str(), key, bytes.ref) match {
             _! => false,
@@ -103,13 +106,12 @@ fn compile_all(
         -- All worker tasks have joined in `dispatch`, so this slot is uniquely owned.
         let product = unsafe { slot.take() }.ok_or(DriverErr.CompilationFailed)!;
         if product.fault is fault? do {
-            let group = plan.groups[i];
-
-            if not group.units.is_empty() {
-                return error codegen
-                    .failure(fc, group.units[0usize].key.decl.*, "native code generation", fault'tag_name);
+            if product.failed_decl is id? do {
+                return error codegen.failure(fc, id, "LLVM code generation", fault'tag_name);
             }
-
+            let message = std.fmt.format("LLVM code generation failed for module {} ({})", i, fault'tag_name);
+            let span = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
+            fc.report(CompilerDiag.new(diag_codes.E8200, .error_sev, span, message.as_str()));
             return error DriverErr.CompilationFailed;
         }
         return error DriverErr.IoFailed while (explicit_cache and product.write_failed)

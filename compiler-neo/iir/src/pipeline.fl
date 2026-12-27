@@ -257,11 +257,14 @@ pub trait CodegenBackend {
 
     fn backend_abi_id(*self) -> Digest128;
 
+    -- A backend that can attribute an error to a particular definition
+    -- reports its owner. Module-level failures leave this output empty.
     fn compile_cgu(
         *self,
         cgu: *CguUnit,
         pool: *SemanticPool,
         cfg: *CodegenConfig,
+        .failed_decl: ?*?DeclId = null,
     ) -> !Self.as(CodegenBackend).Err Vec<u8>;
 
     fn compile_cont_runtime(*self, cfg: *CodegenConfig) -> !Self.as(CodegenBackend).Err Vec<u8>;

@@ -3,7 +3,7 @@
     can be constructed without loading LLVM for frontend-only operations.
 -}
 use llvm_kit.{Llvm, LlvmErr, SystemLibrary}
-use luna_base.{Blake3Hasher, Digest128}
+use luna_base.{Blake3Hasher, DeclId, Digest128}
 use luna_iir.{CguUnit, CodegenBackend, CodegenConfig}
 use luna_pool.SemanticPool;
 use std.prelude.*;
@@ -86,6 +86,7 @@ impl LlvmBackend {
         .cgu: ?*CguUnit = null,
         .pool: ?*SemanticPool = null,
         .runtime: bool = false,
+        .failed_decl: ?*?DeclId = null,
     ) -> !LlvmBackendErr Vec<u8> {
         let api = self.api()!;
         let (major, _, _) = api.version();
@@ -120,6 +121,7 @@ impl LlvmBackend {
                     group,
                     pool.ok_or(LlvmBackendErr.VerificationFailed)!,
                     cfg,
+                    .failed_decl = failed_decl,
                 )!;
         }
 
@@ -152,12 +154,17 @@ impl CodegenBackend for LlvmBackend {
         cgu: *CguUnit,
         pool: *SemanticPool,
         cfg: *CodegenConfig,
+        .failed_decl: ?*?DeclId = null,
     ) -> !LlvmBackendErr Vec<u8> {
+        if failed_decl is out? do {
+            out.* = null;
+        }
         return self.compile_cont_runtime(cfg) while cgu.kind.* == .continuation_runtime;
         self
             .compile(
                 cfg,
                 .cgu = cgu,
+                .failed_decl = failed_decl,
                 .pool = pool,
                 .runtime = cfg.include_runtime.* and cgu.uses_capturing_continuations.*,
             )
