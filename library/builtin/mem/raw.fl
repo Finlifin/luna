@@ -317,7 +317,7 @@ where
 pub fn drop(value: T)
 where
     T,
-    outcomes mem_system_eff(),
+    outcomes value'drop_outcomes,
 {}
 
 pub unsafe fn drop_in_place(ptr: *T) where T {
