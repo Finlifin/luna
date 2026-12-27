@@ -55,7 +55,7 @@ where
     var root_arg_words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(unit.params.len())!;
     var param_local_to_idx = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
     for p in 0usize..unit.params.len() {
-        let arg_val = graph.alloc_region_arg_val().ok_or(AllocErr.InvalidLayout)!;
+        let arg_val = graph.try_alloc_typed_arg(unit.params[p].ty.*)!;
         root_arg_words.try_push(arg_val.raw_u32())!;
         if unit.params[p].local.* is lidx? do {
             param_local_to_idx.try_push((lidx.raw_u32(), p.as(u32)))!;

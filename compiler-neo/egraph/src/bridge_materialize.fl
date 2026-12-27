@@ -6,7 +6,7 @@
     - 守护 `checked_trap` 除余安全摄入与无陷阱纯实体化门禁（严禁将 `may_trap` 子操盖章为 `PURE_PACKET`）；
     - 提供 `try_materialize_const_node` / `try_materialize_binary_node`、`try_rewrite_{binary,unary}_packet` 与全局值传递重映射。
 -}
-use aegraph.{AeSubOp, bit_width_of_ty}
+use aegraph.AeSubOp;
 use builtin.math.{bit_and, bit_or, bit_xor}
 use errors.EGraphErr;
 use ids.AeNodeId;
@@ -174,31 +174,33 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    return true while is_non_trapping_binary(graph, hot, pkt);
-
-    -- 无符号 udiv / urem 当右操作数为已证非零常量时永不除零且永不溢出，可安全摄入改写
-    if sub.code() == AeSubOp.int_udiv.code() or sub.code() == AeSubOp.int_urem.code() {
-        if rhs_const is rv? do {
-            return rv != 0u64;
-        }
+    -- A no-trap annotation cannot prove a division safe. Check the
+    -- divisor in the actual operand width before an annihilating
+    -- rewrite is allowed to discard its evaluation.
+    if sub matches .int_udiv or .int_urem or .int_sdiv or .int_srem {
+        let divisor? = rhs_const else { return false; }
+        let mask? = aegraph.type_all_ones_mask(hot.result_ty) else { return false; }
+        let normalized = bit_and(divisor, mask);
+        return false while normalized == 0u64;
+        return false while (sub matches .int_sdiv or .int_srem) and normalized == mask;
+        return true;
     }
+    is_non_trapping_binary(graph, hot, pkt)
+}
 
-    -- 有符号 sdiv / srem 当右操作数为已证非 0 且非 -1（且非 MIN）常量时永不除零且永不溢出，可安全摄入改写
-    if sub.code() == AeSubOp.int_sdiv.code() or sub.code() == AeSubOp.int_srem.code() {
-        if rhs_const is rv? do {
-            if bit_width_of_ty(hot.result_ty) is bw? do {
-                if bw == 32u32 {
-                    let d32 = rv.as(u32)'bitvec.as(i32);
-                    return d32 != 0i32 and d32 != -1i32 and d32 != i32.MIN;
-                }
-                if bw == 64u32 {
-                    let d64 = rv'bitvec.as(i64);
-                    return d64 != 0i64 and d64 != -1i64 and d64 != i64.MIN;
-                }
-            }
-        }
-    }
-    false
+fn comparable_operands(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    left: FlowValId,
+    right: FlowValId,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let a? = graph.value_type(left) else { return false; }
+    let b? = graph.value_type(right) else { return false; }
+    a == b and not is_float_ty(a)
 }
 
 pure fn hash_u32_key(k: u32) -> usize {
@@ -945,7 +947,7 @@ where
                     flags: FlowNodeFlags.PURE_INLINE,
                     region: region,
                     result_ty: ty,
-                    data: val,
+                    data: aegraph.canonical_integer(ty, val),
                 },
                 FlowNodeColdRow {
                     span: ItemRelSpan.SYNTHETIC,

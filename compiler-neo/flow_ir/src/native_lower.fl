@@ -1748,13 +1748,15 @@ impl FlowLowerer {
             root_args.push(sv);
         }
         let param_base = root_args.len();
-        for _ in 0usize..param_count {
-            let av = self.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
+        for i in 0usize..param_count {
+            let av = self.graph.alloc_typed_arg(self.unit.*.params[i].ty.*);
             root_args.push(av);
         }
         let env_base = root_args.len();
-        for _ in 0usize..env_count {
-            let ev = self.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
+        for i in 0usize..env_count {
+            let term = self.unit.*.env_params[i].ty.*;
+            let ty = TypeId.from_term(self.fc.*.pool, term).ok_or(LoweringErr.InvalidLowering)!;
+            let ev = self.graph.alloc_typed_arg(ty);
             root_args.push(ev);
         }
 

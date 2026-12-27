@@ -3791,11 +3791,11 @@ fn build_extended_ops_graph(pool: *SemanticPool) -> ExtOpsFixture {
     let cold = synth_cold();
     var g = make_test_flow_graph();
 
-    let a0 = g.alloc_region_arg_val().unwrap();
-    let a1 = g.alloc_region_arg_val().unwrap();
-    let p0 = g.alloc_region_arg_val().unwrap();
-    let f0 = g.alloc_region_arg_val().unwrap();
-    let f1 = g.alloc_region_arg_val().unwrap();
+    let a0 = g.alloc_typed_arg(i64_ty);
+    let a1 = g.alloc_typed_arg(i64_ty);
+    let p0 = g.alloc_typed_arg(ptr_ty);
+    let f0 = g.alloc_typed_arg(f64_ty);
+    let f1 = g.alloc_typed_arg(f64_ty);
 
     let r =
         g
@@ -5891,4 +5891,79 @@ test egglog_bit_range_folds_proven_unsigned_bounds_and_preserves_ambiguous_or_si
     std.panic.assert_eq(db.lookup_bit_range_canonical(eg.ref, cmp_rem_lt.class_id).unwrap().umin, 1u64);
     std.panic.assert_eq(db.lookup_bit_range_canonical(eg.ref, cmp_shr_lt.class_id).unwrap().umin, 1u64);
     std.panic.assert(db.lookup_bit_range_canonical(eg.ref, cmp_signed.class_id).is_none());
+}
+
+test comparison_domains_survive_region_snapshots_and_rollback {
+    var pool = SemanticPool.new();
+    let real = TypeId.from_term(pool.ref, TermId.ty_f64).unwrap();
+    let integer = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var g = make_test_flow_graph();
+    let untyped = g.alloc_region_arg_val().unwrap();
+    let fp = g.alloc_typed_arg(real);
+    std.panic.assert(not bridge_materialize.comparable_operands(g.ref, untyped, untyped));
+    std.panic.assert(not bridge_materialize.comparable_operands(g.ref, fp, fp));
+    let original = g.structural_digest();
+    let tx = g.begin_tx();
+    let temp = g.alloc_typed_arg(integer);
+    var copy = g.try_snapshot().unwrap();
+    std.panic.assert(bridge_materialize.comparable_operands(copy.ref, temp, temp));
+    std.panic.assert(not bridge_materialize.comparable_operands(copy.ref, fp, temp));
+    std.panic.assert_eq(copy.value_type(fp), real);
+    tx.rollback(g.ref);
+    std.panic.assert_eq(g.structural_digest(), original);
+    std.panic.assert(g.value_type(temp).is_none());
+    let reused = g.alloc_typed_arg(real);
+    std.panic.assert_eq(reused, temp);
+    std.panic.assert(not bridge_materialize.comparable_operands(g.ref, reused, reused));
+    std.panic.assert(g.structural_digest() != copy.structural_digest());
+}
+
+test division_must_prove_nonzero_in_the_operand_width_before_rewriting {
+    var pool = SemanticPool.new();
+    var g = make_test_flow_graph();
+    let empty = ExtraSlice.EMPTY;
+    let packet = luna_flow_ir.FlowPacket {
+        val_in: empty, state_in: empty, val_out_tys: empty, state_out: empty, aux: empty,
+    }
+    var hot = FlowNodeHotRow {
+        op: .int_binary,
+        flags: FlowNodeFlags.PURE_PACKET,
+        region: FlowRegionId.from_index(0usize).unwrap(),
+        result_ty: TypeId.from_term(pool.ref, TermId.ty_u8).unwrap(),
+        data: 0u64,
+    }
+    for op in [AeSubOp.int_udiv, AeSubOp.int_urem] {
+        std.panic.assert(not bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, null));
+        std.panic.assert(not bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 256u64));
+        std.panic.assert(bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 257u64));
+    }
+    hot.result_ty = TypeId.from_term(pool.ref, TermId.ty_i16).unwrap();
+    for op in [AeSubOp.int_sdiv, AeSubOp.int_srem] {
+        std.panic.assert(not bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 65536u64));
+        std.panic.assert(not bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 65535u64));
+        std.panic.assert(bridge_materialize.is_safe_to_ingest_binary(g.ref, hot, packet, op, 2u64));
+    }
+}
+
+test integer_folding_respects_register_and_operand_widths {
+    var pool = SemanticPool.new();
+    let i8_ty = TypeId.from_term(pool.ref, TermId.ty_i8).unwrap();
+    let u8_ty = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let u16_ty = TypeId.from_term(pool.ref, TermId.ty_u16).unwrap();
+    let i32_ty = ty_i32(pool.ref);
+    std.panic.assert_eq(aegraph.fold_integer_binary(.int_sub, i8_ty, 0u64, 1u64).unwrap(), u64.MAX);
+    std.panic.assert_eq(aegraph.fold_integer_binary(.int_add, i32_ty, 0x7FFF_FFFFu64, 1u64).unwrap(), 0xFFFF_FFFF_8000_0000u64);
+    std.panic.assert_eq(aegraph.fold_integer_binary(.int_sub, u8_ty, 0u64, 1u64).unwrap(), 255u64);
+    std.panic.assert(aegraph.fold_integer_binary(.bit_shr, i8_ty, 255u64, 1u64).is_none());
+    std.panic.assert(aegraph.fold_integer_binary(.int_udiv, i8_ty, 255u64, 2u64).is_none());
+    std.panic.assert(aegraph.fold_integer_binary(.int_urem, u8_ty, 127u64, 256u64).is_none());
+    std.panic.assert(aegraph.bit_extract_control(u8_ty, 2u64, 4u32).is_none());
+    std.panic.assert(aegraph.bit_extract_control(u16_ty, 15u64, 2u32).is_none());
+    std.panic.assert_eq(aegraph.bit_extract_control(u16_ty, 12u64, 4u32).unwrap(), 0x040Cu64);
+    var ae = AeGraph.new(.max_nodes = 64u32);
+    ae.try_push_scope().unwrap();
+    let x = ok_eg(ae.try_add_param(u8_ty, 1u64));
+    let over = ok_eg(ae.try_add_const(u8_ty, 256u64));
+    let product = ok_eg(ae.try_add_binary(.int_binary, .int_mul, u8_ty, x, over));
+    std.panic.assert(ae.row(ae.best_of(product).unwrap()).unwrap().sub_op != .bit_shl);
 }

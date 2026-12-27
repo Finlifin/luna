@@ -890,23 +890,7 @@ where
 {
     let raw_a? = eff_l else { return (false, 0u32); }
     let raw_b? = eff_r else { return (false, 0u32); }
-    let ty_mask? = type_all_ones_mask(ty) else { return (false, 0u32); }
-    let bw = bit_width_of_ty(ty).unwrap();
-    let a = bit_and(raw_a, ty_mask);
-    let b = bit_and(raw_b, ty_mask);
-    let folded: ?u64 = sub match {
-        .int_add => bit_and(a.wrapping_add(b), ty_mask),
-        .int_sub => bit_and(a.wrapping_sub(b), ty_mask),
-        .int_mul => bit_and(a.wrapping_mul(b), ty_mask),
-        .bit_and => bit_and(a, b),
-        .bit_or => bit_or(a, b),
-        .bit_xor => bit_xor(a, b),
-        .bit_shl => if b < bw.as(u64) { bit_and(a.wrapping_shl(b.as(u32)), ty_mask) } else { null },
-        .bit_shr => if b < bw.as(u64) { a.wrapping_shr(b.as(u32)) } else { null },
-        .int_udiv => if b != 0u64 { a / b } else { null },
-        .int_urem => if b != 0u64 { a % b } else { null },
-        _ => null,
-    }
+    let folded = aegraph.fold_integer_binary(sub, ty, raw_a, raw_b);
     let fv? = folded else { return (false, 0u32); }
     let c_app = eg.try_add_const(ty, fv)!;
     let added = try_union_if_distinct(eg, pc, p_app, c_app)!;
@@ -931,6 +915,8 @@ where
     outcomes eg.mutate_outcomes(alloc),
 {
     if pow2_shift_u64(c_val) is sh_amt? do {
+        let width? = bit_width_of_ty(ty) else { return 0u32; }
+        return 0u32 while sh_amt >= width;
         let sh_c = eg.try_add_const(ty, sh_amt.as(u64))!;
         let shl_app = try_add_pure_bin(eg, .bit_shl, ty, x_app, sh_c)!;
         return try_union_if_distinct(eg, pc, p_app, shl_app)!;
@@ -1063,6 +1049,7 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
+    return (0u32, 0u32) while aegraph.is_signed_int_ty(row.ty);
     let is_udiv = row.sub_op.code() == AeSubOp.int_udiv.code();
     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
     if eff_r == 1u64 {
@@ -1158,7 +1145,6 @@ where
     outcomes eg.mutate_outcomes(alloc),
 {
     let bit_len? = cont_low_mask_len(mask_c) else { return 0u32; }
-    let bw? = bit_width_of_ty(ty) else { return 0u32; }
     let lcrow? = eg.class_row(l_root) else { return 0u32; }
     var added: u32 = 0u32;
     var cur_ln = lcrow.node_head;
@@ -1169,8 +1155,7 @@ where
         let ix_c? = lnr.lhs_class else { continue; }
         let is_c? = lnr.rhs_class else { continue; }
         let start_b? = class_const_val(eg, is_c) else { continue; }
-        continue while start_b >= bw.as(u64);
-        let ctrl = bit_or(start_b, bit_len.as(u64).wrapping_shl(8u32));
+        let ctrl? = aegraph.bit_extract_control(ty, start_b, bit_len) else { continue; }
         let ctrl_app = eg.try_add_const(ty, ctrl)!;
         let ix_app = AppliedId { class_id: eg.find(ix_c), slots: lnr.lhs_slots }
         let bx_app = try_add_pure_bin(eg, .bit_bextr, ty, ix_app, ctrl_app)!;
@@ -1259,11 +1244,8 @@ where
         let zero_app = eg.try_add_const(row.ty, 0u64)!;
         added += try_union_if_distinct(eg, pc, p_app, zero_app)!;
     } else if mask_side is (mask_c, other_root, other_app)? do {
-        let eff_mask = if type_all_ones_mask(row.ty) is ty_mask? do {
-            bit_and(mask_c, ty_mask)
-        } else {
-            mask_c
-        }
+        let ty_mask? = type_all_ones_mask(row.ty) else { return (added, fired); }
+        let eff_mask = aegraph.canonical_integer(row.ty, bit_and(mask_c, ty_mask));
         let inv_mask = bit_xor(u64.MAX, eff_mask);
         db
             .try_assert_bit_range(
@@ -2021,7 +2003,9 @@ where
             let pc = eg.find(row.parent_class);
 
             if row.op.code() == FlowOpKind.const_int.code() {
-                db.try_assert_bit_range(BitRangeFact.exact_const(pc, row.imm))!;
+                continue while bit_width_of_ty(row.ty).is_none();
+                let constant = aegraph.canonical_integer(row.ty, row.imm);
+                db.try_assert_bit_range(BitRangeFact.exact_const(pc, constant))!;
                 continue;
             }
             continue while row.is_effectful;
@@ -2163,9 +2147,9 @@ where
                 },
                 .bit_shr => {
                     if eff_r is sh_k? do {
-                        let bw = bit_width_of_ty(row.ty).unwrap_or(64u32).as(u64);
-                        if sh_k > 0u64 and sh_k < bw {
-                            let ty_mask = type_all_ones_mask(row.ty).unwrap_or(u64.MAX);
+                        let width? = bit_width_of_ty(row.ty) else { continue; }
+                        if sh_k > 0u64 and sh_k < width.as(u64) and not aegraph.is_signed_int_ty(row.ty) {
+                            let ty_mask = type_all_ones_mask(row.ty).unwrap();
                             let max_v = ty_mask.wrapping_shr(sh_k.as(u32));
                             db
                                 .try_assert_bit_range(

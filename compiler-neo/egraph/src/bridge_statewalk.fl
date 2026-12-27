@@ -20,7 +20,7 @@ use bridge_materialize.{
     U32ToAppMap,
     ae_subop_to_flow_aux,
     flow_subop_from_aux,
-    is_float_ty,
+    comparable_operands,
     is_safe_pure_materialize_aux,
     is_safe_to_ingest_binary,
     pack_simd_aux_u64,
@@ -241,14 +241,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    if v.is_node_out() {
-        if FlowNodeId.from_index(v.slot_index()) is vn? do {
-            if graph.result_ty_of(vn) is vt? do {
-                return vt;
-            }
-        }
-    }
-    fallback
+    graph.value_type(v).unwrap_or(fallback)
 }
 
 fn try_get_or_add_app_val(
@@ -376,8 +369,7 @@ where
         let raw_r = graph.packet_val_in(pkt, 1usize).unwrap();
         let l_res = FlowValId.new(val_remap.resolve_transitive(raw_l.raw_u32())).unwrap_or(raw_l);
         let r_res = FlowValId.new(val_remap.resolve_transitive(raw_r.raw_u32())).unwrap_or(raw_r);
-        return null while is_float_ty(sw_operand_ty_of(graph, l_res, hot.result_ty))
-            or is_float_ty(sw_operand_ty_of(graph, r_res, hot.result_ty));
+        return null while not comparable_operands(graph, l_res, r_res);
         let (lv, l_app) = try_get_or_add_app_val(graph, eg, val_to_app, val_remap, l_res, hot.result_ty)!;
         let (rv, r_app) = try_get_or_add_app_val(graph, eg, val_to_app, val_remap, r_res, hot.result_ty)!;
         let app =
@@ -2006,7 +1998,7 @@ where
                     flags: FlowNodeFlags.PURE_INLINE,
                     region: hot.region,
                     result_ty: hot.result_ty,
-                    data: best_row.imm,
+                    data: aegraph.canonical_integer(hot.result_ty, best_row.imm),
                 }
                 graph.try_update_hot_row(cand.nid, folded_hot)! {
                     AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,

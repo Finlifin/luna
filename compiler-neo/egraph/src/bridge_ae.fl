@@ -20,7 +20,7 @@ use bridge_materialize.{
     ScopedU32ToU64Map,
     ae_subop_to_flow_aux,
     flow_subop_from_aux,
-    is_float_ty,
+    comparable_operands,
     is_safe_pure_materialize_aux,
     is_safe_to_ingest_binary,
     pack_simd_aux_u64,
@@ -115,14 +115,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    if v.is_node_out() {
-        if FlowNodeId.from_index(v.slot_index()) is vn? do {
-            if graph.result_ty_of(vn) is vt? do {
-                return vt;
-            }
-        }
-    }
-    fallback
+    graph.value_type(v).unwrap_or(fallback)
 }
 
 -- 只读递归可解析性预检：支持复合重写树（如小常量乘 (x<<k)+/-x、魔数除余）的零孤儿预检
@@ -353,7 +346,7 @@ where
             flags: FlowNodeFlags.PURE_INLINE,
             region: hot.region,
             result_ty: hot.result_ty,
-            data: best_row.data,
+            data: aegraph.canonical_integer(hot.result_ty, best_row.data),
         }
         graph.try_update_hot_row(nid, folded_hot)! {
             AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
@@ -634,9 +627,7 @@ where
                 let raw_r = graph.packet_val_in(pkt, 1usize).unwrap();
                 let l_res = FlowValId.new(val_remap.resolve_transitive(raw_l.raw_u32())).unwrap_or(raw_l);
                 let r_res = FlowValId.new(val_remap.resolve_transitive(raw_r.raw_u32())).unwrap_or(raw_r);
-                let l_is_float = is_float_ty(operand_ty_of(graph, l_res, hot.result_ty));
-                let r_is_float = is_float_ty(operand_ty_of(graph, r_res, hot.result_ty));
-                if not l_is_float and not r_is_float {
+                if comparable_operands(graph, l_res, r_res) {
                     let (_, lhs_ae) =
                         try_get_or_add_ae_val(
                             graph,

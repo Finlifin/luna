@@ -20,6 +20,7 @@ pub struct FlowMark {
     pub cold_len: usize,
     pub region_len: usize,
     pub extra_len: usize,
+    pub arg_type_len: usize,
     pub env_len: usize,
     pub state_len: usize,
     pub undo_len: usize,
@@ -84,6 +85,7 @@ impl FlowTx {
         }
 
         -- 2. O(1) 截断全部纯追加列（保留 capacity 复用；懒列 envs 归零时立即释放缓冲）
+        graph.arg_types.truncate(mark.arg_type_len);
         graph.hot.truncate(mark.hot_len);
         graph.cold.truncate(mark.cold_len);
         graph.regions.truncate(mark.region_len);
@@ -114,6 +116,7 @@ where
             cold_len: self.cold.len(),
             region_len: self.regions.len(),
             extra_len: self.extra.len(),
+            arg_type_len: self.arg_types.len(),
             env_len: self.envs.len(),
             state_len: self.state_chains.len(),
             undo_len: self.undo_log.len(),

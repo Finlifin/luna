@@ -154,6 +154,7 @@ where
     envs: Vec<RuntimeEnvId, .A = A, .allocator = allocator>,
     state_chains: Vec<StateChainKind, .A = A, .allocator = allocator>,
     undo_log: Vec<FlowUndoEntry, .A = A, .allocator = allocator>,
+    arg_types: Vec<?TypeId, .A = A, .allocator = allocator>,
     next_val_slot: u32,
 }
 
@@ -190,6 +191,7 @@ where
             self.hot.buffer(),
             self.cold.buffer(),
             self.regions.buffer(),
+            self.arg_types.storage_view(),
             self.extra.storage_view(),
             self.envs.storage_view(),
         );
@@ -199,6 +201,7 @@ where
             self.hot.buffer(),
             self.cold.buffer(),
             self.regions.buffer(),
+            self.arg_types.storage_view(),
             self.extra.storage_view(),
             self.state_chains.storage_view(),
             self.undo_log.storage_view(),
@@ -228,6 +231,7 @@ where
             envs: Vec<RuntimeEnvId, .A = A, .allocator = alloc>.new(),
             state_chains: chains,
             undo_log: Vec<FlowUndoEntry, .A = A, .allocator = alloc>.new(),
+            arg_types: Vec<?TypeId, .A = A, .allocator = alloc>.new(),
             next_val_slot: 0u32,
         }
     }
@@ -245,6 +249,7 @@ where
         body.sret_param = self.sret_param.*;
         body.sret_bytes = self.sret_bytes.*;
         body.next_val_slot = self.next_val_slot.*;
+        body.arg_types.try_extend_from_slice(self.arg_types.as_slice())!;
         let _ = body.try_push_extra_words(self.extra_slice())!;
         for i in 1usize..self.state_chain_count() {
             let id = StateChainId.from_index(i).unwrap();
@@ -361,7 +366,41 @@ where
             + self.regions.len() * reg_stride
             + self.extra.len() * Type.size_of(u32)
             + self.envs.len() * Type.size_of(RuntimeEnvId)
+            + self.arg_types.len() * Type.size_of(?TypeId)
             + self.state_chains.len() * Type.size_of(StateChainKind)
+    }
+
+    -- Region arguments have no producing node. Preserve their actual
+    -- types separately from node output types. A missing type remains
+    -- unknown, in particular when the consumer returns a boolean.
+    pub fn value_type(*self, value: FlowValId) -> ?TypeId {
+        if value.is_node_out() {
+            return self.result_ty_of(FlowNodeId.from_index(value.slot_index())?);
+        }
+        self.arg_types.get(value.slot_index())?
+    }
+
+    pub fn try_alloc_typed_arg(*self, ty: TypeId) -> !AllocErr FlowValId
+    where
+        outcomes realloc_effect(self, self.arg_types.storage_view(), alloc),
+    {
+        let slot = self.next_val_slot.*;
+        let val = FlowValId.arg_at(slot).ok_or(AllocErr.InvalidLayout)!;
+        let index = slot.as(usize);
+        self.arg_types.try_reserve(index + 1usize - self.arg_types.len())!;
+        while self.arg_types.len() < index {
+            self.arg_types.try_push(null)!;
+        }
+        self.arg_types.try_push(ty)!;
+        self.next_val_slot.* = slot + 1u32;
+        val
+    }
+
+    pub fn alloc_typed_arg(*self, ty: TypeId) -> !DecideAllocErr(alloc) FlowValId
+    where
+        outcomes realloc_effect(self, self.arg_types.storage_view(), alloc),
+    {
+        deliver_alloc<alloc>(self.try_alloc_typed_arg(ty))
     }
 
     pub fn alloc_region_arg_val(*self) -> ?FlowValId {
@@ -808,7 +847,12 @@ where
     -- without using allocation addresses or source spans.
     pub fn structural_digest(*self) -> Digest128 {
         var h = Blake3Hasher.new();
-        h.write_str("FLIR2.flow-graph");
+        h.write_str("FLIR3.flow-graph");
+        h.write_u64(self.arg_types.len().as(u64));
+        for i in 0usize..self.arg_types.len() {
+            let ty = self.arg_types.get(i).unwrap();
+            h.write_u32(if ty is t? do { t.term().raw_u32() } else { u32.MAX });
+        }
         let key = self.physical_key.*;
         h.write_u32(key.decl.raw_u32());
         let abi_bytes = key.erased_abi_args.bytes;

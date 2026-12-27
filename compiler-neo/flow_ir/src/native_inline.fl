@@ -664,7 +664,12 @@ where
             restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
             return null;
         }
-        let fresh? = caller.alloc_region_arg_val() else {
+        let mapped: ?FlowValId = if callee.value_type(src_afv) is ty? do {
+            caller.alloc_typed_arg(ty)
+        } else {
+            caller.alloc_region_arg_val()
+        }
+        let fresh? = mapped else {
             restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
             return null;
         }

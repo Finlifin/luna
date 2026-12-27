@@ -238,6 +238,49 @@ pub pure fn type_all_ones_mask(ty: TypeId) -> ?u64 {
     }
 }
 
+-- FlowIR stores scalars in a 64-bit register. Reconstruct its canonical
+-- representation after doing modular arithmetic in the operand width.
+pub pure fn canonical_integer(ty: TypeId, value: u64) -> u64 {
+    let mask? = type_all_ones_mask(ty) else { return value; }
+    let low = bit_and(value, mask);
+    return low while not is_signed_int_ty(ty) or low <= mask.wrapping_shr(1u32);
+    bit_or(low, bit_xor(mask, u64.MAX))
+}
+
+pub pure fn bit_extract_control(ty: TypeId, start: u64, len: u32) -> ?u64 {
+    let w? = bit_width_of_ty(ty) else { return null; }
+    return null while w < 16u32 or len == 0u32 or start >= w.as(u64);
+    return null while len > w - start.as(u32);
+    bit_or(start, len.as(u64).wrapping_shl(8u32))
+}
+
+pub pure fn fold_integer_binary(sub: AeSubOp, ty: TypeId, raw_a: u64, raw_b: u64) -> ?u64 {
+    if sub matches .bit_shr or .int_udiv or .int_urem {
+        return null while is_signed_int_ty(ty);
+    }
+    let ty_mask? = type_all_ones_mask(ty) else { return null; }
+    let bw? = bit_width_of_ty(ty) else { return null; }
+    let a = bit_and(raw_a, ty_mask);
+    let b = bit_and(raw_b, ty_mask);
+    let folded: ?u64 = sub match {
+        .int_add => bit_and(a.wrapping_add(b), ty_mask),
+        .int_sub => bit_and(a.wrapping_sub(b), ty_mask),
+        .int_mul => bit_and(a.wrapping_mul(b), ty_mask),
+        .bit_and => bit_and(a, b),
+        .bit_or => bit_or(a, b),
+        .bit_xor => bit_xor(a, b),
+        .bit_shl => if b < bw.as(u64) { bit_and(a.wrapping_shl(b.as(u32)), ty_mask) } else { null },
+        .bit_shr => if b < bw.as(u64) { a.wrapping_shr(b.as(u32)) } else { null },
+        .int_udiv => if b != 0u64 { a / b } else { null },
+        .int_urem => if b != 0u64 { a % b } else { null },
+        _ => null,
+    }
+    let result? = folded else { return null; }
+    canonical_integer(ty, result)
+}
+
+
+
 impl AeSubOp {
     pub pure fn code(self) -> u16 {
         self match {
@@ -1120,23 +1163,7 @@ where
     {
         let raw_a? = c_lhs else { return null; }
         let raw_b? = c_rhs else { return null; }
-        let ty_mask? = type_all_ones_mask(ty) else { return null; }
-        let bw = bit_width_of_ty(ty).unwrap();
-        let a = bit_and(raw_a, ty_mask);
-        let b = bit_and(raw_b, ty_mask);
-        let folded: ?u64 = sub match {
-            .int_add => bit_and(a.wrapping_add(b), ty_mask),
-            .int_sub => bit_and(a.wrapping_sub(b), ty_mask),
-            .int_mul => bit_and(a.wrapping_mul(b), ty_mask),
-            .bit_and => bit_and(a, b),
-            .bit_or => bit_or(a, b),
-            .bit_xor => bit_xor(a, b),
-            .bit_shl => if b < bw.as(u64) { bit_and(a.wrapping_shl(b.as(u32)), ty_mask) } else { null },
-            .bit_shr => if b < bw.as(u64) { a.wrapping_shr(b.as(u32)) } else { null },
-            .int_udiv => if b != 0u64 { a / b } else { null },
-            .int_urem => if b != 0u64 { a % b } else { null },
-            _ => null,
-        }
+        let folded = fold_integer_binary(sub, ty, raw_a, raw_b);
         let fv? = folded else { return null; }
         self.try_add_const_opt(ty, fv)
     }
@@ -1146,6 +1173,8 @@ where
         outcomes self.mutate_outcomes(alloc),
     {
         if pow2_shift_u64(c_val) is sh_amt? do {
+            let width? = bit_width_of_ty(ty) else { return null; }
+            return null while sh_amt >= width;
             let sh_c? = self.try_add_const_opt(ty, sh_amt.as(u64)) else { return null; }
             return self.try_append_pure_opt(.bit_shl, ty, x, sh_c);
         }
@@ -1375,6 +1404,7 @@ where
     where
         outcomes self.mutate_outcomes(alloc),
     {
+        return null while is_signed_int_ty(ty);
         let is_udiv = sub.code() == AeSubOp.int_udiv.code();
         if c_rhs == 1u64 {
             return if is_udiv { lhs } else { self.try_add_const_opt(ty, 0u64) }
@@ -1454,9 +1484,7 @@ where
         return null while not has_bfx or lr.sub_op.code() != AeSubOp.bit_shr.code();
         let bit_len? = cont_low_mask_len(mask_c) else { return null; }
         let start_b? = self.const_val_of(inner_r) else { return null; }
-        let bw? = bit_width_of_ty(ty) else { return null; }
-        return null while start_b >= bw.as(u64);
-        let ctrl = bit_or(start_b, bit_len.as(u64).wrapping_shl(8u32));
+        let ctrl? = bit_extract_control(ty, start_b, bit_len) else { return null; }
         let ctrl_c? = self.try_add_const_opt(ty, ctrl) else { return null; }
         let res? = self.try_append_pure_opt(.bit_bextr, ty, inner_x, ctrl_c) else { return null; }
         self.pool_rules_fired.* += 1u32;
