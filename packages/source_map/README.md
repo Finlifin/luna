@@ -37,11 +37,16 @@ span, check `start <= end` and use `len = end - start`.
   `sources.resolve_span(span)` returns the file ID and half-open byte range.
   `sources.get(span)` reads the text.
 
-A snapshot holds at most 2³⁰ − 1 bytes. The 2³⁴ positions in a map include
-one reserved EOF position per snapshot, including empty files. Adding a
-snapshot can never change the file of an earlier zero-length span at EOF.
-Publication beyond these limits returns `AllocErr.InvalidLayout` via
-`try_add` or `try_load`.
+A snapshot holds at most 2³⁰ − 1 bytes so a single span can cover the
+entire file. The 2³⁴ positions in a map include one reserved EOF position
+per snapshot, including empty files. Adding a snapshot preserves the file
+identity of earlier zero-length spans at EOF.
+
+Use `try_add` or `try_load` to handle capacity errors. An oversized file
+returns `SourceMapErr.FileTooLarge`, exhausted map address space returns
+`SourceMapErr.TotalSourceOverflow`, and exhausted file IDs return
+`SourceMapErr.TooManyFiles`. The convenience method `add` aborts on these
+capacity errors.
 
 ## Coordinates
 
