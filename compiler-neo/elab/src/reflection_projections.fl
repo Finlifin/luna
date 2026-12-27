@@ -254,9 +254,7 @@ fn forward_arg(
                 let actual = argument(caller_args, slot.index()).ok()?;
                 constant_term(fc, dest.body, actual)?
             }
-            return null while fc.pool.tag_of(raw) != RawTermTag.val_nominal;
-            let field_word = fc.pool.extra_word(raw, 3usize + index.as(usize))?;
-            let field_term = TermId.from_raw(field_word)?;
+            let field_term = frozen_field(fc, raw, RawOp.field, index)?;
             let tag = fc.pool.tag_of(field_term);
             if tag == RawTermTag.val_symbol {
                 return dest
@@ -279,10 +277,43 @@ fn forward_arg(
     }
 }
 
+-- A replayed descriptor can be a closed value even when its field
+-- selector is still a projection in BodyIr. Read only immutable data,
+-- never an enum payload, a pointer or a user-defined accessor.
+fn frozen_field(fc: *Fcu, base: TermId, op: RawOp, index: u32) -> ?TermId {
+    let pool = fc.pool;
+    return null while not pool.contains(base);
+    let size = pool.extra_slice(base).len_usize();
+    let offset = pool.tag_of(base) match {
+        .val_nominal if op == RawOp.field => {
+            return null while pool.extra_word(base, 1usize)? != u32.MAX;
+            let count = pool.extra_word(base, 2usize)?;
+            return null while index >= count or size != 3usize + count.as(usize);
+            3usize + index.as(usize)
+        },
+        .val_record if op == RawOp.anon_field => {
+            let count = pool.extra_word(base, 0usize)?;
+            return null while index >= count or size != 1usize + 2usize * count.as(usize);
+            2usize + 2usize * index.as(usize)
+        },
+        _ => return null,
+    }
+    let term = TermId.from_raw(pool.extra_word(base, offset)?)?;
+    return null while not pool.contains(term);
+    term
+}
+
 fn constant_term(fc: *Fcu, body: *luna_body_ir.BodyIr, id: ExprId) -> ?TermId {
     var current = id;
+    var path = Vec<Tuple<RawOp, u32>>.new();
     while true {
         let source = BodyExprView<.body = body> { id: current }
+        if source is .aggregate(.field { op, value, index }) do {
+            return null while not (op matches .field or .anon_field) or value.index() >= current.index();
+            path.push((op, index));
+            current = value;
+            continue;
+        }
         let .local_read(slot) = source else { break; }
         let local = body.locals_slice()[slot.index()].*;
         return null while local.is_mutable or local.is_param or not local.is_comptime;
@@ -291,11 +322,16 @@ fn constant_term(fc: *Fcu, body: *luna_body_ir.BodyIr, id: ExprId) -> ?TermId {
         current = value;
     }
     let view = BodyExprView<.body = body> { id: current }
-    view match {
+    var term = view match {
         .constant(.term(t)) => t,
         .constant(.comptime_value(t) or .staged_value(t)) if not t.has_runtime_env() => t.core,
-        _ => null,
+        _ => return null,
     }
+    while path.pop() is part? do {
+        let (op, index) = part;
+        term = frozen_field(fc, term, op, index)?;
+    }
+    term
 }
 
 -- Specialize a single-call wrapper over a reflection projection binding
@@ -563,11 +599,9 @@ fn constant(fc: *Fcu, body: *luna_body_ir.BodyIr, id: ExprId, expected: RawTermT
         .constant(.unsigned(n))
             if expected == RawTermTag.val_int and n < u32.MAX.as(u64) => return n.as(u32),
         .constant(.symbol(s)) if expected == RawTermTag.val_symbol => return s.raw_u32(),
-        .constant(.term(t)) => t,
-        .constant(.comptime_value(t) or .staged_value(t)) if not t.has_runtime_env() => t.core,
-        _ => return null,
+        _ => constant_term(fc, body, current)?,
     }
-    return null while fc.pool.tag_of(value) != expected;
+    return null while not fc.pool.contains(value) or fc.pool.tag_of(value) != expected;
     fc.pool.data_of(value)
 }
 
@@ -1178,4 +1212,28 @@ test mounted_field_ptr_and_forwarding_wrapper_specialize_across_packages {
     std.panic.assert_eq(mounted_binding(mounted.ref, fp_id), Projection.record);
     std.panic.assert_eq(resolve_binding(mounted.ref, local_in, fp_id), Projection.record);
     let _ = std.fs.remove_file(path);
+}
+
+test frozen_selector_projects_record_fields_without_opening_variants {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    let nominal = fc.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32());
+    let label = fc.pool.alloc_term(RawTermTag.val_int, 7u32);
+    let payload = [nominal.raw_u32(), u32.MAX, 1u32, label.raw_u32()];
+    let object = fc.pool.intern(RawTermTag.val_nominal, 0u32, payload.as_slice());
+    let fields = [1u32, 0u32, nominal.raw_u32()];
+    let row = fc.pool.intern(RawTermTag.record, 0u32, fields.as_slice());
+    let data = [1u32, 0u32, object.raw_u32()];
+    let record = fc.pool.intern(RawTermTag.val_record, 0u32, data.as_slice());
+    var b = luna_body_ir.BodyIrBuilder.new(owner);
+    let r = b.push_expr(RawOp.lit_term, record.raw_u32().as(u64), ty(row));
+    let inner = b.push_expr(RawOp.anon_field, pack2(r.raw_u32(), 0u32), ty(nominal));
+    let selector = b.push_expr(RawOp.field, pack2(inner.raw_u32(), 0u32), ty(TermId.ty_usize));
+    let body = b.finish(selector).unwrap();
+    std.panic.assert_eq(constant(fc.ref, body.ref, selector, RawTermTag.val_int), 7u32);
+    std.panic.assert(constant(fc.ref, body.ref, selector, RawTermTag.val_symbol).is_none());
+    std.panic.assert(frozen_field(fc.ref, object, RawOp.field, 1u32).is_none());
+    let bad = [nominal.raw_u32(), 0u32, 1u32, label.raw_u32()];
+    let variant = fc.pool.intern(RawTermTag.val_nominal, 0u32, bad.as_slice());
+    std.panic.assert(frozen_field(fc.ref, variant, RawOp.field, 0u32).is_none());
 }
