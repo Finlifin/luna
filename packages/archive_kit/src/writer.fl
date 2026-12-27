@@ -57,7 +57,7 @@ fn header(out: *Cursor, label: str, size: usize) -> !BinaryErr void {
 
 fn encode(out: *Cursor, entries: Slice<Entry>, count: usize, length: usize) -> !BinaryErr void
 where
-    outcomes modify(out, out.*'cell, .heap) and read(entries'cell) and kill(out.*) and system(),
+    outcomes modify(out, out.*'cell, .heap) and read(entries, entries'reach) and system(),
 {
     out.write_str(MAGIC)!;
     if count > 0usize {
@@ -99,7 +99,7 @@ where
 -- Inputs must not overlap the destination. Validate all lengths before writing.
 pub fn write_into(output: Slice<u8>, entries: Slice<Entry>) -> !ArchiveErr usize
 where
-    outcomes modify(output, .heap) and read(entries'cell) and kill(output) and system(),
+    outcomes modify(output, .heap) and read(entries, entries'reach) and system(),
 {
     var length = 4usize;
     var count = 0usize;

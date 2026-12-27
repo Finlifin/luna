@@ -11,6 +11,22 @@ fn expect(ok: bool) {
     }
 }
 
+test overlapping_byte_write {
+    let a = [1u8, 2u8, 3u8, 4u8];
+    let out = Cursor.new(a.as_slice());
+    let prefix = out.view(0usize, 3usize)! {
+        _ => fail(),
+    }
+    out.seek(1usize)! {
+        _ => fail(),
+    }
+    out.write(prefix)! {
+        _ => fail(),
+    }
+    expect(prefix.get(1usize) == 1u8 and prefix.get(2usize) == 2u8);
+    expect(a.get(3usize) == 3u8 and out.position() == 4usize);
+}
+
 test byte_stream {
     let a = Array<u8, 16>.from_repeat(0u8);
     let out = Cursor.new(a.as_slice());

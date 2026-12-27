@@ -61,11 +61,13 @@ impl Cursor {
 
     pub fn write(*self, input: Slice<u8>) -> !BinaryErr void
     where
-        outcomes modify(self, self.bytes.*'cell, .heap) and verification.read(input'cell) and kill(self.*) and system(),
+        outcomes modify(self, self.bytes.*'cell, .heap) and verification.read(input) and system(),
     {
         let dest = self.view(self.offset.*, input.len())!;
-        dest.copy_from_slice(input)! {
-            _ => return error BinaryErr.Bounds,
+        -- The checked view has exactly input.len() writable bytes.
+        -- Byte overwrites preserve existing views even for overlapping ranges.
+        if input.len() != 0usize {
+            unsafe { builtin.mem.copy_bytes(dest.as_addr(), input.as_addr(), input.len()) }
         }
         self.offset.* += input.len();
     }
