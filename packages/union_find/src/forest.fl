@@ -108,7 +108,7 @@ impl RollbackUnionFind<.A = A, .allocator = alloc> where A :- Allocator, quote a
     pub fn depth(*self) -> usize = self.log.depth();
 
     -- Replacing the entire forest retires both node and checkpoint storage.
-    pub spec fn storage_view(*self) -> MemoryView = union_view(self.sets.nodes.buffer(), self.log.buffer());
+    pub spec fn storage_view(*self) -> MemoryView = union_view(self.sets.nodes.storage_view(), self.log.storage_view());
 
     -- Finishing a checkpoint may retire journal entries. Restoring
     -- the existing nodes changes their values but keeps their storage.

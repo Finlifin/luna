@@ -23,6 +23,9 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
 
     pub spec fn buffer(*self) -> MemoryView = union_view(self.entries.buffer(), self.marks.buffer());
 
+    -- Dropping the journal retires both live entries and their allocations.
+    pub spec fn storage_view(*self) -> MemoryView = union_view(self.entries.storage_view(), self.marks.storage_view());
+
     -- Finishing a checkpoint retires its mark and may drain the inverse
     -- entries. Neither operation releases the backing vectors.
     pub spec fn checkpoint_view(*self) -> MemoryView {
