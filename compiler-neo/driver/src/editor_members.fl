@@ -250,7 +250,22 @@ impl Index {
                     }
                     continue;
                 },
-                .struct_def or .union_def or .enum_def => owner.decl_id,
+                .struct_def or .union_def or .enum_def => {
+                    if scope.tree.member_scope(owner.decl_id) is module? do {
+                        if h.diag_span(owner.node) is span? do {
+                            contexts
+                                .push(
+                                    CursorScope {
+                                        start: span.start,
+                                        end: span.end(),
+                                        module: module,
+                                        subject: owner.decl_id,
+                                    },
+                                );
+                        }
+                    }
+                    owner.decl_id
+                },
                 .mod_def => {
                     let slot? = scope.tree.local(owner.module, owner.name) else { continue; }
                     let .module_ref(child) = slot.target else { continue; }
@@ -321,6 +336,7 @@ impl Index {
                     },
                     .item(idx) => {
                         let method = h.owner(idx).unwrap();
+                        entry.module = method.module;
                         entry.visibility = method.visibility;
                         entry.kind = method.item_tag match {
                             .fn_def or .fn_decl => 2u32,
@@ -400,11 +416,16 @@ impl Index {
     fn context(*self, file: FileId, cursor: usize) -> ?CursorScope {
         let key = file.index();
         let entries? = self.scopes.get_ptr(key.ref) else { return null; }
+        var inner: ?CursorScope = null;
         for i in 0usize..entries.len() {
             let row = entries[i].*;
-            return row while row.start.as(usize) <= cursor and cursor < row.end.as(usize);
+            continue while row.start.as(usize) > cursor or cursor >= row.end.as(usize);
+            if inner is prior? do {
+                continue while row.start < prior.start or row.end > prior.end;
+            }
+            inner = row;
         }
-        null
+        inner
     }
 
     fn visible(tree: *ModuleTree, caller: ModuleId, member: Member) -> bool {
@@ -437,10 +458,25 @@ impl Index {
         instance: bool,
         prefix: str,
         choices: *Candidates,
-    ) {
+    )
+    where
+        requires separated(choices, union_view(self, fc, tree)),
+    {
         let entries? = self.members.get_ptr(decl.ref) else { return; }
         for i in 0usize..entries.len() {
             let member = entries[i].*;
+
+            -- A receiver method declared directly inside the type also
+            -- has a static resolver slot. Do not offer it again as a
+            -- type member when the caller enumerates that scope.
+            if
+                not instance
+                    and member.instance
+                    and member.kind == 2u32
+                    and tree.member_scope(decl) == member.module
+            {
+                let _ = choices.seen.insert(member.name, ());
+            }
             continue while instance != member.instance;
             continue while not Self.visible(tree, caller, member);
             continue while not choices.accept(fc.strings, member.name, prefix);

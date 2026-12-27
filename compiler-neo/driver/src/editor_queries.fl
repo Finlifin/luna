@@ -135,10 +135,8 @@ fn trim_end(bytes: Slice<u8>, end: usize) -> usize {
 }
 
 fn namespace(tree: *ModuleTree, target: BindingTarget) -> ?ModuleId {
-    target match {
-        .module_ref(id) => id,
-        .package_ref(pkg) => tree.package_root(pkg),
-        _ => null,
+    tree.as_module(target)! {
+        _ => return null,
     }
 }
 
@@ -316,7 +314,14 @@ where
             break;
         }
     }
-    if receiver is root? do {
+    if not instance and receiver.is_some() {
+        let decl = receiver.unwrap();
+        if path.is_empty() {
+            lookup.members.emit(fc, tree, caller, decl, false, prefix, choices);
+        }
+        scope = tree.member_scope(decl);
+        return while scope.is_none();
+    } else if receiver is root? do {
         var decl = root;
         while path.pop() is name? do {
             let next? = lookup.members.field(tree, caller, decl, name) else { return; }
@@ -337,7 +342,6 @@ where
             if path.is_empty() {
                 lookup.members.emit(fc, tree, caller, decl, false, prefix, choices);
             }
-            return;
         }
         scope = namespace(tree, target);
         return while scope.is_none();

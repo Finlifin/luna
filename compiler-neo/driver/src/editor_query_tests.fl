@@ -424,3 +424,26 @@ test editor_local_globs_hide_ambiguous_candidates_until_disambiguated {
         std.panic.assert_eq(items.contains("\"label\":\"CHOICE\""), marker != "let second");
     }
 }
+
+test editor_completion_follows_static_type_scopes_and_preserves_receiver_members {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let path = "/tmp/neo-editor-nominal-completion.fl";
+    let src =
+        "struct Outer { pub struct Token {} private struct Hidden {} "
+        "pub struct Inner { use .Token as Local; pub struct Leaf {} "
+        "fn read(self) -> Local { Local {} } } } "
+        "use Outer as Alias; fn run() { let _ = Alias.Inner.Leaf; let _ = Outer.Token; }";
+    engine.set_overlay(path, src).unwrap();
+    let outer = complete(engine.ref, path, src, "Outer.Token", 6usize);
+    std.panic.assert(outer.contains("\"label\":\"Token\""));
+    std.panic.assert(outer.contains("\"label\":\"Inner\""));
+    std.panic.assert(not outer.contains("\"label\":\"Hidden\""));
+    let inner = complete(engine.ref, path, src, "Alias.Inner.Leaf", 12usize);
+    std.panic.assert(inner.contains("\"label\":\"Leaf\""));
+    std.panic.assert(not inner.contains("\"label\":\"read\""));
+    let local = complete(engine.ref, path, src, "Local {}", 0usize);
+    std.panic.assert(local.contains("\"label\":\"Local\""));
+    std.panic.assert(local.contains("\"label\":\"Leaf\""));
+}
