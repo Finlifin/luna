@@ -1650,6 +1650,77 @@ fn forward(
     error ElabErr.BudgetExhausted
 }
 
+-- A specification can read a private address through a transparent
+-- getter. Recover the same projection as a direct field read without
+-- evaluating the receiver twice. Do not infer an origin for computed
+-- addresses, a different receiver, or a dynamically selected body.
+fn address_projection(
+    state: *Expressions<fc, OwnerPhase>,
+    value: ExprId,
+) -> ?Tuple<ExprId, RawOp, u32> where quote fc: *Fcu, OwnerPhase: Type {
+    return null while state.value_type(value).core != TermId.ty_usize;
+    let body = state.unit.*.body.body;
+    let v = BodyExprView<.body = body> { id: value }
+    return null while not (v matches .call(.simple { ... }) or .call(.general { ... }));
+    let call = invocation(body, value)?;
+    return null while call_arg_count(call) != 1usize;
+    let receiver = argument(body, call, 0usize)?;
+    let subject = state.value_type(receiver);
+    return null while not (fc.pool.tag_of(subject.core) matches .nominal or .nominal_nullary or .record);
+    let raw = sigs.published_sig(fc, call.func)?;
+    let sig = sigs.function_core(fc, raw)?;
+    return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_usize.raw_u32()
+        or fc.pool.extra_word(sig, 1usize) != 1u32;
+    if state.input.*.for_decl(call.func) is file? do {
+        let owner = file.owner(call.func)?;
+        return null while not owner.modifiers.is_pure;
+        let root = single_expression(file, owner.body?)?;
+        let node = file.hir.node(root)?;
+        let .expr(e) = node.element else { return null; }
+        return null while file.hir.expr_tag(e) != .projection or node.children.len() != 1u32;
+        let base = file.hir.node(file.hir.child(root, 0usize)?)?;
+        let .expr(arg) = base.element else { return null; }
+        let tag = file.hir.expr_tag(arg)?;
+        return null while tag != .self_value
+            and (tag != .resolved_param or parameter(file, owner, base.name?) != 0usize);
+        let field = state.field(subject, node.name?, .scope = call.func, .access = root)! {
+            _ => return null,
+        }
+        return null while field.t.core != TermId.ty_usize;
+        let op = if field.decl.is_some() { RawOp.field } else { RawOp.anon_field }
+        return (receiver, op, field.index.as(u32));
+    }
+
+    -- Mounted owners have no local HIR. Inspect only their frozen
+    -- projection; no nested FCU query is needed under the read guard.
+    var head = raw;
+    if fc.pool.tag_of(head) == RawTermTag.type_core {
+        head = TermId.from_raw(fc.pool.extra_word(head, 0usize)?)?;
+    }
+    return null while fc.pool.tag_of(head) != RawTermTag.pure_function;
+    let loaded = fc.body_or_load(call.func)! {
+        _ => return null,
+    }
+    let guard = loaded?;
+    let src = guard.view();
+    let root = mounted_body_root(src)?;
+    let item = BodyExprView<.body = src> { id: root }
+    let .aggregate(.field { op, value: input, index }) = item else { return null; }
+    let base = BodyExprView<.body = src> { id: input }
+    let .local_read(slot) = base else { return null; }
+    return null while slot.index() != 0usize or not src.locals_slice().get(slot.index())?.is_param;
+    (receiver, op, index)
+}
+
+fn address_operand(
+    state: *Expressions<fc, OwnerPhase>,
+    value: ExprId,
+    span: luna_base.ItemRelSpan,
+) -> ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let (receiver, op, index)? = address_projection(state, value) else { return value; }
+    state.unit.*.body.push_expr(op, pack2(receiver.raw_u32(), index), ty(TermId.ty_usize), .span = span)
+}
+
 -- A trait's formal still owns the original local and its source location.
 -- Reuse that expression, substituting this application's rigid Self and
 -- instantiated trait arguments under any method-level binder frame.
@@ -2255,7 +2326,8 @@ impl MountedReplay {
                                     .span = span,
                                 ),
                         .unary { kind, operand } => {
-                            let val? = self.clone_expr(state, operand)! else { return null; }
+                            let source? = self.clone_expr(state, operand)! else { return null; }
+                            let val = if kind == 1u8 { address_operand(state, source, span) } else { source }
                             state
                                 .unit
                                 .*
@@ -3724,7 +3796,8 @@ fn referent(
                     return error ElabErr.InvalidType while state.pointee(carrier).is_none();
                 }
 
-                result = state.emit(n, RawOp.mem_spec_unary, pack_sub(1u8, result.raw_u32()), output);
+                let source = address_operand(state, result, n.span);
+                result = state.emit(n, RawOp.mem_spec_unary, pack_sub(1u8, source.raw_u32()), output);
             },
             .cell => {
                 return error ElabErr.InvalidType while state.pointee(actual).is_none();

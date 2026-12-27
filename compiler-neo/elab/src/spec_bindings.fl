@@ -151,7 +151,8 @@ fn lower(
                 and state.pointee(carrier).is_none();
             let output = want.ok_or(ElabErr.InvalidType)!;
             return error ElabErr.TypeMismatch while state.pointee(output).is_none();
-            state.emit(n, RawOp.mem_spec_unary, pack_sub(1u8, x), output)
+            let operand = spec_views.address_operand(state, args.get(0usize).unwrap(), n.span);
+            state.emit(n, RawOp.mem_spec_unary, pack_sub(1u8, operand.raw_u32()), output)
         },
         _ => error ElabErr.InvalidCall,
     }

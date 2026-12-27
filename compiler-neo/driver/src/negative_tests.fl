@@ -68,6 +68,18 @@ test possible_kill_across_a_join_invalidates_only_overlapping_views {
     );
 }
 
+test transparent_address_getters_preserve_storage_kills {
+    let prefix =
+        "use std.mem.NonNull; pub struct Handle { address:NonNull<u8> } impl Handle { pub "
+        "spec fn "
+        "backing(*self)->MemoryView=ptr_from_addr<u8>(self.address.*.addr())'refcell; } "
+        "pub fn invalidate(p:*Handle) where outcomes kill(p.backing()) {} fn "
+        "probe(p:*Handle)->u8 { let old = unsafe { p.address.*.as_ptr() } ";
+    let invalid = std.fmt.format("{}{}", prefix, "invalidate(p); old.* }");
+    let valid = std.fmt.format("{}{}", prefix, "old.* }");
+    repair(7302u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test stored_record_effects_select_the_original_operand_and_preserve_its_address {
     repair(
         7302u16,
