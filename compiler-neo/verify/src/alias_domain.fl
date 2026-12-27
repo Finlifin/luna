@@ -3569,6 +3569,44 @@ fn projected_owned_buffers(
         )
 }
 
+-- An indexed element of an inline array has no stable index in a Place.
+-- Its descriptor fields still name the same allocation across all choices.
+-- This proof is only for distinct stack roots, never two indices of one array.
+fn direct_stack_allocation(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    p: Place,
+    dt: DeclId,
+    scope: ?graphs.ClosureScope,
+) -> bool {
+    let root = Place { root: p.root, ordinal: p.ordinal }
+    if not inline_array_local(fc, body, root) {
+        var storage = PlaceStorage {}
+        return resolve_place_storage(fc, body, p, storage.ref, .allow_stack = true, .scope = scope)
+            and direct_owned_buffer(fc, body, p, storage.ref, dt);
+    }
+    return false while p.carried
+        or p.projection.is_some()
+        or p.depth != 2u32
+        or p.indirect != 1u32
+        or p.field_from_end(0u32) != 0u32;
+    let local? = body.locals_slice().get(p.ordinal.as(usize)) else { return false; }
+    let raw? = fc.pool.extra_word(local.ty.core, 2usize) else { return false; }
+    let element? = TermId.from_raw(raw) else { return false; }
+    return false while not fc.pool.contains(element)
+        or not luna_pool.all_closed(fc.pool, [element].as_slice());
+    let paths = owned_allocations(fc, dt, element)! {
+        _ => return false,
+    }
+    for i in 0usize..paths.len() {
+        let path = paths.get(i).unwrap();
+        return true while path.depth == 2u32
+            and path.indirect == 1u32
+            and path.field_from_end(1u32) == p.field_from_end(1u32);
+    }
+    false
+}
+
 -- Two distinct non-pointer stack locals that each directly own a `Drop`-managed
 -- backing allocation (`Vec`, `String`, `VecDeque`, etc., without traversing any
 -- non-owning reference) hold disjoint heap allocations even after earlier
@@ -3629,6 +3667,12 @@ fn distinct_stack_owning_buffers(
     if a.indirect > 1u32 or b.indirect > 1u32 {
         return projected_owned_buffers(fc, body, a, b, dt, scope)
             or projected_owned_buffers(fc, body, b, a, dt, scope);
+    }
+    let a_root = Place { root: a.root, ordinal: a.ordinal }
+    let b_root = Place { root: b.root, ordinal: b.ordinal }
+    if inline_array_local(fc, body, a_root) or inline_array_local(fc, body, b_root) {
+        return direct_stack_allocation(fc, body, a, dt, scope)
+            and direct_stack_allocation(fc, body, b, dt, scope);
     }
     var sp = PlaceStorage {}
     return false while not resolve_place_storage(fc, body, a, sp.ref, .allow_stack = true, .scope = scope);

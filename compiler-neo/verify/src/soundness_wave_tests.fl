@@ -15127,6 +15127,19 @@ test gc_lyndon_distinct_stack_owning_buffers_accepts_owned_and_rejects_same_or_p
     let la = b.push_local(local_meta(ty(vec_ty), .mutable = true)).unwrap();
     let lb = b.push_local(local_meta(ty(vec_ty), .mutable = true)).unwrap();
     let lp = b.push_local(local_meta(ptr_of(fc, vec_ty), .mutable = false)).unwrap();
+    let array_decl = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(array_decl, Slice<TermId>.empty(), .kind = .array));
+    let count = pool.alloc_term(RawTermTag.val_int, 2u32);
+    let owners = pool.application(RawTermTag.normal_form_type, array_decl, [vec_ty, count].as_slice());
+    let refs =
+        pool
+            .application(
+                RawTermTag.normal_form_type,
+                array_decl,
+                [ptr_of(fc, vec_ty).core, count].as_slice(),
+            );
+    let inline_owners = b.push_local(local_meta(ty(owners), .mutable = false)).unwrap();
+    let inline_refs = b.push_local(local_meta(ty(refs), .mutable = false)).unwrap();
     let ret = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
     let body = b.finish(ret).unwrap();
 
@@ -15191,7 +15204,58 @@ test gc_lyndon_distinct_stack_owning_buffers_accepts_owned_and_rejects_same_or_p
                     .drop_trait = drop_tr,
                 )
         );
+    let array_owner = Place { root: .stack, ordinal: inline_owners.raw_u32() }
+    let direct_array = array_owner.project(0u32, ret).unwrap().pointee(ret).unwrap();
+    let other_field = array_owner.project(1u32, ret).unwrap().pointee(ret).unwrap();
+    let borrowed_array =
+        Place { root: .stack, ordinal: inline_refs.raw_u32() }
+            .project(0u32, ret)
+            .unwrap()
+            .pointee(ret)
+            .unwrap();
+    std
+        .panic
+        .assert(
+            not alias_domain
+                .distinct_stack_owning_buffers(fc, body.ref, pa, direct_array, .drop_trait = drop_tr),
+        );
     std.panic.assert(fc.decls.set_contract(member, words.as_slice()));
+    std
+        .panic
+        .assert(
+            alias_domain
+                .distinct_stack_owning_buffers(fc, body.ref, pa, direct_array, .drop_trait = drop_tr),
+        );
+    std
+        .panic
+        .assert(
+            alias_domain
+                .distinct_stack_owning_buffers(fc, body.ref, direct_array, pa, .drop_trait = drop_tr),
+        );
+    std
+        .panic
+        .assert(
+            not alias_domain
+                .distinct_stack_owning_buffers(fc, body.ref, pa, other_field, .drop_trait = drop_tr),
+        );
+    std
+        .panic
+        .assert(
+            not alias_domain
+                .distinct_stack_owning_buffers(fc, body.ref, pa, borrowed_array, .drop_trait = drop_tr),
+        );
+    std
+        .panic
+        .assert(
+            not alias_domain
+                .distinct_stack_owning_buffers(
+                    fc,
+                    body.ref,
+                    direct_array,
+                    direct_array,
+                    .drop_trait = drop_tr,
+                ),
+        );
     -- Only a direct owner with an allocation contract qualifies. Two
     -- receiver parameters can be aliases, even at identical field paths.
     std
