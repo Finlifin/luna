@@ -1029,6 +1029,46 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         false
     }
 
+    -- Shared storage has no implicit active-member cleanup. A named
+    -- field stores into a union even when the field's type has a Drop.
+    fn shared_member(*self, address: ExprId) -> bool {
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: address }
+        let owner = view match {
+            .memory(.field { pointer, ... }) => {
+                let ty? = self.pointee(self.value_type(pointer)) else { return false; }
+                ty
+            },
+            .memory(.unary { op: .address_of, value }) => {
+                let slot = luna_body_ir.BodyExprView<.body = body> { id: value }
+                let .aggregate(.field { value: base, ... }) = slot else { return false; }
+                self.value_type(base)
+            },
+            _ => return false,
+        }
+        let decl? = self.nominal(owner.core) else { return false; }
+        if fc.decls.source(decl) is source? do {
+            return source.owner.item_tag == .union_def;
+        }
+        if fc.metadata(decl) is meta! do {
+            return meta.kind == .shared_storage;
+        }
+        false
+    }
+
+    fn retires_pointee(*self, target: TypeRef, address: ExprId) -> bool {
+        let u = self.unit.*;
+        let needed = luna_resolution.classify_resource_traits(
+            self.pt.*, target, u.overlay, u.inf, u.ptc, .include_sync_markers = false,
+        ) match {
+            traits! => traits.needs_drop or traits.is_linear,
+            -- Unresolved projections still need the ownership check
+            -- after instantiation. Never assume an unknown type is Copy.
+            error _ => true,
+        }
+        needed and not self.shared_member(address)
+    }
+
     fn store_address(
         *self,
         n: HirNode,
@@ -1081,6 +1121,31 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             value = self.materialize(place, whole, .mutable = true)!.append(steps.ref);
             let slot = self.root_local(value).ok_or(ElabErr.InvalidExpression)!;
             steps.push(self.update_local_fields(n, slot, fields, stored)!);
+        } else if tag == .assign and self.retires_pointee(target, address) {
+            -- A directly addressed local still has a tracked lifetime.
+            -- Let the ordinary install event decide whether its old value
+            -- remains live after evaluating the RHS (including self-move).
+            let body = self.unit.*.body.body;
+            let ptr = luna_body_ir.BodyExprView<.body = body> { id: address }
+            if ptr is .memory(.unary { op: .address_of, value: slot }) do {
+                let loc = luna_body_ir.BodyExprView<.body = body> { id: slot }
+                if loc is .local_read(local) do {
+                    self.bump_local(local);
+                    return self.emit(n, RawOp.assign_local, pack2(local.raw_u32(), value.raw_u32()), ty(TermId.ty_void));
+                }
+            }
+
+            -- A pointer store replaces a live value. Stabilize the
+            -- destination first, then finish the RHS. Only now transfer
+            -- the old responsibility to a discarded temporary, whose
+            -- normal cleanup must complete before the final store.
+            address = self.materialize(place, address)!.append(steps.ref);
+            value = self.materialize(n, value)!.append(steps.ref);
+            let saved = self.root_local(address).ok_or(ElabErr.InvalidExpression)!;
+            let pointer = self.unit.*.body.local_read(saved, .span = place.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+            steps.push(self.read_projection(place, pointer, Slice<Field>.empty())!);
         }
         self.bump_aliased();
         let store =

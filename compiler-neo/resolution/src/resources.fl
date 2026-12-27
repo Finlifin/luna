@@ -119,6 +119,7 @@ where
     cache: HashMap<TypeRef, CachedWalk>,
     cached_drops: Vec<TypeRef>,
     has_open_error_row: bool = false,
+    has_open_destructor: bool = false,
     declared_linear: bool = false,
     representation: ?TypeRef = null,
     include_sync_markers: bool = true,
@@ -148,6 +149,33 @@ where
     fn evidence(*self, subject: TypeRef, key: ResourceKind) -> !ResourceErr bool {
         let (present, _) = self.evidence_at(subject, key, 0u32)!;
         present
+    }
+
+    -- A negative lookup on an open product cannot disprove a destructor
+    -- for one of its instances. Keep this obligation on the owner, even
+    -- when all generic fields already have their own cleanup paths. Only
+    -- ordinary trait selection on the instantiated subject may choose it.
+    fn open_destructor(*self, subject: TypeRef, selected: bool) -> !ResourceErr bool {
+        let fc = self.search.unit.*;
+        let tag = fc.pool.tag_of(subject.core);
+        return false while not (tag matches .nominal or .normal_form_type);
+        let world = self.search.world.*;
+        let iface? = world.lookup(.resource(.drop)) else { return false; }
+        return false while luna_pool.all_closed(fc.pool, [subject.core].as_slice());
+        let owner? = type_predicates.nominal_head(fc, subject.core) else { return false; }
+        let candidates = world.collect(fc, iface, subject.core)! {
+            e => return error ResourceErr.Unresolved(subject, .drop, .invalid_image(e)),
+        }
+        var possible = 0usize;
+        for i in 0usize..candidates.len() {
+            let entry = candidates.get(i).unwrap().entry;
+            continue while entry.negative or entry.phase == .compile_time;
+            let head = type_predicates.nominal_head(fc, entry.subject);
+            continue while head != owner and not overlay.abstract_head(fc.pool.tag_of(entry.subject));
+            possible += 1usize;
+            return true while not selected or possible > 1usize;
+        }
+        false
     }
 
     fn assume_split_gate(*self, guard: ImplRequirement) -> bool {
@@ -595,6 +623,8 @@ where
 
         let linear = self.declared_linear.* or fields.must_consume;
         let custom = self.evidence(subject, .drop)!;
+        let dependent = self.open_destructor(subject, custom)!;
+        self.has_open_destructor.* = self.has_open_destructor.* or dependent;
         if custom and not own.as_slice().contains(subject.ref) {
             own.push(subject);
         }
@@ -611,10 +641,11 @@ where
                 or (product
                     and not linear
                     and not custom
+                    and not dependent
                     and not fields.drop_fields
                     and fields.copy
                     and fields.clone);
-        let clone = explicit_clone or (product and not linear and not custom and fields.clone);
+        let clone = explicit_clone or (product and not linear and not custom and not dependent and fields.clone);
         return error ResourceErr.LinearConflict while linear and (custom or copy or clone);
         if copy {
             return error ResourceErr.InvalidCopy(subject, .destructor) while custom;
@@ -630,6 +661,7 @@ where
             is_linear: linear,
             is_once: not linear and (once or self.search.world.*.lookup(.resource(.once)).is_none()),
             needs_drop: custom
+                or (dependent and not copy and not linear)
                 or fields.drop_fields
                 or (fields.unresolved_layout and not copy and not linear),
             has_custom_drop: custom,
@@ -655,6 +687,7 @@ where
 
 pub struct ResourceReport {
     pub has_open_error_row: bool = false,
+    pub has_open_destructor: bool = false,
     pub representation: TypeRef,
     pub traits: ResourceTraits,
     pub declared_linear: bool,
@@ -725,6 +758,7 @@ where
         traits: result,
         declared_linear: classifier.declared_linear,
         has_open_error_row: classifier.has_open_error_row,
+        has_open_destructor: classifier.has_open_destructor,
         custom_drops: classifier.custom_drops,
     }
 }
@@ -782,6 +816,7 @@ where
         traits: result,
         declared_linear: classifier.declared_linear,
         has_open_error_row: classifier.has_open_error_row,
+        has_open_destructor: classifier.has_open_destructor,
         custom_drops: classifier.custom_drops,
     }
 }

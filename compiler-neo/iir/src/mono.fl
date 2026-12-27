@@ -1169,6 +1169,18 @@ test mono_folds_globals_without_reordering_dynamic_carriers {
     std.panic.assert_eq(x.type_carriers, 2u32);
     std.panic.assert_eq(q.carriers(x).unwrap()[1usize].*, carriers[1usize].*);
     std.panic.assert_eq(q.arguments(x.key).unwrap()[0usize].core.*, after);
+
+    -- A pointer carrier is not a licence to erase a dependent argument.
+    -- The physical proof must also cover the instance's payload slots.
+    let other = pool.alloc_term(.pointer, TermId.ty_u64.raw_u32());
+    let wider = [TypeRef.pure_core(other), TypeRef.pure_core(TermId.ty_u32)];
+    let z = q.enqueue(
+        body.ref,
+        [TypeRef.with_env(after, dynamic_env)].as_slice(),
+        RuntimeEnvId.empty,
+        .carriers = wider.as_slice(),
+    ).unwrap();
+    std.panic.assert(x.key != z.key and x.physical != z.physical);
 }
 
 test instantiated_storage_controls_pointer_erasure {

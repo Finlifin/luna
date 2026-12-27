@@ -19,11 +19,15 @@ fn deliveries(fc: *Fcu, ty: TypeRef) -> !ElabErr Vec<RuntimeDelivery> {
         let a = fc.pool.env_atom(ty.env, i).ok_or(ElabErr.InvalidType)!;
         let source: EnvDeliverySource = a.kind match {
             .rigid_param => .from_env_param(a.payload_b.as(u16)),
-            .local_slot or .field_proj => .from_local_value(a.payload_a),
+            -- Preserve the same address/value distinction as an explicit
+            -- call. Loading an addressed local copies the owner's state.
+            .local_slot if a.payload_b == 0u32 => .from_local_value(a.payload_a),
+            .local_slot if a.payload_b == 1u32 => .from_local_addr(a.payload_a),
+            .field_proj => .from_local_value(a.payload_a),
             .global_val => .from_global_val(GlobalRuntimeId.new(a.payload_a).ok_or(ElabErr.InvalidType)!),
             .global_addr =>
                 .from_global_static(GlobalRuntimeId.new(a.payload_a).ok_or(ElabErr.InvalidType)!),
-            .bound_var => return error ElabErr.InvalidType,
+            .bound_var or .local_slot => return error ElabErr.InvalidType,
         }
         result.push(RuntimeDelivery { target_hole: i.as(u16), source: source });
     }
@@ -145,9 +149,10 @@ fn collect(pt: *PerThread<fc>, input: UnitInput, u: *UnitElab) -> !EvidenceErr v
                 return error EvidenceErr.Missing(t, cause, "resource", resource_reason(err));
             },
         }
-        if report.has_open_error_row {
-            -- The generic certificate covers known fields only. Require
-            -- instance elaboration and fresh verification before lowering.
+        if report.has_open_error_row or report.has_open_destructor {
+            -- The generic certificate covers known fields only. An open
+            -- owner can still acquire a destructor when its arguments
+            -- close. Recompute the evidence and proof before lowering.
             var flags = u.body.body.flags.*;
             flags.has_residual_comptime = true;
             u.body.body.flags.* = flags;
@@ -196,7 +201,7 @@ fn collect(pt: *PerThread<fc>, input: UnitInput, u: *UnitElab) -> !EvidenceErr v
     }
 }
 
-fn frozen_drop_count(code: str, .total: ?usize = null) -> usize {
+fn frozen_drop_count(code: str, .total: ?usize = null, .replay: ?bool = null) -> usize {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let hir = expr_tests.frontend(code, fc.ref.strings);
     var input = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
@@ -219,6 +224,9 @@ fn frozen_drop_count(code: str, .total: ?usize = null) -> usize {
     let body = result.unwrap();
     if total is expected? do {
         std.panic.assert_eq(body.witnesses_slice().len(), expected);
+    }
+    if replay is expected? do {
+        std.panic.assert_eq(body.flags.has_residual_comptime, expected);
     }
     let drop = infra_tests.find(fc.ref, input, "Drop");
     var count = 0usize;
@@ -270,4 +278,32 @@ test rigid_projection_uses_owned_fields_of_the_proven_constructor {
             .fmt
             .format("{}{}", source, "fn run(t:?B.Item) where T, B :- Make, requires B.Item == *Pair<T> {}");
     std.panic.assert_eq(frozen_drop_count(pointer.as_str()), 0usize);
+}
+
+test cleanup_delivery_keeps_local_addresses_distinct_from_stored_values {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let local = luna_pool.RuntimeAtom.local_slot(3u32);
+    var address = local;
+    address.payload_b = 1u32;
+    let env = fc.ref.pool.intern_env([local, address].as_slice());
+    let owner = fc.ref.decls.add();
+    let inputs = [fc.ref.pool.runtime_hole(0u16), fc.ref.pool.runtime_hole(1u16)];
+    let head = fc.ref.pool.application(.nominal, owner, inputs.as_slice());
+    let plan = deliveries(fc.ref, TypeRef.with_env(head, env)).unwrap();
+    std.panic.assert_eq(plan.len(), 2usize);
+    std.panic.assert_eq(plan[0usize].source.*, EnvDeliverySource.from_local_value(3u32));
+    std.panic.assert_eq(plan[1usize].source.*, EnvDeliverySource.from_local_addr(3u32));
+}
+
+test concrete_destructor_candidates_require_rechecking_open_owners {
+    let defs =
+        "trait Drop { fn drop(*self); } struct Foo {} struct Bar {} "
+        "struct Guard where T { value: T, } struct Outer where T { inner: Guard<T>, } "
+        "impl Drop for Guard<*Foo> { fn drop(*self) {} } ";
+    let open = std.fmt.format("{}{}", defs, "fn run(x: Outer<T>) where T {}");
+    std.panic.assert_eq(frozen_drop_count(open.as_str(), .replay = true), 0usize);
+    let closed = std.fmt.format("{}{}", defs, "fn run(x: Outer<*Foo>) {}");
+    std.panic.assert_eq(frozen_drop_count(closed.as_str(), .replay = false), 1usize);
+    let other = std.fmt.format("{}{}", defs, "fn run(x: Outer<*Bar>) {}");
+    std.panic.assert_eq(frozen_drop_count(other.as_str(), .replay = false), 0usize);
 }

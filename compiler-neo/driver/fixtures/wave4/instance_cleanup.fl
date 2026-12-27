@@ -1,0 +1,64 @@
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+
+struct Foo { value: i32, }
+struct Bar { value: i32, }
+struct Guard where T { target: T, }
+
+impl Drop for Guard<*Foo> {
+    fn drop(*self) {
+        let target = self.target.*;
+        target.value.* += 7i32;
+    }
+}
+
+impl Drop for Guard<*Bar> {
+    fn drop(*self) {
+        let target = self.target.*;
+        target.value.* += 35i32;
+    }
+}
+
+fn retire(value: Guard<T>)
+where T
+{
+    let local = value;
+}
+
+fn keep(x: T) -> &x T
+where T
+{
+    x
+}
+
+static bias: i32 = 1i32;
+
+fn adjust(comptime amount: i32, x: i32) -> i32
+where quote .cell: lift *i32 = bias.ref
+{
+    x + amount - cell.*
+}
+
+pub fn main() -> i32 {
+    var a = Foo { value: 0i32 }
+    var b = Bar { value: 0i32 }
+    retire(Guard<*Foo> { target: keep(a.ref) });
+    retire(Guard<*Bar> { target: keep(b.ref) });
+    return 1i32 while a.value != 7i32 or b.value != 35i32;
+
+    let layout = Layout.new(256, 8).unwrap();
+    var backing = Array<u64, 32>.from_repeat(0u64);
+    var arena =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(backing.as_ptr().addr(), layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
+    do {
+        var v = Vec<usize, .A = FixedBufferAllocator, .allocator = arena.ref>.new();
+        v.push(1usize)! { _ => return 2i32, }
+        return 3i32 while arena.live_allocations() != 1usize;
+    }
+    return 4i32 while arena.live_allocations() != 0usize;
+    const apply = adjust;
+    apply(1i32, a.value + b.value)
+}
