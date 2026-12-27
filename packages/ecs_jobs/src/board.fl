@@ -53,9 +53,10 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
         Q,
         D :- Allocator,
         quote d: lift *D,
+        requires separated(self.jobs.insert_storage(), payload'reach),
         outcomes
             read(targets)
-                and realloc_effect(self, union_view(self.buffer(), self.jobs.slots_buffer()), alloc)
+                and realloc_effect(self, self.jobs.insert_storage(), alloc)
                 and modify(payload'cell, payload'reach)
                 and connect(payload'cell, self),
     {
@@ -173,4 +174,19 @@ where
         let job? = self.jobs.get_ref(id.key) else { return null; }
         job.payload.*
     }
+}
+
+test posting_preserves_external_payload_across_growth {
+    var targets = Entities<u32>.new();
+    var board = Board<Slice<u8>>.new();
+    var bytes = [7u8, 11u8];
+    let first = targets.insert(1u32);
+    let posted = board.post(targets.ref, first, 0u32, bytes.as_slice()).unwrap();
+    for i in 2u32..66u32 {
+        let next = targets.insert(i);
+        let _ = board.post(targets.ref, next, i, bytes.as_slice()).unwrap();
+    }
+    let view = board.payload(posted).unwrap();
+    std.panic.assert_eq(view.as_addr(), bytes.as_slice().as_addr());
+    std.panic.assert_eq(view[1usize].*, 11u8);
 }
