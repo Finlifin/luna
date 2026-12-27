@@ -1915,6 +1915,27 @@ impl Analysis {
         graph.depend(.register(id), path, .projected_result = result_view, .transported_element = elements);
     }
 
+    -- The generic result bound restricts borrowed payloads. The
+    -- instantiated representation decides whether a payload can carry
+    -- anything at all. Keep the runtime environment, error payloads
+    -- and user-defined storage views in this check.
+    fn empty_instance(*self, id: ExprId, signature: TermId) -> !VerifyErr bool {
+        let fc = self.fc.*;
+        let result = signatures.term(fc.pool, signature, 0usize)!;
+        return false while not element_origins.is_generic_return(fc.pool, result);
+        let ty? = self.body.*.ty_of(id) else { return false; }
+        let core = alias_domain.peel_type(fc.pool, ty.core);
+        element_origins.dependency_free(fc, TypeRef.with_env(core, ty.env))
+            and not alias_domain
+                .nominal_has_memory_view_spec(
+                    fc,
+                    core,
+                    Slice<TermId>.empty(),
+                    0u32,
+                    .ignore_trait = self.output.resources.clone_trait.*,
+                )
+    }
+
     fn empty_carried(*self, site: Call, path: Place) -> !VerifyErr bool {
         return false while not path.carried or path.root != .param or path.depth != 0u32;
         let body = self.body.*;
@@ -1942,14 +1963,26 @@ impl Analysis {
             }
             return true;
         }
-        -- A direct call can have a stronger contract than its result
-        -- type. Only a resolved, explicitly empty return view suffices.
-        if view is .call(_) do {
+        -- Relocation already drops an empty generic result. Apply the
+        -- same proof at a nested call before requiring an origin for
+        -- that argument. A concrete declared view remains authoritative.
+        if view matches .call(_) or .call_witness(_) {
             if (Call.read(body, actual)!) is producer? do {
-                if not producer.dynamic and producer.witness.is_none() {
+                if not producer.dynamic {
                     if producer.callee is decl? do {
-                        let sig = Signature.read(self.fc.*, decl)!;
-                        return true while sig.proved_empty and sig.views.is_empty() and sig.returns.is_empty();
+                        if producer.witness.is_none() {
+                            let sig = Signature.read(self.fc.*, decl)!;
+                            return true while sig.proved_empty
+                                and sig.views.is_empty()
+                                and sig.returns.is_empty();
+                        }
+                        let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
+                        if self.fc.*.pool.tag_of(ty.core) == .refinement {
+                            let sig = Signature.declared_shape(self.fc.*, decl)!.info;
+                            if sig.function is signature? do {
+                                return true while self.empty_instance(actual, signature)!;
+                            }
+                        }
                     }
                 }
             }
@@ -2204,8 +2237,10 @@ impl Analysis {
                         not p.overlaps(t)
                             and ((graph.is_isolated_indirect(p) and isolated_disjoint(t, p.ordinal))
                                 or (graph.is_isolated_indirect(t) and isolated_disjoint(p, t.ordinal))
-                                or (graph.is_isolated_direct(p) and isolated_direct_disjoint(t, p.ordinal))
-                                or (graph.is_isolated_direct(t) and isolated_direct_disjoint(p, t.ordinal))
+                                or (graph.is_isolated_direct(p, .carried = f.place.carried)
+                                    and isolated_direct_disjoint(t, p.ordinal))
+                                or (graph.is_isolated_direct(t, .carried = f.target.carried)
+                                    and isolated_direct_disjoint(p, t.ordinal))
                                 or alias_domain
                                     .typed_buffer_disjoint_from_direct_local(
                                         self.fc.*,
@@ -2563,6 +2598,17 @@ impl Analysis {
         self.output.calls.absorb(behavior);
         self.output.callsite_behaviors.set(id.index(), flags.bits());
 
+        -- Preconditions belong to the call's entry state, after argument
+        -- evaluation. The opaque fallback invalidates address isolation
+        -- and may create result edges. Neither describes an input alias.
+        var pending = Vec<Fact>.new();
+        for i in 0usize..d.facts.len() {
+            let fact = d.facts.get(i).unwrap();
+            if fact.action matches .separated or .sub_view or .capability {
+                self.relocate(graph, site, id, fact, pending.ref)!;
+            }
+        }
+
         if d.default_bound {
             let observe = d.behavior.flags.is_spec;
             let resources = self.output.resources;
@@ -2694,7 +2740,6 @@ impl Analysis {
 
         -- Resolve every formal against the entry generation. Two kills
         -- in a single footprint may designate overlapping actuals.
-        var pending = Vec<Fact>.new();
         var previous = Vec<Fact>.new();
         var results = Vec<Place>.new();
         for i in 0usize..d.renewed_results.len() {
@@ -2761,23 +2806,7 @@ impl Analysis {
                 continue while d.facts.get(i).unwrap().action != .returned;
                 let fc = self.fc.*;
                 let signature? = callee_fn_signature(fc, self.body.*, site, d.ref)! else { break; }
-                let result = signatures.term(fc.pool, signature, 0usize)!;
-                break while not element_origins.is_generic_return(fc.pool, result);
-                let ty? = self.body.*.ty_of(id) else { break; }
-                -- The reach qualifier is the very obligation being checked.
-                -- Inspect the instantiated representation underneath, keeping
-                -- both runtime identities and every possible error payload.
-                let core = alias_domain.peel_type(fc.pool, ty.core);
-                scalar_instance =
-                    element_origins.dependency_free(fc, TypeRef.with_env(core, ty.env))
-                        and not alias_domain
-                            .nominal_has_memory_view_spec(
-                                fc,
-                                core,
-                                Slice<TermId>.empty(),
-                                0u32,
-                                .ignore_trait = self.output.resources.clone_trait.*,
-                            );
+                scalar_instance = self.empty_instance(id, signature)!;
                 break;
             }
         }
@@ -2794,6 +2823,7 @@ impl Analysis {
                 or scalar_instance;
         for i in 0usize..d.facts.len() {
             let fact = d.facts.get(i).unwrap();
+            continue while fact.action matches .separated or .sub_view or .capability;
             if fact.action == .drop_outcomes {
                 self.instantiate_drop(graph, id, site, fact.place)!;
                 continue;

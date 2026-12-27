@@ -8576,6 +8576,18 @@ test wave30a_isolated_direct_stack_local_separation_and_wide_struct_projection {
     }.encode(load_words.ref);
     std.panic.assert(fc.decls.set_contract(load_decl, load_words.as_slice()));
 
+    -- The same precondition with no explicit outcomes uses the default
+    -- footprint. It must see the same argument graph on entry.
+    let default_decl = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_signature(default_decl, TypeId.from_term(pool, load_sig).unwrap()));
+    var only_requires = Vec<u32>.new();
+    Fact {
+        action: .separated,
+        place: Place { root: .param, ordinal: 0u32 },
+        target: Place { root: .param, ordinal: 1u32 }.pointee(site).unwrap(),
+    }.encode(only_requires.ref);
+    std.panic.assert(fc.decls.set_contract(default_decl, only_requires.as_slice()));
+
     -- Mutating callee (`write(param(0))` only — does NOT escape `&d`), connecting callee
     -- (`connect(param(0), param(1))` — DOES escape `&d`), and signatureless opaque callee.
     let mut_sig = make_fn_sig_exact(fc, [ptr_u64.core].as_slice(), TermId.ty_void);
@@ -8615,7 +8627,14 @@ test wave30a_isolated_direct_stack_local_separation_and_wide_struct_projection {
     -- and `is_isolated_indirect(.stack(s).*) == false`, forcing separation through `is_isolated_direct(d)`.)
     let ptr_ptr_u64 = ptr_of(fc, ptr_u64.core);
     let addr_fam = fc.decls.add(.exported = true);
-    for mode in 0u32..11u32 {
+    -- Recheck fresh, escaped and identical addresses under default effects.
+    for iteration in 0u32..14u32 {
+        let mode = iteration match {
+            11u32 => 0u32,
+            12u32 => 1u32,
+            13u32 => 3u32,
+            _ => iteration,
+        }
         let owner = fc.decls.add();
         var b = BodyIrBuilder.new(owner);
         let p = b.push_local(param_meta(ptr_u64)).unwrap();
@@ -8727,7 +8746,8 @@ test wave30a_isolated_direct_stack_local_separation_and_wide_struct_projection {
             let rs = b.local_read(s).unwrap();
             b.push_expr(RawOp.address_of, rs.raw_u32().as(u64), ptr_u64)
         }
-        let f_load = b.push_expr(RawOp.function, load_decl.raw_u32().as(u64), ty(load_sig));
+        let callee = if iteration < 11u32 { load_decl } else { default_decl }
+        let f_load = b.push_expr(RawOp.function, callee.raw_u32().as(u64), ty(load_sig));
         let c_load = b.call(f_load, [addr_d, second_arg].as_slice(), ty(TermId.ty_void)).unwrap();
         let root = b.block(stmts.as_slice(), c_load, ty(TermId.ty_void)).unwrap();
         let body = b.finish(root).unwrap();

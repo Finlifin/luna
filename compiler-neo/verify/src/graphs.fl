@@ -1173,8 +1173,15 @@ impl DependencyGraph {
         p.root == .stack and p.indirect != 0u32 and self.isolated.has(p.ordinal)
     }
 
-    fn is_isolated_direct(*self, p: Place) -> bool {
+    fn is_isolated_direct(*self, p: Place, .carried: bool = false) -> bool {
         return false while p.root != .stack or p.indirect != 0u32 or self.escaped.has(p.ordinal);
+        -- An incoming pointer belongs to the value's reach, not to the
+        -- address of the descriptor itself. The latter is private until
+        -- it escapes, including when the descriptor stores other views.
+        if carried {
+            let slot? = LocalIdx.new(p.ordinal) else { return false; }
+            return false while self.has_origin(.local(slot));
+        }
         for i in 0usize..self.edges.len() {
             let link = self.edges[i].*;
             continue while link.place.root != .stack or link.place.ordinal != p.ordinal;
@@ -2458,6 +2465,18 @@ test record_selectors_survive_merges_without_inventing_field_indices {
     std.panic.assert(first.join(second.ref));
     std.panic.assert(not first.join(second.ref));
     std.panic.assert(first.record_selector(result, source) == u32.MAX);
+}
+
+test direct_stack_isolation_distinguishes_address_and_borrowed_contents {
+    var graph = DependencyGraph {}
+    let local = LocalIdx.new(0u32).unwrap();
+    let direct = Place { root: .stack, ordinal: local.raw_u32() }
+    let param = Place { root: .param, ordinal: 1u32 }
+    graph.depend(.local(local), param);
+    std.panic.assert(graph.is_isolated_direct(direct));
+    std.panic.assert(not graph.is_isolated_direct(direct, .carried = true));
+    graph.depend(.local(LocalIdx.new(1u32).unwrap()), direct);
+    std.panic.assert(not graph.is_isolated_direct(direct));
 }
 
 test local_bits_intersect_isolation_and_preserve_address_escape_across_words {
