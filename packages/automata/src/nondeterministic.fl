@@ -170,7 +170,7 @@ impl Nfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
             for c in 0usize..result.column_count() {
                 let next = self.advance(sets[row], result.bounds[c].*)!;
                 var j = 0usize;
-                while j < sets.len() and not sets[j].eq(next.ref) {
+                while j < sets.len() and not Vec<bool, .A = A, .allocator = alloc>.as(Eq).eq(sets[j], next.ref) {
                     j += 1usize;
                 }
                 if j == sets.len() {
