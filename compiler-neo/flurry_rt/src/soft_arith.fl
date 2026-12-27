@@ -408,7 +408,9 @@ pub pure fn flurry_int128_eval(lhs: U128Parts, rhs: U128Parts, op_flags: u32) ->
 pub fn flurry_int128(lhs: *U128Parts, rhs: *U128Parts, op_flags: u32) -> U128Parts {
     flurry_int128_eval(lhs.*, rhs.*, op_flags) match {
         val! => val,
-        error _ => builtin.control.runtime_abort(),
+        -- The exported runtime ABI has no error row. An arithmetic trap
+        -- terminates the process without unwinding through generated code.
+        error _ => std.process.abort(),
     }
 }
 
