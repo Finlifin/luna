@@ -330,8 +330,9 @@ test stage_zero_owner_projection {
             HirItemTag.enum_def,
             HirItemTag.derive_def,
             HirItemTag.fn_def,
+            HirItemTag.fn_def,
         ];
-    let names = ["", "", "BudgetErr", "", "BaseErr", "", "deliver_domain_alloc"];
+    let names = ["", "", "BudgetErr", "", "BaseErr", "", "deliver_domain_alloc", "deliver_linear_domain_alloc"];
     std.panic.assert_eq(hir.node(root).unwrap().children.len_usize(), kinds.as_slice().len());
     for i in 0usize..kinds.as_slice().len() {
         let node = hir.child(root, i).unwrap();

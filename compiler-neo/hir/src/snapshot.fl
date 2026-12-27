@@ -288,14 +288,11 @@ impl Reader {
         let n = self.count()?;
         return null while n > (self.words.*.len() - self.pos.*) / 2usize;
         target.reserve(n);
-        let words = self.words.*;
-        let base = self.pos.*;
-        for i in 0usize..n {
-            let at = base + i * 2usize;
-            let span? = ItemRelSpan.from_raw(words[at].*, words[at + 1usize].*) else { return null; }
+        for _ in 0usize..n {
+            let start = self.word()?;
+            let span = ItemRelSpan.from_raw(start, self.word()?)?;
             target.push(span);
         }
-        self.pos.* = base + n * 2usize;
         n
     }
 }
