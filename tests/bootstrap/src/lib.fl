@@ -3,7 +3,8 @@ use diagnostic.{Code, Config, Kind, Label, Location, Report}
 use index_vec.{Idx, IndexVec}
 use intern_kit.StringInterner;
 use source_map.{GlobalSpan, SourceMap, SourceSpan}
-use std.collections.VecDeque;
+use std.collections.{Vec, VecDeque}
+use std.string.String;
 use std.prelude.*;
 
 struct Binding {}
@@ -106,4 +107,41 @@ test deque_reserved_append_and_cloned_wrapped_view {
         let value = copy.get(i).unwrap();
         asserts value == i + 1usize;
     }
+}
+
+test reserved_vector_returns_unwritten_value {
+    var values = Vec<usize>.new();
+    let unused = values.push_within_capacity(9usize).unwrap();
+    asserts unused == 9usize;
+    values.reserve(3usize);
+    let cap = values.capacity();
+    for i in 0usize..cap {
+        let stored = values.push_within_capacity(i).is_none();
+        asserts stored;
+    }
+    let full = values.push_within_capacity(42usize).unwrap();
+    let stable = values.len() == cap and values.capacity() == cap;
+    asserts full == 42usize and stable;
+    for i in 0usize..cap {
+        let value = values.get(i).unwrap();
+        asserts value == i;
+    }
+}
+
+test reserved_utf8_append_preserves_prefix_and_rejects_partial_suffix {
+    var text = String<>.with_capacity(6usize);
+    let initial = text.push_str_within_capacity("月");
+    let prefix = text.as_str();
+    let doubled = text.push_str_within_capacity(prefix);
+    let stable = initial and doubled and prefix == "月" and text.as_str() == "月月";
+    asserts stable;
+    let cap = text.capacity();
+    for i in 6usize..cap {
+        let added = text.push_str_within_capacity("x");
+        asserts added;
+    }
+    let rejected = not text.push_str_within_capacity("月");
+    let empty = text.push_str_within_capacity("");
+    let full = text.len() == cap and text.capacity() == cap;
+    asserts rejected and empty and full;
 }
