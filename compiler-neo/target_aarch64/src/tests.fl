@@ -1021,7 +1021,7 @@ fn build_gamma_max_graph() -> FlowGraph {
 }
 
 -- Helper: build FlowGraph with 128-bit NEON splat + add + reduce_add.
-fn build_neon_simd_graph() -> FlowGraph {
+fn build_neon_simd_graph(.extract: ?u32 = null) -> FlowGraph {
     var (g, ty) = new_test_graph(104u32);
     let x = g.alloc_region_arg_val().unwrap();
     let y = g.alloc_region_arg_val().unwrap();
@@ -1050,13 +1050,15 @@ fn build_neon_simd_graph() -> FlowGraph {
         [val_of(va), val_of(vb)].as_slice(),
         [SimdSubOp.add.code(), 8u32].as_slice(),
     );
+    let reduction = [SimdSubOp.reduce_add.code(), 8u32];
+    let lane = [SimdSubOp.extract_lane.code(), 8u32, 16u32, extract.unwrap_or(0u32)];
     let red = push_pkt_node(
         g.ref,
         root,
         FlowOpKind.simd_op,
         ty,
         [val_of(vsum)].as_slice(),
-        [SimdSubOp.reduce_add.code(), 8u32].as_slice(),
+        if extract.is_some() { lane.as_slice() } else { reduction.as_slice() },
     );
     let r_nodes = g.push_extra_words([va.raw_u32(), vb.raw_u32(), vsum.raw_u32(), red.raw_u32()].as_slice());
     let r_res = g.push_extra_words([val_of(red).raw_u32()].as_slice());
@@ -1173,6 +1175,47 @@ fn run_gamma_test() -> ![AllocErr, Aarch64CodegenErr, MachErr, RegAllocErr, Sche
     verify_allocation(mf_max.ref, reg_target)!;
     let em_max = emit_mach_func_aarch64(mf_max.ref, ecfg)!;
     std.panic.assert(em_max.code_bytes >= 16usize);
+}
+
+test neon_extract_reads_immediate_and_checks_lane_count {
+    run_neon_extract_test()! { _ => std.panic.panic("NEON lane extraction failed") };
+}
+
+fn run_neon_extract_test() -> ![AllocErr, Aarch64CodegenErr, MachErr, RegAllocErr, SchedErr, VerifyAllocErr] void {
+    let reg_target = RegTargetConfig.aarch64_aapcs64();
+    let tcfg = TpdeConfig {
+        key: test_atom_key(309u32),
+        hydrate_group: HydrateGroupId.primary,
+        call_conv: CallingConv.aapcs64,
+        features: IsaFeatureMask.armv8_2_lse(),
+    }
+    let icfg = IselConfig {
+        call_conv: CallingConv.aapcs64,
+        features: IsaFeatureMask.armv8_2_lse(),
+    }
+    let ecfg = EmitMachConfig {
+        key: test_atom_key(309u32),
+        hydrate_group: HydrateGroupId.primary,
+        target: reg_target,
+        features: IsaFeatureMask.armv8_2_lse(),
+    }
+    -- UMOV Wd, Vn.B[11] with imm5=0b10111. Ignore only the register fields.
+    let g = build_neon_simd_graph(.extract = 11u32);
+    let fast = compile_flow_tpde_aarch64(g.ref, tcfg)!;
+    std.panic.assert(code_has_masked(fast.code.as_slice(), 0xFFFF_FC00u32, 0x0E17_3C00u32));
+    var mf = lower_flow_to_mach_aarch64(g.ref, icfg)!;
+    let _ra = allocate_hybrid_3tier(mf.ref, reg_target, MicroArchProfile.neoverse_v2, aarch64_post_ra_desc, .verify = true)!;
+    verify_allocation(mf.ref, reg_target)!;
+    let opt = emit_mach_func_aarch64(mf.ref, ecfg)!;
+    std.panic.assert(code_has_masked(opt.code.as_slice(), 0xFFFF_FC00u32, 0x0E17_3C00u32));
+
+    for index in [16u32, 256u32] {
+        let bad = build_neon_simd_graph(.extract = index);
+        let fast_bad = compile_flow_tpde_aarch64(bad.ref, tcfg);
+        std.panic.assert(fast_bad matches error Aarch64CodegenErr.MalformedFlowGraph);
+        let opt_bad = lower_flow_to_mach_aarch64(bad.ref, icfg);
+        std.panic.assert(opt_bad matches error Aarch64CodegenErr.MalformedFlowGraph);
+    }
 }
 
 fn run_neon_simd_test() -> ![AllocErr, Aarch64CodegenErr, MachErr, RegAllocErr, SchedErr, VerifyAllocErr] void {

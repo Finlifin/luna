@@ -3535,8 +3535,11 @@ where
                 self.val_is_vec.set(out_slot, true);
             },
             .extract_lane => {
-                let vv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
-                let idx = graph.packet_aux(pkt, 2usize).unwrap_or(0u32);
+                let idx? = simd_packet.extract_index(graph, pkt) else {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
+                let input? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+                let vv = self.try_get_or_materialize_vreg(graph, input)!;
                 let dst = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
                 let ops = [
                     MachOperand.def_reg(dst, RegClass.gpr64),

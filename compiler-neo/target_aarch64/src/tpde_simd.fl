@@ -216,7 +216,9 @@ where
             },
             .extract_lane => {
                 let v_in? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
-                let lane_idx = graph.packet_aux(pkt, 2usize).unwrap_or(0u32).as(u8);
+                let lane_idx? = simd_packet.extract_index(graph, pkt) else {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
                 let vg = self.try_load_vec_val(self.val_slot_of(v_in))!;
                 let dst = self.try_acquire_gpr() match {
                     r! => r,
