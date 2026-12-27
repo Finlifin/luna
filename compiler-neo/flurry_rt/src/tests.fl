@@ -1081,8 +1081,15 @@ test linux_x86_64_syscall_stubs_and_avx2_memops_boundaries {
     std.panic.assert_eq(st[1usize].*, 0xBAu8); -- SYS_gettid
 
     let probe = flurry_stack_probe_x86_64_bytes();
-    std.panic.assert_eq(probe.len(), 42usize);
-    std.panic.assert_eq(probe[41usize].*, 0xC3u8); -- ret
+    std.panic.assert_eq(probe.len(), 47usize);
+    -- lea rax, [rsp+8] reconstructs the caller's stack pointer.
+    std.panic.assert_eq(read_u32_le(probe.as_slice(), 5usize), 0x2444_8D48u32);
+    std.panic.assert_eq(probe[9usize].*, 8u8);
+    std.panic.assert_eq(read_u32_le(probe.as_slice(), 10usize) % 0x100_0000u32, 0xFB_8949u32);
+    std.panic.assert_eq(5usize + probe[4usize].*.as(usize), probe.len() - 1usize);
+    std.panic.assert_eq(22usize + probe[21usize].*.as(usize), 40usize);
+    std.panic.assert_eq(40usize + probe[39usize].*.as(usize) - 256usize, 13usize);
+    std.panic.assert_eq(probe[46usize].*, 0xC3u8); -- ret
 
     -- 2. Live zero-libc Linux anon mmap/munmap round-trip using AVX2 memcpy/memset/memcmp
     let mapped = unsafe { flurry_rt_mmap_anon(8192usize) }
@@ -2264,7 +2271,7 @@ test aarch64_minimal_runtime_stubs_encoding_and_arch_dispatch {
     -- 3. Verify arch-dispatched constructors select x86-64 vs AArch64 cleanly
     std.panic.assert_eq(flurry_start_stub_bytes_for_arch(.x86_64).len(), 36usize);
     std.panic.assert_eq(flurry_start_stub_bytes_for_arch(.aarch64).len(), 112usize);
-    std.panic.assert_eq(flurry_stack_probe_bytes_for_arch(.x86_64).len(), 42usize);
+    std.panic.assert_eq(flurry_stack_probe_bytes_for_arch(.x86_64).len(), 47usize);
     std.panic.assert_eq(flurry_stack_probe_bytes_for_arch(.aarch64).len(), 56usize);
     std.panic.assert_eq(flurry_runtime_abort_bytes_for_arch(.x86_64).len(), 14usize);
     std.panic.assert_eq(flurry_runtime_abort_bytes_for_arch(.aarch64).len(), 16usize);
