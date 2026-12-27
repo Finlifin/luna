@@ -105,7 +105,9 @@ where
     quote alloc: lift *A,
 {
     pub spec fn buffer(*self) -> MemoryView {
-        union_view(self.bytes.buffer(), self.generated)
+        -- Generated text lives in each owned string allocation. Its
+        -- address remains stable when the outer vector moves the descriptors.
+        union_view(self.bytes.buffer(), self.generated.elements().buffer())
     }
 
     -- Appending packed bytes may move the prefix. Once the generated tail
@@ -117,7 +119,14 @@ where
     pub spec fn meta_view(*self) -> MemoryView {
         -- A keyed pool can also grow the directory of symbol digests.
         -- No byte view into published source or generated text is retired.
-        union_view(self.entries.buffer(), self.buckets.storage_view(), self.generated.buffer(), self.shared)
+        union_view(self.entries.buffer(), self.buckets.storage_view(), self.generated.buffer(), self.directory_view())
+    }
+
+    spec fn directory_view(*self) -> MemoryView {
+        self.shared match {
+            dir? => dir.keys.payload().entries.buffer(),
+            null => empty_view(),
+        }
     }
 
     pub spec fn intern_view(*self) -> MemoryView {
@@ -418,6 +427,16 @@ test symbol_keys_follow_source_and_generated_text_across_moves {
     std.panic.assert_eq(keys.get(a).unwrap(), Digest128.hash_str("α"));
     std.panic.assert_eq(keys.get(b).unwrap(), Digest128.hash_str("β"));
     std.panic.assert_eq(moved.intern_generated("α").unwrap(), a);
+    -- Keep both borrows live across several digest-directory reallocations.
+    let source = moved.get(a).unwrap();
+    let generated = moved.get(b).unwrap();
+    for i in 0usize..128usize {
+        let text = std.fmt.format("generated-{}", i);
+        let id = moved.intern_generated(text.as_str()).unwrap();
+        std.panic.assert_eq(keys.get(id).unwrap(), Digest128.hash_str(text.as_str()));
+    }
+    std.panic.assert_eq(source, "α");
+    std.panic.assert_eq(generated, "β");
     var other = StringPool.with_keys();
     let other_b = other.intern("β").unwrap();
     std.panic.assert(other_b != b);

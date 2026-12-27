@@ -101,6 +101,12 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    -- Identify a payload field in an effect clause without loading the
+    -- reference count or obtaining a runtime handle to the shared value.
+    pub spec fn payload(*self) -> *T {
+        ptr_from_addr<ArcInner<T>>(self.raw_addr.*).value
+    }
+
     pub spec fn pointee(*self) -> MemoryView {
         ptr_from_addr<ArcInner<T>>(self.raw_addr.*)'refcell
     }
@@ -183,7 +189,7 @@ where
         ownership (`strong_count() == 1`), or interior-mutability
         synchronization (`Atomic*`, `Mutex`, `RwLock`, `Barrier`, etc.).
     -}
-    pub unsafe fn as_ptr(*self) -> &self.pointee() *T {
+    pub unsafe fn as_ptr(*self) -> &self.payload() *T {
         let inner_ptr = builtin.mem.raw_ptr(ArcInner<T>, self.raw_addr.*);
         inner_ptr.value
     }
