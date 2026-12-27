@@ -2596,3 +2596,64 @@ test large_array_literal_and_repeated_callee_lowering_verifies {
     let .array_value(items) = arr_view else { std.panic.panic("expected array"); }
     std.panic.assert_eq(items.len(), 256usize);
 }
+
+test specialized_error_result_survives_a_plain_type_parameter {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    let label = fc.pool.alloc_term(RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
+    let other = fc.pool.alloc_term(RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
+    let labels = [label];
+    let actual = TypeRef.pure_core(fc.pool.error_result(TermId.ty_void, labels.as_slice()));
+    let generic = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let arguments = [actual];
+
+    for i in 0usize..3usize {
+        var summary = certificate();
+        var value = TypeRef.pure_core(generic);
+        if i == 1usize {
+            value = actual;
+        } else if i == 2usize {
+            let outer = [label, other];
+            value = TypeRef.pure_core(fc.pool.error_result(generic, outer.as_slice()));
+            let row = [2u32, label.raw_u32(), other.raw_u32()];
+            let row_id = fc.pool.intern(RawTermTag.error_row, 0u32, row.as_slice());
+            summary.error_row = ErrorRowId.from_term(fc.pool.ref, row_id).unwrap();
+        }
+        var b = BodyIrBuilder.new(owner);
+        let slot =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: value,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: false,
+                        is_param: true,
+                    },
+                )
+                .unwrap();
+        let expr = b.local_read(slot).unwrap();
+        let body = b.finish(expr).unwrap();
+        let ir =
+            lower_body(
+                fc.ref,
+                body.ref,
+                summary.ref,
+                Slice<u32>.empty(),
+                logical(owner),
+                physical(owner),
+                arguments.as_slice(),
+                .declared_result = value,
+            )
+                .unwrap();
+        std.panic.assert_eq(ir.return_ty.term(), TermId.ty_void);
+        let row = ir.error_row.term();
+        let root = ir.ty_of(ir.root.unwrap()).unwrap().term();
+        std.panic.assert_eq(fc.pool.tag_of(root), RawTermTag.error_qualified);
+        std.panic.assert_eq(fc.pool.extra_word(row, 0usize), if i == 2usize { 2u32 } else { 1u32 });
+        for j in 0usize..fc.pool.extra_slice(row).len_usize() {
+            std.panic.assert_eq(fc.pool.extra_word(row, j), fc.pool.extra_word(root, j + 1usize));
+        }
+    }
+}

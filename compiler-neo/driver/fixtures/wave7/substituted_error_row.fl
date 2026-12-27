@@ -1,0 +1,22 @@
+enum DecodeErr {
+    Empty,
+    Invalid,
+}
+
+fn echo(value: T) -> T where T {
+    return value;
+}
+
+pub fn main() -> i32 {
+    var status: !DecodeErr void = error DecodeErr.Invalid;
+    let read = unsafe { builtin.mem.read(status.ref) }
+    read match {
+        error DecodeErr.Invalid => {},
+        _ => return 1i32,
+    }
+    let input: !DecodeErr i32 = 42i32;
+    echo(input) match {
+        value! => value,
+        _ => 2i32,
+    }
+}

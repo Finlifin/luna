@@ -45,6 +45,57 @@ fn first(pool: *SemanticPool, term: TermId) -> !IirVerifyErr TermId {
     TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)
 }
 
+{-
+    The verification summary describes the rows visible at the declaration.
+    Instantiating its result can contribute more labels, even when the
+    declaration is just T. Split only after substitution. Each label owns
+    its own projected hole environment until the row is assembled again.
+-}
+fn split_result(
+    pool: *SemanticPool,
+    selected: TypeRef,
+    summary: TypeRef,
+) -> !IirVerifyErr Tuple<TypeRef, TypeRef> {
+    var core = selected.core;
+    var members = Vec<TypeRef>.new();
+    for _ in 0usize..128usize {
+        let tag = pool.tag_of(core);
+        break while tag != RawTermTag.error_qualified
+            and tag != RawTermTag.effect_qualified
+            and tag != RawTermTag.refinement;
+        if tag == RawTermTag.error_qualified {
+            for i in 2usize..pool.extra_slice(core).len_usize() {
+                let label = TermId.from_raw(pool.extra_word(core, i).unwrap()).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                members.push(pool.try_instantiate(TypeRef.with_env(label, selected.env), Slice<TypeRef>.empty()).unwrap());
+            }
+        }
+        core = first(pool, core)!;
+    }
+    let payload = pool.try_instantiate(TypeRef.with_env(core, selected.env), Slice<TypeRef>.empty()).unwrap();
+    return (payload, summary) while members.is_empty();
+    for i in 1usize..pool.extra_slice(summary.core).len_usize() {
+        let label = TermId.from_raw(pool.extra_word(summary.core, i).unwrap()).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        members.push(pool.try_instantiate(TypeRef.with_env(label, summary.env), Slice<TypeRef>.empty()).unwrap());
+    }
+
+    -- Use ordinary substitution to rebase distinct runtime environments
+    -- before error_result canonicalizes order and identical instances.
+    var slots = Vec<TermId>.with_capacity(members.len());
+    for i in 0usize..members.len() {
+        slots.push(pool.try_bound(0u32, i.as(u32), 0u32).unwrap());
+    }
+    let shape = pool.error_result(TermId.ty_unit, slots.as_slice());
+    let merged = pool.subst_term(shape, members.as_slice());
+    let n = pool.extra_slice(merged.core).len_usize();
+    return error IirVerifyErr.ErrorEffectAbiMismatch while n < 3usize;
+    var words = Vec<u32>.with_capacity(n - 1usize);
+    for i in 1usize..n {
+        words.push(pool.extra_word(merged.core, i).unwrap());
+    }
+    let row = pool.intern(RawTermTag.error_row, 0u32, words.as_slice());
+    (payload, TypeRef.with_env(row, merged.env))
+}
+
 impl:types Lower {
     ^attrs.compilation.inline_always
     fn renamed(*self, env: RuntimeEnvId) -> !IirVerifyErr RuntimeEnvId {
@@ -135,57 +186,25 @@ impl:types Lower {
             }
         }
 
-        for _ in 0usize..128usize {
-            let tag = fc.pool.tag_of(ty.core);
-            break while tag != RawTermTag.error_qualified
-                and tag != RawTermTag.effect_qualified
-                and tag != RawTermTag.refinement;
-            ty = TypeRef.with_env(first(fc.pool, ty.core)!, ty.env);
-        }
-
-        var selected = self.specialize(ty)!;
-        var base = selected.core;
-        for _ in 0usize..128usize {
-            let tag = fc.pool.tag_of(base);
-            break while tag != RawTermTag.error_qualified
-                and tag != RawTermTag.effect_qualified
-                and tag != RawTermTag.refinement;
-            base = first(fc.pool, base)!;
-        }
-
-        if fc.pool.tag_of(base) matches .associated_type_call or .comptime_call {
-            var peeled_root = root_ty;
-            for _ in 0usize..128usize {
-                let tag = fc.pool.tag_of(peeled_root.core);
-                break while tag != RawTermTag.error_qualified
-                    and tag != RawTermTag.effect_qualified
-                    and tag != RawTermTag.refinement;
-                peeled_root = TypeRef.with_env(first(fc.pool, peeled_root.core)!, peeled_root.env);
-            }
-            let spec_root = self.specialize(peeled_root)!;
-            var root_base = spec_root.core;
-            for _ in 0usize..128usize {
-                let tag = fc.pool.tag_of(root_base);
-                break while tag != RawTermTag.error_qualified
-                    and tag != RawTermTag.effect_qualified
-                    and tag != RawTermTag.refinement;
-                root_base = first(fc.pool, root_base)!;
-            }
+        let summary_row = self.specialize(TypeRef.with_env(summary.error_row.term(), formal))!;
+        let selected = self.specialize(ty)!;
+        let (base, extracted) = split_result(fc.pool, selected, summary_row)!;
+        var ret = base;
+        var errors = extracted;
+        if fc.pool.tag_of(base.core) matches .associated_type_call or .comptime_call {
+            let spec_root = self.specialize(root_ty)!;
+            let (resolved, rows) = split_result(fc.pool, spec_root, errors)!;
             if
-                root_base != TermId.ty_noreturn
-                    and not (fc.pool.tag_of(root_base) matches .associated_type_call or .comptime_call)
+                resolved.core != TermId.ty_noreturn
+                    and not (fc.pool.tag_of(resolved.core) matches .associated_type_call or .comptime_call)
             {
-                selected = spec_root;
-                base = root_base;
+                ret = resolved;
+                errors = rows;
             }
         }
 
-        let ret =
-            fc.pool.try_instantiate(TypeRef.with_env(base, selected.env), Slice<TypeRef>.empty()).unwrap();
         self.out.*.return_ty.* = TypeId.from_term(fc.pool, ret.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
         self.out.*.return_env.* = ret.env;
-
-        let errors = self.specialize(TypeRef.with_env(summary.error_row.term(), formal))!;
         let effects = self.specialize(TypeRef.with_env(summary.effect_row.term(), formal))!;
         self.out.*.error_row_env.* = errors.env;
         self.out.*.effect_row_env.* = effects.env;
@@ -350,4 +369,26 @@ impl:types Lower {
             self.out.*.deliveries.push(record);
         }
     }
+}
+
+test result_labels_are_merged_after_rebasing_runtime_holes {
+    var pool = SemanticPool.new();
+    let family = luna_base.DeclId.new(77u32).unwrap();
+    let args = [pool.runtime_hole(0u16)];
+    let label = pool.application(RawTermTag.nominal, family, args.as_slice());
+    let labels = [label];
+    let value = pool.error_result(TermId.ty_u32, labels.as_slice());
+    let words = [1u32, label.raw_u32()];
+    let row = pool.intern(RawTermTag.error_row, 0u32, words.as_slice());
+    let a = [RuntimeAtom { kind: .rigid_param, payload_a: 44u32, payload_b: 0u32 }];
+    let b = [RuntimeAtom { kind: .rigid_param, payload_a: 44u32, payload_b: 1u32 }];
+    let left = TypeRef.with_env(value, pool.intern_env(a.as_slice()));
+    let right = TypeRef.with_env(row, pool.intern_env(b.as_slice()));
+    let (payload, distinct) = split_result(pool.ref, left, right).unwrap();
+    std.panic.assert_eq(payload, TypeRef.pure_core(TermId.ty_u32));
+    std.panic.assert_eq(pool.extra_word(distinct.core, 0usize), 2u32);
+    std.panic.assert_eq(pool.env_len(distinct.env), 2usize);
+    let (_, same) = split_result(pool.ref, left, TypeRef.with_env(row, left.env)).unwrap();
+    std.panic.assert_eq(same.core, row);
+    std.panic.assert_eq(same.env, left.env);
 }
