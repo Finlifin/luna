@@ -158,10 +158,22 @@ fn make_scan(
     verify_flow_graph(g.ref).unwrap();
     let report = auto_vectorize_loops(g.ref, .config = VectorizeConfig.for_policy(policy)).unwrap();
     verify_flow_graph(g.ref).unwrap();
-    let expected = if mode == .checked_trap or policy.arch != .x86_64 { 0u32 } else { 1u32 }
+    let expected = if mode == .checked_trap or policy.arch == .wasm32 { 0u32 } else { 1u32 }
     std.panic.assert_eq(report.loops_vectorized, expected);
     std.panic.assert_eq(report.scan_loops_lifted, expected);
     std.panic.assert_eq(report.reductions_vectorized, expected);
+    var packs = 0u32;
+    for i in 0usize..g.node_count() {
+        let id = luna_flow_ir.FlowNodeId.from_index(i).unwrap();
+        let row = g.hot_row(id).unwrap();
+        continue while row.flags.is_dead or row.op != .simd_op;
+        let packet = g.decode_packet(id).unwrap();
+        continue while g.packet_aux(packet, 0usize) != luna_flow_ir.SimdSubOp.msb_mask.code();
+        std.panic.assert_eq(g.packet_aux(packet, 1usize).unwrap(), 8u32);
+        std.panic.assert_eq(g.packet_aux(packet, 2usize).unwrap(), policy.preferred_vec_bytes);
+        packs += 1u32;
+    }
+    std.panic.assert_eq(packs, expected);
     g
 }
 
@@ -209,6 +221,11 @@ fn execute(opt: bool, bytes: u32, cc: FlowCmpKind, policy: TargetVecPolicy) {
 }
 
 test bitmask_without_movemask_keeps_scalar_loop {
+    let wasm = TargetVecPolicy.for_arch(.wasm32, luna_flow_ir.IsaFeatureMask { bits: 0u64 });
+    let _ = make_scan(1u32, .eq, wasm);
+}
+
+test bitmask_neon_policy_packs_sixteen_bytes {
     let _ = make_scan(1u32, .eq, TargetVecPolicy.AARCH64_NEON);
 }
 

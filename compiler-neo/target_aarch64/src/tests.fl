@@ -1021,7 +1021,7 @@ fn build_gamma_max_graph() -> FlowGraph {
 }
 
 -- Helper: build FlowGraph with 128-bit NEON splat + add + reduce_add.
-fn build_neon_simd_graph(.extract: ?u32 = null) -> FlowGraph {
+fn build_neon_simd_graph(.extract: ?u32 = null, .mask_bits: ?u32 = null, .vector_bits: u32 = 128u32) -> FlowGraph {
     var (g, ty) = new_test_graph(104u32);
     let x = g.alloc_region_arg_val().unwrap();
     let y = g.alloc_region_arg_val().unwrap();
@@ -1052,13 +1052,21 @@ fn build_neon_simd_graph(.extract: ?u32 = null) -> FlowGraph {
     );
     let reduction = [SimdSubOp.reduce_add.code(), 8u32];
     let lane = [SimdSubOp.extract_lane.code(), 8u32, 16u32, extract.unwrap_or(0u32)];
+    let bits = mask_bits.unwrap_or(8u32);
+    let mask = [SimdSubOp.msb_mask.code(), bits, vector_bits / bits, 0u32];
     let red = push_pkt_node(
         g.ref,
         root,
         FlowOpKind.simd_op,
         ty,
         [val_of(vsum)].as_slice(),
-        if extract.is_some() { lane.as_slice() } else { reduction.as_slice() },
+        if mask_bits.is_some() {
+            mask.as_slice()
+        } else if extract.is_some() {
+            lane.as_slice()
+        } else {
+            reduction.as_slice()
+        },
     );
     let r_nodes = g.push_extra_words([va.raw_u32(), vb.raw_u32(), vsum.raw_u32(), red.raw_u32()].as_slice());
     let r_res = g.push_extra_words([val_of(red).raw_u32()].as_slice());
@@ -1178,10 +1186,52 @@ fn run_gamma_test() -> ![AllocErr, Aarch64CodegenErr, MachErr, RegAllocErr, Sche
 }
 
 test neon_extract_reads_immediate_and_checks_lane_count {
-    run_neon_extract_test()! { _ => std.panic.panic("NEON lane extraction failed") };
+    run_neon_scalar_result(null)! { _ => std.panic.panic("NEON lane extraction failed") };
 }
 
-fn run_neon_extract_test() -> ![AllocErr, Aarch64CodegenErr, MachErr, RegAllocErr, SchedErr, VerifyAllocErr] void {
+test neon_msb_mask_packs_lanes_in_order {
+    for bits in [8u32, 16u32, 32u32, 64u32] {
+        run_neon_scalar_result(bits)! { _ => std.panic.panic("NEON mask emission failed") };
+    }
+}
+
+-- Check the contiguous USHR / USRA / UMOV / ORR sequence including
+-- shifts and scratch registers. Only the allocated input and result
+-- registers vary between tiers.
+fn check_mask_code(code: Slice<u8>, bits: u32) {
+    let byte = [0x6F19_17FFu32, 0x6F32_17FFu32, 0x6F64_17FFu32];
+    let half = [0x6F31_17FFu32, 0x6F62_17FFu32];
+    let word = [0x6F61_17FFu32];
+    let steps = bits match {
+        8u32 => byte.as_slice(),
+        16u32 => half.as_slice(),
+        32u32 => word.as_slice(),
+        _ => Slice<u32>.empty(),
+    }
+    let first = bits match {
+        8u32 => 0x6F09_041Fu32,
+        16u32 => 0x6F11_041Fu32,
+        32u32 => 0x6F21_041Fu32,
+        _ => 0x6F41_041Fu32,
+    }
+    var off = 0usize;
+    while off + 4usize <= code.len() and builtin.math.bit_and(read_u32_le(code, off), 0xFFFF_FC1Fu32) != first {
+        off += 4usize;
+    }
+    std.panic.assert(off + (steps.len() + 4usize) * 4usize <= code.len());
+    for step in steps {
+        off += 4usize;
+        std.panic.assert_eq(read_u32_le(code, off), step.*);
+    }
+    let lo = read_u32_le(code, off + 4usize);
+    std.panic.assert_eq(builtin.math.bit_and(lo, 0xFFFF_FFE0u32), 0x0E01_3FE0u32);
+    std.panic.assert_eq(read_u32_le(code, off + 8usize), 0x0E11_3FF0u32);
+    let rd = builtin.math.bit_and(lo, 31u32);
+    let combine = 0xAA10_0000u32 + (64u32 / bits).wrapping_shl(10u32) + rd.wrapping_shl(5u32) + rd;
+    std.panic.assert_eq(read_u32_le(code, off + 12usize), combine);
+}
+
+fn run_neon_scalar_result(mask_bits: ?u32) -> ![AllocErr, Aarch64CodegenErr, MachErr, RegAllocErr, SchedErr, VerifyAllocErr] void {
     let reg_target = RegTargetConfig.aarch64_aapcs64();
     let tcfg = TpdeConfig {
         key: test_atom_key(309u32),
@@ -1200,13 +1250,24 @@ fn run_neon_extract_test() -> ![AllocErr, Aarch64CodegenErr, MachErr, RegAllocEr
         features: IsaFeatureMask.armv8_2_lse(),
     }
     -- UMOV Wd, Vn.B[11] with imm5=0b10111. Ignore only the register fields.
-    let g = build_neon_simd_graph(.extract = 11u32);
+    let g = build_neon_simd_graph(.extract = 11u32, .mask_bits = mask_bits);
     let fast = compile_flow_tpde_aarch64(g.ref, tcfg)!;
-    std.panic.assert(code_has_masked(fast.code.as_slice(), 0xFFFF_FC00u32, 0x0E17_3C00u32));
     var mf = lower_flow_to_mach_aarch64(g.ref, icfg)!;
     let _ra = allocate_hybrid_3tier(mf.ref, reg_target, MicroArchProfile.neoverse_v2, aarch64_post_ra_desc, .verify = true)!;
     verify_allocation(mf.ref, reg_target)!;
     let opt = emit_mach_func_aarch64(mf.ref, ecfg)!;
+    if mask_bits is bits? do {
+        check_mask_code(fast.code.as_slice(), bits);
+        check_mask_code(opt.code.as_slice(), bits);
+        -- A 256-bit packet cannot be silently truncated to one NEON register.
+        let wide = build_neon_simd_graph(.mask_bits = bits, .vector_bits = 256u32);
+        let fast_wide = compile_flow_tpde_aarch64(wide.ref, tcfg);
+        std.panic.assert(fast_wide matches error Aarch64CodegenErr.UnsupportedFlowOp);
+        let opt_wide = lower_flow_to_mach_aarch64(wide.ref, icfg);
+        std.panic.assert(opt_wide matches error Aarch64CodegenErr.UnsupportedFlowOp);
+        return;
+    }
+    std.panic.assert(code_has_masked(fast.code.as_slice(), 0xFFFF_FC00u32, 0x0E17_3C00u32));
     std.panic.assert(code_has_masked(opt.code.as_slice(), 0xFFFF_FC00u32, 0x0E17_3C00u32));
 
     for index in [16u32, 256u32] {

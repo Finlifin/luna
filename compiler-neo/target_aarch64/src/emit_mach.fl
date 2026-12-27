@@ -2456,7 +2456,17 @@ where
             let v = resolve_op_vec(func, ops[1usize].*)!;
             let sub = SimdSubOp.decode(ops[2usize].*.payload).unwrap_or(SimdSubOp.reduce_add);
             let bits = ops[3usize].*.payload;
-            if bits == 64u32 {
+            if sub == .msb_mask {
+                let sz = bits match {
+                    8u32 => VecElemSize.b8,
+                    16u32 => VecElemSize.h16,
+                    32u32 => VecElemSize.s32,
+                    64u32 => VecElemSize.d64,
+                    _ => return error Aarch64CodegenErr.UnsupportedFlowOp,
+                }
+                map_enc(code.try_neon_msb_mask(sz, d, v))!;
+                ext.mark_zext32(d);
+            } else if bits == 64u32 {
                 map_enc(code.try_neon_umov(VecElemSize.d64, d.as_zr(), v, 0u8))!;
                 map_enc(code.try_neon_umov(VecElemSize.d64, Gpr64.x16.as_zr(), v, 1u8))!;
                 sub match {

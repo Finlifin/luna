@@ -766,6 +766,47 @@ where
         self.try_emit_word(word)!;
     }
 
+    pub fn try_neon_usra_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let bits: u8 = (sz.lane_bytes() * 8u32).as(u8);
+        return error Aarch64EncodeErr.InvalidImmediate while shift == 0u8 or shift > bits;
+        let immhb = (bits * 2u8 - shift).as(u32);
+        let word = builtin.math.bit_or(
+            0x6F00_1400u32,
+            builtin.math.bit_or(
+                immhb.wrapping_shl(16u32),
+                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+            ),
+        );
+        self.try_emit_word(word)!;
+    }
+
+    -- USRA accumulates the high half shifted down into the low half.
+    -- The first USHR reduces each input lane to its sign bit. At each
+    -- widening step the two packed fields are disjoint, so no carry can
+    -- affect the result. The low byte of each D lane is then ready.
+    pub fn try_neon_msb_mask(*self, sz: VecElemSize, dst: Gpr64, src: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let tmp = Vec128.v31;
+        let high = Gpr64.x16;
+        let bits = sz.lane_bytes() * 8u32;
+        self.try_neon_ushr_imm(sz, tmp, src, (bits - 1u32).as(u8))!;
+        var group = bits;
+        for wider in [VecElemSize.h16, VecElemSize.s32, VecElemSize.d64] {
+            continue while wider.lane_bytes() * 8u32 <= group;
+            let shift = group - group / bits;
+            self.try_neon_usra_imm(wider, tmp, tmp, shift.as(u8))!;
+            group *= 2u32;
+        }
+        self.try_neon_umov(VecElemSize.b8, dst.as_zr(), tmp, 0u8)!;
+        self.try_neon_umov(VecElemSize.b8, high.as_zr(), tmp, 8u8)!;
+        self.try_orr_reg(RegWidth.w64, dst.as_zr(), dst.as_zr(), high.as_zr(), .amount = (64u32 / bits).as(u8))!;
+    }
+
     pub fn try_neon_sshr_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
     where
         outcomes self.emit_outcomes(alloc),

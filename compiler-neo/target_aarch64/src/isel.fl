@@ -3550,7 +3550,10 @@ where
                 let _ = self.try_emit_inst(Aarch64MachOp.neon_extract, ops.as_slice())!;
                 self.val_vreg.set(out_slot, dst);
             },
-            .reduce_add or .reduce_xor or .reduce_max_u or .reduce_min_u or .reduce_max_s or .reduce_min_s => {
+            .msb_mask or .reduce_add or .reduce_xor or .reduce_max_u or .reduce_min_u or .reduce_max_s or .reduce_min_s => {
+                if sub == .msb_mask and not simd_packet.full_vector(graph, pkt) {
+                    return error Aarch64CodegenErr.UnsupportedFlowOp;
+                }
                 let vv = self.try_get_or_materialize_vreg(graph, graph.packet_val_in(pkt, 0usize).unwrap())!;
                 let dst = map_mach_err(self.func.try_new_vreg(RegClass.gpr64))!;
                 let ops = [

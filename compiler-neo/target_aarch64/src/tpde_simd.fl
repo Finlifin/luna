@@ -86,6 +86,10 @@ where
         dst: Gpr64,
         vr: Vec128,
     ) -> ![AllocErr, Aarch64CodegenErr] void {
+        if sub == .msb_mask {
+            map_enc(self.code.try_neon_msb_mask(sz, dst, vr))!;
+            return;
+        }
         if sz == .d64 {
             map_enc(self.code.try_neon_umov(VecElemSize.d64, dst.as_zr(), vr, 0u8))!;
             map_enc(self.code.try_neon_umov(VecElemSize.d64, Gpr64.x16.as_zr(), vr, 1u8))!;
@@ -236,7 +240,10 @@ where
                 self.bind_slot_gpr(out_slot, dst, true, false);
                 self.last_written_slot.* = out_slot;
             },
-            .reduce_add or .reduce_xor or .reduce_max_u or .reduce_min_u or .reduce_max_s or .reduce_min_s => {
+            .msb_mask or .reduce_add or .reduce_xor or .reduce_max_u or .reduce_min_u or .reduce_max_s or .reduce_min_s => {
+                if sub == .msb_mask and not simd_packet.full_vector(graph, pkt) {
+                    return error Aarch64CodegenErr.UnsupportedFlowOp;
+                }
                 let v_in? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
                 let vg = self.try_load_vec_val(self.val_slot_of(v_in))!;
                 let dst = self.try_acquire_gpr() match {

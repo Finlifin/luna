@@ -159,7 +159,7 @@ pub struct VectorizeConfig {
     pub max_body_nodes: u32,
     pub allow_reductions: bool,
 
-    -- Native byte movemask is required until a portable lowering is available.
+    -- Enabled only where both backends can lower a byte movemask.
     pub has_byte_movemask: bool = false,
     pub preferred_unroll_factor: u8 = 1u8,
     pub vec_reg_count: u8 = 16u8,
@@ -195,6 +195,7 @@ impl VectorizeConfig {
         width_bytes: TargetVecPolicy.AARCH64_NEON.preferred_vec_bytes,
         max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
         allow_reductions: true,
+        has_byte_movemask: true,
         preferred_unroll_factor: TargetVecPolicy.AARCH64_NEON.preferred_unroll_factor,
         vec_reg_count: TargetVecPolicy.AARCH64_NEON.vec_reg_count,
     }
@@ -204,7 +205,7 @@ impl VectorizeConfig {
             width_bytes: policy.preferred_vec_bytes,
             max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
             allow_reductions: true,
-            has_byte_movemask: policy.arch == .x86_64,
+            has_byte_movemask: policy.arch matches .x86_64 or .aarch64,
             preferred_unroll_factor: policy.preferred_unroll_factor,
             vec_reg_count: policy.vec_reg_count,
         }
