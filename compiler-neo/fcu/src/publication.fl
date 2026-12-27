@@ -578,6 +578,7 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
                 is_mutable_static: tag == .static_def and next.owner.modifiers.is_mutable,
                 is_uninit_static: tag == .static_def and next.owner.body.is_none(),
                 is_spec: next.owner.modifiers.is_spec,
+                is_final: next.owner.modifiers.is_final,
             }
         }
         if signature or executable {

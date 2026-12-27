@@ -20,6 +20,12 @@ derive Clone, Copy for Shape;
 impl Shape {
     fn depth(self) -> u32 = self.variable.unwrap_or(self.concrete);
 
+    -- Subject and ordered interface arguments share a frontier.
+    -- Mounted tables can feed this calculation one relocated term
+    -- at a time without constructing a temporary argument array.
+    fn add_head_part(*self, pool: *SemanticPool, part: TermId, fuel: *u32) -> bool =
+        self.count(pool, part, 0u32, 0u32, fuel);
+
     fn count(*self, pool: *SemanticPool, id: TermId, level: u32, binders: u32, fuel: *u32) -> bool {
         return false while fuel.* == 0u32 or level >= 128u32 or not pool.contains(id);
         fuel.* -= 1u32;
@@ -55,7 +61,7 @@ impl Shape {
             return self.count(pool, sub, next, binders, fuel);
         }
 
-        let inner = binders + (tag == RawTermTag.function).select(1u32, 0u32);
+        let inner = binders + tag.opens_binder().select(1u32, 0u32);
         let n = if refine { 1usize } else { pool.extra_slice(id).len_usize() }
         for i in 0usize..n {
             continue while not pool.extra_is_term(id, i);
@@ -67,9 +73,17 @@ impl Shape {
     }
 }
 
-pub fn structural_precision(pool: *SemanticPool, id: TermId, .fuel: u32 = 65536u32) -> ?u32 {
+pub fn structural_precision(
+    pool: *SemanticPool,
+    id: TermId,
+    .arguments: Slice<TermId> = Slice<TermId>.empty(),
+    .fuel: u32 = 65536u32,
+) -> ?u32 {
     var shape = Shape {}
     var remaining = fuel;
-    return null while not shape.count(pool, id, 0u32, 0u32, remaining.ref);
+    return null while not shape.add_head_part(pool, id, remaining.ref);
+    for i in 0usize..arguments.len() {
+        return null while not shape.add_head_part(pool, arguments[i].*, remaining.ref);
+    }
     shape.depth()
 }

@@ -333,6 +333,8 @@ unsafe impl Send for RawTermTag {}
 unsafe impl Sync for RawTermTag {}
 
 impl RawTermTag {
+    pub pure fn opens_binder(self) -> bool = self matches .function or .type_core;
+
     pub pure fn code(self) -> u8 = self'bitvec.as(u8);
 
     pub pure fn is_runtime_global(self) -> bool = self matches .runtime_global_val or .runtime_global_addr;

@@ -114,8 +114,39 @@ enum Observation {
     ready(Candidate, u32, Vec<TypeRef>, StagePhase),
 }
 
+-- Check a committed specialization in the same concrete environment
+-- as its less precise candidate. This also covers an upstream or an
+-- explicitly mounted impl that local coherence could not inspect.
+fn overrides_final(
+    unit: *Fcu,
+    lower: Candidate,
+    lower_args: Slice<TypeRef>,
+    higher: Candidate,
+    higher_args: Slice<TypeRef>,
+) -> !FlimgErr bool {
+    let base = lower.entry;
+    let next = higher.entry;
+    return false while base.trait_decl != next.trait_decl
+        or base.impl_decl == next.impl_decl
+        or lower.assumed.is_some()
+        or higher.assumed.is_some()
+        or (base.phase != next.phase and base.phase != .two_phase and next.phase != .two_phase);
+    return true while unit.final_impl(base)!;
+    for i in 0usize..base.assoc_types.len_usize() {
+        continue while not unit.final_associated(base, i)!;
+        return true while i >= next.assoc_types.len_usize();
+        let a = unit.impl_term(base.lane, base.assoc_types.start_usize() + i)!;
+        let b = unit.impl_term(next.lane, next.assoc_types.start_usize() + i)!;
+        let first = unit.pool.subst_term(a, lower_args);
+        let second = unit.pool.subst_term(b, higher_args);
+        return true while first != second;
+    }
+    false
+}
+
 struct Ranking {
     best: ?Candidate = null,
+    final_conflict: bool = false,
     depth: u32 = 0u32,
     count: u16 = 0u16,
     paired: bool = false,
@@ -153,8 +184,6 @@ impl Ranking {
                 self.inputs.* = args;
                 return;
             }
-            return while depth < self.depth.*;
-
             if depth == self.depth.* {
                 let pair =
                     not self.paired.*
@@ -171,6 +200,16 @@ impl Ranking {
                 }
 
                 return while available(old.entry.phase, phase);
+            } else {
+                let conflict = if depth < self.depth.* {
+                    overrides_final(unit, choice, args.as_slice(), old, self.inputs.as_slice())
+                } else {
+                    overrides_final(unit, old, self.inputs.as_slice(), choice, args.as_slice())
+                }
+                if (conflict! { err => return error TrialErr.InvalidImage(err), }) {
+                    self.final_conflict.* = true;
+                }
+                return while depth < self.depth.*;
             }
         }
 
@@ -192,6 +231,7 @@ impl Ranking {
     }
 
     fn finish(self, q: Query) -> Choice {
+        return Choice.failure(.ambiguous { candidate_count: 2u16 }) while self.final_conflict;
         let best_is_foreign = if self.best is b? do {
             b.track.is_some() and q.phase == .runtime_phase
         } else {
@@ -254,13 +294,13 @@ where
     fn precision(*self, entry: ImplEntry) -> !TrialErr Shape {
         var shape = Shape { slots: entry.params, constraints: entry.constraints.len() }
         return error TrialErr.Budget while not shape
-            .count(self.unit.*.pool, entry.subject, 0u32, 0u32, self.fuel);
+            .add_head_part(self.unit.*.pool, entry.subject, self.fuel);
         for i in entry.args.start_usize()..entry.args.end_usize() {
             let arg = self.unit.*.impl_term(entry.lane, i)! {
                 e => return error TrialErr.InvalidImage(e),
             }
             return error TrialErr.Budget while not shape
-                .count(self.unit.*.pool, arg, 0u32, 0u32, self.fuel);
+                .add_head_part(self.unit.*.pool, arg, self.fuel);
         }
         shape
     }

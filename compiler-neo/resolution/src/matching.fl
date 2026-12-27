@@ -140,7 +140,21 @@ where
         if (tag matches .bound or .bound_large) {
             let (level, index, _) = pool.bound_parts(a);
             return error TrialErr.Rejected while pool.sort(a) != pool.sort(b);
-            return self.capture(slots, index, value) while level == binders;
+            if level == binders {
+                let outer = pool.try_lower_under_binders(b, binders, .local = self.local.*)! {
+                    _ => return error TrialErr.Allocation,
+                }
+                let core? = outer else { return error TrialErr.Rejected; }
+                return self.capture(slots, index, TypeRef.with_env(core, value.env));
+            }
+            if level < binders {
+                return error TrialErr.Rejected while a != b;
+                return;
+            }
+        }
+        if pool.tag_of(b) matches .bound or .bound_large {
+            let (level, _, _) = pool.bound_parts(b);
+            return error TrialErr.Rejected while level < binders;
         }
 
         if pool.sort(b) == .ty and abstract_head(pool.tag_of(b)) and not abstract_head(tag) {
@@ -177,7 +191,7 @@ where
         return self.equivalent(pattern, value) while n == 0usize;
         return error TrialErr.Rejected while n != right_view.len;
 
-        let inner = binders + (tag == RawTermTag.function).select(1u32, 0u32);
+        let inner = binders + tag.opens_binder().select(1u32, 0u32);
         for i in 0usize..n {
             let x = left_view.word(pool, i);
             let y = right_view.word(pool, i);

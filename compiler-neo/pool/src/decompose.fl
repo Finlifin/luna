@@ -78,7 +78,7 @@ fn project(
     let n = row.len.as(usize);
     return value while n == 0usize;
 
-    let inner = depth + (tag == RawTermTag.function).select(1u32, 0u32);
+    let inner = depth + tag.opens_binder().select(1u32, 0u32);
     var inline_data = Array<u32, 16usize>.from_repeat(0u32);
     let inline_all = inline_data.as_slice();
     var spill = Vec<u32, .A = P, .allocator = pa>.new();
@@ -397,7 +397,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
             return false while n != row_b.len.as(usize);
             return false while n == 0usize and a != b;
 
-            let depth = pair.depth + (tag == RawTermTag.function).select(1u32, 0u32);
+            let depth = pair.depth + tag.opens_binder().select(1u32, 0u32);
             var inline_a = Array<u32, 16usize>.from_repeat(0u32);
             var inline_b = Array<u32, 16usize>.from_repeat(0u32);
             let inline_a_all = inline_a.as_slice();

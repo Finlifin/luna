@@ -80,6 +80,13 @@ where
 
         let node? = self.expand(value, binders)! else { return .requires_input; }
         let actual = node.core;
+        if pool.tag_of(actual) matches .bound or .bound_large {
+            let (level, _, _) = pool.bound_parts(actual);
+            if level < binders {
+                return .rejected while pattern != actual;
+                return .wildcard;
+            }
+        }
         if abstract_head(pool.tag_of(actual)) {
             if pool.sort(actual) != .ty {
                 return .rejected while pool.sort(pattern) != pool.sort(actual);
@@ -120,7 +127,7 @@ where
         return .rejected while n != right.len;
         return .rejected while n == 0usize and pool.data_of(pattern) != pool.data_of(actual);
 
-        let inner = binders + (tag == RawTermTag.function).select(1u32, 0u32);
+        let inner = binders + tag.opens_binder().select(1u32, 0u32);
         var result = Fit.wildcard;
         for i in 0usize..n {
             let x = left.word(pool, i);

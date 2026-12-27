@@ -341,6 +341,7 @@ impl DeclColumns {
             self.meta[index].is_module.* = owner.item_tag matches .mod_def or .mod_decl;
             self.meta[index].is_struct.* = owner.item_tag == .struct_def;
             self.meta[index].is_spec.* = owner.modifiers.is_spec;
+            self.meta[index].is_final.* = owner.modifiers.is_final;
             if owner.item_tag == .static_def {
                 self.meta[index].is_static.* = true;
                 self.meta[index].is_mutable_static.* = owner.modifiers.is_mutable;

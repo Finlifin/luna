@@ -88,7 +88,8 @@ pub struct FnModifiers {
     pub is_open: bool,
     pub is_mutable: bool,
     pub is_negative: bool,
-    pub _reserved: u4,
+    pub is_final: bool,
+    pub _reserved: u3,
 }
 
 impl Clone for FnModifiers {
@@ -133,7 +134,8 @@ impl FnModifiers {
         is_open: false,
         is_mutable: false,
         is_negative: false,
-        _reserved: 0u4,
+        is_final: false,
+        _reserved: 0u3,
     }
 
     pub pure fn to_u16(self) -> u16 = self'bitvec.as(u16);

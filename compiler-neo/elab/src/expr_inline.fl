@@ -46,7 +46,7 @@ fn closed_instance_term(
         let inner? = TermId.from_raw(pool.data_of(term)) else { return false; }
         return closed_instance_term(pool, inner, env, frames, depth + 1u32, allow_rigid_env);
     }
-    let inner = frames + (tag == RawTermTag.function).select(1u32, 0u32);
+    let inner = frames + tag.opens_binder().select(1u32, 0u32);
     for i in 0usize..pool.extra_slice(term).len_usize() {
         continue while not pool.extra_is_term(term, i);
         let child? = TermId.from_raw(pool.extra_word(term, i).unwrap()) else { return false; }

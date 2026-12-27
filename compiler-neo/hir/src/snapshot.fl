@@ -339,7 +339,8 @@ fn decode_modifiers(word: u32) -> FnModifiers {
         is_open: word'bitvec[9..10].as(u1) != 0u1,
         is_mutable: word'bitvec[10..11].as(u1) != 0u1,
         is_negative: word'bitvec[11..12].as(u1) != 0u1,
-        _reserved: word'bitvec[12..16].as(u4),
+        is_final: word'bitvec[12..13].as(u1) != 0u1,
+        _reserved: word'bitvec[13..16].as(u3),
     }
 }
 

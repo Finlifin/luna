@@ -58,7 +58,14 @@ const STRUCT_DECL: u32 = 131072u32;
 
 fn check_roles(attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !FlimgErr void {
     return error FlimgErr.InvalidRecord while attributes >= 2u32 * STRUCT_DECL;
-    return error FlimgErr.InvalidRecord while flags >= 64u32;
+    return error FlimgErr.InvalidRecord while flags >= 128u32;
+    return error FlimgErr.InvalidRecord while flags >= 64u32
+        and (attributes >= SPEC_DECL
+            or attributes % PUBLIC_MEMBER >= C_VARIADIC
+            or attributes % PACKAGE_SOURCE != 0u32
+            or flags % 64u32 >= 8u32
+            or abi_sym != u32.MAX
+            or fields != 0u32);
     return error FlimgErr.InvalidRecord while abi_sym != u32.MAX and abi_sym >= 0x8000_0000u32;
     let has_sym = abi_sym != u32.MAX;
     let op = flags'bitvec[3..6].as(u8);
@@ -285,6 +292,9 @@ fn declarations(
             null => u32.MAX,
         }
 
+        if row.is_final {
+            flags += 64u32;
+        }
         out.word(flags);
         let sig = table.signatures.get(i).unwrap();
         out
@@ -940,6 +950,7 @@ impl:decl_access MappedFlimg {
             transparent: flags % 4u32 >= 2u32,
             public_member: public_member,
             is_spec: is_spec,
+            is_final: flags >= 64u32,
             is_struct: raw_attrs >= STRUCT_DECL,
             abi: if op == 7u8 { null } else { abi },
             builtin_callable: if op == 7u8 { abi } else { null },
@@ -1182,7 +1193,7 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.fs.remove_file(path.as_str()).unwrap();
 }
 
-test module_predicate_preserves_v5_reserved_bit_checks {
+test final_headers_and_reserved_bits_are_checked_independently {
     check_roles(PACKAGE_SOURCE, 1u32, u32.MAX, 0u32).unwrap();
     check_roles(PUBLIC_MEMBER + PACKAGE_SOURCE, 0u32, u32.MAX, 0u32).unwrap();
     check_roles(SPEC_DECL + PACKAGE_SOURCE, 1u32, u32.MAX, 0u32).unwrap();
@@ -1233,8 +1244,17 @@ test module_predicate_preserves_v5_reserved_bit_checks {
     std.panic.assert(check_roles(STATIC_STORAGE, 0u32, u32.MAX, 1u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(STATIC_STORAGE, 2u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
 
-    -- High bits of flags (>= 64) and out-of-range abi_sym (>= 2^31) are rejected in v5.
-    std.panic.assert(check_roles(0u32, 64u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
+    -- In v10 bit six is meaningful only for declarations without
+    -- storage, layout, ABI or operation roles. Higher bits remain reserved.
+    check_roles(0u32, 64u32, u32.MAX, 0u32).unwrap();
+    check_roles(PUBLIC_MEMBER + PACKAGE_SOURCE, 68u32, u32.MAX, 0u32).unwrap();
+    for role_bits in [STRUCT_DECL, SPEC_DECL, MODULE, STATIC_STORAGE, role(.enumeration)] {
+        std.panic.assert(check_roles(role_bits, 64u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
+    }
+    std.panic.assert(check_roles(0u32, 72u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(0u32, 64u32, 1u32, 0u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(0u32, 64u32, u32.MAX, 1u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(0u32, 128u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(0u32, 0u32, 0x8000_0000u32, 0u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(C_VARIADIC, 0u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
 }

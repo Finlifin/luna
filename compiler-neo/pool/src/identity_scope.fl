@@ -50,7 +50,7 @@ impl ArgumentScope {
             return false while not self.closed(term, frames, depth + 1u32);
         }
         if row.len != 0u32 {
-            let inner = frames + (tag == RawTermTag.function).select(1u32, 0u32);
+            let inner = frames + tag.opens_binder().select(1u32, 0u32);
             var cursor = pool.payload(id);
             for _ in 0usize..row.len.as(usize) {
                 let (kind, raw)? = pool.next_word(cursor.ref) else { return false; }

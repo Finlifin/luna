@@ -138,7 +138,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let n = row.len.as(usize);
         return id while n == 0usize;
 
-        let inner_depth = if tag == RawTermTag.function and not open_function {
+        let inner_depth = if tag.opens_binder() and not open_function {
             depth.checked_add(1u32).ok_or(AllocErr.InvalidLayout)!
         } else {
             depth
@@ -331,39 +331,70 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
         self.shift_bound(id, amount, 0u32, .local = local)
     }
 
+    -- Transport a potential solution back out of a nested function.
+    -- Locally bound names cannot become free variables of the caller.
+    pub fn try_lower_under_binders(
+        *self,
+        id: TermId,
+        amount: u32,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr ?TermId
+    where
+        outcomes self.intern_local_outcomes(alloc, local),
+    {
+        self.shift_scoped(id, amount, 0u32, true, .local = local)
+    }
+
     fn shift_bound(
         *self,
         id: TermId,
         amount: u32,
         depth: u32,
-        .path: bool = false,
         .local: ?*PoolLocal = null,
     ) -> !AllocErr TermId {
+        let lifted = self.shift_scoped(id, amount, depth, false, .local = local)!;
+        lifted.unwrap()
+    }
+
+    fn shift_scoped(
+        *self,
+        id: TermId,
+        amount: u32,
+        depth: u32,
+        lower: bool,
+        .path: bool = false,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr ?TermId {
         return id while amount == 0u32;
         let row = self.lookup(id).unwrap();
         let tag = row.tag;
         if (tag matches .bound or .bound_large) {
             let (level, index, sort) = self.bound_parts(id);
             return id while level < depth or (path and sort == 2u32);
+            if lower {
+                return null while level - depth < amount;
+                return self.try_bound(level - amount, index, sort, .local = local)!;
+            }
             let next? = level.checked_add(amount) else { return error AllocErr.OutOfMemory; }
-            return self.try_bound(next, index, sort, .local = local);
+            return self.try_bound(next, index, sort, .local = local)!;
         }
         if data_is_term(tag) {
-            let inner =
+            let inner? =
                 self
-                    .shift_bound(
+                    .shift_scoped(
                         TermId.from_raw(row.data).unwrap(),
                         amount,
                         depth,
+                        lower,
                         .path = path,
                         .local = local,
-                    )!;
+                    )! else { return null; }
             return id while inner.raw_u32() == row.data;
-            return self.try_alloc_term(tag, inner.raw_u32(), .local = local);
+            return self.try_alloc_term(tag, inner.raw_u32(), .local = local)!;
         }
         let n = row.len.as(usize);
         return id while n == 0usize;
-        let inner_depth = if tag == RawTermTag.function { depth + 1u32 } else { depth }
+        let inner_depth = if tag.opens_binder() { depth + 1u32 } else { depth }
         var inline_words = Array<u32, 16usize>.from_repeat(0u32);
         let inline_all = inline_words.as_slice();
         var spill = Vec<u32, .A = A, .allocator = alloc>.new();
@@ -391,16 +422,17 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             let kind = roles.step(i, raw);
             if kind == .term {
                 let nested_path = path or (is_reach_refinement and i == 2usize);
-                let word =
+                let shifted? =
                     self
-                        .shift_bound(
+                        .shift_scoped(
                             TermId.from_raw(raw).unwrap(),
                             amount,
                             inner_depth,
+                            lower,
                             .path = nested_path,
                             .local = local,
-                        )!
-                        .raw_u32();
+                        )! else { return null; }
+                let word = shifted.raw_u32();
                 if word != raw {
                     buf[i].* = word;
                     changed = true;
@@ -408,7 +440,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             }
         }
         return id while not changed;
-        self.try_intern(tag, 0u32, buf, .local = local)
+        self.try_intern(tag, 0u32, buf, .local = local)!
     }
 
     -- Import a type into a binder that already owns runtime slots. The
@@ -677,4 +709,17 @@ test opening_a_qualified_signature_consumes_only_its_outer_frame {
     std.panic.assert(pool.is_collector(opened.core, 0usize));
     std.panic.assert_eq(pool.extra_word(bare, 0usize).unwrap(), TermId.ty_i32.raw_u32());
     std.panic.assert_eq(pool.extra_word(bare, 2usize).unwrap(), nested.raw_u32());
+}
+
+test scoped_lifting_round_trips_without_capturing_inner_parameters {
+    var pool = SemanticPool.new();
+    let own = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let outside = pool.try_bound(1u32, 3u32, 0u32).unwrap();
+    let signature = [outside.raw_u32(), 1u32, own.raw_u32()];
+    let term = pool.intern(RawTermTag.function, 0u32, signature.as_slice());
+    std.panic.assert(pool.try_lower_under_binders(own, 1u32).unwrap().is_none());
+    std.panic.assert(pool.try_lower_under_binders(term, 1u32).unwrap().is_none());
+    let lifted = pool.try_lift_under_binders(term, 2u32).unwrap();
+    std.panic.assert_eq(pool.extra_word(lifted, 2usize), own.raw_u32());
+    std.panic.assert_eq(pool.try_lower_under_binders(lifted, 2u32).unwrap(), term);
 }

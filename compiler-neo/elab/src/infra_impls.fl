@@ -778,6 +778,9 @@ fn associated_slots(
 
         return filled;
     }
+    if publish and pending.is_none() {
+        infra_headers.members(fc, file, iface)!;
+    }
     var scope = b.nested(iface)!;
     scope.trait_subject = subject;
 
@@ -941,7 +944,7 @@ fn local_identity(b: *Binder, ty: TermId, binders: u32, depth: u32, budget: *u32
         let inner = TermId.from_raw(pool.data_of(ty)).unwrap();
         return local_identity(b, inner, binders, depth + 1u32, budget);
     }
-    let inner = binders + (tag == RawTermTag.function).select(1u32, 0u32);
+    let inner = binders + tag.opens_binder().select(1u32, 0u32);
     for i in 0usize..pool.extra_slice(ty).len_usize() {
         continue while not pool.extra_is_term(ty, i);
         let child = TermId.from_raw(pool.extra_word(ty, i).unwrap()).unwrap();
@@ -1149,7 +1152,8 @@ fn entry_for(
 
         return error ElabErr.InvalidDeclaration while consumed != supplied;
     }
-    let depth = structural_precision(b.fc.*.pool, subject).ok_or(ElabErr.InvalidType)!;
+    let depth = structural_precision(b.fc.*.pool, subject, .arguments = arguments.as_slice())
+        .ok_or(ElabErr.InvalidType)!;
     if args_out is out? do {
         out.extend_from_slice(arguments.as_slice());
     }
@@ -1177,14 +1181,15 @@ struct CoherenceHead {
 struct SidedTerm {
     term: TermId,
     side: u8,
+    binders: u32 = 0u32,
 }
 
 derive Clone, Copy, Eq for SidedTerm;
 
-fn free_impl_var(pool: *SemanticPool, term: TermId, params: u32) -> ?usize {
+fn free_impl_var(pool: *SemanticPool, term: TermId, params: u32, .binders: u32 = 0u32) -> ?usize {
     return null while not (pool.tag_of(term) matches .bound or .bound_large);
     let (depth, index, _) = pool.bound_parts(term);
-    return null while depth != 0u32 or index >= params;
+    return null while depth != binders or index >= params;
     index.as(usize)
 }
 
@@ -1194,6 +1199,7 @@ struct HeadUnifier {
     params_b: u32,
     subst_a: Vec<?SidedTerm>,
     subst_b: Vec<?SidedTerm>,
+    frozen: bool = false,
 }
 
 impl HeadUnifier {
@@ -1211,7 +1217,7 @@ impl HeadUnifier {
 
     fn var_of(*self, st: SidedTerm) -> ?usize {
         let limit = if st.side == 0u8 { self.params_a.* } else { self.params_b.* }
-        free_impl_var(self.pool.*, st.term, limit)
+        free_impl_var(self.pool.*, st.term, limit, .binders = st.binders)
     }
 
     fn lookup(*self, side: u8, idx: usize) -> ?SidedTerm {
@@ -1224,12 +1230,17 @@ impl HeadUnifier {
         }
     }
 
-    fn bind(*self, side: u8, idx: usize, val: SidedTerm) {
-        if side == 0u8 {
-            self.subst_a[idx].* = val;
-        } else {
-            self.subst_b[idx].* = val;
+    fn bind(*self, side: u8, idx: usize, val: SidedTerm) -> bool {
+        let outer? = self.pool.*.try_lower_under_binders(val.term, val.binders).unwrap() else {
+            return false;
         }
+        let solution = SidedTerm { term: outer, side: val.side }
+        if side == 0u8 {
+            self.subst_a[idx].* = solution;
+        } else {
+            self.subst_b[idx].* = solution;
+        }
+        true
     }
 
     fn deref(*self, start: SidedTerm) -> SidedTerm {
@@ -1250,10 +1261,11 @@ impl HeadUnifier {
         }
         let pool = self.pool.*;
         let tag = pool.tag_of(cur.term);
+        let inner = cur.binders + tag.opens_binder().select(1u32, 0u32);
         if data_is_term(tag) {
             if TermId.from_raw(pool.data_of(cur.term)) is child? do {
                 return true while self
-                    .occurs(side, idx, SidedTerm { term: child, side: cur.side }, depth + 1u32);
+                    .occurs(side, idx, SidedTerm { term: child, side: cur.side, binders: inner }, depth + 1u32);
             }
         }
         let count = pool.extra_slice(cur.term).len_usize();
@@ -1261,7 +1273,7 @@ impl HeadUnifier {
             continue while not pool.extra_is_term(cur.term, j);
             if TermId.from_raw(pool.extra_word(cur.term, j).unwrap()) is child? do {
                 return true while self
-                    .occurs(side, idx, SidedTerm { term: child, side: cur.side }, depth + 1u32);
+                    .occurs(side, idx, SidedTerm { term: child, side: cur.side, binders: inner }, depth + 1u32);
             }
         }
         false
@@ -1271,39 +1283,39 @@ impl HeadUnifier {
         return false while depth >= 64u32;
         let a = self.deref(lhs);
         let b = self.deref(rhs);
+        return false while self.pool.*.sort(a.term) != self.pool.*.sort(b.term);
         if self.var_of(a) is ia? do {
             if self.var_of(b) is ib? do {
                 return true while a.side == b.side and ia == ib;
             }
-            return false while self.occurs(a.side, ia, b, 0u32);
-            self.bind(a.side, ia, b);
-            return true;
+            return false while self.frozen.* or self.occurs(a.side, ia, b, 0u32);
+            return self.bind(a.side, ia, b);
         }
         if self.var_of(b) is ib? do {
-            return false while self.occurs(b.side, ib, a, 0u32);
-            self.bind(b.side, ib, a);
-            return true;
+            return false while self.frozen.* or self.occurs(b.side, ib, a, 0u32);
+            return self.bind(b.side, ib, a);
         }
         let pool = self.pool.*;
         let left = pool.try_constructor_view(a.term).unwrap();
         let right = pool.try_constructor_view(b.term).unwrap();
         let ta = left.tag;
         return false while ta != right.tag;
+        let shift = ta.opens_binder().select(1u32, 0u32);
         if data_is_term(ta) {
             let ca? = TermId.from_raw(pool.data_of(a.term)) else { return false; }
             let cb? = TermId.from_raw(pool.data_of(b.term)) else { return false; }
             return self
                 .unify(
-                    SidedTerm { term: ca, side: a.side },
-                    SidedTerm { term: cb, side: b.side },
+                    SidedTerm { term: ca, side: a.side, binders: a.binders + shift },
+                    SidedTerm { term: cb, side: b.side, binders: b.binders + shift },
                     depth + 1u32,
                 );
         }
         let count = left.len;
+        return false while count != right.len;
         if count == 0usize {
             return pool.data_of(a.term) == pool.data_of(b.term);
         }
-        return false while count != right.len;
         for j in 0usize..count {
             if left.is_term(pool, j) {
                 return false while not right.is_term(pool, j);
@@ -1311,8 +1323,8 @@ impl HeadUnifier {
                 let cb? = TermId.from_raw(right.word(pool, j)) else { return false; }
                 return false while not self
                     .unify(
-                        SidedTerm { term: ca, side: a.side },
-                        SidedTerm { term: cb, side: b.side },
+                        SidedTerm { term: ca, side: a.side, binders: a.binders + shift },
+                        SidedTerm { term: cb, side: b.side, binders: b.binders + shift },
                         depth + 1u32,
                     );
             } else {
@@ -1323,87 +1335,56 @@ impl HeadUnifier {
     }
 }
 
-fn match_subsumes(
-    pool: *SemanticPool,
-    general_params: u32,
-    subst: *Vec<?TermId>,
-    g: TermId,
-    s: TermId,
-    depth: u32,
+-- A specialization can supply other methods and slots but cannot
+-- change a sealed member. Compare both RHSs in the intersection of
+-- their headers. Never add equations while checking the consequences
+-- of an existing overlap.
+fn overrides_final(
+    fc: *Fcu,
+    builder: *ImplIndexBuilder,
+    overlap: *HeadUnifier,
+    lower: ImplEntry,
+    higher: ImplEntry,
+    lower_side: u8,
 ) -> bool {
-    return false while depth >= 64u32;
-    if free_impl_var(pool, g, general_params) is idx? do {
-        if subst[idx].* is prev? do {
-            return prev == s;
+    let sealed = fc.final_impl(lower)! {
+        _ => return true,
+    }
+    return true while sealed;
+    overlap.frozen.* = true;
+    for i in 0usize..lower.assoc_types.len_usize() {
+        let fixed = fc.final_associated(lower, i)! {
+            _ => return true,
         }
-        subst[idx].* = s;
-        return true;
-    }
-    let left = pool.try_constructor_view(g).unwrap();
-    let right = pool.try_constructor_view(s).unwrap();
-    let tg = left.tag;
-    return false while tg != right.tag;
-    if data_is_term(tg) {
-        let cg? = TermId.from_raw(pool.data_of(g)) else { return false; }
-        let cs? = TermId.from_raw(pool.data_of(s)) else { return false; }
-        return match_subsumes(pool, general_params, subst, cg, cs, depth + 1u32);
-    }
-    let count = left.len;
-    if count == 0usize {
-        return pool.data_of(g) == pool.data_of(s);
-    }
-    return false while count != right.len;
-    for j in 0usize..count {
-        if left.is_term(pool, j) {
-            return false while not right.is_term(pool, j);
-            let cg? = TermId.from_raw(left.word(pool, j)) else { return false; }
-            let cs? = TermId.from_raw(right.word(pool, j)) else { return false; }
-            return false while not match_subsumes(pool, general_params, subst, cg, cs, depth + 1u32);
-        } else {
-            return false while left.word(pool, j) != right.word(pool, j);
-        }
-    }
-    true
-}
-
-fn head_subsumes(pool: *SemanticPool, general: *CoherenceHead, specific: *CoherenceHead) -> bool {
-    var subst = Vec<?TermId>.new();
-    for _ in 0usize..general.entry.params.*.as(usize) {
-        subst.push(null);
-    }
-    return false while not match_subsumes(
-        pool,
-        general.entry.params.*,
-        subst.ref,
-        general.entry.subject.*,
-        specific.entry.subject.*,
-        0u32,
-    );
-    for j in 0usize..general.args.len() {
-        return false while not match_subsumes(
-            pool,
-            general.entry.params.*,
-            subst.ref,
-            general.args.get(j).unwrap(),
-            specific.args.get(j).unwrap(),
+        continue while not fixed;
+        return true while i >= higher.assoc_types.len_usize();
+        let base? = builder.term(lower.assoc_types.start_usize() + i) else { return true; }
+        let value? = builder.term(higher.assoc_types.start_usize() + i) else { return true; }
+        return true while not overlap.unify(
+            SidedTerm { term: base, side: lower_side },
+            SidedTerm { term: value, side: 1u8 - lower_side },
             0u32,
         );
     }
-    true
+    false
 }
 
 fn overlapping_impl(
-    pool: *SemanticPool,
+    fc: *Fcu,
+    builder: *ImplIndexBuilder,
     groups: *std.collections.HashMap<DeclId, Vec<CoherenceHead>>,
     e: ImplEntry,
     args: Slice<TermId>,
 ) -> ?DeclId {
     return null while e.inherent or e.name.is_some();
+    let pool = fc.pool;
     let accepted? = groups.get_ptr(e.trait_decl.ref) else { return null; }
     let tag = pool.dispatch_tag(e.subject);
     let rigid = free_impl_var(pool, e.subject, e.params).is_none();
-    for i in 0usize..accepted.len() {
-        let prior = accepted.get_ref(i).unwrap();
+    let count = accepted.len();
+    for i in 0usize..count {
+        let group = groups.get_ptr(e.trait_decl.ref).unwrap();
+        let prior = group.get_ref(i).unwrap();
         let pe = prior.entry.*;
         continue while pe.trait_decl != e.trait_decl or prior.args.len() != args.len();
         continue while pe.phase != e.phase and pe.phase != .two_phase and e.phase != .two_phase;
@@ -1445,12 +1426,16 @@ fn overlapping_impl(
         continue while pe.priority != e.priority;
         continue while pe.constraints.len() != 0u32 or e.constraints.len() != 0u32;
 
-        var cur_args = Vec<TermId>.new();
-        cur_args.extend_from_slice(args);
-        let cur = CoherenceHead { entry: e, args: cur_args }
-        let prior_covers = head_subsumes(pool, prior, cur.ref);
-        let cur_covers = head_subsumes(pool, cur.ref, prior);
-        return pe.impl_decl while prior_covers == cur_covers;
+        -- Search orders complete heads by uniform precision. A
+        -- stricter subset at the same frontier still ties on every
+        -- member of that subset.
+        return pe.impl_decl while pe.precision == e.precision;
+        let invalid = if pe.precision < e.precision {
+            overrides_final(fc, builder, u.ref, pe, e, 0u8)
+        } else {
+            overrides_final(fc, builder, u.ref, e, pe, 1u8)
+        }
+        return pe.impl_decl while invalid;
     }
     null
 }
@@ -1487,9 +1472,7 @@ where
         binder.failure = failure.ref;
         binder.obligations = pending;
 
-        if pending.is_some() {
-            infra_headers.members(fc, input, binder.decl)!;
-        }
+        infra_headers.members(fc, input, binder.decl)!;
 
         var candidate_args = Vec<TermId>.new();
         let candidate = entry_for(
@@ -1544,7 +1527,7 @@ where
 
         var conflict = builder.duplicate_header(candidate);
         if conflict.is_none() {
-            conflict = overlapping_impl(fc.pool, accepted.ref, candidate, candidate_args.as_slice());
+            conflict = overlapping_impl(fc, builder, accepted.ref, candidate, candidate_args.as_slice());
         }
         if conflict is earlier? do {
             let printer = type_display.TypePrinter { fc: fc, input: input, owner: candidate.impl_decl }
@@ -1976,4 +1959,83 @@ test orphan_rule_checks_unmounted_impls_and_6builtin_exemption_symmetry {
     std.panic.assert(not valid_mount(b_ub_tr.ref, builtin_box_ty, core_eq_id, Slice<TermId>.empty()));
     -- Foreign trait with local type arg is allowed by ordered local identity.
     std.panic.assert(valid_mount(b_ub_tr.ref, TermId.ty_u32, user_trait_id, [local_b_ty].as_slice()));
+}
+
+test final_implementation_and_associated_slots_reject_overrides_in_either_order {
+    let conflicting =
+        [
+            "trait Flag {} final impl Flag for T where T {} impl Flag for bool {} ",
+            "trait Flag {} impl Flag for bool {} final impl Flag for T where T {} ",
+            "trait Family { assoc Item: Type; } "
+            "impl Family for T where T { final assoc Item: Type = T; } "
+            "impl Family for u32 { assoc Item: Type = bool; } ",
+            "trait Family { final assoc Item: Type; } "
+            "impl Family for u32 { assoc Item: Type = bool; } "
+            "impl Family for T where T { assoc Item: Type = T; } ",
+        ];
+    for text in conflicting {
+        var code = 0u16;
+        let src = std.fmt.format("{}fn main() {{}}", text);
+        let result = expr_tests.program(src.as_str(), code.ref);
+        std.panic.assert(result matches error ElabErr.Ambiguous);
+        std.panic.assert_eq(code, luna_base.diag_codes.E2601.number);
+    }
+}
+
+test final_associated_equation_survives_mount_and_other_slots_can_specialize {
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let path = std.fmt.format("/tmp/luna-final-slot-{}.flimg", std.process.id());
+    let (key, iface) = do {
+        var provider = Fcu.new(target);
+        let file = expr_tests.frontend(
+            "pub trait Family { assoc Fixed: Type; assoc Open: Type; } "
+            "impl Family for T where T { assoc Open: Type = bool; final assoc Fixed: Type = T; } "
+            "impl Family for u32 { assoc Fixed: Type = u32; assoc Open: Type = u64; }",
+            provider.ref.strings,
+        );
+        let input = UnitInput.new(file.ref, ingest.ingest_file(provider.ref, file.ref)).unwrap();
+        do {
+            var thread = luna_fcu.PerThread<provider.ref>.new(0u16);
+            infra_tests.register(input, thread.ref);
+        }
+        var index = ImplIndexBuilder.new();
+        let done = collect_impls(provider.ref, input, index.ref)# {
+            emit_diag(d) => std.panic.panic("unexpected {} {}", d.code.number, d.message.as_str()),
+        }
+        done.unwrap();
+        provider.ref.impl_index.* = index.freeze();
+        let family = infra_tests.find(provider.ref, input, "Family");
+        let digest = provider.export_flimg(file.pkg, path.as_str()).unwrap();
+        (digest, family)
+    }
+    var reader = Fcu.new(target);
+    reader.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let abstract = reader.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    var unit = unit_elab.UnitElab.new(iface);
+    var pt = luna_fcu.PerThread<reader.ref>.new(0u16);
+    for i in 0usize..4usize {
+        let subject = if i < 2usize { abstract } else { TermId.ty_u32 }
+        let outcome = luna_resolution.normalize_assoc_type(
+            pt.ref, TypeRef.pure_core(subject), iface, (i % 2usize).as(u16), .runtime_phase,
+            unit.ref.overlay, unit.ref.inf, unit.ref.ptc,
+        );
+        if i == 1usize {
+            std.panic.assert(outcome matches .rigid_projection(_));
+        } else {
+            let .normalized(value) = outcome else { std.panic.panic("missing final projection {}", i); }
+            std.panic.assert_eq(value.core, if i == 3usize { TermId.ty_u64 } else { subject });
+        }
+    }
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test one_shallow_interface_argument_caps_the_whole_head_precision {
+    let src =
+        "trait Convert where To: Type {} struct Cell where T: Type { value: T } "
+        "impl Convert<T> for U where T: Type, U: Type {} "
+        "impl Convert<T> for Cell<u32> where T: Type {} fn main() {}";
+    var code = 0u16;
+    let result = expr_tests.program(src, code.ref);
+    std.panic.assert(result matches error ElabErr.Ambiguous);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2601.number);
 }

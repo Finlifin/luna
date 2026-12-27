@@ -256,6 +256,7 @@ where
         p: TermId,
         q: TermId,
         depth: u32,
+        .binders: u32 = 0u32,
     ) -> bool {
         -- Failure to disprove an overlap must preserve the projection.
         return true while depth >= 64u32;
@@ -264,20 +265,44 @@ where
         let tp = pool.tag_of(p);
         if tp matches .bound or .bound_large {
             let (level, idx, _) = pool.bound_parts(p);
-            if level == 0u32 and idx < cand_params {
+            return p == q while level < binders;
+            if level == binders and idx < cand_params {
+                let outer = pool.try_lower_under_binders(q, binders, .local = self.local.*)! {
+                    _ => return true,
+                }
+                let actual? = outer else { return false; }
                 let i = idx.as(usize);
                 if cand_slots.get(i).unwrap() is prev? do {
-                    return true while prev == q
+                    return true while prev == actual
                         or associated.contains_abstract(pool, prev, 0u32)
-                        or associated.contains_abstract(pool, q, 0u32);
+                        or associated.contains_abstract(pool, actual, 0u32);
                     return false;
                 }
-                cand_slots.set(i, q);
+                cand_slots.set(i, actual);
                 return true;
             }
         }
         let tq = pool.tag_of(q);
+        if tq matches .bound or .bound_large {
+            let (level, _, _) = pool.bound_parts(q);
+            return p == q while level < binders;
+        }
         if overlay.abstract_head(tq) {
+            -- PTC facts use the caller's frame. Never let a binder in
+            -- a nested signature reuse an unrelated caller equation.
+            if binders != 0u32 {
+                let lp = pool.try_lower_under_binders(p, binders, .local = self.local.*)! {
+                    _ => return true,
+                }
+                let lq = pool.try_lower_under_binders(q, binders, .local = self.local.*)! {
+                    _ => return true,
+                }
+                let outer_p? = lp else { return true; }
+                let outer_q? = lq else { return true; }
+                return self.match_rigid_spec(
+                    cand_params, cand_slots, rigid_keys, rigid_vals, outer_p, outer_q, depth + 1u32,
+                );
+            }
             if pool.sort(q) == .ty {
                 if self.prove(.ty_neq(q, p)).outcome matches .proved(_) {
                     return false;
@@ -331,8 +356,9 @@ where
             let cp? = TermId.from_raw(pool.data_of(p)) else { return false; }
             let cq? = TermId.from_raw(pool.data_of(q)) else { return false; }
             return self
-                .match_rigid_spec(cand_params, cand_slots, rigid_keys, rigid_vals, cp, cq, depth + 1u32);
+                .match_rigid_spec(cand_params, cand_slots, rigid_keys, rigid_vals, cp, cq, depth + 1u32, .binders = binders);
         }
+        let inner = binders + tp.opens_binder().select(1u32, 0u32);
         let count = left.len;
         if count == 0usize {
             return pool.data_of(p) == pool.data_of(q);
@@ -352,6 +378,7 @@ where
                         cp,
                         cq,
                         depth + 1u32,
+                        .binders = inner,
                     );
             } else {
                 return false while left.word(pool, j) != right.word(pool, j);
@@ -487,7 +514,10 @@ where
                 >= e.assoc_types.len_usize();
             if associated.witness_layer(record.kind) is winner_layer? do {
                 if self.has_specialization_override(query, e, winner_layer) {
-                    return associated.preserve(self.unit.*, current.ref, .local = self.local.*);
+                    let sealed = self.unit.*.final_associated(e, current.index)! {
+                        err => return .selection_failed(.invalid_image(err)),
+                    }
+                    return associated.preserve(self.unit.*, current.ref, .local = self.local.*) while not sealed;
                 }
             }
             let slot = e.assoc_types.start_usize() + current.index;
@@ -686,7 +716,10 @@ where
             return .rigid_projection(current) while index >= e.assoc_types.len_usize();
             if associated.witness_layer(record.kind) is winner_layer? do {
                 if self.has_specialization_override(query, e, winner_layer) {
-                    return .rigid_projection(current);
+                    let sealed = self.unit.*.final_associated(e, index)! {
+                        err => return .selection_failed(.invalid_image(err)),
+                    }
+                    return .rigid_projection(current) while not sealed;
                 }
             }
             let slot = e.assoc_types.start_usize() + index;

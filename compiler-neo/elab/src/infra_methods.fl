@@ -182,7 +182,7 @@ impl Interface {
         let n = pool.extra_slice(term).len_usize();
         return term while n == 0usize;
 
-        let level = frames + (tag == RawTermTag.function).select(1u32, 0u32);
+        let level = frames + tag.opens_binder().select(1u32, 0u32);
         var words = Vec<u32>.new();
         var changed = false;
 

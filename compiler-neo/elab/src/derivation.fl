@@ -276,7 +276,7 @@ fn subst_core_type(
     }
     let n = pool.extra_slice(id).len_usize();
     return id while n == 0usize;
-    let inner_depth = if tag == RawTermTag.function { depth + 1u32 } else { depth }
+    let inner_depth = if tag.opens_binder() { depth + 1u32 } else { depth }
     var words = Vec<u32>.new();
     var changed = false;
     for i in 0usize..n {

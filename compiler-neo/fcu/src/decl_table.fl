@@ -40,6 +40,7 @@ pub struct DeclMeta {
     pub encoding: ?luna_pool.EnumRepr = null,
     pub comptime_phase: bool = false,
     pub is_spec: bool = false,
+    pub is_final: bool = false,
     pub value_receiver: bool = false,
     pub has_quote_params: bool = false,
     pub operation_abi: ?u8 = null,
@@ -527,6 +528,7 @@ impl DenseDeclTable {
         if inherent_member {
             cols.meta[i].inherent_member.* = true;
         }
+        cols.meta[i].is_final.* = src.owner.modifiers.is_final;
         if src.owner.modifiers.is_spec {
             cols.meta[i].is_spec.* = true;
         }

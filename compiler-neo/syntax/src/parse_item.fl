@@ -20,6 +20,17 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    -- Contextual modifiers are ordinary identifiers outside their
+    -- declaration prefix. Lookahead and consumption use the same test.
+    fn contextual_modifier(*self, look: usize) -> bool {
+        let pos = self.pos.* + look;
+        return false while self.at(pos).sym.is_none();
+        let word = self.tree.token_text(luna_lex.TokenId.new(pos.as(u32)).unwrap()).unwrap_or("");
+        let next = self.ahead(look + 1usize);
+        (word == "open" and next == TokenKind.kw_fn)
+            or (word == "final" and (next matches .kw_impl or .kw_assoc))
+    }
+
     fn modifiers(*self) -> !AllocErr FnModifiers {
         var flags = FnModifiers.NONE;
         while true {
@@ -34,9 +45,13 @@ where
                 .kw_inline => flags.is_inline = true,
                 .kw_async => flags.is_async = true,
                 .kw_quote => flags.is_quote = true,
-                .ident
-                    if self.text() == "open"
-                        and self.ahead(1usize) == TokenKind.kw_fn => flags.is_open = true,
+                .ident if self.contextual_modifier(0usize) => {
+                    if self.text() == "final" {
+                        flags.is_final = true;
+                    } else {
+                        flags.is_open = true;
+                    }
+                },
                 _ => break,
             }
             if before == flags {
@@ -109,11 +124,7 @@ where
                 or .kw_define => return true,
                 .kw_fn => return not self.anonymous_signature(look),
 
-                .ident =>
-                    return self.ahead(look + 1usize) == TokenKind.kw_fn
-                        and self.at(self.pos.* + look).sym.is_some()
-                        and self.tree.token_text(luna_lex.TokenId.new((self.pos.* + look).as(u32)).unwrap())
-                            == "open",
+                .ident => return self.contextual_modifier(look),
                 _ => return false,
             }
         }
@@ -304,6 +315,9 @@ where
 
     fn implementation(*self, cp: ParseCheckpoint, header: Header, op: TokenKind) -> !AllocErr void {
         if op == TokenKind.kw_impl and self.eat(.kw_use) {
+            if header.flags.is_final {
+                self.complain("final requires a trait implementation or an associated declaration")!;
+            }
             return self.import_item(cp, header, .item_impl_use);
         }
 
@@ -324,6 +338,9 @@ where
         }
 
         let has_trait = self.eat(.kw_for);
+        if info.flags.is_final and not has_trait {
+            self.complain("final impl requires a trait and a subject")!;
+        }
         if has_trait {
             self.expr(0u8, .stop_before_outer_block)!;
         }

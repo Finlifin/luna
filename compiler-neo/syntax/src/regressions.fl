@@ -998,3 +998,35 @@ test missing_expression_at_second_item_does_not_consume_its_delimiter {
     }
     std.panic.assert(seen);
 }
+
+test final_is_contextual_and_marks_only_trait_implementations_and_associated_members {
+    var strings = StringPool.new();
+    var sources = SourceMap.new();
+    let src =
+        "const final: u32 = 1u32; "
+        "trait Shape { final assoc Value: Type = u32; assoc Other: Type; } "
+        "final impl Shape for Box { assoc Other: Type = bool; } "
+        "impl Shape for Wrapper { final assoc Other: Type = u32; }";
+    let file = sources.add("specialize.fl", src)! {
+        _ => std.panic.panic("source"),
+    }
+    var tokens = scan<sources.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    let tree = parse(tokens.ref, strings.ref);
+    var impls = 0usize;
+    var slots = 0usize;
+    for i in 0usize..tree.len() {
+        let node = AstId.new(i.as(u32)).unwrap();
+        continue while not tree.fn_modifiers(node).is_final;
+        tree.tag(node).unwrap() match {
+            .item_assoc => slots += 1usize,
+            .item_impl_trait => impls += 1usize,
+            _ => std.panic.panic("unexpected final modifier"),
+        }
+    }
+    std.panic.assert_eq(impls, 1usize);
+    std.panic.assert_eq(slots, 2usize);
+    std.panic.assert(not issues("final impl Box {}").is_empty());
+    std.panic.assert(not issues("final impl use local;").is_empty());
+}

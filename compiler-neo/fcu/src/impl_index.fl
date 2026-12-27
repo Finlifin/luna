@@ -165,6 +165,8 @@ impl ImplIndexBuilder {
     spec fn header_views(*self) -> MemoryView =
         union_view(self.candidates.buffer(), self.headers.buffer(), self.next_header.buffer());
 
+    pub fn term(*self, index: usize) -> ?TermId = self.terms.get(index);
+
     pub fn terms(*self, values: Slice<TermId>) -> ExtraSlice
     where
         outcomes modify(self) and kill(self.terms.buffer()) and heap_effect(),

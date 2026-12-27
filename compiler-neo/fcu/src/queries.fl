@@ -424,6 +424,39 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         self.decls.associated(id, index).ok_or(FlimgErr.InvalidHandle)
     }
 
+    -- Built-in solver evidence can have no source declaration. Mounted
+    -- entries must always have a valid header at their recorded lane.
+    pub fn final_impl(*self, e: ImplEntry) -> !FlimgErr bool {
+        if e.lane == 0u32 {
+            let meta? = self.decls.metadata(e.impl_decl) else { return false; }
+            return meta.is_final;
+        }
+        let meta = self.metadata(e.impl_decl)!;
+        meta.is_final
+    }
+
+    -- Interface ordinals include methods. An implementation may reorder
+    -- members or omit defaults, so identify its declaration by the
+    -- relocated interface name rather than the physical member index.
+    pub fn final_associated(*self, e: ImplEntry, index: usize) -> !FlimgErr bool {
+        return true while self.final_impl(e)!;
+        if e.lane == 0u32 and self.decls.metadata(e.impl_decl).is_none() {
+            return false;
+        }
+        let implementation = self.metadata(e.impl_decl)!;
+        let interface = self.metadata(e.trait_decl)!;
+        return false while index >= interface.associated.len_usize();
+        let member = self.associated(e.trait_decl, index)!;
+        let contract = self.metadata(member)!;
+        return true while contract.is_final;
+        for i in 0usize..implementation.associated.len_usize() {
+            let decl = self.associated(e.impl_decl, i)!;
+            let meta = self.metadata(decl)!;
+            return true while meta.is_final and meta.name == contract.name;
+        }
+        false
+    }
+
     fn cached_body(*self, id: DeclId) -> &self.decls.storage ?BodyRead {
         let guard = self.decls.storage.read();
         let cols = unsafe { guard.as_ptr() }

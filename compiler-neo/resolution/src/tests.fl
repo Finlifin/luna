@@ -166,6 +166,12 @@ test uniform_precision_and_equal_rank_ambiguity {
     let closed = pool.application(RawTermTag.nominal, id(3u32), leaves.as_slice());
     std.panic.assert_eq(structural_precision(pool, TermId.ty_i32), 1u32);
     std.panic.assert_eq(structural_precision(pool, app(pool, closed)), 3u32);
+    std.panic.assert_eq(
+        structural_precision(pool, TermId.ty_i32, .arguments = [closed].as_slice()), 2u32,
+    );
+    std.panic.assert_eq(
+        structural_precision(pool, closed, .arguments = [t].as_slice()), 0u32,
+    );
     let iface = id(4u32);
     var index = ImplIndexBuilder.new();
     let requirements = [ImplRequirement.equal(t, TermId.ty_u8)];
@@ -806,4 +812,50 @@ test width_families_match_through_their_ordinary_comptime_argument {
         ptc.ref,
     );
     std.panic.assert_eq(mismatched, SelectOutcome.no_matching_impl);
+}
+
+test nested_function_parameters_cannot_escape_into_impl_arguments {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let local = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let outer = pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    let inner_identity = [local.raw_u32(), 1u32, local.raw_u32()];
+    let from_outer = [outer.raw_u32(), 1u32, local.raw_u32()];
+    let identity = pool.intern(RawTermTag.function, 0u32, inner_identity.as_slice());
+    let candidate = pool.intern(RawTermTag.function, 0u32, from_outer.as_slice());
+    std.panic.assert(not associated.contains_abstract(pool, identity, 0u32));
+    std.panic.assert(associated.contains_abstract(pool, candidate, 0u32));
+
+    let iface = id(17u32);
+    var index = ImplIndexBuilder.new();
+    std.panic.assert(index.add_for(pool, ImplEntry {
+        impl_decl: id(18u32),
+        trait_decl: iface,
+        subject: candidate,
+        phase: .runtime,
+        params: 1u32,
+    }));
+    unit.ref.impl_index.* = index.freeze();
+
+    var pt = PerThread<unit.ref>.new(0u16);
+    var inf = InferenceArena.new();
+    var overlay = ImplOverlay.new();
+    var ptc = PtcSolver.new();
+    let empty = Slice<TypeRef>.empty();
+    let bad = select_trait_impl(
+        pt.ref, ty(identity), iface, empty, .runtime_phase, overlay.ref, inf.ref, ptc.ref,
+    );
+    std.panic.assert(bad matches .no_matching_impl);
+    let lifted = pool.try_bound(1u32, 5u32, 0u32).unwrap();
+    let words = [lifted.raw_u32(), 1u32, local.raw_u32()];
+    let actual = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    var builder = BodyIrBuilder.new(id(7u32));
+    let hit = select_trait_impl(
+        pt.ref, ty(actual), iface, empty, .runtime_phase, overlay.ref, inf.ref, ptc.ref,
+        .builder = builder.ref,
+    );
+    std.panic.assert_eq(witness(hit), id(18u32));
+    let slot = builder.ref.body.witness_of(WitnessIdx.new(0u32).unwrap()).unwrap();
+    let expected = pool.try_bound(0u32, 5u32, 0u32).unwrap();
+    std.panic.assert_eq(builder.ref.body.extra_slice()[slot.impl_subst.start_usize()].*, expected.raw_u32());
 }
