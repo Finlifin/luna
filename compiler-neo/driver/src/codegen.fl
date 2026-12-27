@@ -5,7 +5,7 @@
     Other instances keep independent keys through drop and call discovery.
 -}
 use luna_base.diag_codes;
-use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan, PackageId}
+use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan, PackageId, emit_diag}
 use luna_fcu.Fcu;
 use luna_iir.{CguPlan, CodegenConfig, IirUnit, Instance, MonoQueue}
 use luna_resolution.ImplOverlay;
@@ -20,6 +20,7 @@ struct Bindings {
     memo: luna_comptime.ComptimeMemo = luna_comptime.ComptimeMemo.new(),
     pipeline: pipeline_session.Plan = pipeline_session.Plan {},
     has_skipped_bodies: bool = false,
+    restore_discarded: bool = false,
     needs_field_replay: bool = false,
 }
 
@@ -34,7 +35,8 @@ fn ensure_local_body_for_codegen(fc: *Fcu, id: DeclId, bindings: *Bindings) -> !
     return while id.raw_u32() < fc.decls.first_local() or fc.decls.has_cached_body(id);
     return while fc.decls.summary(id).is_none();
     let src_info? = fc.decls.source(id) else { return; }
-    return while src_info.owner.item_tag != .fn_def
+    return while (src_info.owner.item_tag != .fn_def
+        and not (bindings.restore_discarded.* and src_info.owner.item_tag == .test_def))
         or src_info.owner.body.is_none()
         or src_info.owner.modifiers.is_comptime
         or src_info.owner.modifiers.is_spec;
@@ -43,8 +45,28 @@ fn ensure_local_body_for_codegen(fc: *Fcu, id: DeclId, bindings: *Bindings) -> !
     var src = input;
     src.synth_decls = fc.decls;
     var pt = luna_fcu.PerThread<fc>.new(0u16);
+    -- A successful streaming check keeps its query result and certificate,
+    -- but has already released the opaque body. Rebuild only those bodies
+    -- that the concrete cleanup graph actually requests.
+    if bindings.restore_discarded.* {
+        restore_for_cleanup<fc>(pt.ref, src, id)!;
+        return;
+    }
     let _ = providers.ensure_fn_body(pt.ref, src, id)! {
         _ => return error DriverErr.CompilationFailed,
+    }
+}
+
+fn restore_for_cleanup(
+    pt: *luna_fcu.PerThread<fc>,
+    src: luna_elab.UnitInput,
+    id: DeclId,
+) -> !DriverErr void where quote fc: *Fcu {
+    let materialized = luna_elab.elaborate_and_publish_body(pt, src, id)# {
+        emit_diag(d) => fc.report(d),
+    }
+    materialized! {
+        err => return error failure(fc, id, "cleanup replay", err'tag_name),
     }
 }
 
@@ -91,9 +113,8 @@ fn ensure_body_callees_for_codegen(
         }
     }
     return while called_method_names.is_empty();
-    let witnesses = body.witnesses_slice();
-    for wi in 0usize..witnesses.len() {
-        witnesses[wi].kind.* match {
+    for wi in 0usize..body.witnesses_slice().len() {
+        body.witnesses_slice()[wi].kind.* match {
             .frozen_impl(impl_decl) => {
                 if impl_decl.raw_u32() >= first {
                     let imeta = fc.metadata(impl_decl)! {
@@ -244,11 +265,17 @@ fn validate_field_access(
     }
 }
 
--- Check mode normally discards each body as soon as its summary is
--- published. A selected destructor may introduce a storage effect absent
--- from the generic certificate. Retain the inputs until its concrete
--- callers have been checked, without invoking a native backend.
+-- Keep the streamed summary small. A null target records an occurrence
+-- of a type with an effectful destructor. Other rows are local call edges.
+struct CleanupUse {
+    owner: DeclId,
+    target: ?DeclId,
+}
+
+derive Clone, Copy, Send for CleanupUse;
+
 struct CleanupReplay {
+    uses: std.sync.Mutex<Vec<CleanupUse>> = std.sync.Mutex<Vec<CleanupUse>>.new(Vec<CleanupUse>.new()),
     subjects: HashSet<DeclId> = HashSet<DeclId>.new(),
     bindings: Bindings = Bindings {},
 }
@@ -260,28 +287,37 @@ impl CleanupReplay {
         self.bindings.world.* = luna_elab.protocol_overlay<fc>(input);
         let iface? = self.bindings.world.lookup(.resource(.drop)) else { return; }
         var subjects = HashSet<DeclId>.new();
-        for i in 0usize..fc.impl_index.len() {
-            let entry = fc.impl_entry(0u32, i)! {
+        -- Each mounted image owns a separate impl lane. Resolve the actual
+        -- contract there too, even if its defining package is already warm.
+        let total_lanes = 1usize + fc.mounted_image_count();
+        for source in 0usize..total_lanes {
+            let lane = luna_fcu.impl_source_lane(source);
+            let count = fc.impl_count(lane)! {
                 _ => return error DriverErr.CompilationFailed,
             }
-            continue while entry.inherent or entry.negative or entry.trait_decl != iface;
-            let subject? = pipeline_session.subject_head_decl(fc.pool, entry.subject) else { continue; }
-            let witness = luna_body_ir.BodyWitnessRecord {
-                kind: .frozen_impl(entry.impl_decl),
-                trait_decl: iface,
-                phase: .runtime_phase,
-                subject: luna_pool.TypeRef.pure_core(entry.subject),
-                impl_subst: luna_base.ExtraSlice.EMPTY,
-                env_deliveries: luna_base.ExtraSlice.EMPTY,
-            }
-            let method? = luna_verify.drop_method(fc, witness)! {
-                _ => return error DriverErr.CompilationFailed,
-            } else { continue; }
-            let ops = luna_verify.LateDropEffect.selected(fc, method)! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-            if not ops.is_empty() {
-                let _ = subjects.insert(subject);
+            for i in 0usize..count {
+                let entry = fc.impl_entry(lane, i)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+                continue while entry.inherent or entry.negative or entry.trait_decl != iface;
+                let subject? = pipeline_session.subject_head_decl(fc.pool, entry.subject) else { continue; }
+                let witness = luna_body_ir.BodyWitnessRecord {
+                    kind: .frozen_impl(entry.impl_decl),
+                    trait_decl: iface,
+                    phase: .runtime_phase,
+                    subject: luna_pool.TypeRef.pure_core(entry.subject),
+                    impl_subst: luna_base.ExtraSlice.EMPTY,
+                    env_deliveries: luna_base.ExtraSlice.EMPTY,
+                }
+                let method? = luna_verify.drop_method(fc, witness)! {
+                    _ => return error DriverErr.CompilationFailed,
+                } else { continue; }
+                let ops = luna_verify.LateDropEffect.selected(fc, method)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+                if not ops.is_empty() {
+                    let _ = subjects.insert(subject);
+                }
             }
         }
         self.subjects.* = subjects;
@@ -298,7 +334,12 @@ impl CleanupReplay {
             let node = luna_body_ir.ExprId.new(i.as(u32)).unwrap();
             if body.ty_of(node) is t? do { work.push(t.core); }
         }
+        -- Type-changing recursive pointers can generate infinitely many
+        -- distinct substitutions. Fall back to a full instance check if
+        -- the layout walk grows beyond the frozen input pool.
+        let budget = fc.pool.total_local_term_count();
         while work.pop() is core? do {
+            return true while seen.len() > budget;
             continue while core.is_preinterned() or seen.contains(core);
             let _ = seen.insert(core);
             if pipeline_session.subject_head_decl(fc.pool, core) is head? do {
@@ -323,25 +364,113 @@ impl CleanupReplay {
         false
     }
 
+    -- Called before releasing a verified body. Only appending the compact
+    -- edge list requires a lock. No view into the body survives publication.
+    fn observe(*self, fc: *Fcu, owner: DeclId) {
+        var uses = Vec<CleanupUse>.new();
+        do {
+            let guard? = fc.decls.body(owner) else { return; }
+            let ir = guard.view();
+            let base = fc.decls.first_local();
+            let ops = ir.ops_slice();
+            for k in 0usize..ops.len() {
+                continue while not (ops[k].* matches .function or .function_instance or .trait_method
+                    or .associated_value or .dyn_call or .planned_fn_instance);
+                let expr = luna_body_ir.ExprId.new(k.as(u32)).unwrap();
+                let target? = revisions.FileReads.target(ir, expr) else { continue; }
+                if target.raw_u32() >= base {
+                    uses.push(CleanupUse { owner: owner, target: target });
+                }
+            }
+            if self.mentions(fc, ir) {
+                uses.push(CleanupUse { owner: owner, target: null });
+            }
+        }
+        if not uses.is_empty() {
+            let locked = self.uses.lock();
+            locked.as_ptr().extend_from_slice(uses.as_slice());
+        }
+    }
+
+    -- A caller can hide the responsible type behind a zero-argument
+    -- private helper. Include its transitive callers while keeping the
+    -- final decision on the concrete instance graph.
+    fn affected(*self) -> HashSet<DeclId> where quote fc: *Fcu {
+        let base = fc.decls.first_local();
+        let count = fc.decls.len();
+        for i in 0usize..count {
+            let id = DeclId.new(base + i.as(u32)).unwrap();
+            if fc.decls.has_cached_body(id) { self.observe(fc, id); }
+        }
+        var incoming = Vec<Vec<DeclId>>.with_capacity(count);
+        for _ in 0usize..count { incoming.push(Vec<DeclId>.new()); }
+        var work = Vec<DeclId>.new();
+        let locked = self.uses.lock();
+        let uses = locked.as_ptr();
+        for i in 0usize..uses.len() {
+            let item = uses.get(i).unwrap();
+            if item.target is target? do {
+                let index = (target.raw_u32() - base).as(usize);
+                if index < count { incoming[index].push(item.owner); }
+            } else {
+                work.push(item.owner);
+            }
+        }
+        var seen = HashSet<DeclId>.new();
+        while work.pop() is owner? do {
+            continue while seen.contains(owner);
+            let _ = seen.insert(owner);
+            let index = (owner.raw_u32() - base).as(usize);
+            work.extend_from_slice(incoming[index].as_slice());
+        }
+        seen
+    }
+
     fn check(*self, pkg: PackageId) -> !DriverErr void where quote fc: *Fcu {
+        let result = self.replay<fc>(pkg);
+        if self.bindings.restore_discarded.* {
+            -- Match the normal streaming publication boundary. Transparent
+            -- bodies are still needed to instantiate imported definitions.
+            for i in 0usize..fc.decls.len() {
+                let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+                continue while not fc.decls.has_cached_body(id) or fc.decls.metadata(id).unwrap().transparent;
+                continue while fc.decls.summary(id).is_none();
+                return error DriverErr.CompilationFailed while not fc.decls.discard_body(id);
+            }
+        }
+        result!;
+    }
+
+    fn replay(*self, pkg: PackageId) -> !DriverErr void where quote fc: *Fcu {
         var queue = MonoQueue<fc>.new();
-        let sources? = self.bindings.pipeline.sources else { return error DriverErr.CompilationFailed; }
+        let reachable = self.affected<fc>();
         for i in 0usize..fc.decls.len() {
             let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
             let src? = fc.decls.source(id) else { continue; }
-            continue while src.pkg != pkg or src.owner.item_tag != .fn_def
-                or src.owner.lexical_parent.is_some() or src.owner.modifiers.is_comptime
-                or src.owner.modifiers.is_spec;
-            let affected = do {
-                let guard? = fc.decls.body(id) else { continue; }
-                self.mentions(fc, guard.view())
+            continue while src.pkg != pkg or not reachable.contains(id)
+                or src.owner.modifiers.is_comptime
+                or src.owner.modifiers.is_spec or self.bindings.pipeline.needs_arguments(id);
+            if src.owner.item_tag == .test_def {
+                ensure_local_body_for_codegen(fc, id, self.bindings)!;
+                root(queue.ref, id)!;
+                continue;
             }
-            continue while not affected;
+            continue while src.owner.item_tag != .fn_def;
+            let sources? = self.bindings.pipeline.sources else { return error DriverErr.CompilationFailed; }
             let input? = sources.input(id) else { continue; }
+            -- A method on a concrete impl can have a closed frame without
+            -- any caller. An impl that needs its own substitutions cannot.
+            if src.owner.lexical_parent is local? do {
+                let parent? = input.relocate(local) else { continue; }
+                let enclosing? = input.owner(parent) else { continue; }
+                continue while not (enclosing.item_tag matches .impl_def or .impl_trait_def or .mod_def);
+                continue while codegen_cache.hir_owner_has_generic_params(input.hir, enclosing);
+            }
             let args = luna_elab.standalone_arguments(fc, input, id)! {
                 _ => return error DriverErr.CompilationFailed,
             }
             let actuals? = args else { continue; }
+            ensure_local_body_for_codegen(fc, id, self.bindings)!;
             root(queue.ref, id, .arguments = actuals.as_slice())!;
         }
         var proofs = DeclarationProofs {}

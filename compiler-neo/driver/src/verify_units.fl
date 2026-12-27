@@ -561,6 +561,7 @@ fn publish(
     batch: Slice<Pending>,
     private_group: bool,
     discard: bool,
+    .replay: ?*codegen.CleanupReplay = null,
     .checks: ?*luna_verify.CallbackChecks = null,
     .pool: ?*ThreadPool<jobs.Job> = null,
     .cancel: ?*cancellation.Token = null,
@@ -593,6 +594,7 @@ fn publish(
         for i in 0usize..batch.len() {
             let id = batch[i].decl.*;
             continue while fc.decls.metadata(id).unwrap().transparent;
+            if replay is plan? do { plan.observe(fc, id); }
             return error DriverErr.CompilationFailed while not fc.decls.discard_body(id);
         }
     }
