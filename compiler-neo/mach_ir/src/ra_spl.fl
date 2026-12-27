@@ -735,7 +735,7 @@ pub fn allocate_hybrid_3tier(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes func.mutate_outcomes(alloc),
+    outcomes func.mutate_outcomes(alloc) and read(alloc),
 {
     var used_spl = false;
     var coalesced = 0u32;
