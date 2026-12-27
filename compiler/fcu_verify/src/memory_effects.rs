@@ -91,6 +91,39 @@ fn view_call_args(body: BodyIrRef<'_>, expr: ExprId) -> Vec<(usize, ExprId)> {
     }
 }
 
+/// A footprint erases the distinction between moving an allocation and
+/// retiring its elements. Recover it for this exact formal and field path.
+/// An unqualified kill, an ancestor, or a descendant may touch the same
+/// storage. Sibling fields and other formals have their own footprints.
+fn allocation_only_kill(guarantees: &[u32], slot: u32, projection: &Projection) -> bool {
+    let path: &[u32] = match projection {
+        Projection::Interior => &[],
+        Projection::InteriorPath(fields) => fields,
+        _ => return false,
+    };
+    let mut allocation = false;
+    for guarantee in SignatureGuarantee::decode(guarantees) {
+        match guarantee {
+            SignatureGuarantee::KillAllocation(s) if s == slot && path.is_empty() => {
+                allocation = true;
+            }
+            SignatureGuarantee::KillAllocationPath(s, p) if s == slot && p == path => {
+                allocation = true;
+            }
+            SignatureGuarantee::Kill(s) | SignatureGuarantee::KillInterior(s) if s == slot => {
+                return false;
+            }
+            SignatureGuarantee::KillInteriorPath(s, p)
+                if s == slot && (path.starts_with(p) || p.starts_with(path)) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    allocation
+}
+
 fn footprint_subsumed(actual: &FootprintEntry, allowed: &[FootprintEntry]) -> bool {
     allowed.iter().any(|a| {
         a.kind == actual.kind
@@ -13364,21 +13397,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 // (`kill(self.sub_view(..))`, `KillInterior`) destroy the
                                 // element values and therefore extend to `[d..=u8::MAX]`.
                                 let is_alloc_only =
-                                    SignatureGuarantee::decode(guarantees).any(|g| {
-                                        matches!(
-                                            g,
-                                            SignatureGuarantee::KillAllocation(slot)
-                                                | SignatureGuarantee::KillAllocationPath(slot, _)
-                                                if slot == fp.slot
-                                        )
-                                    }) && !SignatureGuarantee::decode(guarantees).any(|g| {
-                                        matches!(
-                                            g,
-                                            SignatureGuarantee::KillInterior(_)
-                                                | SignatureGuarantee::KillInteriorPath(_, _)
-                                                | SignatureGuarantee::Kill(_)
-                                        )
-                                    });
+                                    allocation_only_kill(guarantees, fp.slot, &fp.field_or_target);
                                 if is_interior {
                                     let arg_pointee_is_owned = arg_exprs
                                         .get(fp.slot as usize)

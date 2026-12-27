@@ -750,6 +750,41 @@ pub fn main() -> i32 { sized(3usize, 8usize) }
 }
 
 #[test]
+fn allocation_depth_tracks_each_directory_field() {
+    let source = r#"
+use std.prelude.*;
+
+struct Directory { tags: Vec<u32>, rows: Vec<Vec<u8>> }
+impl Directory {
+    pub fn append(*self)
+    where
+        outcomes modify(self) and kill(self.tags.storage_view(), self.rows.buffer()) and io_effect(),
+    {
+        self.tags.clear();
+        self.rows.push(Vec<u8>.new());
+    }
+}
+
+fn observe(dst: *Directory, src: Slice<u8>) -> u8 {
+    dst.append();
+    src[0usize].*
+}
+"#;
+    let good = check_source("sibling_storage", source);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+
+    let retired = source
+        .replace("self.rows.buffer()", "self.rows.storage_view()")
+        .replace("self.rows.push(Vec<u8>.new());", "self.rows.clear();");
+    let bad = check_source("retired_rows", &retired);
+    assert_has_error_code(&bad, 7302, "clearing rows destroys their inner allocations");
+
+    let outer = source.replace("src: Slice<u8>) -> u8", "src: Slice<u32>) -> u32");
+    let bad = check_source("retired_tags", &outer);
+    assert_has_error_code(&bad, 7302, "the sibling tags themselves are retired");
+}
+
+#[test]
 fn nested_allocations_survive_directory_growth_but_not_clear() {
     let source = r#"
 use std.prelude.*;
