@@ -750,6 +750,30 @@ pub fn main() -> i32 { sized(3usize, 8usize) }
 }
 
 #[test]
+fn atomic_load_has_a_read_only_memory_contract() {
+    let source = r#"
+use std.sync.atomics.{AtomicUsize, AtomicOrdering}
+use std.prelude.*;
+
+pub fn inspect(counter: *AtomicUsize) -> usize
+where
+    outcomes read(counter) and system(),
+{
+    counter.load(AtomicOrdering.acquire)
+}
+"#;
+    let read = check_source("atomic_load_read", source);
+    assert_eq!(read.error_count, 0, "{:?}", read.diagnostics);
+
+    let store = source.replace(
+        "counter.load(AtomicOrdering.acquire)",
+        "counter.store(9usize, AtomicOrdering.release);\n    counter.load(AtomicOrdering.acquire)",
+    );
+    let write = check_source("atomic_load_write", &store);
+    assert_has_error_code(&write, 7301, "a store cannot satisfy a read-only contract");
+}
+
+#[test]
 fn loaded_pointer_relays_projected_kills_without_proving_separation() {
     let source = r#"
 use std.prelude.*;
