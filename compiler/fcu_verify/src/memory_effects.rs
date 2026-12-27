@@ -18840,6 +18840,41 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if !learn {
             return true;
         }
+        // A concrete, uniquely dispatched override also denotes its
+        // interface's projection on this receiver. Do not identify
+        // parameterized interfaces or named implementations by spelling.
+        if let Some(implementation) = parent
+            && implementation.named_impl.is_none()
+            && implementation.phase != fcu::ImplPhase::Comptime
+            && fcu
+                .pool
+                .extra_slice(implementation.methods)
+                .contains(&decl.0)
+            && let Some(interface) = fcu.decls.traits.get(implementation.trait_decl.0)
+            && interface.type_params.is_empty()
+            && let Some(selected) = fcu.decls.meta(decl)
+        {
+            let mut matching = fcu
+                .pool
+                .extra_slice(interface.members)
+                .iter()
+                .copied()
+                .map(DeclId)
+                .filter(|&id| {
+                    fcu.decls.meta(id).is_some_and(|m| {
+                        m.flags.contains(DeclFlags::IS_SPEC) && m.name == selected.name
+                    })
+                });
+            if let Some(member) = matching.next()
+                && matching.next().is_none()
+            {
+                out.push(RangeView {
+                    slot,
+                    path: path.clone(),
+                    target: RangeTarget::Accessor(member),
+                });
+            }
+        }
         // A different observation of the same receiver can name a
         // different allocation. Only learn declared accessor identities,
         // including members of a structural union.

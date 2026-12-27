@@ -1319,3 +1319,41 @@ where
         "separation must retain the selected projection",
     );
 }
+
+#[test]
+fn range_separation_forwards_the_selected_concrete_override() {
+    let source = r#"pub trait Windows {
+    spec fn left(*self) -> MemoryView;
+    spec fn right(*self) -> MemoryView;
+}
+pub struct Rows { a: u32, b: u32 }
+impl Windows for Rows {
+    spec fn left(*self) -> MemoryView { self.a }
+    spec fn right(*self) -> MemoryView { self.b }
+}
+fn emit(data: Slice<u8>, out: *W) -> usize
+where
+    W :- Windows,
+    requires separated(data, W.as(Windows).left(out)),
+{
+    data.len()
+}
+pub fn forward(payload: Slice<u8>, out: *Rows) -> usize
+where
+    requires separated(payload, Rows.as(Windows).left(out)),
+{
+    emit(payload, out)
+}
+"#;
+    let valid = check_source("concrete_projection", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    let invalid = check_source(
+        "sibling_projection",
+        &source.replace("Rows.as(Windows).left(out)", "Rows.as(Windows).right(out)"),
+    );
+    assert_has_error_code(
+        &invalid,
+        7307,
+        "the sibling override cannot establish the selected region",
+    );
+}
