@@ -95,6 +95,8 @@ struct Matrix where A :- Allocator, quote alloc: lift *A {
     paths: Vec<u32, .A = A, .allocator = alloc>,
     probes: Vec<Probe, .A = A, .allocator = alloc>,
     work_rows: Vec<Row, .A = A, .allocator = alloc>,
+    first_arm: usize,
+    reachable: Vec<bool, .A = A, .allocator = alloc>,
     domains: Slice<VariantDomain>,
     errors: Slice<TermId>,
     error_domains: ErrorPatternDomains,
@@ -580,6 +582,8 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
             paths: Vec<u32, .A = A, .allocator = alloc>.new(),
             probes: Vec<Probe, .A = A, .allocator = alloc>.new(),
             work_rows: Vec<Row, .A = A, .allocator = alloc>.new(),
+            first_arm: range.start_usize(),
+            reachable: Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(range.len_usize())!,
             domains: domains,
             errors: errors,
             error_domains: error_domains,
@@ -620,13 +624,11 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
             }
         }
 
-        -- A replay can refer to a previous arm range of this body.
-        -- Transfer it once before lowering, then read the stable indices.
-        self.body.arms.try_extend_from_slice(arms)!;
+        -- Reachability is scratch state until the matrix is complete.
+        -- A replay may borrow an earlier arm range from this same body.
         for i in 0usize..range.len_usize() {
-            let index = range.start_usize() + i;
-            var arm = self.body.arms.get(index).unwrap();
-            arm.reachable = false;
+            let arm = arms[i].*;
+            matrix.reachable.try_push(false)!;
             return error BodyErr.InvalidExpression while arm.body.index() >= self.body.expr_count();
 
             var tail: ?usize = null;
@@ -642,7 +644,6 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
             let head =
                 matrix.lower(arm.pattern.raw_u32(), self.body.pat_count(), ExtraSlice.EMPTY, tail, 0usize)!;
             matrix.work_rows.try_push(Row { arm: range.start() + i.as(u32), head: head })!;
-            self.body.arms.set(index, arm);
         }
 
         let root = matrix.compile_staged(0usize, 0usize)!;
@@ -654,6 +655,11 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
             is_exhaustive: matrix.exhaustive,
         }
 
+        let reachable = matrix.reachable;
+        self.body.arms.try_extend_from_slice(arms)!;
+        for i in 0usize..range.len_usize() {
+            self.body.arms[range.start_usize() + i].reachable.* = reachable.get(i).unwrap();
+        }
         return error BodyErr.InvalidPlan while not self.body.validate_plan(plan);
         self.body.match_plans.try_push(plan)!;
         slot

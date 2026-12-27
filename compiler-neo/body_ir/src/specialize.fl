@@ -624,8 +624,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
         let first = self.work_rows.get(rows.start_usize()).unwrap();
         let index? = first.head else {
-            let arm = self.body.*.arms.get_ref(first.arm.as(usize)).unwrap();
-            arm.reachable.* = true;
+            self.reachable.set(first.arm.as(usize) - self.first_arm.*, true);
 
             return self.emit(DecisionNode { kind: .leaf_arm, value: first.arm.as(u64) });
         }
