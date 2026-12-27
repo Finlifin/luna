@@ -1002,12 +1002,24 @@ pub fn elaborate_expr(
     // Patterns in a guard or embedded expression have their own bindings and ownership context.
     let enclosing_alternatives = elab.or_pat_bindings.take();
     let enclosing_whole_depth = std::mem::replace(&mut elab.pattern_whole_binding_depth, 0);
+    // An immediate intrinsic result annotation selects the operation's
+    // concrete result type. It is not a contextual hint for inferring an
+    // ordinary callback expression. Retain the exact type (including its
+    // guarantees) on that node only, never on its argument expressions.
+    let typed_intrinsic = elab.in_typed_intrinsic_cast
+        && matches!(
+            &file.expr(expr_id).kind,
+            OwnedExprKind::Application(callee, _) | OwnedExprKind::ExtendedApplication(callee, _)
+                if matches!(file.expr(*callee).kind, OwnedExprKind::TakeIntrinsic(_))
+        );
     let inner_expected = expected.map(|exp| {
         let unwrapped = unwrap_computation(elab.pool(), exp);
-        if matches!(
-            elab.pool().view(unwrapped.core),
-            TermData::RefinedCallback { .. }
-        ) {
+        if !typed_intrinsic
+            && matches!(
+                elab.pool().view(unwrapped.core),
+                TermData::RefinedCallback { .. }
+            )
+        {
             TypeRef::new(elab.pool().callback_base(unwrapped.core), unwrapped.env)
         } else {
             exp

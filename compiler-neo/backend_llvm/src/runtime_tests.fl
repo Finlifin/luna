@@ -85,9 +85,10 @@ typealias Release =
     ^attrs.abi(.c)
     unsafe fn(*Pool, *u8, usize, *StackPoolReceipt) -> void;
 
-typealias Probe =
+typealias Probe = refines { nonescaping_args(itself) } (
     ^attrs.abi(.c)
-    unsafe fn(Acquire, Release, *Pool) -> i32;
+    unsafe fn(Acquire, Release, *Pool) -> i32
+);
 
 test bounded_stack_pool_callbacks_hold_the_original_receipt {
     run_bounded(false);
@@ -126,7 +127,8 @@ fn run_bounded(install: bool) {
         -- C ABI. Keep the module and pool alive through every handoff.
         let lib = unsafe { llvm_kit.SystemLibrary.open(name.as_str()) }.unwrap();
         let symbol = unsafe { lib.require("flurry_probe", Probe) }.unwrap();
-        let status = unsafe { symbol.get()(bounded_acquire, bounded_release, pool.ref) }
+        let probe: Probe = unsafe { symbol.get() }
+        let status = unsafe { probe(bounded_acquire, bounded_release, pool.ref) }
         std.panic.assert_eq(status, 42i32);
         std.panic.assert_eq(pool.active_slots(), 0usize);
         std.fs.remove_file(obj.as_str()).unwrap();
