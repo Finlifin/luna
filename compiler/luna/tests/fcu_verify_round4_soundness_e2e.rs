@@ -1248,6 +1248,41 @@ fn run(input: *u32) {
 }
 
 #[test]
+fn aggregate_loans_follow_projection_and_scope_exit() {
+    let dir = fresh_temp_dir("aggregate_loan_scope");
+    let source = r#"use std.prelude.*;
+struct Unit { data: Vec<u32>, result: ?u32 = null }
+struct State { unit: *Unit, value: ?u32, other: *Unit }
+struct Wrap { payload: State }
+fn build() -> Unit {
+    var scratch = Unit { data: Vec<u32>.new() }
+    var sibling = Unit { data: Vec<u32>.new() }
+    let keep = do {
+        let unit = scratch.ref;
+        var state = State { unit: unit, value: unit.result.*, other: sibling.ref }
+        state.other
+    }
+    let out = scratch;
+    let _ = keep.data.len();
+    out
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "sibling_only", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (label, value) in [
+        ("pointer", "state.unit"),
+        ("nested", "let wrap = Wrap { payload: state } wrap.payload.unit"),
+    ] {
+        let src = source.replace("state.other", value);
+        let (errors, diagnostics) = check_case(&dir, label, &src);
+        assert!(
+            errors > 0 && diagnostics.contains("E7403"),
+            "{label}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn separation_survives_typed_sibling_stores_but_not_pointer_replacement() {
     let dir = fresh_temp_dir("separation-slot-stores");
     let source = r#"use std.prelude.*;

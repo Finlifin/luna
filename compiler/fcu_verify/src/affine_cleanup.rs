@@ -152,6 +152,49 @@ struct BorrowTarget {
     field: Option<u32>,
 }
 
+/// A product owns the loans of its fields, including repeated loans of
+/// one owner. Keep their paths so a projected pointer can outlive the
+/// aggregate without pinning unrelated siblings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BorrowedValue {
+    Direct(BorrowTarget),
+    Fields(std::sync::Arc<[(u32, BorrowedValue)]>),
+}
+
+impl BorrowedValue {
+    fn each(&self, visit: &mut impl FnMut(BorrowTarget)) {
+        match self {
+            Self::Direct(slot) => visit(*slot),
+            Self::Fields(items) => {
+                for (_, item) in items.iter() {
+                    item.each(visit);
+                }
+            }
+        }
+    }
+
+    fn project(&self, steps: &[Option<u32>]) -> Option<Self> {
+        let mut item = self;
+        for index in steps {
+            let Self::Fields(fields) = item else {
+                return None;
+            };
+            let Some(index) = index else {
+                // Keep every possible target for an unresolved field.
+                return Some(item.clone());
+            };
+            item = &fields.iter().find(|(i, _)| i == index)?.1;
+        }
+        Some(item.clone())
+    }
+}
+
+impl From<BorrowTarget> for BorrowedValue {
+    fn from(value: BorrowTarget) -> Self {
+        Self::Direct(value)
+    }
+}
+
 /// Cold per-local tracking vectors allocated only when a local participates in partial field
 /// moves, deferred multi-path drop flags, or field-granular borrows. Keeping these out of
 /// `LocalTrack` shrinks per-branch `Vec<LocalTrack>::clone` by ~4x for typical locals.
@@ -182,8 +225,8 @@ struct LocalTrack {
     mut_borrows: u16,
     whole_borrows: u16,
     last_borrow_expr: ExprId,
-    /// Active borrow held BY this local (when this local is a pointer referencing another local).
-    holds_borrow: Option<BorrowTarget>,
+    /// Active loans held directly by this local or by its fields.
+    holds_borrow: Option<BorrowedValue>,
     /// True if this local holds a one-shot (`FnOnce`-like) closure that consumes an affine capture.
     is_oneshot_closure: bool,
     /// True if this local is statically proven to hold a repeatable callable (e.g. non-consuming closure literal,
@@ -386,7 +429,29 @@ impl FlowState {
         }
     }
 
-    fn release_borrow_target(&mut self, target: BorrowTarget) {
+    fn clone_held_borrow(
+        &mut self,
+        local: LocalIdx,
+        steps: &[Option<u32>],
+        expr: ExprId,
+    ) -> Option<BorrowedValue> {
+        let value = self
+            .locals
+            .get(local.index())?
+            .holds_borrow
+            .as_ref()?
+            .project(steps)?;
+        value.each(&mut |bt| self.acquire_borrow(bt.owner, bt.is_mut, bt.field, expr));
+        Some(value)
+    }
+
+    fn release_borrow_target(&mut self, target: impl Into<BorrowedValue>) {
+        target
+            .into()
+            .each(&mut |slot| self.release_borrow_slot(slot));
+    }
+
+    fn release_borrow_slot(&mut self, target: BorrowTarget) {
         if let Some(owner_track) = self.locals.get_mut(target.owner.index()) {
             if target.is_mut {
                 owner_track.mut_borrows = owner_track.mut_borrows.saturating_sub(1);
@@ -1103,7 +1168,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         self.widen_reentry(state, &returns, expr);
     }
 
-    fn check_expr(&mut self, state: &mut FlowState, expr: ExprId) -> Option<BorrowTarget> {
+    fn check_expr(&mut self, state: &mut FlowState, expr: ExprId) -> Option<BorrowedValue> {
         if expr.is_none() || expr.index() >= self.body.node_count() || state.diverged {
             return None;
         }
@@ -2068,7 +2133,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 let mut fallthrough_state = state.clone();
                 let mut joined: Option<FlowState> = None;
-                let mut joined_borrow: Option<BorrowTarget> = None;
+                let mut joined_borrow: Option<BorrowedValue> = None;
                 let mut joined_owned_dyn: Option<bool> = None;
                 let scrut_ty_for_exhaust = direct_affine_local
                     .map(|l| self.body.locals[l.index()].ty.core)
@@ -2668,11 +2733,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             AffineParamDisposition::BorrowRead
                         },
                     );
-                    Some(BorrowTarget {
+                    Some(BorrowedValue::Direct(BorrowTarget {
                         owner: local,
                         is_mut,
                         field: field_opt,
-                    })
+                    }))
                 } else {
                     self.check_expr(state, target)
                 }
@@ -2688,7 +2753,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             ExprView::ReadPtr(ptr) => {
                 let borrow = self.check_expr(state, ptr);
                 if let Some(bt) = borrow {
-                    self.record_param_use(bt.owner, AffineParamDisposition::BorrowRead);
+                    bt.each(&mut |slot| {
+                        self.record_param_use(slot.owner, AffineParamDisposition::BorrowRead)
+                    });
                     state.release_borrow_target(bt);
                 } else if let Some((local, _)) = self.resolve_root_local(ptr) {
                     if type_is_pointer(
@@ -2793,7 +2860,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         } else {
                             self.check_local_readable(state, local, None, expr);
                         }
-                        return None;
+                        return state.clone_held_borrow(local, &steps, expr);
                     }
                     if steps.len() == 1 {
                         if let Some(fidx) = first_field {
@@ -2801,7 +2868,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             if root_carries_oneshot {
                                 self.last_expr_is_oneshot_closure = true;
                             }
-                            return None;
+                            return state.clone_held_borrow(local, &steps, expr);
                         }
                     } else if let Some(fidx) = first_field {
                         // Issue 0234 / 0263: walk the entire projection chain `steps` across
@@ -2865,7 +2932,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             );
                         }
                         self.use_local_field(state, local, fidx, false, expr);
-                        return None;
+                        return state.clone_held_borrow(local, &steps, expr);
                     }
                     self.use_local_value(state, local, expr);
                     return None;
@@ -2874,9 +2941,16 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 // Temporary rvalue projection (`make(7, log.ref).id`, `make_tok().id`, Issue 0045):
                 // evaluate `root_expr` once, enforce `Linear` consumption (`E7409`), and record
                 // implicit `Drop` root(s) for the discarded temporary or unmoved sibling fields.
-                if let Some(bt) = self.check_expr(state, root_expr) {
-                    state.release_borrow_target(bt);
-                }
+                let projected = self.check_expr(state, root_expr).and_then(|value| {
+                    let field = value.project(&steps);
+                    if let Some(selected) = &field {
+                        selected.each(&mut |bt| {
+                            state.acquire_borrow(bt.owner, bt.is_mut, bt.field, expr)
+                        });
+                    }
+                    state.release_borrow_target(value);
+                    field
+                });
                 if root_expr.is_some() && root_expr.index() < self.body.node_count() {
                     let root_ty = self.body.ty(root_expr).core;
                     if !type_is_pointer(self.pt.fcu, root_ty) {
@@ -2967,7 +3041,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                     }
                 }
-                None
+                projected
             }
 
             // ── Calls & Intrinsics ──────────────────────────────────────────
@@ -3018,7 +3092,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 } else {
                     None
                 };
-                let mut temp_borrows: SmallVec<[BorrowTarget; 4]> = SmallVec::new();
+                let mut temp_borrows: SmallVec<[BorrowedValue; 4]> = SmallVec::new();
                 let mut any_arg_oneshot = false;
                 for (arg_idx, arg) in arguments.iter().enumerate() {
                     let arg_local_root = self.resolve_root_local(arg.value);
@@ -3137,9 +3211,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 let returns_ptr = type_is_pointer(self.pt.fcu, self.body.ty(expr).core);
                 if returns_ptr {
-                    let propagated = temp_borrows.first().copied();
-                    for bt in temp_borrows.iter().skip(1) {
-                        state.release_borrow_target(*bt);
+                    let mut temps = temp_borrows.into_iter();
+                    let propagated = temps.next();
+                    for bt in temps {
+                        state.release_borrow_target(bt);
                     }
                     propagated
                 } else {
@@ -3193,7 +3268,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 } else {
                     None
                 };
-                let mut temp_borrows: SmallVec<[BorrowTarget; 4]> = SmallVec::new();
+                let mut temp_borrows: SmallVec<[BorrowedValue; 4]> = SmallVec::new();
                 let mut any_arg_oneshot = false;
                 for (arg_idx, arg) in arguments.iter().enumerate() {
                     let arg_local_root = self.resolve_root_local(arg);
@@ -3306,9 +3381,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 let returns_ptr = type_is_pointer(self.pt.fcu, self.body.ty(expr).core);
                 if returns_ptr {
-                    let propagated = temp_borrows.first().copied();
-                    for bt in temp_borrows.iter().skip(1) {
-                        state.release_borrow_target(*bt);
+                    let mut temps = temp_borrows.into_iter();
+                    let propagated = temps.next();
+                    for bt in temps {
+                        state.release_borrow_target(bt);
                     }
                     propagated
                 } else {
@@ -3396,7 +3472,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 arguments,
                 ..
             } => {
-                let mut recv_borrow: Option<BorrowTarget> = None;
+                let mut recv_borrow: Option<BorrowedValue> = None;
                 if !by_value_receiver {
                     // `*self` trait method dispatch borrows the trait-object receiver without
                     // moving it, so `p: dyn Trait` remains live for subsequent calls and scope-exit
@@ -3467,11 +3543,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 AffineParamDisposition::BorrowRead
                             },
                         );
-                        recv_borrow = Some(BorrowTarget {
+                        recv_borrow = Some(BorrowedValue::Direct(BorrowTarget {
                             owner: local,
                             is_mut,
                             field: field_opt,
-                        });
+                        }));
                     } else {
                         if let Some(bt) = self.check_expr(state, receiver) {
                             recv_borrow = Some(bt);
@@ -4028,31 +4104,37 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             | ExprView::AnonRecord(items) => {
                 let mut any_oneshot = false;
                 let mut any_linear = false;
-                for it in items.iter() {
+                let mut borrowed = Vec::new();
+                for (index, it) in items.iter().enumerate() {
                     self.last_expr_is_oneshot_closure = false;
                     self.last_expr_is_linear_closure = false;
-                    self.check_expr(state, it);
+                    if let Some(target) = self.check_expr(state, it) {
+                        borrowed.push((index as u32, target));
+                    }
                     any_oneshot |= self.last_expr_is_oneshot_closure;
                     any_linear |= self.last_expr_is_linear_closure;
                 }
                 self.last_expr_is_oneshot_closure = any_oneshot;
                 self.last_expr_is_linear_closure = any_linear;
-                None
+                (!borrowed.is_empty()).then(|| BorrowedValue::Fields(borrowed.into()))
             }
 
             ExprView::Record { fields, .. } | ExprView::Variant { fields, .. } => {
                 let mut any_oneshot = false;
                 let mut any_linear = false;
-                for f in fields.iter() {
+                let mut borrowed = Vec::new();
+                for (index, f) in fields.iter().enumerate() {
                     self.last_expr_is_oneshot_closure = false;
                     self.last_expr_is_linear_closure = false;
-                    self.check_expr(state, f);
+                    if let Some(target) = self.check_expr(state, f) {
+                        borrowed.push((index as u32, target));
+                    }
                     any_oneshot |= self.last_expr_is_oneshot_closure;
                     any_linear |= self.last_expr_is_linear_closure;
                 }
                 self.last_expr_is_oneshot_closure = any_oneshot;
                 self.last_expr_is_linear_closure = any_linear;
-                None
+                (!borrowed.is_empty()).then(|| BorrowedValue::Fields(borrowed.into()))
             }
 
             ExprView::Object(entries) => {
@@ -4480,7 +4562,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         state: &mut FlowState,
         local: LocalIdx,
         expr: ExprId,
-    ) -> Option<BorrowTarget> {
+    ) -> Option<BorrowedValue> {
         let idx = local.index();
         if idx >= state.locals.len() {
             return None;
@@ -4543,11 +4625,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         if is_copy {
             self.record_param_use(local, AffineParamDisposition::Copy);
             // Copying a pointer local propagates the borrow target it holds (if any).
-            if let Some(bt) = state.locals[idx].holds_borrow {
-                state.acquire_borrow(bt.owner, bt.is_mut, bt.field, expr);
-                return Some(bt);
-            }
-            return None;
+            return state.clone_held_borrow(local, &[], expr);
         }
 
         // Affine `Once` move!
@@ -4614,12 +4692,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     if !pinned.contains(&env_loc) {
                         pinned.push(env_loc);
                     }
-                    if let Some(bt) = state.locals[env_loc.index()].holds_borrow
-                        && bt.owner != binding
-                        && bt.owner.index() < state.locals.len()
-                        && !pinned.contains(&bt.owner)
-                    {
-                        pinned.push(bt.owner);
+                    if let Some(value) = &state.locals[env_loc.index()].holds_borrow {
+                        value.each(&mut |bt| {
+                            if bt.owner != binding
+                                && bt.owner.index() < state.locals.len()
+                                && !pinned.contains(&bt.owner)
+                            {
+                                pinned.push(bt.owner);
+                            }
+                        });
                     }
                 }
             }
