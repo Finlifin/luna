@@ -113,6 +113,50 @@ impl:wide FlowLowerer {
         -- bits participate. Bit six selects three consecutive limbs
         -- of (ah, al, bh, bl), then each word funnel takes bits 0..6.
         let shift = self.emit_mem_load(rid, amount, 0i32, word, false, span, inst);
+        self.wide_funnel_words(rid, left, ah, al, bh, bl, shift, span, inst)
+    }
+
+    -- Ordinary shifts take a u32 count, not a wide address like fshl
+    -- and fshr. Reuse the limb selector with zero or sign extension.
+    fn wide_shift(
+        *self,
+        rid: FlowRegionId,
+        left: bool,
+        arithmetic: bool,
+        value: FlowValId,
+        shift: FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !LoweringErr FlowValId {
+        let word = self.ty_u64.*;
+        let high = self.emit_mem_load(rid, value, 8i32, word, false, span, inst);
+        let low = self.emit_mem_load(rid, value, 0i32, word, false, span, inst);
+        let fill = if arithmetic {
+            let top = self.emit_const_int(rid, word, 63u64, span);
+            self.emit_int_binop(rid, .bit_sar, .wrapping, word, high, top, span, inst)
+        } else {
+            self.emit_const_int(rid, word, 0u64, span)
+        }
+        if left {
+            self.wide_funnel_words(rid, true, high, low, fill, fill, shift, span, inst)
+        } else {
+            self.wide_funnel_words(rid, false, fill, fill, high, low, shift, span, inst)
+        }
+    }
+
+    fn wide_funnel_words(
+        *self,
+        rid: FlowRegionId,
+        left: bool,
+        ah: FlowValId,
+        al: FlowValId,
+        bh: FlowValId,
+        bl: FlowValId,
+        shift: FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !LoweringErr FlowValId {
+        let word = self.ty_u64.*;
         let half = self.emit_const_int(rid, word, 64u64, span);
         let side = self.emit_int_binop(rid, .bit_and, .wrapping, word, shift, half, span, inst);
         let cc = if left { FlowCmpKind.eq } else { FlowCmpKind.ne }

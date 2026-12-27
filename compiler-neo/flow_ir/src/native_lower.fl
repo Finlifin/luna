@@ -2041,6 +2041,8 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
     let owner = fc.decls.add(.name = fn_name, .exported = true);
     let target = fc.decls.add(.name = target_name);
     let pool = fc.ref.pool;
+    let wide = TypeId.from_term(pool, TermId.ty_u128).unwrap();
+    let signed_wide = TypeId.from_term(pool, TermId.ty_i128).unwrap();
     let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).unwrap();
     let ty_i64 = TypeId.from_term(pool, TermId.ty_i64).unwrap();
     let ty_u32 = TypeId.from_term(pool, TermId.ty_u32).unwrap();
@@ -2115,7 +2117,15 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
     let c30 = push_test_intrinsic(ir.ref, target, .scalar_maximum, [a_f32, b_f32].as_slice(), ty_f32);
     let c31 = push_test_intrinsic(ir.ref, target, .float_fma, [a_f32, b_f32, b_f32].as_slice(), ty_f32);
     let c32 = push_test_intrinsic(ir.ref, target, .scalar_powi, [b_f32, a_u32].as_slice(), ty_f32);
+    let x = ir.append(.lit_u64, 1u64, wide, env, ItemRelSpan.SYNTHETIC);
+    let y = ir.append(.lit_i64, u64.MAX, signed_wide, env, ItemRelSpan.SYNTHETIC);
+    let left = push_test_intrinsic(ir.ref, target, .wrapping_shl, [x, a_u32].as_slice(), wide);
+    let right = push_test_intrinsic(ir.ref, target, .wrapping_shr, [x, a_u32].as_slice(), wide);
+    let signed = push_test_intrinsic(ir.ref, target, .wrapping_shr, [y, a_u32].as_slice(), signed_wide);
     let stmts = [
+        left,
+        right,
+        signed,
         c1,
         c2,
         c3,
@@ -2176,6 +2186,15 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
         )
             .unwrap();
     std.panic.assert_eq(out.import_syms.len(), 0usize);
+    -- A 128-bit temporary is a frame address, never a scalar ALU input.
+    var slots = 0usize;
+    for i in 0usize..out.graph.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let hot = out.graph.hot_row(id).unwrap();
+        if hot.op == .stack_slot and hot.data == 16u64 { slots += 1usize; }
+        if hot.op == .int_binary { std.panic.assert(not native_lower_wide.wide_integer(hot.result_ty.term())); }
+    }
+    std.panic.assert(slots >= 5usize);
 }
 
 test native_symbols_preserve_bodyless_imports_across_private_name_collisions {

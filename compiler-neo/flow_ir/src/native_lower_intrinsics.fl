@@ -555,6 +555,15 @@ impl:intrinsics FlowLowerer {
                 self.emit_int_binop(rid, bop, .wrapping, ty, args[0usize].*, args[1usize].*, span, inst);
             return self.emit_canonicalize_int(rid, raw, ty, span, inst);
         }
+        if wide_integer(ty.term()) and args.len() >= 2usize {
+            let left = op == .bit_left or op == .wrapping_shl;
+            let right = op == .bit_right or op == .wrapping_shr or op == .bit_signed_right;
+            if left or right {
+                let arithmetic =
+                    op == .bit_signed_right or (op == .wrapping_shr and is_signed_int_term(ty.term()));
+                return self.wide_shift(rid, left, arithmetic, args[0usize].*, args[1usize].*, span, inst)!;
+            }
+        }
         if op == .bit_left or op == .wrapping_shl {
             return null while args.len() < 2usize;
             let w = int_bit_width(ty.term()).unwrap_or(64u32);
