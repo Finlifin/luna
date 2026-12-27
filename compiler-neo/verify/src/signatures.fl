@@ -480,34 +480,49 @@ fn make_row(pool: *SemanticPool, tag: RawTermTag, items: *Vec<u32>) -> TermId {
     pool.intern(tag, 0u32, items.as_slice())
 }
 
--- A checked AsCell on a record value can project a field through
--- the receiver's final load. Match that exact exchange in both
--- directions: `p.*` covers `p.field.*`, and `p.field.*` covers
--- `p.*.field`, never the bare address `p.field` or a sibling field.
+-- A checked AsCell can load a whole record before projecting its
+-- inline fields, or load the nested field at the end of the chain.
+-- Compare the same fields in order and require the ordinary load in
+-- both representations. A bare address or a different indirect step
+-- cannot satisfy a loaded receiver.
 fn direct_projection(bound: Place, actual: Place) -> !VerifyErr bool {
     return true while bound.covers(actual);
-    let site = luna_body_ir.ExprId.new(0u32).unwrap();
-    if
-        bound.depth >= 2u32
-            and bound.indirect'bitvec[0..1].as(u32) == 1u32
-            and bound.indirect'bitvec[1..2].as(u32) == 0u32
-            and bound.field_from_end(0u32) == 0u32
-    {
-        let receiver = bound.prefix(bound.depth - 2u32, site)!;
-        let field = bound.field_from_end(1u32);
-        let swapped = receiver.pointee(site)!.project(field, site)!;
-        return true while swapped.covers(actual);
-    }
     return false while bound.depth == 0u32
-        or actual.depth <= bound.depth
+        or actual.depth < bound.depth
         or bound.indirect'bitvec[0..1].as(u32) == 0u32
         or bound.field_from_end(0u32) != 0u32;
-
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
     let receiver = bound.prefix(bound.depth - 1u32, site)!;
-    let field = actual.field_from_end(actual.depth - bound.depth);
-    let address = receiver.project(field, site)!;
-    let loaded = address.pointee(site)!;
-    loaded.covers(actual)
+    if receiver.covers(actual) {
+        -- p.* accepts p.a.b.* but never the address p.a.b.
+        var at = actual.depth - receiver.depth;
+        while at > 0u32 {
+            at -= 1u32;
+            if builtin.math.bit_and(actual.indirect, 1u32.wrapping_shl(at)) != 0u32 {
+                return actual.field_from_end(at) == 0u32;
+            }
+        }
+        return false;
+    }
+
+    -- p.a.b.* also accepts p.*.a.b and p.a.*.b. Only move
+    -- the last load across fields, never across another load.
+    var skipped = 1u32;
+    while skipped < bound.depth {
+        return false while builtin.math.bit_and(bound.indirect, 1u32.wrapping_shl(skipped)) != 0u32;
+        let prefix = bound.prefix(bound.depth - skipped - 1u32, site)!;
+        var swapped = prefix.pointee(site)!;
+        if swapped.covers(actual) {
+            var field = skipped;
+            while field > 0u32 {
+                swapped = swapped.project(bound.field_from_end(field), site)!;
+                field -= 1u32;
+            }
+            return swapped.covers(actual);
+        }
+        skipped += 1u32;
+    }
+    false
 }
 
 impl Signature {
@@ -1123,6 +1138,25 @@ test direct_view_preserves_the_loaded_receiver {
     std.panic.assert(not direct_projection(loaded, address).unwrap());
     std.panic.assert(not direct_projection(elsewhere, value).unwrap());
     std.panic.assert(not direct_projection(loaded, address.project(0u32, site).unwrap()).unwrap());
+}
+
+test direct_view_tracks_nested_inline_fields_without_erasing_loads {
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let root = Place { root: .param, ordinal: 0u32 }
+    let loaded = root.pointee(site).unwrap();
+    let header = root.project(3u32, site).unwrap();
+    let bytes = header.project(2u32, site).unwrap();
+    let nested = bytes.pointee(site).unwrap();
+    let value = loaded.project(3u32, site).unwrap().project(2u32, site).unwrap();
+    std.panic.assert(direct_projection(loaded, nested).unwrap());
+    std.panic.assert(direct_projection(nested, value).unwrap());
+    std.panic.assert(direct_projection(nested, header.pointee(site).unwrap().project(2u32, site).unwrap()).unwrap());
+    std.panic.assert(not direct_projection(loaded, bytes).unwrap());
+    std.panic.assert(not direct_projection(nested, loaded.project(3u32, site).unwrap().project(1u32, site).unwrap()).unwrap());
+    std.panic.assert(not direct_projection(nested, loaded.project(3u32, site).unwrap().pointee(site).unwrap()).unwrap());
+    var other = nested;
+    other.path += 1u64;
+    std.panic.assert(not direct_projection(loaded, other).unwrap());
 }
 
 test result_paths_use_the_same_slot_width_as_summary_places {
