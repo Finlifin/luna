@@ -2109,7 +2109,9 @@ where
     if prof is stats? do {
         stats.iir_instances_us.* += timings.PhaseTimings.elapsed_us(t_iir);
     }
-    return null while not methods.is_empty();
+    -- Rebuild the complete caller graph if a dirty specialization
+    -- introduces a field obligation. The old bundle omits logical calls.
+    return null while bindings.needs_field_replay.* or not methods.is_empty();
 
     -- Verify every recompiled dirty unit preserves its sealed physical key, ABI,
     -- context-passing convention, and (when private) verification summary hash.

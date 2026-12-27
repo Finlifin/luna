@@ -125,3 +125,28 @@ fn assert_instance_exit(source: str, label: str) {
         std.panic.assert_eq(result.exit_code, 42i32);
     }
 }
+
+test mounted_field_projection_checks_every_caller_of_a_shared_instance {
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let clients = ["client", "direct", "mixed", "client"];
+    for i in 0usize..clients.len() {
+        let path = std.fmt.format("compiler-neo/driver/fixtures/wave4/projection/{}", clients[i].*);
+        let request = SemanticRequest {
+            path: path.as_str(),
+            sysroot: "library",
+            cache_dir: scratch.path.as_str(),
+        }
+        var options = SessionOptions.default_options();
+        options.backend = .tpde;
+        var engine = DriverEngine.new(options);
+        let result = engine.execute_semantic(.run_cmd, request).unwrap();
+        if i == 0usize or i == 3usize {
+            std.panic.assert(result.diagnostics.is_empty());
+            std.panic.assert_eq(result.exit_code, 42i32);
+        } else {
+            std.panic.assert_eq(result.exit_code, 1i32);
+            std.panic.assert_eq(result.diagnostics[0usize].code.*, luna_base.diag_codes.E2271);
+        }
+    }
+}

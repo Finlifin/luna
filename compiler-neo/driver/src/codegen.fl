@@ -20,6 +20,7 @@ struct Bindings {
     memo: luna_comptime.ComptimeMemo = luna_comptime.ComptimeMemo.new(),
     pipeline: pipeline_session.Plan = pipeline_session.Plan {},
     has_skipped_bodies: bool = false,
+    needs_field_replay: bool = false,
 }
 
 fn has_pipeline_sources(bindings: *Bindings) -> bool {
@@ -163,7 +164,84 @@ enum Prepared {
 
 derive Clone, Copy for Prepared;
 
+struct PendingFieldAccess {
+    target: luna_iir.MonoKey,
+    access: luna_elab.FieldAccess,
+}
+
+derive Clone, Copy for PendingFieldAccess;
+
+-- The callee is shared, the lexical authority is not. Walk incoming
+-- logical calls before sealing physical keys, including cached calls and
+-- destructor edges. A relay has to bind exactly the same supplied type.
+-- An absent caller (root or dynamic dispatch) cannot grant permission.
+fn validate_field_access(
+    queue: *MonoQueue<fc>,
+    bindings: *Bindings,
+    pending: PendingFieldAccess,
+) -> !DriverErr void where quote fc: *Fcu {
+    let access = pending.access;
+    var work = Vec<luna_iir.MonoKey>.new();
+    var seen = HashSet<luna_iir.MonoKey>.new();
+    work.push(pending.target);
+    var permitted = false;
+    var failed: ?DeclId = null;
+    while work.pop() is target? do {
+        continue while seen.contains(target);
+        let _ = seen.insert(target);
+        let calls = queue.incoming(target);
+        if calls.is_empty() {
+            failed = target.decl;
+            break;
+        }
+        for i in 0usize..calls.len() {
+            let caller? = calls.get(i).unwrap() else {
+                failed = target.decl;
+                break;
+            }
+            let files? = bindings.pipeline.sources else {
+                failed = caller.decl;
+                break;
+            }
+            let origin? = files.input(caller.decl) else {
+                failed = caller.decl;
+                break;
+            }
+            if access.permits(origin, caller.decl) {
+                permitted = true;
+                continue;
+            }
+            let args? = queue.arguments(caller) else {
+                failed = caller.decl;
+                break;
+            }
+            var forwarded = false;
+            for k in 0usize..args.len() {
+                if args[k].core.* == access.subject {
+                    forwarded = true;
+                    break;
+                }
+            }
+            if not forwarded {
+                failed = caller.decl;
+                break;
+            }
+            work.push(caller);
+        }
+        break while failed.is_some();
+    }
+    if failed.is_some() or not permitted {
+        let name = fc.strings.get(access.name).unwrap_or("_");
+        let reason = std.fmt.format("field `{}` is outside its visibility scope", name);
+        return error failure(
+            fc, failed.unwrap_or(pending.target.decl), "reflection", reason.as_str(),
+            .code = diag_codes.E2271, .help = "use a public accessor or instantiate in the field's defining scope",
+        );
+    }
+}
+
 struct DeclarationProofs {
+    fields: Vec<PendingFieldAccess> = Vec<PendingFieldAccess>.new(),
     slots: HashMap<DeclId, Prepared> = HashMap<DeclId, Prepared>.new(),
     sealed: Vec<luna_fcu.Certificate> = Vec<luna_fcu.Certificate>.new(),
     hydrated_decls: HashMap<DeclId, u8> = HashMap<DeclId, u8>.new(),
@@ -319,7 +397,7 @@ fn specialize(
         return error failure(fc, id, "specialization", "the declaration source is unavailable");
     }
     let expanded = luna_elab
-        .elaborate_instance_with_result(
+        .elaborate_instance_with_access(
             pt.ref,
             input,
             id,
@@ -330,7 +408,7 @@ fn specialize(
         )# {
         luna_base.emit_diag(diag) => fc.report(diag),
     }
-    let (body, declared_result) = expanded! {
+    let (body, declared_result, access) = expanded! {
         err => {
             let reason = std.fmt.format("could not instantiate the inline body ({})", err'tag_name);
             return error failure(fc, id, "specialization", reason.as_str());
@@ -373,7 +451,11 @@ fn specialize(
         },
     }
     let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
-    return lower_verified(queue, bound, bindings, body.ref, local.ref, .declared_result = declared_result);
+    let lowered = lower_verified(queue, bound, bindings, body.ref, local.ref, .declared_result = declared_result)!;
+    for i in 0usize..access.len() {
+        proofs.fields.push(PendingFieldAccess { target: item.key, access: access.get(i).unwrap() });
+    }
+    lowered
 }
 
 -- Certificates are cheap to keep for repeated specializations. Obtain a
@@ -705,6 +787,12 @@ fn instances(
             gate(fc, unit.ref, "optional environment verification")!;
         }
         units.push(unit);
+    }
+    if not proofs.fields.is_empty() {
+        bindings.needs_field_replay.* = true;
+        for i in 0usize..proofs.fields.len() {
+            validate_field_access(queue.ref, bindings, proofs.fields.get(i).unwrap())!;
+        }
     }
     if skipped_out is slot? do {
         slot.* = queue.skipped_count() + sealed_hits;

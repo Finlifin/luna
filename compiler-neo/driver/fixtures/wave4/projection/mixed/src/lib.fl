@@ -1,0 +1,7 @@
+use relay.read_number;
+use vault.{Secret, reveal}
+
+pub fn main() -> i32 {
+    let data = Secret.make();
+    reveal() + read_number(data.ref)
+}

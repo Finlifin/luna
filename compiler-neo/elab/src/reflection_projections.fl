@@ -874,7 +874,7 @@ fn position(
         .record => {
             let raw? = constant(fc, body, selector, RawTermTag.val_symbol) else { return null; }
             let name = SymId.new(raw).ok_or(ElabErr.InvalidType)!;
-            let selected = state.field(owner, name)!;
+            let selected = state.field(owner, name, .reflected = true)!;
             index = selected.index;
             selected.t
         },

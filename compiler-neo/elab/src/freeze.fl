@@ -244,11 +244,13 @@ fn elaborate(
     .carriers: ?Slice<TypeRef> = null,
     .delivery: ?RuntimeEnvId = null,
     .declared_result: ?*?TypeRef = null,
+    .field_access: ?*Vec<unit_elab.FieldAccess> = null,
     .const_eval_depth: u32 = 0u32,
 ) -> #emit_diag !ElabErr Frozen where quote fc: *Fcu {
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     var unit = UnitElab.new(decl);
     unit.normalized_instance = normalized_instance;
+    unit.collect_field_access = normalized_instance and field_access.is_some();
     unit.declared_runtime = runtime;
     unit.instance_runtime = delivery.unwrap_or(runtime);
     if carriers is hidden? do { unit.type_carriers = hidden.len(); }
@@ -307,6 +309,9 @@ fn elaborate(
     -- explicit return). Keep the reduced declaration with this instance
     -- without replacing the generic signature in the shared FCU.
     let result = unit.result;
+    if field_access is obligations? do {
+        obligations.extend_from_slice(unit.field_access.as_slice());
+    }
     let frozen = freeze<fc>(unit, root, .source = input, .local = pt.pool_local)! {
         err => {
             let message = err match {
@@ -340,6 +345,23 @@ pub fn elaborate_verified_instance(
     body
 }
 
+pub fn elaborate_instance_with_access(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    .runtime: RuntimeEnvId = RuntimeEnvId.empty,
+    .carriers: ?Slice<TypeRef> = null,
+    .delivery: ?RuntimeEnvId = null,
+) -> #emit_diag !ElabErr Tuple<BodyIr, ?TypeRef, Vec<unit_elab.FieldAccess>> where quote fc: *Fcu {
+    var access = Vec<unit_elab.FieldAccess>.new();
+    let (body, declared) = instance_result(
+        pt, input, decl, actuals, .runtime = runtime, .carriers = carriers, .delivery = delivery,
+        .field_access = access.ref,
+    )#!;
+    (body, declared, access)
+}
+
 pub fn elaborate_instance_with_result(
     pt: *PerThread<fc>,
     input: UnitInput,
@@ -349,6 +371,21 @@ pub fn elaborate_instance_with_result(
     .carriers: ?Slice<TypeRef> = null,
     .delivery: ?RuntimeEnvId = null,
 ) -> #emit_diag !ElabErr Tuple<BodyIr, ?TypeRef> where quote fc: *Fcu {
+    instance_result(
+        pt, input, decl, actuals, .runtime = runtime, .carriers = carriers, .delivery = delivery,
+    )#
+}
+
+fn instance_result(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+    actuals: Slice<TypeRef>,
+    .runtime: RuntimeEnvId = RuntimeEnvId.empty,
+    .carriers: ?Slice<TypeRef> = null,
+    .delivery: ?RuntimeEnvId = null,
+    .field_access: ?*Vec<unit_elab.FieldAccess> = null,
+) -> #emit_diag !ElabErr Tuple<BodyIr, ?TypeRef> where quote fc: *Fcu {
     var declared_result: ?TypeRef = null;
     let saved = fc.certificate(decl)! {
         _ => return error ElabErr.InvalidDeclaration,
@@ -357,6 +394,7 @@ pub fn elaborate_instance_with_result(
     let frozen = elaborate(
         pt, input, decl, .actuals = actuals, .normalized_instance = true,
         .runtime = runtime, .carriers = carriers, .delivery = delivery, .declared_result = declared_result.ref,
+        .field_access = field_access,
     )#!;
     return error ElabErr.FreezeFailed while not frozen.keys.is_empty();
     (frozen.body, declared_result)

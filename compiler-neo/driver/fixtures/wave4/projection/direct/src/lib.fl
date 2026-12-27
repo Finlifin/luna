@@ -1,0 +1,5 @@
+use vault.Secret;
+pub fn main() -> i32 {
+    let data = Secret.make();
+    data.value
+}

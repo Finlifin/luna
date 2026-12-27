@@ -7,6 +7,7 @@ pub use env.{ElabEnv, ThreadView}
 pub use freeze.{
     elaborate_and_publish_body,
     elaborate_fn_body,
+    elaborate_instance_with_access,
     elaborate_instance_with_result,
     elaborate_verified_instance,
 }
@@ -35,7 +36,7 @@ pub use scheduler.{
     resume_goal_step,
     run_goal_step,
 }
-pub use unit_elab.{ElabErr, UnitBudgets, UnitElab}
+pub use unit_elab.{ElabErr, FieldAccess, UnitBudgets, UnitElab}
 
 pub use exprs.{elaborate_contract, initializer_dependencies}
 use infra_freeze_tests;

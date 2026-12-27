@@ -398,10 +398,22 @@ fn physical_with_facts(
     return (key, erase);
 }
 
+-- Incoming logical calls are checked before any physical key is
+-- sealed. Include duplicate targets: reusing a callee does not mean
+-- two callers have the same lexical access to its type arguments.
+struct CallerLink {
+    caller: ?usize,
+    previous: ?usize,
+}
+
+derive Clone, Copy for CallerLink;
+
 pub struct MonoQueue where quote fc: *Fcu {
     impl use discovery.expansion;
 
     pending: Vec<Instance> = Vec<Instance>.new(),
+    caller_heads: Vec<?usize> = Vec<?usize>.new(),
+    callers: Vec<CallerLink> = Vec<CallerLink>.new(),
     cursor: usize = 0usize,
     args: Vec<TypeRef> = Vec<TypeRef>.new(),
     slots: Vec<TypeRef> = Vec<TypeRef>.new(),
@@ -456,6 +468,8 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             self.args.buffer(),
             self.slots.buffer(),
             self.pending.buffer(),
+            self.caller_heads.buffer(),
+            self.callers.buffer(),
             self.seen.buffer(),
             self.shapes.buffer(),
             self.lists.buffer(),
@@ -587,6 +601,50 @@ impl MonoQueue<fc> where quote fc: *Fcu {
     }
 
     fn enqueue(
+        *self,
+        body: *BodyIr,
+        inputs: Slice<TypeRef>,
+        env: RuntimeEnvId,
+        .caller: ?*BodyIr = null,
+        .parent: ?Instance = null,
+        .receiver: ?MethodReceiver = null,
+        .carriers: ?Slice<TypeRef> = null,
+        .origins: ?*Vec<RuntimeAtom> = null,
+    ) -> !MonoErr Instance {
+        let instance = self.intern_instance(
+            body, inputs, env, .caller = caller, .parent = parent, .receiver = receiver,
+            .carriers = carriers, .origins = origins,
+        )!;
+        let child? = self.seen.get(instance.key) else { return instance; }
+        while self.caller_heads.len() <= child {
+            self.caller_heads.push(null);
+        }
+        let from = if parent is p? do { self.seen.get(p.key) } else { null }
+        let link = CallerLink { caller: from, previous: self.caller_heads.get(child).unwrap() }
+        self.caller_heads.set(child, self.callers.len());
+        self.callers.push(link);
+        instance
+    }
+
+    -- A root or an untracked (e.g. dynamic) caller cannot discharge an
+    -- access obligation. Preserve that edge even alongside known calls.
+    pub fn incoming(*self, key: MonoKey) -> Vec<?MonoKey> {
+        var out = Vec<?MonoKey>.new();
+        let child? = self.seen.get(key) else { return out; }
+        var head = self.caller_heads.get(child).unwrap_or(null);
+        while head is row? do {
+            let link = self.callers.get(row).unwrap();
+            if link.caller is index? do {
+                out.push(self.pending.get(index).unwrap().key);
+            } else {
+                out.push(null);
+            }
+            head = link.previous;
+        }
+        out
+    }
+
+    fn intern_instance(
         *self,
         body: *BodyIr,
         inputs: Slice<TypeRef>,

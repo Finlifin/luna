@@ -100,6 +100,28 @@ pub struct ConstCase {
     pub values: Vec<TermId>,
 }
 
+-- Deferred only while replaying a generic reflected projection. The
+-- lexical owner of a direct field expression never travels on a call.
+pub struct FieldAccess {
+    pub subject: TermId,
+    pub name: luna_base.SymId,
+    pub package_id: luna_base.PackageId,
+    pub module_id: ?luna_base.ModuleId,
+}
+
+derive Clone, Copy, Eq for FieldAccess;
+
+impl FieldAccess {
+    pub fn permits(self, source: input.UnitInput, decl: DeclId) -> bool {
+        let here? = source.owner(decl) else { return false; }
+        return true while source.hir.pkg.* == self.package_id
+            and (self.module_id.is_none() or self.module_id == here.module);
+        here.template_module.is_some()
+            and source.hir.strategy_pkg.* == self.package_id
+            and (self.module_id.is_none() or self.module_id == here.template_module)
+    }
+}
+
 pub struct UnitElab
 where
     .A: Type = DefaultAllocator,
@@ -121,6 +143,8 @@ where
     pub spec_instance: ?Tuple<DeclId, DeclId> = null,
     pub used_spec_override: bool = false,
     pub normalized_instance: bool = false,
+    collect_field_access: bool = false,
+    field_access: Vec<FieldAccess> = Vec<FieldAccess>.new(),
     pub instance_runtime: RuntimeEnvId = RuntimeEnvId.empty,
     pub declared_runtime: RuntimeEnvId = RuntimeEnvId.empty,
     pub type_carriers: usize = 0usize,
@@ -188,6 +212,7 @@ where
                 schedule: self.scheduler.checkpoint(),
                 synth: self.staged.checkpoint(),
                 diagnostics: self.deferred_diags.len(),
+                field_access: self.field_access.len(),
                 pending: prior,
                 depth: self.trial_depth.*,
             },
@@ -202,6 +227,7 @@ where
             self.overlay.state_view(),
             self.slots.buffer(),
             self.deferred_diags.buffer(),
+            self.field_access.buffer(),
             self.uninitialized.buffer(),
             self.const_cases.buffer(),
             self.case_subst.buffer(),
@@ -220,6 +246,7 @@ where
         self.scheduler.rollback(locals.schedule);
         self.staged.rollback(locals.synth);
         self.deferred_diags.truncate(locals.diagnostics);
+        self.field_access.truncate(locals.field_access);
         self.pending_effect.* = locals.pending;
         self.slots.truncate(locals.slots);
         self.uninitialized.truncate(locals.uninitialized);
