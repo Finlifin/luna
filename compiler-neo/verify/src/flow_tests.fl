@@ -1152,3 +1152,39 @@ test owner_scoped_cleanup_uses_only_its_declaration_constraints {
                 matches error VerifyErr.MissingWitness,
         );
 }
+
+test discarded_block_statements_are_dropped_but_the_result_is_delivered {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let product = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, product.raw_u32()));
+    var pt = PerThread<unit.ref>.new(0u16);
+    let iface = id(4u32);
+    var ov = ImplOverlay.new();
+    ov.register(.resource(.drop), iface);
+    ov.push_local_impl(local_impl(token, iface));
+    var b = BodyIrBuilder.new(id(3u32));
+    let _ = b.push_witness(record(token, iface)).unwrap();
+    let fields = [BodyOperand.word(0u32)];
+    var statements = Vec<ExprId>.new();
+    for _ in 0usize..512usize {
+        statements.push(b.packet_expr(RawOp.record, .decl(product), fields.as_slice(), token).unwrap());
+    }
+    let result = b.packet_expr(RawOp.record, .decl(product), fields.as_slice(), token).unwrap();
+    let root = b.block(statements.as_slice(), result, token).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+    std.panic.assert_eq(plan.sites.len(), statements.len());
+    var seen = Vec<bool>.new();
+    for _ in 0usize..statements.len() {
+        seen.push(false);
+    }
+    for i in 0usize..plan.sites.len() {
+        let site = plan.sites.get(i).unwrap();
+        let ix = site.site_expr.index();
+        std.panic.assert(not seen.get(ix).unwrap());
+        seen.set(ix, true);
+        std.panic.assert_eq(site.kind, CleanupKind.drop_temporary(statements.get(ix).unwrap()));
+        std.panic.assert(not site.conditional and not site.runs_on_unwind);
+    }
+}

@@ -698,20 +698,43 @@ impl Machine {
     }
 }
 
-fn holds_operands(body: *BodyIr, parent: ExprId) -> bool {
-    let view = BodyExprView<.body = body> { id: parent }
-    view match {
-        .call(.simple { ... })
-        or .call(.general { ... })
-        or .call(.intrinsic { ... })
-        or .call(.dyn_call { ... })
-        or .call_witness(_)
-        or .effect_op(.request { ... })
-        or .aggregate(.sequence { ... })
-        or .aggregate(.record { ... })
-        or .aggregate(.variant { ... })
-        or .aggregate(.object { ... }) => true,
-        _ => false,
+enum TemporaryUse {
+    discarded,
+    pattern,
+    held,
+    forwarded,
+}
+
+{-
+    The CFG builder has validated the parent and its operand packet. Read
+    the opcode once per edge. In particular, decoding the entire statement
+    or argument list again for every child would cost quadratic time.
+    Only a pattern consumer needs payload information during cleanup.
+-}
+fn temporary_use(body: *BodyIr, parent: ExprId, op: RawOp, child: ExprId) -> !VerifyErr TemporaryUse {
+    op match {
+        .block or .call_prep => {
+            let data = body.raw_data_of(parent).ok_or(VerifyErr.CfgMalformed)!;
+            let result = ExprId.new(data'bitvec[0..32].as(u32));
+            if result == child { .forwarded } else { .discarded }
+        },
+        .discard_op => .discarded,
+        .let_pattern or .match_op => .pattern,
+        .call_simple
+        or .call
+        or .intrinsic_op
+        or .dyn_call
+        or .call_trait_witness
+        or .effect_request
+        or .tuple
+        or .array
+        or .type_list
+        or .anon_record
+        or .record
+        or .variant_unit
+        or .variant_op
+        or .object => .held,
+        _ => .forwarded,
     }
 }
 
@@ -968,17 +991,6 @@ where
     ConcreteCleanup { paths: tree.stack, steps: steps }
 }
 
-fn discarded(body: *BodyIr, graph: *Cfg, id: ExprId) -> bool {
-    let parent? = graph.parent(id) else { return false; }
-    let view = BodyExprView<.body = body> { id: parent }
-    view match {
-        .control_flow(.scope { op, child: _ }) => op == RawOp.discard_op,
-        .control_flow(.block { result, ... }) => result != id,
-        .local_write(.pattern { ... }) or .control_flow(.select_arm { ... }) => true,
-        _ => false,
-    }
-}
-
 -- A direct call to a `NoReturn` function whose declared outcomes are
 -- `empty_effect()` (such as `builtin.control.runtime_abort()`) terminates
 -- execution immediately without unwinding or running arm-exit drops.
@@ -1191,13 +1203,12 @@ fn check_locals(
             -- A borrowed local read does not transfer ownership into a temporary;
             -- the owning local retains its full linear and drop obligations,
             -- except for whole-consuming match arms which drop ignored sibling fields.
-            let is_local_select_scrut =
-                program.events[id.index()].action.* == .borrow
-                    and body.op_of(id) == RawOp.local
-                    and body.op_of(consumer) == RawOp.match_op;
-            continue while program.events[id.index()].action.* == .borrow and not is_local_select_scrut;
-            let unused = discarded(body, graph, id);
-            continue while not unused and not holds_operands(body, consumer);
+            let op = body.op_of(consumer).ok_or(VerifyErr.CfgMalformed)!;
+            let borrowed = program.events[id.index()].action.* == .borrow;
+            let is_local_select_scrut = borrowed and op == RawOp.match_op and body.op_of(id) == RawOp.local;
+            continue while borrowed and not is_local_select_scrut;
+            let role = temporary_use(body, consumer, op, id)!;
+            continue while role matches .forwarded;
 
             let ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
             let info = evidence.get(pt, active, ty)!;
@@ -1208,7 +1219,9 @@ fn check_locals(
             var shape = Shape.expand(pt, active, ty, m.plan.paths.len(), evidence.ref)!;
             m.plan.paths.extend_from_slice(shape.stack.as_slice());
 
-            if unused {
+            if role matches .discarded {
+                m.plan.temporary(body, active, item, id, false, shape.ref)!;
+            } else if role matches .pattern {
                 let view = BodyExprView<.body = body> { id: consumer }
                 view match {
                     .local_write(.pattern { pattern, value, ... })
