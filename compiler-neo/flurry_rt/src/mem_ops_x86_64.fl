@@ -29,9 +29,7 @@ impl StubAsm {
     fn pos(*self) -> usize = self.buf.len();
 
     fn emit(*self, bytes: Slice<u8>) {
-        for i in 0usize..bytes.len() {
-            self.buf.push(bytes[i].*);
-        }
+        self.buf.extend_from_slice(bytes);
     }
 
     -- Emit `0F <cc> rel32` (near conditional jump) and return disp32 patch offset.
