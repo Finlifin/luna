@@ -295,6 +295,7 @@ fn opaque_drop(
     behavior: *Behavior,
     at: ExprId,
     dynamic: bool,
+    .cleanup: ?CleanupSite = null,
     .projected: bool = false,
 ) -> !VerifyErr void {
     var unknown = Behavior { purity: 0u8, stack: null }
@@ -302,7 +303,20 @@ fn opaque_drop(
     unknown.flags.has_dynamic_call = dynamic;
     behavior.absorb(unknown);
     if not projected {
-        resources.record(Fact { action: .system_event, place: Place.EXTERNAL }, at)!;
+        resources.record(Fact { action: .system_event, place: Place.EXTERNAL }, at)! {
+            VerifyErr.FootprintExceeded(issue) => {
+                var report = issue;
+                let owner = if cleanup is site? do {
+                    site.kind match {
+                        .drop_local(x) or .drop_trait_object(x) => x,
+                        _ => null,
+                    }
+                } else { null }
+                report.call = .destruction(owner);
+                return error VerifyErr.FootprintExceeded(report);
+            },
+            err => return error err,
+        }
     }
 }
 
@@ -359,7 +373,7 @@ fn implicit_drop(
     behavior.absorb(result.behavior);
 
     if result.default_bound {
-        opaque_drop(resources, behavior, site.site_expr, false, .projected = projected)!;
+        opaque_drop(resources, behavior, site.site_expr, false, .cleanup = site, .projected = projected)!;
     }
 
     for i in 0usize..result.facts.len() {

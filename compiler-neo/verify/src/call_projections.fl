@@ -132,16 +132,19 @@ fn matches_site(
     scoped: *callbacks.ArgumentProofs,
     site: Call,
     facts: Slice<Fact>,
+    mismatch: *?passes.CallEvidence,
 ) -> !VerifyErr bool {
     return false while facts.is_empty();
     let callback? = site.function else { return false; }
     let function? = operand(body, graph, scoped, callback)! else { return false; }
+    var candidates = 0usize;
     for i in 0usize..facts.len() {
         let header = facts[i].*;
         continue while header.action != .call_outcomes
             or header.place != function
             or header.target.ordinal.as(usize) != site.count();
         return error VerifyErr.CfgMalformed while site.count() >= facts.len() - i;
+        candidates += 1usize;
         var same = true;
         for j in 0usize..site.count() {
             let item = facts[i + 1usize + j].*;
@@ -149,11 +152,19 @@ fn matches_site(
                 or item.place != function;
             let value = site.argument(body, j)!;
             let actual = operand(body, graph, scoped, value)!;
-            same = same and (actual == item.target
-                or (actual.is_none() and moved_element(fc, body, scope, graph, value, item.target)!));
+            continue while not same or actual == item.target
+                or (actual.is_none() and moved_element(fc, body, scope, graph, value, item.target)!);
+            same = false;
+            mismatch.* = .projection { index: j, expected: item.target }
         }
-        return true while same;
+        if same {
+            mismatch.* = null;
+            return true;
+        }
     }
+    -- More than one projection may be legal. Never single out an arbitrary
+    -- candidate as the required invocation.
+    if candidates > 1usize { mismatch.* = .alternatives; }
     false
 }
 
@@ -322,6 +333,33 @@ fn result_roots(
     }
 }
 
+-- Side table for this call only. Substitution can turn the effects of
+-- distinct callbacks into identical facts. Keep their ranges in the same
+-- order as the expanded draft, without changing contract identity.
+struct Expansion {
+    first: usize,
+    end: usize,
+    parameter: u32,
+}
+
+derive Clone, Copy for Expansion;
+
+fn origin(
+    ranges: Slice<Expansion>,
+    index: usize,
+    body: *BodyIr,
+    site: Call,
+    scoped: *callbacks.ArgumentProofs,
+) -> ?passes.CallEvidence {
+    for i in 0usize..ranges.len() {
+        let r = ranges[i].*;
+        continue while index < r.first or index >= r.end;
+        let actual = site.argument(body, r.parameter.as(usize)).ok()?;
+        return passes.CallEvidence.via_callback { actual: actual, source: scoped.initializer(body, actual) }
+    }
+    null
+}
+
 -- Resolve a known actual by its public declaration. Unknown targets
 -- keep the ordinary opaque effect bound, including possible retention.
 fn instantiate(
@@ -332,6 +370,7 @@ fn instantiate(
     id: ExprId,
     site: Call,
     d: *Draft,
+    ranges: *Vec<Expansion>,
 ) -> !VerifyErr Tuple<bool, bool> {
     var projected = false;
     for i in 0usize..d.facts.len() {
@@ -402,6 +441,7 @@ fn instantiate(
         }
         let list = d.facts.as_slice();
         let args = list.slice(start, i).unwrap();
+        let first = expanded.len();
         for j in 0usize..nested.facts.len() {
             let access = nested.facts.get(j).unwrap();
             continue while access.action matches .returned or .empty;
@@ -415,6 +455,9 @@ fn instantiate(
             let p = substitute(access.place, args, fact.place, id)!;
             let q = substitute(access.target, args, fact.place, id)!;
             expanded.push(Fact { action: access.action, place: p, target: q });
+        }
+        if expanded.len() > first {
+            ranges.push(Expansion { first: first, end: expanded.len(), parameter: fact.place.ordinal });
         }
     }
     d.facts.* = expanded;
@@ -529,7 +572,9 @@ test empty_callback_view_does_not_borrow_its_environment {
         var sig = signatures.Signature { declares_reach: true, returns: Vec<Place>.new() }
         sig.views.push(view);
         var d = Draft.from_signature(fc, sig, site.callee).unwrap();
-        let _ = instantiate(fc, lookup.ref, proofs.ref, body.ref, literal, site, d.ref).unwrap();
+        var ranges = Vec<Expansion>.new();
+        let _ = instantiate(fc, lookup.ref, proofs.ref, body.ref, literal, site, d.ref, ranges.ref).unwrap();
+        std.panic.assert(ranges.is_empty());
         std.panic.assert(d.default_bound);
         std.panic.assert(d.empty_result == (mode == 0u32));
         if mode != 0u32 {

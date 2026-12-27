@@ -100,8 +100,8 @@ SPAN = set("file line col end_line end_col byte_start byte_end".split())
 PRIVATE = re.compile(r"TermId\(|DeclId\(|\(term |RawTermTag|Rigid \{|\[FnBody#|luna: error: Error:|\blocal #?\d+\b|\bnf_call\b")
 
 
-def execute(*args, stdin=b""):
-    result = subprocess.run(args, cwd=ROOT, input=stdin, capture_output=True, timeout=90)
+def execute(*args, stdin=b"", timeout=90):
+    result = subprocess.run(args, cwd=ROOT, input=stdin, capture_output=True, timeout=timeout)
     assert result.returncode in (0, 1), (args, result.returncode, result.stderr[:500])
     leak = PRIVATE.search((result.stdout + result.stderr).decode())
     assert not leak, (args, leak.group())
@@ -218,7 +218,10 @@ def quality(reports):
     assert first["parse2"]["suggestions"][0]["replacement"].strip() == "and"
     assert first["reach"]["suggestions"][0]["replacement"].strip() == "&a"
     assert "write(p)" in first["memory"]["helps"][0]
-    assert "view created" in first["kill"]["rendered"] and "killed" in first["kill"]["rendered"]
+    invalidated = first["kill"]
+    assert "view created" in invalidated["rendered"] and "killed" not in invalidated["rendered"]
+    assert any("destroy" in l["message"] and "invalidate" in l["message"] for l in invalidated["labels"])
+    assert any(l["is_primary"] and l["span"] == invalidated["primary_span"] for l in invalidated["labels"])
     stale, = reports["layout"]
     assert "local `v`" in stale["message"] and stale["span"]["line"] == 9
     assert any("view created" in l["message"] and l["span"]["line"] == 5 for l in stale["labels"])
@@ -515,7 +518,8 @@ def protocols(binary, directory):
     assert typo["data"]["suggestions"][0]["replacement"] == "carry"
     assert killed["data"]["notes"] and killed["data"]["helps"]
     view, kill, *_ = killed["relatedInformation"]
-    assert "created" in view["message"] and "killed" in kill["message"]
+    assert "created" in view["message"]
+    assert "destroy" in kill["message"] and "invalidate" in kill["message"]
     assert kill["location"]["uri"] == (directory / "kill.fl").as_uri()
     assert kill["location"]["range"]["start"]["character"] == CASES["kill"][1].index("destroy(n.ref)")
     assert warning["code"] == "W2302" and warning["severity"] == 2

@@ -94,13 +94,17 @@ fn handle(
         let diag = checked.diagnostics[i];
         continue while diag.primary.file.* != snapshot or diag.primary.expansion.is_some();
         continue while rpc_text.hidden(diag.code.*, session.ignore_resolve_errors.*);
+        -- A return dependency is diagnosed at the borrowed expression,
+        -- but its edit belongs in the function signature.
+        let primary = diag.primary.start.*.as(usize);
+        let selected = selection.intersects(primary, primary + diag.primary.len.*.as(usize));
         for si in 0usize..diag.suggestions.len() {
             let fix = diag.suggestions[si];
             let span = fix.span.*;
             continue while span.file != snapshot or span.expansion.is_some();
             let start = span.start.as(usize);
             let end = start + span.len.as(usize);
-            continue while not selection.intersects(start, end);
+            continue while not selected and not selection.intersects(start, end);
             let before? = source.slice_bytes(local, start, end) else { continue; }
             continue while before == fix.replacement.as_str();
             let from? = byte_to_utf16(source.ref, local, start) else { continue; }

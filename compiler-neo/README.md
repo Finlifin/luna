@@ -181,6 +181,11 @@ JSON 报告和 JSONL 摘要附带 `incomplete`，其中 `blocked_at` 说明中�
 `recovery_blocked` 记录因初始化依赖被跳过的函数体数。这一轮只收集 elaboration 诊断，
 不发布函数体，不推进正常的契约与资源验证，不允许构建成功。修正前置问题后仍然需要完整重查。
 
+HO-DOSL 诊断会标出回调中与契约不符的实参、引入越界效应的回调，或需要分离的两个实参。
+返回值借用存储时，诊断优先使用声明中的视图名，例如 `data.buffer()`。
+找不到唯一对应的视图时，保留能定位的源码名称。只有能写出完整依赖时才建议修改返回类型，
+这类修改会改变接口，JSON 中标为 `maybe-incorrect`。
+
 ```sh
 src=compiler-neo/driver/fixtures/wave6_query
 "$tool" outline "$src" --format json
@@ -237,7 +242,8 @@ LSP 导航可在其他声明报错后继续使用已恢复的绑定，检查、�
 关闭选项后，未经编辑的文档也会重新显示这些错误。编译器的检查结果不变。
 
 LSP 快速修复要求客户端支持 `workspace.workspaceEdit.documentChanges`。
-只为打开文档当前版本中与请求范围相交的诊断提供编辑，编辑携带文档版本。
+请求范围与当前文档的诊断主位置或建议修改位置相交时，服务器返回携带文档版本的编辑。
+例如，可以在返回表达式或函数签名处查看同一条补全返回依赖的建议。
 服务端重新核对源码和建议。需要人工确认的建议以 `Review` 标识，不设为首选。
 
 以下两个进程测试从仓库根目录运行，参数为待测编译器的路径。
@@ -352,6 +358,7 @@ python3 -B compiler-neo/tests/diagnostic_ux.py --stage1 /tmp/luna-neo
 python3 -B compiler-neo/tests/syntax_ux.py --stage1 /tmp/luna-neo
 python3 -B compiler-neo/tests/semantic_ux.py --stage1 /tmp/luna-neo
 python3 -B compiler-neo/tests/ownership_ux.py --stage1 /tmp/luna-neo
+python3 -B compiler-neo/tests/ho_dosl_ux.py --stage1 /tmp/luna-neo
 python3 -B compiler-neo/tests/editor_ux.py --stage1 /tmp/luna-neo
 python3 -B compiler-neo/tests/grand_challenge_diagnostics.py --stage1 /tmp/luna-neo
 python3 -B compiler-neo/tests/ariadne_cli.py --stage1 /tmp/luna-neo --cache target/cargo/release

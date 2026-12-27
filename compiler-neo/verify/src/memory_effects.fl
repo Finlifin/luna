@@ -31,6 +31,21 @@ pub struct MemoryEffects {
     pub volatile_site: ?ExprId = null,
 }
 
+-- Attach evidence only when the ordinary footprint check has failed.
+fn with_projection(err: VerifyErr, mismatch: ?passes.CallEvidence) -> VerifyErr {
+    let .FootprintExceeded(issue) = err else { return err; }
+    var report = issue;
+    report.call = mismatch;
+    VerifyErr.FootprintExceeded(report)
+}
+
+fn separation_arguments(body: *BodyIr, site: Call, f: Fact) -> ?passes.CallEvidence {
+    return null while f.place.root != .param or f.target.root != .param or f.place.ordinal == f.target.ordinal;
+    let left = site.argument(body, f.place.ordinal.as(usize)).ok()?;
+    let right = site.argument(body, f.target.ordinal.as(usize)).ok()?;
+    passes.CallEvidence.separation { left: left, right: right }
+}
+
 struct Analysis {
     instance: InstanceBindings = InstanceBindings {},
     bounds: outcome_cases.Bounds = outcome_cases.Bounds {},
@@ -2116,7 +2131,14 @@ impl Analysis {
                             other,
                         );
                     }
-                    self.output.resources.require_separation(p, t, id, .fc = self.fc.*)!;
+                    self.output.resources.require_separation(p, t, id, .fc = self.fc.*)! {
+                        VerifyErr.SeparationUnproven(issue) => {
+                            var report = issue;
+                            report.call = separation_arguments(self.body.*, site, f);
+                            return error VerifyErr.SeparationUnproven(report);
+                        },
+                        err => return error err,
+                    }
                     continue;
                 }
 
@@ -2354,8 +2376,9 @@ impl Analysis {
                 }
             }
         }
+        var expansions = Vec<call_projections.Expansion>.new();
         let (inst_no_sync, inst_no_free) = if site.callee.is_some() {
-            call_projections.instantiate(fc, self.oracle.*, self.output.scoped, body, id, site, d.ref)!
+            call_projections.instantiate(fc, self.oracle.*, self.output.scoped, body, id, site, d.ref, expansions.ref)!
         } else {
             (true, true)
         }
@@ -2419,6 +2442,7 @@ impl Analysis {
         if d.default_bound {
             let observe = d.behavior.flags.is_spec;
             let resources = self.output.resources;
+            var mismatch: ?passes.CallEvidence = null;
             let projected =
                 site.callee.is_none()
                     and call_projections
@@ -2430,12 +2454,18 @@ impl Analysis {
                             self.output.scoped,
                             site,
                             resources.obligations.as_slice(),
+                            mismatch.ref,
                         )!;
             if not observe and not projected {
+                if site.callee.is_none() and site.function.is_some() and mismatch.is_none() {
+                    mismatch = .indirect;
+                }
                 self
                     .output
                     .resources
-                    .record(Fact { action: .system_event, place: Place.EXTERNAL }, id, .fc = self.fc.*)!;
+                    .record(Fact { action: .system_event, place: Place.EXTERNAL }, id, .fc = self.fc.*)! {
+                        err => return error with_projection(err, mismatch),
+                    }
             }
 
             -- A dispatched interface method still has a declared signature.
@@ -2534,7 +2564,9 @@ impl Analysis {
                         .projected = projected,
                         .result_view = result_view,
                         .observe = observe,
-                    )!;
+                    )! {
+                    err => return error with_projection(err, mismatch),
+                }
             }
 
             for i in 0usize..site.environments.len_usize() {
@@ -2715,7 +2747,12 @@ impl Analysis {
                     .elements = d.transports_elements,
                     .result_view = result_view,
                     .callee_no_sync = behavior.flags.no_sync,
-                )!;
+                )! {
+                    err => {
+                        let via = call_projections.origin(expansions.as_slice(), i, body, site, self.output.scoped);
+                        return error with_projection(err, via);
+                    },
+                }
         }
 
         self.propagate_container_writes(graph, id, site, d.ref, pending.ref)!;
@@ -3256,6 +3293,7 @@ fn cleanup_chain(
                     ctx.output.calls,
                     id,
                     true,
+                    .cleanup = site,
                     .projected = projected,
                 )!;
             continue;
