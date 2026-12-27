@@ -3366,3 +3366,60 @@ test wasm_early_exit_uses_separate_control_and_aggregate_abi_words {
     }
     std.panic.assert(rejected);
 }
+
+fn wasm_float_fixture(bits: u32) -> FlowGraph {
+    var g = control_fixture();
+    var pool = SemanticPool.new();
+    let float = TypeId.from_term(pool.ref, if bits == 32u32 { TermId.ty_f32 } else { TermId.ty_f64 }).unwrap();
+    let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let i = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let u = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let byte = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let x = g.alloc_typed_arg(float);
+    let y = g.alloc_typed_arg(float);
+    let args = [x, y];
+    let sum = wasm_packet(g.ref, .float_binary, float, args.as_slice(), [0u32, bits].as_slice());
+    let rem = wasm_packet(g.ref, .float_binary, float, args.as_slice(), [6u32, bits].as_slice());
+    let rounded = wasm_packet(g.ref, .float_unary, float, [x].as_slice(), [5u32, bits].as_slice());
+    let eq = wasm_packet(g.ref, .scalar_cmp, flag, args.as_slice(), [4u32, bits].as_slice());
+    let ne = wasm_packet(g.ref, .scalar_cmp, flag, args.as_slice(), [5u32].as_slice());
+    let same = wasm_packet(g.ref, .bit_eq, flag, args.as_slice(), Slice<u32>.empty());
+    let lane = if bits == 32u32 { 0u32 } else { 1u32 }
+    let integer = wasm_packet(g.ref, .scalar_conv, i, [x].as_slice(), [8u32 + lane].as_slice());
+    let narrow = wasm_packet(g.ref, .scalar_conv, byte, [x].as_slice(), [12u32 + lane].as_slice());
+    let full = wasm_packet(g.ref, .scalar_conv, u, [x].as_slice(), [10u32 + lane].as_slice());
+    set_wasm_root(g.ref, args.as_slice(), [sum, rem, rounded, eq, ne, same, integer, narrow, full].as_slice());
+    g
+}
+
+test typed_ieee_operations_and_bit_equality_have_distinct_instruction_domains {
+    let widths = [32u32, 64u32];
+    for i in 0usize..2usize {
+        var g = wasm_float_fixture(widths[i].*);
+        let out = lower_flow_to_wasm(g.ref, test_wasm_config()).unwrap();
+        let sig = out.module.type_at(0usize).unwrap();
+        std.panic.assert_eq(sig.results.len(), 9u32);
+        let ty = if i == 0usize { ValType.f32 } else { ValType.f64 }
+        std.panic.assert_eq(out.module.val_type_at(sig.params.start_usize()).unwrap(), ty);
+        std.panic.assert_eq(out.module.val_type_at(sig.results.start_usize()).unwrap(), ty);
+        let code = out.module.code_at(0usize).unwrap().code_bytes();
+        let eq = if i == 0usize { WasmNullaryOp.f32_eq } else { WasmNullaryOp.f64_eq }
+        let ne = if i == 0usize { WasmNullaryOp.f32_ne } else { WasmNullaryOp.f64_ne }
+        std.panic.assert(contains_byte(code, eq.code()) and contains_byte(code, ne.code()));
+        std.panic.assert(contains_byte(code, WasmNullaryOp.i64_eq.code()));
+    }
+}
+
+test scalar_conversion_rejects_an_unrecognized_kind {
+    var g = control_fixture();
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let arg = g.alloc_typed_arg(ty);
+    let result = wasm_packet(g.ref, .scalar_conv, ty, [arg].as_slice(), [999u32].as_slice());
+    set_wasm_root(g.ref, [arg].as_slice(), [result].as_slice());
+    let bad = lower_flow_to_wasm(g.ref, test_wasm_config()) match {
+        error WasmErr.UnsupportedFlowOp => true,
+        _ => false,
+    }
+    std.panic.assert(bad);
+}

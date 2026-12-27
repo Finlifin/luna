@@ -707,6 +707,17 @@ where
         deliver_alloc<alloc>(self.try_mem_op(op, offset))
     }
 
+    -- Non-trapping f32/f64 -> i64 truncation. NaNs map to zero.
+    pub fn try_trunc_sat_i64(*self, wide: bool, signed: bool) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let base = if wide { 6u8 } else { 4u8 }
+        self.code.try_reserve(2usize)!;
+        self.code.try_push(OP_PREFIX_FC)!;
+        self.code.try_push(if signed { base } else { base + 1u8 })
+    }
+
     {- Bulk Memory `memory.copy 0 0` (`0xFC 0x0A 0x00 0x00`). -}
     pub fn try_memory_copy(*self) -> !AllocErr void
     where

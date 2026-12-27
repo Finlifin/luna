@@ -104,6 +104,7 @@ where
     region_extra_local: Vec<WasmLocalId, .A = A, .allocator = allocator>,
 
     impl use lower_arith.arith;
+    impl use lower_float.floats;
     impl use lower_mulhi.mulhi;
     impl use lower_mem.mem;
     impl use lower_control.control;
@@ -423,7 +424,7 @@ where
             continue while hot.flags.is_dead;
 
             hot.op match {
-                .const_int => {
+                .const_int or .const_float => {
                     let dst = self.try_ensure_node_out(body, nid)!;
                     body.try_i64_const(hot.data'bitvec.as(i64))!;
                     body.try_local_set(dst)!;
@@ -439,6 +440,7 @@ where
                 or .const_addr => self.try_lower_sym_addr(graph, nid, hot.data, body)!,
                 .stack_slot => self.try_lower_stack_slot(graph, nid, hot.data, body)!,
                 .int_binary => self.try_lower_int_binary(graph, nid, body)!,
+                .float_binary or .float_unary => self.try_lower_float(graph, nid, body, hot.op == .float_binary)!,
                 .int_unary => self.try_lower_int_unary(graph, nid, body)!,
                 .scalar_cmp or .bit_eq => self.try_lower_scalar_cmp(graph, nid, body)!,
                 .bit_slice => self.try_lower_bit_slice(graph, nid, body)!,
