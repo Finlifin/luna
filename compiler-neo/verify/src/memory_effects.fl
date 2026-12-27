@@ -125,6 +125,7 @@ where
     return false while proven_scalar(fc.pool, ty.core, ptc);
     return true while borrowed(fc.pool, ty.core)
         or element_origins.open_parameter(fc.pool, ty.core)
+        or fc.pool.tag_of(ty.core) == RawTermTag.rigid_type
         or depth >= 64u32;
     let tag = fc.pool.tag_of(ty.core);
     if tag matches .optional or .lift_op {
@@ -2497,7 +2498,6 @@ impl Analysis {
             var confined = false;
             var through_result = false;
             var unsafe_ffi = false;
-            var scoped_generic_closure = false;
             if site.callee.is_none() {
                 if site.function is value? do {
                     let ty = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
@@ -2509,12 +2509,6 @@ impl Analysis {
                             or self.output.scoped.contains(body, value, .allow_result = true);
                     if in_unsafe_scope(body, cfg, id, self.is_unsafe.*) {
                         unsafe_ffi = is_unsafe_or_ffi_fn(fc.pool, ty.core);
-                    }
-                    if fc.pool.tag_of(ty.core) == RawTermTag.contextual_closure {
-                        if body.ty_of(id) is ret_ty? do {
-                            scoped_generic_closure =
-                                element_origins.is_generic_return(fc.pool, ret_ty.core);
-                        }
                     }
                 }
             }
@@ -2563,27 +2557,16 @@ impl Analysis {
                         d.facts.push(Fact { action: .kill, place: path, target: Place.ALLOC_ONLY_KILL });
                     }
                 }
-                let scoped_ptr_arg = if scoped_generic_closure {
-                    if self.body.*.ty_of(actual) is arg_ty? do {
-                        let carrier = memory_flow.argument_carrier(input_fc.pool, arg_ty.core)!;
-                        input_fc.pool.tag_of(carrier) == RawTermTag.pointer
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
+                -- A generic result can contain a view of any argument.
+                -- returns_only excludes external retention, but only
+                -- nonescaping_args also excludes a result dependency.
                 self
                     .opaque_operand(
                         graph,
                         id,
                         actual,
-                        unknown_contract
-                            and not confined
-                            and not through_result
-                            and not unsafe_ffi
-                            and not scoped_ptr_arg,
-                        infer_result and not confined and not scoped_ptr_arg,
+                        unknown_contract and not confined and not through_result and not unsafe_ffi,
+                        infer_result and not confined,
                         .projected = projected,
                         .result_view = result_view,
                         .observe = observe,

@@ -1987,3 +1987,67 @@ test default_value_writes_relocate_only_to_mutable_origins {
             );
     }
 }
+
+fn scoped_generic_argument(
+    guarantee: ?luna_pool.CallbackPredicate,
+    return_result: bool,
+    .rigid: bool = false,
+) -> !VerifyErr void {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
+    let result = if rigid {
+        TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.rigid_type, fc.decls.add().raw_u32()))
+    } else {
+        TypeRef.pure_core(fc.pool.try_bound(0u32, 0u32, 0u32).unwrap())
+    }
+    let params = [result.core.raw_u32(), 1u32, ptr.core.raw_u32(), 2u32];
+    let sig = fc.pool.intern(RawTermTag.function, 0u32, params.as_slice());
+    let ctx = fc.pool.intern(RawTermTag.closure_context_value, 0u32, [0u32].as_slice());
+    let parts = [ctx.raw_u32(), sig.raw_u32()];
+    let callback = fc.pool.intern(RawTermTag.contextual_closure, 0u32, parts.as_slice());
+    let ty = if guarantee is requirement? do {
+        let marker = fc.pool.alloc_term(RawTermTag.val_int, requirement.selector());
+        let refined = [callback.raw_u32(), marker.raw_u32()];
+        fc.pool.intern(RawTermTag.refinement, 0u32, refined.as_slice())
+    } else {
+        callback
+    }
+
+    var b = BodyIrBuilder.new(fc.decls.add());
+    let f = b.push_local(param(TypeRef.pure_core(ty))).unwrap();
+    var local = param(num);
+    local.is_param = false;
+    let x = b.push_local(local).unwrap();
+    let zero = b.push_expr(RawOp.lit_u64, 0u64, num);
+    let unit_ty = TypeRef.pure_core(TermId.ty_unit);
+    let init = b.push_expr(RawOp.let_op, pack2(x.raw_u32(), zero.raw_u32()), unit_ty);
+    let head = b.local_read(f).unwrap();
+    let read = b.local_read(x).unwrap();
+    let arg = b.push_expr(RawOp.address_of, read.raw_u32().as(u64), ptr);
+    let call = b.call(head, [arg].as_slice(), result).unwrap();
+    let root = if return_result {
+        b.block([init].as_slice(), call, result).unwrap()
+    } else {
+        b.block([init, call].as_slice(), null, unit_ty).unwrap()
+    }
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let _ = verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
+}
+
+test generic_callback_requires_confinement_even_for_a_pointer_argument {
+    std.panic.assert(scoped_generic_argument(null, false) matches error VerifyErr.StackEscape(_));
+    std.panic.assert(scoped_generic_argument(null, true) matches error VerifyErr.StackEscape(_));
+    scoped_generic_argument(.nonescaping_args, true).unwrap();
+}
+
+test returns_only_preserves_dependencies_of_opaque_results {
+    for rigid in [false, true] {
+        scoped_generic_argument(.returns_only, false, .rigid = rigid).unwrap();
+        std.panic.assert(
+            scoped_generic_argument(.returns_only, true, .rigid = rigid) matches error VerifyErr.StackEscape(_),
+        );
+    }
+}
