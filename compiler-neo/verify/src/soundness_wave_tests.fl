@@ -14865,11 +14865,33 @@ test gc_lyndon_distinct_stack_owning_buffers_accepts_owned_and_rejects_same_or_p
                     },
                 ),
         );
+    let inherent = fc.decls.add();
+    let member = fc.decls.add();
+    let unrelated = fc.decls.add();
+    let descriptor = fc.decls.add();
+    let descriptor_ty = make_nominal(fc, descriptor, Slice<TermId>.empty());
+    std.panic.assert(fc.decls.set_fields(descriptor, vec_fields.as_slice()));
+    let pkg = luna_base.PackageId.new(0u16).unwrap();
+    let src = wave21a_source(pkg, 0u32, member, .is_spec = true, .lexical_parent = inherent);
+    std.panic.assert(fc.decls.set_source(member, src));
+    set_fn_sig(fc, member, [ptr_of(fc, vec_ty).core].as_slice(), TermId.ty_memory_view);
+    set_fn_sig(fc, unrelated, [ptr_of(fc, descriptor_ty).core].as_slice(), TermId.ty_memory_view);
+    std.panic.assert(fc.decls.mark_spec(unrelated));
+    std.panic.assert(fc.decls.set_associated(inherent, [member, unrelated].as_slice()));
+    let accessor = ImplEntry {
+        impl_decl: inherent,
+        trait_decl: vec_decl,
+        subject: vec_ty,
+        phase: .runtime,
+        inherent: true,
+    }
+    std.panic.assert(idx.add_for(pool, accessor));
     fc.impl_index.* = idx.freeze();
 
     let owner = fc.decls.add();
     set_fn_sig(fc, owner, Slice<TermId>.empty(), TermId.ty_void);
     var b = BodyIrBuilder.new(owner);
+    let counter = b.push_local(local_meta(ty(TermId.ty_usize), .mutable = true)).unwrap();
     let la = b.push_local(local_meta(ty(vec_ty), .mutable = true)).unwrap();
     let lb = b.push_local(local_meta(ty(vec_ty), .mutable = true)).unwrap();
     let lp = b.push_local(local_meta(ptr_of(fc, vec_ty), .mutable = false)).unwrap();
@@ -14883,6 +14905,32 @@ test gc_lyndon_distinct_stack_owning_buffers_accepts_owned_and_rejects_same_or_p
     std
         .panic
         .assert(alias_domain.distinct_stack_owning_buffers(fc, body.ref, pa, pb, .drop_trait = drop_tr));
+    -- A destructor alone is insufficient. The view must designate
+    -- the specific owning address field, including after an insertion
+    -- that stored a pointer to another local of the same scalar type.
+    let direct = Place { root: .stack, ordinal: counter.raw_u32() }
+    let field = Place { root: .param, ordinal: 0u32 }.project(0u32, ret).unwrap().pointee(ret).unwrap();
+    var words = Vec<u32>.new();
+    std.panic.assert(not alias_domain.typed_buffer_disjoint_from_direct_local(
+        fc, body.ref, pa, direct, .drop_trait = drop_tr,
+    ));
+    Fact { action: .returned, place: field, target: Place.ALLOC_ONLY_KILL }.encode(words.ref);
+    -- Matching ordinals on an unrelated formal are not a receiver view.
+    std.panic.assert(fc.decls.set_contract(unrelated, words.as_slice()));
+    std.panic.assert(not alias_domain.typed_buffer_disjoint_from_direct_local(
+        fc, body.ref, pa, direct, .drop_trait = drop_tr,
+    ));
+    std.panic.assert(fc.decls.set_contract(member, words.as_slice()));
+    std.panic.assert(alias_domain.typed_buffer_disjoint_from_direct_local(
+        fc, body.ref, pa, direct, .drop_trait = drop_tr,
+    ));
+    let other = Place { root: .stack, ordinal: la.raw_u32() }.project(1u32, ret).unwrap().pointee(ret).unwrap();
+    let rejected = [pp, other];
+    for i in 0usize..2usize {
+        std.panic.assert(not alias_domain.typed_buffer_disjoint_from_direct_local(
+            fc, body.ref, rejected[i].*, direct, .drop_trait = drop_tr,
+        ));
+    }
     -- Same local and pointer local must remain rejected.
     std
         .panic
@@ -15038,13 +15086,35 @@ test shared_element_slot_classifies_the_instantiated_payload {
     std.panic.assert(fc.decls.set_fields(view, words.as_slice()));
     std.panic.assert(fc.decls.set_fields(record, words.as_slice()));
     let elem = pool.alloc_term(RawTermTag.nominal_nullary, record.raw_u32());
+
+    -- A derived clone contract is a dependency of the clone operation,
+    -- not of plain element transport. A view from any other protocol
+    -- remains significant, even with the same scalar representation.
+    let clone_trait = fc.decls.add();
+    let other_trait = fc.decls.add();
+    let implementation = fc.decls.add();
+    let member = fc.decls.add();
+    let pkg = luna_base.PackageId.new(0u16).unwrap();
+    let source = wave21a_source(pkg, 0u32, member, .is_spec = true, .lexical_parent = implementation);
+    std.panic.assert(fc.decls.set_source(member, source));
+    set_fn_sig(fc, member, [ptr_of(fc, elem).core].as_slice(), TermId.ty_memory_view);
+    std.panic.assert(fc.decls.set_associated(implementation, [member].as_slice()));
+    var index = ImplIndexBuilder.new();
+    let entry = ImplEntry {
+        impl_decl: implementation,
+        trait_decl: clone_trait,
+        subject: elem,
+        phase: .runtime,
+    }
+    std.panic.assert(index.add_for(pool, entry));
+    fc.impl_index.* = index.freeze();
     let borrowed = ptr_of(fc, TermId.ty_usize).core;
     let dst_t = pool.intern(.nominal, 0u32, [owner.raw_u32(), 1u32, t.raw_u32()].as_slice());
     let src_t = pool.intern(.nominal, 0u32, [view.raw_u32(), 1u32, t.raw_u32()].as_slice());
     let signature = make_fn_sig_exact(fc, [ptr_of(fc, dst_t).core, src_t].as_slice(), TermId.ty_void);
-    for mode in 0usize..4usize {
+    for mode in 0usize..6usize {
         let dst_arg = if mode == 1usize { borrowed } else { elem }
-        let src_arg = if mode == 0usize { elem } else { borrowed }
+        let src_arg = if mode == 0usize or mode >= 4usize { elem } else { borrowed }
         let dst = pool.intern(.nominal, 0u32, [owner.raw_u32(), 1u32, dst_arg.raw_u32()].as_slice());
         let src = pool.intern(.nominal, 0u32, [view.raw_u32(), 1u32, src_arg.raw_u32()].as_slice());
         let connected = memory_effects.params_share_type_var(
@@ -15054,6 +15124,7 @@ test shared_element_slot_classifies_the_instantiated_payload {
             1usize,
             .actual_dst = dst,
             .actual_src = if mode == 3usize { dst } else { src },
+            .clone_trait = if mode == 4usize { other_trait } else if mode == 5usize { null } else { clone_trait },
         ).unwrap();
         std.panic.assert(connected == (mode != 0usize));
     }
@@ -15113,4 +15184,51 @@ test public_trait_call_keeps_write_and_return_bounds_after_certification {
     std.panic.assert(after.default_bound and not after.empty_result);
     std.panic.assert(after.facts.as_slice().contains(returned.ref));
     std.panic.assert(before.behavior == after.behavior);
+}
+
+test transport_checks_view_contract_before_excluding_independent_storage {
+    for case_index in 0usize..6usize {
+        var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+        let fc = unit.ref;
+        let owner = fc.decls.add();
+        let implementation = fc.decls.add();
+        let member = fc.decls.add();
+        let subject = make_nominal(fc, owner, Slice<TermId>.empty());
+        let formal = if case_index == 3usize { ptr_of(fc, subject).core } else { subject }
+        std.panic.assert(fc.decls.set_fields(owner, [TermId.ty_usize].as_slice()));
+        set_fn_sig(fc, member, [formal].as_slice(), TermId.ty_memory_view);
+        std.panic.assert(fc.decls.mark_spec(member));
+        std.panic.assert(fc.decls.set_associated(implementation, [member].as_slice()));
+        var idx = ImplIndexBuilder.new();
+        let entry = ImplEntry {
+            impl_decl: implementation,
+            trait_decl: owner,
+            subject: subject,
+            phase: .runtime,
+            inherent: true,
+        }
+        std.panic.assert(idx.add_for(fc.pool, entry));
+        fc.impl_index.* = idx.freeze();
+
+        -- Empty and by-value reach are transparent. Missing proof,
+        -- pointer receivers, projected addresses and unproved empty
+        -- contract tables must retain the storage dependency.
+        if case_index == 0usize or case_index == 5usize {
+            std.panic.assert(fc.decls.set_contract(
+                member, Slice<u32>.empty(), .proved_empty = case_index == 0usize,
+            ));
+        } else if case_index != 2usize {
+            let at = ExprId.new(0u32).unwrap();
+            var path = Place { root: .param, ordinal: 0u32 }
+            if case_index == 4usize {
+                path = path.project(0u32, at).unwrap().pointee(at).unwrap();
+            }
+            var words = Vec<u32>.new();
+            Fact { action: .returned, place: path }.encode(words.ref);
+            std.panic.assert(fc.decls.set_contract(member, words.as_slice()));
+        }
+        std.panic.assert(alias_domain.decl_has_direct_memory_view_spec(fc, owner));
+        let independent = alias_domain.nominal_has_memory_view_spec(fc, subject, Slice<TermId>.empty(), 0u32);
+        std.panic.assert_eq(independent, case_index >= 2usize);
+    }
 }

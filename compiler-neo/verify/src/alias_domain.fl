@@ -2365,7 +2365,11 @@ fn buffer_elem_may_back_str(fc: *luna_fcu.Fcu, e_p: TermId, e_p_env: Slice<TermI
 -- the pool whose own storage may be under analysis. Only closed
 -- records composed entirely of scalars with no view protocol qualify.
 -- A phantom type argument does not add a field to the storage.
-fn closed_scalar_storage(fc: *luna_fcu.Fcu, root: TermId) -> bool {
+fn closed_scalar_storage(
+    fc: *luna_fcu.Fcu,
+    root: TermId,
+    .clone_trait: ?DeclId = null,
+) -> bool {
     let pool = fc.pool;
     var pending = Vec<TermId>.new();
     pending.push(root);
@@ -2381,7 +2385,8 @@ fn closed_scalar_storage(fc: *luna_fcu.Fcu, root: TermId) -> bool {
             _ => return false,
         }
         return false while meta.kind != .structure or meta.has_quote_params or meta.fields.is_empty()
-            or meta.fields.len_usize() > remaining or decl_has_direct_memory_view_spec(fc, decl);
+            or meta.fields.len_usize() > remaining
+            or decl_has_direct_memory_view_spec(fc, decl, .ignore_trait = clone_trait);
         for i in 0usize..meta.fields.len_usize() {
             let field? = fc.field_type(decl, i) else { return false; }
             pending.push(field);
@@ -2890,6 +2895,29 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
     var sp = PlaceStorage {}
     return false while not resolve_place_storage(fc, body, buf_place, sp.ref, .allow_stack = true, .scope = scope);
     let .typed_buffer { owner: p_owner } = sp.region else { return false; }
+
+    -- A stack scalar can have the same type as an allocation element
+    -- and can already be referenced by one. Neither places its storage
+    -- inside an independently owned allocation. Require a direct local
+    -- owner and the exact allocation view for the final address field.
+    if buf_place.root == .stack and local_place.root == .stack and buf_place.ordinal != local_place.ordinal
+        and buf_place.indirect == 1u32 and buf_place.depth >= 2u32 and buf_place.field_from_end(0u32) == 0u32
+        and local_place.depth == 0u32
+        and buf_place.projection.is_none() and local_place.projection.is_none() and not sp.traversed_non_owning
+    {
+        let local? = body.locals_slice().get(local_place.ordinal.as(usize)) else { return false; }
+        let base? = body.locals_slice().get(buf_place.ordinal.as(usize)) else { return false; }
+        if not local.is_param and not local.is_env_param and not base.is_param and not base.is_env_param
+            and element_origins.scalar(fc.pool, local.ty.core)
+            and fc.pool.tag_of(peel_type(fc.pool, base.ty.core, .unwrap_optional = true)) != RawTermTag.pointer
+        {
+            let paths = owned_allocations(fc, drop_trait, p_owner)! { _ => return false, }
+            for i in 0usize..paths.len() {
+                return true while paths.get(i).unwrap().field_from_end(1u32) == buf_place.field_from_end(1u32);
+            }
+        }
+    }
+
     var sq = PlaceStorage {}
     return false while not resolve_place_storage(fc, body, local_place, sq.ref, .allow_stack = true, .scope = scope);
     let .direct_slot { ty: sq_ty, owner_ty: sq_owner_ty } = sq.region else { return false; }
@@ -3024,6 +3052,16 @@ fn default_allocations(
     let pool = fc.pool;
     return paths while pool.tag_of(carrier) != RawTermTag.pointer;
     let owner? = TermId.from_raw(pool.data_of(carrier)) else { return paths; }
+    owned_allocations(fc, drop_trait, owner)
+}
+
+fn owned_allocations(
+    fc: *luna_fcu.Fcu,
+    drop_trait: ?DeclId,
+    owner: TermId,
+) -> !passes.VerifyErr Vec<Place> {
+    var paths = Vec<Place>.new();
+    let pool = fc.pool;
     let dt? = drop_trait else { return paths; }
     let decl? = luna_resolution.nominal_head(fc, owner) else { return paths; }
     return paths while not nominal_has_drop_impl(fc, dt, owner);
@@ -3040,7 +3078,14 @@ fn default_allocations(
                 let signature = fc.signature(member)! { _ => return error passes.VerifyErr.CfgMalformed, }
                 let ty? = signature else { continue; }
                 let core? = pool.function_core(ty.term()) else { continue; }
-                continue while pool.extra_word(core, 0usize) != TermId.ty_memory_view.raw_u32();
+                -- An associated specification may describe a different
+                -- input. The allocation must be reached from this owner.
+                continue while pool.extra_word(core, 0usize) != TermId.ty_memory_view.raw_u32()
+                    or pool.extra_word(core, 1usize) != 1u32;
+                let input = signatures.term(pool, core, 2usize)!;
+                continue while pool.tag_of(input) != RawTermTag.pointer;
+                let receiver? = TermId.from_raw(pool.data_of(input)) else { continue; }
+                continue while receiver != entry.subject;
                 let saved = fc.contract_words(member)! { _ => return error passes.VerifyErr.CfgMalformed, }
                 let words? = saved else { continue; }
                 return error passes.VerifyErr.CfgMalformed while words.len() % places.Fact.WIDTH != 0usize;
@@ -3059,10 +3104,35 @@ fn default_allocations(
     paths
 }
 
+-- A transparent view of a by-value receiver's reach repeats the
+-- dependencies of its contents. It is not an independent storage
+-- descriptor. Require a published proof, never absent contract data.
+fn content_view(fc: *luna_fcu.Fcu, member: DeclId, core: TermId, subject: TermId) -> bool {
+    let paths = fc.forwarded_views(member)! { _ => return false, }
+    if paths is recipes? do {
+        for i in 0usize..recipes.len() {
+            return false while not signatures.empty_projection(fc.pool, recipes.get(i).unwrap());
+        }
+        return true;
+    }
+    return false while fc.pool.extra_word(core, 1usize) != 1u32
+        or fc.pool.extra_word(core, 2usize) != subject.raw_u32();
+    let saved = fc.contract_words(member)! { _ => return false, }
+    let words? = saved else { return false; }
+    return false while words.is_empty() or words.len() % places.Fact.WIDTH != 0usize;
+    let receiver = Place { root: .param, ordinal: 0u32 }
+    for i in 0usize..words.len() / places.Fact.WIDTH {
+        let fact? = places.Fact.decode(words.as_slice(), i * places.Fact.WIDTH) else { return false; }
+        return false while fact.action != .returned or fact.place != receiver or fact.target != Place.EXTERNAL;
+    }
+    true
+}
+
 fn impl_entry_has_memory_view_spec(
     fc: *luna_fcu.Fcu,
     impl_decl: DeclId,
     .except_owner: ?Place = null,
+    .content_subject: ?TermId = null,
 ) -> bool {
     let meta = fc.metadata(impl_decl)! {
         _ => return true,
@@ -3079,6 +3149,9 @@ fn impl_entry_has_memory_view_spec(
         let core? = fc.pool.function_core(sig_ty.term()) else { return true; }
         let ret_raw? = fc.pool.extra_word(core, 0usize) else { return true; }
         continue while ret_raw != TermId.ty_memory_view.raw_u32();
+        if content_subject is subject? do {
+            continue while content_view(fc, member, core, subject);
+        }
         let expected? = except_owner else { return true; }
         let saved_contract = fc.contract_words(member)! {
             _ => return true,
@@ -3134,8 +3207,8 @@ fn nominal_implements_view_protocol(fc: *luna_fcu.Fcu, decl: DeclId) -> bool {
     false
 }
 
--- True iff `raw_ty` (or any by-value subobject) declares a `spec fn -> MemoryView`
--- protocol/inherent view or carries quote runtime parameters (fail-closed on
+-- True iff `raw_ty` (or any by-value subobject) declares an independent
+-- storage view or carries quote runtime parameters (fail-closed on
 -- depth overflow, open types, closures, or missing metadata).
 fn nominal_has_memory_view_spec(
     fc: *luna_fcu.Fcu,
@@ -3178,7 +3251,9 @@ fn nominal_has_memory_view_spec(
                 if ignore_trait is ig? do {
                     continue while not entry.inherent and entry.trait_decl == ig;
                 }
-                return true while impl_entry_has_memory_view_spec(fc, entry.impl_decl);
+                return true while impl_entry_has_memory_view_spec(
+                    fc, entry.impl_decl, .content_subject = entry.subject,
+                );
             }
         }
     }
@@ -3205,6 +3280,7 @@ fn decl_has_direct_memory_view_spec(
     fc: *luna_fcu.Fcu,
     decl: DeclId,
     .except_owner: ?Place = null,
+    .ignore_trait: ?DeclId = null,
 ) -> bool {
     let total_lanes = 1usize + fc.mounted_image_count();
     for k in 0usize..total_lanes {
@@ -3217,6 +3293,9 @@ fn decl_has_direct_memory_view_spec(
                 _ => return true,
             }
             continue while entry.negative or luna_resolution.nominal_head(fc, entry.subject) != decl;
+            if ignore_trait is ignored? do {
+                continue while not entry.inherent and entry.trait_decl == ignored;
+            }
             return true while impl_entry_has_memory_view_spec(fc, entry.impl_decl, .except_owner = except_owner);
         }
     }

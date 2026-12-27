@@ -485,6 +485,7 @@ fn params_share_type_var(
     .allow_type_reflection: bool = false,
     .actual_dst: ?TermId = null,
     .actual_src: ?TermId = null,
+    .clone_trait: ?DeclId = null,
 ) -> !VerifyErr bool {
     let pool = fc.pool;
     return false while pool.tag_of(fn_sig) != RawTermTag.function;
@@ -550,7 +551,11 @@ fn params_share_type_var(
         let supplied? = element_origins.direct_element_argument(pool, other_ty, src, v.var_term)! else {
             return true;
         }
-        return true while stored != supplied or not alias_domain.closed_scalar_storage(fc, stored);
+        -- A clone contract describes a call to clone, not a dependency
+        -- of the value being stored. Match type_can_hold_views while
+        -- retaining independent view protocols and pointer fields.
+        return true while stored != supplied
+            or not alias_domain.closed_scalar_storage(fc, stored, .clone_trait = clone_trait);
     }
     false
 }
@@ -2652,6 +2657,7 @@ impl Analysis {
                     other_idx,
                     .actual_dst = pointee_core,
                     .actual_src = other_core,
+                    .clone_trait = self.output.resources.clone_trait.*,
                 )!);
                 var other_origins = graph.origins(.register(other_actual), id)!;
                 if other_origins.is_empty() {
