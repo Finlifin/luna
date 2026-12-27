@@ -411,7 +411,14 @@ impl:references FnCtx {
             adapter_params.push(fp.wire_ty);
         }
         let f =
-            m.declare(label.as_str(), adapter_ret_wire, adapter_params.as_slice(), .fast, .local = true)!;
+            m
+                .declare(
+                    label.as_str(),
+                    adapter_ret_wire,
+                    adapter_params.as_slice(),
+                    .fast,
+                    .role = .internal,
+                )!;
         var thunk = Writer.new(u, m, f, adapter_ret_wire);
         thunk.frame.returns = k;
 

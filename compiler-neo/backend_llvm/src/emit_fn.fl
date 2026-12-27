@@ -258,7 +258,15 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
     let layout = parameters(unit, module, indirect)!;
 
     let f =
-        module.declare(name.as_str(), wire, layout.params.as_slice(), cc, .variadic = link.is_variadic)!;
+        module
+            .declare(
+                name.as_str(),
+                wire,
+                layout.params.as_slice(),
+                cc,
+                .variadic = link.is_variadic,
+                .role = .exported,
+            )!;
     var w = Writer.new(unit, module, f, wire);
     w.frame.returns = ret;
 
@@ -753,47 +761,41 @@ fn host_arch_matches_target(ctx: *llvm_kit.Context, target: luna_base.TargetSpec
     }
 }
 
-fn attach_target_string_attributes(module: *Program, f: llvm_kit.Function) {
+fn attach_target_string_attributes(module: *Program, f: llvm_kit.Function) -> !LlvmBackendErr void {
     let cfg = module.cfg.*;
-    let req_cpu = cfg.target_cpu.*;
-    let req_features = cfg.target_features.*;
-    if not req_cpu.is_empty() {
-        if req_cpu == "native" {
-            if host_arch_matches_target(module.ctx.*, cfg.target.*) {
-                let host_cpu = module.ctx.*.host_cpu_name();
-                let cpu_text = host_cpu.as_str()! {
-                    _ => "",
-                }
-                if not cpu_text.is_empty() {
-                    let _ = f.string_attribute("target-cpu", cpu_text) match {
-                        _! => {},
-                        error _ => {},
-                    }
-                }
-                if req_features.is_empty() {
-                    let host_feat = module.ctx.*.host_cpu_features();
-                    let feat_text = host_feat.as_str()! {
-                        _ => "",
-                    }
-                    if not feat_text.is_empty() {
-                        let _ = f.string_attribute("target-features", feat_text) match {
-                            _! => {},
-                            error _ => {},
-                        }
-                    }
+    let cpu = cfg.target_cpu.*;
+    let features = cfg.target_features.*;
+    if cpu == "native" {
+        if host_arch_matches_target(module.ctx.*, cfg.target.*) {
+            let host_cpu = module.ctx.*.host_cpu_name();
+            let name = host_cpu.as_str()! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+            if not name.is_empty() {
+                f.string_attribute("target-cpu", name)! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
                 }
             }
-        } else {
-            let _ = f.string_attribute("target-cpu", req_cpu) match {
-                _! => {},
-                error _ => {},
+            if features.is_empty() {
+                let host_features = module.ctx.*.host_cpu_features();
+                let text = host_features.as_str()! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                if not text.is_empty() {
+                    f.string_attribute("target-features", text)! {
+                        _ => return error LlvmBackendErr.VerificationFailed,
+                    }
+                }
             }
         }
+    } else if not cpu.is_empty() {
+        f.string_attribute("target-cpu", cpu)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
     }
-    if not req_features.is_empty() {
-        let _ = f.string_attribute("target-features", req_features) match {
-            _! => {},
-            error _ => {},
+    if not features.is_empty() {
+        f.string_attribute("target-features", features)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
         }
     }
 }
@@ -817,8 +819,6 @@ fn function_attributes(
     if link.is_cold {
         try_attribute(f, .cold);
     }
-
-    attach_target_string_attributes(module, f);
 
     let attrs = unit.behavior.*;
     if module.cfg.*.opt_size.* != 0u8 {
@@ -881,7 +881,7 @@ where
 {
     let status_ty = LlvmTypeKind.integer(32u32);
 
-    let entry = module.declare("main", status_ty, Slice<LlvmTypeKind>.empty(), .c)!;
+    let entry = module.declare("main", status_ty, Slice<LlvmTypeKind>.empty(), .c, .role = .exported)!;
     var main_writer = Writer.new(unit, module, entry, status_ty);
     let status =
         main_writer

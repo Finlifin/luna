@@ -6,6 +6,14 @@ use luna_pool.{PoolLayoutWorld, SemanticPool, TermId}
 use std.prelude.*;
 use types.LlvmTypeKind;
 
+enum FunctionRole {
+    imported,
+    internal,
+    exported,
+}
+
+derive Clone, Copy, Eq for FunctionRole;
+
 struct Static {
     decl: DeclId,
     symbol: llvm_kit.Global,
@@ -52,7 +60,7 @@ impl Program {
         args: Slice<LlvmTypeKind>,
         cc: llvm_kit.CallingConvention,
         .variadic: bool = false,
-        .local: bool = false,
+        .role: FunctionRole = .imported,
     ) -> &(self.ctx.*, self.ir.*) !LlvmBackendErr llvm_kit.Function
     where
         outcomes read(self, name, args) and io_effect(),
@@ -96,8 +104,13 @@ impl Program {
             }
         }
 
-        if local {
-            f.symbol(.internal).unwrap();
+        if role == .internal {
+            f.symbol(.internal)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        }
+        if role != .imported {
+            emit_fn.attach_target_string_attributes(self, f)!;
         }
         f
     }
@@ -289,7 +302,8 @@ fn emit_global_ctors(module: *Program) -> !LlvmBackendErr void {
     return while module.pending_ctors.is_empty();
     return error LlvmBackendErr.VerificationFailed while module.cgu.*.units.is_empty();
     let ctor_name = std.fmt.format(".ctor.opt{}", module.serial());
-    let f = module.declare(ctor_name.as_str(), .unit_type, Slice<LlvmTypeKind>.empty(), .c, .local = true)!;
+    let f =
+        module.declare(ctor_name.as_str(), .unit_type, Slice<LlvmTypeKind>.empty(), .c, .role = .internal)!;
     var w = Writer.new(module.cgu.*.units[0usize], module, f, .unit_type);
     for i in 0usize..module.pending_ctors.len() {
         let item = module.pending_ctors.get(i).unwrap();

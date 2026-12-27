@@ -75,7 +75,7 @@ impl:dynamic Writer {
             params.push(.pointer);
         }
 
-        let f = m.declare(adapter.as_str(), wire_ret, params.as_slice(), .fast, .local = true)!;
+        let f = m.declare(adapter.as_str(), wire_ret, params.as_slice(), .fast, .role = .internal)!;
         var thunk = Writer.new(self.frame.unit.*, m, f, wire_ret);
         thunk.frame.returns = out;
 
@@ -157,7 +157,7 @@ impl:dynamic Writer {
         let m = self.frame.module.*;
         let name = std.fmt.format(".drop_witness{}", m.serial());
         let sig = [LlvmTypeKind.pointer];
-        let f = m.declare(name.as_str(), .unit_type, sig.as_slice(), .fast, .local = true)!;
+        let f = m.declare(name.as_str(), .unit_type, sig.as_slice(), .fast, .role = .internal)!;
         var thunk = Writer.new(self.frame.unit.*, m, f, .unit_type);
         let erased = thunk.ir.param(.pointer, 0u32);
         let root = if captured_envs.is_empty() { erased } else { thunk.ir.load(.pointer, addr_of(erased)) }

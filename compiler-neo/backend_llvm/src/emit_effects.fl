@@ -314,7 +314,7 @@ impl:effects Writer {
             params.push(.pointer);
         }
         let wire_ret = if indirect_ret { LlvmTypeKind.unit_type } else { ret }
-        let f = m.declare(label.as_str(), wire_ret, params.as_slice(), .c, .local = true)!;
+        let f = m.declare(label.as_str(), wire_ret, params.as_slice(), .c, .role = .internal)!;
 
         var arm = Writer.new(self.frame.unit.*, m, f, wire_ret);
         let frame = arm.ir.param(.pointer, 0u32);
@@ -416,7 +416,7 @@ impl:effects Writer {
         let m = self.frame.module.*;
         let label = std.fmt.format("flurry_body_{}", m.serial());
         let params = [LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer];
-        let f = m.declare(label.as_str(), .unit_type, params.as_slice(), .c, .local = true)!;
+        let f = m.declare(label.as_str(), .unit_type, params.as_slice(), .c, .role = .internal)!;
         var child = Writer.new(self.frame.unit.*, m, f, .unit_type);
         let frame = child.ir.param(.pointer, 0u32);
         let out = child.ir.param(.pointer, 1u32);
@@ -546,7 +546,7 @@ impl:effects Writer {
         let result = if acquire { ptr } else { LlvmTypeKind.unit_type }
         let params = [ptr, if acquire { word } else { ptr }, if acquire { ptr } else { word }, ptr];
         let name = std.fmt.format(".pool.callback{}", m.serial());
-        let bridge = m.declare(name.as_str(), result, params.as_slice(), .c, .local = true)!;
+        let bridge = m.declare(name.as_str(), result, params.as_slice(), .c, .role = .internal)!;
         var child = Writer.new(unit, m, bridge, result);
         let target = child.frame.reference(child.ir.ref, id, decl)!;
         var args = Vec<Operand>.new();

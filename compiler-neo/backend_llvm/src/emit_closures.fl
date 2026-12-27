@@ -72,7 +72,7 @@ impl:closures Writer {
             params.push(.pointer);
         }
 
-        let f = m.declare(name.as_str(), wire_ret, params.as_slice(), .fast, .local = true)!;
+        let f = m.declare(name.as_str(), wire_ret, params.as_slice(), .fast, .role = .internal)!;
         let code = self.ir.function_ptr(f);
         var image_slot: ?ir_helpers.SlotRef = null;
         var image = if k == .pointer {

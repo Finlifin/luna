@@ -468,7 +468,7 @@ impl:drops Writer {
         let number = m.serial();
         let label = std.fmt.format("flurry_drop_{}", number);
         let sig = [LlvmTypeKind.pointer, LlvmTypeKind.integer(32u32), LlvmTypeKind.pointer];
-        let callback = m.declare(label.as_str(), .unit_type, sig.as_slice(), cc, .local = true)!;
+        let callback = m.declare(label.as_str(), .unit_type, sig.as_slice(), cc, .role = .internal)!;
         callback.attribute(.cold).unwrap();
         var thunk = Writer.new(u, m, callback, .unit_type);
         let record = thunk.ir.param(.pointer, 0u32);

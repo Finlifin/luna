@@ -665,7 +665,7 @@ test custom_option_case_global_folds_intracgu_and_emits_ctor_crosscgu {
 
             var cfg = tests.config(0u8, .llvm_ir_text);
             cfg.info = info.ref;
-            let planned = legacy_bucket.bucket_for_llvm(units, cfg, pool.ref, .single_module = true);
+            let planned = backend.plan(units, cfg, pool.ref, .single_module = true).unwrap();
             let cgu = planned.groups[0usize];
             let ir = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
             std.panic.assert(not ir.as_str().contains("llvm.global_ctors"));
@@ -680,12 +680,39 @@ test custom_option_case_global_folds_intracgu_and_emits_ctor_crosscgu {
             -- Cross-CGU `make_null`: emits `@llvm.global_ctors` with `appending` linkage and runs before main.
             var cfg = tests.config(0u8, .llvm_ir_text);
             cfg.info = info.ref;
-            let planned = legacy_bucket.bucket_for_llvm(units, cfg, pool.ref, .single_module = true);
+            cfg.target_cpu = "x86-64";
+            cfg.target_features = "+sse2";
+            let planned = backend.plan(units, cfg, pool.ref, .single_module = true).unwrap();
             let cgu = planned.groups[0usize];
             let ir = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
             std.panic.assert(ir.as_str().contains("llvm.global_ctors"));
             std.panic.assert(ir.as_str().contains("appending"));
 
+            let text = ir.as_str();
+            var ctor = false;
+            var main = false;
+            for line in text.split("\n") {
+                continue while not line.starts_with("define ");
+                let is_ctor = line.contains("@.ctor.opt");
+                let is_entry = line.contains("@main(");
+                continue while not is_ctor and not is_entry;
+                let (_, suffix) = line.split_once(") #").unwrap();
+                let (index, _) = suffix.split_once(" ").unwrap();
+                let prefix = std.fmt.format("attributes #{} =", index);
+                var matched = false;
+                for attrs in text.split("\n") {
+                    continue while not attrs.starts_with(prefix.as_str());
+                    matched =
+                        attrs.contains("\"target-cpu\"=\"x86-64\"")
+                            and attrs.contains("\"target-features\"=\"+sse2\"");
+                }
+                std.panic.assert(matched);
+                ctor = ctor or is_ctor;
+                main = main or is_entry;
+            }
+            std.panic.assert(ctor and main);
+            cfg.target_cpu = "";
+            cfg.target_features = "";
             cfg.artifact = .native_object;
             for mode in 0u8..2u8 {
                 cfg.opt_level = 2u8 * mode;

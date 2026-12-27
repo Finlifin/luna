@@ -20,7 +20,6 @@ struct Native {
     options: SessionOptions,
     bindings: *Bindings,
     cache: str,
-    abi: Digest128,
 }
 
 fn find_main(fc: *Fcu, pkg: PackageId) -> !DriverErr ?DeclId {
@@ -108,9 +107,9 @@ impl Native {
             build_mode: build_mode_name(opts.build_mode),
         }
 
-        let plan =
-            luna_backend_llvm
-                .bucket_for_llvm(units, cfg, fc.pool, .backend = self.abi.*, .single_module = single);
+        let plan = self.host.*.plan(units, cfg, fc.pool, .single_module = single)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
         native_jobs
             .compile_all(
                 self.host.*,
@@ -208,7 +207,6 @@ fn execute(
         options: opts,
         bindings: bindings,
         cache: cache.as_str(),
-        abi: abi,
     }
 
     return test_runner.run<fc>(build.ref, log) while cmd == .test_cmd;
