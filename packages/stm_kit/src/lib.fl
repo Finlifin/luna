@@ -454,7 +454,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn drop(*self) {
+    fn drop(*self)
+    where
+        outcomes self.tx_effect(),
+    {
         self.clear_writes();
         self.reads.clear();
     }
@@ -582,6 +585,7 @@ where
         VA: Type,
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
+        requires separated(tv, self.reads.buffer()),
         outcomes self.read_effect(tv),
     {
         let h_addr = tv.header_addr();
@@ -616,6 +620,7 @@ where
         VA: Type,
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
+        requires separated(tv, self.reads.buffer()),
         outcomes self.read_effect(tv),
     {
         deliver_stm_alloc<alloc, T>(self.try_read(tv))
@@ -762,6 +767,10 @@ where
         c2: Type.vars.Closure,
         requires nonescaping_args(primary),
         requires nonescaping_args(fallback),
+        requires separated(primary'reach, self.reads.buffer()),
+        requires separated(primary'reach, self.writes.buffer()),
+        requires separated(fallback'reach, self.reads.buffer()),
+        requires separated(fallback'reach, self.writes.buffer()),
         outcomes self.tx_effect(),
     {
         let self_addr = unsafe { builtin.mem.ptr_addr(self) }
@@ -803,6 +812,10 @@ where
         c2: Type.vars.Closure,
         requires nonescaping_args(primary),
         requires nonescaping_args(fallback),
+        requires separated(primary'reach, self.reads.buffer()),
+        requires separated(primary'reach, self.writes.buffer()),
+        requires separated(fallback'reach, self.reads.buffer()),
+        requires separated(fallback'reach, self.writes.buffer()),
         outcomes self.tx_effect(),
     {
         deliver_stm_alloc<alloc, R>(self.try_or_else(primary, fallback))
@@ -942,6 +955,10 @@ where
     c2: Type.vars.Closure,
     requires nonescaping_args(primary),
     requires nonescaping_args(fallback),
+    requires separated(primary'reach, tx.reads.buffer()),
+    requires separated(primary'reach, tx.writes.buffer()),
+    requires separated(fallback'reach, tx.reads.buffer()),
+    requires separated(fallback'reach, tx.writes.buffer()),
     outcomes tx.tx_effect(),
 {
     tx.or_else(primary, fallback)
