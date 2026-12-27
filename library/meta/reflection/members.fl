@@ -101,6 +101,7 @@ impl FieldOf<S> where S: builtin.Type {
     where
         R,
         c: builtin.Type.vars.Closure,
+        requires nonescaping_args(body),
         outcomes modify(base) and read(.heap, .external) and write(.heap, .external) and kill(base.*'cell, .heap, .external) and system(),
     {
         const F = self.Type();

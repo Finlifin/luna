@@ -70,14 +70,14 @@ impl CloneValue for T where T :- Copy {
 }
 
 pub trait Sum where .A: IterationType = Self {
-    inline fn sum(iter: I) -> Self
+    inline fn sum(iter: I) -> &iter'reach Self
     where
         I :- Iterator,
         requires I.Item == A;
 }
 
 pub trait Product where .A: IterationType = Self {
-    inline fn product(iter: I) -> Self
+    inline fn product(iter: I) -> &iter'reach Self
     where
         I :- Iterator,
         requires I.Item == A;
@@ -345,11 +345,11 @@ pub trait Iterator {
         null
     }
 
-    inline fn collect(self) -> C where C :- FromIterator<Item> {
+    inline fn collect(self) -> &self'reach C where C :- FromIterator<Item> {
         C.from_iter(self)
     }
 
-    inline fn sum(self) -> S
+    inline fn sum(self) -> &self'reach S
     where
         S,
         requires S :- Sum<.A = Item>,
@@ -357,7 +357,7 @@ pub trait Iterator {
         S.as(Sum<.A = Item>).sum(self)
     }
 
-    inline fn product(self) -> P
+    inline fn product(self) -> &self'reach P
     where
         P,
         requires P :- Product<.A = Item>,
@@ -1006,7 +1006,7 @@ pub trait IntoIterator {
 }
 
 pub trait FromIterator where T {
-    fn from_iter(iter: I) -> Self
+    fn from_iter(iter: I) -> &iter'reach Self
     where
         I :- Iterator,
         requires I.Item == T;

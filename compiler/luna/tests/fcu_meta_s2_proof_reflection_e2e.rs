@@ -455,6 +455,23 @@ fn main() -> i32 {
 "#;
     assert_eq!(build_and_run("s2_packed_pos", pos_src), 0);
 
+    // The callback can read the aligned temporary but cannot return its address.
+    let escaped = r#"
+^attrs.packed.byte
+struct Wire { pub tag: u8, pub id: u64 }
+fn main() -> i32 {
+    var w = Wire { tag: 1u8, id: 2u64 }
+    const field = Wire.field(.id) match { f? => f, null => meta.compilation.err("missing") }
+    let pointer = field.with_ref(w.ref) do |p| p;
+    pointer.*.as(i32)
+}
+"#;
+    let (errors, diagnostics) = check_source("s2_packed_ref_escape", escaped);
+    assert!(
+        errors > 0 && diagnostics.contains("7306") && diagnostics.contains("nonescaping_args"),
+        "{diagnostics}"
+    );
+
     // Negative 1: `FieldOf.ptr` on misaligned `packed.byte` field rejected with E2211.
     let neg_byte_ptr = r#"
 ^attrs.packed.byte
