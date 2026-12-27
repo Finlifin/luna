@@ -313,50 +313,14 @@ struct Dispatch {
     returns: Vec<ExprId> = Vec<ExprId>.new(),
 }
 
-struct HandlerAttempt {
-    at: u32,
-    later: Slice<HandlerEntry>,
-}
-
-derive Clone, Copy for HandlerAttempt;
-
-impl HandlerAttempt {
-    fn destination(self, target: ExprId) -> ?u32 {
-        for i in 0usize..self.later.len() {
-            let entry = self.later[i].*;
-            return entry.offset while entry.target == target;
-        }
-        null
-    }
-}
-
--- Match plans collect misses until the next reachable arm is known.
--- A let pattern already knows its failure continuation (possibly empty).
+-- Retry continuations live on the builder's scratch stack. Nested
+-- alternatives can grow this stack, so a decision carries indices only.
 enum PatternMiss {
-    next_arms(*Vec<ExprId>),
-    retry(Slice<ExprId>, ?HandlerAttempt),
+    next_arms,
+    retry(usize, usize, ?u32),
 }
 
 derive Clone, Copy for PatternMiss;
-
-impl PatternMiss {
-    fn guards(self) -> !VerifyErr *Vec<ExprId> {
-        let .next_arms(items) = self else { return error VerifyErr.CfgMalformed; }
-        items
-    }
-
-    fn edge(self, target: ExprId, .success: EdgeKind = .normal) -> EdgeKind {
-        if self is .retry(paths, attempt) do {
-            if attempt is arm? do {
-                if arm.destination(target) is offset? do {
-                    return .handler_miss { previous: arm.at, next: offset }
-                }
-            }
-            return .no while success == .normal and paths.contains(target.ref);
-        }
-        success
-    }
-}
 
 struct Builder {
     current: ExprId,
@@ -364,6 +328,9 @@ struct Builder {
     parent: Vec<?ExprId>,
     terminal: Vec<bool>,
     links: Vec<Arc>,
+    arm_guards: Vec<ExprId> = Vec<ExprId>.new(),
+    retry_targets: Vec<ExprId> = Vec<ExprId>.new(),
+    later_handlers: Vec<HandlerEntry> = Vec<HandlerEntry>.new(),
     pending: Vec<Jump>,
     pending_handlers: Vec<PendingHandle> = Vec<PendingHandle>.new(),
     slots: Vec<Dispatch> = Vec<Dispatch>.new(),
@@ -373,6 +340,30 @@ struct Builder {
 }
 
 impl Builder {
+    fn destination(*self, target: ExprId) -> ?u32 {
+        for i in 0usize..self.later_handlers.len() {
+            let entry = self.later_handlers.get(i).unwrap();
+            return entry.offset while entry.target == target;
+        }
+        null
+    }
+
+    fn pattern_edge(*self, miss: PatternMiss, target: ExprId, .success: EdgeKind = .normal) -> EdgeKind {
+        if miss is .retry(start, end, attempt) do {
+            if attempt is at? do {
+                if self.destination(target) is offset? do {
+                    return .handler_miss { previous: at, next: offset }
+                }
+            }
+            if success == .normal {
+                for i in start..end {
+                    return .no while self.retry_targets[i].* == target;
+                }
+            }
+        }
+        success
+    }
+
     ^attrs.compilation.inline_always
     fn link(*self, from: ExprId, to: ExprId, kind: EdgeKind) {
         return while self.terminal[from.index()].*;
@@ -459,29 +450,37 @@ impl Builder {
         starts: *Vec<ExprId>,
         miss: PatternMiss,
         depth: usize,
-    ) -> !VerifyErr void {
+    ) -> !VerifyErr void
+    where
+        requires separated(self, starts),
+    {
         return error VerifyErr.CfgMalformed while depth > 256usize;
         let node = pattern_tree.Node.read(body, id)!;
         if node.op == RawPatOp.or_op {
             return error VerifyErr.CfgMalformed while node.children == 0usize;
-            if miss is .retry(paths, attempt) do {
+            if miss is .retry(start, end, attempt) do {
                 -- Only failure of a candidate retries the following one.
                 -- Every candidate shares the same success continuation,
                 -- so a later outer guard cannot restart the choice.
                 var later = Vec<ExprId>.new();
-                later.extend_from_slice(paths);
+                for j in start..end {
+                    later.push(self.retry_targets[j].*);
+                }
                 for i in 0usize..node.children {
                     var entries = Vec<ExprId>.new();
                     entries.extend_from_slice(starts.as_slice());
                     let child = node.child(body, node.children - i - 1usize)!;
+                    let base = self.retry_targets.len();
+                    self.retry_targets.extend_from_slice(later.as_slice());
                     self
                         .pattern_entries(
                             body,
                             child,
                             entries.ref,
-                            .retry(later.as_slice(), attempt),
+                            .retry(base, self.retry_targets.len(), attempt),
                             depth + 1usize,
                         )!;
+                    self.retry_targets.truncate(base);
                     later = entries;
                 }
                 starts.truncate(0usize);
@@ -497,7 +496,7 @@ impl Builder {
                     entries.push(starts[j].*);
                 }
 
-                let begin = (miss.guards()!).len();
+                let begin = self.arm_guards.len();
                 self
                     .pattern_entries(
                         body,
@@ -508,9 +507,9 @@ impl Builder {
                     )!;
                 -- Nested alternatives can grow the guard list. Read one
                 -- source by value before adding edges to all later entries.
-                let end = (miss.guards()!).len();
+                let end = self.arm_guards.len();
                 for j in begin..end {
-                    let source = (miss.guards()!).get(j).unwrap();
+                    let source = self.arm_guards.get(j).unwrap();
                     for k in 0usize..later.len() {
                         self.link(source, later[k].*, .normal);
                     }
@@ -555,14 +554,14 @@ impl Builder {
                 for j in 0usize..starts.len() {
                     let target = starts[j].*;
                     let kind = if guarded { EdgeKind.yes } else { EdgeKind.normal }
-                    self.link(value, target, miss.edge(target, .success = kind));
+                    self.link(value, target, self.pattern_edge(miss, target, .success = kind));
                 }
                 miss match {
-                    .next_arms(misses) => misses.push(value),
-                    .retry(paths, _) if guarded => {
-                        for j in 0usize..paths.len() {
-                            let target = paths[j].*;
-                            self.link(value, target, miss.edge(target, .success = .no));
+                    .next_arms => self.arm_guards.push(value),
+                    .retry(start, end, _) if guarded => {
+                        for j in start..end {
+                            let target = self.retry_targets[j].*;
+                            self.link(value, target, self.pattern_edge(miss, target, .success = .no));
                         }
                     },
                     _ => {},
@@ -577,7 +576,7 @@ impl Builder {
         -- A tag or literal test runs before its children. Its failure
         -- bypasses all of their computations. Products and plain binds
         -- only fail through their children.
-        if miss is .retry(paths, _) do {
+        if miss is .retry(start, end, _) do {
             if
                 node.op
                     matches .optional_absent
@@ -591,19 +590,12 @@ impl Builder {
                     or .nominal_type
                     or .normal_form
             {
-                -- The retry list may share the caller's start buffer.
-                -- Append only after its full prefix has been inspected.
-                var pending = Vec<ExprId>.new();
-                for j in 0usize..paths.len() {
-                    let target = paths[j].*;
-                    if
-                        not starts.as_slice().contains(target.ref)
-                            and not pending.as_slice().contains(target.ref)
-                    {
-                        pending.push(target);
+                for j in start..end {
+                    let target = self.retry_targets[j].*;
+                    if not starts.as_slice().contains(target.ref) {
+                        starts.push(target);
                     }
                 }
-                starts.append(pending.ref);
             }
         }
     }
@@ -630,7 +622,7 @@ impl Builder {
     fn alternatives(*self, body: *BodyIr, source: ExprId, pi: MatchPlanIdx) -> !VerifyErr void {
         let plan = body.plan_of(pi).ok_or(VerifyErr.CfgMalformed)!;
         return error VerifyErr.CfgMalformed while plan.arms.end_usize() > body.arms_slice().len();
-        var guards = Vec<ExprId>.new();
+        self.arm_guards.clear();
         var starts = Vec<ExprId>.new();
 
         for i in plan.arms.start_usize()..plan.arms.end_usize() {
@@ -651,30 +643,30 @@ impl Builder {
                 self.link(g, entry, .yes);
             }
 
-            let previous = guards.len();
+            let previous = self.arm_guards.len();
             starts.truncate(0usize);
             starts.push(first);
-            self.pattern_entries(body, arm.pattern, starts.ref, .next_arms(guards.ref), 0usize)!;
+            self.pattern_entries(body, arm.pattern, starts.ref, .next_arms, 0usize)!;
 
             for k in 0usize..starts.len() {
                 let target = starts[k].*;
                 self.link(source, target, .arm(i.as(u32)));
 
                 for j in 0usize..previous {
-                    self.link(guards[j].*, target, .guard_miss(i.as(u32)));
+                    self.link(self.arm_guards[j].*, target, .guard_miss(i.as(u32)));
                 }
             }
 
             self.link(arm.body, self.current.*, .normal);
             if arm.guard is g? do {
-                guards.push(g);
+                self.arm_guards.push(g);
             }
         }
 
         if not plan.is_exhaustive {
             self.link(source, self.current.*, .no);
-            for j in 0usize..guards.len() {
-                self.link(guards[j].*, self.current.*, .no);
+            for j in 0usize..self.arm_guards.len() {
+                self.link(self.arm_guards[j].*, self.current.*, .no);
             }
         }
     }
@@ -704,38 +696,38 @@ impl Builder {
         *self,
         body: *BodyIr,
         pos: usize,
-        next: Slice<HandlerEntry>,
+        next: Vec<HandlerEntry>,
     ) -> !VerifyErr Vec<HandlerEntry> {
         let words = body.extra_slice();
         let pat = PatId.new(words[pos].*).ok_or(VerifyErr.CfgMalformed)!;
         let arm = ExprId.new(words[pos + 2usize].*).ok_or(VerifyErr.CfgMalformed)!;
         let entry = self.child(arm)!;
         let at = pos.as(u32);
-        let attempt = HandlerAttempt { at: at, later: next }
+        self.later_handlers.* = next;
         var starts = Vec<ExprId>.new();
         if ExprId.new(words[pos + 1usize].*) is guard? do {
             starts.push(self.child(guard)!);
             self.link(guard, entry, .yes);
-            for i in 0usize..next.len() {
-                let path = next[i].*;
+            for i in 0usize..self.later_handlers.len() {
+                let path = self.later_handlers[i].*;
                 self.link(guard, path.target, .handler_miss { previous: at, next: path.offset });
             }
         } else {
             starts.push(entry);
         }
         self.link(arm, self.current.*, .normal);
-        var failures = Vec<ExprId>.with_capacity(next.len());
-        for i in 0usize..next.len() {
-            failures.push(next[i].target.*);
+        self.retry_targets.clear();
+        for i in 0usize..self.later_handlers.len() {
+            self.retry_targets.push(self.later_handlers[i].target.*);
         }
-        self.pattern_entries(body, pat, starts.ref, .retry(failures.as_slice(), attempt), 0usize)!;
+        self.pattern_entries(body, pat, starts.ref, .retry(0usize, self.retry_targets.len(), at), 0usize)!;
 
         -- Structural tests have no instruction. If they can reject before
         -- the first executable guard, preserve the later arm's identity.
         var routes = Vec<HandlerEntry>.with_capacity(starts.len());
         for i in 0usize..starts.len() {
             let target = starts[i].*;
-            routes.push(HandlerEntry { target: target, offset: attempt.destination(target).unwrap_or(at) });
+            routes.push(HandlerEntry { target: target, offset: self.destination(target).unwrap_or(at) });
         }
         routes
     }
@@ -763,19 +755,20 @@ impl Builder {
             -- An unmatched request leaves this region unless a matching
             -- outer installation is present. It never completes the handle.
             let outer = self.outer_slot(body, slot.operation, slot.arguments);
+            var entries = Vec<HandlerEntry>.new();
             if outer is k? do {
-                slot.entries.extend_from_slice(self.slots[k].entries.as_slice());
+                entries.extend_from_slice(self.slots[k].entries.as_slice());
             }
             let begin = self.links.len();
             for i in 0usize..count {
                 let pos = end - 3usize * (i + 1usize);
-                let entries = self.handler_arm(body, pos, slot.entries.as_slice())!;
-                slot.entries = entries;
+                entries = self.handler_arm(body, pos, entries)!;
                 if abi == 0u32 {
                     slot.returns.push(ExprId.new(words[pos + 2usize].*).unwrap());
                 }
             }
 
+            slot.entries = entries;
             var forwards = false;
             for i in 0usize..slot.entries.len() {
                 let path = slot.entries[i].*;
@@ -1158,24 +1151,25 @@ impl Builder {
             .pattern { pattern, value, guard, otherwise } => {
                 self.append(value)!;
                 let bind = self.current.*;
-                var failure = Vec<ExprId>.new();
+                self.retry_targets.clear();
                 if otherwise is e? do {
-                    failure.push(self.child(e)!);
+                    self.retry_targets.push(self.child(e)!);
                 }
                 var starts = Vec<ExprId>.new();
                 if guard is g? do {
                     starts.push(self.child(g)!);
                     self.link(g, bind, .yes);
-                    if failure.get(0usize) is entry? do {
+                    if self.retry_targets.get(0usize) is entry? do {
                         self.link(g, entry, .no);
                     }
                 } else {
                     starts.push(bind);
                 }
-                self.pattern_entries(body, pattern, starts.ref, .retry(failure.as_slice(), null), 0usize)!;
+                let miss = PatternMiss.retry(0usize, self.retry_targets.len(), null);
+                self.pattern_entries(body, pattern, starts.ref, miss, 0usize)!;
                 for j in 0usize..starts.len() {
                     let target = starts[j].*;
-                    self.link(value, target, PatternMiss.retry(failure.as_slice(), null).edge(target));
+                    self.link(value, target, self.pattern_edge(miss, target));
                 }
                 self.tail.* = null;
             },

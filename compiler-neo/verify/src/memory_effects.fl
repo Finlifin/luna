@@ -2775,7 +2775,7 @@ impl Analysis {
             var inferred_connection = false;
             if fact.action == .connect and not d.declared_bound and not had_projected_outcomes {
                 if site.callee is target? do {
-                    let contract = Draft.from_declaration(fc, target)!;
+                    let contract = Draft.from_declaration(self.fc.*, target)!;
                     inferred_connection = contract.default_bound;
                 }
             }
@@ -3216,6 +3216,8 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
 -- Only join points retain a copy between visits. Build a dispatch chain
 -- per site once to avoid rescanning the cleanup plan at every expression.
 struct FlowTable {
+    sites: Vec<CleanupSite> = Vec<CleanupSite>.new(),
+    projections: Vec<Fact> = Vec<Fact>.new(),
     incoming: Vec<?DependencyGraph> = Vec<?DependencyGraph>.new(),
     degree: Vec<u8> = Vec<u8>.new(),
     first: Vec<?usize> = Vec<?usize>.new(),
@@ -3231,6 +3233,7 @@ impl FlowTable {
             first: Vec<?usize>.with_capacity(count),
             next: Vec<?usize>.with_capacity(sites.len()),
         }
+        table.sites.extend_from_slice(sites);
         for _ in 0usize..count {
             table.incoming.push(null);
             table.degree.push(0u8);
@@ -3303,19 +3306,16 @@ fn cleanup_chain(
     id: ExprId,
     first: ?usize,
     unwind: bool,
-    sites: Slice<CleanupSite>,
-    paths: Slice<u32>,
-    projected_drops: Slice<Fact>,
 ) -> !VerifyErr void {
     var cleanup = first;
     while cleanup is j? do {
-        let site = sites[j].*;
+        let site = table.sites[j].*;
         cleanup = table.next.get(j).unwrap();
         continue while site.runs_on_unwind != unwind;
         state.entry_preserved.* = false;
 
         var projected = false;
-        if projected_drops.get(j) is permission? do {
+        if table.projections.get(j) is permission? do {
             if permission.action == .drop_outcomes {
                 projected = true;
                 ctx.output.resources.record(permission, id, .verified_drop = true)!;
@@ -3351,7 +3351,7 @@ fn cleanup_chain(
             ctx.output.calls,
             site,
             wi,
-            paths,
+            ctx.cleanup_paths.as_slice(),
             .projected = projected,
             .empty_views = ctx.empty_views.*,
         )!;
@@ -3361,11 +3361,9 @@ fn cleanup_chain(
 fn run_region(
     ctx: *Analysis,
     cfg: *Cfg,
-    sites: Slice<CleanupSite>,
     region: Region,
     table: *FlowTable,
     work: *Worklist,
-    .projected_drops: ?*Vec<Fact> = null,
 ) -> !VerifyErr void {
     let count = ctx.body.*.expr_count();
     ctx.bounds.* = outcome_cases.Bounds {}
@@ -3391,7 +3389,7 @@ fn run_region(
     table.incoming.set(entry, start);
 
     let has_bounds = ctx.bounds.active.*;
-    let has_sites = not sites.is_empty();
+    let has_sites = not table.sites.is_empty();
     if not has_bounds {
         ctx.guard_facts.clear();
     }
@@ -3414,11 +3412,6 @@ fn run_region(
             ctx.step(state.ref, id, cfg)!;
 
             if has_sites {
-                let projections = if projected_drops is facts? do {
-                    facts.as_slice()
-                } else {
-                    Slice<Fact>.empty()
-                }
                 let first = table.first.get(cur).unwrap();
                 if first.is_some() {
                     -- A failed propagation or abandoned effect leaves this
@@ -3426,7 +3419,7 @@ fn run_region(
                     -- each other, never with the successful continuation.
                     var scan = first;
                     while scan is j? do {
-                        if sites[j].runs_on_unwind.* {
+                        if table.sites[j].runs_on_unwind.* {
                             var exiting = state.copy();
                             cleanup_chain(
                                 ctx,
@@ -3435,9 +3428,6 @@ fn run_region(
                                 id,
                                 scan,
                                 true,
-                                sites,
-                                ctx.cleanup_paths.as_slice(),
-                                projections,
                             )!;
                             break;
                         }
@@ -3450,9 +3440,6 @@ fn run_region(
                         id,
                         first,
                         false,
-                        sites,
-                        ctx.cleanup_paths.as_slice(),
-                        projections,
                     )!;
                 }
             }
@@ -3755,7 +3742,7 @@ fn analyze(
         ctx.escaping_exit = false;
         ctx.output.resources.drop_trait = drop_trait;
         let region = cfg.regions[i].*;
-        run_region(ctx.ref, cfg, sites, region, table.ref, work.ref)!;
+        run_region(ctx.ref, cfg, region, table.ref, work.ref)!;
         let literal = region.closure.ok_or(VerifyErr.CfgMalformed)!;
         ctx.output.scoped.save_closure(literal, ctx.output.resources.facts.as_slice(), ctx.output.calls);
         if not callbacks.retains(ctx.output.resources.facts.as_slice(), .allow_result = true) {
@@ -3791,15 +3778,10 @@ fn analyze(
             ctx.scalar_signature = signature;
         }
     }
-    run_region(
-        ctx.ref,
-        cfg,
-        sites,
-        cfg.regions[0usize].*,
-        table.ref,
-        work.ref,
-        .projected_drops = frozen_drops.ref,
-    )!;
+    -- Closure regions have independent drop plans. Install the frozen
+    -- projections only when processing the outer function.
+    table.projections = frozen_drops;
+    run_region(ctx.ref, cfg, cfg.regions[0usize].*, table.ref, work.ref)!;
     if ctx.output.resources.missing_return is issue? do {
         sig.missing.extend_from_slice(ctx.output.resources.missing.as_slice());
 

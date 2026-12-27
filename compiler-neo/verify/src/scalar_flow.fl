@@ -902,6 +902,8 @@ struct Prover {
     has_self_recursion: bool = false,
     has_unproven_self_recursion: bool = false,
     address_taken: Vec<u32> = Vec<u32>.new(),
+    -- A speculative walk cannot publish jumps into its caller's loop frames.
+    loop_floor: usize = 0usize,
     loop_stack: Vec<LoopFrame> = Vec<LoopFrame>.new(),
     self_dec_param_measures: ?Vec<LinExpr> = null,
     self_dec_entry_measures: ?Vec<LinExpr> = null,
@@ -1102,13 +1104,14 @@ impl Prover {
         label: LocalIdx,
         start_env: ArithEnv,
         stmts: Slice<ExprId>,
-    ) -> Vec<ArithEnv> {
+    ) -> Vec<ArithEnv>
+    where
+        requires separated(self, stmts),
+    {
         let saved_probe = self.in_probe.*;
         self.in_probe.* = true;
-        var saved_loops = Vec<LoopFrame>.new();
-        -- Move complete frames as a block. The probe cannot see enclosing
-        -- loop targets and restoration preserves their original order.
-        saved_loops.append(self.loop_stack);
+        let saved_floor = self.loop_floor.*;
+        self.loop_floor.* = self.loop_stack.len();
         self.loop_stack.push(LoopFrame { label: label });
 
         var env = start_env;
@@ -1130,12 +1133,15 @@ impl Prover {
             back_edges.push(env);
         }
 
-        self.loop_stack.append(saved_loops.ref);
+        self.loop_floor.* = saved_floor;
         self.in_probe.* = saved_probe;
         back_edges
     }
 
-    fn verify_loop(*self, env: *ArithEnv, loop_id: ExprId, label: LocalIdx, loop_body: ExprId) -> ValInfo {
+    fn verify_loop(*self, env: *ArithEnv, loop_id: ExprId, label: LocalIdx, loop_body: ExprId) -> ValInfo
+    where
+        requires separated(self.loop_stack, env),
+    {
         let entry_env = env.copy();
         var modified = Vec<u32>.new();
         var loop_addr = Vec<u32>.new();
@@ -1171,7 +1177,7 @@ impl Prover {
                 }
             }
             env.* = exit_env;
-            return ValInfo {}
+            return ValInfo {};
         }
 
         self.has_loop.* = true;
@@ -1443,7 +1449,7 @@ impl Prover {
 
         if is_cmp {
             if int_domain(pool, left_ty).is_none() and not (is_int_cmp and ptr_sized_int) {
-                return ValInfo {}
+                return ValInfo {};
             }
             -- First try DBM relational comparison on linear expressions!
             if a.lin is al? and b.lin is bl? do {
@@ -1577,10 +1583,13 @@ impl Prover {
         ValInfo { iv: range }
     }
 
-    fn branch_states(*self, env: *ArithEnv, condition: ExprId) -> Tuple<ArithEnv, ArithEnv> {
+    fn branch_states(*self, env: *ArithEnv, condition: ExprId) -> Tuple<ArithEnv, ArithEnv>
+    where
+        requires separated(self.loop_stack, env),
+    {
+        let cv = self.walk_expr(env, condition);
         let pool = self.pool.*;
         let body = self.body.*;
-        let cv = self.walk_expr(env, condition);
         let exact = cv.iv.as_exact();
         var yes_env = env.copy();
         var no_env = env.copy();
@@ -1601,7 +1610,16 @@ impl Prover {
         var output = env.copy();
         if body.contracts.result_local.* is slot? do {
             let lin: ?*LinExpr = if result.lin is l? do { l } else { null }
-            output.ref.assign_val(slot.raw_u32(), result.iv.*, lin, result.nonzero.*, result.tag.*, result.length.*);
+            output
+                .ref
+                .assign_val(
+                    slot.raw_u32(),
+                    result.iv.*,
+                    lin,
+                    result.nonzero.*,
+                    result.tag.*,
+                    result.length.*,
+                );
         }
         let claims = body.contracts.ensures_exprs.*;
         for i in 0usize..claims.len_usize() {
@@ -1619,7 +1637,10 @@ impl Prover {
 
     -- A join can discard the equation that identifies the return value.
     -- Check each tail branch against its own environment before joining.
-    fn walk_exit(*self, env: *ArithEnv, id: ExprId) {
+    fn walk_exit(*self, env: *ArithEnv, id: ExprId)
+    where
+        requires separated(self.loop_stack, env),
+    {
         return while env.unreachable.*;
         let body = self.body.*;
         let node = BodyExprView<.body = body> { id: id }
@@ -1694,13 +1715,16 @@ impl Prover {
             },
             _ => {
                 let result = self.walk_expr(env, id);
-                return while body.ty_of(id).unwrap().core == TermId.ty_noreturn;
+                return while self.body.*.ty_of(id).unwrap().core == TermId.ty_noreturn;
                 self.normal_exit(env, result.ref);
             },
         }
     }
 
-    fn walk_expr(*self, env: *ArithEnv, id: ExprId) -> ValInfo {
+    fn walk_expr(*self, env: *ArithEnv, id: ExprId) -> ValInfo
+    where
+        requires separated(self.loop_stack, env),
+    {
         return ValInfo {} while env.unreachable.* or id.index() >= self.body.*.expr_count();
         let body = self.body.*;
         let pool = self.pool.*;
@@ -1849,11 +1873,13 @@ impl Prover {
                     let _ = self.walk_expr(env, v);
                 }
                 var k = self.loop_stack.len();
-                while k > 0usize {
+                while k > self.loop_floor.* {
                     k -= 1usize;
                     if self.loop_stack[k].label.* == label {
-                        self.loop_stack[k].break_envs.push(env.copy());
-                        break;
+                        let edge = env.copy();
+                        env.unreachable.* = true;
+                        self.loop_stack[k].break_envs.push(edge);
+                        return ValInfo {};
                     }
                 }
                 env.unreachable.* = true;
@@ -1862,11 +1888,13 @@ impl Prover {
 
             .control_flow(.repeat(label)) => {
                 var k = self.loop_stack.len();
-                while k > 0usize {
+                while k > self.loop_floor.* {
                     k -= 1usize;
                     if self.loop_stack[k].label.* == label {
-                        self.loop_stack[k].continue_envs.push(env.copy());
-                        break;
+                        let edge = env.copy();
+                        env.unreachable.* = true;
+                        self.loop_stack[k].continue_envs.push(edge);
+                        return ValInfo {};
                     }
                 }
                 env.unreachable.* = true;
