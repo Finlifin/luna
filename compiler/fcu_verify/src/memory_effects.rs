@@ -14887,8 +14887,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             {
                                 if propagated.interior_generation.is_none() {
                                     propagated.nested =
-                                        SignatureGuarantee::decode(guarantees).any(|g| {
-                                            matches!(g, SignatureGuarantee::ReachNested(slot) if slot == edge.param_slot)
+                                        SignatureGuarantee::decode(guarantees).any(|g| match g {
+                                            SignatureGuarantee::ReachNested(slot) => {
+                                                slot == edge.param_slot
+                                            }
+                                            SignatureGuarantee::ReachNestedPath(slot, path) => {
+                                                slot == edge.param_slot
+                                                    && edge.field_index.indices() == Some(path)
+                                            }
+                                            _ => false,
                                         });
                                     propagated.buffer_depth = if propagated.nested { 2 } else { 1 };
                                     propagated.interior_generation =
@@ -14990,7 +14997,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && !adep.field_aliased
                                 && !adep.from_connect
                                 && (SignatureGuarantee::decode(guarantees).any(|g| {
-                                    matches!(g, SignatureGuarantee::ReachAllocation(slot, path)
+                                    matches!(g, SignatureGuarantee::ReachAllocation(slot, path) | SignatureGuarantee::ReachNestedPath(slot, path)
                                         if slot == edge.param_slot
                                             && !edge.field_index.is_deref_value()
                                             && edge.field_index.indices() == Some(path))
@@ -23249,8 +23256,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 .provider
                 .resolve_decl_sig(self.pt, self.body.header.decl);
             let direct_allocation = signature.as_ref().is_some_and(|sig| {
-                SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees))
-                    .any(|g| matches!(g, SignatureGuarantee::ReachAllocation(..)))
+                SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees)).any(
+                    |g| {
+                        matches!(
+                            g,
+                            SignatureGuarantee::ReachAllocation(..)
+                                | SignatureGuarantee::ReachNestedPath(..)
+                        )
+                    },
+                )
             });
             for entry in self.body.contracts.reachability_targets(self.body.extra) {
                 existing_reach_spans.push(entry.source);

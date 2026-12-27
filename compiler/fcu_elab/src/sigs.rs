@@ -12607,6 +12607,137 @@ pub(crate) fn extract_refined_call_contract_bits(
     bits
 }
 
+// A helper may collect several different fields in a single kill. Only
+// replace the conservative slot kill when every branch can be accounted
+// for. The caller stages the resulting packet until this walk succeeds.
+fn collect_projected_kills(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
+    expr: OwnedExprId,
+    active: &mut Vec<DeclId>,
+    out: &mut Vec<u32>,
+) -> Option<()> {
+    use OwnedExprKind::*;
+    let (env, expr) = env_unwrap_transparent(env, expr);
+    if expr.is_none() {
+        return None;
+    }
+    match &env.file.expr(expr).kind {
+        Application(head, args) | ExtendedApplication(head, args) => {
+            if let Some(decl) = resolve_expr_to_decl(pt, env.file, *head) {
+                if Some(decl) == pt.fcu.protocols.empty_view && args.is_empty() {
+                    return Some(());
+                }
+                if Some(decl) == pt.fcu.protocols.union_view {
+                    for arg in args {
+                        let OwnedArg::Positional(target) = arg else {
+                            return None;
+                        };
+                        collect_projected_kills(exec, pt, env, *target, active, out)?;
+                    }
+                    return Some(());
+                }
+            }
+            let Projection(receiver, _) = env.file.expr(*head).kind else {
+                return None;
+            };
+            if !args.is_empty() {
+                return None;
+            }
+            if let Some((slot, path)) =
+                env_param_path_inner(exec, pt, env, receiver, SigPathMode::AllocationOwner)
+            {
+                if storage_depth_env(exec, pt, env, expr, &mut Vec::new())
+                    == Some(StorageDepth::Direct)
+                {
+                    SignatureGuarantee::KillAllocationPath(slot, &path).encode(out);
+                } else {
+                    SignatureGuarantee::KillInteriorPath(slot, &path).encode(out);
+                }
+                return Some(());
+            }
+            if !env_is_bare_root_param(env, receiver) {
+                return None;
+            }
+            let (decl, source, item, actuals) =
+                resolve_expandable_spec_fn(exec, pt, env, *head, args, active)?;
+            let OwnedItemKind::Fn(sig, body) = &item.kind else {
+                return None;
+            };
+            if sig.params.len() != 1
+                || !matches!(
+                    sig.params[0].ty.kind,
+                    OwnedTyParamKind::Itself { is_ref: true }
+                )
+            {
+                return None;
+            }
+            let child = env.child(&source, build_spec_child_bindings(sig, &actuals));
+            active.push(decl);
+            let result =
+                collect_projected_kills(exec, pt, &child, source.body(*body).value, active, out);
+            active.pop();
+            result
+        }
+        Match(scrutinee, arms) => {
+            // A pattern binding aliases the matched inline field. Retire
+            // the entire interior of that field, never just the descriptor,
+            // when all non-empty arms select a view through that binding.
+            let (slot, path) =
+                env_param_path_inner(exec, pt, env, *scrutinee, SigPathMode::LoadedValue)?;
+            if path.is_empty()
+                || !sig_path_is_inline_non_pointer(
+                    exec,
+                    pt,
+                    env.root_domains.get(slot as usize).copied(),
+                    &path,
+                )
+            {
+                return None;
+            }
+            for arm in arms {
+                let mut bindings = SmallVec::new();
+                collect_pattern_slot_bindings(env.file, arm.pat, slot, &mut bindings);
+                let mut value = arm.body;
+                if !matches!(env.file.expr(value).kind, Application(..)) {
+                    return None;
+                }
+                loop {
+                    if value.is_none() {
+                        return None;
+                    }
+                    match &env.file.expr(value).kind {
+                        Block(block) if block.stmts.is_empty() => value = block.expr?,
+                        Application(head, args) if args.is_empty() => {
+                            if let Projection(base, _) = env.file.expr(*head).kind {
+                                value = base;
+                            } else if value == arm.body
+                                && resolve_expr_to_decl(pt, env.file, *head)
+                                    .is_some_and(|decl| Some(decl) == pt.fcu.protocols.empty_view)
+                            {
+                                break;
+                            } else {
+                                return None;
+                            }
+                        }
+                        Projection(base, _) => value = *base,
+                        ResolvedLocal(name, _) | UnresolvedIdent(name)
+                            if bindings.iter().any(|(n, _)| *n == name.as_str()) =>
+                        {
+                            break;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            SignatureGuarantee::KillInteriorPath(slot, &path).encode(out);
+            Some(())
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_sig_kill_view_env(
     exec: &FcuElabExecutor,
@@ -12639,6 +12770,19 @@ fn collect_sig_kill_view_env(
                     );
                 }
                 return;
+            }
+            if args.is_empty()
+                && let OwnedExprKind::Projection(receiver, _) = env.file.expr(*head).kind
+                && env_is_bare_root_param(env, receiver)
+            {
+                let mut packet = Vec::new();
+                if collect_projected_kills(exec, pt, env, ae, active_decls, &mut packet).is_some()
+                    && !packet.is_empty()
+                {
+                    out.extend_from_slice(&packet);
+                    *has_kill = true;
+                    return;
+                }
             }
         }
         _ => {}
@@ -13677,68 +13821,110 @@ enum StorageDepth {
     Nested,
 }
 
-fn storage_receiver(
+// Follow only transparent spec forwarders to the centralized address
+// conversion. A pointer return type alone proves no allocation boundary.
+fn storage_address_argument(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
-    e: OwnedExprId,
-    params: &[&str],
-    domains: &[TermId],
+    mut value: OwnedExprId,
     budget: usize,
-) -> Option<(TermId, bool)> {
+) -> Option<OwnedExprId> {
     use OwnedExprKind::*;
-    if e.is_none() || budget == 0 {
+    if budget == 0 || value.is_none() {
         return None;
     }
-    let (mut ty, nested) = match &file.expr(e).kind {
-        Projection(base, name) => {
-            let (ty, n) = storage_receiver(exec, pt, file, *base, params, domains, budget - 1)?;
-            let TermData::Nominal { decl, args } = pt.fcu.pool.view(ty) else {
+    while let Block(b) = &file.expr(value).kind {
+        if !b.stmts.is_empty() {
+            return None;
+        }
+        value = b.expr?;
+    }
+    let Application(head, args) = &file.expr(value).kind else {
+        return None;
+    };
+    let [OwnedArg::Positional(arg)] = args.as_slice() else {
+        return None;
+    };
+    let decl = resolve_expr_to_decl(pt, file, *head)?;
+    let (source, item) = exec.load_decl_hir(pt.fcu, decl)?;
+    match &item.kind {
+        OwnedItemKind::Const { init, .. }
+            if crate::ptc_bridge::is_verification_or_builtin_package_decl(pt.fcu, decl)
+                && matches!(&source.expr(*init).kind, Builtin(name) if name == "mem_addr_ptr") =>
+        {
+            Some(*arg)
+        }
+        OwnedItemKind::Fn(sig, body) if sig.modifiers.is_spec && !body.is_none() => {
+            let [param] = sig.params.as_slice() else {
                 return None;
             };
-            let args: SmallVec<[TermId; 4]> = args.into_iter().collect();
-            let hdr = pt.ensure_nominal_header(decl, exec).ok().copied()?;
-            let field = pt
-                .fcu
-                .pool
-                .extra_slice(hdr.fields)
-                .chunks_exact(2)
-                .find(|f| pt.fcu.pool.sym_str(fcu::SymId(f[0])) == name)?;
-            (
-                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, TermId(field[1]), 0, &args),
-                n,
-            )
+            let forwarded =
+                storage_address_argument(exec, pt, &source, source.body(*body).value, budget - 1)?;
+            matches!(&source.expr(forwarded).kind,
+                ResolvedFnParam(name, _) | ResolvedLocal(name, _) | UnresolvedIdent(name) if *name == param.name)
+                .then_some(*arg)
         }
-        Index(base, args) if args.len() == 1 => {
-            let (ty, _) = storage_receiver(exec, pt, file, *base, params, domains, budget - 1)?;
-            let tr = pt.fcu.protocols.index_trait.or_else(|| {
-                let sym = pt.fcu.pool.intern_sym(pt.tid, "Index");
-                lookup_module_or_prelude_export(pt, file.module, file.pkg, sym)
-            })?;
-            let hdr = pt.ensure_trait_header(tr, exec).ok().copied()?;
-            let member = fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.members)
-                .into_iter()
-                .find(|&id| {
-                    pt.fcu
-                        .decls
-                        .meta(id)
-                        .is_some_and(|m| pt.fcu.pool.sym_str(m.name) == "Output")
-                })?;
-            (
-                normalize_associated_type_term(exec, pt, tr, member, ty, &[TermId::USIZE], 0)?,
-                true,
-            )
-        }
-        SelfValue | ResolvedLocal(..) | ResolvedFnParam(..) | UnresolvedIdent(_) => (
-            *domains.get(sig_expr_root_param(file, e, params)? as usize)?,
-            false,
-        ),
-        _ => return None,
-    };
-    while let TermData::Pointer(t) | TermData::Lift(t) = pt.fcu.pool.view(ty) {
-        ty = t;
+        _ => None,
     }
-    Some((ty, nested))
+}
+
+fn storage_pointer_result(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    subject: TermId,
+    name: &str,
+    budget: usize,
+) -> Option<TermId> {
+    let key = pt
+        .fcu
+        .canonicalize_type_head(fcu_tyres::type_head_key_of_term(&pt.fcu.pool, subject));
+    let sym = pt.fcu.pool.intern_sym(pt.tid, name);
+    let candidates = lookup_inherent_for_head(pt.fcu, pt.tid, key, sym);
+    let [method] = candidates.as_slice() else {
+        return None;
+    };
+    let (source, item) = exec.load_decl_hir(pt.fcu, *method)?;
+    let OwnedItemKind::Fn(sig, body) = &item.kind else {
+        return None;
+    };
+    if !sig.modifiers.is_spec
+        || body.is_none()
+        || sig.params.len() != 1
+        || !sig.clause_params.is_empty()
+    {
+        return None;
+    }
+    let address = storage_address_argument(exec, pt, &source, source.body(*body).value, budget)?;
+    let OwnedExprKind::Deref(field) = source.expr(address).kind else {
+        return None;
+    };
+    let domains = [pt.fcu.pool.intern_term(pt.tid, &TermKey::Pointer(subject))];
+    let env = SigSubstEnv::root(&source, &["self"], &domains, &[]);
+    let (_, path) = env_param_path_inner(exec, pt, &env, field, SigPathMode::LoadedValue)?;
+    if path.is_empty()
+        || !sig_path_is_inline_non_pointer(exec, pt, Some(subject), &path)
+        || storage_receiver_env(exec, pt, &env, field, budget)? != (TermId::USIZE, false)
+    {
+        return None;
+    }
+    // Substitute the matched impl parameters, which need not occur in
+    // declaration order in the concrete receiver type.
+    let parent = pt.fcu.decls.meta(*method)?.parent.get()?;
+    let hdr = pt.ensure_impl_header(parent, exec).ok().copied()?;
+    let mut bindings = SmallVec::new();
+    if !match_impl_subject_with_variadic(exec, pt, hdr.subject, subject, &mut bindings) {
+        return None;
+    }
+    let method_sig = pt.ensure_decl_sig(*method, exec).ok()?.sig;
+    let result = function_result(&pt.fcu.pool, method_sig)?;
+    // The result is already inside the function binder. Depth zero
+    // denotes runtime parameters, depth one the impl's clause frame.
+    let result = semantic_pool::subst_term(&pt.fcu.pool, pt.tid, result, 1, &bindings);
+    let TermData::Pointer(element) = pt.fcu.pool.view(result) else {
+        return None;
+    };
+    Some(element)
 }
 
 fn storage_receiver_env(
@@ -13773,6 +13959,16 @@ fn storage_receiver_env(
             (
                 semantic_pool::subst_term(&pt.fcu.pool, pt.tid, TermId(field[1]), 0, &args),
                 n,
+            )
+        }
+        Application(head, args) if args.is_empty() => {
+            let Projection(base, name) = &env.file.expr(*head).kind else {
+                return None;
+            };
+            let (ty, _) = storage_receiver_env(exec, pt, env, *base, budget - 1)?;
+            (
+                storage_pointer_result(exec, pt, ty, name, budget - 1)?,
+                true,
             )
         }
         Index(base, args) if args.len() == 1 => {
@@ -13913,97 +14109,8 @@ fn storage_depth(
     domains: &[TermId],
     stack: &mut Vec<DeclId>,
 ) -> Option<StorageDepth> {
-    use OwnedExprKind::*;
-    use StorageDepth::*;
-    if e.is_none() || stack.len() > 12 {
-        return None;
-    }
-    let merge = |a, b| match (a, b) {
-        (Empty, x) | (x, Empty) => Some(x),
-        (x, y) if x == y => Some(x),
-        _ => None,
-    };
-    match &file.expr(e).kind {
-        Block(b) if b.stmts.is_empty() => {
-            storage_depth(exec, pt, file, b.expr?, params, domains, stack)
-        }
-        If(_, b, Some(other)) if b.stmts.is_empty() => merge(
-            storage_depth(exec, pt, file, b.expr?, params, domains, stack)?,
-            storage_depth(exec, pt, file, *other, params, domains, stack)?,
-        ),
-        TakeRefCell {
-            target,
-            range: None,
-        } if !target.is_none() => {
-            // Only a full allocation reached from the receiver's stored
-            // address. Inline cells and indexed ranges may cover elements.
-            let Application(_, args) = &file.expr(*target).kind else {
-                return None;
-            };
-            let [crate::hir_repr::OwnedArg::Positional(address)] = args.as_slice() else {
-                return None;
-            };
-            let Deref(field) = file.expr(*address).kind else {
-                return None;
-            };
-            let (ty, indexed) = storage_receiver(exec, pt, file, field, params, domains, 12)?;
-            (!indexed && ty == TermId::USIZE).then_some(Direct)
-        }
-        Application(head, args) => {
-            match sig_expr_head_name(file, *head) {
-                Some("empty_view") if args.is_empty() => return Some(Empty),
-                Some("union_view") => {
-                    let mut result = Empty;
-                    for a in args {
-                        let crate::hir_repr::OwnedArg::Positional(v) = a else {
-                            return None;
-                        };
-                        result = merge(
-                            result,
-                            storage_depth(exec, pt, file, *v, params, domains, stack)?,
-                        )?;
-                    }
-                    return Some(result);
-                }
-                _ => {}
-            }
-            let Projection(base, name) = &file.expr(*head).kind else {
-                return None;
-            };
-            let (ty, nested) = storage_receiver(exec, pt, file, *base, params, domains, 12)?;
-            let key = pt
-                .fcu
-                .canonicalize_type_head(fcu_tyres::type_head_key_of_term(&pt.fcu.pool, ty));
-            let sym = pt.fcu.pool.intern_sym(pt.tid, name);
-            let candidates = lookup_inherent_for_head(pt.fcu, pt.tid, key, sym);
-            let [method] = candidates.as_slice() else {
-                return None;
-            };
-            if stack.contains(method) {
-                return Some(Empty);
-            }
-            let (source, item) = exec.load_decl_hir(pt.fcu, *method)?;
-            let OwnedItemKind::Fn(sig, body) = &item.kind else {
-                return None;
-            };
-            if !sig.modifiers.is_spec || body.is_none() {
-                return None;
-            }
-            stack.push(*method);
-            let depth = storage_depth(
-                exec,
-                pt,
-                &source,
-                source.body(*body).value,
-                &["self"],
-                &[ty],
-                stack,
-            );
-            stack.pop();
-            depth.map(|d| if nested && d == Direct { Nested } else { d })
-        }
-        _ => None,
-    }
+    let env = SigSubstEnv::root(file, params, domains, &[]);
+    storage_depth_env(exec, pt, &env, e, stack)
 }
 
 fn is_non_provenance_primitive(pool: &semantic_pool::SemanticPool, ty: TermId) -> bool {
@@ -14079,6 +14186,95 @@ fn sig_path_is_inline_non_pointer(
         cur = unwrapped;
     }
     true
+}
+
+// Keep a receiver's structural path through no-argument forwarding
+// methods, including when only one nested view is returned. Without it
+// a sibling's interior kill would retire every nested view on the slot.
+fn allocation_view_owner(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
+    target: OwnedExprId,
+    active: &mut Vec<DeclId>,
+) -> Option<(u32, SmallVec<[u32; 4]>, StorageDepth)> {
+    use OwnedExprKind::*;
+    let (env, target) = env_unwrap_transparent(env, target);
+    if target.is_none() {
+        return None;
+    }
+    let Application(head, args) = &env.file.expr(target).kind else {
+        return None;
+    };
+    if !args.is_empty() {
+        return None;
+    }
+    let Projection(receiver, _) = env.file.expr(*head).kind else {
+        return None;
+    };
+    let depth = storage_depth_env(exec, pt, env, target, &mut Vec::new())?;
+    let (receiver_env, receiver) = env_unwrap_transparent(env, receiver);
+    let owner = match (depth, &receiver_env.file.expr(receiver).kind) {
+        (StorageDepth::Direct, _) => receiver,
+        (StorageDepth::Nested, Index(base, indices)) if indices.len() == 1 => *base,
+        (StorageDepth::Nested, Application(h, a)) if a.is_empty() => {
+            let Projection(base, _) = receiver_env.file.expr(*h).kind else {
+                return None;
+            };
+            base
+        }
+        (StorageDepth::Nested, _) => {
+            let (decl, source, item, actuals) =
+                resolve_expandable_spec_fn(exec, pt, env, *head, args, active)?;
+            let OwnedItemKind::Fn(sig, body) = &item.kind else {
+                return None;
+            };
+            if sig.params.len() != 1 {
+                return None;
+            }
+            let child = env.child(&source, build_spec_child_bindings(sig, &actuals));
+            active.push(decl);
+            let result = allocation_view_owner(exec, pt, &child, source.body(*body).value, active);
+            active.pop();
+            return result.filter(|(_, _, d)| *d == depth);
+        }
+        _ => return None,
+    };
+    let (slot, path) =
+        env_param_path_inner(exec, pt, receiver_env, owner, SigPathMode::AllocationOwner)?;
+    Some((slot, path, depth))
+}
+
+// A slot-wide nested marker is unsound when a result may borrow both
+// an inline field's allocation and storage owned by another field's
+// elements. Publish path-specific facts only after proving *every* arm.
+// Otherwise the ordinary reachability walk conservatively joins them.
+fn collect_allocation_union(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
+    targets: impl Iterator<Item = OwnedExprId>,
+    out: &mut Vec<u32>,
+) -> Option<()> {
+    let mut roots: Vec<(u32, SmallVec<[u32; 4]>, StorageDepth)> = Vec::new();
+    for target in targets {
+        let (slot, path, depth) = allocation_view_owner(exec, pt, env, target, &mut Vec::new())?;
+        if roots.iter().any(|(s, p, d)| {
+            *s == slot && *d != depth && (p.starts_with(&path) || path.starts_with(p))
+        }) {
+            return None;
+        }
+        roots.push((slot, path, depth));
+    }
+    for (slot, path, depth) in roots {
+        SignatureGuarantee::Reach(slot, &path).encode(out);
+        if depth == StorageDepth::Nested {
+            SignatureGuarantee::ReachNestedPath(slot, &path).encode(out);
+        } else {
+            SignatureGuarantee::ReachAllocation(slot, &path).encode(out);
+        }
+    }
+    Some(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -14166,6 +14362,16 @@ fn collect_sig_return_reach_target_env(
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
             if sig_expr_head_name(env.file, *head) == Some("union_view") =>
         {
+            if single_target
+                && resolve_expr_to_decl(pt, env.file, *head).is_some_and(|decl| {
+                    crate::ptc_bridge::is_verification_or_builtin_package_decl(pt.fcu, decl)
+                })
+                && args.iter().all(|a| matches!(a, OwnedArg::Positional(_)))
+                && collect_allocation_union(exec, pt, env, args.iter().map(owned_arg_expr), out)
+                    .is_some()
+            {
+                return;
+            }
             for a in args {
                 collect_sig_return_reach_target_env(
                     exec,
@@ -14191,31 +14397,22 @@ fn collect_sig_return_reach_target_env(
         && let OwnedExprKind::Application(head, args)
         | OwnedExprKind::ExtendedApplication(head, args) = &env.file.expr(t).kind
     {
-        // Preserve `ReachAllocation` and `ReachNested` for 0-arg `receiver.method()`
-        // storage-depth views (e.g. `self.buffer()` -> Direct, `self.storage()` -> Nested).
-        if single_target
-            && args.is_empty()
-            && let OwnedExprKind::Projection(receiver, _) = env.file.expr(*head).kind
-            && let Some(depth) = storage_depth_env(exec, pt, env, t, &mut Vec::new())
-            && matches!(depth, StorageDepth::Direct | StorageDepth::Nested)
-            && let Some(slot) = env_root_param(env, receiver)
-        {
-            if depth == StorageDepth::Direct
-                && let Some((_, owner)) =
-                    env_param_path_inner(exec, pt, env, receiver, SigPathMode::AllocationOwner)
+        if single_target && args.is_empty() {
+            if collect_allocation_union(exec, pt, env, std::iter::once(t), out).is_some() {
+                return;
+            }
+            // A mixed or opaque subview may have no precise field path.
+            if let OwnedExprKind::Projection(receiver, _) = env.file.expr(*head).kind
+                && let Some(depth) = storage_depth_env(exec, pt, env, t, &mut Vec::new())
+                && matches!(depth, StorageDepth::Direct | StorageDepth::Nested)
+                && let Some(slot) = env_root_param(env, receiver)
             {
-                SignatureGuarantee::Reach(slot, &owner).encode(out);
-                SignatureGuarantee::ReachAllocation(slot, &owner).encode(out);
-            } else {
-                let path = env_param_path(exec, pt, env, t)
-                    .map(|(_, path)| path)
-                    .unwrap_or_default();
-                SignatureGuarantee::Reach(slot, &path).encode(out);
+                SignatureGuarantee::Reach(slot, &[]).encode(out);
                 if depth == StorageDepth::Nested {
                     SignatureGuarantee::ReachNested(slot).encode(out);
                 }
+                return;
             }
-            return;
         }
         // Expand `spec fn -> MemoryView` (both single-receiver and multi-arg, including
         // `match` + `'call_view`, across modules and packages).
@@ -14363,62 +14560,58 @@ fn collect_sig_return_reachability(
     out: &mut Vec<u32>,
 ) {
     let root_env = SigSubstEnv::root(file, params, domains, clauses);
-    let mut target_count = 0usize;
-    let mut explicit_slot = None;
+    // Chained and grouped qualifiers are both a single union. Inspect
+    // all targets before granting any fact about a whole parameter.
+    let mut targets = SmallVec::<[OwnedExprId; 4]>::new();
     while !expr.is_none() {
         match &file.expr(expr).kind {
-            OwnedExprKind::ReachabilityQualifiedType { targets, inner } => {
-                for &t in targets {
-                    target_count += 1;
-                    if target_count == 1
-                        && !t.is_none()
-                        && parent_trait.is_none()
-                        && let OwnedExprKind::TakeRefCell {
-                            target,
-                            range: None,
-                        } = &file.expr(t).kind
-                    {
-                        explicit_slot = env_param_path_inner(
-                            exec,
-                            pt,
-                            &root_env,
-                            *target,
-                            SigPathMode::InlineSlot,
-                        );
-                    }
-                    if let Some((slot, view)) =
-                        trait_receiver_view(exec, pt, file, t, trait_members, parent_trait, params)
-                    {
-                        SignatureGuarantee::ReachView(slot, view).encode(out);
-                        SignatureGuarantee::Reach(slot, &[]).encode(out);
-                        continue;
-                    }
-                    let mut active = Vec::new();
-                    collect_sig_return_reach_target_env(
-                        exec,
-                        pt,
-                        &root_env,
-                        t,
-                        targets.len() == 1,
-                        &mut active,
-                        out,
-                    );
-                }
+            OwnedExprKind::ReachabilityQualifiedType {
+                targets: group,
+                inner,
+            } => {
+                targets.extend_from_slice(group);
                 expr = *inner;
             }
             OwnedExprKind::ErrorQualifiedType(_, res)
-            | OwnedExprKind::EffectQualifiedType(_, res) => {
-                expr = *res;
-            }
+            | OwnedExprKind::EffectQualifiedType(_, res) => expr = *res,
             _ => break,
         }
     }
 
-    // Multiple targets, including chained qualifiers, are unions. Keep
-    // ordinary reach edges there unless the complete result has one known
-    // slot. A range or loaded pointer may denote a backing allocation.
-    if target_count == 1
-        && let Some((slot, path)) = explicit_slot
+    if targets.len() > 1
+        && collect_allocation_union(exec, pt, &root_env, targets.iter().copied(), out).is_some()
+    {
+        return;
+    }
+    for &t in &targets {
+        if let Some((slot, view)) =
+            trait_receiver_view(exec, pt, file, t, trait_members, parent_trait, params)
+        {
+            SignatureGuarantee::ReachView(slot, view).encode(out);
+            SignatureGuarantee::Reach(slot, &[]).encode(out);
+            continue;
+        }
+        collect_sig_return_reach_target_env(
+            exec,
+            pt,
+            &root_env,
+            t,
+            targets.len() == 1,
+            &mut Vec::new(),
+            out,
+        );
+    }
+
+    // A range or loaded pointer may denote a backing allocation.
+    if let [t] = targets.as_slice()
+        && !t.is_none()
+        && parent_trait.is_none()
+        && let OwnedExprKind::TakeRefCell {
+            target,
+            range: None,
+        } = &file.expr(*t).kind
+        && let Some((slot, path)) =
+            env_param_path_inner(exec, pt, &root_env, *target, SigPathMode::InlineSlot)
     {
         SignatureGuarantee::ReachSlot(slot, &path).encode(out);
     }
