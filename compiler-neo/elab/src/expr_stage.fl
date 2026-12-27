@@ -1186,6 +1186,23 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         value: ExprId,
         mark: luna_body_ir.BodyMark,
     ) -> !ElabErr ExprId {
+        -- A declaration's comptime formals have no VM values. Retain
+        -- the checked initializer and its ports until specialization.
+        -- A generic type in the quoted program alone is not a dependency
+        -- of the generator and must not erase an available result witness.
+        if not self.unit.*.normalized_instance.* and fc.pool.tag_of(t.core) == RawTermTag.contextual_code {
+            let body = self.unit.*.body.body;
+            for i in mark.expr_len..body.expr_count() {
+                let view = BodyExprView<.body = body> { id: ExprId.new(i.as(u32)).unwrap() }
+                let .local_read(slot) = view else { continue; }
+                continue while slot.index() >= mark.local_len;
+                let formal = body.locals_slice()[slot.index()].*;
+                continue while not formal.is_param or not formal.is_comptime or formal.is_env_param;
+                let local = self.declare(name, t, false, true)!;
+                let init = self.emit(n, RawOp.residual_comptime, value.raw_u32().as(u64), t);
+                return self.emit(n, RawOp.let_op, pack2(local.raw_u32(), init.raw_u32()), ty(TermId.ty_void));
+            }
+        }
         let proof = self.generator(n, value, mark)!;
         self.bind_witness(n, name, t, proof, mark)
     }

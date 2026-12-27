@@ -1022,6 +1022,16 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: code }
         if view is .local_read(slot) do {
+            -- The port checks above still apply to open code. Only this
+            -- immutable residual producer may postpone its actual witness.
+            if not self.unit.*.normalized_instance.* {
+                if expr_stage.local_binding(body, slot, mark.expr_len) is (_, init)? do {
+                    let local = body.locals_slice()[slot.index()].*;
+                    if local.is_comptime and not local.is_mutable and body.op_of(init) == RawOp.residual_comptime {
+                        return self.splice_packet(n, code, actuals.as_slice());
+                    }
+                }
+            }
             for i in 0usize..self.fragments.len() {
                 let item = self.fragments.get_ref(i).unwrap();
                 continue while item.local.* != slot;

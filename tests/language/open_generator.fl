@@ -1,0 +1,13 @@
+use std.prelude.*;
+
+pub fn select(comptime flag: bool, n: u32) -> u32 {
+    const code: < x: u32 |- u32 > = do {
+        if flag { '(x + 1u32) } else { '(x + 2u32) }
+    }
+    ~[x = n]<code>
+}
+
+test open_code_is_evaluated_only_after_specialization {
+    std.panic.assert_eq(select(true, 1u32), 2u32);
+    std.panic.assert_eq(select(false, 1u32), 3u32);
+}
