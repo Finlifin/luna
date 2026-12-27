@@ -640,14 +640,20 @@ fn typed_buffer_may_invalidate_open_env(
     .alloc_only: bool = false,
     .elem_env: Slice<TermId> = Slice<TermId>.empty(),
 ) -> bool {
+    -- Proving open bounds may intern terms. Keep the input term IDs
+    -- independent of the pool for the duration of the proof.
+    var elements = Vec<TermId>.new();
+    elements.extend_from_slice(elems);
+    var bindings = Vec<TermId>.new();
+    bindings.extend_from_slice(elem_env);
     var traits = Vec<DeclId>.new();
     collect_open_trait_bounds(fc, body, ptc, q_inner, traits.ref);
     for t in 0usize..traits.len() {
         let tr = traits.get(t).unwrap();
         continue while trait_has_blanket_impl(fc, tr);
         var all_excluded = true;
-        for i in 0usize..elems.len() {
-            let e_p = elems[i].*;
+        for i in 0usize..elements.len() {
+            let e_p = elements[i].*;
             -- Moving a directory retains the resources of each element.
             -- A forwarded quote handle contributes no inline field. Keep
             -- checking the element and every actual field for the trait.
@@ -656,7 +662,7 @@ fn typed_buffer_may_invalidate_open_env(
             } else {
                 luna_pool.all_closed(fc.pool, [e_p].as_slice())
             }
-            let env = if fixed { Slice<TermId>.empty() } else { elem_env }
+            let env = if fixed { Slice<TermId>.empty() } else { bindings.as_slice() }
             if
                 (not fixed and not closed_element_in_env(fc.pool, e_p, env, ty_env))
                     or closed_type_may_satisfy_trait(
@@ -1867,42 +1873,59 @@ fn subobject_pair_may_alias(
     type_contains_aliasing_subobject(fc, rb.core, ra.core, rb.env, d, .target_env = ra.env)
 }
 
+-- Checking an open bound can intern terms. Collect its scalar IDs
+-- while reading pool-backed types, then prove only after the pointer
+-- walks have finished. Without a proof context, check the type directly.
 fn any_target_aliased_by(
     fc: *luna_fcu.Fcu,
     outer: TermId,
     targets: Slice<TermId>,
     .outer_env: Slice<TermId> = Slice<TermId>.empty(),
-    .body: ?*luna_body_ir.BodyIr = null,
-    .ptc: ?*luna_resolution.PtcSolver = null,
-    .ty_env: RuntimeEnvId = RuntimeEnvId.empty,
-    .drop_trait: ?DeclId = null,
-    .alloc_only: bool = false,
+    .pending: ?*Vec<TermId> = null,
 ) -> bool {
+    var deferred = Vec<TermId>.new();
     for i in 0usize..targets.len() {
         let target = peel_type(fc.pool, targets[i].*);
-        -- A nested buffer may retain its parent's substitution even
-        -- after its element has resolved to a closed type. Such a type
-        -- cannot depend on that substitution. Keep the original path
-        -- for a captured element with unresolved outer variables.
-        if
-            is_type_var(fc.pool, target)
-                and (outer_env.is_empty() or luna_pool.all_closed(fc.pool, [outer].as_slice()))
-        {
-            if body is ir? do {
-                return true while typed_buffer_may_invalidate_open_env(
-                    fc,
-                    ir,
-                    ptc,
-                    [outer].as_slice(),
-                    target,
-                    .ty_env = ty_env,
-                    .drop_trait = drop_trait,
-                    .alloc_only = alloc_only,
-                );
+        -- A closed element is independent of the directory's substitution.
+        if pending.is_some() {
+            if
+                is_type_var(fc.pool, target)
+                    and (outer_env.is_empty() or luna_pool.all_closed(fc.pool, [outer].as_slice()))
+            {
+                deferred.push(target);
                 continue;
             }
         }
         return true while type_contains_aliasing_subobject(fc, outer, target, outer_env, 1u32);
+    }
+    if pending is work? do {
+        work.append(deferred.ref);
+    }
+    false
+}
+
+fn open_targets_may_alias(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    ptc: ?*luna_resolution.PtcSolver,
+    outer: TermId,
+    pending: *Vec<TermId>,
+    ty_env: RuntimeEnvId,
+    drop_trait: ?DeclId,
+    alloc_only: bool,
+) -> bool {
+    for i in 0usize..pending.len() {
+        let target = pending.get(i).unwrap();
+        return true while typed_buffer_may_invalidate_open_env(
+            fc,
+            body,
+            ptc,
+            [outer].as_slice(),
+            target,
+            .ty_env = ty_env,
+            .drop_trait = drop_trait,
+            .alloc_only = alloc_only,
+        );
     }
     false
 }
@@ -1913,25 +1936,11 @@ fn pointer_targets_aliased_by(
     container: TermId,
     .e_p_env: Slice<TermId> = Slice<TermId>.empty(),
     .container_env: Slice<TermId> = Slice<TermId>.empty(),
-    .body: ?*luna_body_ir.BodyIr = null,
-    .ptc: ?*luna_resolution.PtcSolver = null,
-    .ty_env: RuntimeEnvId = RuntimeEnvId.empty,
-    .drop_trait: ?DeclId = null,
-    .alloc_only: bool = false,
+    .pending: ?*Vec<TermId> = null,
 ) -> bool {
     var ptrs = Vec<TermId>.new();
     return true while not collect_pointer_targets(fc, container, container_env, ptrs.ref, 0u32);
-    any_target_aliased_by(
-        fc,
-        e_p,
-        ptrs.as_slice(),
-        .outer_env = e_p_env,
-        .body = body,
-        .ptc = ptc,
-        .ty_env = ty_env,
-        .drop_trait = drop_trait,
-        .alloc_only = alloc_only,
-    )
+    any_target_aliased_by(fc, e_p, ptrs.as_slice(), .outer_env = e_p_env, .pending = pending)
 }
 
 fn is_single_field_raw_handle(fc: *luna_fcu.Fcu, raw_ty: TermId, .allow_typed_ptr: bool = false) -> bool {
@@ -2718,6 +2727,7 @@ fn buffer_elem_may_invalidate_view_slot(
     return buffer_elem_may_back_str(fc, e_p, e_p_env) while memory_flow.read_only_view_type(fc, view_ty);
     var view_ptrs = Vec<TermId>.new();
     return true while not collect_pointer_targets(fc, view_ty, empty, view_ptrs.ref, 0u32);
+    var pending = Vec<TermId>.new();
     for k in 0usize..view_ptrs.len() {
         let vp = view_ptrs.get(k).unwrap();
         return true while any_target_aliased_by(
@@ -2725,11 +2735,7 @@ fn buffer_elem_may_invalidate_view_slot(
             rp.core,
             [vp].as_slice(),
             .outer_env = rp.env,
-            .body = body,
-            .ptc = ptc,
-            .ty_env = p_ty_env,
-            .drop_trait = drop_trait,
-            .alloc_only = alloc_only,
+            .pending = pending.ref,
         )
             or (memory_flow.read_only_view_type(fc, vp) and buffer_elem_may_back_str(fc, e_p, e_p_env))
             or container_owns_buffer_of_elem(
@@ -2750,11 +2756,7 @@ fn buffer_elem_may_invalidate_view_slot(
                 rp.core,
                 vp,
                 .e_p_env = rp.env,
-                .body = body,
-                .ptc = ptc,
-                .ty_env = p_ty_env,
-                .drop_trait = drop_trait,
-                .alloc_only = alloc_only,
+                .pending = pending.ref,
             );
     }
     return true while container_owns_buffer_of_elem(
@@ -2777,7 +2779,8 @@ fn buffer_elem_may_invalidate_view_slot(
     } else {
         false
     };
-    (not copied and type_contains_aliasing_subobject(fc, rp.core, view_ty, rp.env, 1u32))
+    return true while not copied and type_contains_aliasing_subobject(fc, rp.core, view_ty, rp.env, 1u32);
+    open_targets_may_alias(fc, body, ptc, rp.core, pending.ref, p_ty_env, drop_trait, alloc_only)
 }
 
 fn root_args_closed_ignoring_quote_handles(
@@ -3016,6 +3019,7 @@ fn regions_may_alias(
             -- Copy the element and borrow each environment only for its use.
             for i in 0usize..sp.elems.len() {
                 let e_p = sp.elems.get(i).unwrap();
+                var pending = Vec<TermId>.new();
                 return true while buffer_elem_may_invalidate_target(
                     fc,
                     e_p,
@@ -3029,11 +3033,17 @@ fn regions_may_alias(
                         e_p,
                         leaf_ptrs.as_slice(),
                         .outer_env = sp.elem_env.as_slice(),
-                        .body = body,
-                        .ptc = ptc,
-                        .ty_env = sp_ty_env,
-                        .drop_trait = drop_trait,
-                        .alloc_only = alloc_only,
+                        .pending = pending.ref,
+                    )
+                    or open_targets_may_alias(
+                        fc,
+                        body,
+                        ptc,
+                        e_p,
+                        pending.ref,
+                        sp_ty_env,
+                        drop_trait,
+                        alloc_only,
                     )
                     or (not q_is_ptr
                         and container_owns_buffer_of_elem(

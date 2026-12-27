@@ -606,7 +606,14 @@ pub fn validate_methods(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     pending: Slice<SignatureObligation>,
-) -> #emit_diag !ElabErr void {
+) -> #emit_diag !ElabErr void
+where
+    outcomes
+        read(inputs, pending)
+            and modify(fc)
+            and kill(fc.pool.intern_view(), fc.body_cache_view())
+            and io_effect(),
+{
     var failed = false;
     var rows = HashMap<DeclId, usize>.new();
     for i in 0usize..fc.impl_index.len() {
