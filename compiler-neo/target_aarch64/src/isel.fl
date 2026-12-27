@@ -2803,6 +2803,9 @@ where
             _ => return error Aarch64CodegenErr.UnsupportedFlowOp,
         }
         var fl = MachInstFlags.empty();
+        -- Division and remainder carry the source operation's trap
+        -- ordering even when the hardware instruction itself is total.
+        fl.has_side_effect = bin_op matches .int_sdiv or .int_udiv or .int_srem or .int_urem;
         if bin_op matches .int_add or .int_mul or .bit_and or .bit_or or .bit_xor {
             fl.is_commutable = true;
         }

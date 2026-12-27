@@ -470,13 +470,53 @@ fn spill_slots_alias(
     if func.spill_slots.get(s1) is d1? do {
         if func.spill_slots.get(s2) is d2? do {
             if d1.rbp_offset != 0i32 and d2.rbp_offset != 0i32 {
-                let sz1 = if d1.size_bytes == 0u32 { 8i32 } else { d1.size_bytes.as(i32) }
-                let sz2 = if d2.size_bytes == 0u32 { 8i32 } else { d2.size_bytes.as(i32) }
-                return d1.rbp_offset < d2.rbp_offset + sz2 and d2.rbp_offset < d1.rbp_offset + sz1;
+                let low1 = d1.rbp_offset.as(i64);
+                let low2 = d2.rbp_offset.as(i64);
+                let sz1 = if d1.size_bytes == 0u32 { 8i64 } else { d1.size_bytes.as(i64) }
+                let sz2 = if d2.size_bytes == 0u32 { 8i64 } else { d2.size_bytes.as(i64) }
+                return low1 < low2 + sz2 and low2 < low1 + sz1;
             }
         }
     }
     false
+}
+
+-- A machine operand and an allocator edit can address the same bytes
+-- through distinct slots after spill coloring. Keep them in one hazard
+-- table, independently of the source-level memory chain.
+fn record_stack_access(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    arcs: *Vec<RawArc>,
+    writes: *Vec<?u16>,
+    heads: *Vec<u32>,
+    readers: *ReaderArena,
+    slot: usize,
+    write: bool,
+    i: usize,
+) where A :- Allocator, quote alloc: lift *A {
+    for s in 0usize..writes.len() {
+        continue while not spill_slots_alias(func, slot, s);
+        if writes.get(s).unwrap() is w? do {
+            push_arc(arcs, w.as(usize), i, write.select(1u16, 2u16), .ho_dosl_mem, 1u8);
+        }
+        continue while not write;
+        var cur = heads.get(s).unwrap();
+        while cur != 0u32 {
+            let (reader, next) = readers.nodes.get((cur - 1u32).as(usize)).unwrap();
+            push_arc(arcs, reader.as(usize), i, 1u16, .ho_dosl_mem, 1u8);
+            cur = next;
+        }
+        -- An overlapping write may cover only part of a different slot.
+        if s == slot {
+            heads.set(s, 0u32);
+        }
+    }
+    if write {
+        writes.set(slot, i.as(u16));
+    } else {
+        let next = readers.push(heads.get(slot).unwrap(), i.as(u16));
+        heads.set(slot, next);
+    }
 }
 
 fn record_edit_move_deps(
@@ -500,40 +540,13 @@ fn record_edit_move_deps(
     } else if ed.src.as_stack_slot() is src_raw? do {
         let src_s = src_raw.as(usize);
         if src_s < slot_count {
-            for s in 0usize..slot_count {
-                if spill_slots_alias(func, s, src_s) {
-                    if slot_last_write.get(s).unwrap() is w? do {
-                        push_arc(arcs, w.as(usize), i, 2u16, .ho_dosl_mem, 1u8);
-                    }
-                }
-            }
-            let prev = slot_reader_head.get(src_s).unwrap();
-            let next_h = readers.push(prev, i.as(u16));
-            slot_reader_head.set(src_s, next_h);
+            record_stack_access(func, arcs, slot_last_write, slot_reader_head, readers, src_s, false, i);
         }
     }
     if ed.dst.as_stack_slot() is dst_raw? do {
         let dst_s = dst_raw.as(usize);
         if dst_s < slot_count {
-            for s in 0usize..slot_count {
-                if spill_slots_alias(func, s, dst_s) {
-                    if s < slot_reader_head.len() {
-                        var cur = slot_reader_head.get(s).unwrap();
-                        while cur != 0u32 {
-                            let (reader, next) = readers.nodes.get((cur - 1u32).as(usize)).unwrap();
-                            push_arc(arcs, reader.as(usize), i, 1u16, .ho_dosl_mem, 1u8);
-                            cur = next;
-                        }
-                        if s == dst_s {
-                            slot_reader_head.set(s, 0u32);
-                        }
-                    }
-                    if slot_last_write.get(s).unwrap() is w? do {
-                        push_arc(arcs, w.as(usize), i, 1u16, .ho_dosl_mem, 1u8);
-                    }
-                }
-            }
-            slot_last_write.set(dst_s, i.as(u16));
+            record_stack_access(func, arcs, slot_last_write, slot_reader_head, readers, dst_s, true, i);
         }
     }
     if ed.dst.as_reg() is dp? do {
@@ -609,7 +622,7 @@ where
     }
     var slot_last_write = Vec<?u16>.new();
     var slot_reader_head = Vec<u32>.new();
-    if not block_edits.is_empty() {
+    if not func.spill_slots.is_empty() {
         let ns = func.spill_slots.len();
         slot_last_write.reserve(ns);
         slot_reader_head.reserve(ns);
@@ -722,6 +735,24 @@ where
                         i,
                     );
                 }
+            }
+        }
+        if row.flags.has_mem_read or row.flags.has_mem_write {
+            for k in 0usize..ops.len() {
+                let op = ops[k].*;
+                continue while op.role != .mem_slot;
+                let index = op.payload.as(usize);
+                return error SchedErr.InvalidDdgEdge while index >= slot_last_write.len();
+                record_stack_access(
+                    func,
+                    arcs.ref,
+                    slot_last_write.ref,
+                    slot_reader_head.ref,
+                    readers.ref,
+                    index,
+                    row.flags.has_mem_write,
+                    i,
+                );
             }
         }
         let flags_pf = PReg.flags_reg().flat_index();

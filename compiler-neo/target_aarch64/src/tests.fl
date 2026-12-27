@@ -996,6 +996,15 @@ fn run_track2_tests() -> ![
     -- 2. Checked arith + urem through full Track-2 pipeline
     let arith_g = build_arith_checked_graph();
     var mfunc2 = lower_flow_to_mach_aarch64(arith_g.ref, isel_cfg)!;
+    var saw_remainder = false;
+    for i in 0usize..mfunc2.inst_count() {
+        let row = mfunc2.hot.get(i).unwrap();
+        if row.opcode == Aarch64MachOp.urem_rr64.code() {
+            std.panic.assert(row.flags.has_side_effect);
+            saw_remainder = true;
+        }
+    }
+    std.panic.assert(saw_remainder);
     let _ra2 =
         allocate_hybrid_3tier(
             mfunc2.ref,
