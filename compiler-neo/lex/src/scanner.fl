@@ -48,6 +48,31 @@ impl:scan Cursor {
         Step.token(kind)
     }
 
+    -- A missing quote can consume both the remaining arguments and
+    -- the end of a statement. Keep an unambiguous trailing terminator
+    -- available to the parser. A comma inside a string remains ambiguous,
+    -- so the insertion is a suggestion only.
+    fn string_boundary(*self, start: usize) -> usize {
+        let end = self.pos.*;
+        let literal = self.since(start);
+        return end while not literal.ends_with(";");
+        return end - 1usize while not literal.ends_with(");");
+        return end - 1usize while not (self.previous.* matches .punct_lparen? or .punct_comma?);
+        var depth = 0usize;
+        var comma: ?usize = null;
+        for i in start + 1usize..end - 1usize {
+            self.text.*.byte(i.as(u64)) match {
+                40u8? => depth += 1usize,
+                41u8? if depth == 0usize => return comma.unwrap_or(i),
+                41u8? => depth -= 1usize,
+                44u8? if depth == 0usize and comma.is_none() => comma = i,
+                92u8? => return end - 1usize,
+                _ => {},
+            }
+        }
+        end - 1usize
+    }
+
     fn recover(*self, fault: LexicalErr, start: usize, mode: LexMode) {
         fault match {
             .InvalidNumber or .UppercasePrefix or .MixedHexCase or .MissingDecimalPoint => {
@@ -55,6 +80,7 @@ impl:scan Cursor {
                     self.advance();
                 }
             },
+            .UnterminatedString if mode == LexMode.normal => self.pos.* = self.string_boundary(start),
             .InvalidEscape => {
                 let was_string = mode == LexMode.in_string or self.text.*.byte(start.as(u64)) == 0x22u8;
                 self.skip_invalid_literal(was_string.select('"', '\''));
@@ -71,6 +97,44 @@ impl:scan Cursor {
 
                 let (code, msg) = fault.describe();
                 let span = DiagSpan.new(file, start.as(u32), (self.pos.* - start).as(u32));
+                if fault == .UnexpectedChar {
+                    if errors.ascii_separator(self.since(start)) is (_, replacement)? do {
+                        let title = std.fmt.format("expected ASCII '{}' here", replacement);
+                        var punctuation = CompilerDiag.new(code, .error_sev, span, title.as_str());
+                        let help = "Replace the fullwidth punctuation with its ASCII equivalent.";
+                        deliver_alloc<DefaultAllocator.default>(punctuation.try_add_help(help));
+                        deliver_alloc<
+                            DefaultAllocator.default>(
+                            punctuation
+                                .try_add_suggestion(
+                                    span,
+                                    replacement,
+                                    help,
+                                    .applicability = "maybe-incorrect",
+                                ),
+                        );
+                        emit_diag(punctuation)#;
+                        return Step.token(.invalid);
+                    }
+                }
+
+                -- A missing comment delimiter can hide entire declarations.
+                -- Keep the full invalid token for lossless parsing, but point
+                -- at its opener and never suggest commenting out the suffix.
+                if fault is .UnterminatedComment(depth) do {
+                    let outer = DiagSpan.new(file, span.start, 2u32);
+                    var comment = CompilerDiag.new(code, .error_sev, outer, msg);
+                    deliver_alloc<
+                        DefaultAllocator.default>(
+                        comment.try_add_label(outer, "block comment starts here", .is_primary = true),
+                    );
+                    let detail = std.fmt.format("Unclosed block comments at end of file: {}.", depth);
+                    deliver_alloc<DefaultAllocator.default>(comment.try_add_note(detail.as_str()));
+                    deliver_alloc<DefaultAllocator.default>(comment.try_add_help(fault.help()));
+                    emit_diag(comment)#;
+                    return Step.token(.invalid);
+                }
+
                 var diag = CompilerDiag.new(code, .error_sev, span, msg);
                 deliver_alloc<DefaultAllocator.default>(diag.try_add_help(fault.help()));
 
@@ -81,9 +145,7 @@ impl:scan Cursor {
                         span.start
                     }
 
-                    let width =
-                        (fault == .UnterminatedComment or fault == .UnterminatedInterpolation)
-                            .select(2u32, 1u32);
+                    let width = (fault == .UnterminatedInterpolation).select(2u32, 1u32);
                     deliver_alloc<
                         DefaultAllocator.default>(
                         diag.try_add_label(span, "missing closing delimiter", .is_primary = true),
@@ -102,16 +164,6 @@ impl:scan Cursor {
                                 closer,
                                 "insert closing delimiter",
                                 .applicability = "maybe-incorrect",
-                            ),
-                    );
-                }
-
-                if fault == .UnterminatedComment {
-                    deliver_alloc<DefaultAllocator.default>(
-                        diag
-                            .try_add_note(
-                                "Block comments nest. Each opening delimiter requires its own closing "
-                                "delimiter.",
                             ),
                     );
                 }

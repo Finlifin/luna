@@ -22,7 +22,7 @@ use luna_base.{
     diag_codes,
     emit_diag,
 }
-use luna_lex.{MacroLexBinding, TokenId, tokenize_file}
+use luna_lex.{LexErr, MacroLexBinding, TokenId, tokenize_file}
 use luna_syntax.{AstId, AstNodeView, AstTag, AstTree, parse_file}
 use macros.MacroBudget;
 use ordered_map.OrderedSet;
@@ -50,6 +50,18 @@ pub effect stop_resolution() -> bool;
 fn checkpoint() -> #stop_resolution !ResolveErr void {
     let stopped = stop_resolution()#;
     return error ResolveErr.Cancelled while stopped;
+}
+
+-- A concrete source error owns the module context. Preserve the failure
+-- in the driver without emitting a second, synthetic error at file start.
+fn module_context(diag: CompilerDiag, first: bool) -> CompilerDiag {
+    return diag while not first or diag.severity != .error_sev;
+    var annotated = diag;
+    deliver_alloc<
+        DefaultAllocator.default>(
+        annotated.try_add_note("This module could not be parsed. Fix the source error and check again."),
+    );
+    annotated
 }
 
 struct Context {
@@ -539,25 +551,35 @@ impl Builder {
             reused = true;
             prior
         } else {
+            let submodule = depth == 0usize and not self.tree.get(module).unwrap().is_pkg_root;
             let result = tokenize_file<map, file>(strings, .macro_bindings = bindings)# {
                 emit_diag(d) => {
                     diagnosed = true;
+                    let first = submodule and not failed;
                     failed = failed or d.severity == .error_sev;
 
                     if depth == 0usize or d.severity == .error_sev {
-                        macro_diagnostics.forward(d, self.tree.expansions.as_slice())#;
+                        macro_diagnostics
+                            .forward(module_context(d, first), self.tree.expansions.as_slice())#;
                     }
                 },
             }
 
             var tokens = result! {
-                _ => {
+                _ as fault => {
+                    let help = fault match {
+                        LexErr.InterpolationDepthExceeded =>
+                            "Reduce nested string interpolations by binding intermediate values.",
+                        LexErr.UnknownFile => "Check that the module source is available.",
+                        LexErr.TokenLimitExceeded
+                        or LexErr.SpanOverflow => "Split this source file into smaller modules.",
+                    }
                     emit_diag(
                         report(
                             diag_codes.E4004,
                             DiagSpan.new(file, 0u32, 0u32),
                             "cannot read module tokens",
-                            "Check that the source file is available and within lexer limits.",
+                            help,
                         ),
                     )#;
 
@@ -575,28 +597,20 @@ impl Builder {
                     return changes;
                 }
             }
-            parse_file(tokens.ref, strings)# {
+            let lex_failed = failed;
+            parse_file(tokens.ref, strings, .lexical_errors_reported = lex_failed)# {
                 emit_diag(d) => {
                     diagnosed = true;
+                    let first = submodule and not failed;
                     failed = failed or d.severity == .error_sev;
 
-                    self.record_parse_diag(warnings.ref, d)#;
+                    self.record_parse_diag(warnings.ref, module_context(d, first))#;
                 },
             }
         }
 
         if failed {
             self.forward_warnings(warnings.ref)#;
-            if depth == 0usize and not self.tree.get(module).unwrap().is_pkg_root {
-                emit_diag(
-                    report(
-                        diag_codes.E4004,
-                        DiagSpan.new(file, 0u32, 0u32),
-                        "failed to parse module file",
-                        "Fix the lexical or syntax errors in this module.",
-                    ),
-                )#;
-            }
             return error ResolveErr.ParseFailed while not self.recover.*;
 
             -- Publish recovered bindings for navigation only. Never execute
@@ -673,6 +687,7 @@ impl Builder {
 
             let end = self.tree.module_count();
             let bindings = self.registry.lex_bindings(packages[index]);
+            var parse_failed = false;
             for i in first..end {
                 let meta = self.tree.modules[i].*;
                 continue while meta.files.is_empty();
@@ -685,7 +700,7 @@ impl Builder {
                     checkpoint()#!;
                     let map = sources;
                     let file = current;
-                    let changes? = self
+                    let attempt = self
                         .process<
                             map,
                             file>(
@@ -697,14 +712,22 @@ impl Builder {
                             bindings.as_slice(),
                             ctx.inputs,
                             ctx.vfs,
-                        )#! else {
-                        break;
+                        )#! {
+                        .ParseFailed => {
+                            parse_failed = true;
+                            break;
+                        },
                     }
+                    let changes? = attempt else { break; }
 
                     current = changes.publish(sources, ctx.strings, self.tree)!;
                     depth += 1usize;
                 }
             }
+
+            -- Sibling files have independent lexical and syntax inputs.
+            -- Never link a damaged package or use it to unlock a dependent.
+            return error ResolveErr.ParseFailed while parse_failed;
         }
 
         for i in 0usize..packages.len() {

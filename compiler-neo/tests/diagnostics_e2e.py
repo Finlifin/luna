@@ -323,6 +323,14 @@ pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
             assert d["severity"] == "warning" and d["suggestions"], code
         if code in {"E1002", "E2102", "E2201", "E2261", "E3008", "E4008"}:
             assert d["suggestions"] and d["helps"], code
+        if code == "E2001":
+            assert len(ds) == 1 and "'='" in d["message"]
+            assert d["span"]["byte_start"] == source.index("1u32")
+        if code == "E2003":
+            assert len(ds) == 1
+            fix, = d["suggestions"]
+            assert fix["replacement"] == ")" and fix["applicability"] == "maybe-incorrect"
+            assert source[fix["span"]["byte_start"]:fix["span"]["byte_end"]] == "]"
         if code == "E3016":
             assert d["notes"] and d["helps"] and len(d["labels"]) >= 2
         if code in {"E2102", "E2103", "E2104", "E2105", "E2261", "E2271", "E2601", "E4006",
@@ -467,8 +475,15 @@ pub comptime fn demand(ok:bool) -> u32 {
     lib.write_text(doc["text"])
     api.write_text("pub fn load(")
     failures = check()
-    assert any(d["code"] == "E4004" and d["file"] == str(api) and d["helps"] for d in failures)
-    assert any(d["code"] == "E2003" and d["file"] == str(api) for d in failures)
+    assert all(d["code"] != "E4004" for d in failures)
+    assert failures[0]["code"] == "E2003" and failures[0]["file"] == str(api)
+    assert any("module" in note for note in failures[0]["notes"])
+    # The scanner has no recoverable stream after hitting the interpolation
+    # limit. This is a genuine module loading failure, with no parse to show.
+    api.write_text('const deep = ' + '"${' * 33 + '0' + '}"' * 33 + ';')
+    unavailable, = check()
+    assert unavailable["code"] == "E4004" and unavailable["file"] == str(api)
+    assert any("interpolation" in help for help in unavailable["helps"])
     # Two files now claim the same logical module.
     api.write_text("pub fn load(x:u32) -> u32 { x }\n")
     duplicate = api.parent / "api/mod.fl"

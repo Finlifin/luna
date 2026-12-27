@@ -18,7 +18,7 @@ enum LexicalErr {
     UnterminatedString,
     UnterminatedInterpolation,
     UnterminatedChar,
-    UnterminatedComment,
+    UnterminatedComment(usize),
     DeprecatedMacro,
     InvalidEscape,
     InvalidNumber,
@@ -40,7 +40,7 @@ impl LexicalErr {
             .UnterminatedInterpolation =>
                 (diag_codes.E1001, "Unterminated string interpolation, expected '}'"),
             .UnterminatedChar => (diag_codes.E1002, "Unterminated character literal"),
-            .UnterminatedComment => (diag_codes.E1003, "Unterminated block comment, expected '-}'"),
+            .UnterminatedComment(_) => (diag_codes.E1003, "Unterminated block comment, expected '-}'"),
             .DeprecatedMacro => (diag_codes.E1004, "Deprecated macro form, use @path { ... }"),
             .InvalidEscape => (diag_codes.E1005, "Invalid escape or Unicode scalar"),
             .InvalidNumber =>
@@ -67,7 +67,7 @@ impl LexicalErr {
             .UnterminatedString => "Close the string with a double quote before the end of the line.",
             .UnterminatedInterpolation => "Close the interpolation with '}' before continuing the string.",
             .UnterminatedChar => "Close the character with a single quote before the end of the line.",
-            .UnterminatedComment => "Close each nested block comment with '-}'.",
+            .UnterminatedComment(_) => "Close each nested block comment with '-}'.",
             .DeprecatedMacro => "Use '@path { ... }' for a macro call or '{{ ... }}' for literal tokens.",
             .InvalidEscape => "Use a supported escape such as '\\n', '\\\\' or '\\x{1F600}'.",
             .InvalidNumber => "Use digits valid for the radix and place '_' only between digits.",
@@ -86,8 +86,16 @@ impl LexicalErr {
             .UnterminatedString => "\"",
             .UnterminatedInterpolation => "}",
             .UnterminatedChar => "'",
-            .UnterminatedComment => "-}",
             _ => null,
         }
     }
+}
+
+-- Only punctuation with an unambiguous fullwidth counterpart. The token
+-- stays invalid, even when the parser can resume at this separator.
+pub fn ascii_separator(text: str) -> ?Tuple<token.TokenKind, str> {
+    return (token.TokenKind.punct_comma, ",") while text == "，";
+    return (token.TokenKind.punct_colon, ":") while text == "：";
+    return (token.TokenKind.punct_semi, ";") while text == "；";
+    null
 }

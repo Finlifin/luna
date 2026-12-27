@@ -203,6 +203,25 @@ test recover_to_the_quote_or_physical_line_end {
     std.panic.assert(strings.lookup("next").is_some() and strings.lookup("last").is_some());
 }
 
+test unterminated_string_preserves_following_arguments {
+    for source in ["call(\"世界, next, nested(a, b));", "call(\"世界);"] {
+        var map = SourceMap.new();
+        let file = map.add("string.fl", source);
+        var strings = StringPool.new();
+        var diags = Vec<luna_base.CompilerDiag>.new();
+        let result = tokenize_file<map.ref, file>(strings.ref)# {
+            emit_diag(d) => save_diag(diags.ref, d),
+        }
+        let tokens = result.unwrap();
+        roundtrip(tokens.ref);
+        std.panic.assert_eq(diags.len(), 1usize);
+        let d = diags[0usize];
+        std.panic.assert_eq(d.code.*, luna_base.diag_codes.E1001);
+        std.panic.assert_eq(d.suggestions[0usize].span.*, DiagSpan.new(file, 12u32, 0u32));
+        std.panic.assert_eq(d.suggestions[0usize].applicability.as_str(), "maybe-incorrect");
+    }
+}
+
 test unterminated_interpolated_string_points_back_to_opening_quote {
     var map = SourceMap.new();
     let file = map.add("quotes.fl", "const x = \"世界 \$name\nconst next = 1;")! {

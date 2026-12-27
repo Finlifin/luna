@@ -387,8 +387,10 @@ impl Import {
                 },
             }
 
-            let slot? = found else { return Missing { key: key, site: site, lexical: lexical } }
             let last = i + 1usize == self.names.len();
+            let slot? = found else {
+                return Missing { key: key, site: site, lexical: lexical, container: not last or glob }
+            }
             if not last or glob {
                 -- Recovery can preserve a leaf for diagnostics, but that
                 -- binding never grants access to a new namespace.
@@ -481,6 +483,7 @@ struct Missing {
     key: ExportSlotKey,
     site: DiagSpan,
     lexical: bool,
+    container: bool,
 }
 
 derive Clone, Copy for Missing;
@@ -557,6 +560,7 @@ fn unresolved(
                             need.site,
                             strings,
                             .importing = true,
+                            .container = need.container,
                         ),
                 )#;
                 break;
@@ -628,6 +632,8 @@ fn link_imports(
                         missing.site,
                         strings,
                         .importing = true,
+                        .container = missing.container,
+                        .mount = not missing.container,
                     ),
             )#;
             return error ResolveErr.MissingImport;

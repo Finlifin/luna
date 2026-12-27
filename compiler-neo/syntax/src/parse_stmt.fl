@@ -26,9 +26,9 @@ where
         self.ahead(2usize) != TokenKind.punct_colon and self.ahead(2usize) != TokenKind.punct_comma
     }
 
-    fn block(*self) -> !AllocErr void {
+    fn block(*self, .recover_body: bool = false) -> !AllocErr void {
         let cp = self.mark();
-        self.members(.expr_block)!;
+        self.members(.expr_block, .recover_body = recover_body)!;
         self.finish(cp, .expr_block)
     }
 
@@ -207,7 +207,7 @@ where
         }
 
         let open = self.pos.*;
-        self.block()!;
+        self.block(.recover_body = true)!;
         if not pattern {
             self.brace_diagnostic(start, open)!;
         }
@@ -265,6 +265,12 @@ where
                     }
                 },
             }
+        }
+        if self.peek() == TokenKind.kw_if and self.prev() != TokenKind.punct_rbrace {
+            let guard = self.tok();
+            self.replace_token(diag_codes.E2001, "jump conditions follow 'while'", "while")!;
+            self.expr(0u8, b)!;
+            return self.finish(cp, tag, .focus = guard);
         }
         if self.peek() == TokenKind.kw_while {
             let guard = self.tok();

@@ -123,11 +123,11 @@ where
             and self.ahead(2usize) == TokenKind.punct_dot
     }
 
-    fn collection(*self) -> !AllocErr void {
+    fn collection(*self, .qualifier: bool = false) -> !AllocErr void {
         let cp = self.mark();
         let op = self.peek();
         self.bump();
-        let comma = self.arguments(op)!;
+        let comma = self.arguments(op, .qualifier = qualifier)!;
         let count = self.pending.len() - cp.extra_len;
         let tag = op match {
             .punct_lbrace => AstTag.expr_object,
@@ -139,7 +139,7 @@ where
         self.finish(cp, tag)
     }
 
-    fn arguments(*self, op: TokenKind) -> !AllocErr bool {
+    fn arguments(*self, op: TokenKind, .qualifier: bool = false) -> !AllocErr bool {
         let close = op match {
             .punct_lbrace => TokenKind.punct_rbrace,
             .punct_lbracket => TokenKind.punct_rbracket,
@@ -158,6 +158,16 @@ where
             if self.peek() == TokenKind.punct_comma {
                 comma = true;
             }
+
+            -- Preserve the subject of a qualifier and the next attribute
+            -- when the enclosing argument list has no possible terminator.
+            break while qualifier and close == TokenKind.punct_rbracket and self.peek() == TokenKind.ident and self.missing_closer(close);
+            break while self.peek() == TokenKind.punct_caret and close == TokenKind.punct_rparen and self.missing_closer(close);
+
+            -- A bare assignment cannot introduce a further argument.
+            -- Preserve it for the outer binding or assignment production.
+            break while self.peek() == TokenKind.punct_eq
+                and (close == TokenKind.punct_gt or close == TokenKind.punct_rbracket);
             self.comma(cp.first_token.index(), close)!;
         }
         self.require(close)!;

@@ -30,6 +30,7 @@ where
     template_history: Vec<Tuple<SymId, ?Tuple<Capture, usize>>, .A = A, .allocator = alloc>,
     keyword_nodes: Vec<Tuple<AstId, TokenId>, .A = A, .allocator = alloc>,
     config: ParseConfig,
+    lexical_errors_reported: bool = false,
     pos: usize,
     origin: u32,
     depth: usize,
@@ -146,7 +147,12 @@ where
     }
 
     fn eat(*self, kind: TokenKind) -> bool {
-        return false while not self.at_kind(kind);
+        if not self.at_kind(kind) {
+            return false while self.peek() != TokenKind.invalid or not self.lexical_errors_reported.*;
+            let (expected, _)? = luna_lex.ascii_separator(self.text()) else { return false; }
+            return false while expected != kind;
+            self.tree.had_errors.* = true;
+        }
         self.bump();
         true
     }
@@ -263,7 +269,7 @@ where
         }
         self.finish(cp, .file_scope)!;
         self.tree.set_root(self.last_id());
-        self.tree.had_errors.* = not self.issues.is_empty();
+        self.tree.had_errors.* = self.tree.had_errors.* or not self.issues.is_empty();
     }
 
     fn intern_keywords(*self, strings: *StringPool<.A = SA, .allocator = salloc>) -> !AllocErr void

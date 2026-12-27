@@ -2,7 +2,7 @@
     `luna_lex` — 词法包显式导出入口。
 -}
 pub use bytes.{AsciiByte, is_ascii_ident_continue, is_ascii_ident_start, is_ascii_ws}
-pub use errors.LexErr;
+pub use errors.{LexErr, ascii_separator}
 pub use literals.{LiteralErr, decode_string_literal}
 pub use raw_input.MacroLexBinding;
 pub use splice.splice_separator;

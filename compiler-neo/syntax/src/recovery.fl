@@ -27,6 +27,12 @@ where
         self.issues.try_push(diag)
     }
 
+    fn replace_token(*self, code: DiagCode, message: str, edit: str) -> !AllocErr void {
+        let help = std.fmt.format("Replace '{}' with '{}'.", self.text(), edit);
+        self.advice(code, self.site(self.pos.*), message, help.as_str(), edit, .tentative = true)!;
+        self.bump();
+    }
+
     fn require(*self, kind: TokenKind) -> !AllocErr void {
         return while self.eat(kind);
         kind match {
@@ -36,6 +42,29 @@ where
             .punct_rbracket => self.unclosed(kind),
             .punct_gt => self.unclosed(kind),
             .punct_lbrace => self.complain("expected '{' to open a block", .code = diag_codes.E2001),
+            .punct_eq
+                if self.peek()
+                    == TokenKind.punct_eq_eq =>
+                self.replace_token(diag_codes.E2001, "expected '=' before the initializer", "="),
+            .punct_fat_arrow
+                if self.peek()
+                    == TokenKind.punct_arrow =>
+                self.replace_token(diag_codes.E2001, "expected '=>' before the arm body", "=>"),
+            .kw_do
+                if self.peek()
+                    == TokenKind.punct_lbrace =>
+                self
+                    .advice(
+                        diag_codes.E2001,
+                        DiagSpan.new(file, self.at(self.pos.*).start, 0u32),
+                        "expected 'do' after the pattern",
+                        "Insert 'do' before the body.",
+                        "do ",
+                        .tentative = true,
+                    ),
+            .kw_do => self.complain("expected 'do' after the pattern", .code = diag_codes.E2001),
+            .kw_in =>
+                self.complain("expected 'in' before the iterable expression", .code = diag_codes.E2001),
             .punct_eq => self.complain("expected '=' before initializer", .code = diag_codes.E2001),
             .punct_fat_arrow => self.complain("expected '=>' after arm", .code = diag_codes.E2001),
             .ident => self.complain("expected an identifier", .code = diag_codes.E2001),
@@ -50,9 +79,19 @@ where
     }
 
     fn invalid_node(*self, message: str) -> !AllocErr void {
-        self.complain(message)!;
         let cp = self.mark();
-        self.synchronize();
+        if self.peek() == TokenKind.invalid {
+            -- The lexer already explained this token. Keep a damaged node
+            -- and preserve the following expression or declaration.
+            if not self.lexical_errors_reported.* {
+                self.complain(message)!;
+            }
+            self.tree.had_errors.* = true;
+            self.bump();
+        } else {
+            self.complain(message)!;
+            self.synchronize();
+        }
         self.finish(cp, .invalid)
     }
 
@@ -118,9 +157,119 @@ where
         }
     }
 
+    -- Only reinterpret an ambiguous list after ruling out its closing
+    -- token. An unresolved lookahead falls back to the ordinary grammar.
+    -- Braces can begin a genuine extended argument, so inspect its whole
+    -- balanced group before deciding if it can instead be a control body.
+    fn missing_closer(*self, close: TokenKind, .require_body: bool = false) -> bool {
+        var nested = 0usize;
+        var body = false;
+        let budget = if close == TokenKind.punct_rbracket { self.tree.atoms.len().saturating_sub(self.pos.*) + 1usize } else { 256usize }
+        for offset in 0usize..budget {
+            let token = self.at(self.pos.* + offset);
+            let k = token.kind;
+            if nested == 0usize {
+                return false while k == close or (close == TokenKind.punct_gt and k == TokenKind.sep_gt and token.len == 1u32);
+                if k matches .punct_rbrace or .punct_rparen or .punct_rbracket or .punct_semi or .eof {
+                    return body or not require_body;
+                }
+
+                -- A completed element followed by the next declaration
+                -- cannot continue an attribute argument or qualifier row.
+                return true while (close == TokenKind.punct_rparen or close == TokenKind.punct_rbracket)
+                    and (k matches .kw_pub or .kw_private or .kw_enum or .kw_struct or .kw_impl);
+                body = body or k == TokenKind.punct_lbrace;
+            }
+            k match {
+                .punct_lparen or .punct_lbracket or .punct_lbrace => nested += 1usize,
+                .punct_rparen or .punct_rbracket or .punct_rbrace => nested -= 1usize,
+                .invalid or .eof => return false,
+                _ => {},
+            }
+        }
+        false
+    }
+
+    -- After a complete element, a semicolon may belong to an outer
+    -- statement whose inner list is missing its closer. Only recover a
+    -- mistaken separator if the list actually resumes before a boundary.
+    fn list_resumes(*self, closing: TokenKind) -> bool {
+        var depth = 0usize;
+        for i in 1usize..65usize {
+            let k = self.ahead(i);
+            return false while k == TokenKind.eof;
+            if depth == 0usize {
+                return true while k == closing or k == TokenKind.punct_comma;
+                return false while k
+                    matches .kw_let
+                    or .kw_var
+                    or .kw_return
+                    or .kw_pub
+                    or .kw_private
+                    or .kw_struct
+                    or .kw_enum
+                    or .kw_impl
+                    or .punct_semi;
+            }
+            k match {
+                .punct_lparen or .punct_lbracket or .punct_lbrace => depth += 1usize,
+                .punct_rparen or .punct_rbracket or .punct_rbrace => {
+                    return false while depth == 0usize;
+                    depth -= 1usize;
+                },
+                _ => {},
+            }
+        }
+        false
+    }
+
+    -- Only recover after the grammar has ruled out a valid delimiter.
+    -- Keep an adjacent unary minus or pointer in a list ambiguous.
+    fn recover_infix(*self, in_list: bool) -> !AllocErr bool {
+        let op = self.peek();
+        op match {
+            .punct_plus or .punct_slash or .punct_percent => {},
+            .punct_minus or .punct_star or .punct_gt if not in_list => {},
+            _ => return false,
+        }
+        let start = self.pos.*;
+        return false while start == 0usize;
+        if not in_list and self.ahead(1usize) == TokenKind.punct_percent_eq and self.adjacent() and op != TokenKind.punct_gt {
+            let span = self.region(start, start + 1usize);
+            var diag = CompilerDiag.new(diag_codes.E2005, .error_sev, span, "unsupported wrapping compound assignment");
+            diag.try_add_help("Assign the result of the wrapping operation explicitly. Evaluate the destination once.")!;
+            self.issues.try_push(diag)!;
+            self.pos.* += 2usize;
+            return true;
+        }
+        let repeated = op == TokenKind.punct_plus and self.ahead(1usize) == op and self.adjacent();
+        let last = start + repeated.select(1usize, 0usize);
+        let span = self.region(start, last);
+        let left = self.at(start - 1usize).end() == span.start;
+        let right = self.at(last + 1usize).start == span.end();
+        return false while not left and not right;
+        let edit =
+            std.fmt.format("{}{}{}", left.select(" ", ""), self.snippet(span), right.select(" ", ""));
+        self
+            .advice(
+                diag_codes.E2005,
+                span,
+                "binary operator needs whitespace on both sides",
+                "Separate the binary operator from both operands with spaces.",
+                edit.as_str(),
+                .tentative = true,
+            )!;
+        self.pos.* = last + 1usize;
+        true
+    }
+
     fn comma(*self, before: usize, closing: TokenKind) -> !AllocErr void {
         return while self.at_kind(closing) or self.eat(.punct_comma);
+        if self.peek() == TokenKind.punct_semi and self.list_resumes(closing) {
+            return self.replace_token(diag_codes.E2004, "list elements are separated by ','", ",");
+        }
         return while self.list_end(closing);
+        return while self.pos.* != before and (self.recover_infix(true)!);
         self.separator("expected comma between elements", ",")!;
         self.progress(before)
     }
@@ -135,14 +284,10 @@ where
         -- Semicolons separate statements and definitions; the final entry
         -- before a closing '}' or EOF may omit the trailing separator.
         return while self.eat(.punct_semi) or (self.peek() matches .punct_rbrace or .eof);
-        self.peek() match {
-            .punct_plus
-            or .punct_minus
-            or .punct_star
-            or .punct_slash
-            or .punct_percent =>
-                self.complain("binary operator needs whitespace on both sides", .code = diag_codes.E2005),
-            _ => self.require(.punct_semi),
+        if self.peek() == TokenKind.punct_comma {
+            return self.replace_token(diag_codes.E2004, "statements are separated by ';'", ";");
         }
+        return while (self.recover_infix(false)!);
+        self.require(.punct_semi)
     }
 }

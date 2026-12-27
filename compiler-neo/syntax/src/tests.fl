@@ -247,3 +247,51 @@ test replay_tokens_preserves_shape_symbols_and_both_hashes {
     let edited = changed.add("sum.fl", "pub struct Data { n: u32, } pub fn sum(x: Data) -> u32 { x.n + 2u32 }");
     std.panic.assert(replay.restore<changed.ref, edited>(strings.ref).is_none());
 }
+
+test recover_condition_comparisons_only_without_possible_angle_close {
+    let bad = "fn f() { while j<limit { let a = j; step(a); } }";
+    std.panic.assert_eq(issues(bad).len(), 1usize);
+    check_edit(bad, diag_codes.E2005, " < ");
+    for
+        good in [
+            "fn f() { while pred<T>(x) { consume(x); } }",
+            "fn f() { if pred<Node<T>>(x) { call(); } }",
+            "fn f() { if pred<Record { kind: 4 }>(x) { call(); } }",
+            "fn f() { while j < limit { let a = j; step(a); } }",
+            "fn f() { while p is Item { first: x } do { consume(x); } }",
+            "fn f() -> ![ErrA, ErrB] u32 { 0u32 }",
+            "fn f() -> u32 { return if cond { 1u32 } else { 0u32 }; }",
+        ]
+    {
+        std.panic.assert(issues(good).is_empty());
+    }
+}
+
+test recover_unexpected_statement_starts {
+    check_edit("fn f() { while cond\n    let a = b; } }", diag_codes.E2001, " {");
+    check_edit("fn f() {} }", diag_codes.E2003, "");
+    check_edit("fn g() {}\n// comment here\nfn f() {}", diag_codes.E2006, "--");
+    check_edit("fn g() {}\n/* comment here */ fn f() {}", diag_codes.E2006, "{- comment here -}");
+    check_edit("// comment\nfn f() {}", diag_codes.E2006, "--");
+    check_edit("/* comment */\nfn f() {}", diag_codes.E2006, "{- comment -}");
+    let kw = issues("fn f() { var if = a; consume(a); }");
+    std.panic.assert_eq(kw.len(), 1usize);
+    std.panic.assert(kw[0usize].message.contains("keyword"));
+    std.panic.assert(issues("fn f() { a // b }").is_empty());
+    std.panic.assert(issues("fn f() { a /* b }").is_empty());
+    std.panic.assert_eq(issues("fn f() { // comment\n var if = a; }").len(), 2usize);
+}
+
+test preserve_closer_boundaries_when_replaying_edits {
+    check_edit("fn f() { let x: Mask<4 = y; }", diag_codes.E2003, ">");
+    check_edit("fn f() { let x: Mask<4=y; }", diag_codes.E2003, "> ");
+    check_edit("fn f() { let x: List<Array<u8, 4> = y; }", diag_codes.E2003, ">");
+    check_edit("fn f() -> ![ErrA, ErrB u32 { 0u32 }", diag_codes.E2003, "]");
+    check_edit("^a(32\n^b\nenum Flag { low, high }", diag_codes.E2003, ")");
+    check_edit("fn f() { while p is x? { use_it(x); } }", diag_codes.E2001, "do ");
+    check_edit("fn f() { return x if cond; }", diag_codes.E2001, "while");
+    check_edit("struct Pair { pub first usize, second: usize }", diag_codes.E2004, ":");
+    let compound = issues("fn f() { a *%= b; }");
+    std.panic.assert_eq(compound.len(), 1usize);
+    std.panic.assert(compound[0usize].suggestions.is_empty());
+}

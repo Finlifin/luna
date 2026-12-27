@@ -257,7 +257,29 @@ where
 
             return self.finish(cp, tag, .name = key, .focus = focus, .header = header);
         }
-        if self.eat(.kw_use) {
+        if self.peek() == TokenKind.punct_fat_arrow {
+            -- A result and an expression body can start with the same
+            -- tokens. Stop before a possible body and retain both readings.
+            let arrow = self.site(self.pos.*);
+            self.bump();
+            self.expr(0u8, .stop_before_outer_block)!;
+            let result = self.peek() matches .punct_lbrace or .kw_where or .punct_eq;
+            self
+                .advice(
+                    diag_codes.E2006,
+                    arrow,
+                    "unexpected '=>' after the parameter list",
+                    "Use '->' before a result type or '=' before an expression body.",
+                    result.select("->", "="),
+                    .tentative = true,
+                )!;
+            if result {
+                self.clauses()!;
+            } else {
+                self.semi()!;
+                return self.finish(cp, tag, .name = key, .focus = focus, .header = header);
+            }
+        } else if self.eat(.kw_use) {
             tag = testing.select(AstTag.item_test_template_inst, AstTag.item_fn_template_inst);
             self.expr(0u8, .stop_before_outer_block)!;
         } else {
@@ -276,6 +298,7 @@ where
                     "function expression bodies begin with '='",
                     "Replace '=>' with '='.",
                     "=",
+                    .tentative = true,
                 )!;
             self.bump();
             self.expr(0u8, .unrestricted)!;

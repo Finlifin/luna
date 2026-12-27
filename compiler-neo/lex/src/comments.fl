@@ -60,6 +60,6 @@ impl:trivia_scan Cursor {
             }
             return .block_comment while depth == 0usize;
         }
-        error LexicalErr.UnterminatedComment
+        error LexicalErr.UnterminatedComment(depth)
     }
 }

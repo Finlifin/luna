@@ -37,7 +37,8 @@ fn parse(
     pool: *StringPool,
     diagnostics: *Vec<CompilerDiag>,
 ) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
-    parse_file(tokens, pool)# {
+    let lex_failed = has_errors(diagnostics);
+    parse_file(tokens, pool, .lexical_errors_reported = lex_failed)# {
         emit_diag(diag) => record(diagnostics, diag),
     }
 }

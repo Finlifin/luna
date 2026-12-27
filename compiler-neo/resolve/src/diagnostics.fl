@@ -118,17 +118,54 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
         span: DiagSpan,
         strings: *StringPool<.A = S, .allocator = sa>,
         .importing: bool = false,
+        .container: bool = false,
+        .mount: bool = false,
     ) -> CompilerDiag where S :- Allocator, quote sa: lift *S {
         let query = strings.get(name).unwrap_or("");
         let code = importing.select(diag_codes.E4008, diag_codes.E4005);
         let problem = importing.select("cannot resolve import path segment", "unresolved identifier");
-        let message = std.fmt.format("{} `{}`", problem, query);
+        let message = if qualified is module? do {
+            let scope = self.get(module).unwrap();
+            std.fmt.format("{} `{}` in `{}`", problem, query, strings.get(scope.name).unwrap_or(""))
+        } else {
+            std.fmt.format("{} `{}`", problem, query)
+        }
         var d = CompilerDiag.new(code, .error_sev, span, message.as_str());
         let ids = self.visible_names(caller, .qualified = qualified);
         var candidates = Vec<str>.new();
 
         for i in 0usize..ids.len() {
-            candidates.push(strings.get(ids[i].*).unwrap_or(""));
+            -- Recheck shadowing and ambiguity without subscribing the
+            -- query to spelling candidates. Only suggest a name that
+            -- could actually serve this role in the path.
+            let candidate = ids[i].*;
+            let found = if qualified is scope? do {
+                self.member(caller, scope, candidate)! {
+                    _ => continue,
+                }
+            } else {
+                self.lexical(caller, candidate, .track = false)! {
+                    _ => continue,
+                }
+            }
+            let slot? = found else { continue; }
+            continue while slot.recovered;
+            if container {
+                let _ = self.as_module(slot.entry.target)! {
+                    _ => continue,
+                }
+            }
+            if mount {
+                let id = slot.entry.target match {
+                    .named_impl(decl) or .named_derive(decl) => decl,
+                    _ => continue,
+                }
+                let (origin, _)? = self.canonical_decl(id) else { continue; }
+                continue while slot.entry.decl_vis == .public
+                    or self.mount_of(id).is_some()
+                    or self.get(origin).unwrap().pkg != self.get(caller).unwrap().pkg;
+            }
+            candidates.push(strings.get(candidate).unwrap_or(""));
         }
 
         if best_did_you_mean(query, candidates.as_slice()) is index? do {
@@ -140,10 +177,12 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
                 d.try_add_suggestion(span, spelling, help.as_str(), .applicability = "maybe-incorrect"),
             );
         } else {
-            deliver_alloc<
-                DefaultAllocator.default>(
-                d.try_add_help("Check the declaration's spelling and the module's exported names."),
-            );
+            let help = when {
+                container => "Use a module or a type with a static member scope at this position.",
+                mount => "Choose an unmounted, non-public named implementation from this package.",
+                else => "Check the declaration's spelling and the module's exported names.",
+            }
+            deliver_alloc<DefaultAllocator.default>(d.try_add_help(help));
         }
         d
     }
