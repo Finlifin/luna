@@ -3710,3 +3710,28 @@ impl Access for Wrapper<T> where T :- Access {
         "Issue 0414 overwritten spec view binding must reject old receiver with E7304, got:\n{diag}"
     );
 }
+
+#[test]
+fn deferred_tuple_keeps_input_origin_for_separation() {
+    let dir = fresh_temp_dir("deferred-tuple-origin");
+    let src = r#"use std.prelude.*;
+fn separated_write(dst: *u8, comptime fmt: str, args: defer std.fmt.Parse(fmt))
+where requires separated(dst, args'reach)
+{
+    dst.* = 1u8;
+}
+fn relay(comptime fmt: str, args: std.fmt.Parse(fmt)) -> u8 {
+    var dst = 0u8;
+    separated_write(dst.ref, fmt, args);
+    dst
+}
+pub fn main() -> i32 {
+    relay("{}", (1u32,)).as(i32)
+}
+"#;
+    let (errors, diag) = check_case(&dir, "fresh_target", src);
+    assert_eq!(
+        errors, 0,
+        "a fresh local cannot alias the incoming tuple:\n{diag}"
+    );
+}

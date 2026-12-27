@@ -25403,7 +25403,9 @@ fn type_may_carry_view_inner(
     env_args: Option<&[TermId]>,
 ) -> bool {
     use semantic_pool::{Primitive, Sort, TermData};
-    if depth > 16 {
+    // A refinement over Any can specialize to a borrowed value. The
+    // pre-interned marker alone says nothing about the stored value.
+    if ty == TermId::ANY_TYPE || depth > 16 {
         return true;
     }
     if env_args.is_none() {

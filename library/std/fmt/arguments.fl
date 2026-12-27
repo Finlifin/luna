@@ -100,7 +100,11 @@ where
     }
 }
 
-fn write_fmt_tuple_impl(output: *W, comptime format: str, values: defer Parse(format)) -> !W.Err void where W :- ByteWriter {
+fn write_fmt_tuple_impl(output: *W, comptime format: str, values: defer Parse(format)) -> !W.Err void
+where
+    W :- ByteWriter,
+    requires separated(values'reach, output),
+{
     const packed: meta.List<str> = FormatPlan.compile_packed(format);
     inline for (i, value) in values'tuple_indexed {
         const base: Integer = i * 3;
@@ -126,6 +130,7 @@ fn write_fmt_tuple_impl(output: *W, comptime format: str, values: defer Parse(fo
 pub fn write_fmt_tuple(output: *W, comptime format: str, values: defer Parse(format)) -> !W.Err void
 where
     W :- ByteWriter,
+    requires separated(values'reach, output),
     outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(output, .heap, .external) and system(),
 {
     write_fmt_tuple_impl(output, format, values)
@@ -134,6 +139,7 @@ where
 pub fn write_fmt(output: *W, comptime format: str, ...varargs: defer Parse(format)) -> !W.Err void
 where
     W :- ByteWriter,
+    requires separated(varargs'reach, output),
     outcomes modify(output) and read(.heap, .external) and write(.heap, .external) and kill(output, .heap, .external) and system(),
 {
     write_fmt_tuple_impl(output, format, varargs)
@@ -202,6 +208,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote a: lift *A,
+    requires separated(varargs'reach, target),
     outcomes
         modify(target, A.as(Allocator).alloc_state_view(a))
             and read(.external)
@@ -218,6 +225,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote a: lift *A,
+    requires separated(varargs'reach, target),
     outcomes
         modify(target, A.as(Allocator).alloc_state_view(a))
             and read(.external)
