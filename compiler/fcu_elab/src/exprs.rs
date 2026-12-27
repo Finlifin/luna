@@ -6067,10 +6067,11 @@ fn elaborate_if_expr(
             && !expr_has_comptime_side_effects(file, cond_id, 0)
             && is_comptime_type_or_reflection_cond(file, cond_id, 0));
     if can_fold_static {
-        if let Some(cond_val) = try_eval_comptime_bool(exec, elab, file, cond_id) {
+        let mut closed = SmallVec::new();
+        if let Some(cond_val) = eval_static_condition(exec, elab, file, cond_id, &mut closed) {
             if cond_val {
                 let cp = elab.begin_attempt(AttemptMode::RetainCode);
-                apply_occurrence_refinement(exec, elab, file, cond_id, true);
+                refine_condition(exec, elab, file, cond_id, true, &closed);
                 let prev_inline_modal = elab.modal;
                 elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
                 let res = elaborate_block(exec, elab, file, then_blk, expected);
@@ -6087,7 +6088,7 @@ fn elaborate_if_expr(
                 }
             } else if let Some(el_id) = else_opt {
                 let cp = elab.begin_attempt(AttemptMode::RetainCode);
-                apply_occurrence_refinement(exec, elab, file, cond_id, false);
+                refine_condition(exec, elab, file, cond_id, false, &closed);
                 let prev_inline_modal = elab.modal;
                 if !matches!(file.expr(el_id).kind, OwnedExprKind::If(..)) {
                     elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
@@ -6328,10 +6329,11 @@ fn elaborate_inline_if_expr(
     expected: Option<TypeRef>,
     span: SourceSpan,
 ) -> ElabResult<(ExprId, TypeRef)> {
-    if let Some(cond_val) = try_eval_comptime_bool(exec, elab, file, cond_id) {
+    let mut closed = SmallVec::new();
+    if let Some(cond_val) = eval_static_condition(exec, elab, file, cond_id, &mut closed) {
         if cond_val {
             let cp = elab.begin_attempt(AttemptMode::RetainCode);
-            apply_occurrence_refinement(exec, elab, file, cond_id, true);
+            refine_condition(exec, elab, file, cond_id, true, &closed);
             let res = elaborate_expr(exec, elab, file, then_id, expected);
             match res {
                 Ok(v) => {
@@ -6345,7 +6347,7 @@ fn elaborate_inline_if_expr(
             }
         } else if let Some(el_id) = else_opt {
             let cp = elab.begin_attempt(AttemptMode::RetainCode);
-            apply_occurrence_refinement(exec, elab, file, cond_id, false);
+            refine_condition(exec, elab, file, cond_id, false, &closed);
             let res = elaborate_expr(exec, elab, file, el_id, expected);
             match res {
                 Ok(v) => {
@@ -6522,9 +6524,10 @@ fn elaborate_when_expr(
                     {
                         break;
                     }
-                    match try_eval_comptime_bool(exec, elab, file, cond_id) {
+                    let mut closed = SmallVec::new();
+                    match eval_static_condition(exec, elab, file, cond_id, &mut closed) {
                         Some(true) => {
-                            apply_occurrence_refinement(exec, elab, file, cond_id, true);
+                            refine_condition(exec, elab, file, cond_id, true, &closed);
                             let prev_arm_modal = elab.modal;
                             elab.modal.remove(UnitModalFlags::IN_INLINE_CONTROL);
                             let res = elaborate_expr(exec, elab, file, arm.body, expected);
@@ -6542,7 +6545,7 @@ fn elaborate_when_expr(
                         }
                         Some(false) => {
                             // Record negation of this failed arm before trying subsequent arms!
-                            apply_occurrence_refinement(exec, elab, file, cond_id, false);
+                            refine_condition(exec, elab, file, cond_id, false, &closed);
                             continue;
                         }
                         None => {
@@ -29589,6 +29592,19 @@ fn try_eval_comptime_bool(
     file: &OwnedFileHir,
     cond_id: OwnedExprId,
 ) -> Option<bool> {
+    eval_static_condition(exec, elab, file, cond_id, &mut SmallVec::new())
+}
+
+// Keep the exact closed comparisons that decided a branch. They add no
+// assumptions to a symbolic context. Reinterpreting their operands as
+// types would bypass ordinary argument binding for value calls.
+fn eval_static_condition(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    cond_id: OwnedExprId,
+    closed: &mut SmallVec<[OwnedExprId; 4]>,
+) -> Option<bool> {
     if cond_id.is_none() {
         return None;
     }
@@ -29656,21 +29672,21 @@ fn try_eval_comptime_bool(
             }
         }
         OwnedExprKind::Unary(OwnedUnOp::Not, inner) => {
-            try_eval_comptime_bool(exec, elab, file, *inner).map(|b| !b)
+            eval_static_condition(exec, elab, file, *inner, closed).map(|b| !b)
         }
         OwnedExprKind::Binary(OwnedBinOp::And, l, r) => {
-            let lb = try_eval_comptime_bool(exec, elab, file, *l)?;
+            let lb = eval_static_condition(exec, elab, file, *l, closed)?;
             if !lb {
                 return Some(false);
             }
-            try_eval_comptime_bool(exec, elab, file, *r)
+            eval_static_condition(exec, elab, file, *r, closed)
         }
         OwnedExprKind::Binary(OwnedBinOp::Or, l, r) => {
-            let lb = try_eval_comptime_bool(exec, elab, file, *l)?;
+            let lb = eval_static_condition(exec, elab, file, *l, closed)?;
             if lb {
                 return Some(true);
             }
-            try_eval_comptime_bool(exec, elab, file, *r)
+            eval_static_condition(exec, elab, file, *r, closed)
         }
         OwnedExprKind::TraitBound(subj_expr, trait_expr) => {
             let scope = current_type_scope(elab);
@@ -29763,14 +29779,16 @@ fn try_eval_comptime_bool(
                 try_eval_comptime_u64(exec, elab, file, *l),
                 try_eval_comptime_u64(exec, elab, file, *r),
             ) {
+                closed.push(cond_id);
                 return Some(if is_eq { lv == rv } else { lv != rv });
             }
             // Try concrete comptime value comparison for `const` locals & literals (`repr == .external`,
             // `variant_shape == .tuple`, `str == str`, `bool == bool`, etc.) BEFORE type-level PTC!
-            if let (Some((lv, _)), Some((rv, _))) = (
+            let operands = (
                 try_eval_const_local_init(exec, elab, file, *l, None, file.expr(*l).span),
                 try_eval_const_local_init(exec, elab, file, *r, None, file.expr(*r).span),
-            ) {
+            );
+            if let (Some((lv, _)), Some((rv, _))) = operands {
                 let eq_opt = match (elab.pool().view(lv), elab.pool().view(rv)) {
                     (TermData::ValSymbol(a), TermData::ValSymbol(b))
                     | (TermData::ValString(a), TermData::ValString(b)) => {
@@ -29782,12 +29800,28 @@ fn try_eval_comptime_bool(
                     _ => None,
                 };
                 if let Some(eq_val) = eq_opt {
+                    closed.push(cond_id);
                     return Some(if is_eq { eq_val } else { !eq_val });
                 }
             }
+            // A computed type is already a first-class VM value. Use its
+            // identity in the same PTC comparison as a type written in
+            // the signature language, without replaying its syntax.
+            let concrete_type = |operand: Option<(TermId, TypeRef)>| {
+                let (value, ty) = operand?;
+                (ty.core == TermId::TYPE
+                    && elab.pool().sort(value) == Sort::Type
+                    && is_closed_concrete_term(elab.pool(), value))
+                .then_some(value)
+            };
+            let left = concrete_type(operands.0);
+            let right = concrete_type(operands.1);
+            if left.is_some() && right.is_some() {
+                closed.push(cond_id);
+            }
             let scope = current_type_scope(elab);
-            let lt_raw_opt = eval_type_in_elab(exec, elab, file, *l, &scope);
-            let rt_raw_opt = eval_type_in_elab(exec, elab, file, *r, &scope);
+            let lt_raw_opt = left.or_else(|| eval_type_in_elab(exec, elab, file, *l, &scope));
+            let rt_raw_opt = right.or_else(|| eval_type_in_elab(exec, elab, file, *r, &scope));
             if lt_raw_opt.is_none()
                 || rt_raw_opt.is_none()
                 || lt_raw_opt.is_some_and(|t| elab.pool().sort(t) != semantic_pool::Sort::Type)
@@ -32686,31 +32720,42 @@ pub(crate) fn apply_occurrence_refinement(
     cond_id: OwnedExprId,
     truth: bool,
 ) {
-    if cond_id.is_none() {
+    refine_condition(exec, elab, file, cond_id, truth, &[])
+}
+
+fn refine_condition(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    cond_id: OwnedExprId,
+    truth: bool,
+    closed: &[OwnedExprId],
+) {
+    if cond_id.is_none() || closed.contains(&cond_id) {
         return;
     }
     match &file.expr(cond_id).kind {
         OwnedExprKind::Unary(OwnedUnOp::Not, inner) => {
-            apply_occurrence_refinement(exec, elab, file, *inner, !truth);
+            refine_condition(exec, elab, file, *inner, !truth, closed);
         }
         OwnedExprKind::Binary(OwnedBinOp::And, l, r) => {
             if truth {
-                apply_occurrence_refinement(exec, elab, file, *l, true);
+                refine_condition(exec, elab, file, *l, true, closed);
                 // `*r` executes after `*l` and before the `then` branch body: any direct
                 // assignment, pointer write, call, or effect in `*r` invalidates refinements
                 // established by `*l` (Issue 0154).
                 invalidate_hir_expr_mutations(elab, file, *r);
-                apply_occurrence_refinement(exec, elab, file, *r, true);
+                refine_condition(exec, elab, file, *r, true, closed);
             }
         }
         OwnedExprKind::Binary(OwnedBinOp::Or, l, r) => {
             if !truth {
-                apply_occurrence_refinement(exec, elab, file, *l, false);
+                refine_condition(exec, elab, file, *l, false, closed);
                 // When `*l` is false, `*r` executes after `*l` and before the `else` (or
                 // negated `not (l or r)`) branch body: any mutation/call/effect in `*r`
                 // invalidates refinements established by `*l` (Issue 0154).
                 invalidate_hir_expr_mutations(elab, file, *r);
-                apply_occurrence_refinement(exec, elab, file, *r, false);
+                refine_condition(exec, elab, file, *r, false, closed);
             } else if let Some(formula) =
                 crate::ptc_bridge::lower_hir_expr_to_ptc_formula(exec, elab, file, cond_id, 0)
             {

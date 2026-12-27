@@ -172,3 +172,30 @@ pub fn main() -> i32 {
     )
     .run();
 }
+
+#[test]
+fn inline_comparisons_preserve_computed_types_and_variadic_inputs() {
+    let program = Program::new(
+        r#"
+const TYPES: meta.List<Type> = [i32, ?i32];
+
+pure comptime fn total(...items: meta.List<i32>) -> i32 {
+    var sum = 0i32;
+    for item in items {
+        sum += item;
+    }
+    sum
+}
+
+pub fn main() -> i32 {
+    inline if TYPES[1] != ?TYPES[0] { return 1i32; }
+    inline if total(1i32, 2i32) == 3i32 and TYPES[0] != TYPES[1] {
+        0i32
+    } else {
+        2i32
+    }
+}
+"#,
+    );
+    program.run();
+}
