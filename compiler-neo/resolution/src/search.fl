@@ -17,6 +17,7 @@ use two_phase.{available, complementary}
 
 -- The canonical marker has no implementation body or dispatch target.
 const REPRESENTATION_COPY: u16 = 1u16;
+const CLOSURE_MARKER: u16 = 2u16;
 
 struct Query {
     subject: TypeRef,
@@ -355,6 +356,62 @@ where
         }
     }
 
+    -- Only a concrete environment can justify a structural thread-safety
+    -- marker. The signature (including argument and result types) is not
+    -- stored in the closure and contributes no capture obligations.
+    fn closure_marker(*self, query: Query, depth: u32) -> Choice {
+        let unit = self.unit.*;
+        return Choice.failure(.no_matching_impl) while not (unit.pool.tag_of(query.subject.core)
+            matches .contextual_closure or .closure_qualified);
+        let repr = fields.closure_fields(
+            unit, query.subject, .local = self.local.*, .require_captures = true,
+        )! {
+            .BudgetExceeded => return Choice.failure(.budget_exceeded),
+            _ => return Choice.failure(.no_matching_impl),
+        }
+        self.fuel.* -= 1u32;
+        for i in 0usize..repr.owned.len() {
+            let capture = repr.owned.get(i).unwrap();
+            let prop = ptc.PtcProp.trait_sat {
+                subject: capture,
+                trait_decl: query.trait_decl,
+                args: ExtraSlice.EMPTY,
+                phase: query.phase,
+            }
+            self.prove(prop).outcome match {
+                .proved(_) => continue,
+                .refuted(_) => return Choice.failure(.no_matching_impl),
+                .blocked { wait_key, observed_gen } =>
+                    return Choice.failure(.blocked {
+                        wait_key: wait_key,
+                        observed_gen: observed_gen,
+                        higher_precision_pending: true,
+                    }),
+                .unknown(.budget_exhausted) => return Choice.failure(.budget_exceeded),
+                .unknown(.allocation_failed) => return Choice.failure(.allocation_failed),
+                .unknown(.unprovable) => {},
+                .unknown(reason) => return Choice.failure(.unresolved_requirement(reason)),
+            }
+            let nested = Query {
+                subject: capture,
+                trait_decl: query.trait_decl,
+                args: query.args,
+                phase: query.phase,
+            }
+            let result = self.choose(nested, depth + 1u32);
+            return Choice.failure(result.outcome) while not (result.outcome matches .selected(_));
+        }
+        let record = BodyWitnessRecord {
+            kind: .builtin_canonical(CLOSURE_MARKER),
+            trait_decl: query.trait_decl,
+            phase: query.phase,
+            subject: query.subject,
+            impl_subst: ExtraSlice.EMPTY,
+            env_deliveries: ExtraSlice.EMPTY,
+        }
+        Choice { outcome: .selected(record), inputs: Vec<TypeRef>.new() }
+    }
+
     fn choose(*self, query: Query, depth: u32) -> Choice {
         return Choice.failure(.budget_exceeded) while depth >= 64u32 or self.fuel.* == 0u32;
         var head = query.subject.core;
@@ -415,14 +472,20 @@ where
         }
         let chosen = rank.finish(query);
 
-        -- Scalar resource classification and marker constraints must agree.
-        -- Only the rooted Copy marker is methodless (and bitwise Clone during
-        -- resource classification). Explicit candidates, pending facts and
-        -- missing phases keep the ordinary ranking result.
+        -- Only rooted, methodless protocols receive structural evidence.
+        -- Explicit candidates, pending facts and missing phases keep the
+        -- ordinary ranking result.
         return chosen while not (chosen.outcome matches .no_matching_impl)
             or not (query.phase matches .runtime_phase)
             or query.args.len() != 0usize
             or self.world.*.standalone.*;
+        if
+            self.world.*.lookup(.resource(.send)) == query.trait_decl
+                or self.world.*.lookup(.resource(.sync)) == query.trait_decl
+        {
+            return Choice.failure(.budget_exceeded) while self.fuel.* == 0u32;
+            return self.closure_marker(query, depth);
+        }
         let canonical_marker =
             self.world.*.lookup(.resource(.copy)) == query.trait_decl
                 or (self.bitwise_clone_ok.* and self.world.*.lookup(.resource(.clone)) == query.trait_decl);

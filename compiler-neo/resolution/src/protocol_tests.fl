@@ -1066,3 +1066,67 @@ test open_associated_projection_waits_across_canonical_sources_in_both_direction
         std.panic.assert_eq(fallback, AssocOutcome.normalized(ty(TermId.ty_bool)));
     }
 }
+
+test closure_markers_require_each_capture_under_current_premises {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    var pt = PerThread<unit.ref>.new(0u16);
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    let send = id(3u32);
+    let sync = id(4u32);
+    let other = id(5u32);
+    let scalar = ty(TermId.ty_u64);
+    bind(overlay.ref, .resource(.send), send, scalar);
+    bind(overlay.ref, .resource(.sync), sync, scalar);
+    let args = Slice<TypeRef>.empty();
+
+    -- The unproven pointer is only a result, never a captured field.
+    let pointer = pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+    let sig = pool.intern(RawTermTag.function, 0u32, [pointer.raw_u32(), 0u32].as_slice());
+    let inner = pool.intern(
+        RawTermTag.closure_qualified, 0u32, [sig.raw_u32(), 1u32, scalar.core.raw_u32()].as_slice(),
+    );
+    let captures = [2u32, scalar.core.raw_u32(), inner.raw_u32()];
+    let ctx = pool.intern(RawTermTag.closure_context_value, 0u32, captures.as_slice());
+    let value = ty(pool.intern(
+        RawTermTag.contextual_closure, 0u32, [ctx.raw_u32(), sig.raw_u32()].as_slice(),
+    ));
+    for iface in [send, sync] {
+        let answer = select_trait_impl(pt.ref, value, iface, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+        let .selected(record) = answer else { std.panic.panic("missing capture proof"); }
+        std.panic.assert_eq(record.subject, value);
+        std.panic.assert_eq(record.trait_decl, iface);
+        std.panic.assert(record.kind matches .builtin_canonical(_));
+    }
+    let wrong = select_trait_impl(pt.ref, value, other, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert(wrong matches .no_matching_impl);
+    let budget = select_trait_impl(
+        pt.ref, value, send, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref, .fuel = 1u32,
+    );
+    std.panic.assert(budget matches .budget_exceeded);
+
+    let pure_sig = pool.alloc_term(RawTermTag.pure_function, sig.raw_u32());
+    let abstract = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let open = ty(pool.intern(
+        RawTermTag.contextual_closure, 0u32, [abstract.raw_u32(), pure_sig.raw_u32()].as_slice(),
+    ));
+    let unfinished = select_trait_impl(pt.ref, open, send, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert(unfinished matches .no_matching_impl);
+
+    let generic = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let mixed = [sig.raw_u32(), 2u32, scalar.core.raw_u32(), generic.raw_u32()];
+    let subject = ty(pool.intern(RawTermTag.closure_qualified, 0u32, mixed.as_slice()));
+    let mark = ptc.checkpoint();
+    ptc.assume(.trait_sat {
+        subject: ty(generic), trait_decl: send, args: luna_base.ExtraSlice.EMPTY, phase: .runtime_phase,
+    });
+    let proved = select_trait_impl(pt.ref, subject, send, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert(proved matches .selected(_));
+    let unrelated = select_trait_impl(pt.ref, subject, sync, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert(unrelated matches .no_matching_impl);
+    ptc.rollback(mark);
+    let rejected = select_trait_impl(pt.ref, subject, send, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    std.panic.assert(rejected matches .no_matching_impl);
+}
