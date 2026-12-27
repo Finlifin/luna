@@ -18,7 +18,7 @@ use luna_pool.{
     TypeRef,
     data_is_term,
 }
-use luna_resolution.{ImplOverlay, PtcSolver, normalize_assoc_type, signature_phase}
+use luna_resolution.{ImplOverlay, PtcSolver, normalize_assoc_projection}
 use pipeline.IirVerifyErr;
 use std.prelude.*;
 
@@ -679,7 +679,7 @@ test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
 fn contains_associated_type(pool: *SemanticPool, term: TermId, depth: usize) -> bool {
     return false while depth >= 64usize;
     let tag = pool.tag_of(term);
-    return true while tag == RawTermTag.associated_type;
+    return true while tag matches .associated_type or .associated_type_call;
     if data_is_term(tag) {
         let inner? = TermId.from_raw(pool.data_of(term)) else { return false; }
         return contains_associated_type(pool, inner, depth + 1usize);
@@ -738,22 +738,6 @@ fn canonical_error_row(pool: *SemanticPool, members: Slice<TermId>) -> TermId {
         words.push(pool.extra_word(qualified, i).unwrap());
     }
     pool.intern(RawTermTag.error_row, 0u32, words.as_slice())
-}
-
-fn assoc_member_index(fc: *Fcu, iface: DeclId, member: DeclId) -> ?u16 {
-    let row = fc.metadata(iface)! {
-        _ => return null,
-    }
-    for i in 0usize..row.associated.len_usize() {
-        let id = fc.associated(iface, i)! {
-            _ => return null,
-        }
-        if id == member {
-            return null while i > u16.MAX.as(usize);
-            return i.as(u16);
-        }
-    }
-    null
 }
 
 -- Resolve concrete associated-type projections exposed once `Self` or type
@@ -911,40 +895,14 @@ fn normalize_associated_type(
         }
     }
 
-    return current while tag != RawTermTag.associated_type;
+    return current while not (tag matches .associated_type or .associated_type_call);
 
-    let iface =
-        DeclId.new(pool.extra_word(current.core, 0usize).unwrap()).ok_or(IirVerifyErr.MalformedTypeRef)!;
-    let member =
-        DeclId.new(pool.extra_word(current.core, 1usize).unwrap()).ok_or(IirVerifyErr.MalformedTypeRef)!;
-    let index? = assoc_member_index(fc, iface, member) else { return current; }
-    let phase = signature_phase(fc, iface, member)! {
-        _ => .runtime_phase,
-    }
-    let receiver = component_ref(pool, current, item(pool, current.core, 2usize)!);
-    var trait_args = Vec<TypeRef>.new();
-    let count = pool.extra_slice(current.core).len_usize();
-    if count > 4usize {
-        for j in 4usize..count {
-            trait_args.push(component_ref(pool, current, item(pool, current.core, j)!));
-        }
-    }
-
+    -- Reuse the same declaration-phase and associated-function selection
+    -- as trait and resource resolution. An unresolved family remains opaque.
     var pt = PerThread<fc>.new(0u16);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
-    let outcome =
-        normalize_assoc_type(
-            pt.ref,
-            receiver,
-            iface,
-            index,
-            phase,
-            world,
-            inf.ref,
-            ptc.ref,
-            .trait_args = trait_args.as_slice(),
-        );
+    let outcome = normalize_assoc_projection(pt.ref, current, world, inf.ref, ptc.ref);
     let resolved = outcome match {
         .normalized(t) => t,
         _ => return current,
@@ -991,4 +949,49 @@ impl:rows Lower {
         }
         resolved
     }
+}
+
+test associated_family_lowering_preserves_argument_and_rejects_unresolved_members {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let decls = fc.ref.decls;
+    let pool = fc.ref.pool;
+    let iface = decls.add();
+    let member = decls.add();
+    let implementation = decls.add();
+    let family = decls.add();
+    let receiver = pool.alloc_term(RawTermTag.nominal_nullary, decls.add().raw_u32());
+    std.panic.assert(decls.set_associated(iface, [member].as_slice()));
+
+    -- Identity family with one explicit type argument. A pointer to its
+    -- result occurs in the signature of the consuming method.
+    let value = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let body = luna_pool.FrozenConstant.from_term(pool, value).unwrap();
+    std.panic.assert(decls.set_const_value(family, body));
+    let params = [TermId.ty_type.raw_u32(), 1u32, TermId.ty_type.raw_u32(), 0u32];
+    let sig = pool.intern(RawTermTag.function, 0u32, params.as_slice());
+    std.panic.assert(decls.set_signature(family, TypeId.from_term(pool, sig).unwrap()));
+    let function = pool.alloc_term(RawTermTag.val_fn_nullary, family.raw_u32());
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let slots = builder.ref.terms([function].as_slice());
+    let entry = luna_fcu.ImplEntry {
+        trait_decl: iface,
+        impl_decl: implementation,
+        subject: receiver,
+        phase: .runtime,
+        assoc_types: slots,
+    }
+    std.panic.assert(builder.ref.add_for(pool, entry));
+    fc.ref.impl_index.* = builder.freeze();
+
+    var world = ImplOverlay.new();
+    let words = [iface.raw_u32(), member.raw_u32(), receiver.raw_u32(), 0u32, 1u32, TermId.ty_u16.raw_u32()];
+    let call = pool.intern(RawTermTag.associated_type_call, 0u32, words.as_slice());
+    let ptr = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, call.raw_u32()));
+    let resolved = normalize_associated_type<fc.ref>(world.ref, ptr, 0usize).unwrap();
+    let expected = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, TermId.ty_u16.raw_u32()));
+    std.panic.assert_eq(resolved, expected);
+
+    let missing = [iface.raw_u32(), decls.add().raw_u32(), receiver.raw_u32(), 0u32, 1u32, TermId.ty_u16.raw_u32()];
+    let unknown = TypeRef.pure_core(pool.intern(RawTermTag.associated_type_call, 0u32, missing.as_slice()));
+    std.panic.assert_eq(normalize_associated_type<fc.ref>(world.ref, unknown, 0usize).unwrap(), unknown);
 }

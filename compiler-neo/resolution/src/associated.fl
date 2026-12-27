@@ -153,6 +153,43 @@ fn preserve(unit: *Fcu, projection: *Projection, .local: ?*PoolLocal = null) -> 
     AssocOutcome.rigid_projection(unit.pool.subst_term(id, inputs.as_slice(), .local = local))
 }
 
+-- A projection carries its own member identity and phase. Keep interface
+-- arguments separate from the argument list of an associated type family.
+pub fn normalize_assoc_projection(
+    pt: *PerThread<fcu>,
+    value: TypeRef,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    .fuel: u32 = 65536u32,
+) -> AssocOutcome
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    let tag = fcu.pool.tag_of(value.core);
+    return .selection_failed(.invalid_image(.InvalidRecord))
+        while not (tag matches .associated_type or .associated_type_call);
+    let size = fcu.pool.extra_slice(value.core).len_usize();
+    return .selection_failed(.invalid_image(.InvalidRecord))
+        while size < 4usize
+            or (tag == .associated_type
+                and fcu.pool.extra_word(value.core, 3usize).unwrap().as(usize) != size - 4usize);
+    var search = Search<
+        OA,
+        oa,
+        IA,
+        ia,
+        PA,
+        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel, local: pt.pool_local }
+    search.ref.normalize_projection(value, 0u32)
+}
+
 pub fn normalize_assoc_type(
     pt: *PerThread<fcu>,
     subject: TypeRef,
