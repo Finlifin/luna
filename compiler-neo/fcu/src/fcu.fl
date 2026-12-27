@@ -195,19 +195,19 @@ impl PathBlock {
         self.next.* = Box<PathBlock>.new(child);
     }
 
-    fn append_path(*self, count: usize, out: *Vec<AnalUnit>) {
+    fn append_path(*self, count: usize, out: *Vec<AnalUnit>) -> !slot.QueryErr void {
         let here = if count > 16usize { 16usize } else { count }
         for i in 0usize..here {
             out.push(self.units[i].*);
         }
         return while count <= here;
-        let child? = self.next else { builtin.control.runtime_abort(); }
-        child.as_ptr().append_path(count - here, out);
+        let child? = self.next else { return error slot.QueryErr.InvalidUnit; }
+        child.as_ptr().append_path(count - here, out)!;
     }
 
-    fn snapshot(*self, count: usize) -> Vec<AnalUnit> {
+    fn snapshot(*self, count: usize) -> !slot.QueryErr Vec<AnalUnit> {
         var path = Vec<AnalUnit>.with_capacity(count);
-        self.append_path(count, path.ref);
+        self.append_path(count, path.ref)!;
         path
     }
 }
@@ -257,4 +257,13 @@ test declaration_keys_are_independent_of_module_numbers_and_earlier_packages {
     let first = a.ref.pool.canonical_decl_key(x);
     std.panic.assert_eq(first, b.ref.pool.canonical_decl_key(y));
     std.panic.assert(first != b.ref.pool.canonical_decl_key(z));
+}
+
+test incomplete_query_path_is_rejected_before_parking {
+    var block = PathBlock.new();
+    std.panic.assert(block.ref.snapshot(17usize) matches error slot.QueryErr.InvalidUnit);
+    let last = AnalUnit.of(.fn_body, 120u32);
+    block.ref.enter(16usize, last);
+    let path = block.ref.snapshot(17usize).unwrap();
+    std.panic.assert_eq(path.get(16usize).unwrap(), last);
 }

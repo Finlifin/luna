@@ -238,7 +238,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                         .wait(
                             fcu.units,
                             self.tid.*,
-                            self.stack.as_ptr().snapshot(self.depth.*),
+                            self.stack.as_ptr().snapshot(self.depth.*)!,
                             unit,
                             slot,
                             observed,
