@@ -1207,6 +1207,39 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn generator_binds_the_previous_fragment_in_each_unrolled_iteration() {
+    let source = r#"use std.prelude.*;
+struct Pair { a: *u32, b: *u32 }
+
+fn build(ptr: *u32, comptime S: Type) -> &ptr S {
+    const code: < src: *u32 |- Any > = do {
+        const names = meta.reflection.struct_field_names(S);
+        var acc: < src: *u32 |- Any > = '(Tuple<>.default());
+        inline for i in 0..names.len() {
+            let prev: < src: *u32 |- Any > = acc;
+            acc = '(~[src = src]<prev>.append(src));
+        }
+        acc
+    }
+    meta.structs.construct_struct(S, ~[src = ptr]<code>)
+}
+
+pub fn main() -> i32 {
+    var x = 21u32;
+    let pair = build(x.ref, Pair);
+    (pair.a.* + pair.b.*).as(i32)
+}
+"#;
+    let triple = source
+        .replace("b: *u32 }", "b: *u32, c: *u32 }")
+        .replace("pair.b.*", "pair.c.*");
+    for level in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("loop_local", source, level), 42);
+        assert_eq!(build_and_run_opt("loop_triple", &triple, level), 42);
+    }
+}
+
+#[test]
 fn issue_0334_generator_errors_prevent_splicing_trailing_quotes() {
     assert_check_rejects(
         "generator_assert",
