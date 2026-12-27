@@ -339,6 +339,45 @@ fn constant_term(fc: *Fcu, body: *luna_body_ir.BodyIr, id: ExprId) -> ?TermId {
     term
 }
 
+-- A local caller can run before its forwarding method is published.
+-- Probe a possible wrapper with the ordinary elaborator in that case.
+-- The shape filter only limits speculative work. The typed body below
+-- must still establish the exact target and argument mapping.
+fn probe_forwarder(
+    state: *Expressions<fc, Phase>,
+    file: UnitInput,
+    decl: DeclId,
+    out: TypeRef,
+) -> ?luna_body_ir.BodyIr where quote fc: *Fcu, Phase: Type {
+    return null while out.core != TermId.ty_usize
+        and not (fc.pool.tag_of(out.core) matches .pointer or .optional or .refinement);
+    return null while state.input.probing_projection.* or decl == state.source_owner();
+    var probe = file.for_decl(decl)?;
+    let item = probe.owner(decl)?;
+    return null while item.item_tag != .fn_def or item.modifiers.is_quote;
+    let header_hash = item.header_hash;
+    let body_hash = item.body_hash;
+    let h = probe.hir;
+    var id = item.body?;
+    while true {
+        let .expr(e)? = h.element(id) else { return null; }
+        let tag = h.expr_tag(e)?;
+        break while tag matches .call or .ext_call;
+        return null while not (tag matches .block_expr or .defer_expr or .inline_control)
+            or h.node(id)?.children.len() != 1u32;
+        id = h.child(id, 0usize)?;
+    }
+
+    let pt = state.pt.*;
+    probe.probing_projection = true;
+    let checked = freeze.elaborate_fn_body(pt, probe, decl)# {
+        luna_base.emit_diag(_) => {},
+    }
+    pt.observe(luna_fcu.Observation.new(.src_header_hash, decl.raw_u32().as(u64), header_hash));
+    pt.observe(luna_fcu.Observation.new(.src_body_hash, decl.raw_u32().as(u64), body_hash));
+    checked.ok()
+}
+
 -- Specialize a single-call wrapper over a reflection projection binding
 -- (such as `FieldOf.ptr` or `VariantFieldOf.ptr`), whether local or mounted.
 fn forwarding_projection(
@@ -348,12 +387,17 @@ fn forwarding_projection(
     file: UnitInput,
     decl: DeclId,
     caller_args: Slice<Argument>,
+    out: TypeRef,
     mapped: *Vec<Argument>,
 ) -> ?Projection where quote fc: *Fcu, Phase: Type {
     var owned_caller_args = Vec<Argument>.new();
     owned_caller_args.extend_from_slice(caller_args);
     return null while sigs.is_comptime_decl(fc, decl);
-    let owned? = sigs.load_owned_body(fc, decl) else { return null; }
+    let owned = if sigs.load_owned_body(fc, decl) is ready? do {
+        ready
+    } else {
+        probe_forwarder(state, file, decl, out)?
+    }
     let root? = expr_stage.query_root(owned.ref) else { return null; }
     let outer = BodyExprView<.body = owned.ref> { id: root }
     -- A deferred comparison must be discharged against the selected
@@ -455,7 +499,7 @@ fn replay_projection(
     }
     let mark = dest.checkpoint();
     var mapped = Vec<Argument>.new();
-    let op? = forwarding_projection(state, dest, span, file, decl, args.as_slice(), mapped.ref) else {
+    let op? = forwarding_projection(state, dest, span, file, decl, args.as_slice(), out, mapped.ref) else {
         dest.rollback(mark);
         return null;
     }
@@ -813,7 +857,7 @@ fn specialize(
     let dest = state.unit.*.body;
     let mark = dest.checkpoint();
     var mapped = Vec<Argument>.new();
-    let op? = forwarding_projection(state, dest, n.span, file, decl, args, mapped.ref) else {
+    let op? = forwarding_projection(state, dest, n.span, file, decl, args, out, mapped.ref) else {
         dest.rollback(mark);
         return null;
     }
@@ -1030,6 +1074,28 @@ test reflection_pointer_call_resolves_fields_in_the_caller {
             .program(std.fmt.format("{}{}", defs, ok).as_str(), code.ref, .builtin_protocols = true)
             .unwrap();
     std.panic.assert(expr_tests.contains(a.ref, RawOp.field_ptr));
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test unpublished_projection_forwarder_checks_the_selected_field {
+    var code = 0u16;
+    let defs =
+        "struct Pair { a:bool, b:u32, } "
+        "pure fn pick(p:*Pair, comptime key:Symbol) -> &p *u32 { .field_ptr'builtin(p,key) } "
+        "pure fn relay(p:*Pair, comptime key:Symbol) -> &p *u32 { pick(p, key) } ";
+    let ok = "fn f(p:*Pair) -> &p *u32 { relay(p, .b) }";
+    let bad = "fn f(p:*Pair) -> &p *u32 { relay(p, .a) }";
+    let cold =
+        expr_tests
+            .program(std.fmt.format("{}{}", defs, ok).as_str(), code.ref, .builtin_protocols = true)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(cold.ref, RawOp.field_ptr));
     std
         .panic
         .assert(
