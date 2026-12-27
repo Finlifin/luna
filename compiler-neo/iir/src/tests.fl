@@ -979,3 +979,55 @@ test sparse_callee_index_tracks_out_of_order_bindings {
         }
     }
 }
+
+test nominal_callback_payloads_keep_the_signature_after_proof_erasure {
+    var pool = SemanticPool.new();
+    var strings = luna_base.StringPool.new();
+    var meta = pipeline.CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<pipeline.CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: luna_base.Digest256.ZERO,
+    }
+    let sig = pool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+    let other = pool.intern(.function, 0u32, [TermId.ty_u64.raw_u32(), 0u32].as_slice());
+    let context = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let parts = [context.raw_u32(), sig.raw_u32()];
+    var field = pool.intern(.contextual_closure, 0u32, parts.as_slice());
+    for proof in [luna_pool.CallbackPredicate.repeatable, luna_pool.CallbackPredicate.nonescaping_args] {
+        let marker = pool.alloc_term(.val_int, proof.selector());
+        let words = [field.raw_u32(), marker.raw_u32()];
+        field = pool.intern(.refinement, 0u32, words.as_slice());
+    }
+    meta.fields.push(field);
+    meta.declarations.push(pipeline.CodegenDecl {
+        name: luna_base.SymId.empty,
+        kind: .structure,
+        fields: ExtraSlice.new(0u32, 1u32).unwrap(),
+        value: null,
+        signature: null,
+    });
+    let args = [TermId.val_empty_closure_ctx];
+    let raw = pool.application(.nominal, DeclId.new(0u32).unwrap(), args.as_slice());
+    let product = TypeId.from_term(pool.ref, raw).unwrap();
+    let env = RuntimeEnvId.empty;
+    var ir = empty(product);
+    let good = ir.append(.fn_ref, 1u64, TypeId.from_term(pool.ref, sig).unwrap(), env, origin());
+    let bad = ir.append(.fn_ref, 2u64, TypeId.from_term(pool.ref, other).unwrap(), env, origin());
+    let data = ir.encode([good].as_slice(), [0u32].as_slice());
+    ir.root = ir.append(.record, data, product, env, origin());
+    verify_iir_unit(ir.ref, pool.ref, .info = meta.ref).unwrap();
+    let wrong = ir.encode([bad].as_slice(), [0u32].as_slice());
+    ir.root = ir.append(.record, wrong, product, env, origin());
+    std.panic.assert(verify_iir_unit(ir.ref, pool.ref, .info = meta.ref) matches error IirVerifyErr.MalformedTypeRef);
+
+    -- An ordinary predicate is part of the type and cannot be erased
+    -- merely because its base also happens to be a function.
+    let guarded = [sig.raw_u32(), TermId.val_true.raw_u32()];
+    meta.fields.set(0usize, pool.intern(.refinement, 0u32, guarded.as_slice()));
+    var rejected = empty(product);
+    let f = rejected.append(.fn_ref, 1u64, TypeId.from_term(pool.ref, sig).unwrap(), env, origin());
+    let attempt = rejected.encode([f].as_slice(), [0u32].as_slice());
+    rejected.root = rejected.append(.record, attempt, product, env, origin());
+    std.panic.assert(verify_iir_unit(rejected.ref, pool.ref, .info = meta.ref) matches error IirVerifyErr.MalformedTypeRef);
+}
