@@ -148,19 +148,24 @@ impl Writer {
         }
     }
 
-    fn allocate_locals(*self, .debug: ?*llvm_kit.DebugInfo = null) -> !LlvmBackendErr void {
+    fn allocate_locals(*self) -> !LlvmBackendErr void {
         let unit = self.frame.unit.*;
         let module = self.frame.module.*;
         for i in 0usize..unit.locals.len() {
             let t = unit.locals.get(i).unwrap().core;
-            let k = module.kind(t)!;
-            let slot = self.ir.alloc_slot(k);
-            self.frame.locals.push(slot);
-            if debug is session? do {
-                if k != .unit_type {
-                    self.frame.debug_local(self.ir, session, i, t, k, self.ir.storage(slot.ptr, k))!;
-                }
-            }
+            self.frame.locals.push(self.ir.alloc_slot(module.kind(t)!));
+        }
+    }
+
+    -- Resolve layouts before attaching debug metadata. Each declaration
+    -- uses the representation and address of the actual allocated slot.
+    fn declare_locals(*self, session: *llvm_kit.DebugInfo) -> !LlvmBackendErr void {
+        for i in 0usize..self.frame.locals.len() {
+            let slot = self.frame.slot(i)!;
+            continue while slot.ty == .unit_type;
+            let t = self.frame.unit.*.locals.get(i).unwrap().core;
+            let storage = self.ir.storage(slot.ptr, slot.ty);
+            self.frame.debug_local(self.ir, session, i, t, slot.ty, storage)!;
         }
     }
 }
@@ -278,7 +283,10 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
         w.frame.begin_debug(w.ir.ref, session, name.as_str())!;
     }
 
-    w.allocate_locals(.debug = debug)!;
+    w.allocate_locals()!;
+    if debug is session? do {
+        w.declare_locals(session)!;
+    }
     w.prepare_drops()!;
     for i in 0usize..layout.plans.len() {
         let plan = layout.plans.get(i).unwrap();

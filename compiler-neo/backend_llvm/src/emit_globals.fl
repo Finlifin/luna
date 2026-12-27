@@ -297,12 +297,12 @@ impl:globals FnCtx {
         depth: u32,
     ) -> !LlvmBackendErr void {
         let m = self.module.*;
-        let p = m.pool.*;
-        return error LlvmBackendErr.VerificationFailed while depth > 256u32 or not p.contains(t);
+        return error LlvmBackendErr.VerificationFailed while depth > 256u32 or not m.pool.*.contains(t);
 
+        let width = m.kind(ty)!.width(m.bits());
+        let p = m.pool.*;
         let tag = p.tag_of(t);
         let data = p.data_of(t);
-        let width = m.kind(ty)!.width(m.bits());
         tag match {
             .val_unit => {},
             .runtime_global_val => {

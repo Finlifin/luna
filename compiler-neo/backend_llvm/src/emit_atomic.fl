@@ -100,7 +100,6 @@ impl:atomic_intrinsics IntrinsicCall {
         *self,
         op: IntrinsicOperation,
         k: LlvmTypeKind,
-        args: Slice<Operand>,
         success: Ordering,
         failure: Ordering,
         signed: bool,
@@ -114,6 +113,7 @@ impl:atomic_intrinsics IntrinsicCall {
             return null;
         }
 
+        let args = self.arguments.*;
         let ptr = args[0usize].*;
         return error LlvmBackendErr.VerificationFailed while kind_of(ptr) != .pointer;
         if op == .atomic_cmpxchg or op == .atomic_cmpxchg_weak {
@@ -209,7 +209,7 @@ impl:atomic_intrinsics IntrinsicCall {
                 }
                 w.branch(condition, take, skip);
                 w.mark(take);
-                let value = self.ordered_access(op, k, args, ordering(i), ordering(j), signed)!;
+                let value = self.ordered_access(op, k, ordering(i), ordering(j), signed)!;
                 return error LlvmBackendErr.VerificationFailed while k != kind_of(value);
                 w.ir.store_slot(slot, value);
                 w.jump(done);

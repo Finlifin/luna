@@ -94,8 +94,8 @@ impl:discrete Writer {
     -- A shorter code may end at the last accessible unit. Emit a control
     -- dependency for each tested prefix before accessing the next unit.
     fn dst_tag(*self, repr: EnumRepr, address: Operand, count: u32) -> !LlvmBackendErr Operand {
-        let pool = self.frame.module.*.pool.*;
         let bits = self.dst_unit_bits(repr)!;
+        let pool = self.frame.module.*.pool.*;
         let unit = LlvmTypeKind.integer(bits);
         let domain = LlvmTypeKind.integer(32u32);
         let result = self.ir.alloc_slot(domain);
@@ -130,11 +130,11 @@ impl:discrete Writer {
     -- After selection the matched leaf fixes the accessible width. Assemble
     -- units in pattern order independently of target endianness.
     fn encoded_at(*self, address: Operand, repr: EnumRepr, tag: u32) -> !LlvmBackendErr Operand {
-        let pool = self.frame.module.*.pool.*;
-        if not repr.is_dst(pool) {
+        if not repr.is_dst(self.frame.module.*.pool.*) {
             return self.ir.load(.integer(repr.width), addr_of(address));
         }
         let bits = self.dst_unit_bits(repr)!;
+        let pool = self.frame.module.*.pool.*;
         let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
         let width = leaf.var_width;
         return error LlvmBackendErr.VerificationFailed while width == 0u32
