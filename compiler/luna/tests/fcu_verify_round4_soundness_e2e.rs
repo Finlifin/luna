@@ -1127,6 +1127,52 @@ fn retain(rows: Slice<Slice<u8>>) -> &empty_view() Slice<Slice<u8>> {
 }
 
 #[test]
+fn a_returned_payload_borrows_the_current_variant_until_the_next_overwrite() {
+    let dir = fresh_temp_dir("returned-layout");
+    let inline = r#"use std.prelude.*;
+
+struct Holder { slab: ?u32, count: u64 }
+
+fn step(p: *u32) -> &p *u32 {
+    p.* += 1u32;
+    p
+}
+
+impl Holder {
+    fn get(*self) -> &self.slab *u32 {
+        if self.slab is owner? do {
+            return owner;
+        }
+        std.panic.panic("no owner")
+    }
+
+    fn submit(*self) -> u32 {
+        if self.slab is null do { self.slab.* = 4u32; }
+        let result = step(self.get());
+        self.count.* += 1u64;
+        result.*
+    }
+}
+"#;
+    let boxed = inline
+        .replace("slab: ?u32", "slab: ?Box<u32>")
+        .replace("return owner;", "return owner.as_ptr();")
+        .replace("self.slab.* = 4u32", "self.slab.* = Box<u32>.new(4u32)");
+    for (name, source) in [("inline", inline), ("boxed", &boxed)] {
+        let (errors, diagnostics) = check_case(&dir, name, source);
+        assert_eq!(errors, 0, "{diagnostics}");
+        for (tag, use_view) in [("read", "result.*"), ("relay", "step(result).*")] {
+            let stale = source.replace("result.*", &format!("self.slab.* = null; {use_view}"));
+            let (errors, diagnostics) = check_case(&dir, &format!("{name}_{tag}"), &stale);
+            assert!(
+                errors > 0 && (diagnostics.contains("E7303") || diagnostics.contains("E7302")),
+                "{name} {tag}: {diagnostics}"
+            );
+        }
+    }
+}
+
+#[test]
 fn separated_pointer_loads_follow_stored_addresses_through_updates() {
     let dir = fresh_temp_dir("separated-pointer-loads");
     let source = r#"use std.prelude.*;

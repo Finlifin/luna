@@ -1019,6 +1019,19 @@ impl ViewDep {
         }
     }
 
+    // A call that first observes the active variant creates its payload
+    // view at return. An older payload view passed through the call
+    // retains its original epoch, even when the call also returns it.
+    fn inherit_layout(&mut self, state: &TwoGraphState, strength: DepStrength, site: ExprId) {
+        if strength == DepStrength::LayoutStable && self.strength == DepStrength::Alive {
+            self.strength = strength;
+            if let Some(node) = state.nodes.get(self.node.0 as usize) {
+                self.layout_epoch = node.layout_epoch;
+                self.origin_expr = site;
+            }
+        }
+    }
+
     #[inline]
     fn effective_buffer_depth(&self) -> u8 {
         if self.nested {
@@ -6772,9 +6785,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         self.boundary == ContractBoundary::Private
             && edge.source_kind == ReachSourceKind::Param
             && self.output.reachability.iter().any(|actual| {
-                actual.source_kind == ReachSourceKind::ParamSlot
-                    && actual.param_slot == edge.param_slot
+                actual.param_slot == edge.param_slot
                     && edge.field_index.covers(&actual.field_index)
+                    && (actual.source_kind == ReachSourceKind::ParamSlot
+                        // A variant projection already requires the slot
+                        // to stay live. A synthetic plain edge would let a
+                        // payload write look like an overwrite of its tag.
+                        || (actual.source_kind == ReachSourceKind::Param
+                            && actual.strength == DepStrength::LayoutStable))
             })
     }
 
@@ -10253,9 +10271,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             {
                                 for adep in actuals {
                                     let mut propagated = adep.clone();
-                                    if edge.strength == DepStrength::LayoutStable {
-                                        propagated.strength = DepStrength::LayoutStable;
-                                    }
+                                    propagated.inherit_layout(state, edge.strength, expr);
                                     insert_dep(&mut ret_deps, propagated);
                                 }
                             }
@@ -15033,9 +15049,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             {
                                 self.check_dep_valid(state, adep, call_expr);
                                 let mut propagated = adep.clone();
-                                if edge.strength == DepStrength::LayoutStable {
-                                    propagated.strength = DepStrength::LayoutStable;
-                                }
+                                propagated.inherit_layout(state, edge.strength, call_expr);
                                 if adep.abstract_view.is_none()
                                     && !adep.loaded_ptr
                                     && !adep.indirect_deref
@@ -15079,9 +15093,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                                 self.check_dep_valid(state, adep, call_expr);
                                 let mut propagated = adep.clone();
-                                if edge.strength == DepStrength::LayoutStable {
-                                    propagated.strength = DepStrength::LayoutStable;
-                                }
+                                propagated.inherit_layout(state, edge.strength, call_expr);
                                 if adep.abstract_view.is_none()
                                     && !adep.loaded_ptr
                                     && !adep.indirect_deref
@@ -15135,9 +15147,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                         Some(cnode.interior_generation);
                                                     propagated.buffer_depth = 1;
                                                 }
-                                                if edge.strength == DepStrength::LayoutStable {
-                                                    propagated.strength = DepStrength::LayoutStable;
-                                                }
+                                                propagated.inherit_layout(
+                                                    state,
+                                                    edge.strength,
+                                                    call_expr,
+                                                );
                                                 // Issue #0414: preserve abstract symbolic trait views (`&Self.as(Trait).view(self)`)
                                                 // across generic trait bounds (`T :- Trait`) so distinct `spec fn` views remain
                                                 // distinct even when one has a default implementation.
@@ -15295,9 +15309,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             Some(cnode.interior_generation);
                                         c_prop.buffer_depth = 1;
                                     }
-                                    if edge.strength == DepStrength::LayoutStable {
-                                        c_prop.strength = DepStrength::LayoutStable;
-                                    }
+                                    c_prop.inherit_layout(state, edge.strength, call_expr);
                                     insert_dep(&mut ret_deps, c_prop);
                                 }
                             }
@@ -15426,9 +15438,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     Projection::deref_fields(path)
                                 };
                             }
-                            if edge.strength == DepStrength::LayoutStable {
-                                propagated.strength = DepStrength::LayoutStable;
-                            }
+                            propagated.inherit_layout(state, edge.strength, call_expr);
                             let by_val_is_carried_view = !arg_is_ptr
                                 && !adep.field_aliased
                                 && !adep.from_connect
@@ -15793,9 +15803,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     for edep in &resolved_deps {
                         let mut propagated = edep.clone();
-                        if edge.strength == DepStrength::LayoutStable {
-                            propagated.strength = DepStrength::LayoutStable;
-                        }
+                        propagated.inherit_layout(state, edge.strength, call_expr);
                         // Reachability alone cannot prove that a returned pointer
                         // still lies within the input object's bounds.
                         if self.value_receiver
