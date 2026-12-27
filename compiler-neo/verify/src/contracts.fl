@@ -1555,26 +1555,26 @@ where
     null
 }
 
-pub fn append_effect_decision(
+-- Publish only complete decisions. A failure to resolve the expression
+-- cannot leave a prefix of its effects in the caller's contract.
+pub fn effect_decision_words(
     fc: *Fcu,
     body: *BodyIr,
     root: ExprId,
-    words: *Vec<u32>,
-) -> !VerifyErr bool {
+) -> !VerifyErr Vec<u32> {
+    var words = Vec<u32>.new();
     var collected = Vec<Fact>.new();
     let ok = collect(fc.pool, body, root, collected.ref, 0u32, false, .fc = fc);
     let _ = ok! {
-        .CfgMalformed => return false,
+        .CfgMalformed => return words,
         err => return error err,
     }
-    var wrote = false;
     for i in 0usize..collected.len() {
         let ef = collected.get(i).unwrap();
         continue while ef.action matches .separated or .sub_view or .capability;
-        ef.encode(words);
-        wrote = true;
+        ef.encode(words.ref);
     }
-    wrote
+    words
 }
 
 fn action(

@@ -20,7 +20,7 @@ use view_relations;
 use volatile_attrs;
 pub use conformance.requirement;
 pub use contracts.{
-    append_effect_decision,
+    effect_decision_words,
     append_view_decision,
     boundary,
     checked_contract_data,
