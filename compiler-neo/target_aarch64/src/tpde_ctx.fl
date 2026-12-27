@@ -38,17 +38,22 @@ fn map_enc(res: ![AllocErr, Aarch64EncodeErr] T) -> ![AllocErr, Aarch64CodegenEr
         AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
         AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
         Aarch64EncodeErr.InvalidLabel => return error Aarch64CodegenErr.EncodeFailure(.InvalidLabel),
-        Aarch64EncodeErr.LabelAlreadyBound => return error Aarch64CodegenErr.EncodeFailure(.LabelAlreadyBound),
+        Aarch64EncodeErr.LabelAlreadyBound =>
+            return error Aarch64CodegenErr.EncodeFailure(.LabelAlreadyBound),
         Aarch64EncodeErr.UnboundLabel => return error Aarch64CodegenErr.EncodeFailure(.UnboundLabel),
         Aarch64EncodeErr.BranchDisplacementOutOfRange =>
             return error Aarch64CodegenErr.EncodeFailure(.BranchDisplacementOutOfRange),
         Aarch64EncodeErr.InvalidRegisterForEncoding =>
             return error Aarch64CodegenErr.EncodeFailure(.InvalidRegisterForEncoding),
-        Aarch64EncodeErr.InvalidImmediate => return error Aarch64CodegenErr.EncodeFailure(.InvalidImmediate),
-        Aarch64EncodeErr.UnalignedStackBump => return error Aarch64CodegenErr.EncodeFailure(.UnalignedStackBump),
+        Aarch64EncodeErr.InvalidImmediate =>
+            return error Aarch64CodegenErr.EncodeFailure(.InvalidImmediate),
+        Aarch64EncodeErr.UnalignedStackBump =>
+            return error Aarch64CodegenErr.EncodeFailure(.UnalignedStackBump),
         Aarch64EncodeErr.UnalignedOffset => return error Aarch64CodegenErr.EncodeFailure(.UnalignedOffset),
-        Aarch64EncodeErr.RelocAddendOverflow => return error Aarch64CodegenErr.EncodeFailure(.RelocAddendOverflow),
-        Aarch64EncodeErr.CodeBufferOverflow => return error Aarch64CodegenErr.EncodeFailure(.CodeBufferOverflow),
+        Aarch64EncodeErr.RelocAddendOverflow =>
+            return error Aarch64CodegenErr.EncodeFailure(.RelocAddendOverflow),
+        Aarch64EncodeErr.CodeBufferOverflow =>
+            return error Aarch64CodegenErr.EncodeFailure(.CodeBufferOverflow),
         Aarch64EncodeErr.PatchOffsetOutOfBounds =>
             return error Aarch64CodegenErr.EncodeFailure(.PatchOffsetOutOfBounds),
         Aarch64EncodeErr.FeatureRequired => return error Aarch64CodegenErr.EncodeFailure(.FeatureRequired),
@@ -140,7 +145,10 @@ where
         off
     }
 
-    fn ensure_region_extra_off(*self, owner_slot: usize, out_idx: usize) -> ![AllocErr, Aarch64CodegenErr] i32 {
+    fn ensure_region_extra_off(*self, owner_slot: usize, out_idx: usize) -> ![
+        AllocErr,
+        Aarch64CodegenErr,
+    ] i32 {
         let off = self.frame.try_ensure_region_extra_off(owner_slot, out_idx)!;
         off
     }
@@ -170,14 +178,32 @@ where
                 let h = hw.as(u8);
                 self.regs.gpr.unlock_hw(h);
                 if val_slot is sid? do {
-                    let _ = self.vals.dec_ref_and_release(sid.index(), h, TPDE_BANK_GPR, self.loop_depth.*, self.regs);
+                    let _ =
+                        self
+                            .vals
+                            .dec_ref_and_release(
+                                sid.index(),
+                                h,
+                                TPDE_BANK_GPR,
+                                self.loop_depth.*,
+                                self.regs,
+                            );
                 }
             },
             .vec { hw } => {
                 let h = hw.as(u8);
                 self.regs.vec.unlock_hw(h);
                 if val_slot is sid? do {
-                    let _ = self.vals.dec_ref_and_release(sid.index(), h, TPDE_BANK_VEC, self.loop_depth.*, self.regs);
+                    let _ =
+                        self
+                            .vals
+                            .dec_ref_and_release(
+                                sid.index(),
+                                h,
+                                TPDE_BANK_VEC,
+                                self.loop_depth.*,
+                                self.regs,
+                            );
                 }
             },
             _ => {},
@@ -338,13 +364,22 @@ where
             let fp_r = self.abi.fp_rets[i].*;
             let off = (i.as(u32) * stride).as(i32);
             elem match {
-                .f32 => map_enc(self.code.try_ldr_s_any_off(fp_r, Gpr64.x16.as_sp(), off, .scratch = Gpr64.x17))!,
-                .vec128 => map_enc(self.code.try_ldr_q_any_off(fp_r, Gpr64.x16.as_sp(), off, .scratch = Gpr64.x17))!,
+                .f32 =>
+                    map_enc(
+                        self.code.try_ldr_s_any_off(fp_r, Gpr64.x16.as_sp(), off, .scratch = Gpr64.x17),
+                    )!,
+                .vec128 =>
+                    map_enc(
+                        self.code.try_ldr_q_any_off(fp_r, Gpr64.x16.as_sp(), off, .scratch = Gpr64.x17),
+                    )!,
                 .f16 => {
                     map_enc(self.code.try_ldr_any_off(2u32, Gpr64.x17, Gpr64.x16.as_sp(), off))!;
                     self.code.try_fmov_gp_to_fp(FloatWidth.f32, fp_r, Gpr64.x17.as_zr())!;
                 },
-                _ => map_enc(self.code.try_ldr_d_any_off(fp_r, Gpr64.x16.as_sp(), off, .scratch = Gpr64.x17))!,
+                _ =>
+                    map_enc(
+                        self.code.try_ldr_d_any_off(fp_r, Gpr64.x16.as_sp(), off, .scratch = Gpr64.x17),
+                    )!,
             }
         }
     }
@@ -398,7 +433,8 @@ where
                 self.code.try_mov_imm64(dst, c)
             },
             sl.is_stack_addr() => map_enc(self.code.try_addr_plus_off(dst, Gpr64.fp.as_sp(), sl.frame_off)),
-            sl.frame_off > 0i32 => map_enc(self.code.try_ldr_any_off(8u32, dst, Gpr64.fp.as_sp(), sl.frame_off)),
+            sl.frame_off
+                > 0i32 => map_enc(self.code.try_ldr_any_off(8u32, dst, Gpr64.fp.as_sp(), sl.frame_off)),
             else => self.code.try_movz(RegWidth.w64, dst.as_zr(), 0u16, 0u8),
         }
         if load_res is error e do {
@@ -532,12 +568,15 @@ where
             .theta => .theta_body,
             .handle => .seq,
         }
-        let plan_idx = self.plan.try_push_region(
-            rid.raw_u32(),
-            plan_kind,
-            self.loop_depth.*.as(u16),
-            .start_offset = start_off,
-        )!;
+        let plan_idx =
+            self
+                .plan
+                .try_push_region(
+                    rid.raw_u32(),
+                    plan_kind,
+                    self.loop_depth.*.as(u16),
+                    .start_offset = start_off,
+                )!;
 
         let n_nodes = row.nodes.len_usize();
         for ni in 0usize..n_nodes {
@@ -555,26 +594,42 @@ where
                 .float_unary => self.try_emit_float_unary(graph, nid, out_slot)!,
                 .scalar_cmp => self.try_emit_scalar_cmp(graph, nid, out_slot)!,
                 .bool_logic => self.try_emit_bool_logic(graph, nid, out_slot)!,
-                .scalar_conv or .opt_some or .dyn_cast => self.try_emit_scalar_conv(graph, nid, hot, out_slot)!,
-                .bit_eq or .bit_index or .bit_concat or .bit_slice or .bit_window or .bit_update =>
-                    self.try_emit_bitvec_op(graph, nid, hot, out_slot)!,
+                .scalar_conv
+                or .opt_some
+                or .dyn_cast => self.try_emit_scalar_conv(graph, nid, hot, out_slot)!,
+                .bit_eq
+                or .bit_index
+                or .bit_concat
+                or .bit_slice
+                or .bit_window
+                or .bit_update => self.try_emit_bitvec_op(graph, nid, hot, out_slot)!,
                 .mem_load => self.try_emit_mem_load(graph, nid, out_slot)!,
                 .mem_store or .bit_mem_write => self.try_emit_mem_store(graph, nid)!,
                 .ptr_field or .ptr_elem => self.try_emit_ptr_arith(graph, nid, hot, out_slot)!,
                 .field_get or .enum_tag_get => self.try_emit_field_get(graph, nid, out_slot)!,
-                .tuple_make or .array_make or .record_make or .variant_make or .union_make =>
-                    self.try_emit_aggregate_make(graph, nid, out_slot)!,
+                .tuple_make
+                or .array_make
+                or .record_make
+                or .variant_make
+                or .union_make => self.try_emit_aggregate_make(graph, nid, out_slot)!,
                 .err_wrap => self.try_emit_err_wrap(graph, nid, out_slot)!,
-                .fn_addr or .static_addr or .const_addr or .const_str or .const_sym or .const_term =>
-                    self.try_emit_sym_addr(graph, nid, hot, out_slot)!,
+                .fn_addr
+                or .static_addr
+                or .const_addr
+                or .const_str
+                or .const_sym
+                or .const_term => self.try_emit_sym_addr(graph, nid, hot, out_slot)!,
                 .atomic_op => self.try_emit_atomic_op(graph, nid, out_slot)!,
                 .cpu_hint => self.try_emit_cpu_hint(graph, nid)!,
                 .read_cycle_counter => self.try_emit_cycle_counter(out_slot)!,
                 .simd_op => self.try_emit_simd_op(graph, nid, out_slot)!,
                 .simd_mem => self.try_emit_simd_mem(graph, nid, out_slot)!,
                 .byte_scan_vec => self.try_emit_byte_scan_vec(graph, nid, out_slot)!,
-                .apply_direct or .osdc_drop_call or .eff_request or .eff_resume or .eff_stack_pool =>
-                    self.try_emit_apply_direct(graph, nid, hot, out_slot)!,
+                .apply_direct
+                or .osdc_drop_call
+                or .eff_request
+                or .eff_resume
+                or .eff_stack_pool => self.try_emit_apply_direct(graph, nid, hot, out_slot)!,
                 .intrinsic_call => self.try_emit_intrinsic_call(graph, nid, hot, out_slot)!,
                 .apply_indirect or .apply_dyn => self.try_emit_apply_indirect(graph, nid, out_slot)!,
                 .seq_node or .handle_scope => self.try_emit_seq_node(graph, nid)!,

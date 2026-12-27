@@ -276,11 +276,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if
             not t.has_runtime_env()
                 and (tag matches .associated_type or .bound or .bound_large or .rigid_type)
-        {
-            ty(self.unit.*.ptc.proven_constructor(fc.pool, t.core).unwrap_or(t.core))
-        } else {
-            t
-        }
+        { ty(self.unit.*.ptc.proven_constructor(fc.pool, t.core).unwrap_or(t.core)) } else { t }
     }
 
     -- A sequence literal constructs the innermost value. Leave all

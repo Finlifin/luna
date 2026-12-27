@@ -1,4 +1,6 @@
-pub enum DeviceErr { Idle, }
+pub enum DeviceErr {
+    Idle,
+}
 
 pub struct Identity where quote key: lift Type.vars.Any {}
 

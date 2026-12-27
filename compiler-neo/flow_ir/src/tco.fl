@@ -186,9 +186,8 @@ where
                     if pkt.aux.len_usize() == 2usize + 2usize * num_cases {
                         for ci in 0usize..num_cases {
                             if
-                                graph
-                                    .packet_aux(pkt, 3usize + 2usize * ci)
-                                    .and_then(|w: u32| FlowRegionId.new(w)) is cr? do
+                                graph.packet_aux(pkt, 3usize + 2usize * ci).and_then(|w: u32|
+                                    FlowRegionId.new(w)) is cr? do
                             {
                                 if cr.index() < owners.len() {
                                     if owners[cr.index()].* is null do {
@@ -391,9 +390,8 @@ where
                             if graph.packet_val_in(pkt, ai) is inv? do {
                                 if is_val_tainted(inv, tainted.as_slice(), arg_tainted.as_slice()) {
                                     if
-                                        graph
-                                            .extra_word(crow.args.start_usize() + ai)
-                                            .and_then(|w: u32| FlowValId.new(w)) is av? do
+                                        graph.extra_word(crow.args.start_usize() + ai).and_then(|w: u32|
+                                            FlowValId.new(w)) is av? do
                                     {
                                         if
                                             av.is_region_arg()
@@ -415,13 +413,13 @@ where
                                 if
                                     graph
                                         .extra_word(crow.results.start_usize() + 1usize + ai)
-                                        .and_then(|w: u32| FlowValId.new(w)) is rv? do
+                                        .and_then(|w: u32|
+                                        FlowValId.new(w)) is rv? do
                                 {
                                     if is_val_tainted(rv, tainted.as_slice(), arg_tainted.as_slice()) {
                                         if
-                                            graph
-                                                .extra_word(crow.args.start_usize() + ai)
-                                                .and_then(|w: u32| FlowValId.new(w)) is av? do
+                                            graph.extra_word(crow.args.start_usize() + ai).and_then(|w: u32|
+                                                FlowValId.new(w)) is av? do
                                         {
                                             if
                                                 av.is_region_arg()
@@ -439,9 +437,8 @@ where
                         if not tainted[i].* {
                             for rk in 0usize..crow.results.len_usize() {
                                 if
-                                    graph
-                                        .extra_word(crow.results.start_usize() + rk)
-                                        .and_then(|w: u32| FlowValId.new(w)) is rv? do
+                                    graph.extra_word(crow.results.start_usize() + rk).and_then(|w: u32|
+                                        FlowValId.new(w)) is rv? do
                                 {
                                     if is_val_tainted(rv, tainted.as_slice(), arg_tainted.as_slice()) {
                                         tainted.set(i, true);
@@ -473,9 +470,8 @@ where
                                 if graph.packet_val_in(pkt, 1usize + ai) is inv? do {
                                     if is_val_tainted(inv, tainted.as_slice(), arg_tainted.as_slice()) {
                                         if
-                                            graph
-                                                .extra_word(arow.args.start_usize() + ai)
-                                                .and_then(|w: u32| FlowValId.new(w)) is av? do
+                                            graph.extra_word(arow.args.start_usize() + ai).and_then(|w: u32|
+                                                FlowValId.new(w)) is av? do
                                         {
                                             if
                                                 av.is_region_arg()
@@ -492,9 +488,8 @@ where
                             if not tainted[i].* {
                                 for rk in 0usize..arow.results.len_usize() {
                                     if
-                                        graph
-                                            .extra_word(arow.results.start_usize() + rk)
-                                            .and_then(|w: u32| FlowValId.new(w)) is rv? do
+                                        graph.extra_word(arow.results.start_usize() + rk).and_then(|w: u32|
+                                            FlowValId.new(w)) is rv? do
                                     {
                                         if is_val_tainted(rv, tainted.as_slice(), arg_tainted.as_slice()) {
                                             tainted.set(i, true);
@@ -514,9 +509,8 @@ where
                     if pkt.aux.len_usize() == 2usize + 2usize * nc {
                         for ci in 0usize..nc {
                             if
-                                graph
-                                    .packet_aux(pkt, 3usize + 2usize * ci)
-                                    .and_then(|w: u32| FlowRegionId.new(w)) is arid? do
+                                graph.packet_aux(pkt, 3usize + 2usize * ci).and_then(|w: u32|
+                                    FlowRegionId.new(w)) is arid? do
                             {
                                 if graph.region_row(arid) is arow? do {
                                     for ai in 0usize..arow.args.len_usize() {
@@ -532,7 +526,8 @@ where
                                                 if
                                                     graph
                                                         .extra_word(arow.args.start_usize() + ai)
-                                                        .and_then(|w: u32| FlowValId.new(w)) is av? do
+                                                        .and_then(|w: u32|
+                                                        FlowValId.new(w)) is av? do
                                                 {
                                                     if
                                                         av.is_region_arg()
@@ -551,7 +546,8 @@ where
                                             if
                                                 graph
                                                     .extra_word(arow.results.start_usize() + rk)
-                                                    .and_then(|w: u32| FlowValId.new(w)) is rv? do
+                                                    .and_then(|w: u32|
+                                                    FlowValId.new(w)) is rv? do
                                             {
                                                 if
                                                     is_val_tainted(
@@ -586,7 +582,8 @@ where
                                                 if
                                                     graph
                                                         .extra_word(drow.args.start_usize() + ai)
-                                                        .and_then(|w: u32| FlowValId.new(w)) is av? do
+                                                        .and_then(|w: u32|
+                                                        FlowValId.new(w)) is av? do
                                                 {
                                                     if
                                                         av.is_region_arg()
@@ -605,7 +602,8 @@ where
                                             if
                                                 graph
                                                     .extra_word(drow.results.start_usize() + rk)
-                                                    .and_then(|w: u32| FlowValId.new(w)) is rv? do
+                                                    .and_then(|w: u32|
+                                                    FlowValId.new(w)) is rv? do
                                             {
                                                 if
                                                     is_val_tainted(
@@ -668,7 +666,6 @@ where
             }
         }
     }
-
     (tainted, arg_tainted, escaped_to_mem)
 }
 
@@ -805,11 +802,8 @@ where
         return true while rid.raw_u32() == root_rid.raw_u32();
 
         -- 否则沿所属结构节点向上爬升（仅允许 gamma_branch / gamma_switch / seq_node）
-        let own_nid? = if rid.index() < region_owners.len() {
-            region_owners[rid.index()].*
-        } else {
-            null
-        } else {
+        let own_nid? = if rid.index()
+            < region_owners.len() { region_owners[rid.index()].* } else { null } else {
             return false;
         }
         let own_hot? = graph.hot_row(own_nid) else { return false; }
@@ -1151,11 +1145,8 @@ where
                             return false while not node_is_harmless_after_tail_call(hot);
                         }
                         for ci in 0usize..nc {
-                            let arid? = graph
-                                .packet_aux(gpkt, 3usize + 2usize * ci)
-                                .and_then(|w: u32| FlowRegionId.new(w)) else {
-                                return false;
-                            }
+                            let arid? = graph.packet_aux(gpkt, 3usize + 2usize * ci).and_then(|w: u32|
+                                FlowRegionId.new(w)) else { return false; }
                             return false while not region_is_tre_rewritable(
                                 graph,
                                 arid,
@@ -1297,8 +1288,11 @@ where
                 let v0 = graph.packet_val_in(pkt, 0usize);
                 let v1 = graph.packet_val_in(pkt, 1usize);
                 let uses_target =
-                    (if v0 is a? do { a.raw_u32() == target_raw } else { false })
-                        or (if v1 is b? do { b.raw_u32() == target_raw } else { false });
+                    (if v0 is a? do { a.raw_u32() == target_raw } else { false }) or (if v1 is b? do {
+                        b.raw_u32() == target_raw
+                    } else {
+                        false
+                    });
                 if uses_target {
                     cand = hot.result_ty;
                     break;
@@ -1472,10 +1466,8 @@ where
                             for ci in 0usize..nc {
                                 arm_rids
                                     .try_push(
-                                        graph
-                                            .packet_aux(gpkt, 3usize + 2usize * ci)
-                                            .and_then(|w: u32| FlowRegionId.new(w))
-                                            .ok_or(FlowErr.MalformedPacket)!,
+                                        graph.packet_aux(gpkt, 3usize + 2usize * ci).and_then(|w: u32|
+                                            FlowRegionId.new(w)).ok_or(FlowErr.MalformedPacket)!,
                                     )!;
                             }
                             if dr != 0u32 {

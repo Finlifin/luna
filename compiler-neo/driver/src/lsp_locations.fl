@@ -54,7 +54,12 @@ struct Locations {
 
 impl Locations {
     fn add(
-        *self, session: *Session, items: *Json, list: usize, replacement: str, include: bool,
+        *self,
+        session: *Session,
+        items: *Json,
+        list: usize,
+        replacement: str,
+        include: bool,
         .owner: ?Anchor = null,
     ) -> !RpcErr void
     where
@@ -71,8 +76,10 @@ impl Locations {
             let definition = items.boolean(i, "definition") == true;
             if owner is target? do {
                 if definition {
-                    return error RpcErr.RequestFailed while hit.file != target.file or hit.start != target.start
-                        or hit.len != target.len or hit.name != target.name;
+                    return error RpcErr.RequestFailed while hit.file != target.file
+                        or hit.start != target.start
+                        or hit.len != target.len
+                        or hit.name != target.name;
                     matched = true;
                 }
             }
@@ -170,7 +177,8 @@ where
         let result = engine.execute_semantic(cmd, part)! {
             _ => return error RpcErr.RequestFailed,
         }
-        return error RpcErr.RequestFailed while result.exit_code != 0i32 and (rename or result.payload.is_empty());
+        return error RpcErr.RequestFailed while result.exit_code != 0i32
+            and (rename or result.payload.is_empty());
         let rows = Json.parse(result.payload.as_str()).ok_or(RpcErr.RequestFailed)!;
         let entries = rows.field(0usize, "items").ok_or(RpcErr.Internal)!;
         -- Directory watches may overapproximate the input set.

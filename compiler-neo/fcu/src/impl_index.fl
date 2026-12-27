@@ -96,7 +96,8 @@ impl Head {
                 or .trait_object
                 or .normal_form_type
                 or .normal_form_value
-                or .normal_form_runtime) => pool.extra_word(core, 0usize)?,
+                or .normal_form_runtime) =>
+                pool.extra_word(core, 0usize)?,
             (tag matches .bound or .bound_large) => return Self { tag: BLANKET },
             else => return Self { tag: tag.code().as(u32) },
         }

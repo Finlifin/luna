@@ -149,7 +149,11 @@ fn assert_instance_exit(source: str, label: str) {
     let name = std.fmt.format("/tmp/luna-instance-{}-{}.fl", label, std.process.id());
     let parent = std.env.temp_dir();
     let scratch = linker.Scratch.create(parent.as_str()).unwrap();
-    let request = SemanticRequest { path: name.as_str(), sysroot: "library", cache_dir: scratch.path.as_str() }
+    let request = SemanticRequest {
+        path: name.as_str(),
+        sysroot: "library",
+        cache_dir: scratch.path.as_str(),
+    }
     let backends = [BackendKind.tpde, BackendKind.max_opt];
     for i in 0usize..backends.len() {
         var options = SessionOptions.default_options();
@@ -160,7 +164,9 @@ fn assert_instance_exit(source: str, label: str) {
         engine.set_overlay(name.as_str(), source).unwrap();
         let result = engine.execute_semantic(.run_cmd, request).unwrap();
         if not result.diagnostics.is_empty() {
-            std.panic.panic("instance {} diagnostic {}", label, result.diagnostics[0usize].message.as_str());
+            std
+                .panic
+                .panic("instance {} diagnostic {}", label, result.diagnostics[0usize].message.as_str());
         }
         std.panic.assert_eq(result.exit_code, 42i32);
     }
@@ -205,7 +211,11 @@ test late_cleanup_checks_each_caller_and_the_projected_operand {
     for i in 0usize..scenarios.len() {
         let source = std.fmt.format("{}{}", header, scenarios[i].*);
         let name = std.fmt.format("/tmp/luna-drop-{}-{}.fl", std.process.id(), i);
-        let request = SemanticRequest { path: name.as_str(), sysroot: "library", cache_dir: scratch.path.as_str() }
+        let request = SemanticRequest {
+            path: name.as_str(),
+            sysroot: "library",
+            cache_dir: scratch.path.as_str(),
+        }
         var options = SessionOptions.default_options();
         options.backend = .tpde;
         var engine = DriverEngine.new(options);
@@ -249,7 +259,11 @@ test closed_cleanup_method_without_a_caller_is_still_checked {
     let name = std.fmt.format("/tmp/luna-drop-method-{}.fl", std.process.id());
     let parent = std.env.temp_dir();
     let scratch = linker.Scratch.create(parent.as_str()).unwrap();
-    let request = SemanticRequest { path: name.as_str(), sysroot: "library", cache_dir: scratch.path.as_str() }
+    let request = SemanticRequest {
+        path: name.as_str(),
+        sysroot: "library",
+        cache_dir: scratch.path.as_str(),
+    }
     var engine = DriverEngine.new(SessionOptions.default_options());
     engine.set_overlay(name.as_str(), source).unwrap();
     let checked = engine.execute_semantic(.check_cmd, request).unwrap();

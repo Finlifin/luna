@@ -149,7 +149,9 @@ fn pattern_consumption(
         var stride = 1usize;
         var field = true;
         op match {
-            .code_evidence => { moves = moves or source; },
+            .code_evidence => {
+                moves = moves or source;
+            },
             .binding or .observe => {
                 if op == .binding {
                     let copy = copy_locals.get(lo.as(usize)).unwrap_or(false);
@@ -166,7 +168,8 @@ fn pattern_consumption(
             },
             .optional_present or .error_result or .guard or .remap or .then_op => {
                 if op == .then_op and bound.is_some() {
-                    let raw = body.pat_extra_slice().get(start + 1usize).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                    let raw =
+                        body.pat_extra_slice().get(start + 1usize).ok_or(IirVerifyErr.InvalidTableIndex)!;
                     let next = iir_pat_child(body, pat, raw).ok_or(IirVerifyErr.InvalidTableIndex)!;
                     work.push((next, false, false));
                 }
@@ -178,7 +181,9 @@ fn pattern_consumption(
                 field = part or op != .or_op;
             },
             .variant_op or .record or .nominal_type or .normal_form => {
-                if op == .variant_op { start += 1usize; }
+                if op == .variant_op {
+                    start += 1usize;
+                }
                 count = body.pat_extra_slice().get(start).ok_or(IirVerifyErr.InvalidTableIndex)!.as(usize);
                 start += 1usize;
             },
@@ -193,7 +198,8 @@ fn pattern_consumption(
         -- Reverse pushes preserve the original left-to-right binding order.
         while count != 0usize {
             count -= 1usize;
-            let raw = body.pat_extra_slice().get(start + count * stride).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            let raw =
+                body.pat_extra_slice().get(start + count * stride).ok_or(IirVerifyErr.InvalidTableIndex)!;
             let child = iir_pat_child(body, pat, raw).ok_or(IirVerifyErr.InvalidTableIndex)!;
             work.push((child, field, source));
         }
@@ -237,7 +243,8 @@ impl:control Lower {
                     if result is value? do {
                         small[stmt_n].* = self.visit(value)!;
                     }
-                    let data = self.out.*.encode(small.as_slice().slice(0usize, total).unwrap(), aux.as_slice());
+                    let data =
+                        self.out.*.encode(small.as_slice().slice(0usize, total).unwrap(), aux.as_slice());
                     return self.push(f, RawIirOp.block, data);
                 }
                 var p = Packet.new();
@@ -962,13 +969,12 @@ fn check_result_switch(nested: bool) {
                     RawPatOp.error_result,
                     luna_body_ir.pack2(wild.raw_u32(), outer_labels[0usize].*.raw_u32()),
                 );
-        let arms =
-            [
-                luna_body_ir.MatchArm { pattern: err, body: x },
-                luna_body_ir.MatchArm { pattern: ok, body: y },
-                luna_body_ir.MatchArm { pattern: empty, body: x },
-                luna_body_ir.MatchArm { pattern: outside, body: y },
-            ];
+        let arms = [
+            luna_body_ir.MatchArm { pattern: err, body: x },
+            luna_body_ir.MatchArm { pattern: ok, body: y },
+            luna_body_ir.MatchArm { pattern: empty, body: x },
+            luna_body_ir.MatchArm { pattern: outside, body: y },
+        ];
         b
             .compile_match(
                 input,
@@ -978,11 +984,10 @@ fn check_result_switch(nested: bool) {
             )
             .unwrap()
     } else {
-        let arms =
-            [
-                luna_body_ir.MatchArm { pattern: failed, body: x },
-                luna_body_ir.MatchArm { pattern: success, body: y },
-            ];
+        let arms = [
+            luna_body_ir.MatchArm { pattern: failed, body: x },
+            luna_body_ir.MatchArm { pattern: success, body: y },
+        ];
         b.compile_match(input, arms.as_slice(), .errors = labels.as_slice()).unwrap()
     }
     let value = b.match_expr(read, plan, t).unwrap();
@@ -1014,9 +1019,9 @@ fn check_result_switch(nested: bool) {
             node = ir.decision(dispatch, head.target).unwrap();
         }
     }
-    let .switch_tag { domain, targets, fallback, ... } = node.action else {
-        std.panic.panic("missing switch");
-    }
+    let .switch_tag { domain, targets, fallback, ... } = node.action else { std
+        .panic
+        .panic("missing switch"); }
     std.panic.assert_eq(domain, 2u32);
     std.panic.assert(fallback.is_none());
     std.panic.assert_eq(ir.tag_target(targets, 0usize).unwrap().tag, 1u32);
@@ -1071,12 +1076,11 @@ test borrowed_enum_variant_switch_projects_pointer_payload_error_row {
         patterns: error_pats.as_slice(),
         tag_counts: error_counts.as_slice(),
     }
-    let arms =
-        [
-            luna_body_ir.MatchArm { pattern: unit_pat, body: z },
-            luna_body_ir.MatchArm { pattern: var_fail, body: x },
-            luna_body_ir.MatchArm { pattern: var_ok, body: y },
-        ];
+    let arms = [
+        luna_body_ir.MatchArm { pattern: unit_pat, body: z },
+        luna_body_ir.MatchArm { pattern: var_fail, body: x },
+        luna_body_ir.MatchArm { pattern: var_ok, body: y },
+    ];
     let plan =
         b
             .compile_match(input, arms.as_slice(), .domains = domains.as_slice(), .error_domains = cases)

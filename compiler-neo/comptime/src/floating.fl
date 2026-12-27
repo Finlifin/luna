@@ -92,7 +92,16 @@ impl:floating Vm {
             dec.is_negative().select(0x8000_0000u32, 0u32)
                 + exp_neg.select(0x4000_0000u32, 0u32)
                 + exp_len.as(u32);
-        let out = self.arena.allocate(ArenaObjKind.DECIMAL_FLOAT, TermId.ty_float, sym.raw_u32(), 0usize, 1usize + exp_len)!;
+        let out =
+            self
+                .arena
+                .allocate(
+                    ArenaObjKind.DECIMAL_FLOAT,
+                    TermId.ty_float,
+                    sym.raw_u32(),
+                    0usize,
+                    1usize + exp_len,
+                )!;
         let row = self.arena.row(out)!;
         self.arena.data[row.words].* = flags_exp;
         for j in 0usize..exp_len {
@@ -105,7 +114,8 @@ impl:floating Vm {
         let row = self.arena.row(a)!;
         return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.DECIMAL_FLOAT
             or row.width < 1usize;
-        let out = self.arena.allocate(ArenaObjKind.DECIMAL_FLOAT, TermId.ty_float, row.aux, 0usize, row.width)!;
+        let out =
+            self.arena.allocate(ArenaObjKind.DECIMAL_FLOAT, TermId.ty_float, row.aux, 0usize, row.width)!;
         let dst = self.arena.row(out)!;
         let flags_exp = self.arena.data.get(row.words).unwrap();
         let flipped = if flags_exp >= 0x8000_0000u32 {
@@ -203,9 +213,11 @@ impl:floating Vm {
             return self.arena.float64((-self.promoted(k, a)!).to_bits()) while k == 9u8;
             let mask = if k == 6u8 { 0x80000000u32 } else { 0x8000u32 }
 
-            return ComptimeVal
-                .from_narrow(k, if a.raw32() >= mask { a.raw32() - mask } else { a.raw32() + mask })
-                .unwrap();
+            return ComptimeVal.from_narrow(k, if a.raw32() >= mask {
+                a.raw32() - mask
+            } else {
+                a.raw32() + mask
+            }).unwrap();
         }
 
         if op == 80u8 {
@@ -244,8 +256,11 @@ impl:floating Vm {
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         -- This opcode also crosses transparent representation boundaries.
         -- Keep the original encoding until a numeric target is requested.
-        let numeric = ty == TermId.ty_char or ty == TermId.ty_integer
-            or self.pool.*.integer_shape(ty).is_some() or target(ty).is_some();
+        let numeric =
+            ty == TermId.ty_char
+                or ty == TermId.ty_integer
+                or self.pool.*.integer_shape(ty).is_some()
+                or target(ty).is_some();
         let v = if not numeric {
             value
         } else if value.as_char() is scalar? do {

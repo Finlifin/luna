@@ -194,7 +194,10 @@ impl Draft {
     fn has_outcomes(*self) -> bool {
         for i in 0usize..self.facts.len() {
             return true while not (self.facts.get(i).unwrap().action
-                matches .sub_view or .separated or .capability or .returned);
+                matches .sub_view
+                or .separated
+                or .capability
+                or .returned);
         }
         false
     }
@@ -240,8 +243,8 @@ impl Draft {
                     }
                 }
             }
-            d.callback_result_only = sig.declares_reach and sig.returns.is_empty()
-                and d.callback_views.len() == sig.views.len();
+            d.callback_result_only =
+                sig.declares_reach and sig.returns.is_empty() and d.callback_views.len() == sig.views.len();
             let inputs = sig.opaque_view_inputs(fc.pool, .defer_callbacks = declaration.is_some())!;
             d.facts.extend_from_slice(inputs.as_slice());
         }
@@ -319,7 +322,9 @@ impl Draft {
         -- to the trait requirement's own concrete outcomes). Keep its own
         -- result and preconditions. An absent or unexpanded `trait_effect`
         -- contract keeps the signature default.
-        if not method_bound and not sig.pure_call and not d.behavior.flags.is_spec and not d.has_outcomes() {
+        if
+            not method_bound and not sig.pure_call and not d.behavior.flags.is_spec and not d.has_outcomes()
+        {
             let inherited = fc.contract_words(id, .trait_bound = true)! {
                 _ => return error VerifyErr.CfgMalformed,
             }
@@ -370,8 +375,9 @@ impl Draft {
             }
         }
         let explicit = d.has_outcomes();
-        let implicit_p4 = (sig.pure_call and not (method_bound and sig.comptime_phase))
-            or (d.behavior.flags.is_spec and not method_bound);
+        let implicit_p4 =
+            (sig.pure_call and not (method_bound and sig.comptime_phase))
+                or (d.behavior.flags.is_spec and not method_bound);
         d.default_bound = not explicit and not implicit_p4;
         if
             (implicit_p4 or d.behavior.flags.is_spec or (explicit and d.read_only_outcomes()))
@@ -644,7 +650,9 @@ fn is_spec_decl(fc: *Fcu, id: DeclId) -> bool {
 
 impl Oracle {
     fn source(*self) -> &self *Oracle {
-        if self.parent.* is shared? do { return shared; }
+        if self.parent.* is shared? do {
+            return shared;
+        }
         self
     }
 
@@ -791,10 +799,12 @@ test malformed_projection_does_not_publish_callback_requirements {
     var draft = Draft.seed();
     var views = Vec<u32>.new();
     views.push(2u32);
-    std.panic.assert(
-        draft.decode(words.as_slice(), .spec_projection = true, .views = views.ref)
-            matches error VerifyErr.CfgMalformed,
-    );
+    std
+        .panic
+        .assert(
+            draft.decode(words.as_slice(), .spec_projection = true, .views = views.ref)
+                matches error VerifyErr.CfgMalformed,
+        );
     std.panic.assert(draft.required_callbacks.is_empty());
     draft.decode(words.as_slice(), .spec_projection = true).unwrap();
     std.panic.assert_eq(draft.required_callbacks.len(), 1usize);

@@ -35,12 +35,11 @@ fn build_drive(
     b_entry.store(unsafe { b_entry.indirect(v_rp, t.ptr) }!, f.zero(t.ptr)!)!;
     let v_state = t.cont_frame(b_entry.ref, v_k)!.state()!;
     let v_s = b_entry.load_with(v_state, llvm_kit.Access { alignment: 4u32, order: .acquire })!;
-    let cases =
-        [
-            f.constant_of(t.i32, runtime_abi.SUSPENDED)!,
-            f.constant_of(t.i32, runtime_abi.COMPLETED)!,
-            f.constant_of(t.i32, runtime_abi.ABORTED)!,
-        ];
+    let cases = [
+        f.constant_of(t.i32, runtime_abi.SUSPENDED)!,
+        f.constant_of(t.i32, runtime_abi.COMPLETED)!,
+        f.constant_of(t.i32, runtime_abi.ABORTED)!,
+    ];
     let targets = [bb_pending, bb_done, bb_abort];
     b_entry.switch(v_s, bb_trap, cases.as_slice(), targets.as_slice())!;
 

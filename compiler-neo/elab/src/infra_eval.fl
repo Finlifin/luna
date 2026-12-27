@@ -241,7 +241,16 @@ where
     let span = body_span(scoped_input, body.owner.*, origin);
     var events = Vec<Event>.new();
     var generated: ?SynthDefinition = null;
-    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, scoped_input, generated.ref, .root = root, .instance = instance);
+    let outcome =
+        run<fc, pt, unit.ref, body, budget>(
+            args,
+            memo,
+            events.ref,
+            scoped_input,
+            generated.ref,
+            .root = root,
+            .instance = instance,
+        );
     flush_source_diags(unit.ref)#!;
     let result = send<fc>(events.ref, origin, span, outcome)#!;
     var keys = Vec<SynthDefinition>.new();
@@ -339,11 +348,14 @@ fn relocation_source(
         let node = input.hir.node(cursor)?;
         let .expr(e) = node.element else { return null; }
         let tag = input.hir.expr_tag(e)?;
-        if tag == .refer { return (cursor, guarded); }
+        if tag == .refer {
+            return (cursor, guarded);
+        }
         -- Only a single tail expression is transparent. Never skip
         -- statements, a trailing semicolon, or a different stage.
         return null while not (tag matches .unsafe_block or .block_expr)
-            or node.flags != 0u16 or node.children.len_usize() != 1usize;
+            or node.flags != 0u16
+            or node.children.len_usize() != 1usize;
         guarded = guarded or tag == .unsafe_block;
         cursor = input.hir.child(cursor, 0usize)?;
     }
@@ -404,18 +416,18 @@ where
     var events = Vec<Event>.new();
     var generated: ?SynthDefinition = null;
     let outcome =
-        run<
-            fc,
-            pt,
-            unit.ref,
-            body.ref,
-            budget.ref>(args.as_slice(), null, events.ref, input, generated.ref);
+        run<fc, pt, unit.ref, body.ref, budget.ref>(
+            args.as_slice(),
+            null,
+            events.ref,
+            input,
+            generated.ref,
+        );
     flush_source_diags(unit.ref)#!;
 
     let origin = initial_span(fc, decl);
     let result =
-        send<
-            fc>(
+        send<fc>(
             events.ref,
             origin,
             body_span(input, decl, origin),

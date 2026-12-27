@@ -70,7 +70,11 @@ fn analysis_unit(
     let name = fc.strings.get(owner.name).unwrap_or("");
     eprintln(
         "[analysis] phase={} elapsed_us={} decl={} module={} name={}",
-        phase, elapsed, decl.raw_u32(), module, name,
+        phase,
+        elapsed,
+        decl.raw_u32(),
+        module,
+        name,
     )! {
         _ => {},
     }

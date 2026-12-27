@@ -14,10 +14,10 @@
       exact IO/memory state chains whenever any child region touches memory or effects.
 -}
 use luna_base.{ExtraSlice, ItemRelSpan, SymId}
-use luna_body_ir.LocalIdx;
+use errors.LoweringErr;
 use graph.{FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
-use ops.{EarlyExitKind, FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowIntBinOp, FlowCallAbi, FlowNodeFlags, FlowOpKind, FlowScalarConvKind, OverflowMode, RegionKind}
+use luna_body_ir.LocalIdx;
 use luna_iir.{IirInstId, IirInstView}
 use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeId}
 use native_lower.{
@@ -26,7 +26,6 @@ use native_lower.{
     discriminant_bytes,
     error_row_max_payload_bytes,
     flow_value_size_bytes,
-    unwrap_effect_term,
     is_signed_narrow_int,
     is_void_or_unit_term,
     layout_elem_stride_bytes,
@@ -37,9 +36,25 @@ use native_lower.{
     nominal_decl_for_term,
     ret_abi_for_term,
     unsigned_narrow_mask,
+    unwrap_effect_term,
     width_hint_for_term,
 }
-use errors.LoweringErr;
+use ops.{
+    EarlyExitKind,
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowCallAbi,
+    FlowCmpKind,
+    FlowFloatBinOp,
+    FlowFloatUnOp,
+    FlowIntBinOp,
+    FlowNodeFlags,
+    FlowOpKind,
+    FlowScalarConvKind,
+    OverflowMode,
+    RegionKind,
+}
 use std.prelude.*;
 
 impl:state FlowLowerer {
@@ -372,7 +387,9 @@ impl:state FlowLowerer {
         let width = error_row_max_payload_bytes(self.fc.*.pool, self.layouts.*, row);
         let value: ?FlowValId = if width != 0u32 {
             self.emit_mem_load(rid, slot, 8i32, word, false, span, origin, .raw_bytes = width)
-        } else { null }
+        } else {
+            null
+        }
         self.emit_mem_store(rid, base, tag, tag_ty, disp, vol, span, origin);
         if value is payload? do {
             let off = disp + layout_type_align_bytes(self.layouts.*, row).as(i32);
@@ -410,17 +427,35 @@ impl:state FlowLowerer {
         if needs_word_parts(width_hint) {
             let word = self.ty_u64.*;
             let (first, first_ty) = self.next_word_part(width_hint);
-            var result = self.emit_mem_load(
-                rid, ptr_val, disp, first_ty, is_volatile, span, origin,
-                .proven_readable = proven_readable, .immutable = immutable,
-            );
+            var result =
+                self
+                    .emit_mem_load(
+                        rid,
+                        ptr_val,
+                        disp,
+                        first_ty,
+                        is_volatile,
+                        span,
+                        origin,
+                        .proven_readable = proven_readable,
+                        .immutable = immutable,
+                    );
             var off = first;
             while off < width_hint {
                 let (size, part_ty) = self.next_word_part(width_hint - off);
-                let part = self.emit_mem_load(
-                    rid, ptr_val, disp + off.as(i32), part_ty, is_volatile, span, origin,
-                    .proven_readable = proven_readable, .immutable = immutable,
-                );
+                let part =
+                    self
+                        .emit_mem_load(
+                            rid,
+                            ptr_val,
+                            disp + off.as(i32),
+                            part_ty,
+                            is_volatile,
+                            span,
+                            origin,
+                            .proven_readable = proven_readable,
+                            .immutable = immutable,
+                        );
                 let sh = self.emit_const_int(rid, word, off.as(u64) * 8u64, span);
                 let high = self.emit_int_binop(rid, .bit_shl, .wrapping, word, part, sh, span, origin);
                 result = self.emit_int_binop(rid, .bit_or, .wrapping, ty, result, high, span, origin);
@@ -497,7 +532,17 @@ impl:state FlowLowerer {
                     let sh = self.emit_const_int(rid, word, off.as(u64) * 8u64, span);
                     self.emit_int_binop(rid, .bit_shr, .wrapping, word, val, sh, span, origin)
                 }
-                self.emit_mem_store(rid, ptr_val, part, part_ty, disp + off.as(i32), is_volatile, span, origin);
+                self
+                    .emit_mem_store(
+                        rid,
+                        ptr_val,
+                        part,
+                        part_ty,
+                        disp + off.as(i32),
+                        is_volatile,
+                        span,
+                        origin,
+                    );
                 off += size;
             }
             return;
@@ -863,14 +908,10 @@ impl:state FlowLowerer {
         -- A void expression has already executed its effects. Its last
         -- control node need not define a register. Only an entry point
         -- needs a concrete exit code. Error rows still return their tag.
-        let effective_val: ?FlowValId = if kind == .ret_val and ret_abi == FLOW_RET_ABI_SCALAR
-            and is_void_or_unit_term(ret_ty.term())
+        let effective_val: ?FlowValId = if
+            kind == .ret_val and ret_abi == FLOW_RET_ABI_SCALAR and is_void_or_unit_term(ret_ty.term())
         {
-            if self.is_entry_or_test.* {
-                self.emit_const_int(rid, self.ty_i32.*, 0u64, span)
-            } else {
-                null
-            }
+            if self.is_entry_or_test.* { self.emit_const_int(rid, self.ty_i32.*, 0u64, span) } else { null }
         } else {
             val
         }

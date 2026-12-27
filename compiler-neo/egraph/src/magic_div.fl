@@ -164,23 +164,22 @@ pub pure fn eval_magic_u32(x: u32, cfg: MagicU32) -> u32 {
 pub fn verify_magic_u32_edges(d: u32, cfg: MagicU32) -> bool {
     return false while d <= 1u32;
     let nc = u32.MAX - (0u32.wrapping_sub(d) % d);
-    let edges =
-        [
-            0u32,
-            1u32,
-            2u32,
-            d - 1u32,
-            d,
-            d.saturating_add(1u32),
-            d.saturating_mul(2u32).saturating_sub(1u32),
-            d.saturating_mul(2u32),
-            nc.saturating_sub(1u32),
-            nc,
-            0x7FFF_FFFFu32,
-            0x8000_0000u32,
-            u32.MAX - 1u32,
-            u32.MAX,
-        ];
+    let edges = [
+        0u32,
+        1u32,
+        2u32,
+        d - 1u32,
+        d,
+        d.saturating_add(1u32),
+        d.saturating_mul(2u32).saturating_sub(1u32),
+        d.saturating_mul(2u32),
+        nc.saturating_sub(1u32),
+        nc,
+        0x7FFF_FFFFu32,
+        0x8000_0000u32,
+        u32.MAX - 1u32,
+        u32.MAX,
+    ];
     for i in 0usize..edges.len() {
         let x = edges[i].*;
         return false while eval_magic_u32(x, cfg) != x / d;
@@ -245,23 +244,22 @@ pub pure fn eval_magic_u64(x: u64, cfg: MagicU64) -> u64 {
 pub fn verify_magic_u64_edges(d: u64, cfg: MagicU64) -> bool {
     return false while d <= 1u64;
     let nc = u64.MAX - (0u64.wrapping_sub(d) % d);
-    let edges =
-        [
-            0u64,
-            1u64,
-            2u64,
-            d - 1u64,
-            d,
-            d.saturating_add(1u64),
-            d.saturating_mul(2u64).saturating_sub(1u64),
-            d.saturating_mul(2u64),
-            nc.saturating_sub(1u64),
-            nc,
-            0x7FFF_FFFF_FFFF_FFFFu64,
-            0x8000_0000_0000_0000u64,
-            u64.MAX - 1u64,
-            u64.MAX,
-        ];
+    let edges = [
+        0u64,
+        1u64,
+        2u64,
+        d - 1u64,
+        d,
+        d.saturating_add(1u64),
+        d.saturating_mul(2u64).saturating_sub(1u64),
+        d.saturating_mul(2u64),
+        nc.saturating_sub(1u64),
+        nc,
+        0x7FFF_FFFF_FFFF_FFFFu64,
+        0x8000_0000_0000_0000u64,
+        u64.MAX - 1u64,
+        u64.MAX,
+    ];
     for i in 0usize..edges.len() {
         let x = edges[i].*;
         return false while eval_magic_u64(x, cfg) != x / d;
@@ -331,24 +329,23 @@ pub pure fn eval_magic_i32(x: i32, cfg: MagicI32) -> i32 {
 pub fn verify_magic_i32_edges(d: i32, cfg: MagicI32) -> bool {
     return false while d == 0i32 or d == 1i32 or d == -1i32 or d == i32.MIN;
     let ad = if d < 0i32 { 0i32.wrapping_sub(d) } else { d }
-    let edges =
-        [
-            0i32,
-            1i32,
-            -1i32,
-            2i32,
-            -2i32,
-            ad - 1i32,
-            ad,
-            ad.saturating_add(1i32),
-            1i32 - ad,
-            0i32.wrapping_sub(ad),
-            (0i32.wrapping_sub(ad)).saturating_sub(1i32),
-            i32.MIN,
-            i32.MIN + 1i32,
-            i32.MAX - 1i32,
-            i32.MAX,
-        ];
+    let edges = [
+        0i32,
+        1i32,
+        -1i32,
+        2i32,
+        -2i32,
+        ad - 1i32,
+        ad,
+        ad.saturating_add(1i32),
+        1i32 - ad,
+        0i32.wrapping_sub(ad),
+        (0i32.wrapping_sub(ad)).saturating_sub(1i32),
+        i32.MIN,
+        i32.MIN + 1i32,
+        i32.MAX - 1i32,
+        i32.MAX,
+    ];
     for i in 0usize..edges.len() {
         let x = edges[i].*;
         return false while eval_magic_i32(x, cfg) != x / d;
@@ -418,24 +415,23 @@ pub pure fn eval_magic_i64(x: i64, cfg: MagicI64) -> i64 {
 pub fn verify_magic_i64_edges(d: i64, cfg: MagicI64) -> bool {
     return false while d == 0i64 or d == 1i64 or d == -1i64 or d == i64.MIN;
     let ad = if d < 0i64 { 0i64.wrapping_sub(d) } else { d }
-    let edges =
-        [
-            0i64,
-            1i64,
-            -1i64,
-            2i64,
-            -2i64,
-            ad - 1i64,
-            ad,
-            ad.saturating_add(1i64),
-            1i64 - ad,
-            0i64.wrapping_sub(ad),
-            (0i64.wrapping_sub(ad)).saturating_sub(1i64),
-            i64.MIN,
-            i64.MIN + 1i64,
-            i64.MAX - 1i64,
-            i64.MAX,
-        ];
+    let edges = [
+        0i64,
+        1i64,
+        -1i64,
+        2i64,
+        -2i64,
+        ad - 1i64,
+        ad,
+        ad.saturating_add(1i64),
+        1i64 - ad,
+        0i64.wrapping_sub(ad),
+        (0i64.wrapping_sub(ad)).saturating_sub(1i64),
+        i64.MIN,
+        i64.MIN + 1i64,
+        i64.MAX - 1i64,
+        i64.MAX,
+    ];
     for i in 0usize..edges.len() {
         let x = edges[i].*;
         return false while eval_magic_i64(x, cfg) != x / d;

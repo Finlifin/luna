@@ -37,7 +37,10 @@ impl ArgumentScope {
         }
         return false while (tag matches .rigid_runtime or .rigid_type or .rigid_value);
         return false while (tag
-            matches .comptime_call or .associated_type or .associated_value or .associated_type_call);
+            matches .comptime_call
+            or .associated_type
+            or .associated_value
+            or .associated_type_call);
         let nested = data_is_term(tag);
         return true while not nested and row.len == 0u32;
         let key = (frames'bitvec ++ id.raw_u32()'bitvec).as(u64);

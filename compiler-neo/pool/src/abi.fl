@@ -450,11 +450,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 -- type elements (e.g. `Tuple<Type>` still rejects `Type`).
                 let child_check = if
                     i == 0usize and (r.tag matches .val_nominal or .val_list_concat or .val_closure)
-                {
-                    false
-                } else {
-                    visit.check_comptime
-                }
+                { false } else { visit.check_comptime }
                 todo.try_push(Visit { id: inner, check_comptime: child_check })!;
             }
         }

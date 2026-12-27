@@ -259,7 +259,14 @@ fn build_synthetic_elf64_so(soname: str, exported_syms: Slice<str>) -> Vec<u8> {
     img.set(19usize, builtin.math.wrapping_shr(EM_X86_64, 8u32).as(u8));
     img.set(20usize, 1u8);
     for b in 0usize..8usize {
-        img.set(40usize + b, builtin.math.bit_and(builtin.math.wrapping_shr(shoff, (b * 8usize).as(u32)), 0xFFu64).as(u8));
+        img
+            .set(
+                40usize + b,
+                builtin
+                    .math
+                    .bit_and(builtin.math.wrapping_shr(shoff, (b * 8usize).as(u32)), 0xFFu64)
+                    .as(u8),
+            );
     }
     img.set(52usize, 64u8); -- e_ehsize
     img.set(58usize, 64u8); -- e_shentsize
@@ -401,13 +408,27 @@ test wasm_merge_full_wasm2_remapping_and_single_memory {
     push_wasm_hdr(ma.ref);
 
     var ta = Vec<u8>.new();
-    ta.push(0x60u8); ta.push(1u8); ta.push(0x7Fu8); ta.push(1u8); ta.push(0x7Fu8);
-    ta.push(0x60u8); ta.push(0u8); ta.push(1u8); ta.push(0x7Fu8);
+    ta.push(0x60u8);
+    ta.push(1u8);
+    ta.push(0x7Fu8);
+    ta.push(1u8);
+    ta.push(0x7Fu8);
+    ta.push(0x60u8);
+    ta.push(0u8);
+    ta.push(1u8);
+    ta.push(0x7Fu8);
     push_wasm_vec_sec(ma.ref, WASM_SEC_TYPE, 2u32, ta.as_slice());
 
     var ia = Vec<u8>.new();
-    push_wasm_name(ia.ref, "env"); push_wasm_name(ia.ref, "log"); ia.push(0x00u8); ia.push(0u8);
-    push_wasm_name(ia.ref, "env"); push_wasm_name(ia.ref, "g_imp"); ia.push(0x03u8); ia.push(0x7Fu8); ia.push(0u8);
+    push_wasm_name(ia.ref, "env");
+    push_wasm_name(ia.ref, "log");
+    ia.push(0x00u8);
+    ia.push(0u8);
+    push_wasm_name(ia.ref, "env");
+    push_wasm_name(ia.ref, "g_imp");
+    ia.push(0x03u8);
+    ia.push(0x7Fu8);
+    ia.push(0u8);
     push_wasm_vec_sec(ma.ref, WASM_SEC_IMPORT, 2u32, ia.as_slice());
 
     push_wasm_vec_sec(ma.ref, WASM_SEC_FUNCTION, 2u32, [0u8, 1u8].as_slice());
@@ -423,8 +444,12 @@ test wasm_merge_full_wasm2_remapping_and_single_memory {
     );
 
     var ea = Vec<u8>.new();
-    push_wasm_name(ea.ref, "memory"); ea.push(0x02u8); ea.push(0u8);
-    push_wasm_name(ea.ref, "func_a"); ea.push(0x00u8); ea.push(2u8);
+    push_wasm_name(ea.ref, "memory");
+    ea.push(0x02u8);
+    ea.push(0u8);
+    push_wasm_name(ea.ref, "func_a");
+    ea.push(0x00u8);
+    ea.push(2u8);
     push_wasm_vec_sec(ma.ref, WASM_SEC_EXPORT, 2u32, ea.as_slice());
 
     -- Element segment (flags=0, i32.const 0, end, count=2, [1, 2])
@@ -439,8 +464,21 @@ test wasm_merge_full_wasm2_remapping_and_single_memory {
     -- f1: locals=0, global.get 1, i32.const 16, i32.sub, global.set 1, local.get 0, call 0, end
     push_wasm_code_body(
         ca.ref,
-        [0x00u8, 0x23u8, 0x01u8, 0x41u8, 0x10u8, 0x6Bu8, 0x24u8, 0x01u8, 0x20u8, 0x00u8, 0x10u8, 0x00u8, 0x0Bu8]
-            .as_slice(),
+        [
+            0x00u8,
+            0x23u8,
+            0x01u8,
+            0x41u8,
+            0x10u8,
+            0x6Bu8,
+            0x24u8,
+            0x01u8,
+            0x20u8,
+            0x00u8,
+            0x10u8,
+            0x00u8,
+            0x0Bu8,
+        ].as_slice(),
     );
     -- f2: locals=0, i32.const 7, call 1, i32.const 0, call_indirect (type 0, table 0), end
     push_wasm_code_body(
@@ -473,13 +511,27 @@ test wasm_merge_full_wasm2_remapping_and_single_memory {
     push_wasm_hdr(mb.ref);
 
     var tb = Vec<u8>.new();
-    tb.push(0x60u8); tb.push(1u8); tb.push(0x7Eu8); tb.push(1u8); tb.push(0x7Eu8);
-    tb.push(0x60u8); tb.push(1u8); tb.push(0x7Fu8); tb.push(1u8); tb.push(0x7Fu8);
+    tb.push(0x60u8);
+    tb.push(1u8);
+    tb.push(0x7Eu8);
+    tb.push(1u8);
+    tb.push(0x7Eu8);
+    tb.push(0x60u8);
+    tb.push(1u8);
+    tb.push(0x7Fu8);
+    tb.push(1u8);
+    tb.push(0x7Fu8);
     push_wasm_vec_sec(mb.ref, WASM_SEC_TYPE, 2u32, tb.as_slice());
 
     var ib = Vec<u8>.new();
-    push_wasm_name(ib.ref, "env"); push_wasm_name(ib.ref, "log"); ib.push(0x00u8); ib.push(1u8);
-    push_wasm_name(ib.ref, "env"); push_wasm_name(ib.ref, "ext_b"); ib.push(0x00u8); ib.push(0u8);
+    push_wasm_name(ib.ref, "env");
+    push_wasm_name(ib.ref, "log");
+    ib.push(0x00u8);
+    ib.push(1u8);
+    push_wasm_name(ib.ref, "env");
+    push_wasm_name(ib.ref, "ext_b");
+    ib.push(0x00u8);
+    ib.push(0u8);
     push_wasm_vec_sec(mb.ref, WASM_SEC_IMPORT, 2u32, ib.as_slice());
 
     push_wasm_vec_sec(mb.ref, WASM_SEC_FUNCTION, 2u32, [1u8, 0u8].as_slice());
@@ -493,8 +545,12 @@ test wasm_merge_full_wasm2_remapping_and_single_memory {
     );
 
     var eb = Vec<u8>.new();
-    push_wasm_name(eb.ref, "memory"); eb.push(0x02u8); eb.push(0u8);
-    push_wasm_name(eb.ref, "func_b"); eb.push(0x00u8); eb.push(2u8);
+    push_wasm_name(eb.ref, "memory");
+    eb.push(0x02u8);
+    eb.push(0u8);
+    push_wasm_name(eb.ref, "func_b");
+    eb.push(0x00u8);
+    eb.push(2u8);
     push_wasm_vec_sec(mb.ref, WASM_SEC_EXPORT, 2u32, eb.as_slice());
 
     push_wasm_vec_sec(
@@ -511,15 +567,25 @@ test wasm_merge_full_wasm2_remapping_and_single_memory {
         cb.ref,
         [
             0x00u8,
-            0x23u8, 0x00u8,
-            0x41u8, 0x20u8,
+            0x23u8,
+            0x00u8,
+            0x41u8,
+            0x20u8,
             0x6Bu8,
-            0x24u8, 0x00u8,
-            0x20u8, 0x00u8,
-            0x10u8, 0x00u8,
-            0x41u8, 0x00u8,
-            0x11u8, 0x01u8, 0x00u8,
-            0xFCu8, 0x10u8, 0x00u8,
+            0x24u8,
+            0x00u8,
+            0x20u8,
+            0x00u8,
+            0x10u8,
+            0x00u8,
+            0x41u8,
+            0x00u8,
+            0x11u8,
+            0x01u8,
+            0x00u8,
+            0xFCu8,
+            0x10u8,
+            0x00u8,
             0x6Au8,
             0x0Bu8,
         ].as_slice(),
@@ -668,7 +734,9 @@ test wasm_merge_rejects_conflicting_exports {
     push_wasm_vec_sec(m.ref, WASM_SEC_TYPE, 1u32, [0x60u8, 0u8, 0u8].as_slice());
     push_wasm_vec_sec(m.ref, WASM_SEC_FUNCTION, 1u32, [0u8].as_slice());
     var ex = Vec<u8>.new();
-    push_wasm_name(ex.ref, "same_fn"); ex.push(0x00u8); ex.push(0u8);
+    push_wasm_name(ex.ref, "same_fn");
+    ex.push(0x00u8);
+    ex.push(0u8);
     push_wasm_vec_sec(m.ref, WASM_SEC_EXPORT, 1u32, ex.as_slice());
     var code = Vec<u8>.new();
     push_wasm_code_body(code.ref, [0x00u8, 0x0Bu8].as_slice());
@@ -686,7 +754,8 @@ test wasm_merge_rejects_conflicting_exports {
 
 test hydrate_external_shared_libs_and_multi_dt_needed_e2e {
     -- 1. Verify GNU ld script parsing (`GROUP` + `AS_NEEDED`)
-    let script = "/* GNU ld script */\nOUTPUT_FORMAT(elf64-x86-64)\nGROUP ( /usr/lib/libm.so.6  AS_NEEDED ( /usr/lib/libmvec.so.1 ) )\n";
+    let script =
+        "/* GNU ld script */\nOUTPUT_FORMAT(elf64-x86-64)\nGROUP ( /usr/lib/libm.so.6  AS_NEEDED ( /usr/lib/libmvec.so.1 ) )\n";
     let parsed_paths = parse_gnu_ld_script_paths(str_as_bytes(script)).unwrap();
     std.panic.assert_eq(parsed_paths.len(), 2usize);
     std.panic.assert_eq(parsed_paths.get_ref(0usize).unwrap().as_str(), "/usr/lib/libm.so.6");
@@ -701,10 +770,11 @@ test hydrate_external_shared_libs_and_multi_dt_needed_e2e {
     std.fs.write_slice(so_path.as_str(), so_bytes.as_slice()).unwrap();
 
     var strings = StringPool.new();
-    let soname_sym = (extract_so_soname(so_bytes.as_slice(), strings.ref)! {
-        _ => std.panic.panic("extract_so_soname failed"),
-    })
-        .unwrap();
+    let soname_sym =
+        (extract_so_soname(so_bytes.as_slice(), strings.ref)! {
+            _ => std.panic.panic("extract_so_soname failed"),
+        })
+            .unwrap();
     std.panic.assert_eq(strings.get(soname_sym).unwrap(), "libflurrytest.so.7");
 
     let resolved_path =
@@ -713,25 +783,35 @@ test hydrate_external_shared_libs_and_multi_dt_needed_e2e {
             .unwrap();
     std.panic.assert_eq(resolved_path.as_str(), so_path.as_str());
 
-    let imported =
-        resolve_external_shared_libs(
-            ["-lflurrytest"].as_slice(),
-            [tmp_dir.as_str()].as_slice(),
-            ElfArch.x86_64,
-            strings.ref,
-        )! {
-            _ => std.panic.panic("resolve_external_shared_libs failed"),
-        }
+    let imported = resolve_external_shared_libs(
+        ["-lflurrytest"].as_slice(),
+        [tmp_dir.as_str()].as_slice(),
+        ElfArch.x86_64,
+        strings.ref,
+    )! {
+        _ => std.panic.panic("resolve_external_shared_libs failed"),
+    }
     std.panic.assert_eq(imported.len(), 1usize);
-    std.panic.assert_eq(strings.get(imported.get_ref(0usize).unwrap().soname.*).unwrap(), "libflurrytest.so.7");
+    std
+        .panic
+        .assert_eq(strings.get(imported.get_ref(0usize).unwrap().soname.*).unwrap(), "libflurrytest.so.7");
     std.panic.assert_eq(imported.get_ref(0usize).unwrap().exported_symbols.len(), 2usize);
 
     -- 3. Link `_start` calling `custom_ext_add` (from `-lflurrytest`) AND `printf` (extern "C" libc)
-    let code_two = [
-        0xE8u8, 0u8, 0u8, 0u8, 0u8, -- call custom_ext_add
-        0xE8u8, 0u8, 0u8, 0u8, 0u8, -- call printf
-        0xC3u8,
-    ];
+    let code_two =
+        [
+            0xE8u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8, -- call custom_ext_add
+            0xE8u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8, -- call printf
+            0xC3u8,
+        ];
     let relocs_two = [
         CompactReloc {
             section_idx: 0u32,
@@ -771,14 +851,17 @@ test hydrate_external_shared_libs_and_multi_dt_needed_e2e {
     let linked_p2 = link_path_parallel([cgu_two.as_slice()].as_slice(), strings.ref, cfg_two)! {
         _ => std.panic.panic("link_path_parallel two failed"),
     }
-    let linked_p3 =
-        link_path_streaming(
-            [cgu_two.as_slice()].as_slice(),
-            strings.ref,
-            StreamingLinkConfig { link: cfg_two, mem_budget_bytes: 1_048_576usize, max_chunk_bytes: 65536usize },
-        )! {
-            _ => std.panic.panic("link_path_streaming two failed"),
-        }
+    let linked_p3 = link_path_streaming(
+        [cgu_two.as_slice()].as_slice(),
+        strings.ref,
+        StreamingLinkConfig {
+            link: cfg_two,
+            mem_budget_bytes: 1_048_576usize,
+            max_chunk_bytes: 65536usize,
+        },
+    )! {
+        _ => std.panic.panic("link_path_streaming two failed"),
+    }
 
     -- Path 2 == Path 3 bit-for-bit identical!
     std.panic.assert_eq(linked_p2.bytes.len(), linked_p3.elf.bytes.len());
@@ -883,10 +966,13 @@ test hydrate_external_shared_libs_and_multi_dt_needed_e2e {
             Slice<Tuple<str, bool>>.empty(),
             Slice<CompactReloc>.empty(),
         );
-    let linked_static =
-        link_path_parallel([cgu_one.as_slice(), cgu_local_def.as_slice()].as_slice(), strings.ref, cfg_shared_only)! {
-            _ => std.panic.panic("link_path_parallel static override failed"),
-        }
+    let linked_static = link_path_parallel(
+        [cgu_one.as_slice(), cgu_local_def.as_slice()].as_slice(),
+        strings.ref,
+        cfg_shared_only,
+    )! {
+        _ => std.panic.panic("link_path_parallel static override failed"),
+    }
     std.panic.assert_eq(linked_static.layout.dynamic_size, 0u64);
     std.panic.assert_eq(linked_static.layout.interp_size, 0u64);
 

@@ -143,10 +143,9 @@ where
     quote alloc: lift *A,
 {
     op match {
-        .cleanup_scope
-        or .drop_call
-        or .drop_trait_object
-        or .drop_call_ptr => { plan.unwind_chain.*.unwrap_or(plan.io_chain.*) },
+        .cleanup_scope or .drop_call or .drop_trait_object or .drop_call_ptr => {
+            plan.unwind_chain.*.unwrap_or(plan.io_chain.*)
+        },
         .effect_computation
         or .effect_run
         or .effect_request

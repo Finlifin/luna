@@ -67,14 +67,30 @@ impl IsaFeatureMask {
 
     pub pure fn to_u64(self) -> u64 {
         var bits = 0u64;
-        if self.neon { bits = builtin.math.bit_or(bits, 1u64); }
-        if self.lse { bits = builtin.math.bit_or(bits, 2u64); }
-        if self.crc32 { bits = builtin.math.bit_or(bits, 4u64); }
-        if self.dotprod { bits = builtin.math.bit_or(bits, 8u64); }
-        if self.crypto_aes { bits = builtin.math.bit_or(bits, 16u64); }
-        if self.crypto_pmull { bits = builtin.math.bit_or(bits, 32u64); }
-        if self.rcpc { bits = builtin.math.bit_or(bits, 64u64); }
-        if self.sve { bits = builtin.math.bit_or(bits, 128u64); }
+        if self.neon {
+            bits = builtin.math.bit_or(bits, 1u64);
+        }
+        if self.lse {
+            bits = builtin.math.bit_or(bits, 2u64);
+        }
+        if self.crc32 {
+            bits = builtin.math.bit_or(bits, 4u64);
+        }
+        if self.dotprod {
+            bits = builtin.math.bit_or(bits, 8u64);
+        }
+        if self.crypto_aes {
+            bits = builtin.math.bit_or(bits, 16u64);
+        }
+        if self.crypto_pmull {
+            bits = builtin.math.bit_or(bits, 32u64);
+        }
+        if self.rcpc {
+            bits = builtin.math.bit_or(bits, 64u64);
+        }
+        if self.sve {
+            bits = builtin.math.bit_or(bits, 128u64);
+        }
         bits
     }
 }

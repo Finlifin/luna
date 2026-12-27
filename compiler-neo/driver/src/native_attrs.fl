@@ -292,7 +292,8 @@ test native_cpu_intersects_usable_features {
 }
 
 test native_aarch64_cpuinfo_intersects_all_cores {
-    let v2 = "processor\t: 0\nFeatures\t: fp asimd atomics aes pmull sha2 sha3 crc32 asimddp fphp bf16 i8mm sve sve2 bti paca\n";
+    let v2 =
+        "processor\t: 0\nFeatures\t: fp asimd atomics aes pmull sha2 sha3 crc32 asimddp fphp bf16 i8mm sve sve2 bti paca\n";
     let n1 = "processor\t: 1\nFeatures\t: fp asimd atomics aes pmull sha2 crc32 asimddp fphp\n";
     let v82 = "processor\t: 0\nFeatures\t: fp asimd atomics crc32 asimddp fphp\n";
     let base = "processor\t: 0\nFeatures\t: fp asimd\n";

@@ -250,11 +250,18 @@ impl Lower {
         let key = edges.keys.get(i.as(usize)).ok_or(IirVerifyErr.InvalidControlTarget)!;
         let slots = edges.cleanup_slots.get(i.as(usize)).ok_or(IirVerifyErr.InvalidControlTarget)!;
         let origins =
-            edges.cleanup_origins.as_slice().slice(slots.start_usize(), slots.end_usize())
+            edges
+                .cleanup_origins
+                .as_slice()
+                .slice(slots.start_usize(), slots.end_usize())
                 .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-        return error IirVerifyErr.DanglingRuntimeEnv while not discovery.valid_drop(
-            self.out.*, instruction, key.decl, origins,
-        );
+        return error IirVerifyErr.DanglingRuntimeEnv while not discovery
+            .valid_drop(
+                self.out.*,
+                instruction,
+                key.decl,
+                origins,
+            );
         self.out.*.bind_callee(instruction, key);
     }
 

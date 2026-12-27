@@ -252,7 +252,8 @@ fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior
                     -- Memory analysis has recorded the read and checked its shape.
                     -- The unsafe context obligation is independent of purity.
                     .call(.intrinsic { checked_op, ... })
-                        if checked_op == luna_body_ir.IntrinsicOperation.mem_representation_byte.code() => {
+                        if checked_op
+                            == luna_body_ir.IntrinsicOperation.mem_representation_byte.code() => {
                         flags.no_trap_or_unwind = false;
                     },
 
@@ -591,15 +592,14 @@ test portable_simd_purity_requires_a_registered_register_signature {
     std.panic.assert(not value_operation(u32.MAX, 2usize));
     std.panic.assert(not safe_intrinsic_binding(pair, 0u32, 2usize));
 
-    let memory =
-        [
-            luna_body_ir.IntrinsicOperation.simd_load_aligned,
-            .simd_load_unaligned,
-            .simd_masked_load,
-            .simd_store_aligned,
-            .simd_store_unaligned,
-            .simd_masked_store,
-        ];
+    let memory = [
+        luna_body_ir.IntrinsicOperation.simd_load_aligned,
+        .simd_load_unaligned,
+        .simd_masked_load,
+        .simd_store_aligned,
+        .simd_store_unaligned,
+        .simd_masked_store,
+    ];
     for i in 0usize..memory.len() {
         let op = memory[i].*;
         std.panic.assert(not value_operation(op.code(), op.arity()));
@@ -607,32 +607,30 @@ test portable_simd_purity_requires_a_registered_register_signature {
 }
 
 test non_sync_memory_intrinsics_exclude_writes_atomics_and_wrong_arity {
-    let allowed =
-        [
-            luna_body_ir.IntrinsicOperation.mem_raw_ptr,
-            .mem_ptr_addr,
-            .mem_borrow_str,
-            .mem_raw_read,
-            .mem_ptr_read,
-            .mem_read_unaligned,
-            .mem_compare_bytes,
-            .mem_zeroed,
-            .mem_uninit,
-        ];
+    let allowed = [
+        luna_body_ir.IntrinsicOperation.mem_raw_ptr,
+        .mem_ptr_addr,
+        .mem_borrow_str,
+        .mem_raw_read,
+        .mem_ptr_read,
+        .mem_read_unaligned,
+        .mem_compare_bytes,
+        .mem_zeroed,
+        .mem_uninit,
+    ];
     for i in 0usize..allowed.len() {
         let op = allowed[i].*;
         std.panic.assert(non_sync_memory_intrinsic(op.code(), op.arity()));
         std.panic.assert(not non_sync_memory_intrinsic(op.code(), op.arity() + 1usize));
     }
 
-    let rejected =
-        [
-            luna_body_ir.IntrinsicOperation.mem_raw_write,
-            .mem_ptr_write,
-            .mem_volatile_read,
-            .mem_volatile_write,
-            .abort,
-        ];
+    let rejected = [
+        luna_body_ir.IntrinsicOperation.mem_raw_write,
+        .mem_ptr_write,
+        .mem_volatile_read,
+        .mem_volatile_write,
+        .abort,
+    ];
     for i in 0usize..rejected.len() {
         let op = rejected[i].*;
         std.panic.assert(not non_sync_memory_intrinsic(op.code(), op.arity()));

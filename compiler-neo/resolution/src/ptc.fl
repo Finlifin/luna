@@ -429,7 +429,8 @@ where
                     self.pattern_children.sub_view(mark.pattern_child_len, self.pattern_children.length()),
                     self.formulas.sub_view(mark.formula_len, self.formulas.length()),
                     self.formula_children.sub_view(mark.formula_child_len, self.formula_children.length()),
-                    self.formula_assumptions
+                    self
+                        .formula_assumptions
                         .sub_view(mark.formula_assumption_len, self.formula_assumptions.length()),
                     self.super_traits.sub_view(mark.super_trait_len, self.super_traits.length()),
                     self.active.uf.checkpoint_view(),
@@ -660,10 +661,10 @@ where
     where
         outcomes
             realloc_effect(
-                union_view(self, pool),
-                union_view(self.guards.buffer(), self.proof_view()),
-                alloc,
-            )
+            union_view(self, pool),
+            union_view(self.guards.buffer(), self.proof_view()),
+            alloc,
+        )
                 and read(tree, .external),
     {
         return false while tree.is_empty();
@@ -729,7 +730,14 @@ where
         if prop.is_pure_euf() and not self.has_extended_theories() {
             return self
                 .active
-                .prove(self.assumptions.as_slice(), self.args.as_slice(), self.scope_depth.*, prop, pool, fuel);
+                .prove(
+                    self.assumptions.as_slice(),
+                    self.args.as_slice(),
+                    self.scope_depth.*,
+                    prop,
+                    pool,
+                    fuel,
+                );
         }
         let outcome =
             ptc_theories
@@ -898,7 +906,8 @@ where
     {
         if self.has_extended_theories() {
             if PtcTypeKind.from_pred_code(code) is kind? do {
-                return true while self.prove_in(.has_kind(term, kind), pool, 4096u32).outcome matches .proved(_);
+                return true while self.prove_in(.has_kind(term, kind), pool, 4096u32).outcome
+                    matches .proved(_);
             }
         }
         var at = 0usize;
@@ -931,7 +940,12 @@ where
         self.prove_in(prop, pool, fuel).outcome
     }
 
-    pub fn prove_formula(*self, formula: u32, .pool: ?*SemanticPool = null, .fuel: u32 = 65536u32) -> PtcOutcome
+    pub fn prove_formula(
+        *self,
+        formula: u32,
+        .pool: ?*SemanticPool = null,
+        .fuel: u32 = 65536u32,
+    ) -> PtcOutcome
     where
         outcomes
             realloc_effect(union_view(self, pool'cell, pool'reach), self.proof_view(), alloc)

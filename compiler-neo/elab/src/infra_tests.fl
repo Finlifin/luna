@@ -13,7 +13,8 @@ fn register(input: UnitInput, pt: *PerThread<fc>) where quote fc: *Fcu {
     for i in 0usize..input.range.len_usize() {
         let id = input.decl(i).unwrap();
         let sig = elaborate_decl_sig(pt, input, id)# {
-            emit_diag(d) => std.panic.panic("unexpected diagnostic {} {}", d.code.number, d.message.as_str()),
+            emit_diag(d) =>
+                std.panic.panic("unexpected diagnostic {} {}", d.code.number, d.message.as_str()),
         }
         std
             .panic
@@ -256,12 +257,11 @@ test trait_members_preserve_rigid_projection_identity_across_both_spellings {
     register(input, pt.ref);
     let stream = find(fc.ref, input, "Stream");
     let source = find(fc.ref, input, "Source");
-    let names =
-        [
-            fc.associated(stream, 1usize).unwrap(),
-            fc.associated(stream, 2usize).unwrap(),
-            fc.associated(source, 1usize).unwrap(),
-        ];
+    let names = [
+        fc.associated(stream, 1usize).unwrap(),
+        fc.associated(stream, 2usize).unwrap(),
+        fc.associated(source, 1usize).unwrap(),
+    ];
     var cores = Vec<TermId>.new();
     for i in 0usize..names.len() {
         let sig = fc.ref.decls.signature(names[i].*).unwrap().term();
@@ -839,17 +839,16 @@ test effect_and_quote_lookup_switch_to_the_defining_file {
 }
 
 test constrained_normal_forms_validate_static_and_computed_inputs {
-    let examples =
-        [
-            "pure comptime fn Gate<T: Type> -> Type where requires T == u32 = T; typealias Chosen = "
-            "Gate<bool>;",
-            "pure comptime fn Gate<T: Type> -> Type where requires T == u32 = T; comptime fn Build() "
-            "-> Type { let u: Type = bool; Gate<u> } typealias Chosen = Build();",
-            "struct Gate where T, requires T != bool {} comptime fn Build() -> Type { let u: Type = "
-            "bool; Gate<u> } typealias Chosen = Build();",
-            "pure comptime fn Gate<T: Type> -> Type where requires T == u32 = T; comptime fn Build() "
-            "-> Type { let u: Type = u32; Gate<u> } typealias Chosen = Build();",
-        ];
+    let examples = [
+        "pure comptime fn Gate<T: Type> -> Type where requires T == u32 = T; typealias Chosen = "
+        "Gate<bool>;",
+        "pure comptime fn Gate<T: Type> -> Type where requires T == u32 = T; comptime fn Build() "
+        "-> Type { let u: Type = bool; Gate<u> } typealias Chosen = Build();",
+        "struct Gate where T, requires T != bool {} comptime fn Build() -> Type { let u: Type = "
+        "bool; Gate<u> } typealias Chosen = Build();",
+        "pure comptime fn Gate<T: Type> -> Type where requires T == u32 = T; comptime fn Build() "
+        "-> Type { let u: Type = u32; Gate<u> } typealias Chosen = Build();",
+    ];
     for i in 0usize..examples.len() {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let file = frontend(examples[i].*, fc.ref.strings);
@@ -1616,21 +1615,20 @@ test implementation_signatures_preserve_the_last_rigid_supertrait_projection {
 }
 
 test associated_callable_references_keep_identity_and_check_their_full_signature {
-    let inputs =
-        [
-            "pure comptime fn Payload(tag:Symbol) -> Type { u32 } trait View { assoc F: pure comptime "
-            "fn(Symbol) -> Type; } impl View for u8 { assoc F:pure comptime fn(Symbol) -> Type = "
-            "Payload; }",
-            "pure comptime fn payload(x:T) -> T where T { x } trait View { assoc F: pure comptime "
-            "fn(u32) -> u32; } impl View for u8 { assoc F:pure comptime fn(u32) -> u32 = "
-            "payload<u32>; }",
-            "pure comptime fn Payload(tag:u32) -> Type { u32 } trait View { assoc F: pure comptime "
-            "fn(Symbol) -> Type; } impl View for u8 { assoc F:pure comptime fn(Symbol) -> Type = "
-            "Payload; }",
-            "comptime fn Payload(tag:Symbol) -> Type { u32 } trait View { assoc F: pure comptime "
-            "fn(Symbol) -> Type; } impl View for u8 { assoc F:pure comptime fn(Symbol) -> Type = "
-            "Payload; }",
-        ];
+    let inputs = [
+        "pure comptime fn Payload(tag:Symbol) -> Type { u32 } trait View { assoc F: pure comptime "
+        "fn(Symbol) -> Type; } impl View for u8 { assoc F:pure comptime fn(Symbol) -> Type = "
+        "Payload; }",
+        "pure comptime fn payload(x:T) -> T where T { x } trait View { assoc F: pure comptime "
+        "fn(u32) -> u32; } impl View for u8 { assoc F:pure comptime fn(u32) -> u32 = "
+        "payload<u32>; }",
+        "pure comptime fn Payload(tag:u32) -> Type { u32 } trait View { assoc F: pure comptime "
+        "fn(Symbol) -> Type; } impl View for u8 { assoc F:pure comptime fn(Symbol) -> Type = "
+        "Payload; }",
+        "comptime fn Payload(tag:Symbol) -> Type { u32 } trait View { assoc F: pure comptime "
+        "fn(Symbol) -> Type; } impl View for u8 { assoc F:pure comptime fn(Symbol) -> Type = "
+        "Payload; }",
+    ];
     for i in 0usize..inputs.len() {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let file = frontend(inputs[i].*, fc.ref.strings);
@@ -1664,15 +1662,14 @@ test associated_callable_references_keep_identity_and_check_their_full_signature
 }
 
 test method_domains_wait_for_the_full_index_and_reject_missing_evidence {
-    let inputs =
-        [
-            "trait Allowed {} struct Req where T :- Allowed {} trait Api { fn send(self, "
-            "value:Req<u32>); } impl Api for u8 { fn send(self, value:Req<u32>) {} } impl Allowed for "
-            "u32 {}",
-            "trait Allowed {} struct Req where T :- Allowed {} trait Api { fn send(self, "
-            "value:Req<u32>); } impl Api for u8 { fn send(self, value:Req<u32>) {} } impl Allowed for "
-            "i32 {}",
-        ];
+    let inputs = [
+        "trait Allowed {} struct Req where T :- Allowed {} trait Api { fn send(self, "
+        "value:Req<u32>); } impl Api for u8 { fn send(self, value:Req<u32>) {} } impl Allowed for "
+        "u32 {}",
+        "trait Allowed {} struct Req where T :- Allowed {} trait Api { fn send(self, "
+        "value:Req<u32>); } impl Api for u8 { fn send(self, value:Req<u32>) {} } impl Allowed for "
+        "i32 {}",
+    ];
     for i in 0usize..inputs.len() {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let file = frontend(inputs[i].*, fc.ref.strings);
@@ -2206,10 +2203,11 @@ test mounted_type_predicates_distinguish_structures_from_trait_heads {
     let target = TargetSpec.host_x86_64_linux();
     let (key, empty, marker, choice) = do {
         var fc = Fcu.new(target);
-        let hir = frontend(
-            "pub struct Empty {} pub trait Marker {} pub enum Choice { one, two, }",
-            fc.ref.strings,
-        );
+        let hir =
+            frontend(
+                "pub struct Empty {} pub trait Marker {} pub enum Choice { one, two, }",
+                fc.ref.strings,
+            );
         let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
         do {
             var pt = PerThread<fc.ref>.new(0u16);
@@ -2232,10 +2230,11 @@ test mounted_type_predicates_distinguish_structures_from_trait_heads {
 
 test variadic_collector_uses_the_published_dependent_domain_without_source {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    let up = frontend(
-        "pub struct Bag where T {} pub pure comptime fn Group<T:Type, ...items:Bag<T>> -> Type;",
-        fc.ref.strings,
-    );
+    let up =
+        frontend(
+            "pub struct Bag where T {} pub pure comptime fn Group<T:Type, ...items:Bag<T>> -> Type;",
+            fc.ref.strings,
+        );
     let up_input = UnitInput.new(up.ref, ingest_file(fc.ref, up.ref)).unwrap();
     do {
         var pt = PerThread<fc.ref>.new(0u16);
@@ -2296,10 +2295,12 @@ fn check_mounted_type_alias(published: bool) {
         std.panic.assert_eq(input.for_decl(alias).is_some(), hydrate);
         let consumer = input.decl(0usize).unwrap();
         var pt = PerThread<reader.ref>.new(0u16);
-        let result = pt.ensure_unit(
-            luna_fcu.AnalUnit.of(.nominal_header, consumer.raw_u32()),
-            |worker, _key| infra_headers.provide_header(worker, input, consumer, .nominal_header),
-        );
+        let result =
+            pt
+                .ensure_unit(
+                    luna_fcu.AnalUnit.of(.nominal_header, consumer.raw_u32()),
+                    |worker, _key| infra_headers.provide_header(worker, input, consumer, .nominal_header),
+                );
         if published {
             let _ = result.unwrap();
             std.panic.assert_eq(reader.field_type(consumer, 0usize), TermId.ty_u32);
@@ -2329,13 +2330,14 @@ test mounted_collector_reserves_fixed_suffix_and_round_trips_empty_values {
     let path = temp.as_str();
     let (digest, product, empty, pair) = do {
         var up = Fcu.new(target);
-        let hir = frontend(
-            "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
-            "pub pure comptime fn Product<H: Type, ...Parts: List<Type>, Z: Type> -> Type; "
-            "pub typealias Empty = Product<u16, u64>; "
-            "pub typealias Pair = Product<u16, i32, bool, u64>;",
-            up.ref.strings,
-        );
+        let hir =
+            frontend(
+                "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+                "pub pure comptime fn Product<H: Type, ...Parts: List<Type>, Z: Type> -> Type; "
+                "pub typealias Empty = Product<u16, u64>; "
+                "pub typealias Pair = Product<u16, i32, bool, u64>;",
+                up.ref.strings,
+            );
         var input = UnitInput.new(hir.ref, ingest_file(up.ref, hir.ref)).unwrap();
         input.builtin_root = hir.module;
         literals.prepare_literals(up.ref, input);
@@ -2353,13 +2355,16 @@ test mounted_collector_reserves_fixed_suffix_and_round_trips_empty_values {
             let named = [pack];
             let fixed = [TermId.ty_u16, TermId.ty_u64];
             var binder = sigs.Binder.open(up.ref, input, head).unwrap();
-            let direct = binder.apply_terms(head, fixed.as_slice(), slot.as_slice(), named.as_slice()).unwrap();
+            let direct =
+                binder.apply_terms(head, fixed.as_slice(), slot.as_slice(), named.as_slice()).unwrap();
             std.panic.assert_eq(direct, pair);
             let excess = [TermId.ty_u16, TermId.ty_i32, TermId.ty_u64];
-            std.panic.assert(
-                binder.apply_terms(head, excess.as_slice(), slot.as_slice(), named.as_slice())
-                    matches error unit_elab.ElabErr.InvalidCall,
-            );
+            std
+                .panic
+                .assert(
+                    binder.apply_terms(head, excess.as_slice(), slot.as_slice(), named.as_slice())
+                        matches error unit_elab.ElabErr.InvalidCall,
+                );
         }
         let key = up.export_flimg(hir.pkg, path, .include_all_bodies = true).unwrap();
         (key, head, a, b)
@@ -2398,14 +2403,15 @@ test ordinary_angle_application_keeps_the_positional_collector_for_the_call {
     let path = temp.as_str();
     let (digest, generic, plain, tuple) = do {
         var up = Fcu.new(target);
-        let hir = frontend(
-            "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
-            "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
-            "pub struct Bag where T {} "
-            "pub fn first(...parts: Bag<T>) -> T where T; "
-            "pub fn fixed(...parts: Bag<u32>) -> u32;",
-            up.ref.strings,
-        );
+        let hir =
+            frontend(
+                "pub const List: pure comptime fn<T: Type> -> Type = .List'builtin; "
+                "pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = .Tuple'builtin; "
+                "pub struct Bag where T {} "
+                "pub fn first(...parts: Bag<T>) -> T where T; "
+                "pub fn fixed(...parts: Bag<u32>) -> u32;",
+                up.ref.strings,
+            );
         var input = UnitInput.new(hir.ref, ingest_file(up.ref, hir.ref)).unwrap();
         input.builtin_root = hir.module;
         literals.prepare_literals(up.ref, input);
@@ -2429,11 +2435,12 @@ test ordinary_angle_application_keeps_the_positional_collector_for_the_call {
     check_collector_phase(fc.ref, input, generic, plain, tuple);
 
     var code = 0u16;
-    let body = expr_tests.program(
-        "struct Bag where T {} fn first(...parts: Bag<T>) -> T where T; "
-        "fn run() -> u32 { first<u32>(.parts = Bag<u32> {}) }",
-        code.ref,
-    )! {
+    let body = expr_tests
+        .program(
+            "struct Bag where T {} fn first(...parts: Bag<T>) -> T where T; "
+            "fn run() -> u32 { first<u32>(.parts = Bag<u32> {}) }",
+            code.ref,
+        )! {
         err => std.panic.panic("whole collector argument rejected {} {}", code, err'tag_name),
     }
     std.panic.assert(body.witnesses_slice().is_empty());
@@ -2470,13 +2477,14 @@ test mounted_signatures_preserve_all_collector_slots_and_c_tail {
     let path = temp.as_str();
     let (digest, pair, mixed) = do {
         var up = Fcu.new(target);
-        let hir = frontend(
-            "pub pure comptime fn abi(name: Symbol) -> Object { { __flurry_abi: name } } "
-            "pub typealias Any = .Any'builtin; "
-            "pub fn route(...p: u8, fixed: bool, ...q: u16) -> u32; "
-            "pub typealias Foreign = ^attrs.abi(.c) unsafe fn(...fixed: u8, ...args: Any) -> u32;",
-            up.ref.strings,
-        );
+        let hir =
+            frontend(
+                "pub pure comptime fn abi(name: Symbol) -> Object { { __flurry_abi: name } } "
+                "pub typealias Any = .Any'builtin; "
+                "pub fn route(...p: u8, fixed: bool, ...q: u16) -> u32; "
+                "pub typealias Foreign = ^attrs.abi(.c) unsafe fn(...fixed: u8, ...args: Any) -> u32;",
+                up.ref.strings,
+            );
         var input = UnitInput.new(hir.ref, ingest_file(up.ref, hir.ref)).unwrap();
         input.builtin_root = hir.module;
         input.attrs_root = hir.module;
@@ -2584,14 +2592,15 @@ test normal_form_arguments_run_the_comptime_collector_before_interning {
 
 test returned_refcell_preserves_the_pointer_place_and_rejects_nonpointers {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    let file = frontend(
-        "struct Cell { left: u32, right: u32, } "
-        "fn from_view(x: *Cell) -> &x.left'refcell *u32; "
-        "fn from_pointer(x: *Cell) -> &x.left *u32; "
-        "fn from_other(x: *Cell) -> &x.right'refcell *u32; "
-        "fn from_scalar(x: Cell) -> &x.left'refcell *u32;",
-        fc.ref.strings,
-    );
+    let file =
+        frontend(
+            "struct Cell { left: u32, right: u32, } "
+            "fn from_view(x: *Cell) -> &x.left'refcell *u32; "
+            "fn from_pointer(x: *Cell) -> &x.left *u32; "
+            "fn from_other(x: *Cell) -> &x.right'refcell *u32; "
+            "fn from_scalar(x: Cell) -> &x.left'refcell *u32;",
+            fc.ref.strings,
+        );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     let view = registered_signature(fc.ref, input, "from_view");
     let pointer = registered_signature(fc.ref, input, "from_pointer");

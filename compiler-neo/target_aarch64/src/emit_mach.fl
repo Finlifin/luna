@@ -158,8 +158,7 @@ derive Clone, Copy, Eq, Debug for ResolvedEdit;
 
 -- Trackable allocatable GPRs (`x0..x28`, excluding scratch `x16`/`x17`, Darwin-reserved `x18`,
 -- frame pointer `x29`, link register `x30`, and `sp`/`xzr` 31).
-pure fn is_trackable_gpr_hw(hw: u8) -> bool =
-    hw < 29u8 and hw != 16u8 and hw != 17u8 and hw != 18u8;
+pure fn is_trackable_gpr_hw(hw: u8) -> bool = hw < 29u8 and hw != 16u8 and hw != 17u8 and hw != 18u8;
 
 -- Check legal ARM64 `LDP`/`STP` signed 7-bit scaled offset pair (`imm7 in -64..=63`).
 -- Returns `(lower_offset, swapped)` if `|off1 - off0| == stride` and alignment/range are legal.
@@ -185,12 +184,16 @@ where
     quote fa: lift *FA,
 {
     if op.as_fixed_preg() is fp? do {
-        if preg_to_gpr(fp) is r? do { return r; }
+        if preg_to_gpr(fp) is r? do {
+            return r;
+        }
     }
     if op.as_vreg() is v? do {
         if func.assigned_loc(v) is loc? do {
             if loc.as_reg() is p? do {
-                if preg_to_gpr(p) is r? do { return r; }
+                if preg_to_gpr(p) is r? do {
+                    return r;
+                }
             }
         }
     }
@@ -206,12 +209,16 @@ where
     quote fa: lift *FA,
 {
     if op.as_fixed_preg() is fp? do {
-        if preg_to_gpr(fp) is r? do { return r; }
+        if preg_to_gpr(fp) is r? do {
+            return r;
+        }
     }
     if op.as_vreg() is v? do {
         if func.assigned_loc(v) is loc? do {
             if loc.as_reg() is p? do {
-                if preg_to_gpr(p) is r? do { return r; }
+                if preg_to_gpr(p) is r? do {
+                    return r;
+                }
             }
         }
     }
@@ -227,12 +234,16 @@ where
     quote fa: lift *FA,
 {
     if op.as_fixed_preg() is fp? do {
-        if preg_to_vec(fp) is r? do { return r; }
+        if preg_to_vec(fp) is r? do {
+            return r;
+        }
     }
     if op.as_vreg() is v? do {
         if func.assigned_loc(v) is loc? do {
             if loc.as_reg() is p? do {
-                if preg_to_vec(p) is r? do { return r; }
+                if preg_to_vec(p) is r? do {
+                    return r;
+                }
             }
         }
     }
@@ -254,12 +265,10 @@ where
 -- =============================================================================
 -- Per-block `ReloadState` (parity with `target_x86_64`) & `ExtState` peephole
 -- =============================================================================
-
 struct ReloadState {
     known: u32 = 0u32,
-    values: Array<
-        PhysLoc,
-        32usize> = Array<PhysLoc, 32usize>.from_repeat(PhysLoc.from_reg(PReg.gp(0u8).unwrap())),
+    values: Array<PhysLoc, 32usize> = Array<PhysLoc, 32usize>
+        .from_repeat(PhysLoc.from_reg(PReg.gp(0u8).unwrap())),
 }
 
 impl ReloadState {
@@ -273,7 +282,9 @@ impl ReloadState {
             self.known.* = 0u32;
         } else {
             self.known.* =
-                builtin.math.bit_and(self.known.*, builtin.math.bit_xor(u32.MAX, 1u32.wrapping_shl(hw.as(u32))));
+                builtin
+                    .math
+                    .bit_and(self.known.*, builtin.math.bit_xor(u32.MAX, 1u32.wrapping_shl(hw.as(u32))));
         }
     }
 
@@ -420,11 +431,9 @@ impl ReloadState {
                                 mask = builtin.math.bit_and(mask, mask - 1u32);
                                 let cur = self.values[reg.as(usize)].*;
                                 if cur.as_stack_slot() is slot_i? do {
-                                    let is_priv_spill = if func.spill_slots.get(slot_i.as(usize)) is info? do {
-                                        info.kind == .spill
-                                    } else {
-                                        false
-                                    }
+                                    let is_priv_spill = if
+                                        func.spill_slots.get(slot_i.as(usize)) is info? do
+                                    { info.kind == .spill } else { false }
                                     if not is_priv_spill {
                                         self.forget(reg);
                                     }
@@ -440,10 +449,17 @@ impl ReloadState {
         }
         -- Propagate 64-bit register copies when source is known.
         if op == .mov_rr64 and ops.len() >= 2usize {
-            if try_resolve_op_gpr_opt(func, ops[0usize].*) is d? and try_resolve_op_gpr_opt(func, ops[1usize].*) is s? do {
+            if
+                try_resolve_op_gpr_opt(func, ops[0usize].*) is d? and try_resolve_op_gpr_opt(
+                    func,
+                    ops[1usize].*,
+                ) is s? do
+            {
                 if d != s {
                     let sbit = 1u32.wrapping_shl(s.raw_u8().as(u32));
-                    if is_trackable_gpr_hw(s.raw_u8()) and builtin.math.bit_and(self.known.*, sbit) != 0u32 {
+                    if
+                        is_trackable_gpr_hw(s.raw_u8()) and builtin.math.bit_and(self.known.*, sbit) != 0u32
+                    {
                         self.remember(d.raw_u8(), self.values[s.raw_u8().as(usize)].*);
                     } else {
                         self.forget(d.raw_u8());
@@ -459,7 +475,9 @@ impl ReloadState {
                 if try_resolve_op_gpr_opt(func, mop) is d? do {
                     self.forget(d.raw_u8());
                 } else if mop.as_fixed_preg() is fp? do {
-                    if preg_to_gpr(fp) is g? do { self.forget(g.raw_u8()); }
+                    if preg_to_gpr(fp) is g? do {
+                        self.forget(g.raw_u8());
+                    }
                 }
             }
         }
@@ -536,9 +554,15 @@ impl ExtState {
         self.forget(d);
         return while not is_trackable_gpr_hw(d.raw_u8());
         let db = 1u32.wrapping_shl(d.raw_u8().as(u32));
-        if z32 { self.zext32.* = builtin.math.bit_or(self.zext32.*, db); }
-        if z31 { self.zext31.* = builtin.math.bit_or(self.zext31.*, db); }
-        if s32 { self.sext32.* = builtin.math.bit_or(self.sext32.*, db); }
+        if z32 {
+            self.zext32.* = builtin.math.bit_or(self.zext32.*, db);
+        }
+        if z31 {
+            self.zext31.* = builtin.math.bit_or(self.zext31.*, db);
+        }
+        if s32 {
+            self.sext32.* = builtin.math.bit_or(self.sext32.*, db);
+        }
     }
 
     fn mark_const64(*self, r: Gpr64, c: u64) {
@@ -587,7 +611,6 @@ impl ExtState {
 -- =============================================================================
 -- Cold-block classification, placement & `.text.cold` split heuristics
 -- =============================================================================
-
 fn try_classify_cold_blocks(
     func: *MachFunc<.A = FA, .allocator = fa>,
 ) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
@@ -615,7 +638,11 @@ where
                         is_trap = true;
                     }
                 }
-                if not meta.is_loop_header and meta.align_bytes <= 1u8 and func.block_succ_slice(id).is_empty() {
+                if
+                    not meta.is_loop_header
+                        and meta.align_bytes <= 1u8
+                        and func.block_succ_slice(id).is_empty()
+                {
                     for ii in 0usize..insts.len() {
                         if func.inst_row(insts[ii].*) is irow? do {
                             if irow.flags.is_call and irow.flags.is_cold {
@@ -796,7 +823,6 @@ where
 -- =============================================================================
 -- Cross-section branch emission helpers (`R_AARCH64_JUMP26`, ELF64 & Mach-O safe)
 -- =============================================================================
-
 fn try_emit_b_target(
     cur_sec: u16,
     dst_sec: u16,
@@ -831,7 +857,6 @@ where
 -- =============================================================================
 -- Physical move / edit-batch / edge-copy emission with `LDP`/`STP` pair folding
 -- =============================================================================
-
 fn try_emit_phys_move(
     func: *MachFunc<.A = FA, .allocator = fa>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
@@ -1082,7 +1107,6 @@ where
 -- =============================================================================
 -- Prologue / Epilogue & Outgoing Stack Args (`STP`/`LDP` paired)
 -- =============================================================================
-
 fn collect_saved_gprs_m(mask: u32) -> Tuple<Array<Gpr64, 16usize>, usize> {
     var regs = Array<Gpr64, 16usize>.from_repeat(Gpr64.x19);
     var cnt = 0usize;
@@ -1176,14 +1200,15 @@ where
     try_emit_mach_callee_saves(code, gp_list, vec_list, true)!;
     if total <= 504u32 {
         map_enc(
-            code.try_ldp_gp(
-                RegWidth.w64,
-                Gpr64.fp.as_zr(),
-                Gpr64.lr.as_zr(),
-                GprOrSp.sp,
-                total.as(i32),
-                .mode = PairAddrMode.post_index,
-            ),
+            code
+                .try_ldp_gp(
+                    RegWidth.w64,
+                    Gpr64.fp.as_zr(),
+                    Gpr64.lr.as_zr(),
+                    GprOrSp.sp,
+                    total.as(i32),
+                    .mode = PairAddrMode.post_index,
+                ),
         )!;
     } else {
         map_enc(code.try_ldp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
@@ -1243,7 +1268,9 @@ where
                 let op1 = ops[arg_idx.get(k + 1usize).unwrap()].*;
                 if op1.reg_class != .vec128 and cur_off <= 504u32 and (cur_off % 8u32) == 0u32 {
                     let r1 = resolve_op_gpr(func, op1)!;
-                    map_enc(code.try_stp_gp(RegWidth.w64, r0.as_zr(), r1.as_zr(), GprOrSp.sp, cur_off.as(i32)))!;
+                    map_enc(
+                        code.try_stp_gp(RegWidth.w64, r0.as_zr(), r1.as_zr(), GprOrSp.sp, cur_off.as(i32)),
+                    )!;
                     cur_off += 16u32;
                     k += 2usize;
                     continue;
@@ -1260,7 +1287,6 @@ where
 -- =============================================================================
 -- Adjacent in-block memory load/store `LDP`/`STP` pair folding
 -- =============================================================================
-
 fn try_emit_paired_mem_insts(
     func: *MachFunc<.A = FA, .allocator = fa>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
@@ -1289,7 +1315,11 @@ where
             return false while b0 != b1;
             let d0 = ops0[2usize].*.payload'bitvec.as(i32);
             let d1 = ops1[2usize].*.payload'bitvec.as(i32);
-            let (rw, stride): Tuple<RegWidth, i32> = if op == .str_m64 { (RegWidth.w64, 8i32) } else { (RegWidth.w32, 4i32) }
+            let (rw, stride): Tuple<RegWidth, i32> = if op == .str_m64 {
+                (RegWidth.w64, 8i32)
+            } else {
+                (RegWidth.w32, 4i32)
+            }
             let (lo, swapped)? = can_pair_offs(d0, d1, stride, false) else { return false; }
             let v0 = resolve_op_gpr(func, ops0[0usize].*)!;
             let v1 = resolve_op_gpr(func, ops1[0usize].*)!;
@@ -1310,7 +1340,11 @@ where
             return false while t0 == t1 or t0 == b0;
             let d0 = ops0[2usize].*.payload'bitvec.as(i32);
             let d1 = ops1[2usize].*.payload'bitvec.as(i32);
-            let (rw, stride): Tuple<RegWidth, i32> = if op == .ldr_m64 { (RegWidth.w64, 8i32) } else { (RegWidth.w32, 4i32) }
+            let (rw, stride): Tuple<RegWidth, i32> = if op == .ldr_m64 {
+                (RegWidth.w64, 8i32)
+            } else {
+                (RegWidth.w32, 4i32)
+            }
             let (lo, swapped)? = can_pair_offs(d0, d1, stride, false) else { return false; }
             let (a, b) = if swapped { (t1, t0) } else { (t0, t1) }
             map_enc(code.try_ldp_gp(rw, a.as_zr(), b.as_zr(), b0.as_sp(), lo))!;
@@ -1360,9 +1394,17 @@ where
             let w0 = if ops0.len() >= 4usize { ops0[3usize].*.payload } else { 8u32 }
             let w1 = if ops1.len() >= 4usize { ops1[3usize].*.payload } else { 8u32 }
             return false while w0 != w1 or (w0 != 8u32 and w0 != 4u32);
-            let off0 = slot_offset_of(func, ops0[1usize].*.payload.as(usize))! + ops0[2usize].*.payload'bitvec.as(i32);
-            let off1 = slot_offset_of(func, ops1[1usize].*.payload.as(usize))! + ops1[2usize].*.payload'bitvec.as(i32);
-            let (rw, stride): Tuple<RegWidth, i32> = if w0 == 8u32 { (RegWidth.w64, 8i32) } else { (RegWidth.w32, 4i32) }
+            let off0 =
+                slot_offset_of(func, ops0[1usize].*.payload.as(usize))!
+                    + ops0[2usize].*.payload'bitvec.as(i32);
+            let off1 =
+                slot_offset_of(func, ops1[1usize].*.payload.as(usize))!
+                    + ops1[2usize].*.payload'bitvec.as(i32);
+            let (rw, stride): Tuple<RegWidth, i32> = if w0 == 8u32 {
+                (RegWidth.w64, 8i32)
+            } else {
+                (RegWidth.w32, 4i32)
+            }
             let (lo, swapped)? = can_pair_offs(off0, off1, stride, false) else { return false; }
             let v0 = resolve_op_gpr(func, ops0[0usize].*)!;
             let v1 = resolve_op_gpr(func, ops1[0usize].*)!;
@@ -1379,9 +1421,17 @@ where
             let t0 = resolve_op_gpr(func, ops0[0usize].*)!;
             let t1 = resolve_op_gpr(func, ops1[0usize].*)!;
             return false while t0 == t1;
-            let off0 = slot_offset_of(func, ops0[1usize].*.payload.as(usize))! + ops0[2usize].*.payload'bitvec.as(i32);
-            let off1 = slot_offset_of(func, ops1[1usize].*.payload.as(usize))! + ops1[2usize].*.payload'bitvec.as(i32);
-            let (rw, stride): Tuple<RegWidth, i32> = if w0 == 8u32 { (RegWidth.w64, 8i32) } else { (RegWidth.w32, 4i32) }
+            let off0 =
+                slot_offset_of(func, ops0[1usize].*.payload.as(usize))!
+                    + ops0[2usize].*.payload'bitvec.as(i32);
+            let off1 =
+                slot_offset_of(func, ops1[1usize].*.payload.as(usize))!
+                    + ops1[2usize].*.payload'bitvec.as(i32);
+            let (rw, stride): Tuple<RegWidth, i32> = if w0 == 8u32 {
+                (RegWidth.w64, 8i32)
+            } else {
+                (RegWidth.w32, 4i32)
+            }
             let (lo, swapped)? = can_pair_offs(off0, off1, stride, false) else { return false; }
             let (a, b) = if swapped { (t1, t0) } else { (t0, t1) }
             map_enc(code.try_ldp_gp(rw, a.as_zr(), b.as_zr(), Gpr64.fp.as_sp(), lo))!;
@@ -1403,7 +1453,6 @@ where
 -- =============================================================================
 -- Single post-RA instruction emission
 -- =============================================================================
-
 fn try_emit_mach_inst(
     func: *MachFunc<.A = FA, .allocator = fa>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
@@ -1430,7 +1479,9 @@ where
     quote alloc: lift *A,
 {
     let row = func.inst_row(iid).unwrap();
-    let op? = Aarch64MachOp.from_code(row.opcode) else { return error Aarch64CodegenErr.UnsupportedMachOpcode; }
+    let op? = Aarch64MachOp.from_code(row.opcode) else {
+        return error Aarch64CodegenErr.UnsupportedMachOpcode;
+    }
     let ops = func.inst_operands(iid);
 
     op match {
@@ -1652,28 +1703,44 @@ where
             let l = resolve_op_gpr(func, ops[1usize].*)!;
             let r = resolve_op_gpr(func, ops[2usize].*)!;
             code.try_and_reg(RegWidth.w64, d.as_zr(), l.as_zr(), r.as_zr())!;
-            if ext.is_zext32(l) or ext.is_zext32(r) { ext.mark_zext32(d); } else { ext.forget(d); }
+            if ext.is_zext32(l) or ext.is_zext32(r) {
+                ext.mark_zext32(d);
+            } else {
+                ext.forget(d);
+            }
         },
         .orr_rr64 => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
             let l = resolve_op_gpr(func, ops[1usize].*)!;
             let r = resolve_op_gpr(func, ops[2usize].*)!;
             code.try_orr_reg(RegWidth.w64, d.as_zr(), l.as_zr(), r.as_zr())!;
-            if ext.is_zext32(l) and ext.is_zext32(r) { ext.mark_zext32(d); } else { ext.forget(d); }
+            if ext.is_zext32(l) and ext.is_zext32(r) {
+                ext.mark_zext32(d);
+            } else {
+                ext.forget(d);
+            }
         },
         .eor_rr64 => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
             let l = resolve_op_gpr(func, ops[1usize].*)!;
             let r = resolve_op_gpr(func, ops[2usize].*)!;
             code.try_eor_reg(RegWidth.w64, d.as_zr(), l.as_zr(), r.as_zr())!;
-            if ext.is_zext32(l) and ext.is_zext32(r) { ext.mark_zext32(d); } else { ext.forget(d); }
+            if ext.is_zext32(l) and ext.is_zext32(r) {
+                ext.mark_zext32(d);
+            } else {
+                ext.forget(d);
+            }
         },
         .bic_rr64 => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
             let l = resolve_op_gpr(func, ops[1usize].*)!;
             let r = resolve_op_gpr(func, ops[2usize].*)!;
             code.try_bic_reg(RegWidth.w64, d.as_zr(), r.as_zr(), l.as_zr())!;
-            if ext.is_zext32(r) { ext.mark_zext32(d); } else { ext.forget(d); }
+            if ext.is_zext32(r) {
+                ext.mark_zext32(d);
+            } else {
+                ext.forget(d);
+            }
         },
         .lsl_rr64 => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
@@ -1687,7 +1754,11 @@ where
             let l = resolve_op_gpr(func, ops[1usize].*)!;
             let r = resolve_op_gpr(func, ops[2usize].*)!;
             code.try_lsrv(RegWidth.w64, d.as_zr(), l.as_zr(), r.as_zr())!;
-            if ext.is_zext32(l) { ext.mark_zext32(d); } else { ext.forget(d); }
+            if ext.is_zext32(l) {
+                ext.mark_zext32(d);
+            } else {
+                ext.forget(d);
+            }
         },
         .asr_rr64 => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
@@ -1728,7 +1799,11 @@ where
             let l = resolve_op_gpr(func, ops[1usize].*)!;
             let sh = (ops[2usize].*.payload % 64u32).as(u8);
             map_enc(code.try_asr_imm(RegWidth.w64, d.as_zr(), l.as_zr(), sh))!;
-            if sh >= 32u8 { ext.mark_sext32(d); } else { ext.forget(d); }
+            if sh >= 32u8 {
+                ext.mark_sext32(d);
+            } else {
+                ext.forget(d);
+            }
         },
         .ror_ri => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
@@ -1828,7 +1903,15 @@ where
                 }
             } else {
                 map_enc(code.try_ubfx(RegWidth.w64, Gpr64.x16.as_zr(), lo.as_zr(), 0u8, lo_bits))!;
-                code.try_orr_reg(RegWidth.w64, d.as_zr(), Gpr64.x16.as_zr(), hi.as_zr(), .shift = ShiftType.lsl, .amount = lo_bits)!;
+                code
+                    .try_orr_reg(
+                        RegWidth.w64,
+                        d.as_zr(),
+                        Gpr64.x16.as_zr(),
+                        hi.as_zr(),
+                        .shift = ShiftType.lsl,
+                        .amount = lo_bits,
+                    )!;
                 ext.forget(d);
             }
         },
@@ -1851,10 +1934,20 @@ where
             } else {
                 let low_mask = 1u64.wrapping_shl(width_bits) - 1u64;
                 let field_mask = low_mask.wrapping_shl(start_bits);
-                map_enc(code.try_ubfx(RegWidth.w64, Gpr64.x17.as_zr(), ins_w.as_zr(), 0u8, width_bits.as(u8)))!;
+                map_enc(
+                    code.try_ubfx(RegWidth.w64, Gpr64.x17.as_zr(), ins_w.as_zr(), 0u8, width_bits.as(u8)),
+                )!;
                 code.try_mov_imm64(Gpr64.x16, field_mask)!;
                 code.try_bic_reg(RegWidth.w64, d.as_zr(), old_w.as_zr(), Gpr64.x16.as_zr())!;
-                code.try_orr_reg(RegWidth.w64, d.as_zr(), d.as_zr(), Gpr64.x17.as_zr(), .shift = ShiftType.lsl, .amount = start_bits.as(u8))!;
+                code
+                    .try_orr_reg(
+                        RegWidth.w64,
+                        d.as_zr(),
+                        d.as_zr(),
+                        Gpr64.x17.as_zr(),
+                        .shift = ShiftType.lsl,
+                        .amount = start_bits.as(u8),
+                    )!;
                 ext.forget(d);
             }
         },
@@ -1870,7 +1963,9 @@ where
             map_enc(code.try_b_cond_label(CondCode.hs, full_lbl))!;
             code.try_movz(RegWidth.w64, Gpr64.x16.as_zr(), 1u16, 0u8)!;
             code.try_lslv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
-            map_enc(code.try_sub_imm(RegWidth.w64, Gpr64.x16.as_sp(), Gpr64.x16.as_sp(), 1u16, Shift12.lsl0))!;
+            map_enc(
+                code.try_sub_imm(RegWidth.w64, Gpr64.x16.as_sp(), Gpr64.x16.as_sp(), 1u16, Shift12.lsl0),
+            )!;
             code.try_and_reg(RegWidth.w64, d.as_zr(), d.as_zr(), Gpr64.x16.as_zr())!;
             map_enc_only(code.bind_label(full_lbl))!;
             ext.forget(d);
@@ -1891,7 +1986,9 @@ where
             map_enc(code.try_cmp_imm(RegWidth.w64, Gpr64.x17.as_sp(), 64u16))!;
             map_enc(code.try_b_cond_label(CondCode.hs, done_lbl))!;
             code.try_neg_reg(RegWidth.w64, Gpr64.x17.as_zr(), Gpr64.x17.as_zr())!;
-            map_enc(code.try_add_imm(RegWidth.w64, Gpr64.x17.as_sp(), Gpr64.x17.as_sp(), 64u16, Shift12.lsl0))!;
+            map_enc(
+                code.try_add_imm(RegWidth.w64, Gpr64.x17.as_sp(), Gpr64.x17.as_sp(), 64u16, Shift12.lsl0),
+            )!;
             code.try_lslv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
             code.try_lsrv(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
             map_enc_only(code.bind_label(done_lbl))!;
@@ -1917,7 +2014,11 @@ where
             let s = resolve_op_gpr(func, ops[1usize].*)!;
             map_enc(code.try_sub_imm(RegWidth.w64, Gpr64.x16.as_sp(), s.as_sp(), 1u16, Shift12.lsl0))!;
             code.try_and_reg(RegWidth.w64, d.as_zr(), s.as_zr(), Gpr64.x16.as_zr())!;
-            if ext.is_zext32(s) { ext.mark_zext32(d); } else { ext.forget(d); }
+            if ext.is_zext32(s) {
+                ext.mark_zext32(d);
+            } else {
+                ext.forget(d);
+            }
         },
         .cmp_ri12 => {
             let l = resolve_op_gpr(func, ops[0usize].*)!;
@@ -1946,7 +2047,11 @@ where
             let f = resolve_op_gpr(func, ops[2usize].*)!;
             let cc = CondCode.from_u8(ops[3usize].*.payload.as(u8)).unwrap_or(CondCode.ne);
             code.try_csel(RegWidth.w64, d.as_zr(), t.as_zr(), f.as_zr(), cc)!;
-            if ext.is_zext32(t) and ext.is_zext32(f) { ext.mark_zext32(d); } else { ext.forget(d); }
+            if ext.is_zext32(t) and ext.is_zext32(f) {
+                ext.mark_zext32(d);
+            } else {
+                ext.forget(d);
+            }
         },
         .csinc_cc => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
@@ -2041,8 +2146,11 @@ where
         },
         .ldr_slot64 => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
-            let off = slot_offset_of(func, ops[1usize].*.payload.as(usize))!
-                + if ops.len() >= 3usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            let off = slot_offset_of(func, ops[1usize].*.payload.as(usize))! + if ops.len() >= 3usize {
+                ops[2usize].*.payload'bitvec.as(i32)
+            } else {
+                0i32
+            }
             let wb = if ops.len() >= 4usize { ops[3usize].*.payload } else { 8u32 }
             map_enc(code.try_ldr_any_off(wb, d, Gpr64.fp.as_sp(), off))!;
             wb match {
@@ -2053,8 +2161,11 @@ where
         },
         .str_slot64 => {
             let v = resolve_op_gpr(func, ops[0usize].*)!;
-            let off = slot_offset_of(func, ops[1usize].*.payload.as(usize))!
-                + if ops.len() >= 3usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            let off = slot_offset_of(func, ops[1usize].*.payload.as(usize))! + if ops.len() >= 3usize {
+                ops[2usize].*.payload'bitvec.as(i32)
+            } else {
+                0i32
+            }
             let wb = if ops.len() >= 4usize { ops[3usize].*.payload } else { 8u32 }
             map_enc(code.try_str_any_off(wb, v.as_zr(), Gpr64.fp.as_sp(), off))!;
         },
@@ -2100,10 +2211,46 @@ where
             let stride = ops[3usize].*.payload;
             stride match {
                 1u32 => code.try_add_reg(RegWidth.w64, d.as_zr(), b.as_zr(), idx.as_zr())!,
-                2u32 => code.try_add_reg(RegWidth.w64, d.as_zr(), b.as_zr(), idx.as_zr(), .shift = ShiftType.lsl, .amount = 1u8)!,
-                4u32 => code.try_add_reg(RegWidth.w64, d.as_zr(), b.as_zr(), idx.as_zr(), .shift = ShiftType.lsl, .amount = 2u8)!,
-                8u32 => code.try_add_reg(RegWidth.w64, d.as_zr(), b.as_zr(), idx.as_zr(), .shift = ShiftType.lsl, .amount = 3u8)!,
-                16u32 => code.try_add_reg(RegWidth.w64, d.as_zr(), b.as_zr(), idx.as_zr(), .shift = ShiftType.lsl, .amount = 4u8)!,
+                2u32 =>
+                    code
+                        .try_add_reg(
+                            RegWidth.w64,
+                            d.as_zr(),
+                            b.as_zr(),
+                            idx.as_zr(),
+                            .shift = ShiftType.lsl,
+                            .amount = 1u8,
+                        )!,
+                4u32 =>
+                    code
+                        .try_add_reg(
+                            RegWidth.w64,
+                            d.as_zr(),
+                            b.as_zr(),
+                            idx.as_zr(),
+                            .shift = ShiftType.lsl,
+                            .amount = 2u8,
+                        )!,
+                8u32 =>
+                    code
+                        .try_add_reg(
+                            RegWidth.w64,
+                            d.as_zr(),
+                            b.as_zr(),
+                            idx.as_zr(),
+                            .shift = ShiftType.lsl,
+                            .amount = 3u8,
+                        )!,
+                16u32 =>
+                    code
+                        .try_add_reg(
+                            RegWidth.w64,
+                            d.as_zr(),
+                            b.as_zr(),
+                            idx.as_zr(),
+                            .shift = ShiftType.lsl,
+                            .amount = 4u8,
+                        )!,
                 _ => {
                     code.try_mov_imm64(Gpr64.x16, stride.as(u64))!;
                     code.try_madd(RegWidth.w64, d.as_zr(), idx.as_zr(), Gpr64.x16.as_zr(), b.as_zr())!;
@@ -2136,7 +2283,11 @@ where
                 },
             }
             code.try_fmov_fp_to_gp(fw, d.as_zr(), Vec128.v30)!;
-            if fw == .f32 { ext.mark_zext32(d); } else { ext.forget(d); }
+            if fw == .f32 {
+                ext.mark_zext32(d);
+            } else {
+                ext.forget(d);
+            }
         },
         .float_un => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
@@ -2153,7 +2304,11 @@ where
                 .round => code.try_frinta_scalar(fw, Vec128.v30, Vec128.v30)!,
             }
             code.try_fmov_fp_to_gp(fw, d.as_zr(), Vec128.v30)!;
-            if fw == .f32 { ext.mark_zext32(d); } else { ext.forget(d); }
+            if fw == .f32 {
+                ext.mark_zext32(d);
+            } else {
+                ext.forget(d);
+            }
         },
         .float_cmp => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
@@ -2177,7 +2332,8 @@ where
         .scalar_conv => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
             let s = resolve_op_gpr(func, ops[1usize].*)!;
-            let conv = FlowScalarConvKind.from_code(ops[2usize].*.payload).unwrap_or(FlowScalarConvKind.identity);
+            let conv =
+                FlowScalarConvKind.from_code(ops[2usize].*.payload).unwrap_or(FlowScalarConvKind.identity);
             conv match {
                 .sext32 => {
                     if d == s and ext.is_sext32(s) {
@@ -2283,7 +2439,9 @@ where
         .fmov_vv128 => {
             let d = resolve_op_vec(func, ops[0usize].*)!;
             let s = resolve_op_vec(func, ops[1usize].*)!;
-            if d != s { code.try_neon_mov16b(d, s)!; }
+            if d != s {
+                code.try_neon_mov16b(d, s)!;
+            }
         },
         .fmov_gpr_to_s => {
             let d = resolve_op_vec(func, ops[0usize].*)!;
@@ -2641,7 +2799,11 @@ where
                             _ => (64u8, true),
                         }
                         map_enc(code.try_crc32(d.as_zr(), a.as_zr(), b.as_zr(), sz_bits, cast))!;
-                        if sz_bits <= 32u8 { ext.mark_zext32(d); } else { ext.forget(d); }
+                        if sz_bits <= 32u8 {
+                            ext.mark_zext32(d);
+                        } else {
+                            ext.forget(d);
+                        }
                     },
                     _ => code.try_nop()!,
                 }
@@ -2781,7 +2943,6 @@ where
 -- =============================================================================
 -- Multi-section relocation sealing (`SectionKind.text_hot` + `SectionKind.text_cold`)
 -- =============================================================================
-
 fn try_append_section_relocs(
     sec_idx: u16,
     src_code: *ResolvedCode<.A = A, .allocator = alloc>,
@@ -2884,7 +3045,17 @@ where
     while ii < insts.len() {
         let iid = insts[ii].*;
         let (eb, ee) = edit_range(edit_idx.as_slice(), bi, ii);
-        try_emit_edits_phase(func, code, edit_idx.as_slice(), eb, ee, true, reloads.ref, ext.ref, scratch_moves)!;
+        try_emit_edits_phase(
+            func,
+            code,
+            edit_idx.as_slice(),
+            eb,
+            ee,
+            true,
+            reloads.ref,
+            ext.ref,
+            scratch_moves,
+        )!;
 
         -- Try adjacent in-block `LDP`/`STP` folding when there are no intervening edits!
         var has_after_0 = false;
@@ -2904,8 +3075,27 @@ where
                 }
             }
             if not has_before_1 {
-                if (try_emit_paired_mem_insts(func, code, iid, insts[ii + 1usize].*, reloads.ref, ext.ref)!) {
-                    try_emit_edits_phase(func, code, edit_idx.as_slice(), eb1, ee1, false, reloads.ref, ext.ref, scratch_moves)!;
+                if
+                    (try_emit_paired_mem_insts(
+                        func,
+                        code,
+                        iid,
+                        insts[ii + 1usize].*,
+                        reloads.ref,
+                        ext.ref,
+                    )!)
+                {
+                    try_emit_edits_phase(
+                        func,
+                        code,
+                        edit_idx.as_slice(),
+                        eb1,
+                        ee1,
+                        false,
+                        reloads.ref,
+                        ext.ref,
+                        scratch_moves,
+                    )!;
                     ii += 2usize;
                     continue;
                 }
@@ -2933,7 +3123,17 @@ where
             scratch_moves,
         )!;
         reloads.after_inst(func, iid);
-        try_emit_edits_phase(func, code, edit_idx.as_slice(), eb, ee, false, reloads.ref, ext.ref, scratch_moves)!;
+        try_emit_edits_phase(
+            func,
+            code,
+            edit_idx.as_slice(),
+            eb,
+            ee,
+            false,
+            reloads.ref,
+            ext.ref,
+            scratch_moves,
+        )!;
         ii += 1usize;
     }
 }
@@ -2941,7 +3141,6 @@ where
 -- =============================================================================
 -- Top-level Track-2 AArch64 Post-RA Emitter Entry Point
 -- =============================================================================
-
 pub fn try_emit_mach_func_aarch64(
     func: *MachFunc<.A = FA, .allocator = fa>,
     config: EmitMachConfig,
@@ -2956,7 +3155,8 @@ where
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
             and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
-            and read(fa) and system(),
+            and read(fa)
+            and system(),
 {
     let layout = compute_frame_layout(func, config.target, .arch = FrameArch.aarch64_aapcs64) match {
         l! => l,
@@ -2972,7 +3172,9 @@ where
     let (vec_arr, vec_cnt) = collect_saved_vecs_m(saved_vec_mask);
 
     let edit_idx = try_index_edits<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
-    var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity((func.inst_count() * 8usize).max(128usize))!;
+    var code =
+        CodeBuffer<.A = A, .allocator = alloc>
+            .try_with_capacity((func.inst_count() * 8usize).max(128usize))!;
     var cold_code = CodeBuffer<.A = A, .allocator = alloc>.new();
 
     -- Prologue (`stp x29, x30, [sp, #-total]!; mov x29, sp; stp callee saves`)
@@ -2980,14 +3182,15 @@ where
     if total > 0u32 {
         if total <= 512u32 {
             map_enc(
-                code.try_stp_gp(
-                    RegWidth.w64,
-                    Gpr64.fp.as_zr(),
-                    Gpr64.lr.as_zr(),
-                    GprOrSp.sp,
-                    0i32 - total.as(i32),
-                    .mode = PairAddrMode.pre_index,
-                ),
+                code
+                    .try_stp_gp(
+                        RegWidth.w64,
+                        Gpr64.fp.as_zr(),
+                        Gpr64.lr.as_zr(),
+                        GprOrSp.sp,
+                        0i32 - total.as(i32),
+                        .mode = PairAddrMode.pre_index,
+                    ),
             )!;
         } else if total >= 4096u32 {
             map_enc(code.try_emit_inline_stack_probe(total))!;
@@ -3010,7 +3213,13 @@ where
     let truly_cold = try_classify_cold_blocks<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
     var placement = Vec<BlockPlacement, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     for bi in 0usize..n_blocks {
-        placement.try_push(BlockPlacement { following: n_blocks, detached: detached_path(func, bi, truly_cold.as_slice()) })!;
+        placement
+            .try_push(
+                BlockPlacement {
+                    following: n_blocks,
+                    detached: detached_path(func, bi, truly_cold.as_slice()),
+                },
+            )!;
     }
     var hot_head = n_blocks;
     var tail_head = n_blocks;
@@ -3092,11 +3301,7 @@ where
         }
         let b_start = map_enc_only(code.cur_offset_u32())!;
         map_enc_only(code.bind_label(block_labels.get(bi).unwrap()))!;
-        let next_bid: ?MachBlockId = if cursor < n_blocks {
-            MachBlockId.from_index(cursor)
-        } else {
-            null
-        }
+        let next_bid: ?MachBlockId = if cursor < n_blocks { MachBlockId.from_index(cursor) } else { null }
         let falls_to_epi = total > 0u32 and cursor >= n_blocks;
         try_emit_block_body(
             func,
@@ -3245,12 +3450,30 @@ where
         out_relocs.try_push(raw_hot_relocs[i].*)!;
     }
 
-    let total_raw_relocs = raw_hot_relocs.len() + if emit_cold { cold_resolved.relocs().len() } else { 0usize }
+    let total_raw_relocs = raw_hot_relocs.len() + if emit_cold {
+        cold_resolved.relocs().len()
+    } else {
+        0usize
+    }
     var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(total_raw_relocs)!;
-    try_append_section_relocs(0u16, hot_resolved.ref, hot_resolved.ref, cold_resolved.ref, cross_fixups.as_slice(), prod_relocs.ref)!;
+    try_append_section_relocs(
+        0u16,
+        hot_resolved.ref,
+        hot_resolved.ref,
+        cold_resolved.ref,
+        cross_fixups.as_slice(),
+        prod_relocs.ref,
+    )!;
     let sec0_reloc_count = prod_relocs.len();
     if emit_cold {
-        try_append_section_relocs(1u16, cold_resolved.ref, hot_resolved.ref, cold_resolved.ref, cross_fixups.as_slice(), prod_relocs.ref)!;
+        try_append_section_relocs(
+            1u16,
+            cold_resolved.ref,
+            hot_resolved.ref,
+            cold_resolved.ref,
+            cross_fixups.as_slice(),
+            prod_relocs.ref,
+        )!;
     }
     let sec1_reloc_count = prod_relocs.len() - sec0_reloc_count;
 
@@ -3351,8 +3574,7 @@ where
 
     let product = CguProduct<.A = A, .allocator = alloc> {
         header: header,
-        payload: ProductPayload<.A = A, .allocator = alloc>
-            .native_sections {
+        payload: ProductPayload<.A = A, .allocator = alloc>.native_sections {
             sections: sections,
             relocs: prod_relocs,
             debug_bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
@@ -3383,10 +3605,10 @@ where
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
             and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
-            and read(fa) and system(),
+            and read(fa)
+            and system(),
 {
-    deliver_domain_alloc<
-        alloc>(
+    deliver_domain_alloc<alloc>(
         Aarch64CodegenErr,
         try_emit_mach_func_aarch64<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func, config),
     )

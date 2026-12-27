@@ -411,20 +411,19 @@ test checked_rows_and_decoding {
     std.panic.assert_eq(p.tag_of(computation), RawTermTag.effect_qualified);
     std.panic.assert(p.extra_is_decl(computation, 2usize));
     std.panic.assert(p.extra_is_term(computation, 4usize));
-    let args =
-        [
-            err.raw_u32(),
-            2u32,
-            5u32,
-            2u32,
-            TermId.ty_u8.raw_u32(),
-            TermId.ty_u16.raw_u32(),
-            7u32,
-            3u32,
-            TermId.ty_u16.raw_u32(),
-            TermId.ty_u8.raw_u32(),
-            TermId.ty_u8.raw_u32(),
-        ];
+    let args = [
+        err.raw_u32(),
+        2u32,
+        5u32,
+        2u32,
+        TermId.ty_u8.raw_u32(),
+        TermId.ty_u16.raw_u32(),
+        7u32,
+        3u32,
+        TermId.ty_u16.raw_u32(),
+        TermId.ty_u8.raw_u32(),
+        TermId.ty_u8.raw_u32(),
+    ];
     let many = p.intern_checked(RawTermTag.effect_qualified, 0u32, args.as_slice()).unwrap();
     var cursor = p.payload(many);
     let count = p.extra_slice(many).len_usize();
@@ -1068,13 +1067,19 @@ test collector_bitmap_distinguishes_all_parameters_and_c_ellipsis {
     std.panic.assert_eq(p.variadic_arity(sig), 1u32);
     for invalid in [0u32, 2u32, u32.MAX] {
         let bad = [t, 1u32, t, 0u32, abi, invalid, flags];
-        std.panic.assert(p.intern_checked(.function, 0u32, bad.as_slice()) matches error PoolErr.InvalidPayload);
+        std
+            .panic
+            .assert(p.intern_checked(.function, 0u32, bad.as_slice()) matches error PoolErr.InvalidPayload);
     }
     var wide = Vec<u32>.new();
     wide.push(t);
     wide.push(33u32);
-    for _ in 0usize..33usize { wide.push(t); }
-    for _ in 0usize..3usize { wide.push(0u32); }
+    for _ in 0usize..33usize {
+        wide.push(t);
+    }
+    for _ in 0usize..3usize {
+        wide.push(0u32);
+    }
     wide.push(abi);
     wide.push(0x8000_0000u32);
     wide.push(1u32);
@@ -1110,16 +1115,15 @@ test borrowed_dynamic_views_preserve_the_null_niche_and_reference_depth {
 test object_type_columns_participate_in_identity_substitution_and_relocation {
     var pool = SemanticPool.new();
     let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
-    let fields =
-        [
-            2u32,
-            7u32,
-            TermId.val_int_0.raw_u32(),
-            u32.MAX,
-            TermId.val_true.raw_u32(),
-            bound.raw_u32(),
-            TermId.ty_bool.raw_u32(),
-        ];
+    let fields = [
+        2u32,
+        7u32,
+        TermId.val_int_0.raw_u32(),
+        u32.MAX,
+        TermId.val_true.raw_u32(),
+        bound.raw_u32(),
+        TermId.ty_bool.raw_u32(),
+    ];
     let obj = pool.intern(RawTermTag.val_record, 0u32, fields.as_slice());
     let a = pool.subst_term(obj, [TypeRef.pure_core(TermId.ty_i32)].as_slice()).core;
     let b = pool.subst_term(obj, [TypeRef.pure_core(TermId.ty_u32)].as_slice()).core;
@@ -1137,16 +1141,15 @@ test object_type_columns_participate_in_identity_substitution_and_relocation {
         let none = pool.alloc_term(RawTermTag.val_opt_none, optional.raw_u32());
         var imports = Vec<TermId>.new();
         imports.push(none);
-        let words =
-            [
-                2u32,
-                1u32,
-                0x8000_0000u32,
-                u32.MAX,
-                TermId.val_false.raw_u32(),
-                64u32,
-                TermId.ty_bool.raw_u32(),
-            ];
+        let words = [
+            2u32,
+            1u32,
+            0x8000_0000u32,
+            u32.MAX,
+            TermId.val_false.raw_u32(),
+            64u32,
+            TermId.ty_bool.raw_u32(),
+        ];
         for i in 0usize..words.len() {
             put_word(bytes, 1124usize + i * 4usize, words[i].*);
         }
@@ -1164,16 +1167,15 @@ test object_type_columns_participate_in_identity_substitution_and_relocation {
         std.panic.assert_eq(pool.extra_word(record, 5usize), domain.raw_u32());
         std.panic.assert_eq(domain, optional);
         std.panic.assert_eq(pool.extra_word(record, 2usize), none.raw_u32());
-        let native =
-            [
-                2u32,
-                9u32,
-                none.raw_u32(),
-                u32.MAX,
-                TermId.val_false.raw_u32(),
-                domain.raw_u32(),
-                TermId.ty_bool.raw_u32(),
-            ];
+        let native = [
+            2u32,
+            9u32,
+            none.raw_u32(),
+            u32.MAX,
+            TermId.val_false.raw_u32(),
+            domain.raw_u32(),
+            TermId.ty_bool.raw_u32(),
+        ];
         std.panic.assert_eq(pool.intern(RawTermTag.val_record, 0u32, native.as_slice()), record);
     }
 }
@@ -1372,13 +1374,12 @@ test unsafe_contextual_code_terms_preserve_port_count_and_widening {
     var pool = SemanticPool.new();
     let sym = luna_base.SymId.new(7u32).unwrap();
     let safe_words = [TermId.ty_u32.raw_u32(), 1u32, sym.raw_u32(), TermId.ty_u32.raw_u32()];
-    let unsafe_words =
-        [
-            TermId.ty_u32.raw_u32(),
-            builtin.math.bit_or(1u32, CODE_EXPR_UNSAFE_BIT),
-            sym.raw_u32(),
-            TermId.ty_u32.raw_u32(),
-        ];
+    let unsafe_words = [
+        TermId.ty_u32.raw_u32(),
+        builtin.math.bit_or(1u32, CODE_EXPR_UNSAFE_BIT),
+        sym.raw_u32(),
+        TermId.ty_u32.raw_u32(),
+    ];
     let safe_ty = pool.intern(RawTermTag.contextual_code, 0u32, safe_words.as_slice());
     let unsafe_ty = pool.intern(RawTermTag.contextual_code, 0u32, unsafe_words.as_slice());
     std.panic.assert(not pool.code_expr_is_unsafe(safe_ty));
@@ -1806,8 +1807,7 @@ test type_id_global_runtime_env_and_non_global_rejection {
                 [
                     RuntimeAtom.global_addr(g1),
                     RuntimeAtom { kind: .field_proj, payload_a: 0u32, payload_b: 2u32 },
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let vec_proj_env = left.application(RawTermTag.nominal, vec_d1, [TermId.ty_u32, h1_l].as_slice());
     let rf_l = left.intern(RawTermTag.runtime_field, 0u32, [rg_l.raw_u32(), 2u32].as_slice());
@@ -1906,21 +1906,20 @@ test type_id_rejects_comptime_only_and_guarantees_non_zero {
     var world = PoolTypeIdWorld.new(pool.ref);
 
     -- Comptime-only primitives & domain markers must fail with ComptimeOnly.
-    let comptime_prims =
-        [
-            TermId.ty_type,
-            TermId.ty_object,
-            TermId.ty_integer,
-            TermId.ty_float,
-            TermId.ty_unit,
-            TermId.ty_memory_view,
-            TermId.ty_memory_effect,
-            TermId.ty_closure_context,
-            TermId.ty_any,
-            TermId.ty_effect_row,
-            TermId.ty_error_row,
-            TermId.ty_reachability,
-        ];
+    let comptime_prims = [
+        TermId.ty_type,
+        TermId.ty_object,
+        TermId.ty_integer,
+        TermId.ty_float,
+        TermId.ty_unit,
+        TermId.ty_memory_view,
+        TermId.ty_memory_effect,
+        TermId.ty_closure_context,
+        TermId.ty_any,
+        TermId.ty_effect_row,
+        TermId.ty_error_row,
+        TermId.ty_reachability,
+    ];
     for i in 0usize..comptime_prims.as_slice().len() {
         let ct = comptime_prims[i].*;
         std.panic.assert(world.abi_type_id(TypeRef.pure_core(ct)) matches error TypeIdErr.ComptimeOnly);
@@ -1986,12 +1985,16 @@ test primitive_family_preserves_open_widths_and_normalizes_after_substitution {
         std.panic.assert_eq(reduced.core, closed);
     }
     let unusual = pool.alloc_term(.val_int, 37u32);
-    std.panic.assert_eq(
-        pool.primitive_type(.signed_integer, unusual).unwrap(),
-        pool.integer_type(37u16, true).unwrap(),
-    );
+    std
+        .panic
+        .assert_eq(
+            pool.primitive_type(.signed_integer, unusual).unwrap(),
+            pool.integer_type(37u16, true).unwrap(),
+        );
     let zero = pool.alloc_term(.val_int, 0u32);
-    std.panic.assert_eq(pool.primitive_type(.bitvec, zero).unwrap(), pool.alloc_term(.primitive_bitvec, 0u32));
+    std
+        .panic
+        .assert_eq(pool.primitive_type(.bitvec, zero).unwrap(), pool.alloc_term(.primitive_bitvec, 0u32));
     std.panic.assert(pool.primitive_type(.unsigned_integer, zero) matches error PoolErr.InvalidPayload);
     let negative = pool.alloc_term(.val_int, u32.MAX);
     std.panic.assert(pool.primitive_type(.bitvec, negative) matches error PoolErr.InvalidPayload);
@@ -2001,7 +2004,10 @@ test primitive_family_preserves_open_widths_and_normalizes_after_substitution {
     let ty = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     std.panic.assert(pool.primitive_type(.bitvec, ty) matches error PoolErr.InvalidPayload);
     let bad = [u32.MAX, slot.raw_u32()];
-    std.panic.assert(
-        pool.try_intern_checked(.primitive_application, 0u32, bad.as_slice()) matches error PoolErr.InvalidPayload,
-    );
+    std
+        .panic
+        .assert(
+            pool.try_intern_checked(.primitive_application, 0u32, bad.as_slice())
+                matches error PoolErr.InvalidPayload,
+        );
 }

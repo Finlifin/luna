@@ -481,8 +481,7 @@ fn callback_waves(recursive_helper: bool, order: Array<usize, 3usize>) -> Digest
         action: .call_outcomes,
         place: places.Place { root: .param, ordinal: 0u32 },
         target: places.Place { root: .external, ordinal: 0u32 },
-    }
-        .encode(facts.ref);
+    }.encode(facts.ref);
     std.panic.assert(fc.ref.decls.set_contract(apply, facts.as_slice()));
 
     var c = BodyIrBuilder.new(caller);
@@ -571,15 +570,13 @@ fn callback_waves(recursive_helper: bool, order: Array<usize, 3usize>) -> Digest
 test private_callback_reads_order_the_whole_chain_and_close_mixed_cycles {
     for cycle in [false, true] {
         let expected = callback_waves(cycle, [0usize, 1usize, 2usize]);
-        for
-            order in [
-                [0usize, 2usize, 1usize],
-                [1usize, 0usize, 2usize],
-                [1usize, 2usize, 0usize],
-                [2usize, 0usize, 1usize],
-                [2usize, 1usize, 0usize],
-            ]
-        {
+        for order in [
+            [0usize, 2usize, 1usize],
+            [1usize, 0usize, 2usize],
+            [1usize, 2usize, 0usize],
+            [2usize, 0usize, 1usize],
+            [2usize, 1usize, 0usize],
+        ] {
             std.panic.assert_eq(callback_waves(cycle, order), expected);
         }
     }
@@ -601,9 +598,20 @@ test specialized_trait_view_tracks_the_selected_field_of_the_actual_parameter {
     std.panic.assert(f.decls.set_associated(iface, [target, sibling].as_slice()));
     std.panic.assert(f.decls.set_associated(impl_id, [ignored, chosen].as_slice()));
     var index = luna_fcu.ImplIndexBuilder.new();
-    std.panic.assert(index.add_for(f.pool, luna_fcu.ImplEntry {
-        impl_decl: impl_id, trait_decl: iface, subject: subject, phase: .runtime,
-    }));
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    f.pool,
+                    luna_fcu.ImplEntry {
+                        impl_decl: impl_id,
+                        trait_decl: iface,
+                        subject: subject,
+                        phase: .runtime,
+                    }
+                )
+        );
     f.impl_index.* = index.freeze();
 
     var b = BodyIrBuilder.new(f.decls.add());

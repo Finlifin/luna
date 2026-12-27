@@ -28,8 +28,7 @@ fn help(d: *CompilerDiag, text: str) {
 
 fn suggest(d: *CompilerDiag, span: DiagSpan, replacement: str, message: str) {
     help(d, message);
-    deliver_alloc<
-        DefaultAllocator.default>(
+    deliver_alloc<DefaultAllocator.default>(
         d.try_add_suggestion(span, replacement, message, .applicability = "maybe-incorrect"),
     );
 }

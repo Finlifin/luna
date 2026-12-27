@@ -452,20 +452,19 @@ where
     }
     var oracle = Oracle {}
     let ptc: ?*luna_resolution.PtcSolver = if assumptions is scope? do { scope.ptc } else { null }
-    let solved =
-        solve(
-            fc,
-            body,
-            proof.ref,
-            oracle.ref,
-            false,
-            .ptc = ptc,
-            .runtime = runtime,
-            .actuals = actuals,
-            .hir = volatile_attrs.HirLookup.single(hir),
-        )! {
-            e => return error diagnostic(fc, body, e, hir, .owner = owner, .sig = proof.ref.sig)#,
-        }
+    let solved = solve(
+        fc,
+        body,
+        proof.ref,
+        oracle.ref,
+        false,
+        .ptc = ptc,
+        .runtime = runtime,
+        .actuals = actuals,
+        .hir = volatile_attrs.HirLookup.single(hir),
+    )! {
+        e => return error diagnostic(fc, body, e, hir, .owner = owner, .sig = proof.ref.sig)#,
+    }
     publish(fc, body, proof.ref, solved.ref)! {
         e => return error diagnostic(fc, body, e, hir, .owner = owner)#,
     }
@@ -820,7 +819,12 @@ fn trait_method_is_read_only(
     for i in 0usize..draft.facts.len() {
         let f = draft.facts.get(i).unwrap();
         continue while f.action
-            matches .sub_view or .separated or .capability or .returned or .read or .empty;
+            matches .sub_view
+            or .separated
+            or .capability
+            or .returned
+            or .read
+            or .empty;
         if f.action == .trait_effect {
             let te_member? = DeclId.new(f.target.ordinal) else { return false; }
             return false while not trait_owns_member(fc, trait_decl, te_member);
@@ -993,7 +997,12 @@ fn draft_trait_effect_members(fc: *Fcu, trait_decl: DeclId, draft: *oracle.Draft
     for k in 0usize..draft.facts.len() {
         let f = draft.facts.get(k).unwrap();
         continue while f.action
-            matches .sub_view or .separated or .capability or .returned or .read or .empty;
+            matches .sub_view
+            or .separated
+            or .capability
+            or .returned
+            or .read
+            or .empty;
         if f.action == .trait_effect {
             let te_member? = DeclId.new(f.target.ordinal) else { return null; }
             return null while not trait_owns_member(fc, trait_decl, te_member);
@@ -1054,7 +1063,11 @@ fn default_trait_site_is_read_only(
     let default_callee? = site.callee else { return false; }
     return false while not trait_owns_member(fc, record.trait_decl, default_callee);
     let default_draft = oracle.Draft.from_declaration(fc, default_callee)!;
-    let needed? = draft_trait_effect_members(fc, record.trait_decl, default_draft.ref) else {
+    let needed? = draft_trait_effect_members(
+        fc,
+        record.trait_decl,
+        default_draft.ref,
+    ) else {
         return false;
     }
     let impl_meta = fc.metadata(impl_decl)! {
@@ -1071,7 +1084,11 @@ fn default_trait_site_is_read_only(
         }
         let req? = conformance.member_for(fc, impl_decl, record.trait_decl, sibling)! else { continue; }
         let req_draft = oracle.Draft.from_declaration(fc, req)!;
-        let req_members? = draft_trait_effect_members(fc, record.trait_decl, req_draft.ref) else {
+        let req_members? = draft_trait_effect_members(
+            fc,
+            record.trait_decl,
+            req_draft.ref,
+        ) else {
             continue;
         }
         var overlaps = false;
@@ -1284,7 +1301,9 @@ fn atom_subject(fc: *Fcu, body: *BodyIr, atom: luna_pool.RuntimeAtom) -> !Verify
         .global_addr or .global_val => global_subject(fc, atom.payload_a, atom.kind == .global_addr),
         .field_proj => {
             let meta? = body.locals_slice().get(atom.payload_a.as(usize)) else { return null; }
-            let field? = luna_resolution.projected_field_type(fc, meta.ty, atom.payload_b) else { return null; }
+            let field? = luna_resolution.projected_field_type(fc, meta.ty, atom.payload_b) else {
+                return null;
+            }
             pointer_subject(fc, field.core)
         },
         .local_slot => {
@@ -1331,9 +1350,12 @@ fn delivery_subject(
             let meta? = body.locals_slice().get(i.as(usize)) else { return null; }
             luna_pool.TypeRef.pure_core(meta.ty.core)
         },
-        .from_local_field { local, field } => atom_subject(
-            fc, body, luna_pool.RuntimeAtom { kind: .field_proj, payload_a: local, payload_b: field },
-        ),
+        .from_local_field { local, field } =>
+            atom_subject(
+                fc,
+                body,
+                luna_pool.RuntimeAtom { kind: .field_proj, payload_a: local, payload_b: field },
+            ),
         .from_local_value(i) => {
             let meta? = body.locals_slice().get(i.as(usize)) else { return null; }
             pointer_subject(fc, meta.ty.core)

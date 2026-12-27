@@ -36,7 +36,6 @@ use builtin.math.{bit_and, bit_or}
 use luna_base.{
     CompilerDiag,
     DeclId,
-    diag_codes,
     DiagSpan,
     Digest128,
     Digest256,
@@ -45,6 +44,7 @@ use luna_base.{
     PackageId,
     StringPool,
     SymId,
+    diag_codes,
     emit_diag,
     str_as_bytes,
 }
@@ -1752,7 +1752,15 @@ fn persist_hotpatch_snapshot(
         image_digest = Digest128.fast_hash_bytes(image.as_slice());
         publish_project_receipt(proj, opts, req, output_path, abi_hash, flpatch_digest, image_digest);
         return while fc.decls.first_local() == 0u32;
-        let leaf_key? = mounted_leaf_key(fc, proj, sources, opts, req, output_path, abi_hash) else {
+        let leaf_key? = mounted_leaf_key(
+            fc,
+            proj,
+            sources,
+            opts,
+            req,
+            output_path,
+            abi_hash,
+        ) else {
             return;
         }
         config = leaf_key;
@@ -2500,8 +2508,12 @@ fn compile_dirty_file_patches(
         let mdecl = changed_decls.get(ci).unwrap();
 
         let compiled_opt = native_pipeline_lower
-            .compile_single_leaf_for_hotpatch<
-                mini_fc.ref>(mini_proj.primary, mdecl, mini_opts, mini_bindings.ref)! {
+            .compile_single_leaf_for_hotpatch<mini_fc.ref>(
+                mini_proj.primary,
+                mdecl,
+                mini_opts,
+                mini_bindings.ref,
+            )! {
             _ => return false,
         }
         let compiled? = compiled_opt else { return false; }
@@ -2743,8 +2755,7 @@ where
                 or entry.file_off == 0u64
                 or entry.alloc_cap == 0u64;
             let result = native_pipeline_lower
-                .compile_single_leaf_for_hotpatch<
-                    fc>(
+                .compile_single_leaf_for_hotpatch<fc>(
                     proj.primary.*,
                     id,
                     opts,
@@ -3184,7 +3195,13 @@ fn try_pre_read_fast_hotpatch(cmd: DriverCommand, req: SemanticRequest, opts: Se
     var snap? = deserialize_snapshot(snap_bytes.as_slice()) else { return false; }
     return false while not snap.single_no_sysroot or snap.files.is_empty();
 
-    let cur_env? = compute_req_env_digest(cmd, req, opts, output_path.as_str(), abi_hash) else {
+    let cur_env? = compute_req_env_digest(
+        cmd,
+        req,
+        opts,
+        output_path.as_str(),
+        abi_hash,
+    ) else {
         return false;
     }
     return false while snap.req_env_digest != cur_env;

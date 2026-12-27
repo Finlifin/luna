@@ -70,7 +70,10 @@ where
     outcomes read(func, alloc) and heap_effect(),
 {
     let n_blocks = func.block_count();
-    if n_blocks == 1usize and func.block_succ_slice(MachBlockId.from_index(0usize).unwrap()).len() == 0usize {
+    if
+        n_blocks == 1usize
+            and func.block_succ_slice(MachBlockId.from_index(0usize).unwrap()).len() == 0usize
+    {
         var single = Vec<bool>.with_capacity(1usize);
         single.push(false);
         return single;

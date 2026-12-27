@@ -68,11 +68,12 @@ impl ResidentWatermarks {
     -- Interactive edits often reuse all but a handful of interned rows.
     -- Budget growth since the last cold world, with an age backstop for
     -- costs outside telemetry and a separate guard for sparse writer IDs.
-    pub pure fn editor_watermarks() -> Self = Self {
-        max_warm_revisions: 2048usize,
-        max_growth_bytes: 33_554_432usize,
-        max_pool_chunks: 65_536u32,
-    }
+    pub pure fn editor_watermarks() -> Self =
+        Self {
+            max_warm_revisions: 2048usize,
+            max_growth_bytes: 33_554_432usize,
+            max_pool_chunks: 65_536u32,
+        }
 
     pub pure fn exceeded(
         self,
@@ -97,7 +98,9 @@ pure fn growth_bytes(first: CapacityTelemetry, now: CapacityTelemetry) -> usize 
     let rows = now.local_terms.saturating_sub(first.local_terms);
     let labels = now.string_count.saturating_sub(first.string_count);
     let words = now.summary_extra_words.saturating_sub(first.summary_extra_words);
-    now.string_bytes.saturating_sub(first.string_bytes)
+    now
+        .string_bytes
+        .saturating_sub(first.string_bytes)
         .saturating_add(rows.saturating_mul(Type.size_of(luna_pool.Info)))
         .saturating_add(labels.saturating_mul(Type.size_of(str)))
         .saturating_add(words.saturating_mul(Type.size_of(u32)))
@@ -126,8 +129,12 @@ struct Watch {
 fn graph_key(req: SemanticRequest) -> ?Digest256 {
     -- These targets perform their own preliminary filesystem search.
     return null while not req.bin_target.is_empty() or not req.example_target.is_empty();
-    let cwd = std.env.current_dir()! { _ => return null, }
-    let env = std.env.env_var("LUNA_SYSROOT")! { _ => String.new(), }
+    let cwd = std.env.current_dir()! {
+        _ => return null,
+    }
+    let env = std.env.env_var("LUNA_SYSROOT")! {
+        _ => String.new(),
+    }
     var hash = luna_base.Blake3Hasher.new();
     hash.write_u64(req.fuel);
     project.feed(hash.ref, req.path);
@@ -160,9 +167,14 @@ impl Watch {
             self.enabled.* = false;
             return;
         }
-        self.enabled.* = native_hotpatch.stamp_older_than(
-            meta.ctime_sec, meta.ctime_nsec, self.before_sec.*, self.before_nsec.*,
-        );
+        self.enabled.* =
+            native_hotpatch
+                .stamp_older_than(
+                    meta.ctime_sec,
+                    meta.ctime_nsec,
+                    self.before_sec.*,
+                    self.before_nsec.*,
+                );
         self.directories.push(WatchedDirectory { path: String.from_str(path), stamp: meta });
     }
 
@@ -188,9 +200,15 @@ impl Watch {
                     return;
                 },
             }
-            if not native_hotpatch.stamp_older_than(
-                stamp.ctime_secs, stamp.ctime_nanos, self.before_sec.*, self.before_nsec.*,
-            ) {
+            if
+                not native_hotpatch
+                    .stamp_older_than(
+                        stamp.ctime_secs,
+                        stamp.ctime_nanos,
+                        self.before_sec.*,
+                        self.before_nsec.*,
+                    )
+            {
                 self.enabled.* = false;
                 return;
             }
@@ -198,9 +216,17 @@ impl Watch {
         }
     }
 
-    fn current(*self, req: SemanticRequest, opts: requests.SessionOptions, generation: u64, fs: ?*vfs_kit.Vfs) -> bool {
-        return false while not self.enabled.* or self.generation.* != generation
-            or self.opts.* != opts or not req.expression.is_empty();
+    fn current(
+        *self,
+        req: SemanticRequest,
+        opts: requests.SessionOptions,
+        generation: u64,
+        fs: ?*vfs_kit.Vfs,
+    ) -> bool {
+        return false while not self.enabled.*
+            or self.generation.* != generation
+            or self.opts.* != opts
+            or not req.expression.is_empty();
         let clock = timings.PhaseTimings.from_env();
         let started = clock.ref.mark();
         return false while graph_key(req) != self.key.* or not self.graph.current(.vfs = fs);
@@ -213,8 +239,10 @@ impl Watch {
         if timings.is_enabled() {
             eprintln(
                 "[resident] graph_us={} stamps_us={} directories={} files={}",
-                graph_us, timings.PhaseTimings.elapsed_us(started) - graph_us,
-                self.directories.len(), self.files.len(),
+                graph_us,
+                timings.PhaseTimings.elapsed_us(started) - graph_us,
+                self.directories.len(),
+                self.files.len(),
             );
         }
         matches_all
@@ -321,12 +349,20 @@ fn failed_proof_bytes(groups: *Vec<jobs.FailedProof>) -> usize {
                 + item.labels.capacity() * Type.size_of(luna_base.DiagLabel)
                 + item.suggestions.capacity() * Type.size_of(luna_base.DiagSuggestion)
                 + (item.notes.capacity() + item.helps.capacity()) * Type.size_of(String);
-            for k in 0usize..item.labels.len() { bytes += item.labels[k].message.capacity(); }
-            for k in 0usize..item.notes.len() { bytes += item.notes[k].capacity(); }
-            for k in 0usize..item.helps.len() { bytes += item.helps[k].capacity(); }
+            for k in 0usize..item.labels.len() {
+                bytes += item.labels[k].message.capacity();
+            }
+            for k in 0usize..item.notes.len() {
+                bytes += item.notes[k].capacity();
+            }
+            for k in 0usize..item.helps.len() {
+                bytes += item.helps[k].capacity();
+            }
             for k in 0usize..item.suggestions.len() {
                 let action = item.suggestions[k];
-                bytes += action.replacement.capacity() + action.message.capacity() + action.applicability.capacity();
+                bytes += action.replacement.capacity()
+                    + action.message.capacity()
+                    + action.applicability.capacity();
             }
         }
     }
@@ -337,12 +373,14 @@ fn failed_proof_bytes(groups: *Vec<jobs.FailedProof>) -> usize {
 -- index, syntax and interner. A suspended baseline keeps only the former.
 fn baseline_bytes(fc: *Fcu, map: *SourceMap, nav: *outline.Builder, revision: *Revision) -> usize {
     let usage = fc.capacity_telemetry();
-    var bytes = usage.local_terms * Type.size_of(luna_pool.TermId)
-        + usage.decl_count * Type.size_of(luna_fcu.DeclSource)
-        + usage.summary_extra_words * Type.size_of(u32)
-        + nav.hits.capacity() * Type.size_of(outline.Hit)
-        + (if usage.decl_count == 0usize { 0usize } else { nav.lookup.body_bytes.* })
-        + revision.hir_bytes.*;
+    var bytes =
+        usage.local_terms * Type.size_of(luna_pool.TermId)
+            + usage.decl_count * Type.size_of(luna_fcu.DeclSource)
+            + usage.summary_extra_words * Type.size_of(u32)
+            + nav.hits.capacity() * Type.size_of(outline.Hit)
+            + (if
+            usage.decl_count == 0usize
+        { 0usize } else { nav.lookup.body_bytes.* }) + revision.hir_bytes.*;
     for i in 0usize..map.len() {
         let file = FileId.from_raw(i.as(u32)).unwrap();
         bytes += map.text(file).unwrap().len();
@@ -362,7 +400,10 @@ impl Epoch {
     fn inputs_current(*self, fs: ?*vfs_kit.Vfs) -> bool {
         let records = self.navigation.tree.expansions;
         for i in 0usize..records.len() {
-            return false while not records.get(i).unwrap().input_current(self.sources, self.world.strings, .vfs = fs);
+            return false while not records
+                .get(i)
+                .unwrap()
+                .input_current(self.sources, self.world.strings, .vfs = fs);
         }
         true
     }
@@ -372,7 +413,8 @@ impl Epoch {
         let product = self.product.*;
         if need == .checked {
             -- Type queries do not publish a disk image or a failed check.
-            return product == .checked or product == .editor
+            return product == .checked
+                or product == .editor
                 or (product == .typed and self.code.* == 0i32 and req.cache_dir.is_empty());
         }
         return false while product == .checked;
@@ -410,11 +452,7 @@ fn copy_diagnostic(d: *CompilerDiag) -> CompilerDiag {
         let l = d.labels[j];
         std
             .mem
-            .deliver_alloc<
-                std
-                    .mem
-                    .DefaultAllocator
-                    .default>(
+            .deliver_alloc<std.mem.DefaultAllocator.default>(
                 item.try_add_label(l.span.*, l.message.as_str(), .is_primary = l.is_primary.*),
             );
     }
@@ -563,8 +601,10 @@ fn retry_boundary(
     diags: *Vec<CompilerDiag>,
 ) -> ?usize {
     let failed = edit.failed_package.*?;
-    return null while failed < project.sysroot_count.* or not nav.ready.*
-        or not nav.clean_lowering.* or frontend.has_errors(nav.front_messages);
+    return null while failed < project.sysroot_count.*
+        or not nav.ready.*
+        or not nav.clean_lowering.*
+        or frontend.has_errors(nav.front_messages);
     let count = project.original_files.*;
     var first = count;
     for i in 0usize..count {
@@ -605,7 +645,11 @@ fn retry_boundary(
 }
 
 fn adopt(
-    epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revision,
+    epoch: Epoch,
+    project: *Project,
+    map: *SourceMap,
+    fc: *Fcu,
+    rev: *Revision,
     .defer_check: bool = false,
 ) {
     if not compatible(epoch.ref, project, fc) {
@@ -635,14 +679,19 @@ fn adopt(
             return;
         }
     }
-    if epoch.front_only or (epoch.expanded and not epoch.navigation.ready)
-        or (epoch.retry_from.is_none()
-            and (epoch.code != 0i32 or (not epoch.messages.is_empty() and not epoch.navigation.semantic_clean)))
+    if
+        epoch.front_only
+            or (epoch.expanded and not epoch.navigation.ready)
+            or (epoch.retry_from.is_none()
+                and (epoch.code != 0i32
+                    or (not epoch.messages.is_empty() and not epoch.navigation.semantic_clean)))
     {
         if timings.is_enabled() {
             eprintln(
                 "[resident] rebuild=unstable expanded={} code={} messages={}",
-                epoch.expanded, epoch.code, epoch.messages.len(),
+                epoch.expanded,
+                epoch.code,
+                epoch.messages.len(),
             );
         }
         -- Without complete verification evidence, only a clean
@@ -652,8 +701,11 @@ fn adopt(
             revisions.clear_products(world.ref);
             fc.* = world;
             let nav = epoch.navigation;
-            if nav.ready and nav.clean_lowering
-                and not frontend.has_errors(nav.ref.front_messages) and not epoch.hirs.is_empty()
+            if
+                nav.ready
+                    and nav.clean_lowering
+                    and not frontend.has_errors(nav.ref.front_messages)
+                    and not epoch.hirs.is_empty()
             {
                 rev.previous_sources.* = epoch.sources;
                 rev.previous_tree.* = nav.tree;
@@ -665,8 +717,11 @@ fn adopt(
     }
     rev.warm_revisions.* = epoch.warm_revisions + 1usize;
     let nav = epoch.navigation;
-    let pending = defer_check and nav.ready and nav.clean_lowering
-        and not has_external_inputs(nav.ref.tree.expansions.as_slice());
+    let pending =
+        defer_check
+            and nav.ready
+            and nav.clean_lowering
+            and not has_external_inputs(nav.ref.tree.expansions.as_slice());
     -- Never pair calls from a recovered tree with a suspended baseline.
     -- Only uninterrupted checked epochs can transfer these file tables.
     let lookup = nav.lookup;
@@ -835,26 +890,41 @@ impl Session {
         i
     }
 
-    fn current_slot(*self, req: SemanticRequest, opts: requests.SessionOptions, need: Product, fs: ?*vfs_kit.Vfs) -> ?usize {
+    fn current_slot(
+        *self,
+        req: SemanticRequest,
+        opts: requests.SessionOptions,
+        need: Product,
+        fs: ?*vfs_kit.Vfs,
+    ) -> ?usize {
         return null while not self.editor.*;
         var next = self.epochs.len();
         while next != 0usize {
             next -= 1usize;
             let prev = self.epochs[next];
             continue while not prev.accepts(req, need);
-            continue while not prev.watch.current(req, opts, self.generation.*, fs) or not prev.inputs_current(fs);
+            continue while not prev.watch.current(req, opts, self.generation.*, fs)
+                or not prev.inputs_current(fs);
             self.stats.snapshot_hits.* += 1usize;
             return self.promote(next);
         }
         null
     }
 
-    fn matching_slot(*self, req: SemanticRequest, project: *Project, need: Product, fs: ?*vfs_kit.Vfs) -> ?usize {
+    fn matching_slot(
+        *self,
+        req: SemanticRequest,
+        project: *Project,
+        need: Product,
+        fs: ?*vfs_kit.Vfs,
+    ) -> ?usize {
         var next = self.epochs.len();
         while next != 0usize {
             next -= 1usize;
             let prev = self.epochs[next];
-            continue while not prev.accepts(req, need) or prev.key.* != project.key.* or not prev.inputs_current(fs);
+            continue while not prev.accepts(req, need)
+                or prev.key.* != project.key.*
+                or not prev.inputs_current(fs);
             -- The content key already commits to every ordered file and
             -- configuration input. Re-hash individual files only on edits.
             return self.promote(next);
@@ -862,7 +932,12 @@ impl Session {
         null
     }
 
-    fn current_check(*self, req: SemanticRequest, opts: requests.SessionOptions, fs: ?*vfs_kit.Vfs) -> ?requests.DriverResponse {
+    fn current_check(
+        *self,
+        req: SemanticRequest,
+        opts: requests.SessionOptions,
+        fs: ?*vfs_kit.Vfs,
+    ) -> ?requests.DriverResponse {
         let slot? = self.current_slot(req, opts, .checked, fs) else { return null; }
         let epoch = self.epochs[slot];
         var diagnostics = Vec<CompilerDiag>.new();
@@ -878,7 +953,13 @@ impl Session {
 
     -- Retire obsolete entries before allocating a new world. Only the
     -- selected revision leaves the cache, and only on a content change.
-    fn begin_revision(*self, req: SemanticRequest, project: *Project, need: Product, fs: ?*vfs_kit.Vfs) -> ?usize {
+    fn begin_revision(
+        *self,
+        req: SemanticRequest,
+        project: *Project,
+        need: Product,
+        fs: ?*vfs_kit.Vfs,
+    ) -> ?usize {
         var next = self.epochs.len();
         var picked = false;
         var candidate: ?usize = null;
@@ -893,8 +974,11 @@ impl Session {
             -- a source edit without changing any package source digest.
             if not picked and not same and prev.dir.as_str() == req.cache_dir and prev.inputs_current(fs) {
                 let product = prev.product.*;
-                let semantic = (need == .checked or need == .typed)
-                    and (product == .editor or product == need or (self.editor.* and product == .typed));
+                let semantic =
+                    (need == .checked or need == .typed)
+                        and (product == .editor
+                            or product == need
+                            or (self.editor.* and product == .typed));
                 if semantic or product == need or self.editor.* {
                     picked = true;
                     let limits = self.watermarks.*;
@@ -905,10 +989,15 @@ impl Session {
                     if timings.is_enabled() {
                         eprintln(
                             "[resident] capacity revisions={} growth={} chunks={}",
-                            prev.warm_revisions.*, growth, chunks,
+                            prev.warm_revisions.*,
+                            growth,
+                            chunks,
                         );
                     }
-                    if not limits.exceeded(usage, prev.warm_revisions.*, .growth = growth, .chunks = chunks) {
+                    if
+                        not limits
+                            .exceeded(usage, prev.warm_revisions.*, .growth = growth, .chunks = chunks)
+                    {
                         prev.initial_capacity.* = first;
                         prev.front_only.* = not semantic and product != need;
                         candidate = next;
@@ -921,7 +1010,9 @@ impl Session {
                 }
             }
             let _ = self.epochs.remove(next);
-            if candidate is retained? do { candidate = retained - 1usize; }
+            if candidate is retained? do {
+                candidate = retained - 1usize;
+            }
         }
         candidate
     }
@@ -953,7 +1044,9 @@ impl Session {
             }
             let shown? = result else {
                 -- A rejected image cannot remain in the resident cache.
-                if mounted { let _ = self.epochs.remove(slot); }
+                if mounted {
+                    let _ = self.epochs.remove(slot);
+                }
                 return null;
             }
             payload = shown;
@@ -1005,7 +1098,8 @@ impl Session {
         var fc = incoming;
         if revision.ref.prior.take() is prior? do {
             -- Only the recoverable resolver exit can bypass activation.
-            return while product != .editor or code == 0i32
+            return while product != .editor
+                or code == 0i32
                 or not frontend.has_errors(navigation.ref.front_messages);
             saved_bytes = prior.ref.as_ptr().bytes.*;
             let (fresh, saved) = suspend_world(fc, prior);
@@ -1022,7 +1116,10 @@ impl Session {
                 if timings.is_enabled() {
                     eprintln(
                         "[resident] retry_from={} contracts={} failed_files={} incomplete={}",
-                        first, revision.stopped_at_contracts, revision.contract_files.len(), revision.incomplete.len(),
+                        first,
+                        revision.stopped_at_contracts,
+                        revision.contract_files.len(),
+                        revision.incomplete.len(),
                     );
                 }
             } else if not paused {
@@ -1054,12 +1151,17 @@ impl Session {
         let retained = if self.editor.* {
             baseline_bytes(fc.ref, sources.ref, navigation.ref, revision.ref)
                 + revision.incomplete.capacity() * Type.size_of(DeclId)
-                + (if revision.retry_from.is_some() { failed_proof_bytes(revision.ref.failures) } else { 0usize })
+                + (if
+                revision.retry_from.is_some()
+            { failed_proof_bytes(revision.ref.failures) } else { 0usize })
         } else {
             0usize
         }
         let bytes = if self.editor.* {
-            retained + saved_bytes + fc.strings.byte_len() + revision.syntax.bytes
+            retained
+                + saved_bytes
+                + fc.strings.byte_len()
+                + revision.syntax.bytes
                 + navigation.ref.lookup.definitions.capacity() * Type.size_of(?usize)
                 + navigation.ref.lookup.names.storage_bytes()
                 + navigation.ref.lookup.members.storage_bytes()
@@ -1083,9 +1185,14 @@ impl Session {
         if self.editor.* and timings.is_enabled() {
             eprintln(
                 "[resident] status={} diagnostics={} retained_bytes={} ast_bytes={} hir_bytes={} bodies={} roots={} evictions={}",
-                code, messages.len(), bytes, revision.syntax.bytes, revision.hir_bytes,
+                code,
+                messages.len(),
+                bytes,
+                revision.syntax.bytes,
+                revision.hir_bytes,
                 if fc.decls.len() == 0usize { 0usize } else { navigation.lookup.body_bytes },
-                self.epochs.len() + 1usize, self.stats.evictions.*,
+                self.epochs.len() + 1usize,
+                self.stats.evictions.*,
             );
         }
         self

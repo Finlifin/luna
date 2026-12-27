@@ -18,7 +18,14 @@ use luna_base.{
     SymId,
     str_as_bytes,
 }
-use luna_fcu.{Fcu, FnVerificationSummary, VerificationRecord, VerifyFlags, compiler_abi_hash, publish_artifact}
+use luna_fcu.{
+    Fcu,
+    FnVerificationSummary,
+    VerificationRecord,
+    VerifyFlags,
+    compiler_abi_hash,
+    publish_artifact,
+}
 use luna_hir.{FileHir, HirItemTag, HirOwnerRecord}
 use luna_hydrate.{decode_flprod_full, encode_flprod}
 use luna_iir.{ArtifactKind, EnvAbiKind, IirUnit, PhysicalCodegenKey}
@@ -650,8 +657,11 @@ fn diff_dirty_owners(
 }
 
 fn inc_bundle_meta_capacity(bundle: *IncBundle) -> usize {
-    var cap = 160usize + bundle.entry_sym_name.len() + bundle.owners.len() * 41usize
-        + bundle.extras.len() * 29usize;
+    var cap =
+        160usize
+            + bundle.entry_sym_name.len()
+            + bundle.owners.len() * 41usize
+            + bundle.extras.len() * 29usize;
     for i in 0usize..bundle.instances.len() {
         cap += 168usize + bundle.instances[i].sym_name.len();
     }
@@ -1160,11 +1170,7 @@ fn compute_callee_sig_digest(
         h.write_bytes(dh.as_slice());
         let cabi = abi_by_key.get(pk).unwrap_or(Digest128.ZERO).bytes;
         h.write_bytes(cabi.as_slice());
-        let csym_name = if sym_by_key.get(pk) is csym? do {
-            fc.strings.get(csym).unwrap_or("")
-        } else {
-            ""
-        }
+        let csym_name = if sym_by_key.get(pk) is csym? do { fc.strings.get(csym).unwrap_or("") } else { "" }
         h.write_u64(csym_name.byte_length());
         h.write_str(csym_name);
     }
@@ -1296,12 +1302,12 @@ fn unit_has_effect_or_dyn(unit: *IirUnit) -> bool {
     for i in 0usize..ops.len() {
         ops[i].* match {
             .dyn_cast
-                or .effect_computation
-                or .effect_run
-                or .effect_request
-                or .effect_handle
-                or .effect_resume
-                or .effect_using => return true,
+            or .effect_computation
+            or .effect_run
+            or .effect_request
+            or .effect_handle
+            or .effect_resume
+            or .effect_using => return true,
             _ => {},
         }
     }
@@ -1504,11 +1510,7 @@ fn encode_dirty_batch_for_persist(
             _ => return null,
         }
         let owner_decl = if i < dirty_synth_owners.len() {
-            if dirty_synth_owners[i].* is od? do {
-                od.raw_u32()
-            } else {
-                u32.MAX
-            }
+            if dirty_synth_owners[i].* is od? do { od.raw_u32() } else { u32.MAX }
         } else {
             u32.MAX
         }
@@ -1576,8 +1578,7 @@ where
         HashMap<PhysicalCodegenKey, Digest128>
             .with_capacity(old_bundle.instances.len() + dirty_units.len());
     var sym_by_key =
-        HashMap<PhysicalCodegenKey, SymId>
-            .with_capacity(old_bundle.instances.len() + dirty_units.len());
+        HashMap<PhysicalCodegenKey, SymId>.with_capacity(old_bundle.instances.len() + dirty_units.len());
     for i in 0usize..old_bundle.instances.len() {
         let inst = old_bundle.instances[i];
         let _ = abi_by_key.insert(inst.physical_key.*, inst.abi_sig_hash.*);
@@ -1698,8 +1699,13 @@ where
     let n_ex_total = kept_ex_idx.len() + encoded_batch.extra_blobs.len();
     let n_ver_total = kept_ver_indices.len() + new_ver_list.len();
 
-    var est_meta = 256usize + old_bundle.entry_sym_name.len() + cur_owners.len() * 41usize
-        + n_inst_total * 208usize + n_ex_total * 29usize + n_ver_total * 128usize;
+    var est_meta =
+        256usize
+            + old_bundle.entry_sym_name.len()
+            + cur_owners.len() * 41usize
+            + n_inst_total * 208usize
+            + n_ex_total * 29usize
+            + n_ver_total * 128usize;
     var out = Vec<u8>.with_capacity(est_meta + payload_cursor + 32usize);
 
     out.push(INC_MAGIC_0);

@@ -78,14 +78,13 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
         return error ElabErr.InvalidType while not record.env_deliveries.is_empty();
         let erased = ty(fc.pool.application(RawTermTag.trait_object, iface, terms.as_slice()));
         let out = if borrowed.is_some() { self.pointer_to(erased) } else { erased }
-        let words =
-            [
-                BodyOperand.decl(iface),
-                BodyOperand.word(slot + 1u32),
-                BodyOperand.ty(subject),
-                BodyOperand.word(borrowed.is_some().select(1u32, 0u32)),
-                BodyOperand.word(0u32),
-            ];
+        let words = [
+            BodyOperand.decl(iface),
+            BodyOperand.word(slot + 1u32),
+            BodyOperand.ty(subject),
+            BodyOperand.word(borrowed.is_some().select(1u32, 0u32)),
+            BodyOperand.word(0u32),
+        ];
         self.packet(n, RawOp.dyn_cast, .expr(value), words.as_slice(), out)
     }
 
@@ -137,42 +136,54 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
             }
             let has_binder = self.member_binder(member)!;
             if has_binder {
-                let msg = std.fmt.format(
-                    "trait `{}` is not object-safe: method `{}` has generic parameters",
-                    trait_name,
-                    member_name,
-                );
+                let msg =
+                    std
+                        .fmt
+                        .format(
+                            "trait `{}` is not object-safe: method `{}` has generic parameters",
+                            trait_name,
+                            member_name,
+                        );
                 return error self.reject(.InvalidType, luna_base.diag_codes.E2237, msg.as_str());
             }
             let sig = self.callable(self.signature(member)!).ok_or(ElabErr.InvalidType)!;
             let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
             if count == 0usize {
-                let msg = std.fmt.format(
-                    "trait `{}` is not object-safe: method `{}` has no `self` receiver",
-                    trait_name,
-                    member_name,
-                );
+                let msg =
+                    std
+                        .fmt
+                        .format(
+                            "trait `{}` is not object-safe: method `{}` has no `self` receiver",
+                            trait_name,
+                            member_name,
+                        );
                 return error self.reject(.InvalidType, luna_base.diag_codes.E2237, msg.as_str());
             }
             let first = self.signature_term(sig, 2usize)!;
             let ptr_self = if self.pointee(ty(first)) is pt? do { pt.core == hidden } else { false }
             let is_self_recv = first == hidden or ptr_self;
             if not is_self_recv {
-                let msg = std.fmt.format(
-                    "trait `{}` is not object-safe: method `{}` first parameter is not `self` or `*self`",
-                    trait_name,
-                    member_name,
-                );
+                let msg =
+                    std
+                        .fmt
+                        .format(
+                            "trait `{}` is not object-safe: method `{}` first parameter is not `self` or `*self`",
+                            trait_name,
+                            member_name,
+                        );
                 return error self.reject(.InvalidType, luna_base.diag_codes.E2237, msg.as_str());
             }
             let result = self.signature_term(sig, 0usize)!;
             self.exposed_domain(result, hidden, 0u32)! {
                 _ => {
-                    let msg = std.fmt.format(
-                        "trait `{}` is not object-safe: method `{}` mentions `Self` in its return type",
-                        trait_name,
-                        member_name,
-                    );
+                    let msg =
+                        std
+                            .fmt
+                            .format(
+                                "trait `{}` is not object-safe: method `{}` mentions `Self` in its return type",
+                                trait_name,
+                                member_name,
+                            );
                     return error self.reject(.InvalidType, luna_base.diag_codes.E2237, msg.as_str());
                 },
             }
@@ -180,11 +191,14 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
                 let formal = self.signature_term(sig, 2usize + p)!;
                 self.exposed_domain(formal, hidden, 0u32)! {
                     _ => {
-                        let msg = std.fmt.format(
-                            "trait `{}` is not object-safe: method `{}` mentions `Self` in a non-receiver parameter",
-                            trait_name,
-                            member_name,
-                        );
+                        let msg =
+                            std
+                                .fmt
+                                .format(
+                                    "trait `{}` is not object-safe: method `{}` mentions `Self` in a non-receiver parameter",
+                                    trait_name,
+                                    member_name,
+                                );
                         return error self.reject(.InvalidType, luna_base.diag_codes.E2237, msg.as_str());
                     },
                 }

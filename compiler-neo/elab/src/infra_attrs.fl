@@ -147,8 +147,8 @@ fn merged(
     ingest.register_protocols<fc>(file, unit.ref);
     var state = exprs
         .Expressions<
-            fc,
-            exprs.ComptimeOwner> {
+        fc,
+        exprs.ComptimeOwner> {
         pt: pt,
         input: file,
         unit: unit.ref,
@@ -327,11 +327,12 @@ where
                 return error ElabErr.InvalidType while pool.tag_of(item) != RawTermTag.val_symbol;
                 let prof = SymId.new(pool.data_of(item)).ok_or(ElabErr.InvalidType)!;
                 let prof_name = fc.strings.get(prof).unwrap_or("");
-                let valid = prof_name == "debug"
-                    or prof_name == "o1"
-                    or prof_name == "release_safe"
-                    or prof_name == "max_opt"
-                    or prof_name == "release_small";
+                let valid =
+                    prof_name == "debug"
+                        or prof_name == "o1"
+                        or prof_name == "release_safe"
+                        or prof_name == "max_opt"
+                        or prof_name == "release_small";
                 return error ElabErr.InvalidType while not valid;
                 attrs.profile = prof;
             },
@@ -373,10 +374,18 @@ fn trim_ascii(s: str) -> str {
     let bytes = luna_base.str_as_bytes(s);
     var start = 0usize;
     var end = bytes.len();
-    while start < end and (bytes[start].* == 32u8 or bytes[start].* == 9u8 or bytes[start].* == 10u8 or bytes[start].* == 13u8) {
+    while start < end
+        and (bytes[start].* == 32u8
+            or bytes[start].* == 9u8
+            or bytes[start].* == 10u8
+            or bytes[start].* == 13u8) {
         start += 1usize;
     }
-    while end > start and (bytes[end - 1usize].* == 32u8 or bytes[end - 1usize].* == 9u8 or bytes[end - 1usize].* == 10u8 or bytes[end - 1usize].* == 13u8) {
+    while end > start
+        and (bytes[end - 1usize].* == 32u8
+            or bytes[end - 1usize].* == 9u8
+            or bytes[end - 1usize].* == 10u8
+            or bytes[end - 1usize].* == 13u8) {
         end -= 1usize;
     }
     s.slice(start.as(u64), end.as(u64)).unwrap_or("")
@@ -398,204 +407,210 @@ fn normalize_target_feature_name(raw: str) -> ?Tuple<str, bool> {
 
 fn is_known_target_feature_for_arch(arch: str, feat: str) -> bool {
     arch match {
-        "x86_64" or "x86" => feat
-            matches "sse"
-            or "sse2"
-            or "sse3"
-            or "ssse3"
-            or "sse4.1"
-            or "sse4.2"
-            or "sse4a"
-            or "avx"
-            or "avx2"
-            or "avx512f"
-            or "avx512dq"
-            or "avx512ifma"
-            or "avx512pf"
-            or "avx512er"
-            or "avx512cd"
-            or "avx512bw"
-            or "avx512vl"
-            or "avx512vbmi"
-            or "avx512vbmi2"
-            or "avx512vnni"
-            or "avx512bitalg"
-            or "avx512vpopcntdq"
-            or "avx512bf16"
-            or "avx512fp16"
-            or "avx512vp2intersect"
-            or "avxvnni"
-            or "avxifma"
-            or "avxneconvert"
-            or "avxvnniint8"
-            or "avxvnniint16"
-            or "fma"
-            or "f16c"
-            or "bmi1"
-            or "bmi2"
-            or "lzcnt"
-            or "popcnt"
-            or "tbm"
-            or "adx"
-            or "aes"
-            or "pclmulqdq"
-            or "sha"
-            or "sha512"
-            or "sm3"
-            or "sm4"
-            or "vaes"
-            or "vpclmulqdq"
-            or "gfni"
-            or "rdrnd"
-            or "rdseed"
-            or "rtm"
-            or "xsave"
-            or "xsaveopt"
-            or "xsavec"
-            or "xsaves"
-            or "movbe"
-            or "fxsr"
-            or "cmpxchg16b"
-            or "lahfsahf"
-            or "ermsb"
-            or "fsgsbase"
-            or "prfchw"
-            or "clflushopt"
-            or "clwb"
-            or "clzero"
-            or "mwaitx"
-            or "waitpkg"
-            or "serialize"
-            or "tsxldtrk"
-            or "amx-tile"
-            or "amx-int8"
-            or "amx-bf16"
-            or "amx-fp16"
-            or "amx-complex"
-            or "kl"
-            or "widekl"
-            or "cmpccxadd"
-            or "raoint"
-            or "x87"
-            or "mmx"
-            or "cx8",
-        "aarch64" => feat
-            matches "neon"
-            or "fp"
-            or "fp16"
-            or "fp16fml"
-            or "dotprod"
-            or "i8mm"
-            or "bf16"
-            or "f32mm"
-            or "f64mm"
-            or "sve"
-            or "sve2"
-            or "sve2-aes"
-            or "sve2-bitperm"
-            or "sve2-sha3"
-            or "sve2-sm4"
-            or "sme"
-            or "sme-i16i64"
-            or "sme-f64f64"
-            or "sme2"
-            or "aes"
-            or "sha2"
-            or "sha3"
-            or "sm4"
-            or "pmull"
-            or "crc"
-            or "lse"
-            or "lse2"
-            or "lse128"
-            or "rcpc"
-            or "rcpc2"
-            or "rcpc3"
-            or "rdm"
-            or "fcma"
-            or "jsconv"
-            or "frintts"
-            or "fhm"
-            or "dit"
-            or "dpb"
-            or "dpb2"
-            or "flagm"
-            or "flagm2"
-            or "paca"
-            or "pacg"
-            or "bti"
-            or "mte"
-            or "rand"
-            or "sb"
-            or "ssbs"
-            or "tme"
-            or "wfxt"
-            or "cssc"
-            or "hbc"
-            or "mops"
-            or "pan"
-            or "vh"
-            or "lor",
-        "riscv64" => feat
-            matches "m"
-            or "a"
-            or "f"
-            or "d"
-            or "c"
-            or "v"
-            or "zba"
-            or "zbb"
-            or "zbc"
-            or "zbs"
-            or "zbkb"
-            or "zbkc"
-            or "zbkx"
-            or "zk"
-            or "zkn"
-            or "zknd"
-            or "zkne"
-            or "zknh"
-            or "zkr"
-            or "zks"
-            or "zksed"
-            or "zksh"
-            or "zkt"
-            or "zfh"
-            or "zfhmin"
-            or "zfinx"
-            or "zdinx"
-            or "zhinx"
-            or "zhinxmin"
-            or "zfa"
-            or "zvfh"
-            or "zvfhmin"
-            or "zve32x"
-            or "zve32f"
-            or "zve64x"
-            or "zve64f"
-            or "zve64d"
-            or "zicond"
-            or "zicbom"
-            or "zicboz"
-            or "zicbop"
-            or "zihintpause"
-            or "zihintntl"
-            or "zawrs"
-            or "ztso",
-        "wasm32" or "wasm64" => feat
-            matches "simd128"
-            or "relaxed-simd"
-            or "bulk-memory"
-            or "mutable-globals"
-            or "nontrapping-fptoint"
-            or "sign-ext"
-            or "atomics"
-            or "tail-call"
-            or "multivalue"
-            or "reference-types"
-            or "exception-handling"
-            or "extended-const"
-            or "memory64",
+        "x86_64"
+        or "x86" =>
+            feat
+                matches "sse"
+                or "sse2"
+                or "sse3"
+                or "ssse3"
+                or "sse4.1"
+                or "sse4.2"
+                or "sse4a"
+                or "avx"
+                or "avx2"
+                or "avx512f"
+                or "avx512dq"
+                or "avx512ifma"
+                or "avx512pf"
+                or "avx512er"
+                or "avx512cd"
+                or "avx512bw"
+                or "avx512vl"
+                or "avx512vbmi"
+                or "avx512vbmi2"
+                or "avx512vnni"
+                or "avx512bitalg"
+                or "avx512vpopcntdq"
+                or "avx512bf16"
+                or "avx512fp16"
+                or "avx512vp2intersect"
+                or "avxvnni"
+                or "avxifma"
+                or "avxneconvert"
+                or "avxvnniint8"
+                or "avxvnniint16"
+                or "fma"
+                or "f16c"
+                or "bmi1"
+                or "bmi2"
+                or "lzcnt"
+                or "popcnt"
+                or "tbm"
+                or "adx"
+                or "aes"
+                or "pclmulqdq"
+                or "sha"
+                or "sha512"
+                or "sm3"
+                or "sm4"
+                or "vaes"
+                or "vpclmulqdq"
+                or "gfni"
+                or "rdrnd"
+                or "rdseed"
+                or "rtm"
+                or "xsave"
+                or "xsaveopt"
+                or "xsavec"
+                or "xsaves"
+                or "movbe"
+                or "fxsr"
+                or "cmpxchg16b"
+                or "lahfsahf"
+                or "ermsb"
+                or "fsgsbase"
+                or "prfchw"
+                or "clflushopt"
+                or "clwb"
+                or "clzero"
+                or "mwaitx"
+                or "waitpkg"
+                or "serialize"
+                or "tsxldtrk"
+                or "amx-tile"
+                or "amx-int8"
+                or "amx-bf16"
+                or "amx-fp16"
+                or "amx-complex"
+                or "kl"
+                or "widekl"
+                or "cmpccxadd"
+                or "raoint"
+                or "x87"
+                or "mmx"
+                or "cx8",
+        "aarch64" =>
+            feat
+                matches "neon"
+                or "fp"
+                or "fp16"
+                or "fp16fml"
+                or "dotprod"
+                or "i8mm"
+                or "bf16"
+                or "f32mm"
+                or "f64mm"
+                or "sve"
+                or "sve2"
+                or "sve2-aes"
+                or "sve2-bitperm"
+                or "sve2-sha3"
+                or "sve2-sm4"
+                or "sme"
+                or "sme-i16i64"
+                or "sme-f64f64"
+                or "sme2"
+                or "aes"
+                or "sha2"
+                or "sha3"
+                or "sm4"
+                or "pmull"
+                or "crc"
+                or "lse"
+                or "lse2"
+                or "lse128"
+                or "rcpc"
+                or "rcpc2"
+                or "rcpc3"
+                or "rdm"
+                or "fcma"
+                or "jsconv"
+                or "frintts"
+                or "fhm"
+                or "dit"
+                or "dpb"
+                or "dpb2"
+                or "flagm"
+                or "flagm2"
+                or "paca"
+                or "pacg"
+                or "bti"
+                or "mte"
+                or "rand"
+                or "sb"
+                or "ssbs"
+                or "tme"
+                or "wfxt"
+                or "cssc"
+                or "hbc"
+                or "mops"
+                or "pan"
+                or "vh"
+                or "lor",
+        "riscv64" =>
+            feat
+                matches "m"
+                or "a"
+                or "f"
+                or "d"
+                or "c"
+                or "v"
+                or "zba"
+                or "zbb"
+                or "zbc"
+                or "zbs"
+                or "zbkb"
+                or "zbkc"
+                or "zbkx"
+                or "zk"
+                or "zkn"
+                or "zknd"
+                or "zkne"
+                or "zknh"
+                or "zkr"
+                or "zks"
+                or "zksed"
+                or "zksh"
+                or "zkt"
+                or "zfh"
+                or "zfhmin"
+                or "zfinx"
+                or "zdinx"
+                or "zhinx"
+                or "zhinxmin"
+                or "zfa"
+                or "zvfh"
+                or "zvfhmin"
+                or "zve32x"
+                or "zve32f"
+                or "zve64x"
+                or "zve64f"
+                or "zve64d"
+                or "zicond"
+                or "zicbom"
+                or "zicboz"
+                or "zicbop"
+                or "zihintpause"
+                or "zihintntl"
+                or "zawrs"
+                or "ztso",
+        "wasm32"
+        or "wasm64" =>
+            feat
+                matches "simd128"
+                or "relaxed-simd"
+                or "bulk-memory"
+                or "mutable-globals"
+                or "nontrapping-fptoint"
+                or "sign-ext"
+                or "atomics"
+                or "tail-call"
+                or "multivalue"
+                or "reference-types"
+                or "exception-handling"
+                or "extended-const"
+                or "memory64",
         _ => false,
     }
 }
@@ -634,8 +649,10 @@ fn expand_target_feature_implications(arch: str, feat: str, out: *Vec<String>, d
                 expand_target_feature_implications(arch, "fma", out, depth + 1u32);
                 expand_target_feature_implications(arch, "f16c", out, depth + 1u32);
             },
-            "avx2" or "fma" or "f16c" or "avxvnni" =>
-                expand_target_feature_implications(arch, "avx", out, depth + 1u32),
+            "avx2"
+            or "fma"
+            or "f16c"
+            or "avxvnni" => expand_target_feature_implications(arch, "avx", out, depth + 1u32),
             "avx" => expand_target_feature_implications(arch, "sse4.2", out, depth + 1u32),
             "sse4.2" => expand_target_feature_implications(arch, "sse4.1", out, depth + 1u32),
             "sse4.1" => expand_target_feature_implications(arch, "ssse3", out, depth + 1u32),
@@ -651,8 +668,15 @@ fn expand_target_feature_implications(arch: str, feat: str, out: *Vec<String>, d
                 expand_target_feature_implications(arch, "fp16", out, depth + 1u32);
                 expand_target_feature_implications(arch, "neon", out, depth + 1u32);
             },
-            "fp16" or "fp16fml" or "dotprod" or "i8mm" or "bf16" or "aes" or "sha2" or "sha3" or "sm4" =>
-                expand_target_feature_implications(arch, "neon", out, depth + 1u32),
+            "fp16"
+            or "fp16fml"
+            or "dotprod"
+            or "i8mm"
+            or "bf16"
+            or "aes"
+            or "sha2"
+            or "sha3"
+            or "sm4" => expand_target_feature_implications(arch, "neon", out, depth + 1u32),
             "neon" => expand_target_feature_implications(arch, "fp", out, depth + 1u32),
             _ => {},
         }
@@ -750,11 +774,7 @@ fn missing_target_features_for_callee(
     let callee_sym? = decl_target_features(fc, input, callee) else { return Vec<String>.new(); }
     let callee_str? = fc.strings.get(callee_sym) else { return Vec<String>.new(); }
     let caller_str: ?str = if caller is c? do {
-        if decl_target_features(fc, input, c) is csym? do {
-            fc.strings.get(csym)
-        } else {
-            null
-        }
+        if decl_target_features(fc, input, c) is csym? do { fc.strings.get(csym) } else { null }
     } else {
         null
     }
@@ -950,7 +970,11 @@ fn apply(
                     return error ElabErr.InvalidType;
                 }
                 return error ElabErr.InvalidType while not (spelling
-                    matches "c" or "system" or "stdcall" or "win64" or "sysv64");
+                    matches "c"
+                    or "system"
+                    or "stdcall"
+                    or "win64"
+                    or "sysv64");
                 attributes.abi.* = symbol;
             },
 
@@ -1011,7 +1035,10 @@ fn apply(
                 let decoded = luna_lex.decode_string_literal(raw_lit)! {
                     _ => return error ElabErr.InvalidType,
                 }
-                return error ElabErr.InvalidType while not validate_target_features_str(fc, decoded.as_str());
+                return error ElabErr.InvalidType while not validate_target_features_str(
+                    fc,
+                    decoded.as_str(),
+                );
                 let merged_str = if attributes.target_features.* is prev? do {
                     std.fmt.format("{},{}", fc.strings.get(prev).unwrap_or(""), decoded.as_str())
                 } else {
@@ -1352,9 +1379,11 @@ test pipeline_profile_attribute_validates_known_profiles {
     let bad_prof = infra_tests.find(fc.ref, input, "bad_prof");
     std.panic.assert(pipeline_attributes(pt.ref, input, bad_prof) matches error ElabErr.InvalidType);
     let bad_target = infra_tests.find(fc.ref, input, "BadTarget");
-    std.panic.assert(
-        pipeline_attributes(pt.ref, input, bad_target) matches error ElabErr.InvalidDeclaration,
-    );
+    std
+        .panic
+        .assert(
+            pipeline_attributes(pt.ref, input, bad_target) matches error ElabErr.InvalidDeclaration,
+        );
 }
 
 test attrs_package_resolves_from_sysroot_metadata_without_hydrated_root_file {
@@ -1392,16 +1421,19 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
 
     -- 1. Reject unknown feature, wrong-architecture feature, empty string, and inline_always + extra feature.
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
-    let decls_src = std.fmt.format(
-        "{}"
-        "^attrs.target_feature(\"+avx2\") fn good_avx2() -> u32 = 1u32; "
-        "^attrs.target_feature(\"+sse2\") ^attrs.inline_always fn good_baseline_inline() -> u32 = 2u32; "
-        "^attrs.target_feature(\"+avx2\") ^attrs.inline_always fn bad_inline_conflict() -> u32 = 3u32; "
-        "^attrs.target_feature(\"bogus_feat\") fn bad_unknown() -> u32 = 4u32; "
-        "^attrs.target_feature(\"neon\") fn bad_wrong_arch() -> u32 = 5u32; "
-        "^attrs.target_feature(\"\") fn bad_empty() -> u32 = 6u32;",
-        defs,
-    );
+    let decls_src =
+        std
+            .fmt
+            .format(
+                "{}"
+                "^attrs.target_feature(\"+avx2\") fn good_avx2() -> u32 = 1u32; "
+                "^attrs.target_feature(\"+sse2\") ^attrs.inline_always fn good_baseline_inline() -> u32 = 2u32; "
+                "^attrs.target_feature(\"+avx2\") ^attrs.inline_always fn bad_inline_conflict() -> u32 = 3u32; "
+                "^attrs.target_feature(\"bogus_feat\") fn bad_unknown() -> u32 = 4u32; "
+                "^attrs.target_feature(\"neon\") fn bad_wrong_arch() -> u32 = 5u32; "
+                "^attrs.target_feature(\"\") fn bad_empty() -> u32 = 6u32;",
+                defs,
+            );
     let file = expr_tests.frontend(decls_src.as_str(), fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.attrs_root = file.module;
@@ -1414,7 +1446,8 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
         std.panic.panic("step1 good_avx2 target_features is none");
     }
 
-    var b_base = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "good_baseline_inline")).unwrap();
+    var b_base =
+        Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "good_baseline_inline")).unwrap();
     let r_base = read(b_base.ref)! {
         err => std.panic.panic("step2 good_baseline_inline read err {}", err'tag_name),
     }
@@ -1422,7 +1455,8 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
         std.panic.panic("step2 good_baseline_inline inline_always false");
     }
 
-    var b_conflict = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "bad_inline_conflict")).unwrap();
+    var b_conflict =
+        Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "bad_inline_conflict")).unwrap();
     if not (read(b_conflict.ref) matches error ElabErr.InvalidDeclaration) {
         std.panic.panic("step3 bad_inline_conflict did not fail with InvalidDeclaration");
     }
@@ -1464,46 +1498,51 @@ test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
         (res.is_ok(), diag_code)
     }
 
-    let (ok_unsafe, unsafe_code) = run_case(
-        "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
-        "fn run() -> u32 { unsafe { avx_fn() } }",
-    );
+    let (ok_unsafe, unsafe_code) =
+        run_case(
+            "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
+            "fn run() -> u32 { unsafe { avx_fn() } }",
+        );
     if not ok_unsafe {
         std.panic.panic("step7 ok_unsafe failed code={}", unsafe_code);
     }
 
     -- Implied feature: caller with `+avx2` satisfies callee requiring `+avx`.
-    let (ok_implied, implied_code) = run_case(
-        "^attrs.target_feature(\"+avx\") fn avx_fn() -> u32 = 1u32; "
-        "^attrs.target_feature(\"+avx2\") fn run() -> u32 { avx_fn() }",
-    );
+    let (ok_implied, implied_code) =
+        run_case(
+            "^attrs.target_feature(\"+avx\") fn avx_fn() -> u32 = 1u32; "
+            "^attrs.target_feature(\"+avx2\") fn run() -> u32 { avx_fn() }",
+        );
     if not ok_implied {
         std.panic.panic("step8 ok_implied failed code={}", implied_code);
     }
 
     -- Safe call without matching target_feature or unsafe -> E2262.
-    let (ok_safe_call, safe_code) = run_case(
-        "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
-        "fn run() -> u32 { avx_fn() }",
-    );
+    let (ok_safe_call, safe_code) =
+        run_case(
+            "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
+            "fn run() -> u32 { avx_fn() }",
+        );
     if ok_safe_call or safe_code != luna_base.diag_codes.E2262.number {
         std.panic.panic("step9 ok_safe_call={} code={}", ok_safe_call, safe_code);
     }
 
     -- Safe fn-pointer coercion of extra-feature safe fn -> E2268.
-    let (ok_safe_ptr, ptr_code) = run_case(
-        "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
-        "fn run() -> fn() -> u32 { avx_fn }",
-    );
+    let (ok_safe_ptr, ptr_code) =
+        run_case(
+            "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
+            "fn run() -> fn() -> u32 { avx_fn }",
+        );
     if ok_safe_ptr or ptr_code != luna_base.diag_codes.E2268.number {
         std.panic.panic("step10 ok_safe_ptr={} code={}", ok_safe_ptr, ptr_code);
     }
 
     -- Unsafe fn with extra target_feature CAN coerce to `unsafe fn() -> u32`.
-    let (ok_unsafe_ptr, uptr_code) = run_case(
-        "^attrs.target_feature(\"+avx2\") unsafe fn avx_fn() -> u32 = 1u32; "
-        "fn run() -> unsafe fn() -> u32 { avx_fn }",
-    );
+    let (ok_unsafe_ptr, uptr_code) =
+        run_case(
+            "^attrs.target_feature(\"+avx2\") unsafe fn avx_fn() -> u32 = 1u32; "
+            "fn run() -> unsafe fn() -> u32 { avx_fn }",
+        );
     if not ok_unsafe_ptr {
         std.panic.panic("step11 ok_unsafe_ptr failed code={}", uptr_code);
     }

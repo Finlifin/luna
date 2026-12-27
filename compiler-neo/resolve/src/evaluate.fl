@@ -61,7 +61,9 @@ fn evaluate(source: str, path: str, .issue: ?*ManifestIssue = null) -> !Manifest
 }
 
 fn evaluate_into(source: str, path: str, doc: *Document, issue: ?*ManifestIssue) -> !ManifestErr void {
-    if issue is out? do { out.* = ManifestIssue {} }
+    if issue is out? do {
+        out.* = ManifestIssue {}
+    }
     var map = SourceMap.new();
     let file = map.add(path, source)! {
         _ => return error ManifestErr.ParseFailed,
@@ -193,8 +195,18 @@ impl Evaluator<map, file> where quote map: *SourceMap, quote file: FileId {
             -- The manifest evaluator has no user LiteralInto environment.
             -- Accept the integer spellings supported by the bootstrap loader.
             let numeric = self.doc.*.text(suffix) match {
-                "u8" or "u16" or "u32" or "u64" or "u128" or "usize"
-                or "i8" or "i16" or "i32" or "i64" or "i128" or "isize" => true,
+                "u8"
+                or "u16"
+                or "u32"
+                or "u64"
+                or "u128"
+                or "usize"
+                or "i8"
+                or "i16"
+                or "i32"
+                or "i64"
+                or "i128"
+                or "isize" => true,
                 _ => false,
             }
             return error self.reject(node, .InvalidLiteral) while not integer_token or not numeric;

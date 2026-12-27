@@ -27,7 +27,9 @@ impl SideInputs {
     fn add(*self, parent: IirInstId, child: IirInstId) -> !IirVerifyErr void {
         let owner = parent.index();
         return error IirVerifyErr.InvalidInstruction while child.index() >= owner;
-        while self.heads.len() <= owner { self.heads.push(null); }
+        while self.heads.len() <= owner {
+            self.heads.push(null);
+        }
         let link = SideLink { child: child.index(), next: self.heads.get(owner).unwrap() }
         let index = self.links.len();
         self.links.push(link);
@@ -64,7 +66,8 @@ fn pattern_inputs(
                 nested_pattern(todo.ref, pat, lo)!;
                 let child = IirInstId.new(hi).ok_or(IirVerifyErr.InvalidInstruction)!;
                 side.add(parent, child)!;
-                return error IirVerifyErr.MalformedTypeRef while unit.ty_of(child).unwrap().term() != TermId.ty_bool;
+                return error IirVerifyErr.MalformedTypeRef while unit.ty_of(child).unwrap().term()
+                    != TermId.ty_bool;
             },
             .then_op => {
                 nested_pattern(todo.ref, pat, lo)!;
@@ -80,7 +83,9 @@ fn pattern_inputs(
             .optional_present or .error_result or .remap => nested_pattern(todo.ref, pat, lo)!,
             .or_op or .tuple or .type_tuple => count = lo.as(usize),
             .variant_op or .record or .nominal_type or .normal_form => {
-                if op == RawPatOp.variant_op { start += 1usize; }
+                if op == RawPatOp.variant_op {
+                    start += 1usize;
+                }
                 count = unit.pattern_word(start).ok_or(IirVerifyErr.InvalidTableIndex)!.as(usize);
                 start += 1usize;
             },
@@ -115,18 +120,22 @@ fn check_tag_signature(
         return error IirVerifyErr.MalformedTypeRef while not pool.contains(core);
         let tag = pool.tag_of(core);
         break while tag == .function;
-        return error IirVerifyErr.MalformedTypeRef while not (tag matches .pure_function or .unsafe_function);
+        return error IirVerifyErr.MalformedTypeRef while not (tag
+            matches .pure_function
+            or .unsafe_function);
         core = TermId.from_raw(pool.data_of(core)).ok_or(IirVerifyErr.MalformedTypeRef)!;
     }
     return error IirVerifyErr.MalformedTypeRef while not pool.contains(core)
-        or pool.tag_of(core) != .function or pool.extra_word(core, 1usize) != 1u32;
+        or pool.tag_of(core) != .function
+        or pool.extra_word(core, 1usize) != 1u32;
     let formal = TypeRef.pure_core(core);
     let receiver = lower_rows.row_component(pool, formal, 2usize)!;
     let subject = verify_operands.data_child(pool, receiver, RawTermTag.pointer)!;
     let actual = pool.try_instantiate(subject, args)! {
         _ => return error IirVerifyErr.MalformedTypeRef,
     }
-    return error IirVerifyErr.MalformedTypeRef while luna_pool.closed_identity(pool, actual.core, .env = actual.env)
+    return error IirVerifyErr.MalformedTypeRef while luna_pool
+        .closed_identity(pool, actual.core, .env = actual.env)
         and actual != edge.subject;
     var result = lower_rows.row_component(pool, formal, 0usize)!;
     result = pool.try_instantiate(result, args)! {
@@ -137,7 +146,8 @@ fn check_tag_signature(
     }
     -- A default implementation may contain an associated projection.
     -- Closed returns must agree with the resolved discriminator type.
-    return error IirVerifyErr.MalformedTypeRef while luna_pool.closed_identity(pool, result.core, .env = result.env)
+    return error IirVerifyErr.MalformedTypeRef while luna_pool
+        .closed_identity(pool, result.core, .env = result.env)
         and result.core != edge.tag_term;
 }
 
@@ -159,11 +169,17 @@ where
     for i in 0usize..unit.match_leaf_drops.len() {
         let item = unit.match_leaf_drops.get(i).unwrap();
         return error IirVerifyErr.InvalidTableIndex while item.leaf_body.index() >= n
-            or item.scrutinee.index() >= n or not leaves.contains(leaf_key(item.scrutinee, item.leaf_body))
-            or item.consumed_fields.end_usize() > words or item.bound_locals.end_usize() > words
+            or item.scrutinee.index() >= n
+            or not leaves.contains(leaf_key(item.scrutinee, item.leaf_body))
+            or item.consumed_fields.end_usize() > words
+            or item.bound_locals.end_usize() > words
             or (item.consumes_whole and not item.consumed_fields.is_empty());
         let subject = unit.ty_of(item.scrutinee).unwrap().term();
-        let fields = if pool.tag_of(subject) == RawTermTag.record { pool.extra_word(subject, 0usize) } else { null }
+        let fields = if pool.tag_of(subject) == RawTermTag.record {
+            pool.extra_word(subject, 0usize)
+        } else {
+            null
+        }
         for j in item.consumed_fields.start_usize()..item.consumed_fields.end_usize() {
             let field = unit.match_leaf_words.get(j).unwrap();
             return error IirVerifyErr.InvalidTableIndex while field >= fields.unwrap_or(u32.MAX);
@@ -174,7 +190,8 @@ where
         }
     }
     for i in 0usize..unit.switch_tag_env_insts.len() {
-        return error IirVerifyErr.InvalidInstruction while unit.switch_tag_env_insts.get(i).unwrap().index() >= n;
+        return error IirVerifyErr.InvalidInstruction while unit.switch_tag_env_insts.get(i).unwrap().index()
+            >= n;
     }
     var sites = HashSet<u64>.new();
     for i in 0usize..unit.switch_tag_calls.len() {
@@ -213,7 +230,9 @@ where
             types.term(arg, 0usize, 0u32)!;
             for k in 0usize..pool.env_len(arg.env) {
                 let atom = pool.env_atom(arg.env, k).unwrap();
-                if not atom.is_global() { push_unique_atom(atoms.ref, atom); }
+                if not atom.is_global() {
+                    push_unique_atom(atoms.ref, atom);
+                }
             }
         }
         return error IirVerifyErr.DanglingRuntimeEnv while atoms.len() != edge.carried_insts.len_usize();
@@ -223,9 +242,15 @@ where
         if info is meta? do {
             let method = meta.declaration(edge.method).ok_or(IirVerifyErr.InvalidTableIndex)!;
             let signature = method.signature.ok_or(IirVerifyErr.MalformedTypeRef)!;
-            let args = unit.drop_types.as_slice().slice(
-                edge.type_args.start_usize(), edge.type_args.end_usize(),
-            ).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            let args =
+                unit
+                    .drop_types
+                    .as_slice()
+                    .slice(
+                        edge.type_args.start_usize(),
+                        edge.type_args.end_usize(),
+                    )
+                    .ok_or(IirVerifyErr.InvalidTableIndex)!;
             check_tag_signature(pool, edge, signature, args)!;
         }
     }

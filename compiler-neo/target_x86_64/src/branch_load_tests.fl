@@ -2,7 +2,16 @@ use emit_mach.{EmitMachConfig, emit_mach_func_x86}
 use isel.X86MachOp;
 use luna_base.SymId;
 use luna_mach_ir.{
-    EdgeCopy, EditMove, MachBlockId, MachFunc, MachInstFlags, MachOperand, PReg, PhysLoc, SpillSlotDesc, VReg,
+    EdgeCopy,
+    EditMove,
+    MachBlockId,
+    MachFunc,
+    MachInstFlags,
+    MachOperand,
+    PReg,
+    PhysLoc,
+    SpillSlotDesc,
+    VReg,
 }
 use luna_pipeline.HydrateGroupId;
 use std.prelude.*;
@@ -32,11 +41,23 @@ derive Copy, Clone, Eq for ComparisonCase;
 
 test branch_load_fold_checks_width_flags_edits_and_live_outs {
     let cases = [
-        ComparisonCase.left, ComparisonCase.right, ComparisonCase.immediate, ComparisonCase.self_test,
-        ComparisonCase.spill, ComparisonCase.narrow, ComparisonCase.live_reg,
-        ComparisonCase.live_flags, ComparisonCase.after_load, ComparisonCase.edge_copy,
-        ComparisonCase.side_effect, ComparisonCase.byte_reg, ComparisonCase.byte_imm,
-        ComparisonCase.word_imm, ComparisonCase.word_short, ComparisonCase.scaled, ComparisonCase.partial,
+        ComparisonCase.left,
+        ComparisonCase.right,
+        ComparisonCase.immediate,
+        ComparisonCase.self_test,
+        ComparisonCase.spill,
+        ComparisonCase.narrow,
+        ComparisonCase.live_reg,
+        ComparisonCase.live_flags,
+        ComparisonCase.after_load,
+        ComparisonCase.edge_copy,
+        ComparisonCase.side_effect,
+        ComparisonCase.byte_reg,
+        ComparisonCase.byte_imm,
+        ComparisonCase.word_imm,
+        ComparisonCase.word_short,
+        ComparisonCase.scaled,
+        ComparisonCase.partial,
     ];
     for i in 0usize..cases.len() {
         let mode = cases[i].*;
@@ -78,9 +99,19 @@ test branch_load_fold_checks_width_flags_edits_and_live_outs {
                 _ => 1i32,
             }
             let disp = if mode == .scaled { -8i32 } else { 8i32 }
-            f.push_inst(op.code(), [
-                d, p, MachOperand.use_reg(idx, .gpr64), MachOperand.imm_i32(scale), MachOperand.imm_i32(disp),
-            ].as_slice(), .flags = memory).unwrap()
+            f
+                .push_inst(
+                    op.code(),
+                    [
+                        d,
+                        p,
+                        MachOperand.use_reg(idx, .gpr64),
+                        MachOperand.imm_i32(scale),
+                        MachOperand.imm_i32(disp),
+                    ].as_slice(),
+                    .flags = memory
+                )
+                .unwrap()
         } else {
             f.push_inst(op.code(), [d, p, MachOperand.imm_i32(8i32)].as_slice(), .flags = memory).unwrap()
         }
@@ -104,58 +135,138 @@ test branch_load_fold_checks_width_flags_edits_and_live_outs {
         term.is_terminator = true;
         var cond = term;
         cond.uses_flags = true;
-        let branch = f.push_inst(X86MachOp.jcc_nz.code(),
-            [MachOperand.branch_target(right)].as_slice(), .flags = cond).unwrap();
-        let jump = f.push_inst(X86MachOp.jmp.code(),
-            [MachOperand.branch_target(left)].as_slice(), .flags = term).unwrap();
+        let branch =
+            f
+                .push_inst(
+                    X86MachOp.jcc_nz.code(),
+                    [MachOperand.branch_target(right)].as_slice(),
+                    .flags = cond,
+                )
+                .unwrap();
+        let jump =
+            f
+                .push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(left)].as_slice(),
+                    .flags = term,
+                )
+                .unwrap();
         let regs = Slice<VReg>.empty();
         let blocks = Slice<MachBlockId>.empty();
         if mode == .spill {
-            let slot = f.add_spill_slot(SpillSlotDesc {
-                size_bytes: 8u32, align_bytes: 8u32, kind: .spill,
-            }).unwrap();
-            f.try_record_edit(EditMove {
-                block: entry, pos_in_block: 0u32, before_inst: true, reg_class: .gpr64,
-                src: PhysLoc.from_stack(slot.raw_u32()).unwrap(), dst: r9,
-            }).unwrap();
-            f.set_block_contents(entry, [check, branch, jump].as_slice(), regs,
-                [left, right].as_slice(), blocks, regs).unwrap();
+            let slot =
+                f
+                    .add_spill_slot(
+                        SpillSlotDesc {
+                            size_bytes: 8u32,
+                            align_bytes: 8u32,
+                            kind: .spill,
+                        }
+                    )
+                    .unwrap();
+            f
+                .try_record_edit(
+                    EditMove {
+                        block: entry,
+                        pos_in_block: 0u32,
+                        before_inst: true,
+                        reg_class: .gpr64,
+                        src: PhysLoc.from_stack(slot.raw_u32()).unwrap(),
+                        dst: r9,
+                    }
+                )
+                .unwrap();
+            f
+                .set_block_contents(
+                    entry,
+                    [check, branch, jump].as_slice(),
+                    regs,
+                    [left, right].as_slice(),
+                    blocks,
+                    regs,
+                )
+                .unwrap();
         } else {
-            f.set_block_contents(entry, [load, check, branch, jump].as_slice(), regs,
-                [left, right].as_slice(), blocks, regs).unwrap();
+            f
+                .set_block_contents(
+                    entry,
+                    [load, check, branch, jump].as_slice(),
+                    regs,
+                    [left, right].as_slice(),
+                    blocks,
+                    regs,
+                )
+                .unwrap();
         }
         if mode == .after_load {
-            f.try_record_edit(EditMove {
-                block: entry, pos_in_block: 0u32, before_inst: false, reg_class: .gpr64,
-                src: r9, dst: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
-            }).unwrap();
+            f
+                .try_record_edit(
+                    EditMove {
+                        block: entry,
+                        pos_in_block: 0u32,
+                        before_inst: false,
+                        reg_class: .gpr64,
+                        src: r9,
+                        dst: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
+                    }
+                )
+                .unwrap();
         }
         if mode == .edge_copy {
-            f.record_edge_copy(EdgeCopy {
-                from_block: entry, to_block: left, reg_class: .gpr64,
-                src: r9, dst: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
-            });
+            f
+                .record_edge_copy(
+                    EdgeCopy {
+                        from_block: entry,
+                        to_block: left,
+                        reg_class: .gpr64,
+                        src: r9,
+                        dst: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
+                    }
+                );
         }
         let ret1 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
         let ret2 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
         f.set_block_contents(left, [ret1].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
         if mode == .live_reg {
             let take = f.push_inst(X86MachOp.test_rr64.code(), [x, x].as_slice(), .flags = cmp).unwrap();
-            f.set_block_contents(right, [take, ret2].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+            f
+                .set_block_contents(right, [take, ret2].as_slice(), regs, blocks, [entry].as_slice(), regs)
+                .unwrap();
         } else if mode == .live_flags {
             var flags = MachInstFlags.empty();
             flags.uses_flags = true;
             let value = f.new_vreg(.gpr64).unwrap();
             f.assign_vreg(value, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
-            let use_flags = f.push_inst(X86MachOp.setcc_r8.code(),
-                [MachOperand.def_reg(value, .gpr64), MachOperand.imm_i32(4i32)].as_slice(), .flags = flags).unwrap();
-            f.set_block_contents(right, [use_flags, ret2].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+            let use_flags =
+                f
+                    .push_inst(
+                        X86MachOp.setcc_r8.code(),
+                        [MachOperand.def_reg(value, .gpr64), MachOperand.imm_i32(4i32)].as_slice(),
+                        .flags = flags,
+                    )
+                    .unwrap();
+            f
+                .set_block_contents(
+                    right,
+                    [use_flags, ret2].as_slice(),
+                    regs,
+                    blocks,
+                    [entry].as_slice(),
+                    regs,
+                )
+                .unwrap();
         } else {
             f.set_block_contents(right, [ret2].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
         }
-        let out = emit_mach_func_x86(f.ref, EmitMachConfig {
-            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary,
-        }).unwrap();
+        let out =
+            emit_mach_func_x86(
+                f.ref,
+                EmitMachConfig {
+                    key: make_test_cgu_key(),
+                    hydrate_group: HydrateGroupId.primary,
+                }
+            )
+                .unwrap();
         let start = out.product.header.bb_layout.get(entry.index()).unwrap().rel_offset.as(usize);
         let .native_sections { sections, ... } = out.product.payload.ref else {
             std.panic.panic("expected native code");
@@ -165,20 +276,38 @@ test branch_load_fold_checks_width_flags_edits_and_live_outs {
         mode match {
             .left => assert_bytes_eq(four, [0x4Cu8, 0x39u8, 0x47u8, 8u8].as_slice()),
             .right => assert_bytes_eq(four, [0x4Cu8, 0x3Bu8, 0x47u8, 8u8].as_slice()),
-            .immediate => assert_bytes_eq(b.slice(start, start + 8usize).unwrap(),
-                [0x48u8, 0x81u8, 0x7Fu8, 8u8, 129u8, 0u8, 0u8, 0u8].as_slice()),
+            .immediate =>
+                assert_bytes_eq(
+                    b.slice(start, start + 8usize).unwrap(),
+                    [0x48u8, 0x81u8, 0x7Fu8, 8u8, 129u8, 0u8, 0u8, 0u8].as_slice(),
+                ),
             .self_test => assert_bytes_eq(four, [0x83u8, 0x7Fu8, 8u8, 0u8].as_slice()),
             .spill => assert_bytes_eq(four, [0x4Cu8, 0x39u8, 0x45u8, 0xF8u8].as_slice()),
-            .byte_reg => assert_bytes_eq(b.slice(start, start + 5usize).unwrap(),
-                [0x40u8, 0x3Au8, 0x74u8, 0x8Fu8, 8u8].as_slice()),
-            .byte_imm => assert_bytes_eq(b.slice(start, start + 6usize).unwrap(),
-                [0x42u8, 0x80u8, 0x7Cu8, 0x0Fu8, 8u8, 0xFCu8].as_slice()),
-            .word_imm => assert_bytes_eq(b.slice(start, start + 8usize).unwrap(),
-                [0x66u8, 0x42u8, 0x81u8, 0x7Cu8, 0x4Fu8, 8u8, 0x22u8, 0x3Au8].as_slice()),
-            .word_short => assert_bytes_eq(b.slice(start, start + 5usize).unwrap(),
-                [0x66u8, 0x83u8, 0x7Fu8, 8u8, 0x80u8].as_slice()),
-            .scaled => assert_bytes_eq(b.slice(start, start + 5usize).unwrap(),
-                [0x4Eu8, 0x39u8, 0x44u8, 0xCFu8, 0xF8u8].as_slice()),
+            .byte_reg =>
+                assert_bytes_eq(
+                    b.slice(start, start + 5usize).unwrap(),
+                    [0x40u8, 0x3Au8, 0x74u8, 0x8Fu8, 8u8].as_slice(),
+                ),
+            .byte_imm =>
+                assert_bytes_eq(
+                    b.slice(start, start + 6usize).unwrap(),
+                    [0x42u8, 0x80u8, 0x7Cu8, 0x0Fu8, 8u8, 0xFCu8].as_slice(),
+                ),
+            .word_imm =>
+                assert_bytes_eq(
+                    b.slice(start, start + 8usize).unwrap(),
+                    [0x66u8, 0x42u8, 0x81u8, 0x7Cu8, 0x4Fu8, 8u8, 0x22u8, 0x3Au8].as_slice(),
+                ),
+            .word_short =>
+                assert_bytes_eq(
+                    b.slice(start, start + 5usize).unwrap(),
+                    [0x66u8, 0x83u8, 0x7Fu8, 8u8, 0x80u8].as_slice(),
+                ),
+            .scaled =>
+                assert_bytes_eq(
+                    b.slice(start, start + 5usize).unwrap(),
+                    [0x4Eu8, 0x39u8, 0x44u8, 0xCFu8, 0xF8u8].as_slice(),
+                ),
             .partial => assert_bytes_eq(four, [0x44u8, 0x0Fu8, 0xB7u8, 0x4Fu8].as_slice()),
             _ => assert_bytes_eq(four, [0x4Cu8, 0x8Bu8, 0x4Fu8, 8u8].as_slice()),
         }

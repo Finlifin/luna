@@ -186,7 +186,8 @@ where
                     .Rejected => self.branch(lane, mid, stop, inputs, phase, depth + 1u32)!,
                     pending => {
                         return error pending while not (pending
-                            matches .Pending(_, _) or .Failed(.unresolved_requirement(.unprovable)));
+                            matches .Pending(_, _)
+                            or .Failed(.unresolved_requirement(.unprovable)));
                         self.branch(lane, mid, stop, inputs, phase, depth + 1u32)! {
                             .Rejected => return error pending,
                             other => return error other,
@@ -278,9 +279,16 @@ where
                 }
                 let outer_p? = lp else { return true; }
                 let outer_q? = lq else { return true; }
-                return self.match_rigid_spec(
-                    cand_params, cand_slots, rigid_keys, rigid_vals, outer_p, outer_q, depth + 1u32,
-                );
+                return self
+                    .match_rigid_spec(
+                        cand_params,
+                        cand_slots,
+                        rigid_keys,
+                        rigid_vals,
+                        outer_p,
+                        outer_q,
+                        depth + 1u32,
+                    );
             }
             if pool.sort(q) == .ty {
                 if self.prove(.ty_neq(q, p)).outcome matches .proved(_) {
@@ -335,7 +343,16 @@ where
             let cp? = TermId.from_raw(pool.data_of(p)) else { return false; }
             let cq? = TermId.from_raw(pool.data_of(q)) else { return false; }
             return self
-                .match_rigid_spec(cand_params, cand_slots, rigid_keys, rigid_vals, cp, cq, depth + 1u32, .binders = binders);
+                .match_rigid_spec(
+                    cand_params,
+                    cand_slots,
+                    rigid_keys,
+                    rigid_vals,
+                    cp,
+                    cq,
+                    depth + 1u32,
+                    .binders = binders,
+                );
         }
         let inner = binders + tp.opens_binder().select(1u32, 0u32);
         let count = left.len;
@@ -496,7 +513,8 @@ where
                     let sealed = self.unit.*.final_associated(e, current.index)! {
                         err => return .selection_failed(.invalid_image(err)),
                     }
-                    return associated.preserve(self.unit.*, current.ref, .local = self.local.*) while not sealed;
+                    return associated
+                        .preserve(self.unit.*, current.ref, .local = self.local.*) while not sealed;
                 }
             }
             let slot = e.assoc_types.start_usize() + current.index;
@@ -664,7 +682,8 @@ where
             }
             var call_args = Vec<TypeRef>.new();
             for i in 0usize..call_argc {
-                let arg? = associated.project(pool, current, 5usize + iface_argc + i, .local = self.local.*) else {
+                let arg? = associated
+                    .project(pool, current, 5usize + iface_argc + i, .local = self.local.*) else {
                     return .rigid_projection(current);
                 }
                 call_args.push(arg);
@@ -727,7 +746,9 @@ where
                 err => return .selection_failed(.invalid_image(err)),
             }
             let sig_ty? = fn_sig else { return .rigid_projection(current); }
-            let core? = selected_pool.function_core(sig_ty.term()) else { return .rigid_projection(current); }
+            let core? = selected_pool.function_core(sig_ty.term()) else {
+                return .rigid_projection(current);
+            }
             let expected_arity = selected_pool.extra_word(core, 1usize).unwrap().as(usize);
             return .rigid_projection(current) while call_args.len() != expected_arity;
 
@@ -743,7 +764,8 @@ where
             if fn_tag == luna_pool.RawTermTag.val_fn {
                 let cap_count = selected_pool.extra_word(resolved_fn.core, 1usize).unwrap().as(usize);
                 for i in 0usize..cap_count {
-                    let cap? = associated.project(selected_pool, resolved_fn, 2usize + i, .local = self.local.*) else {
+                    let cap? = associated
+                        .project(selected_pool, resolved_fn, 2usize + i, .local = self.local.*) else {
                         return .rigid_projection(current);
                     }
                     captures.push(cap);
@@ -898,7 +920,8 @@ where
             }
         }
         return value while not (unit.pool.tag_of(value.core)
-            matches .associated_type or .associated_type_call);
+            matches .associated_type
+            or .associated_type_call);
         self.spend()!;
         self.normalize_projection(value, depth + 1u32) match {
             .normalized(t) or .rigid_projection(t) => t,
@@ -1007,12 +1030,21 @@ where
                             .InvalidImage(
                                 .InvalidRecord,
                             ) while self.unit.*.pool.tag_of(head) != luna_pool.RawTermTag.nominal;
-                        let n = self.unit.*.pool.extra_word(head, 1usize).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
+                        let n =
+                            self
+                                .unit
+                                .*
+                                .pool
+                                .extra_word(head, 1usize)
+                                .ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
                         return error TrialErr.InvalidImage(.InvalidRecord) while n == 0u32;
 
                         for i in 0usize..n.as(usize) {
                             let raw =
-                                self.unit.*.pool
+                                self
+                                    .unit
+                                    .*
+                                    .pool
                                     .extra_word(head, 2usize + i)
                                     .ok_or(TrialErr.InvalidImage(.InvalidRecord))!;
                             let term = TermId.from_raw(raw).ok_or(TrialErr.InvalidImage(.InvalidRecord))!;

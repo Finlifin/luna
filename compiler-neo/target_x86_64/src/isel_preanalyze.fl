@@ -19,8 +19,19 @@
 -}
 use isel_arith.scaled_stride;
 use isel_state.{IselState, scalar_float_bit_width, scalar_int_bit_width, xmm_binary}
-use luna_flow_ir.{FlowCmpKind, FlowFloatUnOp, FlowScalarConvKind, FlowGraph, FlowIntBinOp, FlowNodeId, FlowOpKind, FlowPacket, FlowRegionId, FlowValId}
 use luna_flow_ir.may_use_local_stack_home;
+use luna_flow_ir.{
+    FlowCmpKind,
+    FlowFloatUnOp,
+    FlowGraph,
+    FlowIntBinOp,
+    FlowNodeId,
+    FlowOpKind,
+    FlowPacket,
+    FlowRegionId,
+    FlowScalarConvKind,
+    FlowValId,
+}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -28,14 +39,18 @@ use std.prelude.*;
 -- A private pair can disappear into two integer ABI registers during
 -- branch or return lowering. Keep its full-word inputs in that class.
 fn accepts_float_store(
-    graph: *FlowGraph<.A = FA, .allocator = fa>, packet: FlowPacket, value: FlowNodeId,
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    packet: FlowPacket,
+    value: FlowNodeId,
 ) -> bool
-where FA: Type, requires FA :- Allocator, quote fa: lift *FA,
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
 {
     let width? = graph.packet_aux(packet, 1usize) else { return false; }
     let ty? = graph.result_ty_of(value) else { return false; }
-    return false while (width != 4u32 and width != 8u32)
-        or scalar_float_bit_width(ty) != width * 8u32;
+    return false while (width != 4u32 and width != 8u32) or scalar_float_bit_width(ty) != width * 8u32;
     let ptr? = graph.packet_val_in(packet, 0usize) else { return false; }
     if width == 8u32 and ptr.is_node_out() {
         let slot? = FlowNodeId.from_index(ptr.slot_index()) else { return false; }
@@ -564,9 +579,8 @@ where
                                     next_z = self.is_zext32_val(init_fv) and self.is_zext32_val(back_fv);
                                     if self.arg_bit_width.get(aslot).unwrap() == 0u8 {
                                         let bw_opt =
-                                            self
-                                                .infer_flow_val_bit_width(graph, init_fv)
-                                                .or_else(|| self.infer_flow_val_bit_width(graph, back_fv));
+                                            self.infer_flow_val_bit_width(graph, init_fv).or_else(||
+                                                self.infer_flow_val_bit_width(graph, back_fv));
                                         if bw_opt is bw? do {
                                             self.arg_bit_width.set(aslot, bw.as(u8));
                                             changed = true;
@@ -641,16 +655,20 @@ where
             continue while hot.flags.is_dead;
             let pkt? = graph.decode_packet(nid) else { continue; }
 
-            let scalar_fp = self.features.avx2.* and (
-                (hot.op == .float_binary and xmm_binary(graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX)))
-                or (hot.op == .float_unary and graph.packet_aux(pkt, 0usize) == FlowFloatUnOp.sqrt.code())
-                or (hot.op == .scalar_conv and graph.packet_aux(pkt, 0usize)
-                    .and_then(|c| FlowScalarConvKind.from_code(c))
-                    .and_then(|k| k.float_to_int_source_bits()).is_some())
-                or (hot.op == .scalar_cmp and (graph.packet_aux(pkt, 1usize) == 32u32 or graph.packet_aux(pkt, 1usize) == 64u32))
-            );
-            let is_gamma_br = hot.op == .gamma_branch
-                or (hot.op == .gamma_switch and self.boolean_case(graph, pkt).is_some());
+            let scalar_fp =
+                self.features.avx2.*
+                    and ((hot.op == .float_binary
+                        and xmm_binary(graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX)))
+                        or (hot.op == .float_unary
+                            and graph.packet_aux(pkt, 0usize) == FlowFloatUnOp.sqrt.code())
+                        or (hot.op == .scalar_conv and graph.packet_aux(pkt, 0usize).and_then(|c|
+                    FlowScalarConvKind.from_code(c)).and_then(|k| k.float_to_int_source_bits()).is_some())
+                    or (hot.op == .scalar_cmp
+                            and (graph.packet_aux(pkt, 1usize) == 32u32
+                                or graph.packet_aux(pkt, 1usize) == 64u32)));
+            let is_gamma_br =
+                hot.op == .gamma_branch
+                    or (hot.op == .gamma_switch and self.boolean_case(graph, pkt).is_some());
             let bin_op = if hot.op == .int_binary {
                 graph.packet_aux(pkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c))
             } else {
@@ -694,16 +712,26 @@ where
                                             while self.nested_projection_heads.len() <= s {
                                                 self.nested_projection_heads.try_push(u32.MAX)!;
                                             }
-                                            self.projection_links.set(ni, self.nested_projection_heads.get(s).unwrap());
+                                            self
+                                                .projection_links
+                                                .set(ni, self.nested_projection_heads.get(s).unwrap());
                                             self.nested_projection_heads.set(s, nid.raw_u32());
                                         }
                                     }
                                 }
                             }
-                            if (scalar_fp and vi < 2usize)
-                                or (vi == 1usize and hot.op == .mem_store and self.features.avx2.*
-                                    and accepts_float_store(graph, pkt, FlowNodeId.from_index(s).unwrap())) {
-                                self.node_fp_use_count.set(s, self.node_fp_use_count.get(s).unwrap() + 1u32);
+                            if
+                                (scalar_fp and vi < 2usize)
+                                    or (vi == 1usize and hot.op == .mem_store and self.features.avx2.*
+                                        and accepts_float_store(
+                                            graph,
+                                            pkt,
+                                            FlowNodeId.from_index(s).unwrap(),
+                                        ))
+                            {
+                                self
+                                    .node_fp_use_count
+                                    .set(s, self.node_fp_use_count.get(s).unwrap() + 1u32);
                             }
                             if (is_gamma_br or is_cmov_sel) and vi == 0usize {
                                 self
@@ -750,7 +778,8 @@ where
                 continue while hot.op != .int_binary or hot.flags.is_dead;
                 let bits? = scalar_float_bit_width(hot.result_ty) else { continue; }
                 let pkt? = graph.decode_packet(id) else { continue; }
-                continue while pkt.val_in.len() != 3u32 or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.cmov_select.code();
+                continue while pkt.val_in.len() != 3u32
+                    or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.cmov_select.code();
                 let cond = graph.packet_val_in(pkt, 0usize).unwrap();
                 continue while not cond.is_node_out() or self.node_use_count.get(cond.slot_index()) != 1u32;
                 let origin = FlowNodeId.from_index(cond.slot_index()).unwrap();
@@ -758,8 +787,19 @@ where
                 continue while cmp.op != .scalar_cmp or cmp.flags.is_dead or cmp.region != hot.region;
                 let test_pkt? = graph.decode_packet(origin) else { continue; }
                 continue while graph.packet_aux(test_pkt, 1usize) != bits;
-                let cc? = FlowCmpKind.from_code(graph.packet_aux(test_pkt, 0usize).unwrap_or(u32.MAX)) else { continue; }
-                continue while not (cc matches .slt or .ult or .sle or .ule or .sgt or .ugt or .sge or .uge);
+                let cc? = FlowCmpKind
+                    .from_code(graph.packet_aux(test_pkt, 0usize).unwrap_or(u32.MAX)) else {
+                    continue;
+                }
+                continue while not (cc
+                    matches .slt
+                    or .ult
+                    or .sle
+                    or .ule
+                    or .sgt
+                    or .ugt
+                    or .sge
+                    or .uge);
                 for k in 0usize..3usize {
                     let val = graph.packet_val_in(pkt, k).unwrap();
                     continue while not val.is_node_out();
@@ -812,7 +852,8 @@ where
             return true while factor == 2u64 or factor == 4u64 or factor == 8u64;
             -- Avoid extending the lifetime of an intermediate shared by
             -- unrelated consumers. Narrow products must truncate first.
-            return self.node_use_count.get(s) == 1u32 and factor <= 72u64
+            return self.node_use_count.get(s) == 1u32
+                and factor <= 72u64
                 and scalar_int_bit_width(hot.result_ty) == 64u32
                 and scaled_stride(factor.as(i32)).is_some();
         }
@@ -910,18 +951,25 @@ where
             let hot? = graph.hot_row(nid) else { continue; }
             continue while hot.flags.is_dead;
             let pkt? = graph.decode_packet(nid) else { continue; }
-            if hot.op == .bool_logic and (pkt.val_in.len() == 1u32 or graph.packet_aux(pkt, 0usize) == 0u32) {
+            if
+                hot.op == .bool_logic
+                    and (pkt.val_in.len() == 1u32 or graph.packet_aux(pkt, 0usize) == 0u32)
+            {
                 if graph.packet_val_in(pkt, 0usize) is cv? do {
                     if cv.is_node_out() and cv.slot_index() < n_nodes {
                         let cs = cv.slot_index();
                         let producer = graph.hot_row(FlowNodeId.from_index(cs).unwrap()).unwrap();
                         -- A single-use condition can select its inverse SETcc
                         -- even when the negation is passed to a join as a value.
-                        if self.is_branch_only_cmp(ni) or (self.node_use_count.get(cs) == 1u32
-                            and producer.region == hot.region
-                            and (producer.op matches .scalar_cmp or .bit_eq or .bit_index))
+                        if
+                            self.is_branch_only_cmp(ni)
+                                or (self.node_use_count.get(cs) == 1u32
+                                    and producer.region == hot.region
+                                    and (producer.op matches .scalar_cmp or .bit_eq or .bit_index))
                         {
-                            self.node_branch_use_count.set(cs, self.node_branch_use_count.get(cs).unwrap() + 1u32);
+                            self
+                                .node_branch_use_count
+                                .set(cs, self.node_branch_use_count.get(cs).unwrap() + 1u32);
                         }
                     }
                 }
@@ -1234,9 +1282,8 @@ where
                             if not self.node_is_local_stack_addr.get(ni).unwrap() {
                                 for ci in 0usize..n_cases {
                                     if
-                                        graph
-                                            .packet_aux(pkt, 3usize + 2usize * ci)
-                                            .and_then(|r| FlowRegionId.new(r)) is arid? do
+                                        graph.packet_aux(pkt, 3usize + 2usize * ci).and_then(|r|
+                                            FlowRegionId.new(r)) is arid? do
                                     {
                                         if self.region_has_tainted_result(graph, arid) {
                                             self.node_is_local_stack_addr.set(ni, true);

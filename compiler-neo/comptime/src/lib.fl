@@ -3,6 +3,19 @@
 -}
 pub use arena.{ArenaObjKind, ComptimeArena}
 pub use decimal.DecimalValue;
+pub use engine.{
+    BcInst,
+    ComptimeBc,
+    ComptimeErr,
+    ComptimeSideEffect,
+    HostObserveReply,
+    HostObserveReq,
+    VmBudget,
+    compile_body_to_bc,
+    comptime_host_observe,
+    comptime_side_effect,
+    eval_body_comptime,
+}
 pub use reflection.{
     SEL_ARRAY_FROM_LIST,
     SEL_BUILD_ENUM,
@@ -39,19 +52,6 @@ pub use reflection.{
     SEL_UNION_FIELD_SPANS,
     SEL_UNION_FIELD_TYPES,
     SEL_UNION_IS_C_ABI,
-}
-pub use engine.{
-    BcInst,
-    ComptimeBc,
-    ComptimeErr,
-    ComptimeSideEffect,
-    HostObserveReply,
-    HostObserveReq,
-    VmBudget,
-    compile_body_to_bc,
-    comptime_host_observe,
-    comptime_side_effect,
-    eval_body_comptime,
 }
 pub use slots.{ComptimeSlots, SlotCell}
 pub use val.ComptimeVal;

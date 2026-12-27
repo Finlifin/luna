@@ -1,11 +1,11 @@
 -- Schedule cross-unit inlining and target-aware optimization passes.
 use luna_flow_ir.native_inline.{
-    EarlyBody,
     CALLER_GROWTH_LIMIT,
+    EarlyBody,
     has_specializable_argument,
-    site_budget,
     inline_graphs_separated,
     region_is_inside_loop,
+    site_budget,
     try_specialized_call,
     try_splice_callee_graph,
     try_splice_single_call,
@@ -153,8 +153,8 @@ fn run_cross_cgu_inlining_round(
     .allow_wrapper: bool = true,
 ) -> !DriverErr InlineRoundResult
 where
-    requires
-        separated(union_view(caller, pool), early) and inline_graphs_separated(pool, caller, callee_graphs),
+    requires separated(union_view(caller, pool), early)
+        and inline_graphs_separated(pool, caller, callee_graphs),
 {
     let profile = caller_plan.profile.*.unwrap_or(.debug);
     return InlineRoundResult { inlined: 0u32, frame_est: caller_frame_est } while profile == .debug;
@@ -287,12 +287,16 @@ where
                     callee_graphs.push(callee_flow);
                     let _ = callee_graphs.swap(si, callee_graphs.len() - 1usize);
                     let _ = callee_graphs.pop();
-                    did_splice = splice_res! { _ => return error DriverErr.CompilationFailed, }
+                    did_splice = splice_res! {
+                        _ => return error DriverErr.CompilationFailed,
+                    }
                 }
             }
         }
         if not did_splice {
-            did_splice = try_splice_single_call(pool, caller, nid, callee_sum, cfg, in_loop)! { _ => return error DriverErr.CompilationFailed, }
+            did_splice = try_splice_single_call(pool, caller, nid, callee_sum, cfg, in_loop)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
         }
         var delta = callee_sum.est_frame_delta_bytes.*;
         if not did_splice and allow_wrapper and profile == .max_opt {
@@ -321,7 +325,9 @@ where
                 delta = old.summary.est_frame_delta_bytes;
                 early.push(old);
                 let _ = early.swap(ei, last);
-                did_splice = attempt! { _ => return error DriverErr.CompilationFailed, }
+                did_splice = attempt! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
             }
         }
         if did_splice {
@@ -573,7 +579,7 @@ fn optimize_flow_midend(
                 reduce_loop_strides(graph, .arch = TargetArch.from_target_spec(target))! {
                     e => return error fail_midend(fc, decl, "max-opt stride", e'tag_name),
                 }
-                    .as(u32);
+                .as(u32);
         }
         let _dce_final = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
             e => {
@@ -958,7 +964,11 @@ test native_nested_match_early_exit_and_multisite_effect_arm_inlining {
     } else {
         after_folio
     }
-    if not folio_body.contains("(op theta_loop)") or folio_body.contains("flurry_bound_") or folio_body.contains("flurry_arm_") {
+    if
+        not folio_body.contains("(op theta_loop)")
+            or folio_body.contains("flurry_bound_")
+            or folio_body.contains("flurry_arm_")
+    {
         std.panic.panic("folio_like_multisite still outlined:\n{}", folio_body);
     }
 

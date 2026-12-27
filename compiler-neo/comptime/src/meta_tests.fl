@@ -63,17 +63,16 @@ fn snapshot(pool: *SemanticPool) -> MetaSession {
 }
 
 test iir_snapshots_check_identity_and_materialize_each_query_in_both_tiers {
-    let ops =
-        [
-            IntrinsicOperation.iir_verify_handle,
-            .iir_func_symbol,
-            .iir_func_return_type,
-            .iir_func_body_sexpr,
-            .iir_func_op_count,
-            .iir_func_block_count,
-            .iir_func_param_names,
-            .iir_func_param_types,
-        ];
+    let ops = [
+        IntrinsicOperation.iir_verify_handle,
+        .iir_func_symbol,
+        .iir_func_return_type,
+        .iir_func_body_sexpr,
+        .iir_func_op_count,
+        .iir_func_block_count,
+        .iir_func_param_names,
+        .iir_func_param_types,
+    ];
     let expected = [0u32, 1u32, 2u32, 4u32, 17u32, 3u32, 5u32, 6u32];
     var pool = SemanticPool.new();
     var active = snapshot(pool.ref);
@@ -252,7 +251,10 @@ fn command_body(serial: u64, allowed: bool, args: TermId) -> BodyIr {
 }
 
 fn grant(op: engine.ComptimeSideEffect, reply: TermId) -> !ComptimeErr ComptimeVal {
-    let .invoke_host { request: invocation, result: domain } = op else {
+    let .invoke_host {
+        request: invocation,
+        result: domain,
+    } = op else {
         return error ComptimeErr.HostFailed;
     }
     let .process(command) = invocation else { return error ComptimeErr.HostFailed; }

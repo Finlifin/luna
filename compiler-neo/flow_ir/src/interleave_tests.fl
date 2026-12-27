@@ -147,8 +147,7 @@ fn map_loop(policy: TargetVecPolicy, limit: ?u64, disp: i32, expected: u32) {
             one.raw_u32(),
             next.raw_u32(),
             cmp.raw_u32(),
-        ]
-            .as_slice(),
+        ].as_slice(),
         [value(cmp).raw_u32(), value(next).raw_u32()].as_slice(),
     );
     roots.push(theta.raw_u32());

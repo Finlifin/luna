@@ -14,7 +14,13 @@ test token_id_niche_and_keyword_lookup {
 
     std.panic.assert_eq(lookup_keyword("fn"), TokenKind.kw_fn);
     std.panic.assert_eq(lookup_keyword("Itself"), TokenKind.kw_itself_cap);
-    for kind in [TokenKind.kw_self_cap, TokenKind.kw_self_lower, TokenKind.kw_itself, TokenKind.kw_itself_cap, TokenKind.kw_fn_cap] {
+    for kind in [
+        TokenKind.kw_self_cap,
+        TokenKind.kw_self_lower,
+        TokenKind.kw_itself,
+        TokenKind.kw_itself_cap,
+        TokenKind.kw_fn_cap,
+    ] {
         std.panic.assert_eq(token.token_named(token.token_symbol_name(kind)), kind);
     }
     std.panic.assert_eq(lookup_keyword("comptime"), TokenKind.kw_comptime);
@@ -163,15 +169,14 @@ test provider_modes_follow_shadowing_and_restore_on_scope_exit {
     let file = map.add("shadow.fl", src);
     var strings = StringPool.new();
     let name = strings.intern("render").unwrap();
-    let modes =
-        [
-            raw_input.MacroLexBinding { namespace: strings.intern("text").unwrap(), name: name, raw: true },
-            raw_input.MacroLexBinding {
-                namespace: strings.intern("tokens").unwrap(),
-                name: name,
-                raw: false,
-            },
-        ];
+    let modes = [
+        raw_input.MacroLexBinding { namespace: strings.intern("text").unwrap(), name: name, raw: true },
+        raw_input.MacroLexBinding {
+            namespace: strings.intern("tokens").unwrap(),
+            name: name,
+            raw: false,
+        },
+    ];
     let result = tokenize_file<map.ref, file>(strings.ref, .macro_bindings = modes.as_slice())# {
         emit_diag(_) => std.panic.panic("unexpected lexical error"),
     }

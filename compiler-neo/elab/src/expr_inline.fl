@@ -113,7 +113,14 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             -- A miss only proves absence for a closed application. Preserve
             -- each actual's own origin map, and defer an open selector until
             -- the enclosing body is instantiated.
-            if closed_trait_application(fc.pool, subject, values.as_slice(), self.unit.*.normalized_instance.*) {
+            if
+                closed_trait_application(
+                    fc.pool,
+                    subject,
+                    values.as_slice(),
+                    self.unit.*.normalized_instance.*,
+                )
+            {
                 return self.emit(n, RawOp.lit_bool, 0u64, result);
             }
             return error ElabErr.UnresolvedMandatoryObligation while not self.staging.*;
@@ -166,8 +173,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         view match {
             .residual(inner) => self.nominal_attr_scalar(inner, .projection = projection),
             .constant(.unsigned(_) or .signed(_) or .boolean(_) or .symbol(_)) => not projection,
-            .constant(.comptime_value(v)) if not projection and not v.has_runtime_env() =>
-                luna_pool.all_closed(fc.pool, [v.core].as_slice()),
+            .constant(.comptime_value(v))
+                if not projection
+                    and not v.has_runtime_env() => luna_pool.all_closed(fc.pool, [v.core].as_slice()),
             .reflection(.query { op: .reflect_unary, selector, operand })
                 if selector == luna_comptime.SEL_STRUCT_IS_BIT_PACKED
                     or selector == luna_comptime.SEL_STRUCT_IS_BYTE_PACKED
@@ -313,7 +321,11 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                         let bound_view = luna_body_ir.BodyExprView<.body = body> { id: bound_val }
                         if bound_view is .constant(.type_value(t)) do {
                             let raw_inner = luna_body_ir.BodyExprView<.body = body> { id: inner }
-                            let call_id = if raw_inner is .residual(inner_raw) do { inner_raw } else { inner }
+                            let call_id = if raw_inner is .residual(inner_raw) do {
+                                inner_raw
+                            } else {
+                                inner
+                            }
                             let inner_view = luna_body_ir.BodyExprView<.body = body> { id: call_id }
                             let call_parts: ?Tuple<ExprId, ExprId> = inner_view match {
                                 .call(.simple { callee, arguments }) if arguments.len() == 1u32 => {
@@ -321,7 +333,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                                     (callee, arg_id)
                                 },
                                 .call(.general { callee, arguments, ... }) if arguments.len() == 2u32 => {
-                                    let arg_id = ExprId.new(body.extra_slice()[arguments.start_usize() + 1usize].*)?;
+                                    let arg_id =
+                                        ExprId.new(body.extra_slice()[arguments.start_usize() + 1usize].*)?;
                                     (callee, arg_id)
                                 },
                                 _ => null,
@@ -334,7 +347,11 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                                         .local_read(slot) => slot == bound_slot,
                                         .memory(.unary { op: .address_of, value }) => {
                                             let av = luna_body_ir.BodyExprView<.body = body> { id: value }
-                                            if av is .local_read(slot) do { slot == bound_slot } else { false }
+                                            if av is .local_read(slot) do {
+                                                slot == bound_slot
+                                            } else {
+                                                false
+                                            }
                                         },
                                         _ => false,
                                     }
@@ -345,12 +362,21 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                                             and expr_stage.fixed_nominal_attrs(fc, self.input.*, t.core)
                                     {
                                         let eval_id = if raw_inner is .residual(_) do {
-                                            let core_tv = self.unit.*.body.push_expr(
-                                                RawOp.type_value,
-                                                t.core.raw_u32().as(u64),
-                                                ty(TermId.ty_type),
-                                            );
-                                            self.unit.*.body.call(callee, [core_tv].as_slice(), ty(TermId.ty_bool))! {
+                                            let core_tv =
+                                                self
+                                                    .unit
+                                                    .*
+                                                    .body
+                                                    .push_expr(
+                                                        RawOp.type_value,
+                                                        t.core.raw_u32().as(u64),
+                                                        ty(TermId.ty_type),
+                                                    );
+                                            self
+                                                .unit
+                                                .*
+                                                .body
+                                                .call(callee, [core_tv].as_slice(), ty(TermId.ty_bool))! {
                                                 _ => return null,
                                             }
                                         } else {
@@ -492,7 +518,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let body = self.unit.*.body.body;
         let subject = luna_body_ir.BodyExprView<.body = body> { id: left }
         let .constant(.type_value(t)) = subject else { return null; }
-        return null while t.has_runtime_env() or not (self.nominal(t.core).is_some() or fc.pool.tag_of(t.core) == .record);
+        return null while t.has_runtime_env()
+            or not (self.nominal(t.core).is_some() or fc.pool.tag_of(t.core) == .record);
         (t.core, self.known_symbol(right, mark.expr_len)?)
     }
 
@@ -580,20 +607,25 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         var bindings = Vec<ExprId>.new();
         var evaluation = expression;
         var types = Vec<ExprId>.new();
-        if expr_stage.open_comptime_call(
-            fc,
-            self.unit.*.body.body,
-            mark,
-            bindings.ref,
-            .selector = true,
-            .scope = if luna_comptime.scoped_scalar(fc.pool, expr_ty) { types.ref } else { null },
-            .normalized = self.unit.*.normalized_instance.*,
-        ) {
+        if
+            expr_stage
+                .open_comptime_call(
+                    fc,
+                    self.unit.*.body.body,
+                    mark,
+                    bindings.ref,
+                    .selector = true,
+                    .scope = if luna_comptime.scoped_scalar(fc.pool, expr_ty) { types.ref } else { null },
+                    .normalized = self.unit.*.normalized_instance.*,
+                )
+        {
             let fixed? = self.fixed_field_key(self.node(id), expression, mark) else {
                 -- An inline range bound can depend on a collection of
                 -- symbolic types even when its length is already fixed.
-                if types.is_empty() and not expr_ty.has_runtime_env()
-                    and expr_stage.structural_inputs(fc, self.unit.*.body.body, mark)
+                if
+                    types.is_empty()
+                        and not expr_ty.has_runtime_env()
+                        and expr_stage.structural_inputs(fc, self.unit.*.body.body, mark)
                 {
                     let probe = self.finish_steps(self.node(id), bindings.as_slice(), expression)! {
                         err => {
@@ -798,15 +830,14 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             arms.push(luna_body_ir.MatchArm { pattern: pat, body: name });
         }
 
-        let domains =
-            [
-                luna_body_ir.VariantDomain {
-                    decl: decl,
-                    tag_count: variants.len().as(u32),
-                    stable: true,
-                    witness: null,
-                },
-            ];
+        let domains = [
+            luna_body_ir.VariantDomain {
+                decl: decl,
+                tag_count: variants.len().as(u32),
+                stable: true,
+                witness: null,
+            },
+        ];
         self.finish_match(n, source, arms.as_slice(), domains.as_slice(), text, false)
     }
 
@@ -986,7 +1017,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             .expr_as if domain == TermId.ty_type => {
                 let resolved? = self.resolve_pattern_type(pat_id)! else { return false; }
                 return null while not closed_instance_type(
-                    fc.pool, resolved, .allow_rigid_env = self.unit.*.normalized_instance.*,
+                    fc.pool,
+                    resolved,
+                    .allow_rigid_env = self.unit.*.normalized_instance.*,
                 );
                 resolved == subject
             },
@@ -1055,15 +1088,14 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return self.expand_iteration(iteration);
         }
 
-        let deferred_loop = self.checking_inline.* and self.checking_inline_loop.*
-            and not self.observing_inline.*;
+        let deferred_loop =
+            self.checking_inline.* and self.checking_inline_loop.* and not self.observing_inline.*;
         let generated = if self.input.*.owner(self.source_owner()) is own? do {
             own.template_module.is_some()
         } else {
             false
         }
-        let prove_strategy = generated and self.observing_inline.*
-            and self.probe_receiver.*.is_none();
+        let prove_strategy = generated and self.observing_inline.* and self.probe_receiver.*.is_none();
         if (deferred_loop or prove_strategy) and self.kind(id) == .if_expr {
             let control = self.node(id);
             let yes = self.child(control, 1usize)!;
@@ -1229,19 +1261,25 @@ test open_selectors_keep_comptime_parameters_but_reject_runtime_inputs {
 
 test nominal_kind_does_not_require_runtime_quote_values {
     var code = 0u16;
-    let shape = expr_tests.program(
-        "struct Entry where quote a: *u32 { value:u32, } "
-        "fn classify() -> bool where quote a: *u32 { "
-        "inline when { Type.predicates.is_enum(Entry<a>) => false, "
-        "Type.predicates.is_struct(Entry<a>) => true, else => false, } }",
-        code.ref,
-    ).unwrap();
+    let shape =
+        expr_tests
+            .program(
+                "struct Entry where quote a: *u32 { value:u32, } "
+                "fn classify() -> bool where quote a: *u32 { "
+                "inline when { Type.predicates.is_enum(Entry<a>) => false, "
+                "Type.predicates.is_struct(Entry<a>) => true, else => false, } }",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert(not expr_tests.contains(shape.ref, RawOp.inline_control));
-    let open = expr_tests.program(
-        "fn classify() -> bool where T { "
-        "inline if Type.predicates.is_struct(T) { true } else { false } }",
-        code.ref,
-    ).unwrap();
+    let open =
+        expr_tests
+            .program(
+                "fn classify() -> bool where T { "
+                "inline if Type.predicates.is_struct(T) { true } else { false } }",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert(expr_tests.contains(open.ref, RawOp.inline_control));
 }
 
@@ -1289,34 +1327,40 @@ test inline_trait_conditions_select_in_the_branch_phase {
 
 test open_trait_selector_defers_missing_evidence_until_specialization {
     var code = 0u16;
-    let body = expr_tests.program(
-        "trait Marker {} impl Marker for u32 {} "
-        "fn select() -> u32 where T { inline if T :- Marker { 1u32 } else { 2u32 } }",
-        code.ref,
-    ).unwrap();
+    let body =
+        expr_tests
+            .program(
+                "trait Marker {} impl Marker for u32 {} "
+                "fn select() -> u32 where T { inline if T :- Marker { 1u32 } else { 2u32 } }",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.inline_control));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.trait_test));
 }
 
 test inline_trait_selector_uses_the_exact_immutable_type_slot {
-    let defs =
-        "trait Encode {} fn need(comptime F:Type) -> u32 where requires F :- Encode { 1u32 } ";
+    let defs = "trait Encode {} fn need(comptime F:Type) -> u32 where requires F :- Encode { 1u32 } ";
     var code = 0u16;
     let valid =
-        std.fmt.format(
-            "{}fn run(comptime T:Type) -> u32 {{ inline if T == u32 {{ "
-            "const F:Type = if T == u32 {{ T }} else {{ u8 }} "
-            "inline if F :- Encode {{ need(F) }} else {{ 0u32 }} }} else {{ 0u32 }} }}",
-            defs,
-        );
+        std
+            .fmt
+            .format(
+                "{}fn run(comptime T:Type) -> u32 {{ inline if T == u32 {{ "
+                "const F:Type = if T == u32 {{ T }} else {{ u8 }} "
+                "inline if F :- Encode {{ need(F) }} else {{ 0u32 }} }} else {{ 0u32 }} }}",
+                defs,
+            );
     let _ = expr_tests.program(valid.as_str(), code.ref).unwrap();
     let wrong =
-        std.fmt.format(
-            "{}fn run(comptime T:Type) -> u32 {{ inline if T == u32 {{ "
-            "const F:Type = if T == u32 {{ T }} else {{ u8 }} "
-            "inline if F :- Encode {{ 0u32 }} else {{ need(F) }} }} else {{ 0u32 }} }}",
-            defs,
-        );
+        std
+            .fmt
+            .format(
+                "{}fn run(comptime T:Type) -> u32 {{ inline if T == u32 {{ "
+                "const F:Type = if T == u32 {{ T }} else {{ u8 }} "
+                "inline if F :- Encode {{ 0u32 }} else {{ need(F) }} }} else {{ 0u32 }} }}",
+                defs,
+            );
     std.panic.assert(expr_tests.program(wrong.as_str(), code.ref).is_err());
 }
 
@@ -1497,7 +1541,7 @@ test multilevel_enum_tag_names_emit_full_dotted_paths {
         freeze.elaborate_and_publish_body(pt.ref, unit_in, id_decl)# {
             luna_base.emit_diag(d) => std.panic.panic("id_event {} {}", d.code.number, d.message.as_str()),
         }
-            .unwrap();
+        .unwrap();
 
     -- Comptime evaluation folds all 2- and 3-level variants (unit, tuple, struct, pattern) to 42.
     let ct_decl = infra_tests.find(fc.ref, unit_in, "comptime_check");
@@ -1649,7 +1693,7 @@ test unrolled_inline_for_skips_contradictory_inline_if_observation_and_keeps_gen
                 d,
             ) => std.panic.panic("visual_eq FieldType {} {}", d.code.number, d.message.as_str()),
         }
-            .unwrap();
+        .unwrap();
     let veq_decl = infra_tests.find(fc.ref, unit_in, "visual_eq");
     let body =
         freeze.elaborate_fn_body(pt.ref, unit_in, veq_decl)# {
@@ -1657,7 +1701,7 @@ test unrolled_inline_for_skips_contradictory_inline_if_observation_and_keeps_gen
                 d,
             ) => std.panic.panic("visual_eq body {} {}", d.code.number, d.message.as_str()),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.inline_control));
 
     -- Negative control: dead untaken branch inside `inline for` is still checked by the generic proof.
@@ -1870,7 +1914,9 @@ test normalized_scalar_queries_do_not_assume_unknown_type_arguments {
     var slots = Vec<ExprId>.new();
     let subject = TypeRef.with_env(closed, env);
     std.panic.assert(not expr_stage.scoped_type(fc.ref, slot, subject, false, slots.ref));
-    std.panic.assert(not expr_stage.scoped_type(fc.ref, slot, TypeRef.with_env(open, env), true, slots.ref));
+    std
+        .panic
+        .assert(not expr_stage.scoped_type(fc.ref, slot, TypeRef.with_env(open, env), true, slots.ref));
     std.panic.assert(not expr_stage.scoped_type(fc.ref, slot, ty(closed), true, slots.ref));
     std.panic.assert(slots.is_empty());
     std.panic.assert(expr_stage.scoped_type(fc.ref, slot, subject, true, slots.ref));

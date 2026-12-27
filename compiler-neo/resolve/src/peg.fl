@@ -303,16 +303,15 @@ impl Grammar {
 }
 
 test peg_checks_rules_and_requires_the_whole_payload {
-    let invalid =
-        [
-            "Other -> .id;",
-            "Entry -> Entry | .id;",
-            "Entry -> \"\";",
-            "Entry -> .bad_kind;",
-            "Entry -> A ~ Entry; A -> .id?;",
-            "Entry -> Missing;",
-            "Entry -> .id; Entry -> .semi;",
-        ];
+    let invalid = [
+        "Other -> .id;",
+        "Entry -> Entry | .id;",
+        "Entry -> \"\";",
+        "Entry -> .bad_kind;",
+        "Entry -> A ~ Entry; A -> .id?;",
+        "Entry -> Missing;",
+        "Entry -> .id; Entry -> .semi;",
+    ];
     for i in 0usize..invalid.len() {
         let _ = Grammar.compile(invalid[i].*)! {
             err => {
@@ -330,14 +329,13 @@ test peg_checks_rules_and_requires_the_whole_payload {
 }
 
 test peg_embeds_the_normal_parser_at_nonzero_positions {
-    let cases =
-        [
-            ("Entry -> .id ~ .colon ~ FlurryExpr;", "answer: x + 1"),
-            ("Entry -> FlurryItem+;", "fn one() = 1; const x = 3;"),
-            ("Entry -> FlurryPattern ~ .comma ~ FlurryPattern;", "(x, y), _"),
-            ("Entry -> FlurryExtendedStatement*;", "let x = f(); let y = 2;"),
-            ("Entry -> .kw_return ~ FlurryExpr ~ .semi;", "return answer;"),
-        ];
+    let cases = [
+        ("Entry -> .id ~ .colon ~ FlurryExpr;", "answer: x + 1"),
+        ("Entry -> FlurryItem+;", "fn one() = 1; const x = 3;"),
+        ("Entry -> FlurryPattern ~ .comma ~ FlurryPattern;", "(x, y), _"),
+        ("Entry -> FlurryExtendedStatement*;", "let x = f(); let y = 2;"),
+        ("Entry -> .kw_return ~ FlurryExpr ~ .semi;", "return answer;"),
+    ];
     for i in 0usize..cases.len() {
         let (source, input) = cases[i].*;
         var g = Grammar.compile(source).unwrap();

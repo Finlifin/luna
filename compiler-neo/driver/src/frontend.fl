@@ -96,9 +96,7 @@ fn process_file(
     .stdin_filepath: ?str = null,
 ) -> !DriverErr DriverResponse {
     if stdin_filepath is hint? do {
-        return error DriverErr.InvalidRequest while cmd != .format_cmd
-            or path != "-"
-            or hint.is_empty();
+        return error DriverErr.InvalidRequest while cmd != .format_cmd or path != "-" or hint.is_empty();
     }
     var disk = vfs_kit.Vfs.new();
     let fs = vfs.unwrap_or(disk.ref);
@@ -116,12 +114,13 @@ fn process_file(
         }
         -- The virtual name is context only, even for a direct driver call in write mode.
         let eff_mode = if mode == .write { FormatMode.stdout } else { mode }
-        return formatting.format_file(
-            stdin_filepath.unwrap_or("<stdin>"),
-            source.as_str(),
-            eff_mode,
-            .match_ignore = stdin_filepath.is_some(),
-        );
+        return formatting
+            .format_file(
+                stdin_filepath.unwrap_or("<stdin>"),
+                source.as_str(),
+                eff_mode,
+                .match_ignore = stdin_filepath.is_some(),
+            );
     }
     let full = project.absolute(path)!;
     if cmd == .format_cmd and mode != .stdout {

@@ -1,18 +1,22 @@
-struct Owner where quote first: lift *i32, quote dst: lift *i32 { amount: i32, }
-struct Guard where quote dst: lift *i32 { amount: i32, }
-struct Nested where quote dst: lift *i32 { guard: Guard<dst>, }
+struct Owner where quote first: lift *i32, quote dst: lift *i32 {
+    amount: i32,
+}
 
-impl Drop for Guard<dst>
-where quote dst: lift *i32
-{
+struct Guard where quote dst: lift *i32 {
+    amount: i32,
+}
+
+struct Nested where quote dst: lift *i32 {
+    guard: Guard<dst>,
+}
+
+impl Drop for Guard<dst> where quote dst: lift *i32 {
     fn drop(*self) {
         dst.* += self.amount.*;
     }
 }
 
-impl Owner<first, dst>
-where quote first: lift *i32, quote dst: lift *i32
-{
+impl Owner<first, dst> where quote first: lift *i32, quote dst: lift *i32 {
     fn retire(*self) {
         let item = Nested<dst> { guard: Guard<dst> { amount: self.amount.* } }
     }

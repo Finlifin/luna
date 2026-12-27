@@ -12,10 +12,10 @@
       innermost loop up to the target label so interior jumps never fall through.
 -}
 use graph.SwitchTagDomain;
+use errors.LoweringErr;
+use ids.{FlowRegionId, FlowValId}
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
 use luna_body_ir.{DecisionIdx, LocalIdx, Projection, RawPatOp}
-use ids.{FlowRegionId, FlowValId}
-use ops.{FlowCmpKind, FlowNodeFlags}
 use luna_iir.{Branch, IirInstId, IirInstView, IirUnit, InstList, Leave, Loop, Switch}
 use luna_pool.{RawTermTag, TermId, TypeId}
 use native_lower.{
@@ -30,7 +30,7 @@ use native_lower.{
     nominal_decl_for_term,
 }
 use native_lower_aggregates.compute_str_match_hash32;
-use errors.LoweringErr;
+use ops.{FlowCmpKind, FlowNodeFlags}
 use std.prelude.*;
 
 struct PrefixBranch {
@@ -153,7 +153,14 @@ fn subtree_jumps_to_active_loop(
             h,
         ) =>
             subtree_jumps_to_active_loop(unit, h.computation, target_label, outer_loops, next_d)
-                or inst_list_jumps_to_active_loop(unit, h.handlers, 0usize, target_label, outer_loops, next_d),
+                or inst_list_jumps_to_active_loop(
+                    unit,
+                    h.handlers,
+                    0usize,
+                    target_label,
+                    outer_loops,
+                    next_d,
+                ),
         .error_elim(ec) => {
             return true while subtree_jumps_to_active_loop(
                 unit,
@@ -738,9 +745,10 @@ impl:loops FlowLowerer {
         var k = 0usize;
         var groups = 0usize;
         while k < n_cases {
-            let edge? = self.unit.*.tag_target(targets, k) else {
-                return error LoweringErr.InvalidLowering;
-            }
+            let edge? = self
+                .unit
+                .*
+                .tag_target(targets, k) else { return error LoweringErr.InvalidLowering; }
             let label = if is_err_row_switch {
                 self.pattern_error_tag(row_term, edge.tag)!
             } else {
@@ -754,7 +762,10 @@ impl:loops FlowLowerer {
                 let end = self.tag_run(sw, targets, k, edge.tag, edge.target)!;
                 -- Sign extension can split a contiguous run at its sign bit.
                 let last = self.unit.*.tag_target(targets, end - 1usize).unwrap().tag;
-                if end - k >= 3usize and key.case_word(last).as(u64) == label.as(u64) + (end - k - 1usize).as(u64) {
+                if
+                    end - k >= 3usize
+                        and key.case_word(last).as(u64) == label.as(u64) + (end - k - 1usize).as(u64)
+                {
                     selector = self.fold_tag_run(rid, selector, label, end - k, span, origin)!;
                     next = end;
                     groups += 1usize;
@@ -1068,11 +1079,11 @@ impl:loops FlowLowerer {
                         if leaf_drop.consumes_whole {
                             self.clear_move_source_flag(rid, leaf_drop.scrutinee, span, origin);
                         } else {
-                            for
-                                fi in leaf_drop
-                                    .consumed_fields
-                                    .start_usize()..leaf_drop.consumed_fields.end_usize()
-                            {
+                            for fi in leaf_drop
+                                .consumed_fields
+                                .start_usize()..leaf_drop
+                                .consumed_fields
+                                .end_usize() {
                                 let fidx = self.unit.*.match_leaf_words.get(fi).unwrap();
                                 let fpath = [fidx];
                                 self

@@ -34,11 +34,7 @@ where
                         and text.len() >= 2usize
                         and text.ends_with("=")
                         and not (text matches "==" or "!=" or "<=" or ">=")
-                {
-                    text.slice(0u64, (text.len() - 1usize).as(u64)).unwrap()
-                } else {
-                    text
-                }
+                { text.slice(0u64, (text.len() - 1usize).as(u64)).unwrap() } else { text }
                 if expr_overloads.binary_operation(op_text) is op? do {
                     if op.suffix is suffix? do {
                         -- Interning can grow the source string pool. Own the

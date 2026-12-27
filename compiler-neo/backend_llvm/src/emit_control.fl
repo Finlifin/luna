@@ -47,9 +47,8 @@ impl:control Writer {
         -- The low word identifies the literal family, the high word carries its payload.
         let value = when {
             kind
-                == luna_body_ir
-                    .RawPatOp
-                    .lit_inline => self.ir.number(kind_of(input), literal'bitvec[32..64].as(u64)),
+                == luna_body_ir.RawPatOp.lit_inline =>
+                self.ir.number(kind_of(input), literal'bitvec[32..64].as(u64)),
             kind == luna_body_ir.RawPatOp.lit_term => {
                 let t =
                     luna_pool.TermId.from_raw(literal.as(u32)).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -64,7 +63,10 @@ impl:control Writer {
         var subjects = Vec<Subject>.new();
         for i in 0u32..s.root + 1u32 {
             let d =
-                self.frame.unit.*
+                self
+                    .frame
+                    .unit
+                    .*
                     .decision(s, DecisionIdx.new(i.as(usize)).unwrap())
                     .ok_or(LlvmBackendErr.VerificationFailed)!;
             if d.action is .new_subject { value, next: _ } do {
@@ -109,21 +111,21 @@ impl:control Writer {
                             if leaf_drop.consumes_whole {
                                 self.move_source(leaf_drop.scrutinee);
                             } else {
-                                for
-                                    fi in leaf_drop
-                                        .consumed_fields
-                                        .start_usize()..leaf_drop.consumed_fields.end_usize()
-                                {
+                                for fi in leaf_drop
+                                    .consumed_fields
+                                    .start_usize()..leaf_drop
+                                    .consumed_fields
+                                    .end_usize() {
                                     let fidx = unit.match_leaf_words.get(fi).unwrap();
                                     let fpath = [fidx];
                                     self.move_source_at(leaf_drop.scrutinee, fpath.as_slice());
                                 }
                             }
-                            for
-                                bi in leaf_drop
-                                    .bound_locals
-                                    .start_usize()..leaf_drop.bound_locals.end_usize()
-                            {
+                            for bi in leaf_drop
+                                .bound_locals
+                                .start_usize()..leaf_drop
+                                .bound_locals
+                                .end_usize() {
                                 let lraw = unit.match_leaf_words.get(bi).unwrap();
                                 self.set_live(lraw.as(usize), true);
                             }
@@ -167,11 +169,7 @@ impl:control Writer {
                             domain == 0u32
                                 and self.frame.module.*.pool.*.tag_of(self.pattern_row(core)!)
                                     == luna_pool.RawTermTag.error_qualified
-                        {
-                            self.pattern_error_tag(self.pattern_row(core)!, edge.tag)!
-                        } else {
-                            edge.tag
-                        }
+                        { self.pattern_error_tag(self.pattern_row(core)!, edge.tag)! } else { edge.tag }
                         cases
                             .push(
                                 self.ir.f.*.constant_of(self.ir.ty(kind_of(tag)), label.as(u64)).unwrap(),

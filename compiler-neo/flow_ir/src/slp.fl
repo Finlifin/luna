@@ -1194,11 +1194,8 @@ where
         let mid_is_write =
             hot.op.code() == FlowOpKind.mem_store.code()
                 or (hot.op.code() == FlowOpKind.simd_mem.code()
-                    and graph
-                        .packet_aux(mid_pkt, 0usize)
-                        .and_then(|m| SimdMemMode.decode(m))
-                        .map(|m| m.is_store())
-                        .unwrap_or(true));
+                    and graph.packet_aux(mid_pkt, 0usize).and_then(|m|
+                SimdMemMode.decode(m)).map(|m| m.is_store()).unwrap_or(true));
 
         -- First try fast HO-DOSL state-chain disjointness; fall back to structural
         -- root / disjoint-offset separation (`ho_dosl.mem_accesses_separated`).

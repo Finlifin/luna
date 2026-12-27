@@ -60,8 +60,11 @@ where
             self.bump();
         }
         if self.peek() == TokenKind.kw_fn {
-            let modes = flags.is_unsafe.as(u8) + flags.is_spec.as(u8)
-                + flags.is_verified.as(u8) + flags.is_atomic.as(u8);
+            let modes =
+                flags.is_unsafe.as(u8)
+                    + flags.is_spec.as(u8)
+                    + flags.is_verified.as(u8)
+                    + flags.is_atomic.as(u8);
             if modes > 1u8 {
                 self.complain("choose one of unsafe, spec, verified and atomic")!;
             }
@@ -239,7 +242,11 @@ where
                     self.parameters(.punct_rparen, false)!;
                 } else {
                     if not header.flags.is_pure or not header.flags.is_comptime {
-                        self.complain("normal-form heads require pure comptime fn", .code = diag_codes.E5010)!;
+                        self
+                            .complain(
+                                "normal-form heads require pure comptime fn",
+                                .code = diag_codes.E5010,
+                            )!;
                     }
                     tag = AstTag.item_nf_head;
                 }

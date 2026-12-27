@@ -1,8 +1,6 @@
 use std.prelude.*;
 
-pub fn read_number(data: *T) -> i32
-where T
-{
+pub fn read_number(data: *T) -> i32 where T {
     const fields = T.fields(.include_private = true);
     inline for i in 0..fields.len() {
         const f = fields.get(i) match {

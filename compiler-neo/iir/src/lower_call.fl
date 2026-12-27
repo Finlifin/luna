@@ -70,9 +70,11 @@ fn resolve_impl_member(
         false
     }
     let has_body =
-        fc.decls.has_cached_body(member)
-            or has_upstream_body
-            or (if fc.decls.source(member) is src? do { src.owner.body.is_some() } else { false });
+        fc.decls.has_cached_body(member) or has_upstream_body or (if fc.decls.source(member) is src? do {
+            src.owner.body.is_some()
+        } else {
+            false
+        });
     return error IirVerifyErr.UnresolvedMetaOrEvidence while not has_body;
     let inherited = discovery.default_body(fc, iface, member)! {
         _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
@@ -292,7 +294,9 @@ impl:calls Lower {
 
     -- Specialization can turn a comptime callee into a frozen callable
     -- constant. Its term identifies a declaration, never a code address.
-    fn bound_operation(*self, value: IirInstId) -> !IirVerifyErr ?Tuple<DeclId, luna_body_ir.IntrinsicOperation> {
+    fn bound_operation(*self, value: IirInstId) -> !IirVerifyErr ?Tuple<
+        DeclId,
+        luna_body_ir.IntrinsicOperation> {
         let unit = self.out.*;
         let view = views.IirInstView<.unit = unit> { id: value }
         let .lit_term(t) = view else { return null; }
@@ -304,7 +308,11 @@ impl:calls Lower {
         }
         let symbol? = meta.builtin_callable else { return null; }
         let name = self.fc.*.strings.get(symbol).ok_or(IirVerifyErr.InvalidControlTarget)!;
-        let op = luna_body_ir.IntrinsicOperation.from_names("builtin", name).ok_or(IirVerifyErr.UnverifiedSafety)!;
+        let op =
+            luna_body_ir
+                .IntrinsicOperation
+                .from_names("builtin", name)
+                .ok_or(IirVerifyErr.UnverifiedSafety)!;
         (decl, op)
     }
 
@@ -327,15 +335,18 @@ impl:calls Lower {
                 let value = self.visit(callee)!;
                 if self.bound_operation(value)! is (decl, operation)? do {
                     let step = named.select(2usize, 1usize);
-                    return error IirVerifyErr.MalformedTypeRef while args.len_usize() != step * operation.arity()
-                        or env.len() != 0u32 or bindings.len() != 0u32;
+                    return error IirVerifyErr.MalformedTypeRef while args.len_usize()
+                        != step * operation.arity()
+                        or env.len() != 0u32
+                        or bindings.len() != 0u32;
                     p.word(decl.raw_u32());
                     p.word(0u32);
                     p.word(operation.code());
                     p.word(f.elided.select(1u32, 0u32));
                     for i in 0usize..operation.arity() {
                         let at = args.start_usize() + i * step;
-                        return error IirVerifyErr.MalformedTypeRef while named and self.read(at)! / 256u32 != i.as(u32);
+                        return error IirVerifyErr.MalformedTypeRef while named
+                            and self.read(at)! / 256u32 != i.as(u32);
                         p.push(self.visit(self.edge(at + step - 1usize)!)!);
                     }
                     return self.emit(f, RawIirOp.intrinsic_op, p.ref);
@@ -782,10 +793,7 @@ impl:calls Lower {
 
             .propagate(source) => {
                 let value = self.visit(source)!;
-                if
-                    self.out.*.ty_of(value) == f.ty
-                        and self.out.*.env_of(value) == f.env
-                {
+                if self.out.*.ty_of(value) == f.ty and self.out.*.env_of(value) == f.env {
                     let original = self.body.*.ty_of(source).ok_or(IirVerifyErr.MalformedTypeRef)!;
                     let resolved = self.resolve_type(original)!;
                     return value while resolved.row_emptied;
@@ -1007,38 +1015,37 @@ test handler_arm_relocates_guards_and_computed_subjects_before_the_pattern_body 
     let span = tests.origin();
     let ask = b.packet_expr(.effect_request, .word(0u32), request.as_slice(), num, .span = span).unwrap();
     let effects = [luna_body_ir.BodyOperand.word(1u32), .decl(op), .word(0u32)];
-    let comp = b.packet_expr(.effect_computation, .expr(ask), effects.as_slice(), row, .span = span).unwrap();
+    let comp =
+        b.packet_expr(.effect_computation, .expr(ask), effects.as_slice(), row, .span = span).unwrap();
     let answer = b.push_expr(.lit_u64, 14u64, num);
-    let slots =
-        [
-            luna_body_ir.BodyOperand.word(1u32),
-            .word(0u32),
-            .decl(op),
-            .word(0u32),
-            .word(0u32),
-            .absent,
-            .ty(signature),
-            .word(1u32),
-            .pat(params),
-            .absent,
-            .expr(answer),
-        ];
+    let slots = [
+        luna_body_ir.BodyOperand.word(1u32),
+        .word(0u32),
+        .decl(op),
+        .word(0u32),
+        .word(0u32),
+        .absent,
+        .ty(signature),
+        .word(1u32),
+        .pat(params),
+        .absent,
+        .expr(answer),
+    ];
     let root = b.packet_expr(.effect_handle, .expr(comp), slots.as_slice(), num, .span = span).unwrap();
     let body = b.finish(root).unwrap();
     let summary = lower_tests.certificate();
-    var ir =
-        lower
-            .lower_body(
-                fc.ref,
-                body.ref,
-                summary.ref,
-                Slice<u32>.empty(),
-                lower_tests.logical(owner),
-                lower_tests.physical(owner),
-                Slice<TypeRef>.empty(),
-            )! {
-                e => std.panic.panic("lowering failed {}", e'tag_name),
-            }
+    var ir = lower
+        .lower_body(
+            fc.ref,
+            body.ref,
+            summary.ref,
+            Slice<u32>.empty(),
+            lower_tests.logical(owner),
+            lower_tests.physical(owner),
+            Slice<TypeRef>.empty(),
+        )! {
+        e => std.panic.panic("lowering failed {}", e'tag_name),
+    }
     verify_iir.verify_iir_unit(ir.ref, fc.pool.ref)! {
         e => std.panic.panic("handler failed verification {}", e'tag_name),
     }

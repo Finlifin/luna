@@ -292,10 +292,10 @@ where
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer()),
-                alloc,
-            ),
+            self,
+            union_view(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer()),
+            alloc,
+        ),
     {
         if idx >= self.vals.len() {
             let need = idx + 1usize - self.vals.len();
@@ -316,10 +316,10 @@ where
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer()),
-                alloc,
-            ),
+            self,
+            union_view(self.vals.buffer(), self.vals.at_view(idx), self.undo.buffer()),
+            alloc,
+        ),
     {
         return while self.get(idx).is_some();
         self.try_set(idx, val)
@@ -933,10 +933,10 @@ where
     requires separated(pre_nodes, graph.node_views()),
     outcomes
         graph
-            .mutate_view_outcomes(
-                alloc,
-                union_view(graph.hot_view(), graph.cold_view(), graph.env_view(), pre_nodes.buffer()),
-            )
+        .mutate_view_outcomes(
+            alloc,
+            union_view(graph.hot_view(), graph.cold_view(), graph.env_view(), pre_nodes.buffer()),
+        )
             and modify(pre_nodes),
 {
     let nid =

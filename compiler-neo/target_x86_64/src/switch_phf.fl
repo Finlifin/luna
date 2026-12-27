@@ -100,17 +100,16 @@ where
     let n = tags.len();
 
     -- Well-distributed starter multipliers before SplitMix64 stepping.
-    let starter_muls =
-        [
-            0x9E37_79B9_7F4A_7C15u64,
-            0xBF58_476D_1CE4_E5B9u64,
-            0x94D0_49BB_1331_11EBu64,
-            0x517C_C1B7_2722_0A95u64,
-            0xFF51_AFD7_ED55_8CCDu64,
-            0xC4CE_B9FE_1A85_EC53u64,
-            0x2545_F491_4F6C_DD1Du64,
-            0xD6E8_FEB8_6659_FD93u64,
-        ];
+    let starter_muls = [
+        0x9E37_79B9_7F4A_7C15u64,
+        0xBF58_476D_1CE4_E5B9u64,
+        0x94D0_49BB_1331_11EBu64,
+        0x517C_C1B7_2722_0A95u64,
+        0xFF51_AFD7_ED55_8CCDu64,
+        0xC4CE_B9FE_1A85_EC53u64,
+        0x2545_F491_4F6C_DD1Du64,
+        0xD6E8_FEB8_6659_FD93u64,
+    ];
 
     var rng_state: u64 =
         0x243F_6A88_85A3_08D3u64.wrapping_add(n.as(u64).wrapping_mul(0x9E37_79B9_7F4A_7C15u64));
@@ -322,7 +321,6 @@ where
             return .phf_jump_table { params: params }
         }
     }
-
     .bst
 }
 

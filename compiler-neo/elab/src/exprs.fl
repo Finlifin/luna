@@ -729,8 +729,13 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                                 .ok_or(ElabErr.InvalidType)!;
                         let expected =
                             sigs
-                                .normalize_instance_type<
-                                    fc>(self.input.*, unit, resolved, 0u32, .local = self.pt.*.pool_local)!;
+                                .normalize_instance_type<fc>(
+                                    self.input.*,
+                                    unit,
+                                    resolved,
+                                    0u32,
+                                    .local = self.pt.*.pool_local,
+                                )!;
                         let local =
                             unit
                                 .body
@@ -773,7 +778,11 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let row = source.owner(d).unwrap();
                 if
                     row.item_tag
-                        matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def
+                        matches .struct_def
+                        or .enum_def
+                        or .union_def
+                        or .newtype_def
+                        or .typealias_def
                 {
                     let term = self.type_at(id)!;
 
@@ -1103,9 +1112,13 @@ fn elaborate_body(
 ) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu {
     let owner? = input.owner(unit.owner.*) else { return error ElabErr.InvalidDeclaration; }
     if owner.modifiers.is_comptime or owner.item_tag == .const_def {
-        return check_in_phase<
-            fc,
-            ComptimeOwner>(pt, input, unit, owner, .const_eval_depth = const_eval_depth)#;
+        return check_in_phase<fc, ComptimeOwner>(
+            pt,
+            input,
+            unit,
+            owner,
+            .const_eval_depth = const_eval_depth,
+        )#;
     }
     check_in_phase<fc, RuntimeOwner>(pt, input, unit, owner, .const_eval_depth = const_eval_depth)#
 }

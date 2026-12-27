@@ -550,7 +550,10 @@ where
         mix_enode_u64(acc)
     }
 
-    fn try_build_slot_map(*self, vals: Vec<u16, .A = A, .allocator = alloc>) -> ![AllocErr, EGraphErr] SmallSlotMap
+    fn try_build_slot_map(*self, vals: Vec<u16, .A = A, .allocator = alloc>) -> ![
+        AllocErr,
+        EGraphErr,
+    ] SmallSlotMap
     where
         outcomes self.mutate_view_outcomes(alloc, self.classes_view()) and read(vals'cell, vals.buffer()),
     {
@@ -1278,16 +1281,16 @@ where
     where
         outcomes
             self
-                .mutate_view_outcomes(
-                    alloc,
-                    union_view(
-                        self.classes_view(),
-                        self.nodes_view(),
-                        self.uf_view(),
-                        self.undo_views(),
-                        self.pending_view(),
-                    ),
+            .mutate_view_outcomes(
+                alloc,
+                union_view(
+                    self.classes_view(),
+                    self.nodes_view(),
+                    self.uf_view(),
+                    self.undo_views(),
+                    self.pending_view(),
                 ),
+            ),
     {
         let ra = self.find(a.class_id);
         let rb = self.find(b.class_id);

@@ -1276,8 +1276,30 @@ where
     let allow_blsr = rules.has_bit_blsr();
     if allow_andn or allow_blsr {
         let all_ones = type_all_ones_mask(row.ty);
-        let u1 = try_saturate_bmi1_and_side(eg, pc, p_app, row.ty, l_app, r_root, all_ones, allow_andn, allow_blsr)!;
-        let u2 = try_saturate_bmi1_and_side(eg, pc, p_app, row.ty, r_app, l_root, all_ones, allow_andn, allow_blsr)!;
+        let u1 =
+            try_saturate_bmi1_and_side(
+                eg,
+                pc,
+                p_app,
+                row.ty,
+                l_app,
+                r_root,
+                all_ones,
+                allow_andn,
+                allow_blsr,
+            )!;
+        let u2 =
+            try_saturate_bmi1_and_side(
+                eg,
+                pc,
+                p_app,
+                row.ty,
+                r_app,
+                l_root,
+                all_ones,
+                allow_andn,
+                allow_blsr,
+            )!;
         added += u1 + u2;
         fired += u1 + u2;
     }
@@ -2078,8 +2100,7 @@ where
 
             row.sub_op match {
                 .int_mul => rewrites += try_saturate_mul(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!,
-                .int_udiv
-                or .int_urem => {
+                .int_udiv or .int_urem => {
                     if row.sub_op.code() == AeSubOp.int_urem.code() {
                         if eff_r is rv? do {
                             if type_all_ones_mask(row.ty) is ty_mask? do {
@@ -2174,37 +2195,35 @@ where
                         eff_l == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, r_app)!,
                         l_root.raw_u32() == r_root.raw_u32()
                             and eg
-                                .slot_maps_eq(
-                                    row.lhs_slots,
-                                    row.rhs_slots,
-                                ) => rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
+                            .slot_maps_eq(
+                                row.lhs_slots,
+                                row.rhs_slots,
+                            ) => rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
                         hit_all_ones => {
                             let ao_app = eg.try_add_const(row.ty, all_ones.unwrap())!;
                             rewrites += try_union_if_distinct(eg, pc, p_app, ao_app)!;
                         },
                         else => {
                             if eff_r is rv? do {
-                                rewrites +=
-                                    try_saturate_bit_or_xor_reassoc(
-                                        eg,
-                                        pc,
-                                        p_app,
-                                        .bit_or,
-                                        row.ty,
-                                        l_app,
-                                        rv,
-                                    )!;
+                                rewrites += try_saturate_bit_or_xor_reassoc(
+                                    eg,
+                                    pc,
+                                    p_app,
+                                    .bit_or,
+                                    row.ty,
+                                    l_app,
+                                    rv,
+                                )!;
                             } else if eff_l is lv? do {
-                                rewrites +=
-                                    try_saturate_bit_or_xor_reassoc(
-                                        eg,
-                                        pc,
-                                        p_app,
-                                        .bit_or,
-                                        row.ty,
-                                        r_app,
-                                        lv,
-                                    )!;
+                                rewrites += try_saturate_bit_or_xor_reassoc(
+                                    eg,
+                                    pc,
+                                    p_app,
+                                    .bit_or,
+                                    row.ty,
+                                    r_app,
+                                    lv,
+                                )!;
                             }
                             rewrites += try_saturate_bit_or_rotl(eg, pc, p_app, row.ty, l_root, r_root)!;
                             if active_rules.has_bit_extr() {
@@ -2241,27 +2260,25 @@ where
                         eff_l == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, r_app)!,
                         else => {
                             if eff_r is rv? do {
-                                rewrites +=
-                                    try_saturate_bit_or_xor_reassoc(
-                                        eg,
-                                        pc,
-                                        p_app,
-                                        .bit_xor,
-                                        row.ty,
-                                        l_app,
-                                        rv,
-                                    )!;
+                                rewrites += try_saturate_bit_or_xor_reassoc(
+                                    eg,
+                                    pc,
+                                    p_app,
+                                    .bit_xor,
+                                    row.ty,
+                                    l_app,
+                                    rv,
+                                )!;
                             } else if eff_l is lv? do {
-                                rewrites +=
-                                    try_saturate_bit_or_xor_reassoc(
-                                        eg,
-                                        pc,
-                                        p_app,
-                                        .bit_xor,
-                                        row.ty,
-                                        r_app,
-                                        lv,
-                                    )!;
+                                rewrites += try_saturate_bit_or_xor_reassoc(
+                                    eg,
+                                    pc,
+                                    p_app,
+                                    .bit_xor,
+                                    row.ty,
+                                    r_app,
+                                    lv,
+                                )!;
                             }
                         },
                     }

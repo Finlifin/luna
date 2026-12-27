@@ -262,7 +262,11 @@ where
     pub spec fn types_view(*self) -> MemoryView = self.types.buffer();
 
     pub spec fn imports_view(*self) -> MemoryView =
-        union_view(self.imports.buffer(), self.imported_func_types.buffer(), self.imported_table_elem_tys.buffer());
+        union_view(
+            self.imports.buffer(),
+            self.imported_func_types.buffer(),
+            self.imported_table_elem_tys.buffer(),
+        );
 
     pub spec fn exports_view(*self) -> MemoryView = self.exports.buffer();
 
@@ -363,8 +367,7 @@ where
     pub fn code_at(
         *self,
         defined_idx: usize,
-    ) -> &self.codes_view() ?*WasmFuncBody<.A = A, .allocator = alloc> =
-        self.codes.get_ref(defined_idx);
+    ) -> &self.codes_view() ?*WasmFuncBody<.A = A, .allocator = alloc> = self.codes.get_ref(defined_idx);
 
     fn try_intern_bytes(*self, bytes: Slice<u8>) -> ![AllocErr, WasmErr] ExtraSlice {
         let start = self.str_bytes.len();
@@ -372,9 +375,8 @@ where
         let total? = start.checked_add(len) else { return error WasmErr.ModuleTooLarge; }
         return error WasmErr.ModuleTooLarge while total > u32.MAX.as(usize);
         self.str_bytes.try_extend_from_slice(bytes)!;
-        let slice? = ExtraSlice.new(start.as(u32), len.as(u32)) else {
-            return error WasmErr.ModuleTooLarge;
-        }
+        let slice? = ExtraSlice
+            .new(start.as(u32), len.as(u32)) else { return error WasmErr.ModuleTooLarge; }
         slice
     }
 
@@ -384,9 +386,8 @@ where
         let total? = start.checked_add(len) else { return error WasmErr.ModuleTooLarge; }
         return error WasmErr.ModuleTooLarge while total > u32.MAX.as(usize);
         self.data_bytes.try_extend_from_slice(bytes)!;
-        let slice? = ExtraSlice.new(start.as(u32), len.as(u32)) else {
-            return error WasmErr.ModuleTooLarge;
-        }
+        let slice? = ExtraSlice
+            .new(start.as(u32), len.as(u32)) else { return error WasmErr.ModuleTooLarge; }
         slice
     }
 
@@ -399,9 +400,8 @@ where
         let total? = start.checked_add(len) else { return error WasmErr.ModuleTooLarge; }
         return error WasmErr.ModuleTooLarge while total > u32.MAX.as(usize);
         self.val_types.try_extend_from_slice(tys)!;
-        let slice? = ExtraSlice.new(start.as(u32), len.as(u32)) else {
-            return error WasmErr.ModuleTooLarge;
-        }
+        let slice? = ExtraSlice
+            .new(start.as(u32), len.as(u32)) else { return error WasmErr.ModuleTooLarge; }
         slice
     }
 
@@ -722,9 +722,8 @@ where
         for i in 0usize..len {
             self.elem_funcs.try_push(funcs[i].*.raw_u32())!;
         }
-        let slice? = ExtraSlice.new(start.as(u32), len.as(u32)) else {
-            return error WasmErr.ModuleTooLarge;
-        }
+        let slice? = ExtraSlice
+            .new(start.as(u32), len.as(u32)) else { return error WasmErr.ModuleTooLarge; }
         self
             .elements
             .try_push(WasmElemSegment { table_id: table_id, offset_i32: offset_i32, funcs: slice })!;
@@ -780,14 +779,14 @@ where
     where
         outcomes
             self
-                .build_outcomes(
-                    alloc,
-                    union_view(
-                        self.str_bytes_view(),
-                        self.data_bytes_view(),
-                        self.custom_sections.buffer(),
-                    ),
-                )
+            .build_outcomes(
+                alloc,
+                union_view(
+                    self.str_bytes_view(),
+                    self.data_bytes_view(),
+                    self.custom_sections.buffer(),
+                ),
+            )
                 and read(name, payload),
     {
         -- The payload can borrow str_bytes_slice(), so copy it before appending the name.
@@ -800,14 +799,14 @@ where
     where
         outcomes
             self
-                .build_outcomes(
-                    alloc,
-                    union_view(
-                        self.str_bytes_view(),
-                        self.data_bytes_view(),
-                        self.custom_sections.buffer(),
-                    ),
-                )
+            .build_outcomes(
+                alloc,
+                union_view(
+                    self.str_bytes_view(),
+                    self.data_bytes_view(),
+                    self.custom_sections.buffer(),
+                ),
+            )
                 and read(name, payload),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_add_custom_section(name, payload))
@@ -915,9 +914,10 @@ where
             let count = try_checked_u32_len(self.func_type_indices.len())!;
             try_encode_uleb32<.A = A, .alloc = alloc>(payload, count)!;
             for i in 0usize..self.func_type_indices.len() {
-                try_encode_uleb32<
-                    .A = A,
-                    .alloc = alloc>(payload, self.func_type_indices.get(i).unwrap().raw_u32())!;
+                try_encode_uleb32<.A = A, .alloc = alloc>(
+                    payload,
+                    self.func_type_indices.get(i).unwrap().raw_u32(),
+                )!;
             }
             try_emit_section<.A = A, .alloc = alloc>(out, SectionId.function_sec, payload)!;
         }
@@ -937,9 +937,10 @@ where
             let count = try_checked_u32_len(self.memories.len())!;
             try_encode_uleb32<.A = A, .alloc = alloc>(payload, count)!;
             for i in 0usize..self.memories.len() {
-                try_emit_limits<
-                    .A = A,
-                    .alloc = alloc>(payload, self.memories.get(i).unwrap().to_limits())!;
+                try_emit_limits<.A = A, .alloc = alloc>(
+                    payload,
+                    self.memories.get(i).unwrap().to_limits(),
+                )!;
             }
             try_emit_section<.A = A, .alloc = alloc>(out, SectionId.memory_sec, payload)!;
         }

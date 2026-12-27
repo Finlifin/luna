@@ -20,7 +20,9 @@ test chordal_splits_only_at_the_cold_call_on_one_arm {
         let args = Slice<VReg>.empty();
         let blocks = Slice<MachBlockId>.empty();
         f.set_block_contents(head, [def].as_slice(), args, [cold, join].as_slice(), blocks, args).unwrap();
-        f.set_block_contents(cold, [call].as_slice(), args, [join].as_slice(), [head].as_slice(), args).unwrap();
+        f
+            .set_block_contents(cold, [call].as_slice(), args, [join].as_slice(), [head].as_slice(), args)
+            .unwrap();
         f.set_block_contents(join, [read].as_slice(), args, blocks, [head, cold].as_slice(), args).unwrap();
         var target = RegTargetConfig.x86_64_flurry_fast();
         target.gpr_allocable_mask = 1u32;
@@ -34,7 +36,11 @@ test chordal_splits_only_at_the_cold_call_on_one_arm {
         let restore = f.edits[1usize].*;
         std.panic.assert(save.block == cold and restore.block == cold);
         std.panic.assert(save.before_inst and not restore.before_inst);
-        std.panic.assert(save.src == loc and restore.dst == loc and save.dst == restore.src and save.dst.is_stack());
+        std
+            .panic
+            .assert(
+                save.src == loc and restore.dst == loc and save.dst == restore.src and save.dst.is_stack(),
+            );
         std.panic.assert(save.reg_class == cls and restore.reg_class == cls);
     }
 }
@@ -50,7 +56,13 @@ enum SplitCase {
 derive Clone, Copy, Eq for SplitCase;
 
 test chordal_call_split_keeps_fixed_inputs_results_and_other_clobbers_hard {
-    for mode in [SplitCase.single, SplitCase.fixed_input, SplitCase.clobber, SplitCase.multiple, SplitCase.bounded] {
+    for mode in [
+        SplitCase.single,
+        SplitCase.fixed_input,
+        SplitCase.clobber,
+        SplitCase.multiple,
+        SplitCase.bounded,
+    ] {
         var f = MachFunc.new(SymId.empty);
         let entry = f.add_block().unwrap();
         let value = f.new_vreg(.gpr64).unwrap();
@@ -76,7 +88,9 @@ test chordal_call_split_keeps_fixed_inputs_results_and_other_clobbers_hard {
         if mode == .multiple {
             ids.push(f.push_inst(2u16, Slice<MachOperand>.empty(), .flags = flags).unwrap());
         }
-        if mode == .bounded { f.budget = FrameBudget { certified_max_bytes: 128u32 } }
+        if mode == .bounded {
+            f.budget = FrameBudget { certified_max_bytes: 128u32 }
+        }
         for _ in 0usize..4usize {
             ids.push(f.push_inst(4u16, [MachOperand.use_reg(value, .gpr64)].as_slice()).unwrap());
         }
@@ -91,7 +105,9 @@ test chordal_call_split_keeps_fixed_inputs_results_and_other_clobbers_hard {
         if mode == .single {
             std.panic.assert_eq(loc.as_reg().unwrap(), rcx);
             std.panic.assert_eq(f.assigned_loc(ret).unwrap().as_reg().unwrap(), rax);
-        } else { std.panic.assert(loc.is_stack()); }
+        } else {
+            std.panic.assert(loc.is_stack());
+        }
     }
 }
 
@@ -110,7 +126,9 @@ test chordal_late_eviction_drops_a_pending_call_save {
     let b = f.push_inst(3u16, [MachOperand.use_reg(value, .gpr64)].as_slice()).unwrap();
     let args = Slice<VReg>.empty();
     let blocks = Slice<MachBlockId>.empty();
-    f.set_block_contents(block, [def, call, first, last, a, b].as_slice(), args, blocks, blocks, args).unwrap();
+    f
+        .set_block_contents(block, [def, call, first, last, a, b].as_slice(), args, blocks, blocks, args)
+        .unwrap();
     var target = RegTargetConfig.x86_64_flurry_fast();
     target.gpr_allocable_mask = 1u32;
     let result = allocate_chordal(f.ref, target).unwrap();
@@ -193,8 +211,12 @@ test chordal_splits_multiple_cold_calls_and_avoids_callee_saved_for_hot_value {
     let args = Slice<VReg>.empty();
     let blocks = Slice<MachBlockId>.empty();
     f.set_block_contents(head, [def].as_slice(), args, [cold1, join].as_slice(), blocks, args).unwrap();
-    f.set_block_contents(cold1, [call1].as_slice(), args, [cold2].as_slice(), [head].as_slice(), args).unwrap();
-    f.set_block_contents(cold2, [call2].as_slice(), args, [join].as_slice(), [cold1].as_slice(), args).unwrap();
+    f
+        .set_block_contents(cold1, [call1].as_slice(), args, [cold2].as_slice(), [head].as_slice(), args)
+        .unwrap();
+    f
+        .set_block_contents(cold2, [call2].as_slice(), args, [join].as_slice(), [cold1].as_slice(), args)
+        .unwrap();
     f.set_block_contents(join, [read].as_slice(), args, blocks, [head, cold2].as_slice(), args).unwrap();
     let target = RegTargetConfig.x86_64_flurry_fast();
     let res = allocate_chordal(f.ref, target).unwrap();
@@ -219,8 +241,12 @@ test chordal_coalesces_downstream_fixed_hint {
     let use1 = f.push_inst(3u16, [MachOperand.fixed_use_reg(v1, .gpr64, rdx)].as_slice()).unwrap();
     let empty_v = Slice<VReg>.empty();
     let empty_b = Slice<MachBlockId>.empty();
-    f.set_block_contents(b0, [def0].as_slice(), empty_v, [b1].as_slice(), empty_b, [v0].as_slice()).unwrap();
-    f.set_block_contents(b1, [use1].as_slice(), [v1].as_slice(), empty_b, [b0].as_slice(), empty_v).unwrap();
+    f
+        .set_block_contents(b0, [def0].as_slice(), empty_v, [b1].as_slice(), empty_b, [v0].as_slice())
+        .unwrap();
+    f
+        .set_block_contents(b1, [use1].as_slice(), [v1].as_slice(), empty_b, [b0].as_slice(), empty_v)
+        .unwrap();
     let target = RegTargetConfig.x86_64_flurry_fast();
     let res = allocate_chordal(f.ref, target).unwrap();
     verify_allocation(f.ref, target).unwrap();
@@ -249,10 +275,32 @@ test chordal_coalesces_free_second_pred_phi_when_first_pred_live_through {
     let empty_v = Slice<VReg>.empty();
     let empty_i = Slice<MachInstId>.empty();
     let empty_b = Slice<MachBlockId>.empty();
-    f.set_block_contents(entry, [d1].as_slice(), empty_v, [left, right].as_slice(), empty_b, empty_v).unwrap();
-    f.set_block_contents(left, empty_i, empty_v, [join].as_slice(), [entry].as_slice(), [a1].as_slice()).unwrap();
-    f.set_block_contents(right, [d2].as_slice(), empty_v, [join].as_slice(), [entry].as_slice(), [a2].as_slice()).unwrap();
-    f.set_block_contents(join, [u_p, u_a1].as_slice(), [p].as_slice(), empty_b, [left, right].as_slice(), empty_v).unwrap();
+    f
+        .set_block_contents(entry, [d1].as_slice(), empty_v, [left, right].as_slice(), empty_b, empty_v)
+        .unwrap();
+    f
+        .set_block_contents(left, empty_i, empty_v, [join].as_slice(), [entry].as_slice(), [a1].as_slice())
+        .unwrap();
+    f
+        .set_block_contents(
+            right,
+            [d2].as_slice(),
+            empty_v,
+            [join].as_slice(),
+            [entry].as_slice(),
+            [a2].as_slice(),
+        )
+        .unwrap();
+    f
+        .set_block_contents(
+            join,
+            [u_p, u_a1].as_slice(),
+            [p].as_slice(),
+            empty_b,
+            [left, right].as_slice(),
+            empty_v,
+        )
+        .unwrap();
     let target = RegTargetConfig.x86_64_flurry_fast();
     let res = allocate_chordal(f.ref, target).unwrap();
     verify_allocation(f.ref, target).unwrap();

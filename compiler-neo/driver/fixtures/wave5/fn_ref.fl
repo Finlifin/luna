@@ -5,7 +5,9 @@ fn inc(x: i32) -> i32 {
 struct Ops where A {}
 
 impl Ops<A> where A {
-    fn identity(x: A) -> A { x }
+    fn identity(x: A) -> A {
+        x
+    }
 }
 
 pub fn main() -> i32 {

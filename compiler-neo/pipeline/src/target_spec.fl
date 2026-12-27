@@ -589,6 +589,7 @@ impl TargetLayoutSpec {
             spec_digest: digest,
         }
     }
+
     pub pure fn page_align_bytes(self) -> u64 {
         let g = self.guard_page_bytes.as(u64);
         if product.is_valid_page_align(g) { g } else { product.FLPROD_PAGE_ALIGN }

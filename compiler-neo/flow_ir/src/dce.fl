@@ -519,9 +519,8 @@ where
     } else {
         return null;
     }
-    let no_ov = c == 0u64
-        or ov == OverflowMode.checked_trap.code()
-        or ov == OverflowMode.elided_proven.code();
+    let no_ov =
+        c == 0u64 or ov == OverflowMode.checked_trap.code() or ov == OverflowMode.elided_proven.code();
     (base, c, no_ov)
 }
 
@@ -606,7 +605,11 @@ where
         return null while pkt.val_in.len_usize() != 3usize
             or pkt.aux.len_usize() < 1usize
             or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.cmov_select.code();
-        (graph.packet_val_in(pkt, 0usize)?, graph.packet_val_in(pkt, 1usize)?, graph.packet_val_in(pkt, 2usize)?)
+        (
+            graph.packet_val_in(pkt, 0usize)?,
+            graph.packet_val_in(pkt, 1usize)?,
+            graph.packet_val_in(pkt, 2usize)?,
+        )
     } else if hot.op == .gamma_branch {
         return null while pkt.val_in.len_usize() != 1usize
             or pkt.aux.len_usize() < 2usize
@@ -639,13 +642,15 @@ where
     }
 
     let cmp = integer_test(graph, cond_v)?;
-    let is_min_direct = (cmp.kind == .ult or cmp.kind == .ule)
-        and same_guard_value_mem_aware(graph, cmp.lhs, tv)
-        and same_guard_value_mem_aware(graph, cmp.rhs, fv);
+    let is_min_direct =
+        (cmp.kind == .ult or cmp.kind == .ule)
+            and same_guard_value_mem_aware(graph, cmp.lhs, tv)
+            and same_guard_value_mem_aware(graph, cmp.rhs, fv);
     return (tv, fv) while is_min_direct;
-    let is_min_swapped = (cmp.kind == .ugt or cmp.kind == .uge)
-        and same_guard_value_mem_aware(graph, cmp.lhs, fv)
-        and same_guard_value_mem_aware(graph, cmp.rhs, tv);
+    let is_min_swapped =
+        (cmp.kind == .ugt or cmp.kind == .uge)
+            and same_guard_value_mem_aware(graph, cmp.lhs, fv)
+            and same_guard_value_mem_aware(graph, cmp.rhs, tv);
     return (tv, fv) while is_min_swapped;
     null
 }
@@ -709,14 +714,15 @@ where
                                     a,
                                     length,
                                     depth + 1usize,
-                                ) or structural_upper_bound_le(
-                                    graph,
-                                    region,
-                                    before,
-                                    b,
-                                    length,
-                                    depth + 1usize,
-                                );
+                                )
+                                    or structural_upper_bound_le(
+                                        graph,
+                                        region,
+                                        before,
+                                        b,
+                                        length,
+                                        depth + 1usize,
+                                    );
                             } else if op_code == FlowIntBinOp.bit_shr.code() {
                                 return true while structural_upper_bound_le(
                                     graph,
@@ -727,7 +733,8 @@ where
                                     depth + 1usize,
                                 );
                             } else if op_code == FlowIntBinOp.int_urem.code() {
-                                let d_ok = hot.flags.no_trap or flow_const_int_of(graph, b).unwrap_or(0u64) > 0u64;
+                                let d_ok =
+                                    hot.flags.no_trap or flow_const_int_of(graph, b).unwrap_or(0u64) > 0u64;
                                 if d_ok {
                                     return true while structural_upper_bound_le(
                                         graph,
@@ -736,14 +743,15 @@ where
                                         a,
                                         length,
                                         depth + 1usize,
-                                    ) or structural_upper_bound_le(
-                                        graph,
-                                        region,
-                                        before,
-                                        b,
-                                        length,
-                                        depth + 1usize,
-                                    );
+                                    )
+                                        or structural_upper_bound_le(
+                                            graph,
+                                            region,
+                                            before,
+                                            b,
+                                            length,
+                                            depth + 1usize,
+                                        );
                                 }
                             }
                         }
@@ -793,7 +801,8 @@ where
             graph,
             want,
             facts.as_slice().slice(0usize, n_facts).unwrap(),
-        ) == 1u64;
+        )
+            == 1u64;
     }
     false
 }
@@ -895,11 +904,8 @@ where
             let def_raw = graph.packet_aux(mpkt, 1usize).unwrap_or(0u32);
             return false while mpkt.aux.len_usize() != 2usize + 2usize * num_cases;
             for ci in 0usize..num_cases {
-                let arid? = graph
-                    .packet_aux(mpkt, 3usize + 2usize * ci)
-                    .and_then(|w: u32| FlowRegionId.new(w)) else {
-                    return false;
-                }
+                let arid? = graph.packet_aux(mpkt, 3usize + 2usize * ci).and_then(|w: u32|
+                    FlowRegionId.new(w)) else { return false; }
                 let arow? = graph.region_row(arid) else { return false; }
                 return false while not region_range_no_aliasing_write(
                     graph,
@@ -1214,28 +1220,35 @@ where
     -- 2. `x <u (len - k)` (no underflow) proves `x + c <u len` for all `0 <= c <= k` (no overflow).
     -- 3. `x + k <=u len` (no overflow) proves `x + c <u len` for all `0 <= c < k` (and `c <= k` for `<u`).
     let relation = if taken { fact.kind } else { fact.kind.invert() }
-    let (f_lo, f_hi, f_strict)? = as_unsigned_le_fact(IntegerTest {
-        lhs: fact.lhs,
-        rhs: fact.rhs,
-        kind: relation,
-    }) else {
+    let (f_lo, f_hi, f_strict)? = as_unsigned_le_fact(
+        IntegerTest {
+            lhs: fact.lhs,
+            rhs: fact.rhs,
+            kind: relation,
+        }
+    ) else {
         return null;
     }
 
     for k in 0usize..2usize {
         let w_kind = if k == 0usize { wanted.kind } else { wanted.kind.invert() }
-        let (w_lo, w_hi, w_strict)? = as_unsigned_le_fact(IntegerTest {
-            lhs: wanted.lhs,
-            rhs: wanted.rhs,
-            kind: w_kind,
-        }) else {
+        let (w_lo, w_hi, w_strict)? = as_unsigned_le_fact(
+            IntegerTest {
+                lhs: wanted.lhs,
+                rhs: wanted.rhs,
+                kind: w_kind,
+            }
+        ) else {
             continue;
         }
         let ans_val = if k == 0usize { 1u64 } else { 0u64 }
 
         -- Case A: same base `f_lo == w_lo`, structural `f_hi <=u w_hi`
         if same_guard_value_mem_aware(graph, f_lo, w_lo) {
-            if (f_strict or not w_strict) and structural_upper_bound_le(graph, null, null, f_hi, w_hi, 0usize) {
+            if
+                (f_strict or not w_strict)
+                    and structural_upper_bound_le(graph, null, null, f_hi, w_hi, 0usize)
+            {
                 return ans_val;
             }
         }
@@ -1364,11 +1377,8 @@ where
                 var live_seen: usize = 0usize;
                 while back > 0usize and live_seen < 256usize and count < 16usize {
                     back -= 1usize;
-                    let id? = graph
-                        .extra_word(row.nodes.start_usize() + back)
-                        .and_then(|w: u32| FlowNodeId.new(w)) else {
-                        continue;
-                    }
+                    let id? = graph.extra_word(row.nodes.start_usize() + back).and_then(|w: u32|
+                        FlowNodeId.new(w)) else { continue; }
                     let hot? = graph.hot_row(id) else { continue; }
                     continue while hot.flags.is_dead;
                     live_seen += 1usize;
@@ -1424,9 +1434,8 @@ where
                                 if graph.op_of(entry) == FlowOpKind.gamma_branch {
                                     if graph.decode_packet(entry) is gpkt? do {
                                         if
-                                            graph
-                                                .packet_val_in(gpkt, 0usize)
-                                                .and_then(|c| integer_test(graph, c)) is first0? do
+                                            graph.packet_val_in(gpkt, 0usize).and_then(|c|
+                                                integer_test(graph, c)) is first0? do
                                         {
                                             var first = first0;
                                             var entry_ok = true;
@@ -1441,16 +1450,16 @@ where
                                                 if
                                                     graph
                                                         .extra_word(row.results.start_usize())
-                                                        .and_then(|w: u32| FlowValId.new(w))
-                                                        .and_then(|v| integer_test(graph, v)) is latch? do
+                                                        .and_then(|w: u32|
+                                                        FlowValId.new(w)).and_then(|v|
+                                                        integer_test(graph, v)) is latch? do
                                                 {
                                                     for ai in 0usize..row.args.len_usize() {
                                                         break while count >= 16usize;
                                                         let arg? = graph
                                                             .extra_word(row.args.start_usize() + ai)
-                                                            .and_then(|w: u32| FlowValId.new(w)) else {
-                                                            continue;
-                                                        }
+                                                            .and_then(|w: u32|
+                                                            FlowValId.new(w)) else { continue; }
                                                         let init? = graph.packet_val_in(ports, ai) else {
                                                             continue;
                                                         }
@@ -1472,8 +1481,7 @@ where
                                                             lim_e,
                                                             lim_l,
                                                         );
-                                                        out_facts[count]
-                                                            .* = IntegerTest {
+                                                        out_facts[count].* = IntegerTest {
                                                             lhs: arg,
                                                             rhs: lim_e,
                                                             kind: .ult,
@@ -1693,11 +1701,8 @@ where
             continue;
         }
         let init? = graph.packet_val_in(ports, i) else { continue; }
-        let next? = graph
-            .extra_word(body.results.start_usize() + 1usize + i)
-            .and_then(|w: u32| FlowValId.new(w)) else {
-            continue;
-        }
+        let next? = graph.extra_word(body.results.start_usize() + 1usize + i).and_then(|w: u32|
+            FlowValId.new(w)) else { continue; }
         if strict_limit(first, init) is start? do {
             if strict_limit(latch, next) is end? do {
                 if same_guard_value_mem_aware(graph, start, end) {
@@ -1708,11 +1713,13 @@ where
                     -- Also check region-dominated upper bound `start <=u length` (or `start <=u len - c`).
                     for k in 0usize..2usize {
                         let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
-                        let (w_lo, w_hi, _)? = as_unsigned_le_fact(IntegerTest {
-                            lhs: body_cmp.lhs,
-                            rhs: body_cmp.rhs,
-                            kind: kind,
-                        }) else {
+                        let (w_lo, w_hi, _)? = as_unsigned_le_fact(
+                            IntegerTest {
+                                lhs: body_cmp.lhs,
+                                rhs: body_cmp.rhs,
+                                kind: kind,
+                            }
+                        ) else {
                             continue;
                         }
                         if
@@ -1724,9 +1731,24 @@ where
                         }
                         if match_unsigned_add_const(graph, w_lo) is (w_base, c, _)? do {
                             if w_base == arg and not is_region_arg_of(graph, body, w_hi) {
-                                if match_unsigned_sub_bound(graph, owner.region, theta, start) is (sub_base, _, m_opt)? do {
+                                if
+                                    match_unsigned_sub_bound(graph, owner.region, theta, start) is (
+                                        sub_base,
+                                        _,
+                                        m_opt,
+                                    )? do
+                                {
                                     if m_opt is m? do {
-                                        if c <= m and upper_bound_proven(graph, owner.region, sub_base, w_hi, .before = theta) {
+                                        if
+                                            c <= m
+                                                and upper_bound_proven(
+                                                    graph,
+                                                    owner.region,
+                                                    sub_base,
+                                                    w_hi,
+                                                    .before = theta,
+                                                )
+                                        {
                                             return if k == 0usize { 1u64 } else { 0u64 }
                                         }
                                     }
@@ -1756,11 +1778,13 @@ where
                         let both_strict = f_strict and l_strict;
                         for k in 0usize..2usize {
                             let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
-                            let (w_lo, w_hi, w_strict)? = as_unsigned_le_fact(IntegerTest {
-                                lhs: body_cmp.lhs,
-                                rhs: body_cmp.rhs,
-                                kind: kind,
-                            }) else {
+                            let (w_lo, w_hi, w_strict)? = as_unsigned_le_fact(
+                                IntegerTest {
+                                    lhs: body_cmp.lhs,
+                                    rhs: body_cmp.rhs,
+                                    kind: kind,
+                                }
+                            ) else {
                                 continue;
                             }
                             let (wb, wc) = if match_unsigned_add_const(graph, w_lo) is (b, c, _)? do {
@@ -1770,7 +1794,16 @@ where
                             }
                             if wb == arg and not is_region_arg_of(graph, body, w_hi) {
                                 let off_ok = if w_strict and not both_strict { wc < fm } else { wc <= fm }
-                                if off_ok and upper_bound_proven(graph, owner.region, f_hi, w_hi, .before = theta) {
+                                if
+                                    off_ok
+                                        and upper_bound_proven(
+                                            graph,
+                                            owner.region,
+                                            f_hi,
+                                            w_hi,
+                                            .before = theta,
+                                        )
+                                {
                                     return if k == 0usize { 1u64 } else { 0u64 }
                                 }
                             }
@@ -2304,11 +2337,7 @@ where
                                 graph
                                     .packet_aux(pkt, 0usize)
                                     .and_then(|m: u32| SimdMemMode.decode(m)) is mode? do
-                            {
-                                not mode.is_store()
-                            } else {
-                                false
-                            }
+                            { not mode.is_store() } else { false }
                         } else {
                             false
                         }

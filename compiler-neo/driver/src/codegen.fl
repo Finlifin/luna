@@ -101,7 +101,9 @@ fn ensure_body_callees_for_codegen(
                     ensure_local_body_for_codegen(fc, decl, bindings)!;
                 }
             },
-            .call(.method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ }) => {
+            .call(
+                .method { member, iface: _, subject: _, interface_arguments: _, method_arguments: _ },
+            ) => {
                 if fc.metadata(member) is mmeta! do {
                     let _ = called_method_names.insert(mmeta.name);
                 }
@@ -259,8 +261,12 @@ fn validate_field_access(
         let name = fc.strings.get(access.name).unwrap_or("_");
         let reason = std.fmt.format("field `{}` is outside its visibility scope", name);
         return error failure(
-            fc, failed.unwrap_or(pending.target.decl), "reflection", reason.as_str(),
-            .code = diag_codes.E2271, .help = "use a public accessor or instantiate in the field's defining scope",
+            fc,
+            failed.unwrap_or(pending.target.decl),
+            "reflection",
+            reason.as_str(),
+            .code = diag_codes.E2271,
+            .help = "use a public accessor or instantiate in the field's defining scope",
         );
     }
 }
@@ -311,7 +317,9 @@ impl CleanupReplay {
                 }
                 let method? = luna_verify.drop_method(fc, witness)! {
                     _ => return error DriverErr.CompilationFailed,
-                } else { continue; }
+                } else {
+                    continue;
+                }
                 let ops = luna_verify.LateDropEffect.selected(fc, method)! {
                     _ => return error DriverErr.CompilationFailed,
                 }
@@ -332,7 +340,9 @@ impl CleanupReplay {
         }
         for i in 0usize..body.expr_count() {
             let node = luna_body_ir.ExprId.new(i.as(u32)).unwrap();
-            if body.ty_of(node) is t? do { work.push(t.core); }
+            if body.ty_of(node) is t? do {
+                work.push(t.core);
+            }
         }
         -- Type-changing recursive pointers can generate infinitely many
         -- distinct substitutions. Fall back to a full instance check if
@@ -344,7 +354,14 @@ impl CleanupReplay {
             let _ = seen.insert(core);
             if pipeline_session.subject_head_decl(fc.pool, core) is head? do {
                 return true while self.subjects.contains(head);
-                if luna_resolution.resource_fields(fc, luna_pool.TypeRef.pure_core(core), .all_layouts = true) is fields! do {
+                if
+                    luna_resolution
+                        .resource_fields(
+                            fc,
+                            luna_pool.TypeRef.pure_core(core),
+                            .all_layouts = true,
+                        ) is fields! do
+                {
                     for i in 0usize..fields.len() {
                         work.push(fields.get(i).unwrap().core);
                     }
@@ -352,12 +369,16 @@ impl CleanupReplay {
             }
             let tag = fc.pool.tag_of(core);
             if tag matches .pointer or .optional or .lift_op {
-                if luna_pool.TermId.from_raw(fc.pool.data_of(core)) is t? do { work.push(t); }
+                if luna_pool.TermId.from_raw(fc.pool.data_of(core)) is t? do {
+                    work.push(t);
+                }
             }
             for i in 0usize..fc.pool.extra_slice(core).len_usize() {
                 continue while not fc.pool.extra_is_term(core, i);
                 if luna_pool.TermId.from_raw(fc.pool.extra_word(core, i).unwrap()) is t? do {
-                    if fc.pool.sort(t) == .ty { work.push(t); }
+                    if fc.pool.sort(t) == .ty {
+                        work.push(t);
+                    }
                 }
             }
         }
@@ -374,8 +395,13 @@ impl CleanupReplay {
             let base = fc.decls.first_local();
             let ops = ir.ops_slice();
             for k in 0usize..ops.len() {
-                continue while not (ops[k].* matches .function or .function_instance or .trait_method
-                    or .associated_value or .dyn_call or .planned_fn_instance);
+                continue while not (ops[k].*
+                    matches .function
+                    or .function_instance
+                    or .trait_method
+                    or .associated_value
+                    or .dyn_call
+                    or .planned_fn_instance);
                 let expr = luna_body_ir.ExprId.new(k.as(u32)).unwrap();
                 let target? = revisions.FileReads.target(ir, expr) else { continue; }
                 if target.raw_u32() >= base {
@@ -400,10 +426,14 @@ impl CleanupReplay {
         let count = fc.decls.len();
         for i in 0usize..count {
             let id = DeclId.new(base + i.as(u32)).unwrap();
-            if fc.decls.has_cached_body(id) { self.observe(fc, id); }
+            if fc.decls.has_cached_body(id) {
+                self.observe(fc, id);
+            }
         }
         var incoming = Vec<Vec<DeclId>>.with_capacity(count);
-        for _ in 0usize..count { incoming.push(Vec<DeclId>.new()); }
+        for _ in 0usize..count {
+            incoming.push(Vec<DeclId>.new());
+        }
         var work = Vec<DeclId>.new();
         let locked = self.uses.lock();
         let uses = locked.as_ptr();
@@ -411,7 +441,9 @@ impl CleanupReplay {
             let item = uses.get(i).unwrap();
             if item.target is target? do {
                 let index = (target.raw_u32() - base).as(usize);
-                if index < count { incoming[index].push(item.owner); }
+                if index < count {
+                    incoming[index].push(item.owner);
+                }
             } else {
                 work.push(item.owner);
             }
@@ -433,7 +465,8 @@ impl CleanupReplay {
             -- bodies are still needed to instantiate imported definitions.
             for i in 0usize..fc.decls.len() {
                 let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
-                continue while not fc.decls.has_cached_body(id) or fc.decls.metadata(id).unwrap().transparent;
+                continue while not fc.decls.has_cached_body(id)
+                    or fc.decls.metadata(id).unwrap().transparent;
                 continue while fc.decls.summary(id).is_none();
                 return error DriverErr.CompilationFailed while not fc.decls.discard_body(id);
             }
@@ -447,9 +480,11 @@ impl CleanupReplay {
         for i in 0usize..fc.decls.len() {
             let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
             let src? = fc.decls.source(id) else { continue; }
-            continue while src.pkg != pkg or not reachable.contains(id)
+            continue while src.pkg != pkg
+                or not reachable.contains(id)
                 or src.owner.modifiers.is_comptime
-                or src.owner.modifiers.is_spec or self.bindings.pipeline.needs_arguments(id);
+                or src.owner.modifiers.is_spec
+                or self.bindings.pipeline.needs_arguments(id);
             if src.owner.item_tag == .test_def {
                 ensure_local_body_for_codegen(fc, id, self.bindings)!;
                 root(queue.ref, id)!;
@@ -514,7 +549,8 @@ fn collect_late_drops(fc: *Fcu, unit: *IirUnit, pending: *Vec<LateDropCheck>) ->
 }
 
 fn validate_late_drops(queue: *MonoQueue<fc>, pending: *LateDropCheck) -> !DriverErr void
-where quote fc: *Fcu
+where
+    quote fc: *Fcu,
 {
     let operation = pending.operation.*;
     var seen = HashSet<luna_iir.MonoKey>.new();
@@ -528,7 +564,11 @@ where quote fc: *Fcu
             if not allowed {
                 let reason = operation.description();
                 return error failure(
-                    fc, key.decl, "cleanup", reason.as_str(), .code = diag_codes.E7301,
+                    fc,
+                    key.decl,
+                    "cleanup",
+                    reason.as_str(),
+                    .code = diag_codes.E7301,
                     .help = "check the effects of the destructor selected for this type argument",
                 );
             }
@@ -755,7 +795,8 @@ fn specialize(
         },
     }
     let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
-    let lowered = lower_verified(queue, bound, bindings, body.ref, local.ref, .declared_result = declared_result)!;
+    let lowered =
+        lower_verified(queue, bound, bindings, body.ref, local.ref, .declared_result = declared_result)!;
     for i in 0usize..access.len() {
         proofs.fields.push(PendingFieldAccess { target: item.key, access: access.get(i).unwrap() });
     }
@@ -825,7 +866,11 @@ fn lower_verified(
         return error failure(fc, id, "lowering", "missing instance arguments");
     }
 
-    let input: ?luna_elab.UnitInput = if bindings.pipeline.sources is sources? do { sources.input(id) } else { null }
+    let input: ?luna_elab.UnitInput = if bindings.pipeline.sources is sources? do {
+        sources.input(id)
+    } else {
+        null
+    }
     var verification = luna_iir.VerificationSite {}
     var unit = luna_iir
         .lower_body(
@@ -1132,12 +1177,18 @@ fn instances(
         }
         for i in 0usize..dispatch.entries.len() {
             let method = dispatch.entries[i];
-            if resolved.get(method.target.*) is target? do { method.target.* = target; }
+            if resolved.get(method.target.*) is target? do {
+                method.target.* = target;
+            }
         }
         for i in 0usize..options.entries.len() {
             let row = options.entries[i];
-            if resolved.get(row.is_some.*) is target? do { row.is_some.* = target; }
-            if resolved.get(row.make_null.*) is target? do { row.make_null.* = target; }
+            if resolved.get(row.is_some.*) is target? do {
+                row.is_some.* = target;
+            }
+            if resolved.get(row.make_null.*) is target? do {
+                row.make_null.* = target;
+            }
         }
     }
     hash_instances(units.as_slice(), fc.pool, opts.jobs)!;
@@ -1216,7 +1267,6 @@ test external_declaration_cannot_supply_a_codegen_root {
     std.panic.assert_eq(fixed.exit_code, 0i32);
     std.panic.assert(not fixed.payload.is_empty());
 }
-
 
 test automatic_roots_bind_defaults_and_wait_for_concrete_generic_calls {
     use engine.DriverEngine;

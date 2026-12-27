@@ -115,7 +115,8 @@ where
     }
 
     fn candidates(*self, hash: u64) -> &self.values.buffer() &self.ranges.buffer() Candidates<T> {
-        Candidates<T> {
+        Candidates<
+            T> {
             values: self.values.as_slice(),
             ranges: self.ranges.as_slice(),
             head: self.heads.get(hash),

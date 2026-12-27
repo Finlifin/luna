@@ -21,7 +21,12 @@ fn discriminant_bits(domain: u32) -> u32 {
 }
 
 impl:tagged Writer {
-    fn option_helper(*self, child: TermId, observed: ?Operand, site: ?IirInstId) -> !LlvmBackendErr Operand {
+    fn option_helper(
+        *self,
+        child: TermId,
+        observed: ?Operand,
+        site: ?IirInstId,
+    ) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
         for i in 0usize..info.option_cases.len() {
@@ -75,7 +80,12 @@ impl:tagged Writer {
         self.ir.put(low, high, 64u32, false)
     }
 
-    fn optional_image(*self, core: TermId, payload: ?Operand, .site: ?IirInstId = null) -> !LlvmBackendErr Operand {
+    fn optional_image(
+        *self,
+        core: TermId,
+        payload: ?Operand,
+        .site: ?IirInstId = null,
+    ) -> !LlvmBackendErr Operand {
         let k = self.frame.module.*.kind(core)!;
         let m = self.frame.module.*;
         let child = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -196,7 +206,13 @@ impl:tagged Writer {
         self.ir.cast(tag, self.frame.kind(id)!, false, false)
     }
 
-    fn tag_value(*self, input: Operand, core: TermId, domain: u32, .site: ?IirInstId = null) -> !LlvmBackendErr Operand {
+    fn tag_value(
+        *self,
+        input: Operand,
+        core: TermId,
+        domain: u32,
+        .site: ?IirInstId = null,
+    ) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let tag = m.pool.*.tag_of(core);
         if tag == RawTermTag.error_qualified {

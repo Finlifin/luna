@@ -317,11 +317,7 @@ fn advance(
         if op == 40u8 or op == 41u8 or op == 155u8 {
             let closure = vm.is_closure(f, inst)!;
             let argv = vm.arguments(f, tail.as_slice())!;
-            let target = if closure is value? do {
-                vm.closure_owner(value)!
-            } else {
-                vm.callable(f, inst)!
-            }
+            let target = if closure is value? do { vm.closure_owner(value)! } else { vm.callable(f, inst)! }
 
             let bound: ?TermId = if closure.is_some() { null } else { vm.instance_of(f, inst)! }
             active.pc.* = pc;

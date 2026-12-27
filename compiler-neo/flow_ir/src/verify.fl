@@ -9,8 +9,16 @@
 use errors.FlowErr;
 use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId}
-use ops.{FLOW_RET_ABI_SRET, FlowAtomicOp, FlowAtomicOrdering, FlowCpuHint, FlowOpKind, SimdMemMode, SimdSubOp}
 use luna_pool.TermId;
+use ops.{
+    FLOW_RET_ABI_SRET,
+    FlowAtomicOp,
+    FlowAtomicOrdering,
+    FlowCpuHint,
+    FlowOpKind,
+    SimdMemMode,
+    SimdSubOp,
+}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -145,13 +153,19 @@ where
                 aop match {
                     .fence or .compiler_fence => {},
                     .load_fence or .store_fence => {
-                        let expected = if aop == .load_fence { FlowAtomicOrdering.acquire } else {
+                        let expected = if aop == .load_fence {
+                            FlowAtomicOrdering.acquire
+                        } else {
                             FlowAtomicOrdering.release
                         }
                         return error FlowErr.MalformedPacket while width_b != 0u32
-                            or _ord != expected or not hot.flags.has_state_edge or pkt.aux.len() != 3u32
-                            or pkt.val_in.len() != 0u32 or pkt.val_out_tys.len() != 0u32
-                            or pkt.state_in.len() != 1u32 or pkt.state_out.len() != 1u32
+                            or _ord != expected
+                            or not hot.flags.has_state_edge
+                            or pkt.aux.len() != 3u32
+                            or pkt.val_in.len() != 0u32
+                            or pkt.val_out_tys.len() != 0u32
+                            or pkt.state_in.len() != 1u32
+                            or pkt.state_out.len() != 1u32
                             or graph.packet_state_in(pkt, 0usize) != graph.packet_state_out(pkt, 0usize);
                     },
                     .load => {
@@ -185,10 +199,13 @@ where
             }
             if hot.op == .read_cycle_counter {
                 return error FlowErr.MalformedPacket while pkt.aux.len() != 0u32
-                    or pkt.val_in.len() != 0u32 or pkt.val_out_tys.len() != 1u32
-                    or hot.result_ty.term() != TermId.ty_u64 or not hot.flags.has_state_edge
+                    or pkt.val_in.len() != 0u32
+                    or pkt.val_out_tys.len() != 1u32
+                    or hot.result_ty.term() != TermId.ty_u64
+                    or not hot.flags.has_state_edge
                     or graph.extra_word(pkt.val_out_tys.start_usize()) != TermId.ty_u64.raw_u32()
-                    or pkt.state_in.len() != 1u32 or pkt.state_out.len() != 1u32
+                    or pkt.state_in.len() != 1u32
+                    or pkt.state_out.len() != 1u32
                     or graph.packet_state_in(pkt, 0usize) != graph.packet_state_out(pkt, 0usize);
             }
             return error FlowErr.MalformedPacket while hot.flags.call_abi() != .inherited

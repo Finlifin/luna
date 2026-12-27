@@ -135,8 +135,10 @@ impl SemanticPool {
                     words.push(self.local.extra_word(id, j).unwrap());
                 }
                 let (chunk, offset) = self.local.chunk_and_offset(id).unwrap();
-                if (row.tag matches .error_row or .effect_row) and row.len >= 3u32
-                    and words[0usize].* == row.len - 1u32
+                if
+                    (row.tag matches .error_row or .effect_row)
+                        and row.len >= 3u32
+                        and words[0usize].* == row.len - 1u32
                 {
                     -- The comparator reads child digests, which now refer to
                     -- the new epoch. A rename changes order, never cardinality.

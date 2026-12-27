@@ -62,9 +62,9 @@ pub struct AbiRegSpec {
     pub gp_ret_count: u8,
     pub fp_arg_count: u8,
     pub fp_ret_count: u8,
-    pub sret_reg: Gpr64,          -- ALWAYS x8 on AAPCS64 (never shifts x0..x7!)
-    pub stack_align: u8,          -- Strictly 16B on ARM64
-    pub red_zone_bytes: u8,       -- 0B on Linux AAPCS64 / FlurryFast (128B on Darwin)
+    pub sret_reg: Gpr64,    -- ALWAYS x8 on AAPCS64 (never shifts x0..x7!)
+    pub stack_align: u8,    -- Strictly 16B on ARM64
+    pub red_zone_bytes: u8, -- 0B on Linux AAPCS64 / FlurryFast (128B on Darwin)
     pub vec_callee_save_bytes: u8, -- 8B (`d8..d15` low 64 bits per AAPCS64)
     pub ipra_shrinkable: bool,
     pub stack_subword_packed: bool,   -- Darwin AAPCS64 packs sub-8B scalar stack args
@@ -229,8 +229,7 @@ impl AbiRegSpec {
         count >= 1u8 and count <= 4u8
     }
 
-    pub fn new_c_classifier(self) -> CallAbiClassifier =
-        CallAbiClassifier.new(self.cc.to_c_abi());
+    pub fn new_c_classifier(self) -> CallAbiClassifier = CallAbiClassifier.new(self.cc.to_c_abi());
 
     pub pure fn is_c_abi(self) -> bool = self.cc.is_c_abi();
 
@@ -245,11 +244,7 @@ impl AbiRegSpec {
     -- Format a linker symbol name with Mach-O leading `_` on Darwin and verbatim on ELF64.
     pub fn format_symbol_name(self, raw: str) -> String {
         let pfx = self.symbol_prefix();
-        if pfx.is_empty() {
-            String.from_str(raw)
-        } else {
-            std.fmt.format("{}{}", pfx, raw)
-        }
+        if pfx.is_empty() { String.from_str(raw) } else { std.fmt.format("{}{}", pfx, raw) }
     }
 }
 
@@ -460,7 +455,8 @@ impl Aarch64ParamAbi {
 
     pub pure fn f64() -> Self = Self { kind: .f64, count: 1u8, align_bytes: 8u8, is_variadic_anon: false }
 
-    pub pure fn vec128() -> Self = Self { kind: .vec128, count: 1u8, align_bytes: 16u8, is_variadic_anon: false }
+    pub pure fn vec128() -> Self =
+        Self { kind: .vec128, count: 1u8, align_bytes: 16u8, is_variadic_anon: false }
 
     pub pure fn hfa_f32(count: u8) -> Self =
         Self { kind: .f32, count: count.clamp(1u8, 4u8), align_bytes: 4u8, is_variadic_anon: false }
@@ -582,7 +578,8 @@ impl Aarch64CallAssigner {
 }
 
 pure fn simd_subop_produces_vec(s: SimdSubOp) -> bool {
-    not (s matches .extract_lane
+    not (s
+        matches .extract_lane
         or .msb_mask
         or .cmpeq_mask
         or .cmpne_mask
@@ -684,7 +681,11 @@ where
             .scalar_cmp => {
                 let aux1 = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
                 if aux1 != 0u32 {
-                    let bits = if aux1 == 32u32 or aux1 == 64u32 { aux1 } else { graph.packet_aux(pkt, 2usize).unwrap_or(64u32) }
+                    let bits = if aux1 == 32u32 or aux1 == 64u32 {
+                        aux1
+                    } else {
+                        graph.packet_aux(pkt, 2usize).unwrap_or(64u32)
+                    }
                     return if bits == 32u32 { .f32 } else { .f64 };
                 }
             },

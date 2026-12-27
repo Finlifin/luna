@@ -61,9 +61,13 @@ fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32, .input: ?UnitInput = nu
     }
 
     let target = fc.target.*;
-    var world = PoolLayoutWorld.new(
-        fc.pool, .pointer_bytes = target.pointer_bytes().as(u32), .query_option_cases = input.is_some(),
-    );
+    var world =
+        PoolLayoutWorld
+            .new(
+                fc.pool,
+                .pointer_bytes = target.pointer_bytes().as(u32),
+                .query_option_cases = input.is_some(),
+            );
     let answer = resolve_layout(fc, world.ref, id, input)?;
     if selector == 3u32 {
         if head(fc, id) is d? do {
@@ -242,7 +246,9 @@ fn members(fc: *Fcu, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Comptime
         for i in 0usize..file.hir.node(id)?.children.len_usize() {
             let field = file.hir.node(file.hir.child(id, i)?)?;
             continue while not (field.element
-                matches .clause(.field) or .clause(.enum_variant) or .clause(.union_variant));
+                matches .clause(.field)
+                or .clause(.enum_variant)
+                or .clause(.union_variant));
             let sym = field.name?;
             fields.push(ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.val_symbol, sym.raw_u32())));
         }
@@ -688,10 +694,18 @@ fn custom_optional(input: UnitInput, subject: TermId) -> ?bool where quote fc: *
     var pt = PerThread<fc>.new(0u16);
     var inf = luna_pool.InferenceArena.new();
     var solver = luna_resolution.PtcSolver.new();
-    let selected = luna_resolution.select_trait_impl(
-        pt.ref, TypeRef.pure_core(subject), iface, Slice<TypeRef>.empty(), .runtime_phase,
-        overlay.ref, inf.ref, solver.ref,
-    );
+    let selected =
+        luna_resolution
+            .select_trait_impl(
+                pt.ref,
+                TypeRef.pure_core(subject),
+                iface,
+                Slice<TypeRef>.empty(),
+                .runtime_phase,
+                overlay.ref,
+                inf.ref,
+                solver.ref,
+            );
     selected match {
         .no_matching_impl => false,
         .selected(_) => true,
@@ -932,7 +946,8 @@ fn inspect_body_stack(
                 let head_view = BodyExprView<.body = body> { id: head }
                 if head_view is .call(.method { method_arguments, ... }) do {
                     if method_arguments is ma? do {
-                        let method_args = luna_body_ir.InstanceArgs { types: ma, runtime: record.subject.env }
+                        let method_args = luna_body_ir
+                            .InstanceArgs { types: ma, runtime: record.subject.env }
                         let extra_subst? = instantiate_instance_args(fc, body, method_args, subst) else {
                             return .unbounded;
                         }
@@ -1170,51 +1185,48 @@ fn reflect_callable(fc: *Fcu, input: ?UnitInput, subject: TermId) -> HostObserve
 
     let param_list = pool.intern(RawTermTag.val_list_concat, 0u32, param_words.as_slice());
     let abi_val = pool.alloc_term(RawTermTag.val_symbol, abi_sym.raw_u32());
-    let keys_text =
-        [
-            "subject",
-            "callable",
-            "signature",
-            "is_callable",
-            "is_comptime",
-            "is_unsafe",
-            "is_pure",
-            "is_variadic",
-            "is_closure",
-            "abi",
-            "param_types",
-            "return_type",
-        ];
-    let vals =
-        [
-            subject,
-            subject,
-            signature_ty,
-            is_callable.select(TermId.val_true, TermId.val_false),
-            is_comptime.select(TermId.val_true, TermId.val_false),
-            is_unsafe.select(TermId.val_true, TermId.val_false),
-            is_pure.select(TermId.val_true, TermId.val_false),
-            is_variadic.select(TermId.val_true, TermId.val_false),
-            is_closure.select(TermId.val_true, TermId.val_false),
-            abi_val,
-            param_list,
-            ret_ty,
-        ];
-    let domains =
-        [
-            TermId.ty_type,
-            TermId.ty_type,
-            TermId.ty_type,
-            TermId.ty_bool,
-            TermId.ty_bool,
-            TermId.ty_bool,
-            TermId.ty_bool,
-            TermId.ty_bool,
-            TermId.ty_bool,
-            TermId.ty_symbol,
-            list_ty,
-            TermId.ty_type,
-        ];
+    let keys_text = [
+        "subject",
+        "callable",
+        "signature",
+        "is_callable",
+        "is_comptime",
+        "is_unsafe",
+        "is_pure",
+        "is_variadic",
+        "is_closure",
+        "abi",
+        "param_types",
+        "return_type",
+    ];
+    let vals = [
+        subject,
+        subject,
+        signature_ty,
+        is_callable.select(TermId.val_true, TermId.val_false),
+        is_comptime.select(TermId.val_true, TermId.val_false),
+        is_unsafe.select(TermId.val_true, TermId.val_false),
+        is_pure.select(TermId.val_true, TermId.val_false),
+        is_variadic.select(TermId.val_true, TermId.val_false),
+        is_closure.select(TermId.val_true, TermId.val_false),
+        abi_val,
+        param_list,
+        ret_ty,
+    ];
+    let domains = [
+        TermId.ty_type,
+        TermId.ty_type,
+        TermId.ty_type,
+        TermId.ty_bool,
+        TermId.ty_bool,
+        TermId.ty_bool,
+        TermId.ty_bool,
+        TermId.ty_bool,
+        TermId.ty_bool,
+        TermId.ty_symbol,
+        list_ty,
+        TermId.ty_type,
+    ];
     var words = Vec<u32>.with_capacity(1usize + 3usize * keys_text.len());
     words.push(keys_text.len().as(u32));
     for i in 0usize..keys_text.len() {
@@ -1258,16 +1270,15 @@ fn make_source_span(
     let start_term = encode_u64_term(fc, span.start.as(u64));
     let end_term = encode_u64_term(fc, (span.start + span.len).as(u64));
     let exp_term = fc.pool.alloc_term(RawTermTag.val_int, 0u32);
-    let words =
-        [
-            span_ty.raw_u32(),
-            u32.MAX,
-            4u32,
-            file_term.raw_u32(),
-            start_term.raw_u32(),
-            end_term.raw_u32(),
-            exp_term.raw_u32(),
-        ];
+    let words = [
+        span_ty.raw_u32(),
+        u32.MAX,
+        4u32,
+        file_term.raw_u32(),
+        start_term.raw_u32(),
+        end_term.raw_u32(),
+        exp_term.raw_u32(),
+    ];
     fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
 }
 
@@ -1293,7 +1304,15 @@ fn make_synthetic_span(fc: *Fcu, span_ty: TermId) -> ?TermId {
     }
     let file_term = fc.pool.alloc_term(RawTermTag.val_str, file_sym.raw_u32());
     let zero = fc.pool.alloc_term(RawTermTag.val_int, 0u32);
-    let words = [span_ty.raw_u32(), u32.MAX, 4u32, file_term.raw_u32(), zero.raw_u32(), zero.raw_u32(), zero.raw_u32()];
+    let words = [
+        span_ty.raw_u32(),
+        u32.MAX,
+        4u32,
+        file_term.raw_u32(),
+        zero.raw_u32(),
+        zero.raw_u32(),
+        zero.raw_u32(),
+    ];
     fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
 }
 
@@ -1316,10 +1335,17 @@ fn struct_field_is_visible(fc: *Fcu, input: ?UnitInput, packed: TermId) -> HostO
     let pool = fc.pool;
     return failed() while pool.tag_of(packed) != RawTermTag.val_nominal
         or pool.extra_slice(packed).len_usize() < 7usize;
-    let subj? = TermId.from_raw(pool.extra_word(packed, 3usize).unwrap_or(u32.MAX)) else { return failed(); }
-    let idx_term? = TermId.from_raw(pool.extra_word(packed, 4usize).unwrap_or(u32.MAX)) else { return failed(); }
-    let pkg_term? = TermId.from_raw(pool.extra_word(packed, 5usize).unwrap_or(u32.MAX)) else { return failed(); }
-    let mod_term? = TermId.from_raw(pool.extra_word(packed, 6usize).unwrap_or(u32.MAX)) else { return failed(); }
+    let subj? = TermId
+        .from_raw(pool.extra_word(packed, 3usize).unwrap_or(u32.MAX)) else { return failed(); }
+    let idx_term? = TermId.from_raw(pool.extra_word(packed, 4usize).unwrap_or(u32.MAX)) else {
+        return failed();
+    }
+    let pkg_term? = TermId.from_raw(pool.extra_word(packed, 5usize).unwrap_or(u32.MAX)) else {
+        return failed();
+    }
+    let mod_term? = TermId.from_raw(pool.extra_word(packed, 6usize).unwrap_or(u32.MAX)) else {
+        return failed();
+    }
     let fidx = pool.data_of(idx_term).as(usize);
     let owner? = head(fc, subj) else { return .ready(ComptimeVal.TRUE); }
     let code = field_visibility_code(fc, input, owner, fidx);
@@ -1357,7 +1383,9 @@ fn struct_field_default_entry(
     let field_node? = nodes.get(fidx) else { return .ready(ComptimeVal.from_term_id(empty)); }
     let frow? = file.hir.node(field_node) else { return .ready(ComptimeVal.from_term_id(empty)); }
     return .ready(ComptimeVal.from_term_id(empty)) while frow.children.len_usize() < 2usize;
-    let def_expr? = file.hir.child(field_node, 1usize) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let def_expr? = file.hir.child(field_node, 1usize) else {
+        return .ready(ComptimeVal.from_term_id(empty));
+    }
     let raw_field_ty? = fc.field_type(owner, fidx) else { return .ready(ComptimeVal.from_term_id(empty)); }
     var unit = unit_elab.UnitElab.new(owner);
     let tag = fc.pool.tag_of(subject);
@@ -1416,7 +1444,10 @@ fn query(
     if op == RawOp.reflect_unary.code() and selector == luna_comptime.SEL_STRUCT_FIELD_IS_VISIBLE.as(u32) {
         return struct_field_is_visible(fc, input, t);
     }
-    if op == RawOp.reflect_unary.code() and selector == luna_comptime.SEL_STRUCT_FIELD_DEFAULT_ENTRY.as(u32) {
+    if
+        op == RawOp.reflect_unary.code()
+            and selector == luna_comptime.SEL_STRUCT_FIELD_DEFAULT_ENTRY.as(u32)
+    {
         return struct_field_default_entry(pt, input, t, key.as(usize));
     }
 
@@ -1577,7 +1608,10 @@ fn query(
         }
         return .ready(ComptimeVal.from_bool(md.kind == want));
     }
-    if selector == luna_comptime.SEL_UNION_FIELD_NAMES.as(u32) or selector == luna_comptime.SEL_UNION_FIELD_TYPES.as(u32) {
+    if
+        selector == luna_comptime.SEL_UNION_FIELD_NAMES.as(u32)
+            or selector == luna_comptime.SEL_UNION_FIELD_TYPES.as(u32)
+    {
         let fields? = members(fc, t, selector == luna_comptime.SEL_UNION_FIELD_NAMES.as(u32), input) else {
             return failed();
         }
@@ -1769,7 +1803,12 @@ fn query(
                         let c = file.hir.child(leaf, j).unwrap();
                         let sp = file.span(c);
                         let s = if span_ty_opt is span_ty? do {
-                            let built? = make_source_span(fc, span_ty, sp, .file_label = label.as_str()) else {
+                            let built? = make_source_span(
+                                fc,
+                                span_ty,
+                                sp,
+                                .file_label = label.as_str(),
+                            ) else {
                                 return failed();
                             }
                             built
@@ -1807,7 +1846,12 @@ fn query(
 
         6u32..=9u32 => {
             return failed() while selector >= 8u32 and fc.pool.tag_of(t) != RawTermTag.record;
-            let fields? = members(fc, t, selector == 7u32 or selector == 9u32, input) else {
+            let fields? = members(
+                fc,
+                t,
+                selector == 7u32 or selector == 9u32,
+                input,
+            ) else {
                 return failed();
             }
             .items(fields)
@@ -1945,7 +1989,9 @@ test bounded_stack_bytes_certifies_bounded_and_rejects_recursive_functions {
     std.panic.assert_eq(fc.ref.pool.tag_of(coro_term), RawTermTag.val_opt_some);
     let coro_bytes = TermId.from_raw(fc.ref.pool.extra_word(coro_term, 1usize).unwrap()).unwrap();
     std.panic.assert_eq(fc.ref.pool.tag_of(coro_bytes), RawTermTag.val_int);
-    std.panic.assert(fc.ref.pool.data_of(coro_bytes) >= 64u32 and fc.ref.pool.data_of(coro_bytes) <= 1024u32);
+    std
+        .panic
+        .assert(fc.ref.pool.data_of(coro_bytes) >= 64u32 and fc.ref.pool.data_of(coro_bytes) <= 1024u32);
 
     let rec_decl = infra_tests.find(fc.ref, input, "rec_bound");
     let rec_val = infra_eval.elaborate_const_val(pt.ref, input, rec_decl)# {
@@ -2111,19 +2157,29 @@ test type_id_is_deterministic_and_independent_of_session_decl_and_sym_ordinals {
     -- Anonymous record with same field names at shifted SymId ordinals MUST produce identical type_id.
     let fa1 = fc1.ref.strings.intern("alpha").unwrap();
     let fb1 = fc1.ref.strings.intern("beta").unwrap();
-    let rec1 = fc1.ref.pool.intern(
-        RawTermTag.record,
-        0u32,
-        [2u32, fa1.raw_u32(), TermId.ty_u32.raw_u32(), fb1.raw_u32(), TermId.ty_bool.raw_u32()].as_slice(),
-    );
+    let rec1 =
+        fc1
+            .ref
+            .pool
+            .intern(
+                RawTermTag.record,
+                0u32,
+                [2u32, fa1.raw_u32(), TermId.ty_u32.raw_u32(), fb1.raw_u32(), TermId.ty_bool.raw_u32()]
+                    .as_slice(),
+            );
     let fa2 = fc2.ref.strings.intern("alpha").unwrap();
     let fb2 = fc2.ref.strings.intern("beta").unwrap();
     std.panic.assert(fa1 != fa2);
-    let rec2 = fc2.ref.pool.intern(
-        RawTermTag.record,
-        0u32,
-        [2u32, fa2.raw_u32(), TermId.ty_u32.raw_u32(), fb2.raw_u32(), TermId.ty_bool.raw_u32()].as_slice(),
-    );
+    let rec2 =
+        fc2
+            .ref
+            .pool
+            .intern(
+                RawTermTag.record,
+                0u32,
+                [2u32, fa2.raw_u32(), TermId.ty_u32.raw_u32(), fb2.raw_u32(), TermId.ty_bool.raw_u32()]
+                    .as_slice(),
+            );
     let id_r1 = term_u128_value(fc1.ref, type_id(fc1.ref, rec1, .input = in1).unwrap());
     let id_r2 = term_u128_value(fc2.ref, type_id(fc2.ref, rec2, .input = in2).unwrap());
     std.panic.assert(id_r1 != 0u128);
@@ -2150,11 +2206,16 @@ test reflect_unary_span_selectors_14_16_17_18_20 {
     let event_ty = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, event_decl.raw_u32());
     let fa = fc.ref.strings.intern("x").unwrap();
     let fb = fc.ref.strings.intern("y").unwrap();
-    let rec_ty = fc.ref.pool.intern(
-        RawTermTag.record,
-        0u32,
-        [2u32, fa.raw_u32(), TermId.ty_u32.raw_u32(), fb.raw_u32(), TermId.ty_bool.raw_u32()].as_slice(),
-    );
+    let rec_ty =
+        fc
+            .ref
+            .pool
+            .intern(
+                RawTermTag.record,
+                0u32,
+                [2u32, fa.raw_u32(), TermId.ty_u32.raw_u32(), fb.raw_u32(), TermId.ty_bool.raw_u32()]
+                    .as_slice(),
+            );
     let op = RawOp.reflect_unary.code();
 
     -- 14: StructFieldSpans

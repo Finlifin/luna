@@ -109,7 +109,9 @@ where
         for j in 0usize..cur_row.nodes.len_usize() {
             let uid? = graph
                 .extra_word(cur_row.nodes.start_usize() + j)
-                .and_then(|w: u32| FlowNodeId.new(w)) else { continue; }
+                .and_then(|w: u32| FlowNodeId.new(w)) else {
+                continue;
+            }
             let uhot? = graph.hot_row(uid) else { continue; }
             continue while uhot.flags.is_dead or not uhot.flags.is_packet;
             let upkt? = graph.decode_packet(uid) else { continue; }
@@ -212,11 +214,7 @@ where
     let y = graph.packet_val_in(p, 1usize)?;
     let op = graph.packet_aux(p, 0usize)?;
     if row.op == .ptr_elem {
-        let access_bytes = if arch == .aarch64 {
-            infer_ptr_access_bytes(graph, id, regions)
-        } else {
-            0u32
-        }
+        let access_bytes = if arch == .aarch64 { infer_ptr_access_bytes(graph, id, regions) } else { 0u32 }
         return null while op == 0u32 or is_legal_addr_scale(arch, op, access_bytes);
         let (index, extra_disp) = resolve_index_with_offset(graph, y, op)?;
         let orig_disp = graph.packet_aux(p, 1usize).unwrap_or(0u32)'bitvec.as(i32);
@@ -593,7 +591,9 @@ test stride_scale_legality_and_arm64_vs_x86_lsr {
     -- Policy flags: ARM64 supports pre/post-index addressing; x86-64 does not.
     std.panic.assert(not StrideAddrPolicy.X86_64.supports_pre_post_index);
     std.panic.assert(StrideAddrPolicy.AARCH64.supports_pre_post_index);
-    std.panic.assert_eq(StrideAddrPolicy.for_target(TargetSpec.aarch64_linux_gnu()), StrideAddrPolicy.AARCH64);
+    std
+        .panic
+        .assert_eq(StrideAddrPolicy.for_target(TargetSpec.aarch64_linux_gnu()), StrideAddrPolicy.AARCH64);
 
     -- x86-64 SIB: {1, 2, 4, 8} legal for ANY access width; 16 is illegal.
     std.panic.assert(is_legal_addr_scale(.x86_64, 4u32, 1u32));
@@ -689,7 +689,12 @@ test stride_scale_legality_and_arm64_vs_x86_lsr {
                             result_ty: u64_ty,
                             data: ptr_data,
                         },
-                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        graph.FlowNodeColdRow {
+                            span: span,
+                            origin_inst: null,
+                            dialect_op: null,
+                            proof_tag: 0u32,
+                        },
                         luna_pool.RuntimeEnvId.empty,
                     );
             let ptr_val = FlowValId.out_at(ptr_nid.raw_u32()).unwrap();
@@ -712,7 +717,12 @@ test stride_scale_legality_and_arm64_vs_x86_lsr {
                             result_ty: u64_ty,
                             data: sdata,
                         },
-                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        graph.FlowNodeColdRow {
+                            span: span,
+                            origin_inst: null,
+                            dialect_op: null,
+                            proof_tag: 0u32,
+                        },
                         luna_pool.RuntimeEnvId.empty,
                     )
             } else {
@@ -734,7 +744,12 @@ test stride_scale_legality_and_arm64_vs_x86_lsr {
                             result_ty: u64_ty,
                             data: ldata,
                         },
-                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        graph.FlowNodeColdRow {
+                            span: span,
+                            origin_inst: null,
+                            dialect_op: null,
+                            proof_tag: 0u32,
+                        },
                         luna_pool.RuntimeEnvId.empty,
                     )
             }
@@ -748,7 +763,12 @@ test stride_scale_legality_and_arm64_vs_x86_lsr {
                             result_ty: u64_ty,
                             data: 1u64,
                         },
-                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        graph.FlowNodeColdRow {
+                            span: span,
+                            origin_inst: null,
+                            dialect_op: null,
+                            proof_tag: 0u32,
+                        },
                         luna_pool.RuntimeEnvId.empty,
                     );
             let one_val = FlowValId.out_at(one_nid.raw_u32()).unwrap();
@@ -771,7 +791,12 @@ test stride_scale_legality_and_arm64_vs_x86_lsr {
                             result_ty: u64_ty,
                             data: next_data,
                         },
-                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        graph.FlowNodeColdRow {
+                            span: span,
+                            origin_inst: null,
+                            dialect_op: null,
+                            proof_tag: 0u32,
+                        },
                         luna_pool.RuntimeEnvId.empty,
                     );
             let next_val = FlowValId.out_at(next_nid.raw_u32()).unwrap();
@@ -785,7 +810,12 @@ test stride_scale_legality_and_arm64_vs_x86_lsr {
                             result_ty: bool_ty,
                             data: 0u64,
                         },
-                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        graph.FlowNodeColdRow {
+                            span: span,
+                            origin_inst: null,
+                            dialect_op: null,
+                            proof_tag: 0u32,
+                        },
                         luna_pool.RuntimeEnvId.empty,
                     );
             let cond_val = FlowValId.out_at(cond_nid.raw_u32()).unwrap();
@@ -808,7 +838,12 @@ test stride_scale_legality_and_arm64_vs_x86_lsr {
                             result_ty: u64_ty,
                             data: theta_data,
                         },
-                        graph.FlowNodeColdRow { span: span, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+                        graph.FlowNodeColdRow {
+                            span: span,
+                            origin_inst: null,
+                            dialect_op: null,
+                            proof_tag: 0u32,
+                        },
                         luna_pool.RuntimeEnvId.empty,
                     );
             var brow = g.region_row(body_rid).unwrap();

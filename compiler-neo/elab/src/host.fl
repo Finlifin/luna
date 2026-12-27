@@ -33,7 +33,12 @@ fn capture(diagnostics: *Vec<luna_base.CompilerDiag>, d: luna_base.CompilerDiag)
     diagnostics.push(d);
 }
 
-fn load_published_bc(fc: *Fcu, id: DeclId, has_instance: bool, .allow_inline: bool = false) -> ?HostObserveReply {
+fn load_published_bc(
+    fc: *Fcu,
+    id: DeclId,
+    has_instance: bool,
+    .allow_inline: bool = false,
+) -> ?HostObserveReply {
     let source_meta = fc.decls.source(id);
     let loaded = fc.body_or_load(id)! {
         _ => return null,
@@ -592,12 +597,12 @@ fn execute(
     if fc.decls.source(id) is src? do {
         let flags = src.owner.modifiers;
         return error ComptimeErr.PhaseMismatch while root == .declaration
-            and src.owner.item_tag == .fn_def and not flags.is_comptime;
-        let deps =
-            [
-                Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash),
-                Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash),
-            ];
+            and src.owner.item_tag == .fn_def
+            and not flags.is_comptime;
+        let deps = [
+            Observation.new(.src_body_hash, id.raw_u32().as(u64), src.owner.body_hash),
+            Observation.new(.src_header_hash, id.raw_u32().as(u64), src.owner.header_hash),
+        ];
         if root == .declaration and flags.is_pure and flags.is_comptime and session.is_none() {
             if memo is cache? do {
                 return eval_memoized(cache, pt, body, args, cap, src.owner.body_hash, deps.as_slice())#;
@@ -727,8 +732,20 @@ where
         }
     }
     let session = if input is file? do { active_session(file, unit.trial_depth.* != 0u32) } else { null }
-    if instance.is_some() { active = null; }
-    let outcome = execute(pt, body, args, cap.ref, active, session, generated, .root = root, .instance = instance)# {
+    if instance.is_some() {
+        active = null;
+    }
+    let outcome = execute(
+        pt,
+        body,
+        args,
+        cap.ref,
+        active,
+        session,
+        generated,
+        .root = root,
+        .instance = instance,
+    )# {
         comptime_host_observe(req, k) => {
             let response = observe<fc, pt, unit, body>(req, input);
             resume response;

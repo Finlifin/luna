@@ -330,7 +330,8 @@ impl UnitTable {
     fn lookup(*self, key: AnalUnit) -> &self ?*UnitSlot {
         if key.sub == 0u16 and key.kind < DENSE_KINDS.as(u16) {
             let addr = self.dense[key.kind.as(usize)].lookup_addr(key.id.as(usize));
-            return unsafe { builtin.mem.raw_ptr(UnitSlot, addr) } while addr != 0usize;
+            return unsafe { builtin.mem.raw_ptr(UnitSlot, addr) }
+            while addr != 0usize;
             return null while key.id < 0x1000_0000u32;
         }
         let addr = self.overflow[shard_index(key)].lookup_addr(key);
@@ -342,7 +343,8 @@ impl UnitTable {
     fn at(*self, key: AnalUnit) -> &self *UnitSlot {
         if key.sub == 0u16 and key.kind < DENSE_KINDS.as(u16) {
             let addr = self.dense[key.kind.as(usize)].get_or_insert_addr(key.id.as(usize));
-            return unsafe { builtin.mem.raw_ptr(UnitSlot, addr) } while addr != 0usize;
+            return unsafe { builtin.mem.raw_ptr(UnitSlot, addr) }
+            while addr != 0usize;
         }
         let addr = self.overflow[shard_index(key)].at_addr(key);
         unsafe { builtin.mem.raw_ptr(UnitSlot, addr) }

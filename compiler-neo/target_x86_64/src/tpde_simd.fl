@@ -363,7 +363,9 @@ where
                 self.code.try_xor_rr32(Gpr64.rcx, Gpr64.rcx)!;
                 let loop_lbl = map_tpde_enc(self.code.try_alloc_label())!;
                 map_tpde_enc_err(self.code.bind_label(loop_lbl))!;
-                self.code.try_movzx_r64_m8(Gpr64.rdx, MemAddr.indexed(Gpr64.rsi, IndexReg.rcx, Scale.x1, 0i32))!;
+                self
+                    .code
+                    .try_movzx_r64_m8(Gpr64.rdx, MemAddr.indexed(Gpr64.rsi, IndexReg.rcx, Scale.x1, 0i32))!;
                 self.code.try_shr_ri8(Gpr64.rdx, 7u6)!;
                 self.code.try_shl_cl(Gpr64.rdx)!;
                 self.code.try_or_rr64(Gpr64.rax, Gpr64.rdx)!;
@@ -408,9 +410,15 @@ where
                 self.code.try_xor_rr32(Gpr64.rcx, Gpr64.rcx)!;
                 let loop_lbl = map_tpde_enc(self.code.try_alloc_label())!;
                 map_tpde_enc_err(self.code.bind_label(loop_lbl))!;
-                self.code.try_movzx_r64_m8(Gpr64.rax, MemAddr.indexed(Gpr64.rdi, IndexReg.rcx, Scale.x1, 0i32))!;
-                self.code.try_movzx_r64_m8(Gpr64.rdx, MemAddr.indexed(Gpr64.rsi, IndexReg.rcx, Scale.x1, 0i32))!;
-                self.code.try_movzx_r64_m8(Gpr64.r11, MemAddr.indexed(Gpr64.r8, IndexReg.rcx, Scale.x1, 0i32))!;
+                self
+                    .code
+                    .try_movzx_r64_m8(Gpr64.rax, MemAddr.indexed(Gpr64.rdi, IndexReg.rcx, Scale.x1, 0i32))!;
+                self
+                    .code
+                    .try_movzx_r64_m8(Gpr64.rdx, MemAddr.indexed(Gpr64.rsi, IndexReg.rcx, Scale.x1, 0i32))!;
+                self
+                    .code
+                    .try_movzx_r64_m8(Gpr64.r11, MemAddr.indexed(Gpr64.r8, IndexReg.rcx, Scale.x1, 0i32))!;
                 self.code.try_and_ri32_w32(Gpr64.r11, 0x80i32)!;
                 self.code.try_test_rr64(Gpr64.r11, Gpr64.r11)!;
                 self.code.try_cmovcc_rr64(CondCode.ne, Gpr64.rax, Gpr64.rdx)!;
@@ -746,7 +754,12 @@ where
                     self.code.try_cmp_ri32(Gpr64.rcx, wbits.as(i32))!;
                     self.code.try_cmovcc_rr64(CondCode.ae, Gpr64.rax, Gpr64.rdx)!;
                 }
-                self.try_emit_store_lane(MemAddr.indexed(Gpr64.r9, IndexReg.r8, sc, 0i32), Gpr64.rax, eff_lb)!;
+                self
+                    .try_emit_store_lane(
+                        MemAddr.indexed(Gpr64.r9, IndexReg.r8, sc, 0i32),
+                        Gpr64.rax,
+                        eff_lb,
+                    )!;
                 self.code.try_add_ri32(Gpr64.r8, 1i32)!;
                 self.code.try_cmp_ri32(Gpr64.r8, n_lanes.as(i32))!;
                 map_tpde_enc(self.code.try_jcc_label(CondCode.b, loop_lbl))!;
@@ -904,7 +917,9 @@ where
                 let dst_reg = self.try_acquire_reg()!;
                 let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
                 let r1 = if sub == 13u32 {
-                    self.code.try_vpmovmskb_ry(dst_reg, y0, .narrow = lane_bits == 8u32 and lanes_aux == 16u32)
+                    self
+                        .code
+                        .try_vpmovmskb_ry(dst_reg, y0, .narrow = lane_bits == 8u32 and lanes_aux == 16u32)
                 } else {
                     let lane = builtin.math.bit_and(imm_u32, 31u32).as(u8);
                     if lane >= 16u8 {
@@ -1056,20 +1071,41 @@ where
                             2u32 => {
                                 self.code.try_vpunpcklbw_yyy(y3, y1, y1)!;
                                 self.code.try_vpunpckhbw_yyy(y4, y1, y1)!;
-                                self.code.try_vperm2i128_yyyi(y1, y3, y4, Perm2i128Ctrl.from_raw_masked(0x20u8))!;
+                                self
+                                    .code
+                                    .try_vperm2i128_yyyi(
+                                        y1,
+                                        y3,
+                                        y4,
+                                        Perm2i128Ctrl.from_raw_masked(0x20u8),
+                                    )!;
                             },
                             4u32 => {
                                 self.code.try_vpunpcklbw_yyy(y1, y1, y1)!;
                                 self.code.try_vpunpcklwd_yyy(y3, y1, y1)!;
                                 self.code.try_vpunpckhwd_yyy(y4, y1, y1)!;
-                                self.code.try_vperm2i128_yyyi(y1, y3, y4, Perm2i128Ctrl.from_raw_masked(0x20u8))!;
+                                self
+                                    .code
+                                    .try_vperm2i128_yyyi(
+                                        y1,
+                                        y3,
+                                        y4,
+                                        Perm2i128Ctrl.from_raw_masked(0x20u8),
+                                    )!;
                             },
                             _ => {
                                 self.code.try_vpunpcklbw_yyy(y1, y1, y1)!;
                                 self.code.try_vpunpcklwd_yyy(y1, y1, y1)!;
                                 self.code.try_vpunpckldq_yyy(y3, y1, y1)!;
                                 self.code.try_vpunpckhdq_yyy(y4, y1, y1)!;
-                                self.code.try_vperm2i128_yyyi(y1, y3, y4, Perm2i128Ctrl.from_raw_masked(0x20u8))!;
+                                self
+                                    .code
+                                    .try_vperm2i128_yyyi(
+                                        y1,
+                                        y3,
+                                        y4,
+                                        Perm2i128Ctrl.from_raw_masked(0x20u8),
+                                    )!;
                             },
                         }
                     }
@@ -1595,9 +1631,8 @@ where
     {
         -- `aux = [mode(0=loadu,1=loada,2=storeu,3=storea,4=masked_load,5=masked_store), width_bytes(16|32), disp_i32_bits, lane_bits?]`.
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
-        let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
-            return error X86CodegenErr.MalformedFlowGraph;
-        }
+        let ptr_v? = graph
+            .packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let mode = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let width_b = graph.packet_aux(pkt, 1usize).unwrap_or(32u32);
         let disp = graph.packet_aux(pkt, 2usize).unwrap_or(0u32)'bitvec.as(i32);
@@ -1775,9 +1810,8 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
-        let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
-            return error X86CodegenErr.MalformedFlowGraph;
-        }
+        let ptr_v? = graph
+            .packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let arg1_v? = graph.packet_val_in(pkt, 1usize) else {
             return error X86CodegenErr.MalformedFlowGraph;
         }

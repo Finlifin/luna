@@ -25,7 +25,9 @@ pub struct AstSnapshot {
 
 impl AstSnapshot {
     pub fn detach(tree: AstTree<map, file>) -> &tree.hot &tree.cold Self
-    where quote map: *SourceMap, quote file: FileId,
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
     {
         Self {
             generation: map.generation(),
@@ -44,13 +46,17 @@ impl AstSnapshot {
     }
 
     pub fn belongs_to(*self) -> bool
-    where quote map: *SourceMap, quote file: FileId,
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
     {
         self.generation.* == map.generation() and self.source.* == file
     }
 
     pub fn restore(self) -> &self.hot &self.cold ?AstTree<map, file>
-    where quote map: *SourceMap, quote file: FileId,
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
     {
         return null while not self.belongs_to<map, file>();
         AstTree<map, file> {

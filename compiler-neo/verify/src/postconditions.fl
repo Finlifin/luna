@@ -433,7 +433,9 @@ fn rejected_guard(fc: *Fcu, body: *BodyIr, graph: *cfg.Cfg) -> ?ExprId {
         _ => return null,
     }
     let stmt = BodyExprView<.body = body> { id: first }
-    let .local_write(.pattern { pattern, value, guard: null, otherwise: fallback? }) = stmt else {
+    let .local_write(
+        .pattern { pattern, value, guard: null, otherwise: fallback? },
+    ) = stmt else {
         return null;
     }
     return null while not present(body, pattern);

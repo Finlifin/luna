@@ -185,7 +185,9 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     var doc = evaluate(source, manifest_path, .issue = issue)!;
-    let decoder = Decoder<A, allocator> { doc: doc.ref, root: parent(manifest_path), inputs: inputs, vfs: vfs }
+    let decoder = Decoder<
+        A,
+        allocator> { doc: doc.ref, root: parent(manifest_path), inputs: inputs, vfs: vfs }
     deliver_domain_alloc<allocator>(ManifestErr, decoder.package())
 }
 
@@ -241,7 +243,9 @@ where
     graph.vfs = vfs;
     graph.inputs = inputs;
     graph.issue = issue;
-    if issue is out? do { out.* = ManifestIssue {} }
+    if issue is out? do {
+        out.* = ManifestIssue {}
+    }
     return error ManifestErr.ParseFailed while manifest_only and (standalone or sysroot.is_some());
     if sysroot is path? do {
         graph.load_sysroot(path)!;

@@ -6,14 +6,21 @@ use luna_base.{
     SymId,
 }
 use dce.{DceConfig, eliminate_dead_flow_nodes}
+use errors.LoweringErr;
 use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use if_convert.{if_convert_pure_gammas}
-use inline_summary.{DEFAULT_INLINE_COST_BUDGET, FrameBudget, InlineGateConfig, InlineHint, InlineSummary, IsaFeatureMask as FlowIsaMask, build_inline_summary, is_hot_inline_profitable}
+use inline_summary.{
+    DEFAULT_INLINE_COST_BUDGET,
+    FrameBudget,
+    InlineGateConfig,
+    InlineHint,
+    InlineSummary,
+    IsaFeatureMask as FlowIsaMask,
+    build_inline_summary,
+    is_hot_inline_profitable,
+}
 use lower_iir.{verify_flow_graph}
-use mem2reg.{promote_stack_slots_to_ssa}
-use ops.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowCmpKind, FlowNodeFlags, FlowOpKind}
-use sccp.{SccpConfig, run_flow_sccp_and_copy_prop}
 use luna_iir.IirUnit;
 use luna_pool.{
     RuntimeEnvId,
@@ -21,7 +28,16 @@ use luna_pool.{
     TermId,
     TypeId,
 }
-use errors.LoweringErr;
+use mem2reg.{promote_stack_slots_to_ssa}
+use ops.{
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowCmpKind,
+    FlowNodeFlags,
+    FlowOpKind,
+}
+use sccp.{SccpConfig, run_flow_sccp_and_copy_prop}
 use std.prelude.*;
 
 pub const MAX_INLINE_SLICE_NODES: u32 = 48u32;
@@ -585,7 +601,10 @@ fn remap_graph_val(
 }
 
 fn remap_state_slice(
-    caller: *FlowGraph, callee: *FlowGraph, src_slice: ExtraSlice, chains: *Vec<StateChainId>,
+    caller: *FlowGraph,
+    callee: *FlowGraph,
+    src_slice: ExtraSlice,
+    chains: *Vec<StateChainId>,
 ) -> !LoweringErr ExtraSlice {
     return ExtraSlice.EMPTY while src_slice.is_empty();
     var words = Vec<u32>.with_capacity(src_slice.len_usize());
@@ -966,9 +985,7 @@ where
     }
     for si in 0usize..pkt.state_out.len_usize() {
         let cid? = callee.packet_state_out(pkt, si) else { return null; }
-        scratch
-            .sout
-            .push(chains.get(cid.index()).ok_or(LoweringErr.InvalidLowering)!);
+        scratch.sout.push(chains.get(cid.index()).ok_or(LoweringErr.InvalidLowering)!);
     }
     for ai in 0usize..pkt.aux.len_usize() {
         let word = callee.packet_aux(pkt, ai).unwrap();
@@ -1028,10 +1045,9 @@ fn clone_callee_region_recursive(
     depth: u32,
 ) -> !LoweringErr CloneRegionResult
 where
-    requires
-        inline_graphs_separated(pool, caller, callee)
-            and separated(arg_map, val_map)
-            and separated(hoisted_root_nids, out_cloned_nids),
+    requires inline_graphs_separated(pool, caller, callee)
+        and separated(arg_map, val_map)
+        and separated(hoisted_root_nids, out_cloned_nids),
 {
     return CloneRegionResult.failed() while depth >= 32u32;
     let src_row? = callee.region_row(src_rid) else { return CloneRegionResult.failed(); }
@@ -1175,7 +1191,9 @@ fn splice_callee_graph_inside_tx(
 where
     requires inline_graphs_separated(pool, caller, callee),
 {
-    let ports = inline_chains.origins(callee)! { _ => return error LoweringErr.InvalidLowering, }
+    let ports = inline_chains.origins(callee)! {
+        _ => return error LoweringErr.InvalidLowering,
+    }
     let mapped = inline_chains.map_call(caller, target_region, ports.as_slice(), call_args)! {
         _ => return error LoweringErr.InvalidLowering,
     }
@@ -2098,8 +2116,7 @@ fn fold_theta_void_exit_with_suffix(
                 [
                     FlowValId.out_at(load_nid.raw_u32()).unwrap(),
                     FlowValId.out_at(zero_cmp.raw_u32()).unwrap(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
                 Slice<StateChainId>.empty(),
                 [ty_bool].as_slice(),
                 Slice<StateChainId>.empty(),
@@ -2264,7 +2281,12 @@ pure fn is_zero_const_scalar_type(ty: TypeId) -> bool {
         or .ty_usize
 }
 
-fn collect_gamma_arms(graph: *FlowGraph, owner: FlowNodeId, parent: FlowRegionId, out: *Vec<FlowRegionId>) -> bool {
+fn collect_gamma_arms(
+    graph: *FlowGraph,
+    owner: FlowNodeId,
+    parent: FlowRegionId,
+    out: *Vec<FlowRegionId>,
+) -> bool {
     let branch? = graph.hot_row(owner) else { return false; }
     return false while branch.flags.is_dead
         or branch.flags.is_volatile
@@ -2282,7 +2304,9 @@ fn collect_gamma_arms(graph: *FlowGraph, owner: FlowNodeId, parent: FlowRegionId
     } else {
         return false while pkt.aux.len_usize() < 2usize;
         let count = graph.packet_aux(pkt, 0usize).unwrap().as(usize);
-        return false while pkt.aux.len_usize() != 2usize + 2usize * count or count == 0usize or count > 32usize;
+        return false while pkt.aux.len_usize() != 2usize + 2usize * count
+            or count == 0usize
+            or count > 32usize;
         let def_raw = graph.packet_aux(pkt, 1usize).unwrap();
         if def_raw != 0u32 {
             let id? = FlowRegionId.new(def_raw) else { return false; }
@@ -2604,7 +2628,11 @@ fn fold_nested_gamma_void_exit_in_theta(
                                     );
                             an.push(dummy_nid.raw_u32());
                             iarm.results =
-                                graph.push_extra_words([FlowValId.out_at(dummy_nid.raw_u32()).unwrap().raw_u32()].as_slice());
+                                graph
+                                    .push_extra_words(
+                                        [FlowValId.out_at(dummy_nid.raw_u32()).unwrap().raw_u32()]
+                                            .as_slice(),
+                                    );
                         } else {
                             iarm.results = ExtraSlice.EMPTY;
                         }
@@ -2666,7 +2694,10 @@ fn fold_nested_gamma_void_exit_in_theta(
                         upd_arm.nodes = graph.push_extra_words(arm_outer.as_slice());
                         if outer_has_res {
                             upd_arm.results =
-                                graph.push_extra_words([FlowValId.out_at(inner_g.raw_u32()).unwrap().raw_u32()].as_slice());
+                                graph
+                                    .push_extra_words(
+                                        [FlowValId.out_at(inner_g.raw_u32()).unwrap().raw_u32()].as_slice(),
+                                    );
                         }
                         graph.try_update_region_row(arm_rid, upd_arm)! {
                             _ => return error LoweringErr.InvalidLowering,
@@ -2699,7 +2730,11 @@ fn fold_nested_gamma_void_exit_in_theta(
                             tn.push(dummy_nid.raw_u32());
                             iarm.nodes = graph.push_extra_words(tn.as_slice());
                             iarm.results =
-                                graph.push_extra_words([FlowValId.out_at(dummy_nid.raw_u32()).unwrap().raw_u32()].as_slice());
+                                graph
+                                    .push_extra_words(
+                                        [FlowValId.out_at(dummy_nid.raw_u32()).unwrap().raw_u32()]
+                                            .as_slice(),
+                                    );
                         } else {
                             iarm.results = ExtraSlice.EMPTY;
                         }
@@ -2816,8 +2851,7 @@ fn fold_nested_gamma_void_exit_in_theta(
                             [
                                 FlowValId.out_at(ld_nid.raw_u32()).unwrap(),
                                 FlowValId.out_at(z_cmp.raw_u32()).unwrap(),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             Slice<StateChainId>.empty(),
                             [ty_bool].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -3935,7 +3969,13 @@ pub fn try_splice_callee_graph(
 ) -> !LoweringErr bool
 where
     requires inline_graphs_separated(pool, caller, callee_graph),
-    outcomes caller.mutate_outcomes(DefaultAllocator.default) and callee_graph.mutate_outcomes(DefaultAllocator.default) and modify(pending) and kill(pending.buffer()) and modify(pool, callee_summary) and read(caller_imports, callee_imports),
+    outcomes
+        caller.mutate_outcomes(DefaultAllocator.default)
+            and callee_graph.mutate_outcomes(DefaultAllocator.default)
+            and modify(pending)
+            and kill(pending.buffer())
+            and modify(pool, callee_summary)
+            and read(caller_imports, callee_imports),
 {
     return false while not is_hot_inline_profitable(callee_summary, gate_cfg, call_in_loop);
     let fold_cap = if private_effect { 8192usize } else { 512usize }
@@ -4330,7 +4370,9 @@ fn splice_body_inside_tx(
         let out_fv = FlowValId.out_at(pushed.raw_u32()).unwrap();
         node_map.set(fnode.orig_node_raw.as(usize), out_fv);
         cloned_nids.push(pushed.raw_u32());
-        if not fnode.is_drop_node { last_value_result = out_fv; }
+        if not fnode.is_drop_node {
+            last_value_result = out_fv;
+        }
     }
 
     -- Insert spliced nodes strictly at `apply_nid`'s position in `target_region.nodes`.
@@ -4367,7 +4409,12 @@ pub fn inline_private_effect(
 ) -> !LoweringErr ?Digest128
 where
     requires inline_graphs_separated(pool, caller, callee),
-    outcomes caller.graph.mutate_outcomes(DefaultAllocator.default) and callee.graph.mutate_outcomes(DefaultAllocator.default) and modify(caller, callee) and kill(caller.import_syms.buffer()) and modify(pool),
+    outcomes
+        caller.graph.mutate_outcomes(DefaultAllocator.default)
+            and callee.graph.mutate_outcomes(DefaultAllocator.default)
+            and modify(caller, callee)
+            and kill(caller.import_syms.buffer())
+            and modify(pool),
 {
     let delta = callee.call_facts.local_frame_est_bytes.*;
     let summary =
@@ -4398,7 +4445,8 @@ where
         let hot_multi = loop_sites > 0usize or summary.has_loop;
         let max_sites = if hot_multi { 8usize } else { 4usize }
         let max_total_cost = if hot_multi { 1024u32 } else { 512u32 }
-        return null while sites > max_sites or summary.inst_cost.saturating_mul(sites.as(u32)) > max_total_cost;
+        return null while sites > max_sites
+            or summary.inst_cost.saturating_mul(sites.as(u32)) > max_total_cost;
     }
     var changed = false;
     var pending = Vec<SymId>.new();
@@ -4519,7 +4567,13 @@ pub fn try_specialized_call(
 ) -> !LoweringErr bool
 where
     requires inline_graphs_separated(pool, caller, source),
-    outcomes caller.mutate_outcomes(DefaultAllocator.default) and source.mutate_outcomes(DefaultAllocator.default) and modify(pending) and kill(pending.buffer()) and modify(pool, summary) and read(caller_imports, imports),
+    outcomes
+        caller.mutate_outcomes(DefaultAllocator.default)
+            and source.mutate_outcomes(DefaultAllocator.default)
+            and modify(pending)
+            and kill(pending.buffer())
+            and modify(pool, summary)
+            and read(caller_imports, imports),
 {
     return false while source.region_count() <= 1usize
         or summary.is_recursive.*

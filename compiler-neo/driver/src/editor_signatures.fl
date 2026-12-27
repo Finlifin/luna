@@ -54,9 +54,11 @@ struct Index {
 
 impl Index {
     fn storage_bytes(*self) -> usize {
-        var bytes = self.files.bucket_count() * (Type.size_of(usize) + Type.size_of(Calls))
-            + self.declarations.bucket_count() * (Type.size_of(DeclId) + Type.size_of(Tuple<usize, usize>))
-            + self.parameters.capacity() * Type.size_of(Parameter);
+        var bytes =
+            self.files.bucket_count() * (Type.size_of(usize) + Type.size_of(Calls))
+                + self.declarations.bucket_count()
+                    * (Type.size_of(DeclId) + Type.size_of(Tuple<usize, usize>))
+                + self.parameters.capacity() * Type.size_of(Parameter);
         for calls in self.files.values() {
             bytes += calls.rows.capacity() * Type.size_of(Call);
             bytes += calls.args.capacity() * Type.size_of(Argument);
@@ -79,8 +81,11 @@ impl Index {
             let close = tree.token_kind(last);
             var end = tree.token_span(last).unwrap().start;
             if
-                close
-                    != (if generic { luna_lex.TokenKind.punct_gt } else { luna_lex.TokenKind.punct_rparen })
+                close != (if generic {
+                    luna_lex.TokenKind.punct_gt
+                } else {
+                    luna_lex.TokenKind.punct_rparen
+                })
             {
                 -- Missing closing delimiter. Include the insertion point
                 -- through the following trivia, but not the next token.
@@ -134,14 +139,12 @@ impl Index {
         revision: ?*revisions.Revision,
         reused_hir: bool,
     )
-    where quote map: *SourceMap, quote file: FileId,
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
     {
         let cached = if revision is edit? do {
-            if reused_hir and edit.reuse_index.* {
-                edit.previous_calls.remove(file.index())
-            } else {
-                null
-            }
+            if reused_hir and edit.reuse_index.* { edit.previous_calls.remove(file.index()) } else { null }
         } else {
             null
         }

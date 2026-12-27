@@ -208,8 +208,8 @@ fn boolean(term: TermId) -> ?bool {
 
 fn uint32(pool: *SemanticPool, term: TermId) -> ?u32 {
     when {
-        pool.tag_of(term) == RawTermTag.val_int and pool.data_of(term) <= i32.MAX.as(u32) =>
-            pool.data_of(term),
+        pool.tag_of(term) == RawTermTag.val_int
+            and pool.data_of(term) <= i32.MAX.as(u32) => pool.data_of(term),
         pool.tag_of(term) == RawTermTag.val_int_big
             and pool.extra_word(term, 0usize) == 1u32 => pool.extra_word(term, 1usize),
         else => null,
@@ -218,10 +218,10 @@ fn uint32(pool: *SemanticPool, term: TermId) -> ?u32 {
 
 fn uint64(pool: *SemanticPool, term: TermId) -> ?u64 {
     when {
-        pool.tag_of(term) == RawTermTag.val_int and pool.data_of(term) <= i32.MAX.as(u32) =>
-            pool.data_of(term).as(u64),
-        pool.tag_of(term) == RawTermTag.val_int_big and pool.extra_word(term, 0usize) == 1u32 =>
-            pool.extra_word(term, 1usize)?.as(u64),
+        pool.tag_of(term) == RawTermTag.val_int
+            and pool.data_of(term) <= i32.MAX.as(u32) => pool.data_of(term).as(u64),
+        pool.tag_of(term) == RawTermTag.val_int_big
+            and pool.extra_word(term, 0usize) == 1u32 => pool.extra_word(term, 1usize)?.as(u64),
         pool.tag_of(term) == RawTermTag.val_int_big and pool.extra_word(term, 0usize) == 2u32 => {
             let lo = pool.extra_word(term, 1usize)?;
             let hi = pool.extra_word(term, 2usize)?;
@@ -279,7 +279,11 @@ fn symbol_path_list(pool: *SemanticPool, term: TermId) -> ?Vec<Vec<SymId>> {
     paths
 }
 
-fn decode_method(pool: *SemanticPool, mterm: TermId, require_unsafe_when_bodyless: bool) -> ?SynthMethodSpec {
+fn decode_method(
+    pool: *SemanticPool,
+    mterm: TermId,
+    require_unsafe_when_bodyless: bool,
+) -> ?SynthMethodSpec {
     return null while count(pool, mterm) != 10usize;
     let name = symbol(pool, entry(pool, mterm, 0usize)?)?;
     let flags = uint32(pool, entry(pool, mterm, 1usize)?)?;
@@ -728,8 +732,8 @@ fn find_sorted_site(entries: Slice<SynthDefinition>, owner: u32, site_seq: u32) 
         let mid = lo + (hi - lo) / 2usize;
         let k = entries[mid].key.*;
         when {
-            k.owner_unit_id < owner or (k.owner_unit_id == owner and k.site_seq < site_seq) =>
-                lo = mid + 1usize,
+            k.owner_unit_id < owner
+                or (k.owner_unit_id == owner and k.site_seq < site_seq) => lo = mid + 1usize,
             k.owner_unit_id > owner or k.site_seq > site_seq => hi = mid,
             else => return mid,
         }
@@ -1393,10 +1397,16 @@ test frozen_body_rejection_rolls_back_staged_sites_and_allows_a_retry {
     let sites = [second, pending];
     std.panic.assert(table.publish_synth([prior].as_slice()));
     let records = identities(sites.as_slice());
-    std.panic.assert(table.publish_frozen_definitions(id, BodyIr.new(other), records.as_slice())
-        matches error BodyPublicationErr.InvalidOwner);
+    std
+        .panic
+        .assert(
+            table.publish_frozen_definitions(id, BodyIr.new(other), records.as_slice())
+                matches error BodyPublicationErr.InvalidOwner,
+        );
     -- Both new sites pass staging, but this body belongs to another owner.
-    std.panic.assert(not table.set_frozen_body(id, BodyIr.new(other), sites.as_slice(), .transparent = true));
+    std
+        .panic
+        .assert(not table.set_frozen_body(id, BodyIr.new(other), sites.as_slice(), .transparent = true));
     std.panic.assert(not table.has_cached_body(id) and not table.has_cached_body(other));
     std.panic.assert(not table.metadata(id).unwrap().transparent);
     std.panic.assert_eq(table.synth_count(), 1usize);
@@ -1409,13 +1419,21 @@ test frozen_body_rejection_rolls_back_staged_sites_and_allows_a_retry {
     var extra = prior;
     extra.site_seq = 0u32;
     let another = identities([extra].as_slice());
-    std.panic.assert(table.publish_frozen_definitions(id, BodyIr.new(id), another.as_slice())
-        matches error BodyPublicationErr.AlreadyPublished);
+    std
+        .panic
+        .assert(
+            table.publish_frozen_definitions(id, BodyIr.new(id), another.as_slice())
+                matches error BodyPublicationErr.AlreadyPublished,
+        );
     var conflicting = prior;
     conflicting.canonical_hash = Digest128.hash_str("different");
     let clash = identities([conflicting].as_slice());
-    std.panic.assert(table.publish_frozen_definitions(id, BodyIr.new(id), clash.as_slice())
-        matches error BodyPublicationErr.SynthConflict);
+    std
+        .panic
+        .assert(
+            table.publish_frozen_definitions(id, BodyIr.new(id), clash.as_slice())
+                matches error BodyPublicationErr.SynthConflict,
+        );
     std.panic.assert(not table.set_frozen_body(id, BodyIr.new(id), [extra].as_slice()));
     std.panic.assert(table.has_cached_body(id) and table.metadata(id).unwrap().transparent);
     std.panic.assert_eq(table.synth_count(), 3usize);
@@ -1498,19 +1516,18 @@ fn test_method_term(
         null => TermId.val_unit,
     }
     let empty = test_pack_list(pool, Slice<TermId>.empty());
-    let fields =
-        [
-            test_sym_term(pool, name),
-            test_int_term(pool, flags),
-            TermId.val_unit,
-            ret_ty,
-            TermId.val_unit,
-            body_term,
-            test_pack_list(pool, pns.as_slice()),
-            type_list,
-            empty,
-            empty,
-        ];
+    let fields = [
+        test_sym_term(pool, name),
+        test_int_term(pool, flags),
+        TermId.val_unit,
+        ret_ty,
+        TermId.val_unit,
+        body_term,
+        test_pack_list(pool, pns.as_slice()),
+        type_list,
+        empty,
+        empty,
+    ];
     test_pack_list(pool, fields.as_slice())
 }
 
@@ -1566,7 +1583,8 @@ test synth_all_seven_builders_decode_materialize_replay_and_roundtrip_flimg {
     let p_red = test_pack_list(pool, [test_sym_term(pool, v_red)].as_slice());
     let p_rgb = test_pack_list(pool, [test_sym_term(pool, v_rgb)].as_slice());
     let e_paths = test_pack_list(pool, [p_red, p_rgb].as_slice());
-    let e_shapes = test_pack_list(pool, [test_sym_term(pool, sh_unit), test_sym_term(pool, sh_tuple)].as_slice());
+    let e_shapes =
+        test_pack_list(pool, [test_sym_term(pool, sh_unit), test_sym_term(pool, sh_tuple)].as_slice());
     let e_fnames = test_pack_list(pool, [empty_list, empty_list].as_slice());
     let e_ftypes =
         test_pack_list(
@@ -1633,8 +1651,7 @@ test synth_all_seven_builders_decode_materialize_replay_and_roundtrip_flimg {
                 empty_list,
                 test_pack_list(pool, [assoc_item].as_slice()),
                 test_pack_list(pool, [tr_method].as_slice()),
-            ]
-                .as_slice(),
+            ].as_slice(),
         );
     let tr_def = SynthDefinition {
         key: SynthDeclKey {
@@ -1687,8 +1704,10 @@ test synth_all_seven_builders_decode_materialize_replay_and_roundtrip_flimg {
 
     -- 8. Module
     let mod_name = fc.ref.strings.intern("generated_mod").unwrap();
-    let mod_item = test_pack_list(pool, [test_sym_term(pool, mod_name), test_sym_term(pool, fn_name)].as_slice());
-    let mod_sub = test_pack_list(pool, [test_sym_term(pool, mod_name), test_sym_term(pool, ta_name)].as_slice());
+    let mod_item =
+        test_pack_list(pool, [test_sym_term(pool, mod_name), test_sym_term(pool, fn_name)].as_slice());
+    let mod_sub =
+        test_pack_list(pool, [test_sym_term(pool, mod_name), test_sym_term(pool, ta_name)].as_slice());
     let mod_pkt =
         test_pack_list(
             pool,
@@ -1697,8 +1716,7 @@ test synth_all_seven_builders_decode_materialize_replay_and_roundtrip_flimg {
                 TermId.val_true,
                 test_pack_list(pool, [mod_item].as_slice()),
                 test_pack_list(pool, [mod_sub].as_slice()),
-            ]
-                .as_slice(),
+            ].as_slice(),
         );
     let mod_def = SynthDefinition {
         key: SynthDeclKey {
@@ -1731,8 +1749,7 @@ test synth_all_seven_builders_decode_materialize_replay_and_roundtrip_flimg {
                 test_pack_list(pool, [test_sym_term(pool, assoc_name)].as_slice()),
                 test_pack_list(pool, [TermId.ty_f64].as_slice()),
                 test_pack_list(pool, [impl_method].as_slice()),
-            ]
-                .as_slice(),
+            ].as_slice(),
         );
     let impl_def = SynthDefinition {
         key: SynthDeclKey {
@@ -1803,30 +1820,32 @@ test synth_all_seven_builders_decode_materialize_replay_and_roundtrip_flimg {
     client.mount_upstream_flimg(path.as_str(), digest).unwrap();
     let img = client.image(128u32).unwrap();
     std.panic.assert_eq(img.synth_count().unwrap(), 9usize);
-    let expected_kinds =
-        [
-            SynthDeclKind.structure,
-            .new_type,
-            .enumeration,
-            .union_def,
-            .trait_def,
-            .local_fn,
-            .type_alias,
-            .module_def,
-            .local_impl,
-        ];
+    let expected_kinds = [
+        SynthDeclKind.structure,
+        .new_type,
+        .enumeration,
+        .union_def,
+        .trait_def,
+        .local_fn,
+        .type_alias,
+        .module_def,
+        .local_impl,
+    ];
     for i in 0usize..9usize {
         let loaded = img.synth_definition(client.ref.pool, i).unwrap();
         std.panic.assert_eq(loaded.key.kind, expected_kinds[i].*);
         std.panic.assert(loaded.packet.is_some());
     }
-    let loaded_union = img.synth_definition(client.ref.pool, 3usize).unwrap().union_def(client.ref.pool).unwrap();
+    let loaded_union =
+        img.synth_definition(client.ref.pool, 3usize).unwrap().union_def(client.ref.pool).unwrap();
     std.panic.assert_eq(client.ref.strings.get(loaded_union.name).unwrap(), "RawWord");
     std.panic.assert_eq(loaded_union.fields.len(), 2usize);
-    let loaded_ta = img.synth_definition(client.ref.pool, 6usize).unwrap().type_alias(client.ref.pool).unwrap();
+    let loaded_ta =
+        img.synth_definition(client.ref.pool, 6usize).unwrap().type_alias(client.ref.pool).unwrap();
     std.panic.assert_eq(client.ref.strings.get(loaded_ta.name).unwrap(), "Word");
     std.panic.assert_eq(loaded_ta.target_ty, TermId.ty_u64);
-    let loaded_mod = img.synth_definition(client.ref.pool, 7usize).unwrap().module_def(client.ref.pool).unwrap();
+    let loaded_mod =
+        img.synth_definition(client.ref.pool, 7usize).unwrap().module_def(client.ref.pool).unwrap();
     std.panic.assert_eq(client.ref.strings.get(loaded_mod.name).unwrap(), "generated_mod");
     std.fs.remove_file(path.as_str()).unwrap();
 }
@@ -1865,8 +1884,7 @@ test synth_decoders_reject_invalid_descriptors {
                 test_pack_list(pool, [test_sym_term(pool, dup), test_sym_term(pool, dup)].as_slice()),
                 test_pack_list(pool, [TermId.ty_u32, TermId.ty_f32].as_slice()),
                 TermId.val_true,
-            ]
-                .as_slice(),
+            ].as_slice(),
         ),
     }
     std.panic.assert(dup_union.union_def(pool).is_none());
@@ -1911,7 +1929,8 @@ test synth_decoders_reject_invalid_descriptors {
     let pa = test_pack_list(pool, [test_sym_term(pool, v_a)].as_slice());
     let pb = test_pack_list(pool, [test_sym_term(pool, v_b)].as_slice());
     let paths = test_pack_list(pool, [pa, pb].as_slice());
-    let shapes = test_pack_list(pool, [test_sym_term(pool, sh_unit), test_sym_term(pool, sh_unit)].as_slice());
+    let shapes =
+        test_pack_list(pool, [test_sym_term(pool, sh_unit), test_sym_term(pool, sh_unit)].as_slice());
     let fnames = test_pack_list(pool, [empty_list, empty_list].as_slice());
     let ftypes = test_pack_list(pool, [empty_list, empty_list].as_slice());
     let dup_codes = test_pack_list(pool, [test_sym_term(pool, v_a), test_sym_term(pool, v_a)].as_slice());
@@ -1952,11 +1971,13 @@ test synth_decoders_reject_invalid_descriptors {
                 ftypes,
                 test_int_term(pool, 8u32),
                 TermId.ty_u8,
-                test_pack_list(pool, [test_int_term(pool, 0xFFu32), test_int_term(pool, 0xFFu32)].as_slice()),
+                test_pack_list(
+                    pool,
+                    [test_int_term(pool, 0xFFu32), test_int_term(pool, 0xFFu32)].as_slice(),
+                ),
                 test_pack_list(pool, [test_int_term(pool, 1u32), test_int_term(pool, 2u32)].as_slice()),
                 test_pack_list(pool, [empty_list, empty_list].as_slice()),
-            ]
-                .as_slice(),
+            ].as_slice(),
         ),
     }
     let decoded_bits = ok_bits_enum.enumeration(pool).unwrap();

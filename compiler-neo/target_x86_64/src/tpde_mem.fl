@@ -240,9 +240,8 @@ where
         let base_v? = graph.packet_val_in(pkt, 0usize) else {
             return error X86CodegenErr.MalformedFlowGraph;
         }
-        let idx_v? = graph.packet_val_in(pkt, 1usize) else {
-            return error X86CodegenErr.MalformedFlowGraph;
-        }
+        let idx_v? = graph
+            .packet_val_in(pkt, 1usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let elem_sz = graph.packet_aux(pkt, 0usize).unwrap_or(8u32);
         let disp = graph.packet_aux(pkt, 1usize).unwrap_or(0u32)'bitvec.as(i32);
         let b_guard = self.try_load_val(self.val_slot_of(base_v))!;
@@ -309,9 +308,8 @@ where
         -- `field_get`:    aux = [field_idx, byte_off_u32, field_width_bytes, is_addr_flag]
         -- `enum_tag_get`: aux = [tag_byte_off_u32, tag_width_bytes, is_addr_flag]
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
-        let src_v? = graph.packet_val_in(pkt, 0usize) else {
-            return error X86CodegenErr.MalformedFlowGraph;
-        }
+        let src_v? = graph
+            .packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let (byte_off, width_bytes, is_addr) = if hot.op == .field_get {
             (
                 graph.packet_aux(pkt, 1usize).unwrap_or(0u32),
@@ -543,9 +541,8 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
-        let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
-            return error X86CodegenErr.MalformedFlowGraph;
-        }
+        let ptr_v? = graph
+            .packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
         let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
         if width_hint == 0u32 {
@@ -576,8 +573,16 @@ where
                 self.release_use(p_guard);
                 return error e;
             }
-            let cp_res = self.try_emit_multiword_copy(dst_reg, 0i32, p_guard.reg, disp, width_hint,
-                .is_volatile = graph.hot_row(nid).unwrap().flags.is_volatile);
+            let cp_res =
+                self
+                    .try_emit_multiword_copy(
+                        dst_reg,
+                        0i32,
+                        p_guard.reg,
+                        disp,
+                        width_hint,
+                        .is_volatile = graph.hot_row(nid).unwrap().flags.is_volatile,
+                    );
             self.regs.unlock_reg(d_guard);
             self.release_use(p_guard);
             cp_res!;
@@ -608,12 +613,10 @@ where
         quote fa: lift *FA,
     {
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
-        let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
-            return error X86CodegenErr.MalformedFlowGraph;
-        }
-        let val_v? = graph.packet_val_in(pkt, 1usize) else {
-            return error X86CodegenErr.MalformedFlowGraph;
-        }
+        let ptr_v? = graph
+            .packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let val_v? = graph
+            .packet_val_in(pkt, 1usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
         let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
         if width_hint == 0u32 {
@@ -631,8 +634,15 @@ where
         let val_sl = self.vals.get_slot(val_slot_idx).unwrap();
         if width_hint > 8u32 and val_sl.is_vec_home() and val_sl.frame_off != 0i32 {
             let cp_res =
-                self.try_emit_multiword_copy(p_guard.reg, disp, Gpr64.rbp, val_sl.frame_off, width_hint,
-                .is_volatile = graph.hot_row(nid).unwrap().flags.is_volatile);
+                self
+                    .try_emit_multiword_copy(
+                        p_guard.reg,
+                        disp,
+                        Gpr64.rbp,
+                        val_sl.frame_off,
+                        width_hint,
+                        .is_volatile = graph.hot_row(nid).unwrap().flags.is_volatile,
+                    );
             self.release_use(p_guard);
             cp_res!;
             return;
@@ -645,8 +655,16 @@ where
             },
         }
         if width_hint > 8u32 {
-            let cp_res = self.try_emit_multiword_copy(p_guard.reg, disp, v_guard.reg, 0i32, width_hint,
-                .is_volatile = graph.hot_row(nid).unwrap().flags.is_volatile);
+            let cp_res =
+                self
+                    .try_emit_multiword_copy(
+                        p_guard.reg,
+                        disp,
+                        v_guard.reg,
+                        0i32,
+                        width_hint,
+                        .is_volatile = graph.hot_row(nid).unwrap().flags.is_volatile,
+                    );
             self.release_use(v_guard);
             self.release_use(p_guard);
             cp_res!;
@@ -679,7 +697,9 @@ where
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let tag_u32 = graph.packet_aux(pkt, 0usize).unwrap_or(1u32);
         let payload_w = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
-        let slot_sz? = graph.err_wrap_slot_bytes(pkt) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let slot_sz? = graph.err_wrap_slot_bytes(pkt) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
         let off = self.alloc_frame_slot(slot_sz, 8u32);
         self.code.try_mov_ri32(Gpr64.r11, tag_u32)!;
         self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off), Gpr64.r11)!;

@@ -252,7 +252,6 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                 },
             }
         }
-
         .claimed(slot, claimed.unwrap())
     }
 
@@ -525,24 +524,23 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
         hash_symbol(h.ref, self.strings, m.name)!;
         hash_symbol(h.ref, self.strings, m.abi)!;
         hash_symbol(h.ref, self.strings, m.builtin_callable)!;
-        let flags =
-            [
-                m.exported,
-                m.transparent,
-                m.public_member,
-                m.is_module,
-                m.is_struct,
-                m.is_static,
-                m.is_mutable_static,
-                m.is_uninit_static,
-                m.inherent_member,
-                m.c_variadic,
-                m.intrinsic_enum,
-                m.comptime_phase,
-                m.is_spec,
-                m.value_receiver,
-                m.has_quote_params,
-            ];
+        let flags = [
+            m.exported,
+            m.transparent,
+            m.public_member,
+            m.is_module,
+            m.is_struct,
+            m.is_static,
+            m.is_mutable_static,
+            m.is_uninit_static,
+            m.inherent_member,
+            m.c_variadic,
+            m.intrinsic_enum,
+            m.comptime_phase,
+            m.is_spec,
+            m.value_receiver,
+            m.has_quote_params,
+        ];
         var mask = 0u32;
         for flag in flags {
             mask = mask * 2u32 + flag.select(1u32, 0u32);
@@ -726,12 +724,19 @@ test late_contract_replaces_header_digest_and_keeps_source_observations {
     std.panic.assert(installed.digest != fresh.digest);
     std.panic.assert_eq(installed.digest, fc.declaration_digest(id, core).unwrap());
     let declarations = fc.ref.decls;
-    let again = pt.ensure_unit(caller, |p, _k| do {
-        let result = p.ensure_unit(key, |_q, _k| error QueryErr.Failed)!;
-        std.panic.assert(not declarations.has_cached_body(owner));
-        std.panic.assert(declarations.set_body(owner, luna_body_ir.BodyIr.new(owner)));
-        result
-    }).unwrap();
+    let again =
+        pt
+            .ensure_unit(
+                caller,
+                |p, _k|
+                    do {
+                        let result = p.ensure_unit(key, |_q, _k| error QueryErr.Failed)!;
+                        std.panic.assert(not declarations.has_cached_body(owner));
+                        std.panic.assert(declarations.set_body(owner, luna_body_ir.BodyIr.new(owner)));
+                        result
+                    }
+            )
+            .unwrap();
     std.panic.assert_eq(again.digest, installed.digest);
     std.panic.assert(not fc.ref.decls.set_body(owner, luna_body_ir.BodyIr.new(owner)));
     let warm = pt.ensure_unit(caller, |_p, _k| error QueryErr.Failed).unwrap();
@@ -764,12 +769,11 @@ fn fact_signature(
     .root: u32 = 3u32,
 ) -> luna_base.Digest128 {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
-    let paths =
-        [
-            fc.ref.strings.intern("api").unwrap(),
-            fc.ref.strings.intern("state").unwrap(),
-            fc.ref.strings.intern("other").unwrap(),
-        ];
+    let paths = [
+        fc.ref.strings.intern("api").unwrap(),
+        fc.ref.strings.intern("state").unwrap(),
+        fc.ref.strings.intern("other").unwrap(),
+    ];
     fc.ref.decls.bind_module_paths(paths.as_slice());
     if padding {
         let _ = fc.ref.decls.add(.module = 2u32);

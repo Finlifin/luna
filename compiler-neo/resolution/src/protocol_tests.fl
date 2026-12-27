@@ -223,17 +223,16 @@ test protocols_follow_the_same_overlay {
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     let subject = ty(TermId.ty_i32);
-    let patterns =
-        [
-            PatternProtoKind.list_view,
-            PatternProtoKind.list_view_endless,
-            PatternProtoKind.range_view,
-            PatternProtoKind.concat_view,
-            PatternProtoKind.map_view,
-            PatternProtoKind.struct_view,
-            PatternProtoKind.tuple_view,
-            PatternProtoKind.variant_view,
-        ];
+    let patterns = [
+        PatternProtoKind.list_view,
+        PatternProtoKind.list_view_endless,
+        PatternProtoKind.range_view,
+        PatternProtoKind.concat_view,
+        PatternProtoKind.map_view,
+        PatternProtoKind.struct_view,
+        PatternProtoKind.tuple_view,
+        PatternProtoKind.variant_view,
+    ];
     for i in 0usize..patterns.as_slice().len() {
         let kind = patterns[i].*;
         bind(overlay.ref, .pattern(kind), id(i.as(u32)), subject);
@@ -265,17 +264,16 @@ test protocols_follow_the_same_overlay {
                     .is_stable,
             );
     }
-    let caps =
-        [
-            CapabilityKind.handle_error,
-            CapabilityKind.handle_effect,
-            CapabilityKind.handle_capturing_effect,
-            CapabilityKind.await_cap,
-            CapabilityKind.async_runtime,
-            CapabilityKind.implicit_passing,
-            CapabilityKind.variadic_collector,
-            CapabilityKind.literal_into,
-        ];
+    let caps = [
+        CapabilityKind.handle_error,
+        CapabilityKind.handle_effect,
+        CapabilityKind.handle_capturing_effect,
+        CapabilityKind.await_cap,
+        CapabilityKind.async_runtime,
+        CapabilityKind.implicit_passing,
+        CapabilityKind.variadic_collector,
+        CapabilityKind.literal_into,
+    ];
     for i in 0usize..8usize {
         let kind = caps[i].*;
         let iface = id(60u32 + i.as(u32));
@@ -690,15 +688,14 @@ test nested_constraint_disjunctions_do_not_assume_a_failed_branch {
     var index = ImplIndexBuilder.new();
 
     -- (T == i32 and not signed(T)) or (T == u32 or optional(T)).
-    let parts =
-        [
-            ImplRequirement.either(2u32, 3u32),
-            ImplRequirement.equal(t, TermId.ty_i32),
-            ImplRequirement.test_type(t, 0x80000014u32),
-            ImplRequirement.either(1u32, 1u32),
-            ImplRequirement.equal(t, TermId.ty_u32),
-            ImplRequirement.test_type(t, 0u32),
-        ];
+    let parts = [
+        ImplRequirement.either(2u32, 3u32),
+        ImplRequirement.equal(t, TermId.ty_i32),
+        ImplRequirement.test_type(t, 0x80000014u32),
+        ImplRequirement.either(1u32, 1u32),
+        ImplRequirement.equal(t, TermId.ty_u32),
+        ImplRequirement.test_type(t, 0u32),
+    ];
     let constraints = index.requirements(parts.as_slice());
     let e = ImplEntry {
         impl_decl: id(11u32),
@@ -858,12 +855,11 @@ test whole_disjunction_evidence_does_not_prove_an_arm_or_survive_rollback {
     let pool = fc.ref.pool;
     let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let rigid = pool.alloc_term(RawTermTag.rigid_type, 7u32);
-    let clauses =
-        [
-            ImplRequirement.either(1u32, 1u32),
-            ImplRequirement.equal(formal, TermId.ty_u32),
-            ImplRequirement.equal(formal, TermId.ty_bool),
-        ];
+    let clauses = [
+        ImplRequirement.either(1u32, 1u32),
+        ImplRequirement.equal(formal, TermId.ty_u32),
+        ImplRequirement.equal(formal, TermId.ty_bool),
+    ];
     var index = ImplIndexBuilder.new();
     let item = ImplEntry {
         impl_decl: id(11u32),
@@ -879,12 +875,11 @@ test whole_disjunction_evidence_does_not_prove_an_arm_or_survive_rollback {
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
-    let facts =
-        [
-            ImplRequirement.either(1u32, 1u32),
-            ImplRequirement.equal(rigid, TermId.ty_u32),
-            ImplRequirement.equal(rigid, TermId.ty_bool),
-        ];
+    let facts = [
+        ImplRequirement.either(1u32, 1u32),
+        ImplRequirement.equal(rigid, TermId.ty_u32),
+        ImplRequirement.equal(rigid, TermId.ty_bool),
+    ];
     let unsupported = [ImplRequirement.test_type(TermId.ty_memory_view, 0u32)];
     std.panic.assert(not ptc.assume_guard(pool, unsupported.as_slice()));
     let mark = ptc.checkpoint();
@@ -925,12 +920,11 @@ test static_value_guards_reject_mixed_sorts_and_runtime_identity {
     std.panic.assert(ptc.assume_guard(pool, alternatives.as_slice()));
     std.panic.assert(not (ptc.prove(.val_eq(n, one), .pool = pool) matches .proved(_)));
     ptc.rollback(mark);
-    let invalid =
-        [
-            ImplRequirement.equal(n, TermId.ty_u32),
-            ImplRequirement.equal(r, r),
-            ImplRequirement.test_type(n, 0u32),
-        ];
+    let invalid = [
+        ImplRequirement.equal(n, TermId.ty_u32),
+        ImplRequirement.equal(r, r),
+        ImplRequirement.test_type(n, 0u32),
+    ];
     for i in 0usize..invalid.len() {
         let mixed = [alternatives[0usize].*, alternatives[1usize].*, invalid[i].*];
         std.panic.assert(not ptc.assume_guard(pool, mixed.as_slice()));
@@ -1024,9 +1018,17 @@ test open_associated_projection_waits_across_canonical_sources_in_both_direction
         let m = inf.fresh_meta(.comptime_val, ItemRelSpan.SYNTHETIC);
         let unknown = inf.try_intern_term(.meta(m)).unwrap();
         let root = inf.try_instantiate(pending_subject, RuntimeEnvId.empty, [unknown].as_slice()).unwrap();
-        let wait = select_infer_impl(
-            pt.ref, root, iface, Slice<TypeRef>.empty(), .runtime_phase, overlay.ref, inf.ref, ptc.ref,
-        );
+        let wait =
+            select_infer_impl(
+                pt.ref,
+                root,
+                iface,
+                Slice<TypeRef>.empty(),
+                .runtime_phase,
+                overlay.ref,
+                inf.ref,
+                ptc.ref,
+            );
         std.panic.assert(wait matches .blocked { higher_precision_pending: true, ... });
         let value = pool.alloc_term(.rigid_value, factory.raw_u32());
         let projection = [iface.raw_u32(), member.raw_u32(), bound.raw_u32(), 0u32];
@@ -1038,9 +1040,17 @@ test open_associated_projection_waits_across_canonical_sources_in_both_direction
         let concat = pool.list_concat(TermId.ty_any, [integer, integer].as_slice());
         std.panic.assert(associated.contains_abstract(pool, concat, 0u32));
         let opaque_head = pool.application(.normal_form_type, factory, [bound].as_slice());
-        let separate = normalize_assoc_type(
-            pt.ref, ty(opaque_head), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref,
-        );
+        let separate =
+            normalize_assoc_type(
+                pt.ref,
+                ty(opaque_head),
+                iface,
+                0u16,
+                .runtime_phase,
+                overlay.ref,
+                inf.ref,
+                ptc.ref,
+            );
         std.panic.assert_eq(separate, AssocOutcome.normalized(ty(TermId.ty_bool)));
         let open = [
             deferred,
@@ -1050,19 +1060,43 @@ test open_associated_projection_waits_across_canonical_sources_in_both_direction
         ];
         for i in 0usize..open.len() {
             let current = open[i].*;
-            let result = normalize_assoc_type(
-                pt.ref, ty(current), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref,
-            );
+            let result =
+                normalize_assoc_type(
+                    pt.ref,
+                    ty(current),
+                    iface,
+                    0u16,
+                    .runtime_phase,
+                    overlay.ref,
+                    inf.ref,
+                    ptc.ref,
+                );
             let .rigid_projection(q) = result else { std.panic.panic("open projection reduced {}", i); }
             std.panic.assert_eq(pool.extra_word(q.core, 2usize), current.raw_u32());
         }
-        let closed = normalize_assoc_type(
-            pt.ref, ty(scalar), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref,
-        );
+        let closed =
+            normalize_assoc_type(
+                pt.ref,
+                ty(scalar),
+                iface,
+                0u16,
+                .runtime_phase,
+                overlay.ref,
+                inf.ref,
+                ptc.ref,
+            );
         std.panic.assert_eq(closed, AssocOutcome.normalized(ty(TermId.ty_u32)));
-        let fallback = normalize_assoc_type(
-            pt.ref, ty(TermId.ty_f32), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref,
-        );
+        let fallback =
+            normalize_assoc_type(
+                pt.ref,
+                ty(TermId.ty_f32),
+                iface,
+                0u16,
+                .runtime_phase,
+                overlay.ref,
+                inf.ref,
+                ptc.ref,
+            );
         std.panic.assert_eq(fallback, AssocOutcome.normalized(ty(TermId.ty_bool)));
     }
 }
@@ -1085,48 +1119,85 @@ test closure_markers_require_each_capture_under_current_premises {
     -- The unproven pointer is only a result, never a captured field.
     let pointer = pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
     let sig = pool.intern(RawTermTag.function, 0u32, [pointer.raw_u32(), 0u32].as_slice());
-    let inner = pool.intern(
-        RawTermTag.closure_qualified, 0u32, [sig.raw_u32(), 1u32, scalar.core.raw_u32()].as_slice(),
-    );
+    let inner =
+        pool
+            .intern(
+                RawTermTag.closure_qualified,
+                0u32,
+                [sig.raw_u32(), 1u32, scalar.core.raw_u32()].as_slice(),
+            );
     let captures = [2u32, scalar.core.raw_u32(), inner.raw_u32()];
     let ctx = pool.intern(RawTermTag.closure_context_value, 0u32, captures.as_slice());
-    let value = ty(pool.intern(
-        RawTermTag.contextual_closure, 0u32, [ctx.raw_u32(), sig.raw_u32()].as_slice(),
-    ));
+    let value =
+        ty(
+            pool
+                .intern(
+                    RawTermTag.contextual_closure,
+                    0u32,
+                    [ctx.raw_u32(), sig.raw_u32()].as_slice(),
+                )
+        );
     for iface in [send, sync] {
-        let answer = select_trait_impl(pt.ref, value, iface, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+        let answer =
+            select_trait_impl(pt.ref, value, iface, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
         let .selected(record) = answer else { std.panic.panic("missing capture proof"); }
         std.panic.assert_eq(record.subject, value);
         std.panic.assert_eq(record.trait_decl, iface);
         std.panic.assert(record.kind matches .builtin_canonical(_));
     }
-    let wrong = select_trait_impl(pt.ref, value, other, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let wrong =
+        select_trait_impl(pt.ref, value, other, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
     std.panic.assert(wrong matches .no_matching_impl);
-    let budget = select_trait_impl(
-        pt.ref, value, send, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref, .fuel = 1u32,
-    );
+    let budget =
+        select_trait_impl(
+            pt.ref,
+            value,
+            send,
+            args,
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+            .fuel = 1u32,
+        );
     std.panic.assert(budget matches .budget_exceeded);
 
     let pure_sig = pool.alloc_term(RawTermTag.pure_function, sig.raw_u32());
     let abstract = pool.try_bound(0u32, 0u32, 1u32).unwrap();
-    let open = ty(pool.intern(
-        RawTermTag.contextual_closure, 0u32, [abstract.raw_u32(), pure_sig.raw_u32()].as_slice(),
-    ));
-    let unfinished = select_trait_impl(pt.ref, open, send, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let open =
+        ty(
+            pool
+                .intern(
+                    RawTermTag.contextual_closure,
+                    0u32,
+                    [abstract.raw_u32(), pure_sig.raw_u32()].as_slice(),
+                )
+        );
+    let unfinished =
+        select_trait_impl(pt.ref, open, send, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
     std.panic.assert(unfinished matches .no_matching_impl);
 
     let generic = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let mixed = [sig.raw_u32(), 2u32, scalar.core.raw_u32(), generic.raw_u32()];
     let subject = ty(pool.intern(RawTermTag.closure_qualified, 0u32, mixed.as_slice()));
     let mark = ptc.checkpoint();
-    ptc.assume(.trait_sat {
-        subject: ty(generic), trait_decl: send, args: luna_base.ExtraSlice.EMPTY, phase: .runtime_phase,
-    });
-    let proved = select_trait_impl(pt.ref, subject, send, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    ptc
+        .assume(
+            .trait_sat {
+                subject: ty(generic),
+                trait_decl: send,
+                args: luna_base.ExtraSlice.EMPTY,
+                phase: .runtime_phase,
+            }
+        );
+    let proved =
+        select_trait_impl(pt.ref, subject, send, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
     std.panic.assert(proved matches .selected(_));
-    let unrelated = select_trait_impl(pt.ref, subject, sync, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let unrelated =
+        select_trait_impl(pt.ref, subject, sync, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
     std.panic.assert(unrelated matches .no_matching_impl);
     ptc.rollback(mark);
-    let rejected = select_trait_impl(pt.ref, subject, send, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
+    let rejected =
+        select_trait_impl(pt.ref, subject, send, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
     std.panic.assert(rejected matches .no_matching_impl);
 }

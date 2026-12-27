@@ -139,9 +139,11 @@ fn runtime(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
     let g_switch_frame_bytes =
         m
             .global_constant(
-                api
-                    .cap_start
-                    .constant_of(t.i64, if amd { rt_switch.AMD64_BYTES } else { rt_switch.AARCH64_BYTES })!,
+                api.cap_start.constant_of(t.i64, if amd {
+                    rt_switch.AMD64_BYTES
+                } else {
+                    rt_switch.AARCH64_BYTES
+                })!,
             )!;
 
     rt_unwind.build_flurry_c_barrier_push(t, api.c_barrier_push)!;

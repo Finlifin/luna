@@ -1,12 +1,12 @@
 -- Compute immutable data and relocation targets during IIR lowering.
 -- Object formats and section publication belong to the driver.
 use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, DiskHandle, SymId, TargetSpec, str_as_bytes}
+use errors.LoweringErr;
 use luna_body_ir.{PatId, RawPatOp}
 use luna_fcu.Fcu;
 use luna_iir.{CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey, RawIirOp}
 use luna_pool.{EnumRepr, LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId}
 use native_lower.{layout_member_term, nominal_decl_for_term, sequence_stride}
-use errors.LoweringErr;
 use std.prelude.*;
 
 pub struct DataRelocEntry {
@@ -220,7 +220,11 @@ impl RodataTable {
 
     pub fn intern_byte_map(*self, fc: *Fcu, bytes: Vec<u8>) -> !LoweringErr SymId
     where
-        outcomes modify(self) and kill(self.entries.buffer()) and fc.strings.intern_io_outcomes() and read(bytes'reach),
+        outcomes
+            modify(self)
+                and kill(self.entries.buffer())
+                and fc.strings.intern_io_outcomes()
+                and read(bytes'reach),
     {
         self.intern_ro_blob(fc, "__flurry_rodata_", bytes, Vec<DataRelocEntry>.new(), 1u32)
     }
@@ -521,15 +525,10 @@ impl FrozenImageEncoder {
             let field_ty = if direct {
                 core
             } else if typed_record {
-                self
-                    .col
-                    .*
-                    .fc
-                    .*
-                    .pool
-                    .extra_word(term, extra_len - count.as(usize) + i)
-                    .and_then(|r| TermId.from_raw(r))
-                    .unwrap_or(layout_member_term(self.col.*.fc.*, self.col.*.info.*, core, i))
+                self.col.*.fc.*.pool.extra_word(term, extra_len - count.as(usize) + i).and_then(|r|
+                    TermId
+                        .from_raw(r))
+                        .unwrap_or(layout_member_term(self.col.*.fc.*, self.col.*.info.*, core, i))
             } else {
                 layout_member_term(self.col.*.fc.*, self.col.*.info.*, core, i)
             }
@@ -566,7 +565,8 @@ impl FrozenImageEncoder {
         depth: u32,
         .bits: ?u32 = null,
     ) -> !LoweringErr void {
-        return error LoweringErr.InvalidLowering while depth > 256u32 or not self.col.*.fc.*.pool.contains(term);
+        return error LoweringErr.InvalidLowering while depth > 256u32
+            or not self.col.*.fc.*.pool.contains(term);
         let tag = self.col.*.fc.*.pool.tag_of(term);
         let data = self.col.*.fc.*.pool.data_of(term);
         let (ty_bytes, _) = rodata_type_size_and_align(self.col.*.fc.*.pool, self.col.*.layouts.*, ty);

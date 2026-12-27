@@ -83,15 +83,14 @@ fn build_flurry_stack_acquire(
     let b_new = bb_new.builder();
     let v_guards = b_new.arithmetic(.shl, v_page, f.constant_of(t.i64, 1u64)!)!;
     let v_len = b_new.arithmetic(.add, v_size, v_guards)!;
-    let args_base =
-        [
-            f.zero(t.ptr)!,
-            v_len,
-            f.constant_of(t.i32, 0u64)!,
-            f.constant_of(t.i32, map_flags)!,
-            f.constant_of(t.i32, u64.MAX)!,
-            f.constant_of(t.i64, 0u64)!,
-        ];
+    let args_base = [
+        f.zero(t.ptr)!,
+        v_len,
+        f.constant_of(t.i32, 0u64)!,
+        f.constant_of(t.i32, map_flags)!,
+        f.constant_of(t.i32, u64.MAX)!,
+        f.constant_of(t.i64, 0u64)!,
+    ];
     let v_base = b_new.call(fn_mmap, args_base.as_slice())!;
     let v_bad = b_new.compare(.eq, v_base, b_new.cast(.inttoptr, f.constant_of(t.i64, u64.MAX)!, t.ptr)!)!;
     b_new.cond_branch(v_bad, bb_failed, bb_protect)!;

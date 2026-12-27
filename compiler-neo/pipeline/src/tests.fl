@@ -534,39 +534,37 @@ test single_flight_reflection_osdc_truncation_drop_on_s0_and_monotonic_bound {
     --    node 0 (worker, 128B) -> direct call node 1 (flurry_rt helper, 64B)
     --                          -> osdc_suspend_trunc (args=16B => cost=align16(64+16+32)=112B)
     --                          -> osdc_drop_on_s0 node 2 (heavy Drop thunk, 4096B on S0 => 0B on S!)
-    let nodes =
-        [
-            ClosureFnFacts {
-                frame_bytes: 128u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 0usize,
-                edge_len: 3usize,
-            },
-            ClosureFnFacts {
-                frame_bytes: 64u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 3usize,
-                edge_len: 0usize,
-            },
-            ClosureFnFacts {
-                frame_bytes: 4096u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 3usize,
-                edge_len: 0usize,
-            },
-        ];
-    let edges =
-        [
-            ClosureCallEdge { callee_idx: 1u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
-            ClosureCallEdge { callee_idx: 0u32, kind: .osdc_suspend_trunc, suspend_args_ret_bytes: 16u32 },
-            ClosureCallEdge { callee_idx: 2u32, kind: .osdc_drop_on_s0, suspend_args_ret_bytes: 0u32 },
-        ];
+    let nodes = [
+        ClosureFnFacts {
+            frame_bytes: 128u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 0usize,
+            edge_len: 3usize,
+        },
+        ClosureFnFacts {
+            frame_bytes: 64u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 3usize,
+            edge_len: 0usize,
+        },
+        ClosureFnFacts {
+            frame_bytes: 4096u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 3usize,
+            edge_len: 0usize,
+        },
+    ];
+    let edges = [
+        ClosureCallEdge { callee_idx: 1u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+        ClosureCallEdge { callee_idx: 0u32, kind: .osdc_suspend_trunc, suspend_args_ret_bytes: 16u32 },
+        ClosureCallEdge { callee_idx: 2u32, kind: .osdc_drop_on_s0, suspend_args_ret_bytes: 0u32 },
+    ];
     let res = compute_closure_stack_bound(0usize, nodes.as_slice(), edges.as_slice());
     std.panic.assert_eq(osdc_suspend_cost(16u32), 112u32);
 
@@ -575,17 +573,16 @@ test single_flight_reflection_osdc_truncation_drop_on_s0_and_monotonic_bound {
     std.panic.assert_eq(res.bound_kind, StackBoundKind.exact_machine);
 
     -- 3. Direct recursion cycle yields unbounded_recursion.
-    let rec_nodes =
-        [
-            ClosureFnFacts {
-                frame_bytes: 64u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 0usize,
-                edge_len: 1usize,
-            },
-        ];
+    let rec_nodes = [
+        ClosureFnFacts {
+            frame_bytes: 64u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 0usize,
+            edge_len: 1usize,
+        },
+    ];
     let rec_edges =
         [ClosureCallEdge { callee_idx: 0u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 }];
     let rec_res = compute_closure_stack_bound(0usize, rec_nodes.as_slice(), rec_edges.as_slice());
@@ -593,25 +590,24 @@ test single_flight_reflection_osdc_truncation_drop_on_s0_and_monotonic_bound {
     std.panic.assert_eq(rec_res.bound_kind, StackBoundKind.unbounded_recursion);
 
     -- 4. Checked addition overflow degrades safely to unbounded_dynamic instead of trapping.
-    let ovf_nodes =
-        [
-            ClosureFnFacts {
-                frame_bytes: 0xFFFF_FFFFu32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 0usize,
-                edge_len: 1usize,
-            },
-            ClosureFnFacts {
-                frame_bytes: 64u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 1usize,
-                edge_len: 0usize,
-            },
-        ];
+    let ovf_nodes = [
+        ClosureFnFacts {
+            frame_bytes: 0xFFFF_FFFFu32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 0usize,
+            edge_len: 1usize,
+        },
+        ClosureFnFacts {
+            frame_bytes: 64u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 1usize,
+            edge_len: 0usize,
+        },
+    ];
     let ovf_edges =
         [ClosureCallEdge { callee_idx: 1u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 }];
     let ovf_res = compute_closure_stack_bound(0usize, ovf_nodes.as_slice(), ovf_edges.as_slice());
@@ -893,16 +889,48 @@ test aarch64_isa_feature_mask_layouts_and_mmap_page_alignment {
 
     -- Verify align_mmap_window for 4 KiB, 16 KiB, and 64 KiB page sizes.
     let w4k = align_mmap_window(4096u64, 512usize, 4096u64).unwrap();
-    std.panic.assert_eq(w4k, MmapWindowAlign { aligned_offset: 4096u64, sub_page_offset: 0usize, mapped_length: 512usize });
+    std
+        .panic
+        .assert_eq(
+            w4k,
+            MmapWindowAlign { aligned_offset: 4096u64, sub_page_offset: 0usize, mapped_length: 512usize },
+        );
 
     let w16k = align_mmap_window(20480u64, 4096usize, 16384u64).unwrap();
-    std.panic.assert_eq(w16k, MmapWindowAlign { aligned_offset: 16384u64, sub_page_offset: 4096usize, mapped_length: 8192usize });
+    std
+        .panic
+        .assert_eq(
+            w16k,
+            MmapWindowAlign {
+                aligned_offset: 16384u64,
+                sub_page_offset: 4096usize,
+                mapped_length: 8192usize,
+            },
+        );
 
     let w64k = align_mmap_window(12288u64, 4096usize, 65536u64).unwrap();
-    std.panic.assert_eq(w64k, MmapWindowAlign { aligned_offset: 0u64, sub_page_offset: 12288usize, mapped_length: 16384usize });
+    std
+        .panic
+        .assert_eq(
+            w64k,
+            MmapWindowAlign {
+                aligned_offset: 0u64,
+                sub_page_offset: 12288usize,
+                mapped_length: 16384usize,
+            },
+        );
 
     let w64k_hi = align_mmap_window(69632u64, 8192usize, 65536u64).unwrap();
-    std.panic.assert_eq(w64k_hi, MmapWindowAlign { aligned_offset: 65536u64, sub_page_offset: 4096usize, mapped_length: 12288usize });
+    std
+        .panic
+        .assert_eq(
+            w64k_hi,
+            MmapWindowAlign {
+                aligned_offset: 65536u64,
+                sub_page_offset: 4096usize,
+                mapped_length: 12288usize,
+            },
+        );
 
     std.panic.assert(align_mmap_window(4096u64, 0usize, 4096u64).is_none());
     std.panic.assert(align_mmap_window(4096u64, 512usize, 0u64).is_none());
@@ -934,7 +962,8 @@ test aarch64_isa_feature_mask_layouts_and_mmap_page_alignment {
 
     var hdr64 = FlprodHeader.empty(.native_sections, .page_align = FLPROD_MAX_PAGE_ALIGN);
     hdr64.region1_bytes = 20000u64;
-    hdr64.region2_offset = align_up_page(hdr64.region1_offset + hdr64.region1_bytes, FLPROD_MAX_PAGE_ALIGN).unwrap();
+    hdr64.region2_offset =
+        align_up_page(hdr64.region1_offset + hdr64.region1_bytes, FLPROD_MAX_PAGE_ALIGN).unwrap();
     std.panic.assert_eq(hdr64.region2_offset, 131072u64);
     std.panic.assert(hdr64.is_valid_alignment_for(FLPROD_MAX_PAGE_ALIGN));
     std.panic.assert(hdr64.is_valid_alignment_for(FLPROD_DARWIN_PAGE_ALIGN));

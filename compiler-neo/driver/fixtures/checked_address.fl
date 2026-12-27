@@ -1,7 +1,13 @@
 use std.prelude.*;
-struct Ticket { count: *usize }
+
+struct Ticket {
+    count: *usize
+}
+
 impl Drop for Ticket {
-    fn drop(*self) { self.count.*.* += 1usize; }
+    fn drop(*self) {
+        self.count.*.* += 1usize;
+    }
 }
 
 fn replace_one(count: *usize) -> i32 {

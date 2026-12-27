@@ -13,12 +13,11 @@
       `mem_borrow_str`) and raw/volatile/bulk/representation/multiword-zero memory ops.
 -}
 use luna_base.ItemRelSpan;
-use luna_body_ir.IntrinsicOperation;
+use errors.LoweringErr;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
-use ops.{FlowAtomicOp, FlowAtomicOrdering, FlowCmpKind, FlowCpuHint, FlowFloatBinOp, FlowFloatUnOp, FlowIntBinOp, FlowNodeFlags, SimdSubOp}
+use luna_body_ir.IntrinsicOperation;
 use luna_iir.{Call, IirInstId}
 use luna_pool.{RawTermTag, TermId, TypeId}
-use ops.FLOW_INTRINSIC_AARCH64_MAGIC;
 use native_lower.{
     FlowLowerer,
     float_bit_width,
@@ -33,7 +32,18 @@ use native_lower.{
     unsigned_narrow_mask,
 }
 use native_lower_wide.wide_integer;
-use errors.LoweringErr;
+use ops.FLOW_INTRINSIC_AARCH64_MAGIC;
+use ops.{
+    FlowAtomicOp,
+    FlowAtomicOrdering,
+    FlowCmpKind,
+    FlowCpuHint,
+    FlowFloatBinOp,
+    FlowFloatUnOp,
+    FlowIntBinOp,
+    FlowNodeFlags,
+    SimdSubOp,
+}
 use std.prelude.*;
 
 -- `#682` extended `SimdSubOp` codes (`31..=50`) kept as named constants for cross-crate sync.
@@ -485,8 +495,7 @@ impl:intrinsics FlowLowerer {
             or .atomic_fetch_or
             or .atomic_fetch_xor
             or .atomic_fetch_min
-            or .atomic_fetch_max
-                if args.len() >= 3usize => {
+            or .atomic_fetch_max if args.len() >= 3usize => {
                 let w = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term()).max(1u32);
                 self
                     .lower_atomic_cas_rmw(
@@ -1040,15 +1049,16 @@ impl:intrinsics FlowLowerer {
                     return fast;
                 }
             }
-            let unary = op == .scalar_cbrt
-                or op == .float_exp
-                or (self.fc.*.target.*.arch == .aarch64
-                    and (op == .float_exp2
-                        or op == .float_log
-                        or op == .float_log2
-                        or op == .float_log10
-                        or op == .scalar_tan
-                        or op == .scalar_atan));
+            let unary =
+                op == .scalar_cbrt
+                    or op == .float_exp
+                    or (self.fc.*.target.*.arch == .aarch64
+                        and (op == .float_exp2
+                            or op == .float_log
+                            or op == .float_log2
+                            or op == .float_log10
+                            or op == .scalar_tan
+                            or op == .scalar_atan));
             let binary = op == .scalar_atan2 or op == .float_pow;
             if (unary and args.len() == 1usize) or (binary and args.len() == 2usize) {
                 let name = when {
@@ -2418,8 +2428,7 @@ impl:intrinsics FlowLowerer {
             or .x86_avx2_splat_epi8
             or .x86_avx2_splat_epi32
             or .x86_avx2_splat_epi64
-            or .simd_splat
-                if args.len() >= 1usize => {
+            or .simd_splat if args.len() >= 1usize => {
                 let (lb, ln) = op match {
                     .x86_sse2_splat_epi8 => (8u32, 16u32),
                     .x86_sse2_splat_epi32 => (32u32, 4u32),
@@ -2488,8 +2497,12 @@ impl:intrinsics FlowLowerer {
                     )
             },
             -- Portable `LlvmSimd` comparisons return `u64` bitmasks (`SimdSubOp 18..=27`).
-            .simd_eq or .simd_ne or .simd_lt or .simd_le or .simd_gt or .simd_ge
-                if args.len() >= 2usize => {
+            .simd_eq
+            or .simd_ne
+            or .simd_lt
+            or .simd_le
+            or .simd_gt
+            or .simd_ge if args.len() >= 2usize => {
                 let v0_term = self.intrinsic_arg_term(call, 0usize);
                 let (lb, ln, elem) = self.simd_geometry_for_term(v0_term);
                 let is_s = is_signed_int_term(elem);
@@ -3771,14 +3784,15 @@ impl:intrinsics FlowLowerer {
             }
             if xop == .x86_rdtsc {
                 if not args.is_empty() or ty.term() != TermId.ty_u64 {
-                    luna_fcu.report_codegen_failure(
+                    luna_fcu
+                        .report_codegen_failure(
                             self.fc.*,
                             self.unit.*.key.decl.*,
                             "native intrinsic",
                             "rdtsc requires no arguments and returns u64",
                             .at = span,
                         );
-                        return error LoweringErr.InvalidLowering;
+                    return error LoweringErr.InvalidLowering;
                 }
                 let st = [self.state_plan.io_chain.*];
                 let (_, result) =
@@ -3919,26 +3933,28 @@ impl:intrinsics FlowLowerer {
 
         if target_decl_name == "X86" or (op_opt.is_some() and op_opt.unwrap().family() == "X86") {
             let detail = if op_opt is op? do { op.member() } else { "unknown X86 variant" }
-            luna_fcu.report_codegen_failure(
+            luna_fcu
+                .report_codegen_failure(
                     self.fc.*,
                     self.unit.*.key.decl.*,
                     "native X86 intrinsic lowering",
                     detail,
                     .at = span,
                 );
-                return error LoweringErr.InvalidLowering;
+            return error LoweringErr.InvalidLowering;
         }
 
         if target_decl_name == "Scalar" or (op_opt.is_some() and op_opt.unwrap().family() == "Scalar") {
             let detail = if op_opt is op? do { op.member() } else { "unknown Scalar variant" }
-            luna_fcu.report_codegen_failure(
+            luna_fcu
+                .report_codegen_failure(
                     self.fc.*,
                     self.unit.*.key.decl.*,
                     "native scalar intrinsic lowering",
                     detail,
                     .at = span,
                 );
-                return error LoweringErr.InvalidLowering;
+            return error LoweringErr.InvalidLowering;
         }
         let target_sym = self.lookup_decl_symbol(call.target);
         let imp_idx = self.intern_import(target_sym);

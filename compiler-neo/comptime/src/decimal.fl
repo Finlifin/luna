@@ -254,7 +254,8 @@ impl DecimalValue {
         var frac = "";
         if dot_idx < mlen {
             whole = mantissa.slice(0u64, dot_idx.as(u64)).ok_or(ComptimeErr.InvalidValue)!;
-            frac = mantissa.slice((dot_idx + 1usize).as(u64), mlen.as(u64)).ok_or(ComptimeErr.InvalidValue)!;
+            frac =
+                mantissa.slice((dot_idx + 1usize).as(u64), mlen.as(u64)).ok_or(ComptimeErr.InvalidValue)!;
             return error ComptimeErr.InvalidValue while not check_digits_spelling(whole)
                 or not check_digits_spelling(frac);
         } else {
@@ -484,7 +485,8 @@ impl DecimalValue {
         if rem_q.equals(one.ref) {
             -- Terminating decimal: p / (2^k2 * 5^k5) = (p * 2^(k-k2) * 5^(k-k5)) * 10^(-k).
             let k = if k2 >= k5 { k2 } else { k5 }
-            return error ComptimeErr.ArenaBudgetExhausted while k.as(usize) > max_limbs.saturating_mul(10usize);
+            return error ComptimeErr.ArenaBudgetExhausted while k.as(usize)
+                > max_limbs.saturating_mul(10usize);
             let scale = if k > k2 {
                 pow_u64(2u64, k - k2)!
             } else if k > k5 {
@@ -896,7 +898,8 @@ impl DecimalValue {
             } else {
                 shifted
             }
-            return Self.from_coefficient(signed_val.ref, BigInt.zero(), num.is_negative(), .max_limbs = max_limbs);
+            return Self
+                .from_coefficient(signed_val.ref, BigInt.zero(), num.is_negative(), .max_limbs = max_limbs);
         }
 
         let shift = (-scale).as(u32);

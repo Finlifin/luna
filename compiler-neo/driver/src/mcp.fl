@@ -240,31 +240,31 @@ fn invoke(
     args: usize,
     cmd: DriverCommand,
 ) -> !RpcErr String {
-    let keys =
-        [
-            "path",
-            "file",
-            "target",
-            "pattern",
-            "entry",
-            "item",
-            "code",
-            "expr",
-            "pkg",
-            "new_name",
-            "stage",
-            "emit",
-            "filter",
-            "output",
-            "kind",
-        ];
+    let keys = [
+        "path",
+        "file",
+        "target",
+        "pattern",
+        "entry",
+        "item",
+        "code",
+        "expr",
+        "pkg",
+        "new_name",
+        "stage",
+        "emit",
+        "filter",
+        "output",
+        "kind",
+    ];
     for i in 0usize..keys.len() {
         let key = keys[i].*;
         return error RpcErr.InvalidParams while json.field(args, key).is_some()
             and json.text(args, key).is_none();
     }
 
-    let nums = ["max_diagnostics", "offset", "line", "col", "fuel", "max_results", "max_items", "timeout_ms"];
+    let nums =
+        ["max_diagnostics", "offset", "line", "col", "fuel", "max_results", "max_items", "timeout_ms"];
     for i in 0usize..nums.len() {
         let key = nums[i].*;
         return error RpcErr.InvalidParams while json.field(args, key).is_some()
@@ -541,18 +541,28 @@ test mcp_and_rpc_parity_tools_and_methods {
     std.panic.assert(clr.as_str().contains("\"cleared\":true"));
 
     let notify_p = Json.parse("{\"paths\":[\"/tmp/a.fl\",\"/tmp/b.fl\"]}").unwrap();
-    let notified = route(rpc_session.ref, engine.ref, notify_p.ref, "workspace/notifyChanged", 0usize).unwrap();
+    let notified =
+        route(rpc_session.ref, engine.ref, notify_p.ref, "workspace/notifyChanged", 0usize).unwrap();
     std.panic.assert(notified.as_str().contains("\"notified\":2"));
 
-    let meta_p = Json.parse("{\"name\":\"flurry_metadata\",\"arguments\":{\"path\":\"compiler-neo/driver/fixtures/wave6_query\"}}").unwrap();
+    let meta_p =
+        Json
+            .parse(
+                "{\"name\":\"flurry_metadata\",\"arguments\":{\"path\":\"compiler-neo/driver/fixtures/wave6_query\"}}",
+            )
+            .unwrap();
     let meta = route(mcp_session.ref, engine.ref, meta_p.ref, "tools/call", 0usize).unwrap();
     std.panic.assert(meta.as_str().contains("\"isError\":false"));
 
-    let dump_p = Json.parse("{\"path\":\"compiler-neo/driver/fixtures/wave6_query/src/api.fl\",\"stage\":\"ast\"}").unwrap();
+    let dump_p =
+        Json
+            .parse("{\"path\":\"compiler-neo/driver/fixtures/wave6_query/src/api.fl\",\"stage\":\"ast\"}")
+            .unwrap();
     let dumped = route(rpc_session.ref, engine.ref, dump_p.ref, "compiler/dump", 0usize).unwrap();
     std.panic.assert(dumped.as_str().contains("\"ok\":true"));
 
-    let test_p = Json.parse("{\"path\":\"compiler-neo/driver/fixtures/wave5/tests.fl\",\"list\":true}").unwrap();
+    let test_p =
+        Json.parse("{\"path\":\"compiler-neo/driver/fixtures/wave5/tests.fl\",\"list\":true}").unwrap();
     let listed = route(rpc_session.ref, engine.ref, test_p.ref, "compiler/test", 0usize).unwrap();
     std.panic.assert(listed.as_str().contains("\"ok\":true") and listed.as_str().contains("succeeds"));
 }

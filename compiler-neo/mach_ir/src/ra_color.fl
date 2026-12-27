@@ -509,9 +509,7 @@ where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        func.mutate_outcomes(alloc)
-            and modify(active_vregs, bank_used, spilled)
-            and read(live, constraints)
+        func.mutate_outcomes(alloc) and modify(active_vregs, bank_used, spilled) and read(live, constraints)
             and kill(
                 active_vregs.sub_view(0usize, active_vregs.length()),
                 spilled.sub_view(0usize, spilled.length()),
@@ -919,13 +917,16 @@ where
             let pv_live_forbid = builtin.math.bit_or(bank_used[bk].*, dead_params[bk].*);
             let pv_forbid = builtin.math.bit_or(pv_live_forbid, pv_clobber_forbid);
             let pv_rule = constraints[pv.index()].*;
-            let pv_cold_split = allow_splits
-                and not func.blocks[bi].is_cold.*
-                and pv_rule.only_cold_calls
-                and pv_rule.call_weight > 0u64
-                and pv_rule.call_weight <= 4u64;
+            let pv_cold_split =
+                allow_splits
+                    and not func.blocks[bi].is_cold.*
+                    and pv_rule.only_cold_calls
+                    and pv_rule.call_weight > 0u64
+                    and pv_rule.call_weight <= 4u64;
             let hint_forbid = if pv_cold_split {
-                builtin.math.bit_or(builtin.math.bit_or(pv_live_forbid, pv_split_forbid), pv_rule.split_forbidden)
+                builtin
+                    .math
+                    .bit_or(builtin.math.bit_or(pv_live_forbid, pv_split_forbid), pv_rule.split_forbidden)
             } else {
                 pv_forbid
             }
@@ -1365,24 +1366,31 @@ where
                     }
                 } else {
                     let dv_rule = constraints[dv.index()].*;
-                    let dv_cold_split = allow_splits
-                        and not func.blocks[bi].is_cold.*
-                        and dv_rule.only_cold_calls
-                        and dv_rule.call_weight > 0u64
-                        and dv_rule.call_weight <= 4u64;
+                    let dv_cold_split =
+                        allow_splits
+                            and not func.blocks[bi].is_cold.*
+                            and dv_rule.only_cold_calls
+                            and dv_rule.call_weight > 0u64
+                            and dv_rule.call_weight <= 4u64;
                     let hint_forbid = if dv_cold_split {
-                        builtin.math.bit_or(builtin.math.bit_or(live_forbid, dv_split_forbid), dv_rule.split_forbidden)
+                        builtin
+                            .math
+                            .bit_or(
+                                builtin.math.bit_or(live_forbid, dv_split_forbid),
+                                dv_rule.split_forbidden,
+                            )
                     } else {
                         forbid
                     }
-                    let aff_pref = resolve_affinity_preg_with_hints(
-                        func,
-                        vreg_affinity.ref,
-                        fixed_hints.as_slice(),
-                        dv,
-                        bk,
-                        .forbid_mask = hint_forbid,
-                    );
+                    let aff_pref =
+                        resolve_affinity_preg_with_hints(
+                            func,
+                            vreg_affinity.ref,
+                            fixed_hints.as_slice(),
+                            dv,
+                            bk,
+                            .forbid_mask = hint_forbid,
+                        );
                     let eff_pref = if copy_pref.is_some() { copy_pref } else { aff_pref }
                     let fb_pref = if copy_pref.is_some() { aff_pref } else { null }
                     let dv_avoid = peer_avoid.avoid_mask_for(func, vreg_affinity.ref, dv, bk);
@@ -1405,15 +1413,16 @@ where
                             );
                     }
                     if chosen.is_none() {
-                        chosen = pick_free_preg_with_avoid(
-                            bk,
-                            alloc_mask,
-                            forbid,
-                            eff_pref,
-                            fb_pref,
-                            dv_avoid,
-                            .caller_saved_mask = target.caller_saved_mask(bk),
-                        );
+                        chosen =
+                            pick_free_preg_with_avoid(
+                                bk,
+                                alloc_mask,
+                                forbid,
+                                eff_pref,
+                                fb_pref,
+                                dv_avoid,
+                                .caller_saved_mask = target.caller_saved_mask(bk),
+                            );
                     }
                     if chosen.is_none() and not dv_can_remat {
                         chosen =

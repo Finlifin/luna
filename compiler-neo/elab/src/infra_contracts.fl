@@ -130,7 +130,11 @@ fn is_proposition(
             let scope? = file.for_decl(decl) else { return false; }
             let target? = scope.owner(decl) else { return false; }
             return target.item_tag
-                matches .struct_def or .enum_def or .newtype_def or .union_def or .typealias_def;
+                matches .struct_def
+                or .enum_def
+                or .newtype_def
+                or .union_def
+                or .typealias_def;
         }
 
         -- A qualified projection and a conversion both contain a cast.
@@ -864,10 +868,18 @@ fn is_verification_contract_inner(
     if tag == .binary {
         let tok = op<fc>(file, id);
         if tok == "and" or tok == "or" {
-            return is_verification_contract_inner<
-                fc>(file, h.child(id, 0usize).unwrap(), active, depth + 1u32)
-                and is_verification_contract_inner<
-                    fc>(file, h.child(id, 1usize).unwrap(), active, depth + 1u32);
+            return is_verification_contract_inner<fc>(
+                file,
+                h.child(id, 0usize).unwrap(),
+                active,
+                depth + 1u32,
+            )
+                and is_verification_contract_inner<fc>(
+                    file,
+                    h.child(id, 1usize).unwrap(),
+                    active,
+                    depth + 1u32,
+                );
         }
         let left = h.child(id, 0usize).unwrap();
         let .expr(le) = h.element(left).unwrap() else { return false; }
@@ -1021,8 +1033,8 @@ fn body_is_verification_contract(
     v match {
         .control_flow(.ret(inner?)) => body_is_verification_contract<fc>(body, inner, active, depth + 1u32),
         .control_flow(.block { statements, result: inner?, ... })
-            if statements
-                .is_empty() => body_is_verification_contract<fc>(body, inner, active, depth + 1u32),
+            if statements.is_empty() =>
+            body_is_verification_contract<fc>(body, inner, active, depth + 1u32),
         .control_flow(
             .scope { op: .unsafe_scope, child },
         ) => body_is_verification_contract<fc>(body, child, active, depth + 1u32),
@@ -1112,14 +1124,14 @@ fn explicit_cell(
                 .at = state.input.*.span(id),
             ) while not (role
             matches .resolved_def
-            or .resolved_local
-            or .resolved_param
-            or .resolved_clause_param
-            or .self_value
-            or .path
-            or .projection
-            or .index_expr
-            or .deref);
+                or .resolved_local
+                or .resolved_param
+                or .resolved_clause_param
+                or .self_value
+                or .path
+                or .projection
+                or .index_expr
+                or .deref);
 
         -- A pointee cell describes the addressed storage. Loading the
         -- pointee here would move a possibly affine value into the spec.
@@ -2155,8 +2167,7 @@ fn assume_trait_test(
     let phase = trait_phase(fc, iface, state.phase());
     let evidence = state.trial_method(subject, iface, actual.as_slice(), false, .requested = phase)!;
     return while evidence.is_some();
-    provide_trait<
-        fc>(
+    provide_trait<fc>(
         state.input.*,
         state.unit.*,
         subject.core,

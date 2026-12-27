@@ -321,11 +321,15 @@ test verify_display_formats_canonical_sexprs {
     let rendered_err = std.fmt.format("{}", err);
     std.panic.assert_eq(rendered_err.as_str(), "(verify-err unproved-assertion (expr 7))");
 
-    let err_adapter = VerifyErrDisplay { err: VerifyErr.PurityViolation(luna_body_ir.ExprId.new(3u32).unwrap()) }
-    std.panic.assert_eq(
-        std.fmt.format("{}", err_adapter).as_str(),
-        "(verify-err purity-violation (expr 3))",
-    );
+    let err_adapter = VerifyErrDisplay {
+        err: VerifyErr.PurityViolation(luna_body_ir.ExprId.new(3u32).unwrap()),
+    }
+    std
+        .panic
+        .assert_eq(
+            std.fmt.format("{}", err_adapter).as_str(),
+            "(verify-err purity-violation (expr 3))",
+        );
 
     var plan = CleanupPlan {}
     plan
@@ -350,10 +354,12 @@ test verify_display_formats_canonical_sexprs {
     std.panic.assert(plan_text.as_str().contains("(drop-on-root true)"));
 
     var vo = VerifyOutput {
-        summary: luna_fcu.FnVerificationSummary.new(
-            luna_pool.ErrorRowId.EMPTY,
-            luna_pool.EffectRowId.EMPTY,
-        ),
+        summary: luna_fcu
+            .FnVerificationSummary
+            .new(
+                luna_pool.ErrorRowId.EMPTY,
+                luna_pool.EffectRowId.EMPTY,
+            ),
         effect_members: Vec<u32>.new(),
         extra_words: Vec<u32>.new(),
         cleanup_sites: Vec<CleanupSite>.new(),

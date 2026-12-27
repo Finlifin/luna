@@ -103,12 +103,11 @@ impl:session_ops Vm {
 
     fn expression_token(*self, session: *MetaSession, ty: TermId, id: u32) -> !ComptimeErr ComptimeVal {
         let expr = session.fragment(id).ok_or(ComptimeErr.InvalidQuote)!;
-        let tokens =
-            [
-                self.arena.unsigned(session.id(), TermId.ty_u64)!,
-                self.arena.unsigned(id.as(u64), TermId.ty_u32)!,
-                ComptimeVal.from_term_id(expr.result.core.*),
-            ];
+        let tokens = [
+            self.arena.unsigned(session.id(), TermId.ty_u64)!,
+            self.arena.unsigned(id.as(u64), TermId.ty_u32)!,
+            ComptimeVal.from_term_id(expr.result.core.*),
+        ];
         self.arena.aggregate(ArenaObjKind.TUPLE, ty, u32.MAX, tokens.as_slice())
     }
 

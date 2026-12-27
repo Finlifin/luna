@@ -16,7 +16,15 @@ use luna_base.{Blake3Hasher, Digest128, Digest256, ExtraSlice, ItemRelSpan, Puri
 use luna_body_ir.pack2;
 use luna_iir.{IirInstId, PhysicalCodegenKey}
 use luna_pool.{RuntimeEnvId, TermId, TypeId}
-use ops.{FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowNodeFlags, FlowOpKind, FlowPacket, RegionKind, StateChainKind}
+use ops.{
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowNodeFlags,
+    FlowOpKind,
+    FlowPacket,
+    RegionKind,
+    StateChainKind,
+}
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
@@ -40,13 +48,18 @@ impl SwitchTagDomain {
             raw == TermId.ty_bool.raw_u32() => 1u32,
             raw == TermId.ty_i8.raw_u32() or raw == TermId.ty_u8.raw_u32() => 8u32,
             raw == TermId.ty_i16.raw_u32() or raw == TermId.ty_u16.raw_u32() => 16u32,
-            raw == TermId.ty_i32.raw_u32() or raw == TermId.ty_u32.raw_u32() or raw == TermId.ty_char.raw_u32() => 32u32,
+            raw == TermId.ty_i32.raw_u32()
+                or raw == TermId.ty_u32.raw_u32()
+                or raw == TermId.ty_char.raw_u32() => 32u32,
             else => 64u32,
         }
         Self {
             width: width,
-            signed: raw == TermId.ty_i8.raw_u32() or raw == TermId.ty_i16.raw_u32() or raw == TermId.ty_i32.raw_u32()
-                or raw == TermId.ty_i64.raw_u32() or raw == TermId.ty_isize.raw_u32(),
+            signed: raw == TermId.ty_i8.raw_u32()
+                or raw == TermId.ty_i16.raw_u32()
+                or raw == TermId.ty_i32.raw_u32()
+                or raw == TermId.ty_i64.raw_u32()
+                or raw == TermId.ty_isize.raw_u32(),
         }
     }
 
@@ -65,12 +78,10 @@ impl SwitchTagDomain {
     -- Accept a signed pattern's original bits and its sign-extended
     -- word. Leave other out-of-domain labels distinct from valid keys.
     pub pure fn case_word(self, tag: u32) -> u32 {
-        if self.signed and ((self.width == 8u32 and tag <= 255u32)
-            or (self.width == 16u32 and tag <= 65535u32)) {
-            self.key(tag.as(u64)).as(u32)
-        } else {
-            tag
-        }
+        if
+            self.signed
+                and ((self.width == 8u32 and tag <= 255u32) or (self.width == 16u32 and tag <= 65535u32))
+        { self.key(tag.as(u64)).as(u32) } else { tag }
     }
 }
 
@@ -447,9 +458,9 @@ where
             return true while hot.op == .apply_direct and hot.result_ty.term() == TermId.ty_noreturn;
             continue while hot.op != .gamma_branch;
             let pkt? = self.decode_packet(id) else { continue; }
-            let yes? = self.packet_aux(pkt, 0usize).and_then(|x: u32| FlowRegionId.new(x)) else {
-                continue;
-            }
+            let yes? = self
+                .packet_aux(pkt, 0usize)
+                .and_then(|x: u32| FlowRegionId.new(x)) else { continue; }
             let no? = self.packet_aux(pkt, 1usize).and_then(|x: u32| FlowRegionId.new(x)) else { continue; }
             return true while self.arm_always_exits(yes, .depth = depth + 1u32)
                 and self.arm_always_exits(no, .depth = depth + 1u32);
@@ -804,10 +815,10 @@ where
     where
         outcomes
             self
-                .mutate_view_outcomes(
-                    alloc,
-                    union_view(self.hot_view(), self.cold_view(), self.envs.buffer()),
-                ),
+            .mutate_view_outcomes(
+                alloc,
+                union_view(self.hot_view(), self.cold_view(), self.envs.buffer()),
+            ),
     {
         let idx = self.hot.len();
         let new_id = FlowNodeId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
@@ -834,10 +845,10 @@ where
     where
         outcomes
             self
-                .mutate_view_outcomes(
-                    alloc,
-                    union_view(self.hot_view(), self.cold_view(), self.envs.buffer()),
-                ),
+            .mutate_view_outcomes(
+                alloc,
+                union_view(self.hot_view(), self.cold_view(), self.envs.buffer()),
+            ),
     {
         deliver_alloc<alloc>(self.try_append_node(hot, cold, env))
     }

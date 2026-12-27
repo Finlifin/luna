@@ -13,10 +13,10 @@ use std.prelude.*;
 
 pub enum Arm64MacroFuseKind {
     none,
-    cmp_bcond,      -- cmp/cmn/tst/adds/subs/ands + b.cond
-    adrp_add_ldr,   -- adrp + add / ldr
-    movz_movk,      -- movz/movn + movk
-    aese_aesmc,     -- aese + aesmc / aesd + aesimc
+    cmp_bcond,    -- cmp/cmn/tst/adds/subs/ands + b.cond
+    adrp_add_ldr, -- adrp + add / ldr
+    movz_movk,    -- movz/movn + movk
+    aese_aesmc,   -- aese + aesmc / aesd + aesimc
 }
 
 derive Clone, Copy, Eq, Debug for Arm64MacroFuseKind;
@@ -81,9 +81,12 @@ impl MicroArchProfile {
     pub pure fn available_pipes(self) -> BitVec<16> {
         self match {
             -- x86-64 profiles expose full 16-port logical mask unchanged.
-            .generic_x86_64 or .zen4_5 or .golden_cove => 0xFFFFu16'bitvec,
+            .generic_x86_64
+            or .zen4_5
+            or .golden_cove => 0xFFFFu16'bitvec,
             -- Neoverse N1 (3-wide) & generic ARM64 (4-wide): 3 int (2+1M), 1 br, 2 ld/st, 2 ASIMD/FP.
-            .generic_aarch64 or .neoverse_n1 => 0x0D57u16'bitvec,
+            .generic_aarch64
+            or .neoverse_n1 => 0x0D57u16'bitvec,
             -- Neoverse V2 (6-wide): 4 int (2+2M), 2 br, 3 ld/2 st, 4 ASIMD/FP.
             .neoverse_v2 => 0x3FFFu16'bitvec,
             -- Apple M1 (8-wide Firestorm): wide int/br/ls/ASIMD pipes.
@@ -697,7 +700,8 @@ where
 
     -- Identify macro-fusion partner: if instruction u has a `macro_fuse` edge or matches
     -- `macro_fuse_hook` to consumer v, defer u until it can be emitted immediately before v.
-    let fuse_target = collect_macro_fuse_targets_with_hook(func, insts, ddg.ref, n, profile, macro_fuse_hook);
+    let fuse_target =
+        collect_macro_fuse_targets_with_hook(func, insts, ddg.ref, n, profile, macro_fuse_hook);
 
     var rem_in = Vec<u16>.new();
     var ready = Vec<usize>.new();

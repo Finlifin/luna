@@ -568,15 +568,14 @@ test only_direct_observation_inherits_a_value_receiver_contract {
         sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
     }
     let methods = "trait Inspect { ^attrs.purity.value_receiver pure fn tag(*self) -> u32; } ";
-    let cases =
-        [
-            "struct Header { kind: *u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { "
-            "self.*.kind.* } }",
-            "struct Header { kind: u32 } impl Inspect for Header { fn tag(*self) -> u32 { self.*.kind } }",
-            "^attrs.purity.value_receiver pure fn invalid(p: *u32) -> u32 { p.* }",
-            "struct Header { kind: u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { "
-            "self.*.kind } }",
-        ];
+    let cases = [
+        "struct Header { kind: *u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { "
+        "self.*.kind.* } }",
+        "struct Header { kind: u32 } impl Inspect for Header { fn tag(*self) -> u32 { self.*.kind } }",
+        "^attrs.purity.value_receiver pure fn invalid(p: *u32) -> u32 { p.* }",
+        "struct Header { kind: u32 } impl Inspect for Header { pure fn tag(*self) -> u32 { "
+        "self.*.kind } }",
+    ];
     let errors = [7501u16, 7308u16, 2511u16, 0u16];
     for i in 0usize..cases.len() {
         let code = std.fmt.format("{}{}", methods, cases[i].*);
@@ -1443,14 +1442,13 @@ test effect_overrides_apply_only_to_the_trait_method_being_checked {
     let setter = "fn touch(*self) where outcomes write(self'refcell) { self.v.* = 4u32; } }";
     let sibling =
         "fn touch(*self) where outcomes Self.as(Sink<i32>).bound(self) { self.other.* = 1u32; } }";
-    let overrides =
-        [
-            "spec fn bound(*self) -> MemoryEffect { read(self'refcell) } ",
-            "",
-            "spec fn bound(*self) -> MemoryEffect { write(self'refcell) } ",
-            "spec fn bound(*self) -> MemoryEffect { write(self.v'refcell) } ",
-            "spec fn bound(*self) -> MemoryEffect { write(self.v'refcell) } ",
-        ];
+    let overrides = [
+        "spec fn bound(*self) -> MemoryEffect { read(self'refcell) } ",
+        "",
+        "spec fn bound(*self) -> MemoryEffect { write(self'refcell) } ",
+        "spec fn bound(*self) -> MemoryEffect { write(self.v'refcell) } ",
+        "spec fn bound(*self) -> MemoryEffect { write(self.v'refcell) } ",
+    ];
     for i in 0usize..overrides.len() {
         let text =
             std.fmt.format("{}{}{}", base, overrides[i].*, if i == 4usize { sibling } else { setter });
@@ -3041,8 +3039,7 @@ test vector_spare_views_expire_on_reservation {
         "let _ = bytes.ref.reserve_spare(2usize)! { _ => return 1, } ";
     let acquire = "let p? = bytes.ref.spare_ptr() else { return 2; } ";
     let grow = "let _ = bytes.ref.reserve_spare(65536usize)! { _ => return 3, } ";
-    let finish =
-        "p.* = 42u8; bytes.ref.advance_spare(1usize); } bytes[0usize].*.as(i32) }";
+    let finish = "p.* = 42u8; bytes.ref.advance_spare(1usize); } bytes[0usize].*.as(i32) }";
     let stale = std.fmt.format("{}{}{}{}", setup, acquire, grow, finish);
     let fresh = std.fmt.format("{}{}{}{}", setup, grow, acquire, finish);
     repair(7302u16, stale.as_str(), fresh.as_str(), .sysroot = "library");
@@ -3067,10 +3064,13 @@ test carried_array_elements_remain_visible_after_borrowing_the_descriptor_table 
         "where requires separated(dst.buffer(), inputs'reach) {} "
         "pub fn run() { var out = Vec<u32>.new(); out.push(1u32); "
         "var other = Vec<u32>.new(); other.push(2u32); ";
-    let named_bad = assemble(head, "let a = [other.as_slice(), out.as_slice()]; ", "check(out.ref, a.as_slice()); }");
-    let named_ok = assemble(head, "let a = [other.as_slice(), other.as_slice()]; ", "check(out.ref, a.as_slice()); }");
+    let named_bad =
+        assemble(head, "let a = [other.as_slice(), out.as_slice()]; ", "check(out.ref, a.as_slice()); }");
+    let named_ok =
+        assemble(head, "let a = [other.as_slice(), other.as_slice()]; ", "check(out.ref, a.as_slice()); }");
     let direct_bad = assemble(head, "check(out.ref, [other.as_slice(), out.as_slice()]", ".as_slice()); }");
-    let direct_ok = assemble(head, "check(out.ref, [other.as_slice(), other.as_slice()]", ".as_slice()); }");
+    let direct_ok =
+        assemble(head, "check(out.ref, [other.as_slice(), other.as_slice()]", ".as_slice()); }");
     repair(7307u16, named_bad.as_str(), named_ok.as_str(), .sysroot = "library");
     repair(7307u16, direct_bad.as_str(), direct_ok.as_str(), .sysroot = "library");
 }

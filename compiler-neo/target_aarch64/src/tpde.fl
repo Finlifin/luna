@@ -387,15 +387,17 @@ where
                             } else {
                                 ctx.try_ensure_home_slot(s)!
                             }
-                            ctx.incoming_stack_params.try_push(
-                                IncomingStackParam {
-                                    byte_offset: byte_offset,
-                                    size_bytes: size_bytes,
-                                    home_off: home,
-                                    is_vec: is_vec,
-                                    is_addr: is_addr,
-                                },
-                            )!;
+                            ctx
+                                .incoming_stack_params
+                                .try_push(
+                                    IncomingStackParam {
+                                        byte_offset: byte_offset,
+                                        size_bytes: size_bytes,
+                                        home_off: home,
+                                        is_vec: is_vec,
+                                        is_addr: is_addr,
+                                    },
+                                )!;
                         },
                     }
                     user_pi += 1usize;
@@ -450,11 +452,14 @@ where
     let save_base = tpde_align_up_u32(ctx.frame.cursor, 16u32);
     ctx.frame.cursor = save_base;
     let has_stack_params = not ctx.incoming_stack_params.is_empty();
-    let finalized = ctx.frame.finalize_frame(
-        gp_cnt.as(u32),
-        vec_cnt.as(u32),
-        ctx.has_calls or has_stack_params,
-    );
+    let finalized =
+        ctx
+            .frame
+            .finalize_frame(
+                gp_cnt.as(u32),
+                vec_cnt.as(u32),
+                ctx.has_calls or has_stack_params,
+            );
     let total_frame_bytes = finalized.total_frame_bytes;
     if config.certified_max_frame is limit? do {
         if total_frame_bytes > limit {
@@ -474,17 +479,21 @@ where
         )!;
         if total_frame_bytes <= 504u32 {
             map_enc(
-                ctx.code.try_ldp_gp(
-                    RegWidth.w64,
-                    Gpr64.fp.as_zr(),
-                    Gpr64.lr.as_zr(),
-                    GprOrSp.sp,
-                    total_frame_bytes.as(i32),
-                    .mode = PairAddrMode.post_index,
-                ),
+                ctx
+                    .code
+                    .try_ldp_gp(
+                        RegWidth.w64,
+                        Gpr64.fp.as_zr(),
+                        Gpr64.lr.as_zr(),
+                        GprOrSp.sp,
+                        total_frame_bytes.as(i32),
+                        .mode = PairAddrMode.post_index,
+                    ),
             )!;
         } else {
-            map_enc(ctx.code.try_ldp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
+            map_enc(
+                ctx.code.try_ldp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32),
+            )!;
             map_enc(ctx.code.try_add_sp_imm(total_frame_bytes))!;
         }
     }
@@ -496,21 +505,27 @@ where
     if total_frame_bytes > 0u32 {
         if total_frame_bytes <= 512u32 {
             map_enc(
-                ctx.code.try_stp_gp(
-                    RegWidth.w64,
-                    Gpr64.fp.as_zr(),
-                    Gpr64.lr.as_zr(),
-                    GprOrSp.sp,
-                    0i32 - total_frame_bytes.as(i32),
-                    .mode = PairAddrMode.pre_index,
-                ),
+                ctx
+                    .code
+                    .try_stp_gp(
+                        RegWidth.w64,
+                        Gpr64.fp.as_zr(),
+                        Gpr64.lr.as_zr(),
+                        GprOrSp.sp,
+                        0i32 - total_frame_bytes.as(i32),
+                        .mode = PairAddrMode.pre_index,
+                    ),
             )!;
         } else if total_frame_bytes >= 4096u32 {
             map_enc(ctx.code.try_emit_inline_stack_probe(total_frame_bytes))!;
-            map_enc(ctx.code.try_stp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
+            map_enc(
+                ctx.code.try_stp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32),
+            )!;
         } else {
             map_enc(ctx.code.try_sub_sp_imm(total_frame_bytes))!;
-            map_enc(ctx.code.try_stp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
+            map_enc(
+                ctx.code.try_stp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32),
+            )!;
         }
         map_enc(ctx.code.try_mov_sp(Gpr64.fp.as_sp(), GprOrSp.sp))!;
         try_emit_callee_saves(
@@ -526,14 +541,18 @@ where
             let src_off = total_frame_bytes.as(i32) + sparam.byte_offset.as(i32);
             if sparam.is_addr {
                 map_enc(ctx.code.try_addr_plus_off(Gpr64.x16, Gpr64.fp.as_sp(), src_off))!;
-                map_enc(ctx.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), sparam.home_off))!;
+                map_enc(
+                    ctx.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), sparam.home_off),
+                )!;
             } else if sparam.is_vec {
                 map_enc(ctx.code.try_ldr_q_any_off(Vec128.v30, Gpr64.fp.as_sp(), src_off))!;
                 map_enc(ctx.code.try_str_q_any_off(Vec128.v30, Gpr64.fp.as_sp(), sparam.home_off))!;
             } else {
                 let lw = sparam.size_bytes.min(8u32);
                 map_enc(ctx.code.try_ldr_any_off(lw, Gpr64.x16, Gpr64.fp.as_sp(), src_off))!;
-                map_enc(ctx.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), sparam.home_off))!;
+                map_enc(
+                    ctx.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), sparam.home_off),
+                )!;
             }
         }
     }
@@ -666,8 +685,7 @@ where
     }
     let product = CguProduct<.A = A, .allocator = alloc> {
         header: header,
-        payload: ProductPayload<.A = A, .allocator = alloc>
-            .native_sections {
+        payload: ProductPayload<.A = A, .allocator = alloc>.native_sections {
             sections: sections,
             relocs: prod_relocs,
             debug_bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
@@ -699,8 +717,7 @@ where
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
 {
-    deliver_domain_alloc<
-        alloc>(
+    deliver_domain_alloc<alloc>(
         Aarch64CodegenErr,
         try_compile_flow_tpde_aarch64<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(graph, config),
     )

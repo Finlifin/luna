@@ -24,10 +24,8 @@ fn is_unsafe_fn_type(pool: *SemanticPool, term: TermId) -> bool {
 
 fn is_concrete_fn_type(pool: *SemanticPool, term: TermId) -> bool {
     var cur = term;
-    while
-        pool.contains(cur)
-            and (pool.tag_of(cur) matches .pure_function or .comptime_function or .unsafe_function)
-    {
+    while pool.contains(cur)
+        and (pool.tag_of(cur) matches .pure_function or .comptime_function or .unsafe_function) {
         let next? = TermId.from_raw(pool.data_of(cur)) else { break; }
         cur = next;
     }
@@ -37,13 +35,12 @@ fn is_concrete_fn_type(pool: *SemanticPool, term: TermId) -> bool {
 impl:invocations Vm {
     fn invocation_failure(*self, domain: TermId, status: i64) -> !ComptimeErr ComptimeVal {
         let empty = self.string_id(SymId.empty)!;
-        let fields =
-            [
-                self.arena.signed(status, TermId.ty_i32)!,
-                self.arena.signed(0i64, TermId.ty_isize)!,
-                empty,
-                empty,
-            ];
+        let fields = [
+            self.arena.signed(status, TermId.ty_i32)!,
+            self.arena.signed(0i64, TermId.ty_isize)!,
+            empty,
+            empty,
+        ];
         self.arena.aggregate(ArenaObjKind.TUPLE, domain, u32.MAX, fields.as_slice())
     }
 
@@ -67,7 +64,8 @@ impl:invocations Vm {
         }
         let target = self.arena.freeze_to_term(pool, value, TermId.ty_any)!;
         return error ComptimeErr.InvalidValue while not (pool.tag_of(target)
-            matches .val_fn or .val_fn_nullary);
+            matches .val_fn
+            or .val_fn_nullary);
         if not checked_safe_ty {
             let raw_decl = if pool.tag_of(target) == RawTermTag.val_fn_nullary {
                 pool.data_of(target)
@@ -102,7 +100,8 @@ impl:invocations Vm {
     fn host_list(*self, term: TermId, bytes: bool) -> !ComptimeErr void {
         let pool = self.pool.*;
         return error ComptimeErr.HostFailed while not (pool.tag_of(term)
-            matches .val_nominal or .val_list_concat);
+            matches .val_nominal
+            or .val_list_concat);
         let v = self.arena.materialize(pool, term)!;
         let row = self.arena.row(v)!;
         return error ComptimeErr.HostFailed while row.kind != ArenaObjKind.LIST

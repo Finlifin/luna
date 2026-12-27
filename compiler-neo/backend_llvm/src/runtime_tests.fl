@@ -184,13 +184,12 @@ fn forward_callback(program: *Program, ir: *IirUnit, name: str, acquire: bool) {
     let code = b.ir.load(ptr, b.ir.at_offset(addr_of(state), callback.bytes()));
     let slot = b.ir.at_offset(addr_of(state), count.bytes());
     b.ir.store(slot, b.ir.math(.add, b.ir.load(word, slot), b.ir.number(word, 1u64)));
-    let inputs =
-        [
-            b.ir.load(ptr, b.ir.at_offset(addr_of(state), BridgeWord.owner.bytes())),
-            b.ir.param(args[1usize].*, 1u32),
-            b.ir.param(args[2usize].*, 2u32),
-            b.ir.param(ptr, 3u32),
-        ];
+    let inputs = [
+        b.ir.load(ptr, b.ir.at_offset(addr_of(state), BridgeWord.owner.bytes())),
+        b.ir.param(args[1usize].*, 1u32),
+        b.ir.param(args[2usize].*, 2u32),
+        b.ir.param(ptr, 3u32),
+    ];
     let result = b.call_ptr(ret, code, inputs.as_slice(), .c).unwrap();
     b.finish(result);
 }
@@ -215,28 +214,26 @@ fn scoped_module(ctx: *llvm_kit.Context, m: *llvm_kit.Module, original: CodegenC
 
     let count = pool.alloc_term(RawTermTag.pointer, TermId.ty_usize.raw_u32());
     let receipt = pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32());
-    let a =
-        [
-            base.raw_u32(),
-            4u32,
-            provider.raw_u32(),
-            TermId.ty_usize.raw_u32(),
-            count.raw_u32(),
-            receipt.raw_u32(),
-            0u32,
-            convention,
-        ];
-    let r =
-        [
-            TermId.ty_void.raw_u32(),
-            4u32,
-            provider.raw_u32(),
-            base.raw_u32(),
-            TermId.ty_usize.raw_u32(),
-            receipt.raw_u32(),
-            0u32,
-            convention,
-        ];
+    let a = [
+        base.raw_u32(),
+        4u32,
+        provider.raw_u32(),
+        TermId.ty_usize.raw_u32(),
+        count.raw_u32(),
+        receipt.raw_u32(),
+        0u32,
+        convention,
+    ];
+    let r = [
+        TermId.ty_void.raw_u32(),
+        4u32,
+        provider.raw_u32(),
+        base.raw_u32(),
+        TermId.ty_usize.raw_u32(),
+        receipt.raw_u32(),
+        0u32,
+        convention,
+    ];
 
     let acquire = pool.intern(RawTermTag.function, 0u32, a.as_slice());
     let release = pool.intern(RawTermTag.function, 0u32, r.as_slice());

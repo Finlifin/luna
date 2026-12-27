@@ -68,8 +68,7 @@ impl RuntimeTypes {
                         ptr,
                         receipt_ty,
                         wide,
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 )!;
         Self {
             i1: ctx.integer(1u32)!,

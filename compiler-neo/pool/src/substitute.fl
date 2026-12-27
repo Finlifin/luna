@@ -367,16 +367,17 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             return self.try_bound(next, index, sort, .local = local)!;
         }
         if data_is_term(tag) {
-            let inner? =
-                self
-                    .shift_scoped(
-                        TermId.from_raw(row.data).unwrap(),
-                        amount,
-                        depth,
-                        lower,
-                        .path = path,
-                        .local = local,
-                    )! else { return null; }
+            let inner? = self
+                .shift_scoped(
+                    TermId.from_raw(row.data).unwrap(),
+                    amount,
+                    depth,
+                    lower,
+                    .path = path,
+                    .local = local,
+                )! else {
+                return null;
+            }
             return id while inner.raw_u32() == row.data;
             return self.try_alloc_term(tag, inner.raw_u32(), .local = local)!;
         }
@@ -410,16 +411,17 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             let kind = roles.step(i, raw);
             if kind == .term {
                 let nested_path = path or (is_reach_refinement and i == 2usize);
-                let shifted? =
-                    self
-                        .shift_scoped(
-                            TermId.from_raw(raw).unwrap(),
-                            amount,
-                            inner_depth,
-                            lower,
-                            .path = nested_path,
-                            .local = local,
-                        )! else { return null; }
+                let shifted? = self
+                    .shift_scoped(
+                        TermId.from_raw(raw).unwrap(),
+                        amount,
+                        inner_depth,
+                        lower,
+                        .path = nested_path,
+                        .local = local,
+                    )! else {
+                    return null;
+                }
                 let word = shifted.raw_u32();
                 if word != raw {
                     buf[i].* = word;
@@ -579,8 +581,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
     where
         outcomes self.substitute_outcomes(alloc, local),
     {
-        deliver_alloc<
-            alloc>(
+        deliver_alloc<alloc>(
             self.try_canonicalize_open_key(owner, decl, ordinary, signature, domains, .local = local),
         )
     }
@@ -676,18 +677,24 @@ test opening_a_qualified_signature_consumes_only_its_outer_frame {
     var pool = SemanticPool.new();
     let local = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let nested = pool.intern(.function, 0u32, [local.raw_u32(), 0u32].as_slice());
-    let words = [local.raw_u32(), 1u32, nested.raw_u32(), 0u32, luna_base.SymId.empty.raw_u32(), 1u32, encoding.COLLECTORS];
+    let words = [
+        local.raw_u32(),
+        1u32,
+        nested.raw_u32(),
+        0u32,
+        luna_base.SymId.empty.raw_u32(),
+        1u32,
+        encoding.COLLECTORS,
+    ];
     let sig = pool.intern_checked(.function, 0u32, words.as_slice()).unwrap();
     let args = [TypeRef.pure_core(TermId.ty_i32)];
     var wrapped = sig;
-    for
-        tag in [
-            RawTermTag.pure_function,
-            RawTermTag.unsafe_function,
-            RawTermTag.comptime_function,
-            RawTermTag.nf_function,
-        ]
-    {
+    for tag in [
+        RawTermTag.pure_function,
+        RawTermTag.unsafe_function,
+        RawTermTag.comptime_function,
+        RawTermTag.nf_function,
+    ] {
         wrapped = pool.alloc_term(tag, wrapped.raw_u32());
     }
     let closed = pool.subst_term(wrapped, args.as_slice());

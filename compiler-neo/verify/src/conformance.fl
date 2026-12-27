@@ -258,15 +258,17 @@ fn check_method(
                         let eff_body = owned.ref;
                         if eff_body.root.* is eff_root? do {
                             var collected = Vec<Fact>.new();
-                            let ok = contracts.collect(
-                                fc.pool,
-                                eff_body,
-                                eff_root,
-                                collected.ref,
-                                0u32,
-                                false,
-                                .fc = fc,
-                            );
+                            let ok =
+                                contracts
+                                    .collect(
+                                        fc.pool,
+                                        eff_body,
+                                        eff_root,
+                                        collected.ref,
+                                        0u32,
+                                        false,
+                                        .fc = fc,
+                                    );
                             if ok is _! do {
                                 for j in 0usize..collected.len() {
                                     let ef = collected.get(j).unwrap();
@@ -288,7 +290,14 @@ fn check_method(
         }
     }
     resources.requirement.* = required;
-    check_bounds(resources, contract.ref, root, .explicit_return = explicit_return, .fc = fc, .body = body)!;
+    check_bounds(
+        resources,
+        contract.ref,
+        root,
+        .explicit_return = explicit_return,
+        .fc = fc,
+        .body = body,
+    )!;
     let value_receiver = receiver_input(fc, required)!;
     if interface_pure or value_receiver {
         let sig = signatures.Signature.read(fc, member)!;
@@ -380,12 +389,24 @@ fn check_bounds(
             -- by its trait, or step through a raw storage handle when
             -- using automatic element transport.
             if explicit_return or body.is_some() {
-                continue while graphs.indirect_return_allowed(
-                    required, explicit_return, access.place, root, fc, body,
-                )!
-                    or graphs.struct_fields_return_allowed(
-                        required, explicit_return, access.place, root, fc, body,
-                    )!;
+                continue while graphs
+                    .indirect_return_allowed(
+                        required,
+                        explicit_return,
+                        access.place,
+                        root,
+                        fc,
+                        body,
+                    )!
+                    or graphs
+                        .struct_fields_return_allowed(
+                            required,
+                            explicit_return,
+                            access.place,
+                            root,
+                            fc,
+                            body,
+                        )!;
             }
         } else {
             -- The signature default permits a read or mutation of the
@@ -476,7 +497,9 @@ test trait_indirect_result_covers_only_projected_views_of_the_declared_input {
     for p in [view, field, other.project(1u32, id).unwrap().pointee(id).unwrap()] {
         var resources = ResourceGraph {}
         resources.record(Fact { action: .returned, place: p }, id).unwrap();
-        std.panic.assert(check_bounds(resources.ref, allowed.ref, id) matches error VerifyErr.TraitContract(_));
+        std
+            .panic
+            .assert(check_bounds(resources.ref, allowed.ref, id) matches error VerifyErr.TraitContract(_));
         let checked = check_bounds(resources.ref, allowed.ref, id, .explicit_return = true);
         if p == view {
             checked.unwrap();

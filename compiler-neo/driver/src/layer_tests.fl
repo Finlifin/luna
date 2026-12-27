@@ -160,11 +160,10 @@ fn symbol_record(fc: *Fcu, text: str) -> DeclId {
     let decl = fc.decls.add(.name = sym, .exported = true);
     let words = [1u32, sym.raw_u32(), TermId.ty_i32.raw_u32()];
     let record = fc.pool.intern_checked(RawTermTag.record, 0u32, words.as_slice()).unwrap();
-    let fields =
-        [
-            fc.pool.alloc_term(RawTermTag.val_str, sym.raw_u32()),
-            fc.pool.alloc_term(RawTermTag.val_symbol, sym.raw_u32()),
-        ];
+    let fields = [
+        fc.pool.alloc_term(RawTermTag.val_str, sym.raw_u32()),
+        fc.pool.alloc_term(RawTermTag.val_symbol, sym.raw_u32()),
+    ];
     std.panic.assert(fc.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.pool, record).unwrap()));
     std.panic.assert(fc.decls.set_fields(decl, fields.as_slice()));
     decl
@@ -453,11 +452,10 @@ fn extend_package(source: str, key: Digest256, output: str) -> !FlimgErr Digest2
 
     -- One local owner and one imported owner share a runtime argument
     -- index. Their identities must survive rebasing both packages.
-    let atoms =
-        [
-            RuntimeAtom { kind: .rigid_param, payload_a: owner.raw_u32(), payload_b: 7u32 },
-            RuntimeAtom { kind: .rigid_param, payload_a: record.raw_u32(), payload_b: 7u32 },
-        ];
+    let atoms = [
+        RuntimeAtom { kind: .rigid_param, payload_a: owner.raw_u32(), payload_b: 7u32 },
+        RuntimeAtom { kind: .rigid_param, payload_a: record.raw_u32(), payload_b: 7u32 },
+    ];
     let holes = [fc.ref.pool.runtime_hole(0u16), fc.ref.pool.runtime_hole(1u16)];
     let core = fc.ref.pool.application(RawTermTag.nominal, owner, holes.as_slice());
     let ty = TypeRef.with_env(core, fc.ref.pool.intern_env(atoms.as_slice()));

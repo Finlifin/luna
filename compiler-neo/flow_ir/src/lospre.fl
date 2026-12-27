@@ -67,10 +67,10 @@ impl LospreConfig {
 -- 单候选表达式每个顶点的 4-bit 特征标志
 ^attrs.packed.bit
 pub struct VertexCandFlags {
-    pub used: bool,          -- v ∈ U
-    pub invalidated: bool,   -- v ∈ I
-    pub allowed_live: bool,  -- 操作数已支配且非早退出口
-    pub anticipable: bool,   -- 向下必用（P1+ 非可推测表达式安全门禁）
+    pub used: bool,         -- v ∈ U
+    pub invalidated: bool,  -- v ∈ I
+    pub allowed_live: bool, -- 操作数已支配且非早退出口
+    pub anticipable: bool,  -- 向下必用（P1+ 非可推测表达式安全门禁）
     pub _pad: u4,
 }
 
@@ -604,8 +604,10 @@ where
         realloc_effect(union_view(scratch, skel), scratch.all_views(), alloc)
             and read(v_flags, v_freq, pressure),
 {
-    deliver_domain_alloc<
-        alloc>(SplErr, try_solve_lospre_candidate(skel, v_flags, v_freq, pressure, cand, cfg, scratch))
+    deliver_domain_alloc<alloc>(
+        SplErr,
+        try_solve_lospre_candidate(skel, v_flags, v_freq, pressure, cand, cfg, scratch),
+    )
 }
 
 -- 将已接纳 LOSPRE 解的保活顶点增量反馈进 PressureMap，避免多候选争抢最后空闲寄存器

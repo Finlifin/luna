@@ -173,7 +173,8 @@ impl MappedBytes {
 
 test checksum_chunk_index_supports_non_power_of_two_widths {
     for width in [1usize, 7usize, 16usize, 33usize] {
-        let mapped = MappedBytes.new(Mapping.anonymous(192usize).unwrap(), 0usize, 192usize, width).unwrap();
+        let mapped =
+            MappedBytes.new(Mapping.anonymous(192usize).unwrap(), 0usize, 192usize, width).unwrap();
         for i in 0usize..192usize {
             std.panic.assert_eq(mapped.owner().chunk_at(i), i / width);
         }

@@ -12,7 +12,11 @@ use std.prelude.*;
 use unroll.{CountedThetaInfo, lookup_val_remap, try_emit_const_int}
 use vectorize.{slice_contains_nid, try_emit_simd_op}
 
-fn literal(graph: *FlowGraph<.A = A, .allocator = alloc>, val: FlowValId) -> ?bool where A :- Allocator, quote alloc: lift *A {
+fn literal(graph: *FlowGraph<.A = A, .allocator = alloc>, val: FlowValId) -> ?bool
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+{
     return null while val.is_region_arg();
     let row = graph.hot_row(FlowNodeId.from_index(val.slot_index())?)?;
     return null while row.op != .const_int
@@ -51,14 +55,22 @@ fn is_mask(
         or not row.flags.terminates
         or purity_rank(row.flags.purity()) < 4u8;
     let p? = graph.decode_packet(id) else { return false; }
-    p.val_in.len() == 2u32 and p.val_out_tys.len() == 1u32 and p.state_in.is_empty() and p.state_out.is_empty()
+    p.val_in.len() == 2u32
+        and p.val_out_tys.len() == 1u32
+        and p.state_in.is_empty()
+        and p.state_out.is_empty()
 }
 
-fn operation(graph: *FlowGraph<.A = A, .allocator = alloc>, p: FlowPacket) -> ?SimdSubOp where A :- Allocator, quote alloc: lift *A {
+fn operation(graph: *FlowGraph<.A = A, .allocator = alloc>, p: FlowPacket) -> ?SimdSubOp
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+{
     let code = graph.packet_aux(p, 0usize)?;
     let n = p.val_in.len();
     if n == 3u32 and code == FlowIntBinOp.cmov_select.code() {
-        return null while p.aux.len() != 2u32 or graph.packet_aux(p, 1usize)? != OverflowMode.wrapping.code();
+        return null while p.aux.len() != 2u32
+            or graph.packet_aux(p, 1usize)? != OverflowMode.wrapping.code();
         return SimdSubOp.select;
     }
     return null while p.aux.len() != 1u32;
@@ -87,7 +99,9 @@ fn can_combine(
         or not row.flags.terminates
         or purity_rank(row.flags.purity()) < 4u8;
     let p? = graph.decode_packet(id) else { return false; }
-    return false while p.val_out_tys.len() != 1u32 or not p.state_in.is_empty() or not p.state_out.is_empty();
+    return false while p.val_out_tys.len() != 1u32
+        or not p.state_in.is_empty()
+        or not p.state_out.is_empty();
     let op? = operation(graph, p) else { return false; }
     return false while op == .select != (row.op == .int_binary);
     for i in 0usize..p.val_in.len_usize() {
@@ -130,13 +144,44 @@ where
         if literals[i].* is truth? do {
             -- Build true at the vector width, independent of the IV type.
             let c = try_emit_const_int(graph, region, vec_ty, 0u64, out)!;
-            let zero = try_emit_simd_op(graph, region, vec_ty, SimdSubOp.splat.code(), bits, lanes, 0u32, [c].as_slice(), out)!;
+            let zero =
+                try_emit_simd_op(
+                    graph,
+                    region,
+                    vec_ty,
+                    SimdSubOp.splat.code(),
+                    bits,
+                    lanes,
+                    0u32,
+                    [c].as_slice(),
+                    out,
+                )!;
             args[i].* = if truth {
-                try_emit_simd_op(graph, region, vec_ty, SimdSubOp.bit_not.code(), bits, lanes, 0u32, [zero].as_slice(), out)!
+                try_emit_simd_op(
+                    graph,
+                    region,
+                    vec_ty,
+                    SimdSubOp.bit_not.code(),
+                    bits,
+                    lanes,
+                    0u32,
+                    [zero].as_slice(),
+                    out,
+                )!
             } else {
                 zero
             }
         }
     }
-    try_emit_simd_op(graph, region, vec_ty, op.code(), bits, lanes, 0u32, args.as_slice().slice(0usize, p.val_in.len_usize()).unwrap(), out)
+    try_emit_simd_op(
+        graph,
+        region,
+        vec_ty,
+        op.code(),
+        bits,
+        lanes,
+        0u32,
+        args.as_slice().slice(0usize, p.val_in.len_usize()).unwrap(),
+        out,
+    )
 }

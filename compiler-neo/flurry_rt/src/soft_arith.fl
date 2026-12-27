@@ -464,8 +464,11 @@ pub pure fn flurry_f32_to_f16(x: f32) -> u16 {
     let h_frac = builtin.math.wrapping_shr(frac, 13u32);
     let rem = builtin.math.bit_and(frac, 0x1FFFu32);
     let round_up = rem > 0x1000u32 or (rem == 0x1000u32 and builtin.math.bit_and(h_frac, 1u32) != 0u32);
-    let combined = builtin.math.bit_or(builtin.math.wrapping_shl(h_exp, 10u32), h_frac)
-        + if round_up { 1u32 } else { 0u32 }
+    let combined = builtin.math.bit_or(builtin.math.wrapping_shl(h_exp, 10u32), h_frac) + if round_up {
+        1u32
+    } else {
+        0u32
+    }
     builtin.math.bit_or(sign16, combined.as(u16))
 }
 

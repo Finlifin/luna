@@ -8,8 +8,8 @@ use luna_base.SymId;
 use luna_body_ir.{BodyIrBuilder, ExprId, InstanceArgs, LocalMeta}
 use luna_pool.{RawTermTag, RuntimeAtom, TermId, TypeId, TypeRef}
 use pipeline.IirVerifyErr;
-use std.prelude.*;
 use std.collections.HashSet;
+use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 
 -- Reconstruct the local address space of this IIR instance. Hidden
@@ -85,15 +85,16 @@ pub fn append_carrier(
 where
     outcomes
         unit.opt_extra_outcomes(DefaultAllocator.default)
-            and kill(unit.inst_view()) and modify(fc)
-            and fc.pool.intern_outcomes(DefaultAllocator.default) and io_effect(),
+            and kill(unit.inst_view())
+            and modify(fc)
+            and fc.pool.intern_outcomes(DefaultAllocator.default)
+            and io_effect(),
 {
     let pool = fc.pool;
     let slot = atom.kind match {
         .rigid_param
             if atom.payload_a
-                == unit.physical_key.decl.*
-                    .raw_u32() =>
+                == unit.physical_key.decl.*.raw_u32() =>
             unit
                 .env_params
                 .get(atom.payload_b.as(usize))
@@ -107,8 +108,7 @@ where
     let owner = unit.locals.get(slot.as(usize)).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
     let ty = TypeId.from_term(pool, owner.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
     let read = unit.append(RawIirOp.local, slot.as(u64), ty, owner.env, span);
-    return read while atom.kind == .rigid_param
-        or (atom.kind == .local_slot and atom.payload_b == 0u32);
+    return read while atom.kind == .rigid_param or (atom.kind == .local_slot and atom.payload_b == 0u32);
     var p = Packet.new();
     p.push(read);
 

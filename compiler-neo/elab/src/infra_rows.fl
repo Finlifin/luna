@@ -103,9 +103,14 @@ impl:rows Binder {
                     let n = bound.value;
                     if n >= i32.MIN.as(i128) and n <= i32.MAX.as(i128) {
                         return self
-                            .fc.*
+                            .fc
+                            .*
                             .pool
-                            .alloc_term(RawTermTag.val_int, n.as(i32)'bitvec.as(u32), .local = self.pool_local.*);
+                            .alloc_term(
+                                RawTermTag.val_int,
+                                n.as(i32)'bitvec.as(u32),
+                                .local = self.pool_local.*,
+                            );
                     }
                     return literals.wide_integer(self.fc.*, n.unsigned_abs(), n < 0i128);
                 }
@@ -124,7 +129,9 @@ impl:rows Binder {
                             return error ElabErr.InvalidType while local.ty.core != TermId.ty_type;
                             let scope = self.alias_scope.*.ok_or(ElabErr.InvalidType)!;
                             scope.import_type(pool, unit, v)!
-                        } else { v.core }
+                        } else {
+                            v.core
+                        }
                         return pool.try_lift_under_binders(core, self.frames.*)! {
                             _ => return error ElabErr.BudgetExhausted,
                         }
@@ -325,11 +332,13 @@ impl:rows Binder {
                         }
                         return literals
                             .wide_integer(fc, result.as(u128), false) while result > i32.MAX.as(u64);
-                        return fc.pool.alloc_term(
-                            RawTermTag.val_int,
-                            result.as(u32),
-                            .local = self.pool_local.*,
-                        );
+                        return fc
+                            .pool
+                            .alloc_term(
+                                RawTermTag.val_int,
+                                result.as(u32),
+                                .local = self.pool_local.*,
+                            );
                     }
                 }
 
@@ -525,7 +534,11 @@ impl:rows Binder {
             if level == 0u32 or method_subst.is_empty() {
                 outer.core
             } else {
-                fc.pool.try_instantiate(outer, method_subst.as_slice(), .local = self.pool_local.*).unwrap().core
+                fc
+                    .pool
+                    .try_instantiate(outer, method_subst.as_slice(), .local = self.pool_local.*)
+                    .unwrap()
+                    .core
             }
         } else if method_subst.is_empty() {
             raw_domain
@@ -604,8 +617,11 @@ test rigid_error_computations_lift_known_members_into_the_outer_row {
     std.panic.assert_eq(pool.extra_word(result, 1usize), 2u32);
     let first = TermId.from_raw(pool.extra_word(result, 2usize).unwrap()).unwrap();
     let second = TermId.from_raw(pool.extra_word(result, 3usize).unwrap()).unwrap();
-    let (call, error_member) =
-        if pool.tag_of(first) == .comptime_call { (first, second) } else { (second, first) }
+    let (call, error_member) = if pool.tag_of(first) == .comptime_call {
+        (first, second)
+    } else {
+        (second, first)
+    }
     std.panic.assert(pool.bound_parts(error_member) matches (0u32, 1u32, 0u32));
     std.panic.assert_eq(pool.tag_of(call), RawTermTag.comptime_call);
     std
@@ -673,14 +689,13 @@ test signature_views_follow_generic_bounds_and_supertraits {
 }
 
 test signature_views_reject_unrelated_and_ambiguous_providers {
-    let fixtures =
-        [
-            "trait Store { fn region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where "
-            "T :- Store;",
-            "trait First { spec fn region(*self) -> MemoryView; } trait Second { spec fn "
-            "region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where T :- First, "
-            "requires T :- Second;",
-        ];
+    let fixtures = [
+        "trait Store { fn region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where "
+        "T :- Store;",
+        "trait First { spec fn region(*self) -> MemoryView; } trait Second { spec fn "
+        "region(*self) -> MemoryView; } fn read(x:*T) -> &x.region() ?*u32 where T :- First, "
+        "requires T :- Second;",
+    ];
     for i in 0usize..fixtures.len() {
         var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
         let file = expr_tests.frontend(fixtures[i].*, fc.ref.strings);

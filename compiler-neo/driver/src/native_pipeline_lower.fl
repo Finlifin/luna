@@ -7,6 +7,18 @@
 use codegen.Bindings;
 use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PackageId, PurityTier, SymId, TargetSpec}
 use luna_fcu.{Fcu, FnVerificationSummary}
+use luna_flow_ir.lower_codegen_unit;
+use luna_flow_ir.native_inline.{MAX_INLINE_ROUNDS, build_unit_summary}
+use luna_flow_ir.native_lower.{
+    EffectSynthContext,
+    LoweredCallFacts,
+    SyntheticFlowUnit,
+    UnitSymTable,
+    populate_layout_world,
+}
+use luna_flow_ir.native_return_abi.{ReturnAbiUnit, specialize}
+use luna_flow_ir.native_rodata.RodataTable;
+use luna_flow_ir.native_symbols.{SymSet, resolve_extern_c_imports}
 use luna_flow_ir.{
     FLOW_RET_ABI_SCALAR,
     FlowAtomicOp,
@@ -54,25 +66,13 @@ use native_attrs.{
     profile_for_options,
     resolve_item_attrs,
 }
-use luna_flow_ir.native_inline.{MAX_INLINE_ROUNDS, build_unit_summary}
-use luna_flow_ir.native_return_abi.{ReturnAbiUnit, specialize}
 use native_inline.{
     optimize_flow_midend,
     pre_inline_clean_flow,
     prepare_phase1_rule_pool,
     run_cross_cgu_inlining_round,
 }
-use luna_flow_ir.lower_codegen_unit;
-use luna_flow_ir.native_lower.{
-    EffectSynthContext,
-    LoweredCallFacts,
-    SyntheticFlowUnit,
-    UnitSymTable,
-    populate_layout_world,
-}
 use native_pipeline_hydrate.is_text_section_kind;
-use luna_flow_ir.native_rodata.RodataTable;
-use luna_flow_ir.native_symbols.{SymSet, resolve_extern_c_imports}
 use native_rt.finalize_user_product_pre_seal;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use requests.{BackendKind, DriverErr, SessionOptions}
@@ -153,7 +153,9 @@ fn lower_ready(
         rodata,
         ready.entry.*,
         .effect_synth = synth,
-    )! { _ => return error DriverErr.CompilationFailed, }
+    )! {
+        _ => return error DriverErr.CompilationFailed,
+    }
 }
 
 impl Task for FlowJob {
@@ -175,10 +177,7 @@ impl Task for FlowJob {
             _ => return Control.proceed,
         }
         return Control.proceed while synth.retry;
-        batch
-            .results
-            .*[i]
-            .* = LowerResult {
+        batch.results.*[i].* = LowerResult {
             low: output,
             uses_effect_rt: synth.uses_effect_rt,
             uses_capturing_rt: synth.uses_capturing_rt,
@@ -500,13 +499,16 @@ fn fold_byte_predicate(
 ) -> !DriverErr void
 where
     outcomes
-        read(unit, fc) and fc.pool.intern_outcomes(DefaultAllocator.default)
-            and fc.strings.intern_io_outcomes() and graph.mutate_outcomes(DefaultAllocator.default)
-            and modify(imports, data) and kill(imports.buffer()) and kill(data.entries.buffer()),
+        read(unit, fc)
+            and fc.pool.intern_outcomes(DefaultAllocator.default)
+            and fc.strings.intern_io_outcomes()
+            and graph.mutate_outcomes(DefaultAllocator.default)
+            and modify(imports, data)
+            and kill(imports.buffer())
+            and kill(data.entries.buffer()),
 {
-    let (lo, hi, table)? = native_finite.byte_predicate(unit, graph, imports.as_slice(), data) else {
-        return;
-    }
+    let (lo, hi, table)? = native_finite
+        .byte_predicate(unit, graph, imports.as_slice(), data) else { return; }
 
     -- Prefer one range check for a contiguous interval. Sparse sets
     -- confined to one word use a bounded bit index. Larger sets share
@@ -532,7 +534,9 @@ where
             }
         }
     } else if not contiguous {
-        let sym = data.intern_byte_map(fc, table)! { _ => return error DriverErr.CompilationFailed, }
+        let sym = data.intern_byte_map(fc, table)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
         imports.push(sym);
     }
     let name = fc.strings.get(graph.symbol.*).ok_or(DriverErr.CompilationFailed)!;
@@ -695,10 +699,9 @@ fn run_inlining_rounds(
 ) -> !DriverErr Tuple<std.collections.HashMap<SymId, usize>, Vec<u32>>
 where
     requires separated(union_view(fc, flows), early),
-    requires
-        separated(fc, union_view(metas, flows, summaries))
-            and separated(metas, union_view(flows, summaries))
-            and separated(flows, summaries),
+    requires separated(fc, union_view(metas, flows, summaries))
+        and separated(metas, union_view(flows, summaries))
+        and separated(flows, summaries),
 {
     let flow_features = FlowIsaMask { bits: features.bits() }
 
@@ -764,8 +767,12 @@ where
                 changed_at.get(i).unwrap() == 0u32 and m.plan.profile.*.unwrap_or(.debug) == .max_opt
             {
                 if luna_flow_ir.native_inline.should_snapshot_wrapper(caller_flow.ref, summaries[i]) {
-                    caller_flow.try_snapshot()! { _ => return error DriverErr.CompilationFailed, }
-                } else { null }
+                    caller_flow.try_snapshot()! {
+                        _ => return error DriverErr.CompilationFailed,
+                    }
+                } else {
+                    null
+                }
             } else {
                 null
             }
@@ -855,8 +862,7 @@ where
     var methods = Vec<CodegenMethod>.new();
     var units =
         codegen
-            .instances<
-                fc>(
+            .instances<fc>(
                 pkg,
                 selected,
                 opts,
@@ -881,15 +887,16 @@ where
     var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
     populate_layout_world(layout_world.ref, info.ref);
 
-    let rodata =
-        RodataTable
-            .collect_from_units(
-                fc,
-                units.as_slice(),
-                info.ref,
-                layout_world.ref,
-                .tag_tables = backend == .max_opt,
-            )! { _ => return error DriverErr.CompilationFailed, }
+    let rodata = RodataTable
+        .collect_from_units(
+            fc,
+            units.as_slice(),
+            info.ref,
+            layout_world.ref,
+            .tag_tables = backend == .max_opt,
+        )! {
+        _ => return error DriverErr.CompilationFailed,
+    }
     timings.add_iir_us(prof, t_iir);
     timings.set_units(prof, units.len());
 
@@ -932,11 +939,7 @@ where
         let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
         let effective_hint = if
             resolved_attrs.inline_hint == .normal and is_option_case_helper(info.ref, u.physical_key.*)
-        {
-            InlineHint.always
-        } else {
-            resolved_attrs.inline_hint
-        }
+        { InlineHint.always } else { resolved_attrs.inline_hint }
         let plan = resolved_attrs.plan;
         let aug_hash = if resolved_attrs.is_default_plan {
             default_aug_hash
@@ -952,11 +955,8 @@ where
             unit_syms_tbl
                 .lookup_key(u.physical_key.*)
                 .unwrap_or(
-                    if u.symbol.* != SymId.empty {
-                        u.symbol.*
-                    } else {
-                        unit_syms_tbl.lookup_decl(fc, decl)
-                    },
+                    if u.symbol.*
+                        != SymId.empty { u.symbol.* } else { unit_syms_tbl.lookup_decl(fc, decl) },
                 );
         var is_entry = fc.strings.get(sym).unwrap_or("") == "main";
         if entry_decl is ed? do {
@@ -1013,7 +1013,8 @@ where
                             index: physical,
                             symbol: sym,
                             key: key,
-                            local_requests_only: luna_flow_ir.native_lower
+                            local_requests_only: luna_flow_ir
+                                .native_lower
                                 .local_requests_only(fc.pool, u, unit_syms_tbl.ref),
                         },
                     );
@@ -1079,7 +1080,10 @@ where
             if not bundle.instances.is_empty() {
                 let payload_len = bundle.payload_len.*;
                 var bundle_idx =
-                    std.collections.HashMap<PhysicalCodegenKey, usize>.with_capacity(bundle.instances.len());
+                    std
+                        .collections
+                        .HashMap<PhysicalCodegenKey, usize>
+                        .with_capacity(bundle.instances.len());
                 for bi in 0usize..bundle.instances.len() {
                     let _ = bundle_idx.insert(bundle.instances[bi].physical_key.*, bi);
                 }
@@ -1108,18 +1112,16 @@ where
                         or builtin.math.bit_and(flags, codegen_cache.INC_INST_HAS_DYN_DISPATCH) != 0u8
                         or builtin.math.bit_and(flags, codegen_cache.INC_INST_WAS_INLINED) != 0u8;
                     let is_entry_role = ready.atom_key.role.* matches .domain_entry(_);
-                    let cached_entry =
-                        builtin.math.bit_and(flags, codegen_cache.INC_INST_IS_ENTRY) != 0u8;
-                    let cached_test =
-                        builtin.math.bit_and(flags, codegen_cache.INC_INST_IS_TEST) != 0u8;
-                    let cached_tctx =
-                        builtin.math.bit_and(flags, codegen_cache.INC_INST_TAKES_CTX) != 0u8;
+                    let cached_entry = builtin.math.bit_and(flags, codegen_cache.INC_INST_IS_ENTRY) != 0u8;
+                    let cached_test = builtin.math.bit_and(flags, codegen_cache.INC_INST_IS_TEST) != 0u8;
+                    let cached_tctx = builtin.math.bit_and(flags, codegen_cache.INC_INST_TAKES_CTX) != 0u8;
                     continue while is_entry_role != cached_entry
                         or u.link_attrs.is_test.* != cached_test
                         or luna_flow_ir.native_lower.unit_takes_exec_ctx(fc.pool, u) != cached_tctx;
                     let cur_sym = fc.strings.get(ready.sym.*).unwrap_or("");
                     continue while inst.sym_name.as_str() != cur_sym;
-                    let cdig = codegen_cache.compute_callee_sig_digest(fc, u, abi_by_key.ref, sym_by_key.ref);
+                    let cdig =
+                        codegen_cache.compute_callee_sig_digest(fc, u, abi_by_key.ref, sym_by_key.ref);
                     continue while inst.callee_sig_digest.* != cdig;
                     let off = inst.flprod_off.*.as(usize);
                     let len = inst.flprod_len.*.as(usize);
@@ -1296,21 +1298,22 @@ where
                 next_bound += 1usize;
                 bound.context_free = bound.context_free or independent.get(bound.arm).unwrap_or(false);
                 let u = units[bound.source.index];
-                let low =
-                    lower_codegen_unit(
-                        fc,
-                        u,
-                        unit_syms_tbl.ref,
-                        info.ref,
-                        bound.symbol,
-                        null,
-                        Slice<u32>.empty(),
-                        layout_world.ref,
-                        rodata.ref,
-                        false,
-                        .effect_synth = effect_synth.ref,
-                        .bound_call = bound,
-                    )! { _ => return error DriverErr.CompilationFailed, }
+                let low = lower_codegen_unit(
+                    fc,
+                    u,
+                    unit_syms_tbl.ref,
+                    info.ref,
+                    bound.symbol,
+                    null,
+                    Slice<u32>.empty(),
+                    layout_world.ref,
+                    rodata.ref,
+                    false,
+                    .effect_synth = effect_synth.ref,
+                    .bound_call = bound,
+                )! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
                 let bound_owner: ?DeclId = if arm_positions.get(bound.arm) is ai? do {
                     effect_synth.synth_units[ai].owner_decl.*
                 } else {
@@ -1369,9 +1372,11 @@ where
                 let _ = effect_synth.synth_units.swap(ai, last);
                 var arm = effect_synth.synth_units.pop().unwrap();
                 let pre_arm_nodes = helper.graph.node_count();
-                let spliced_arm =
-                    luna_flow_ir.native_inline
-                        .inline_private_effect(fc.pool, helper.ref, arm.ref, flow_features, ptr_bytes)! { _ => return error DriverErr.CompilationFailed, }
+                let spliced_arm = luna_flow_ir
+                    .native_inline
+                    .inline_private_effect(fc.pool, helper.ref, arm.ref, flow_features, ptr_bytes)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
                 pre_inline_clean_flow(helper.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
                 if spliced_arm.is_some() {
                     var post_extra = Vec<SymId>.new();
@@ -1459,7 +1464,8 @@ where
         for index in 0usize..count {
             let i = order.scc_members.get(index).unwrap().as(usize);
             let host_unit = effect_synth.synth_units[i];
-            continue while host_unit.is_rt_helper.* or (host_unit.bound_arm.*.is_none() and host_unit.arm_ctx.*.is_none());
+            continue while host_unit.is_rt_helper.*
+                or (host_unit.bound_arm.*.is_none() and host_unit.arm_ctx.*.is_none());
             let _ = effect_synth.synth_units.swap(i, last);
             var host = effect_synth.synth_units.pop().unwrap();
             var changed = false;
@@ -1470,20 +1476,23 @@ where
                 continue while order.node_to_scc.get(pos) == order.node_to_scc.get(i);
                 let at = if pos == last { i } else { pos }
                 let cand = effect_synth.synth_units[at];
-                continue while cand.is_rt_helper.* or (cand.bound_arm.*.is_none() and cand.arm_ctx.*.is_none());
+                continue while cand.is_rt_helper.*
+                    or (cand.bound_arm.*.is_none() and cand.arm_ctx.*.is_none());
                 let tail = last - 1usize;
                 let _ = effect_synth.synth_units.swap(at, tail);
                 var producer = effect_synth.synth_units.pop().unwrap();
-                let merged =
-                    luna_flow_ir.native_inline
-                        .inline_private_effect(
-                            fc.pool,
-                            host.ref,
-                            producer.ref,
-                            flow_features,
-                            ptr_bytes,
-                            .loop_callee = true,
-                        )! { _ => return error DriverErr.CompilationFailed, }
+                let merged = luna_flow_ir
+                    .native_inline
+                    .inline_private_effect(
+                        fc.pool,
+                        host.ref,
+                        producer.ref,
+                        flow_features,
+                        ptr_bytes,
+                        .loop_callee = true,
+                    )! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
                 changed = changed or merged.is_some();
                 effect_synth.synth_units.push(producer);
                 let _ = effect_synth.synth_units.swap(at, tail);
@@ -1583,7 +1592,8 @@ where
                     let _ = effect_synth.synth_units.swap(pos, last);
                     var producer = effect_synth.synth_units.pop().unwrap();
                     if
-                        luna_flow_ir.native_inline
+                        luna_flow_ir
+                            .native_inline
                             .inline_private_effect(
                                 fc.pool,
                                 host.ref,
@@ -1592,7 +1602,9 @@ where
                                 ptr_bytes,
                                 .loop_callee = true,
                                 .ceiling = plan.max_frame_bytes,
-                            )! { _ => return error DriverErr.CompilationFailed, } is digest? do
+                            )! {
+                            _ => return error DriverErr.CompilationFailed,
+                        } is digest? do
                     {
                         deps.push(digest);
                         pass_changed = true;
@@ -1683,23 +1695,29 @@ where
         var candidates = Vec<ReturnAbiUnit>.with_capacity(lowered.len());
         for li in 0usize..lowered.len() {
             let item = lowered[li];
-            candidates.push(ReturnAbiUnit {
-                unit_idx: item.unit_idx.*,
-                sym: item.sym.*,
-                flow: item.flow,
-                imports: item.import_syms.as_slice(),
-                eligible: (item.atom_key.role.* matches .normal_fn)
-                    and not item.plan.is_naked.* and item.plan.multiversion.is_empty(),
-            });
+            candidates
+                .push(
+                    ReturnAbiUnit {
+                        unit_idx: item.unit_idx.*,
+                        sym: item.sym.*,
+                        flow: item.flow,
+                        imports: item.import_syms.as_slice(),
+                        eligible: (item.atom_key.role.* matches .normal_fn)
+                            and not item.plan.is_naked.*
+                            and item.plan.multiversion.is_empty(),
+                    }
+                );
         }
         specialize(
-                fc,
-                layout_world.ref,
-                units.as_slice(),
-                candidates.ref,
-                effect_synth.synth_units.ref,
-                rodata.ref,
-            )! { _ => return error DriverErr.CompilationFailed, }
+            fc,
+            layout_world.ref,
+            units.as_slice(),
+            candidates.ref,
+            effect_synth.synth_units.ref,
+            rodata.ref,
+        )! {
+            _ => return error DriverErr.CompilationFailed,
+        }
         for li in 0usize..lowered.len() {
             let fg = lowered[li].flow;
             let after_len = if fg.root_region.* is root_rid? do {
@@ -1746,8 +1764,7 @@ where
     var methods = Vec<CodegenMethod>.new();
     let units =
         codegen
-            .instances<
-                fc>(
+            .instances<fc>(
                 pkg,
                 target_decl,
                 opts,
@@ -1771,7 +1788,9 @@ where
     let ptr_bytes = 8u32;
     var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
     populate_layout_world(layout_world.ref, info.ref);
-    var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref, layout_world.ref)! { _ => return error DriverErr.CompilationFailed, }
+    var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref, layout_world.ref)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
 
     let domain_sym = intern_str(fc, "host.native")!;
     let layout_spec =
@@ -1815,26 +1834,28 @@ where
         }
     }
 
-    var low =
-        lower_codegen_unit(
-            fc,
-            u,
-            unit_syms_tbl.ref,
-            info.ref,
-            sym,
-            maybe_summary,
-            extra_words.as_slice(),
-            layout_world.ref,
-            rodata.ref,
-            false,
-        )! { _ => return error DriverErr.CompilationFailed, }
+    var low = lower_codegen_unit(
+        fc,
+        u,
+        unit_syms_tbl.ref,
+        info.ref,
+        sym,
+        maybe_summary,
+        extra_words.as_slice(),
+        layout_world.ref,
+        rodata.ref,
+        false,
+    )! {
+        _ => return error DriverErr.CompilationFailed,
+    }
     return null while not preserve_calls and not low.import_syms.is_empty();
 
     let profile = plan.profile.unwrap_or(.debug);
     pre_inline_clean_flow(low.graph.ref, profile, ptr_bytes)!;
     optimize_flow_midend(low.graph.ref, plan.ref, profile, req_features, ptr_bytes, .target = opts.target)!;
 
-    var prod? = target_backend.compile_leaf_tpde_for_target(u, low.graph.ref, atom_key, plan.ref, opts) else {
+    var prod? = target_backend
+        .compile_leaf_tpde_for_target(u, low.graph.ref, atom_key, plan.ref, opts) else {
         return null;
     }
 
@@ -2174,15 +2195,16 @@ where
     let ptr_bytes: u32 = 8u32;
     var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
     populate_layout_world(layout_world.ref, info.ref);
-    let rodata =
-        RodataTable
-            .collect_from_units(
-                fc,
-                dedup_units.as_slice(),
-                info.ref,
-                layout_world.ref,
-                .tag_tables = backend == .max_opt,
-            )! { _ => return error DriverErr.CompilationFailed, }
+    let rodata = RodataTable
+        .collect_from_units(
+            fc,
+            dedup_units.as_slice(),
+            info.ref,
+            layout_world.ref,
+            .tag_tables = backend == .max_opt,
+        )! {
+        _ => return error DriverErr.CompilationFailed,
+    }
     timings.add_iir_us(prof, t_iir);
     timings.set_units(prof, dedup_units.len());
 
@@ -2209,11 +2231,7 @@ where
         let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
         let effective_hint = if
             resolved_attrs.inline_hint == .normal and is_option_case_helper(info.ref, u.physical_key.*)
-        {
-            InlineHint.always
-        } else {
-            resolved_attrs.inline_hint
-        }
+        { InlineHint.always } else { resolved_attrs.inline_hint }
         var item_plan = resolved_attrs.plan;
         let aug_hash = item_plan.compute_augment_hash(fc.strings);
         let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {
@@ -2223,11 +2241,8 @@ where
             unit_syms_tbl
                 .lookup_key(u.physical_key.*)
                 .unwrap_or(
-                    if u.symbol.* != SymId.empty {
-                        u.symbol.*
-                    } else {
-                        unit_syms_tbl.lookup_decl(fc, decl)
-                    },
+                    if u.symbol.*
+                        != SymId.empty { u.symbol.* } else { unit_syms_tbl.lookup_decl(fc, decl) },
                 );
         var is_entry = fc.strings.get(sym).unwrap_or("") == "main";
         if entry_decl is ed? do {
@@ -2322,7 +2337,13 @@ where
     -- Demand-synthesize direct-effect OSDC runtime helpers if the dirty edit
     -- introduced the first non-capturing effect handler in this bundle.
     if effect_synth.uses_effect_rt and not bundle.uses_effect_rt.* {
-        synthesize_osdc_runtime_units(fc, true, false, effect_synth.synth_units.ref, .target = opts.target)!;
+        synthesize_osdc_runtime_units(
+            fc,
+            true,
+            false,
+            effect_synth.synth_units.ref,
+            .target = opts.target,
+        )!;
     }
     if not effect_synth.synth_units.is_empty() {
         let synth_prof = profile_for_options(backend, opts);
@@ -2417,7 +2438,8 @@ where
         dirty_synth_products.push(sprod);
         dirty_synth_owners.push(su.owner_decl.*);
     }
-    let new_rodata = native_rodata.emit_products(rodata.ref, fc, DomainId.HOST_NATIVE, .target = opts.target)!;
+    let new_rodata =
+        native_rodata.emit_products(rodata.ref, fc, DomainId.HOST_NATIVE, .target = opts.target)!;
     timings.add_codegen_user_us(prof, t_cg);
 
     IncrementalCompileOutput {
@@ -2817,13 +2839,12 @@ impl RtFlowBuilder {
         let st = [StateChainId.root_io];
         let vin = [ptr, exp_slot, desired];
         let vout = [self.ty_bool.*];
-        let aux =
-            [
-                FlowAtomicOp.cmpxchg.code(),
-                4u32,
-                FlowAtomicOrdering.acq_rel.code(),
-                FlowAtomicOrdering.acquire.code(),
-            ];
+        let aux = [
+            FlowAtomicOp.cmpxchg.code(),
+            4u32,
+            FlowAtomicOrdering.acq_rel.code(),
+            FlowAtomicOrdering.acquire.code(),
+        ];
         let (_, fv) =
             self
                 .emit_pkt(
@@ -3378,7 +3399,15 @@ fn synth_flurry_cont_retire(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
 
     let pool_ptr = b.ref.ld64(r, pool_arg_slot, 0i32);
     let _ =
-        b.ref.call(fc, r, "flurry_stack_release", [pool_ptr, s_base, s_bytes, snap_rec].as_slice(), b.ty_unit)!;
+        b
+            .ref
+            .call(
+                fc,
+                r,
+                "flurry_stack_release",
+                [pool_ptr, s_base, s_bytes, snap_rec].as_slice(),
+                b.ty_unit,
+            )!;
     b.ref.ret(r, null);
     b.finish()
 }
@@ -3505,7 +3534,8 @@ fn synth_flurry_cap_start(
 
     let rel_r = b.ref.alloc_region(r, .gamma);
     let build_r = b.ref.alloc_region(r, .gamma);
-    let _ = b.ref.call(fc, rel_r, "flurry_stack_release", [pool, base, len, rec_slot].as_slice(), b.ty_unit)!;
+    let _ =
+        b.ref.call(fc, rel_r, "flurry_stack_release", [pool, base, len, rec_slot].as_slice(), b.ty_unit)!;
     let one_rel = b.ref.c64(rel_r, 1u64);
     b.ref.ret(rel_r, one_rel);
     b.ref.emit_gamma(r, bad_all, rel_r, build_r)!;

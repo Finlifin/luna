@@ -98,9 +98,7 @@ where
     pub fn clear(*self)
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
+            modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap)
                 and kill(
                     union_view(
                         self.bytes.sub_view(0usize, self.bytes.length()),
@@ -163,24 +161,26 @@ where
     }
 
     pub fn read_word_at(*self, byte_off: usize) -> !Aarch64EncodeErr u32 {
-        return error Aarch64EncodeErr.PatchOffsetOutOfBounds
-            while byte_off > self.bytes.len() or self.bytes.len() - byte_off < 4usize;
+        return error Aarch64EncodeErr.PatchOffsetOutOfBounds while byte_off > self.bytes.len()
+            or self.bytes.len() - byte_off < 4usize;
         let b0 = self.bytes.get(byte_off).unwrap().as(u32);
         let b1 = self.bytes.get(byte_off + 1usize).unwrap().as(u32);
         let b2 = self.bytes.get(byte_off + 2usize).unwrap().as(u32);
         let b3 = self.bytes.get(byte_off + 3usize).unwrap().as(u32);
-        builtin.math.bit_or(
-            builtin.math.bit_or(b0, b1.wrapping_shl(8u32)),
-            builtin.math.bit_or(b2.wrapping_shl(16u32), b3.wrapping_shl(24u32)),
-        )
+        builtin
+            .math
+            .bit_or(
+                builtin.math.bit_or(b0, b1.wrapping_shl(8u32)),
+                builtin.math.bit_or(b2.wrapping_shl(16u32), b3.wrapping_shl(24u32)),
+            )
     }
 
     pub fn write_word_at(*self, byte_off: usize, word: u32) -> !Aarch64EncodeErr void
     where
         outcomes modify(self) and system(),
     {
-        return error Aarch64EncodeErr.PatchOffsetOutOfBounds
-            while byte_off > self.bytes.len() or self.bytes.len() - byte_off < 4usize;
+        return error Aarch64EncodeErr.PatchOffsetOutOfBounds while byte_off > self.bytes.len()
+            or self.bytes.len() - byte_off < 4usize;
         let b = EncodedInst.from_u32(word).to_le_bytes();
         self.bytes[byte_off].* = b[0usize].*;
         self.bytes[byte_off + 1usize].* = b[1usize].*;
@@ -235,15 +235,17 @@ where
     where
         outcomes self.emit_fixup_outcomes(alloc),
     {
-        self.fixups.try_add_reloc(
-            CodeReloc {
-                offset: offset,
-                symbol: symbol,
-                addend: addend,
-                kind: kind,
-                _pad0: 0u16,
-            },
-        )
+        self
+            .fixups
+            .try_add_reloc(
+                CodeReloc {
+                    offset: offset,
+                    symbol: symbol,
+                    addend: addend,
+                    kind: kind,
+                    _pad0: 0u16,
+                },
+            )
     }
 
     -- Strict 16-byte SP alignment helper: statically guards every frame bump against misalignment.
@@ -305,14 +307,30 @@ where
         let h3 = val'bitvec[48..64].as(u16);
         var zero_cnt = 0u8;
         var ffff_cnt = 0u8;
-        if h0 == 0u16 { zero_cnt += 1u8; }
-        if h1 == 0u16 { zero_cnt += 1u8; }
-        if h2 == 0u16 { zero_cnt += 1u8; }
-        if h3 == 0u16 { zero_cnt += 1u8; }
-        if h0 == 0xFFFFu16 { ffff_cnt += 1u8; }
-        if h1 == 0xFFFFu16 { ffff_cnt += 1u8; }
-        if h2 == 0xFFFFu16 { ffff_cnt += 1u8; }
-        if h3 == 0xFFFFu16 { ffff_cnt += 1u8; }
+        if h0 == 0u16 {
+            zero_cnt += 1u8;
+        }
+        if h1 == 0u16 {
+            zero_cnt += 1u8;
+        }
+        if h2 == 0u16 {
+            zero_cnt += 1u8;
+        }
+        if h3 == 0u16 {
+            zero_cnt += 1u8;
+        }
+        if h0 == 0xFFFFu16 {
+            ffff_cnt += 1u8;
+        }
+        if h1 == 0xFFFFu16 {
+            ffff_cnt += 1u8;
+        }
+        if h2 == 0xFFFFu16 {
+            ffff_cnt += 1u8;
+        }
+        if h3 == 0xFFFFu16 {
+            ffff_cnt += 1u8;
+        }
 
         if zero_cnt == 4u8 {
             self.try_movz(RegWidth.w64, rd.as_zr(), 0u16, 0u8)!;
@@ -375,14 +393,18 @@ where
         var buf = self;
         buf.try_relax_and_resolve_fixups()!;
         let table = buf.fixups;
-        ResolvedCode<.A = A, .allocator = alloc> {
+        ResolvedCode<
+            .A = A,
+            .allocator = alloc> {
             bytes: buf.bytes,
             relocs: table.relocs,
             labels: table.labels,
         }
     }
 
-    pub fn finish(self) -> !DecideAllocErr(alloc) !Aarch64EncodeErr ResolvedCode<.A = A, .allocator = alloc> {
+    pub fn finish(self) -> !DecideAllocErr(alloc) !Aarch64EncodeErr ResolvedCode<
+        .A = A,
+        .allocator = alloc> {
         deliver_domain_alloc<alloc>(Aarch64EncodeErr, self.try_finish())
     }
 

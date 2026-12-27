@@ -51,8 +51,7 @@ fn inaccessible(site: DiagSpan, name: str, slot: Slot) -> CompilerDiag {
         );
     label(diag.ref, slot.declaration, "declared here");
     label(diag.ref, slot.imported, "imported here");
-    deliver_alloc<
-        DefaultAllocator.default>(
+    deliver_alloc<DefaultAllocator.default>(
         diag.try_add_note("Both the import entry and its original declaration must permit access."),
     );
     diag
@@ -135,13 +134,11 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
             let spelling = candidates[index].*;
             let help = std.fmt.format("did you mean `{}`?", spelling);
             deliver_alloc<DefaultAllocator.default>(d.try_add_help(help.as_str()));
-            deliver_alloc<
-                DefaultAllocator.default>(
+            deliver_alloc<DefaultAllocator.default>(
                 d.try_add_suggestion(span, spelling, help.as_str(), .applicability = "maybe-incorrect"),
             );
         } else {
-            deliver_alloc<
-                DefaultAllocator.default>(
+            deliver_alloc<DefaultAllocator.default>(
                 d.try_add_help("Check the declaration's spelling and the module's exported names."),
             );
         }

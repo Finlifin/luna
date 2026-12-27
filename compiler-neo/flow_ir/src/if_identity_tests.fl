@@ -1,6 +1,6 @@
 use graph.{FlowGraph, FlowNodeHotRow}
 use ids.{FlowValId, StateChainId}
-use loop_guard_tests.{region, node, set_region, value}
+use loop_guard_tests.{node, region, set_region, value}
 use luna_base.SymId;
 use luna_pool.{RuntimeEnvId, SemanticPool}
 use ops.FlowNodeFlags;
@@ -21,11 +21,28 @@ test if_conversion_must_prove_state_passthrough_in_both_arms {
         let negate = node(g.ref, no, .bool_logic, ty, [arg].as_slice(), [0u32].as_slice());
         let io = StateChainId.root_io;
         let chains = [io];
-        let data = g.encode_packet([cond].as_slice(), chains.as_slice(), [ty].as_slice(),
-            chains.as_slice(), [yes.raw_u32(), no.raw_u32()].as_slice());
-        let branch = g.append_node(FlowNodeHotRow {
-            op: .gamma_branch, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty, data: data,
-        }, tests.w8_cold(), RuntimeEnvId.empty);
+        let data =
+            g
+                .encode_packet(
+                    [cond].as_slice(),
+                    chains.as_slice(),
+                    [ty].as_slice(),
+                    chains.as_slice(),
+                    [yes.raw_u32(), no.raw_u32()].as_slice(),
+                );
+        let branch =
+            g
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .gamma_branch,
+                        flags: FlowNodeFlags.STATEFUL_PACKET,
+                        region: root,
+                        result_ty: ty,
+                        data: data,
+                    },
+                    tests.w8_cold(),
+                    RuntimeEnvId.empty
+                );
         set_region(g.ref, root, null, [branch.raw_u32()].as_slice(), [value(branch).raw_u32()].as_slice());
         set_region(g.ref, yes, branch, none, [cond.raw_u32()].as_slice());
         set_region(g.ref, no, branch, [negate.raw_u32()].as_slice(), [value(negate).raw_u32()].as_slice());
@@ -66,12 +83,26 @@ test if_conversion_preserves_a_latch_guarding_the_carried_update {
         let yes = region(g.ref, .gamma, body, none);
         let no = region(g.ref, .gamma, body, none);
         let negate = node(g.ref, yes, .bool_logic, ty, [arg].as_slice(), [0u32].as_slice());
-        let branch = node(g.ref, body, .gamma_branch, ty, [cond].as_slice(),
-            [yes.raw_u32(), no.raw_u32()].as_slice());
-        let theta = node(g.ref, root, .theta_loop, ty, [initial].as_slice(), [body.raw_u32(), 1u32].as_slice());
+        let branch =
+            node(
+                g.ref,
+                body,
+                .gamma_branch,
+                ty,
+                [cond].as_slice(),
+                [yes.raw_u32(), no.raw_u32()].as_slice(),
+            );
+        let theta =
+            node(g.ref, root, .theta_loop, ty, [initial].as_slice(), [body.raw_u32(), 1u32].as_slice());
         set_region(g.ref, root, null, [theta.raw_u32()].as_slice(), [value(theta).raw_u32()].as_slice());
         let latch = if same { cond } else { arg }
-        set_region(g.ref, body, theta, [branch.raw_u32()].as_slice(), [latch.raw_u32(), value(branch).raw_u32()].as_slice());
+        set_region(
+            g.ref,
+            body,
+            theta,
+            [branch.raw_u32()].as_slice(),
+            [latch.raw_u32(), value(branch).raw_u32()].as_slice(),
+        );
         set_region(g.ref, yes, branch, [negate.raw_u32()].as_slice(), [value(negate).raw_u32()].as_slice());
         set_region(g.ref, no, branch, none, [arg.raw_u32()].as_slice());
         let report = if_convert.if_convert_pure_gammas(g.ref, .fold_identity = true).unwrap();

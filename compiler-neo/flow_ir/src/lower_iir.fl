@@ -304,8 +304,7 @@ where
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
 {
-    deliver_domain_alloc<
-        alloc>(
+    deliver_domain_alloc<alloc>(
         FlowErr,
         try_lower_iir_to_flow<.A = A, .alloc = alloc>(
             unit,
@@ -319,5 +318,4 @@ where
 }
 
 -- 校验 FlowGraph 四大核心结构不变量（区域归属、Packet 边界、状态链有效性、区域树无环）
-
 pub use native_lower.lower_codegen_unit;

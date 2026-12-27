@@ -2,10 +2,26 @@ use frame_values.fold_redundant_extensions;
 use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
 use luna_base.{ExtraSlice, ItemRelSpan, SymId}
 use luna_flow_ir.{
-    FLOW_AGG_PACK_MAGIC, FlowGraph, FlowNodeColdRow, FlowNodeFlags, FlowNodeHotRow,
-    FlowRegionRow, FlowValId, StateChainId, pack_agg_field_desc,
+    FLOW_AGG_PACK_MAGIC,
+    FlowGraph,
+    FlowNodeColdRow,
+    FlowNodeFlags,
+    FlowNodeHotRow,
+    FlowRegionRow,
+    FlowValId,
+    StateChainId,
+    pack_agg_field_desc,
 }
-use luna_mach_ir.{MachBlockId, MachFunc, MachInstFlags, MachOperand, RegTargetConfig, VReg, allocate_chordal, verify_allocation}
+use luna_mach_ir.{
+    MachBlockId,
+    MachFunc,
+    MachInstFlags,
+    MachOperand,
+    RegTargetConfig,
+    VReg,
+    allocate_chordal,
+    verify_allocation,
+}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use std.prelude.*;
 use tests.make_test_cgu_key;
@@ -14,39 +30,80 @@ test packing_bytes_truncates_unknown_arguments_and_out_of_range_literals {
     var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let cold = FlowNodeColdRow {
-        span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32,
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
     }
     for literal in [0u64, 255u64, 256u64, 0xFFFF_FFFFu64] {
         var graph = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
         let arg = graph.alloc_region_arg_val().unwrap();
         var region = FlowRegionRow {
-            kind: .fn_region, purity_bound: .p5, owner_node: null, parent: null,
+            kind: .fn_region,
+            purity_bound: .p5,
+            owner_node: null,
+            parent: null,
             args: graph.push_extra_words([arg.raw_u32()].as_slice()),
-            results: ExtraSlice.EMPTY, nodes: ExtraSlice.EMPTY,
-            state_in: ExtraSlice.EMPTY, state_out: ExtraSlice.EMPTY,
+            results: ExtraSlice.EMPTY,
+            nodes: ExtraSlice.EMPTY,
+            state_in: ExtraSlice.EMPTY,
+            state_out: ExtraSlice.EMPTY,
         }
         let root = graph.append_region(region);
         graph.root_region = root;
-        let c = graph.append_node(FlowNodeHotRow {
-            op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root, result_ty: ty, data: literal,
-        }, cold, RuntimeEnvId.empty);
+        let c =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: root,
+                        result_ty: ty,
+                        data: literal,
+                    },
+                    cold,
+                    RuntimeEnvId.empty
+                );
         let k = FlowValId.out_at(c.raw_u32()).unwrap();
         let st = Slice<StateChainId>.empty();
-        let pack = graph.append_node(FlowNodeHotRow {
-            op: .record_make, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
-            data: graph.encode_packet([k, arg].as_slice(), st, [ty].as_slice(), st, [
-                FLOW_AGG_PACK_MAGIC, 2u32, pack_agg_field_desc(0u8, 8u8), pack_agg_field_desc(8u8, 8u8),
-            ].as_slice()),
-        }, cold, RuntimeEnvId.empty);
+        let pack =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .record_make,
+                        flags: FlowNodeFlags.PURE_PACKET,
+                        region: root,
+                        result_ty: ty,
+                        data: graph
+                            .encode_packet(
+                                [k, arg].as_slice(),
+                                st,
+                                [ty].as_slice(),
+                                st,
+                                [
+                                    FLOW_AGG_PACK_MAGIC,
+                                    2u32,
+                                    pack_agg_field_desc(0u8, 8u8),
+                                    pack_agg_field_desc(8u8, 8u8),
+                                ].as_slice()
+                            ),
+                    },
+                    cold,
+                    RuntimeEnvId.empty
+                );
         let result = FlowValId.out_at(pack.raw_u32()).unwrap();
         region.nodes = graph.push_extra_words([c.raw_u32(), pack.raw_u32()].as_slice());
         region.results = graph.push_extra_words([result.raw_u32()].as_slice());
-        graph.try_update_region_row(root, region)! { _ => std.panic.panic("update root failed"), }
+        graph.try_update_region_row(root, region)! {
+            _ => std.panic.panic("update root failed"),
+        }
         var f = lower_flow_to_mach_x86(graph.ref, IselConfig { certified_max_frame: null }).unwrap();
         let block = f.block_inst_slice(MachBlockId.from_index(0usize).unwrap());
         var masks = 0usize;
         for j in 0usize..block.len() {
-            if f.inst_row(block[j].*).unwrap().opcode == X86MachOp.movzx_r64_r8.code() { masks += 1usize; }
+            if f.inst_row(block[j].*).unwrap().opcode == X86MachOp.movzx_r64_r8.code() {
+                masks += 1usize;
+            }
         }
         std.panic.assert_eq(masks, if literal <= 255u64 { 1usize } else { 2usize });
         let target = RegTargetConfig.x86_64_flurry_fast();
@@ -57,9 +114,17 @@ test packing_bytes_truncates_unknown_arguments_and_out_of_range_literals {
 
 test zero_extension_proofs_respect_mask_sign_shift_counts_and_register_constraints {
     let ops = [
-        X86MachOp.shr_ri8, X86MachOp.shr_ri8, X86MachOp.shr_ri8, X86MachOp.shr_ri8,
-        X86MachOp.shr_ri8_w32, X86MachOp.shr_ri8_w32, X86MachOp.shr_ri8_w32,
-        X86MachOp.and_ri32, X86MachOp.and_ri32_w32, X86MachOp.and_ri32, X86MachOp.and_ri32,
+        X86MachOp.shr_ri8,
+        X86MachOp.shr_ri8,
+        X86MachOp.shr_ri8,
+        X86MachOp.shr_ri8,
+        X86MachOp.shr_ri8_w32,
+        X86MachOp.shr_ri8_w32,
+        X86MachOp.shr_ri8_w32,
+        X86MachOp.and_ri32,
+        X86MachOp.and_ri32_w32,
+        X86MachOp.and_ri32,
+        X86MachOp.and_ri32,
     ];
     let values = [56i32, 55i32, 64i32, 0i32, 16i32, 15i32, 32i32, -1i32, -1i32, 255i32, 255i32];
     for i in 0usize..ops.len() {
@@ -71,23 +136,46 @@ test zero_extension_proofs_respect_mask_sign_shift_counts_and_register_constrain
         var alu = MachInstFlags.empty();
         alu.is_two_addr = true;
         alu.defs_flags = true;
-        let _ = f.push_inst(ops[i].*.code(), [
-            MachOperand.def_reg(masked, .gpr64), MachOperand.tied_use(source, .gpr64, 0u8),
-            MachOperand.imm_i32(values[i].*),
-        ].as_slice(), .flags = alu).unwrap();
+        let _ =
+            f
+                .push_inst(
+                    ops[i].*.code(),
+                    [
+                        MachOperand.def_reg(masked, .gpr64),
+                        MachOperand.tied_use(source, .gpr64, 0u8),
+                        MachOperand.imm_i32(values[i].*),
+                    ].as_slice(),
+                    .flags = alu
+                )
+                .unwrap();
         var copy = MachInstFlags.empty();
         copy.is_copy = true;
-        let _ = f.push_inst(X86MachOp.mov_rr64.code(), [
-            MachOperand.def_reg(copied, .gpr64), MachOperand.use_reg(masked, .gpr64),
-        ].as_slice(), .flags = copy).unwrap();
+        let _ =
+            f
+                .push_inst(
+                    X86MachOp.mov_rr64.code(),
+                    [
+                        MachOperand.def_reg(copied, .gpr64),
+                        MachOperand.use_reg(masked, .gpr64),
+                    ].as_slice(),
+                    .flags = copy
+                )
+                .unwrap();
         let zx = when {
             i == 7usize or i == 8usize => X86MachOp.mov_rr32,
             i >= 4usize and i <= 6usize => X86MachOp.movzx_r64_r16,
             else => X86MachOp.movzx_r64_r8,
         }
-        let id = f.push_inst(zx.code(), [
-            MachOperand.def_reg(result, .gpr64), MachOperand.use_reg(copied, .gpr64, .kill = i == 10usize),
-        ].as_slice()).unwrap();
+        let id =
+            f
+                .push_inst(
+                    zx.code(),
+                    [
+                        MachOperand.def_reg(result, .gpr64),
+                        MachOperand.use_reg(copied, .gpr64, .kill = i == 10usize),
+                    ].as_slice()
+                )
+                .unwrap();
         fold_redundant_extensions(f.ref);
         let row = f.inst_row(id).unwrap();
         let proved = i == 0usize or i == 4usize or i == 8usize or i == 9usize;
@@ -118,33 +206,64 @@ test narrow_operands_bypass_extensions_without_changing_addresses_or_wide_uses {
         let before = MachOperand.use_reg(raw, .gpr64);
         let after = MachOperand.use_reg(value, .gpr64);
         let imm = MachOperand.imm_i32(8i32);
-        let ext = f.push_inst(op.code(),
-            [MachOperand.def_reg(value, .gpr64), before].as_slice()).unwrap();
+        let ext = f.push_inst(op.code(), [MachOperand.def_reg(value, .gpr64), before].as_slice()).unwrap();
         var mem = MachInstFlags.empty();
         mem.has_mem_write = true;
         let simple = f.push_inst(store.code(), [after, after, imm].as_slice(), .flags = mem).unwrap();
-        let indexed = f.push_inst(X86MachOp.mov_mr8_sib.code(), [
-            after, after, after, MachOperand.imm_i32(2i32), imm,
-        ].as_slice(), .flags = mem).unwrap();
+        let indexed =
+            f
+                .push_inst(
+                    X86MachOp.mov_mr8_sib.code(),
+                    [
+                        after,
+                        after,
+                        after,
+                        MachOperand.imm_i32(2i32),
+                        imm,
+                    ].as_slice(),
+                    .flags = mem
+                )
+                .unwrap();
         var flags = MachInstFlags.empty();
         flags.defs_flags = true;
         let cmp = f.push_inst(compare.code(), [after, after].as_slice(), .flags = flags).unwrap();
         let wide = f.push_inst(X86MachOp.cmp_ri32.code(), [after, imm].as_slice(), .flags = flags).unwrap();
-        let narrow = f.push_inst(X86MachOp.cmp_ri8.code(), [after, imm].as_slice(), .flags = flags).unwrap();
+        let narrow =
+            f.push_inst(X86MachOp.cmp_ri8.code(), [after, imm].as_slice(), .flags = flags).unwrap();
         let killed = MachOperand.use_reg(value, .gpr64, .kill = true);
         let last = f.push_inst(X86MachOp.cmp_ri8.code(), [killed, imm].as_slice(), .flags = flags).unwrap();
         let regs = Slice<VReg>.empty();
         let blocks = Slice<MachBlockId>.empty();
-        f.set_block_contents(base, [ext, simple, indexed, cmp, wide, narrow, last].as_slice(),
-            [raw].as_slice(), blocks, blocks, regs).unwrap();
+        f
+            .set_block_contents(
+                base,
+                [ext, simple, indexed, cmp, wide, narrow, last].as_slice(),
+                [raw].as_slice(),
+                blocks,
+                blocks,
+                regs,
+            )
+            .unwrap();
         fold_redundant_extensions(f.ref);
         let want = if fits { before } else { after }
-        std.panic.assert(f.inst_operands(simple)[0usize].* == after and f.inst_operands(simple)[1usize].* == want);
-        std.panic.assert(f.inst_operands(indexed)[0usize].* == after and f.inst_operands(indexed)[1usize].* == after);
+        std
+            .panic
+            .assert(
+                f.inst_operands(simple)[0usize].* == after and f.inst_operands(simple)[1usize].* == want,
+            );
+        std
+            .panic
+            .assert(
+                f.inst_operands(indexed)[0usize].* == after and f.inst_operands(indexed)[1usize].* == after,
+            );
         std.panic.assert(f.inst_operands(indexed)[2usize].* == before);
         std.panic.assert(f.inst_operands(cmp)[0usize].* == want and f.inst_operands(cmp)[1usize].* == want);
         std.panic.assert(f.inst_operands(wide)[0usize].* == after);
-        std.panic.assert(f.inst_operands(narrow)[0usize].* == before and f.inst_operands(narrow)[1usize].* == imm);
+        std
+            .panic
+            .assert(
+                f.inst_operands(narrow)[0usize].* == before and f.inst_operands(narrow)[1usize].* == imm,
+            );
         std.panic.assert(f.inst_operands(last)[0usize].* == killed);
         std.panic.assert_eq(f.inst_row(ext).unwrap().opcode, op.code());
         std.panic.assert(f.inst_row(cmp).unwrap().flags.defs_flags);
@@ -168,45 +287,109 @@ test fold_redundant_movsxd_and_32bit_alu_extensions {
         shf.defs_flags = true;
         mode match {
             0usize => {
-                let _ = f.push_inst(X86MachOp.movzx_r64_r8.code(),
-                    [MachOperand.def_reg(mid, .gpr64), MachOperand.use_reg(src, .gpr64)].as_slice()).unwrap();
+                let _ =
+                    f
+                        .push_inst(
+                            X86MachOp.movzx_r64_r8.code(),
+                            [MachOperand.def_reg(mid, .gpr64), MachOperand.use_reg(src, .gpr64)].as_slice(),
+                        )
+                        .unwrap();
             },
             1usize => {
-                let _ = f.push_inst(X86MachOp.mov_ri32.code(),
-                    [MachOperand.def_reg(mid, .gpr64), MachOperand.imm_i32(0x7FFF_FFFFi32)].as_slice()).unwrap();
+                let _ =
+                    f
+                        .push_inst(
+                            X86MachOp.mov_ri32.code(),
+                            [MachOperand.def_reg(mid, .gpr64), MachOperand.imm_i32(0x7FFF_FFFFi32)]
+                                .as_slice(),
+                        )
+                        .unwrap();
             },
             2usize => {
-                let _ = f.push_inst(X86MachOp.sar_ri8.code(),
-                    [MachOperand.def_reg(mid, .gpr64), MachOperand.tied_use(src, .gpr64, 0u8), MachOperand.imm_i32(32i32)].as_slice(),
-                    .flags = shf).unwrap();
+                let _ =
+                    f
+                        .push_inst(
+                            X86MachOp.sar_ri8.code(),
+                            [
+                                MachOperand.def_reg(mid, .gpr64),
+                                MachOperand.tied_use(src, .gpr64, 0u8),
+                                MachOperand.imm_i32(32i32),
+                            ].as_slice(),
+                            .flags = shf,
+                        )
+                        .unwrap();
             },
             3usize => {
-                let _ = f.push_inst(X86MachOp.shr_ri8.code(),
-                    [MachOperand.def_reg(mid, .gpr64), MachOperand.tied_use(src, .gpr64, 0u8), MachOperand.imm_i32(33i32)].as_slice(),
-                    .flags = shf).unwrap();
+                let _ =
+                    f
+                        .push_inst(
+                            X86MachOp.shr_ri8.code(),
+                            [
+                                MachOperand.def_reg(mid, .gpr64),
+                                MachOperand.tied_use(src, .gpr64, 0u8),
+                                MachOperand.imm_i32(33i32),
+                            ].as_slice(),
+                            .flags = shf,
+                        )
+                        .unwrap();
             },
             4usize => {
-                let _ = f.push_inst(X86MachOp.mov_ri32.code(),
-                    [MachOperand.def_reg(mid, .gpr64), MachOperand.imm_i32(0x8000_0000u32'bitvec.as(i32))].as_slice()).unwrap();
+                let _ =
+                    f
+                        .push_inst(
+                            X86MachOp.mov_ri32.code(),
+                            [
+                                MachOperand.def_reg(mid, .gpr64),
+                                MachOperand.imm_i32(0x8000_0000u32'bitvec.as(i32)),
+                            ].as_slice(),
+                        )
+                        .unwrap();
             },
             5usize => {
-                let _ = f.push_inst(X86MachOp.sar_ri8.code(),
-                    [MachOperand.def_reg(mid, .gpr64), MachOperand.tied_use(src, .gpr64, 0u8), MachOperand.imm_i32(31i32)].as_slice(),
-                    .flags = shf).unwrap();
+                let _ =
+                    f
+                        .push_inst(
+                            X86MachOp.sar_ri8.code(),
+                            [
+                                MachOperand.def_reg(mid, .gpr64),
+                                MachOperand.tied_use(src, .gpr64, 0u8),
+                                MachOperand.imm_i32(31i32),
+                            ].as_slice(),
+                            .flags = shf,
+                        )
+                        .unwrap();
             },
             _ => {
-                let _ = f.push_inst(X86MachOp.shr_ri8.code(),
-                    [MachOperand.def_reg(mid, .gpr64), MachOperand.tied_use(src, .gpr64, 0u8), MachOperand.imm_i32(32i32)].as_slice(),
-                    .flags = shf).unwrap();
+                let _ =
+                    f
+                        .push_inst(
+                            X86MachOp.shr_ri8.code(),
+                            [
+                                MachOperand.def_reg(mid, .gpr64),
+                                MachOperand.tied_use(src, .gpr64, 0u8),
+                                MachOperand.imm_i32(32i32),
+                            ].as_slice(),
+                            .flags = shf,
+                        )
+                        .unwrap();
             },
         };
-        let ext = f.push_inst(X86MachOp.movsxd_rr.code(),
-            [MachOperand.def_reg(dst, .gpr64), MachOperand.use_reg(mid, .gpr64)].as_slice()).unwrap();
+        let ext =
+            f
+                .push_inst(
+                    X86MachOp.movsxd_rr.code(),
+                    [MachOperand.def_reg(dst, .gpr64), MachOperand.use_reg(mid, .gpr64)].as_slice(),
+                )
+                .unwrap();
         fold_redundant_extensions(f.ref);
         let row = f.inst_row(ext).unwrap();
         let folded = mode < 4usize;
         std.panic.assert_eq(row.flags.is_copy, folded);
-        std.panic.assert_eq(row.opcode, if folded { X86MachOp.mov_rr64.code() } else { X86MachOp.movsxd_rr.code() });
+        std.panic.assert_eq(row.opcode, if folded {
+            X86MachOp.mov_rr64.code()
+        } else {
+            X86MachOp.movsxd_rr.code()
+        });
     }
 
     -- 2. 32-bit ALU (`add_rr32`) proves 32-bit zero extension for `mov_rr32`, and `add_rr32`
@@ -217,18 +400,35 @@ test fold_redundant_movsxd_and_32bit_alu_extensions {
     let b32 = f2.new_vreg(.gpr64).unwrap();
     let sum = f2.new_vreg(.gpr64).unwrap();
     let zsum = f2.new_vreg(.gpr64).unwrap();
-    let _ = f2.push_inst(X86MachOp.mov_rr32.code(),
-        [MachOperand.def_reg(b32, .gpr64), MachOperand.use_reg(b, .gpr64)].as_slice()).unwrap();
+    let _ =
+        f2
+            .push_inst(
+                X86MachOp.mov_rr32.code(),
+                [MachOperand.def_reg(b32, .gpr64), MachOperand.use_reg(b, .gpr64)].as_slice(),
+            )
+            .unwrap();
     var af = MachInstFlags.empty();
     af.is_two_addr = true;
     af.defs_flags = true;
-    let add_id = f2.push_inst(X86MachOp.add_rr32.code(), [
-        MachOperand.def_reg(sum, .gpr64),
-        MachOperand.tied_use(a, .gpr64, 0u8),
-        MachOperand.use_reg(b32, .gpr64),
-    ].as_slice(), .flags = af).unwrap();
-    let z_id = f2.push_inst(X86MachOp.mov_rr32.code(),
-        [MachOperand.def_reg(zsum, .gpr64), MachOperand.use_reg(sum, .gpr64)].as_slice()).unwrap();
+    let add_id =
+        f2
+            .push_inst(
+                X86MachOp.add_rr32.code(),
+                [
+                    MachOperand.def_reg(sum, .gpr64),
+                    MachOperand.tied_use(a, .gpr64, 0u8),
+                    MachOperand.use_reg(b32, .gpr64),
+                ].as_slice(),
+                .flags = af
+            )
+            .unwrap();
+    let z_id =
+        f2
+            .push_inst(
+                X86MachOp.mov_rr32.code(),
+                [MachOperand.def_reg(zsum, .gpr64), MachOperand.use_reg(sum, .gpr64)].as_slice(),
+            )
+            .unwrap();
     fold_redundant_extensions(f2.ref);
     std.panic.assert(f2.inst_operands(add_id)[2usize].* == MachOperand.use_reg(b, .gpr64));
     std.panic.assert_eq(f2.inst_row(z_id).unwrap().opcode, X86MachOp.mov_rr64.code());

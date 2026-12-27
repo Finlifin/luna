@@ -424,7 +424,7 @@ where
         self
             .try_emit_legacy_unchecked(
                 LegacyInst.bare(OpcodeBytes.op1(0xA4u8), .prefix = LegacyPrefix.pf3),
-            )!; -- rep movsb
+            )!;                                                                    -- rep movsb
         self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xFCu8)))!; -- cld
         self.try_jmp_label(done)!;
         self.bind_label(forward)!;

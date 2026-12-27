@@ -217,7 +217,12 @@ fn append_outcomes(table: *DeclColumns, out: *Section, plan: *TermPlan, applied:
                 let declaration = if projections {
                     j % 3usize != 0usize
                 } else {
-                    j > 0usize and verify_summary.fact_decl(j, table.contract_extra.get(span.start_usize() + j - 1usize).unwrap())
+                    j > 0usize
+                        and verify_summary
+                            .fact_decl(
+                                j,
+                                table.contract_extra.get(span.start_usize() + j - 1usize).unwrap(),
+                            )
                 }
                 out.word(if declaration { plan.decl(word)! } else { word });
             }
@@ -234,7 +239,8 @@ fn append_conditions(table: *DeclColumns, out: *Section, plan: *TermPlan) -> !Fl
             null => null,
         }
         let recipe = if span is range? do {
-            let words = table.contract_extra.as_slice().slice(range.start_usize(), range.end_usize()).unwrap();
+            let words =
+                table.contract_extra.as_slice().slice(range.start_usize(), range.end_usize()).unwrap();
             case_recipe.portable(words)!
         } else {
             Vec<u32>.new()
@@ -561,7 +567,13 @@ fn declarations(
 
 fn cold_meta(table: *DeclColumns, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
     var plan = input;
-    var out = Section.with_capacity(.cold_meta, table.len(), 4usize + table.len() * 32usize + table.synth.len() * 32usize);
+    var out =
+        Section
+            .with_capacity(
+                .cold_meta,
+                table.len(),
+                4usize + table.len() * 32usize + table.synth.len() * 32usize,
+            );
     var extended = false;
 
     for i in 0usize..table.synth.len() {
@@ -832,11 +844,13 @@ impl:decl_access MappedFlimg {
         return null while start == u32.MAX and len == 0u32;
         let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
         return error FlimgErr.InvalidRecord while range.end_usize() > total.as(usize);
-        let data = self.view(
-            .decl_table,
-            base + 8usize * count + range.start_usize() * 4usize,
-            range.len_usize() * 4usize,
-        )!;
+        let data =
+            self
+                .view(
+                    .decl_table,
+                    base + 8usize * count + range.start_usize() * 4usize,
+                    range.len_usize() * 4usize,
+                )!;
         var result = Vec<u32>.with_capacity(range.len_usize());
         for k in 0usize..range.len_usize() {
             result.push(col(data, k));
@@ -847,8 +861,14 @@ impl:decl_access MappedFlimg {
             let raw = result.get(item.index).unwrap();
             let value = item.kind match {
                 .term => decode_term_in(pool, self.image_idx.*, raw)!.raw_u32(),
-                .declaration => pool.mapped_decl_in(self.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!.raw_u32(),
-                .projection => pool.mapped_decl_in(self.image_idx.*, raw - 1u32).ok_or(FlimgErr.InvalidHandle)!.raw_u32() + 1u32,
+                .declaration =>
+                    pool.mapped_decl_in(self.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!.raw_u32(),
+                .projection =>
+                    pool
+                        .mapped_decl_in(self.image_idx.*, raw - 1u32)
+                        .ok_or(FlimgErr.InvalidHandle)!
+                        .raw_u32()
+                        + 1u32,
             }
             result.set(item.index, value);
         }
@@ -1285,30 +1305,29 @@ test final_headers_and_reserved_bits_are_checked_independently {
     check_roles(STATIC_STORAGE + PACKAGE_SOURCE, 1u32, u32.MAX, 0u32).unwrap();
     check_roles(STATIC_STORAGE + MUTABLE_STATIC + UNINIT_STATIC, 1u32, 70_000_000u32, 0u32).unwrap();
     check_roles(C_VARIADIC, 1u32, 0x7FFF_FFFEu32, 0u32).unwrap();
-    let invalid =
-        [
-            STRUCT_DECL * 2u32,
-            STRUCT_DECL + SPEC_DECL,
-            STRUCT_DECL + MODULE,
-            STRUCT_DECL + role(.enumeration),
-            SPEC_DECL + MODULE,
-            SPEC_DECL + STATIC_STORAGE,
-            SPEC_DECL + C_VARIADIC,
-            SPEC_DECL + INTRINSIC_ENUM,
-            SPEC_DECL + role(.vector),
-            PUBLIC_MEMBER + MODULE,
-            PUBLIC_MEMBER + STATIC_STORAGE,
-            MUTABLE_STATIC,
-            UNINIT_STATIC,
-            MUTABLE_STATIC + UNINIT_STATIC,
-            STATIC_STORAGE + MODULE,
-            STATIC_STORAGE + role(.vector),
-            STATIC_STORAGE + C_VARIADIC,
-            STATIC_STORAGE + INTRINSIC_ENUM,
-            MODULE + role(.vector),
-            MODULE + C_VARIADIC,
-            MODULE + INTRINSIC_ENUM,
-        ];
+    let invalid = [
+        STRUCT_DECL * 2u32,
+        STRUCT_DECL + SPEC_DECL,
+        STRUCT_DECL + MODULE,
+        STRUCT_DECL + role(.enumeration),
+        SPEC_DECL + MODULE,
+        SPEC_DECL + STATIC_STORAGE,
+        SPEC_DECL + C_VARIADIC,
+        SPEC_DECL + INTRINSIC_ENUM,
+        SPEC_DECL + role(.vector),
+        PUBLIC_MEMBER + MODULE,
+        PUBLIC_MEMBER + STATIC_STORAGE,
+        MUTABLE_STATIC,
+        UNINIT_STATIC,
+        MUTABLE_STATIC + UNINIT_STATIC,
+        STATIC_STORAGE + MODULE,
+        STATIC_STORAGE + role(.vector),
+        STATIC_STORAGE + C_VARIADIC,
+        STATIC_STORAGE + INTRINSIC_ENUM,
+        MODULE + role(.vector),
+        MODULE + C_VARIADIC,
+        MODULE + INTRINSIC_ENUM,
+    ];
     for i in 0usize..invalid.len() {
         std
             .panic
@@ -1422,10 +1441,31 @@ test effect_views_roundtrip_and_relocate_across_nonzero_decl_base {
         -- A public scalar comparison, one private predicate and a true
         -- fact mentioning a global root plus a projected view.
         let cases = [
-            10u32, 15u32, 25u32,
-            1u32, 2u32, 0u32, member.raw_u32(), 0u32, 0u32, 1u32,
-            1u32, 0u32, 0u32, 0u32, 1u32,
-            0u32, 3u32, iface.raw_u32(), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, member.raw_u32() + 1u32,
+            10u32,
+            15u32,
+            25u32,
+            1u32,
+            2u32,
+            0u32,
+            member.raw_u32(),
+            0u32,
+            0u32,
+            1u32,
+            1u32,
+            0u32,
+            0u32,
+            0u32,
+            1u32,
+            0u32,
+            3u32,
+            iface.raw_u32(),
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            0u32,
+            member.raw_u32() + 1u32,
         ];
         let views = [2u32, member.raw_u32(), iface.raw_u32()];
         std

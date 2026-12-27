@@ -31,7 +31,10 @@ fn type_receiver(b: *Binder, root: HirNodeId) -> !ElabErr bool {
         return b.named(d)! == TermId.ty_type;
     }
     return false while not (input.hir.expr_tag(e).unwrap()
-        matches .path or .projection or .ty_self or .resolved_clause_param);
+        matches .path
+        or .projection
+        or .ty_self
+        or .resolved_clause_param);
     b.resolve(root)! == TermId.ty_type
 }
 

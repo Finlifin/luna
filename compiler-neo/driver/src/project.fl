@@ -393,14 +393,16 @@ fn overlay_member(
     .watch: ?*resident.Watch = null,
 ) -> bool
 where
-    -- Overlay names belong to the VFS. The manifest watcher owns an
-    -- independent list of observations, including missing parents.
+-- Overlay names belong to the VFS. The manifest watcher owns an
+-- independent list of observations, including missing parents.
     requires separated(fs'reach, watch'reach),
 {
     let .present(file)? = fs.overlay_path(index) else { return false; }
     var path = Path.new(file);
     let relative? = path.strip_prefix(root) else { return false; }
-    return false while relative.is_empty() or not file.ends_with(".fl") or is_excluded_path(file, exclusions);
+    return false while relative.is_empty()
+        or not file.ends_with(".fl")
+        or is_excluded_path(file, exclusions);
     var depth = 0usize;
     while path.as_str() != root {
         return false while depth > 128usize;
@@ -412,7 +414,11 @@ where
         let parent? = path.parent() else { return false; }
         let at_root = parent.as_str() == root;
         if depth == 0usize {
-            return false while not source_name(name, if at_root { 0usize } else { 1usize }, include_manifests);
+            return false while not source_name(
+                name,
+                if at_root { 0usize } else { 1usize },
+                include_manifests,
+            );
         } else {
             return false while not included_directory(
                 path.as_str(),
@@ -466,10 +472,18 @@ where
             continue;
         }
         continue while hidden;
-        if overlay_member(
-            fs, i, root, include_manifests, exclude_bin, exclude_subpackages, exclusions,
-            .watch = watch,
-        ) {
+        if
+            overlay_member(
+                fs,
+                i,
+                root,
+                include_manifests,
+                exclude_bin,
+                exclude_subpackages,
+                exclusions,
+                .watch = watch,
+            )
+        {
             paths.push(String.from_str(file));
         }
     }
@@ -743,11 +757,7 @@ fn graph_error(
         } else {
             std.fs.path_exists(workspace.as_str())
         }
-        if found {
-            workspace.into_string()
-        } else {
-            join_paths(path, "package.fl").into_string()
-        }
+        if found { workspace.into_string() } else { join_paths(path, "package.fl").into_string() }
     }
 
     let located = err == .InvalidLiteral or err == .UnsupportedConstruct;
@@ -757,10 +767,14 @@ fn graph_error(
         DiagSpan.new(file, detail.start.*, detail.len.*)
     } else {
         let file = if vfs is fs? do {
-            let text = fs.read_text(manifest.as_str())! { _ => String.new(), }
+            let text = fs.read_text(manifest.as_str())! {
+                _ => String.new(),
+            }
             map.add(manifest.as_str(), text.as_str())
         } else {
-            map.load(manifest.as_str())! { _ => map.add(manifest.as_str(), ""), }
+            map.load(manifest.as_str())! {
+                _ => map.add(manifest.as_str(), ""),
+            }
         }
         DiagSpan.new(file, 0u32, 0u32)
     }
@@ -864,7 +878,8 @@ fn read_graph(
         .workspace_all = opts.workspace_all,
         .standalone = single,
         .include_dev = tests,
-        .cycle_path = cycle.ref, .issue = issue.ref,
+        .cycle_path = cycle.ref,
+        .issue = issue.ref,
         .vfs = vfs,
         .inputs = inputs,
     )! {
@@ -887,15 +902,34 @@ fn read_graph(
                 .workspace_all = opts.workspace_all,
                 .standalone = single,
                 .include_dev = tests,
-                .cycle_path = cycle.ref, .issue = issue.ref,
+                .cycle_path = cycle.ref,
+                .issue = issue.ref,
                 .vfs = vfs,
                 .inputs = inputs,
             )! {
-                reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str(), vfs, .issue = issue.ref),
+                reason =>
+                    return error graph_error(
+                        map,
+                        diagnostics,
+                        path,
+                        reason,
+                        cycle.as_str(),
+                        vfs,
+                        .issue = issue.ref,
+                    ),
             }
         },
 
-        reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str(), vfs, .issue = issue.ref),
+        reason =>
+            return error graph_error(
+                map,
+                diagnostics,
+                path,
+                reason,
+                cycle.as_str(),
+                vfs,
+                .issue = issue.ref,
+            ),
     }
     let standalone = single and graph.primary_index >= graph.sysroot_count;
     return (graph, standalone);
@@ -917,7 +951,9 @@ where
 {
     let inputs: ?*luna_resolve.GraphInputs = if watch is tracking? do {
         if tracking.enabled.* { tracking.graph } else { null }
-    } else { null }
+    } else {
+        null
+    }
     let (graph, single) = read_graph(req, opts, map, tests, diagnostics, .vfs = vfs, .inputs = inputs)!;
     if watch is tracking? do {
         tracking.begin(opts, req);
@@ -1178,8 +1214,8 @@ fn resolve_inputs(
     .vfs: ?*Vfs = null,
 ) -> !DriverErr ResolvedPackageSet
 where
-    -- The previous syntax columns never borrow expansion text or
-    -- diagnostics from the new attempt. Both tables may grow here.
+-- The previous syntax columns never borrow expansion text or
+-- diagnostics from the new attempt. Both tables may grow here.
     requires separated(revision'reach, union_view(map, diags)),
 {
     cancellation.checkpoint(cancel)!;
@@ -1241,21 +1277,30 @@ fn lower_inputs(
     .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr Vec<FileHir>
 where
-    -- Retiring the old expansion map must leave the new map live.
+-- Retiring the old expansion map must leave the new map live.
     requires separated(revision'reach, sources),
-    -- Previous HIR, the navigation builder, and the diagnostics vector
-    -- are separately owned throughout lowering.
+-- Previous HIR, the navigation builder, and the diagnostics vector
+-- are separately owned throughout lowering.
     requires separated(union_view(revision'reach, navigation'reach), diags),
 {
     let prior = if revision is edit? do {
         let previous = edit.previous_tree.take();
         let old_map = edit.previous_sources.take();
-        edit.begin_lowering(scope.tree, project.original_files.*, project.sysroot_count.*, previous, sources, old_map)
+        edit
+            .begin_lowering(
+                scope.tree,
+                project.original_files.*,
+                project.sysroot_count.*,
+                previous,
+                sources,
+                old_map,
+            )
     } else {
         Vec<FileHir>.new()
     }
     project.lowering.* = LoweringFiles { prior: prior }
-    let result = lower_all(project, scope, sources, pool, diags, navigation, revision, upstream_count, cancel);
+    let result =
+        lower_all(project, scope, sources, pool, diags, navigation, revision, upstream_count, cancel);
     project.asts.clear();
     let files = project.lowering.take().unwrap();
     result!;
@@ -1290,7 +1335,16 @@ where
         continue while pkg.index() < upstream_count;
 
         lower_one<file>(
-            project, scope, sources, pool, diags, navigation, revision, module, pkg, file == raw,
+            project,
+            scope,
+            sources,
+            pool,
+            diags,
+            navigation,
+            revision,
+            module,
+            pkg,
+            file == raw,
         )!;
     }
 }
@@ -1350,23 +1404,26 @@ where
         if diags.len() != before {
             builder.clean_lowering.* = false;
         }
-        builder.add<sources, file>(
-            tree.ref,
-            files.current[files.current.len() - 1usize],
-            scope,
-            pool,
-            project.original_files.*,
-            project.primary.*,
-            revision,
-            reused_hir,
-        )!;
+        builder
+            .add<sources, file>(
+                tree.ref,
+                files.current[files.current.len() - 1usize],
+                scope,
+                pool,
+                project.original_files.*,
+                project.primary.*,
+                revision,
+                reused_hir,
+            )!;
     }
     if revision is edit? do {
         if cacheable and original and edit.syntax_budget.* != 0usize {
             if luna_syntax.RetainedTree.capture<sources, file>(tree) is saved? do {
                 -- A failed shrink only affects the cache. Keep charging the
                 -- actual capacities, even for partially compacted trees.
-                saved.ref.try_compact()! { _ => {}, }
+                saved.ref.try_compact()! {
+                    _ => {},
+                }
                 edit.syntax.remember(file, saved, edit.syntax_budget.*);
             }
         }

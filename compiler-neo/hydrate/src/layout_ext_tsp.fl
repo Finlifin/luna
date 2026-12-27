@@ -366,10 +366,14 @@ pub fn compute_function_ext_tsp_order(
         continue while e.from.as(usize) >= n or e.to.as(usize) >= n;
         raw_edges.try_push(e)!;
     }
-    raw_edges.as_slice().sort_unstable_by(|a, b| {
-        let cf = a.from.*.cmp(b.from);
-        if cf matches .equal { a.to.*.cmp(b.to) } else { cf }
-    });
+    raw_edges
+        .as_slice()
+        .sort_unstable_by(
+            |a, b| {
+                let cf = a.from.*.cmp(b.from);
+                if cf matches .equal { a.to.*.cmp(b.to) } else { cf }
+            }
+        );
     var agg = Vec<LayoutEdge>.try_with_capacity(raw_edges.len())!;
     for i in 0usize..raw_edges.len() {
         let e = raw_edges.get(i).unwrap();
@@ -442,12 +446,18 @@ pub fn compute_function_ext_tsp_order(
     for i in 0usize..agg.len() {
         sorted_edges.try_push(agg.get(i).unwrap())!;
     }
-    sorted_edges.as_slice().sort_unstable_by(|a, b| {
-        let cw = b.weight.*.cmp(a.weight);
-        if not (cw matches .equal) { return cw; }
-        let cf = a.from.*.cmp(b.from);
-        if cf matches .equal { a.to.*.cmp(b.to) } else { cf }
-    });
+    sorted_edges
+        .as_slice()
+        .sort_unstable_by(
+            |a, b| {
+                let cw = b.weight.*.cmp(a.weight);
+                if not (cw matches .equal) {
+                    return cw;
+                }
+                let cf = a.from.*.cmp(b.from);
+                if cf matches .equal { a.to.*.cmp(b.to) } else { cf }
+            }
+        );
 
     -- 2. Greedy Ext-TSP / C3 chain merging along hottest call edges.
     for ei in 0usize..sorted_edges.len() {
@@ -461,8 +471,7 @@ pub fn compute_function_ext_tsp_order(
         let bytes_u = chain_bytes.get(cu).unwrap();
         let bytes_v = chain_bytes.get(cv).unwrap();
         let combined = bytes_u.saturating_add(bytes_v);
-        continue while combined > EXT_TSP_MAX_CLUSTER_BYTES
-            and bytes_u > 0u64 and bytes_v > 0u64;
+        continue while combined > EXT_TSP_MAX_CLUSTER_BYTES and bytes_u > 0u64 and bytes_v > 0u64;
 
         -- C3 / Propeller anti-pollution guard: do not drag a cold setup cluster into a
         -- hot cluster over a minor edge (`w * 16 < max_out_weight[u]`) when `cv`'s density
@@ -473,11 +482,9 @@ pub fn compute_function_ext_tsp_order(
             let dv = bytes_v.max(1u64);
             let wu = chain_weight.get(cu).unwrap();
             let wv = chain_weight.get(cv).unwrap();
-            let shift = if du > 0xFFFF_FFFFu64 or dv > 0xFFFF_FFFFu64 or wu > 0xFFFF_FFFFu64 or wv > 0xFFFF_FFFFu64 {
-                32u32
-            } else {
-                0u32
-            }
+            let shift = if
+                du > 0xFFFF_FFFFu64 or dv > 0xFFFF_FFFFu64 or wu > 0xFFFF_FFFFu64 or wv > 0xFFFF_FFFFu64
+            { 32u32 } else { 0u32 }
             let lhs = wv.wrapping_shr(shift).saturating_mul(du.wrapping_shr(shift)).saturating_mul(8u64);
             let rhs = wu.wrapping_shr(shift).saturating_mul(dv.wrapping_shr(shift));
             continue while lhs < rhs;
@@ -542,7 +549,8 @@ pub fn compute_function_ext_tsp_order(
         chain_tail.set(first, second_tail);
         chain_bytes.set(first, first_bytes.saturating_add(second_bytes));
         chain_weight.set(first, chain_weight.get(first).unwrap().saturating_add(second_weight));
-        chain_has_entry.set(first, chain_has_entry.get(first).unwrap() or chain_has_entry.get(second).unwrap());
+        chain_has_entry
+            .set(first, chain_has_entry.get(first).unwrap() or chain_has_entry.get(second).unwrap());
         chain_alive.set(second, false);
     }
 
@@ -558,33 +566,45 @@ pub fn compute_function_ext_tsp_order(
     let bytes_s = chain_bytes.as_slice();
     let weight_s = chain_weight.as_slice();
     let head_s = chain_head.as_slice();
-    live.as_slice().sort_unstable_by(|a, b| {
-        let ca = a.*;
-        let cb = b.*;
-        let ea = has_entry_s[ca].*;
-        let eb = has_entry_s[cb].*;
-        if ea and not eb { return .less; }
-        if eb and not ea { return .greater; }
-        let da = bytes_s[ca].*.max(1u64);
-        let db = bytes_s[cb].*.max(1u64);
-        let wa = weight_s[ca].*;
-        let wb = weight_s[cb].*;
-        -- Compare density `wb / db` vs `wa / da` safely without u64 overflow:
-        -- compare integer quotient first, then remainder cross-product.
-        let qa = wa / da;
-        let qb = wb / db;
-        if qb != qa { return qb.cmp(qa.ref); }
-        let ra = wa % da;
-        let rb = wb % db;
-        -- Scale down remainders if needed to prevent multiplication overflow.
-        let shift = if da > 0xFFFF_FFFFu64 or db > 0xFFFF_FFFFu64 { 32u32 } else { 0u32 }
-        let lhs = rb.wrapping_shr(shift).saturating_mul(da.wrapping_shr(shift));
-        let rhs = ra.wrapping_shr(shift).saturating_mul(db.wrapping_shr(shift));
-        if lhs != rhs { return lhs.cmp(rhs.ref); }
-        let ha = blocks[head_s[ca].*].*.id;
-        let hb = blocks[head_s[cb].*].*.id;
-        ha.cmp(hb.ref)
-    });
+    live
+        .as_slice()
+        .sort_unstable_by(
+            |a, b| {
+                let ca = a.*;
+                let cb = b.*;
+                let ea = has_entry_s[ca].*;
+                let eb = has_entry_s[cb].*;
+                if ea and not eb {
+                    return .less;
+                }
+                if eb and not ea {
+                    return .greater;
+                }
+                let da = bytes_s[ca].*.max(1u64);
+                let db = bytes_s[cb].*.max(1u64);
+                let wa = weight_s[ca].*;
+                let wb = weight_s[cb].*;
+                -- Compare density `wb / db` vs `wa / da` safely without u64 overflow:
+                -- compare integer quotient first, then remainder cross-product.
+                let qa = wa / da;
+                let qb = wb / db;
+                if qb != qa {
+                    return qb.cmp(qa.ref);
+                }
+                let ra = wa % da;
+                let rb = wb % db;
+                -- Scale down remainders if needed to prevent multiplication overflow.
+                let shift = if da > 0xFFFF_FFFFu64 or db > 0xFFFF_FFFFu64 { 32u32 } else { 0u32 }
+                let lhs = rb.wrapping_shr(shift).saturating_mul(da.wrapping_shr(shift));
+                let rhs = ra.wrapping_shr(shift).saturating_mul(db.wrapping_shr(shift));
+                if lhs != rhs {
+                    return lhs.cmp(rhs.ref);
+                }
+                let ha = blocks[head_s[ca].*].*.id;
+                let hb = blocks[head_s[cb].*].*.id;
+                ha.cmp(hb.ref)
+            }
+        );
 
     for li in 0usize..live.len() {
         let c = live.get(li).unwrap();

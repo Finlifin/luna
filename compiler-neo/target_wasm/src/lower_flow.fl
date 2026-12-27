@@ -161,8 +161,7 @@ where
         table: *Vec<?WasmLocalId, .A = A, .allocator = alloc>,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
         slot: usize,
-    ) -> ![AllocErr, WasmErr] WasmLocalId =
-        Self.try_ensure_in_table_ty(table, body, slot, ValType.i64);
+    ) -> ![AllocErr, WasmErr] WasmLocalId = Self.try_ensure_in_table_ty(table, body, slot, ValType.i64);
 
     fn try_bind_in_table(
         table: *Vec<?WasmLocalId, .A = A, .allocator = alloc>,
@@ -207,8 +206,7 @@ where
         *self,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
         nid: FlowNodeId,
-    ) -> ![AllocErr, WasmErr] WasmLocalId =
-        Self.try_ensure_in_table(self.node_to_local, body, nid.index());
+    ) -> ![AllocErr, WasmErr] WasmLocalId = Self.try_ensure_in_table(self.node_to_local, body, nid.index());
 
     fn try_ensure_vec_node_out(
         *self,
@@ -545,6 +543,8 @@ where
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
 {
-    deliver_domain_alloc<
-        alloc>(WasmErr, try_lower_flow_to_wasm<.GA = GA, .ga = ga, .A = A, .alloc = alloc>(graph, config))
+    deliver_domain_alloc<alloc>(
+        WasmErr,
+        try_lower_flow_to_wasm<.GA = GA, .ga = ga, .A = A, .alloc = alloc>(graph, config),
+    )
 }

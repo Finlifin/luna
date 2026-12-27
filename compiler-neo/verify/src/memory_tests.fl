@@ -307,11 +307,13 @@ test closure_alias_checks_resolve_the_active_parameter_and_capture {
     let pool = fc.pool;
     let decl = fc.decls.add(.exported = true);
     std.panic.assert(fc.decls.set_fields(decl, [TermId.ty_usize, TermId.ty_usize].as_slice()));
-    let buffer = pool.intern(
-        RawTermTag.nominal,
-        0u32,
-        [decl.raw_u32(), 0u32, TermId.ty_u32.raw_u32()].as_slice(),
-    );
+    let buffer =
+        pool
+            .intern(
+                RawTermTag.nominal,
+                0u32,
+                [decl.raw_u32(), 0u32, TermId.ty_u32.raw_u32()].as_slice(),
+            );
     let receiver = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, buffer.raw_u32()));
     let root = Place { root: .param, ordinal: 0u32 }
     for referent in [TermId.ty_u32, TermId.ty_u64] {
@@ -321,7 +323,8 @@ test closure_alias_checks_resolve_the_active_parameter_and_capture {
         let worker = b.push_local(param(receiver)).unwrap();
         let init = b.local_read(source).unwrap();
         let result = b.push_expr(RawOp.capture_read, 0u64, ptr);
-        let packet = [BodyOperand.word(1u32), .word(1u32), .local(worker), .local(source), .ty(ptr), .expr(init)];
+        let packet =
+            [BodyOperand.word(1u32), .word(1u32), .local(worker), .local(source), .ty(ptr), .expr(init)];
         let words = [ptr.core.raw_u32(), 1u32, receiver.core.raw_u32(), 2u32];
         let sig = TypeRef.pure_core(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
         let literal = b.packet_expr(RawOp.closure, .expr(result), packet.as_slice(), sig).unwrap();
@@ -340,10 +343,12 @@ test closure_alias_checks_resolve_the_active_parameter_and_capture {
         std.panic.assert(alias_domain.scoped_formal(body.ref, .env_param, 0u32, c) == ptr);
         std.panic.assert(alias_domain.scoped_formal(body.ref, .env_param, 1u32, c).is_none());
         std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, kill, link));
-        std.panic.assert_eq(
-            alias_domain.kill_may_invalidate_view(fc, body.ref, kill, link, .scope = c),
-            referent == TermId.ty_u32,
-        );
+        std
+            .panic
+            .assert_eq(
+                alias_domain.kill_may_invalidate_view(fc, body.ref, kill, link, .scope = c),
+                referent == TermId.ty_u32,
+            );
     }
 }
 
@@ -356,11 +361,13 @@ test closure_capture_entry_disambiguates_a_runtime_quote {
     let pool = fc.pool;
     let decl = fc.decls.add(.exported = true);
     std.panic.assert(fc.decls.set_fields(decl, [TermId.ty_usize, TermId.ty_usize].as_slice()));
-    let buffer = pool.intern(
-        RawTermTag.nominal,
-        0u32,
-        [decl.raw_u32(), 0u32, TermId.ty_u32.raw_u32()].as_slice(),
-    );
+    let buffer =
+        pool
+            .intern(
+                RawTermTag.nominal,
+                0u32,
+                [decl.raw_u32(), 0u32, TermId.ty_u32.raw_u32()].as_slice(),
+            );
     let receiver = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, buffer.raw_u32()));
     let other = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
     for referent in [TermId.ty_u32, TermId.ty_u64] {
@@ -374,14 +381,18 @@ test closure_capture_entry_disambiguates_a_runtime_quote {
         b
             .push_env_param(
                 luna_body_ir.RuntimeEnvParam {
-                    local: env, hole_index: 0u16, by_pointer: false, ty: other.core,
+                    local: env,
+                    hole_index: 0u16,
+                    by_pointer: false,
+                    ty: other.core,
                 },
             )
             .unwrap();
         let worker = b.push_local(param(receiver)).unwrap();
         let init = b.local_read(source).unwrap();
         let result = b.push_expr(RawOp.capture_read, 0u64, ptr);
-        let packet = [BodyOperand.word(1u32), .word(1u32), .local(worker), .local(source), .ty(ptr), .expr(init)];
+        let packet =
+            [BodyOperand.word(1u32), .word(1u32), .local(worker), .local(source), .ty(ptr), .expr(init)];
         let words = [ptr.core.raw_u32(), 1u32, receiver.core.raw_u32(), 2u32];
         let sig = TypeRef.pure_core(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
         let literal = b.packet_expr(RawOp.closure, .expr(result), packet.as_slice(), sig).unwrap();
@@ -396,10 +407,12 @@ test closure_capture_entry_disambiguates_a_runtime_quote {
         graph.depend(.local(source), origin, .structural = true, .capture_entry = true);
         let link = graph.edges.get(0usize).unwrap();
         std.panic.assert(alias_domain.scoped_formal(body.ref, .env_param, 0u32, c).is_none());
-        std.panic.assert_eq(
-            alias_domain.kill_may_invalidate_view(fc, body.ref, kill, link, .scope = c),
-            referent == TermId.ty_u32,
-        );
+        std
+            .panic
+            .assert_eq(
+                alias_domain.kill_may_invalidate_view(fc, body.ref, kill, link, .scope = c),
+                referent == TermId.ty_u32,
+            );
         graph.depend(.local(source), origin, .structural = true);
         let merged = graph.edges.get(0usize).unwrap();
         std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, kill, merged, .scope = c));
@@ -410,7 +423,9 @@ test closure_capture_entry_disambiguates_a_runtime_quote {
         -- merged entry loses its structural capture witness.
         var memo = alias_domain.AliasMemo { active: true }
         for _ in 0usize..2usize {
-            std.panic.assert_eq(memo.check(fc, body.ref, kill, link, .scope = c), referent == TermId.ty_u32);
+            std
+                .panic
+                .assert_eq(memo.check(fc, body.ref, kill, link, .scope = c), referent == TermId.ty_u32);
         }
         std.panic.assert(memo.check(fc, body.ref, kill, merged, .scope = c));
         std.panic.assert(memo.check(fc, body.ref, kill, wrong, .scope = c));
@@ -518,20 +533,19 @@ fn branch_escape(which: u32) -> !VerifyErr void {
         },
 
         3u32 or 5u32 => {
-            let packet =
-                [
-                    BodyOperand.word(1u32),
-                    .word(0u32),
-                    .decl(owner),
-                    .word(0u32),
-                    .word(0u32),
-                    .absent,
-                    .ty(num),
-                    .word(1u32),
-                    .pat(wild),
-                    .absent,
-                    .expr(addr),
-                ];
+            let packet = [
+                BodyOperand.word(1u32),
+                .word(0u32),
+                .decl(owner),
+                .word(0u32),
+                .word(0u32),
+                .absent,
+                .ty(num),
+                .word(1u32),
+                .pat(wild),
+                .absent,
+                .expr(addr),
+            ];
             let result = if which == 3u32 { ptr } else { num }
             b.packet_expr(RawOp.effect_handle, .expr(computation), packet.as_slice(), result).unwrap()
         },
@@ -626,10 +640,12 @@ fn pointer_access(
 test atomic_load_reads_and_synchronizes_without_invalidating_the_pointee {
     std.panic.assert_eq(pointer_access(.atomic_load, TermId.ty_u32, .operand = TermId.ty_u8).unwrap(), 4u8);
     std.panic.assert(pointer_access(.atomic_load, TermId.ty_u32) matches error VerifyErr.CfgMalformed);
-    std.panic.assert(
-        pointer_access(.atomic_load, TermId.ty_u8, .operand = TermId.ty_u8)
-            matches error VerifyErr.CfgMalformed,
-    );
+    std
+        .panic
+        .assert(
+            pointer_access(.atomic_load, TermId.ty_u8, .operand = TermId.ty_u8)
+                matches error VerifyErr.CfgMalformed,
+        );
 }
 
 test pointer_observations_distinguish_address_load_and_owner_borrow {
@@ -694,12 +710,11 @@ test spec_operations_do_not_certify_unknown_operand_calls {
 test checked_scalar_calls_preserve_purity_without_certifying_foreign_stack_use {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let t = TypeRef.pure_core(TermId.ty_u32);
-    let ops =
-        [
-            luna_body_ir.IntrinsicOperation.from_names("Scalar", "ctpop").unwrap(),
-            luna_body_ir.IntrinsicOperation.bit_or,
-            luna_body_ir.IntrinsicOperation.mem_raw_read,
-        ];
+    let ops = [
+        luna_body_ir.IntrinsicOperation.from_names("Scalar", "ctpop").unwrap(),
+        luna_body_ir.IntrinsicOperation.bit_or,
+        luna_body_ir.IntrinsicOperation.mem_raw_read,
+    ];
     for i in 0usize..ops.len() {
         let owner = fc.decls.add();
         var b = BodyIrBuilder.new(owner);
@@ -959,20 +974,19 @@ test handler_only_conflicts_with_captured_mutation_in_async_arms {
         let x = b.push_expr(RawOp.lit_u64, 1u64, num);
         let store = b.push_expr(RawOp.write_ptr, pack2(dest.raw_u32(), x.raw_u32()), empty);
         let arm = b.block([store].as_slice(), null, empty).unwrap();
-        let packet =
-            [
-                BodyOperand.word(1u32),
-                .word(0u32),
-                .decl(owner),
-                .word(0u32),
-                .word(abi),
-                .absent,
-                .ty(num),
-                .word(1u32),
-                .pat(wild),
-                .absent,
-                .expr(arm),
-            ];
+        let packet = [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(owner),
+            .word(0u32),
+            .word(abi),
+            .absent,
+            .ty(num),
+            .word(1u32),
+            .pat(wild),
+            .absent,
+            .expr(arm),
+        ];
         let root =
             b.packet_expr(RawOp.effect_handle, .expr(computation), packet.as_slice(), empty).unwrap();
         let body = b.finish(root).unwrap();
@@ -1115,13 +1129,12 @@ test vector_memory_intrinsics_observe_external_storage_even_with_integer_address
         TypeRef.pure_core(fc.ref.pool.application(RawTermTag.normal_form_type, storage, args.as_slice()));
     let address = TypeRef.pure_core(TermId.ty_usize);
     let unit = TypeRef.pure_core(TermId.ty_void);
-    let tests =
-        [
-            luna_body_ir.IntrinsicOperation.simd_load_aligned,
-            .simd_store_unaligned,
-            .simd_masked_load,
-            .simd_masked_store,
-        ];
+    let tests = [
+        luna_body_ir.IntrinsicOperation.simd_load_aligned,
+        .simd_store_unaligned,
+        .simd_masked_load,
+        .simd_masked_store,
+    ];
     for i in 0usize..tests.len() {
         let op = tests[i].*;
         let load = op.simd_signature().unwrap().reads();
@@ -1224,11 +1237,10 @@ fn optional_alias(replace: bool) -> !VerifyErr void {
     let read = b.push_expr(RawOp.read_ptr, saved.raw_u32().as(u64), num);
     let yes = b.block([write].as_slice(), read, num).unwrap();
     let no = b.push_expr(RawOp.lit_u64, 0u64, num);
-    let arms =
-        [
-            luna_body_ir.MatchArm { pattern: some, body: yes },
-            luna_body_ir.MatchArm { pattern: none, body: no },
-        ];
+    let arms = [
+        luna_body_ir.MatchArm { pattern: some, body: yes },
+        luna_body_ir.MatchArm { pattern: none, body: no },
+    ];
     let plan = b.compile_match(base, arms.as_slice()).unwrap();
     let root = b.match_expr(source, plan, num).unwrap();
     let body = b.finish(root).unwrap();
@@ -1410,7 +1422,9 @@ test private_origin_proof_requires_every_incoming_path_to_be_unpublished {
     var start = graphs.DependencyGraph {}
     start.depend(.local(saved), direct);
     start.depend(.register(actual), direct);
-    std.panic.assert(memory_effects.private_carried_disjoint(fc, body.ref, start.ref, actual, direct, other));
+    std
+        .panic
+        .assert(memory_effects.private_carried_disjoint(fc, body.ref, start.ref, actual, direct, other));
 
     var published = start.copy();
     published.clear_unescaped_addr(direct);
@@ -1421,7 +1435,12 @@ test private_origin_proof_requires_every_incoming_path_to_be_unpublished {
     for branch in [published, mixed, indirect] {
         var joined = start.copy();
         std.panic.assert(joined.join(branch.ref));
-        std.panic.assert(not memory_effects.private_carried_disjoint(fc, body.ref, joined.ref, actual, direct, other));
+        std
+            .panic
+            .assert(
+                not memory_effects
+                    .private_carried_disjoint(fc, body.ref, joined.ref, actual, direct, other),
+            );
     }
 }
 
@@ -1487,13 +1506,22 @@ fn captured_pointer_separation(same: bool, .copies: usize = 0usize) -> !VerifyEr
 test implicit_pointer_capture_keeps_its_private_origin_but_rejects_the_same_target {
     captured_pointer_separation(false).unwrap();
     captured_pointer_separation(false, .copies = 3usize).unwrap();
-    std.panic.assert(captured_pointer_separation(true, .copies = 3usize) matches error VerifyErr.SeparationUnproven(_));
+    std
+        .panic
+        .assert(
+            captured_pointer_separation(true, .copies = 3usize)
+                matches error VerifyErr.SeparationUnproven(_),
+        );
     std.panic.assert(captured_pointer_separation(true) matches error VerifyErr.SeparationUnproven(_));
 }
 
 -- Both pointers are captured by value. Only immutable bindings with a
 -- single known source identify the address used by the deferred call.
-fn deferred_pointer_separation(same: bool, .mutable: bool = false, .expose: bool = false) -> !VerifyErr void {
+fn deferred_pointer_separation(
+    same: bool,
+    .mutable: bool = false,
+    .expose: bool = false,
+) -> !VerifyErr void {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let external = fc.decls.add(.exported = true);
@@ -1542,9 +1570,14 @@ fn deferred_pointer_separation(same: bool, .mutable: bool = false, .expose: bool
     let c = b.push_expr(RawOp.capture_read, 1u64, ptr);
     let call = b.call(target, [a, c].as_slice(), empty).unwrap();
     let packet = [
-        BodyOperand.word(0u32), .word(2u32),
-        .local(left), .ty(ptr), .absent,
-        .local(right), .ty(ptr), .absent,
+        BodyOperand.word(0u32),
+        .word(2u32),
+        .local(left),
+        .ty(ptr),
+        .absent,
+        .local(right),
+        .ty(ptr),
+        .absent,
     ];
     let literal = b.packet_expr(RawOp.closure, .expr(call), packet.as_slice(), sig).unwrap();
     pre.push(literal);
@@ -1558,8 +1591,18 @@ fn deferred_pointer_separation(same: bool, .mutable: bool = false, .expose: bool
 test deferred_pointer_capture_preserves_only_proven_stack_separation {
     deferred_pointer_separation(false).unwrap();
     std.panic.assert(deferred_pointer_separation(true) matches error VerifyErr.SeparationUnproven(_));
-    std.panic.assert(deferred_pointer_separation(false, .mutable = true) matches error VerifyErr.SeparationUnproven(_));
-    std.panic.assert(deferred_pointer_separation(false, .expose = true) matches error VerifyErr.SeparationUnproven(_));
+    std
+        .panic
+        .assert(
+            deferred_pointer_separation(false, .mutable = true)
+                matches error VerifyErr.SeparationUnproven(_),
+        );
+    std
+        .panic
+        .assert(
+            deferred_pointer_separation(false, .expose = true)
+                matches error VerifyErr.SeparationUnproven(_),
+        );
 }
 
 test a_whole_stack_slot_cannot_be_an_interior_field_of_a_buffer_element {
@@ -1572,11 +1615,13 @@ test a_whole_stack_slot_cannot_be_an_interior_field_of_a_buffer_element {
     std.panic.assert(fc.decls.set_fields(pair, [TermId.ty_u32, TermId.ty_u32].as_slice()));
     let pair_ty = pool.alloc_term(RawTermTag.nominal_nullary, pair.raw_u32());
     for element in [pair_ty, TermId.ty_u32] {
-        let buffer = pool.intern(
-            RawTermTag.nominal,
-            0u32,
-            [storage.raw_u32(), 0u32, element.raw_u32()].as_slice(),
-        );
+        let buffer =
+            pool
+                .intern(
+                    RawTermTag.nominal,
+                    0u32,
+                    [storage.raw_u32(), 0u32, element.raw_u32()].as_slice(),
+                );
         let recv = TypeRef.pure_core(pool.alloc_term(RawTermTag.pointer, buffer.raw_u32()));
         var b = BodyIrBuilder.new(fc.decls.add());
         let source = b.push_local(param(recv)).unwrap();
@@ -1588,11 +1633,22 @@ test a_whole_stack_slot_cannot_be_an_interior_field_of_a_buffer_element {
         let owner = Place { root: .param, ordinal: 0u32 }
         let kill = owner.project(0u32, root).unwrap().pointee(root).unwrap();
         let local = Place { root: .stack, ordinal: field.raw_u32() }
-        std.panic.assert(not alias_domain.typed_buffer_disjoint_from_direct_local(fc, body.ref, kill, local));
-        std.panic.assert_eq(
-            alias_domain.typed_buffer_disjoint_from_direct_local_ordered(fc, body.ref, kill, local, .whole_stack = true),
-            element == pair_ty,
-        );
+        std
+            .panic
+            .assert(not alias_domain.typed_buffer_disjoint_from_direct_local(fc, body.ref, kill, local));
+        std
+            .panic
+            .assert_eq(
+                alias_domain
+                    .typed_buffer_disjoint_from_direct_local_ordered(
+                        fc,
+                        body.ref,
+                        kill,
+                        local,
+                        .whole_stack = true,
+                    ),
+                element == pair_ty,
+            );
     }
 }
 
@@ -1642,7 +1698,11 @@ test connected_pointer_fields_preserve_the_loaded_source_and_local_lifetime {
         std.panic.assert(resolved.get(0usize).unwrap() == source);
         std.panic.assert(resolved.get(1usize).unwrap() == owned);
         std.panic.assert(resolved.get(2usize).unwrap() == base);
-        let escaped = Fact { action: .connect, place: resolved.get(0usize).unwrap(), target: Place.EXTERNAL }
+        let escaped = Fact {
+            action: .connect,
+            place: resolved.get(0usize).unwrap(),
+            target: Place.EXTERNAL,
+        }
         let check = transfer.output.resources.record(escaped, id);
         if source == local {
             std.panic.assert(check matches error VerifyErr.StackEscape(_));
@@ -1698,12 +1758,35 @@ test abstract_mutation_invalidates_a_published_buffer_but_not_its_descriptor {
     std.panic.assert(fc.decls.set_associated(implementation, [method].as_slice()));
     let destructor = fc.decls.add();
     var table = luna_fcu.ImplIndexBuilder.new();
-    std.panic.assert(table.add_for(pool, luna_fcu.ImplEntry {
-        impl_decl: implementation, trait_decl: fc.decls.add(), subject: subject, phase: .runtime, inherent: true,
-    }));
-    std.panic.assert(table.add_for(pool, luna_fcu.ImplEntry {
-        impl_decl: fc.decls.add(), trait_decl: destructor, subject: subject, phase: .runtime,
-    }));
+    std
+        .panic
+        .assert(
+            table
+                .add_for(
+                    pool,
+                    luna_fcu.ImplEntry {
+                        impl_decl: implementation,
+                        trait_decl: fc.decls.add(),
+                        subject: subject,
+                        phase: .runtime,
+                        inherent: true,
+                    }
+                )
+        );
+    std
+        .panic
+        .assert(
+            table
+                .add_for(
+                    pool,
+                    luna_fcu.ImplEntry {
+                        impl_decl: fc.decls.add(),
+                        trait_decl: destructor,
+                        subject: subject,
+                        phase: .runtime,
+                    }
+                )
+        );
     fc.impl_index.* = table.freeze();
     let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let generic_ptr = pool.alloc_term(RawTermTag.pointer, t.raw_u32());
@@ -1714,7 +1797,9 @@ test abstract_mutation_invalidates_a_published_buffer_but_not_its_descriptor {
     let draft = oracle.Draft.from_declaration(fc, exposed).unwrap();
     let cfg = build_cfg(body.ref).unwrap();
     var slots = Vec<u32>.new();
-    for _ in 0usize..body.expr_count() { slots.push(0u32); }
+    for _ in 0usize..body.expr_count() {
+        slots.push(0u32);
+    }
     var lookup = oracle.Oracle {}
     var transfer = memory_effects.Analysis {
         fc: fc,
@@ -1722,7 +1807,8 @@ test abstract_mutation_invalidates_a_published_buffer_but_not_its_descriptor {
         oracle: lookup.ref,
         root: id,
         output: memory_effects.MemoryEffects {
-            resources: graphs.ResourceGraph { interface: true, drop_trait: destructor, default_signature: callable },
+            resources: graphs
+                .ResourceGraph { interface: true, drop_trait: destructor, default_signature: callable },
             calls: oracle.Behavior.identity(),
             callsite_behaviors: slots,
         },
@@ -1776,12 +1862,16 @@ test indirect_stores_preserve_element_origins_without_replacing_the_buffer_addre
     let local = b.push_local(scratch).unwrap();
     let call = b.local_read(src).unwrap();
     let formal = fc.pool.try_bound(0u32, 0u32, 2u32).unwrap();
-    let annotated = fc.pool.intern(
-        RawTermTag.refinement,
-        0u32,
-        [ptr.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()].as_slice(),
-    );
-    let target = b.push_expr(RawOp.function, fc.decls.add().raw_u32().as(u64), TypeRef.pure_core(TermId.ty_unit));
+    let annotated =
+        fc
+            .pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [ptr.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()].as_slice(),
+            );
+    let target =
+        b.push_expr(RawOp.function, fc.decls.add().raw_u32().as(u64), TypeRef.pure_core(TermId.ty_unit));
     let returned = b.call(target, [call].as_slice(), TypeRef.pure_core(annotated)).unwrap();
     let body = b.finish(returned).unwrap();
     let input = Place.local(body.ref, src).unwrap().pointee(call).unwrap();
@@ -1819,7 +1909,9 @@ test indirect_stores_preserve_element_origins_without_replacing_the_buffer_addre
     -- that origin can no longer be classified as content-only.
     graph.reset(.register(call));
     var other = graphs.DependencyGraph {}
-    other.apply(Fact { action: .connect, place: input, target: owner }, call, transfer.output.resources.ref).unwrap();
+    other
+        .apply(Fact { action: .connect, place: input, target: owner }, call, transfer.output.resources.ref)
+        .unwrap();
     std.panic.assert(graph.join(other.ref));
     transfer.return_path(graph.ref, call, buffer, 4u32).unwrap();
     std.panic.assert_eq(graph.origins(.register(call), call).unwrap().get(0usize).unwrap(), input);
@@ -1872,11 +1964,26 @@ test default_value_writes_relocate_only_to_mutable_origins {
         graph.depend(.register(address), origin);
         pending.clear();
         transfer.opaque_operand(graph.ref, call, value, false, false).unwrap();
-        std.panic.assert(transfer.opaque_operand(graph.ref, call, address, false, false) matches error VerifyErr.ReadOnlyWrite(_));
+        std
+            .panic
+            .assert(
+                transfer.opaque_operand(graph.ref, call, address, false, false)
+                    matches error VerifyErr.ReadOnlyWrite(_),
+            );
         transfer.relocate(graph.ref, site, call, implied, pending.ref).unwrap();
         std.panic.assert_eq(pending.len(), 1usize);
         std.panic.assert_eq(pending.get(0usize).unwrap().place, writable);
-        std.panic.assert(transfer.relocate(graph.ref, site, call, write, pending.ref) matches error VerifyErr.ReadOnlyWrite(_));
-        std.panic.assert(transfer.relocate(graph.ref, direct, call, implied, pending.ref) matches error VerifyErr.ReadOnlyWrite(_));
+        std
+            .panic
+            .assert(
+                transfer.relocate(graph.ref, site, call, write, pending.ref)
+                    matches error VerifyErr.ReadOnlyWrite(_),
+            );
+        std
+            .panic
+            .assert(
+                transfer.relocate(graph.ref, direct, call, implied, pending.ref)
+                    matches error VerifyErr.ReadOnlyWrite(_),
+            );
     }
 }

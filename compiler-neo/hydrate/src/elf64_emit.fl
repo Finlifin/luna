@@ -136,7 +136,7 @@ pub const AARCH64_VENEER_BYTES: u64 = 16u64;
 
 pub const DEFAULT_BASE_VADDR: u64 = 0x0040_0000u64;
 pub const ELF_PAGE_SIZE: u64 = 4096u64;
-pub const ELF_MAX_PAGE_SIZE_AARCH64: u64 = 65536u64; -- 64 KiB PT_LOAD p_align for 4K/16K/64K Linux ARM64 kernels
+pub const ELF_MAX_PAGE_SIZE_AARCH64: u64 = 65536u64;  -- 64 KiB PT_LOAD p_align for 4K/16K/64K Linux ARM64 kernels
 pub const BUILD_ID_CHUNK_BYTES: usize = 1048576usize; -- 1 MiB Merkle chunks
 
 pub enum ElfArch {
@@ -525,7 +525,10 @@ pure fn aarch64_page(addr: u64) -> u64 = builtin.math.bit_and(addr, 0xFFFF_FFFF_
 pure fn patch_aarch64_adr_imm21(insn: u32, imm21: i64) -> u32 {
     let u = imm21'bitvec[0..32].as(u32);
     let immlo = builtin.math.wrapping_shl(builtin.math.bit_and(u, 0x3u32), 29u32);
-    let immhi = builtin.math.wrapping_shl(builtin.math.bit_and(builtin.math.wrapping_shr(u, 2u32), 0x7_FFFFu32), 5u32);
+    let immhi =
+        builtin
+            .math
+            .wrapping_shl(builtin.math.bit_and(builtin.math.wrapping_shr(u, 2u32), 0x7_FFFFu32), 5u32);
     builtin.math.bit_or(builtin.math.bit_and(insn, 0x9F00_001Fu32), builtin.math.bit_or(immlo, immhi))
 }
 
@@ -591,52 +594,75 @@ pub fn apply_aarch64_reloc_with_got_base(
             let lo12 = builtin.math.bit_and(s_plus_a_u64, 0xFFFu64).as(u32);
             return error ElfErr.RelocationOverflow while builtin.math.bit_and(lo12, 1u32) != 0u32;
             let insn = read_u32_le_at(buf, patch_off)!;
-            write_u32_le_at(buf, patch_off, patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 1u32)))!;
+            write_u32_le_at(
+                buf,
+                patch_off,
+                patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 1u32)),
+            )!;
         },
         kind == R_AARCH64_LDST32_ABS_LO12_NC => {
             let lo12 = builtin.math.bit_and(s_plus_a_u64, 0xFFFu64).as(u32);
             return error ElfErr.RelocationOverflow while builtin.math.bit_and(lo12, 3u32) != 0u32;
             let insn = read_u32_le_at(buf, patch_off)!;
-            write_u32_le_at(buf, patch_off, patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 2u32)))!;
+            write_u32_le_at(
+                buf,
+                patch_off,
+                patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 2u32)),
+            )!;
         },
         kind == R_AARCH64_LDST64_ABS_LO12_NC => {
             let lo12 = builtin.math.bit_and(s_plus_a_u64, 0xFFFu64).as(u32);
             return error ElfErr.RelocationOverflow while builtin.math.bit_and(lo12, 7u32) != 0u32;
             let insn = read_u32_le_at(buf, patch_off)!;
-            write_u32_le_at(buf, patch_off, patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 3u32)))!;
+            write_u32_le_at(
+                buf,
+                patch_off,
+                patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 3u32)),
+            )!;
         },
         kind == R_AARCH64_LDST128_ABS_LO12_NC => {
             let lo12 = builtin.math.bit_and(s_plus_a_u64, 0xFFFu64).as(u32);
             return error ElfErr.RelocationOverflow while builtin.math.bit_and(lo12, 15u32) != 0u32;
             let insn = read_u32_le_at(buf, patch_off)!;
-            write_u32_le_at(buf, patch_off, patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 4u32)))!;
+            write_u32_le_at(
+                buf,
+                patch_off,
+                patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 4u32)),
+            )!;
         },
         kind == R_AARCH64_TSTBR14 => {
             let delta = s_plus_a -% place_vaddr.as(i64);
-            return error ElfErr.RelocationOverflow while builtin.math.bit_and(delta'bitvec.as(u64), 3u64) != 0u64;
+            return error ElfErr.RelocationOverflow while builtin.math.bit_and(delta'bitvec.as(u64), 3u64)
+                != 0u64;
             let imm14 = delta / 4i64;
             return error ElfErr.RelocationOverflow while imm14 < -8192i64 or imm14 > 8191i64;
             let insn = read_u32_le_at(buf, patch_off)!;
             let field =
-                builtin.math.wrapping_shl(builtin.math.bit_and(imm14'bitvec[0..32].as(u32), 0x3FFFu32), 5u32);
+                builtin
+                    .math
+                    .wrapping_shl(builtin.math.bit_and(imm14'bitvec[0..32].as(u32), 0x3FFFu32), 5u32);
             let patched = builtin.math.bit_or(builtin.math.bit_and(insn, 0xFFF8_001Fu32), field);
             write_u32_le_at(buf, patch_off, patched)!;
         },
         kind == R_AARCH64_CONDBR19 => {
             let delta = s_plus_a -% place_vaddr.as(i64);
-            return error ElfErr.RelocationOverflow while builtin.math.bit_and(delta'bitvec.as(u64), 3u64) != 0u64;
+            return error ElfErr.RelocationOverflow while builtin.math.bit_and(delta'bitvec.as(u64), 3u64)
+                != 0u64;
             let imm19 = delta / 4i64;
             return error ElfErr.RelocationOverflow while imm19 < -262_144i64 or imm19 > 262_143i64;
             let insn = read_u32_le_at(buf, patch_off)!;
             let field =
-                builtin.math.wrapping_shl(builtin.math.bit_and(imm19'bitvec[0..32].as(u32), 0x7_FFFFu32), 5u32);
+                builtin
+                    .math
+                    .wrapping_shl(builtin.math.bit_and(imm19'bitvec[0..32].as(u32), 0x7_FFFFu32), 5u32);
             let patched = builtin.math.bit_or(builtin.math.bit_and(insn, 0xFF00_001Fu32), field);
             write_u32_le_at(buf, patch_off, patched)!;
         },
         kind == R_AARCH64_JUMP26 or kind == R_AARCH64_CALL26 => {
             let target = if plt_slot_vaddr != 0u64 { plt_slot_vaddr } else { sym_vaddr }
             let delta = target.as(i64) +% addend -% place_vaddr.as(i64);
-            return error ElfErr.RelocationOverflow while builtin.math.bit_and(delta'bitvec.as(u64), 3u64) != 0u64;
+            return error ElfErr.RelocationOverflow while builtin.math.bit_and(delta'bitvec.as(u64), 3u64)
+                != 0u64;
             let imm26 = delta / 4i64;
             return error ElfErr.RelocationOverflow while imm26 < -33_554_432i64 or imm26 > 33_554_431i64;
             let insn = read_u32_le_at(buf, patch_off)!;
@@ -657,7 +683,11 @@ pub fn apply_aarch64_reloc_with_got_base(
             let lo12 = builtin.math.bit_and(got_slot_vaddr, 0xFFFu64).as(u32);
             return error ElfErr.RelocationOverflow while builtin.math.bit_and(lo12, 7u32) != 0u32;
             let insn = read_u32_le_at(buf, patch_off)!;
-            write_u32_le_at(buf, patch_off, patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 3u32)))!;
+            write_u32_le_at(
+                buf,
+                patch_off,
+                patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 3u32)),
+            )!;
         },
         else => return error ElfErr.UnsupportedRelocKind,
     }
@@ -742,9 +772,9 @@ pub fn apply_reloc_for_arch(
 pub fn build_aarch64_veneer_bytes(veneer_vaddr: u64, target_vaddr: u64) -> !ElfErr Array<u8, 16usize> {
     var out = Array<u8, 16usize>.from_repeat(0u8);
     let s = out.as_slice();
-    write_u32_le_at(s, 0usize, 0x9000_0010u32)!;  -- adrp x16, #0
-    write_u32_le_at(s, 4usize, 0x9100_0210u32)!;  -- add  x16, x16, #0
-    write_u32_le_at(s, 8usize, 0xD61F_0200u32)!;  -- br   x16
+    write_u32_le_at(s, 0usize, 0x9000_0010u32)!; -- adrp x16, #0
+    write_u32_le_at(s, 4usize, 0x9100_0210u32)!; -- add  x16, x16, #0
+    write_u32_le_at(s, 8usize, 0xD61F_0200u32)!; -- br   x16
     write_u32_le_at(s, 12usize, AARCH64_NOP_INSN)!; -- nop
     apply_aarch64_reloc_with_got_base(
         s,
@@ -815,7 +845,13 @@ impl AArch64VeneerSlab {
         let v_fo = self.slab_file_off.* + used;
         self
             .entries
-            .try_push(AArch64VeneerEntry { target_vaddr: target_vaddr, veneer_vaddr: v_va, veneer_file_off: v_fo })!;
+            .try_push(
+                AArch64VeneerEntry {
+                    target_vaddr: target_vaddr,
+                    veneer_vaddr: v_va,
+                    veneer_file_off: v_fo,
+                },
+            )!;
         v_va
     }
 
@@ -1578,9 +1614,9 @@ fn write_elf64_headers_and_note(buf: Slice<u8>, layout: Elf64ImageLayout, base_v
     write_u16_le_at(buf, 18usize, layout.arch.e_machine())!;
     write_u32_le_at(buf, 20usize, 1u32)!; -- e_version
     write_u64_le_at(buf, 24usize, layout.entry_vaddr)!;
-    write_u64_le_at(buf, 32usize, EHDR_SIZE.as(u64))!; -- e_phoff
+    write_u64_le_at(buf, 32usize, EHDR_SIZE.as(u64))!;    -- e_phoff
     write_u64_le_at(buf, 40usize, layout.shdr_file_off)!; -- e_shoff
-    write_u32_le_at(buf, 48usize, 0u32)!; -- e_flags
+    write_u32_le_at(buf, 48usize, 0u32)!;                 -- e_flags
     write_u16_le_at(buf, 52usize, EHDR_SIZE)!;
     write_u16_le_at(buf, 54usize, PHDR_SIZE)!;
     write_u16_le_at(buf, 56usize, layout.phdr_count)!;

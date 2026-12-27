@@ -81,28 +81,27 @@ test specialized_flow_and_cleanup_retain_order {
     var summary = certificate();
     summary.cleanup_sites = ExtraSlice.new(0u32, 18u32).unwrap();
     summary.flow_elisions = ExtraSlice.new(18u32, 1u32).unwrap();
-    let words =
-        [
-            1u32,
-            1u32,
-            1u32,
-            2u32,
-            3u32,
-            u32.MAX,
-            1u32,
-            1u32,
-            1u32,
-            1u32,
-            0u32,
-            u32.MAX,
-            1u32,
-            0u32,
-            0u32,
-            0u32,
-            0u32,
-            u32.MAX,
-            2u32,
-        ];
+    let words = [
+        1u32,
+        1u32,
+        1u32,
+        2u32,
+        3u32,
+        u32.MAX,
+        1u32,
+        1u32,
+        1u32,
+        1u32,
+        0u32,
+        u32.MAX,
+        1u32,
+        0u32,
+        0u32,
+        0u32,
+        0u32,
+        u32.MAX,
+        2u32,
+    ];
     let arguments = [TypeRef.pure_core(TermId.ty_u32)];
     let ir =
         lower_body(
@@ -458,20 +457,19 @@ fn check_handler(generic: bool) {
                 .span = origin(),
             )
             .unwrap();
-    let slots =
-        [
-            BodyOperand.word(1u32),
-            BodyOperand.word(0u32),
-            BodyOperand.decl(op),
-            BodyOperand.word(key),
-            BodyOperand.word(0u32),
-            BodyOperand.absent,
-            BodyOperand.ty(signature),
-            BodyOperand.word(1u32),
-            BodyOperand.pat(pattern),
-            BodyOperand.absent,
-            BodyOperand.expr(arm),
-        ];
+    let slots = [
+        BodyOperand.word(1u32),
+        BodyOperand.word(0u32),
+        BodyOperand.decl(op),
+        BodyOperand.word(key),
+        BodyOperand.word(0u32),
+        BodyOperand.absent,
+        BodyOperand.ty(signature),
+        BodyOperand.word(1u32),
+        BodyOperand.pat(pattern),
+        BodyOperand.absent,
+        BodyOperand.expr(arm),
+    ];
     let result =
         b.packet_expr(RawOp.effect_handle, .expr(saved), slots.as_slice(), ty, .span = origin()).unwrap();
     let body = b.finish(result).unwrap();
@@ -540,7 +538,14 @@ test removed_error_label_requires_source_level_handling {
     let params = [RuntimeAtom { kind: .rigid_param, payload_a: owner.raw_u32(), payload_b: 0u32 }];
     let env = fc.pool.intern_env(params.as_slice());
     let quote_hole = fc.pool.runtime_hole(0u16);
-    let recipe = [decider.raw_u32(), TermId.ty_error_row.raw_u32(), 0u32, 2u32, quote_hole.raw_u32(), alloc_error.raw_u32()];
+    let recipe = [
+        decider.raw_u32(),
+        TermId.ty_error_row.raw_u32(),
+        0u32,
+        2u32,
+        quote_hole.raw_u32(),
+        alloc_error.raw_u32(),
+    ];
     let delayed = fc.pool.intern(RawTermTag.comptime_call, 0u32, recipe.as_slice());
     let deferred = fc.pool.error_result(TermId.ty_u32, [delayed].as_slice());
     let member = [domain_error];
@@ -635,7 +640,6 @@ test removed_error_label_requires_source_level_handling {
         std.panic.assert_eq(dynamic.env_params.len(), 1usize);
         std.panic.assert_eq(dynamic.op_of(dynamic.root.unwrap()), RawIirOp.error_wrap);
         std.panic.assert_eq(fc.pool.extra_word(dynamic.error_row.term(), 0usize), i.as(u32) + 1u32);
-
     }
 }
 
@@ -1134,26 +1138,24 @@ test pool_installation_lowers_callbacks_and_computation_in_order {
     let base = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
     let size = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_usize.raw_u32());
     let receipt = fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32());
-    let a =
-        [
-            base.raw_u32(),
-            4u32,
-            owner.raw_u32(),
-            TermId.ty_usize.raw_u32(),
-            size.raw_u32(),
-            receipt.raw_u32(),
-            10u32,
-        ];
-    let r =
-        [
-            TermId.ty_void.raw_u32(),
-            4u32,
-            owner.raw_u32(),
-            base.raw_u32(),
-            TermId.ty_usize.raw_u32(),
-            receipt.raw_u32(),
-            10u32,
-        ];
+    let a = [
+        base.raw_u32(),
+        4u32,
+        owner.raw_u32(),
+        TermId.ty_usize.raw_u32(),
+        size.raw_u32(),
+        receipt.raw_u32(),
+        10u32,
+    ];
+    let r = [
+        TermId.ty_void.raw_u32(),
+        4u32,
+        owner.raw_u32(),
+        base.raw_u32(),
+        TermId.ty_usize.raw_u32(),
+        receipt.raw_u32(),
+        10u32,
+    ];
     let acquire = TypeRef.pure_core(fc.pool.intern(RawTermTag.function, 0u32, a.as_slice()));
     let release = TypeRef.pure_core(fc.pool.intern(RawTermTag.function, 0u32, r.as_slice()));
     let slot =
@@ -1307,9 +1309,26 @@ test global_pointer_values_load_once_and_addresses_remain_addresses {
         let decl = fc.decls.add();
         let origin_term = fc.pool.alloc_term(tag, storage.raw_u32());
         var b = BodyIrBuilder.new(decl);
-        let read = b.push_expr(RawOp.lit_term, origin_term.raw_u32().as(u64), TypeRef.pure_core(result), .span = origin());
+        let read =
+            b
+                .push_expr(
+                    RawOp.lit_term,
+                    origin_term.raw_u32().as(u64),
+                    TypeRef.pure_core(result),
+                    .span = origin(),
+                );
         let body = b.finish(read).unwrap();
-        let ir = lower_body(fc.ref, body.ref, summary.ref, Slice<u32>.empty(), logical(decl), physical(decl), Slice<TypeRef>.empty()).unwrap();
+        let ir =
+            lower_body(
+                fc.ref,
+                body.ref,
+                summary.ref,
+                Slice<u32>.empty(),
+                logical(decl),
+                physical(decl),
+                Slice<TypeRef>.empty(),
+            )
+                .unwrap();
         std.panic.assert(ir.env_params.is_empty() and ir.return_env.is_empty());
         let view = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
         if tag == RawTermTag.runtime_global_val {
@@ -1517,7 +1536,14 @@ test specialized_handlers_keep_only_possible_error_labels {
     let params = [RuntimeAtom { kind: .rigid_param, payload_a: owner.raw_u32(), payload_b: 0u32 }];
     let env = fc.pool.intern_env(params.as_slice());
     let quote_hole = fc.pool.runtime_hole(0u16);
-    let recipe = [decider.raw_u32(), TermId.ty_error_row.raw_u32(), 0u32, 2u32, quote_hole.raw_u32(), alloc_error.raw_u32()];
+    let recipe = [
+        decider.raw_u32(),
+        TermId.ty_error_row.raw_u32(),
+        0u32,
+        2u32,
+        quote_hole.raw_u32(),
+        alloc_error.raw_u32(),
+    ];
     let delayed = fc.pool.intern(RawTermTag.comptime_call, 0u32, recipe.as_slice());
     let deferred = fc.pool.error_result(TermId.ty_u32, [delayed].as_slice());
     let member = [domain_error];
@@ -1728,13 +1754,12 @@ test default_trait_method_resolves_sibling_witnesses_and_assoc_errors {
             .unwrap();
 
     let self_arg1 = b.local_read(self_local, .span = origin()).unwrap();
-    let method_into_ops =
-        [
-            luna_body_ir.BodyOperand.decl(iface),
-            luna_body_ir.BodyOperand.word(0u32),
-            luna_body_ir.BodyOperand.word(0u32),
-            luna_body_ir.BodyOperand.ty(TypeRef.pure_core(self_ty)),
-        ];
+    let method_into_ops = [
+        luna_body_ir.BodyOperand.decl(iface),
+        luna_body_ir.BodyOperand.word(0u32),
+        luna_body_ir.BodyOperand.word(0u32),
+        luna_body_ir.BodyOperand.ty(TypeRef.pure_core(self_ty)),
+    ];
     let callee_into =
         b
             .packet_expr(
@@ -1756,13 +1781,12 @@ test default_trait_method_resolves_sibling_witnesses_and_assoc_errors {
             .unwrap();
 
     let self_arg2 = b.local_read(self_local, .span = origin()).unwrap();
-    let method_read_ops =
-        [
-            luna_body_ir.BodyOperand.decl(iface),
-            luna_body_ir.BodyOperand.word(0u32),
-            luna_body_ir.BodyOperand.word(0u32),
-            luna_body_ir.BodyOperand.ty(TypeRef.pure_core(self_ty)),
-        ];
+    let method_read_ops = [
+        luna_body_ir.BodyOperand.decl(iface),
+        luna_body_ir.BodyOperand.word(0u32),
+        luna_body_ir.BodyOperand.word(0u32),
+        luna_body_ir.BodyOperand.ty(TypeRef.pure_core(self_ty)),
+    ];
     let callee_read =
         b
             .packet_expr(
@@ -2110,8 +2134,7 @@ test cross_allocator_env_param_maps_exact_hole_without_tail_fallback {
                 [
                     RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: 0u32 },
                     RuntimeAtom.global_addr(global_alloc),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let summary = certificate();
     let ir =
@@ -2343,7 +2366,8 @@ test discrete_tag_enum_variant_index_preserves_encoding_and_ordinal_mapping {
             .unwrap();
     let read = b.local_read(local, .span = origin()).unwrap();
     let data = luna_body_ir.pack_sub(RawOp.ENUM_VARIANT_INDEX_PTR, read.raw_u32());
-    let index = b.push_expr(RawOp.reflect_unary, data, TypeRef.pure_core(TermId.ty_usize), .span = origin());
+    let index =
+        b.push_expr(RawOp.reflect_unary, data, TypeRef.pure_core(TermId.ty_usize), .span = origin());
     let body = b.finish(index).unwrap();
     let summary = certificate();
     let ir =
@@ -2414,8 +2438,7 @@ test mixed_global_and_local_runtime_env_folds_global_and_preserves_local_hole {
                 [
                     RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: 0u32 },
                     RuntimeAtom.local_slot(owner_loc.raw_u32()),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let h_loc =
         b
@@ -2461,7 +2484,12 @@ test mixed_global_and_local_runtime_env_folds_global_and_preserves_local_hole {
             );
     std.panic.assert_eq(lowered_h.core, expected_core);
     std.panic.assert_eq(fc.pool.env_len(lowered_h.env), 1usize);
-    std.panic.assert_eq(fc.pool.env_atom(lowered_h.env, 0usize).unwrap(), RuntimeAtom.local_slot(owner_loc.raw_u32()));
+    std
+        .panic
+        .assert_eq(
+            fc.pool.env_atom(lowered_h.env, 0usize).unwrap(),
+            RuntimeAtom.local_slot(owner_loc.raw_u32()),
+        );
 }
 
 test large_array_literal_and_repeated_callee_lowering_verifies {
@@ -2500,7 +2528,13 @@ test large_array_literal_and_repeated_callee_lowering_verifies {
     var b = BodyIrBuilder.new(owner);
     var elem_ops = Vec<luna_body_ir.BodyOperand>.with_capacity(256usize);
     let fn_ref =
-        b.push_expr(RawOp.function, callee.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_u64), .span = origin());
+        b
+            .push_expr(
+                RawOp.function,
+                callee.raw_u32().as(u64),
+                TypeRef.pure_core(TermId.ty_u64),
+                .span = origin(),
+            );
     for i in 0usize..256usize {
         let lit = b.push_expr(RawOp.lit_u64, i.as(u64), TypeRef.pure_core(TermId.ty_u64), .span = origin());
         let call =
@@ -2525,7 +2559,10 @@ test large_array_literal_and_repeated_callee_lowering_verifies {
                 .span = origin(),
             )
             .unwrap();
-    let blk = b.block(Slice<luna_body_ir.ExprId>.empty(), arr, TypeRef.pure_core(arr_ty), .span = origin()).unwrap();
+    let blk =
+        b
+            .block(Slice<luna_body_ir.ExprId>.empty(), arr, TypeRef.pure_core(arr_ty), .span = origin())
+            .unwrap();
     let body = b.finish(blk).unwrap();
     let summary = certificate();
     let ir =

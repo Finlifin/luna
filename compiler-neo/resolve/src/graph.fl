@@ -159,7 +159,8 @@ impl Graph {
                 _ => return error ManifestErr.MissingSysroot,
             }
             let entry = join_paths(root.as_str(), "lib.fl");
-            return error ManifestErr.MissingSysroot while not paths.path_present(self.vfs.*, entry.as_str(), self.inputs.*);
+            return error ManifestErr.MissingSysroot while not paths
+                .path_present(self.vfs.*, entry.as_str(), self.inputs.*);
             var node =
                 Node
                     .new(
@@ -187,7 +188,14 @@ impl Graph {
         let source = self.read_manifest(path_buf.as_str())! {
             _ => return error ManifestErr.MissingMember,
         }
-        let pkg = parse_package_manifest(source.as_str(), path_buf.as_str(), .vfs = self.vfs.*, .inputs = self.inputs.*, .issue = self.issue.*)!;
+        let pkg =
+            parse_package_manifest(
+                source.as_str(),
+                path_buf.as_str(),
+                .vfs = self.vfs.*,
+                .inputs = self.inputs.*,
+                .issue = self.issue.*,
+            )!;
         self.register_package(key, pkg)
     }
 
@@ -385,9 +393,7 @@ impl Graph {
             if best_pos < ready.len() {
                 ready[best_pos].* = last_idx;
             }
-            let id? = PackageId.from_index(sorted.len()) else {
-                return error ManifestErr.ExpansionLimit;
-            }
+            let id? = PackageId.from_index(sorted.len()) else { return error ManifestErr.ExpansionLimit; }
             self.nodes[idx].id.* = id;
             sorted.push(idx);
             selected_remaining -= 1usize;

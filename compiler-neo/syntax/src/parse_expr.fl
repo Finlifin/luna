@@ -117,8 +117,7 @@ where
             .punct_lbrace =>
                 (b == ParseBoundary.unrestricted
                     or b == ParseBoundary.stop_before_do
-                    or b == ParseBoundary.stop_before_angle)
-                    .select(100u8, 0u8),
+                    or b == ParseBoundary.stop_before_angle).select(100u8, 0u8),
 
             .kw_do if b == ParseBoundary.stop_before_do => 0u8,
             .punct_bang or .punct_question or .punct_hash if b == ParseBoundary.qualifier_operand => 0u8,

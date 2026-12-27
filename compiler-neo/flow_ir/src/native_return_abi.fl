@@ -5,17 +5,17 @@
     Do not publish this convention in IIR, summaries or hotpatch units.
 -}
 use luna_base.{ExtraSlice, SymId}
-use luna_body_ir.pack2;
-use luna_fcu.Fcu;
+use errors.LoweringErr;
 use graph.{FlowGraph}
 use ids.{FlowNodeId, FlowRegionId, FlowValId}
 use lower_iir.{verify_flow_graph}
-use ops.{FLOW_RET_ABI_GPRS, FLOW_RET_ABI_SRET, FlowPacket}
+use luna_body_ir.pack2;
+use luna_fcu.Fcu;
 use luna_iir.IirUnit;
 use luna_pool.PoolLayoutWorld;
 use native_lower.{SyntheticFlowUnit, effective_return_term, ret_abi_for_term}
 use native_rodata.RodataTable;
-use errors.LoweringErr;
+use ops.{FLOW_RET_ABI_GPRS, FLOW_RET_ABI_SRET, FlowPacket}
 use std.collections.HashMap;
 use std.prelude.*;
 
@@ -38,11 +38,19 @@ struct Candidate {
 derive Clone, Copy for Candidate;
 
 fn definition(
-    fc: *Fcu, world: *PoolLayoutWorld, unit: *IirUnit, item: *ReturnAbiUnit,
+    fc: *Fcu,
+    world: *PoolLayoutWorld,
+    unit: *IirUnit,
+    item: *ReturnAbiUnit,
 ) -> ?Candidate {
     let link = unit.link_attrs.*;
-    return null while link.call_conv != .flurry_fast or link.is_variadic or link.is_weak
-        or link.export_c or link.no_mangle or link.is_test or not item.eligible.*;
+    return null while link.call_conv != .flurry_fast
+        or link.is_variadic
+        or link.is_weak
+        or link.export_c
+        or link.no_mangle
+        or link.is_test
+        or not item.eligible.*;
     let meta = fc.decls.metadata(unit.key.decl.*)?;
     return null while meta.exported or meta.public_member;
     let term = effective_return_term(fc.pool, unit);
@@ -62,13 +70,16 @@ fn definition(
         let exit = hot.op == .early_exit;
         let propagate = hot.op == .err_elim and g.packet_aux(p, 0usize) == 1u32;
         if exit or propagate {
-            return null while p.val_in.len_usize() != 2usize or g.packet_val_in(p, 1usize) != hidden
+            return null while p.val_in.len_usize() != 2usize
+                or g.packet_val_in(p, 1usize) != hidden
                 or g.packet_val_in(p, 0usize) == hidden;
             let size = if exit {
-                return null while p.aux.len_usize() != 2usize or g.packet_aux(p, 0usize) != FLOW_RET_ABI_SRET;
+                return null while p.aux.len_usize() != 2usize
+                    or g.packet_aux(p, 0usize) != FLOW_RET_ABI_SRET;
                 g.packet_aux(p, 1usize)?
             } else {
-                return null while p.aux.len_usize() != 5usize or g.packet_aux(p, 3usize) != FLOW_RET_ABI_SRET;
+                return null while p.aux.len_usize() != 5usize
+                    or g.packet_aux(p, 3usize) != FLOW_RET_ABI_SRET;
                 g.err_elim_error_bytes(p)?
             }
             return null while size < 8u32 or size > bytes;
@@ -93,7 +104,9 @@ fn definition(
 -- hidden result buffer cannot change an independently observable address.
 fn count_uses(g: *FlowGraph) -> Vec<u32> {
     var uses = Vec<u32>.with_capacity(g.node_count());
-    for _ in 0usize..g.node_count() { uses.push(0u32); }
+    for _ in 0usize..g.node_count() {
+        uses.push(0u32);
+    }
     for i in 0usize..g.node_count() {
         let id = FlowNodeId.from_index(i).unwrap();
         let hot = g.hot_row(id).unwrap();
@@ -101,27 +114,34 @@ fn count_uses(g: *FlowGraph) -> Vec<u32> {
         let p = g.decode_packet(id).unwrap();
         for j in 0usize..p.val_in.len_usize() {
             let v = g.packet_val_in(p, j).unwrap();
-            if v.is_node_out() { uses[v.slot_index()].* += 1u32; }
+            if v.is_node_out() {
+                uses[v.slot_index()].* += 1u32;
+            }
         }
     }
     for i in 0usize..g.region_count() {
         let row = g.region_row(FlowRegionId.from_index(i).unwrap()).unwrap();
         for j in row.results.start_usize()..row.results.end_usize() {
             let v = FlowValId.new(g.extra_word(j).unwrap()).unwrap();
-            if v.is_node_out() { uses[v.slot_index()].* += 1u32; }
+            if v.is_node_out() {
+                uses[v.slot_index()].* += 1u32;
+            }
         }
     }
     uses
 }
 
 fn private_call(g: *FlowGraph, p: FlowPacket, c: Candidate, uses: Slice<u32>) -> bool {
-    return false while p.val_in.len_usize() != c.arity or p.aux.len_usize() != 2usize
+    return false while p.val_in.len_usize() != c.arity
+        or p.aux.len_usize() != 2usize
         or g.packet_aux(p, 1usize) != FLOW_RET_ABI_SRET;
     let dst? = g.packet_val_in(p, 0usize) else { return false; }
     return false while not dst.is_node_out() or uses[dst.slot_index()].* != 1u32;
     let id = FlowNodeId.from_index(dst.slot_index()).unwrap();
     let hot = g.hot_row(id).unwrap();
-    hot.op == .stack_slot and not hot.flags.is_dead and not hot.flags.is_volatile
+    hot.op == .stack_slot
+        and not hot.flags.is_dead
+        and not hot.flags.is_volatile
         and hot.data == ((c.bytes + 7u32) / 8u32 * 8u32).as(u64)
 }
 
@@ -133,7 +153,10 @@ fn references(plan: *HashMap<SymId, Candidate>, imports: Slice<SymId>) -> bool {
 }
 
 fn inspect(
-    plan: *HashMap<SymId, Candidate>, g: *FlowGraph, input: Slice<SymId>, fast: bool,
+    plan: *HashMap<SymId, Candidate>,
+    g: *FlowGraph,
+    input: Slice<SymId>,
+    fast: bool,
 ) {
     return while not references(plan, input);
     -- Removing candidates can retire the original symbol storage.
@@ -145,17 +168,27 @@ fn inspect(
         let hot = g.hot_row(id).unwrap();
         if hot.op matches .fn_addr or .static_addr or .const_addr {
             let idx = hot.data.as(usize);
-            if idx < imports.len() { let _ = plan.remove(imports[idx].*); }
+            if idx < imports.len() {
+                let _ = plan.remove(imports[idx].*);
+            }
             continue;
         }
-        continue while hot.flags.is_dead or not (hot.op matches .apply_direct or .intrinsic_call
-            or .eff_request or .eff_resume or .eff_stack_pool or .osdc_drop_call);
+        continue while hot.flags.is_dead
+            or not (hot.op
+                matches .apply_direct
+                or .intrinsic_call
+                or .eff_request
+                or .eff_resume
+                or .eff_stack_pool
+                or .osdc_drop_call);
         let p = g.decode_packet(id).unwrap();
         let idx = g.packet_aux(p, 0usize).unwrap_or(u32.MAX).as(usize);
         continue while idx >= imports.len();
         let sym = imports[idx].*;
         let c? = plan.get(sym) else { continue; }
-        if uses.is_empty() { uses = count_uses(g); }
+        if uses.is_empty() {
+            uses = count_uses(g);
+        }
         if fast and hot.op == .apply_direct and private_call(g, p, c, uses.as_slice()) {
             plan.get_mut(sym.ref).unwrap().called.* = true;
         } else {
@@ -167,14 +200,22 @@ fn inspect(
 -- Copy packet columns without mutating shared extra slices. The new
 -- packet gains one size word and loses exactly one pointer operand.
 fn rewrite_packet(
-    g: *FlowGraph, id: FlowNodeId, p: FlowPacket, skip: usize, abi: usize, bytes: u32,
+    g: *FlowGraph,
+    id: FlowNodeId,
+    p: FlowPacket,
+    skip: usize,
+    abi: usize,
+    bytes: u32,
 ) -> !LoweringErr void {
     let base = p.val_in.start_usize() - 4usize;
     var words = Vec<u32>.with_capacity(p.aux.end_usize() - base);
     words.push(p.val_in.len() - 1u32);
     for i in base + 1usize..p.aux.end_usize() {
         continue while i == p.val_in.start_usize() + skip;
-        words.push(if i == p.aux.start_usize() + abi { FLOW_RET_ABI_GPRS } else { g.extra_word(i).unwrap() });
+        words
+            .push(
+                if i == p.aux.start_usize() + abi { FLOW_RET_ABI_GPRS } else { g.extra_word(i).unwrap() },
+            );
     }
     words.push(bytes);
     let span = g.push_extra_words(words.as_slice());
@@ -183,11 +224,16 @@ fn rewrite_packet(
     if hot.op == .apply_direct {
         hot.flags = hot.flags.with_explicit_sret(false);
     }
-    g.try_update_hot_row(id, hot)! { _ => return error LoweringErr.InvalidLowering, }
+    g.try_update_hot_row(id, hot)! {
+        _ => return error LoweringErr.InvalidLowering,
+    }
 }
 
 fn rewrite(
-    plan: *HashMap<SymId, Candidate>, g: *FlowGraph, imports: Slice<SymId>, own: ?Candidate,
+    plan: *HashMap<SymId, Candidate>,
+    g: *FlowGraph,
+    imports: Slice<SymId>,
+    own: ?Candidate,
 ) -> !LoweringErr void {
     var changed = false;
     if own is c? do {
@@ -195,7 +241,9 @@ fn rewrite(
             let rid = g.root_region.*.unwrap();
             var row = g.region_row(rid).unwrap();
             row.args = ExtraSlice.new(row.args.start() + 1u32, row.args.len() - 1u32).unwrap();
-            g.try_update_region_row(rid, row)! { _ => return error LoweringErr.InvalidLowering, }
+            g.try_update_region_row(rid, row)! {
+                _ => return error LoweringErr.InvalidLowering,
+            }
             g.set_sret_param(null);
             changed = true;
         }
@@ -215,7 +263,9 @@ fn rewrite(
             let slot = FlowNodeId.from_index(v.slot_index()).unwrap();
             var dead = g.hot_row(slot).unwrap();
             dead.flags.is_dead = true;
-            g.try_update_hot_row(slot, dead)! { _ => return error LoweringErr.InvalidLowering, }
+            g.try_update_hot_row(slot, dead)! {
+                _ => return error LoweringErr.InvalidLowering,
+            }
             rewrite_packet(g, id, p, 0usize, 1usize, c.bytes)!;
             changed = true;
         } else if hot.op == .early_exit or hot.op == .err_elim {
@@ -228,20 +278,29 @@ fn rewrite(
         }
     }
     if changed {
-        verify_flow_graph(g)! { _ => return error LoweringErr.InvalidLowering, }
+        verify_flow_graph(g)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
     }
 }
 
 pub fn specialize(
-    fc: *Fcu, world: *PoolLayoutWorld, units: Slice<IirUnit>, items: *Vec<ReturnAbiUnit>,
-    helpers: *Vec<SyntheticFlowUnit>, data: *RodataTable,
+    fc: *Fcu,
+    world: *PoolLayoutWorld,
+    units: Slice<IirUnit>,
+    items: *Vec<ReturnAbiUnit>,
+    helpers: *Vec<SyntheticFlowUnit>,
+    data: *RodataTable,
 ) -> !LoweringErr void
 where
     requires separated(union_view(fc, world), union_view(items, helpers)),
     outcomes
-        fc.pool.intern_outcomes(DefaultAllocator.default) and world.layout_outcomes()
-            and read(fc, units, data) and modify(items'reach, helpers'reach)
-            and kill(items'reach) and kill(helpers'reach),
+        fc.pool.intern_outcomes(DefaultAllocator.default)
+            and world.layout_outcomes()
+            and read(fc, units, data)
+            and modify(items'reach, helpers'reach)
+            and kill(items'reach)
+            and kill(helpers'reach),
 {
     var plan = HashMap<SymId, Candidate>.new();
     var seen = HashMap<SymId, bool>.with_capacity(items.len());
@@ -260,7 +319,9 @@ where
     return while plan.is_empty();
     for i in 0usize..data.entries.len() {
         let relocs = data.entries[i].relocs;
-        for j in 0usize..relocs.len() { let _ = plan.remove(relocs[j].target_sym.*); }
+        for j in 0usize..relocs.len() {
+            let _ = plan.remove(relocs[j].target_sym.*);
+        }
     }
     for i in 0usize..helpers.len() {
         let h = helpers[i];

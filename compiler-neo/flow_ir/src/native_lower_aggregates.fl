@@ -17,10 +17,10 @@
       address-backed storage (`size > 8B`), and sign-extend narrow signed integers.
 -}
 use luna_base.{ItemRelSpan, str_as_bytes}
-use luna_body_ir.{LocalIdx, PatId, RawPatOp}
+use errors.LoweringErr;
 use ids.{FlowRegionId, FlowValId, StateChainId}
 use lower_iir.{verify_flow_graph}
-use ops.{FLOW_AGG_PACK_MAGIC, FLOW_RET_ABI_SRET, FlowCmpKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, pack_agg_field_desc}
+use luna_body_ir.{LocalIdx, PatId, RawPatOp}
 use luna_iir.{
     Binary,
     Closure,
@@ -60,7 +60,16 @@ use native_lower.{
     unwrap_effect_term,
     width_hint_for_term,
 }
-use errors.LoweringErr;
+use ops.{
+    FLOW_AGG_PACK_MAGIC,
+    FLOW_RET_ABI_SRET,
+    FlowCmpKind,
+    FlowIntBinOp,
+    FlowNodeFlags,
+    FlowOpKind,
+    OverflowMode,
+    pack_agg_field_desc,
+}
 use std.prelude.*;
 
 -- Compile-time 32-bit FNV-1a + length-mix tag for O(1) multi-arm `str` literal `match` pre-filtering.
@@ -216,7 +225,8 @@ impl:aggregates FlowLowerer {
                 and field_w >= 16u32
                 and is_vector_or_wrapper_term(self.fc.*, self.info.*, src_term)
                 and is_vector_or_wrapper_term(self.fc.*, self.info.*, field_term);
-        let is_addr = not zero_copy_vec and flow_value_size_bytes(self.fc.*.pool, self.layouts.*, src_term) > 8u32;
+        let is_addr =
+            not zero_copy_vec and flow_value_size_bytes(self.fc.*.pool, self.layouts.*, src_term) > 8u32;
         let pool = self.fc.*.pool;
         if pool.tag_of(unwrap_effect_term(pool, field_term)) == .error_qualified {
             let address = if is_addr {
@@ -232,9 +242,17 @@ impl:aggregates FlowLowerer {
             if is_addr {
                 return self.emit_mem_load(rid, src_v, byte_off, field_ty, false, span, origin);
             }
-            return self.emit_extract_bits(
-                rid, src_v, src_term, byte_off.as(u32) * 8u32, field_w * 8u32, field_ty, span, origin,
-            );
+            return self
+                .emit_extract_bits(
+                    rid,
+                    src_v,
+                    src_term,
+                    byte_off.as(u32) * 8u32,
+                    field_w * 8u32,
+                    field_ty,
+                    span,
+                    origin,
+                );
         }
         let vin = [src_v];
         let vout = [field_ty];
@@ -653,21 +671,27 @@ impl:aggregates FlowLowerer {
     -- extraction, including when payload bits flank it on both sides.
     -- Check every leaf: sparse or permuted encodings still need matching.
     fn ordinal_field(*self, repr: EnumRepr, count: u32) -> ?Tuple<u32, u32> {
-        return null while count < 2u32 or repr.width > 64u32
+        return null while count < 2u32
+            or repr.width > 64u32
             or builtin.math.bit_and(count, count - 1u32) != 0u32;
         let pool = self.fc.*.pool;
         let first? = repr.leaf(pool, 0usize) else { return null; }
         let mask = first.mask'bitvec[0..64].as(u64);
         return null while mask == 0u64;
         var shift = 0u32;
-        while builtin.math.bit_and(mask.wrapping_shr(shift), 1u64) == 0u64 { shift += 1u32; }
+        while builtin.math.bit_and(mask.wrapping_shr(shift), 1u64) == 0u64 {
+            shift += 1u32;
+        }
         return null while mask.wrapping_shr(shift) != (count - 1u32).as(u64);
         var width = 0u32;
-        while 1u32.wrapping_shl(width) < count { width += 1u32; }
+        while 1u32.wrapping_shl(width) < count {
+            width += 1u32;
+        }
         return null while shift + width > repr.width;
         for i in 0u32..count {
             let leaf? = repr.leaf(pool, i.as(usize)) else { return null; }
-            return null while leaf.is_range or leaf.mask'bitvec[0..64].as(u64) != mask
+            return null while leaf.is_range
+                or leaf.mask'bitvec[0..64].as(u64) != mask
                 or leaf.value'bitvec[0..64].as(u64) != i.as(u64).wrapping_shl(shift);
         }
         (shift, width)
@@ -689,7 +713,8 @@ impl:aggregates FlowLowerer {
             let bit = 1u64.wrapping_shl(repr.width - 1u32 - i);
             mask = builtin.math.bit_or(mask, bit);
             let value = builtin.math.bit_and(builtin.math.bit_xor(code, bit), mask);
-            return null while leaf.is_range or leaf.mask'bitvec[0..64].as(u64) != mask
+            return null while leaf.is_range
+                or leaf.mask'bitvec[0..64].as(u64) != mask
                 or leaf.value'bitvec[0..64].as(u64) != value;
         }
         return null while last.mask'bitvec[0..64].as(u64) != mask
@@ -709,9 +734,16 @@ impl:aggregates FlowLowerer {
         let pool = self.fc.*.pool;
         if self.ordinal_field(repr, count) is (shift, width)? do {
             let limits = [shift, shift + width];
-            return self.emit_pure_packet(
-                rid, .bit_slice, self.ty_u32.*, [input].as_slice(), limits.as_slice(), span, origin,
-            );
+            return self
+                .emit_pure_packet(
+                    rid,
+                    .bit_slice,
+                    self.ty_u32.*,
+                    [input].as_slice(),
+                    limits.as_slice(),
+                    span,
+                    origin,
+                );
         }
         let raw = self.emit_mask_bits(rid, input, repr.width, self.ty_u64.*, span, origin);
         if self.prefix_chain(repr, count) is code? do {
@@ -738,7 +770,8 @@ impl:aggregates FlowLowerer {
             let offset = self.emit_int_binop(rid, .bit_shl, .wrapping, word, raw, shift, span, origin);
             let ptr = self.emit_int_binop(rid, .int_add, .wrapping, word, addr, offset, span, origin);
             -- raw is masked to repr.width, so the complete word is in bounds.
-            return self.emit_mem_load(rid, ptr, 0i32, self.ty_u32.*, false, span, origin, .proven_readable = true);
+            return self
+                .emit_mem_load(rid, ptr, 0i32, self.ty_u32.*, false, span, origin, .proven_readable = true);
         }
         var tag_v = self.emit_const_int(rid, self.ty_u32.*, u32.MAX.as(u64), span);
         for i in 0usize..count.as(usize) {
@@ -807,7 +840,8 @@ impl:aggregates FlowLowerer {
         let mask_u = builtin.math.bit_and(leaf.mask.wrapping_shr(shift)'bitvec[0..64].as(u64), unit_mask);
         let val_u = builtin.math.bit_and(leaf.value.wrapping_shr(shift)'bitvec[0..64].as(u64), unit_mask);
         if mask_u == 0u64 {
-            return self.emit_const_int(rid, self.ty_bool.*, 1u64, span) while unit_idx + 1u32 >= total_units;
+            return self
+                .emit_const_int(rid, self.ty_bool.*, 1u64, span) while unit_idx + 1u32 >= total_units;
             return self
                 .emit_dst_leaf_matches(
                     rid,
@@ -826,7 +860,17 @@ impl:aggregates FlowLowerer {
             self.emit_mem_load(rid, ptr, unit_idx.as(i32) * unit_bytes, unit_ty, false, span, origin);
         let m_v = self.emit_const_int(rid, self.ty_u64.*, mask_u, span);
         let masked =
-            self.emit_int_binop(rid, FlowIntBinOp.bit_and, .wrapping, self.ty_u64.*, raw_u, m_v, span, origin);
+            self
+                .emit_int_binop(
+                    rid,
+                    FlowIntBinOp.bit_and,
+                    .wrapping,
+                    self.ty_u64.*,
+                    raw_u,
+                    m_v,
+                    span,
+                    origin,
+                );
         let v_v = self.emit_const_int(rid, self.ty_u64.*, val_u, span);
         let ok = self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, masked, v_v, span, origin);
         return ok while unit_idx + 1u32 >= total_units;
@@ -974,7 +1018,16 @@ impl:aggregates FlowLowerer {
                 if m_sz > 8u32 {
                     let off_v = self.emit_const_int(rid, self.ty_u64.*, pay_off.as(u64), span);
                     return self
-                        .emit_int_binop(rid, .int_add, .wrapping, self.ty_u64.*, input, off_v, span, origin);
+                        .emit_int_binop(
+                            rid,
+                            .int_add,
+                            .wrapping,
+                            self.ty_u64.*,
+                            input,
+                            off_v,
+                            span,
+                            origin,
+                        );
                 }
                 let m_ty = TypeId.from_term(pool, member).unwrap_or(self.ty_u64.*);
                 return self.emit_mem_load(rid, input, pay_off, m_ty, false, span, origin);
@@ -1007,7 +1060,16 @@ impl:aggregates FlowLowerer {
                                 origin,
                             );
                     let next_u =
-                        self.emit_mem_load(rid, input, u.as(i32) * unit_bytes, unit_ty, false, span, origin);
+                        self
+                            .emit_mem_load(
+                                rid,
+                                input,
+                                u.as(i32) * unit_bytes,
+                                unit_ty,
+                                false,
+                                span,
+                                origin,
+                            );
                     acc =
                         self
                             .emit_int_binop(
@@ -1060,7 +1122,8 @@ impl:aggregates FlowLowerer {
             let w = bitvec_width_of_term(pool, child).ok_or(LoweringErr.InvalidLowering)!;
             let offset = remaining.ref.consume(w).ok_or(LoweringErr.InvalidLowering)!;
             let child_ty = TypeId.from_term(pool, child).unwrap_or(self.ty_u64.*);
-            fvals.push(self.emit_extract_bits(rid, bits_val, bits_owner, offset, w, child_ty, span, origin));
+            fvals
+                .push(self.emit_extract_bits(rid, bits_val, bits_owner, offset, w, child_ty, span, origin));
             ftys.push(child_ty);
         }
         return error LoweringErr.InvalidLowering while not remaining.empty();
@@ -2315,7 +2378,9 @@ impl:aggregates FlowLowerer {
                 break while where_idx >= st.path.end_usize();
                 let field_idx = self.unit.*.extra_slice().get(where_idx).unwrap_or(0u32);
                 if self.packed_record(cur_term) {
-                    if storage.is_none() { storage = cur_term; }
+                    if storage.is_none() {
+                        storage = cur_term;
+                    }
                     bit_off += self.packed_offset(cur_term, field_idx.as(usize))!;
                 } else {
                     return error LoweringErr.InvalidLowering while storage.is_some();
@@ -2426,9 +2491,16 @@ impl:aggregates FlowLowerer {
                     let stride = layout_elem_stride_bytes(self.layouts.*, self.fc.*, self.info.*, term);
                     let inputs = [base, index];
                     let aux = [stride, 0u32];
-                    return self.emit_pure_packet(
-                        rid, .ptr_elem, self.ty_u64.*, inputs.as_slice(), aux.as_slice(), span, inst,
-                    );
+                    return self
+                        .emit_pure_packet(
+                            rid,
+                            .ptr_elem,
+                            self.ty_u64.*,
+                            inputs.as_slice(),
+                            aux.as_slice(),
+                            span,
+                            inst,
+                        );
                 }
             }
         }
@@ -2458,9 +2530,13 @@ impl:aggregates FlowLowerer {
             let pool = self.fc.*.pool;
             return error LoweringErr.InvalidLowering while pool.tag_of(base_term) != RawTermTag.pointer;
             let owner = TermId.from_raw(pool.data_of(base_term)).ok_or(LoweringErr.InvalidLowering)!;
-            let decl = nominal_decl_for_term(self.fc.*, self.info.*, owner).ok_or(LoweringErr.InvalidLowering)!;
-            return error LoweringErr.InvalidLowering while decl.kind != .enumeration or variant >= decl.fields.len();
-            let layout = self.layouts.*.layout_of(owner)! { _ => return error LoweringErr.InvalidLowering, }
+            let decl =
+                nominal_decl_for_term(self.fc.*, self.info.*, owner).ok_or(LoweringErr.InvalidLowering)!;
+            return error LoweringErr.InvalidLowering while decl.kind != .enumeration
+                or variant >= decl.fields.len();
+            let layout = self.layouts.*.layout_of(owner)! {
+                _ => return error LoweringErr.InvalidLowering,
+            }
             let payload = layout_member_term(self.fc.*, self.info.*, owner, variant.as(usize));
             var offset = layout.align.as(u64);
             if decl.encoding is repr? do {
@@ -2468,22 +2544,36 @@ impl:aggregates FlowLowerer {
                 -- sub-byte capture cannot be addressed as a payload slot.
                 let leaf = repr.leaf(pool, variant.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
                 let field = if pool.tag_of(payload) == RawTermTag.record {
-                    let record = self.layouts.*.layout_of(payload)! { _ => return error LoweringErr.InvalidLowering, }
+                    let record = self.layouts.*.layout_of(payload)! {
+                        _ => return error LoweringErr.InvalidLowering,
+                    }
                     return error LoweringErr.InvalidLowering while record.fields.len() != 1u32;
                     layout_member_term(self.fc.*, self.info.*, payload, 0usize)
                 } else {
                     payload
                 }
                 let width = bitvec_width_of_term(pool, field).ok_or(LoweringErr.InvalidLowering)!;
-                let storage = self.layouts.*.layout_of(field)! { _ => return error LoweringErr.InvalidLowering, }
+                let storage = self.layouts.*.layout_of(field)! {
+                    _ => return error LoweringErr.InvalidLowering,
+                }
                 return error LoweringErr.InvalidLowering while storage.align > layout.align
-                    or storage.size != layout.size or proj.index != 0u32 or width != repr.width
-                    or width > 64u32 or width.as(u64) != layout.size * 8u64
+                    or storage.size != layout.size
+                    or proj.index != 0u32
+                    or width != repr.width
+                    or width > 64u32
+                    or width.as(u64) != layout.size * 8u64
                     or (not leaf.is_range and leaf.captures != 0u128);
                 offset = 0u64;
             } else if pool.tag_of(payload) == RawTermTag.record {
-                let fields = self.layouts.*.layout_of(payload)! { _ => return error LoweringErr.InvalidLowering, }
-                let inner = self.layouts.*.field_offset(fields, proj.index.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
+                let fields = self.layouts.*.layout_of(payload)! {
+                    _ => return error LoweringErr.InvalidLowering,
+                }
+                let inner =
+                    self
+                        .layouts
+                        .*
+                        .field_offset(fields, proj.index.as(usize))
+                        .ok_or(LoweringErr.InvalidLowering)!;
                 offset = offset.checked_add(inner).ok_or(LoweringErr.InvalidLowering)!;
             } else {
                 return error LoweringErr.InvalidLowering while proj.index != 0u32;
@@ -2492,9 +2582,17 @@ impl:aggregates FlowLowerer {
             let tag = self.emit_tag_value(rid, base_v, base_term, decl.fields.len(), span, inst)!;
             let wanted = self.emit_const_int(rid, self.ty_u64.*, variant.as(u64), span);
             let active = self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, tag, wanted, span, inst);
-            let address = self.emit_pure_packet(
-                rid, .ptr_field, ty, [base_v].as_slice(), [offset.as(u32)].as_slice(), span, inst,
-            );
+            let address =
+                self
+                    .emit_pure_packet(
+                        rid,
+                        .ptr_field,
+                        ty,
+                        [base_v].as_slice(),
+                        [offset.as(u32)].as_slice(),
+                        span,
+                        inst,
+                    );
             let absent = self.emit_const_int(rid, ty, 0u64, span);
             return self.emit_scalar_select(rid, active, address, absent, ty, span, inst);
         }
@@ -2578,7 +2676,8 @@ impl:aggregates FlowLowerer {
             if width < 64u32 {
                 if self.fc.*.pool.integer_shape(ty.term()) is shape? do {
                     if shape.signed {
-                        return self.emit_sign_extend_shift(rid, result, 64u64 - width.as(u64), ty, span, inst);
+                        return self
+                            .emit_sign_extend_shift(rid, result, 64u64 - width.as(u64), ty, span, inst);
                     }
                 }
             }
@@ -2589,9 +2688,18 @@ impl:aggregates FlowLowerer {
         let word = self.ty_u64.*;
         for i in 0u32..size / 8u32 {
             let lo = i * 64u32;
-            let bits = self.emit_extract_bits(
-                rid, value, core, start + lo, width.saturating_sub(lo).min(64u32), word, span, inst,
-            );
+            let bits =
+                self
+                    .emit_extract_bits(
+                        rid,
+                        value,
+                        core,
+                        start + lo,
+                        width.saturating_sub(lo).min(64u32),
+                        word,
+                        span,
+                        inst,
+                    );
             self.emit_mem_store(rid, result, bits, word, (i * 8u32).as(i32), false, span, inst);
         }
         result
@@ -2634,7 +2742,17 @@ impl:aggregates FlowLowerer {
             let old = self.emit_mem_load(rid, slot, disp, word, false, span, inst);
             let args = [old, part];
             let range = [pos, count];
-            let next = self.emit_pure_packet(rid, .bit_update, word, args.as_slice(), range.as_slice(), span, inst);
+            let next =
+                self
+                    .emit_pure_packet(
+                        rid,
+                        .bit_update,
+                        word,
+                        args.as_slice(),
+                        range.as_slice(),
+                        span,
+                        inst,
+                    );
             self.emit_mem_store(rid, slot, next, word, disp, false, span, inst);
             done += count;
         }
@@ -2665,7 +2783,8 @@ impl:aggregates FlowLowerer {
                 desc.push(pack_agg_field_desc(start.as(u8), width.as(u8)));
             }
             desc[1usize].* = values.len().as(u32);
-            return self.emit_pure_packet(rid, .record_make, ty, values.as_slice(), desc.as_slice(), span, inst);
+            return self
+                .emit_pure_packet(rid, .record_make, ty, values.as_slice(), desc.as_slice(), span, inst);
         }
         let slot = self.alloc_root_stack_slot(size, span);
         let word = self.ty_u64.*;
@@ -2977,7 +3096,9 @@ impl:aggregates FlowLowerer {
             (if has_sret { 1usize } else { 0usize })
                 + (if is_closure_struct { 1usize } else { 0usize })
                 + n_params
-                + (if needs_ctx { 1usize } else { 0usize });
+                + (if
+                needs_ctx
+            { 1usize } else { 0usize });
         var child_args = Vec<FlowValId>.with_capacity(total_args);
         if has_sret {
             let sv = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;

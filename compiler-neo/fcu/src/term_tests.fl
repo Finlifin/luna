@@ -57,14 +57,13 @@ fn save(pool: *SemanticPool, images: Slice<MappedFlimg>, root: TermId, path: str
     let trait_id = DeclId.new(0u32).unwrap();
     let item = DeclId.new(1u32).unwrap();
     let values = [TermId.ty_i32, root];
-    let constraints =
-        [
-            ImplRequirement.satisfies(root, trait_id),
-            ImplRequirement.applied(root, head_term),
-            ImplRequirement.either(1u32, 1u32),
-            ImplRequirement.test_type(root, 0u32),
-            ImplRequirement.test_type(root, 0x80000001u32),
-        ];
+    let constraints = [
+        ImplRequirement.satisfies(root, trait_id),
+        ImplRequirement.applied(root, head_term),
+        ImplRequirement.either(1u32, 1u32),
+        ImplRequirement.test_type(root, 0u32),
+        ImplRequirement.test_type(root, 0x80000001u32),
+    ];
     let args = builder2.terms(values.as_slice());
     let obligations = builder2.requirements(constraints.as_slice());
     let e = ImplEntry {

@@ -235,18 +235,31 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     -- their validated words into the independent extra slab first and
     -- discard that suffix if publication cannot reserve its hot columns.
     fn publish_expr(
-        *self, op: RawOp, key: u32, payload: ExtraSlice, ty: TypeRef, span: ItemRelSpan,
+        *self,
+        op: RawOp,
+        key: u32,
+        payload: ExtraSlice,
+        ty: TypeRef,
+        span: ItemRelSpan,
     ) -> !DecideAllocErr(alloc) ExprId {
         let pending = self.body.try_push_expr(op, pack2(key, payload.start()), ty, span);
-        if pending matches error _ { self.body.extra.truncate(payload.start_usize()); }
+        if pending matches error _ {
+            self.body.extra.truncate(payload.start_usize());
+        }
         deliver_alloc<alloc>(pending)
     }
 
     fn publish_pattern(
-        *self, op: RawPatOp, key: u32, payload: ExtraSlice, span: ItemRelSpan,
+        *self,
+        op: RawPatOp,
+        key: u32,
+        payload: ExtraSlice,
+        span: ItemRelSpan,
     ) -> !DecideAllocErr(alloc) PatId {
         let pending = self.try_push_pattern(op, pack2(key, payload.start()), span);
-        if pending matches error _ { self.body.patterns.extra.truncate(payload.start_usize()); }
+        if pending matches error _ {
+            self.body.patterns.extra.truncate(payload.start_usize());
+        }
         deliver_alloc<alloc>(pending)
     }
 
@@ -295,7 +308,9 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         }
 
         let pending = self.append_deliveries(deliveries);
-        if pending matches error _ { self.body.extra.truncate(copy.impl_subst.start_usize()); }
+        if pending matches error _ {
+            self.body.extra.truncate(copy.impl_subst.start_usize());
+        }
         deliver_alloc<alloc>(pending)!;
         self.body.witnesses.push(copy)!;
         slot

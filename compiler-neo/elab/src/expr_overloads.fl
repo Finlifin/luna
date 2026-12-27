@@ -167,7 +167,8 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
         let key = fc.strings.lookup(op.member).ok_or(ElabErr.InvalidCall)!;
         var steps = Vec<ExprId>.new();
-        var invocation = self.commit_method(n, subject, key, left, iface, parameters, .consume_positional = true)!;
+        var invocation =
+            self.commit_method(n, subject, key, left, iface, parameters, .consume_positional = true)!;
         let pre_sig = self.callable(self.value_type(invocation.callee).core).ok_or(ElabErr.InvalidCall)!;
         let pre_first = self.signature_term(pre_sig, 2usize)!;
         if
@@ -269,12 +270,10 @@ test optional_equality_injects_only_when_the_exact_rhs_has_no_witness {
     std.panic.assert(not expr_tests.contains(direct.ref, RawOp.optional_present));
     std.panic.assert_eq(direct.witnesses_slice().len(), 1usize);
 
-    for
-        invalid in [
-            "fn compare(x:?u32,y:u32)->bool { y == x }",
-            "fn compare(x:?u32,y:i32)->bool { x == y }",
-        ]
-    {
+    for invalid in [
+        "fn compare(x:?u32,y:u32)->bool { y == x }",
+        "fn compare(x:?u32,y:i32)->bool { x == y }",
+    ] {
         let rejected = std.fmt.format("{}{}", base, invalid);
         let result = expr_tests.program(rejected.as_str(), code.ref, .builtin_protocols = true);
         std.panic.assert(result matches error _);

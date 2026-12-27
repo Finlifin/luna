@@ -14,18 +14,20 @@ unsafe impl OptionCase for Slot<sentinel> where quote sentinel: lift u32 {
     }
 }
 
-fn hidden(value: u32) -> bool
-where quote sentinel: lift u32
-{
+fn hidden(value: u32) -> bool where quote sentinel: lift u32 {
     let empty: ?Slot<sentinel> = null;
     let present: ?Slot<sentinel> = Slot<sentinel> { flag: value }
-    if empty matches _? { return false; }
+    if empty matches _? {
+        return false;
+    }
     let item? = present else { return false; }
     item.flag == value
 }
 
 fn probe(a: u32, b: u32) -> u32 {
-    if not hidden<a>(b) or not hidden<b>(a) { return 4u32; }
+    if not hidden<a>(b) or not hidden<b>(a) {
+        return 4u32;
+    }
     let x: ?Slot<a> = null;
     let y: ?Slot<b> = null;
     let p: ?Slot<a> = Slot<a> { flag: b }

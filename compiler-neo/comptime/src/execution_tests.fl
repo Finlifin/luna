@@ -263,12 +263,11 @@ test compact_plan_checks_guards_and_binds_projected_fields {
     let wild = b.push_pattern(luna_body_ir.RawPatOp.wild, 0u64);
     let fields = [b.bind_pattern(local, wild).unwrap()];
     let pat = b.variant_pattern(owner, 1u32, fields.as_slice()).unwrap();
-    let arms =
-        [
-            luna_body_ir.MatchArm { pattern: pat, body: no, guard: cond },
-            luna_body_ir.MatchArm { pattern: pat, body: bound },
-            luna_body_ir.MatchArm { pattern: wild, body: no },
-        ];
+    let arms = [
+        luna_body_ir.MatchArm { pattern: pat, body: no, guard: cond },
+        luna_body_ir.MatchArm { pattern: pat, body: bound },
+        luna_body_ir.MatchArm { pattern: wild, body: no },
+    ];
     let domain = [luna_body_ir.VariantDomain { decl: owner, tag_count: 2u32 }];
     let plan = b.compile_match(t, arms.as_slice(), .domains = domain.as_slice()).unwrap();
     let root = b.match_expr(variant, plan, t).unwrap();
@@ -603,18 +602,17 @@ test nested_windows_write_the_checked_location {
     let assign = b.packet_expr(RawOp.bit_assign, .expr(byte), set.as_slice(), unit).unwrap();
     let pos = b.push_expr(RawOp.lit_u64, 2u64, ty(TermId.ty_usize));
     let bit = b.push_expr(RawOp.lit_u64, 1u64, ty(TermId.ty_bv1));
-    let selections =
-        [
-            BodyOperand.ty(t),
-            .local(slot),
-            .word(0u32),
-            .word(2u32),
-            .word(0u32),
-            .word(4u32),
-            .word(8u32),
-            .word(1u32),
-            .expr(pos),
-        ];
+    let selections = [
+        BodyOperand.ty(t),
+        .local(slot),
+        .word(0u32),
+        .word(2u32),
+        .word(0u32),
+        .word(4u32),
+        .word(8u32),
+        .word(1u32),
+        .expr(pos),
+    ];
     let update = b.packet_expr(RawOp.bit_update, .expr(bit), selections.as_slice(), unit).unwrap();
     let items = [init, assign, update];
     let root = b.block(items.as_slice(), read, t).unwrap();
@@ -932,11 +930,10 @@ test destructure_projects_only_selected_alternatives_and_runs_guard_once {
         let source = b.packet_expr(RawOp.variant_op, .decl(owner), fields.as_slice(), t).unwrap();
         let any = b.push_pattern(luna_body_ir.RawPatOp.wild, 0u64);
         let field = [b.bind_pattern(local, any).unwrap()];
-        let choices =
-            [
-                b.variant_pattern(owner, 1u32, field.as_slice()).unwrap(),
-                b.variant_pattern(owner, 0u32, field.as_slice()).unwrap(),
-            ];
+        let choices = [
+            b.variant_pattern(owner, 1u32, field.as_slice()).unwrap(),
+            b.variant_pattern(owner, 0u32, field.as_slice()).unwrap(),
+        ];
         let pattern = b.or_pattern(choices.as_slice()).unwrap();
         let guard = b.push_expr(RawOp.lit_bool, (present != 0u32).select(1u64, 0u64), ty(TermId.ty_bool));
         let fallback = b.push_expr(RawOp.lit_u64, 7u64, t);
@@ -956,15 +953,14 @@ test destructure_projects_only_selected_alternatives_and_runs_guard_once {
 }
 
 test checked_intrinsics_keep_width_and_wrap_only_when_requested {
-    let operations =
-        [
-            luna_body_ir.IntrinsicOperation.count_ones,
-            .wrapping_add,
-            .bit_xor,
-            .wrapping_shl,
-            .bit_left,
-            .reverse_bits,
-        ];
+    let operations = [
+        luna_body_ir.IntrinsicOperation.count_ones,
+        .wrapping_add,
+        .bit_xor,
+        .wrapping_shl,
+        .bit_left,
+        .reverse_bits,
+    ];
     let expected = [7u32, 7u32, 247u32, 252u32, 0u32, 127u32];
     var pool = SemanticPool.new();
     for j in 0usize..operations.len() {
@@ -973,14 +969,13 @@ test checked_intrinsics_keep_width_and_wrap_only_when_requested {
         let a = b.push_expr(RawOp.lit_u64, 254u64, t);
         let rhs = b.push_expr(RawOp.lit_u64, 9u64, t);
         let unary = j == 0usize or j == 5usize;
-        let items =
-            [
-                BodyOperand.word(3u32),
-                .word(j.as(u32)),
-                .word(unary.select(1u32, 2u32)),
-                .expr(a),
-                .expr(rhs),
-            ];
+        let items = [
+            BodyOperand.word(3u32),
+            .word(j.as(u32)),
+            .word(unary.select(1u32, 2u32)),
+            .expr(a),
+            .expr(rhs),
+        ];
         let all = items.as_slice();
         let args = all.slice(0usize, unary.select(4usize, 5usize)).unwrap();
         let op = operations[j].*;
@@ -1040,20 +1035,19 @@ test resolved_build_entries_and_named_field_objects_keep_selected_values {
     var b = builder();
     let key = SymId.new(12u32).unwrap();
     let name = b.push_expr(RawOp.lit_sym, key.raw_u32().as(u64), ty(TermId.ty_symbol));
-    let packet_words =
-        [
-            BodyOperand.word(1u32),
-            .word(2u32),
-            .word(2u32),
-            .symbol(SymId.new(8u32).unwrap()),
-            .word(11u32),
-            .word(0u32),
-            .term(TermId.val_false),
-            .symbol(key),
-            .word(12u32),
-            .word(0u32),
-            .term(TermId.val_true),
-        ];
+    let packet_words = [
+        BodyOperand.word(1u32),
+        .word(2u32),
+        .word(2u32),
+        .symbol(SymId.new(8u32).unwrap()),
+        .word(11u32),
+        .word(0u32),
+        .term(TermId.val_false),
+        .symbol(key),
+        .word(12u32),
+        .word(0u32),
+        .term(TermId.val_true),
+    ];
     let value =
         b
             .packet_expr(RawOp.build_metadata, .expr(name), packet_words.as_slice(), ty(TermId.ty_bool))
@@ -1344,8 +1338,12 @@ fn evaluate_query(
 ) -> !ComptimeErr TermId {
     var budget = VmBudget.default_budget();
     eval_tier0(
-        pool, body, Slice<TermId>.empty(), budget.ref,
-        .expression = root, .scoped_types = scope,
+        pool,
+        body,
+        Slice<TermId>.empty(),
+        budget.ref,
+        .expression = root,
+        .scoped_types = scope,
     )# {
         comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
         comptime_side_effect(_op) => error ComptimeErr.HostFailed,
@@ -1370,10 +1368,18 @@ test scalar_query_compares_types_in_one_origin_namespace {
     let same = b.binary(.type_equal, a, b1, ty(TermId.ty_bool)).unwrap();
     let body = b.finish(same).unwrap();
     let scope = [a, b0, b1];
-    std.panic.assert_eq(evaluate_query(pool.ref, body.ref, diff, scope.as_slice()).unwrap(), TermId.val_false);
-    std.panic.assert_eq(evaluate_query(pool.ref, body.ref, same, scope.as_slice()).unwrap(), TermId.val_true);
-    std.panic.assert(evaluate_query(pool.ref, body.ref, a, scope.as_slice()) matches error .EscapingReference);
-    std.panic.assert(evaluate_query(pool.ref, body.ref, same, [a].as_slice()) matches error .EscapingReference);
+    std
+        .panic
+        .assert_eq(evaluate_query(pool.ref, body.ref, diff, scope.as_slice()).unwrap(), TermId.val_false);
+    std
+        .panic
+        .assert_eq(evaluate_query(pool.ref, body.ref, same, scope.as_slice()).unwrap(), TermId.val_true);
+    std
+        .panic
+        .assert(evaluate_query(pool.ref, body.ref, a, scope.as_slice()) matches error .EscapingReference);
+    std
+        .panic
+        .assert(evaluate_query(pool.ref, body.ref, same, [a].as_slice()) matches error .EscapingReference);
     std.panic.assert(compile_body_to_bc(body.ref) matches error .EscapingReference);
 }
 
@@ -1382,7 +1388,8 @@ test scalar_conversions_and_character_order_in_both_tiers {
     let numeric = do {
         var b = builder();
         let ch = b.push_expr(RawOp.lit_char, 0x1F642u64, ty(TermId.ty_char));
-        let root = b.push_expr(RawOp.unary_conv, luna_body_ir.pack_sub(6u8, ch.raw_u32()), ty(TermId.ty_u32));
+        let root =
+            b.push_expr(RawOp.unary_conv, luna_body_ir.pack_sub(6u8, ch.raw_u32()), ty(TermId.ty_u32));
         b.finish(root).unwrap()
     }
     let order = do {
@@ -1402,7 +1409,8 @@ test scalar_conversions_and_character_order_in_both_tiers {
         for raw in [0xD800u64, 0x10FFFFu64] {
             var b = builder();
             let x = b.push_expr(RawOp.lit_u64, raw, ty(TermId.ty_u32));
-            let root = b.push_expr(RawOp.unary_conv, luna_body_ir.pack_sub(6u8, x.raw_u32()), ty(TermId.ty_char));
+            let root =
+                b.push_expr(RawOp.unary_conv, luna_body_ir.pack_sub(6u8, x.raw_u32()), ty(TermId.ty_char));
             let body = b.finish(root).unwrap();
             let result = eval(pool.ref, body.ref, compiled, budget);
             if raw == 0xD800u64 {

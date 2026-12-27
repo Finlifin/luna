@@ -535,7 +535,9 @@ impl DeclColumns {
         let slot_opt? = self.body_indices.get(i) else { return null; }
         let k? = slot_opt else { return null; }
         let cell? = self.bodies.get_ref(k.index()) else { return null; }
-        if cell is stored? do { return stored; }
+        if cell is stored? do {
+            return stored;
+        }
         null
     }
 
@@ -674,7 +676,14 @@ impl DeclColumns {
     fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr Arc<BodyIr>
     where
         outcomes
-            self.mutate_io(union_view(self.body_buffers(), self.upstream_body_indices.buffer(), self.upstream_epoch.buffer()))
+            self
+            .mutate_io(
+                union_view(
+                    self.body_buffers(),
+                    self.upstream_body_indices.buffer(),
+                    self.upstream_epoch.buffer(),
+                ),
+            )
                 and modify(body'cell)
                 and connect(body'cell, self),
     {

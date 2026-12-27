@@ -525,8 +525,7 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
-    deliver_domain_alloc<
-        alloc>(
+    deliver_domain_alloc<alloc>(
         FlowErr,
         try_if_convert_pure_gammas(graph, .max_arm_nodes = max_arm_nodes, .fold_identity = fold_identity),
     )

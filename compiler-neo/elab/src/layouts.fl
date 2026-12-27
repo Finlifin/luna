@@ -227,7 +227,9 @@ fn unpublished_fields(
     let file = source.for_decl(decl)?;
     let owner = file.owner(decl)?;
     if owner.item_tag matches .struct_def or .enum_def or .newtype_def or .union_def {
-        return infra_headers.source_fields(fc, file, decl)! { _ => return null, }
+        return infra_headers.source_fields(fc, file, decl)! {
+            _ => return null,
+        }
     }
     null
 }
@@ -237,7 +239,9 @@ fn load_definition(fc: *Fcu, world: *PoolLayoutWorld, decl: DeclId, input: ?Unit
     -- Only a demanded missing definition can determine the diagnostic.
     -- A failed prefetch is retried normally if the layout reaches it.
     while world.next_missing_sibling() is sibling? do {
-        load_one(fc, world, sibling, input)! { _ => continue, }
+        load_one(fc, world, sibling, input)! {
+            _ => continue,
+        }
     }
 }
 

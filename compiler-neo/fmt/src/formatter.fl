@@ -93,8 +93,11 @@ impl FormatOutput<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         path: str,
     ) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
         diff_kit
-            .unified_diff<
-                .A = A,
-                .allocator = alloc>(original, self.text.as_str(), .old_label = path, .new_label = path)
+            .unified_diff<.A = A, .allocator = alloc>(
+                original,
+                self.text.as_str(),
+                .old_label = path,
+                .new_label = path,
+            )
     }
 }

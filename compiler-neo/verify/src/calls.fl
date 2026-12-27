@@ -53,11 +53,11 @@ fn term_valid_for_concrete_view(pool: *luna_pool.SemanticPool, root: luna_pool.T
         let tag = pool.tag_of(id);
         return false while tag
             matches .hole
-                or .rigid_runtime
-                or .comptime_call
-                or .associated_type
-                or .associated_value
-                or .associated_type_call;
+            or .rigid_runtime
+            or .comptime_call
+            or .associated_type
+            or .associated_value
+            or .associated_type_call;
         if luna_pool.data_is_term(tag) {
             let child? = luna_pool.TermId.from_raw(pool.data_of(id)) else { return false; }
             stack.push(child);
@@ -86,7 +86,12 @@ fn witness_concrete_view_subject_valid(
     return false while record.subject.has_runtime_env();
     let head_tag = pool.tag_of(record.subject.core);
     return false while head_tag
-        matches .bound or .bound_large or .rigid_type or .rigid_value or .rigid_runtime or .hole;
+        matches .bound
+        or .bound_large
+        or .rigid_type
+        or .rigid_value
+        or .rigid_runtime
+        or .hole;
     return false while not term_valid_for_concrete_view(pool, record.subject.core);
     let words = body.extra_slice();
     var pos = record.impl_subst.start_usize();
@@ -250,19 +255,18 @@ test dynamic_arguments_are_numbered_after_the_receiver {
     let recv = b.push_expr(RawOp.lit_u64, 17u64, t);
     let first = b.push_expr(RawOp.lit_u64, 3u64, t);
     let second = b.push_expr(RawOp.lit_u64, 22u64, t);
-    let packet =
-        [
-            BodyOperand.word(1u32),
-            BodyOperand.word(0u32),
-            BodyOperand.word(2u32),
-            BodyOperand.word(0u32),
-            BodyOperand.word(2u32),
-            BodyOperand.word(0u32),
-            BodyOperand.word(256u32),
-            BodyOperand.expr(second),
-            BodyOperand.word(0u32),
-            BodyOperand.expr(first),
-        ];
+    let packet = [
+        BodyOperand.word(1u32),
+        BodyOperand.word(0u32),
+        BodyOperand.word(2u32),
+        BodyOperand.word(0u32),
+        BodyOperand.word(2u32),
+        BodyOperand.word(0u32),
+        BodyOperand.word(256u32),
+        BodyOperand.expr(second),
+        BodyOperand.word(0u32),
+        BodyOperand.expr(first),
+    ];
     let id = b.packet_expr(RawOp.dyn_call, .expr(recv), packet.as_slice(), t).unwrap();
     let body = b.finish(id).unwrap();
     let site = Call.read(body.ref, id).unwrap().unwrap();

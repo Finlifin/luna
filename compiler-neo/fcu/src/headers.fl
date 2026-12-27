@@ -272,6 +272,6 @@ impl Headers {
         let ptr = cols.headers.get_ref(i).unwrap().as_ptr();
         let slot_addr = page_addr + offset * builtin.mem.stride_of(AtomicUsize);
         unsafe { builtin.mem.raw_ptr(AtomicUsize, slot_addr) }
-            .store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
+        .store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
     }
 }

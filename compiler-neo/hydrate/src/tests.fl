@@ -328,7 +328,7 @@ test zero_niche_handles_and_lockfree_symtab {
     std.panic.assert(slot.try_claim(RANK_WEAK, 2u32, 0u32)); -- lower CGU wins weak tie!
     std.panic.assert_eq(slot.winner_cgu().unwrap().raw_u32(), 2u32);
     std.panic.assert(not slot.try_claim(RANK_WEAK, 9u32, 0u32)); -- higher CGU loses
-    std.panic.assert(slot.try_claim(RANK_STRONG, 7u32, 1u32)); -- strong overrides weak
+    std.panic.assert(slot.try_claim(RANK_STRONG, 7u32, 1u32));   -- strong overrides weak
     std.panic.assert_eq(slot.winner_rank(), RANK_STRONG);
     std.panic.assert_eq(slot.winner_cgu().unwrap().raw_u32(), 7u32);
     std.panic.assert(not slot.has_duplicate_strong());
@@ -338,23 +338,22 @@ test zero_niche_handles_and_lockfree_symtab {
 
 test flprod_4k_roundtrip_and_sexpr_display {
     var strings = StringPool.new();
-    let code =
-        [
-            0xBFu8,
-            0x2Au8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0xB8u8,
-            0xE7u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x0Fu8,
-            0x05u8,
-            0x0Fu8,
-            0x0Bu8,
-        ];
+    let code = [
+        0xBFu8,
+        0x2Au8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x0Fu8,
+        0x05u8,
+        0x0Fu8,
+        0x0Bu8,
+    ];
     let dbg = [0x01u8, 0x02u8, 0x03u8, 0x04u8];
     var ipra = IpraFnSummary.empty();
     ipra.gpr_clobber_mask = 0x00C7u32;
@@ -409,37 +408,35 @@ test emit_real_linux_x86_64_exit_group_42_and_prove_path2_equals_path3 {
     --   07: b8 e7 00 00 00        mov eax, 231
     --   0c: 0f 05                 syscall
     --   0e: 0f 0b                 ud2
-    let start_code =
-        [
-            0xE8u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x89u8,
-            0xC7u8,
-            0xB8u8,
-            0xE7u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x0Fu8,
-            0x05u8,
-            0x0Fu8,
-            0x0Bu8,
-        ];
+    let start_code = [
+        0xE8u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x89u8,
+        0xC7u8,
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x0Fu8,
+        0x05u8,
+        0x0Fu8,
+        0x0Bu8,
+    ];
     let start_imports = ["get_code"];
-    let start_relocs =
-        [
-            CompactReloc {
-                section_idx: 0u32,
-                kind: R_X86_64_PLT32,
-                _pad0: 0u8,
-                offset: 1u32,
-                target: DiskHandle.imported_at(0u32).unwrap(),
-                addend: -4i32,
-            },
-        ];
+    let start_relocs = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 1u32,
+            target: DiskHandle.imported_at(0u32).unwrap(),
+            addend: -4i32,
+        },
+    ];
     var ipra_start = IpraFnSummary.empty();
     ipra_start.gpr_clobber_mask = 0x0081u32;
     ipra_start.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_HAS_CERTIFIED_BOUND);
@@ -625,28 +622,27 @@ test static_bss_only_load_is_zero_filled_and_separate_from_text {
 
     -- LEA rax, [rip + storage]. Add 42 to the initial word, read it
     -- back and exit with the result. Exercise both forms of PT_LOAD.
-    let code =
-        [
-            0x48u8,
-            0x8Du8,
-            0x05u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0x83u8,
-            0x00u8,
-            42u8,
-            0x8Bu8,
-            0x38u8,
-            0xB8u8,
-            231u8,
-            0u8,
-            0u8,
-            0u8,
-            0x0Fu8,
-            0x05u8,
-        ];
+    let code = [
+        0x48u8,
+        0x8Du8,
+        0x05u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0x83u8,
+        0x00u8,
+        42u8,
+        0x8Bu8,
+        0x38u8,
+        0xB8u8,
+        231u8,
+        0u8,
+        0u8,
+        0u8,
+        0x0Fu8,
+        0x05u8,
+    ];
     let start =
         make_native_cgu(
             strings.ref,
@@ -725,33 +721,32 @@ test static_bss_only_load_is_zero_filled_and_separate_from_text {
 test safe_icf_1wl_and_ipra_certified_bound_gate {
     -- Two identical non-address-taken sections fold; third address-taken section stays distinct!
     let h_same = Digest256.blake3_str("identical-body");
-    let secs =
-        [
-            IcfSectionInput {
-                sec_id: GlobalSecId.new(0u32).unwrap(),
-                alive: true,
-                icf_flags: SECTION_FLAG_ICF_ELIGIBLE,
-                canonical_content_hash: h_same,
-                reloc_target_start: 0u32,
-                reloc_target_count: 0u32,
-            },
-            IcfSectionInput {
-                sec_id: GlobalSecId.new(1u32).unwrap(),
-                alive: true,
-                icf_flags: SECTION_FLAG_ICF_ELIGIBLE,
-                canonical_content_hash: h_same,
-                reloc_target_start: 0u32,
-                reloc_target_count: 0u32,
-            },
-            IcfSectionInput {
-                sec_id: GlobalSecId.new(2u32).unwrap(),
-                alive: true,
-                icf_flags: builtin.math.bit_or(SECTION_FLAG_ICF_ELIGIBLE, SECTION_FLAG_ADDRESS_TAKEN),
-                canonical_content_hash: h_same,
-                reloc_target_start: 0u32,
-                reloc_target_count: 0u32,
-            },
-        ];
+    let secs = [
+        IcfSectionInput {
+            sec_id: GlobalSecId.new(0u32).unwrap(),
+            alive: true,
+            icf_flags: SECTION_FLAG_ICF_ELIGIBLE,
+            canonical_content_hash: h_same,
+            reloc_target_start: 0u32,
+            reloc_target_count: 0u32,
+        },
+        IcfSectionInput {
+            sec_id: GlobalSecId.new(1u32).unwrap(),
+            alive: true,
+            icf_flags: SECTION_FLAG_ICF_ELIGIBLE,
+            canonical_content_hash: h_same,
+            reloc_target_start: 0u32,
+            reloc_target_count: 0u32,
+        },
+        IcfSectionInput {
+            sec_id: GlobalSecId.new(2u32).unwrap(),
+            alive: true,
+            icf_flags: builtin.math.bit_or(SECTION_FLAG_ICF_ELIGIBLE, SECTION_FLAG_ADDRESS_TAKEN),
+            canonical_content_hash: h_same,
+            reloc_target_start: 0u32,
+            reloc_target_count: 0u32,
+        },
+    ];
     let icf = run_safe_icf(secs.as_slice(), Slice<GlobalSecId>.empty()).unwrap();
     std.panic.assert_eq(icf.folded_count, 1usize);
     std.panic.assert_eq(icf.leader.get(0usize).unwrap().raw_u32(), 0u32);
@@ -771,18 +766,17 @@ test safe_icf_1wl_and_ipra_certified_bound_gate {
     f1.actual_frame_bytes = 16u32;
 
     let cg = CallGraphCsr.from_edge_pairs(2usize, [(0u32, 1u32)].as_slice()).unwrap();
-    let patches =
-        [
-            PatchPointEntry {
-                section_idx: 0u32,
-                reg_id: 3u8, -- RBX not clobbered by leaf -> shrink 16B!
-                patch_kind: 0u8,
-                offset: 0u32,
-                byte_len: 2u16,
-                frame_delta_bytes: 16u16,
-                _pad0: 0u16,
-            },
-        ];
+    let patches = [
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 3u8, -- RBX not clobbered by leaf -> shrink 16B!
+            patch_kind: 0u8,
+            offset: 0u32,
+            byte_len: 2u16,
+            frame_delta_bytes: 16u16,
+            _pad0: 0u16,
+        },
+    ];
     let ipra =
         unwrap_ok(run_bottom_up_ipra([f0, f1].as_slice(), cg.ref, patches.as_slice(), [0u32].as_slice()));
     std.panic.assert_eq(ipra.summaries.get(0usize).unwrap().gpr_clobber_mask, 0x0003u32);
@@ -817,23 +811,21 @@ test safe_icf_1wl_and_ipra_certified_bound_gate {
 
 test ext_tsp_reordering_and_wild_hotpatch_path1 {
     -- Ext-TSP: entry BB 0 branches heavily to BB 2, while BB 1 is cold error path -> hot order [0, 2], cold [1]!
-    let blocks =
-        [
-            LayoutBlock { id: 0u32, byte_len: 32u32, exec_weight: 1000u32, is_cold: false, is_entry: true },
-            LayoutBlock { id: 1u32, byte_len: 128u32, exec_weight: 1u32, is_cold: true, is_entry: false },
-            LayoutBlock {
-                id: 2u32,
-                byte_len: 32u32,
-                exec_weight: 1000u32,
-                is_cold: false,
-                is_entry: false,
-            },
-        ];
-    let edges =
-        [
-            LayoutEdge { from: 0u32, to: 2u32, weight: 999u32 },
-            LayoutEdge { from: 0u32, to: 1u32, weight: 1u32 },
-        ];
+    let blocks = [
+        LayoutBlock { id: 0u32, byte_len: 32u32, exec_weight: 1000u32, is_cold: false, is_entry: true },
+        LayoutBlock { id: 1u32, byte_len: 128u32, exec_weight: 1u32, is_cold: true, is_entry: false },
+        LayoutBlock {
+            id: 2u32,
+            byte_len: 32u32,
+            exec_weight: 1000u32,
+            is_cold: false,
+            is_entry: false,
+        },
+    ];
+    let edges = [
+        LayoutEdge { from: 0u32, to: 2u32, weight: 999u32 },
+        LayoutEdge { from: 0u32, to: 1u32, weight: 1u32 },
+    ];
     let layout = compute_ext_tsp_layout(blocks.as_slice(), edges.as_slice()).unwrap();
     std.panic.assert_eq(layout.hot_order.len(), 2usize);
     std.panic.assert_eq(layout.hot_order.get(0usize).unwrap(), 0u32);
@@ -853,41 +845,40 @@ test ext_tsp_reordering_and_wild_hotpatch_path1 {
     let iface = Digest128.hash_str("fn_a:sig");
     let iface_b = Digest128.hash_str("fn_b:sig");
     let code_v1 = [0x90u8, 0x90u8, 0xC3u8];
-    let init_inputs =
-        [
-            InitialHotpatchInput {
-                key: make_atom_key(1u32),
-                export_sym: sym0,
-                interface_hash: iface,
-                digest: Digest256.blake3_str("v1a"),
-                code: code_v1.as_slice(),
-                certified_max_frame: 64u32,
-            },
-            InitialHotpatchInput {
-                key: make_atom_key(2u32),
-                export_sym: sym1,
-                interface_hash: iface_b,
-                digest: Digest256.blake3_str("v1b"),
-                code: code_v1.as_slice(),
-                certified_max_frame: 64u32,
-            },
-            InitialHotpatchInput {
-                key: make_atom_key(3u32),
-                export_sym: sym2,
-                interface_hash: Digest128.hash_str("fn_c:sig"),
-                digest: Digest256.blake3_str("v1c"),
-                code: code_v1.as_slice(),
-                certified_max_frame: 64u32,
-            },
-            InitialHotpatchInput {
-                key: make_atom_key(4u32),
-                export_sym: sym3,
-                interface_hash: Digest128.hash_str("fn_d:sig"),
-                digest: Digest256.blake3_str("v1d"),
-                code: code_v1.as_slice(),
-                certified_max_frame: 64u32,
-            },
-        ];
+    let init_inputs = [
+        InitialHotpatchInput {
+            key: make_atom_key(1u32),
+            export_sym: sym0,
+            interface_hash: iface,
+            digest: Digest256.blake3_str("v1a"),
+            code: code_v1.as_slice(),
+            certified_max_frame: 64u32,
+        },
+        InitialHotpatchInput {
+            key: make_atom_key(2u32),
+            export_sym: sym1,
+            interface_hash: iface_b,
+            digest: Digest256.blake3_str("v1b"),
+            code: code_v1.as_slice(),
+            certified_max_frame: 64u32,
+        },
+        InitialHotpatchInput {
+            key: make_atom_key(3u32),
+            export_sym: sym2,
+            interface_hash: Digest128.hash_str("fn_c:sig"),
+            digest: Digest256.blake3_str("v1c"),
+            code: code_v1.as_slice(),
+            certified_max_frame: 64u32,
+        },
+        InitialHotpatchInput {
+            key: make_atom_key(4u32),
+            export_sym: sym3,
+            interface_hash: Digest128.hash_str("fn_d:sig"),
+            digest: Digest256.blake3_str("v1d"),
+            code: code_v1.as_slice(),
+            certified_max_frame: 64u32,
+        },
+    ];
     var hp = unwrap_ok(build_initial_hotpatch_image(init_inputs.as_slice(), DEFAULT_BASE_VADDR));
 
     -- Case A: small edit fits in initial 128B slot -> in-place!
@@ -1264,25 +1255,24 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
 
     -- 2. Multi-segment executable with `.text` + 64B-aligned `.rodata` + `.data` + `.bss` + real GOT slot
     -- CGU 1: `_start` calls `main` (R_X86_64_PLT32), exits with `SYS_exit_group`
-    let start_code =
-        [
-            0xE8u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x89u8,
-            0xC7u8,
-            0xB8u8,
-            0xE7u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x0Fu8,
-            0x05u8,
-            0x0Fu8,
-            0x0Bu8,
-        ];
+    let start_code = [
+        0xE8u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x89u8,
+        0xC7u8,
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x0Fu8,
+        0x05u8,
+        0x0Fu8,
+        0x0Bu8,
+    ];
     let cgu_start =
         make_native_cgu(
             strings.ref,
@@ -1301,8 +1291,7 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
                     target: DiskHandle.imported_at(0u32).unwrap(),
                     addend: -4i32,
                 },
-            ]
-                .as_slice(),
+            ].as_slice(),
             IpraFnSummary.empty(),
             Slice<u8>.empty(),
         );
@@ -1312,33 +1301,32 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
     --   07: 48 8b 05 00 00 00 00    mov rax, [rip + disp32]  (global_data via GOTPCREL @ +10)
     --   0e: 48 8d 35 00 00 00 00    lea rsi, [rip + disp32]  (global_bss via PC32 @ +17)
     --   15: 31 c0 c3                xor eax, eax; ret
-    let main_text =
-        [
-            0x48u8,
-            0x8Du8,
-            0x3Du8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x48u8,
-            0x8Bu8,
-            0x05u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x48u8,
-            0x8Du8,
-            0x35u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x31u8,
-            0xC0u8,
-            0xC3u8,
-        ];
+    let main_text = [
+        0x48u8,
+        0x8Du8,
+        0x3Du8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x48u8,
+        0x8Bu8,
+        0x05u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x48u8,
+        0x8Du8,
+        0x35u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x31u8,
+        0xC0u8,
+        0xC3u8,
+    ];
     var rodata_bytes = Vec<u8>.with_capacity(32usize);
     for i in 0usize..32usize {
         rodata_bytes.push((0x30usize + i).as(u8));
@@ -1351,33 +1339,32 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
     for i in 0usize..main_text.len() {
         main_t_bytes.push(main_text[i].*);
     }
-    let main_relocs_arr =
-        [
-            CompactReloc {
-                section_idx: 0u32,
-                kind: R_X86_64_PC32,
-                _pad0: 0u8,
-                offset: 3u32,
-                target: DiskHandle.local_at(1u32).unwrap(),
-                addend: -4i32,
-            },
-            CompactReloc {
-                section_idx: 0u32,
-                kind: R_X86_64_GOTPCREL,
-                _pad0: 0u8,
-                offset: 10u32,
-                target: DiskHandle.imported_at(0u32).unwrap(),
-                addend: -4i32,
-            },
-            CompactReloc {
-                section_idx: 0u32,
-                kind: R_X86_64_PC32,
-                _pad0: 0u8,
-                offset: 17u32,
-                target: DiskHandle.imported_at(1u32).unwrap(),
-                addend: -4i32,
-            },
-        ];
+    let main_relocs_arr = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PC32,
+            _pad0: 0u8,
+            offset: 3u32,
+            target: DiskHandle.local_at(1u32).unwrap(),
+            addend: -4i32,
+        },
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_GOTPCREL,
+            _pad0: 0u8,
+            offset: 10u32,
+            target: DiskHandle.imported_at(0u32).unwrap(),
+            addend: -4i32,
+        },
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PC32,
+            _pad0: 0u8,
+            offset: 17u32,
+            target: DiskHandle.imported_at(1u32).unwrap(),
+            addend: -4i32,
+        },
+    ];
     var main_relocs = Vec<CompactReloc>.new();
     for i in 0usize..main_relocs_arr.len() {
         main_relocs.push(main_relocs_arr[i].*);
@@ -1624,25 +1611,24 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
 
     -- 3. Multi-CGU O(N log N) scale & multi-window streaming identity test (64 CGUs in reverse order)
     var scale_bufs = Vec<Vec<u8>>.with_capacity(64usize);
-    let stub16 =
-        [
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0xC3u8,
-        ];
+    let stub16 = [
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0xC3u8,
+    ];
     var s_idx: usize = 64usize;
     while s_idx > 1usize {
         s_idx -= 1usize;
@@ -1662,25 +1648,24 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
             );
         scale_bufs.push(raw);
     }
-    let scale_start_code =
-        [
-            0x31u8,
-            0xFFu8,
-            0xB8u8,
-            0xE7u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x0Fu8,
-            0x05u8,
-            0x0Fu8,
-            0x0Bu8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0x90u8,
-        ];
+    let scale_start_code = [
+        0x31u8,
+        0xFFu8,
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x0Fu8,
+        0x05u8,
+        0x0Fu8,
+        0x0Bu8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0x90u8,
+    ];
     let cgu_scale_start =
         make_native_cgu(
             strings.ref,
@@ -1700,8 +1685,7 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
         scale_slices.push(scale_bufs.get_ref(i).unwrap().as_slice());
     }
     var scale_cfg = LinkConfig.default_exec();
-    scale_cfg.enable_gc =
-        false; -- keep all 64 CGUs alive to stress O(N log N) sort & multi-window streaming
+    scale_cfg.enable_gc = false; -- keep all 64 CGUs alive to stress O(N log N) sort & multi-window streaming
     scale_cfg.enable_icf = false;
     scale_cfg.enable_ipra = false;
     let sp2 = unwrap_ok(link_path_parallel(scale_slices.as_slice(), strings.ref, scale_cfg));
@@ -1750,45 +1734,44 @@ test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
     var strings = StringPool.new();
 
     -- CGU 1: Exact 36-byte `flurry_rt` `_start` stub calling `main` (reloc @ +21, addend -4)
-    let start_stub =
-        [
-            0x31u8,
-            0xEDu8,
-            0x48u8,
-            0x8Bu8,
-            0x3Cu8,
-            0x24u8,
-            0x48u8,
-            0x8Du8,
-            0x74u8,
-            0x24u8,
-            0x08u8,
-            0x48u8,
-            0x8Du8,
-            0x54u8,
-            0xFEu8,
-            0x08u8,
-            0x48u8,
-            0x83u8,
-            0xE4u8,
-            0xF0u8,
-            0xE8u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x89u8,
-            0xC7u8,
-            0xB8u8,
-            0xE7u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x0Fu8,
-            0x05u8,
-            0x0Fu8,
-            0x0Bu8,
-        ];
+    let start_stub = [
+        0x31u8,
+        0xEDu8,
+        0x48u8,
+        0x8Bu8,
+        0x3Cu8,
+        0x24u8,
+        0x48u8,
+        0x8Du8,
+        0x74u8,
+        0x24u8,
+        0x08u8,
+        0x48u8,
+        0x8Du8,
+        0x54u8,
+        0xFEu8,
+        0x08u8,
+        0x48u8,
+        0x83u8,
+        0xE4u8,
+        0xF0u8,
+        0xE8u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x89u8,
+        0xC7u8,
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x0Fu8,
+        0x05u8,
+        0x0Fu8,
+        0x0Bu8,
+    ];
     let cgu_start =
         make_native_cgu(
             strings.ref,
@@ -1807,8 +1790,7 @@ test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
                     target: DiskHandle.imported_at(0u32).unwrap(),
                     addend: -4i32,
                 },
-            ]
-                .as_slice(),
+            ].as_slice(),
             IpraFnSummary.empty(),
             Slice<u8>.empty(),
         );
@@ -1822,45 +1804,44 @@ test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
     --   1a: b8 2a 00 00 00       mov eax, 42
     --   1f: 48 83 c4 08          add rsp, 8
     --   23: c3                   ret
-    let main_code =
-        [
-            0x48u8,
-            0x83u8,
-            0xECu8,
-            0x08u8,
-            0xBFu8,
-            0x01u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x48u8,
-            0x8Du8,
-            0x35u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0xBAu8,
-            0x14u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0xE8u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0xB8u8,
-            0x2Au8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x48u8,
-            0x83u8,
-            0xC4u8,
-            0x08u8,
-            0xC3u8,
-        ];
+    let main_code = [
+        0x48u8,
+        0x83u8,
+        0xECu8,
+        0x08u8,
+        0xBFu8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x48u8,
+        0x8Du8,
+        0x35u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0xBAu8,
+        0x14u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0xE8u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0xB8u8,
+        0x2Au8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x48u8,
+        0x83u8,
+        0xC4u8,
+        0x08u8,
+        0xC3u8,
+    ];
     let expected_msg = "flurry-zero-libc-ok\n";
     let msg_raw = str_as_bytes(expected_msg);
     std.panic.assert_eq(msg_raw.len(), 20usize);
@@ -1975,23 +1956,22 @@ test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
     let cgu_main = encode_flprod(main_prod.ref, strings.ref).unwrap();
 
     -- CGU 3: Exact 14-byte EINTR-safe `flurry_rt` `flurry_sys_write` stub
-    let sys_write_stub =
-        [
-            0xB8u8,
-            0x01u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x0Fu8,
-            0x05u8,
-            0x48u8,
-            0x83u8,
-            0xF8u8,
-            0xFCu8,
-            0x74u8,
-            0xF3u8,
-            0xC3u8,
-        ];
+    let sys_write_stub = [
+        0xB8u8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x0Fu8,
+        0x05u8,
+        0x48u8,
+        0x83u8,
+        0xF8u8,
+        0xFCu8,
+        0x74u8,
+        0xF3u8,
+        0xC3u8,
+    ];
     let cgu_write =
         make_native_cgu(
             strings.ref,
@@ -2054,30 +2034,29 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
 
     -- 1. Build 2-CGU program with an IPRA `PatchPointEntry` (5B nop shrink on r14)
     -- `_start`: 5B dummy save placeholder [0x90..0x90] + call get_code + mov edi, eax + exit_group
-    let start_code =
-        [
-            0x41u8,
-            0x56u8, -- push r14 (2B) + 3B dummy prologue to be 5B-NOP-elided by IPRA!
-            0x90u8,
-            0x90u8,
-            0x90u8,
-            0xE8u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x89u8,
-            0xC7u8,
-            0xB8u8,
-            0xE7u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x0Fu8,
-            0x05u8,
-            0x0Fu8,
-            0x0Bu8,
-        ];
+    let start_code = [
+        0x41u8,
+        0x56u8, -- push r14 (2B) + 3B dummy prologue to be 5B-NOP-elided by IPRA!
+        0x90u8,
+        0x90u8,
+        0x90u8,
+        0xE8u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x89u8,
+        0xC7u8,
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x0Fu8,
+        0x05u8,
+        0x0Fu8,
+        0x0Bu8,
+    ];
     var s_hdr =
         CguProductHeader
             .new(make_atom_key(3001u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
@@ -2355,41 +2334,40 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
 
     -- 3. Verify `.flpatch` lossless round-trip AND true in-place `pwrite` (`patch_elf_file_in_place`)
     let code_v1 = [0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
-    let hp_inputs =
-        [
-            InitialHotpatchInput {
-                key: make_atom_key(3100u32),
-                export_sym: strings.intern("hp_a").unwrap(),
-                interface_hash: Digest128.ZERO,
-                digest: Digest256.sha256_str("a1"),
-                code: code_v1.as_slice(),
-                certified_max_frame: 128u32,
-            },
-            InitialHotpatchInput {
-                key: make_atom_key(3101u32),
-                export_sym: strings.intern("hp_b").unwrap(),
-                interface_hash: Digest128.ZERO,
-                digest: Digest256.sha256_str("b1"),
-                code: code_v1.as_slice(),
-                certified_max_frame: null,
-            },
-            InitialHotpatchInput {
-                key: make_atom_key(3102u32),
-                export_sym: strings.intern("hp_c").unwrap(),
-                interface_hash: Digest128.ZERO,
-                digest: Digest256.sha256_str("c1"),
-                code: code_v1.as_slice(),
-                certified_max_frame: null,
-            },
-            InitialHotpatchInput {
-                key: make_atom_key(3103u32),
-                export_sym: strings.intern("hp_d").unwrap(),
-                interface_hash: Digest128.ZERO,
-                digest: Digest256.sha256_str("d1"),
-                code: code_v1.as_slice(),
-                certified_max_frame: null,
-            },
-        ];
+    let hp_inputs = [
+        InitialHotpatchInput {
+            key: make_atom_key(3100u32),
+            export_sym: strings.intern("hp_a").unwrap(),
+            interface_hash: Digest128.ZERO,
+            digest: Digest256.sha256_str("a1"),
+            code: code_v1.as_slice(),
+            certified_max_frame: 128u32,
+        },
+        InitialHotpatchInput {
+            key: make_atom_key(3101u32),
+            export_sym: strings.intern("hp_b").unwrap(),
+            interface_hash: Digest128.ZERO,
+            digest: Digest256.sha256_str("b1"),
+            code: code_v1.as_slice(),
+            certified_max_frame: null,
+        },
+        InitialHotpatchInput {
+            key: make_atom_key(3102u32),
+            export_sym: strings.intern("hp_c").unwrap(),
+            interface_hash: Digest128.ZERO,
+            digest: Digest256.sha256_str("c1"),
+            code: code_v1.as_slice(),
+            certified_max_frame: null,
+        },
+        InitialHotpatchInput {
+            key: make_atom_key(3103u32),
+            export_sym: strings.intern("hp_d").unwrap(),
+            interface_hash: Digest128.ZERO,
+            digest: Digest256.sha256_str("d1"),
+            code: code_v1.as_slice(),
+            certified_max_frame: null,
+        },
+    ];
     let hp = unwrap_ok(build_initial_hotpatch_image(hp_inputs.as_slice(), DEFAULT_BASE_VADDR));
     let flpatch_bytes = unwrap_ok(serialize_hotpatch_state(hp.state.ref));
     var restored = unwrap_ok(deserialize_hotpatch_state(flpatch_bytes.as_slice()));
@@ -2430,17 +2408,16 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
     big_v3.push(0xC3u8);
     let slack_rem_before = restored.global_slack_remaining;
     let slack_off_before = restored.global_slack_cursor_off;
-    let bad_relocs =
-        [
-            CompactReloc {
-                section_idx: 0u32,
-                kind: R_X86_64_PC32,
-                _pad0: 0u8,
-                offset: 9999u32,
-                target: DiskHandle.imported_at(0u32).unwrap(),
-                addend: -4i32,
-            },
-        ];
+    let bad_relocs = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PC32,
+            _pad0: 0u8,
+            offset: 9999u32,
+            target: DiskHandle.imported_at(0u32).unwrap(),
+            addend: -4i32,
+        },
+    ];
     let bad_plt_slots = [0u32];
     let rollback_res =
         patch_elf_file_in_place(
@@ -2817,49 +2794,47 @@ test wave6_flpack_sharded_o1_vma_streaming_bit_identity_and_std_vma_bounds {
     --    and verify 100% bit-for-bit identity against `link_path_parallel`!
     var strings = StringPool.new();
     let helper_code = [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]; -- mov eax, 42; ret
-    let dead_code = [0xB8u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]; -- mov eax, 9; ret
-    let start_code =
-        [
-            0xE8u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8, -- call w6_helper_a
-            0xE8u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8, -- call w6_helper_b
-            0x89u8,
-            0xC7u8, -- mov edi, eax
-            0xB8u8,
-            0xE7u8,
-            0x00u8,
-            0x00u8,
-            0x00u8, -- mov eax, 231 (exit_group)
-            0x0Fu8,
-            0x05u8, -- syscall
-        ];
+    let dead_code = [0xB8u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];   -- mov eax, 9; ret
+    let start_code = [
+        0xE8u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8, -- call w6_helper_a
+        0xE8u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8, -- call w6_helper_b
+        0x89u8,
+        0xC7u8, -- mov edi, eax
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8, -- mov eax, 231 (exit_group)
+        0x0Fu8,
+        0x05u8, -- syscall
+    ];
 
-    let start_relocs =
-        [
-            CompactReloc {
-                section_idx: 0u32,
-                kind: R_X86_64_PLT32,
-                _pad0: 0u8,
-                offset: 1u32,
-                target: .imported { index: 0u32'bitvec[0..31] },
-                addend: -4i32,
-            },
-            CompactReloc {
-                section_idx: 0u32,
-                kind: R_X86_64_PLT32,
-                _pad0: 0u8,
-                offset: 6u32,
-                target: .imported { index: 1u32'bitvec[0..31] },
-                addend: -4i32,
-            },
-        ];
+    let start_relocs = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 1u32,
+            target: .imported { index: 0u32'bitvec[0..31] },
+            addend: -4i32,
+        },
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 6u32,
+            target: .imported { index: 1u32'bitvec[0..31] },
+            addend: -4i32,
+        },
+    ];
     let start_imports = ["w6_helper_a", "w6_helper_b"];
     let no_relocs = Slice<CompactReloc>.empty();
     let no_imports = Slice<str>.empty();
@@ -3254,134 +3229,133 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
     -- 4. `_start` verifying initial `.data_rw` == 19, mutating `data_a` -> 20, asserting `data_b` == 19,
     --    verifying `.bss_zero` `bss_a` == 0, mutating `bss_a` -> 3, asserting `bss_b` == 0,
     --    dereferencing `R_X86_64_64` `data_ptr` -> `bss_a` (3), and exiting `3 + 20 + 19 == 42`!
-    let start_raw =
-        [
-            0x4Cu8,
-            0x8Du8,
-            0x05u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x49u8,
-            0x83u8,
-            0x38u8,
-            0x13u8,
-            0x75u8,
-            0x4Fu8,
-            0x49u8,
-            0xC7u8,
-            0x00u8,
-            0x14u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x4Cu8,
-            0x8Du8,
-            0x0Du8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x49u8,
-            0x83u8,
-            0x39u8,
-            0x13u8,
-            0x75u8,
-            0x42u8,
-            0x4Cu8,
-            0x8Du8,
-            0x15u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x49u8,
-            0x83u8,
-            0x3Au8,
-            0x00u8,
-            0x75u8,
-            0x3Cu8,
-            0x49u8,
-            0xC7u8,
-            0x02u8,
-            0x03u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x4Cu8,
-            0x8Du8,
-            0x1Du8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x49u8,
-            0x83u8,
-            0x3Bu8,
-            0x00u8,
-            0x75u8,
-            0x2Fu8,
-            0x48u8,
-            0x8Du8,
-            0x05u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x48u8,
-            0x8Bu8,
-            0x08u8,
-            0x48u8,
-            0x8Bu8,
-            0x39u8,
-            0x49u8,
-            0x03u8,
-            0x38u8,
-            0x49u8,
-            0x03u8,
-            0x39u8,
-            0xB8u8,
-            0xE7u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x0Fu8,
-            0x05u8,
-            0xBFu8,
-            0x0Au8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0xEBu8,
-            0x13u8,
-            0xBFu8,
-            0x0Bu8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0xEBu8,
-            0x0Cu8,
-            0xBFu8,
-            0x0Cu8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0xEBu8,
-            0x05u8,
-            0xBFu8,
-            0x0Du8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0xB8u8,
-            0xE7u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x0Fu8,
-            0x05u8,
-        ];
+    let start_raw = [
+        0x4Cu8,
+        0x8Du8,
+        0x05u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x49u8,
+        0x83u8,
+        0x38u8,
+        0x13u8,
+        0x75u8,
+        0x4Fu8,
+        0x49u8,
+        0xC7u8,
+        0x00u8,
+        0x14u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x4Cu8,
+        0x8Du8,
+        0x0Du8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x49u8,
+        0x83u8,
+        0x39u8,
+        0x13u8,
+        0x75u8,
+        0x42u8,
+        0x4Cu8,
+        0x8Du8,
+        0x15u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x49u8,
+        0x83u8,
+        0x3Au8,
+        0x00u8,
+        0x75u8,
+        0x3Cu8,
+        0x49u8,
+        0xC7u8,
+        0x02u8,
+        0x03u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x4Cu8,
+        0x8Du8,
+        0x1Du8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x49u8,
+        0x83u8,
+        0x3Bu8,
+        0x00u8,
+        0x75u8,
+        0x2Fu8,
+        0x48u8,
+        0x8Du8,
+        0x05u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x48u8,
+        0x8Bu8,
+        0x08u8,
+        0x48u8,
+        0x8Bu8,
+        0x39u8,
+        0x49u8,
+        0x03u8,
+        0x38u8,
+        0x49u8,
+        0x03u8,
+        0x39u8,
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x0Fu8,
+        0x05u8,
+        0xBFu8,
+        0x0Au8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0xEBu8,
+        0x13u8,
+        0xBFu8,
+        0x0Bu8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0xEBu8,
+        0x0Cu8,
+        0xBFu8,
+        0x0Cu8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0xEBu8,
+        0x05u8,
+        0xBFu8,
+        0x0Du8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x0Fu8,
+        0x05u8,
+    ];
     var start_bytes = Vec<u8>.new();
     start_bytes.extend_from_slice(start_raw.as_slice());
 
@@ -3474,26 +3448,24 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
 
     let cfg = LinkConfig.default_exec_with_got();
     let out_direct = do {
-        let ptrs =
-            [
-                prod_start.ref,
-                prod_data_ptr.ref,
-                prod_bss_b.ref,
-                prod_bss_a.ref,
-                prod_data_b.ref,
-                prod_data_a.ref,
-            ];
+        let ptrs = [
+            prod_start.ref,
+            prod_data_ptr.ref,
+            prod_bss_b.ref,
+            prod_bss_a.ref,
+            prod_data_b.ref,
+            prod_data_a.ref,
+        ];
         unwrap_ok(link_path_parallel_products(ptrs.as_slice(), strings.ref, cfg))
     }
-    let slices =
-        [
-            raw_st.as_slice(),
-            raw_dp.as_slice(),
-            raw_bb.as_slice(),
-            raw_ba.as_slice(),
-            raw_db.as_slice(),
-            raw_da.as_slice(),
-        ];
+    let slices = [
+        raw_st.as_slice(),
+        raw_dp.as_slice(),
+        raw_bb.as_slice(),
+        raw_ba.as_slice(),
+        raw_db.as_slice(),
+        raw_da.as_slice(),
+    ];
     let out_p2 = unwrap_ok(link_path_parallel(slices.as_slice(), strings.ref, cfg));
     let scfg = StreamingLinkConfig {
         link: cfg,
@@ -3549,28 +3521,27 @@ test on_demand_dynamic_elf64_extern_c_libc_live_execution_and_4way_identity {
     let text_sec_sym = strings.intern(".text").unwrap();
 
     -- `_start`: mov edi, -42; call abs@PLT; mov edi, eax; mov eax, 231 (SYS_exit_group); syscall
-    let start_raw =
-        [
-            0xBFu8,
-            0xD6u8,
-            0xFFu8,
-            0xFFu8,
-            0xFFu8, -- mov edi, -42
-            0xE8u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            0x00u8, -- call abs@PLT (R_X86_64_PLT32 @ off 6, addend -4)
-            0x89u8,
-            0xC7u8, -- mov edi, eax
-            0xB8u8,
-            0xE7u8,
-            0x00u8,
-            0x00u8,
-            0x00u8, -- mov eax, 231
-            0x0Fu8,
-            0x05u8, -- syscall
-        ];
+    let start_raw = [
+        0xBFu8,
+        0xD6u8,
+        0xFFu8,
+        0xFFu8,
+        0xFFu8, -- mov edi, -42
+        0xE8u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8, -- call abs@PLT (R_X86_64_PLT32 @ off 6, addend -4)
+        0x89u8,
+        0xC7u8, -- mov edi, eax
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8, -- mov eax, 231
+        0x0Fu8,
+        0x05u8, -- syscall
+    ];
     var start_bytes = Vec<u8>.new();
     start_bytes.extend_from_slice(start_raw.as_slice());
 
@@ -3891,33 +3862,31 @@ test direct_icf_preserves_function_addresses_and_uses_relocation_order {
 
     -- Two calls, then LEA of a third identical function. All three
     -- inputs deliberately lack the address-taken hint.
-    let entry =
-        [
-            0xE8u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0xE8u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0x48u8,
-            0x8Du8,
-            0x05u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0xC3u8,
-        ];
-    let entry_refs =
-        [
-            direct_reloc(1u32, 0u32),
-            direct_reloc(6u32, 1u32),
-            direct_reloc(13u32, 2u32, .kind = R_X86_64_PC32),
-        ];
+    let entry = [
+        0xE8u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0xE8u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0x48u8,
+        0x8Du8,
+        0x05u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0xC3u8,
+    ];
+    let entry_refs = [
+        direct_reloc(1u32, 0u32),
+        direct_reloc(6u32, 1u32),
+        direct_reloc(13u32, 2u32, .kind = R_X86_64_PC32),
+    ];
     let start =
         direct_product(
             strings.ref,
@@ -4019,28 +3988,27 @@ test direct_icf_pins_dynamic_callers_but_can_share_private_leaf_functions {
     var strings = StringPool.new();
 
     -- Call two wrappers, then exit with the result of the second.
-    let entry =
-        [
-            0xE8u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0xE8u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0x89u8,
-            0xC7u8,
-            0xB8u8,
-            60u8,
-            0u8,
-            0u8,
-            0u8,
-            0x0Fu8,
-            0x05u8,
-        ];
+    let entry = [
+        0xE8u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0xE8u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0x89u8,
+        0xC7u8,
+        0xB8u8,
+        60u8,
+        0u8,
+        0u8,
+        0u8,
+        0x0Fu8,
+        0x05u8,
+    ];
     let calls = [direct_reloc(1u32, 0u32), direct_reloc(6u32, 1u32)];
     let start =
         direct_product(
@@ -4053,30 +4021,29 @@ test direct_icf_pins_dynamic_callers_but_can_share_private_leaf_functions {
         );
 
     -- Each wrapper gets -42 from its private leaf and calls libc abs.
-    let body =
-        [
-            0x48u8,
-            0x83u8,
-            0xECu8,
-            8u8,
-            0xE8u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0x89u8,
-            0xC7u8,
-            0xE8u8,
-            0u8,
-            0u8,
-            0u8,
-            0u8,
-            0x48u8,
-            0x83u8,
-            0xC4u8,
-            8u8,
-            0xC3u8,
-        ];
+    let body = [
+        0x48u8,
+        0x83u8,
+        0xECu8,
+        8u8,
+        0xE8u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0x89u8,
+        0xC7u8,
+        0xE8u8,
+        0u8,
+        0u8,
+        0u8,
+        0u8,
+        0x48u8,
+        0x83u8,
+        0xC4u8,
+        8u8,
+        0xC3u8,
+    ];
     let refs = [direct_reloc(5u32, 0u32), direct_reloc(12u32, 1u32)];
     let first =
         direct_product(
@@ -4346,45 +4313,44 @@ test ipra_32bit_arm64_masks_roundtrip_and_high_reg_patch_points {
     caller.certified_bound_bytes = 64u32;
 
     let cg = CallGraphCsr.from_edge_pairs(2usize, [(0u32, 1u32)].as_slice()).unwrap();
-    let patches =
-        [
-            PatchPointEntry {
-                section_idx: 0u32,
-                reg_id: 22u8, -- x22 not clobbered by callee -> shrink 8B
-                patch_kind: 0u8,
-                offset: 0u32,
-                byte_len: 4u16,
-                frame_delta_bytes: 8u16,
-                _pad0: 0u16,
-            },
-            PatchPointEntry {
-                section_idx: 0u32,
-                reg_id: 20u8, -- x20 IS clobbered by callee -> MUST NOT shrink
-                patch_kind: 0u8,
-                offset: 4u32,
-                byte_len: 4u16,
-                frame_delta_bytes: 8u16,
-                _pad0: 0u16,
-            },
-            PatchPointEntry {
-                section_idx: 0u32,
-                reg_id: 28u8, -- v28 not clobbered by callee -> shrink 16B
-                patch_kind: 2u8,
-                offset: 8u32,
-                byte_len: 4u16,
-                frame_delta_bytes: 16u16,
-                _pad0: 0u16,
-            },
-            PatchPointEntry {
-                section_idx: 0u32,
-                reg_id: 31u8, -- v31 IS clobbered by callee -> MUST NOT shrink
-                patch_kind: 2u8,
-                offset: 12u32,
-                byte_len: 4u16,
-                frame_delta_bytes: 16u16,
-                _pad0: 0u16,
-            },
-        ];
+    let patches = [
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 22u8, -- x22 not clobbered by callee -> shrink 8B
+            patch_kind: 0u8,
+            offset: 0u32,
+            byte_len: 4u16,
+            frame_delta_bytes: 8u16,
+            _pad0: 0u16,
+        },
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 20u8, -- x20 IS clobbered by callee -> MUST NOT shrink
+            patch_kind: 0u8,
+            offset: 4u32,
+            byte_len: 4u16,
+            frame_delta_bytes: 8u16,
+            _pad0: 0u16,
+        },
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 28u8, -- v28 not clobbered by callee -> shrink 16B
+            patch_kind: 2u8,
+            offset: 8u32,
+            byte_len: 4u16,
+            frame_delta_bytes: 16u16,
+            _pad0: 0u16,
+        },
+        PatchPointEntry {
+            section_idx: 0u32,
+            reg_id: 31u8, -- v31 IS clobbered by callee -> MUST NOT shrink
+            patch_kind: 2u8,
+            offset: 12u32,
+            byte_len: 4u16,
+            frame_delta_bytes: 16u16,
+            _pad0: 0u16,
+        },
+    ];
     let res =
         unwrap_ok(
             run_bottom_up_ipra(

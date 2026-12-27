@@ -65,17 +65,32 @@ fn split_result(
             and tag != RawTermTag.refinement;
         if tag == RawTermTag.error_qualified {
             for i in 2usize..pool.extra_slice(core).len_usize() {
-                let label = TermId.from_raw(pool.extra_word(core, i).unwrap()).ok_or(IirVerifyErr.MalformedTypeRef)!;
-                members.push(pool.try_instantiate(TypeRef.with_env(label, selected.env), Slice<TypeRef>.empty()).unwrap());
+                let label =
+                    TermId
+                        .from_raw(pool.extra_word(core, i).unwrap())
+                        .ok_or(IirVerifyErr.MalformedTypeRef)!;
+                members
+                    .push(
+                        pool
+                            .try_instantiate(TypeRef.with_env(label, selected.env), Slice<TypeRef>.empty())
+                            .unwrap(),
+                    );
             }
         }
         core = first(pool, core)!;
     }
-    let payload = pool.try_instantiate(TypeRef.with_env(core, selected.env), Slice<TypeRef>.empty()).unwrap();
+    let payload =
+        pool.try_instantiate(TypeRef.with_env(core, selected.env), Slice<TypeRef>.empty()).unwrap();
     return (payload, summary) while members.is_empty();
     for i in 1usize..pool.extra_slice(summary.core).len_usize() {
-        let label = TermId.from_raw(pool.extra_word(summary.core, i).unwrap()).ok_or(IirVerifyErr.MalformedTypeRef)!;
-        members.push(pool.try_instantiate(TypeRef.with_env(label, summary.env), Slice<TypeRef>.empty()).unwrap());
+        let label =
+            TermId
+                .from_raw(pool.extra_word(summary.core, i).unwrap())
+                .ok_or(IirVerifyErr.MalformedTypeRef)!;
+        members
+            .push(
+                pool.try_instantiate(TypeRef.with_env(label, summary.env), Slice<TypeRef>.empty()).unwrap(),
+            );
     }
 
     -- Use ordinary substitution to rebase distinct runtime environments
@@ -282,8 +297,8 @@ impl:types Lower {
 
             if slot == ordered.len() {
                 ordered.push(atom);
-                let local = body.locals_slice()
-                    .get(entry.local.index()).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                let local =
+                    body.locals_slice().get(entry.local.index()).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
                 let carrier = self.specialize(TypeRef.with_env(entry.ty, local.ty.env))!;
                 self
                     .out

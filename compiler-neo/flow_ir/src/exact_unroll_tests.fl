@@ -23,14 +23,41 @@ test exact_unroll_preserves_traps_and_chains_nonunit_steps {
         var outer = Vec<u32>.new();
         var inner = Vec<u32>.new();
         let start = if mode == 3usize { 4294967292u64 } else { 3u64 }
-        let bound = if mode == 3usize { 4294967295u64 } else if mode == 2usize { 13u64 } else { 8u64 }
-        let init = unroll.try_emit_const_int(g.ref, root, word, start, outer.ref)! { _ => std.panic.panic("initial"), }
-        let stop = unroll.try_emit_const_int(g.ref, root, word, bound, outer.ref)! { _ => std.panic.panic("bound"), }
-        let step = unroll.try_emit_const_int(g.ref, root, word, 2u64, outer.ref)! { _ => std.panic.panic("step"), }
-        let check = node(g.ref, body, .scalar_cmp, bit, [iv, limit].as_slice(), [FlowCmpKind.ult.code()].as_slice());
+        let bound = if mode == 3usize {
+            4294967295u64
+        } else if mode == 2usize {
+            13u64
+        } else {
+            8u64
+        }
+        let init = unroll.try_emit_const_int(g.ref, root, word, start, outer.ref)! {
+            _ => std.panic.panic("initial"),
+        }
+        let stop = unroll.try_emit_const_int(g.ref, root, word, bound, outer.ref)! {
+            _ => std.panic.panic("bound"),
+        }
+        let step = unroll.try_emit_const_int(g.ref, root, word, 2u64, outer.ref)! {
+            _ => std.panic.panic("step"),
+        }
+        let check =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                bit,
+                [iv, limit].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
         inner.push(check.raw_u32());
-        let guard = action(g.ref, body, .gamma_branch, word, [value(check)].as_slice(),
-            [pass.raw_u32(), fail.raw_u32()].as_slice());
+        let guard =
+            action(
+                g.ref,
+                body,
+                .gamma_branch,
+                word,
+                [value(check)].as_slice(),
+                [pass.raw_u32(), fail.raw_u32()].as_slice(),
+            );
         inner.push(guard.raw_u32());
         let trap = action(g.ref, fail, .runtime_trap, word, Slice<FlowValId>.empty(), none);
         set_region(g.ref, pass, guard, none, none);
@@ -43,16 +70,33 @@ test exact_unroll_preserves_traps_and_chains_nonunit_steps {
         let next = unroll.try_emit_int_binary(g.ref, body, word, .int_add, iv, step, inner.ref)! {
             _ => std.panic.panic("update"),
         }
-        let latch = node(g.ref, body, .scalar_cmp, bit, [next, stop].as_slice(), [FlowCmpKind.ult.code()].as_slice());
+        let latch =
+            node(
+                g.ref,
+                body,
+                .scalar_cmp,
+                bit,
+                [next, stop].as_slice(),
+                [FlowCmpKind.ult.code()].as_slice(),
+            );
         inner.push(latch.raw_u32());
-        let theta = node(g.ref, root, .theta_loop, word, [init].as_slice(), [body.raw_u32(), 1u32].as_slice());
+        let theta =
+            node(g.ref, root, .theta_loop, word, [init].as_slice(), [body.raw_u32(), 1u32].as_slice());
         outer.push(theta.raw_u32());
-        set_region(g.ref, body, theta, inner.as_slice(), [value(latch).raw_u32(), next.raw_u32()].as_slice());
+        set_region(
+            g.ref,
+            body,
+            theta,
+            inner.as_slice(),
+            [value(latch).raw_u32(), next.raw_u32()].as_slice(),
+        );
         set_region(g.ref, root, null, outer.as_slice(), [value(theta).raw_u32()].as_slice());
         lower_iir.verify_flow_graph(g.ref).unwrap();
         std.panic.assert(unroll.analyze_counted_theta(g.ref, theta).is_none());
         var cfg = unroll.UnrollConfig.DEFAULT;
-        if mode == 1usize { cfg.budget.certified_max_bytes = 64u32; }
+        if mode == 1usize {
+            cfg.budget.certified_max_bytes = 64u32;
+        }
         let report = unroll.unroll_counted_loops(g.ref, .config = cfg).unwrap();
         lower_iir.verify_flow_graph(g.ref).unwrap();
         if mode != 0usize {

@@ -3,7 +3,11 @@ trait Show {}
 impl Show for str {}
 
 pure comptime fn Domain(s: str) -> Type {
-    Tuple<refines { Itself :- Show } Any>
+    Tuple<
+        refines {
+            Itself :- Show
+        }
+        Any>
 }
 
 fn take(idx: i32, comptime s: str, ...args: defer Domain(s)) -> i32 {

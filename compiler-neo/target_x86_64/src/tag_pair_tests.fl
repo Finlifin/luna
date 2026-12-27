@@ -1,9 +1,17 @@
 use emit_mach.{EmitMachConfig, emit_mach_func_x86}
 use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
 use luna_mach_ir.{
-    MachBlockId, MicroArchProfile, RegTargetConfig, SplDpConfig, allocate_hybrid_3tier,
-    apply_post_ra_schedule, materialize_spills_and_remats, propagate_ssa_mach_copies,
-    schedule_post_ra, schedule_pre_ra, verify_allocation,
+    MachBlockId,
+    MicroArchProfile,
+    RegTargetConfig,
+    SplDpConfig,
+    allocate_hybrid_3tier,
+    apply_post_ra_schedule,
+    materialize_spills_and_remats,
+    propagate_ssa_mach_copies,
+    schedule_post_ra,
+    schedule_pre_ra,
+    verify_allocation,
 }
 use luna_pipeline.HydrateGroupId;
 use regs.CondCode;
@@ -29,14 +37,26 @@ test linear_tag_pair_preserves_both_flag_consumers_through_scheduling {
         for i in 0usize..pre.order.len() {
             f.block_insts.set(start + i, pre.order.get(i).unwrap());
         }
-        let _ = allocate_hybrid_3tier(
-            f.ref, target, MicroArchProfile.zen4_5, test_default_sched_desc, .spl_cfg = SplDpConfig {},
-        ).unwrap();
+        let _ =
+            allocate_hybrid_3tier(
+                f.ref,
+                target,
+                MicroArchProfile.zen4_5,
+                test_default_sched_desc,
+                .spl_cfg = SplDpConfig {},
+            )
+                .unwrap();
         let _ = materialize_spills_and_remats(f.ref, target).unwrap();
         verify_allocation(f.ref, target).unwrap();
-        let post = schedule_post_ra(
-            f.ref, root, MicroArchProfile.zen4_5, test_default_sched_desc, .target = target,
-        ).unwrap();
+        let post =
+            schedule_post_ra(
+                f.ref,
+                root,
+                MicroArchProfile.zen4_5,
+                test_default_sched_desc,
+                .target = target,
+            )
+                .unwrap();
         apply_post_ra_schedule(f.ref, root, post.ref);
         verify_allocation(f.ref, target).unwrap();
         let block = f.block_inst_slice(root);
@@ -66,8 +86,15 @@ test linear_tag_pair_preserves_both_flag_consumers_through_scheduling {
             }
         }
         std.panic.assert_eq(jumps, if pair { 2usize } else { 1usize });
-        let _ = emit_mach_func_x86(f.ref, EmitMachConfig {
-            key: make_test_cgu_key(), hydrate_group: HydrateGroupId.primary, target: target,
-        }).unwrap();
+        let _ =
+            emit_mach_func_x86(
+                f.ref,
+                EmitMachConfig {
+                    key: make_test_cgu_key(),
+                    hydrate_group: HydrateGroupId.primary,
+                    target: target,
+                }
+            )
+                .unwrap();
     }
 }

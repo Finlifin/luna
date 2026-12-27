@@ -370,10 +370,10 @@ test editor_cached_receiver_uses_current_cross_file_result_and_members {
     let declarations =
         "pub struct First { common: u32, old: u32, }\n"
         "pub struct Second { common: u32, fresh: u32, }\n";
-    let first = std.fmt.format("{}{}", declarations,
-        "pub fn load() -> First { First { common: 0, old: 1 } }");
-    let second = std.fmt.format("{}{}", declarations,
-        "pub fn load() -> Second { Second { common: 0, fresh: 1 } }");
+    let first =
+        std.fmt.format("{}{}", declarations, "pub fn load() -> First { First { common: 0, old: 1 } }");
+    let second =
+        std.fmt.format("{}{}", declarations, "pub fn load() -> Second { Second { common: 0, fresh: 1 } }");
     var opts = SessionOptions.default_options();
     opts.format = .json;
     var engine = DriverEngine.new(opts);

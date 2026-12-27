@@ -508,13 +508,12 @@ fn group_ipra_patches_by_cgu(
 -}
 fn pack_static_tables(layout: Elf64ImageLayout) -> Elf64ImageLayout {
     return layout while layout.is_dynamic or layout.is_pie;
-    let sizes =
-        [
-            layout.symtab_size,
-            layout.shdr_count.as(u64) * SHDR_SIZE.as(u64),
-            layout.strtab_size,
-            layout.shstrtab_size,
-        ];
+    let sizes = [
+        layout.symtab_size,
+        layout.shdr_count.as(u64) * SHDR_SIZE.as(u64),
+        layout.strtab_size,
+        layout.shstrtab_size,
+    ];
     var best = layout;
     for mask in 1u32..16u32 {
         var front = align_up(layout.rodata_file_off + layout.rodata_size, 8u64);

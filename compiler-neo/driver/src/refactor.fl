@@ -43,7 +43,8 @@ fn edits(
     }
 
     let owner = declaration.ok_or(DriverErr.InvalidRequest)!;
-    return error DriverErr.InvalidRequest while next == owner.spelling or (not owner.primary and not consumer);
+    return error DriverErr.InvalidRequest while next == owner.spelling
+        or (not owner.primary and not consumer);
     for i in 0usize..hits.len() {
         let row = hits.get(i).unwrap();
 

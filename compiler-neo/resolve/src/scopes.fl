@@ -435,7 +435,8 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         }
         for i in 0usize..self.implicit_packages.len() {
             return null while self.implicit_packages.key_at(i) != prior.implicit_packages.key_at(i)
-                or self.implicit_packages.value_at(i).unwrap().* != prior.implicit_packages.value_at(i).unwrap().*;
+                or self.implicit_packages.value_at(i).unwrap().*
+                    != prior.implicit_packages.value_at(i).unwrap().*;
         }
         for i in 0usize..self.globs.len() {
             return null while self.globs.get(i) != prior.globs.get(i);
@@ -722,10 +723,10 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.negative_deps.buffer(), self.negative_deps.positions_view()),
-                alloc,
-            ),
+            self,
+            union_view(self.negative_deps.buffer(), self.negative_deps.positions_view()),
+            alloc,
+        ),
     {
         deliver_domain_alloc<alloc>(ResolveErr, self.try_lookup(module, name))
     }
@@ -734,10 +735,10 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.negative_deps.buffer(), self.negative_deps.positions_view()),
-                alloc,
-            ),
+            self,
+            union_view(self.negative_deps.buffer(), self.negative_deps.positions_view()),
+            alloc,
+        ),
     {
         let slot? = self.lexical(module, name)! else { return null; }
         slot.entry.target
@@ -1051,8 +1052,10 @@ impl FlresStringTable {
 
     fn len(*self) -> usize = self.offsets.len() - 1usize;
 
-    fn range_at(*self, idx: usize) -> Tuple<usize, usize> =
-        (self.offsets[idx].*.as(usize), self.offsets[idx + 1usize].*.as(usize));
+    fn range_at(*self, idx: usize) -> Tuple<usize, usize> = (
+        self.offsets[idx].*.as(usize),
+        self.offsets[idx + 1usize].*.as(usize),
+    );
 
     fn append_raw(*self, raw: Slice<u8>, hash: u64) -> u32 {
         let idx = self.len().as(u32);
@@ -1137,10 +1140,9 @@ fn write_diag_span(
     files: *FlresFileTable,
 ) -> !FlresErr void
 where
-    requires
-        separated(w, union_view(files, strs, sources))
-            and separated(files, union_view(strs, sources))
-            and separated(sources, strs),
+    requires separated(w, union_view(files, strs, sources))
+        and separated(files, union_view(strs, sources))
+        and separated(sources, strs),
 {
     w.put_u32(files.intern_file(span.file, sources, strs)!);
     w.put_u32(span.start);
@@ -1162,10 +1164,9 @@ fn write_opt_diag_span(
     files: *FlresFileTable,
 ) -> !FlresErr void
 where
-    requires
-        separated(w, union_view(files, strs, sources))
-            and separated(files, union_view(strs, sources))
-            and separated(sources, strs),
+    requires separated(w, union_view(files, strs, sources))
+        and separated(files, union_view(strs, sources))
+        and separated(sources, strs),
 {
     span match {
         s? => {
@@ -1931,7 +1932,9 @@ where
         let name = remap_sym(sym_slice, r.read_u32()!)!;
         let pkg = r.read_pkg()!;
         return error FlresErr.InvalidRecord while module.index() >= tree.modules.len();
-        deliver_alloc<DefaultAllocator.default>(tree.ref.store_package(ExportSlotKey { module: module, name: name }, pkg));
+        deliver_alloc<DefaultAllocator.default>(
+            tree.ref.store_package(ExportSlotKey { module: module, name: name }, pkg),
+        );
     }
 
     let root_count = r.read_u32()!.as(usize);
@@ -1953,7 +1956,9 @@ where
     for _ in 0usize..glob_count {
         let module = r.read_module()!;
         let source = r.read_module()!;
-        deliver_alloc<DefaultAllocator.default>(tree.ref.push_glob_indexed(Glob { module: module, source: source }));
+        deliver_alloc<DefaultAllocator.default>(
+            tree.ref.push_glob_indexed(Glob { module: module, source: source }),
+        );
     }
 
     let tree_file_count = r.read_u32()!.as(usize);
@@ -2226,7 +2231,9 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
                 mount_parent: null,
             },
         );
-    deliver_alloc<DefaultAllocator.default>(tree.ref.push_item_range(f_std, ExtraSlice.new(0u32, 1u32).unwrap()));
+    deliver_alloc<DefaultAllocator.default>(
+        tree.ref.push_item_range(f_std, ExtraSlice.new(0u32, 1u32).unwrap()),
+    );
     tree.ref.declare(m_std, s_answer, .decl(d_answer), .public)! {
         _ => std.panic.panic("declare answer"),
     }
@@ -2529,22 +2536,42 @@ test visibility_indices_follow_ordered_slots_across_imports_and_prefix_copies {
     let app = strings.intern("app").unwrap();
     let ns = strings.intern("ns").unwrap();
     let scope = strings.intern("scope").unwrap();
-    let root = tree.ref.add_module(pkg, null, app, .public)! { _ => std.panic.panic("construct scope"), }
-    let provider = tree.ref.add_module(pkg, root, ns, .public)! { _ => std.panic.panic("construct scope"), }
-    let caller = tree.ref.add_module(pkg, root, scope, .public)! { _ => std.panic.panic("construct scope"), }
+    let root = tree.ref.add_module(pkg, null, app, .public)! {
+        _ => std.panic.panic("construct scope"),
+    }
+    let provider = tree.ref.add_module(pkg, root, ns, .public)! {
+        _ => std.panic.panic("construct scope"),
+    }
+    let caller = tree.ref.add_module(pkg, root, scope, .public)! {
+        _ => std.panic.panic("construct scope"),
+    }
     let first = strings.intern("first").unwrap();
     let second = strings.intern("second").unwrap();
     let hidden = strings.intern("hidden").unwrap();
     let last = strings.intern("last").unwrap();
     let d = DeclId.new(0u32).unwrap();
-    tree.ref.declare(provider, first, .decl(d), .private_vis)! { _ => std.panic.panic("construct scope"), }
-    tree.ref.declare(caller, second, .decl(DeclId.new(1u32).unwrap()), .public)! { _ => std.panic.panic("construct scope"), }
-    tree.ref.declare(provider, hidden, .decl(DeclId.new(2u32).unwrap()), .private_vis)! { _ => std.panic.panic("construct scope"), }
-    tree.ref.declare(provider, last, .decl(DeclId.new(3u32).unwrap()), .public)! { _ => std.panic.panic("construct scope"), }
-    tree.ref.add_glob(caller, provider, .private_vis)! { _ => std.panic.panic("construct scope"), }
-    tree.ref.add_glob(caller, provider, .private_vis)! { _ => std.panic.panic("construct scope"), }
+    tree.ref.declare(provider, first, .decl(d), .private_vis)! {
+        _ => std.panic.panic("construct scope"),
+    }
+    tree.ref.declare(caller, second, .decl(DeclId.new(1u32).unwrap()), .public)! {
+        _ => std.panic.panic("construct scope"),
+    }
+    tree.ref.declare(provider, hidden, .decl(DeclId.new(2u32).unwrap()), .private_vis)! {
+        _ => std.panic.panic("construct scope"),
+    }
+    tree.ref.declare(provider, last, .decl(DeclId.new(3u32).unwrap()), .public)! {
+        _ => std.panic.panic("construct scope"),
+    }
+    tree.ref.add_glob(caller, provider, .private_vis)! {
+        _ => std.panic.panic("construct scope"),
+    }
+    tree.ref.add_glob(caller, provider, .private_vis)! {
+        _ => std.panic.panic("construct scope"),
+    }
     -- A visibility change for the same declaration replaces a row.
-    tree.ref.declare(provider, first, .decl(d), .public)! { _ => std.panic.panic("construct scope"), }
+    tree.ref.declare(provider, first, .decl(d), .public)! {
+        _ => std.panic.panic("construct scope"),
+    }
     let expected = [app, ns, scope, first, second, last];
     let local = tree.ref.visible_names(caller);
     std.panic.assert_eq(local.len(), expected.len());

@@ -93,14 +93,13 @@ impl SynthImplDraft {
         }
 
         let bodies = fc.pool.intern(RawTermTag.val_record, 0u32, names.as_slice());
-        let fields =
-            [
-                2u32,
-                intern(fc, "header")!.raw_u32(),
-                header.raw_u32(),
-                intern(fc, "methods")!.raw_u32(),
-                bodies.raw_u32(),
-            ];
+        let fields = [
+            2u32,
+            intern(fc, "header")!.raw_u32(),
+            header.raw_u32(),
+            intern(fc, "methods")!.raw_u32(),
+            bodies.raw_u32(),
+        ];
         let packet = fc.pool.intern(RawTermTag.val_record, 0u32, fields.as_slice());
         Self { packet: packet, digest: hash.finish_128() }
     }
@@ -704,12 +703,11 @@ test generated_methods_are_checked_before_batch_publication {
     var unit = UnitElab.new(id);
     let limit = VmBudget.default_budget().max_synth_defs;
     let valid = [SynthMethod { name: "get", body_source: "self.value" }];
-    let broken =
-        [
-            SynthMethod { name: "parse_failure", body_source: "let value = ;" },
-            SynthMethod { name: "lex_failure", body_source: "return \"oops" },
-            SynthMethod { name: "extra_item", body_source: "} fn another() {" },
-        ];
+    let broken = [
+        SynthMethod { name: "parse_failure", body_source: "let value = ;" },
+        SynthMethod { name: "lex_failure", body_source: "return \"oops" },
+        SynthMethod { name: "extra_item", body_source: "} fn another() {" },
+    ];
     let header = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
     let _ =
         SynthImplDraft.capture(fc.ref, header, valid.as_slice()).unwrap().stage(unit.ref, limit).unwrap();

@@ -147,7 +147,10 @@ test predicate_views_preserve_their_selector_across_snapshots {
     }
     var words = Vec<u32>.new();
     snapshot.append_hir_words(hir.ref, words.ref);
-    let copy = snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice()).unwrap();
+    let copy =
+        snapshot
+            .read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice())
+            .unwrap();
     std.panic.assert_eq(view_count(copy.ref, .take_unfold), 2usize);
     std.panic.assert_eq(view_count(copy.ref, .take_fold), 2usize);
     var selected = 0usize;
@@ -177,19 +180,18 @@ test dedicated_view_kinds {
         "fn sample(x: T) { (x'old, x'cell, x'refcell, x'refcell(0..3), x'tuple_enumerate, x'tuple_indexed, "
         "x'attribute, x'tag_name, x'bitvec'type, x'multi_deref, x'dst_deref) }";
     let hir = build(source, pool.ref);
-    let kinds =
-        [
-            HirTakeViewKind.take_old,
-            HirTakeViewKind.take_cell,
-            HirTakeViewKind.take_tuple_enumerate,
-            HirTakeViewKind.take_tuple_indexed,
-            HirTakeViewKind.take_attribute,
-            HirTakeViewKind.take_tag_name,
-            HirTakeViewKind.take_bitvec,
-            HirTakeViewKind.type_of,
-            HirTakeViewKind.multi_deref,
-            HirTakeViewKind.dst_deref,
-        ];
+    let kinds = [
+        HirTakeViewKind.take_old,
+        HirTakeViewKind.take_cell,
+        HirTakeViewKind.take_tuple_enumerate,
+        HirTakeViewKind.take_tuple_indexed,
+        HirTakeViewKind.take_attribute,
+        HirTakeViewKind.take_tag_name,
+        HirTakeViewKind.take_bitvec,
+        HirTakeViewKind.type_of,
+        HirTakeViewKind.multi_deref,
+        HirTakeViewKind.dst_deref,
+    ];
     for i in 0usize..kinds.as_slice().len() {
         std.panic.assert_eq(view_count(hir.ref, kinds[i].*), 1usize);
     }
@@ -321,18 +323,18 @@ test stage_zero_owner_projection {
     let text = read("compiler-neo/base/src/errors.fl");
     let hir = build(text.as_str(), pool.ref);
     let root = hir.root_id().unwrap();
-    let kinds =
-        [
-            HirItemTag.use_stmt,
-            HirItemTag.use_stmt,
-            HirItemTag.enum_def,
-            HirItemTag.derive_def,
-            HirItemTag.enum_def,
-            HirItemTag.derive_def,
-            HirItemTag.fn_def,
-            HirItemTag.fn_def,
-        ];
-    let names = ["", "", "BudgetErr", "", "BaseErr", "", "deliver_domain_alloc", "deliver_linear_domain_alloc"];
+    let kinds = [
+        HirItemTag.use_stmt,
+        HirItemTag.use_stmt,
+        HirItemTag.enum_def,
+        HirItemTag.derive_def,
+        HirItemTag.enum_def,
+        HirItemTag.derive_def,
+        HirItemTag.fn_def,
+        HirItemTag.fn_def,
+    ];
+    let names =
+        ["", "", "BudgetErr", "", "BaseErr", "", "deliver_domain_alloc", "deliver_linear_domain_alloc"];
     std.panic.assert_eq(hir.node(root).unwrap().children.len_usize(), kinds.as_slice().len());
     for i in 0usize..kinds.as_slice().len() {
         let node = hir.child(root, i).unwrap();
@@ -361,9 +363,7 @@ fn in_arena(
     strings: *StringPool,
 ) -> !DecideAllocErr(
     alloc,
-) FileHir<
-    .A = A,
-    .allocator = alloc>
+) FileHir<.A = A, .allocator = alloc>
 where
     quote map: *SourceMap,
     quote file: FileId,
@@ -722,25 +722,24 @@ test rejected_bindings_point_to_the_first_site {
 }
 
 test lowering_classifies_rejected_forms {
-    let cases =
-        [
-            ("fn f() { x'unknown }", diag_codes.E5001),
-            ("fn f() { tag'intrinsic }", diag_codes.E5002),
-            ("fn f() { (tag'intrinsic)(x) }", diag_codes.E5002),
-            ("fn f() { x'call_view }", diag_codes.E5002),
-            ("fn f() { (x)'call_outcomes }", diag_codes.E5002),
-            ("fn f() { x'unfold() }", diag_codes.E5002),
-            ("fn f() { x'fold(inv, other) }", diag_codes.E5002),
-            ("fn f() { x'unfold(1) }", diag_codes.E5002),
-            ("fn f() { x'fold(make().inv) }", diag_codes.E5002),
-            ("fn f() { x'refcell(0, 1) }", diag_codes.E5002),
-            ("fn f() where ...Ts {}", diag_codes.E5003),
-            ("fn f(.limit: u32) {}", diag_codes.E5004),
-            ("fn f() { let [head, ...] = items; }", diag_codes.E5005),
-            ("assoc Output: Type;", diag_codes.E5006),
-            ("enum Token { value(.x = T) }", diag_codes.E5007),
-            ("typealias Bad = fn<T: Type> -> Type;", diag_codes.E5010),
-        ];
+    let cases = [
+        ("fn f() { x'unknown }", diag_codes.E5001),
+        ("fn f() { tag'intrinsic }", diag_codes.E5002),
+        ("fn f() { (tag'intrinsic)(x) }", diag_codes.E5002),
+        ("fn f() { x'call_view }", diag_codes.E5002),
+        ("fn f() { (x)'call_outcomes }", diag_codes.E5002),
+        ("fn f() { x'unfold() }", diag_codes.E5002),
+        ("fn f() { x'fold(inv, other) }", diag_codes.E5002),
+        ("fn f() { x'unfold(1) }", diag_codes.E5002),
+        ("fn f() { x'fold(make().inv) }", diag_codes.E5002),
+        ("fn f() { x'refcell(0, 1) }", diag_codes.E5002),
+        ("fn f() where ...Ts {}", diag_codes.E5003),
+        ("fn f(.limit: u32) {}", diag_codes.E5004),
+        ("fn f() { let [head, ...] = items; }", diag_codes.E5005),
+        ("assoc Output: Type;", diag_codes.E5006),
+        ("enum Token { value(.x = T) }", diag_codes.E5007),
+        ("typealias Bad = fn<T: Type> -> Type;", diag_codes.E5010),
+    ];
     for i in 0usize..cases.len() {
         let (source, code) = cases[i].*;
         let errors = lower_issues(source);
@@ -758,11 +757,10 @@ test damaged_declarations_keep_specific_lowering_errors {
 }
 
 test references_respect_visibility_and_glob_identity {
-    let cases =
-        [
-            "mod api { private fn hidden() {} } use api.*; fn main() { hidden(); }",
-            "mod api { private fn hidden() {} } fn main() { api.hidden(); }",
-        ];
+    let cases = [
+        "mod api { private fn hidden() {} } use api.*; fn main() { hidden(); }",
+        "mod api { private fn hidden() {} } fn main() { api.hidden(); }",
+    ];
     for i in 0usize..cases.len() {
         let errors = lower_issues(cases[i].*);
         std.panic.assert_eq(errors.len(), 1usize);
@@ -1326,33 +1324,30 @@ test snapshots_reject_dangling_links_overflows_and_missing_owners {
 }
 
 test block_imports_report_invalid_paths_and_delay_glob_conflicts_until_use {
-    let cases =
-        [
-            ("fn f() { use missing; }", diag_codes.E4008),
-            ("fn f() { use .missing; }", diag_codes.E4002),
-            ("mod a { private struct X {} } fn f() { use a.X; }", diag_codes.E4012),
-            ("mod a { struct X {} } mod b { struct X {} } fn f() { use a.X; use b.X; }", diag_codes.E4007),
-            (
-                "mod a { struct X {} } mod b { struct X {} } fn f() { use a.*; use b.*; X }",
-                diag_codes.E4011,
-            ),
-        ];
+    let cases = [
+        ("fn f() { use missing; }", diag_codes.E4008),
+        ("fn f() { use .missing; }", diag_codes.E4002),
+        ("mod a { private struct X {} } fn f() { use a.X; }", diag_codes.E4012),
+        ("mod a { struct X {} } mod b { struct X {} } fn f() { use a.X; use b.X; }", diag_codes.E4007),
+        (
+            "mod a { struct X {} } mod b { struct X {} } fn f() { use a.*; use b.*; X }",
+            diag_codes.E4011,
+        ),
+    ];
     for i in 0usize..cases.len() {
         let (source, code) = cases[i].*;
         let errors = lower_issues(source);
         std.panic.assert_eq(errors.len(), 1usize);
         std.panic.assert_eq(errors[0usize].code.*, code);
     }
-    for
-        body in [
-            "use a.*; use b.*;",
-            "use a.*; use a.*; X",
-            "use a.*; use b.*; use a.X; X",
-            "use b.X; use a.*; X",
-            "use a as p; use p.X; X",
-            "use a.*; do { use b.*; X }",
-        ]
-    {
+    for body in [
+        "use a.*; use b.*;",
+        "use a.*; use a.*; X",
+        "use a.*; use b.*; use a.X; X",
+        "use b.X; use a.*; X",
+        "use a as p; use p.X; X",
+        "use a.*; do { use b.*; X }",
+    ] {
         let source =
             std.fmt.format("mod a {{ struct X {{}} }} mod b {{ struct X {{}} }} fn f() {{ {} }}", body);
         std.panic.assert(lower_issues(source.as_str()).is_empty());

@@ -1117,8 +1117,7 @@ test quote_carrying_associated_type_family_specializes_verified_instance {
                         payload_a: call_lit_id.raw_u32(),
                         payload_b: 0u32,
                     },
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let arena_arg = TypeRef.with_env(fc.ref.pool.runtime_hole(0u16), arena_env);
 
@@ -1131,10 +1130,10 @@ test quote_carrying_associated_type_family_specializes_verified_instance {
                 node_payload_id,
                 [arena_arg, TypeRef.pure_core(lit_term)].as_slice(),
             )# {
-            luna_base.emit_diag(
-                d,
-            ) => std.panic.panic("node .lit spec diag {} {}", d.code.number, d.message.as_str()),
-        }
+                luna_base.emit_diag(
+                    d,
+                ) => std.panic.panic("node .lit spec diag {} {}", d.code.number, d.message.as_str()),
+            }
             .unwrap();
     std.panic.assert(not node_lit.flags.has_inline_control);
     std.panic.assert_eq(node_lit.ty_of(node_lit.root.unwrap()).unwrap(), TypeRef.pure_core(TermId.ty_i64));
@@ -1147,10 +1146,10 @@ test quote_carrying_associated_type_family_specializes_verified_instance {
                 node_payload_id,
                 [arena_arg, TypeRef.pure_core(add_term)].as_slice(),
             )# {
-            luna_base.emit_diag(
-                d,
-            ) => std.panic.panic("node .add spec diag {} {}", d.code.number, d.message.as_str()),
-        }
+                luna_base.emit_diag(
+                    d,
+                ) => std.panic.panic("node .add spec diag {} {}", d.code.number, d.message.as_str()),
+            }
             .unwrap();
     std.panic.assert(not node_add.flags.has_inline_control);
     std.panic.assert_eq(node_add.ty_of(node_add.root.unwrap()).unwrap(), TypeRef.pure_core(add_payload_ty));
@@ -1163,10 +1162,10 @@ test quote_carrying_associated_type_family_specializes_verified_instance {
                 node_payload_id,
                 [arena_arg, TypeRef.pure_core(empty_term)].as_slice(),
             )# {
-            luna_base.emit_diag(
-                d,
-            ) => std.panic.panic("node .empty spec diag {} {}", d.code.number, d.message.as_str()),
-        }
+                luna_base.emit_diag(
+                    d,
+                ) => std.panic.panic("node .empty spec diag {} {}", d.code.number, d.message.as_str()),
+            }
             .unwrap();
     std.panic.assert(not node_empty.flags.has_inline_control);
     std
@@ -1182,10 +1181,10 @@ test quote_carrying_associated_type_family_specializes_verified_instance {
                 simple_payload_id,
                 [TypeRef.pure_core(empty_term)].as_slice(),
             )# {
-            luna_base.emit_diag(
-                d,
-            ) => std.panic.panic("simple .empty spec diag {} {}", d.code.number, d.message.as_str()),
-        }
+                luna_base.emit_diag(
+                    d,
+                ) => std.panic.panic("simple .empty spec diag {} {}", d.code.number, d.message.as_str()),
+            }
             .unwrap();
     std.panic.assert(not simple_empty.flags.has_inline_control);
     std

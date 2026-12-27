@@ -199,7 +199,9 @@ fn parameters(unit: *IirUnit, module: *Program, indirect: bool) -> !LlvmBackendE
         continue while k == .unit_type;
         let plan = module.abi(p.ty.term(), k, link.call_conv, false)!;
         if k == .pointer {
-            layout.pointers.push(PointerParameter { index: layout.params.len().as(u32), attrs: p.ptr_attrs });
+            layout
+                .pointers
+                .push(PointerParameter { index: layout.params.len().as(u32), attrs: p.ptr_attrs });
         }
         layout.byval = layout.byval or plan.class == .indirect_byval;
         layout.plans.push(plan);
@@ -259,7 +261,6 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
         module.declare(name.as_str(), wire, layout.params.as_slice(), cc, .variadic = link.is_variadic)!;
     var w = Writer.new(unit, module, f, wire);
     w.frame.returns = ret;
-
 
     if unit.error_row.*.term() != TermId.val_empty_error_row {
         w.frame.error_return = result_type;
@@ -566,11 +567,7 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
                 .loop_op(_) => {
                     out.has_loop = true;
                 },
-                .runtime_check(_)
-                or .bit_index(_)
-                or .bit_window(_)
-                or .ptr_elem(_)
-                or .int_neg(_) => {
+                .runtime_check(_) or .bit_index(_) or .bit_window(_) or .ptr_elem(_) or .int_neg(_) => {
                     out.may_trap = true;
                 },
                 .bit_update(_) => {

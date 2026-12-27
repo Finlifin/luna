@@ -260,13 +260,14 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             } else {
                 actual
             }
-            self.infer_closure_signature(
-                self.signature_term(formal, 1usize)!,
-                signature,
-                metas,
-                env,
-                inputs,
-            )!;
+            self
+                .infer_closure_signature(
+                    self.signature_term(formal, 1usize)!,
+                    signature,
+                    metas,
+                    env,
+                    inputs,
+                )!;
         }
         let context = if captured {
             self.component(actual, self.signature_term(actual.core, 0usize)!)
@@ -527,7 +528,13 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
                     let inner =
                         self.operand_type(TypeRef.with_env(formal, env)).ok_or(ElabErr.InvalidType)!;
-                    self.infer_argument(inner.core, TypeRef.pure_core(fallback), metas.as_slice(), inner.env)!;
+                    self
+                        .infer_argument(
+                            inner.core,
+                            TypeRef.pure_core(fallback),
+                            metas.as_slice(),
+                            inner.env,
+                        )!;
                     expected = self.apply_type(formal, metas.as_slice(), env);
                     if expected is domain? do {
                         expected = self.reduce_type_call(domain)!;
@@ -558,7 +565,8 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     open_results.push(i);
                     continue;
                 }
-                args[i].value.* = self.closure_argument(a, formal, metas.as_slice(), env, target, inputs.as_slice())!;
+                args[i].value.* =
+                    self.closure_argument(a, formal, metas.as_slice(), env, target, inputs.as_slice())!;
                 continue;
             }
 
@@ -606,8 +614,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
                 let formal_inner =
                     self.value_operand(TypeRef.with_env(formal, env)).ok_or(ElabErr.InvalidType)!;
-                let error_formal =
-                    fc.pool.tag_of(formal_inner.core) matches .error_qualified;
+                let error_formal = fc.pool.tag_of(formal_inner.core) matches .error_qualified;
                 let inf_mark = self.unit.*.inf.checkpoint();
                 let inferred = self.infer_argument(formal, argument, metas.as_slice(), env);
                 inferred! {
@@ -723,18 +730,17 @@ test numeric_arguments_wait_for_independent_evidence_before_defaulting {
 }
 
 test result_injection_waits_for_argument_types {
-    let cases =
-        [
-            "fn take(a:T,b:T,c:T) -> T where T { a } fn run(x:u128) -> ?u128 { take(x,0,x) }",
-            "fn take(a:T,b:T) -> T where T { a } fn run(x:u8) -> ?u8 { take(0,x) }",
-            "fn id(a:T) -> T where T { a } fn run() -> ?u8 { id(1) }",
-            "fn id(a:T) -> T where T { a } fn run(x:?u8) -> ?u8 { id(x) }",
-            "enum ReadErr { Empty, } fn id(a:T) -> T where T { a } fn run(x:u8) -> !ReadErr u8 { id(x) }",
-            "fn id(a:T) -> T where T { a } fn run() -> ?u8 { id(null) }",
-            "fn make(a:S) -> T where S,T; fn run() -> ?u8 { make(1) }",
-            "fn id(a:T) -> &a T where T { a } fn run() -> ?u8 { id(null) }",
-            "fn id(a:T) -> &a T where T { a } fn run() -> ?u8 { id(42) }",
-        ];
+    let cases = [
+        "fn take(a:T,b:T,c:T) -> T where T { a } fn run(x:u128) -> ?u128 { take(x,0,x) }",
+        "fn take(a:T,b:T) -> T where T { a } fn run(x:u8) -> ?u8 { take(0,x) }",
+        "fn id(a:T) -> T where T { a } fn run() -> ?u8 { id(1) }",
+        "fn id(a:T) -> T where T { a } fn run(x:?u8) -> ?u8 { id(x) }",
+        "enum ReadErr { Empty, } fn id(a:T) -> T where T { a } fn run(x:u8) -> !ReadErr u8 { id(x) }",
+        "fn id(a:T) -> T where T { a } fn run() -> ?u8 { id(null) }",
+        "fn make(a:S) -> T where S,T; fn run() -> ?u8 { make(1) }",
+        "fn id(a:T) -> &a T where T { a } fn run() -> ?u8 { id(null) }",
+        "fn id(a:T) -> &a T where T { a } fn run() -> ?u8 { id(42) }",
+    ];
     for i in 0usize..cases.len() {
         var code = 0u16;
         let body = expr_tests.program(cases[i].*, code.ref)! {
@@ -790,26 +796,26 @@ test closure_inputs_normalize_associated_types_from_default_methods {
         "struct Cell where T { value:T, } comptime impl Source for Cell<T> where T { "
         "assoc Item: Type = T; comptime fn read(self) -> T { self.value } } ";
     var code = 0u16;
-    let good =
-        "comptime fn run(x:Cell<u32>, n:u32) -> bool { x.accepts(|v:u32| v < n) }";
+    let good = "comptime fn run(x:Cell<u32>, n:u32) -> bool { x.accepts(|v:u32| v < n) }";
     let body = expr_tests.program(std.fmt.format("{}{}", defs, good).as_str(), code.ref)! {
         err => std.panic.panic("associated closure input {} {}", code, err'tag_name),
     }
     std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.closure));
     let bad = "comptime fn run(x:Cell<u32>) -> bool { x.accepts(|v:bool| v) }";
-    std.panic.assert(
-        expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref)
-            matches error ElabErr.TypeMismatch,
-    );
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
 }
 
 test unbound_closure_results_are_produced_by_the_checked_body {
     let defs = "fn apply(f:%c fn(T) -> R, x:T) -> R where T, R, c:Type.vars.Closure { f(x) } ";
-    let cases =
-        [
-            "fn run() -> u32 { let y = apply(|i| i, 42u32); y }",
-            "fn run(b:bool) -> bool { let y = apply(|i| b, 42u32); y }",
-        ];
+    let cases = [
+        "fn run() -> u32 { let y = apply(|i| i, 42u32); y }",
+        "fn run(b:bool) -> bool { let y = apply(|i| b, 42u32); y }",
+    ];
     for i in 0usize..cases.len() {
         var diag = 0u16;
         let source = std.fmt.format("{}{}", defs, cases[i].*);
@@ -819,11 +825,10 @@ test unbound_closure_results_are_produced_by_the_checked_body {
         std.panic.assert(expr_tests.contains(b.ref, luna_body_ir.RawOp.closure));
     }
 
-    let bad =
-        [
-            "fn run() -> bool { let y = apply(|i| i, 42u32); y }",
-            "fn run() -> bool { let y = apply(|i:bool| i, 42u32); y }",
-        ];
+    let bad = [
+        "fn run() -> bool { let y = apply(|i| i, 42u32); y }",
+        "fn run() -> bool { let y = apply(|i:bool| i, 42u32); y }",
+    ];
     for i in 0usize..bad.len() {
         var diag = 0u16;
         let source = std.fmt.format("{}{}", defs, bad[i].*);
@@ -845,16 +850,15 @@ test later_arguments_still_constrain_closure_result_literals {
 }
 
 test plain_callbacks_supply_inferred_result_without_captures {
-    let valid =
-        [
-            "fn apply(x:A,f:fn(A)->R)->R where A,R; "
-            "fn run() { let y=apply(1u32, |x| x); let z:u32=y; }",
-            "fn apply(f:fn(A)->R,x:A)->R where A,R; "
-            "fn run() { let y=apply(|x| x,1u32); let z:u32=y; }",
-            "struct Row where Tag { n:u32, } struct Domain {} "
-            "fn apply(x:A,f:fn(A)->R)->R where A,R; fn run() { "
-            "let y=apply(1u32,|x:u32| -> Row<Domain> { Row<Domain> { n:x } }); let z:u32=y.n; }",
-        ];
+    let valid = [
+        "fn apply(x:A,f:fn(A)->R)->R where A,R; "
+        "fn run() { let y=apply(1u32, |x| x); let z:u32=y; }",
+        "fn apply(f:fn(A)->R,x:A)->R where A,R; "
+        "fn run() { let y=apply(|x| x,1u32); let z:u32=y; }",
+        "struct Row where Tag { n:u32, } struct Domain {} "
+        "fn apply(x:A,f:fn(A)->R)->R where A,R; fn run() { "
+        "let y=apply(1u32,|x:u32| -> Row<Domain> { Row<Domain> { n:x } }); let z:u32=y.n; }",
+    ];
     var code = 0u16;
     for i in 0usize..valid.len() {
         let _ = expr_tests.program(valid[i].*, code.ref)! {

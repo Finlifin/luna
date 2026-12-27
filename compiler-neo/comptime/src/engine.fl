@@ -209,10 +209,12 @@ pub fn eval_tier0(
         and (expression.is_none() or not scoped_scalar(pool, ty));
     return error ComptimeErr.InvalidBody while instance.is_some() and expression.is_some();
     let mut_args = values(args);
-    return error ComptimeErr.InvalidBody while structural and (
-        session.is_some() or expression.is_none() or generated.is_some()
-            or not scoped_types.is_empty() or not args.is_empty()
-    );
+    return error ComptimeErr.InvalidBody while structural
+        and (session.is_some()
+            or expression.is_none()
+            or generated.is_some()
+            or not scoped_types.is_empty()
+            or not args.is_empty());
     let active = if not structural and scoped_types.is_empty() { workspace } else { null }
     var vm = kernel.Vm.new(pool, budget.*, .workspace = active, .local = local);
     vm.structural = structural;
@@ -220,16 +222,25 @@ pub fn eval_tier0(
     if instance is key? do {
         var prefix = 0usize;
         if body.impl_frame.* is frame? do {
-            if frame.nested { prefix = frame.prefix(); }
+            if frame.nested {
+                prefix = frame.prefix();
+            }
         }
         result_type = vm.instance_result(body.owner.*, ty.core, key, prefix)!;
     }
     vm.attach(session)!;
     var scratch = bytecode.create(body.owner.*);
-    let evaluated = tier0.run(
-        vm.ref, body, scratch.ref, mut_args.as_slice(),
-        .expression = expression, .scoped_types = scoped_types, .instance = instance,
-    )#;
+    let evaluated =
+        tier0
+            .run(
+                vm.ref,
+                body,
+                scratch.ref,
+                mut_args.as_slice(),
+                .expression = expression,
+                .scoped_types = scoped_types,
+                .instance = instance,
+            )#;
     budget.max_steps.* -= vm.spent;
     vm.finish(evaluated, result_type, active, .generated = generated)
 }
@@ -309,7 +320,15 @@ pub fn compile_body_to_bc(
     var code = bytecode.create(body.owner.*);
     let args = Vec<ComptimeVal>.new();
     let _ =
-        (tier0.run(null, body, code.ref, args.as_slice(), .expression = expression, .source_slot = source_slot)# {
+        (tier0
+            .run(
+                null,
+                body,
+                code.ref,
+                args.as_slice(),
+                .expression = expression,
+                .source_slot = source_slot,
+            )# {
             comptime_host_observe(_req, _k) => error ComptimeErr.InvalidBody,
             comptime_side_effect(_op) => error ComptimeErr.InvalidBody,
         })!;
@@ -343,11 +362,10 @@ test comptime_supports_over_65790_frame_slots_and_rejects_u22_overflow {
     var huge = bc;
     huge.frame_slots = (MAX_COMPTIME_FRAME_SLOTS + 1usize).as(u32);
     var budget2 = VmBudget.default_budget();
-    let rejected =
-        eval_bytecode(pool.ref, huge.ref, Slice<TermId>.empty(), budget2.ref)# {
-            comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
-            comptime_side_effect(_op) => error ComptimeErr.HostFailed,
-        }
+    let rejected = eval_bytecode(pool.ref, huge.ref, Slice<TermId>.empty(), budget2.ref)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
     std.panic.assert(rejected matches error ComptimeErr.BodyTooLarge);
 
     -- Reject bytecode emission targeting a destination register >= 2^22.
@@ -391,12 +409,11 @@ test root_instance_separates_lexical_inputs_from_args_in_both_tiers {
     let root = builder.push_expr(.type_value, formal.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_type));
     let body = builder.finish(root).unwrap();
     let bc = compile_body_to_bc(body.ref).unwrap();
-    let instances =
-        [
-            pool.application(.val_fn, owner, [TermId.ty_bool].as_slice()),
-            pool.application(.val_fn, owner, [TermId.ty_u64].as_slice()),
-            pool.application(.val_fn, DeclId.new(8u32).unwrap(), [TermId.ty_bool].as_slice()),
-        ];
+    let instances = [
+        pool.application(.val_fn, owner, [TermId.ty_bool].as_slice()),
+        pool.application(.val_fn, owner, [TermId.ty_u64].as_slice()),
+        pool.application(.val_fn, DeclId.new(8u32).unwrap(), [TermId.ty_bool].as_slice()),
+    ];
     for i in 0usize..instances.len() {
         let inst = instances[i].*;
         let a = run_instance_for_test(pool.ref, body.ref, bc.ref, inst, false);

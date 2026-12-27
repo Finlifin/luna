@@ -507,8 +507,7 @@ where
         let hot = graph.hot_row(id)?;
         continue while hot.flags.is_dead or contains_u32(moved, id.raw_u32());
         return null while hot.region != rid or hot.flags.is_volatile or hot.flags.has_dialect_ext;
-        let is_mem_read =
-            hot.op == .mem_load or hot.op == .field_get or hot.op == .enum_tag_get;
+        let is_mem_read = hot.op == .mem_load or hot.op == .field_get or hot.op == .enum_tag_get;
         if not is_mem_read {
             return null while hot.flags.has_state_edge
                 or not (hot.op.is_inline_const()
@@ -526,25 +525,21 @@ where
             continue;
         }
         let pkt = graph.decode_packet(id)?;
-        return null while not hot.flags.has_state_edge
-            or hot.flags.is_cold
-            or hot.flags.no_trap;
+        return null while not hot.flags.has_state_edge or hot.flags.is_cold or hot.flags.no_trap;
         let _width = scalar_memory_read_width(graph, hot.op, pkt)?;
         let (ok, chain) = dce.single_state_chain_exact(graph, id);
         let state = chain?;
         return null while not ok or not (graph.state_chain_kind(state)? matches .mem_disjoint(_));
 
         -- The state token is still passed through all existing ports.
-        for
-            edges in [
-                ports.state_in,
-                ports.state_out,
-                row.state_in,
-                row.state_out,
-                arm.state_in,
-                arm.state_out,
-            ]
-        {
+        for edges in [
+            ports.state_in,
+            ports.state_out,
+            row.state_in,
+            row.state_out,
+            arm.state_in,
+            arm.state_out,
+        ] {
             var seen = false;
             for k in edges.start_usize()..edges.end_usize() {
                 if graph.extra_word(k) == state.raw_u32() {
@@ -1079,11 +1074,26 @@ where
             let g = guards[gi].*;
             var g_ok = false;
             if g.const_off == 0u64 {
-                g_ok = dce.upper_bound_proven(graph, parent_rid, iv.hi_val, g.len_val, .before = owner_theta);
-            } else if dce.match_unsigned_sub_bound(graph, parent_rid, owner_theta, iv.hi_val) is (sub_base, _, m_opt)? do {
+                g_ok =
+                    dce.upper_bound_proven(graph, parent_rid, iv.hi_val, g.len_val, .before = owner_theta);
+            } else if
+                dce.match_unsigned_sub_bound(graph, parent_rid, owner_theta, iv.hi_val) is (
+                    sub_base,
+                    _,
+                    m_opt,
+                )? do
+            {
                 if m_opt is m? do {
                     if g.const_off <= m {
-                        g_ok = dce.upper_bound_proven(graph, parent_rid, sub_base, g.len_val, .before = owner_theta);
+                        g_ok =
+                            dce
+                                .upper_bound_proven(
+                                    graph,
+                                    parent_rid,
+                                    sub_base,
+                                    g.len_val,
+                                    .before = owner_theta,
+                                );
                     }
                 }
             }
@@ -1782,16 +1792,14 @@ where
         let lrow? = graph.region_row(loop_rid) else { return false; }
         let prow? = graph.region_row(parent_rid) else { return false; }
         let tpkt? = graph.decode_packet(owner_theta) else { return false; }
-        for
-            edges in [
-                tpkt.state_in,
-                tpkt.state_out,
-                lrow.state_in,
-                lrow.state_out,
-                prow.state_in,
-                prow.state_out,
-            ]
-        {
+        for edges in [
+            tpkt.state_in,
+            tpkt.state_out,
+            lrow.state_in,
+            lrow.state_out,
+            prow.state_in,
+            prow.state_out,
+        ] {
             var seen = false;
             for k in edges.start_usize()..edges.end_usize() {
                 if graph.extra_word(k) == state.raw_u32() {

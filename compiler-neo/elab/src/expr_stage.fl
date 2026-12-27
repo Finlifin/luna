@@ -24,11 +24,11 @@ use luna_comptime.{
     CodePort,
     CodeWitness,
     ComptimeErr,
+    GeneratorValue,
     SplicePlan,
     VmBudget,
     comptime_host_observe,
     comptime_side_effect,
-    GeneratorValue,
     eval_generator,
 }
 use luna_fcu.{Fcu, PerThread}
@@ -179,9 +179,10 @@ fn open_comptime_call(
                         -- Replay an immutable quoted type only when this
                         -- evaluation owns a namespace for its origins.
                         if init is .constant(.type_value(t) or .comptime_value(t)) do {
-                            if t.has_runtime_env()
-                                and not ((init matches .constant(.type_value(_)))
-                                    and scoped_type(fc, value, t, normalized, scope))
+                            if
+                                t.has_runtime_env()
+                                    and not ((init matches .constant(.type_value(_)))
+                                        and scoped_type(fc, value, t, normalized, scope))
                             {
                                 dependent = true;
                                 continue;
@@ -190,7 +191,8 @@ fn open_comptime_call(
                             -- types. Replaying it must preserve the same
                             -- restrictions as an inline constant.
                             if not t.has_runtime_env() {
-                                dependent = dependent or not luna_pool.all_closed(fc.pool, [t.core].as_slice());
+                                dependent =
+                                    dependent or not luna_pool.all_closed(fc.pool, [t.core].as_slice());
                             }
                         }
                         if not bindings.contains(binding) {
@@ -289,7 +291,9 @@ fn scan_nominal_attr_query(fc: *Fcu, decl: DeclId) -> ?Vec<DeclId> {
                 let cid = ExprId.new(j.as(u32)).unwrap();
                 let consumer = BodyExprView<.body = body> { id: cid }
                 consumer match {
-                    .memory(.unary { op: .address_of, value }) if tracked.as_slice().contains(value.ref) => {
+                    .memory(.unary { op: .address_of, value }) if tracked
+                        .as_slice()
+                        .contains(value.ref) => {
                         tracked.push(cid);
                     },
                     .local_write(.bind { local: alias_slot, value })
@@ -334,7 +338,8 @@ fn scan_nominal_attr_query(fc: *Fcu, decl: DeclId) -> ?Vec<DeclId> {
                     .call(.general { callee, arguments, ... }) => {
                         let argc = arguments.len_usize() / 2usize;
                         for a in 0usize..argc {
-                            let arg_raw = body.extra_slice()[arguments.start_usize() + 2usize * a + 1usize].*;
+                            let arg_raw =
+                                body.extra_slice()[arguments.start_usize() + 2usize * a + 1usize].*;
                             let arg_id? = ExprId.new(arg_raw) else { continue; }
                             continue while not tracked.as_slice().contains(arg_id.ref);
                             if argc == 1usize {
@@ -373,10 +378,10 @@ fn fixed_nominal_attrs(fc: *Fcu, input: UnitInput, subject: TermId) -> bool {
     let owner? = infra_reflect.head(fc, subject) else { return false; }
     let file? = input.for_decl(owner) else { return false; }
     let record? = file.owner(owner) else { return false; }
-    let attrs_ok = record.attrs.is_empty()
-        or infra_attrs.independent_prefixes(fc, file, owner, record.attrs);
-    let configs_ok = record.configs.is_empty()
-        or infra_attrs.independent_prefixes(fc, file, owner, record.configs);
+    let attrs_ok =
+        record.attrs.is_empty() or infra_attrs.independent_prefixes(fc, file, owner, record.attrs);
+    let configs_ok =
+        record.configs.is_empty() or infra_attrs.independent_prefixes(fc, file, owner, record.configs);
     attrs_ok and configs_ok
 }
 
@@ -393,7 +398,8 @@ fn structural_observation(
     req match {
         -- A pure outer call can use value-reference mutators on its private
         -- temporaries. The isolated VM rejects effects at every call depth.
-        .ensure_body(d) or .ensure_instance { declaration: d, ... } => {
+        .ensure_body(d)
+        or .ensure_instance { declaration: d, ... } => {
             return true while sigs.is_pure_comptime_decl(fc, d);
             return false while not sigs.is_comptime_decl(fc, d);
             -- The non-selected branch of a match may contain a diagnostic.
@@ -415,7 +421,10 @@ fn structural_observation(
         .check_application { term, ... } => luna_pool.all_closed(fc.pool, [term].as_slice()),
         .reflect { op, selector, subject, ... } => {
             return true while luna_pool.all_closed(fc.pool, [subject].as_slice());
-            if op == RawOp.reflect_unary.code() and selector == luna_comptime.SEL_STRUCT_FIELD_IS_VISIBLE.as(u32) {
+            if
+                op == RawOp.reflect_unary.code()
+                    and selector == luna_comptime.SEL_STRUCT_FIELD_IS_VISIBLE.as(u32)
+            {
                 let raw_owner? = fc.pool.extra_word(subject, 3usize) else { return false; }
                 let owner? = TermId.from_raw(raw_owner) else { return false; }
                 return fc.pool.tag_of(owner) == .nominal;
@@ -426,7 +435,8 @@ fn structural_observation(
             if selector == RawOp.STRUCT_FIELD_ATTRIBUTES.as(u32) {
                 return infra_reflect.fixed_member_attributes(fc, input, subject, false);
             }
-            selector == 6u32 or selector == 8u32
+            selector == 6u32
+                or selector == 8u32
                 or selector == expr_intrinsics.STRUCT_NAMES.as(u32)
                 or selector == expr_intrinsics.RECORD_NAMES.as(u32)
                 or selector == luna_comptime.SEL_STRUCT_FIELD_VISIBILITIES.as(u32)
@@ -457,7 +467,13 @@ fn structural_inputs(fc: *Fcu, body: *BodyIr, mark: luna_body_ir.BodyMark) -> bo
             },
             .constant(.type_value(t) or .comptime_value(t)) => {
                 return false while t.has_runtime_env();
-                candidate = candidate or (fc.pool.tag_of(t.core) matches .nominal or .record or .val_nominal or .val_record);
+                candidate =
+                    candidate
+                        or (fc.pool.tag_of(t.core)
+                            matches .nominal
+                            or .record
+                            or .val_nominal
+                            or .val_record);
             },
             .constant(.term(t)) => {
                 return false while not luna_pool.all_closed(fc.pool, [t].as_slice());
@@ -466,7 +482,8 @@ fn structural_inputs(fc: *Fcu, body: *BodyIr, mark: luna_body_ir.BodyMark) -> bo
                 for j in 0usize..arguments.len() {
                     let arg? = arguments.get(body.extra_slice(), j) else { return false; }
                     return false while arg.has_runtime_env();
-                    return false while fc.pool.sort(arg.core) != .ty and not luna_pool.all_closed(fc.pool, [arg.core].as_slice());
+                    return false while fc.pool.sort(arg.core) != .ty
+                        and not luna_pool.all_closed(fc.pool, [arg.core].as_slice());
                 }
             },
             _ => {},
@@ -508,9 +525,15 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let body = u.body.body;
         budget.max_steps = u.budgets.steps.*;
         var events = Vec<host.Event>.new();
-        let answer = host.fold<fc, pt, u, body>(
-            self.input.*, root, events.ref, budget.ref, .scoped_types = scope,
-        );
+        let answer =
+            host
+                .fold<fc, pt, u, body>(
+                    self.input.*,
+                    root,
+                    events.ref,
+                    budget.ref,
+                    .scoped_types = scope,
+                );
         u.budgets.steps.* = budget.max_steps;
         self.record_events(events.ref)!;
         answer! {
@@ -541,9 +564,12 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let .constant(.type_value(t)) = bound_view else { return null; }
                 let inner_view = BodyExprView<.body = body> { id: inner }
                 let (callee, arg_id) = inner_view match {
-                    .call(.simple { callee, arguments }) if arguments.len() == 1u32 =>
-                        (callee, ExprId.new(body.extra_slice()[arguments.start_usize()].*)?),
-                    .call(.general { callee, arguments, ... }) if arguments.len() == 2u32 =>
+                    .call(.simple { callee, arguments })
+                        if arguments.len()
+                            == 1u32 => (callee, ExprId.new(body.extra_slice()[arguments.start_usize()].*)?),
+                    .call(.general { callee, arguments, ... })
+                        if arguments.len()
+                            == 2u32 =>
                         (callee, ExprId.new(body.extra_slice()[arguments.start_usize() + 1usize].*)?),
                     _ => return null,
                 }
@@ -634,21 +660,30 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return null while not from_type_local and argument.index() < mark.expr_len;
         let tag = fc.pool.tag_of(t.core);
         let fixed = operation match {
-            .reflect_unary => when {
-                sel == expr_intrinsics.STRUCT_NAMES => tag == .nominal,
-                sel == expr_intrinsics.RECORD_NAMES => tag == .record,
-                sel == RawOp.STRUCT_FIELD_ATTRIBUTES or sel == RawOp.ENUM_VARIANT_ATTRIBUTES =>
-                    tag == .nominal and infra_reflect.fixed_member_attributes(
-                        fc, self.input.*, t.core, sel == RawOp.ENUM_VARIANT_ATTRIBUTES,
-                    ),
-                sel == luna_comptime.SEL_STRUCT_IS_BIT_PACKED
-                    or sel == luna_comptime.SEL_STRUCT_IS_BYTE_PACKED
-                    or sel == luna_comptime.SEL_ENUM_ENCODING
-                    or sel == luna_comptime.SEL_UNION_IS_C_ABI => tag == .nominal,
-                sel == RawOp.TYPE_ATTRIBUTES.as(u8) =>
-                    tag == .nominal and fixed_nominal_attrs(fc, self.input.*, t.core),
-                else => false,
-            },
+            .reflect_unary =>
+                when {
+                    sel == expr_intrinsics.STRUCT_NAMES => tag == .nominal,
+                    sel == expr_intrinsics.RECORD_NAMES => tag == .record,
+                    sel == RawOp.STRUCT_FIELD_ATTRIBUTES
+                        or sel
+                            == RawOp.ENUM_VARIANT_ATTRIBUTES =>
+                        tag == .nominal
+                            and infra_reflect
+                                .fixed_member_attributes(
+                                    fc,
+                                    self.input.*,
+                                    t.core,
+                                    sel == RawOp.ENUM_VARIANT_ATTRIBUTES,
+                                ),
+                    sel == luna_comptime.SEL_STRUCT_IS_BIT_PACKED
+                        or sel == luna_comptime.SEL_STRUCT_IS_BYTE_PACKED
+                        or sel == luna_comptime.SEL_ENUM_ENCODING
+                        or sel == luna_comptime.SEL_UNION_IS_C_ABI => tag == .nominal,
+                    sel
+                        == RawOp.TYPE_ATTRIBUTES.as(u8) =>
+                        tag == .nominal and fixed_nominal_attrs(fc, self.input.*, t.core),
+                    else => false,
+                },
             .enum_structure => sel <= 3u8 and tag == .nominal,
             _ => false,
         }
@@ -690,10 +725,16 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let input = self.input.*;
         var budget = VmBudget.default_budget();
         budget.max_steps = u.budgets.steps.*;
-        let answer = luna_comptime.eval_tier0(
-            fc.pool, body, Slice<TermId>.empty(), budget.ref,
-            .expression = root, .structural = true, .local = pt.pool_local,
-        )# {
+        let answer = luna_comptime
+            .eval_tier0(
+                fc.pool,
+                body,
+                Slice<TermId>.empty(),
+                budget.ref,
+                .expression = root,
+                .structural = true,
+                .local = pt.pool_local,
+            )# {
             comptime_host_observe(req, k) => {
                 let response = if structural_observation(fc, input, body, start, req) {
                     host.observe<fc, pt, u, body>(req, input, .expression = root)
@@ -848,16 +889,17 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let body = unit.body.body;
         var events = Vec<host.Event>.new();
         self.generator_sources.clear();
-        let answer = evaluate<fc, pt, unit, body>(
-            entry,
-            args.as_slice(),
-            budget.ref,
-            events.ref,
-            self.input.*,
-            implicit_site,
-            self.generator_sources,
-            allow_data,
-        );
+        let answer =
+            evaluate<fc, pt, unit, body>(
+                entry,
+                args.as_slice(),
+                budget.ref,
+                events.ref,
+                self.input.*,
+                implicit_site,
+                self.generator_sources,
+                allow_data,
+            );
         self.unit.*.budgets.steps.* = budget.max_steps;
         self.record_events(events.ref)!;
         answer! {
@@ -941,11 +983,17 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let ports = self.declare_pattern_ports(n, t.core, site, origin)!;
         if proof.source_slot != 0u32 {
             let src = self.private_source(proof.ref)!;
-            return copy_pattern_into(self, self.unit.*.body, n.span, proof.ref, ports.as_slice(), src, null);
+            return copy_pattern_into(
+                self,
+                self.unit.*.body,
+                n.span,
+                proof.ref,
+                ports.as_slice(),
+                src,
+                null,
+            );
         }
-        let owned? = sigs.load_owned_body(fc, proof.owner) else {
-            return error ElabErr.InvalidDeclaration;
-        }
+        let owned? = sigs.load_owned_body(fc, proof.owner) else { return error ElabErr.InvalidDeclaration; }
         copy_pattern_into(
             self,
             self.unit.*.body,
@@ -1143,7 +1191,12 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn bind_witness(
-        *self, n: HirNode, name: SymId, t: TypeRef, input: CodeWitness, mark: luna_body_ir.BodyMark,
+        *self,
+        n: HirNode,
+        name: SymId,
+        t: TypeRef,
+        input: CodeWitness,
+        mark: luna_body_ir.BodyMark,
     ) -> !ElabErr ExprId {
         var proof = input;
         let is_pattern = fc.pool.tag_of(t.core) == RawTermTag.code_pattern;
@@ -1156,14 +1209,16 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let fragment = self.materialize_fragment(n, proof.ref)!;
         self.unit.*.body.rollback(mark);
         let local = self.declare(name, t, false, true)!;
-        self.fragments.push(
-            LocalFragment {
-                local: local,
-                proof: fragment.proof,
-                body: fragment.body,
-                fixed: fragment.fixed,
-            },
-        );
+        self
+            .fragments
+            .push(
+                LocalFragment {
+                    local: local,
+                    proof: fragment.proof,
+                    body: fragment.body,
+                    fixed: fragment.fixed,
+                },
+            );
         self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
     }
 
@@ -1231,8 +1286,13 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var fixed = Vec<FixedLocal>.new();
         let root =
             expand_fragment(
-                self, buffer.ref, n.span, proof, ports.as_slice(),
-                .active = u.body.body, .record = fixed.ref,
+                self,
+                buffer.ref,
+                n.span,
+                proof,
+                ports.as_slice(),
+                .active = u.body.body,
+                .record = fixed.ref,
             )!;
         let body = buffer.finish(root)! {
             _ => return error ElabErr.InvalidExpression,
@@ -1364,7 +1424,16 @@ fn expand_composition(
             }
             return error ElabErr.TypeMismatch while inputs.len() != j + 1usize;
         }
-        let expr = expand_fragment(caller, dest, span, child, inputs.as_slice(), .active = active, .record = record)!;
+        let expr =
+            expand_fragment(
+                caller,
+                dest,
+                span,
+                child,
+                inputs.as_slice(),
+                .active = active,
+                .record = record,
+            )!;
         values.push(expr);
     }
 
@@ -1664,7 +1733,9 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let c = hir.node(cid).unwrap();
             if c.element matches .clause(.parameter) {
                 params.push(cid);
-            } else if (c.element matches .clause(.clause_parameter)) and not infra_binders.has(c.flags, 1u16) {
+            } else if
+                (c.element matches .clause(.clause_parameter)) and not infra_binders.has(c.flags, 1u16)
+            {
                 expected_ordinary += 1usize;
             }
         }
@@ -1703,8 +1774,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let arg_view = BodyExprView<.body = body> { id: arg_expr }
             arg_view match {
                 .constant(.comptime_value(v)) or .constant(.type_value(v)) => {
-                    return target while v.has_runtime_env()
-                        or fc.pool.sort(v.core) == .runtime_val;
+                    return target while v.has_runtime_env() or fc.pool.sort(v.core) == .runtime_val;
                     positional.push(v);
                 },
                 _ => return target,
@@ -1833,12 +1903,11 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     .pattern { pattern, value, guard, otherwise } => {
                         let init = self.copy_node(value.raw_u32())!;
                         let pat = self.copy_pattern(pattern.raw_u32(), 0u32)!;
-                        let items =
-                            [
-                                BodyOperand.expr(init),
-                                BodyOperand.word(self.maybe(guard)!),
-                                BodyOperand.word(self.maybe(otherwise)!),
-                            ];
+                        let items = [
+                            BodyOperand.expr(init),
+                            BodyOperand.word(self.maybe(guard)!),
+                            BodyOperand.word(self.maybe(otherwise)!),
+                        ];
                         return self.packet(op, .pat(pat), items.as_slice(), t);
                     },
                     .place { local, fields, value } => {
@@ -1877,11 +1946,10 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     },
                     .branch { condition, yes, no } => {
                         let check = self.copy_node(condition.raw_u32())!;
-                        let fields =
-                            [
-                                BodyOperand.expr(self.copy_node(yes.raw_u32())!),
-                                BodyOperand.word(self.maybe(no)!),
-                            ];
+                        let fields = [
+                            BodyOperand.expr(self.copy_node(yes.raw_u32())!),
+                            BodyOperand.word(self.maybe(no)!),
+                        ];
                         return self.packet(op, .expr(check), fields.as_slice(), t);
                     },
 
@@ -1994,9 +2062,18 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 for i in arguments.start_usize()..arguments.end_usize() {
                     arg_ids.push(self.copy_node(self.extra(i)!)!);
                 }
-                if reflection_projections.replay_projection(
-                    self.caller.*, self.dest.*, self.span.*, raw_target, arg_ids.as_slice(), null, t,
-                )! is projected? do {
+                if
+                    reflection_projections
+                        .replay_projection(
+                            self.caller.*,
+                            self.dest.*,
+                            self.span.*,
+                            raw_target,
+                            arg_ids.as_slice(),
+                            null,
+                            t,
+                        )! is projected? do
+                {
                     return projected;
                 }
                 let target = self.bind_positional_actuals(raw_target, arg_ids.as_slice(), null)!;
@@ -2019,10 +2096,18 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     pos += 2usize;
                 }
                 if environments.is_empty() and bindings.is_empty() {
-                    if reflection_projections.replay_projection(
-                        self.caller.*, self.dest.*, self.span.*, raw_target,
-                        arg_ids.as_slice(), arg_indices.as_slice(), t,
-                    )! is projected? do {
+                    if
+                        reflection_projections
+                            .replay_projection(
+                                self.caller.*,
+                                self.dest.*,
+                                self.span.*,
+                                raw_target,
+                                arg_ids.as_slice(),
+                                arg_indices.as_slice(),
+                                t,
+                            )! is projected? do
+                    {
                         return projected;
                     }
                 }
@@ -2231,7 +2316,8 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             delivery.source = delivery.source match {
                 .from_local_addr(id) => .from_local_addr(self.local(id)!),
                 .from_local_value(id) => .from_local_value(self.local(id)!),
-                .from_local_field { local, field } => .from_local_field { local: self.local(local)!, field: field },
+                .from_local_field { local, field } =>
+                    .from_local_field { local: self.local(local)!, field: field },
                 .from_env_param(_) => return error ElabErr.InvalidCall,
                 _ => delivery.source,
             }
@@ -2427,19 +2513,12 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let hi = data'bitvec[32..64].as(u32);
         let next = depth + 1u32;
         let mapped = when {
-            (op
-                matches .wild
-                or .unit
-                or .optional_absent
-                or .lit_inline
-                or .lit_term
-                or .variant_unit) => data,
-            (op
-                matches .binding
-                or .observe) => pack2(self.local(lo)!, self.relocate_pattern(hi, next, rows)!.raw_u32()),
-            (op
-                matches .optional_present
-                or .error_result) => pack2(self.relocate_pattern(lo, next, rows)!.raw_u32(), hi),
+            (op matches .wild or .unit or .optional_absent or .lit_inline or .lit_term or .variant_unit) =>
+                data,
+            (op matches .binding or .observe) =>
+                pack2(self.local(lo)!, self.relocate_pattern(hi, next, rows)!.raw_u32()),
+            (op matches .optional_present or .error_result) =>
+                pack2(self.relocate_pattern(lo, next, rows)!.raw_u32(), hi),
             op
                 == RawPatOp.guard =>
                 pack2(self.relocate_pattern(lo, next, rows)!.raw_u32(), self.child(hi)!),
@@ -2743,15 +2822,25 @@ test frame_projection_preserves_open_types_and_defers_identity_and_layout {
         "pure comptime fn fields(t:Type, keep:bool) -> Seq<Type> { if keep { types(t) } else { [] } } "
         "pure comptime fn same(t:Type) -> bool { t == Cell<u32> } "
         "pure comptime fn width(t:Type) -> usize { Type.size_of(t) } ";
-    let expressions = ["fields(Cell<T>, true)", "same(Cell<T>)", "width(Cell<T>)", "same(Alias)", "width(Alias)"];
+    let expressions =
+        ["fields(Cell<T>, true)", "same(Cell<T>)", "width(Cell<T>)", "same(Alias)", "width(Alias)"];
     for i in 0usize..expressions.len() {
         var code = 0u16;
-        let source = std.fmt.format(
-            "{}fn run() where T {{ const Alias = Cell<T>; const v = {}; }}", defs, expressions[i].*,
-        );
-        let body = expr_tests.program(
-            source.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true,
-        )! {
+        let source =
+            std
+                .fmt
+                .format(
+                    "{}fn run() where T {{ const Alias = Cell<T>; const v = {}; }}",
+                    defs,
+                    expressions[i].*,
+                );
+        let body = expr_tests
+            .program(
+                source.as_str(),
+                code.ref,
+                .builtin_protocols = true,
+                .load_bindings = true,
+            )! {
             err => std.panic.panic("structural probe {} failed {} {}", i, code, err'tag_name),
         }
         std.panic.assert_eq(expr_tests.contains(body.ref, RawOp.residual_comptime), i != 0usize);

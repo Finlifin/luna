@@ -90,8 +90,7 @@ impl:dispatch IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote al
             1u32
                 if len == 1usize
                     and yes.is_none()
-                    and no
-                        .is_none() =>
+                    and no.is_none() =>
                 IirDecision.leaf(self.input(dispatch.branches, self.extra.get(data)?.as(usize))?),
             2u32 if no.is_none() => {
                 let kind = self.pattern_op(pat?)?;

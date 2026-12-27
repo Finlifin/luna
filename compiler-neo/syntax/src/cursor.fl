@@ -324,7 +324,6 @@ impl use parse_type.parse_type_methods;
 impl use parse_macro.parse_macro_methods;
 impl use incremental.incremental_methods;
 
-
 -- A smaller alternative to retaining all node columns. Only clean parses
 -- from the same string pool, file, source and default grammar may replay.
 -- Preserve the token/body partition and the already computed item hashes.
@@ -363,20 +362,30 @@ impl RetainedTokens {
         quote file: FileId,
     {
         return null while self.file != file or self.digest != Digest128.hash_str(map.text(file)?);
-        var cursor = Cursor<map, file, DefaultAllocator, DefaultAllocator.default>.new(ParseConfig.default_config());
-        cursor.reserve_nodes(self.atoms.len())! { _ => return null, }
+        var cursor =
+            Cursor<map, file, DefaultAllocator, DefaultAllocator.default>.new(ParseConfig.default_config());
+        cursor.reserve_nodes(self.atoms.len())! {
+            _ => return null,
+        }
         cursor.tree.atoms = self.atoms;
         cursor.tree.restored_digest = self.digest;
         for i in 0usize..self.items.len() {
             let item = self.items[i].*;
             return null while cursor.peek() == TokenKind.eof or cursor.tok() != item.token_start;
-            let start = cursor.parse_item_body()! { _ => return null, }
-            return null while not cursor.issues.is_empty() or cursor.last_id() != item.node
+            let start = cursor.parse_item_body()! {
+                _ => return null,
+            }
+            return null while not cursor.issues.is_empty()
+                or cursor.last_id() != item.node
                 or cursor.pos != item.token_end.index() + 1usize;
-            cursor.record_item(start, .header = item.header_hash, .body = item.body_hash)! { _ => return null, }
+            cursor.record_item(start, .header = item.header_hash, .body = item.body_hash)! {
+                _ => return null,
+            }
         }
         return null while cursor.peek() != TokenKind.eof;
-        cursor.complete()! { _ => return null, }
+        cursor.complete()! {
+            _ => return null,
+        }
         return null while cursor.tree.had_errors;
         for i in 0usize..cursor.keyword_nodes.len() {
             let (id, tok) = cursor.keyword_nodes[i].*;

@@ -47,7 +47,11 @@ impl:ops Writer {
             .read_ptr(ptr) => self.visit(ptr)!,
             .field(p) or .anon_field(p) => {
                 let base = self.address(p.base)!;
-                if self.frame.field_byte_offset(self.frame.core(p.base)!, p.index.as(usize))! is byte_off? do {
+                if
+                    self
+                        .frame
+                        .field_byte_offset(self.frame.core(p.base)!, p.index.as(usize))! is byte_off? do
+                {
                     return emit_fn.pointer(self.ir.at_offset_u64(addr_of(base), byte_off));
                 }
                 let offset = self.frame.field_offset(self.frame.core(p.base)!, p.index.as(usize))!;

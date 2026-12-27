@@ -5,22 +5,36 @@
     ports, including promoted variables, and its original state interface.
 -}
 use dce.{
-    flow_const_int_of, integer_test, op_has_child_regions, single_state_chain_exact,
-    try_clear_dead_region_subtree, try_mark_node_dead,
+    flow_const_int_of,
+    integer_test,
+    op_has_child_regions,
+    single_state_chain_exact,
+    try_clear_dead_region_subtree,
+    try_mark_node_dead,
 }
-use luna_pool.TermId;
 use errors.FlowErr;
-use luna_body_ir.pack2;
-use luna_base.ExtraSlice;
-use local_cse.index_local_uses;
 use graph.{FlowGraph, FlowRegionRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId}
+use local_cse.index_local_uses;
+use luna_base.ExtraSlice;
+use luna_body_ir.pack2;
+use luna_pool.TermId;
 use ops.{
-    FLOW_AGG_PACK_MAGIC, FlowIntBinOp, FlowPacket, OverflowMode, purity_rank,
-    unpack_agg_field_bit_off, unpack_agg_field_bit_width,
+    FLOW_AGG_PACK_MAGIC,
+    FlowIntBinOp,
+    FlowPacket,
+    OverflowMode,
+    purity_rank,
+    unpack_agg_field_bit_off,
+    unpack_agg_field_bit_width,
 }
 use sccp.{
-    SccpConfig, SccpReport, ValRemapPair, mask_to_width, scalar_int_info, try_apply_val_remaps_global,
+    SccpConfig,
+    SccpReport,
+    ValRemapPair,
+    mask_to_width,
+    scalar_int_info,
+    try_apply_val_remaps_global,
 }
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
@@ -34,15 +48,20 @@ struct Field {
 derive Clone, Copy for Field;
 
 fn projection(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, id: FlowNodeId, source: FlowValId,
-) -> ?Field
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    id: FlowNodeId,
+    source: FlowValId,
+) -> ?Field where A: Type, requires A :- Allocator, quote alloc: lift *A {
     let hot = graph.hot_row(id)?;
     let pkt = graph.decode_packet(id)?;
-    return null while hot.op != .field_get or hot.flags.is_dead or hot.flags.is_volatile
-        or hot.flags.has_dialect_ext or pkt.aux.len() != 4u32 or pkt.val_in.len() != 1u32
-        or pkt.val_out_tys.len() != 1u32 or graph.packet_val_in(pkt, 0usize) != source;
+    return null while hot.op != .field_get
+        or hot.flags.is_dead
+        or hot.flags.is_volatile
+        or hot.flags.has_dialect_ext
+        or pkt.aux.len() != 4u32
+        or pkt.val_in.len() != 1u32
+        or pkt.val_out_tys.len() != 1u32
+        or graph.packet_val_in(pkt, 0usize) != source;
     let (bits, signed) = scalar_int_info(hot.result_ty)?;
     let off = graph.packet_aux(pkt, 1usize)?;
     return null while signed or bits < 8u32 or graph.packet_aux(pkt, 2usize) != bits / 8u32;
@@ -51,29 +70,39 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         return null while not exact or chain.is_none() or off > u32.MAX / 8u32;
         return Field { offset: off * 8u32, width: bits, address: true };
     }
-    return null while hot.flags.has_state_edge or not hot.flags.no_trap
-        or not pkt.state_in.is_empty() or not pkt.state_out.is_empty()
-        or graph.packet_aux(pkt, 3usize) != 0u32 or off > 7u32 or bits > 64u32 - off * 8u32;
+    return null while hot.flags.has_state_edge
+        or not hot.flags.no_trap
+        or not pkt.state_in.is_empty()
+        or not pkt.state_out.is_empty()
+        or graph.packet_aux(pkt, 3usize) != 0u32
+        or off > 7u32
+        or bits > 64u32 - off * 8u32;
     Field { offset: off * 8u32, width: bits }
 }
 
 -- Match the physical bit interval, independent of field names or order.
 -- Reject partial overlaps, padding and untyped uniform-stride aggregates.
 fn packed_input(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, value: FlowValId, field: Field,
-) -> ?FlowValId
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    value: FlowValId,
+    field: Field,
+) -> ?FlowValId where A: Type, requires A :- Allocator, quote alloc: lift *A {
     return null while not value.is_node_out();
     let id = FlowNodeId.from_index(value.slot_index())?;
     let hot = graph.hot_row(id)?;
     return null while not (hot.op matches .record_make or .tuple_make or .array_make)
-        or hot.flags.is_dead or hot.flags.has_dialect_ext or hot.flags.has_state_edge
-        or hot.flags.is_volatile or not hot.flags.no_trap;
+        or hot.flags.is_dead
+        or hot.flags.has_dialect_ext
+        or hot.flags.has_state_edge
+        or hot.flags.is_volatile
+        or not hot.flags.no_trap;
     let pkt = graph.decode_packet(id)?;
     let n = pkt.val_in.len();
-    return null while n < 2u32 or n > 8u32 or pkt.aux.len() != n + 2u32
-        or graph.packet_aux(pkt, 0usize) != FLOW_AGG_PACK_MAGIC or graph.packet_aux(pkt, 1usize) != n;
+    return null while n < 2u32
+        or n > 8u32
+        or pkt.aux.len() != n + 2u32
+        or graph.packet_aux(pkt, 0usize) != FLOW_AGG_PACK_MAGIC
+        or graph.packet_aux(pkt, 1usize) != n;
     var found: ?FlowValId = null;
     for k in 0usize..n.as(usize) {
         let desc = graph.packet_aux(pkt, k + 2usize)?;
@@ -98,40 +127,49 @@ struct Route {
 derive Clone, Copy for Route;
 
 fn decode_route(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, branch: FlowNodeId,
-    tag: ?FlowNodeId, cmp: ?FlowNodeId, dispatch: FlowPacket, switch: bool,
-) -> ?Route
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    branch: FlowNodeId,
+    tag: ?FlowNodeId,
+    cmp: ?FlowNodeId,
+    dispatch: FlowPacket,
+    switch: bool,
+) -> ?Route where A: Type, requires A :- Allocator, quote alloc: lift *A {
     let source = FlowValId.out_at(branch.raw_u32())?;
     let cond = graph.packet_val_in(dispatch, 0usize)?;
     if switch {
-        return null while cmp.is_some() or dispatch.aux.len() < 4u32
+        return null while cmp.is_some()
+            or dispatch.aux.len() < 4u32
             or dispatch.aux.len_usize() != 2usize + 2usize * graph.packet_aux(dispatch, 0usize)?.as(usize)
             or cond != FlowValId.out_at(tag?.raw_u32())?;
         return Route { field: projection(graph, tag?, source)? }
     }
     return null while dispatch.aux.len() != 2u32;
     if tag.is_none() {
-        return null while cmp.is_some() or cond != source or graph.result_ty_of(branch)?.term() != TermId.ty_bool;
+        return null while cmp.is_some()
+            or cond != source
+            or graph.result_ty_of(branch)?.term() != TermId.ty_bool;
         return Route { field: null }
     }
     let key = tag?;
     let field = projection(graph, key, source)?;
     let comparison_id = cmp?;
-    return null while cond != FlowValId.out_at(comparison_id.raw_u32())? or graph.hot_row(comparison_id)?.flags.has_dialect_ext
+    return null while cond != FlowValId.out_at(comparison_id.raw_u32())?
+        or graph.hot_row(comparison_id)?.flags.has_dialect_ext
         or graph.result_ty_of(comparison_id)?.term() != TermId.ty_bool;
     let comparison = integer_test(graph, cond)?;
     return null while not (comparison.kind matches .eq or .ne);
     let value = FlowValId.out_at(key.raw_u32())?;
-    let other = if comparison.lhs == value { comparison.rhs } else {
+    let other = if comparison.lhs == value {
+        comparison.rhs
+    } else {
         return null while comparison.rhs != value;
         comparison.lhs
     }
     let literal = flow_const_int_of(graph, other)?;
     let id = FlowNodeId.from_index(other.slot_index())?;
     let (bits, signed) = scalar_int_info(graph.result_ty_of(id)?)?;
-    return null while signed or literal != mask_to_width(literal, bits)
+    return null while signed
+        or literal != mask_to_width(literal, bits)
         or literal != mask_to_width(literal, field.width);
     Route { field: field, literal: literal, negate: comparison.kind == .ne }
 }
@@ -140,16 +178,21 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 -- region result. Any alias, second result, prior read, partial write or
 -- intervening effect rules out replacing the load with the known tag.
 fn stored_tag(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, row: FlowRegionRow, value: FlowValId,
-    field: Field, uses: *Vec<u8, .A = A, .allocator = alloc>,
-) -> ?u64
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    row: FlowRegionRow,
+    value: FlowValId,
+    field: Field,
+    uses: *Vec<u8, .A = A, .allocator = alloc>,
+) -> ?u64 where A: Type, requires A :- Allocator, quote alloc: lift *A {
     return null while not value.is_node_out();
     let slot = graph.hot_row(FlowNodeId.from_index(value.slot_index())?)?;
-    return null while slot.op != .stack_slot or slot.flags.is_dead or slot.flags.is_packet
-        or slot.flags.is_volatile or slot.flags.has_dialect_ext
-        or slot.flags.has_state_edge or not slot.flags.no_trap;
+    return null while slot.op != .stack_slot
+        or slot.flags.is_dead
+        or slot.flags.is_packet
+        or slot.flags.is_volatile
+        or slot.flags.has_dialect_ext
+        or slot.flags.has_state_edge
+        or not slot.flags.no_trap;
     let first = (field.offset / 8u32).as(u64);
     let last = first + (field.width / 8u32).as(u64);
     var cursor = 0u64;
@@ -170,7 +213,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         continue while hot.op != .mem_store;
         let store = graph.decode_packet(id)?;
         continue while cursor == 0u64 and graph.packet_val_in(store, 0usize)? != value;
-        return null while store.val_in.len() != 2u32 or store.aux.len() != 2u32
+        return null while store.val_in.len() != 2u32
+            or store.aux.len() != 2u32
             or graph.packet_val_in(store, 0usize) != value
             or graph.packet_aux(store, 0usize)?.as(u64) != cursor;
         let size = graph.packet_aux(store, 1usize)?;
@@ -194,10 +238,10 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 }
 
 fn has_chain(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, pkt: FlowPacket, raw: u32,
-) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    pkt: FlowPacket,
+    raw: u32,
+) -> bool where A: Type, requires A :- Allocator, quote alloc: lift *A {
     for k in pkt.state_in.start_usize()..pkt.state_in.end_usize() {
         return true while graph.extra_word(k) == raw;
     }
@@ -205,11 +249,12 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 }
 
 fn selected_arm(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, source: FlowRegionId, route: Route, dispatch: FlowPacket,
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    source: FlowRegionId,
+    route: Route,
+    dispatch: FlowPacket,
     uses: *Vec<u8, .A = A, .allocator = alloc>,
-) -> ?FlowRegionId
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+) -> ?FlowRegionId where A: Type, requires A :- Allocator, quote alloc: lift *A {
     let row = graph.region_row(source)?;
     return null while row.results.len() != 1u32;
     let value = FlowValId.new(graph.extra_word(row.results.start_usize())?)?;
@@ -242,14 +287,18 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 }
 
 fn compatible_arm(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, arm: FlowRegionId, owner: FlowNodeId, pkt: FlowPacket,
-) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    arm: FlowRegionId,
+    owner: FlowNodeId,
+    pkt: FlowPacket,
+) -> bool where A: Type, requires A :- Allocator, quote alloc: lift *A {
     let row? = graph.region_row(arm) else { return false; }
-    return false while row.owner_node != owner or row.kind != .gamma or not row.args.is_empty()
+    return false while row.owner_node != owner
+        or row.kind != .gamma
+        or not row.args.is_empty()
         or row.parent != graph.hot_row(owner).unwrap().region
-        or row.state_in.len() != pkt.state_in.len() or row.state_out.len() != pkt.state_in.len();
+        or row.state_in.len() != pkt.state_in.len()
+        or row.state_out.len() != pkt.state_in.len();
     for k in 0usize..pkt.state_in.len_usize() {
         let chain = graph.packet_state_in(pkt, k).unwrap().raw_u32();
         return false while graph.extra_word(row.state_in.start_usize() + k) != chain
@@ -261,35 +310,43 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 -- A producer keeps its memory operations under the same guard. No control transfer,
 -- ownership change or dialect-specific operation is moved across regions.
 fn movable(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, row: FlowRegionRow, address: bool,
-) -> bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    row: FlowRegionRow,
+    address: bool,
+) -> bool where A: Type, requires A :- Allocator, quote alloc: lift *A {
     for i in row.nodes.start_usize()..row.nodes.end_usize() {
         let id = FlowNodeId.new(graph.extra_word(i).unwrap()).unwrap();
         let hot = graph.hot_row(id).unwrap();
         continue while hot.flags.is_dead;
-        return false while hot.flags.is_volatile or hot.flags.has_dialect_ext or op_has_child_regions(hot.op);
+        return false while hot.flags.is_volatile
+            or hot.flags.has_dialect_ext
+            or op_has_child_regions(hot.op);
         if hot.op == .mem_store or (address and hot.op == .mem_load) {
             let (exact, state) = single_state_chain_exact(graph, id);
             return false while not exact or state.is_none();
             var present = false;
             for k in row.state_in.start_usize()..row.state_in.end_usize() {
-                if graph.extra_word(k) == state.unwrap().raw_u32() { present = true; }
+                if graph.extra_word(k) == state.unwrap().raw_u32() {
+                    present = true;
+                }
             }
             return false while not present;
         } else if hot.op != .mem_load {
-            return false while hot.flags.has_state_edge or purity_rank(hot.flags.purity()) < 4u8
-                or hot.op == .early_exit or hot.op == .runtime_trap;
+            return false while hot.flags.has_state_edge
+                or purity_rank(hot.flags.purity()) < 4u8
+                or hot.op == .early_exit
+                or hot.op == .runtime_trap;
             continue while hot.flags.no_trap;
             -- Checked arithmetic stays under the same predicate. Keep
             -- the original trap and its order relative to every access.
             return false while not address or hot.op != .int_binary;
             let pkt? = graph.decode_packet(id) else { return false; }
-            return false while pkt.val_in.len() != 2u32 or pkt.aux.len() != 2u32
+            return false while pkt.val_in.len() != 2u32
+                or pkt.aux.len() != 2u32
                 or graph.packet_aux(pkt, 1usize) != OverflowMode.checked_trap.code();
             let op = graph.packet_aux(pkt, 0usize);
-            return false while op != FlowIntBinOp.int_add.code() and op != FlowIntBinOp.int_sub.code()
+            return false while op != FlowIntBinOp.int_add.code()
+                and op != FlowIntBinOp.int_sub.code()
                 and op != FlowIntBinOp.int_mul.code();
         }
     }
@@ -297,10 +354,10 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 }
 
 fn try_prepend(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, source: FlowRegionId, target: FlowRegionId,
-) -> ![AllocErr, FlowErr] void
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    source: FlowRegionId,
+    target: FlowRegionId,
+) -> ![AllocErr, FlowErr] void where A: Type, requires A :- Allocator, quote alloc: lift *A {
     let src = graph.region_row(source).unwrap();
     var dst = graph.region_row(target).unwrap();
     var nodes = Vec<u32, .A = A, .allocator = alloc>.new();
@@ -316,7 +373,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         nodes.try_push(graph.extra_word(i).unwrap())!;
     }
     dst.nodes = graph.try_push_extra_words(nodes.as_slice())!;
-    if purity_rank(src.purity_bound) < purity_rank(dst.purity_bound) { dst.purity_bound = src.purity_bound; }
+    if purity_rank(src.purity_bound) < purity_rank(dst.purity_bound) {
+        dst.purity_bound = src.purity_bound;
+    }
     graph.try_update_region_row(target, dst)!;
     var cleared = src;
     cleared.nodes = ExtraSlice.EMPTY;
@@ -329,20 +388,28 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 
 fn try_fuse(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    branch: FlowNodeId, tag: ?FlowNodeId, cmp: ?FlowNodeId, owner: FlowNodeId,
+    branch: FlowNodeId,
+    tag: ?FlowNodeId,
+    cmp: ?FlowNodeId,
+    owner: FlowNodeId,
     uses: *Vec<u8, .A = A, .allocator = alloc>,
     batch: *Vec<ValRemapPair, .A = A, .allocator = alloc>,
-) -> ![AllocErr, FlowErr] bool
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+) -> ![AllocErr, FlowErr] bool where A: Type, requires A :- Allocator, quote alloc: lift *A {
     let prev = graph.hot_row(branch).unwrap();
     var hot = graph.hot_row(owner).unwrap();
-    return false while prev.op != .gamma_branch or prev.flags.is_volatile or prev.flags.has_dialect_ext
-        or hot.flags.is_volatile or hot.flags.has_dialect_ext or prev.flags.has_state_edge != hot.flags.has_state_edge
-        or prev.flags.no_trap != hot.flags.no_trap or prev.flags.purity_bits != hot.flags.purity_bits;
+    return false while prev.op != .gamma_branch
+        or prev.flags.is_volatile
+        or prev.flags.has_dialect_ext
+        or hot.flags.is_volatile
+        or hot.flags.has_dialect_ext
+        or prev.flags.has_state_edge != hot.flags.has_state_edge
+        or prev.flags.no_trap != hot.flags.no_trap
+        or prev.flags.purity_bits != hot.flags.purity_bits;
     let src? = graph.decode_packet(branch) else { return false; }
     let pkt? = graph.decode_packet(owner) else { return false; }
-    return false while src.aux.len() != 2u32 or src.val_out_tys.len() != 1u32 or src.val_in.len() != 1u32
+    return false while src.aux.len() != 2u32
+        or src.val_out_tys.len() != 1u32
+        or src.val_in.len() != 1u32
         or pkt.val_in.len() != 1u32
         or src.state_out.len() != src.state_in.len()
         or pkt.state_out.len() != pkt.state_in.len();
@@ -355,7 +422,9 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     if address {
         let (_, chain) = single_state_chain_exact(graph, tag.unwrap());
         return false while not has_chain(graph, pkt, chain.unwrap().raw_u32());
-        if uses.is_empty() { index_local_uses(graph, uses, .count_results = true)!; }
+        if uses.is_empty() {
+            index_local_uses(graph, uses, .count_results = true)!;
+        }
     } else {
         return false while src.state_in.len() != pkt.state_in.len();
     }
@@ -391,7 +460,8 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
     for i in 0usize..2usize {
         let s = sources[i].*;
         let d = targets[i].*;
-        return false while not compatible_arm(graph, s, branch, src) or not compatible_arm(graph, d, owner, pkt);
+        return false while not compatible_arm(graph, s, branch, src)
+            or not compatible_arm(graph, d, owner, pkt);
         let row = graph.region_row(s).unwrap();
         return false while not movable(graph, row, address);
         continue while tag.is_none();
@@ -406,23 +476,35 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
                 return false while not has_chain(graph, pkt, chain.unwrap().raw_u32());
                 let slot = graph.hot_row(FlowNodeId.from_index(result.slot_index()).unwrap()).unwrap();
                 return false while (part.offset / 8u32).as(u64) + (part.width / 8u32).as(u64) > slot.data;
-                remaps.try_push(ValRemapPair { old_val: FlowValId.out_at(id.raw_u32()).unwrap(), new_val: result })!;
+                remaps
+                    .try_push(
+                        ValRemapPair { old_val: FlowValId.out_at(id.raw_u32()).unwrap(), new_val: result },
+                    )!;
                 continue;
             }
             let input? = packed_input(graph, result, part) else { return false; }
             return false while not input.is_node_out();
             let def = FlowNodeId.from_index(input.slot_index()).unwrap();
             return false while graph.result_ty_of(def) != graph.result_ty_of(id);
-            remaps.try_push(ValRemapPair { old_val: FlowValId.out_at(id.raw_u32()).unwrap(), new_val: input })!;
+            remaps
+                .try_push(
+                    ValRemapPair { old_val: FlowValId.out_at(id.raw_u32()).unwrap(), new_val: input },
+                )!;
         }
     }
     -- Count region results too. A returned record, extra projection, or
     -- escaping discriminator prevents removal of the original join.
-    if uses.is_empty() { index_local_uses(graph, uses, .count_results = true)!; }
+    if uses.is_empty() {
+        index_local_uses(graph, uses, .count_results = true)!;
+    }
     let count = uses.get(branch.index()).unwrap();
     return false while count == u8.MAX or count.as(usize) != remaps.len() + 1usize;
-    if tag is id? do { return false while uses.get(id.index()) != 1u8; }
-    if cmp is id? do { return false while uses.get(id.index()) != 1u8; }
+    if tag is id? do {
+        return false while uses.get(id.index()) != 1u8;
+    }
+    if cmp is id? do {
+        return false while uses.get(id.index()) != 1u8;
+    }
 
     -- Copy the consumer's state and result columns verbatim. The new
     -- branch takes the original predicate and points at the case bodies.
@@ -450,8 +532,12 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         let _ = try_clear_dead_region_subtree(graph, other)!;
     }
     let _ = try_mark_node_dead(graph, branch)!;
-    if tag is id? do { let _ = try_mark_node_dead(graph, id)!; }
-    if cmp is id? do { let _ = try_mark_node_dead(graph, id)!; }
+    if tag is id? do {
+        let _ = try_mark_node_dead(graph, id)!;
+    }
+    if cmp is id? do {
+        let _ = try_mark_node_dead(graph, id)!;
+    }
     for i in 0usize..remaps.len() {
         let pair = remaps[i].*;
         let id = FlowNodeId.from_index(pair.old_val.slot_index()).unwrap();
@@ -469,10 +555,10 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
 }
 
 fn try_thread_tag_dispatch(
-    graph: *FlowGraph<.A = A, .allocator = alloc>, cfg: SccpConfig, report: *SccpReport,
-) -> ![AllocErr, FlowErr] void
-where A: Type, requires A :- Allocator, quote alloc: lift *A
-{
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    cfg: SccpConfig,
+    report: *SccpReport,
+) -> ![AllocErr, FlowErr] void where A: Type, requires A :- Allocator, quote alloc: lift *A {
     -- The guard use moves to the surviving branch. Mark any stack
     -- address made explicit by a payload read as unavailable for reuse.
     -- Counts in discarded arms can only be conservative overestimates.
@@ -491,9 +577,12 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
             if source is branch? do {
                 -- Constants and local frame declarations do not observe
                 -- the guarded work. Any other intervening use is a barrier.
-                continue while (hot.op matches .const_int or .stack_slot) and not hot.flags.is_packet
-                    and hot.flags.no_trap and not hot.flags.has_state_edge
-                    and not hot.flags.is_volatile and not hot.flags.has_dialect_ext;
+                continue while (hot.op matches .const_int or .stack_slot)
+                    and not hot.flags.is_packet
+                    and hot.flags.no_trap
+                    and not hot.flags.has_state_edge
+                    and not hot.flags.is_volatile
+                    and not hot.flags.has_dialect_ext;
                 if hot.op == .field_get and tag.is_none() {
                     tag = id;
                     continue;
@@ -503,14 +592,18 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
                     continue;
                 }
                 let switch = hot.op == .gamma_switch and cfg.enable_gamma_switch_fold;
-                if (switch and tag.is_some() and cmp.is_none())
-                    or (producer and cfg.enable_path_refinement and tag.is_some() == cmp.is_some())
+                if
+                    (switch and tag.is_some() and cmp.is_none())
+                        or (producer and cfg.enable_path_refinement and tag.is_some() == cmp.is_some())
                 {
                     let changed = try_fuse(graph, branch, tag, cmp, id, uses.ref, batch.ref)!;
                     if changed {
                         producer = true;
-                        if switch { report.switches_folded.* += 1u32; }
-                        else { report.gammas_folded.* += 1u32; }
+                        if switch {
+                            report.switches_folded.* += 1u32;
+                        } else {
+                            report.gammas_folded.* += 1u32;
+                        }
                     }
                 }
             }
@@ -519,5 +612,7 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
             cmp = null;
         }
     }
-    if not batch.is_empty() { try_apply_val_remaps_global(graph, batch.as_slice())!; }
+    if not batch.is_empty() {
+        try_apply_val_remaps_global(graph, batch.as_slice())!;
+    }
 }

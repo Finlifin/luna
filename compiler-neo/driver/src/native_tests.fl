@@ -312,15 +312,14 @@ test invalid_optional_witnesses_cannot_reach_llvm {
         path: path.as_str(),
         sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
     }
-    let cases =
-        [
-            "use builtin.OptionCase; newtype X = u32; impl OptionCase for X { pure fn "
-            "option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn "
-            "option_case_null() -> Self { 7u32.as(X) } }",
-            "use builtin.OptionCase; newtype X = u32; unsafe impl OptionCase for X { pure fn "
-            "option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn "
-            "option_case_null() -> u32 { 7u32 } }",
-        ];
+    let cases = [
+        "use builtin.OptionCase; newtype X = u32; impl OptionCase for X { pure fn "
+        "option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn "
+        "option_case_null() -> Self { 7u32.as(X) } }",
+        "use builtin.OptionCase; newtype X = u32; unsafe impl OptionCase for X { pure fn "
+        "option_case_is_some(*self) -> bool { self.*.as(u32) != 7u32 } unsafe fn "
+        "option_case_null() -> u32 { 7u32 } }",
+    ];
 
     -- A malformed trait declaration must fail before optional lowering,
     -- even when no LLVM generation has been requested.
@@ -399,12 +398,11 @@ test native_c_variadic_calls_preserve_the_fixed_prefix {
         sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
     }
     var engine = DriverEngine.new(SessionOptions.default_options());
-    let invalid =
-        [
-            "use builtin.Any; ^attrs.abi(.c) fn send(n:i32, ...xs:Any); fn run() { send(); }",
-            "use builtin.Any; ^attrs.abi(.c) fn send(...xs:Any, n:i32);",
-            "^attrs.abi(.c) fn send(n:i32, ...xs:u32);",
-        ];
+    let invalid = [
+        "use builtin.Any; ^attrs.abi(.c) fn send(n:i32, ...xs:Any); fn run() { send(); }",
+        "use builtin.Any; ^attrs.abi(.c) fn send(...xs:Any, n:i32);",
+        "^attrs.abi(.c) fn send(n:i32, ...xs:u32);",
+    ];
     for i in 0usize..invalid.len() {
         engine.set_overlay(req.path, invalid[i].*).unwrap();
         let bad = engine.execute_semantic(.check_cmd, req).unwrap();

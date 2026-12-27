@@ -39,8 +39,10 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
         outcomes modify(self) and alloc_effect(alloc) and pool.substitute_outcomes(pa, local),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
-            deliver_domain_alloc<
-                pa>(FreezeErr, self.try_freeze_to_type_ref(pool, root, allowed_scope, .local = local))
+            deliver_domain_alloc<pa>(
+                FreezeErr,
+                self.try_freeze_to_type_ref(pool, root, allowed_scope, .local = local),
+            )
         } else {
             self.try_freeze_to_type_ref(pool, root, allowed_scope, .local = local)
         }
@@ -83,7 +85,8 @@ impl:freeze InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quo
                 }
             }
             var small_res = Array<TypeRef, 16usize>.from_repeat(TypeRef.pure_core(term_ids.TermId.ty_void));
-            var inline_inputs = Array<TypeRef, 16usize>.from_repeat(TypeRef.pure_core(term_ids.TermId.ty_void));
+            var inline_inputs =
+                Array<TypeRef, 16usize>.from_repeat(TypeRef.pure_core(term_ids.TermId.ty_void));
             var spill_inputs = Vec<TypeRef, .A = A, .allocator = alloc>.new();
             for i in 0usize..small_n {
                 let id = small_ids[i].*;

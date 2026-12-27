@@ -299,13 +299,11 @@ impl LivenessInfo {
 
     pub fn is_live_in(*self, bi: usize, vi: usize) -> bool
     where
-        outcomes read(self) and system() =
-        self.dist_in(bi, vi) < INF_DIST;
+        outcomes read(self) and system() = self.dist_in(bi, vi) < INF_DIST;
 
     pub fn is_live_out(*self, bi: usize, vi: usize) -> bool
     where
-        outcomes read(self) and system() =
-        self.dist_out(bi, vi) < INF_DIST;
+        outcomes read(self) and system() = self.dist_out(bi, vi) < INF_DIST;
 }
 
 pub fn compute_liveness_and_next_use(func: *MachFunc<.A = A, .allocator = alloc>) -> LivenessInfo
@@ -1535,6 +1533,5 @@ where
             }
         }
     }
-
     (forbidden, constraints)
 }

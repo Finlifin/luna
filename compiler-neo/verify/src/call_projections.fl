@@ -72,8 +72,12 @@ fn transported_argument(
         let edge = graph.edges[i].*;
         continue while edge.slot != .register(value);
         edge.validate(value)!;
-        return false while found or edge.place != expected or not edge.transported_element or not edge.whole_element
-            or edge.layout_owner.is_some() or edge.projected_result;
+        return false while found
+            or edge.place != expected
+            or not edge.transported_element
+            or not edge.whole_element
+            or edge.layout_owner.is_some()
+            or edge.projected_result;
         found = true;
     }
     found
@@ -93,8 +97,11 @@ fn moved_element(
     expected: Place,
 ) -> !VerifyErr bool {
     return true while transported_argument(graph, value, expected)!;
-    return false while expected.root != .param or expected.depth < 3u32
-        or expected.indirect != 3u32 or expected.carried or expected.projection.is_some();
+    return false while expected.root != .param
+        or expected.depth < 3u32
+        or expected.indirect != 3u32
+        or expected.carried
+        or expected.projection.is_some();
     let prefix = expected.prefix(expected.depth - 3u32, value)!;
     let contents = prefix.pointee(value)!;
     return false while not (transported_argument(graph, value, contents)!);
@@ -118,9 +125,15 @@ fn moved_element(
     return false while not item.env.is_empty();
     var args = Vec<TermId>.new();
     var elems = Vec<TermId>.new();
-    return false while not alias_domain.resolve_nominal_args(
-        fc.pool, owner.core, Slice<TermId>.empty(), args.ref,
-    ) or not alias_domain.collect_buffer_elems(fc, body, owner.core, args.as_slice(), owner.env, elems.ref);
+    return false while not alias_domain
+        .resolve_nominal_args(
+            fc.pool,
+            owner.core,
+            Slice<TermId>.empty(),
+            args.ref,
+        )
+        or not alias_domain
+            .collect_buffer_elems(fc, body, owner.core, args.as_slice(), owner.env, elems.ref);
     elems.len() == 1usize and elems.get(0usize) == item.core
 }
 
@@ -149,8 +162,11 @@ fn matches_site(
                 or item.place != function;
             let value = site.argument(body, j)!;
             let actual = operand(body, graph, scoped, value)!;
-            same = same and (actual == item.target
-                or (actual.is_none() and moved_element(fc, body, scope, graph, value, item.target)!));
+            same =
+                same
+                    and (actual == item.target
+                        or (actual.is_none()
+                            and moved_element(fc, body, scope, graph, value, item.target)!));
         }
         return true while same;
     }
@@ -488,7 +504,16 @@ test callback_argument_preserves_unique_element_source_only {
     let extracted = ExprId.new(1u32).unwrap();
     let packed = ExprId.new(2u32).unwrap();
     let mut_path = ExprId.new(3u32).unwrap();
-    g.transfer(.register(id), .register(extracted), id, .component = payload, .sum_payload = true, .preserve = true).unwrap();
+    g
+        .transfer(
+            .register(id),
+            .register(extracted),
+            id,
+            .component = payload,
+            .sum_payload = true,
+            .preserve = true,
+        )
+        .unwrap();
     std.panic.assert(transported_argument(g.ref, extracted, first).unwrap());
     g.transfer(.register(extracted), .register(packed), id).unwrap();
     std.panic.assert(not transported_argument(g.ref, packed, first).unwrap());
@@ -513,9 +538,14 @@ test empty_callback_view_does_not_borrow_its_environment {
     let packet = [luna_body_ir.BodyOperand.word(0u32), .word(0u32)];
     let words = [ty.core.raw_u32(), 0u32];
     let callback = luna_pool.TypeRef.pure_core(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
-    let literal = b.packet_expr(luna_body_ir.RawOp.closure, .expr(value), packet.as_slice(), callback).unwrap();
+    let literal =
+        b.packet_expr(luna_body_ir.RawOp.closure, .expr(value), packet.as_slice(), callback).unwrap();
     let body = b.finish(literal).unwrap();
-    let site = Call { callee: fc.decls.add(.exported = true), receiver: literal, arguments: luna_base.ExtraSlice.EMPTY }
+    let site = Call {
+        callee: fc.decls.add(.exported = true),
+        receiver: literal,
+        arguments: luna_base.ExtraSlice.EMPTY,
+    }
     var lookup = Oracle {}
     let env = Fact { action: .returned, place: Place { root: .env_param, ordinal: 0u32 } }
     for mode in 0u32..3u32 {

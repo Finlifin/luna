@@ -87,7 +87,11 @@ impl:discrete Writer {
         let .integer(bits) = self.frame.module.*.kind(repr.base)! else {
             return error LlvmBackendErr.VerificationFailed;
         }
-        return error LlvmBackendErr.VerificationFailed while not (bits matches 8u32 or 16u32 or 32u32 or 64u32);
+        return error LlvmBackendErr.VerificationFailed while not (bits
+            matches 8u32
+            or 16u32
+            or 32u32
+            or 64u32);
         bits
     }
 
@@ -102,8 +106,10 @@ impl:discrete Writer {
         let done = self.fresh();
         for i in 0usize..count.as(usize) {
             let leaf = repr.leaf(pool, i).ok_or(LlvmBackendErr.VerificationFailed)!;
-            return error LlvmBackendErr.VerificationFailed while leaf.is_range or leaf.var_width == 0u32
-                or leaf.var_width > 128u32 or leaf.var_width % bits != 0u32;
+            return error LlvmBackendErr.VerificationFailed while leaf.is_range
+                or leaf.var_width == 0u32
+                or leaf.var_width > 128u32
+                or leaf.var_width % bits != 0u32;
             let next = self.fresh();
             for j in 0u32..leaf.var_width / bits {
                 let shift = leaf.var_width - (j + 1u32) * bits;
@@ -138,7 +144,8 @@ impl:discrete Writer {
         let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
         let width = leaf.var_width;
         return error LlvmBackendErr.VerificationFailed while width == 0u32
-            or width > 128u32 or width % bits != 0u32;
+            or width > 128u32
+            or width % bits != 0u32;
         var raw = self.ir.number(.integer(width), 0u64);
         for i in 0u32..width / bits {
             let ptr = self.ir.at_offset(addr_of(address), i * (bits / 8u32));

@@ -286,7 +286,10 @@ test iir_verify_err_sexpr_display_and_snd06_tables {
     u.statics.push(DeclId.new(0u32).unwrap());
     std
         .panic
-        .assert(verify_iir.verify_iir_unit(u.ref, pool.ref, .info = info.ref) matches error pipeline.IirVerifyErr.InvalidTableIndex);
+        .assert(
+            verify_iir.verify_iir_unit(u.ref, pool.ref, .info = info.ref)
+                matches error pipeline.IirVerifyErr.InvalidTableIndex,
+        );
 
     -- Concrete static entry passes.
     info
@@ -307,5 +310,8 @@ test iir_verify_err_sexpr_display_and_snd06_tables {
     info.declarations[0usize].signature.* = rigid;
     std
         .panic
-        .assert(verify_iir.verify_iir_unit(u.ref, pool.ref, .info = info.ref) matches error pipeline.IirVerifyErr.UnsubstitutedRigid);
+        .assert(
+            verify_iir.verify_iir_unit(u.ref, pool.ref, .info = info.ref)
+                matches error pipeline.IirVerifyErr.UnsubstitutedRigid,
+        );
 }

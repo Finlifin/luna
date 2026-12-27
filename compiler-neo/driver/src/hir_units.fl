@@ -100,11 +100,12 @@ fn owner_named(fc: *Fcu, input: UnitInput, name: str) -> DeclId {
 
 fn check_alias_edges(mode: u8) {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    let hir = lower_case(
-        fc.ref,
-        "pub mod api { pub pure comptime fn Choose() -> Type { u32 } "
-        "pub typealias Value = Choose(); } pub fn consume() -> ?api.Value;",
-    );
+    let hir =
+        lower_case(
+            fc.ref,
+            "pub mod api { pub pure comptime fn Choose() -> Type { u32 } "
+            "pub typealias Value = Choose(); } pub fn consume() -> ?api.Value;",
+        );
     let input = UnitInput.new(hir.ref, luna_elab.ingest_file(fc.ref, hir.ref)).unwrap();
     let select = owner_named(fc.ref, input, "Choose");
     let alias = owner_named(fc.ref, input, "Value");
@@ -129,14 +130,17 @@ fn check_alias_edges(mode: u8) {
     var found = false;
     for i in 0usize..edges.len() {
         let dep = edges.get(i).unwrap().dependee;
-        if dep == luna_fcu.Dependee.of(definition) { found = true; }
+        if dep == luna_fcu.Dependee.of(definition) {
+            found = true;
+        }
         std.panic.assert(not (dep.kind == .src_body_hash and dep.key == select.raw_u32().as(u64)));
     }
     std.panic.assert(found);
     let select_body = input.owner(select).unwrap().body_hash;
     let same = [Observation.new(.src_body_hash, select.raw_u32().as(u64), select_body)];
     std.panic.assert(fc.verify_or_invalidate(sig, same.as_slice()));
-    let changed = [Observation.new(.src_body_hash, select.raw_u32().as(u64), luna_base.Digest128.hash_str("new"))];
+    let changed =
+        [Observation.new(.src_body_hash, select.raw_u32().as(u64), luna_base.Digest128.hash_str("new"))];
     std.panic.assert(not fc.verify_or_invalidate(sig, changed.as_slice()));
     std.panic.assert(fc.ref.deps.maybe_dirty(definition));
 }

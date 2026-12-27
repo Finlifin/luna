@@ -13,11 +13,11 @@
       `flurry_ctx_switch` for Proposal 0004 static call-closure truncation.
 -}
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
-use luna_body_ir.{DecisionIdx, PatId, RawPatOp}
+use errors.LoweringErr;
 use graph.{FlowGraph}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.{verify_flow_graph}
-use ops.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowAtomicOp, FlowAtomicOrdering, FlowCmpKind, FlowIntBinOp, FlowCallAbi, FlowNodeFlags, OverflowMode}
+use luna_body_ir.{DecisionIdx, PatId, RawPatOp}
 use luna_iir.{
     Call,
     Catch,
@@ -64,7 +64,18 @@ use native_lower.{
     unwrap_effect_term,
     width_hint_for_term,
 }
-use errors.LoweringErr;
+use ops.{
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowAtomicOp,
+    FlowAtomicOrdering,
+    FlowCallAbi,
+    FlowCmpKind,
+    FlowIntBinOp,
+    FlowNodeFlags,
+    OverflowMode,
+}
 use std.prelude.*;
 
 const OSDC_CTX_BYTES: u32 = 64u32;
@@ -581,10 +592,16 @@ impl:calls FlowLowerer {
             args.push(ctx);
         }
         let val_ty = TypeId.from_term(pool, unwrap_effect_term(pool, ty.term())).unwrap_or(ty);
-        self.emit_apply_direct(
-            rid, callee_sym, val_ty, args.as_slice(), span, inst,
-            .abi = callee_abi(u, inst),
-        )
+        self
+            .emit_apply_direct(
+                rid,
+                callee_sym,
+                val_ty,
+                args.as_slice(),
+                span,
+                inst,
+                .abi = callee_abi(u, inst),
+            )
     }
 
     fn lower_call_indirect(
@@ -1765,18 +1782,19 @@ impl:calls FlowLowerer {
             let env = self.emit_mem_load(rid, binding, OSDC_EV_ENV_OFF, word, false, span, origin);
             let prev = self.emit_mem_load(rid, binding, OSDC_EV_PREV_OFF, word, false, span, origin);
             let zero = self.emit_const_int(rid, word, 0u64, span);
-            self.emit_call_arm_with_outer_evidence(
-                rid,
-                entry,
-                env,
-                ctx,
-                args,
-                zero,
-                output,
-                prev,
-                span,
-                origin,
-            );
+            self
+                .emit_call_arm_with_outer_evidence(
+                    rid,
+                    entry,
+                    env,
+                    ctx,
+                    args,
+                    zero,
+                    output,
+                    prev,
+                    span,
+                    origin,
+                );
         }
         self.emit_early_exit(rid, .ret_val, null, self.ty_unit.*, span, origin);
     }
@@ -3315,7 +3333,9 @@ impl:calls FlowLowerer {
             var covers = true;
             for j in 0usize..n {
                 let where_index = path.start_usize() + 1usize + (j + 1usize) * stride;
-                covers = covers and self.drop_cell_step_index(cell, j) == self.unit.*.extra_slice()[where_index].*;
+                covers =
+                    covers
+                        and self.drop_cell_step_index(cell, j) == self.unit.*.extra_slice()[where_index].*;
             }
             if covers {
                 if one_v.is_none() {
@@ -3670,18 +3690,27 @@ impl:calls FlowLowerer {
                 },
                 .from_local_addr(v) => {
                     let local = u.locals.get(v.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
-                    let lty = TypeId.from_term(self.fc.*.pool, local.core).ok_or(LoweringErr.InvalidLowering)!;
+                    let lty =
+                        TypeId.from_term(self.fc.*.pool, local.core).ok_or(LoweringErr.InvalidLowering)!;
                     args.push(self.ensure_local_slot(v.as(usize), lty, span));
                 },
                 .from_local_value(v) or .from_local_field { local: v, ... } => {
                     let slot = luna_body_ir.LocalIdx.new(v).ok_or(LoweringErr.InvalidLowering)!;
                     let owner = u.locals.get(slot.index()).ok_or(LoweringErr.InvalidLowering)!;
-                    let ty = TypeId.from_term(self.fc.*.pool, owner.core).ok_or(LoweringErr.InvalidLowering)!;
+                    let ty =
+                        TypeId.from_term(self.fc.*.pool, owner.core).ok_or(LoweringErr.InvalidLowering)!;
                     let base = self.lower_local_read(rid, slot, ty, span, inst);
                     if item.source is .from_local_field { field, ... } do {
-                        let part = luna_iir.field_type(self.fc.*, owner, field).ok_or(LoweringErr.InvalidLowering)!;
-                        let child = TypeId.from_term(self.fc.*.pool, part.core).ok_or(LoweringErr.InvalidLowering)!;
-                        args.push(self.extract_field_value(rid, base, owner.core, field, child, span, inst)!);
+                        let part =
+                            luna_iir
+                                .field_type(self.fc.*, owner, field)
+                                .ok_or(LoweringErr.InvalidLowering)!;
+                        let child =
+                            TypeId.from_term(self.fc.*.pool, part.core).ok_or(LoweringErr.InvalidLowering)!;
+                        args
+                            .push(
+                                self.extract_field_value(rid, base, owner.core, field, child, span, inst)!,
+                            );
                     } else {
                         args.push(base);
                     }
@@ -4119,6 +4148,7 @@ impl:calls FlowLowerer {
         self.emit_const_unit(rid, span)
     }
 }
+
 test native_partial_handler_async_forwarding_edge {
     var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let symbol = fc.strings.intern("async_handler_probe").unwrap();

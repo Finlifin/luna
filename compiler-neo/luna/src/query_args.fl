@@ -80,15 +80,14 @@ fn commands(tree: *Tree) -> !AllocErr void {
     let query = tree.command("query", "Resolve symbols and types", .group, .group = true)!;
     limits(tree, query)!;
     let names = ["symbol", "def", "refs", "impls", "impl", "type"];
-    let about =
-        [
-            "Find a symbol",
-            "Find a definition",
-            "Find references",
-            "List implementations",
-            "Alias for impls",
-            "Inspect the type",
-        ];
+    let about = [
+        "Find a symbol",
+        "Find a definition",
+        "Find references",
+        "List implementations",
+        "Alias for impls",
+        "Inspect the type",
+    ];
     let kinds: Array<QueryKind, 6usize> = [.symbol_q, .def_q, .refs_q, .impls_q, .impls_q, .type_q];
 
     for i in 0usize..names.as_slice().len() {

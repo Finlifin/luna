@@ -255,10 +255,18 @@ where
         outcomes self.emit_outcomes(alloc),
     {
         let base = if w == .f64 { 0x1E60_2000u32 } else { 0x1E20_2000u32 }
-        let word = builtin.math.bit_or(
-            base,
-            builtin.math.bit_or(rm.raw_u8().as(u32).wrapping_shl(16u32), rn.raw_u8().as(u32).wrapping_shl(5u32)),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    base,
+                    builtin
+                        .math
+                        .bit_or(
+                            rm.raw_u8().as(u32).wrapping_shl(16u32),
+                            rn.raw_u8().as(u32).wrapping_shl(5u32),
+                        ),
+                );
         self.try_emit_word(word)
     }
 
@@ -268,10 +276,13 @@ where
         outcomes self.emit_outcomes(alloc),
     {
         let base = if w == .f64 { 0x9E67_0000u32 } else { 0x1E27_0000u32 }
-        let word = builtin.math.bit_or(
-            base,
-            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    base,
+                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                );
         self.try_emit_word(word)
     }
 
@@ -280,10 +291,13 @@ where
         outcomes self.emit_outcomes(alloc),
     {
         let base = if w == .f64 { 0x9E66_0000u32 } else { 0x1E26_0000u32 }
-        let word = builtin.math.bit_or(
-            base,
-            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    base,
+                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                );
         self.try_emit_word(word)
     }
 
@@ -409,10 +423,13 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        let word = builtin.math.bit_or(
-            0x6E20_5800u32,
-            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x6E20_5800u32,
+                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                );
         self.try_emit_word(word)
     }
 
@@ -420,10 +437,13 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        let word = builtin.math.bit_or(
-            0x0E20_5800u32,
-            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x0E20_5800u32,
+                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                );
         self.try_emit_word(word)
     }
 
@@ -431,10 +451,13 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        let word = builtin.math.bit_or(
-            0x4E20_5800u32,
-            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x4E20_5800u32,
+                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                );
         self.try_emit_word(word)
     }
 
@@ -452,7 +475,10 @@ where
         self.try_emit_word(encode_neon_3same(1, 1, sz.enc2(), 0b10000, rd, rn, rm))
     }
 
-    pub fn try_neon_mul(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_mul(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -481,7 +507,10 @@ where
         self.try_emit_word(encode_neon_3same(1, 1, sz.enc2(), 0b00110, rd, rn, rm))
     }
 
-    pub fn try_neon_smax(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_smax(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -489,7 +518,10 @@ where
         self.try_emit_word(encode_neon_3same(1, 0, sz.enc2(), 0b01100, rd, rn, rm))!;
     }
 
-    pub fn try_neon_smin(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_smin(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -497,7 +529,10 @@ where
         self.try_emit_word(encode_neon_3same(1, 0, sz.enc2(), 0b01101, rd, rn, rm))!;
     }
 
-    pub fn try_neon_umax(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_umax(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -505,7 +540,10 @@ where
         self.try_emit_word(encode_neon_3same(1, 1, sz.enc2(), 0b01100, rd, rn, rm))!;
     }
 
-    pub fn try_neon_umin(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_umin(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -518,13 +556,20 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        let word = builtin.math.bit_or(
-            0x4E00_0000u32,
-            builtin.math.bit_or(
-                rm.raw_u8().as(u32).wrapping_shl(16u32),
-                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x4E00_0000u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            rm.raw_u8().as(u32).wrapping_shl(16u32),
+                            builtin
+                                .math
+                                .bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                        ),
+                );
         self.try_emit_word(word)
     }
 
@@ -539,18 +584,28 @@ where
             .s32 => 0b00100u32,
             .d64 => 0b01000u32,
         }
-        let word = builtin.math.bit_or(
-            0x4E00_0C00u32,
-            builtin.math.bit_or(
-                imm5.wrapping_shl(16u32),
-                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x4E00_0C00u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            imm5.wrapping_shl(16u32),
+                            builtin
+                                .math
+                                .bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                        ),
+                );
         self.try_emit_word(word)
     }
 
     -- UMOV Rd, Vn.<Ts>[idx] (extract lane to GPR)
-    pub fn try_neon_umov(*self, sz: VecElemSize, rd: GprOrZr, rn: Vec128, idx: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_umov(*self, sz: VecElemSize, rd: GprOrZr, rn: Vec128, idx: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -573,93 +628,155 @@ where
             },
         }
         let base = builtin.math.bit_or(0x0E00_3C00u32, q_bit.wrapping_shl(30u32));
-        let word = builtin.math.bit_or(
-            base,
-            builtin.math.bit_or(
-                imm5.wrapping_shl(16u32),
-                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    base,
+                    builtin
+                        .math
+                        .bit_or(
+                            imm5.wrapping_shl(16u32),
+                            builtin
+                                .math
+                                .bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                        ),
+                );
         self.try_emit_word(word)!;
     }
 
     -- ADDV (across vector reduction; `q_full=false` => 8B, `true` => 16B/8H/4S)
-    pub fn try_neon_addv(*self, sz: VecElemSize, q_full: bool, rd: Vec128, rn: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_addv(*self, sz: VecElemSize, q_full: bool, rd: Vec128, rn: Vec128) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
         return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
         let q_bit: u32 = if q_full { 1u32 } else { 0u32 }
-        let word = builtin.math.bit_or(
-            0x0E31_B800u32,
-            builtin.math.bit_or(
-                q_bit.wrapping_shl(30u32),
-                builtin.math.bit_or(
-                    sz.enc2().as(u32).wrapping_shl(22u32),
-                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-                ),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x0E31_B800u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            q_bit.wrapping_shl(30u32),
+                            builtin
+                                .math
+                                .bit_or(
+                                    sz.enc2().as(u32).wrapping_shl(22u32),
+                                    builtin
+                                        .math
+                                        .bit_or(
+                                            rn.raw_u8().as(u32).wrapping_shl(5u32),
+                                            rd.raw_u8().as(u32),
+                                        ),
+                                ),
+                        ),
+                );
         self.try_emit_word(word)!;
     }
 
-    pub fn try_neon_umaxv(*self, sz: VecElemSize, rd: Vec128, rn: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_umaxv(*self, sz: VecElemSize, rd: Vec128, rn: Vec128) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
         return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
-        let word = builtin.math.bit_or(
-            0x6E30_A800u32,
-            builtin.math.bit_or(
-                sz.enc2().as(u32).wrapping_shl(22u32),
-                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x6E30_A800u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            sz.enc2().as(u32).wrapping_shl(22u32),
+                            builtin
+                                .math
+                                .bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                        ),
+                );
         self.try_emit_word(word)!;
     }
 
-    pub fn try_neon_uminv(*self, sz: VecElemSize, rd: Vec128, rn: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_uminv(*self, sz: VecElemSize, rd: Vec128, rn: Vec128) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
         return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
-        let word = builtin.math.bit_or(
-            0x6E31_A800u32,
-            builtin.math.bit_or(
-                sz.enc2().as(u32).wrapping_shl(22u32),
-                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x6E31_A800u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            sz.enc2().as(u32).wrapping_shl(22u32),
+                            builtin
+                                .math
+                                .bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                        ),
+                );
         self.try_emit_word(word)!;
     }
 
-    pub fn try_neon_smaxv(*self, sz: VecElemSize, rd: Vec128, rn: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_smaxv(*self, sz: VecElemSize, rd: Vec128, rn: Vec128) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
         return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
-        let word = builtin.math.bit_or(
-            0x4E30_A800u32,
-            builtin.math.bit_or(
-                sz.enc2().as(u32).wrapping_shl(22u32),
-                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x4E30_A800u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            sz.enc2().as(u32).wrapping_shl(22u32),
+                            builtin
+                                .math
+                                .bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                        ),
+                );
         self.try_emit_word(word)!;
     }
 
-    pub fn try_neon_sminv(*self, sz: VecElemSize, rd: Vec128, rn: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_sminv(*self, sz: VecElemSize, rd: Vec128, rn: Vec128) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
         return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
-        let word = builtin.math.bit_or(
-            0x4E31_A800u32,
-            builtin.math.bit_or(
-                sz.enc2().as(u32).wrapping_shl(22u32),
-                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x4E31_A800u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            sz.enc2().as(u32).wrapping_shl(22u32),
+                            builtin
+                                .math
+                                .bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                        ),
+                );
         self.try_emit_word(word)!;
     }
 
@@ -701,16 +818,28 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        let word = builtin.math.bit_or(
-            0x4E00_3800u32,
-            builtin.math.bit_or(
-                sz.enc2().as(u32).wrapping_shl(22u32),
-                builtin.math.bit_or(
-                    rm.raw_u8().as(u32).wrapping_shl(16u32),
-                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-                ),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x4E00_3800u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            sz.enc2().as(u32).wrapping_shl(22u32),
+                            builtin
+                                .math
+                                .bit_or(
+                                    rm.raw_u8().as(u32).wrapping_shl(16u32),
+                                    builtin
+                                        .math
+                                        .bit_or(
+                                            rn.raw_u8().as(u32).wrapping_shl(5u32),
+                                            rd.raw_u8().as(u32),
+                                        ),
+                                ),
+                        ),
+                );
         self.try_emit_word(word)
     }
 
@@ -718,68 +847,110 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        let word = builtin.math.bit_or(
-            0x4E00_7800u32,
-            builtin.math.bit_or(
-                sz.enc2().as(u32).wrapping_shl(22u32),
-                builtin.math.bit_or(
-                    rm.raw_u8().as(u32).wrapping_shl(16u32),
-                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-                ),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x4E00_7800u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            sz.enc2().as(u32).wrapping_shl(22u32),
+                            builtin
+                                .math
+                                .bit_or(
+                                    rm.raw_u8().as(u32).wrapping_shl(16u32),
+                                    builtin
+                                        .math
+                                        .bit_or(
+                                            rn.raw_u8().as(u32).wrapping_shl(5u32),
+                                            rd.raw_u8().as(u32),
+                                        ),
+                                ),
+                        ),
+                );
         self.try_emit_word(word)
     }
 
     -- Vector immediate shifts (SHL / USHR / SSHR)
-    pub fn try_neon_shl_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_shl_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
         let bits: u8 = (sz.lane_bytes() * 8u32).as(u8);
         return error Aarch64EncodeErr.InvalidImmediate while shift >= bits;
         let immhb = (bits + shift).as(u32);
-        let word = builtin.math.bit_or(
-            0x4F00_5400u32,
-            builtin.math.bit_or(
-                immhb.wrapping_shl(16u32),
-                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x4F00_5400u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            immhb.wrapping_shl(16u32),
+                            builtin
+                                .math
+                                .bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                        ),
+                );
         self.try_emit_word(word)!;
     }
 
-    pub fn try_neon_ushr_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_ushr_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
         let bits: u8 = (sz.lane_bytes() * 8u32).as(u8);
         return error Aarch64EncodeErr.InvalidImmediate while shift == 0u8 or shift > bits;
         let immhb = (bits * 2u8 - shift).as(u32);
-        let word = builtin.math.bit_or(
-            0x6F00_0400u32,
-            builtin.math.bit_or(
-                immhb.wrapping_shl(16u32),
-                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x6F00_0400u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            immhb.wrapping_shl(16u32),
+                            builtin
+                                .math
+                                .bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                        ),
+                );
         self.try_emit_word(word)!;
     }
 
-    pub fn try_neon_usra_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_usra_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
         let bits: u8 = (sz.lane_bytes() * 8u32).as(u8);
         return error Aarch64EncodeErr.InvalidImmediate while shift == 0u8 or shift > bits;
         let immhb = (bits * 2u8 - shift).as(u32);
-        let word = builtin.math.bit_or(
-            0x6F00_1400u32,
-            builtin.math.bit_or(
-                immhb.wrapping_shl(16u32),
-                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x6F00_1400u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            immhb.wrapping_shl(16u32),
+                            builtin
+                                .math
+                                .bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                        ),
+                );
         self.try_emit_word(word)!;
     }
 
@@ -787,7 +958,10 @@ where
     -- The first USHR reduces each input lane to its sign bit. At each
     -- widening step the two packed fields are disjoint, so no carry can
     -- affect the result. The low byte of each D lane is then ready.
-    pub fn try_neon_msb_mask(*self, sz: VecElemSize, dst: Gpr64, src: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_msb_mask(*self, sz: VecElemSize, dst: Gpr64, src: Vec128) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -804,23 +978,40 @@ where
         }
         self.try_neon_umov(VecElemSize.b8, dst.as_zr(), tmp, 0u8)!;
         self.try_neon_umov(VecElemSize.b8, high.as_zr(), tmp, 8u8)!;
-        self.try_orr_reg(RegWidth.w64, dst.as_zr(), dst.as_zr(), high.as_zr(), .amount = (64u32 / bits).as(u8))!;
+        self
+            .try_orr_reg(
+                RegWidth.w64,
+                dst.as_zr(),
+                dst.as_zr(),
+                high.as_zr(),
+                .amount = (64u32 / bits).as(u8),
+            )!;
     }
 
-    pub fn try_neon_sshr_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_neon_sshr_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
         let bits: u8 = (sz.lane_bytes() * 8u32).as(u8);
         return error Aarch64EncodeErr.InvalidImmediate while shift == 0u8 or shift > bits;
         let immhb = (bits * 2u8 - shift).as(u32);
-        let word = builtin.math.bit_or(
-            0x4F00_0400u32,
-            builtin.math.bit_or(
-                immhb.wrapping_shl(16u32),
-                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
-            ),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x4F00_0400u32,
+                    builtin
+                        .math
+                        .bit_or(
+                            immhb.wrapping_shl(16u32),
+                            builtin
+                                .math
+                                .bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                        ),
+                );
         self.try_emit_word(word)!;
     }
 
@@ -829,10 +1020,13 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        let word = builtin.math.bit_or(
-            0x4C40_7000u32,
-            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), vt.raw_u8().as(u32)),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x4C40_7000u32,
+                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), vt.raw_u8().as(u32)),
+                );
         self.try_emit_word(word)
     }
 
@@ -840,15 +1034,21 @@ where
     where
         outcomes self.emit_outcomes(alloc),
     {
-        let word = builtin.math.bit_or(
-            0x4C00_7000u32,
-            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), vt.raw_u8().as(u32)),
-        );
+        let word =
+            builtin
+                .math
+                .bit_or(
+                    0x4C00_7000u32,
+                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), vt.raw_u8().as(u32)),
+                );
         self.try_emit_word(word)
     }
 
     -- Fast 4-instruction scalar popcount using mandatory ARMv8 NEON `FMOV + CNT + ADDV + FMOV`.
-    pub fn try_scalar_popcnt64(*self, dst: Gpr64, src: Gpr64, .tmp: Vec128 = Vec128.v31) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_scalar_popcnt64(*self, dst: Gpr64, src: Gpr64, .tmp: Vec128 = Vec128.v31) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {

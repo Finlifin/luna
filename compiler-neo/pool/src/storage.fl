@@ -462,8 +462,9 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     error e => return error e,
                 }
             }
-            chunk_ptr.row(offset.as(usize)).* =
-                RowEntry { hash: hash, data: d, len: words.len().as(u32), chain: prev, tag: tag }
+            chunk_ptr
+                .row(offset.as(usize))
+                .* = RowEntry { hash: hash, data: d, len: words.len().as(u32), chain: prev, tag: tag }
             cursor_slot.* = offset + 1u32;
             chunk_ptr.published.store(offset + 1u32, .release);
             return id;
@@ -643,7 +644,9 @@ impl Drop for MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A 
                     let img_box = unsafe { Box<ReadonlyLane, .A = A, .allocator = alloc>.from_raw(img_ptr) }
                     builtin.mem.drop(img_box);
                 }
-                let l2_box = unsafe { Box<L2Table<A, alloc>, .A = A, .allocator = alloc>.from_raw(l2_table) }
+                let l2_box = unsafe {
+                    Box<L2Table<A, alloc>, .A = A, .allocator = alloc>.from_raw(l2_table)
+                }
                 builtin.mem.drop(l2_box);
             }
             let anc_addr = self.anchored_l1[l1].swap(0usize, .acq_rel);
@@ -868,9 +871,9 @@ impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let ptr = boxed.into_raw();
         let l1 = idx.as(usize).wrapping_shr(MOUNT_L2_SHIFT);
         let l2_table = unsafe { builtin.mem.raw_ptr(L2Table<A, alloc>, self.img_l1[l1].load(.relaxed)) }
-        l2_table
-            .chunks[builtin.math.bit_and(idx.as(usize), MOUNT_L2_MASK)]
-            .store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
+        l2_table.chunks[builtin.math.bit_and(idx.as(usize), MOUNT_L2_MASK)].store(unsafe {
+            builtin.mem.ptr_addr(ptr)
+        }, .release);
 
         if term_end > term_base {
             let first_block =
@@ -879,8 +882,9 @@ impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 (term_end - 1u32 - TermId.MOUNTED_SPACE_BASE).wrapping_shr(MOUNT_DIR_SHIFT).as(usize);
             for b in first_block..=last_block {
                 let dl1 = b.wrapping_shr(MOUNT_DIR_L2_SHIFT);
-                let dl2 =
-                    unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, self.dir_l1[dl1].load(.relaxed)) }
+                let dl2 = unsafe {
+                    builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, self.dir_l1[dl1].load(.relaxed))
+                }
                 let slot = dl2.entries[builtin.math.bit_and(b, MOUNT_DIR_L2_MASK)];
                 if slot.load(.relaxed) == u32.MAX {
                     slot.store(idx, .release);
@@ -896,16 +900,18 @@ impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
             let pos = self.anchored_count.load(.relaxed).as(usize);
             let al1 = pos.wrapping_shr(MOUNT_L2_SHIFT);
-            let al2 =
-                unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, self.anchored_l1[al1].load(.relaxed)) }
+            let al2 = unsafe {
+                builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, self.anchored_l1[al1].load(.relaxed))
+            }
             al2.entries[builtin.math.bit_and(pos, MOUNT_L2_MASK)].store(idx, .release);
         }
 
         if is_unindexed {
             let pos = self.unindexed_count.load(.relaxed).as(usize);
             let ul1 = pos.wrapping_shr(MOUNT_L2_SHIFT);
-            let ul2 =
-                unsafe { builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, self.unindexed_l1[ul1].load(.relaxed)) }
+            let ul2 = unsafe {
+                builtin.mem.raw_ptr(MountU32L2Table<A, alloc>, self.unindexed_l1[ul1].load(.relaxed))
+            }
             ul2.entries[builtin.math.bit_and(pos, MOUNT_L2_MASK)].store(idx, .release);
         }
 
@@ -933,15 +939,25 @@ test sparse_writers_leave_published_rows_readable_on_page_exhaustion {
     let words = Slice<u32>.empty();
     for i in 0u32..8u32 {
         var local = PoolLocal.new();
-        let id = slab.append_local(1u64, local.ref, RawTermTag.nominal_nullary, i, words, Digest128.ZERO, null).unwrap();
+        let id =
+            slab
+                .append_local(1u64, local.ref, RawTermTag.nominal_nullary, i, words, Digest128.ZERO, null)
+                .unwrap();
         ids.push(id);
     }
     var growing = PoolLocal.new();
     var count = 0u32;
     while count < 16384u32 {
-        let id = slab.append_local(
-            1u64, growing.ref, RawTermTag.nominal_nullary, count, words, Digest128.ZERO, null,
-        )! {
+        let id = slab
+            .append_local(
+                1u64,
+                growing.ref,
+                RawTermTag.nominal_nullary,
+                count,
+                words,
+                Digest128.ZERO,
+                null,
+            )! {
             .OutOfMemory => break,
             .InvalidLayout => std.panic.panic("invalid row layout"),
         }

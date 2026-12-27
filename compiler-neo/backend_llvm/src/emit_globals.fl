@@ -174,7 +174,8 @@ impl:globals FnCtx {
                         ok! => ok,
                         error _ => return false,
                     }
-                    return false while not self.eval_const_inst(out, unit_index, child, f_ty, at + f_off, depth + 1u32);
+                    return false while not self
+                        .eval_const_inst(out, unit_index, child, f_ty, at + f_off, depth + 1u32);
                 }
                 true
             },
@@ -190,7 +191,8 @@ impl:globals FnCtx {
                         ok! => ok,
                         error _ => return false,
                     }
-                    return false while not self.eval_const_inst(out, unit_index, child, f_ty, at + f_off, depth + 1u32);
+                    return false while not self
+                        .eval_const_inst(out, unit_index, child, f_ty, at + f_off, depth + 1u32);
                 }
                 true
             },
@@ -212,7 +214,8 @@ impl:globals FnCtx {
                         ok! => ok,
                         error _ => return false,
                     }
-                    return false while not self.eval_const_inst(out, unit_index, child, f_ty, at + f_off, depth + 1u32);
+                    return false while not self
+                        .eval_const_inst(out, unit_index, child, f_ty, at + f_off, depth + 1u32);
                 }
                 true
             },
@@ -241,7 +244,8 @@ impl:globals FnCtx {
                     }
                     let a = item.align * 8u32;
                     offset += (a - offset % a) % a;
-                    return false while not self.eval_const_inst(out, unit_index, child, c_ty.term(), at + offset, depth + 1u32);
+                    return false while not self
+                        .eval_const_inst(out, unit_index, child, c_ty.term(), at + offset, depth + 1u32);
                     offset += item.size.as(u32) * 8u32;
                 }
                 true
@@ -616,7 +620,12 @@ test read_frozen_static_from_two_references {
 test global_address_and_value_have_distinct_load_semantics {
     var strings = StringPool.new();
     var pool = SemanticPool.new();
-    var info = CodegenInfo { strings: strings.ref, declarations: Vec<CodegenDecl>.new(), fields: Vec<TermId>.new(), digest: Digest256.ZERO }
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
     info
         .declarations
         .push(

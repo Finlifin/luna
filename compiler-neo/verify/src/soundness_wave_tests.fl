@@ -73,14 +73,16 @@ fn publish_cert(fc: *Fcu, decl: DeclId, out: *VerifyOutput) {
     let base = fc.decls.append_extra(out.extra_words.as_slice());
     var shifted = s;
     shifted.footprint = ExtraSlice.new(base.start() + s.footprint.start(), s.footprint.len()).unwrap();
-    shifted.reachability = ExtraSlice.new(base.start() + s.reachability.start(), s.reachability.len()).unwrap();
+    shifted.reachability =
+        ExtraSlice.new(base.start() + s.reachability.start(), s.reachability.len()).unwrap();
     shifted.param_contracts =
         ExtraSlice.new(base.start() + s.param_contracts.start(), s.param_contracts.len()).unwrap();
     shifted.cleanup_sites =
         ExtraSlice.new(base.start() + s.cleanup_sites.start(), s.cleanup_sites.len()).unwrap();
     shifted.flow_elisions =
         ExtraSlice.new(base.start() + s.flow_elisions.start(), s.flow_elisions.len()).unwrap();
-    shifted.text_regions = ExtraSlice.new(base.start() + s.text_regions.start(), s.text_regions.len()).unwrap();
+    shifted.text_regions =
+        ExtraSlice.new(base.start() + s.text_regions.start(), s.text_regions.len()).unwrap();
     shifted.callsite_behaviors =
         ExtraSlice.new(base.start() + s.callsite_behaviors.start(), s.callsite_behaviors.len()).unwrap();
     let sealed = fc.decls.seal_summary(fc.pool, shifted).unwrap();
@@ -204,16 +206,15 @@ test wave1_dyn_cast_by_value_and_env_args_reject_stack_escape_e7306 {
     let r_loc = b2.local_read(loc).unwrap();
     let addr = b2.push_expr(RawOp.address_of, r_loc.raw_u32().as(u64), ptr_t);
     let r_p = b2.local_read(p_in).unwrap();
-    let pkt2 =
-        [
-            BodyOperand.decl(iface),
-            .word(1u32),
-            .ty(ptr_t),
-            .word(1u32),
-            .word(1u32),
-            .expr(addr),
-            .word(TermId.ty_u32.raw_u32()),
-        ];
+    let pkt2 = [
+        BodyOperand.decl(iface),
+        .word(1u32),
+        .ty(ptr_t),
+        .word(1u32),
+        .word(1u32),
+        .expr(addr),
+        .word(TermId.ty_u32.raw_u32()),
+    ];
     let cast2 = b2.packet_expr(RawOp.dyn_cast, .expr(r_p), pkt2.as_slice(), dyn_t).unwrap();
     let stmts2 = [let_loc];
     let root2 = b2.block(stmts2.as_slice(), cast2, dyn_t).unwrap();
@@ -365,7 +366,7 @@ test wave5_mutual_recursion_denies_p5_terminates_and_bounded_stack {
         verify_group(pt.ref, group.as_slice(), ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     for i in 0usize..outputs.len() {
         let s = outputs[i].summary.*;
         std.panic.assert(not s.flags.terminates);
@@ -395,17 +396,16 @@ test wave5_dyncall_return_escape_and_arg_invalidation {
     let p = b.push_local(param_meta(ptr_t)).unwrap();
     let r_recv = b.local_read(recv).unwrap();
     let r_p = b.local_read(p).unwrap();
-    let pkt =
-        [
-            BodyOperand.decl(iface),
-            .word(0u32),
-            .decl(member),
-            .word(0u32),
-            .word(1u32),
-            .word(0u32),
-            .word(0u32),
-            .expr(r_p),
-        ];
+    let pkt = [
+        BodyOperand.decl(iface),
+        .word(0u32),
+        .decl(member),
+        .word(0u32),
+        .word(1u32),
+        .word(0u32),
+        .word(0u32),
+        .expr(r_p),
+    ];
     let dc = b.packet_expr(RawOp.dyn_call, .expr(r_recv), pkt.as_slice(), ty(TermId.ty_unit)).unwrap();
     let r_p2 = b.local_read(p).unwrap();
     let stale = b.push_expr(RawOp.read_ptr, r_p2.raw_u32().as(u64), u32_t);
@@ -520,7 +520,7 @@ test wave7_impure_indirect_hof_invalidates_views_and_revokes_param_attrs {
         verify_fn_unit(pt.ref, hof, body.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
 
     -- Opaque indirect callback MUST revoke readonly/writeonly/nocapture on `p` (`15u32`).
     std.panic.assert_eq(param_contract_word(out.ref, 0usize), 15u32);
@@ -616,7 +616,7 @@ test wave9_interprocedural_nocapture_propagation_and_ptr_addr {
         verify_fn_unit(pt.ref, addr_fn, body_addr.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert_eq(out_addr.summary.memory_effect, 0u8);
     std.panic.assert(builtin.math.bit_and(param_contract_word(out_addr.ref, 0usize), 12u32) == 12u32);
     publish_cert(fc, addr_fn, out_addr.ref);
@@ -634,7 +634,7 @@ test wave9_interprocedural_nocapture_propagation_and_ptr_addr {
         verify_fn_unit(pt.ref, wrap_fn, body_wrap.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert(builtin.math.bit_and(param_contract_word(out_wrap.ref, 0usize), 12u32) == 12u32);
 
     -- 2b. Local-alias capture (`let q = p; addr_of(q)`) MUST NOT keep NOCAPTURE!
@@ -655,7 +655,7 @@ test wave9_interprocedural_nocapture_propagation_and_ptr_addr {
         verify_fn_unit(pt.ref, alias_wrap, body_aw.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert(builtin.math.bit_and(param_contract_word(out_aw.ref, 0usize), 12u32) == 12u32);
 
     -- 2c. Intra-`verify_group` capture propagation without prior `publish_cert`.
@@ -690,7 +690,7 @@ test wave9_interprocedural_nocapture_propagation_and_ptr_addr {
         verify_group(pt.ref, grp_bodies.as_slice(), ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std
         .panic
         .assert(
@@ -709,7 +709,7 @@ test wave9_interprocedural_nocapture_propagation_and_ptr_addr {
         verify_fn_unit(pt.ref, read_fn, body_read.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert_eq(param_contract_word(out_read.ref, 0usize), 1u32);
     publish_cert(fc, read_fn, out_read.ref);
 
@@ -725,7 +725,7 @@ test wave9_interprocedural_nocapture_propagation_and_ptr_addr {
         verify_fn_unit(pt.ref, clean_wrap, body_cw.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert_eq(param_contract_word(out_cw.ref, 0usize), 1u32);
 }
 
@@ -836,7 +836,7 @@ test wave13_no_false_readonly_writeonly_on_captured_and_effect_ptrs {
         verify_fn_unit(pt.ref, leak_fn, body_l.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
 
     -- Bit 0 (read) + bits 2..3 (captured & not independent) => 13u32.
     std.panic.assert_eq(param_contract_word(out_l.ref, 0usize), 13u32);
@@ -854,7 +854,7 @@ test wave13_no_false_readonly_writeonly_on_captured_and_effect_ptrs {
         verify_fn_unit(pt.ref, eff_fn, body_e.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert_eq(out_e.summary.memory_effect, 4u8);
     std.panic.assert_eq(param_contract_word(out_e.ref, 0usize), 15u32);
 
@@ -870,7 +870,7 @@ test wave13_no_false_readonly_writeonly_on_captured_and_effect_ptrs {
         verify_fn_unit(pt.ref, wr_fn, body_w.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert_eq(param_contract_word(out_w.ref, 0usize), 2u32);
 }
 
@@ -1055,19 +1055,18 @@ test wave17_dyncall_enforces_separated_on_args_and_self {
         let ax = b.push_expr(RawOp.address_of, b.local_read(x).unwrap().raw_u32().as(u64), ptr_t);
         let second_src = if alias { b.local_read(x).unwrap() } else { b.local_read(y).unwrap() }
         let a2 = b.push_expr(RawOp.address_of, second_src.raw_u32().as(u64), ptr_t);
-        let pkt =
-            [
-                BodyOperand.decl(iface),
-                .word(0u32),
-                .decl(run_m),
-                .word(0u32),
-                .word(2u32),
-                .word(0u32),
-                .word(0u32),
-                .expr(ax),
-                .word(256u32),
-                .expr(a2),
-            ];
+        let pkt = [
+            BodyOperand.decl(iface),
+            .word(0u32),
+            .decl(run_m),
+            .word(0u32),
+            .word(2u32),
+            .word(0u32),
+            .word(0u32),
+            .expr(ax),
+            .word(256u32),
+            .expr(a2),
+        ];
         let dc = b.packet_expr(RawOp.dyn_call, .expr(rd), pkt.as_slice(), ty(TermId.ty_unit)).unwrap();
         let pre_xy = [lx, ly];
         let root = b.block(pre_xy.as_slice(), dc, ty(TermId.ty_unit)).unwrap();
@@ -1106,17 +1105,16 @@ test wave17_dyncall_enforces_separated_on_args_and_self {
         let d_obj = b.packet_expr(RawOp.dyn_cast, .expr(aa), cast_pkt.as_slice(), dyn_t).unwrap();
         let arg_src = if alias { b.local_read(a).unwrap() } else { b.local_read(y).unwrap() }
         let a_arg = b.push_expr(RawOp.address_of, arg_src.raw_u32().as(u64), ptr_t);
-        let call_pkt =
-            [
-                BodyOperand.decl(iface),
-                .word(0u32),
-                .decl(touch_m),
-                .word(0u32),
-                .word(1u32),
-                .word(0u32),
-                .word(0u32),
-                .expr(a_arg),
-            ];
+        let call_pkt = [
+            BodyOperand.decl(iface),
+            .word(0u32),
+            .decl(touch_m),
+            .word(0u32),
+            .word(1u32),
+            .word(0u32),
+            .word(0u32),
+            .expr(a_arg),
+        ];
         let dc =
             b.packet_expr(RawOp.dyn_call, .expr(d_obj), call_pkt.as_slice(), ty(TermId.ty_unit)).unwrap();
         let pre_ay = [la, ly];
@@ -1183,7 +1181,7 @@ test wave18_dr0016_static_purity_mutable_nominal_vs_immutable_and_const {
         verify_fn_unit(pt.ref, f_impure_mut, body2.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert_eq(out2.summary.memory_effect, 3u8);
     std.panic.assert(not out2.summary.flags.is_pure);
 
@@ -1210,7 +1208,7 @@ test wave18_dr0016_static_purity_mutable_nominal_vs_immutable_and_const {
         verify_fn_unit(pt.ref, f_pure_imm, body4.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert(out4.summary.flags.is_pure);
     std.panic.assert_eq(out4.summary.purity, 5u8);
     std.panic.assert_eq(out4.summary.memory_effect, 0u8);
@@ -1242,7 +1240,7 @@ test wave18_dr0016_static_purity_mutable_nominal_vs_immutable_and_const {
         verify_fn_unit(pt.ref, f_rodata, body6.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert(out6.summary.flags.is_pure);
     std.panic.assert_eq(out6.summary.purity, 5u8);
 }
@@ -1512,7 +1510,7 @@ test continuation_intrinsics_enforce_effects_escape_and_read_only_metadata {
         verify_fn_unit(pt.ref, f_res, body3.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert(out3.summary.flags.has_non_direct_effect);
     std.panic.assert_eq(out3.summary.purity, 0u8);
     std.panic.assert_eq(out3.summary.memory_effect, 4u8);
@@ -2230,18 +2228,17 @@ test wave14_contracts_accept_optional_pointer_calls_and_indexed_trait_effect_wit
     let head3 = b3.push_expr(RawOp.function, eq_eff_decl.raw_u32().as(u64), ty(TermId.ty_unit));
     let r0 = b3.local_read(p0).unwrap();
     let r1 = b3.local_read(p1).unwrap();
-    let idx_pkt =
-        [
-            BodyOperand.absent,
-            .word(2u32),
-            .word(0u32),
-            .env(luna_pool.RuntimeEnvId.empty),
-            .expr(head3),
-            .word(256u32),
-            .expr(r1),
-            .word(0u32),
-            .expr(r0),
-        ];
+    let idx_pkt = [
+        BodyOperand.absent,
+        .word(2u32),
+        .word(0u32),
+        .env(luna_pool.RuntimeEnvId.empty),
+        .expr(head3),
+        .word(256u32),
+        .expr(r1),
+        .word(0u32),
+        .expr(r0),
+    ];
     let w_call =
         b3.packet_expr(RawOp.call_trait_witness, .witness(w_slot), idx_pkt.as_slice(), eff_ty).unwrap();
     let ret3 = b3.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
@@ -2937,18 +2934,17 @@ test wave17_default_trait_method_read_only_delegation_and_negative_control {
         let head = b.push_expr(RawOp.function, trait_ne.raw_u32().as(u64), ty(TermId.ty_bool));
         let ra0 = b.local_read(a0).unwrap();
         let ra1 = b.local_read(a1).unwrap();
-        let pkt =
-            [
-                BodyOperand.absent,
-                .word(2u32),
-                .word(0u32),
-                .env(luna_pool.RuntimeEnvId.empty),
-                .expr(head),
-                .word(0u32),
-                .expr(ra0),
-                .word(256u32),
-                .expr(ra1),
-            ];
+        let pkt = [
+            BodyOperand.absent,
+            .word(2u32),
+            .word(0u32),
+            .env(luna_pool.RuntimeEnvId.empty),
+            .expr(head),
+            .word(0u32),
+            .expr(ra0),
+            .word(256u32),
+            .expr(ra1),
+        ];
         let call_ne =
             b
                 .packet_expr(RawOp.call_trait_witness, .witness(w_slot), pkt.as_slice(), ty(TermId.ty_bool))
@@ -3096,8 +3092,7 @@ fn check_parameterized_trait_effects(mount: bool) {
                 [
                     luna_fcu.ImplRequirement.applied(t_var, eq_of_t),
                     luna_fcu.ImplRequirement.satisfies(tag_var, other_trait),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let req_or =
         idx
@@ -3107,8 +3102,7 @@ fn check_parameterized_trait_effects(mount: bool) {
                     luna_fcu.ImplRequirement.either(1u32, 1u32),
                     luna_fcu.ImplRequirement.applied(t_var, eq_of_t),
                     luna_fcu.ImplRequirement.satisfies(t_var, other_trait),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     std
         .panic
@@ -3256,18 +3250,17 @@ fn check_parameterized_trait_effects(mount: bool) {
         let head = b.push_expr(RawOp.function, callee.raw_u32().as(u64), ty(TermId.ty_bool));
         let ra0 = b.local_read(a0).unwrap();
         let ra1 = b.local_read(a1).unwrap();
-        let pkt =
-            [
-                BodyOperand.absent,
-                .word(2u32),
-                .word(0u32),
-                .env(luna_pool.RuntimeEnvId.empty),
-                .expr(head),
-                .word(0u32),
-                .expr(ra0),
-                .word(256u32),
-                .expr(ra1),
-            ];
+        let pkt = [
+            BodyOperand.absent,
+            .word(2u32),
+            .word(0u32),
+            .env(luna_pool.RuntimeEnvId.empty),
+            .expr(head),
+            .word(0u32),
+            .expr(ra0),
+            .word(256u32),
+            .expr(ra1),
+        ];
         let call_expr =
             b
                 .packet_expr(RawOp.call_trait_witness, .witness(w_slot), pkt.as_slice(), ty(TermId.ty_bool))
@@ -3568,8 +3561,7 @@ test wave18_enum_variant_field_ptr_optional_match_and_concrete_clone_view {
                     1u32,
                     open_t.raw_u32(),
                     open_recv.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     std.panic.assert(fc.decls.set_contract(gen_cv, Slice<u32>.empty(), .forwarding = [bad_fwd].as_slice()));
 
@@ -3723,8 +3715,7 @@ test wave18_enum_variant_field_ptr_optional_match_and_concrete_clone_view {
                     opaque_t.raw_u32(),
                     opaque_impl_term.raw_u32(),
                     self_term.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     std.panic.assert(signatures.selected_projections(fc, [opaque_recipe].as_slice()).unwrap().is_none());
 
@@ -3742,8 +3733,7 @@ test wave18_enum_variant_field_ptr_optional_match_and_concrete_clone_view {
                     gen_t.raw_u32(),
                     gen_impl_term.raw_u32(),
                     self_term.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     std.panic.assert(signatures.selected_projections(fc, [gen_recipe].as_slice()).unwrap().is_none());
 
@@ -3763,8 +3753,7 @@ test wave18_enum_variant_field_ptr_optional_match_and_concrete_clone_view {
                     ver_t.raw_u32(),
                     ver_impl_term.raw_u32(),
                     global_zero.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     std.panic.assert(signatures.selected_projections(fc, [non_param_recipe].as_slice()).unwrap().is_none());
 }
@@ -4190,7 +4179,7 @@ test wave19_cross_package_interface_reads_sealed_private_certificate_without_esc
         verify_fn_unit(pt.ref, helper, body_h.ref, ov.ref)# {
             emit_diag(_) => {},
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert_eq(out_h.summary.contract_boundary, 0u8);
     publish_cert(fc, helper, out_h.ref);
 
@@ -4235,7 +4224,7 @@ test wave19_cross_package_interface_reads_sealed_private_certificate_without_esc
         verify_fn_unit(pt.ref, pub_callee, body_p.ref, ov.ref)# {
             emit_diag(_) => {},
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert_eq(out_p.summary.contract_boundary, 1u8);
     publish_cert(fc, pub_callee, out_p.ref);
     var orcl = oracle.Oracle {}
@@ -5019,8 +5008,7 @@ test wave21a_rc3_indirect_return_galois_dual_global_quote_and_slice_unwrap {
                     1u32,
                     t_param.raw_u32(),
                     zero_val.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let opt_ccall = pool.alloc_term(RawTermTag.optional, ccall_t.raw_u32());
     let ccall_sig = make_fn_sig_exact(fc, [ptr_soa_t].as_slice(), opt_ccall);
@@ -5084,13 +5072,34 @@ test wave21a_rc3_indirect_return_galois_dual_global_quote_and_slice_unwrap {
     -- An allocation can be distinct from a global address. Loading a
     -- pointer from a global does not give that proof.
     let value_env =
-        pool.intern_env([RuntimeAtom { kind: .global_val, payload_a: alloc_decl.raw_u32(), payload_b: 0u32 }].as_slice());
+        pool
+            .intern_env(
+                [RuntimeAtom { kind: .global_val, payload_a: alloc_decl.raw_u32(), payload_b: 0u32 }]
+                    .as_slice(),
+            );
     let vec_global_value = TypeRef.with_env(vec_u8_global.core, value_env);
-    std.panic.assert(element_origins.dependency_free(fc, vec_u8_global, .transported = true, .addresses = true));
-    std.panic.assert(element_origins.dependency_free(fc, vec_u8_rg, .transported = true, .addresses = true));
-    std.panic.assert(not element_origins.dependency_free(fc, vec_global_value, .transported = true, .addresses = true));
-    std.panic.assert(not element_origins.dependency_free(fc, vec_u8_local, .transported = true, .addresses = true));
-    std.panic.assert(not element_origins.dependency_free(fc, vec_ptr_global, .transported = true, .addresses = true));
+    std
+        .panic
+        .assert(element_origins.dependency_free(fc, vec_u8_global, .transported = true, .addresses = true));
+    std
+        .panic
+        .assert(element_origins.dependency_free(fc, vec_u8_rg, .transported = true, .addresses = true));
+    std
+        .panic
+        .assert(
+            not element_origins
+                .dependency_free(fc, vec_global_value, .transported = true, .addresses = true),
+        );
+    std
+        .panic
+        .assert(
+            not element_origins.dependency_free(fc, vec_u8_local, .transported = true, .addresses = true),
+        );
+    std
+        .panic
+        .assert(
+            not element_origins.dependency_free(fc, vec_ptr_global, .transported = true, .addresses = true),
+        );
 
     -- Adversarial B: local-slot allocator handle MUST return `false` even when `transported == true`.
     std.panic.assert(not element_origins.dependency_free(fc, vec_u8_local, .transported = true));
@@ -5458,8 +5467,7 @@ test wave22b_regressions_clone_rebase_scalar_unwrap_fn_ref_and_drop_choices {
                     1u32,
                     open_i.raw_u32(),
                     recv_val.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let iv_self_f0 =
         pool
@@ -5473,8 +5481,7 @@ test wave22b_regressions_clone_rebase_scalar_unwrap_fn_ref_and_drop_choices {
                     1u32,
                     open_i.raw_u32(),
                     recv_f0.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let iv_self_f1 =
         pool
@@ -5488,8 +5495,7 @@ test wave22b_regressions_clone_rebase_scalar_unwrap_fn_ref_and_drop_choices {
                     1u32,
                     open_i.raw_u32(),
                     recv_f1.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let cv_p0 =
         pool
@@ -5503,8 +5509,7 @@ test wave22b_regressions_clone_rebase_scalar_unwrap_fn_ref_and_drop_choices {
                     1u32,
                     open_inner.raw_u32(),
                     recv_val.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let ov_p0 =
         pool
@@ -5518,8 +5523,7 @@ test wave22b_regressions_clone_rebase_scalar_unwrap_fn_ref_and_drop_choices {
                     1u32,
                     open_inner.raw_u32(),
                     recv_val.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
 
     let iter_next_ret =
@@ -5598,13 +5602,12 @@ test wave22b_regressions_clone_rebase_scalar_unwrap_fn_ref_and_drop_choices {
                 [open_inner.raw_u32(), TermId.ty_reachability.raw_u32(), empty_v_call.raw_u32()].as_slice(),
             );
 
-    let cases =
-        [
-            (ret_ok, clone_decl, clone_sig, true),
-            (ret_empty, clone_decl, clone_sig, false),
-            (ret_wrong, clone_decl, clone_sig, false),
-            (ret_ok, other_decl, other_sig, false),
-        ];
+    let cases = [
+        (ret_ok, clone_decl, clone_sig, true),
+        (ret_empty, clone_decl, clone_sig, false),
+        (ret_wrong, clone_decl, clone_sig, false),
+        (ret_ok, other_decl, other_sig, false),
+    ];
     for ci in 0usize..cases.len() {
         let (ret_ty, step_decl, step_sig, want_ok) = cases[ci].*;
         let f_decl = fc.decls.add(.exported = true);
@@ -6160,8 +6163,7 @@ test wave23f_view_bounded_by_receiver_and_alias_domain_regions {
                     1u32,
                     open_i.raw_u32(),
                     recv_val.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let iv_self_f0 =
         pool
@@ -6175,8 +6177,7 @@ test wave23f_view_bounded_by_receiver_and_alias_domain_regions {
                     1u32,
                     open_i.raw_u32(),
                     recv_f0.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let mv_p0 =
         pool
@@ -6190,8 +6191,7 @@ test wave23f_view_bounded_by_receiver_and_alias_domain_regions {
                     1u32,
                     open_inner.raw_u32(),
                     recv_val.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let de_p0 =
         pool
@@ -6205,8 +6205,7 @@ test wave23f_view_bounded_by_receiver_and_alias_domain_regions {
                     1u32,
                     open_inner.raw_u32(),
                     recv_val.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     var read_p0_words = Vec<u32>.new();
     Fact { action: .read, place: p0 }.encode(read_p0_words.ref);
@@ -6546,25 +6545,23 @@ test wave24_private_callee_empty_view_discharge_and_stateful_rejection {
     let hole0 = pool.runtime_hole(0u16);
 
     -- Case A1: `priv_impl` called with direct `runtime_global_addr(GLOBAL_STATELESS)` -> PASS.
-    let pkt_a1 =
-        [
-            BodyOperand.word(2u32),
-            .env(luna_pool.RuntimeEnvId.empty),
-            .ty(ty(stateless_ty)),
-            .ty(ty(rt_stateless)),
-        ];
+    let pkt_a1 = [
+        BodyOperand.word(2u32),
+        .env(luna_pool.RuntimeEnvId.empty),
+        .ty(ty(stateless_ty)),
+        .ty(ty(rt_stateless)),
+    ];
     std
         .panic
         .assert(run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_impl, pkt_a1.as_slice()).is_ok());
 
     -- Case A2: `priv_impl` called with `(hole(0), [global_addr(GLOBAL_STATELESS)])` -> PASS.
-    let pkt_a2 =
-        [
-            BodyOperand.word(2u32),
-            .env(luna_pool.RuntimeEnvId.empty),
-            .ty(ty(stateless_ty)),
-            .ty(TypeRef.with_env(hole0, env_stateless)),
-        ];
+    let pkt_a2 = [
+        BodyOperand.word(2u32),
+        .env(luna_pool.RuntimeEnvId.empty),
+        .ty(ty(stateless_ty)),
+        .ty(TypeRef.with_env(hole0, env_stateless)),
+    ];
     std
         .panic
         .assert(run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_impl, pkt_a2.as_slice()).is_ok());
@@ -6576,13 +6573,12 @@ test wave24_private_callee_empty_view_discharge_and_stateful_rejection {
         .assert(run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, priv_env, pkt_b.as_slice()).is_ok());
 
     -- Adversarial C1: `priv_impl` with read-only `GLOBAL_STATEFUL` MUST fail with `ReadOnlyWrite`.
-    let pkt_c1 =
-        [
-            BodyOperand.word(2u32),
-            .env(luna_pool.RuntimeEnvId.empty),
-            .ty(ty(stateful_ty)),
-            .ty(ty(rt_stateful)),
-        ];
+    let pkt_c1 = [
+        BodyOperand.word(2u32),
+        .env(luna_pool.RuntimeEnvId.empty),
+        .ty(ty(stateful_ty)),
+        .ty(ty(rt_stateful)),
+    ];
     std
         .panic
         .assert(
@@ -6854,20 +6850,18 @@ test wave25e_owning_trait_post_order_hir_source_and_empty_view_discharge {
                     .as_slice(),
             );
 
-    let pkt_impl_ok =
-        [
-            BodyOperand.word(2u32),
-            .env(luna_pool.RuntimeEnvId.empty),
-            .ty(ty(stateless_ty)),
-            .ty(ty(rt_stateless)),
-        ];
-    let pkt_impl_bad =
-        [
-            BodyOperand.word(2u32),
-            .env(luna_pool.RuntimeEnvId.empty),
-            .ty(ty(stateful_ty)),
-            .ty(ty(rt_stateful)),
-        ];
+    let pkt_impl_ok = [
+        BodyOperand.word(2u32),
+        .env(luna_pool.RuntimeEnvId.empty),
+        .ty(ty(stateless_ty)),
+        .ty(ty(rt_stateless)),
+    ];
+    let pkt_impl_bad = [
+        BodyOperand.word(2u32),
+        .env(luna_pool.RuntimeEnvId.empty),
+        .ty(ty(stateful_ty)),
+        .ty(ty(rt_stateful)),
+    ];
     let pkt_env_ok = [BodyOperand.word(1u32), .env(env_stateless), .ty(ty(stateless_ty))];
     let pkt_env_bad = [BodyOperand.word(1u32), .env(env_stateful), .ty(ty(stateful_ty))];
 
@@ -7092,8 +7086,7 @@ test wave25e_specialized_global_env_param_discharges_declared_separation_only {
                 [
                     RuntimeAtom { kind: .global_addr, payload_a: global_a.raw_u32(), payload_b: 0u32 },
                     RuntimeAtom { kind: .global_addr, payload_a: global_a.raw_u32(), payload_b: 0u32 },
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let pair_callee = fc.decls.add(.module = 0u32, .exported = true);
     std.panic.assert(fc.decls.set_signature(pair_callee, TypeId.from_term(pool, fn_void_sig).unwrap()));
@@ -7596,20 +7589,19 @@ test wave28a_direct_effect_allows_empty_outcomes_while_capturing_async_and_pure_
     let call6b = b6b.call(fn6b, Slice<ExprId>.empty(), ty(direct_ret)).unwrap();
     let arm_body = b6b.push_expr(RawOp.unit, 0u64, void_ty);
     let arm_pat = b6b.push_pattern(RawPatOp.wild, 0u64);
-    let handle_words =
-        [
-            BodyOperand.word(1u32),
-            .word(0u32),
-            .decl(direct_op),
-            .word(0u32),
-            .word(0u32),
-            .absent,
-            .ty(ty(op_sig)),
-            .word(1u32),
-            .pat(arm_pat),
-            .absent,
-            .expr(arm_body),
-        ];
+    let handle_words = [
+        BodyOperand.word(1u32),
+        .word(0u32),
+        .decl(direct_op),
+        .word(0u32),
+        .word(0u32),
+        .absent,
+        .ty(ty(op_sig)),
+        .word(1u32),
+        .pat(arm_pat),
+        .absent,
+        .expr(arm_body),
+    ];
     let handled6b =
         b6b.packet_expr(RawOp.effect_handle, .expr(call6b), handle_words.as_slice(), void_ty).unwrap();
     let body6b = b6b.finish(handled6b).unwrap();
@@ -7640,11 +7632,10 @@ test wave29b_unreachable_match_arm_jump_builds_cfg_without_making_arm_reachable 
     let dead_cont = b.push_expr(RawOp.continue_op, lbl.raw_u32().as(u64), noreturn_t);
     let w0 = b.push_pattern(RawPatOp.wild, 0u64);
     let w1 = b.push_pattern(RawPatOp.wild, 0u64);
-    let arms =
-        [
-            MatchArm { pattern: w0, body: live_brk },
-            MatchArm { pattern: w1, guard: dead_guard, body: dead_cont },
-        ];
+    let arms = [
+        MatchArm { pattern: w0, body: live_brk },
+        MatchArm { pattern: w1, guard: dead_guard, body: dead_cont },
+    ];
     let plan = b.compile_match(u32_t, arms.as_slice()).unwrap();
     let m = b.match_expr(scrut, plan, unit_t).unwrap();
     let lp = b.push_expr(RawOp.loop_op, pack2(lbl.raw_u32(), m.raw_u32()), unit_t);
@@ -7747,9 +7738,7 @@ test wave29b_env_param_alias_filtering_and_stateless_global_separation {
     var ptc = luna_resolution.PtcSolver.new();
     ptc
         .assume(
-            luna_resolution
-                .PtcProp
-                .trait_sat {
+            luna_resolution.PtcProp.trait_sat {
                 subject: ty(a_open),
                 trait_decl: alloc_trait,
                 args: ExtraSlice.EMPTY,
@@ -7838,17 +7827,31 @@ test wave29b_env_param_alias_filtering_and_stateless_global_separation {
         Place { root: .param, ordinal: 6u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
     var moved = graphs.DependencyGraph {}
     moved.depend(.local(e0), env0, .structural = true);
-    moved.invalidate(
-        nested_buf, site, .alloc_only = true, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref,
-    );
+    moved
+        .invalidate(
+            nested_buf,
+            site,
+            .alloc_only = true,
+            .resources = res.ref,
+            .fc = fc,
+            .body = body.ref,
+            .ptc = ptc.ref,
+        );
     std.panic.assert(moved.origins(.local(e0), site).is_ok());
     moved.invalidate(nested_buf, site, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref);
     std.panic.assert(moved.origins(.local(e0), site) matches error VerifyErr.UseAfterKill(_));
     var embedded = graphs.DependencyGraph {}
     embedded.depend(.local(e0), env0, .structural = true);
-    embedded.invalidate(
-        inline_buf, site, .alloc_only = true, .resources = res.ref, .fc = fc, .body = body.ref, .ptc = ptc.ref,
-    );
+    embedded
+        .invalidate(
+            inline_buf,
+            site,
+            .alloc_only = true,
+            .resources = res.ref,
+            .fc = fc,
+            .body = body.ref,
+            .ptc = ptc.ref,
+        );
     std.panic.assert(embedded.origins(.local(e0), site) matches error VerifyErr.UseAfterKill(_));
 
     -- Negative A: killing `p2.raw_addr.*` (`Vec<Arena>` where `Arena :- AllocTrait`) MUST invalidate `env_param(0)`.
@@ -7979,20 +7982,19 @@ test wave29b_async_arm_allows_synchronized_call_write_rejects_unsync_and_kill {
         let fref = b.push_expr(RawOp.function, callee.raw_u32().as(u64), ty(fn_sig));
         let call = b.call(fref, [arg].as_slice(), unit_t).unwrap();
         let arm = b.block([call].as_slice(), null, unit_t).unwrap();
-        let packet =
-            [
-                BodyOperand.word(1u32),
-                .word(0u32),
-                .decl(owner),
-                .word(0u32),
-                .word(3u32),
-                .absent,
-                .ty(u32_t),
-                .word(1u32),
-                .pat(wild),
-                .absent,
-                .expr(arm),
-            ];
+        let packet = [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(owner),
+            .word(0u32),
+            .word(3u32),
+            .absent,
+            .ty(u32_t),
+            .word(1u32),
+            .pat(wild),
+            .absent,
+            .expr(arm),
+        ];
         let root = b.packet_expr(RawOp.effect_handle, .expr(comp), packet.as_slice(), unit_t).unwrap();
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
@@ -8155,25 +8157,23 @@ test wave30a_mounted_flimg_effect_views_and_forwarded_views_prune_stateless_glob
     var ov = ImplOverlay.new();
 
     -- Positive: calling mounted `pub_push` with immutable `GLOBAL_STATELESS` discharges `write(GLOBAL)`.
-    let pkt_ok =
-        [
-            BodyOperand.word(2u32),
-            .env(luna_pool.RuntimeEnvId.empty),
-            .ty(ty(stateless_ty)),
-            .ty(ty(rt_stateless)),
-        ];
+    let pkt_ok = [
+        BodyOperand.word(2u32),
+        .env(luna_pool.RuntimeEnvId.empty),
+        .ty(ty(stateless_ty)),
+        .ty(ty(rt_stateless)),
+    ];
     std
         .panic
         .assert(run_priv_instance_call(pt.ref, ov.ref, fn_void_sig, pub_push, pkt_ok.as_slice()).is_ok());
 
     -- Adversarial negative 1: calling mounted `pub_push` with `GLOBAL_STATEFUL` MUST fail `ReadOnlyWrite`.
-    let pkt_stateful =
-        [
-            BodyOperand.word(2u32),
-            .env(luna_pool.RuntimeEnvId.empty),
-            .ty(ty(stateful_ty)),
-            .ty(ty(rt_stateful)),
-        ];
+    let pkt_stateful = [
+        BodyOperand.word(2u32),
+        .env(luna_pool.RuntimeEnvId.empty),
+        .ty(ty(stateful_ty)),
+        .ty(ty(rt_stateful)),
+    ];
     std
         .panic
         .assert(
@@ -8425,9 +8425,7 @@ test wave30a_quote_env_field_kill_and_bound_handle_exclusion {
     var ptc = luna_resolution.PtcSolver.new();
     ptc
         .assume(
-            luna_resolution
-                .PtcProp
-                .trait_sat {
+            luna_resolution.PtcProp.trait_sat {
                 subject: ty(a_open),
                 trait_decl: alloc_trait,
                 args: ExtraSlice.EMPTY,
@@ -8531,8 +8529,7 @@ test wave30a_isolated_direct_stack_local_separation_and_wide_struct_projection {
         action: .separated,
         place: Place { root: .param, ordinal: 0u32 },
         target: Place { root: .param, ordinal: 1u32 }.pointee(site).unwrap(),
-    }
-        .encode(load_words.ref);
+    }.encode(load_words.ref);
     std.panic.assert(fc.decls.set_contract(load_decl, load_words.as_slice()));
 
     -- Mutating callee (`write(param(0))` only — does NOT escape `&d`), connecting callee
@@ -8551,8 +8548,7 @@ test wave30a_isolated_direct_stack_local_separation_and_wide_struct_projection {
         action: .connect,
         place: Place { root: .param, ordinal: 0u32 },
         target: Place { root: .param, ordinal: 1u32 },
-    }
-        .encode(conn_words.ref);
+    }.encode(conn_words.ref);
     std.panic.assert(fc.decls.set_contract(conn_decl, conn_words.as_slice()));
 
     -- Unregistered/signatureless callee (`unknown_contract == true`) for Negative Control F.
@@ -8762,8 +8758,7 @@ test wave31a_wide_rebase_widening_zero_type_trait_spec_and_read_only_param_origi
         action: .sub_view,
         place: Place { root: .param, ordinal: 0u32 },
         target: Place { root: .param, ordinal: 1u32 }.project(0u32, site).unwrap().pointee(site).unwrap(),
-    }
-        .encode(sub_words.ref);
+    }.encode(sub_words.ref);
     std.panic.assert(fc.decls.set_contract(sub_decl, sub_words.as_slice()));
 
     for mode in 0u32..2u32 {
@@ -9176,20 +9171,19 @@ test wave31a_scoped_direct_effect_linear_barrier_and_negatives {
             let comp = b.block([bind_inner, req].as_slice(), consume_inner, token).unwrap();
             let wild = b.push_pattern(RawPatOp.wild, 0u64);
             let arm = b.push_expr(RawOp.unit, 0u64, unit_t);
-            let h_pkt =
-                [
-                    BodyOperand.word(1u32),
-                    .word(0u32),
-                    .decl(emit_op),
-                    .word(0u32),
-                    .word(0u32),
-                    .absent,
-                    .ty(u32_t),
-                    .word(1u32),
-                    .pat(wild),
-                    .absent,
-                    .expr(arm),
-                ];
+            let h_pkt = [
+                BodyOperand.word(1u32),
+                .word(0u32),
+                .decl(emit_op),
+                .word(0u32),
+                .word(0u32),
+                .absent,
+                .ty(u32_t),
+                .word(1u32),
+                .pat(wild),
+                .absent,
+                .expr(arm),
+            ];
             let handled = b.packet_expr(RawOp.effect_handle, .expr(comp), h_pkt.as_slice(), token).unwrap();
             let body = b.finish(handled).unwrap();
             let cfg = build_cfg(body.ref).unwrap();
@@ -9205,20 +9199,19 @@ test wave31a_scoped_direct_effect_linear_barrier_and_negatives {
         } else {
             let wild = b.push_pattern(RawPatOp.wild, 0u64);
             let arm = b.push_expr(RawOp.unit, 0u64, unit_t);
-            let h_pkt =
-                [
-                    BodyOperand.word(1u32),
-                    .word(0u32),
-                    .decl(emit_op),
-                    .word(0u32),
-                    .word(req_abi),
-                    .absent,
-                    .ty(u32_t),
-                    .word(1u32),
-                    .pat(wild),
-                    .absent,
-                    .expr(arm),
-                ];
+            let h_pkt = [
+                BodyOperand.word(1u32),
+                .word(0u32),
+                .decl(emit_op),
+                .word(0u32),
+                .word(req_abi),
+                .absent,
+                .ty(u32_t),
+                .word(1u32),
+                .pat(wild),
+                .absent,
+                .expr(arm),
+            ];
             b.packet_expr(RawOp.effect_handle, .expr(req), h_pkt.as_slice(), unit_t).unwrap()
         }
         let consume = b.local_read(lease).unwrap();
@@ -9709,34 +9702,55 @@ test wave32a_two_hop_as_cell_struct_fields_return_and_slice_negative {
             Fact { action: .returned, place: addr }.encode(words.ref);
         }
         std.panic.assert(fc.decls.set_contract(member, words.as_slice()));
-        std.panic.assert(idx_builder.add_for(pool, ImplEntry {
-            impl_decl: implementation,
-            trait_decl: luna_resolution.nominal_head(fc, variant).unwrap(),
-            subject: variant,
-            phase: .runtime,
-            inherent: true,
-        }));
+        std
+            .panic
+            .assert(
+                idx_builder
+                    .add_for(
+                        pool,
+                        ImplEntry {
+                            impl_decl: implementation,
+                            trait_decl: luna_resolution.nominal_head(fc, variant).unwrap(),
+                            subject: variant,
+                            phase: .runtime,
+                            inherent: true,
+                        }
+                    )
+            );
     }
     let vec_decl = fc.decls.add(.exported = true);
     std.panic.assert(fc.decls.set_fields(vec_decl, [TermId.ty_usize, TermId.ty_usize].as_slice()));
     let elem = pool.try_bound(0u32, 0u32, 1u32).unwrap();
-    let vec_open = pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 0u32, elem.raw_u32()].as_slice());
+    let vec_open =
+        pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 0u32, elem.raw_u32()].as_slice());
     let dt = fc.decls.add(.exported = true);
-    std.panic.assert(idx_builder.add_for(pool, ImplEntry {
-        impl_decl: fc.decls.add(.exported = true),
-        trait_decl: dt,
-        subject: vec_open,
-        phase: .runtime,
-        inherent: false,
-    }));
+    std
+        .panic
+        .assert(
+            idx_builder
+                .add_for(
+                    pool,
+                    ImplEntry {
+                        impl_decl: fc.decls.add(.exported = true),
+                        trait_decl: dt,
+                        subject: vec_open,
+                        phase: .runtime,
+                        inherent: false,
+                    }
+                )
+        );
     fc.impl_index.* = idx_builder.freeze();
     let kill = p.project(0u32, site).unwrap().project(0u32, site).unwrap().pointee(site).unwrap();
     let owner = p.project(1u32, site).unwrap().pointee(site).unwrap().project(0u32, site).unwrap();
     for i in 0usize..variants.len() {
         let variant = variants[i].*;
-        let directory = pool.intern(
-            RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 0u32, variant.raw_u32()].as_slice(),
-        );
+        let directory =
+            pool
+                .intern(
+                    RawTermTag.nominal,
+                    0u32,
+                    [vec_decl.raw_u32(), 0u32, variant.raw_u32()].as_slice(),
+                );
         let record = fc.decls.add(.exported = true);
         std.panic.assert(fc.decls.set_fields(record, [directory, ptr_mod].as_slice()));
         let record_ty = pool.alloc_term(RawTermTag.nominal_nullary, record.raw_u32());
@@ -9747,28 +9761,66 @@ test wave32a_two_hop_as_cell_struct_fields_return_and_slice_negative {
         let done = ir.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
         let checked = ir.finish(done).unwrap();
         var link = graphs.Link { slot: .local(value), place: owner }
-        let overlaps = alias_domain.kill_may_invalidate_view(
-            fc, checked.ref, kill, link, .drop_trait = dt, .alloc_only = true,
-        );
+        let overlaps =
+            alias_domain
+                .kill_may_invalidate_view(
+                    fc,
+                    checked.ref,
+                    kill,
+                    link,
+                    .drop_trait = dt,
+                    .alloc_only = true,
+                );
         std.panic.assert_eq(overlaps, variant != val_ty and variant != descriptor_ty);
-        std.panic.assert(alias_domain.kill_may_invalidate_view(fc, checked.ref, kill, link, .drop_trait = dt));
+        std
+            .panic
+            .assert(alias_domain.kill_may_invalidate_view(fc, checked.ref, kill, link, .drop_trait = dt));
         -- The caller passes the descriptor itself by value. Returning
         -- a copy whose sole owner is its pointer field keeps that owner.
         let param = Place { root: .param, ordinal: 1u32 }
         link.place = param.project(0u32, site).unwrap();
-        let retained = alias_domain.kill_may_invalidate_view(
-            fc, checked.ref, kill, link, .drop_trait = dt, .alloc_only = true,
-        );
+        let retained =
+            alias_domain
+                .kill_may_invalidate_view(
+                    fc,
+                    checked.ref,
+                    kill,
+                    link,
+                    .drop_trait = dt,
+                    .alloc_only = true,
+                );
         std.panic.assert_eq(retained, variant != val_ty and variant != descriptor_ty);
-        std.panic.assert(alias_domain.kill_may_invalidate_view(fc, checked.ref, kill, link, .drop_trait = dt));
+        std
+            .panic
+            .assert(alias_domain.kill_may_invalidate_view(fc, checked.ref, kill, link, .drop_trait = dt));
         link.place = param.project(1u32, site).unwrap();
-        std.panic.assert(alias_domain.kill_may_invalidate_view(
-            fc, checked.ref, kill, link, .drop_trait = dt, .alloc_only = true,
-        ));
+        std
+            .panic
+            .assert(
+                alias_domain
+                    .kill_may_invalidate_view(
+                        fc,
+                        checked.ref,
+                        kill,
+                        link,
+                        .drop_trait = dt,
+                        .alloc_only = true,
+                    )
+            );
         link.place = kill;
-        std.panic.assert(alias_domain.kill_may_invalidate_view(
-            fc, checked.ref, kill, link, .drop_trait = dt, .alloc_only = true,
-        ));
+        std
+            .panic
+            .assert(
+                alias_domain
+                    .kill_may_invalidate_view(
+                        fc,
+                        checked.ref,
+                        kill,
+                        link,
+                        .drop_trait = dt,
+                        .alloc_only = true,
+                    )
+            );
     }
 
     -- `CallSite { instruction: Value, pair: TwoPtrs, sneaky: Sneaky }`
@@ -9976,7 +10028,8 @@ test wave33a_drop_owning_buffers_void_map_and_optional_ptr_disjointness_with_neg
     let _p13 = b.push_local(param_meta(ty(pool.alloc_term(.optional, src_ptr.core.raw_u32())))).unwrap();
     let _p14 = b.push_local(param_meta(dst_ptr)).unwrap();
     let _p15 = b.push_local(param_meta(src_ptr)).unwrap();
-    let _p16 = b.push_local(param_meta(ty(pool.alloc_term(.optional, wrapper_ptr.core.raw_u32())))).unwrap();
+    let _p16 =
+        b.push_local(param_meta(ty(pool.alloc_term(.optional, wrapper_ptr.core.raw_u32())))).unwrap();
     let l_buf = b.push_local(local_meta(ty(vec_u8), .mutable = true)).unwrap();
     let l_buf32 = b.push_local(local_meta(ty(vec_u32), .mutable = true)).unwrap();
     let root = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
@@ -10093,29 +10146,67 @@ test wave33a_drop_owning_buffers_void_map_and_optional_ptr_disjointness_with_neg
     let payload = Place { root: .param, ordinal: 13u32 }.payload(1u32, 0u32, site).unwrap();
     let dst = Place { root: .param, ordinal: 14u32 }
     let src = Place { root: .param, ordinal: 15u32 }
-    let child = Place { root: .param, ordinal: 16u32 }
-        .payload(1u32, 0u32, site)
-        .unwrap()
-        .project(0u32, site)
-        .unwrap()
-        .pointee(site)
-        .unwrap();
-    let storage = |p: Place| p.project(0u32, site).unwrap().project(0u32, site).unwrap().pointee(site).unwrap();
+    let child =
+        Place { root: .param, ordinal: 16u32 }
+            .payload(1u32, 0u32, site)
+            .unwrap()
+            .project(0u32, site)
+            .unwrap()
+            .pointee(site)
+            .unwrap();
+    let storage =
+        |p: Place| p.project(0u32, site).unwrap().project(0u32, site).unwrap().pointee(site).unwrap();
     let to_dst = graphs.Link { slot: .register(root), place: storage(dst) }
     let to_src = graphs.Link { slot: .register(root), place: storage(src) }
     let to_payload = graphs.Link { slot: .register(root), place: storage(payload) }
-    std.panic.assert(not alias_domain.kill_may_invalidate_view(
-        fc, body.ref, storage(payload), to_dst, .drop_trait = drop_trait,
-    ));
-    std.panic.assert(not alias_domain.kill_may_invalidate_view(
-        fc, body.ref, storage(dst), to_payload, .drop_trait = drop_trait,
-    ));
-    std.panic.assert(alias_domain.kill_may_invalidate_view(
-        fc, body.ref, storage(payload), to_src, .drop_trait = drop_trait,
-    ));
-    std.panic.assert(alias_domain.kill_may_invalidate_view(
-        fc, body.ref, storage(child), to_dst, .drop_trait = drop_trait,
-    ));
+    std
+        .panic
+        .assert(
+            not alias_domain
+                .kill_may_invalidate_view(
+                    fc,
+                    body.ref,
+                    storage(payload),
+                    to_dst,
+                    .drop_trait = drop_trait,
+                )
+        );
+    std
+        .panic
+        .assert(
+            not alias_domain
+                .kill_may_invalidate_view(
+                    fc,
+                    body.ref,
+                    storage(dst),
+                    to_payload,
+                    .drop_trait = drop_trait,
+                )
+        );
+    std
+        .panic
+        .assert(
+            alias_domain
+                .kill_may_invalidate_view(
+                    fc,
+                    body.ref,
+                    storage(payload),
+                    to_src,
+                    .drop_trait = drop_trait,
+                )
+        );
+    std
+        .panic
+        .assert(
+            alias_domain
+                .kill_may_invalidate_view(
+                    fc,
+                    body.ref,
+                    storage(child),
+                    to_dst,
+                    .drop_trait = drop_trait,
+                )
+        );
 }
 
 test wave33a_optional_take_cell_kill_renewal_and_negative_without_write {
@@ -11571,9 +11662,7 @@ test wave35a_alias_domain_parity_suite {
     var ptc = luna_resolution.PtcSolver.new();
     ptc
         .assume(
-            luna_resolution
-                .PtcProp
-                .trait_sat {
+            luna_resolution.PtcProp.trait_sat {
                 subject: ty(t_open),
                 trait_decl: anim_trait,
                 args: ExtraSlice.EMPTY,
@@ -12135,7 +12224,8 @@ test wave36a_pointer_slot_descendant_kill_and_transported_owning_container {
     let other = self_root.project(2u32, site).unwrap().pointee(site).unwrap();
     let other_field = other.project(0u32, site).unwrap();
     let app_link = graphs.Link { slot: .local(loc_app), place: self_app_deref, structural: false }
-    let field_link = graphs.Link { slot: .local(loc_elem), place: self_app_deref_backend, structural: false }
+    let field_link = graphs
+        .Link { slot: .local(loc_elem), place: self_app_deref_backend, structural: false }
     std.panic.assert(not alias_domain.kill_may_invalidate_view(fc, body.ref, other_field, app_link));
     std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, other, app_link));
     std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, other_field, field_link));
@@ -12404,8 +12494,7 @@ test wave36a_quote_impl_proof_disjoint_roots_direct_slot_and_immutable_array {
                 [
                     luna_fcu.ImplRequirement.satisfies(b0_ty, alloc_trait),
                     luna_fcu.ImplRequirement.satisfies(b1_ty, alloc_trait),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     std
         .panic
@@ -12493,11 +12582,18 @@ test wave36a_quote_impl_proof_disjoint_roots_direct_slot_and_immutable_array {
         let _p0 = bi.push_local(param_meta(pv32)).unwrap();
         let _p1 = bi.push_local(param_meta(pv64)).unwrap();
         let other_alloc = pool.alloc_term(RawTermTag.rigid_type, 304u32);
-        let other = pool.application(
-            RawTermTag.nominal, d_cur, [TermId.ty_u64, other_alloc, q_hole].as_slice(),
-        );
+        let other =
+            pool
+                .application(
+                    RawTermTag.nominal,
+                    d_cur,
+                    [TermId.ty_u64, other_alloc, q_hole].as_slice(),
+                );
         let other_env =
-            pool.intern_env([RuntimeAtom { kind: .bound_var, payload_a: 2u32, payload_b: 2u32 }].as_slice());
+            pool
+                .intern_env(
+                    [RuntimeAtom { kind: .bound_var, payload_a: 2u32, payload_b: 2u32 }].as_slice(),
+                );
         let other_ptr = TypeRef.with_env(pool.alloc_term(RawTermTag.pointer, other.raw_u32()), other_env);
         let graph = bi.push_local(param_meta(other_ptr)).unwrap();
         let row = bi.push_local(param_meta(ptr_of(fc, TermId.ty_u32))).unwrap();
@@ -12517,9 +12613,16 @@ test wave36a_quote_impl_proof_disjoint_roots_direct_slot_and_immutable_array {
         -- The column allocation contains u32, not the allocator. Require
         -- its verified quote witness when the second input uses a
         -- different allocator and keep rejecting pointers to the row.
-        let columns = Place { root: .param, ordinal: 0u32 }
-            .project(2u32, site).unwrap().pointee(site).unwrap()
-            .project(1u32, site).unwrap().project(0u32, site).unwrap();
+        let columns =
+            Place { root: .param, ordinal: 0u32 }
+                .project(2u32, site)
+                .unwrap()
+                .pointee(site)
+                .unwrap()
+                .project(1u32, site)
+                .unwrap()
+                .project(0u32, site)
+                .unwrap();
         let remote = graphs.Link {
             slot: .local(graph),
             place: Place { root: .param, ordinal: 2u32 },
@@ -12531,11 +12634,21 @@ test wave36a_quote_impl_proof_disjoint_roots_direct_slot_and_immutable_array {
             structural: true,
         }
         let overlaps =
-            alias_domain.kill_may_invalidate_view(fc, b_empty.ref, columns, remote, .drop_trait = drop_trait);
+            alias_domain
+                .kill_may_invalidate_view(fc, b_empty.ref, columns, remote, .drop_trait = drop_trait);
         std.panic.assert_eq(overlaps, case_id != 0u32);
-        std.panic.assert(
-            alias_domain.kill_may_invalidate_view(fc, b_empty.ref, columns, inline_row, .drop_trait = drop_trait),
-        );
+        std
+            .panic
+            .assert(
+                alias_domain
+                    .kill_may_invalidate_view(
+                        fc,
+                        b_empty.ref,
+                        columns,
+                        inline_row,
+                        .drop_trait = drop_trait,
+                    ),
+            );
     }
 
     -- (b) Ownership-disjoint roots (`*StringPool` vs `*PackageSources`) are disjoint,
@@ -12774,8 +12887,7 @@ test wave36a_quote_impl_proof_disjoint_roots_direct_slot_and_immutable_array {
                     2u32,
                     TermId.ty_ptr_u8.raw_u32(),
                     TermId.ty_usize.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let tup_scalar =
         pool
@@ -13260,9 +13372,7 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
     var ptc = luna_resolution.PtcSolver.new();
     ptc
         .assume(
-            luna_resolution
-                .PtcProp
-                .trait_sat {
+            luna_resolution.PtcProp.trait_sat {
                 subject: ty(n_rigid),
                 trait_decl: norm_trait,
                 args: ExtraSlice.EMPTY,
@@ -13288,33 +13398,40 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
         let storage =
             root.project(1u32, actual).unwrap().project(0u32, actual).unwrap().pointee(actual).unwrap();
         let edge = graphs.Link { slot: .local(handle), place: target }
-        std.panic.assert(
-            alias_domain.kill_may_invalidate_view(fc, packet.ref, storage, edge, .drop_trait = drop_trait),
-        );
-        let overlaps = alias_domain.kill_may_invalidate_view(
-            fc,
-            packet.ref,
-            storage,
-            edge,
-            .ptc = ptc.ref,
-            .drop_trait = drop_trait,
-        );
+        std
+            .panic
+            .assert(
+                alias_domain
+                    .kill_may_invalidate_view(fc, packet.ref, storage, edge, .drop_trait = drop_trait),
+            );
+        let overlaps =
+            alias_domain
+                .kill_may_invalidate_view(
+                    fc,
+                    packet.ref,
+                    storage,
+                    edge,
+                    .ptc = ptc.ref,
+                    .drop_trait = drop_trait,
+                );
         std.panic.assert_eq(overlaps, directory != vec_u32);
     }
 
     -- A quote forwarded only to an inner allocation does not make its
     -- handle an inline element. Storing the type as data remains open.
     for element in [ast_tree_a, evil_tree_a] {
-        let overlaps = alias_domain.typed_buffer_may_invalidate_open_env(
-            fc,
-            body_q.ref,
-            ptc.ref,
-            [element].as_slice(),
-            n_rigid,
-            .ty_env = q_env,
-            .drop_trait = drop_trait,
-            .alloc_only = true,
-        );
+        let overlaps =
+            alias_domain
+                .typed_buffer_may_invalidate_open_env(
+                    fc,
+                    body_q.ref,
+                    ptc.ref,
+                    [element].as_slice(),
+                    n_rigid,
+                    .ty_env = q_env,
+                    .drop_trait = drop_trait,
+                    .alloc_only = true,
+                );
         std.panic.assert_eq(overlaps, element == evil_tree_a);
     }
     -- Full retirement of a nested directory must inspect its owned
@@ -13322,15 +13439,17 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
     -- unresolved parameter must both remain possible aliases.
     for argument in [TermId.ty_u32, norm_impl_ty, n_rigid] {
         let outer_args = [argument];
-        let overlaps = alias_domain.typed_buffer_may_invalidate_open_env(
-            fc,
-            body_q.ref,
-            ptc.ref,
-            [vec_s_subj].as_slice(),
-            n_rigid,
-            .drop_trait = drop_trait,
-            .elem_env = outer_args.as_slice(),
-        );
+        let overlaps =
+            alias_domain
+                .typed_buffer_may_invalidate_open_env(
+                    fc,
+                    body_q.ref,
+                    ptc.ref,
+                    [vec_s_subj].as_slice(),
+                    n_rigid,
+                    .drop_trait = drop_trait,
+                    .elem_env = outer_args.as_slice(),
+                );
         std.panic.assert_eq(overlaps, argument != TermId.ty_u32);
     }
     let owner_e = fc.decls.add(.exported = true);
@@ -13788,7 +13907,6 @@ test wave37a_alloc_root_quote_forward_cycle_open_target_and_by_value_direct_slot
 }
 
 -- ── Wave 38 (Issues 0102, 0167, 0389, 0416, 0417, 0421) ──────────────────────
-
 test wave38_0416_empty_closure_carried_view_positive_and_capturing_negative {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
@@ -13810,7 +13928,14 @@ test wave38_0416_empty_closure_carried_view_positive_and_capturing_negative {
     let ptr_ctx =
         pool.intern(RawTermTag.closure_context_value, 0u32, [1u32, ptr_i32_t.core.raw_u32()].as_slice());
     let cap_clo_ty =
-        ty(pool.intern(RawTermTag.contextual_closure, 0u32, [ptr_ctx.raw_u32(), clo_fn.raw_u32()].as_slice()));
+        ty(
+            pool
+                .intern(
+                    RawTermTag.contextual_closure,
+                    0u32,
+                    [ptr_ctx.raw_u32(), clo_fn.raw_u32()].as_slice(),
+                ),
+        );
 
     -- `pub fn call(p: *i32, f: %c fn(i32) -> i32) -> i32 where requires separated(p, carried_view(f))`
     let callee = fc.decls.add(.exported = true);
@@ -13821,8 +13946,7 @@ test wave38_0416_empty_closure_carried_view_positive_and_capturing_negative {
         action: .separated,
         place: Place { root: .param, ordinal: 0u32 },
         target: Place { root: .param, ordinal: 1u32, carried: true },
-    }
-        .encode(c_words.ref);
+    }.encode(c_words.ref);
     Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } }.encode(c_words.ref);
     std.panic.assert(fc.decls.set_contract(callee, c_words.as_slice()));
 
@@ -13864,15 +13988,14 @@ test wave38_0416_empty_closure_carried_view_positive_and_capturing_negative {
             let x_r2 = b.local_read(x).unwrap();
             let ptr_init = b.push_expr(RawOp.address_of, x_r2.raw_u32().as(u64), ptr_i32_t);
             stmts.push(b.push_expr(RawOp.let_op, pack2(ptr.raw_u32(), ptr_init.raw_u32()), unit_t));
-            let pkt =
-                [
-                    BodyOperand.word(1u32),
-                    .word(1u32),
-                    .local(clo_param),
-                    .local(ptr),
-                    .ty(ptr_i32_t),
-                    .absent,
-                ];
+            let pkt = [
+                BodyOperand.word(1u32),
+                .word(1u32),
+                .local(clo_param),
+                .local(ptr),
+                .ty(ptr_i32_t),
+                .absent,
+            ];
             b.packet_expr(RawOp.closure, .expr(clo_body), pkt.as_slice(), cap_clo_ty).unwrap()
         }
         let fn_expr = b.push_expr(RawOp.function, callee.raw_u32().as(u64), ty(callee_sig));
@@ -13916,8 +14039,7 @@ test wave38_0417_empty_record_carried_view_positive_and_pointer_negative {
             action: .separated,
             place: Place { root: .param, ordinal: 0u32 },
             target: Place { root: .param, ordinal: 1u32, carried: true },
-        }
-            .encode(c_words.ref);
+        }.encode(c_words.ref);
         Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } }.encode(c_words.ref);
         std.panic.assert(fc.decls.set_contract(consume, c_words.as_slice()));
 
@@ -14040,7 +14162,9 @@ test wave38_0421_quote_view_override_const_ptr_positive_and_nonempty_negative {
         let u_views = [0u32, region_req.raw_u32(), store_tr.raw_u32()];
         std
             .panic
-            .assert(fc.decls.set_contract(use_store, u_words.as_slice(), .effect_views = u_views.as_slice()));
+            .assert(
+                fc.decls.set_contract(use_store, u_words.as_slice(), .effect_views = u_views.as_slice()),
+            );
 
         let run_decl = fc.decls.add(.exported = true);
         set_fn_sig(fc, run_decl, Slice<TermId>.empty(), TermId.ty_void);
@@ -14121,7 +14245,14 @@ test wave38_0102_container_write_provenance_param_global_slot1_and_dual_write {
         );
     let ptr_vec_ptr_i32 = ptr_of(fc, vec_ptr_i32.core);
     let vec_i32 =
-        ty(pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, TermId.ty_i32.raw_u32()].as_slice()));
+        ty(
+            pool
+                .intern(
+                    RawTermTag.nominal,
+                    0u32,
+                    [vec_decl.raw_u32(), 1u32, TermId.ty_i32.raw_u32()].as_slice(),
+                ),
+        );
     let ptr_vec_i32 = ptr_of(fc, vec_i32.core);
 
     -- `pub fn push<T>(*self: *Vec<T>, value: T)` with `outcomes write(self)` (NO explicit `connect`!).
@@ -14327,7 +14458,8 @@ test wave38_0167_outer_effect_abort_emits_unwind_cleanup_for_live_inner_continua
         let k_pat = b.push_pattern(RawPatOp.binding, pack2(k_local.raw_u32(), k_wild.raw_u32()));
 
         let inner_req_pkt = [BodyOperand.decl(inner_eff), .word(0u32), .ty(op_sig), .word(0u32)];
-        let inner_req = b.packet_expr(RawOp.effect_request, .word(2u32), inner_req_pkt.as_slice(), u32_t).unwrap();
+        let inner_req =
+            b.packet_expr(RawOp.effect_request, .word(2u32), inner_req_pkt.as_slice(), u32_t).unwrap();
 
         let outer_op = if mode == 1u32 { outer_dir } else { outer_cap }
         let outer_abi: u32 = if mode == 1u32 { 0u32 } else { 2u32 }
@@ -14343,39 +14475,37 @@ test wave38_0167_outer_effect_abort_emits_unwind_cleanup_for_live_inner_continua
         } else {
             outer_req
         }
-        let inner_h_pkt =
-            [
-                BodyOperand.word(1u32),
-                .word(0u32),
-                .decl(inner_eff),
-                .word(0u32),
-                .word(2u32),
-                .absent,
-                .ty(u32_t),
-                .word(1u32),
-                .pat(k_pat),
-                .absent,
-                .expr(arm_body),
-            ];
+        let inner_h_pkt = [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(inner_eff),
+            .word(0u32),
+            .word(2u32),
+            .absent,
+            .ty(u32_t),
+            .word(1u32),
+            .pat(k_pat),
+            .absent,
+            .expr(arm_body),
+        ];
         let inner_handle =
             b.packet_expr(RawOp.effect_handle, .expr(inner_req), inner_h_pkt.as_slice(), u32_t).unwrap();
 
         let wild = b.push_pattern(RawPatOp.wild, 0u64);
         let fallback = b.push_expr(RawOp.lit_u64, 40u64, u32_t);
-        let outer_h_pkt =
-            [
-                BodyOperand.word(1u32),
-                .word(0u32),
-                .decl(outer_op),
-                .word(0u32),
-                .word(outer_abi),
-                .absent,
-                .ty(u32_t),
-                .word(1u32),
-                .pat(wild),
-                .absent,
-                .expr(fallback),
-            ];
+        let outer_h_pkt = [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(outer_op),
+            .word(0u32),
+            .word(outer_abi),
+            .absent,
+            .ty(u32_t),
+            .word(1u32),
+            .pat(wild),
+            .absent,
+            .expr(fallback),
+        ];
         let root =
             b.packet_expr(RawOp.effect_handle, .expr(inner_handle), outer_h_pkt.as_slice(), u32_t).unwrap();
         let body = b.finish(root).unwrap();
@@ -14385,7 +14515,11 @@ test wave38_0167_outer_effect_abort_emits_unwind_cleanup_for_live_inner_continua
         var saw_unwind_k = false;
         for i in 0usize..plan.sites.len() {
             let s = plan.sites.get(i).unwrap();
-            if s.site_expr == outer_req and s.runs_on_unwind and (s.kind matches .drop_local(loc) if loc == k_local) {
+            if
+                s.site_expr == outer_req
+                    and s.runs_on_unwind
+                    and (s.kind matches .drop_local(loc) if loc == k_local)
+            {
                 saw_unwind_k = true;
             }
         }
@@ -14432,11 +14566,17 @@ test wave38_0389_same_vector_guard_drop_rejects_after_buffer_kill_while_sibling_
     let vec_mutex =
         pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, mutex_u32.raw_u32()].as_slice());
     let vec_u32 =
-        pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, TermId.ty_u32.raw_u32()].as_slice());
+        pool
+            .intern(
+                RawTermTag.nominal,
+                0u32,
+                [vec_decl.raw_u32(), 1u32, TermId.ty_u32.raw_u32()].as_slice(),
+            );
     let vec_drop_impl = fc.decls.add();
     var vidx = ImplIndexBuilder.new();
     let tv0 = pool.try_bound(0u32, 0u32, 0u32).unwrap();
-    let vec_generic = pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, tv0.raw_u32()].as_slice());
+    let vec_generic =
+        pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, tv0.raw_u32()].as_slice());
     std
         .panic
         .assert(
@@ -14466,13 +14606,15 @@ test wave38_0389_same_vector_guard_drop_rejects_after_buffer_kill_while_sibling_
             .intern(
                 RawTermTag.refinement,
                 0u32,
-                [ptr_mutex_u32.core.raw_u32(), TermId.ty_reachability.raw_u32(), f0_deref_rt.raw_u32()].as_slice(),
+                [ptr_mutex_u32.core.raw_u32(), TermId.ty_reachability.raw_u32(), f0_deref_rt.raw_u32()]
+                    .as_slice(),
             );
     let get_gate = fc.decls.add(.exported = true);
     let get_sig = make_fn_sig_exact(fc, [ptr_of(fc, vec_mutex).core].as_slice(), ret_gate_ty);
     std.panic.assert(fc.decls.set_signature(get_gate, TypeId.from_term(pool, get_sig).unwrap()));
     let site0 = ExprId.new(0u32).unwrap();
-    let buf_place = Place { root: .param, ordinal: 0u32 }.project(0u32, site0).unwrap().pointee(site0).unwrap();
+    let buf_place =
+        Place { root: .param, ordinal: 0u32 }.project(0u32, site0).unwrap().pointee(site0).unwrap();
     var get_words = Vec<u32>.new();
     Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } }.encode(get_words.ref);
     std.panic.assert(fc.decls.set_contract(get_gate, get_words.as_slice()));
@@ -14549,8 +14691,9 @@ test wave38_0389_same_vector_guard_drop_rejects_after_buffer_kill_while_sibling_
         let root = b.block([bind_g, grow_call].as_slice(), ret_unit, void_t).unwrap();
         let body = b.finish(root).unwrap();
         let cfg = build_cfg(body.ref).unwrap();
-        let drop_site =
-            [CleanupSite { site_expr: root, kind: .drop_local(g_local), runs_on_unwind: false, witness: wi }];
+        let drop_site = [
+            CleanupSite { site_expr: root, kind: .drop_local(g_local), runs_on_unwind: false, witness: wi },
+        ];
         var orc = oracle.Oracle {}
         var sig = signatures.Signature.read(fc, caller).unwrap();
         let res =
@@ -14574,7 +14717,6 @@ test wave38_0389_same_vector_guard_drop_rejects_after_buffer_kill_while_sibling_
 }
 
 -- ── Wave 4 P0 Regressions (VecDequeSlice Clone, fast_num scalar_flow, staged_lookup purity) ──
-
 test p0_concrete_view_witness_allows_open_generic_args_and_forbids_bare_binder {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
@@ -14594,67 +14736,62 @@ test p0_concrete_view_witness_allows_open_generic_args_and_forbids_bare_binder {
         pool.intern(RawTermTag.associated_type, clone_tr.raw_u32(), [open_t.raw_u32(), 0u32].as_slice());
 
     var b = BodyIrBuilder.new(owner);
-    let rec_slice =
-        BodyWitnessRecord {
-            kind: .frozen_impl(impl_decl),
-            trait_decl: clone_tr,
-            phase: .runtime_phase,
-            subject: ty(slice_of_t),
-            impl_subst: ExtraSlice.EMPTY,
-            env_deliveries: ExtraSlice.EMPTY,
-        }
-    let rec_ptr =
-        BodyWitnessRecord {
-            kind: .frozen_impl(impl_decl),
-            trait_decl: clone_tr,
-            phase: .runtime_phase,
-            subject: ty(ptr_of_t),
-            impl_subst: ExtraSlice.EMPTY,
-            env_deliveries: ExtraSlice.EMPTY,
-        }
-    let rec_bare_t =
-        BodyWitnessRecord {
-            kind: .frozen_impl(impl_decl),
-            trait_decl: clone_tr,
-            phase: .runtime_phase,
-            subject: ty(open_t),
-            impl_subst: ExtraSlice.EMPTY,
-            env_deliveries: ExtraSlice.EMPTY,
-        }
-    let rec_assoc =
-        BodyWitnessRecord {
-            kind: .frozen_impl(impl_decl),
-            trait_decl: clone_tr,
-            phase: .runtime_phase,
-            subject: ty(assoc_proj),
-            impl_subst: ExtraSlice.EMPTY,
-            env_deliveries: ExtraSlice.EMPTY,
-        }
+    let rec_slice = BodyWitnessRecord {
+        kind: .frozen_impl(impl_decl),
+        trait_decl: clone_tr,
+        phase: .runtime_phase,
+        subject: ty(slice_of_t),
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
+    let rec_ptr = BodyWitnessRecord {
+        kind: .frozen_impl(impl_decl),
+        trait_decl: clone_tr,
+        phase: .runtime_phase,
+        subject: ty(ptr_of_t),
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
+    let rec_bare_t = BodyWitnessRecord {
+        kind: .frozen_impl(impl_decl),
+        trait_decl: clone_tr,
+        phase: .runtime_phase,
+        subject: ty(open_t),
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
+    let rec_assoc = BodyWitnessRecord {
+        kind: .frozen_impl(impl_decl),
+        trait_decl: clone_tr,
+        phase: .runtime_phase,
+        subject: ty(assoc_proj),
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
     let ret = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
     let body = b.finish(ret).unwrap();
 
     -- Concrete nominal head `Slice<T>` and pointer `*T` with open generic params (bound or rigid)
     -- are valid concrete impl subjects (VecDequeSlice<T> / KeyTable32<SLOTS> derive Clone).
     let rigid_t = pool.alloc_term(RawTermTag.rigid_type, slice_decl.raw_u32());
-    let slice_of_rigid = pool.intern(RawTermTag.nominal, slice_decl.raw_u32(), [rigid_t.raw_u32()].as_slice());
-    let rec_slice_rigid =
-        BodyWitnessRecord {
-            kind: .frozen_impl(impl_decl),
-            trait_decl: clone_tr,
-            phase: .runtime_phase,
-            subject: ty(slice_of_rigid),
-            impl_subst: ExtraSlice.EMPTY,
-            env_deliveries: ExtraSlice.EMPTY,
-        }
-    let rec_bare_rigid =
-        BodyWitnessRecord {
-            kind: .frozen_impl(impl_decl),
-            trait_decl: clone_tr,
-            phase: .runtime_phase,
-            subject: ty(rigid_t),
-            impl_subst: ExtraSlice.EMPTY,
-            env_deliveries: ExtraSlice.EMPTY,
-        }
+    let slice_of_rigid =
+        pool.intern(RawTermTag.nominal, slice_decl.raw_u32(), [rigid_t.raw_u32()].as_slice());
+    let rec_slice_rigid = BodyWitnessRecord {
+        kind: .frozen_impl(impl_decl),
+        trait_decl: clone_tr,
+        phase: .runtime_phase,
+        subject: ty(slice_of_rigid),
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
+    let rec_bare_rigid = BodyWitnessRecord {
+        kind: .frozen_impl(impl_decl),
+        trait_decl: clone_tr,
+        phase: .runtime_phase,
+        subject: ty(rigid_t),
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
     std.panic.assert(calls.witness_concrete_view_subject_valid(pool, body.ref, rec_slice));
     std.panic.assert(calls.witness_concrete_view_subject_valid(pool, body.ref, rec_slice_rigid));
     std.panic.assert(calls.witness_concrete_view_subject_valid(pool, body.ref, rec_ptr));
@@ -14723,9 +14860,13 @@ test p0_comptime_value_ref_receiver_mutation_havocs_sequence_length {
 
     -- Impure comptime helper `push(self: List<u64>, v: u64) -> void` (value-ref receiver, no `address_of`).
     let push_fn = fc.decls.add(.exported = true);
-    let push_raw = make_fn_sig_exact(
-        fc, [list_u64.core, TermId.ty_u64].as_slice(), TermId.ty_void, .is_comptime = true,
-    );
+    let push_raw =
+        make_fn_sig_exact(
+            fc,
+            [list_u64.core, TermId.ty_u64].as_slice(),
+            TermId.ty_void,
+            .is_comptime = true,
+        );
     let push_sig = pool.alloc_term(RawTermTag.comptime_function, push_raw.raw_u32());
     std.panic.assert(fc.decls.set_signature(push_fn, TypeId.from_term(pool, push_sig).unwrap()));
 
@@ -14740,7 +14881,8 @@ test p0_comptime_value_ref_receiver_mutation_havocs_sequence_length {
 
         var b = BodyIrBuilder.new(caller);
         let xs = b.push_local(local_meta(list_u64, .mutable = true)).unwrap();
-        let empty_seq = b.packet_expr(RawOp.array, .word(0u32), Slice<BodyOperand>.empty(), list_u64).unwrap();
+        let empty_seq =
+            b.packet_expr(RawOp.array, .word(0u32), Slice<BodyOperand>.empty(), list_u64).unwrap();
         let bind_xs = b.push_expr(RawOp.let_op, pack2(xs.raw_u32(), empty_seq.raw_u32()), void_t);
 
         let rd_xs2 = b.local_read(xs).unwrap();
@@ -14781,7 +14923,8 @@ test p0_private_pure_comptime_fn_certifies_pure_in_oracle_and_purity_stack {
     let helper_sig = pool.alloc_term(RawTermTag.comptime_function, helper_raw.raw_u32());
     std.panic.assert(fc.decls.set_signature(helper, TypeId.from_term(pool, helper_sig).unwrap()));
     var helper_words = Vec<u32>.new();
-    Fact { action: .system_event, place: Place { root: .external, ordinal: 0u32 } }.encode(helper_words.ref);
+    Fact { action: .system_event, place: Place { root: .external, ordinal: 0u32 } }
+        .encode(helper_words.ref);
     std.panic.assert(fc.decls.set_contract(helper, helper_words.as_slice()));
 
     -- Private `pure comptime fn` calling `helper()` (analogous to `mask_bit_positions` in `pext_hash.fl`).
@@ -14806,7 +14949,7 @@ test p0_private_pure_comptime_fn_certifies_pure_in_oracle_and_purity_stack {
         verify_fn_unit(pt.ref, priv_ct, body.ref, ov.ref)# {
             emit_diag(_) => std.panic.panic("unexpected diagnostic"),
         }
-            .unwrap();
+        .unwrap();
     std.panic.assert(out.summary.purity >= 4u8);
     std.panic.assert(out.summary.flags.is_pure);
     std.panic.assert(out.summary.flags.no_sync);
@@ -14923,9 +15066,12 @@ test gc_lyndon_distinct_stack_owning_buffers_accepts_owned_and_rejects_same_or_p
     let ret = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
     let body = b.finish(ret).unwrap();
 
-    let pa = Place { root: .stack, ordinal: la.raw_u32() }.project(0u32, ret).unwrap().pointee(ret).unwrap();
-    let pb = Place { root: .stack, ordinal: lb.raw_u32() }.project(0u32, ret).unwrap().pointee(ret).unwrap();
-    let pp = Place { root: .stack, ordinal: lp.raw_u32() }.project(0u32, ret).unwrap().pointee(ret).unwrap();
+    let pa =
+        Place { root: .stack, ordinal: la.raw_u32() }.project(0u32, ret).unwrap().pointee(ret).unwrap();
+    let pb =
+        Place { root: .stack, ordinal: lb.raw_u32() }.project(0u32, ret).unwrap().pointee(ret).unwrap();
+    let pp =
+        Place { root: .stack, ordinal: lp.raw_u32() }.project(0u32, ret).unwrap().pointee(ret).unwrap();
 
     std
         .panic
@@ -14936,56 +15082,133 @@ test gc_lyndon_distinct_stack_owning_buffers_accepts_owned_and_rejects_same_or_p
     let direct = Place { root: .stack, ordinal: counter.raw_u32() }
     let field = Place { root: .param, ordinal: 0u32 }.project(0u32, ret).unwrap().pointee(ret).unwrap();
     var words = Vec<u32>.new();
-    std.panic.assert(not alias_domain.typed_buffer_disjoint_from_direct_local(
-        fc, body.ref, pa, direct, .drop_trait = drop_tr,
-    ));
+    std
+        .panic
+        .assert(
+            not alias_domain
+                .typed_buffer_disjoint_from_direct_local(
+                    fc,
+                    body.ref,
+                    pa,
+                    direct,
+                    .drop_trait = drop_tr,
+                )
+        );
     Fact { action: .returned, place: field, target: Place.ALLOC_ONLY_KILL }.encode(words.ref);
     -- Matching ordinals on an unrelated formal are not a receiver view.
     std.panic.assert(fc.decls.set_contract(unrelated, words.as_slice()));
-    std.panic.assert(not alias_domain.typed_buffer_disjoint_from_direct_local(
-        fc, body.ref, pa, direct, .drop_trait = drop_tr,
-    ));
+    std
+        .panic
+        .assert(
+            not alias_domain
+                .typed_buffer_disjoint_from_direct_local(
+                    fc,
+                    body.ref,
+                    pa,
+                    direct,
+                    .drop_trait = drop_tr,
+                )
+        );
     let first = Place { root: .param, ordinal: 0u32 }
     let second = Place { root: .param, ordinal: 1u32 }
     let left = first.project(0u32, ret).unwrap().project(0u32, ret).unwrap().pointee(ret).unwrap();
     let right = first.project(1u32, ret).unwrap().project(0u32, ret).unwrap().pointee(ret).unwrap();
     let alias = second.project(0u32, ret).unwrap().project(0u32, ret).unwrap().pointee(ret).unwrap();
     let length = first.project(1u32, ret).unwrap().project(1u32, ret).unwrap().pointee(ret).unwrap();
-    std.panic.assert(not alias_domain.distinct_stack_owning_buffers(
-        fc, body.ref, left, right, .drop_trait = drop_tr,
-    ));
+    std
+        .panic
+        .assert(
+            not alias_domain
+                .distinct_stack_owning_buffers(
+                    fc,
+                    body.ref,
+                    left,
+                    right,
+                    .drop_trait = drop_tr,
+                )
+        );
     std.panic.assert(fc.decls.set_contract(member, words.as_slice()));
     -- Only a direct owner with an allocation contract qualifies. Two
     -- receiver parameters can be aliases, even at identical field paths.
-    std.panic.assert(alias_domain.distinct_stack_owning_buffers(
-        fc, body.ref, left, right, .drop_trait = drop_tr,
-    ));
-    std.panic.assert(alias_domain.distinct_stack_owning_buffers(
-        fc, body.ref, left, pb, .drop_trait = drop_tr,
-    ));
+    std
+        .panic
+        .assert(
+            alias_domain
+                .distinct_stack_owning_buffers(
+                    fc,
+                    body.ref,
+                    left,
+                    right,
+                    .drop_trait = drop_tr,
+                )
+        );
+    std
+        .panic
+        .assert(
+            alias_domain
+                .distinct_stack_owning_buffers(
+                    fc,
+                    body.ref,
+                    left,
+                    pb,
+                    .drop_trait = drop_tr,
+                )
+        );
     let uncertain = [left, alias, length, pp];
     for i in 0usize..uncertain.len() {
-        std.panic.assert(not alias_domain.distinct_stack_owning_buffers(
-            fc, body.ref, left, uncertain[i].*, .drop_trait = drop_tr,
-        ));
+        std
+            .panic
+            .assert(
+                not alias_domain
+                    .distinct_stack_owning_buffers(
+                        fc,
+                        body.ref,
+                        left,
+                        uncertain[i].*,
+                        .drop_trait = drop_tr,
+                    )
+            );
     }
-    std.panic.assert(alias_domain.typed_buffer_disjoint_from_direct_local(
-        fc, body.ref, pa, direct, .drop_trait = drop_tr,
-    ));
-    let other = Place { root: .stack, ordinal: la.raw_u32() }.project(1u32, ret).unwrap().pointee(ret).unwrap();
+    std
+        .panic
+        .assert(
+            alias_domain
+                .typed_buffer_disjoint_from_direct_local(
+                    fc,
+                    body.ref,
+                    pa,
+                    direct,
+                    .drop_trait = drop_tr,
+                )
+        );
+    let other =
+        Place { root: .stack, ordinal: la.raw_u32() }.project(1u32, ret).unwrap().pointee(ret).unwrap();
     let rejected = [pp, other];
     for i in 0usize..2usize {
-        std.panic.assert(not alias_domain.typed_buffer_disjoint_from_direct_local(
-            fc, body.ref, rejected[i].*, direct, .drop_trait = drop_tr,
-        ));
+        std
+            .panic
+            .assert(
+                not alias_domain
+                    .typed_buffer_disjoint_from_direct_local(
+                        fc,
+                        body.ref,
+                        rejected[i].*,
+                        direct,
+                        .drop_trait = drop_tr,
+                    )
+            );
     }
     -- Same local and pointer local must remain rejected.
     std
         .panic
-        .assert(not alias_domain.distinct_stack_owning_buffers(fc, body.ref, pa, pa, .drop_trait = drop_tr));
+        .assert(
+            not alias_domain.distinct_stack_owning_buffers(fc, body.ref, pa, pa, .drop_trait = drop_tr),
+        );
     std
         .panic
-        .assert(not alias_domain.distinct_stack_owning_buffers(fc, body.ref, pa, pp, .drop_trait = drop_tr));
+        .assert(
+            not alias_domain.distinct_stack_owning_buffers(fc, body.ref, pa, pp, .drop_trait = drop_tr),
+        );
 }
 
 test witnessed_pointer_uses_the_declared_formal_not_evaluation_order {
@@ -15026,13 +15249,20 @@ test witnessed_pointer_uses_the_declared_formal_not_evaluation_order {
         var witness = witness_rec(subject, iface);
         witness.kind = .frozen_impl(owner);
         let slot = b.push_witness(witness).unwrap();
-        let member = mode match { 0u32 => req, 1u32 => method, _ => alien, }
-        let head = b.packet_expr(
-            RawOp.trait_method,
-            .decl(member),
-            [BodyOperand.decl(iface), .word(0u32), .word(0u32), .ty(subject)].as_slice(),
-            ty(sig),
-        ).unwrap();
+        let member = mode match {
+            0u32 => req,
+            1u32 => method,
+            _ => alien,
+        }
+        let head =
+            b
+                .packet_expr(
+                    RawOp.trait_method,
+                    .decl(member),
+                    [BodyOperand.decl(iface), .word(0u32), .word(0u32), .ty(subject)].as_slice(),
+                    ty(sig),
+                )
+                .unwrap();
         let second = b.local_read(q).unwrap();
         let first = b.local_read(p).unwrap();
         let args = [
@@ -15104,15 +15334,17 @@ test generic_store_keeps_inferred_dependencies_and_declared_connections {
         let body = b.finish(call).unwrap();
         let cfg = build_cfg(body.ref).unwrap();
         let sig = signatures.Signature.read(fc, caller).unwrap();
-        let checked = memory_effects.analyze(
-            fc,
-            body.ref,
-            cfg.ref,
-            calls.ref,
-            Slice<CleanupSite>.empty(),
-            Slice<u32>.empty(),
-            sig.ref,
-        );
+        let checked =
+            memory_effects
+                .analyze(
+                    fc,
+                    body.ref,
+                    cfg.ref,
+                    calls.ref,
+                    Slice<CleanupSite>.empty(),
+                    Slice<u32>.empty(),
+                    sig.ref,
+                );
         if mode == 0usize {
             std.panic.assert(checked.is_ok());
         } else {
@@ -15165,15 +15397,24 @@ test shared_element_slot_classifies_the_instantiated_payload {
         let src_arg = if mode == 0usize or mode >= 4usize { elem } else { borrowed }
         let dst = pool.intern(.nominal, 0u32, [owner.raw_u32(), 1u32, dst_arg.raw_u32()].as_slice());
         let src = pool.intern(.nominal, 0u32, [view.raw_u32(), 1u32, src_arg.raw_u32()].as_slice());
-        let connected = memory_effects.params_share_type_var(
-            fc,
-            signature,
-            0usize,
-            1usize,
-            .actual_dst = dst,
-            .actual_src = if mode == 3usize { dst } else { src },
-            .clone_trait = if mode == 4usize { other_trait } else if mode == 5usize { null } else { clone_trait },
-        ).unwrap();
+        let connected =
+            memory_effects
+                .params_share_type_var(
+                    fc,
+                    signature,
+                    0usize,
+                    1usize,
+                    .actual_dst = dst,
+                    .actual_src = if mode == 3usize { dst } else { src },
+                    .clone_trait = if mode == 4usize {
+                        other_trait
+                    } else if mode == 5usize {
+                        null
+                    } else {
+                        clone_trait
+                    },
+                )
+                .unwrap();
         std.panic.assert(connected == (mode != 0usize));
     }
 }
@@ -15262,9 +15503,17 @@ test transport_checks_view_contract_before_excluding_independent_storage {
         -- pointer receivers, projected addresses and unproved empty
         -- contract tables must retain the storage dependency.
         if case_index == 0usize or case_index == 5usize {
-            std.panic.assert(fc.decls.set_contract(
-                member, Slice<u32>.empty(), .proved_empty = case_index == 0usize,
-            ));
+            std
+                .panic
+                .assert(
+                    fc
+                        .decls
+                        .set_contract(
+                            member,
+                            Slice<u32>.empty(),
+                            .proved_empty = case_index == 0usize,
+                        )
+                );
         } else if case_index != 2usize {
             let at = ExprId.new(0u32).unwrap();
             var path = Place { root: .param, ordinal: 0u32 }
@@ -15276,7 +15525,8 @@ test transport_checks_view_contract_before_excluding_independent_storage {
             std.panic.assert(fc.decls.set_contract(member, words.as_slice()));
         }
         std.panic.assert(alias_domain.decl_has_direct_memory_view_spec(fc, owner));
-        let independent = alias_domain.nominal_has_memory_view_spec(fc, subject, Slice<TermId>.empty(), 0u32);
+        let independent =
+            alias_domain.nominal_has_memory_view_spec(fc, subject, Slice<TermId>.empty(), 0u32);
         std.panic.assert_eq(independent, case_index >= 2usize);
     }
 }
@@ -15339,7 +15589,9 @@ test replayed_impl_origins_require_the_current_owner_and_exact_slot {
     b.ref.body.impl_frame.* = luna_body_ir.ImplFrame { ordinary: 1u32, quotes: 1u32, nested: true }
     for i in 0u16..2u16 {
         let slot = b.push_local(param_meta(ty(lifted), .env = true)).unwrap();
-        b.push_env_param(RuntimeEnvParam { local: slot, hole_index: i, by_pointer: false, ty: lifted }).unwrap();
+        b
+            .push_env_param(RuntimeEnvParam { local: slot, hole_index: i, by_pointer: false, ty: lifted })
+            .unwrap();
     }
     let root = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
     let body = b.finish(root).unwrap();

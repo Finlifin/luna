@@ -301,11 +301,7 @@ impl:calls Writer {
             let ctx = self.rt.active.*.ok_or(LlvmBackendErr.VerificationFailed)!;
             self.check_transfer(ctx)!;
         }
-        if indirect {
-            self.ir.load_slot(storage.unwrap())
-        } else {
-            self.ir.transfer(saved, k)
-        }
+        if indirect { self.ir.load_slot(storage.unwrap()) } else { self.ir.transfer(saved, k) }
     }
 }
 

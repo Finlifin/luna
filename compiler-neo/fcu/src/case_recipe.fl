@@ -63,8 +63,11 @@ fn references(words: Slice<u32>) -> !FlimgErr Vec<Reference> {
     return error FlimgErr.InvalidRecord while words.len() < 4usize;
     let end = words[0usize].*.as(usize);
     let split = words[2usize].*.as(usize);
-    return error FlimgErr.InvalidRecord while end <= 3usize or end != words[1usize].*.as(usize)
-        or split < end or split > words.len() or (split - end) % 10usize != 0usize
+    return error FlimgErr.InvalidRecord while end <= 3usize
+        or end != words[1usize].*.as(usize)
+        or split < end
+        or split > words.len()
+        or (split - end) % 10usize != 0usize
         or (words.len() - split) % 10usize != 0usize;
     var refs = Vec<Reference>.new();
     return error FlimgErr.InvalidRecord while predicate_end(words, 3usize, refs.ref, 0u32) != end;
@@ -88,8 +91,10 @@ fn portable(words: Slice<u32>) -> !FlimgErr Vec<u32> {
     let public_end = words[0usize].*.as(usize);
     let start = words[1usize].*.as(usize);
     let middle = words[2usize].*.as(usize);
-    return error FlimgErr.InvalidRecord while public_end < 3usize or start < public_end
-        or middle < start or middle > words.len();
+    return error FlimgErr.InvalidRecord while public_end < 3usize
+        or start < public_end
+        or middle < start
+        or middle > words.len();
     var out = Vec<u32>.new();
     return out while public_end == 3usize;
     out.extend_from_slice(words.slice(0usize, public_end).unwrap());

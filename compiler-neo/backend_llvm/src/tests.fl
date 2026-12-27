@@ -151,16 +151,18 @@ test codegen_attributes_rejected_definition_and_clears_stale_owner {
     let cgu = module.groups[0usize];
     let second = DeclId.new(17u32).unwrap();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
-    let invalid = IirUnit.new(
-        MonoKey { decl: second, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
-        PhysicalCodegenKey {
-            decl: second,
-            erased_abi_args: Digest128.ZERO,
-            env_abi_kind: .empty_env,
-            dispatch_hash: Digest128.ZERO,
-        },
-        ty,
-    );
+    let invalid =
+        IirUnit
+            .new(
+                MonoKey { decl: second, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
+                PhysicalCodegenKey {
+                    decl: second,
+                    erased_abi_args: Digest128.ZERO,
+                    env_abi_kind: .empty_env,
+                    dispatch_hash: Digest128.ZERO,
+                },
+                ty,
+            );
     cgu.units.push(invalid);
     var owner: ?DeclId = cfg.entry;
     let result = backend.compile_cgu(cgu, pool.ref, cfg.ref, .failed_decl = owner.ref);

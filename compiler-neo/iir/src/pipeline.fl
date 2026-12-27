@@ -204,7 +204,8 @@ impl CodegenOptionCase {
     pub fn applies(self, unit: *IirUnit, child: TermId, site: ?IirInstId) -> bool {
         return false while self.subject != child;
         return self.env_count == 0u16 while self.caller.is_none();
-        return false while self.caller != unit.physical_key.* or self.carriers.len() != self.env_count.as(u32);
+        return false while self.caller != unit.physical_key.*
+            or self.carriers.len() != self.env_count.as(u32);
         let id? = site else { return false; }
         let view = views.IirInstView<.unit = unit> { id: id }
         let source = view match {
@@ -224,7 +225,6 @@ impl CodegenOptionCase {
         unit.input(payloads.InstList { range: self.carriers }, index)
     }
 }
-
 
 pub struct CodegenInfo {
     -- Digest snapshots use dense rows. Native snapshots keep the original

@@ -157,8 +157,7 @@ fn publish_upstream_cache(
     let pkgs_slice = project.packages.as_slice();
     let upstream_pkgs? = pkgs_slice.slice(0usize, tier.upstream_count) else { return false; }
     var up_diags = Vec<CompilerDiag>.new();
-    let built_res = luna_resolve
-        .build_package_set_observed(upstream_pkgs, sources, up_fc.ref.strings)# {
+    let built_res = luna_resolve.build_package_set_observed(upstream_pkgs, sources, up_fc.ref.strings)# {
         luna_resolve.stop_resolution() => cancellation.stopped(cancel),
         luna_base.emit_diag(d) => frontend.record(up_diags.ref, d),
     }
@@ -231,7 +230,10 @@ fn publish_upstream_cache(
     let markers = collect_structural_markers(up_fc.ref, up_files.as_slice(), standard, paths.as_slice());
     var generated = derivations
         .expand(
-            up_fc.ref, up_files.as_slice(), problems.ref, .structural_markers = markers.as_slice(),
+            up_fc.ref,
+            up_files.as_slice(),
+            problems.ref,
+            .structural_markers = markers.as_slice(),
             .cancel = cancel,
         )! {
         _ => return false,
@@ -379,7 +381,12 @@ fn publish_upstream_cache(
     let flimg_path = upstream_flimg_path(cache_dir, tier.key);
     let flimg_merkle = up_fc
         .ref
-        .export_flimg(last_up_pkg, flimg_path.as_str(), .include_all_bodies = true, .durability_fsync = false)! {
+        .export_flimg(
+            last_up_pkg,
+            flimg_path.as_str(),
+            .include_all_bodies = true,
+            .durability_fsync = false,
+        )! {
         _ => return false,
     }
 
@@ -897,7 +904,10 @@ where
     -- already represented by metadata. Inherent constants also need the
     -- mounted HIR templates when resolving a receiver across packages.
     let user_start = all_files.len() - user_file_count;
-    let source_names = luna_elab.SourceNames.collect(all_files.as_slice(), all_ranges.as_slice(), .local_start = user_start);
+    let source_names =
+        luna_elab
+            .SourceNames
+            .collect(all_files.as_slice(), all_ranges.as_slice(), .local_start = user_start);
     let sysroot_count = metadata.sysroot_count.as(usize);
     let builtin_root = metadata.builtin_root;
     let attrs_root = metadata.attrs_root;
@@ -926,7 +936,16 @@ where
             user_inputs.push(input);
         }
 
-        analyze(fc, user_inputs.as_slice(), jobs, fuel, discard, .cleanup = delayed, .inc_ctx = inc_ctx, .cancel = cancel)! {
+        analyze(
+            fc,
+            user_inputs.as_slice(),
+            jobs,
+            fuel,
+            discard,
+            .cleanup = delayed,
+            .inc_ctx = inc_ctx,
+            .cancel = cancel,
+        )! {
             err => {
                 timings.add_elab_us(prof, t_elab);
                 return error err;
@@ -976,7 +995,9 @@ where
         }
     }
 
-    if cleanup.active() { cleanup.ref.check<fc>(primary)!; }
+    if cleanup.active() {
+        cleanup.ref.check<fc>(primary)!;
+    }
     timings.add_elab_us(prof, t_elab);
     MountAttempt.compiled(selected)
 }
@@ -1168,33 +1189,45 @@ where
 {
     timings.analysis_boundary("resolve");
     let t_res = timings.mark_opt(prof);
-    let scope = resolve_inputs(
-        project, sources, fc.strings, diags,
-        .recover = navigation.is_some(),
-        .jobs = jobs,
-        .inputs = inputs,
-        .vfs = vfs,
-        .revision = revision,
-        .cancel = cancel,
-    )!;
+    let scope =
+        resolve_inputs(
+            project,
+            sources,
+            fc.strings,
+            diags,
+            .recover = navigation.is_some(),
+            .jobs = jobs,
+            .inputs = inputs,
+            .vfs = vfs,
+            .revision = revision,
+            .cancel = cancel,
+        )!;
     origins_out.extend_from_slice(scope.tree.expansions.as_slice());
     timings.add_resolve_us(prof, t_res);
     if not has_errors(diags) {
-        if revision is edit? do { resident.activate_baseline(project, sources, fc, edit); }
+        if revision is edit? do {
+            resident.activate_baseline(project, sources, fc, edit);
+        }
     }
     timings.analysis_boundary("hir");
     let t_hir = timings.mark_opt(prof);
-    let files = lower_inputs(
-        project, scope.ref, sources, fc.strings, diags,
-        .recover = navigation.is_some(),
-        .navigation = navigation,
-        .revision = revision,
-        .cancel = cancel,
-    )!;
+    let files =
+        lower_inputs(
+            project,
+            scope.ref,
+            sources,
+            fc.strings,
+            diags,
+            .recover = navigation.is_some(),
+            .navigation = navigation,
+            .revision = revision,
+            .cancel = cancel,
+        )!;
     timings.add_hir_us(prof, t_hir);
     if navigation is builder? do {
         resident.copy_diagnostics(diags, builder.front_messages);
-        luna_resolve.restore_expansion_diagnostics(builder.front_messages, scope.tree.expansions.as_slice());
+        luna_resolve
+            .restore_expansion_diagnostics(builder.front_messages, scope.tree.expansions.as_slice());
         -- A recovered tree can supply navigation but is never safe to elaborate.
         if has_errors(diags) {
             builder.tree.* = scope.tree;
@@ -1283,11 +1316,17 @@ fn compile_resolved(
     var problems = Vec<CompilerDiag>.new();
     let markers = collect_structural_markers(fc, files.as_slice(), standard, paths.as_slice());
     cancellation.checkpoint(cancel)!;
-    let (generated, replay) = derivations.expand_cached(
-        fc, files.as_slice(), problems.ref, .structural_markers = markers.as_slice(), .cancel = cancel,
-        .saved = if revision is edit? do { edit.previous_derived.take() } else { null },
-        .unchanged = if revision is edit? do { edit.unchanged.as_slice() } else { null },
-    )!;
+    let (generated, replay) =
+        derivations
+            .expand_cached(
+                fc,
+                files.as_slice(),
+                problems.ref,
+                .structural_markers = markers.as_slice(),
+                .cancel = cancel,
+                .saved = if revision is edit? do { edit.previous_derived.take() } else { null },
+                .unchanged = if revision is edit? do { edit.unchanged.as_slice() } else { null },
+            )!;
     cancellation.checkpoint(cancel)!;
 
     if not problems.is_empty() {
@@ -1319,13 +1358,23 @@ fn compile_resolved(
         if timings.is_enabled() {
             var dirty = 0usize;
             for k in 0usize..edit.changed.len() {
-                if edit.changed[k].* { dirty += 1usize; }
+                if edit.changed[k].* {
+                    dirty += 1usize;
+                }
             }
             eprintln(
                 "[resident] refresh={} sources={} derived={} dirty={} previous={} synth={} ast={} hir={} replay={} calls={} generated_hits={}",
-                edit.incremental.*, project.original_files.*, files.len().saturating_sub(project.original_files.*),
-                dirty, before, synthetic, edit.reused_syntax.*.saturating_sub(edit.replayed_tokens.*),
-                edit.reused_hirs.*, edit.replayed_tokens.*, edit.reused_calls.*, edit.replay.hits.*,
+                edit.incremental.*,
+                project.original_files.*,
+                files.len().saturating_sub(project.original_files.*),
+                dirty,
+                before,
+                synthetic,
+                edit.reused_syntax.*.saturating_sub(edit.replayed_tokens.*),
+                edit.reused_hirs.*,
+                edit.replayed_tokens.*,
+                edit.reused_calls.*,
+                edit.replay.hits.*,
             );
         }
     }
@@ -1351,11 +1400,7 @@ fn compile_resolved(
         -- The interner is carried forward whenever a revision is
         -- refreshed. Tokens, operator suffixes and decoded strings in
         -- clean HIR inputs are already interned against that same pool.
-        let prepare = if revision is edit? do {
-            not edit.incremental.* or edit.changed[i].*
-        } else {
-            true
-        }
+        let prepare = if revision is edit? do { not edit.incremental.* or edit.changed[i].* } else { true }
         if prepare {
             luna_elab.prepare_literals(fc, input);
         }
@@ -1446,10 +1491,18 @@ fn compile_resolved(
             inputs.push(input);
         }
 
-        let analysis = analyze(
-            fc, inputs.as_slice(), jobs, fuel, discard,
-            .cleanup = delayed, .revision = revision, .inc_ctx = inc_ctx, .cancel = cancel,
-        );
+        let analysis =
+            analyze(
+                fc,
+                inputs.as_slice(),
+                jobs,
+                fuel,
+                discard,
+                .cleanup = delayed,
+                .revision = revision,
+                .inc_ctx = inc_ctx,
+                .cancel = cancel,
+            );
         if revision is edit? do {
             edit.trace(fc, inputs.as_slice(), cancel, .discard = discard)!;
         }
@@ -1636,11 +1689,7 @@ fn process(
             and not opts.no_cache
             and (opts.backend == .tpde or opts.backend == .max_opt)
             and opts.hydrate_mode != .hotpatch
-    {
-        codegen_cache.directory(req.cache_dir, false)!
-    } else {
-        String.new()
-    }
+    { codegen_cache.directory(req.cache_dir, false)! } else { String.new() }
     var build_req = req;
     if not artifact_dir.is_empty() {
         build_req.cache_dir = artifact_dir.as_str();
@@ -1797,7 +1846,8 @@ fn process(
             if shared.begin_revision(req, project.ref, .checked, vfs) is old? do {
                 let epoch = shared.epochs.remove(old).unwrap();
                 if not cache or editor {
-                    resident.adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref, .defer_check = editor);
+                    resident
+                        .adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref, .defer_check = editor);
                 }
             }
         }
@@ -2273,8 +2323,16 @@ fn process(
         } else {
             let host = backend.ok_or(DriverErr.InvalidRequest)!;
             code =
-                test_roots<
-                    fc.ref>(host, project.ref, cmd, req, opts, bindings.ref, payload.ref, sources.ref)!;
+                test_roots<fc.ref>(
+                    host,
+                    project.ref,
+                    cmd,
+                    req,
+                    opts,
+                    bindings.ref,
+                    payload.ref,
+                    sources.ref,
+                )!;
         }
     } else if code == 0i32 and use_p13_stack and (entry.is_empty() or selected.is_some()) {
         let p13_status =
@@ -2301,9 +2359,7 @@ fn process(
         let host = backend.ok_or(DriverErr.InvalidRequest)!;
         let native_status =
             native_build
-                .execute<
-                    fc
-                        .ref>(
+                .execute<fc.ref>(
                     host,
                     project.primary,
                     selected,
@@ -2389,9 +2445,13 @@ fn process(
         if code != 0i32 and timings.is_enabled() {
             eprintln(
                 "[resident] retry_inputs clean={} front={} total={} package={} sysroot={} isolated={} incomplete={}",
-                navigation.clean_lowering, navigation.front_messages.len(), diags.len(),
-                edit.failed_package.unwrap_or(usize.MAX), project.sysroot_count,
-                edit.contract_files.len(), edit.incomplete.len(),
+                navigation.clean_lowering,
+                navigation.front_messages.len(),
+                diags.len(),
+                edit.failed_package.unwrap_or(usize.MAX),
+                project.sysroot_count,
+                edit.contract_files.len(),
+                edit.incomplete.len(),
             );
         }
         if code != 0i32 and edit.failed_package.is_some() {
@@ -2420,12 +2480,18 @@ fn process(
             if external and not navigation.ready {
                 navigation.tree.expansions = expansions;
             }
-            shared.store(
-                req, project.ref, sources.ref, fc, code, diags.ref,
-                .revision = edit,
-                .navigation = navigation,
-                .watch = watch,
-            )!;
+            shared
+                .store(
+                    req,
+                    project.ref,
+                    sources.ref,
+                    fc,
+                    code,
+                    diags.ref,
+                    .revision = edit,
+                    .navigation = navigation,
+                    .watch = watch,
+                )!;
         }
     }
 
@@ -2800,7 +2866,8 @@ test upstream_cache_publishes_mounts_and_skips_upstream_elaboration {
     var batch = fc.ref.take_diagnostics().sorted(sources.ref);
     std.panic.assert_eq(batch.len(), 1usize);
     std.panic.assert(sources.name(batch[0usize].primary.file.*).is_none());
-    pipeline_session.restore_mounted_sites(bindings.ref.pipeline, batch.ref, sources.ref, proj.original_files);
+    pipeline_session
+        .restore_mounted_sites(bindings.ref.pipeline, batch.ref, sources.ref, proj.original_files);
     let site = batch[0usize].primary.*;
     std.panic.assert(site.file.index() < proj.original_files);
     std.panic.assert(sources.name(site.file).unwrap().ends_with("/dep/src/lib.fl"));
@@ -3522,15 +3589,14 @@ test upstream_cache_mounted_stateless_allocator_with_capacity_reserve_slow_and_d
     std.fs.remove_dir(out_dir.as_str())! {
         _ => {},
     }
-    let sr_dirs =
-        [
-            sr_attrs.as_str(),
-            sr_builtin.as_str(),
-            sr_build.as_str(),
-            sr_meta.as_str(),
-            sr_std.as_str(),
-            sr_verif.as_str(),
-        ];
+    let sr_dirs = [
+        sr_attrs.as_str(),
+        sr_builtin.as_str(),
+        sr_build.as_str(),
+        sr_meta.as_str(),
+        sr_std.as_str(),
+        sr_verif.as_str(),
+    ];
     for i in 0usize..sr_dirs.len() {
         let dir = sr_dirs[i].*;
         let f = join_paths(dir, "lib.fl");

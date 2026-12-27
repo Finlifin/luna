@@ -436,8 +436,7 @@ impl Requirements<fc> where quote fc: *Fcu {
                     .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
                     _ => {},
                 }
-                var norm = ElabNormalizer<
-                    fc> {
+                var norm = ElabNormalizer<fc> {
                     pt: self.pt.*,
                     input: b.input.*,
                     steps: self.u.*.budgets.steps.*,
@@ -540,8 +539,11 @@ impl Requirements<fc> where quote fc: *Fcu {
     fn discharge(*self, goal: HirNodeId) -> !ElabErr void {
         self.clause(goal, 0u32)! {
             .TypeMismatch => {
-                let forwarded = by_cases<
-                    fc>(self.binder.*.input.*, self.u.*, self.caller_frames.*) do || -> !ElabErr bool {
+                let forwarded = by_cases<fc>(
+                    self.binder.*.input.*,
+                    self.u.*,
+                    self.caller_frames.*,
+                ) do || -> !ElabErr bool {
                     self.clause(goal, 0u32)! {
                         .TypeMismatch => return false,
                         e => return error e,
@@ -765,8 +767,7 @@ impl TraitQuery<fc> where quote fc: *Fcu {
             _ => return error ElabErr.TypeMismatch,
         }
 
-        var norm = ElabNormalizer<
-            fc> {
+        var norm = ElabNormalizer<fc> {
             pt: self.pt.*,
             input: self.input.*,
             steps: u.budgets.steps.*,
@@ -937,7 +938,9 @@ fn parent_arguments(
     var outer = b.nested(parent)!;
     if outer.owner.item_tag == .trait_def {
         let view = luna_body_ir.BodyExprView<.body = body> { id: invoke.callee }
-        let .call(.method { iface, interface_arguments, ... }) = view else {
+        let .call(
+            .method { iface, interface_arguments, ... },
+        ) = view else {
             return error ElabErr.InvalidCall;
         }
         return error ElabErr.InvalidCall while iface != parent;
@@ -1479,7 +1482,9 @@ test deferred_bound_reduces_unpublished_comptime_predicates {
         for i in 0usize..range.len_usize() {
             let decl = unit_in.decl(i).unwrap();
             continue while unit_in.owner(decl).unwrap().item_tag
-                matches .mod_def or .use_stmt or .impl_use_stmt;
+                matches .mod_def
+                or .use_stmt
+                or .impl_use_stmt;
             let sig = infra_headers.elaborate_decl_sig(pt.ref, unit_in, decl)# {
                 luna_base.emit_diag(_) => {},
             }

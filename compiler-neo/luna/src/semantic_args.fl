@@ -47,7 +47,14 @@ fn native(tree: *Tree, node: usize) -> !AllocErr void {
     tree.option(node, "debug", "LEVEL", "Emit none, lines or full debug information")!;
     tree.option(node, "debug-info", "LEVEL", "Alias for --debug", .key = "debug")!;
     tree.option(node, "debug-output", "MODE", "Select embedded or separate debug info")!;
-    tree.option(node, "remap-path-prefix", "FROM=TO", "Remap source path prefixes in debug info", .many = true)!;
+    tree
+        .option(
+            node,
+            "remap-path-prefix",
+            "FROM=TO",
+            "Remap source path prefixes in debug info",
+            .many = true,
+        )!;
     tree.flag(node, "debug-full", "Emit full debug information", .short = 'g', .short_only = true)!;
     tree.shortcut(node, "-g0", "debug", "none")!;
     tree.option(node, "linker", "CC", "Select the link driver")!;
@@ -77,18 +84,17 @@ fn dump(tree: *Tree) -> !AllocErr void {
     native(tree, parent)!;
 
     let names = ["ast", "hir", "iir", "flow-ir", "mach-ir", "flprod", "wasm", "llvm", "asm"];
-    let descriptions =
-        [
-            "Syntax tree",
-            "High-level IR",
-            "Instance IR",
-            "RVSDG FlowIR",
-            "SSA MachIR",
-            "Canonical .flprod product",
-            "WebAssembly Core 2.0 module",
-            "LLVM IR",
-            "Target assembly",
-        ];
+    let descriptions = [
+        "Syntax tree",
+        "High-level IR",
+        "Instance IR",
+        "RVSDG FlowIR",
+        "SSA MachIR",
+        "Canonical .flprod product",
+        "WebAssembly Core 2.0 module",
+        "LLVM IR",
+        "Target assembly",
+    ];
     for i in 0usize..names.as_slice().len() {
         let name = names[i].*;
         let stage = dump_stage(name).unwrap();
@@ -182,7 +188,14 @@ fn commands(tree: *Tree) -> !AllocErr void {
     entry(tree, ct)!;
     tree.option(ct, "fuel", "N", "Set the evaluation budget")!;
 
-    let eval = tree.command("eval", "Evaluate an expression", .run_driver(.eval_cmd(.comptime_eval)), .negative_numbers = true)!;
+    let eval =
+        tree
+            .command(
+                "eval",
+                "Evaluate an expression",
+                .run_driver(.eval_cmd(.comptime_eval)),
+                .negative_numbers = true,
+            )!;
     cli.project(tree, eval)!;
     tree.positional(eval, "expr", "EXPR", "Expression to evaluate", .required = true)!;
     tree.option(eval, "expr", "EXPR", "Supply the expression as an option")!;

@@ -165,8 +165,7 @@ impl Member {
                 or body.flags.*.has_capturing_effect
                 or body.flags.*.has_async_effect;
         let unknown_esc = c.flags.has_dynamic_call or c.flags.conservative_fallback or eff or has_addr;
-        let cap_words =
-            params(body, resources.facts.as_slice(), unknown_esc, .fc = fc, .oracle = oracle);
+        let cap_words = params(body, resources.facts.as_slice(), unknown_esc, .fc = fc, .oracle = oracle);
         self.draft.* = Draft {
             behavior: behavior,
             facts: resources.facts,
@@ -403,11 +402,7 @@ where
     for i in 0usize..bodies.len() {
         let scope = if assumptions is scopes? do { scopes[i] } else { null }
         let lookup = volatile_attrs.HirLookup.from_slice(body_hir(hir, hirs, i), hirs);
-        let source = inline if T == *BodyIr {
-            Input.borrowed(bodies[i].*)
-        } else {
-            Input.stored(bodies[i])
-        }
+        let source = inline if T == *BodyIr { Input.borrowed(bodies[i].*) } else { Input.stored(bodies[i]) }
         slots.push(Member { source: source, facts: scope, hir: lookup });
     }
     verify_members(fc, overlay, slots.as_slice(), hir, hirs, checks)#!;

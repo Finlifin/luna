@@ -137,7 +137,12 @@ fn program(
             std.panic.assert(expect_binding_error and not invalid_pattern);
             std.panic.assert(d.severity == .error_sev);
             std.panic.assert_eq(d.code, luna_base.diag_codes.E5011);
-            std.panic.assert_eq(d.message.as_str(), "each alternative of an or-pattern must bind the same names");
+            std
+                .panic
+                .assert_eq(
+                    d.message.as_str(),
+                    "each alternative of an or-pattern must bind the same names",
+                );
             invalid_pattern = true;
         },
     }
@@ -167,7 +172,10 @@ fn program(
 
             -- Namespaces, effect groups, and imports have no declaration signature to elaborate.
             continue while input.owner(decl).unwrap().item_tag
-                matches .mod_def or .effect_group or .use_stmt or .impl_use_stmt;
+                matches .mod_def
+                or .effect_group
+                or .use_stmt
+                or .impl_use_stmt;
             let sig = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
                 emit_diag(d) => {
                     code.* = d.code.number;
@@ -991,7 +999,8 @@ test guarded_resumptions_use_the_operations_result_type {
         )
             .unwrap();
     let resuming = luna_body_ir
-        .BodyExprView<.body = body.ref> { id: guarded(body.ref, RawOp.effect_resume) }
+        .BodyExprView<
+        .body = body.ref> { id: guarded(body.ref, RawOp.effect_resume) }
     let .effect_op(.resume_with(v)) = resuming else { std.panic.panic("missing resume"); }
     std.panic.assert_eq(body.ref.ty_of(v).unwrap().core, TermId.ty_u32);
     let bare =
@@ -1011,12 +1020,10 @@ test loop_transfers_use_the_nearest_lexical_binding {
     let _ =
         program("fn valid(retry: bool) { while:retry true { break retry; } let _ = retry; }", code.ref)
             .unwrap();
-    for
-        source in [
-            "fn bad() { while:retry true { let retry = 1u32; break retry; } }",
-            "fn bad() { while:retry true { let retry = true; continue retry; } }",
-        ]
-    {
+    for source in [
+        "fn bad() { while:retry true { let retry = 1u32; break retry; } }",
+        "fn bad() { while:retry true { let retry = true; continue retry; } }",
+    ] {
         std.panic.assert(program(source, code.ref) matches error ElabErr.InvalidControlFlow);
     }
     std.panic.assert(program("fn bad() { while:retry true { let x = retry; } }", code.ref).is_err());
@@ -1039,7 +1046,8 @@ test guarded_loop_transfers_resolve_targets_and_respect_binder_boundaries {
     var cycles = 0usize;
     for i in 0usize..body.expr_count() {
         let view = luna_body_ir
-            .BodyExprView<.body = body.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
+            .BodyExprView<
+            .body = body.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
         let .control_flow(.cycle { label: here, ... }) = view else { continue; }
         std.panic.assert_eq(here == label, cycles == 1usize);
         cycles += 1usize;
@@ -1451,7 +1459,8 @@ test dual_trait_lookup_counts_the_actual_witness_once {
     var observed = false;
     for i in 0usize..body.ref.expr_count() {
         let view = luna_body_ir
-            .BodyExprView<.body = body.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
+            .BodyExprView<
+            .body = body.ref> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
         let .call(
             .method { member: _, iface, subject: _, interface_arguments: _, method_arguments: _ },
         ) = view else {
@@ -1496,12 +1505,11 @@ test representation_byte_checks_pointer_index_and_fixed_output {
     let checked =
         program(ok.as_str(), code.ref, .standard_runtime = true, .attrs_protocols = true).unwrap();
     std.panic.assert(contains(checked.ref, RawOp.intrinsic_op));
-    let wrong =
-        [
-            "fn read(p:u32) -> u8 { unsafe { Memory.representation_byte'intrinsic(p,0usize) } }",
-            "fn read(p:*u32) -> u8 { unsafe { Memory.representation_byte'intrinsic(p,true) } }",
-            "fn read(p:*u32) -> u32 { unsafe { Memory.representation_byte'intrinsic(p,0usize).as(u32) } }",
-        ];
+    let wrong = [
+        "fn read(p:u32) -> u8 { unsafe { Memory.representation_byte'intrinsic(p,0usize) } }",
+        "fn read(p:*u32) -> u8 { unsafe { Memory.representation_byte'intrinsic(p,true) } }",
+        "fn read(p:*u32) -> u32 { unsafe { Memory.representation_byte'intrinsic(p,0usize).as(u32) } }",
+    ];
     for i in 0usize..wrong.len() {
         let text = std.fmt.format("{}{}", prefix, wrong[i].*);
         let bad = program(text.as_str(), code.ref, .standard_runtime = true, .attrs_protocols = true);
@@ -1632,13 +1640,16 @@ test quoted_metadata_folds_only_shape_observations {
         "pure comptime fn names(t:Type) -> Seq<Symbol> { fields(t) } "
         "struct Row where quote owner:lift *u32 { count:u32, } ";
     var code = 0u16;
-    let source = std.fmt.format(
-        "{}fn run() -> u32 where quote q:lift *u32 {{ "
-        "const labels = names(Row<q>); const attributes = attrs(Row<q>); "
-        "const key:Symbol = labels[0]; "
-        "inline if Type.predicates.has_field(Row<q>, key) {{ 1u32 }} else {{ 0u32 }} }}",
-        defs,
-    );
+    let source =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u32 where quote q:lift *u32 {{ "
+                "const labels = names(Row<q>); const attributes = attrs(Row<q>); "
+                "const key:Symbol = labels[0]; "
+                "inline if Type.predicates.has_field(Row<q>, key) {{ 1u32 }} else {{ 0u32 }} }}",
+                defs,
+            );
     let body = program(source.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
         err => std.panic.panic("shape projection failed {} {}", code, err'tag_name),
     }
@@ -1647,11 +1658,14 @@ test quoted_metadata_folds_only_shape_observations {
 
     -- A wrapper that inspects its argument must still receive the complete
     -- type. Its result cannot be inferred from its final expression.
-    let dependent = std.fmt.format(
-        "{}pure comptime fn inspected(t:Type) -> Seq<Symbol> {{ const copy = t; fields(t) }} "
-        "fn run() where quote q:lift *u32 {{ const labels = inspected(Row<q>); }}",
-        defs,
-    );
+    let dependent =
+        std
+            .fmt
+            .format(
+                "{}pure comptime fn inspected(t:Type) -> Seq<Symbol> {{ const copy = t; fields(t) }} "
+                "fn run() where quote q:lift *u32 {{ const labels = inspected(Row<q>); }}",
+                defs,
+            );
     let open = program(dependent.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
         err => std.panic.panic("dependent call failed {} {}", code, err'tag_name),
     }
@@ -1664,23 +1678,28 @@ test trait_selectors_normalize_type_locals_without_guessing_open_fields {
         ".struct_field_type'builtin(S,key) } "
         "struct Record where T, quote owner:lift *u32 { item:T, } "
         "trait Read {} impl Read for u32 {} ";
-    let tail =
-        " inline if F :- Read { true } else { false } }";
+    let tail = " inline if F :- Read { true } else { false } }";
     var code = 0u16;
-    let closed = std.fmt.format(
-        "{}fn run() -> bool where quote q:lift *u32 {{ const F = FieldType(Record<u32,q>, .item);{}",
-        defs,
-        tail,
-    );
+    let closed =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> bool where quote q:lift *u32 {{ const F = FieldType(Record<u32,q>, .item);{}",
+                defs,
+                tail,
+            );
     let selected = program(closed.as_str(), code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("closed field selector {} {}", code, err'tag_name),
     }
     std.panic.assert(not contains(selected.ref, RawOp.inline_control));
-    let open = std.fmt.format(
-        "{}fn run() -> bool where T, quote q:lift *u32 {{ const F = FieldType(Record<T,q>, .item);{}",
-        defs,
-        tail,
-    );
+    let open =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> bool where T, quote q:lift *u32 {{ const F = FieldType(Record<T,q>, .item);{}",
+                defs,
+                tail,
+            );
     let deferred = program(open.as_str(), code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("open field selector {} {}", code, err'tag_name),
     }
@@ -1695,20 +1714,26 @@ test projected_type_bindings_keep_their_runtime_owner {
         "struct Row where quote owner:lift *u32 { value:Bag<owner>, } "
         "fn read(p:*Bag<q>) -> bool where quote q:lift *u32 { true } ";
     var code = 0u16;
-    let good = std.fmt.format(
-        "{}fn run(p:*Bag<q>) -> bool where quote q:lift *u32 {{ "
-        "const F = Field(Row<q>, .value); let alias:*F = p; read<q>(alias) }}",
-        defs,
-    );
+    let good =
+        std
+            .fmt
+            .format(
+                "{}fn run(p:*Bag<q>) -> bool where quote q:lift *u32 {{ "
+                "const F = Field(Row<q>, .value); let alias:*F = p; read<q>(alias) }}",
+                defs,
+            );
     let body = program(good.as_str(), code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("projected owner lost {} {}", code, err'tag_name),
     }
     std.panic.assert(not contains(body.ref, RawOp.residual_comptime));
-    let wrong = std.fmt.format(
-        "{}fn run(p:*Bag<q>) -> bool where quote q:lift *u32, quote r:lift *u32 {{ "
-        "const F = Field(Row<r>, .value); let alias:*F = p; read<r>(alias) }}",
-        defs,
-    );
+    let wrong =
+        std
+            .fmt
+            .format(
+                "{}fn run(p:*Bag<q>) -> bool where quote q:lift *u32, quote r:lift *u32 {{ "
+                "const F = Field(Row<r>, .value); let alias:*F = p; read<r>(alias) }}",
+                defs,
+            );
     let mismatch = program(wrong.as_str(), code.ref, .builtin_protocols = true);
     std.panic.assert(mismatch matches error ElabErr.TypeMismatch);
 }
@@ -1716,11 +1741,14 @@ test projected_type_bindings_keep_their_runtime_owner {
 test inline_type_aliases_keep_the_selected_origin {
     let defs = "struct Bag where quote owner:lift *u32 {} ";
     var code = 0u16;
-    let good = std.fmt.format(
-        "{}fn run(p:*Bag<q>) where quote q:lift *u32 {{ "
-        "const F:Type = inline if u32 == bool {{ void }} else {{ Bag<q> }}; let alias:*F = p; }}",
-        defs,
-    );
+    let good =
+        std
+            .fmt
+            .format(
+                "{}fn run(p:*Bag<q>) where quote q:lift *u32 {{ "
+                "const F:Type = inline if u32 == bool {{ void }} else {{ Bag<q> }}; let alias:*F = p; }}",
+                defs,
+            );
     let body = program(good.as_str(), code.ref)! {
         err => std.panic.panic("inline type alias lost {} {}", code, err'tag_name),
     }
@@ -1736,19 +1764,25 @@ test member_attributes_on_open_types_keep_instance_dependencies {
         "struct Tagged where quote owner:lift *u32 { ^mark(\"number\") count:u32, } "
         "struct Generic where T, quote owner:lift *u32 { ^{element:T} value:T, } ";
     var code = 0u16;
-    let fixed = std.fmt.format(
-        "{}fn run() where quote q:lift *u32 {{ const tags = labels(Tagged<q>); }}",
-        defs,
-    );
+    let fixed =
+        std
+            .fmt
+            .format(
+                "{}fn run() where quote q:lift *u32 {{ const tags = labels(Tagged<q>); }}",
+                defs,
+            );
     let body = program(fixed.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
         err => std.panic.panic("closed attributes failed {} {}", code, err'tag_name),
     }
     std.panic.assert(not contains(body.ref, RawOp.residual_comptime));
 
-    let dependent = std.fmt.format(
-        "{}fn run() where T, quote q:lift *u32 {{ const tags = labels(Generic<T,q>); }}",
-        defs,
-    );
+    let dependent =
+        std
+            .fmt
+            .format(
+                "{}fn run() where T, quote q:lift *u32 {{ const tags = labels(Generic<T,q>); }}",
+                defs,
+            );
     let open = program(dependent.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)! {
         err => std.panic.panic("open attributes failed {} {}", code, err'tag_name),
     }

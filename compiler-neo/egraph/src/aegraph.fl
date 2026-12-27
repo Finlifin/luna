@@ -162,7 +162,10 @@ impl CertifiedRuleMask {
                             bit_or(Self.BIT_SBFX, Self.BIT_EXTR),
                             bit_or(
                                 bit_or(Self.BIT_INT_MADD, Self.BIT_JSON_STOP_LUT),
-                                bit_or(bit_or(Self.BIT_RBIT, Self.BIT_CLZ), bit_or(Self.BIT_CSEL, Self.BIT_CSINC)),
+                                bit_or(
+                                    bit_or(Self.BIT_RBIT, Self.BIT_CLZ),
+                                    bit_or(Self.BIT_CSEL, Self.BIT_CSINC),
+                                ),
                             ),
                         ),
                     ),
@@ -278,8 +281,6 @@ pub pure fn fold_integer_binary(sub: AeSubOp, ty: TypeId, raw_a: u64, raw_b: u64
     let result? = folded else { return null; }
     canonical_integer(ty, result)
 }
-
-
 
 impl AeSubOp {
     pub pure fn code(self) -> u16 {
@@ -1218,7 +1219,16 @@ where
                     if lr.sub_op.code() == AeSubOp.int_mul.code() {
                         if lr.lhs is ma? do {
                             if lr.rhs is mb? do {
-                                if self.try_append_ternary_pure_opt(.int_madd, ty, ma, mb, rhs) is fused? do {
+                                if
+                                    self
+                                        .try_append_ternary_pure_opt(
+                                            .int_madd,
+                                            ty,
+                                            ma,
+                                            mb,
+                                            rhs,
+                                        ) is fused? do
+                                {
                                     self.pool_rules_fired.* += 1u32;
                                     return fused;
                                 }
@@ -1231,7 +1241,16 @@ where
                     if rr.sub_op.code() == AeSubOp.int_mul.code() {
                         if rr.lhs is ma? do {
                             if rr.rhs is mb? do {
-                                if self.try_append_ternary_pure_opt(.int_madd, ty, ma, mb, lhs) is fused? do {
+                                if
+                                    self
+                                        .try_append_ternary_pure_opt(
+                                            .int_madd,
+                                            ty,
+                                            ma,
+                                            mb,
+                                            lhs,
+                                        ) is fused? do
+                                {
                                     self.pool_rules_fired.* += 1u32;
                                     return fused;
                                 }
@@ -1629,9 +1648,11 @@ where
             return null while kv == 0u64 or kv >= w64 or kv + rv != w64;
             return self.try_append_pure_opt(.bit_rotl, ty, lx, lk);
         }
-        if self.certified_rules.*.has_bit_extr()
-            and lr.sub_op.code() == AeSubOp.bit_shr.code()
-            and rr.sub_op.code() == AeSubOp.bit_shl.code() {
+        if
+            self.certified_rules.*.has_bit_extr()
+                and lr.sub_op.code() == AeSubOp.bit_shr.code()
+                and rr.sub_op.code() == AeSubOp.bit_shl.code()
+        {
             let lx? = lr.lhs else { return null; }
             let rx? = rr.lhs else { return null; }
             return null while lx.raw_u32() != rx.raw_u32();

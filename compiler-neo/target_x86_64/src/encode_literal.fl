@@ -8,11 +8,14 @@ use regs.XmmReg;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
-impl:scalar_literal CodeBuffer<.A = A, .allocator = alloc>
-where A :- Allocator, quote alloc: lift *A
-{
+impl:scalar_literal CodeBuffer<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     fn try_scalar_vex_literal(
-        *self, opcode: u8, single: bool, dst: XmmReg, lhs: XmmReg, bits: u64,
+        *self,
+        opcode: u8,
+        single: bool,
+        dst: XmmReg,
+        lhs: XmmReg,
+        bits: u64,
         tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
     ) -> ![AllocErr, X86EncodeErr] void {
         -- Bound the search even when many distinct constants occur.
@@ -26,11 +29,17 @@ where A :- Allocator, quote alloc: lift *A
                 }
             }
         }
-        let label = if found is prior? do { prior } else {
+        let label = if found is prior? do {
+            prior
+        } else {
             let fresh = self.try_alloc_label()!;
-            tables.try_push(PendingInlineTable {
-                label: fresh, kind: .scalar_literal { value: bits, narrow: single },
-            })!;
+            tables
+                .try_push(
+                    PendingInlineTable {
+                        label: fresh,
+                        kind: .scalar_literal { value: bits, narrow: single },
+                    }
+                )!;
             fresh
         }
         let prefix = if single { VexPp.pf3 } else { VexPp.pf2 }

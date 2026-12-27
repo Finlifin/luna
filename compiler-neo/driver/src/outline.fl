@@ -120,8 +120,10 @@ fn scope_of(h: *FileHir, links: *Vec<?HirNodeId>, id: HirNodeId, hit: *Hit) {
                 kind match {
                     .let_stmt or .var_stmt or .const_stmt => {
                         hit.begin.* = span.end();
-                        hit.inferred_local.* = kind != .const_stmt and current == id
-                            and h.node(parent).unwrap().children.len() == 2u32;
+                        hit.inferred_local.* =
+                            kind != .const_stmt
+                                and current == id
+                                and h.node(parent).unwrap().children.len() == 2u32;
                     },
                     .if_expr or .loop_expr if h.child(parent, 1usize) == current => {
                         -- The pattern is visible in the success arm only.
@@ -142,8 +144,13 @@ fn scope_of(h: *FileHir, links: *Vec<?HirNodeId>, id: HirNodeId, hit: *Hit) {
                         hit.end.* = span.end();
                         return;
                     },
-                    .block_expr or .unsafe_block or .comptime_block or .async_block
-                    or .atomic_block or .closure or .ty_fn => {
+                    .block_expr
+                    or .unsafe_block
+                    or .comptime_block
+                    or .async_block
+                    or .atomic_block
+                    or .closure
+                    or .ty_fn => {
                         hit.end.* = span.end();
                         return;
                     },
@@ -381,11 +388,14 @@ impl Builder {
             -- inputs then have the same HIR targets and byte positions.
             if edit.reuse_index.* {
                 let first = self.cursor.*;
-                while self.cursor.* < edit.previous.len() and edit.previous[self.cursor.*].span.file.* == file {
+                while self.cursor.* < edit.previous.len()
+                    and edit.previous[self.cursor.*].span.file.* == file {
                     self.cursor.* += 1usize;
                 }
                 if reused_hir or edit.changed.get(edit.physical(file)) == false {
-                    self.hits.extend_from_slice(edit.previous.as_slice().slice(first, self.cursor.*).unwrap());
+                    self
+                        .hits
+                        .extend_from_slice(edit.previous.as_slice().slice(first, self.cursor.*).unwrap());
                     edit.reused_indices.* += 1usize;
                     self.lookup.add_file(self.hits, file, start);
                     return;

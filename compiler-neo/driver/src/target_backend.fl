@@ -14,6 +14,8 @@ use flurry_rt.{RtTargetArch, RtTargetOs}
 use luna_base.{DeclId, Digest256, SymId, TargetSpec}
 use luna_fcu.Fcu;
 use luna_flow_ir.FlowGraph;
+use luna_flow_ir.native_lower.SyntheticFlowUnit;
+use luna_flow_ir.native_symbols.SymSet;
 use luna_hydrate.{
     ElfArch,
     R_AARCH64_ABS64,
@@ -43,7 +45,6 @@ use luna_target_aarch64.{
 }
 use luna_target_x86_64.{compute_canonical_section_digest, x86_opcode_mnemonic}
 use native_attrs.{aarch64_features_for, pipeline_features_for_target, x86_features_for}
-use luna_flow_ir.native_lower.SyntheticFlowUnit;
 use native_pipeline_codegen.{
     Emission,
     compile_aarch64_products,
@@ -58,7 +59,6 @@ use native_pipeline_codegen.{
     emit_user_x86,
 }
 use native_pipeline_lower.{LoweredFlowUnit, LoweredSession}
-use luna_flow_ir.native_symbols.SymSet;
 use native_rt.{
     PulledRtSummary,
     pull_required_rt_cgus_aarch64,
@@ -116,14 +116,16 @@ pub fn layout_spec_for_target(
     .domain_sym: SymId = SymId.empty,
 ) -> TargetLayoutSpec {
     when {
-        domain == DomainId.WASM_PLUGIN or target.arch == .wasm32 =>
-            TargetLayoutSpec.wasm32_plugin(domain_sym),
-        domain == DomainId.LLVM_ORACLE =>
+        domain == DomainId.WASM_PLUGIN
+            or target.arch == .wasm32 => TargetLayoutSpec.wasm32_plugin(domain_sym),
+        domain
+            == DomainId.LLVM_ORACLE =>
             target.arch match {
                 .aarch64 => TargetLayoutSpec.llvm_oracle_aarch64_linux(domain_sym),
                 _ => TargetLayoutSpec.llvm_oracle_x86_64_linux(domain_sym),
             },
-        target.arch == .aarch64 and target.os == .macos => TargetLayoutSpec.aarch64_apple_darwin(domain_sym),
+        target.arch == .aarch64
+            and target.os == .macos => TargetLayoutSpec.aarch64_apple_darwin(domain_sym),
         target.arch == .aarch64 => TargetLayoutSpec.aarch64_linux_gnu(domain_sym),
         else => TargetLayoutSpec.host_x86_64_linux(domain_sym),
     }
@@ -224,24 +226,20 @@ fn fail_aarch64_native_seam(fc_opt: ?*Fcu, decl: DeclId, stage: str) -> DriverEr
 
 fn fail_unsupported_mach_target(fc_opt: ?*Fcu, decl: DeclId, stage: str, target: TargetSpec) -> DriverErr {
     if fc_opt is fc? do {
-        let msg = std.fmt.format("native MachIR backend is unsupported for target `{}`", target.arch'tag_name);
+        let msg =
+            std.fmt.format("native MachIR backend is unsupported for target `{}`", target.arch'tag_name);
         return codegen.failure(fc, decl, stage, msg.as_str());
     }
     DriverErr.CompilationFailed
 }
 
 fn first_session_decl(session: *LoweredSession) -> DeclId {
-    if not session.units.is_empty() {
-        session.units[0usize].key.decl.*
-    } else {
-        DeclId.new(0u32).unwrap()
-    }
+    if not session.units.is_empty() { session.units[0usize].key.decl.* } else { DeclId.new(0u32).unwrap() }
 }
 
 -- ── Target-Dispatched Native Codegen & RT Entry Points ───────────────────────
 -- Phase D plug-in seams: replace the `.aarch64` arms below with calls into
 -- `luna_target_aarch64` and AArch64 `flurry_rt` stubs once Phase D lands.
-
 fn compile_flow_to_allocated_mach_for_target(
     unit: *IirUnit,
     flow: *FlowGraph,
@@ -292,7 +290,16 @@ fn compile_synth_unit_for_target(
         },
         .aarch64 => {
             let aarch64_feats = aarch64_features_for(opts.target_cpu);
-            compile_aarch64_synth_unit(fc, su, diag_decl, backend, opts, aarch64_feats, feat_superset, extern_c)
+            compile_aarch64_synth_unit(
+                fc,
+                su,
+                diag_decl,
+                backend,
+                opts,
+                aarch64_feats,
+                feat_superset,
+                extern_c,
+            )
         },
         _ => error fail_unsupported_mach_target(fc, diag_decl, "synth codegen", opts.target),
     }
@@ -314,11 +321,36 @@ where
 {
     opts.target.arch match {
         .x86_64 =>
-            compile_x86_products(fc, session, atom_set, facts, backend, opts, entry_sym, .prof = prof, .prev_bundle = prev_bundle),
+            compile_x86_products(
+                fc,
+                session,
+                atom_set,
+                facts,
+                backend,
+                opts,
+                entry_sym,
+                .prof = prof,
+                .prev_bundle = prev_bundle,
+            ),
         .aarch64 =>
-            compile_aarch64_products(fc, session, atom_set, facts, backend, opts, entry_sym, .prof = prof, .prev_bundle = prev_bundle),
+            compile_aarch64_products(
+                fc,
+                session,
+                atom_set,
+                facts,
+                backend,
+                opts,
+                entry_sym,
+                .prof = prof,
+                .prev_bundle = prev_bundle,
+            ),
         _ =>
-            error fail_unsupported_mach_target(fc, first_session_decl(session), "native codegen", opts.target),
+            error fail_unsupported_mach_target(
+                fc,
+                first_session_decl(session),
+                "native codegen",
+                opts.target,
+            ),
     }
 }
 
@@ -371,7 +403,6 @@ where
 }
 
 -- ── Unit Tests ───────────────────────────────────────────────────────────────
-
 test target_backend_dispatches_arch_specs_and_elf_arch {
     let x86 = TargetSpec.host_x86_64_linux();
     let arm_linux = TargetSpec.aarch64_linux_gnu();
@@ -437,22 +468,30 @@ test target_backend_features_mnemonics_and_reloc_specs {
         pointer_bits: 32u8,
     }
 
-    std.panic.assert_eq(
-        features_for_target(.max_opt, arm, .baseline),
-        PipelineIsaMask.AARCH64_BASELINE,
-    );
-    std.panic.assert_eq(
-        features_for_target(.max_opt, arm, .neoverse_v2),
-        PipelineIsaMask.AARCH64_NEOVERSE_V2,
-    );
-    std.panic.assert_eq(
-        features_for_target(.max_opt, x86, .baseline),
-        PipelineIsaMask.X86_64_BASELINE,
-    );
-    std.panic.assert_eq(
-        features_for_target(.wasm, wasm, .baseline),
-        PipelineIsaMask.WASM32_MAX_PHASE1,
-    );
+    std
+        .panic
+        .assert_eq(
+            features_for_target(.max_opt, arm, .baseline),
+            PipelineIsaMask.AARCH64_BASELINE,
+        );
+    std
+        .panic
+        .assert_eq(
+            features_for_target(.max_opt, arm, .neoverse_v2),
+            PipelineIsaMask.AARCH64_NEOVERSE_V2,
+        );
+    std
+        .panic
+        .assert_eq(
+            features_for_target(.max_opt, x86, .baseline),
+            PipelineIsaMask.X86_64_BASELINE,
+        );
+    std
+        .panic
+        .assert_eq(
+            features_for_target(.wasm, wasm, .baseline),
+            PipelineIsaMask.WASM32_MAX_PHASE1,
+        );
 
     std.panic.assert_eq(isa_mnemonic_for_target(x86, 0u16), x86_opcode_mnemonic(0u16));
     std.panic.assert_eq(isa_mnemonic_for_target(arm, 0u16), aarch64_opcode_mnemonic(0u16));

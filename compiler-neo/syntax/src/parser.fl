@@ -71,10 +71,10 @@ where
     quote salloc: lift *SA,
     outcomes
         modify(
-            strings,
-            A.as(Allocator).alloc_state_view(allocator),
-            SA.as(Allocator).alloc_state_view(salloc),
-        )
+        strings,
+        A.as(Allocator).alloc_state_view(allocator),
+        SA.as(Allocator).alloc_state_view(salloc),
+    )
             and read(tokens, map.buffer(), .external)
             and write(.external)
             and kill(strings.insertion_view(), .heap)
@@ -114,10 +114,10 @@ where
     quote old_file: FileId,
     outcomes
         modify(
-            strings,
-            A.as(Allocator).alloc_state_view(alloc),
-            SA.as(Allocator).alloc_state_view(salloc),
-        )
+        strings,
+        A.as(Allocator).alloc_state_view(alloc),
+        SA.as(Allocator).alloc_state_view(salloc),
+    )
             and read(prev, new_tokens, old_map.buffer(), map.buffer(), .external)
             and write(.external)
             and kill(strings.insertion_view(), .heap)

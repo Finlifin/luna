@@ -37,12 +37,13 @@ pub fn splice_separator(left: str, right: str) -> str {
     }
 
     let op = AsciiByte.try_from(last) matches .sep_op_head?;
-    if (op and (is_valid_op_postfix_byte(first) or b == '='))
-        or (a == '<' and b == ':')
-        or (a == '{' and b == '-')
-        or (a == ':' and (b matches ':' or '~' or '-'))
-        or ((a matches '=' or '!') and b == '=')
-        or ((a matches '=' or '~' or '|') and b == '>')
+    if
+        (op and (is_valid_op_postfix_byte(first) or b == '='))
+            or (a == '<' and b == ':')
+            or (a == '{' and b == '-')
+            or (a == ':' and (b matches ':' or '~' or '-'))
+            or ((a matches '=' or '!') and b == '=')
+            or ((a matches '=' or '~' or '|') and b == '>')
     {
         return "{- -}";
     }

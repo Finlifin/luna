@@ -310,10 +310,24 @@ fn solve_difference_logic(
         let item = constraints.cmps.get(i).unwrap();
         let ka = DiffVar { is_bv_width: false, root: g.find(item.left) }
         let kb = DiffVar { is_bv_width: false, root: g.find(item.right) }
-        let a? = get_diff_var(pool, g, ka, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+        let a? = get_diff_var(
+            pool,
+            g,
+            ka,
+            var_to_idx.ref,
+            idx_to_var.ref,
+            edges.ref,
+        ) else {
             return .unknown;
         }
-        let b? = get_diff_var(pool, g, kb, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+        let b? = get_diff_var(
+            pool,
+            g,
+            kb,
+            var_to_idx.ref,
+            idx_to_var.ref,
+            edges.ref,
+        ) else {
             return .unknown;
         }
         item.op match {
@@ -339,10 +353,24 @@ fn solve_difference_logic(
         let rb = g.find(item.right);
         let ka = width_variable(pool, g, ra);
         let kb = width_variable(pool, g, rb);
-        let a? = get_diff_var(pool, g, ka, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+        let a? = get_diff_var(
+            pool,
+            g,
+            ka,
+            var_to_idx.ref,
+            idx_to_var.ref,
+            edges.ref,
+        ) else {
             return .unknown;
         }
-        let b? = get_diff_var(pool, g, kb, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+        let b? = get_diff_var(
+            pool,
+            g,
+            kb,
+            var_to_idx.ref,
+            idx_to_var.ref,
+            edges.ref,
+        ) else {
             return .unknown;
         }
         if item.truth {
@@ -362,7 +390,14 @@ fn solve_difference_logic(
         return .budget_exhausted while not g.tick();
         let item = constraints.congruences.get(i).unwrap();
         let kv = DiffVar { is_bv_width: false, root: g.find(item.node) }
-        let v? = get_diff_var(pool, g, kv, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+        let v? = get_diff_var(
+            pool,
+            g,
+            kv,
+            var_to_idx.ref,
+            idx_to_var.ref,
+            edges.ref,
+        ) else {
             return .unknown;
         }
         cong_vars.push(v);
@@ -379,10 +414,24 @@ fn solve_difference_logic(
         let ka = DiffVar { is_bv_width: false, root: g.find(dx) }
         let kb = DiffVar { is_bv_width: false, root: g.find(dy) }
         continue while var_to_idx.get(ka).is_none() and var_to_idx.get(kb).is_none();
-        let a? = get_diff_var(pool, g, ka, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+        let a? = get_diff_var(
+            pool,
+            g,
+            ka,
+            var_to_idx.ref,
+            idx_to_var.ref,
+            edges.ref,
+        ) else {
             return .unknown;
         }
-        let b? = get_diff_var(pool, g, kb, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+        let b? = get_diff_var(
+            pool,
+            g,
+            kb,
+            var_to_idx.ref,
+            idx_to_var.ref,
+            edges.ref,
+        ) else {
             return .unknown;
         }
         return .conflict while a == b;
@@ -479,10 +528,11 @@ fn solve_difference_logic(
             let sv = shortest_paths_from(num_verts, edges.as_slice(), v, g, sp_a.ref);
             return sv while sv != .consistent;
             let lower: ?i128 = sp_a.get(0usize).unwrap() match {
-                w? => w.checked_neg() match {
-                    lo? => lo,
-                    null => return .unknown,
-                },
+                w? =>
+                    w.checked_neg() match {
+                        lo? => lo,
+                        null => return .unknown,
+                    },
                 null => null,
             }
 
@@ -597,12 +647,10 @@ fn solve_difference_logic(
             }
         }
     }
-
     .consistent
 }
 
 -- ── Fixed-Width Bit-Vector Order Solver (`BvUnsignedLe` / `BvSignedLe`) ──────
-
 struct BvVal {
     width: u32,
     words: Vec<u32>,
@@ -756,7 +804,9 @@ impl BvVal {
         let wc = next.words.len();
         if wc > 0usize {
             let last = wc - 1usize;
-            next.words.set(last, builtin.math.bit_and(next.words.get(last).unwrap(), bv_top_mask(next.width)));
+            next
+                .words
+                .set(last, builtin.math.bit_and(next.words.get(last).unwrap(), bv_top_mask(next.width)));
         }
         next
     }
@@ -779,7 +829,9 @@ impl BvVal {
         let wc = next.words.len();
         if wc > 0usize {
             let last = wc - 1usize;
-            next.words.set(last, builtin.math.bit_and(next.words.get(last).unwrap(), bv_top_mask(next.width)));
+            next
+                .words
+                .set(last, builtin.math.bit_and(next.words.get(last).unwrap(), bv_top_mask(next.width)));
         }
         next
     }
@@ -915,7 +967,8 @@ fn solve_bitvec_orders(
                     hi[e.u].* = req_hi_u;
                     changed = true;
                 }
-                return .conflict while lo.get_ref(e.u).unwrap().cmp_domain(hi.get_ref(e.u).unwrap(), signed) > 0i32
+                return .conflict while lo.get_ref(e.u).unwrap().cmp_domain(hi.get_ref(e.u).unwrap(), signed)
+                    > 0i32
                     or lo.get_ref(e.v).unwrap().cmp_domain(hi.get_ref(e.v).unwrap(), signed) > 0i32;
             }
             break while not changed;
@@ -968,7 +1021,6 @@ fn solve_bitvec_orders(
             }
         }
     }
-
     .consistent
 }
 

@@ -82,7 +82,8 @@ impl:data Writer {
                 let val = self.visit(child)!;
                 var index = i;
                 if mapping.len() != 0u32 {
-                    return error LlvmBackendErr.VerificationFailed while mapping.len_usize() != fields.len();
+                    return error LlvmBackendErr.VerificationFailed while mapping.len_usize()
+                        != fields.len();
                     index =
                         self
                             .frame
@@ -201,7 +202,8 @@ impl:data Writer {
                 }
                 let tag = self.variant_tag_at(value, stored)!;
                 let valid = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), variant.as(u64)));
-                let addr = emit_fn.pointer(self.ir.at_offset_u64(addr_of(value), layout.align.as(u64) + byte_off));
+                let addr =
+                    emit_fn.pointer(self.ir.at_offset_u64(addr_of(value), layout.align.as(u64) + byte_off));
                 return self.ir.choose(valid, addr, self.ir.number(.pointer, 0u64));
             }
             if self.frame.field_byte_offset(stored, p.index.as(usize))! is byte_off? do {

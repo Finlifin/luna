@@ -109,7 +109,9 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let slot? = self.local(name) else { return false; }
         let body = self.unit.*.body.body;
         let meta = body.locals_slice()[slot.index()].*;
-        return false while meta.is_param or meta.is_mutable or not meta.is_comptime
+        return false while meta.is_param
+            or meta.is_mutable
+            or not meta.is_comptime
             or meta.ty.core != TermId.ty_type;
         let (_, init)? = expr_stage.local_binding(body, slot, body.expr_count()) else { return false; }
         let value = luna_body_ir.BodyExprView<.body = body> { id: init }
@@ -172,10 +174,17 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var collected = Vec<HirNodeId>.new();
         let signature: ?TermId = if nominal { null } else { sigs.published_sig(fc, decl) }
         var order = calls.SourceOrder {}
-        self.order_args(
-            n, params.len(), source, params.ref, args.ref, collected.ref,
-            .signature = signature, .order = order.ref,
-        )!;
+        self
+            .order_args(
+                n,
+                params.len(),
+                source,
+                params.ref,
+                args.ref,
+                collected.ref,
+                .signature = signature,
+                .order = order.ref,
+            )!;
 
         var slots = Vec<?ExprId>.new();
         var defaults = Vec<ExprId>.new();
@@ -195,8 +204,11 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
             let value = if arg.via_protocol {
                 return error ElabErr.Unsupported while not has(formal.flags, 256u16);
-                let items = collected.as_slice().slice(arg.item_start, arg.item_start + arg.item_count)
-                    .ok_or(ElabErr.InvalidCall)!;
+                let items =
+                    collected
+                        .as_slice()
+                        .slice(arg.item_start, arg.item_start + arg.item_count)
+                        .ok_or(ElabErr.InvalidCall)!;
                 self.collect_spread(n, ty(domain), items, .order = order.ref, .offset = arg.item_start)!
             } else if has(formal.flags, 1u16) {
                 self.quoted_input(arg, ty(domain), source)!
@@ -238,12 +250,15 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
 test type_applications_reuse_quoted_type_literals_from_local_aliases {
     var code = 0u16;
-    let body = expr_tests.program(
-        "struct Row where quote owner:lift *u32 { field:u32, } "
-        "struct Boxed where T { value:T, } "
-        "fn run() -> bool where quote q:lift *u32 { "
-        "const Item = Row<q>; inline if Type.predicates.is_struct(Boxed<Item>) { true } else { false } }",
-        code.ref,
-    ).unwrap();
+    let body =
+        expr_tests
+            .program(
+                "struct Row where quote owner:lift *u32 { field:u32, } "
+                "struct Boxed where T { value:T, } "
+                "fn run() -> bool where quote q:lift *u32 { "
+                "const Item = Row<q>; inline if Type.predicates.is_struct(Boxed<Item>) { true } else { false } }",
+                code.ref,
+            )
+            .unwrap();
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.inline_control));
 }

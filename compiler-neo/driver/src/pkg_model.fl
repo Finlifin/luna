@@ -220,10 +220,10 @@ impl Project {
                     if
                         child.is_none()
                             or self
-                                .graph
-                                .packages[id]
-                                .name
-                                .cmp_ref(self.graph.packages[child.unwrap()].name)
+                                    .graph
+                                    .packages[id]
+                                    .name
+                                    .cmp_ref(self.graph.packages[child.unwrap()].name)
                                 == .less
                     {
                         child = id;

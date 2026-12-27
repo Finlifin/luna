@@ -140,12 +140,10 @@ where
     let init = graph.packet_val_in(packet, slot).unwrap();
     let bound = if lhs == iv { rhs } else { lhs }
     return false while not is_val_loop_invariant(graph, head_id, head, bound);
-    let body_id? = FlowRegionId.new(graph.packet_aux(arms, 0usize).unwrap_or(u32.MAX)) else {
-        return false;
-    }
-    let exit_id? = FlowRegionId.new(graph.packet_aux(arms, 1usize).unwrap_or(u32.MAX)) else {
-        return false;
-    }
+    let body_id? = FlowRegionId
+        .new(graph.packet_aux(arms, 0usize).unwrap_or(u32.MAX)) else { return false; }
+    let exit_id? = FlowRegionId
+        .new(graph.packet_aux(arms, 1usize).unwrap_or(u32.MAX)) else { return false; }
     var body? = graph.region_row(body_id) else { return false; }
     var skip? = graph.region_row(exit_id) else { return false; }
     return false while body.parent != head_id

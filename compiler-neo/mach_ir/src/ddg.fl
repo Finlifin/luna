@@ -369,7 +369,10 @@ impl LocalVRegMap {
 
     pub fn set(*self, key: u32, val: u16)
     where
-        outcomes modify(self, .heap) and kill(self.keys.storage_view(), self.vals.storage_view(), .heap) and system(),
+        outcomes
+            modify(self, .heap)
+                and kill(self.keys.storage_view(), self.vals.storage_view(), .heap)
+                and system(),
     {
         if self.mask.* == 0usize {
             for i in 0usize..self.keys.len() {

@@ -215,10 +215,10 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.defs.buffer(), self.members.buffer(), self.invalidate_view()),
-                alloc,
-            )
+            self,
+            union_view(self.defs.buffer(), self.members.buffer(), self.invalidate_view()),
+            alloc,
+        )
                 and io_effect(),
     {
         let res =
@@ -246,10 +246,10 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.defs.buffer(), self.members.buffer(), self.invalidate_view()),
-                alloc,
-            )
+            self,
+            union_view(self.defs.buffer(), self.members.buffer(), self.invalidate_view()),
+            alloc,
+        )
                 and io_effect(),
     {
         let range = ExtraSlice.from_range(self.members.len(), fields.len()).ok_or(AllocErr.OutOfMemory)!;
@@ -444,7 +444,9 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         result.fields =
             ExtraSlice.from_range(self.offsets.len(), total_offsets).ok_or(LayoutErr.LayoutOverflow)!;
         if use_inline {
-            self.offsets.try_extend_from_slice(inline_offsets.as_slice().slice(0usize, inline_len).unwrap())!;
+            self
+                .offsets
+                .try_extend_from_slice(inline_offsets.as_slice().slice(0usize, inline_len).unwrap())!;
         } else {
             self.offsets.try_extend_from_slice(offsets.as_slice())!;
         }
@@ -470,7 +472,12 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         return error LayoutErr.UnsupportedIncompleteType while p.tag_of(count) != RawTermTag.val_int;
         let n = p.data_of(count);
         return error LayoutErr.UnsupportedIncompleteType while not (n
-            matches 2u32 or 4u32 or 8u32 or 16u32 or 32u32 or 64u32);
+            matches 2u32
+            or 4u32
+            or 8u32
+            or 16u32
+            or 32u32
+            or 64u32);
         let size = bytes * n;
         scalar(size.as(u64), size.min(64u32))
     }

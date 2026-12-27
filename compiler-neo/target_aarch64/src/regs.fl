@@ -100,14 +100,37 @@ impl Gpr64 {
 
     pub pure fn name(self) -> str {
         self match {
-            .x0 => "x0", .x1 => "x1", .x2 => "x2", .x3 => "x3",
-            .x4 => "x4", .x5 => "x5", .x6 => "x6", .x7 => "x7",
-            .x8 => "x8", .x9 => "x9", .x10 => "x10", .x11 => "x11",
-            .x12 => "x12", .x13 => "x13", .x14 => "x14", .x15 => "x15",
-            .x16 => "x16", .x17 => "x17", .x18 => "x18", .x19 => "x19",
-            .x20 => "x20", .x21 => "x21", .x22 => "x22", .x23 => "x23",
-            .x24 => "x24", .x25 => "x25", .x26 => "x26", .x27 => "x27",
-            .x28 => "x28", .x29 => "x29", .x30 => "x30",
+            .x0 => "x0",
+            .x1 => "x1",
+            .x2 => "x2",
+            .x3 => "x3",
+            .x4 => "x4",
+            .x5 => "x5",
+            .x6 => "x6",
+            .x7 => "x7",
+            .x8 => "x8",
+            .x9 => "x9",
+            .x10 => "x10",
+            .x11 => "x11",
+            .x12 => "x12",
+            .x13 => "x13",
+            .x14 => "x14",
+            .x15 => "x15",
+            .x16 => "x16",
+            .x17 => "x17",
+            .x18 => "x18",
+            .x19 => "x19",
+            .x20 => "x20",
+            .x21 => "x21",
+            .x22 => "x22",
+            .x23 => "x23",
+            .x24 => "x24",
+            .x25 => "x25",
+            .x26 => "x26",
+            .x27 => "x27",
+            .x28 => "x28",
+            .x29 => "x29",
+            .x30 => "x30",
         }
     }
 }
@@ -117,10 +140,37 @@ impl Gpr64 {
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum GprOrZr {
-    x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4, x5 = 5, x6 = 6, x7 = 7,
-    x8 = 8, x9 = 9, x10 = 10, x11 = 11, x12 = 12, x13 = 13, x14 = 14, x15 = 15,
-    x16 = 16, x17 = 17, x18 = 18, x19 = 19, x20 = 20, x21 = 21, x22 = 22, x23 = 23,
-    x24 = 24, x25 = 25, x26 = 26, x27 = 27, x28 = 28, x29 = 29, x30 = 30,
+    x0 = 0,
+    x1 = 1,
+    x2 = 2,
+    x3 = 3,
+    x4 = 4,
+    x5 = 5,
+    x6 = 6,
+    x7 = 7,
+    x8 = 8,
+    x9 = 9,
+    x10 = 10,
+    x11 = 11,
+    x12 = 12,
+    x13 = 13,
+    x14 = 14,
+    x15 = 15,
+    x16 = 16,
+    x17 = 17,
+    x18 = 18,
+    x19 = 19,
+    x20 = 20,
+    x21 = 21,
+    x22 = 22,
+    x23 = 23,
+    x24 = 24,
+    x25 = 25,
+    x26 = 26,
+    x27 = 27,
+    x28 = 28,
+    x29 = 29,
+    x30 = 30,
     xzr = 31,
 }
 
@@ -166,10 +216,37 @@ impl GprOrZr {
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum GprOrSp {
-    x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4, x5 = 5, x6 = 6, x7 = 7,
-    x8 = 8, x9 = 9, x10 = 10, x11 = 11, x12 = 12, x13 = 13, x14 = 14, x15 = 15,
-    x16 = 16, x17 = 17, x18 = 18, x19 = 19, x20 = 20, x21 = 21, x22 = 22, x23 = 23,
-    x24 = 24, x25 = 25, x26 = 26, x27 = 27, x28 = 28, x29 = 29, x30 = 30,
+    x0 = 0,
+    x1 = 1,
+    x2 = 2,
+    x3 = 3,
+    x4 = 4,
+    x5 = 5,
+    x6 = 6,
+    x7 = 7,
+    x8 = 8,
+    x9 = 9,
+    x10 = 10,
+    x11 = 11,
+    x12 = 12,
+    x13 = 13,
+    x14 = 14,
+    x15 = 15,
+    x16 = 16,
+    x17 = 17,
+    x18 = 18,
+    x19 = 19,
+    x20 = 20,
+    x21 = 21,
+    x22 = 22,
+    x23 = 23,
+    x24 = 24,
+    x25 = 25,
+    x26 = 26,
+    x27 = 27,
+    x28 = 28,
+    x29 = 29,
+    x30 = 30,
     sp = 31,
 }
 
@@ -275,10 +352,38 @@ impl EvenRegPair {
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum Vec128 {
-    v0 = 0, v1 = 1, v2 = 2, v3 = 3, v4 = 4, v5 = 5, v6 = 6, v7 = 7,
-    v8 = 8, v9 = 9, v10 = 10, v11 = 11, v12 = 12, v13 = 13, v14 = 14, v15 = 15,
-    v16 = 16, v17 = 17, v18 = 18, v19 = 19, v20 = 20, v21 = 21, v22 = 22, v23 = 23,
-    v24 = 24, v25 = 25, v26 = 26, v27 = 27, v28 = 28, v29 = 29, v30 = 30, v31 = 31,
+    v0 = 0,
+    v1 = 1,
+    v2 = 2,
+    v3 = 3,
+    v4 = 4,
+    v5 = 5,
+    v6 = 6,
+    v7 = 7,
+    v8 = 8,
+    v9 = 9,
+    v10 = 10,
+    v11 = 11,
+    v12 = 12,
+    v13 = 13,
+    v14 = 14,
+    v15 = 15,
+    v16 = 16,
+    v17 = 17,
+    v18 = 18,
+    v19 = 19,
+    v20 = 20,
+    v21 = 21,
+    v22 = 22,
+    v23 = 23,
+    v24 = 24,
+    v25 = 25,
+    v26 = 26,
+    v27 = 27,
+    v28 = 28,
+    v29 = 29,
+    v30 = 30,
+    v31 = 31,
 }
 
 impl Clone for Vec128 {
@@ -314,21 +419,21 @@ impl Vec128 {
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum CondCode {
-    eq = 0,   -- Z == 1
-    ne = 1,   -- Z == 0
-    hs = 2,   -- CS: C == 1 (unsigned >=; ARM64 sub sets C=1 when no borrow!)
-    lo = 3,   -- CC: C == 0 (unsigned <;  ARM64 sub sets C=0 on unsigned borrow!)
-    mi = 4,   -- N == 1
-    pl = 5,   -- N == 0
-    vs = 6,   -- V == 1 (signed overflow / FP unordered)
-    vc = 7,   -- V == 0 (no signed overflow / FP ordered)
-    hi = 8,   -- C == 1 && Z == 0 (unsigned >)
-    ls = 9,   -- C == 0 || Z == 1 (unsigned <=)
-    ge = 10,  -- N == V (signed >=)
-    lt = 11,  -- N != V (signed <)
-    gt = 12,  -- Z == 0 && N == V (signed >)
-    le = 13,  -- Z == 1 || N != V (signed <=)
-    al = 14,  -- always
+    eq = 0,  -- Z == 1
+    ne = 1,  -- Z == 0
+    hs = 2,  -- CS: C == 1 (unsigned >=; ARM64 sub sets C=1 when no borrow!)
+    lo = 3,  -- CC: C == 0 (unsigned <;  ARM64 sub sets C=0 on unsigned borrow!)
+    mi = 4,  -- N == 1
+    pl = 5,  -- N == 0
+    vs = 6,  -- V == 1 (signed overflow / FP unordered)
+    vc = 7,  -- V == 0 (no signed overflow / FP ordered)
+    hi = 8,  -- C == 1 && Z == 0 (unsigned >)
+    ls = 9,  -- C == 0 || Z == 1 (unsigned <=)
+    ge = 10, -- N == V (signed >=)
+    lt = 11, -- N != V (signed <)
+    gt = 12, -- Z == 0 && N == V (signed >)
+    le = 13, -- Z == 1 || N != V (signed <=)
+    al = 14, -- always
 }
 
 impl Clone for CondCode {
@@ -386,10 +491,21 @@ impl CondCode {
 
     pub pure fn name(self) -> str {
         self match {
-            .eq => "eq", .ne => "ne", .hs => "hs", .lo => "lo",
-            .mi => "mi", .pl => "pl", .vs => "vs", .vc => "vc",
-            .hi => "hi", .ls => "ls", .ge => "ge", .lt => "lt",
-            .gt => "gt", .le => "le", .al => "al",
+            .eq => "eq",
+            .ne => "ne",
+            .hs => "hs",
+            .lo => "lo",
+            .mi => "mi",
+            .pl => "pl",
+            .vs => "vs",
+            .vc => "vc",
+            .hi => "hi",
+            .ls => "ls",
+            .ge => "ge",
+            .lt => "lt",
+            .gt => "gt",
+            .le => "le",
+            .al => "al",
         }
     }
 }
@@ -497,10 +613,10 @@ impl FloatWidth {
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum VecElemSize {
-    b8 = 0,   -- .16b
-    h16 = 1,  -- .8h
-    s32 = 2,  -- .4s
-    d64 = 3,  -- .2d
+    b8 = 0,  -- .16b
+    h16 = 1, -- .8h
+    s32 = 2, -- .4s
+    d64 = 3, -- .2d
 }
 
 derive Clone, Copy, Eq, Debug for VecElemSize;
@@ -655,5 +771,5 @@ impl LogicalImm {
     }
 }
 
-pub pure fn try_encode_bitmask_imm(val: u64, is_64: bool) -> ?LogicalImm =
-    LogicalImm.try_encode(val, is_64);
+pub pure fn try_encode_bitmask_imm(val: u64, is_64: bool) -> ?LogicalImm = LogicalImm
+    .try_encode(val, is_64);

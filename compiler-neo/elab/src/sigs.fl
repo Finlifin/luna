@@ -101,7 +101,11 @@ pub struct SourceNames {
 }
 
 impl SourceNames {
-    pub fn collect(files: Slice<luna_hir.FileHir>, ranges: Slice<luna_base.ExtraSlice>, .local_start: usize = 0usize) -> Self {
+    pub fn collect(
+        files: Slice<luna_hir.FileHir>,
+        ranges: Slice<luna_base.ExtraSlice>,
+        .local_start: usize = 0usize,
+    ) -> Self {
         var index = Self { heads: HashMap<SymId, usize>.new(), entries: Vec<NameEntry>.new() }
         for k in 0usize..files.len() {
             let i = files.len() - k - 1usize;
@@ -118,7 +122,9 @@ impl SourceNames {
                 -- first applicable declaration of the original search.
                 if early_member(row) {
                     let next = index.member_heads.insert(row.name, index.members.len());
-                    index.members.push(MemberEntry { decl: id, constant: row.item_tag == .const_def, next: next });
+                    index
+                        .members
+                        .push(MemberEntry { decl: id, constant: row.item_tag == .const_def, next: next });
                 }
                 continue while i < local_start;
                 if row.item_tag matches .trait_def or .impl_def {
@@ -145,7 +151,11 @@ impl SourceNames {
     -- candidate chain in declaration order without rebuilding local names.
     pub fn add_mounted_members(*self, owners: Slice<HirOwnerRecord>, range: luna_base.ExtraSlice)
     where
-        outcomes modify(self) and read(owners) and kill(self.members.buffer(), self.member_heads.buffer()) and heap_effect(),
+        outcomes
+            modify(self)
+                and read(owners)
+                and kill(self.members.buffer(), self.member_heads.buffer())
+                and heap_effect(),
     {
         for i in 0usize..owners.len() {
             let row = owners.get(i).unwrap();
@@ -482,7 +492,11 @@ pub fn initializer_reference(fc: *Fcu, input: UnitInput, id: HirNodeId) -> ?Decl
     let file = input.for_decl(decl)?;
     let owner = file.owner(decl)?;
     return null while not (owner.item_tag
-        matches .struct_def or .enum_def or .newtype_def or .union_def or .typealias_def);
+        matches .struct_def
+        or .enum_def
+        or .newtype_def
+        or .union_def
+        or .typealias_def);
     let sig = published_sig(fc, decl)?;
     let head = infra_reflect.head(fc, sig)?;
     let scope = input.for_decl(head)?;
@@ -855,7 +869,8 @@ fn normalize_associated(scope: *Binder, unit: *UnitElab, ty: TypeRef, depth: u32
                 } else {
                     -- A normalized projection can supply the final width
                     -- of a primitive. Reject an invalid value at this site.
-                    let core = pool.intern_checked(tag, pool.data_of(ty.core), words.as_slice(), .local = local)! {
+                    let core = pool
+                        .intern_checked(tag, pool.data_of(ty.core), words.as_slice(), .local = local)! {
                         _ => return error ElabErr.InvalidType,
                     }
                     current = TypeRef.pure_core(core);
@@ -989,11 +1004,7 @@ fn bind_parameters(
         unit.normalized_instance.*
             and not unit.declared_runtime.*.is_empty()
             and fc.pool.env_len(unit.declared_runtime.*) == atoms.len()
-    {
-        unit.declared_runtime.*
-    } else {
-        fc.pool.intern_env(atoms.as_slice())
-    }
+    { unit.declared_runtime.* } else { fc.pool.intern_env(atoms.as_slice()) }
     var position = infra_rows.frame_base(input, decl)!.as(usize);
     if unit.body.body.impl_frame.* is frame? do {
         position += frame.prefix();
@@ -1296,7 +1307,8 @@ test specialized_associated_error_and_param_normalize_during_instantiation {
         let caller_body = guard.view();
         for i in 0usize..caller_body.expr_count() {
             let view = luna_body_ir
-                .BodyExprView<.body = caller_body> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
+                .BodyExprView<
+                .body = caller_body> { id: luna_body_ir.ExprId.new(i.as(u32)).unwrap() }
             if view is .call(.function { decl, arguments }) do {
                 if decl == fmt_id {
                     fmt_actuals = expr_methods.type_arguments(caller_body, arguments.types).unwrap();
@@ -1375,9 +1387,7 @@ test specialized_trait_default_keeps_receiver_arguments_distinct_from_method_arg
             .body_assumptions<fc.ref>(input, id, .actuals = args.as_slice(), .frame = body.impl_frame)
             .unwrap();
     let inputs = assumptions.ref.ptc.arguments(args.as_slice().slice(0usize, 1usize).unwrap());
-    let prop = luna_resolution
-        .PtcProp
-        .trait_sat {
+    let prop = luna_resolution.PtcProp.trait_sat {
         subject: witness.subject,
         trait_decl: witness.trait_decl,
         args: inputs,

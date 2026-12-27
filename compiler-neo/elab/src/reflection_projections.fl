@@ -107,7 +107,12 @@ fn binding(fc: *Fcu, file: UnitInput, item: HirOwnerRecord) -> ?Projection {
     kind
 }
 
-fn is_param_read(body: *luna_body_ir.BodyIr, id: ExprId, expected_idx: usize, expected_comptime: bool) -> bool {
+fn is_param_read(
+    body: *luna_body_ir.BodyIr,
+    id: ExprId,
+    expected_idx: usize,
+    expected_comptime: bool,
+) -> bool {
     var cur = id;
     while true {
         let v = BodyExprView<.body = body> { id: cur }
@@ -159,7 +164,8 @@ fn mounted_binding(fc: *Fcu, decl: DeclId) -> ?Projection {
         },
         .reflection(.query { op: .reflect_unary, selector, operand })
             if selector == RawOp.ENUM_VARIANT_INDEX_PTR => {
-            return null while locals.len() != 1usize or not is_param_read(owned.ref, operand, 0usize, false);
+            return null while locals.len() != 1usize
+                or not is_param_read(owned.ref, operand, 0usize, false);
             .variant_index
         },
         .reflection(.binary { op: .tuple_append, left, right }) => {
@@ -253,7 +259,13 @@ fn forward_arg(
             let field_term = TermId.from_raw(field_word)?;
             let tag = fc.pool.tag_of(field_term);
             if tag == RawTermTag.val_symbol {
-                return dest.push_expr(RawOp.lit_sym, fc.pool.data_of(field_term).as(u64), ty(TermId.ty_symbol), .span = span);
+                return dest
+                    .push_expr(
+                        RawOp.lit_sym,
+                        fc.pool.data_of(field_term).as(u64),
+                        ty(TermId.ty_symbol),
+                        .span = span,
+                    );
             }
             if tag == RawTermTag.val_int {
                 let raw_val = fc.pool.data_of(field_term);
@@ -432,7 +444,14 @@ fn replay_projection(
         let n = constant(fc, dest.body, tag, RawTermTag.val_int).ok_or(ElabErr.InvalidCall)!;
         let literal = dest.push_expr(RawOp.lit_u64, n.as(u64), ty(TermId.ty_usize), .span = span);
         let operands = [BodyOperand.expr(literal), BodyOperand.expr(ordinal)];
-        return dest.packet_expr(RawOp.enum_variant_field_ptr, .expr(ptr), operands.as_slice(), out, .span = span)! {
+        return dest
+            .packet_expr(
+                RawOp.enum_variant_field_ptr,
+                .expr(ptr),
+                operands.as_slice(),
+                out,
+                .span = span,
+            )! {
             _ => return error ElabErr.InvalidExpression,
         }
     }
@@ -610,12 +629,13 @@ fn defer_tuple_method(
                 if la.index() == 0usize {
                     if bv is .local_read(lb) do {
                         if lb.index() == 1usize {
-                            return state.emit(
-                                n,
-                                RawOp.list_concat,
-                                pack2(left.raw_u32(), right.raw_u32()),
-                                ty(TermId.ty_any),
-                            );
+                            return state
+                                .emit(
+                                    n,
+                                    RawOp.list_concat,
+                                    pack2(left.raw_u32(), right.raw_u32()),
+                                    ty(TermId.ty_any),
+                                );
                         }
                     }
                     if bv is .aggregate(.sequence { op: .tuple, items }) do {
@@ -624,12 +644,13 @@ fn defer_tuple_method(
                                 let ev = BodyExprView<.body = owned.ref> { id: elem_id }
                                 if ev is .local_read(le) do {
                                     if le.index() == 1usize {
-                                        return state.emit(
-                                            n,
-                                            RawOp.tuple_append,
-                                            pack2(left.raw_u32(), right.raw_u32()),
-                                            ty(TermId.ty_any),
-                                        );
+                                        return state
+                                            .emit(
+                                                n,
+                                                RawOp.tuple_append,
+                                                pack2(left.raw_u32(), right.raw_u32()),
+                                                ty(TermId.ty_any),
+                                            );
                                     }
                                 }
                             }
@@ -671,20 +692,22 @@ fn defer_tuple_method(
                                                 let second = h.child(call, 2usize).unwrap();
                                                 if h.element(second) is .expr(se)? do {
                                                     if h.expr_tag(se) == .tuple_expr {
-                                                        return state.emit(
-                                                            n,
-                                                            RawOp.tuple_append,
-                                                            pack2(left.raw_u32(), right.raw_u32()),
-                                                            ty(TermId.ty_any),
-                                                        );
+                                                        return state
+                                                            .emit(
+                                                                n,
+                                                                RawOp.tuple_append,
+                                                                pack2(left.raw_u32(), right.raw_u32()),
+                                                                ty(TermId.ty_any),
+                                                            );
                                                     }
                                                 }
-                                                return state.emit(
-                                                    n,
-                                                    RawOp.list_concat,
-                                                    pack2(left.raw_u32(), right.raw_u32()),
-                                                    ty(TermId.ty_any),
-                                                );
+                                                return state
+                                                    .emit(
+                                                        n,
+                                                        RawOp.list_concat,
+                                                        pack2(left.raw_u32(), right.raw_u32()),
+                                                        ty(TermId.ty_any),
+                                                    );
                                             }
                                         }
                                     }
@@ -1067,13 +1090,27 @@ test mounted_field_ptr_and_forwarding_wrapper_specialize_across_packages {
         for i in 0usize..uin.range.len_usize() {
             let d = uin.decl(i).unwrap();
             let o = uin.owner(d).unwrap();
-            if o.name == s_fp { fp_decl = d; }
-            if o.name == s_ptr { ptr_decl = d; }
-            if o.name == s_mf { mf_decl = d; }
-            if o.name == s_acc { acc_decl = d; }
-            if o.name == s_cs { cs_decl = d; }
-            if o.name == s_cd { cd_decl = d; }
-            if o.name == s_cw { cw_decl = d; }
+            if o.name == s_fp {
+                fp_decl = d;
+            }
+            if o.name == s_ptr {
+                ptr_decl = d;
+            }
+            if o.name == s_mf {
+                mf_decl = d;
+            }
+            if o.name == s_acc {
+                acc_decl = d;
+            }
+            if o.name == s_cs {
+                cs_decl = d;
+            }
+            if o.name == s_cd {
+                cd_decl = d;
+            }
+            if o.name == s_cw {
+                cw_decl = d;
+            }
         }
         do {
             var pt = luna_fcu.PerThread<up.ref>.new(0u16);
@@ -1090,14 +1127,16 @@ test mounted_field_ptr_and_forwarding_wrapper_specialize_across_packages {
             }
             mf_b.unwrap();
             let published = freeze.elaborate_and_publish_body(pt.ref, uin, acc_decl)# {
-                luna_base.emit_diag(d) => std.panic.panic("access {} {}", d.code.number, d.message.as_str()),
+                luna_base.emit_diag(d) =>
+                    std.panic.panic("access {} {}", d.code.number, d.message.as_str()),
             }
             published.unwrap();
 
             -- Only the receiving builder has the frozen descriptor. The
             -- captured forwarding call must retain the selected field.
             let copied = freeze.elaborate_fn_body(pt.ref, uin, cs_decl)# {
-                luna_base.emit_diag(d) => std.panic.panic("splice {} {}", d.code.number, d.message.as_str()),
+                luna_base.emit_diag(d) =>
+                    std.panic.panic("splice {} {}", d.code.number, d.message.as_str()),
             }
             let staged = copied.unwrap();
             std.panic.assert(expr_tests.contains(staged.ref, RawOp.field_ptr));
@@ -1110,13 +1149,16 @@ test mounted_field_ptr_and_forwarding_wrapper_specialize_across_packages {
             std.panic.assert(expr_tests.contains(cd_ok.ref, RawOp.field_ptr));
             std.panic.assert(not expr_tests.contains(cd_ok.ref, RawOp.call_simple));
             let cw_b = freeze.elaborate_fn_body(pt.ref, uin, cw_decl)# {
-                luna_base.emit_diag(d) => std.panic.panic(
-                    "cw {} {} at {}..{}",
-                    d.code.number,
-                    d.message.as_str(),
-                    d.primary.start,
-                    d.primary.len,
-                ),
+                luna_base.emit_diag(d) =>
+                    std
+                        .panic
+                        .panic(
+                            "cw {} {} at {}..{}",
+                            d.code.number,
+                            d.message.as_str(),
+                            d.primary.start,
+                            d.primary.len,
+                        ),
             }
             let cw_ok = cw_b.unwrap();
             std.panic.assert(expr_tests.contains(cw_ok.ref, RawOp.field_ptr));

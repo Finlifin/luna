@@ -359,7 +359,8 @@ impl:code Vm {
     -- The expansion budget belongs to the traversal. Charging it must
     -- never overwrite an arena length or another field of the VM.
     fn read_witness(*self, v: ComptimeVal, depth: usize, remaining: *usize) -> !ComptimeErr CodeWitness
-    where requires separated(self, remaining)
+    where
+        requires separated(self, remaining),
     {
         return error ComptimeErr.InvalidQuote while depth >= 128usize;
         let index? = v.as_code() else { return error ComptimeErr.InvalidQuote; }
@@ -530,7 +531,8 @@ impl:code Vm {
             for k in 0usize..j {
                 return error ComptimeErr.InvalidQuote while j < exposed
                     and name == tail[QUOTE_HEADER + k * 4usize].*;
-                return error ComptimeErr.InvalidQuote while quoted and slot == tail[QUOTE_HEADER + 1usize + k * 4usize].*;
+                return error ComptimeErr.InvalidQuote while quoted
+                    and slot == tail[QUOTE_HEADER + 1usize + k * 4usize].*;
             }
         }
 
@@ -573,7 +575,8 @@ impl:code Vm {
                 return error ComptimeErr.InvalidQuote while child == 0u32
                     or child >= v.arena_index().unwrap();
                 let sealed = self.arena.rows.get(child.as(usize) - 1usize).ok_or(ComptimeErr.InvalidQuote)!;
-                return error ComptimeErr.InvalidQuote while not pool.code_capture_accepts(sealed.ty, actual);
+                return error ComptimeErr.InvalidQuote while not pool
+                    .code_capture_accepts(sealed.ty, actual);
                 child
             } else {
                 self.arena.freeze_to_term(pool, value, actual)!.raw_u32()
@@ -602,7 +605,15 @@ pub fn eval_code(
     .local: ?*luna_pool.PoolLocal = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr CodeWitness {
     let result =
-        eval_generator(pool, body, args, budget, .root = root, .implicit_site = implicit_site, .local = local)#!;
+        eval_generator(
+            pool,
+            body,
+            args,
+            budget,
+            .root = root,
+            .implicit_site = implicit_site,
+            .local = local,
+        )#!;
     let .fragment(code) = result else { return error ComptimeErr.InvalidQuote; }
     code
 }
@@ -636,7 +647,9 @@ pub fn eval_generator(
     budget.max_steps.* -= vm.spent;
     let actual = value!;
     if allow_data and actual.as_code().is_none() {
-        let entry? = (if root.is_some() { root } else { body.root.* }) else { return error ComptimeErr.InvalidBody; }
+        let entry? = (if root.is_some() { root } else { body.root.* }) else {
+            return error ComptimeErr.InvalidBody;
+        }
         let ty = body.ty_of(entry).ok_or(ComptimeErr.InvalidBody)!;
         return GeneratorValue.data(vm.finish(actual, ty.core, null)!);
     }
@@ -822,24 +835,57 @@ test loop_captured_tags_compose_branch_and_survive_arena_gc {
         let one = b.push_expr(luna_body_ir.RawOp.lit_i64, 1u64, i_ty);
         let four = b.push_expr(luna_body_ir.RawOp.lit_i64, 4u64, i_ty);
         let t_lit = b.push_expr(luna_body_ir.RawOp.lit_bool, 1u64, b_ty);
-        let init_tag = b.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(tag_loc.raw_u32(), zero.raw_u32()), u_ty);
+        let init_tag =
+            b
+                .push_expr(
+                    luna_body_ir.RawOp.let_op,
+                    luna_body_ir.pack2(tag_loc.raw_u32(), zero.raw_u32()),
+                    u_ty,
+                );
         let empty_bind = [luna_body_ir.BodyOperand.word(0u32)];
-        let base_q = b.packet_expr(luna_body_ir.RawOp.quote_expr, .expr(t_lit), empty_bind.as_slice(), code_ty).unwrap();
-        let init_acc = b.push_expr(luna_body_ir.RawOp.let_op, luna_body_ir.pack2(acc_loc.raw_u32(), base_q.raw_u32()), u_ty);
+        let base_q =
+            b
+                .packet_expr(luna_body_ir.RawOp.quote_expr, .expr(t_lit), empty_bind.as_slice(), code_ty)
+                .unwrap();
+        let init_acc =
+            b
+                .push_expr(
+                    luna_body_ir.RawOp.let_op,
+                    luna_body_ir.pack2(acc_loc.raw_u32(), base_q.raw_u32()),
+                    u_ty,
+                );
 
         -- Loop: for tag in 0..4, quote capturing `tag` and compose_branch(q, q, acc).
         let rt = b.local_read(tag_loc).unwrap();
         let cond = b.binary(luna_body_ir.RawOp.int_lt, rt, four, b_ty).unwrap();
         let brk = b.push_expr(luna_body_ir.RawOp.break_op, luna_body_ir.pack2(0u32, zero.raw_u32()), u_ty);
         let cap_bind = [luna_body_ir.BodyOperand.word(1u32), .symbol(SymId.empty), .local(tag_loc)];
-        let q_tag = b.packet_expr(luna_body_ir.RawOp.quote_expr, .expr(t_lit), cap_bind.as_slice(), code_ty).unwrap();
+        let q_tag =
+            b
+                .packet_expr(luna_body_ir.RawOp.quote_expr, .expr(t_lit), cap_bind.as_slice(), code_ty)
+                .unwrap();
         let r_acc = b.local_read(acc_loc).unwrap();
         let br_arms = [luna_body_ir.BodyOperand.expr(q_tag), .expr(r_acc)];
         let any_ty = TypeRef.pure_core(TermId.ty_any);
-        let composed = b.packet_expr(luna_body_ir.RawOp.code_branch, .expr(q_tag), br_arms.as_slice(), any_ty).unwrap();
-        let set_acc = b.push_expr(luna_body_ir.RawOp.assign_local, luna_body_ir.pack2(acc_loc.raw_u32(), composed.raw_u32()), u_ty);
+        let composed =
+            b
+                .packet_expr(luna_body_ir.RawOp.code_branch, .expr(q_tag), br_arms.as_slice(), any_ty)
+                .unwrap();
+        let set_acc =
+            b
+                .push_expr(
+                    luna_body_ir.RawOp.assign_local,
+                    luna_body_ir.pack2(acc_loc.raw_u32(), composed.raw_u32()),
+                    u_ty,
+                );
         let next_t = b.binary(luna_body_ir.RawOp.int_add, rt, one, i_ty).unwrap();
-        let set_t = b.push_expr(luna_body_ir.RawOp.assign_local, luna_body_ir.pack2(tag_loc.raw_u32(), next_t.raw_u32()), u_ty);
+        let set_t =
+            b
+                .push_expr(
+                    luna_body_ir.RawOp.assign_local,
+                    luna_body_ir.pack2(tag_loc.raw_u32(), next_t.raw_u32()),
+                    u_ty,
+                );
         let step_stmts = [set_acc, set_t];
         let step_blk = b.block(step_stmts.as_slice(), zero, i_ty).unwrap();
         let if_ops = [luna_body_ir.BodyOperand.expr(step_blk), .expr(brk)];

@@ -14,6 +14,7 @@ use linker.Scratch;
 use luna_base.{DeclId, Digest128, PackageId, SymId, str_as_bytes}
 use luna_fcu.Fcu;
 use luna_flow_ir.FlowDisplay;
+use luna_flow_ir.native_lower.lookup_unit_symbol;
 use luna_mach_ir.MachFuncDisplay;
 use luna_pipeline.{
     AtomicCguSet,
@@ -28,7 +29,6 @@ use luna_pipeline.{
     PassDagDisplay,
 }
 use luna_target_wasm.WasmModuleDisplay;
-use luna_flow_ir.native_lower.lookup_unit_symbol;
 use native_pipeline_codegen.{compile_wasm_products, merge_wasm_products}
 use native_pipeline_hydrate.{
     build_hydration_graph,
@@ -218,8 +218,16 @@ where
 
     let compiled_opt =
         native_pipeline_lower
-            .compile_incremental_dirty_units<
-                fc>(pkg, entry_decl, backend, opts, bindings, bundle, plan, .prof = prof)!;
+            .compile_incremental_dirty_units<fc>(
+                pkg,
+                entry_decl,
+                backend,
+                opts,
+                bindings,
+                bundle,
+                plan,
+                .prof = prof,
+            )!;
     let compiled? = compiled_opt else { return false; }
 
     let output = native_build.destination(req, "")!;
@@ -377,8 +385,18 @@ where
                     and (backend == .tpde or backend == .max_opt)
             {
                 let spliced =
-                    try_execute_incremental_splice<
-                        fc>(pkg, entry_decl, backend, req, opts, bindings, p, ctx, image_digest, prof)!;
+                    try_execute_incremental_splice<fc>(
+                        pkg,
+                        entry_decl,
+                        backend,
+                        req,
+                        opts,
+                        bindings,
+                        p,
+                        ctx,
+                        image_digest,
+                        prof,
+                    )!;
                 if spliced {
                     bindings.has_skipped_bodies.* = false;
                     return 0i32;
@@ -408,8 +426,7 @@ where
     let dag = build_track_pass_dag(fc, backend)!;
     var atom_set = AtomicCguSet.new();
     var session =
-        lower_all_units<
-            fc>(
+        lower_all_units<fc>(
             pkg,
             selected,
             entry_decl,

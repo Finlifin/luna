@@ -22,7 +22,8 @@ fn root(fs: *Vfs, input: str) -> !DriverErr String {
             let source = fs.read_text(manifest.as_str())! {
                 _ => return error DriverErr.IoFailed,
             }
-            let package = luna_resolve.parse_package_manifest(source.as_str(), manifest.as_str(), .vfs = fs)! {
+            let package = luna_resolve
+                .parse_package_manifest(source.as_str(), manifest.as_str(), .vfs = fs)! {
                 _ => return error DriverErr.ManifestError,
             }
             let entry = dir.join(package.entry.as_str()).normalize();
@@ -54,7 +55,13 @@ fn file_id(map: *SourceMap, path: str) -> ?FileId {
     null
 }
 
-fn locate(hits: *Vec<Hit>, lookup: *outline.Lookup, pool: *StringPool, req: SemanticRequest, file: ?FileId) -> !DriverErr ?Hit {
+fn locate(
+    hits: *Vec<Hit>,
+    lookup: *outline.Lookup,
+    pool: *StringPool,
+    req: SemanticRequest,
+    file: ?FileId,
+) -> !DriverErr ?Hit {
     var found: ?Hit = null;
     let (first, end) = if req.offset.is_some() and file.is_some() {
         lookup.range(file.unwrap())
@@ -202,7 +209,16 @@ fn serve_epoch(
 
     var response = String.new();
     render(
-        cmd, req, opts, map, epoch.world, nav.hits, file, nav.tree, nav.lookup, response.ref,
+        cmd,
+        req,
+        opts,
+        map,
+        epoch.world,
+        nav.hits,
+        file,
+        nav.tree,
+        nav.lookup,
+        response.ref,
         .cancel = cancel,
         .infer_types = epoch.product.* != .indexed and epoch.code.* == 0i32,
     )!;
@@ -248,7 +264,8 @@ fn semantic_query(
 ) -> !DriverErr String {
     if req.workspace_consumer {
         let cache = state.ok_or(DriverErr.InvalidRequest)!;
-        return error DriverErr.InvalidRequest while req.write or not cache.payload_only.*
+        return error DriverErr.InvalidRequest while req.write
+            or not cache.payload_only.*
             or (cmd != .rename_cmd and cmd != .query_cmd(.refs_q));
     }
     let token = cancellation.capture(state);
@@ -280,10 +297,18 @@ fn semantic_query(
     var pending = Vec<Fcu>.new();
     pending.push(Fcu.new(opts.target));
     let fc = pending[0usize];
-    let proj = project.read_project(
-        settings, opts, map, fc.strings, .vfs = fs, .diagnostics = diags, .watch = watch.ref,
-        .cancel = cancel,
-    )!;
+    let proj =
+        project
+            .read_project(
+                settings,
+                opts,
+                map,
+                fc.strings,
+                .vfs = fs,
+                .diagnostics = diags,
+                .watch = watch.ref,
+                .cancel = cancel,
+            )!;
     cancellation.checkpoint(cancel)!;
     var edit = revisions.Revision {}
     if reusable {
@@ -308,27 +333,41 @@ fn semantic_query(
             return error DriverErr.InvalidRequest;
         }
     }
-    let scope = project.resolve_inputs(
-        proj.ref, map, pool, diags, .recover = recover, .vfs = fs,
-        .revision = if reusable { edit.ref } else { null },
-        .jobs = opts.jobs,
-        .cancel = cancel,
-    )!;
+    let scope =
+        project
+            .resolve_inputs(
+                proj.ref,
+                map,
+                pool,
+                diags,
+                .recover = recover,
+                .vfs = fs,
+                .revision = if reusable { edit.ref } else { null },
+                .jobs = opts.jobs,
+                .cancel = cancel,
+            )!;
     cancellation.checkpoint(cancel)!;
     var nav = outline.Builder {}
-    let files = project.lower_inputs(
-        proj.ref, scope.ref, map, pool, diags,
-        .recover = recover,
-        .navigation = if cmd != .expand_cmd { nav.ref } else { null },
-        .revision = if reusable { edit.ref } else { null },
-        .cancel = cancel,
-    )!;
+    let files =
+        project
+            .lower_inputs(
+                proj.ref,
+                scope.ref,
+                map,
+                pool,
+                diags,
+                .recover = recover,
+                .navigation = if cmd != .expand_cmd { nav.ref } else { null },
+                .revision = if reusable { edit.ref } else { null },
+                .cancel = cancel,
+            )!;
     if file is raw? do {
         file = scope.ref.tree.expanded_file(raw);
     }
     if reusable {
         resident.copy_diagnostics(diags, nav.ref.front_messages);
-        luna_resolve.restore_expansion_diagnostics(nav.ref.front_messages, scope.tree.expansions.as_slice());
+        luna_resolve
+            .restore_expansion_diagnostics(nav.ref.front_messages, scope.tree.expansions.as_slice());
     }
 
     cancellation.checkpoint(cancel)!;
@@ -402,17 +441,37 @@ fn semantic_query(
     nav.ref.lookup.add_owners(pending[0usize]);
 
     var response = String.new();
-    let result = render(
-        cmd, req, opts, map, pending[0usize], nav.ref.hits, file, nav.ref.tree, nav.ref.lookup, response.ref,
-        .cancel = cancel,
-        .infer_types = complete and need == .typed,
-    );
+    let result =
+        render(
+            cmd,
+            req,
+            opts,
+            map,
+            pending[0usize],
+            nav.ref.hits,
+            file,
+            nav.ref.tree,
+            nav.ref.lookup,
+            response.ref,
+            .cancel = cancel,
+            .infer_types = complete and need == .typed,
+        );
     cancellation.checkpoint(cancel)!;
     if reusable {
-        state.unwrap().remember(
-            settings, proj.ref, map, pending.pop().unwrap(), complete.select(0i32, 1i32),
-            diags, need, nav, edit, watch,
-        )!;
+        state
+            .unwrap()
+            .remember(
+                settings,
+                proj.ref,
+                map,
+                pending.pop().unwrap(),
+                complete.select(0i32, 1i32),
+                diags,
+                need,
+                nav,
+                edit,
+                watch,
+            )!;
     }
     result!;
     response
@@ -456,9 +515,20 @@ fn render(
 ) -> !DriverErr void {
     let req = map_request(input, file, tree)!;
     if req.editor is editor? do {
-        return editor_queries.render(
-            editor, req, map, fc, hits, file.ok_or(DriverErr.InvalidRequest)!, tree, lookup, out, infer_types, cancel,
-        );
+        return editor_queries
+            .render(
+                editor,
+                req,
+                map,
+                fc,
+                hits,
+                file.ok_or(DriverErr.InvalidRequest)!,
+                tree,
+                lookup,
+                out,
+                infer_types,
+                cancel,
+            );
     }
     let pool = fc.strings;
     var selected: ?Hit = null;
@@ -562,7 +632,16 @@ fn process(
         .symbolize_cmd => symbol_elf.render(req, opts.format, fs)!,
         .explain_cmd => explain.render(req, opts.format)!,
         _ =>
-            semantic_query(cmd, req, native_attrs.resolve_cpu(opts), fs, map.ref, diags.ref, state, status.ref)! {
+            semantic_query(
+                cmd,
+                req,
+                native_attrs.resolve_cpu(opts),
+                fs,
+                map.ref,
+                diags.ref,
+                state,
+                status.ref,
+            )! {
                 .CompilationFailed if not diags.is_empty() => String.new(),
                 e => return error e,
             },
@@ -680,7 +759,12 @@ test rename_write_flag_applies_edits_and_dry_run_preserves_disk {
     var opts = SessionOptions.default_options();
     opts.format = .text;
 
-    let dry = SemanticRequest { path: file.as_str(), entry: "old_name", replacement: "new_name", write: false }
+    let dry = SemanticRequest {
+        path: file.as_str(),
+        entry: "old_name",
+        replacement: "new_name",
+        write: false,
+    }
     let r_dry = process(.rename_cmd, dry, opts, fs.ref).unwrap();
     std.panic.assert_eq(r_dry.exit_code, 0i32);
     std.panic.assert(r_dry.payload.as_str().contains("new_name"));
@@ -689,7 +773,12 @@ test rename_write_flag_applies_edits_and_dry_run_preserves_disk {
     }
     std.panic.assert_eq(read_dry.as_str(), original);
 
-    let apply_req = SemanticRequest { path: file.as_str(), entry: "old_name", replacement: "new_name", write: true }
+    let apply_req = SemanticRequest {
+        path: file.as_str(),
+        entry: "old_name",
+        replacement: "new_name",
+        write: true,
+    }
     let r_apply = process(.rename_cmd, apply_req, opts, fs.ref).unwrap();
     std.panic.assert_eq(r_apply.exit_code, 0i32);
     let updated = std.fs.read_to_string(file.as_str())! {

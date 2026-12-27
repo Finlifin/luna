@@ -114,9 +114,10 @@ fn valid_drop(
         _ => return false,
     }
     return false while witness != target;
-    let args? = ir.deliveries.as_slice().slice(range.start_usize(), range.end_usize()) else {
-        return false;
-    }
+    let args? = ir
+        .deliveries
+        .as_slice()
+        .slice(range.start_usize(), range.end_usize()) else { return false; }
     valid_packet(args, origins)
 }
 
@@ -341,7 +342,8 @@ fn inherited_origin(pool: *SemanticPool, types: Slice<TypeRef>, index: u32) -> ?
     let arg = types.get(index.as(usize))?;
     let data = pool.data_of(arg.core);
     pool.tag_of(arg.core) match {
-        .runtime_global_addr or .runtime_global_val =>
+        .runtime_global_addr
+        or .runtime_global_val =>
             RuntimeAtom.from_global_term(pool.tag_of(arg.core), luna_base.GlobalRuntimeId.new(data)?),
         .hole
             if pool.sort(arg.core) == .runtime_val => pool.env_atom(arg.env, data'bitvec[0..16].as(usize)),
@@ -654,7 +656,8 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                     ExtraSlice
                         .new(start.as(u32), instance.type_carriers)
                         .ok_or(MonoErr.DanglingEnvironment)!;
-                return error MonoErr.DanglingEnvironment while slots.end_usize() != out.cleanup_origins.len();
+                return error MonoErr.DanglingEnvironment while slots.end_usize()
+                    != out.cleanup_origins.len();
                 out.indices.set(i, out.keys.len().as(u32));
                 out.keys.push(instance.physical);
                 out.cleanup_slots.push(slots);
@@ -690,7 +693,9 @@ test cached_instances_report_each_callers_actual_carriers {
     let carriers = [pointer, pointer];
     var cold = MonoQueue<fc.ref>.new();
     let instance =
-        cold.enqueue(body.ref, [a, b].as_slice(), RuntimeEnvId.empty, .carriers = carriers.as_slice()).unwrap();
+        cold
+            .enqueue(body.ref, [a, b].as_slice(), RuntimeEnvId.empty, .carriers = carriers.as_slice())
+            .unwrap();
     var cached = MonoQueue<fc.ref>.new();
     cached.add_skip_physical(instance.physical);
     var origins = Vec<RuntimeAtom>.new();

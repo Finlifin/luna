@@ -206,14 +206,13 @@ impl:effects Writer {
                 self.ir.result_slot(result)
             }
             let size = result.byte_size(self.frame.module.*.bits());
-            let values =
-                [
-                    pointer(self.rt.active.*.unwrap()),
-                    pointer(args),
-                    pointer(answer),
-                    self.ir.number(.integer(64u32), size),
-                    self.ir.number(.integer(64u32), tag),
-                ];
+            let values = [
+                pointer(self.rt.active.*.unwrap()),
+                pointer(args),
+                pointer(answer),
+                self.ir.number(.integer(64u32), size),
+                self.ir.number(.integer(64u32), tag),
+            ];
             let _ = self.simple(.unit_type, "flurry_cont_yield", values.as_slice(), .c)!;
             return self.ir.load(result, answer);
         }
@@ -448,15 +447,14 @@ impl:effects Writer {
         let slot = self.effect_slot(result);
         let token = self.effect_slot(.pointer);
         let n = result.byte_size(m.bits());
-        let start =
-            [
-                pointer(body),
-                pointer(frame),
-                pointer(slot),
-                pointer(ctx),
-                self.ir.number(.integer(64u32), 0u64),
-                self.ir.number(.integer(64u32), n),
-            ];
+        let start = [
+            pointer(body),
+            pointer(frame),
+            pointer(slot),
+            pointer(ctx),
+            self.ir.number(.integer(64u32), 0u64),
+            self.ir.number(.integer(64u32), n),
+        ];
         let initial = self.simple(.pointer, "flurry_cap_start", start.as_slice(), .c)!;
         self.emit_cond_trap(self.ir.cmp(.ne, initial, self.ir.number(.pointer, 1u64)));
         self.ir.store(token, initial);

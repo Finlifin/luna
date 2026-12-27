@@ -917,7 +917,11 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn splice_packet(
-        *self, n: HirNode, code: ExprId, ports: Slice<CodePort>, .inferred: ?TypeRef = null,
+        *self,
+        n: HirNode,
+        code: ExprId,
+        ports: Slice<CodePort>,
+        .inferred: ?TypeRef = null,
     ) -> !ElabErr ExprId {
         let t = self.value_type(code);
         var words = Vec<BodyOperand>.new();
@@ -956,9 +960,14 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let _ = self.runtime_port(expected.core)!;
             let words = [expected.core.raw_u32(), 0u32];
             let obligation = ty(fc.pool.intern(RawTermTag.contextual_code, 0u32, words.as_slice()));
-            return self.capture_splice(
-                n, code, Slice<CodePort>.empty(), obligation, .infer_result = expected.core == TermId.ty_any,
-            );
+            return self
+                .capture_splice(
+                    n,
+                    code,
+                    Slice<CodePort>.empty(),
+                    obligation,
+                    .infer_result = expected.core == TermId.ty_any,
+                );
         }
         if fc.pool.tag_of(t.core) != RawTermTag.contextual_code {
             let name = self.printer().format(t);
@@ -1122,25 +1131,24 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 }
 
 test quote_and_splice_diagnose_the_context_interface {
-    let cases =
-        [
-            ("comptime fn bad() -> <t: Type |- u32> { '(1u32) }", diag_codes.E2401),
-            (
-                "comptime fn read() -> <x:u32 |- u32> { '(x) } fn use_it() -> u32 { ~<read()> }",
-                diag_codes.E2402,
-            ),
-            (
-                "comptime fn read() -> <x:u32 |- u32> { '(x) } fn use_it(n:u32) -> u32 { ~[y = "
-                "n]<read()> }",
-                diag_codes.E2403,
-            ),
-            ("comptime fn wrong() -> <u32 -| y:u32> { '<x> }", diag_codes.E2404),
-            (
-                "comptime fn grab() -> <u32 -| y:u32> { '<y> } comptime fn bad(x:u32) -> u32 { x "
-                "match { ~[y = n]<grab()> => n, } }",
-                diag_codes.E2405,
-            ),
-        ];
+    let cases = [
+        ("comptime fn bad() -> <t: Type |- u32> { '(1u32) }", diag_codes.E2401),
+        (
+            "comptime fn read() -> <x:u32 |- u32> { '(x) } fn use_it() -> u32 { ~<read()> }",
+            diag_codes.E2402,
+        ),
+        (
+            "comptime fn read() -> <x:u32 |- u32> { '(x) } fn use_it(n:u32) -> u32 { ~[y = "
+            "n]<read()> }",
+            diag_codes.E2403,
+        ),
+        ("comptime fn wrong() -> <u32 -| y:u32> { '<x> }", diag_codes.E2404),
+        (
+            "comptime fn grab() -> <u32 -| y:u32> { '<y> } comptime fn bad(x:u32) -> u32 { x "
+            "match { ~[y = n]<grab()> => n, } }",
+            diag_codes.E2405,
+        ),
+    ];
     for i in 0usize..cases.len() {
         let (text, expected) = cases[i].*;
         var code = 0u16;
@@ -1513,13 +1521,12 @@ test deferred_inline_selectors_keep_checked_gradual_splice_results {
 }
 
 test generators_rehydrate_outer_comptime_bindings_without_copying_runtime_slots {
-    let sources =
-        [
-            "pure comptime fn value() -> u32 {40u32} fn run() -> u32 { const n = value(); "
-            "const code: <|-u32> = do { const next = n + 2u32; '(next) }; ~<code> }",
-            "pure comptime fn value() -> u32 {40u32} comptime fn emit(x:u32) -> <|-u32> { '(x + 2u32) } "
-            "fn run() -> u32 { const n = value(); ~<emit(n)> }",
-        ];
+    let sources = [
+        "pure comptime fn value() -> u32 {40u32} fn run() -> u32 { const n = value(); "
+        "const code: <|-u32> = do { const next = n + 2u32; '(next) }; ~<code> }",
+        "pure comptime fn value() -> u32 {40u32} comptime fn emit(x:u32) -> <|-u32> { '(x + 2u32) } "
+        "fn run() -> u32 { const n = value(); ~<emit(n)> }",
+    ];
     var diag = 0u16;
     for i in 0usize..sources.len() {
         let body = expr_tests.program(sources[i].*, diag.ref).unwrap();

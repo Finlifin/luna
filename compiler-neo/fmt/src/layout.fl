@@ -197,12 +197,13 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             prev.token == TokenKind.punct_colon
                 and i >= 2usize
                 and (self.kind(i - 2usize)
-                    matches .kw_impl
+                matches .kw_impl
                     or .kw_derive
                     or .kw_for
                     or .kw_while
                     or .kw_break
-                    or .kw_continue) => .tight,
+                    or .kw_continue) =>
+                .tight,
             prev.token == TokenKind.punct_eq
                 and i >= 3usize
                 and self.kind(i - 2usize) == TokenKind.punct_dot
@@ -349,11 +350,7 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let suffix = if
             visible + 1usize < self.marks.*.len()
                 and (self.kind(visible + 1usize) matches .punct_semi or .punct_comma)
-        {
-            1usize
-        } else {
-            0usize
-        }
+        { 1usize } else { 0usize }
 
         let available = self.scope.style.max_width.*.as(usize).saturating_sub(self.lines.column.*);
         return gap while not mark.line_before
@@ -457,12 +454,11 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 }
             } else {
                 if self.last.* is left? do {
-                    let comma_item = left.token == TokenKind.punct_comma
-                        and if group.closure {
-                            self.mark(i - 1usize).parameter_comma
-                        } else {
-                            not self.mark(i - 1usize).parameter_comma
-                        }
+                    let comma_item = left.token == TokenKind.punct_comma and if group.closure {
+                        self.mark(i - 1usize).parameter_comma
+                    } else {
+                        not self.mark(i - 1usize).parameter_comma
+                    }
                     let pipe_open =
                         group.closure
                             and left.token == TokenKind.punct_pipe

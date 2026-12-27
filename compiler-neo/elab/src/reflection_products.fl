@@ -102,7 +102,8 @@ fn observed_product(
 ) -> !ElabErr bool {
     let pool = fc.pool;
     let call = observation.core;
-    return false while observation.has_runtime_env() or product.has_runtime_env()
+    return false while observation.has_runtime_env()
+        or product.has_runtime_env()
         or pool.tag_of(call) != RawTermTag.comptime_call
         or pool.tag_of(product.core) != RawTermTag.normal_form_type
         or pool.extra_slice(call).len_usize() != 6usize;
@@ -267,7 +268,8 @@ fn concat(
     }
     var words = Vec<BodyOperand>.new();
     let step_l = reflection_construction.unpack(state, dest, span, left, left_terms.as_slice(), words.ref)!;
-    let step_r = reflection_construction.unpack(state, dest, span, right, right_terms.as_slice(), words.ref)!;
+    let step_r =
+        reflection_construction.unpack(state, dest, span, right, right_terms.as_slice(), words.ref)!;
     var terms = Vec<TypeRef>.new();
     terms.extend_from_slice(left_terms.as_slice());
     terms.extend_from_slice(right_terms.as_slice());
@@ -344,9 +346,10 @@ test reflected_append_preserves_open_elements_and_associated_prefixes {
             "fn run(s:*S,x:T) -> Extend(S.Fields,T) where S :- Source,T { append(s.fields(),x) }",
         )
             .unwrap();
-    let wrong = product_template(
-        "fn run(x:T) -> Extend(Product<>,T) where T { let empty:Product<> = (); append(empty,true) }",
-    );
+    let wrong =
+        product_template(
+            "fn run(x:T) -> Extend(Product<>,T) where T { let empty:Product<> = (); append(empty,true) }",
+        );
     std.panic.assert(wrong matches error ElabErr.TypeMismatch);
     let scalar = product_template("fn run(x:T) -> Extend(u8,T) where T { append(1u8,x) }");
     std.panic.assert(scalar matches error ElabErr.InvalidType);

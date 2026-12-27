@@ -107,37 +107,46 @@ fn match_build_target_triple(arch: str, os: str, bits: usize) -> ?str {
         _ => return null,
     }
     os match {
-        "linux" => when {
-            a == "x86_64" and bits == 64usize => "x86_64-unknown-linux-gnu",
-            a == "aarch64" and bits == 64usize => "aarch64-unknown-linux-gnu",
-            a == "riscv64" and bits == 64usize => "riscv64-unknown-linux-gnu",
-            a == "i686" and bits == 32usize => "i686-unknown-linux-gnu",
-            else => null,
-        },
-        "macos" or "darwin" => when {
-            a == "x86_64" and bits == 64usize => "x86_64-apple-darwin",
-            a == "aarch64" and bits == 64usize => "aarch64-apple-darwin",
-            else => null,
-        },
-        "windows" => when {
-            a == "x86_64" and bits == 64usize => "x86_64-pc-windows-msvc",
-            a == "aarch64" and bits == 64usize => "aarch64-pc-windows-msvc",
-            a == "i686" and bits == 32usize => "i686-pc-windows-msvc",
-            else => null,
-        },
-        "freebsd" => when {
-            a == "x86_64" and bits == 64usize => "x86_64-unknown-freebsd",
-            a == "aarch64" and bits == 64usize => "aarch64-unknown-freebsd",
-            else => null,
-        },
-        "wasi" => when {
-            a == "wasm32" and bits == 32usize => "wasm32-unknown-wasi",
-            else => null,
-        },
-        "unknown" or "none" or "freestanding" => when {
-            a == "wasm32" and bits == 32usize => "wasm32-unknown-unknown",
-            else => null,
-        },
+        "linux" =>
+            when {
+                a == "x86_64" and bits == 64usize => "x86_64-unknown-linux-gnu",
+                a == "aarch64" and bits == 64usize => "aarch64-unknown-linux-gnu",
+                a == "riscv64" and bits == 64usize => "riscv64-unknown-linux-gnu",
+                a == "i686" and bits == 32usize => "i686-unknown-linux-gnu",
+                else => null,
+            },
+        "macos"
+        or "darwin" =>
+            when {
+                a == "x86_64" and bits == 64usize => "x86_64-apple-darwin",
+                a == "aarch64" and bits == 64usize => "aarch64-apple-darwin",
+                else => null,
+            },
+        "windows" =>
+            when {
+                a == "x86_64" and bits == 64usize => "x86_64-pc-windows-msvc",
+                a == "aarch64" and bits == 64usize => "aarch64-pc-windows-msvc",
+                a == "i686" and bits == 32usize => "i686-pc-windows-msvc",
+                else => null,
+            },
+        "freebsd" =>
+            when {
+                a == "x86_64" and bits == 64usize => "x86_64-unknown-freebsd",
+                a == "aarch64" and bits == 64usize => "aarch64-unknown-freebsd",
+                else => null,
+            },
+        "wasi" =>
+            when {
+                a == "wasm32" and bits == 32usize => "wasm32-unknown-wasi",
+                else => null,
+            },
+        "unknown"
+        or "none"
+        or "freestanding" =>
+            when {
+                a == "wasm32" and bits == 32usize => "wasm32-unknown-unknown",
+                else => null,
+            },
         _ => null,
     }
 }
@@ -156,7 +165,11 @@ fn parse_target_cpu(value: str) -> ?TargetCpuProfile {
     value match {
         "baseline" or "generic" or "x86-64" or "x86_64" => .baseline,
         "x86-64-v3" or "x86_64_v3" or "v3" => .x86_64_v3,
-        "x86-64-v4" or "x86_64_v4" or "v4" or "x86-64-v3-avx512f" or "x86_64_v3_avx512f" => .x86_64_v3_avx512f,
+        "x86-64-v4"
+        or "x86_64_v4"
+        or "v4"
+        or "x86-64-v3-avx512f"
+        or "x86_64_v3_avx512f" => .x86_64_v3_avx512f,
         "native" => .native_cpu,
         "armv8-a" or "armv8_a" or "armv8" => .armv8_a,
         "armv8.2-a" or "armv8-2-a" or "armv8_2_a" => .armv8_2_a,
@@ -255,9 +268,15 @@ fn options(args: *Arguments) -> ?SessionOptions {
     if args.value("format") is name? do {
         opts.format = output_format(name)?;
     }
-    let flags = args.decode(cli.CommonFlags)! { _ => return null, }
-    let diagnostics = args.decode(cli.Diagnostics)! { _ => return null, }
-    let session = args.decode(cli.SessionFlags)! { _ => return null, }
+    let flags = args.decode(cli.CommonFlags)! {
+        _ => return null,
+    }
+    let diagnostics = args.decode(cli.Diagnostics)! {
+        _ => return null,
+    }
+    let session = args.decode(cli.SessionFlags)! {
+        _ => return null,
+    }
     if diagnostics.max_diagnostics is limit? do {
         opts.max_diagnostics = limit.as(usize);
     }

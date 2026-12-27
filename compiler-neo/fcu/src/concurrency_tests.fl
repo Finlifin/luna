@@ -239,12 +239,11 @@ test opaque_body_early_cutoff {
                     },
             )
             .unwrap();
-    let changed =
-        [
-            changed_body[0usize].*,
-            Observation.new(.decl_sig, 2u64, stable),
-            Observation.new(.fn_summary, 2u64, summary),
-        ];
+    let changed = [
+        changed_body[0usize].*,
+        Observation.new(.decl_sig, 2u64, stable),
+        Observation.new(.fn_summary, 2u64, summary),
+    ];
     std.panic.assert(fc.verify_or_invalidate(caller, changed.as_slice()));
     let reuse = pt.ensure_unit(caller, |_p, _u| value(0u32)).unwrap();
     std.panic.assert_eq(reuse, original);
@@ -817,7 +816,14 @@ unsafe impl Send for PoolLocalStressJob {}
 impl Task for PoolLocalStressJob {
     fn run(self, _worker: usize) -> Control
     where
-        outcomes modify(self'cell, self'reach) and kill(self.target.pool.intern_view(), self.target.decls.storage, self.shared_out.buffer()) and io_effect(),
+        outcomes
+            modify(self'cell, self'reach)
+                and kill(
+                    self.target.pool.intern_view(),
+                    self.target.decls.storage,
+                    self.shared_out.buffer(),
+                )
+                and io_effect(),
     {
         let fc = self.target;
         var pt = PerThread<fc>.new(self.worker_id);
@@ -1607,7 +1613,10 @@ unsafe impl Send for SignatureJob {}
 impl Task for SignatureJob {
     fn run(self, worker: usize) -> Control
     where
-        outcomes modify(self'cell, self'reach) and kill(self.target.pool.intern_view(), self.target.decls.storage) and io_effect(),
+        outcomes
+            modify(self'cell, self'reach)
+                and kill(self.target.pool.intern_view(), self.target.decls.storage)
+                and io_effect(),
     {
         let fc = self.target;
         var pt = PerThread<fc>.new(worker.as(u16));

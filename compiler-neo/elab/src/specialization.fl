@@ -330,8 +330,8 @@ fn specialize_body_env_constants(
         let core? = TermId.from_raw(raw'bitvec[0..32].as(u32)) else { return false; }
         let env? = RuntimeEnvId.new(raw'bitvec[32..64].as(u32)) else { return false; }
         let t = TypeRef.with_env(core, env);
-        continue while not t.has_runtime_env() and (expr_inline.closed_instance_type(pool, t)
-            or pool.tag_of(t.core) == .rigid_runtime);
+        continue while not t.has_runtime_env()
+            and (expr_inline.closed_instance_type(pool, t) or pool.tag_of(t.core) == .rigid_runtime);
         let sub? = body_subst_type<fc>(body, t, decl, actuals, where_count)! else { return false; }
         let pure_core? = canonicalize_arg_term<fc>(sub, atoms_map)! else { return false; }
         body.data_slice()[idx].* = luna_body_ir.pack2(pure_core.raw_u32(), RuntimeEnvId.empty.raw_u32());
@@ -398,21 +398,33 @@ fn invoke(
         let source? = input.for_decl(decl) else { return null; }
         -- Specialize private inline choices without replacing the generic
         -- body or attaching this caller's diagnostics to another instance.
-        let replay = freeze.elaborate(
-            pt.ref, source, decl, .actuals = actuals,
-            .normalized_instance = true, .static_arguments = call_args,
-        )# {
+        let replay = freeze
+            .elaborate(
+                pt.ref,
+                source,
+                decl,
+                .actuals = actuals,
+                .normalized_instance = true,
+                .static_arguments = call_args,
+            )# {
             luna_base.emit_diag(d) => fc.report(d),
         }
-        let frozen = replay! { _ => return null, }
+        let frozen = replay! {
+            _ => return null,
+        }
         return null while not frozen.keys.is_empty();
         frozen.body
     } else {
         saved
     }
     return null while owned.root.is_none() or owned.param_count.as(usize) != call_args.len();
-    return null while not specialize_body_env_constants<
-        fc>(owned.ref, decl, actuals, where_count, atoms_map.ref)!;
+    return null while not specialize_body_env_constants<fc>(
+        owned.ref,
+        decl,
+        actuals,
+        where_count,
+        atoms_map.ref,
+    )!;
 
     -- Lexical substitutions and positional call arguments belong to
     -- separate frames. Passing both preserves references in nested calls
@@ -422,7 +434,9 @@ fn invoke(
         var words = Vec<u32>.with_capacity(where_count + 2usize);
         words.push(decl.raw_u32());
         words.push(where_count.as(u32));
-        for i in 0usize..where_count { words.push(all_args[i].*.raw_u32()); }
+        for i in 0usize..where_count {
+            words.push(all_args[i].*.raw_u32());
+        }
         instance = pool.intern(RawTermTag.val_fn, 0u32, words.as_slice());
     }
     var unit = unit_elab.UnitElab.new(decl);
@@ -432,16 +446,26 @@ fn invoke(
     -- from the ordinary memo key. Never share it across specializations.
     let cache = if instance.is_none() { context.memo } else { null }
     let body = owned.ref;
-    let outcome = host.execute(
-        pt.ref, body, call_args, budget.ref, cache, null, generated.ref, .instance = instance,
-    )# {
-        comptime_host_observe(req, _k) => resume host.observe<fc, pt.ref, unit.ref, body>(req, context.input),
+    let outcome = host
+        .execute(
+            pt.ref,
+            body,
+            call_args,
+            budget.ref,
+            cache,
+            null,
+            generated.ref,
+            .instance = instance,
+        )# {
+        comptime_host_observe(req, _k) =>
+            resume host.observe<fc, pt.ref, unit.ref, body>(req, context.input),
         comptime_side_effect(_op) => error ComptimeErr.HostFailed,
     }
     let result = outcome! {
         _ => return null,
     }
-    return null while generated.is_some() or not expr_inline.closed_instance_type(pool, TypeRef.pure_core(result));
+    return null while generated.is_some()
+        or not expr_inline.closed_instance_type(pool, TypeRef.pure_core(result));
     result
 }
 
@@ -454,11 +478,14 @@ impl InstanceTypes {
     ) -> !SpecializationErr TermId {
         let fc = self.fc;
         let pool = fc.pool;
-        return error SpecializationErr.PendingComptimeType while pool.tag_of(recipe) != RawTermTag.comptime_call;
+        return error SpecializationErr.PendingComptimeType while pool.tag_of(recipe)
+            != RawTermTag.comptime_call;
         let span_len = pool.extra_slice(recipe).len_usize();
         return error SpecializationErr.PendingComptimeType while span_len < 4usize;
         let decl =
-            DeclId.new(pool.extra_word(recipe, 0usize).unwrap()).ok_or(SpecializationErr.PendingComptimeType)!;
+            DeclId
+                .new(pool.extra_word(recipe, 0usize).unwrap())
+                .ok_or(SpecializationErr.PendingComptimeType)!;
         let n_types = pool.extra_word(recipe, 2usize).unwrap().as(usize);
         let n_args = pool.extra_word(recipe, 3usize).unwrap().as(usize);
         return error SpecializationErr.PendingComptimeType while span_len != 4usize + n_types + n_args;
@@ -488,7 +515,11 @@ impl InstanceTypes {
             } else {
                 member
             }
-            return error SpecializationErr.PendingComptimeType while not extract_frozen_list(pool, value, members);
+            return error SpecializationErr.PendingComptimeType while not extract_frozen_list(
+                pool,
+                value,
+                members,
+            );
             return;
         }
         let next = self.rewrite(member, env, depth)!;

@@ -100,14 +100,13 @@ fn recognizes(
         let limit? = scan_limit(unit, pool, cycle, guard, idx) else { return false; }
         let bound = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: limit }
         if bound is .lit_u64(n) do {
-            if n < maximum { maximum = n; }
+            if n < maximum {
+                maximum = n;
+            }
         }
     }
     let probe? = unit.input(seq.statements, count - 2usize) else { return false; }
-    let branch = IirInstView<
-        .unit = unit,
-        .A = A,
-        .allocator = alloc> { id: probe }
+    let branch = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: probe }
     let .if_op(cond) = branch else { return false; }
     return false while cond.no.is_some();
 
@@ -121,8 +120,7 @@ fn recognizes(
         _ => return false,
     }
 
-    return false while cmp.code != RawOp.int_eq.code().as(u32)
-        and cmp.code != RawOp.bit_eq.code().as(u32);
+    return false while cmp.code != RawOp.int_eq.code().as(u32) and cmp.code != RawOp.bit_eq.code().as(u32);
     let rhs? = evaluate(unit, pool, cmp.right) else { return false; }
     return false while rhs.width != 8u32;
     let element = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cmp.left }

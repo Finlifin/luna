@@ -136,7 +136,8 @@ impl:scopes Binder {
                 var cursor = names.member_heads.get(name);
                 while cursor is i? do {
                     let candidate = names.members.get(i).unwrap();
-                    return candidate.decl while candidate.constant and self.constant_applies(candidate.decl, d);
+                    return candidate.decl while candidate.constant
+                        and self.constant_applies(candidate.decl, d);
                     cursor = candidate.next;
                 }
                 return null;
@@ -191,7 +192,10 @@ impl:scopes Binder {
             }
         }
         return error ElabErr.InvalidType while not (kind
-            matches .projection or .resolved_def or .path or .nf_call);
+            matches .projection
+            or .resolved_def
+            or .path
+            or .nf_call);
         let base = self.resolve(root)!;
         let head = infra_reflect.head(fc, base).ok_or(ElabErr.InvalidType)!;
         let name = file.hir.node(node).unwrap().name.ok_or(ElabErr.InvalidType)!;
@@ -218,12 +222,15 @@ impl:scopes Binder {
         let id? = source else { return error ElabErr.UnknownName; }
         -- A constant must obtain authority at its initializer, never from
         -- the scope of a subsequent use of the constant.
-        let guarded = declaration_guard.unwrap_or(
-            if self.runtime_scope.* is scope? do { scope.unsafe_access.* } else { false },
-        );
+        let guarded =
+            declaration_guard
+                .unwrap_or(
+                    if self.runtime_scope.* is scope? do { scope.unsafe_access.* } else { false },
+                );
         if fc.decls.source(id) is item? do {
             return error ElabErr.InvalidType while not (item.owner.item_tag
-                matches .const_def or .static_def);
+                matches .const_def
+                or .static_def);
             return error ElabErr.InvalidType while item.owner.modifiers.is_mutable and not guarded;
         } else {
             let meta = fc.metadata(id)! {
@@ -701,7 +708,11 @@ impl:scopes Binder {
             if self.carried_operand(id) is source? do {
                 let .expr(arg)? = h.element(source) else { return error ElabErr.InvalidType; }
                 return error ElabErr.InvalidType while not (h.expr_tag(arg).unwrap()
-                    matches .self_value or .resolved_param or .path or .deref or .projection);
+                    matches .self_value
+                    or .resolved_param
+                    or .path
+                    or .deref
+                    or .projection);
                 return self.reach(source);
             }
             return self.recipe(id, true);

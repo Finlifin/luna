@@ -19,8 +19,8 @@ use bridge_materialize.{
     ScopedU32ToU64Map,
     U32ToAppMap,
     ae_subop_to_flow_aux,
-    flow_subop_from_aux,
     comparable_operands,
+    flow_subop_from_aux,
     is_safe_pure_materialize_aux,
     is_safe_to_ingest_binary,
     pack_simd_aux_u64,
@@ -35,7 +35,6 @@ use builtin.math.{bit_and, bit_or, bit_xor}
 use egglog.{EgglogRelDb, SaturationBudget, try_run_bounded_saturation}
 use errors.EGraphErr;
 use ids.{EClassId, ENodeId}
-use superopt_rules.try_build_phase1_certified_rule_pool;
 use luna_base.{Digest128, deliver_domain_alloc}
 use luna_flow_ir.{
     FlowGraph,
@@ -58,6 +57,7 @@ use slotted.{AppliedId, SlottedEGraph}
 use statewalk_dp.{StatewalkExtractorConfig, try_extract_statewalk_dp_multi}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, realloc_effect}
 use std.prelude.*;
+use superopt_rules.try_build_phase1_certified_rule_pool;
 
 struct SwCandidate {
     nid: FlowNodeId,
@@ -303,10 +303,10 @@ where
     quote alloc: lift *A,
     outcomes
         eg
-            .mutate_view_outcomes(
-                alloc,
-                union_view(eg.core_views(), val_to_app.all_views(), val_to_const.data_views()),
-            )
+        .mutate_view_outcomes(
+            alloc,
+            union_view(eg.core_views(), val_to_app.all_views(), val_to_const.data_views()),
+        )
             and modify(graph, val_to_app, val_to_const, val_remap)
             and read(val_remap.buckets_view(), val_remap.entries_view()),
 {
@@ -973,16 +973,18 @@ where
         if FlowNodeId.from_index(v.slot_index()) is vn? do {
             if graph.hot_row(vn) is vhot? do {
                 if not vhot.flags.is_dead and vhot.flags.is_packet {
-                    if
-                        vhot.op matches .scalar_cmp or .bit_eq or .bool_logic or .bit_index
-                    {
+                    if vhot.op matches .scalar_cmp or .bit_eq or .bool_logic or .bit_index {
                         return true;
                     }
                     if graph.decode_packet(vn) is vpkt? do {
                         if decode_scalar_mem_read(graph, vhot.op, vpkt) is (_, lw)? do {
                             return lw <= width;
                         }
-                        if vhot.op == .int_binary and vpkt.val_in.len_usize() == 2usize and vpkt.aux.len_usize() >= 1usize {
+                        if
+                            vhot.op == .int_binary
+                                and vpkt.val_in.len_usize() == 2usize
+                                and vpkt.aux.len_usize() >= 1usize
+                        {
                             let sub_code = graph.packet_aux(vpkt, 0usize).unwrap_or(u32.MAX);
                             if sub_code == 3u32 {
                                 -- `bit_and(x, mask)`: if either operand is a constant `<= max_val`, result is proven zext!
@@ -1255,10 +1257,10 @@ where
     requires separated(pre_nodes, graph.node_views()),
     outcomes
         graph
-            .mutate_view_outcomes(
-                alloc,
-                union_view(graph.node_views(), pre_nodes.buffer(), mat_memo.data_views()),
-            )
+        .mutate_view_outcomes(
+            alloc,
+            union_view(graph.node_views(), pre_nodes.buffer(), mat_memo.data_views()),
+        )
             and modify(pre_nodes, mat_memo, eg, cls_to_live_val)
             and read(chosen_nodes, cls_to_live_val.vals_view()),
 {
@@ -1441,12 +1443,11 @@ where
     var eff_budget = budget;
     eff_budget.active_features = active_features;
     if eff_budget.rule_mask.is_none() {
-        let pool =
-            try_build_phase1_certified_rule_pool<.A = A, .alloc = alloc>(active_features)! {
-                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
-                AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
-                _ => return error EGraphErr.InvalidNodeId,
-            }
+        let pool = try_build_phase1_certified_rule_pool<.A = A, .alloc = alloc>(active_features)! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => return error EGraphErr.InvalidNodeId,
+        }
         eff_budget.rule_mask = pool.activation_mask();
     }
 
@@ -2119,18 +2120,11 @@ where
                                     false
                                 }
                                 let comm_swapped_only =
-                                    best_row.sub_op.is_commutative()
-                                        and new_aux0 == cand.orig_aux0
-                                        and (if l_peek is lv? do {
-                                            lv.raw_u32() == cand.orig_rhs.raw_u32()
-                                        } else {
-                                            false
-                                        })
-                                        and (if r_peek is rv? do {
-                                            rv.raw_u32() == cand.orig_lhs.raw_u32()
-                                        } else {
-                                            false
-                                        });
+                                    best_row.sub_op.is_commutative() and new_aux0 == cand.orig_aux0 and (if
+                                        l_peek is lv? do
+                                    { lv.raw_u32() == cand.orig_rhs.raw_u32() } else { false }) and (if
+                                        r_peek is rv? do
+                                    { rv.raw_u32() == cand.orig_lhs.raw_u32() } else { false });
                                 let will_change =
                                     (new_aux0 != cand.orig_aux0 or not l_same or not r_same)
                                         and not comm_swapped_only;

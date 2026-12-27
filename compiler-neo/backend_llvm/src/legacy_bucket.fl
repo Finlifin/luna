@@ -47,10 +47,8 @@ fn pack_sorted_units(
         let key = legacy_bucket_kind(sorted[sorted.len() - 1usize]);
         var group = empty_bucket(key);
 
-        while
-            not sorted.is_empty()
-                and (single_module or legacy_bucket_kind(sorted[sorted.len() - 1usize]) == key)
-        {
+        while not sorted.is_empty()
+            and (single_module or legacy_bucket_kind(sorted[sorted.len() - 1usize]) == key) {
             let unit = sorted.pop().unwrap();
             let n = group.units.len();
             continue while n > 0usize and group.units[n - 1usize].physical_key.* == unit.physical_key;

@@ -235,10 +235,10 @@ pub pure fn encode_macho_addend_info(addend: i32) -> ?u32 {
 
 {- PC-relative fixup bitfield geometry inside a 32-bit AArch64 instruction. -}
 pub enum FixupKind {
-    imm26,  -- B / BL (±128 MiB, bits [25:0], 4B scaled)
-    imm19,  -- B.cond / CBZ / CBNZ (±1 MiB, bits [23:5], 4B scaled)
-    imm14,  -- TBZ / TBNZ (±32 KiB, bits [18:5], 4B scaled)
-    adr21,  -- ADR (±1 MiB, immhi[23:5]:immlo[30:29], byte offset)
+    imm26, -- B / BL (±128 MiB, bits [25:0], 4B scaled)
+    imm19, -- B.cond / CBZ / CBNZ (±1 MiB, bits [23:5], 4B scaled)
+    imm14, -- TBZ / TBNZ (±32 KiB, bits [18:5], 4B scaled)
+    adr21, -- ADR (±1 MiB, immhi[23:5]:immlo[30:29], byte offset)
 }
 
 derive Clone, Copy, Eq, Debug for FixupKind;
@@ -315,10 +315,17 @@ impl CodeReloc {
         let len_bits: u32 = self.kind.macho_length_log2().as(u32).wrapping_shl(25u32);
         let ext_bit: u32 = if is_extern { 1u32.wrapping_shl(27u32) } else { 0u32 }
         let type_bits: u32 = rtype.as(u32).wrapping_shl(28u32);
-        builtin.math.bit_or(
-            sym_or_sect_idx,
-            builtin.math.bit_or(pcrel_bit, builtin.math.bit_or(len_bits, builtin.math.bit_or(ext_bit, type_bits))),
-        )
+        builtin
+            .math
+            .bit_or(
+                sym_or_sect_idx,
+                builtin
+                    .math
+                    .bit_or(
+                        pcrel_bit,
+                        builtin.math.bit_or(len_bits, builtin.math.bit_or(ext_bit, type_bits)),
+                    ),
+            )
     }
 }
 
@@ -456,7 +463,10 @@ where
         deliver_alloc<alloc>(self.try_add_reloc(reloc))
     }
 
-    pub fn display(*self) -> &self FixupTableDisplay<A, alloc> = FixupTableDisplay<A, alloc> { table: self };
+    pub fn display(*self) -> &self FixupTableDisplay<A, alloc> =
+        FixupTableDisplay<A, alloc> {
+            table: self,
+        };
 }
 
 pub struct FixupTableDisplay

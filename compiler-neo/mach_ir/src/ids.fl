@@ -25,8 +25,7 @@ impl Copy for VReg {}
 impl Eq for VReg {
     fn eq(*self, other: *Self) -> bool
     where
-        outcomes read(self, other) =
-        self.*.raw_u32() == other.*.raw_u32();
+        outcomes read(self, other) = self.*.raw_u32() == other.*.raw_u32();
 }
 
 impl Ord for VReg {
@@ -93,8 +92,7 @@ impl Copy for PReg {}
 impl Eq for PReg {
     fn eq(*self, other: *Self) -> bool
     where
-        outcomes read(self, other) =
-        self.*.raw_u8() == other.*.raw_u8();
+        outcomes read(self, other) = self.*.raw_u8() == other.*.raw_u8();
 }
 
 impl Ord for PReg {
@@ -168,7 +166,7 @@ impl PReg {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum PhysLoc {
-    reg: 0b00 (preg: BitVec<8>) (pad: BitVec<22>),
+    reg: 0b00 (preg: BitVec<8>)(pad: BitVec<22>),
     stack: 0b01 (slot: BitVec<30>),
     remat: 0b10 (const_id: BitVec<30>),
     recipe: 0b110 (inst: BitVec<29>),
@@ -183,8 +181,7 @@ impl Copy for PhysLoc {}
 impl Eq for PhysLoc {
     fn eq(*self, other: *Self) -> bool
     where
-        outcomes read(self, other) =
-        self.*.raw_u32() == other.*.raw_u32();
+        outcomes read(self, other) = self.*.raw_u32() == other.*.raw_u32();
 }
 
 impl Hash for PhysLoc {
@@ -308,8 +305,7 @@ impl Copy for MachId<Tag> where Tag {}
 impl Eq for MachId<Tag> where Tag {
     fn eq(*self, other: *Self) -> bool
     where
-        outcomes read(self, other) =
-        self.*.raw_u32() == other.*.raw_u32();
+        outcomes read(self, other) = self.*.raw_u32() == other.*.raw_u32();
 }
 
 impl Ord for MachId<Tag> where Tag {

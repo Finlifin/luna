@@ -329,14 +329,17 @@ fn selected_projections(fc: *Fcu, recipes: Slice<TermId>) -> !VerifyErr ?Vec<Pla
                                 _ => return error VerifyErr.CfgMalformed,
                             }
                             if next_opt is next? do {
-                                return error VerifyErr.MemoryBudgetExceeded(site)
-                                    while pending.len() + next.len() > fuel;
+                                return error VerifyErr
+                                    .MemoryBudgetExceeded(site) while pending.len() + next.len() > fuel;
                                 for j in 0usize..next.len() {
                                     let sub = next.get(j).unwrap();
                                     if pool.tag_of(sub) == RawTermTag.comptime_call {
                                         return null while (projection(pool, sub)!).is_some();
                                     }
-                                    pending.push(ViewOperand { term_id: sub, receiver: base, forbid_open: true });
+                                    pending
+                                        .push(
+                                            ViewOperand { term_id: sub, receiver: base, forbid_open: true },
+                                        );
                                 }
                                 continue;
                             }
@@ -688,12 +691,16 @@ impl Signature {
                     let subj = term(pool, call, 4usize)!;
                     if pool.tag_of(subj) matches .nominal or .nominal_nullary or .normal_form_type {
                         if (find_concrete_view_member(fc, view_decl, subj)!) is concrete? do {
-                            let has_fwd = (fc.forwarded_views(concrete)! {
-                                _ => null,
-                            }).is_some();
-                            let has_words = (fc.contract_words(concrete)! {
-                                _ => null,
-                            }).is_some();
+                            let has_fwd =
+                                (fc.forwarded_views(concrete)! {
+                                    _ => null,
+                                })
+                                    .is_some();
+                            let has_words =
+                                (fc.contract_words(concrete)! {
+                                    _ => null,
+                                })
+                                    .is_some();
                             if has_fwd or has_words {
                                 selected = concrete;
                                 resolved_concrete = true;
@@ -1251,7 +1258,10 @@ fn project_field_ref(fc: *Fcu, owner: luna_pool.TypeRef, index: u32) -> ?luna_po
     let cur =
         fc
             .pool
-            .try_instantiate(luna_pool.TypeRef.with_env(carrier, owner.env), Slice<luna_pool.TypeRef>.empty())
+            .try_instantiate(
+                luna_pool.TypeRef.with_env(carrier, owner.env),
+                Slice<luna_pool.TypeRef>.empty(),
+            )
             .unwrap();
     if fc.pool.tag_of(cur.core) == RawTermTag.record {
         return null while index >= fc.pool.extra_word(cur.core, 0usize)?;
@@ -1310,10 +1320,14 @@ fn project_place_type(fc: *Fcu, base_ty: luna_pool.TypeRef, place: Place) -> ?lu
             }
             let payload = TermId.from_raw(raw)?;
             return null while fc.pool.sort(payload) != .ty;
-            cur = fc.pool.try_instantiate(
-                luna_pool.TypeRef.with_env(payload, owner.env),
-                Slice<luna_pool.TypeRef>.empty(),
-            ).unwrap();
+            cur =
+                fc
+                    .pool
+                    .try_instantiate(
+                        luna_pool.TypeRef.with_env(payload, owner.env),
+                        Slice<luna_pool.TypeRef>.empty(),
+                    )
+                    .unwrap();
         } else {
             cur = project_field_ref(fc, owner, index)?;
         }
@@ -1357,11 +1371,11 @@ fn types_closed_for_view(pool: *SemanticPool, ty: luna_pool.TypeRef) -> bool {
         }
         return false while tag
             matches .rigid_type
-                or .rigid_value
-                or .comptime_call
-                or .associated_type
-                or .associated_value
-                or .associated_type_call;
+            or .rigid_value
+            or .comptime_call
+            or .associated_type
+            or .associated_value
+            or .associated_type_call;
         if luna_pool.data_is_term(tag) {
             let child? = TermId.from_raw(pool.data_of(id)) else { return false; }
             stack.push((child, frames));
@@ -1417,7 +1431,8 @@ test project_place_type_follows_derefs_and_fields_preserving_env {
     let r_env =
         pool
             .intern_env(
-                [luna_pool.RuntimeAtom { kind: .rigid_param, payload_a: 42u32, payload_b: 0u32 }].as_slice(),
+                [luna_pool.RuntimeAtom { kind: .rigid_param, payload_a: 42u32, payload_b: 0u32 }]
+                    .as_slice(),
             );
     let projected_r =
         project_place_type(fc.ref, luna_pool.TypeRef.with_env(ptr_ptr_c, r_env), self_deref).unwrap();
@@ -1466,7 +1481,6 @@ test apply_specialized_views_expands_matching_projections_transitively_without_w
     std.panic.assert_eq(other.returns.get(0usize).unwrap(), sibling);
 }
 
-
 test projected_view_receiver_preserves_addresses_and_checks_sum_payloads {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let pool = fc.ref.pool;
@@ -1482,7 +1496,9 @@ test projected_view_receiver_preserves_addresses_and_checks_sum_payloads {
     let text = luna_pool.TypeRef.pure_core(TermId.ty_str);
     std.panic.assert_eq(pointer_subject_ref(fc.ref, projected).unwrap(), text);
     std.panic.assert_eq(project_place_type(fc.ref, base, some.pointee(site).unwrap()).unwrap(), text);
-    std.panic.assert_eq(project_place_type(fc.ref, luna_pool.TypeRef.pure_core(record), some).unwrap(), text);
+    std
+        .panic
+        .assert_eq(project_place_type(fc.ref, luna_pool.TypeRef.pure_core(record), some).unwrap(), text);
     std.panic.assert(project_place_type(fc.ref, base, field.project(1u32, site).unwrap()).is_none());
     std.panic.assert(project_place_type(fc.ref, base, field.payload(0u32, 0u32, site).unwrap()).is_none());
     std.panic.assert(project_place_type(fc.ref, base, field.payload(1u32, 1u32, site).unwrap()).is_none());

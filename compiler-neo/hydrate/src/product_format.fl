@@ -331,11 +331,7 @@ pub fn compute_canonical_section_hash(
                 or rkind == R_AARCH64_JUMP_SLOT
                 or rkind == R_AARCH64_RELATIVE
                 or rkind == 0x8000u32
-        {
-            8usize
-        } else {
-            4usize
-        }
+        { 8usize } else { 4usize }
         if r_off >= pos and r_off <= raw_bytes.len() {
             if r_off > pos {
                 let prefix = raw_bytes.slice(pos, r_off).unwrap();
@@ -795,8 +791,10 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    deliver_domain_alloc<
-        allocator>(ProductErr, try_encode_flprod<.A = A, .allocator = allocator>(product, strings))
+    deliver_domain_alloc<allocator>(
+        ProductErr,
+        try_encode_flprod<.A = A, .allocator = allocator>(product, strings),
+    )
 }
 
 pub struct DecodedRegion0 {

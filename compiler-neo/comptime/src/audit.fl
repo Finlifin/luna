@@ -174,17 +174,23 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let child = self.arena.*.field(value, 0usize)!;
             let frozen = self.freeze(child, obj.ty, depth + 1usize)!;
             let fields = [TermId.ty_any.raw_u32(), 0u32, 2u32, obj.ty.raw_u32(), frozen.raw_u32()];
-            return self.pool.*.intern(RawTermTag.val_nominal, 0u32, fields.as_slice(), .local = self.local.*);
+            return self
+                .pool
+                .*
+                .intern(RawTermTag.val_nominal, 0u32, fields.as_slice(), .local = self.local.*);
         }
         let mut_ty = obj.ty;
         var words = Vec<u32>.new();
         let tag = obj.kind.raw match {
             7u8 =>
-                return self.arena.*.freeze_double(
-                    self.pool.*,
-                    self.arena.*.bits64(value)!,
-                    .local = self.local.*,
-                ),
+                return self
+                    .arena
+                    .*
+                    .freeze_double(
+                        self.pool.*,
+                        self.arena.*.bits64(value)!,
+                        .local = self.local.*,
+                    ),
             5u8 or 6u8 or 8u8 or 9u8 or 19u8 => {
                 words.push(obj.aux);
 
@@ -201,7 +207,8 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
             10u8 => return self.pool.*.alloc_term(RawTermTag.val_str, obj.aux, .local = self.local.*),
             25u8 => return self.pool.*.alloc_term(RawTermTag.val_symbol, obj.aux, .local = self.local.*),
-            26u8 => return self.pool.*.alloc_term(RawTermTag.val_fn_nullary, obj.aux, .local = self.local.*),
+            26u8 =>
+                return self.pool.*.alloc_term(RawTermTag.val_fn_nullary, obj.aux, .local = self.local.*),
             11u8..=13u8 or 15u8 => {
                 words.push(mut_ty.raw_u32());
                 words.push(obj.aux);
@@ -262,7 +269,8 @@ impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
             for i in 0usize..obj.width {
                 extra.push(self.arena.*.data.get(obj.words + i).unwrap());
             }
-            let bits = self.pool.*.intern(RawTermTag.val_bitvec, 0u32, extra.as_slice(), .local = self.local.*);
+            let bits =
+                self.pool.*.intern(RawTermTag.val_bitvec, 0u32, extra.as_slice(), .local = self.local.*);
             words.push(bits.raw_u32());
         }
         let result = self.pool.*.intern(tag, 0u32, words.as_slice(), .local = self.local.*);

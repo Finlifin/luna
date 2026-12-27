@@ -1294,11 +1294,7 @@ fn relocate_macho64_section_slice(
                 if
                     (elf_arch == .x86_64 and rk == R_X86_64_64.as(u32))
                         or (elf_arch == .aarch64 and rk == R_AARCH64_ABS64)
-                {
-                    8usize
-                } else {
-                    4usize
-                }
+                { 8usize } else { 4usize }
             }
             let rel_end? = raw_start.checked_add(rel_width) else {
                 return error HydrateErr.RelocationOverflow;
@@ -1396,7 +1392,11 @@ where
                 )!;
             for sorted_i in 0usize..n {
                 let prod = products[order.get(sorted_i).unwrap()].*;
-                let .native_sections { sections: _, relocs, debug_bytes: _ } = prod.payload else {
+                let .native_sections {
+                    sections: _,
+                    relocs,
+                    debug_bytes: _,
+                } = prod.payload else {
                     continue;
                 }
                 record_macho_arm64_islands_for_cgu(plan.ref, sorted_i, relocs.as_slice())!;

@@ -22,9 +22,15 @@ derive Clone, Copy, Eq for ReloadCase;
 
 test materialize_copy_sources_directly_in_their_fresh_full_width_destinations {
     let cases = [
-        ReloadCase.plain, ReloadCase.immediate, ReloadCase.fixed_input,
-        ReloadCase.fixed_output, ReloadCase.early, ReloadCase.narrow,
-        ReloadCase.additional, ReloadCase.effects, ReloadCase.arithmetic,
+        ReloadCase.plain,
+        ReloadCase.immediate,
+        ReloadCase.fixed_input,
+        ReloadCase.fixed_output,
+        ReloadCase.early,
+        ReloadCase.narrow,
+        ReloadCase.additional,
+        ReloadCase.effects,
+        ReloadCase.arithmetic,
     ];
     for i in 0usize..cases.len() {
         let mode = cases[i].*;
@@ -40,9 +46,16 @@ test materialize_copy_sources_directly_in_their_fresh_full_width_destinations {
         let home = if token is key? do {
             PhysLoc.from_remat(key).unwrap()
         } else {
-            let slot = f.add_spill_slot(SpillSlotDesc {
-                size_bytes: cls.byte_size(), align_bytes: cls.byte_size(), kind: .spill,
-            }).unwrap();
+            let slot =
+                f
+                    .add_spill_slot(
+                        SpillSlotDesc {
+                            size_bytes: cls.byte_size(),
+                            align_bytes: cls.byte_size(),
+                            kind: .spill,
+                        }
+                    )
+                    .unwrap();
             PhysLoc.from_stack(slot.raw_u32()).unwrap()
         }
         f.assign_vreg(x, home).unwrap();
@@ -54,7 +67,9 @@ test materialize_copy_sources_directly_in_their_fresh_full_width_destinations {
         }
         let src = if mode == .fixed_input {
             MachOperand.fixed_use_reg(x, cls, fixed)
-        } else { MachOperand.use_reg(x, cls) }
+        } else {
+            MachOperand.use_reg(x, cls)
+        }
         var flags = MachInstFlags.empty();
         flags.is_copy = mode != .arithmetic;
         flags.has_side_effect = mode == .effects;
@@ -63,8 +78,16 @@ test materialize_copy_sources_directly_in_their_fresh_full_width_destinations {
         let mov = f.push_inst(1u16, ops.as_slice().slice(0usize, count).unwrap(), .flags = flags).unwrap();
         let consume = f.push_inst(2u16, [MachOperand.use_reg(y, cls)].as_slice()).unwrap();
         let empty = Slice<MachBlockId>.empty();
-        f.set_block_contents(block, [mov, consume].as_slice(), [x].as_slice(), empty, empty,
-            Slice<VReg>.empty()).unwrap();
+        f
+            .set_block_contents(
+                block,
+                [mov, consume].as_slice(),
+                [x].as_slice(),
+                empty,
+                empty,
+                Slice<VReg>.empty(),
+            )
+            .unwrap();
         std.panic.assert_eq(materialize_spills_and_remats(f.ref, target).unwrap(), 1u32);
         verify_allocation(f.ref, target).unwrap();
         let expected = mode match {
@@ -106,7 +129,14 @@ test post_ra_elides_redundant_respill_and_tracks_copy_equivalence {
     var copy_f = MachInstFlags.empty();
     copy_f.is_copy = true;
     let i_copy =
-        f.push_inst(1u16, [MachOperand.def_reg(vb, RegClass.gpr64), MachOperand.use_reg(va, RegClass.gpr64)].as_slice(), .flags = copy_f).unwrap();
+        f
+            .push_inst(
+                1u16,
+                [MachOperand.def_reg(vb, RegClass.gpr64), MachOperand.use_reg(va, RegClass.gpr64)]
+                    .as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
     let i_clob = f.push_inst(2u16, [MachOperand.def_reg(vclob, RegClass.gpr64)].as_slice()).unwrap();
     var side_f = MachInstFlags.empty();
     side_f.has_side_effect = true;
@@ -118,18 +148,59 @@ test post_ra_elides_redundant_respill_and_tracks_copy_equivalence {
                     MachOperand.use_reg(vb, RegClass.gpr64),
                     MachOperand.use_reg(vc, RegClass.gpr64),
                     MachOperand.use_reg(vclob, RegClass.gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
                 .flags = side_f,
             )
             .unwrap();
     let empty = Slice<MachBlockId>.empty();
-    f.set_block_contents(bb, [i_copy, i_clob, i_use].as_slice(), Slice<VReg>.empty(), empty, empty, Slice<VReg>.empty()).unwrap();
-    f.edits.push(EditMove { block: bb, pos_in_block: 0u32, before_inst: true, src: s0_loc, dst: PhysLoc.from_reg(r_a), reg_class: RegClass.gpr64 });
+    f
+        .set_block_contents(
+            bb,
+            [i_copy, i_clob, i_use].as_slice(),
+            Slice<VReg>.empty(),
+            empty,
+            empty,
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+    f
+        .edits
+        .push(
+            EditMove {
+                block: bb,
+                pos_in_block: 0u32,
+                before_inst: true,
+                src: s0_loc,
+                dst: PhysLoc.from_reg(r_a),
+                reg_class: RegClass.gpr64,
+            },
+        );
     -- Redundant re-spill of unmodified `rbx` back to `s0` after `i_clob`:
-    f.edits.push(EditMove { block: bb, pos_in_block: 1u32, before_inst: false, src: PhysLoc.from_reg(r_b), dst: s0_loc, reg_class: RegClass.gpr64 });
+    f
+        .edits
+        .push(
+            EditMove {
+                block: bb,
+                pos_in_block: 1u32,
+                before_inst: false,
+                src: PhysLoc.from_reg(r_b),
+                dst: s0_loc,
+                reg_class: RegClass.gpr64,
+            },
+        );
     -- Subsequent reload of `s0` into `rcx`:
-    f.edits.push(EditMove { block: bb, pos_in_block: 2u32, before_inst: true, src: s0_loc, dst: PhysLoc.from_reg(r_c), reg_class: RegClass.gpr64 });
+    f
+        .edits
+        .push(
+            EditMove {
+                block: bb,
+                pos_in_block: 2u32,
+                before_inst: true,
+                src: s0_loc,
+                dst: PhysLoc.from_reg(r_c),
+                reg_class: RegClass.gpr64,
+            },
+        );
 
     let removed = elide_redundant_post_ra_moves(f.ref, .target = target);
     std.panic.assert(removed >= 1u32);
@@ -142,16 +213,49 @@ test post_ra_elides_redundant_respill_and_tracks_copy_equivalence {
     -- Negative soundness: modifying `rbx` before re-spill MUST keep the spill store!
     var f2 = MachFunc.new(SymId.empty);
     let bb2 = f2.add_block().unwrap();
-    let s1 = f2.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill }).unwrap();
+    let s1 =
+        f2.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: .spill }).unwrap();
     let s1_loc = PhysLoc.from_stack(s1.raw_u32()).unwrap();
     let v0 = f2.new_vreg(RegClass.gpr64).unwrap();
     let v1 = f2.new_vreg(RegClass.gpr64).unwrap();
     f2.assign_vreg(v0, PhysLoc.from_reg(r_b)).unwrap();
     f2.assign_vreg(v1, PhysLoc.from_reg(r_b)).unwrap();
-    let i_mod = f2.push_inst(2u16, [MachOperand.def_reg(v1, RegClass.gpr64), MachOperand.use_reg(v0, RegClass.gpr64)].as_slice(), .flags = side_f).unwrap();
-    f2.set_block_contents(bb2, [i_mod].as_slice(), Slice<VReg>.empty(), empty, empty, Slice<VReg>.empty()).unwrap();
-    f2.edits.push(EditMove { block: bb2, pos_in_block: 0u32, before_inst: true, src: s1_loc, dst: PhysLoc.from_reg(r_b), reg_class: RegClass.gpr64 });
-    f2.edits.push(EditMove { block: bb2, pos_in_block: 0u32, before_inst: false, src: PhysLoc.from_reg(r_b), dst: s1_loc, reg_class: RegClass.gpr64 });
+    let i_mod =
+        f2
+            .push_inst(
+                2u16,
+                [MachOperand.def_reg(v1, RegClass.gpr64), MachOperand.use_reg(v0, RegClass.gpr64)]
+                    .as_slice(),
+                .flags = side_f,
+            )
+            .unwrap();
+    f2
+        .set_block_contents(bb2, [i_mod].as_slice(), Slice<VReg>.empty(), empty, empty, Slice<VReg>.empty())
+        .unwrap();
+    f2
+        .edits
+        .push(
+            EditMove {
+                block: bb2,
+                pos_in_block: 0u32,
+                before_inst: true,
+                src: s1_loc,
+                dst: PhysLoc.from_reg(r_b),
+                reg_class: RegClass.gpr64,
+            },
+        );
+    f2
+        .edits
+        .push(
+            EditMove {
+                block: bb2,
+                pos_in_block: 0u32,
+                before_inst: false,
+                src: PhysLoc.from_reg(r_b),
+                dst: s1_loc,
+                reg_class: RegClass.gpr64,
+            },
+        );
     let _ = elide_redundant_post_ra_moves(f2.ref, .target = target);
     std.panic.assert_eq(f2.edits.len(), 2usize);
     std.panic.assert_eq(f2.edits[1usize].*.dst, s1_loc);

@@ -1,6 +1,4 @@
-fn relay(value: T) -> &value T
-where T
-{
+fn relay(value: T) -> &value T where T {
     value
 }
 

@@ -6,7 +6,9 @@ use std.mem.Allocator;
 use std.prelude.*;
 
 fn extract_index(graph: *FlowGraph<.A = A, .allocator = alloc>, packet: FlowPacket) -> ?u8
-where A :- Allocator, quote alloc: lift *A
+where
+    A :- Allocator,
+    quote alloc: lift *A,
 {
     let bits = graph.packet_aux(packet, 1usize)?;
     let lanes = graph.packet_aux(packet, 2usize)?;
@@ -17,7 +19,9 @@ where A :- Allocator, quote alloc: lift *A
 }
 
 fn full_vector(graph: *FlowGraph<.A = A, .allocator = alloc>, packet: FlowPacket) -> bool
-where A :- Allocator, quote alloc: lift *A
+where
+    A :- Allocator,
+    quote alloc: lift *A,
 {
     let bits? = graph.packet_aux(packet, 1usize) else { return false; }
     return false while not (bits matches 8u32 or 16u32 or 32u32 or 64u32);

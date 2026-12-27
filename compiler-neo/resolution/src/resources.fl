@@ -90,8 +90,8 @@ fn has_reach_bound(pool: *SemanticPool, t: TermId) -> bool =
 -- implementation or grant copying to a nominal wrapper here.
 fn copyable_scalar(pool: *SemanticPool, t: TermId) -> bool =
     pool.primitive_family(t).is_some()
-        -- A callback predicate constrains calls but leaves a bare function
-        -- address copyable. A closure still has an environment.
+    -- A callback predicate constrains calls but leaves a bare function
+    -- address copyable. A closure still has an environment.
         or pool.function_core(pool.callback_base(t)).is_some();
 
 struct CachedWalk {
@@ -238,7 +238,8 @@ where
     fn frame_evidence(*self, query: Query, key: ResourceKind) -> !ResourceErr bool {
         let frame? = self.frame.* else { return false; }
         let ptc = self.search.ptc.*;
-        let (domains, left) = frame.domains(self.search.unit.*.pool, query.subject.core, self.search.fuel.*);
+        let (domains, left) = frame
+            .domains(self.search.unit.*.pool, query.subject.core, self.search.fuel.*);
         self.search.fuel.* = left;
         return error ResourceErr.BudgetExceeded while left == 0u32;
         for j in 0usize..domains.len() {
@@ -280,21 +281,23 @@ where
             -- In standalone mode the builtin package is absent. Supply only
             -- its primitive descriptor contracts. No aggregate derives Copy
             -- from its fields or Once, and a registered trait always wins.
-            return (false, false) while not self.search.world.*.standalone.* or not (key matches .copy or .clone);
+            return (false, false) while not self.search.world.*.standalone.*
+                or not (key matches .copy or .clone);
 
             let pool = self.search.unit.*.pool;
             let t = subject.core;
-            let present = copyable_scalar(pool, t)
-                or pool.tag_of(t) == RawTermTag.pointer
-                or t == TermId.ty_bool
-                or t == TermId.ty_char
-                or t == TermId.ty_str
-                or t == TermId.ty_symbol
-                or t == TermId.ty_void
-                or t == TermId.ty_isize
-                or t == TermId.ty_usize
-                or t == TermId.ty_f32
-                or t == TermId.ty_f64;
+            let present =
+                copyable_scalar(pool, t)
+                    or pool.tag_of(t) == RawTermTag.pointer
+                    or t == TermId.ty_bool
+                    or t == TermId.ty_char
+                    or t == TermId.ty_str
+                    or t == TermId.ty_symbol
+                    or t == TermId.ty_void
+                    or t == TermId.ty_isize
+                    or t == TermId.ty_usize
+                    or t == TermId.ty_f32
+                    or t == TermId.ty_f64;
             return (present, false);
         }
 
@@ -320,12 +323,13 @@ where
             -- Copy is selected by the ordinary search. A bitwise clone
             -- requires no method for classification, but this evidence
             -- cannot dispatch a Clone method.
-            .no_matching_impl => (
-                not self.search.world.*.standalone.*
-                    and (key matches .clone)
-                    and copyable_scalar(self.search.unit.*.pool, subject.core),
-                false,
-            ),
+            .no_matching_impl =>
+                (
+                    not self.search.world.*.standalone.*
+                        and (key matches .clone)
+                        and copyable_scalar(self.search.unit.*.pool, subject.core),
+                    false,
+                ),
             .budget_exceeded => error ResourceErr.BudgetExceeded,
             -- A capability guarded by an open unary type predicate or type
             -- equality holds universally iff it holds under both polarities.
@@ -348,7 +352,11 @@ where
                 -- only its universally available permissions.
                 if gate is .equal(a, b) do {
                     let pool = self.search.unit.*.pool;
-                    if yes != no and (overlay.abstract_head(pool.tag_of(a)) or overlay.abstract_head(pool.tag_of(b))) {
+                    if
+                        yes != no
+                            and (overlay.abstract_head(pool.tag_of(a))
+                                or overlay.abstract_head(pool.tag_of(b)))
+                    {
                         self.search.open_qualifier.* = null;
                         return error reason;
                     }
@@ -365,12 +373,17 @@ where
         let id? = TermId.from_raw(raw) else { return error ResourceErr.MissingLayout; }
         let empty = Vec<TypeRef>.new();
         pool
-            .try_instantiate(TypeRef.with_env(id, subject.env), empty.as_slice(), .local = self.search.local.*)
+            .try_instantiate(
+                TypeRef.with_env(id, subject.env),
+                empty.as_slice(),
+                .local = self.search.local.*,
+            )
             .unwrap()
     }
 
     fn owned_fields(*self, subject: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr Aggregate
-    where requires separated(drops, self.search.ptc.*.state_view())
+    where
+        requires separated(drops, self.search.ptc.*.state_view()),
     {
         let repr = fields.representation(self.search.unit.*, subject, .local = self.search.local.*)!;
         var acc = Aggregate { owns: not repr.unresolved, unresolved_layout: repr.unresolved }
@@ -412,7 +425,8 @@ where
     }
 
     fn aggregate(*self, subject: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr Aggregate
-    where requires separated(drops, self.search.ptc.*.state_view())
+    where
+        requires separated(drops, self.search.ptc.*.state_view()),
     {
         let pool = self.search.unit.*.pool;
         let tag = pool.tag_of(subject.core);
@@ -543,7 +557,8 @@ where
     }
 
     fn walk(*self, annotated: TypeRef, drops: *Vec<TypeRef>) -> !ResourceErr ResourceTraits
-    where requires separated(drops, self.search.ptc.*.state_view())
+    where
+        requires separated(drops, self.search.ptc.*.state_view()),
     {
         -- A reachability annotation constrains the origins of a value,
         -- not its ownership protocol. Project the underlying type only
@@ -554,10 +569,10 @@ where
         -- of the enclosing type. Resolve it before inspecting either the
         -- field layout or its ownership evidence. Rigid slots keep their
         -- own identity and must still prove each capability explicitly.
-        while
-            has_reach_bound(self.search.unit.*.pool, subject.core)
-                or (self.search.unit.*.pool.tag_of(subject.core) matches .associated_type or .associated_type_call)
-        {
+        while has_reach_bound(self.search.unit.*.pool, subject.core)
+            or (self.search.unit.*.pool.tag_of(subject.core)
+                matches .associated_type
+                or .associated_type_call) {
             return error ResourceErr.BudgetExceeded while self.search.fuel.* == 0u32;
             self.search.fuel.* -= 1u32;
             if has_reach_bound(self.search.unit.*.pool, subject.core) {
@@ -645,7 +660,8 @@ where
                     and not fields.drop_fields
                     and fields.copy
                     and fields.clone);
-        let clone = explicit_clone or (product and not linear and not custom and not dependent and fields.clone);
+        let clone =
+            explicit_clone or (product and not linear and not custom and not dependent and fields.clone);
         return error ResourceErr.LinearConflict while linear and (custom or copy or clone);
         if copy {
             return error ResourceErr.InvalidCopy(subject, .destructor) while custom;
@@ -713,7 +729,15 @@ where
     quote pa: lift *PA,
 {
     let report =
-        resource_report(pt, ty, overlay, inf, ptc, .fuel = fuel, .include_sync_markers = include_sync_markers)!;
+        resource_report(
+            pt,
+            ty,
+            overlay,
+            inf,
+            ptc,
+            .fuel = fuel,
+            .include_sync_markers = include_sync_markers,
+        )!;
     report.traits
 }
 
@@ -1111,11 +1135,13 @@ test function_address_copy_does_not_extend_to_capture_environments {
         let traits = classify_resource_traits(pt.ref, addr, overlay.ref, inf.ref, ptc.ref).unwrap();
         std.panic.assert(traits.is_copy and traits.is_clone and not traits.needs_drop);
     }
-    let wrapped = pool.intern(
-        RawTermTag.refinement,
-        0u32,
-        [closure.core.raw_u32(), axis.raw_u32()].as_slice(),
-    );
+    let wrapped =
+        pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [closure.core.raw_u32(), axis.raw_u32()].as_slice(),
+            );
     std.panic.assert(not copyable_scalar(pool, wrapped));
     let owned = classify_resource_traits(pt.ref, closure, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not owned.is_copy and not owned.is_clone);
@@ -1759,8 +1785,7 @@ test optional_and_error_product_copy_and_clone_agree_without_exposing_clone_disp
                 [
                     ImplRequirement.satisfies(bound_e, copy_trait),
                     ImplRequirement.satisfies(bound_t, copy_trait),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     let req_et_clone =
         builder
@@ -1769,8 +1794,7 @@ test optional_and_error_product_copy_and_clone_agree_without_exposing_clone_disp
                 [
                     ImplRequirement.satisfies(bound_e, clone_trait),
                     ImplRequirement.satisfies(bound_t, clone_trait),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     std
         .panic
@@ -2133,8 +2157,7 @@ test open_type_equality_guard_splits_clone_evidence_without_relaxing_drop {
                 [
                     ImplRequirement.satisfies(b0, clone_trait),
                     ImplRequirement.unequal(id_of_b1, id_of_default),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     std
         .panic
@@ -2218,7 +2241,8 @@ test ordinary_type_equality_covers_both_clone_guards_without_leaking_facts {
     let pat = unit.ref.pool.application(RawTermTag.nominal, family, [a, b].as_slice());
     let x = unit.ref.pool.try_bound(1u32, 0u32, 0u32).unwrap();
     let y = unit.ref.pool.try_bound(1u32, 1u32, 0u32).unwrap();
-    let subject = TypeRef.pure_core(unit.ref.pool.application(RawTermTag.nominal, family, [x, y].as_slice()));
+    let subject =
+        TypeRef.pure_core(unit.ref.pool.application(RawTermTag.nominal, family, [x, y].as_slice()));
     var world = ImplOverlay.new();
     world.ref.register(.resource(.clone), clone_trait);
     var inf = InferenceArena.new();
@@ -2273,7 +2297,8 @@ test open_row_producers_postpone_storage_without_erasing_known_obligations {
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     protocol_tests.bind(overlay.ref, .resource(.linear), table.add(), token);
-    let unresolved = resource_report(pt.ref, TypeRef.pure_core(open), overlay.ref, inf.ref, ptc.ref).unwrap();
+    let unresolved =
+        resource_report(pt.ref, TypeRef.pure_core(open), overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(unresolved.has_open_error_row and unresolved.traits.needs_drop);
     std.panic.assert(not unresolved.traits.is_copy and not unresolved.traits.is_send);
     let mixed = resource_report(pt.ref, TypeRef.pure_core(both), overlay.ref, inf.ref, ptc.ref).unwrap();

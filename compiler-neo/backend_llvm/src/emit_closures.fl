@@ -89,7 +89,6 @@ impl:closures Writer {
         var child = Writer.new(u, m, f, wire_ret);
         child.frame.returns = result;
 
-
         -- A propagated failure exits the lambda using its own error row.
         -- An effect context is a separate trailing argument.
         let row = if needs_ctx { m.child(output, 0usize)! } else { output }

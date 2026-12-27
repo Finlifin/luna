@@ -107,7 +107,8 @@ where
     fields: Vec<?ComptimeVal, .A = A, .allocator = allocator>,
     data: Vec<u32, .A = A, .allocator = allocator>,
     fact_session: u64 = 0u64,
-    facts: Array<kernel.TermFacts, 8usize> = Array<kernel.TermFacts, 8usize>.from_repeat(kernel.TermFacts {}),
+    facts: Array<kernel.TermFacts, 8usize> = Array<kernel.TermFacts, 8usize>
+        .from_repeat(kernel.TermFacts {}),
     objects: usize = 0usize,
     values: usize = 0usize,
     words: usize = 0usize,
@@ -135,7 +136,8 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         self.gc_threshold.* = initial_gc_threshold(self.limit.*);
     }
 
-    pub fn should_gc(*self) -> bool = self.live_bytes.* >= self.gc_threshold.* and self.live_bytes.* > 0usize;
+    pub fn should_gc(*self) -> bool =
+        self.live_bytes.* >= self.gc_threshold.* and self.live_bytes.* > 0usize;
 
     -- Exact in-place order-preserving mark-compact GC over the three flat slabs.
     -- Preserves strict index monotonicity (`old_a < old_b => new_a < new_b`) required
@@ -225,11 +227,7 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
 
             for k in 0usize..old.count {
                 let fv = self.fields[old.fields + k].*;
-                self.fields[new_f + k].* = if fv is v? do {
-                    remap_val(v, remap_slice)
-                } else {
-                    null
-                }
+                self.fields[new_f + k].* = if fv is v? do { remap_val(v, remap_slice) } else { null }
             }
             for k in 0usize..old.width {
                 self.data[new_w + k].* = self.data[old.words + k].*;
@@ -265,13 +263,14 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
                 words: new_w,
                 width: old.width,
             }
-            new_live = new_live
-                .saturating_add(
-                    Type
-                        .size_of(Object)
-                        .saturating_add(old.count.saturating_mul(8usize))
-                        .saturating_add(old.width.saturating_mul(4usize)),
-                );
+            new_live =
+                new_live
+                    .saturating_add(
+                        Type
+                            .size_of(Object)
+                            .saturating_add(old.count.saturating_mul(8usize))
+                            .saturating_add(old.width.saturating_mul(4usize)),
+                    );
             new_f += old.count;
             new_w += old.width;
         }

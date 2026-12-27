@@ -178,7 +178,9 @@ impl Expansion {
         let split = self.pending.len();
         if owner is original? do {
             var copied = original;
-            if remap_params { copied.template_module = original.module; }
+            if remap_params {
+                copied.template_module = original.module;
+            }
             let children = self.pending.as_slice().slice(start, split).unwrap();
             let member = self.member(copied, key, parent, body, children)!;
             self.pending.truncate(start);

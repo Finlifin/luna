@@ -214,7 +214,10 @@ pub fn direct_view_root(
     let operand = h.child(root, 0usize)?;
     let .expr(kind)? = h.element(operand) else { return null; }
     return null while not (h.expr_tag(kind)?
-        matches .self_value or .resolved_param or .projection or .deref);
+        matches .self_value
+        or .resolved_param
+        or .projection
+        or .deref);
     let (actual, ty) = b.reach_path(operand, 0u32)! {
         _ => return null,
     }
@@ -591,7 +594,12 @@ fn forwarded_view(
             if h.node(actual) is arg_row? do {
                 if arg_row.element is .expr(ae) do {
                     if h.expr_tag(ae) == .projection {
-                        if TermId.from_raw(fc.pool.extra_word(path, 0usize).unwrap_or(0u32)) is owner_path? do {
+                        if
+                            TermId
+                                .from_raw(
+                                    fc.pool.extra_word(path, 0usize).unwrap_or(0u32),
+                                ) is owner_path? do
+                        {
                             return owner_path;
                         }
                     }
@@ -1201,7 +1209,13 @@ fn forwarded_method_views(
         _ => return .not_method,
     }
     return .not_method while binder.ref.carried_operand(id).is_some();
-    let (receiver, ty)? = reach_view_path(pt, binder.ref, recv_node, fuel, 0u32) else {
+    let (receiver, ty)? = reach_view_path(
+        pt,
+        binder.ref,
+        recv_node,
+        fuel,
+        0u32,
+    ) else {
         return .not_method;
     }
     return .not_method while fc.pool.tag_of(ty) != RawTermTag.pointer;
@@ -1706,7 +1720,7 @@ fn applied_spec(
             fc.body_or_load(resolved.func)! {
                 _ => null,
             }
-                .is_some();
+            .is_some();
         (meta.name, has_mounted)
     }
     let caller = state.unit.*.owner.*;
@@ -3390,7 +3404,10 @@ fn expand_body(
     let kind = output.core;
     let scalar = scalar_observation(fc.pool, kind);
     let pointer = fc.pool.tag_of(kind) == RawTermTag.pointer;
-    return original while not scalar and not pointer and kind != TermId.ty_memory_view and kind != TermId.ty_memory_effect;
+    return original while not scalar
+        and not pointer
+        and kind != TermId.ty_memory_view
+        and kind != TermId.ty_memory_effect;
     let h = file.hir;
     var id = root;
     for _ in 0usize..128usize {
@@ -5253,11 +5270,11 @@ test replayed_spec_method_resolves_trait_subject_in_callers_frame {
         "spec fn observe(*self, value:*G) -> MemoryEffect where G :- Source "
         "{ read(G.as(Source).region(value)) } "
         "fn run(*self, arg:*B) where B :- Source, outcomes self.observe(arg) {} }";
-    let body = expr_tests.program(source, code.ref, .builtin_protocols = true, .nested_owner = true).unwrap();
+    let body =
+        expr_tests.program(source, code.ref, .builtin_protocols = true, .nested_owner = true).unwrap();
     std.panic.assert_eq(code, 0u16);
     std.panic.assert(not body.contracts.outcomes_exprs.is_empty());
 }
-
 
 test replayed_spec_method_uses_impl_quote_in_generic_caller {
     var code = 0u16;
@@ -5269,7 +5286,8 @@ test replayed_spec_method_uses_impl_quote_in_generic_caller {
         "spec fn observe(*self, cell:MemoryView) -> MemoryEffect "
         "{ read(A.as(Source).region(a), cell) } "
         "fn run(*self, arg:*B) where B :- Source, outcomes self.observe(arg'cell) {} }";
-    let body = expr_tests.program(source, code.ref, .builtin_protocols = true, .nested_owner = true).unwrap();
+    let body =
+        expr_tests.program(source, code.ref, .builtin_protocols = true, .nested_owner = true).unwrap();
     std.panic.assert_eq(code, 0u16);
     std.panic.assert(not body.contracts.outcomes_exprs.is_empty());
 

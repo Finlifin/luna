@@ -122,7 +122,8 @@ impl:values Lower {
                     .GlobalRuntimeId
                     .new(pool.data_of(actual.core))
                     .ok_or(IirVerifyErr.MalformedTypeRef)!;
-            let atom = luna_pool.RuntimeAtom.from_global_term(tag, id).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            let atom =
+                luna_pool.RuntimeAtom.from_global_term(tag, id).ok_or(IirVerifyErr.MalformedTypeRef)!;
             return self.read_carrier(f, atom);
         }
 
@@ -250,7 +251,8 @@ impl:values Lower {
     fn pattern_word(*self, index: usize) -> ?u32 = self.body.*.pat_extra_slice().get(index);
 
     fn lower_pattern_exprs(*self, pat: PatId, seen: *Vec<u32>, depth: u32) -> !IirVerifyErr void
-    where requires separated(seen, self.fc.*.decls)
+    where
+        requires separated(seen, self.fc.*.decls),
     {
         return error IirVerifyErr.InvalidControlTarget while depth >= 256u32;
         for k in 0usize..seen.len() {
@@ -338,9 +340,7 @@ impl:values Lower {
             },
             .anon_record => {
                 for i in 0usize..lo.as(usize) {
-                    let raw? = self.pattern_word(hi.as(usize) + i * 2usize + 1usize) else {
-                        break;
-                    }
+                    let raw? = self.pattern_word(hi.as(usize) + i * 2usize + 1usize) else { break; }
                     if PatId.new(raw) is child? do {
                         if child.index() < pat.index() {
                             self.lower_pattern_exprs(child, seen, depth + 1u32)!;

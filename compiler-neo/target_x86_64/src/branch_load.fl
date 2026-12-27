@@ -2,8 +2,11 @@
 -- The comparison is emitted at the original memory access. Neither a
 -- fault nor an allocator move can pass another instruction.
 use emit_mach.{
-    has_edge_copies_for, has_non_noop_edit_at, kills_incoming_flags,
-    operand_phys_reg, terminal_pair,
+    has_edge_copies_for,
+    has_non_noop_edit_at,
+    kills_incoming_flags,
+    operand_phys_reg,
+    terminal_pair,
 }
 use emit_mach_inst.{preg_to_gpr, resolve_disp_addr}
 use encode.CodeBuffer;
@@ -46,9 +49,7 @@ fn adjacent_load(
     block: MachBlockId,
     insts: Slice<MachInstId>,
     pos: usize,
-) -> ?BranchLoad
-where FA :- Allocator, quote fa: lift *FA
-{
+) -> ?BranchLoad where FA :- Allocator, quote fa: lift *FA {
     let (start, end) = edit_range(index, block.index(), pos);
     if end > start {
         -- A spill reload immediately before the compare is itself
@@ -61,7 +62,9 @@ where FA :- Allocator, quote fa: lift *FA
         let reg = preg_to_gpr(edit.dst.as_reg()?)?;
         return BranchLoad {
             addr: MemAddr.disp(Gpr64.rbp, slot.rbp_offset),
-            reg: reg, bits: 64u8, from_edit: true,
+            reg: reg,
+            bits: 64u8,
+            from_edit: true,
         }
     }
     return null while pos == 0usize or has_non_noop_edit_at(func, index, block, pos - 1usize, false);
@@ -75,36 +78,55 @@ where FA :- Allocator, quote fa: lift *FA
         .movzx_r64_m16 or .movzx_r64_m16_sib => 16u8,
         _ => return null,
     }
-    return null while not row.flags.has_mem_read or row.flags.has_side_effect or row.flags.is_call or row.flags.is_terminator
-        or row.flags.has_mem_write or row.flags.defs_flags or row.flags.uses_flags;
+    return null while not row.flags.has_mem_read
+        or row.flags.has_side_effect
+        or row.flags.is_call
+        or row.flags.is_terminator
+        or row.flags.has_mem_write
+        or row.flags.defs_flags
+        or row.flags.uses_flags;
     let ops = func.inst_operands(id);
-    return null while ops.len() < 2usize or not ops[0usize].*.is_def()
+    return null while ops.len() < 2usize
+        or not ops[0usize].*.is_def()
         or not (ops[0usize].reg_class.* matches .gpr64 or .gpr32);
     let reg = preg_to_gpr(operand_phys_reg(func, ops[0usize].*)?)?;
     if op matches .mov_rm64_sib or .mov_rm32_sib or .movzx_r64_m8_sib or .movzx_r64_m16_sib {
-        return null while ops.len() < 3usize or ops.len() > 5usize
-            or not ops[1usize].*.is_use() or not ops[2usize].*.is_use();
+        return null while ops.len() < 3usize
+            or ops.len() > 5usize
+            or not ops[1usize].*.is_use()
+            or not ops[2usize].*.is_use();
         let base = preg_to_gpr(operand_phys_reg(func, ops[1usize].*)?)?;
         let idx = preg_to_gpr(operand_phys_reg(func, ops[2usize].*)?)?;
         let scale = if ops.len() >= 4usize {
             return null while ops[3usize].role.* != .imm32 or ops[3usize].payload.* > 8u32;
             Scale.from_factor(ops[3usize].payload.*.as(u8))?
-        } else { Scale.x1 }
+        } else {
+            Scale.x1
+        }
         let offset = if ops.len() == 5usize {
             return null while ops[4usize].role.* != .imm32;
             ops[4usize].payload.*'bitvec.as(i32)
-        } else { 0i32 }
+        } else {
+            0i32
+        }
         let addr = MemAddr.try_indexed_gpr(base, idx, scale, offset)?;
         return BranchLoad {
-            addr: addr, reg: reg, bits: bits, from_edit: false,
+            addr: addr,
+            reg: reg,
+            bits: bits,
+            from_edit: false,
         }
     }
     return null while ops.len() > 3usize;
     let disp = if ops.len() == 3usize {
         return null while ops[2usize].role.* != .imm32;
         ops[2usize].payload.*'bitvec.as(i32)
-    } else { 0i32 }
-    let addr = resolve_disp_addr(func, ops[1usize].*, disp)! { _ => return null, }
+    } else {
+        0i32
+    }
+    let addr = resolve_disp_addr(func, ops[1usize].*, disp)! {
+        _ => return null,
+    }
     BranchLoad { addr: addr, reg: reg, bits: bits, from_edit: false }
 }
 
@@ -114,9 +136,7 @@ fn plan_memory_compare(
     block: MachBlockId,
     insts: Slice<MachInstId>,
     live_in: Slice<u16>,
-) -> ?MemoryCompare
-where FA :- Allocator, quote fa: lift *FA
-{
+) -> ?MemoryCompare where FA :- Allocator, quote fa: lift *FA {
     let n = insts.len();
     return null while n < 3usize;
     let succs = func.block_succ_slice(block);
@@ -133,8 +153,13 @@ where FA :- Allocator, quote fa: lift *FA
         .cmp_rr8 or .cmp_ri8 => 8u8,
         _ => return null,
     }
-    return null while not row.flags.defs_flags or row.flags.uses_flags or row.flags.has_mem_read
-        or row.flags.has_mem_write or row.flags.has_side_effect or row.flags.is_call or row.flags.is_terminator;
+    return null while not row.flags.defs_flags
+        or row.flags.uses_flags
+        or row.flags.has_mem_read
+        or row.flags.has_mem_write
+        or row.flags.has_side_effect
+        or row.flags.is_call
+        or row.flags.is_terminator;
     let pair = terminal_pair(func, insts)?;
     let load = adjacent_load(func, index, block, insts, pos)?;
     return null while load.reg == .rbp or load.reg == .rsp or pair.taken == pair.fall;
@@ -153,12 +178,19 @@ where FA :- Allocator, quote fa: lift *FA
         let branch = insts[pos + 1usize].*;
         let first = func.inst_row(branch)?;
         let args = func.inst_operands(branch);
-        return null while first.opcode != X86MachOp.jcc_cc.code() or not first.flags.is_terminator
-            or not first.flags.uses_flags or first.flags.defs_flags
-            or args.len() != 2usize or args[1usize].role.* != .imm32;
+        return null while first.opcode != X86MachOp.jcc_cc.code()
+            or not first.flags.is_terminator
+            or not first.flags.uses_flags
+            or first.flags.defs_flags
+            or args.len() != 2usize
+            or args[1usize].role.* != .imm32;
         let dest = args[0usize].*.as_block()?;
-        return null while dest.index() >= func.block_count() or dest == pair.taken or dest == pair.fall
-            or succs[0usize].* != dest or succs[1usize].* != pair.taken or succs[2usize].* != pair.fall;
+        return null while dest.index() >= func.block_count()
+            or dest == pair.taken
+            or dest == pair.fall
+            or succs[0usize].* != dest
+            or succs[1usize].* != pair.taken
+            or succs[2usize].* != pair.fall;
         let cc = args[1usize].payload.*;
         return null while not ((cc == CondCode.b.raw_u8().as(u32) and pair.cc == .e)
             or (cc == CondCode.e.raw_u8().as(u32) and pair.cc == .b));
@@ -185,7 +217,8 @@ where FA :- Allocator, quote fa: lift *FA
     return null while args.len() != 2usize or not args[0usize].*.is_use();
     let left = preg_to_gpr(operand_phys_reg(func, args[0usize].*)?)?;
     if op matches .cmp_ri32 or .cmp_ri32_w32 or .cmp_ri8 or .cmp_ri16 {
-        return null while left != load.reg or args[1usize].role.* != .imm32
+        return null while left != load.reg
+            or args[1usize].role.* != .imm32
             or (triple and args[1usize].payload.* != 1u32);
         let imm = args[1usize].payload.*;
         if narrowed {
@@ -210,7 +243,8 @@ where FA :- Allocator, quote fa: lift *FA
     -- A second register has no high-bit proof after allocation.
     return null while narrowed or left == right;
     return MemoryCompare { position: pos, load: load, operand: .memory_left(right) } while left == load.reg;
-    return MemoryCompare { position: pos, load: load, operand: .memory_right(left) } while right == load.reg;
+    return MemoryCompare { position: pos, load: load, operand: .memory_right(left) } while right
+        == load.reg;
     null
 }
 
@@ -227,13 +261,9 @@ fn try_compare_immediate(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     load: BranchLoad,
     imm: i32,
-) -> !AllocErr void
-where A :- Allocator, quote alloc: lift *A
-{
+) -> !AllocErr void where A :- Allocator, quote alloc: lift *A {
     let size = op_size_for_bits(load.bits);
-    let short = if load.bits == 16u8 {
-        fits_i8(imm'bitvec[0..16].as(i16).as(i32))
-    } else { fits_i8(imm) }
+    let short = if load.bits == 16u8 { fits_i8(imm'bitvec[0..16].as(i16).as(i32)) } else { fits_i8(imm) }
     let opcode = when {
         load.bits == 8u8 => 0x80u8,
         short => 0x83u8,
@@ -244,16 +274,18 @@ where A :- Allocator, quote alloc: lift *A
         load.bits == 16u8 => InstImm.imm16(imm'bitvec[0..16].as(u16)),
         else => InstImm.imm32(imm'bitvec.as(u32)),
     }
-    code.try_emit_legacy_unchecked(
-        LegacyInst.gpr_mem_ext(size, OpcodeBytes.op1(opcode), 7, load.addr, .imm = inst_imm),
-    )
+    code
+        .try_emit_legacy_unchecked(
+            LegacyInst.gpr_mem_ext(size, OpcodeBytes.op1(opcode), 7, load.addr, .imm = inst_imm),
+        )
 }
 
 fn try_compare_register(
-    code: *CodeBuffer<.A = A, .allocator = alloc>, load: BranchLoad, reg: Gpr64, left: bool,
-) -> !AllocErr void
-where A :- Allocator, quote alloc: lift *A
-{
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    load: BranchLoad,
+    reg: Gpr64,
+    left: bool,
+) -> !AllocErr void where A :- Allocator, quote alloc: lift *A {
     let size = op_size_for_bits(load.bits);
     let opcode = if load.bits == 8u8 {
         if left { 0x38u8 } else { 0x3Au8 }
@@ -266,9 +298,7 @@ where A :- Allocator, quote alloc: lift *A
 fn try_emit_memory_compare(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     cmp: MemoryCompare,
-) -> ![AllocErr, X86CodegenErr] void
-where A :- Allocator, quote alloc: lift *A
-{
+) -> ![AllocErr, X86CodegenErr] void where A :- Allocator, quote alloc: lift *A {
     let load = cmp.load;
     cmp.operand match {
         .memory_left(reg) => try_compare_register(code, load, reg, true)!,

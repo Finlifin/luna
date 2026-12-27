@@ -402,18 +402,16 @@ fn execute_shift(opt: bool, op: FlowIntBinOp, amount: u64, width: u32, .canonica
     let k = amount.as(u32);
     if op == .bit_sar {
         for _ in 0usize..4usize {
-            for
-                pair in [
-                    0x8001u16,
-                    0x0FF0u16,
-                    0x007Fu16,
-                    0xCC99u16,
-                    0xFE10u16,
-                    0x1200u16,
-                    0x8000u16,
-                    0x7FFFu16,
-                ]
-            {
+            for pair in [
+                0x8001u16,
+                0x0FF0u16,
+                0x007Fu16,
+                0xCC99u16,
+                0xFE10u16,
+                0x1200u16,
+                0x8000u16,
+                0x7FFFu16,
+            ] {
                 simd_swizzle_sse2_tests.push_le16(src.ref, pair);
                 simd_swizzle_sse2_tests
                     .push_le16(oracle.ref, pair'bitvec.as(i16).wrapping_shr(k)'bitvec.as(u16));

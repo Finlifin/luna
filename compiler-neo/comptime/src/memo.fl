@@ -261,7 +261,17 @@ where
     }
     var observed = Vec<Observation>.new();
     let answer =
-        compute(cache, fcu.pool, body, args, budget, revision, replay.ref, observed.ref, .local = pt.pool_local)#;
+        compute(
+            cache,
+            fcu.pool,
+            body,
+            args,
+            budget,
+            revision,
+            replay.ref,
+            observed.ref,
+            .local = pt.pool_local,
+        )#;
     for i in 0usize..observed.len() {
         pt.observe(observed.get(i).unwrap());
     }

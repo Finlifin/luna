@@ -43,11 +43,12 @@ impl StoredBody {
     fn snapshot(*self) -> Self {
         self match {
             .resident(body) => StoredBody.resident(Arc<BodyIr>.as(Clone).clone(body)),
-            .archived { owner, count, image } => StoredBody.archived {
-                owner: owner.*,
-                count: count.*,
-                image: Arc<Mapping>.as(Clone).clone(image),
-            },
+            .archived { owner, count, image } =>
+                StoredBody.archived {
+                    owner: owner.*,
+                    count: count.*,
+                    image: Arc<Mapping>.as(Clone).clone(image),
+                },
         }
     }
 
@@ -91,9 +92,8 @@ impl StoredBody {
     {
         self match {
             .resident(body) => Arc<BodyIr>.as(Clone).clone(body),
-            .archived { owner, image: handle, ... } => {
-                Arc<BodyIr>.new(Self.decode_archive(owner.*, handle))
-            },
+            .archived { owner, image: handle, ... } => { Arc<BodyIr>
+                .new(Self.decode_archive(owner.*, handle)) },
         }
     }
 
@@ -113,7 +113,8 @@ impl StoredBody {
         let image = unsafe { Mapping.file(sink.ref.file, 0u64, sink.size) }! {
             _ => return null,
         }
-        StoredBody.archived { owner: body.owner.*, count: body.expr_count(), image: Arc<Mapping>.new(image) }
+        StoredBody
+            .archived { owner: body.owner.*, count: body.expr_count(), image: Arc<Mapping>.new(image) }
     }
 }
 

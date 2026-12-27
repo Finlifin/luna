@@ -364,7 +364,14 @@ fn extract_effect_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?Ef
                     let etag = pool.tag_of(elem_t);
                     if etag == RawTermTag.nominal_nullary or etag == RawTermTag.trait_object_nullary {
                         if DeclId.new(pool.data_of(elem_t)) is op_decl? do {
-                            ops.push(EffectOpEntry { op: op_decl, args_start: op_args.len(), args_len: 0usize });
+                            ops
+                                .push(
+                                    EffectOpEntry {
+                                        op: op_decl,
+                                        args_start: op_args.len(),
+                                        args_len: 0usize,
+                                    },
+                                );
                         }
                     } else if
                         etag == RawTermTag.nominal
@@ -376,11 +383,20 @@ fn extract_effect_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?Ef
                             if DeclId.new(pool.extra_word(elem_t, 0usize).unwrap()) is op_decl? do {
                                 let astart = op_args.len();
                                 for k in 2usize..en {
-                                    let arg_t = TermId.from_raw(pool.extra_word(elem_t, k).unwrap()).unwrap();
-                                    let arg_node = g.intern_type_ref(pool, TypeRef.with_env(arg_t, tr.env))?;
+                                    let arg_t =
+                                        TermId.from_raw(pool.extra_word(elem_t, k).unwrap()).unwrap();
+                                    let arg_node =
+                                        g.intern_type_ref(pool, TypeRef.with_env(arg_t, tr.env))?;
                                     op_args.push(g.find(arg_node));
                                 }
-                                ops.push(EffectOpEntry { op: op_decl, args_start: astart, args_len: en - 2usize });
+                                ops
+                                    .push(
+                                        EffectOpEntry {
+                                            op: op_decl,
+                                            args_start: astart,
+                                            args_len: en - 2usize,
+                                        },
+                                    );
                             }
                         }
                     }
@@ -760,8 +776,10 @@ fn check_rows(
                         inb = k;
                     }
                 }
-                let sub_dir = err_reach.get(ina * en + ia).unwrap() and err_reach.get(inb * en + ib).unwrap();
-                let sub_sym = err_reach.get(ina * en + ib).unwrap() and err_reach.get(inb * en + ia).unwrap();
+                let sub_dir =
+                    err_reach.get(ina * en + ia).unwrap() and err_reach.get(inb * en + ib).unwrap();
+                let sub_sym =
+                    err_reach.get(ina * en + ib).unwrap() and err_reach.get(inb * en + ia).unwrap();
                 return .conflict while sub_dir or sub_sym;
             }
         }
@@ -970,7 +988,8 @@ fn check_rows(
             if eff_nodes.get(k).unwrap() == rrow {
                 let start = known_args.len();
                 for ai in 0usize..item.args_len {
-                    known_args.push(g.find(constraints.effect_arg_nodes.get(item.args_start + ai).unwrap()));
+                    known_args
+                        .push(g.find(constraints.effect_arg_nodes.get(item.args_start + ai).unwrap()));
                 }
                 known_ops
                     .get_ref(k)
@@ -1125,8 +1144,10 @@ fn check_rows(
                     inb = k;
                 }
             }
-            let sub_dir = eff_reach.get(ina * fn_n + ia).unwrap() and eff_reach.get(inb * fn_n + ib).unwrap();
-            let sub_sym = eff_reach.get(ina * fn_n + ib).unwrap() and eff_reach.get(inb * fn_n + ia).unwrap();
+            let sub_dir =
+                eff_reach.get(ina * fn_n + ia).unwrap() and eff_reach.get(inb * fn_n + ib).unwrap();
+            let sub_sym =
+                eff_reach.get(ina * fn_n + ib).unwrap() and eff_reach.get(inb * fn_n + ia).unwrap();
             return .conflict while sub_dir or sub_sym;
         }
     }
@@ -1179,7 +1200,6 @@ fn check_rows(
             return .conflict while all_distinct;
         }
     }
-
     .consistent
 }
 
@@ -1201,18 +1221,33 @@ test unresolved_error_splices_forward_without_implying_presence_or_absence {
     std.panic.assert(solver.prove(.error_row_subset(closed, out), .pool = pool.ref) matches .proved(_));
     std.panic.assert_eq(solver.prove(.error_row_subset(out, closed), .pool = pool.ref), unknown);
     std.panic.assert_eq(solver.prove(.error_row_subset(input, other), .pool = pool.ref), unknown);
-    std.panic.assert_eq(solver.prove(.error_row_contains { row: out, label: b }, .pool = pool.ref), unknown);
+    std
+        .panic
+        .assert_eq(solver.prove(.error_row_contains { row: out, label: b }, .pool = pool.ref), unknown);
     std.panic.assert_eq(solver.prove(.error_row_disjoint(input, input), .pool = pool.ref), unknown);
-    std.panic.assert(solver.prove(.error_row_contains { row: out, label: a }, .pool = pool.ref) matches .proved(_));
+    std
+        .panic
+        .assert(
+            solver.prove(.error_row_contains { row: out, label: a }, .pool = pool.ref) matches .proved(_),
+        );
     std.panic.assert(solver.prove(.error_row_disjoint(out, closed), .pool = pool.ref) matches .refuted(_));
     std.panic.assert_eq(solver.prove(.ty_eq(input, TermId.ty_u32), .pool = pool.ref), unknown);
     std.panic.assert_eq(solver.prove(.ty_eq(out, other), .pool = pool.ref), unknown);
-    std.panic.assert_eq(
-        solver.prove(.subtype(TypeRef.pure_core(input), TypeRef.pure_core(TermId.ty_u32)), .pool = pool.ref),
-        unknown,
-    );
-    std.panic.assert(
-        solver.prove(.subtype(TypeRef.pure_core(out), TypeRef.pure_core(TermId.ty_u32)), .pool = pool.ref)
-            matches .refuted(_),
-    );
+    std
+        .panic
+        .assert_eq(
+            solver
+                .prove(
+                    .subtype(TypeRef.pure_core(input), TypeRef.pure_core(TermId.ty_u32)),
+                    .pool = pool.ref,
+                ),
+            unknown,
+        );
+    std
+        .panic
+        .assert(
+            solver
+                .prove(.subtype(TypeRef.pure_core(out), TypeRef.pure_core(TermId.ty_u32)), .pool = pool.ref)
+                matches .refuted(_),
+        );
 }

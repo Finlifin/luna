@@ -2,8 +2,6 @@
 use luna_base.{DeclId, Digest128, DiskHandle, SymId, TargetSpec}
 use luna_fcu.Fcu;
 use luna_flow_ir.native_rodata.RodataTable;
-use requests.DriverErr;
-use std.prelude.*;
 use luna_hydrate.{compute_canonical_section_hash, make_compact_reloc}
 use luna_iir.{CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey, RawIirOp}
 use luna_pipeline.{
@@ -28,6 +26,8 @@ use luna_pipeline.{
     SectionToc,
     SymbolVisibility,
 }
+use requests.DriverErr;
+use std.prelude.*;
 
 fn is_all_zero_bytes(bytes: Slice<u8>) -> bool {
     for i in 0usize..bytes.len() {
@@ -188,8 +188,7 @@ where
             canonical_content_hash: icf_digest,
         }
 
-        var header =
-            CguProductHeader.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
+        var header = CguProductHeader.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
         var wire = header.wire;
         wire.region1_offset = FLPROD_PAGE_ALIGN;
         wire.region1_bytes = if all_zero { 0u64 } else { byte_len.as(u64) }

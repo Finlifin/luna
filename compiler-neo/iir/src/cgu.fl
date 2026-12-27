@@ -6,7 +6,7 @@
     - Pop in ascending order so moving owning units requires no cloning.
 -}
 use hash.{dependency, term_content_hash}
-use luna_base.{Digest128, Digest256, Blake3Hasher}
+use luna_base.{Blake3Hasher, Digest128, Digest256}
 use pipeline.{CguKind, CguUnit, CodegenConfig}
 use std.prelude.*;
 use unit.IirUnit;

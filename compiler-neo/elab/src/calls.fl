@@ -433,8 +433,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         TypeRef.pure_core(t)
                     }
 
-                    break while fc.pool.sort(resolved_ty.core)
-                        != (if is_type { luna_pool.Sort.ty } else { luna_pool.Sort.comptime_val });
+                    break while fc.pool.sort(resolved_ty.core) != (if is_type {
+                        luna_pool.Sort.ty
+                    } else {
+                        luna_pool.Sort.comptime_val
+                    });
                     args[j].semantic.* = resolved_ty;
                     if resolved_ty.has_runtime_env() {
                         -- Positional types extend the signature environment.
@@ -468,8 +471,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 and owner.unwrap().lexical_parent.is_some();
         return sig while not any and declared and not positional_frame;
 
-        let substitutions: ?Slice<
-            ?TermId> = if any or positional_frame { positions.as_slice() } else { null }
+        let substitutions: ?Slice<?TermId> = if any or positional_frame {
+            positions.as_slice()
+        } else {
+            null
+        }
         self
             .rewrite_signature(
                 sig,
@@ -643,13 +649,17 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn reduce_type_call(*self, value: TypeRef) -> !ElabErr TypeRef {
         let normalized =
             sigs
-                .normalize_instance_type<
-                    fc>(self.input.*, self.unit.*, value, 0u32, .owner = self.source_owner())!;
+                .normalize_instance_type<fc>(
+                    self.input.*,
+                    self.unit.*,
+                    value,
+                    0u32,
+                    .owner = self.source_owner(),
+                )!;
         let reduced? = self.type_calls(normalized.core, 0u32, false)! else { return normalized; }
         let out = self.component(normalized, reduced);
         sigs
-            .normalize_instance_type<
-                fc>(
+            .normalize_instance_type<fc>(
                 self.input.*,
                 self.unit.*,
                 out,
@@ -673,10 +683,15 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if file is source? do {
             let owner? = source.owner(decl) else { return false; }
             let pt = self.pt.*;
-            pt.observe(luna_fcu.Observation.new(.src_header_hash, decl.raw_u32().as(u64), owner.header_hash));
+            pt
+                .observe(
+                    luna_fcu.Observation.new(.src_header_hash, decl.raw_u32().as(u64), owner.header_hash),
+                );
             pt.observe(luna_fcu.Observation.new(.src_body_hash, decl.raw_u32().as(u64), owner.body_hash));
         }
-        if published_field_query(fc, decl) is ready? do { return ready; }
+        if published_field_query(fc, decl) is ready? do {
+            return ready;
+        }
 
         -- The callee can be scheduled after its caller. Use the
         -- same elaboration and typed body inspection in either order.
@@ -705,7 +720,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return term while impl_args.is_empty();
         if pool.tag_of(term) matches .bound or .bound_large {
             let (level, index, _) = pool.bound_parts(term);
-            if (level == impl_level or (n == 1usize and level <= 1u32)) and index.as(usize) < impl_args.len() {
+            if
+                (level == impl_level or (n == 1usize and level <= 1u32))
+                    and index.as(usize) < impl_args.len()
+            {
                 let rep = impl_args[index.as(usize)].*;
                 return null while rep.has_runtime_env() or pool.sort(rep.core) != pool.sort(term);
                 return rep.core;
@@ -763,9 +781,17 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     return null while value.index() >= cur.index()
                         or not body.contracts.requires_exprs.*.is_empty()
                         or not body.contracts.ensures_exprs.*.is_empty();
-                    let base = self.forwarding_expr_term(
-                        body, value, impl_args, impl_level, n, terms, .depth = depth + 1u32,
-                    )?;
+                    let base =
+                        self
+                            .forwarding_expr_term(
+                                body,
+                                value,
+                                impl_args,
+                                impl_level,
+                                n,
+                                terms,
+                                .depth = depth + 1u32,
+                            )?;
                     let size = pool.extra_slice(base).len_usize();
                     let offset = pool.tag_of(base) match {
                         .val_nominal if op == RawOp.field => {
@@ -847,7 +873,15 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         if n > 0usize {
             if
-                self.forwarding_expr_term(body, cur, impl_args.as_slice(), impl_level, n, terms) is direct? do
+                self
+                    .forwarding_expr_term(
+                        body,
+                        cur,
+                        impl_args.as_slice(),
+                        impl_level,
+                        n,
+                        terms,
+                    ) is direct? do
             {
                 return direct while pool.sort(direct) == .ty;
                 return null;
@@ -872,7 +906,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 for i in 0usize..ty_args.len() {
                     let raw = ty_args.get(body.extra_slice(), i)?;
                     return null while raw.has_runtime_env();
-                    let resolved = self.subst_forwarding_impl(raw.core, impl_args.as_slice(), impl_level, n)?;
+                    let resolved =
+                        self.subst_forwarding_impl(raw.core, impl_args.as_slice(), impl_level, n)?;
                     callee_ty_args.push(resolved);
                 }
             },
@@ -1036,15 +1071,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var call_args = Vec<TermId>.new();
         for i in 1usize..row.children.len_usize() {
             let arg_id = h.child(cur, i)?;
-            let resolved = self
-                .forwarding_hir_term(
-                    file,
-                    b.ref,
-                    param_names.as_slice(),
-                    arg_id,
-                    impl_args.as_slice(),
-                    terms,
-                )?;
+            let resolved =
+                self
+                    .forwarding_hir_term(
+                        file,
+                        b.ref,
+                        param_names.as_slice(),
+                        arg_id,
+                        impl_args.as_slice(),
+                        terms,
+                    )?;
             call_args.push(resolved);
         }
         var words = Vec<u32>.with_capacity(4usize + call_args.len());
@@ -1094,8 +1130,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             {
                 return t while not type_result;
                 if
-                    self.unfold_open_forwarding_body(owned.ref, n, all_terms.as_slice(), terms.as_slice())
-                        is unfolded? do
+                    self
+                        .unfold_open_forwarding_body(
+                            owned.ref,
+                            n,
+                            all_terms.as_slice(),
+                            terms.as_slice(),
+                        ) is unfolded? do
                 {
                     if unfolded != t and pool.tag_of(unfolded) == RawTermTag.comptime_call {
                         if (self.type_calls(unfolded, 1u32, false)!) is deeper? do {
@@ -1128,7 +1169,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     let member? = self.inherent_member(subject, meta.name, false)! else {
                         return error ElabErr.InvalidCall;
                     }
-                    return error ElabErr.InvalidCall while member.id != d or member.inputs.len() != frame.prefix();
+                    return error ElabErr.InvalidCall while member.id != d
+                        or member.inputs.len() != frame.prefix();
                     for j in 0usize..member.inputs.len() {
                         let arg = member.inputs.get(j).unwrap();
                         return error ElabErr.InvalidType while arg.has_runtime_env();
@@ -1187,24 +1229,26 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             var unfolded_opt: ?TermId = null;
             if sigs.load_owned_body(fc, d) is owned? do {
                 if not owned.flags.has_inline_control {
-                    unfolded_opt = self
-                        .unfold_open_forwarding_body(
-                            owned.ref,
+                    unfolded_opt =
+                        self
+                            .unfold_open_forwarding_body(
+                                owned.ref,
+                                n,
+                                terms.as_slice(),
+                                invocation.args.as_slice(),
+                            );
+                }
+            } else {
+                unfolded_opt =
+                    self
+                        .unfold_open_forwarding_hir(
+                            file,
+                            d,
+                            target,
                             n,
                             terms.as_slice(),
                             invocation.args.as_slice(),
                         );
-                }
-            } else {
-                unfolded_opt = self
-                    .unfold_open_forwarding_hir(
-                        file,
-                        d,
-                        target,
-                        n,
-                        terms.as_slice(),
-                        invocation.args.as_slice(),
-                    );
             }
             if unfolded_opt is unfolded? do {
                 if unfolded != t and pool.tag_of(unfolded) == RawTermTag.comptime_call {
@@ -1347,7 +1391,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- determined application may still be equal under a scoped type
         -- equation. Never use that proof to solve a meta or rewrite the
         -- runtime identities of either operand.
-        let formal? = self.apply_type(t, owned_metas.as_slice(), env) else { return error ElabErr.TypeMismatch; }
+        let formal? = self.apply_type(t, owned_metas.as_slice(), env) else {
+            return error ElabErr.TypeMismatch;
+        }
         let reduced_formal = self.reduce_type_call(formal)!;
         let reduced_actual = self.reduce_type_call(actual)!;
         return while reduced_formal == reduced_actual;
@@ -1383,9 +1429,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let formal = self.signature_term(sig, 2usize + index)!;
         let applied? = self.apply_type(formal, metas, env) else { return true; }
         let tag = fc.pool.tag_of(applied.core);
-        return true while tag matches .record or .bound or .bound_large or .comptime_call or .associated_type;
+        return true while tag
+            matches .record
+            or .bound
+            or .bound_large
+            or .comptime_call
+            or .associated_type;
         return false while (self.product_fields(applied)!).is_some();
-        let iface? = ingest.builtin_trait(fc, self.input.*, "ExtendedVariadicCollector") else { return false; }
+        let iface? = ingest.builtin_trait(fc, self.input.*, "ExtendedVariadicCollector") else {
+            return false;
+        }
         (self.trial_method(applied, iface, Slice<TypeRef>.empty(), false)!).is_some()
     }
 
@@ -1452,9 +1505,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             continue while reserved[i].* or not fc.pool.is_collector(sig, i);
             continue while not (self.property_candidate(sig, i, metas, env)!);
             if selected.is_some() {
-                return error self.reject(
-                    .Ambiguous, luna_base.diag_codes.E2601, "multiple collectors can receive these properties",
-                );
+                return error self
+                    .reject(
+                        .Ambiguous,
+                        luna_base.diag_codes.E2601,
+                        "multiple collectors can receive these properties",
+                    );
             }
             selected = i;
         }
@@ -1487,7 +1543,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         for i in 1usize..n.children.len_usize() {
             let item = self.node(self.child(n, i)!);
             continue while item.element matches .clause(.property) or .clause(.named_argument);
-            if item.element matches .clause(.expand_argument) { spread = true; }
+            if item.element matches .clause(.expand_argument) {
+                spread = true;
+            }
             supplied += 1usize;
         }
 
@@ -1517,16 +1575,20 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     -- The producer's expanded width is checked when
                     -- elaborating the supplied tuple. Never count a
                     -- producer as one tuple field to guess a partition.
-                    return error ElabErr.UnresolvedMandatoryObligation while spread and product.len > 0usize;
+                    return error ElabErr.UnresolvedMandatoryObligation while spread
+                        and product.len > 0usize;
                     widths.set(index, product.len);
                     remaining = remaining.checked_sub(product.len).ok_or(ElabErr.InvalidCall)!;
                     continue;
                 }
             }
             if open.is_some() or c_variadic {
-                return error self.reject(
-                    .Ambiguous, luna_base.diag_codes.E2601, "ambiguous positional collector partition",
-                );
+                return error self
+                    .reject(
+                        .Ambiguous,
+                        luna_base.diag_codes.E2601,
+                        "ambiguous positional collector partition",
+                    );
             }
             open = index;
         }
@@ -1553,7 +1615,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         .order: ?*SourceOrder = null,
     ) -> !ElabErr void {
         if order is plan? do {
-            for i in 1usize..n.children.len_usize() { plan.bindings.push(null); }
+            for i in 1usize..n.children.len_usize() {
+                plan.bindings.push(null);
+            }
         }
         var reserved = Vec<bool>.new();
         for i in 0usize..count {
@@ -1563,23 +1627,45 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         let ext_variadic: ?usize = if ext_call {
-            self.property_destination(n, signature.ok_or(ElabErr.InvalidCall)!, reserved.as_slice(), metas, env)!
+            self
+                .property_destination(
+                    n,
+                    signature.ok_or(ElabErr.InvalidCall)!,
+                    reserved.as_slice(),
+                    metas,
+                    env,
+                )!
         } else {
             null
         }
 
         var has_positional_collector = false;
         for i in 0usize..count {
-            if ext_variadic != i and reserved.get(i) != true and self.collects_at(signature, input, params.as_slice(), i) {
+            if
+                ext_variadic != i
+                    and reserved.get(i) != true
+                    and self.collects_at(signature, input, params.as_slice(), i)
+            {
                 has_positional_collector = true;
             }
         }
         var remaining = Vec<usize>.new();
         if has_positional_collector {
             if signature is sig? do {
-                remaining = self.partition_collectors(
-                    n, sig, count, input, params.as_slice(), reserved.as_slice(), ext_variadic, metas, env, c_variadic,
-                )!;
+                remaining =
+                    self
+                        .partition_collectors(
+                            n,
+                            sig,
+                            count,
+                            input,
+                            params.as_slice(),
+                            reserved.as_slice(),
+                            ext_variadic,
+                            metas,
+                            env,
+                            c_variadic,
+                        )!;
             }
         }
         var next = 0usize;
@@ -1641,8 +1727,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 source = self.child(arg, 0usize)!;
             } else {
                 while index < count {
-                    if ext_variadic == index or reserved.get(index) == true or (index < params.len()
-                        and has(input.hir.node(params.as_slice()[index].*).unwrap().flags, 4u16))
+                    if
+                        ext_variadic == index
+                            or reserved.get(index) == true
+                            or (index < params.len()
+                                and has(input.hir.node(params.as_slice()[index].*).unwrap().flags, 4u16))
                     {
                         index += 1usize;
                         continue;
@@ -1673,10 +1762,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         remaining.set(index, available - 1usize);
                     }
                     if not parameter_at(args.as_slice(), index) {
-                        args.push(Argument {
-                            source: source, index: index, via_protocol: true,
-                            item_start: items.len(), item_count: 1usize,
-                        });
+                        args
+                            .push(
+                                Argument {
+                                    source: source,
+                                    index: index,
+                                    via_protocol: true,
+                                    item_start: items.len(),
+                                    item_count: 1usize,
+                                }
+                            );
                     } else {
                         var last = args.len() - 1usize;
                         if order.is_some() {
@@ -1686,12 +1781,15 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         }
                         let prior = args.get(last).unwrap();
                         return error ElabErr.InvalidCall while prior.index != index
-                            or not prior.via_protocol or prior.extended
+                            or not prior.via_protocol
+                            or prior.extended
                             or prior.item_start + prior.item_count != items.len();
                         args[last].item_count.* += 1usize;
                     }
 
-                    if order is plan? do { plan.positions.push(i - 1usize); }
+                    if order is plan? do {
+                        plan.positions.push(i - 1usize);
+                    }
                     items.push(source);
                     next = index;
                     continue;
@@ -1707,9 +1805,15 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             continue while parameter_at(args.as_slice(), i);
             if self.collects_at(signature, input, params.as_slice(), i) {
                 let source = if i < params.len() { params.as_slice()[i].* } else { self.child(n, 0usize)! }
-                args.push(Argument {
-                    source: source, index: i, via_protocol: true, extended: ext_variadic == i,
-                });
+                args
+                    .push(
+                        Argument {
+                            source: source,
+                            index: i,
+                            via_protocol: true,
+                            extended: ext_variadic == i,
+                        }
+                    );
                 continue;
             }
             return error ElabErr.InvalidCall while i >= params.len();
@@ -2128,18 +2232,22 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             -- requires `callee.features ⊆ caller.features ∪ target.baseline_features` or `unsafe`.
             if not self.unsafe_access() and self.phase() == .runtime_phase {
                 let caller: ?DeclId = if self.frames.is_empty() { self.source_owner() } else { null }
-                let missing = infra_attrs.missing_target_features_for_callee(fc, self.input.*, caller, declared);
+                let missing =
+                    infra_attrs.missing_target_features_for_callee(fc, self.input.*, caller, declared);
                 if not missing.is_empty() {
                     let fn_name = fc.metadata(declared) match {
                         m! => fc.strings.get(m.name).unwrap_or("_"),
                         error _ => "_",
                     }
                     let joined = infra_attrs.join_feature_names(missing.ref);
-                    let msg = std.fmt.format(
-                        "calling `{}` with target feature(s) `{}` requires matching `^attrs.compilation.target_feature` on the caller or an `unsafe` block or function",
-                        fn_name,
-                        joined.as_str(),
-                    );
+                    let msg =
+                        std
+                            .fmt
+                            .format(
+                                "calling `{}` with target feature(s) `{}` requires matching `^attrs.compilation.target_feature` on the caller or an `unsafe` block or function",
+                                fn_name,
+                                joined.as_str(),
+                            );
                     return error self
                         .reject(
                             .InvalidCall,
@@ -2206,7 +2314,15 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             } else {
                 target
             }
-            args.push(Argument { source: receiver_source, index: 0usize, value: receiver, by_ref: invoke.by_ref });
+            args
+                .push(
+                    Argument {
+                        source: receiver_source,
+                        index: 0usize,
+                        value: receiver,
+                        by_ref: invoke.by_ref,
+                    },
+                );
         }
         if trailing is closure? do {
             return error ElabErr.InvalidCall while count == 0usize;
@@ -2394,7 +2510,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let uninit_mark = self.unit.*.uninitialized.len();
         let issues_mark = self.issues.len();
 
-        let gathered = self.gather(sig, clauses.metas.ref, env, clauses.input, target_decl, args.ref, delayed);
+        let gathered =
+            self.gather(sig, clauses.metas.ref, env, clauses.input, target_decl, args.ref, delayed);
         gathered match {
             error err => {
                 var unsolved_ext = Vec<usize>.new();
@@ -2457,17 +2574,18 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         if target_decl is d? do {
-            let req_res = requirements
-                .call(
-                    self.pt.*,
-                    self.unit.*,
-                    clauses.input,
-                    d,
-                    invoke,
-                    metas,
-                    clauses.env,
-                    args.as_slice(),
-                );
+            let req_res =
+                requirements
+                    .call(
+                        self.pt.*,
+                        self.unit.*,
+                        clauses.input,
+                        d,
+                        invoke,
+                        metas,
+                        clauses.env,
+                        args.as_slice(),
+                    );
             req_res! {
                 .UnresolvedMandatoryObligation if self.allow_open_defer.* => {},
                 err => return error err,
@@ -2493,7 +2611,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     self.collect_extended(n, target_type, ext_items.as_slice())!
                 }
             } else if fc.pool.is_collector(sig, arg.index) {
-                let part = items.as_slice().slice(arg.item_start, arg.item_start + arg.item_count).ok_or(ElabErr.InvalidCall)!;
+                let part =
+                    items
+                        .as_slice()
+                        .slice(arg.item_start, arg.item_start + arg.item_count)
+                        .ok_or(ElabErr.InvalidCall)!;
                 self.collect_spread(n, target_type, part)!
             } else {
                 return error ElabErr.InvalidCall while arg.index >= params.len();
@@ -3476,8 +3598,12 @@ test defer_self_type_in_ptr_reduces_on_comptime_receiver {
             for i in 0usize..uin.range.len_usize() {
                 let d = uin.decl(i).unwrap();
                 let o = uin.owner(d).unwrap();
-                if o.name == f_sym { f_decl = d; }
-                if o.name == t_sym { t_decl = d; }
+                if o.name == f_sym {
+                    f_decl = d;
+                }
+                if o.name == t_sym {
+                    t_decl = d;
+                }
                 continue while o.item_tag != .fn_def or o.body.is_none();
                 let body = freeze.elaborate_and_publish_body(pt.ref, uin, d)# {
                     luna_base.emit_diag(
@@ -3502,7 +3628,8 @@ test defer_self_type_in_ptr_reduces_on_comptime_receiver {
     let f_ty = mounted.ref.pool.application(RawTermTag.nominal, field_decl, [TermId.ty_u32].as_slice());
     let val_words = [f_ty.raw_u32(), u32.MAX, 2u32, TermId.ty_u32.raw_u32(), TermId.ty_u64.raw_u32()];
     let f_val = mounted.ref.pool.intern(RawTermTag.val_nominal, 0u32, val_words.as_slice());
-    let call_words = [type_decl.raw_u32(), TermId.ty_type.raw_u32(), 1u32, 1u32, f_ty.raw_u32(), f_val.raw_u32()];
+    let call_words =
+        [type_decl.raw_u32(), TermId.ty_type.raw_u32(), 1u32, 1u32, f_ty.raw_u32(), f_val.raw_u32()];
     let call_term = mounted.ref.pool.intern(RawTermTag.comptime_call, 0u32, call_words.as_slice());
     let closed = luna_pool.all_closed(mounted.ref.pool, [f_ty, f_val].as_slice());
     std.panic.assert(closed);
@@ -3525,11 +3652,27 @@ test defer_self_type_in_ptr_reduces_on_comptime_receiver {
     }
     std.panic.assert_eq(reduced, TermId.ty_u64);
     let ptr_call = mounted.ref.pool.alloc_term(RawTermTag.pointer, call_term.raw_u32());
-    let ref_words = [ptr_call.raw_u32(), TermId.ty_reachability.raw_u32(), mounted.ref.pool.try_bound(0u32, 0u32, 2u32).unwrap().raw_u32()];
+    let ref_words = [
+        ptr_call.raw_u32(),
+        TermId.ty_reachability.raw_u32(),
+        mounted.ref.pool.try_bound(0u32, 0u32, 2u32).unwrap().raw_u32(),
+    ];
     let ref_call = mounted.ref.pool.intern(RawTermTag.refinement, 0u32, ref_words.as_slice());
     let ref_reduced = state.ref.reduce_type_call(ty(ref_call)).unwrap();
     let ptr_u64 = mounted.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32());
-    let ref_u64 = mounted.ref.pool.intern(RawTermTag.refinement, 0u32, [ptr_u64.raw_u32(), TermId.ty_reachability.raw_u32(), mounted.ref.pool.try_bound(0u32, 0u32, 2u32).unwrap().raw_u32()].as_slice());
+    let ref_u64 =
+        mounted
+            .ref
+            .pool
+            .intern(
+                RawTermTag.refinement,
+                0u32,
+                [
+                    ptr_u64.raw_u32(),
+                    TermId.ty_reachability.raw_u32(),
+                    mounted.ref.pool.try_bound(0u32, 0u32, 2u32).unwrap().raw_u32(),
+                ].as_slice(),
+            );
     std.panic.assert_eq(ref_reduced.core, ref_u64);
     let _ = std.fs.remove_file(path);
 }
@@ -3686,13 +3829,22 @@ test mounted_tuple_element_type_and_is_byte_packed_diag {
             for i in 0usize..uin.range.len_usize() {
                 let d = uin.decl(i).unwrap();
                 let o = uin.owner(d).unwrap();
-                if o.name == s_t { t_decl = d; }
-                if o.name == s_ef { ef_decl = d; }
-                if o.name == s_em { em_decl = d; }
-                if o.name == s_bp { bp_decl = d; }
+                if o.name == s_t {
+                    t_decl = d;
+                }
+                if o.name == s_ef {
+                    ef_decl = d;
+                }
+                if o.name == s_em {
+                    em_decl = d;
+                }
+                if o.name == s_bp {
+                    bp_decl = d;
+                }
                 continue while o.item_tag != .fn_def or o.body.is_none();
                 let body = freeze.elaborate_and_publish_body(pt.ref, uin, d)# {
-                    luna_base.emit_diag(diag) => std.panic.panic("up body {} {}", diag.code.number, diag.message.as_str()),
+                    luna_base.emit_diag(diag) =>
+                        std.panic.panic("up body {} {}", diag.code.number, diag.message.as_str()),
                 }
                 body.unwrap();
             }
@@ -3705,15 +3857,27 @@ test mounted_tuple_element_type_and_is_byte_packed_diag {
 
     if not sigs.is_pure_comptime_decl(mounted.ref, elem_method) {
         let sig = sigs.published_sig(mounted.ref, elem_method).unwrap();
-        std.panic.panic("mounted ElementType not pure_comptime! tag={}", mounted.ref.pool.tag_of(sig)'tag_name);
+        std
+            .panic
+            .panic("mounted ElementType not pure_comptime! tag={}", mounted.ref.pool.tag_of(sig)'tag_name);
     }
     if not sigs.is_pure_comptime_decl(mounted.ref, elem_fn) {
         let sig = sigs.published_sig(mounted.ref, elem_fn).unwrap();
-        std.panic.panic("mounted TupleElemType not pure_comptime! tag={}", mounted.ref.pool.tag_of(sig)'tag_name);
+        std
+            .panic
+            .panic(
+                "mounted TupleElemType not pure_comptime! tag={}",
+                mounted.ref.pool.tag_of(sig)'tag_name,
+            );
     }
     if not sigs.is_pure_comptime_decl(mounted.ref, is_bp_decl) {
         let sig = sigs.published_sig(mounted.ref, is_bp_decl).unwrap();
-        std.panic.panic("mounted is_byte_packed not pure_comptime! tag={}", mounted.ref.pool.tag_of(sig)'tag_name);
+        std
+            .panic
+            .panic(
+                "mounted is_byte_packed not pure_comptime! tag={}",
+                mounted.ref.pool.tag_of(sig)'tag_name,
+            );
     }
     if not expr_stage.body_nominal_attr_query(mounted.ref, is_bp_decl, 0u32) {
         std.panic.panic("mounted body_nominal_attr_query(is_byte_packed) returned false!");
@@ -3722,7 +3886,8 @@ test mounted_tuple_element_type_and_is_byte_packed_diag {
     let es = mounted.ref.pool.try_bound(1u32, 0u32, 1u32).unwrap();
     let idx = mounted.ref.pool.try_bound(0u32, 0u32, 1u32).unwrap();
     let tup = mounted.ref.pool.application(RawTermTag.normal_form_type, tuple_decl, [es].as_slice());
-    let call_words = [elem_method.raw_u32(), TermId.ty_type.raw_u32(), 1u32, 1u32, tup.raw_u32(), idx.raw_u32()];
+    let call_words =
+        [elem_method.raw_u32(), TermId.ty_type.raw_u32(), 1u32, 1u32, tup.raw_u32(), idx.raw_u32()];
     let call_term = mounted.ref.pool.intern(RawTermTag.comptime_call, 0u32, call_words.as_slice());
     let want_words = [elem_fn.raw_u32(), TermId.ty_type.raw_u32(), 0u32, 2u32, es.raw_u32(), idx.raw_u32()];
     let want_term = mounted.ref.pool.intern(RawTermTag.comptime_call, 0u32, want_words.as_slice());
@@ -3745,13 +3910,15 @@ test mounted_tuple_element_type_and_is_byte_packed_diag {
     }
     if reduced != want_term {
         let p = state.ref.printer();
-        std.panic.panic(
-            "mounted invoke_type mismatch! got={} ({}) want={} ({})",
-            reduced.raw_u32(),
-            p.format(ty(reduced)).as_str(),
-            want_term.raw_u32(),
-            p.format(ty(want_term)).as_str(),
-        );
+        std
+            .panic
+            .panic(
+                "mounted invoke_type mismatch! got={} ({}) want={} ({})",
+                reduced.raw_u32(),
+                p.format(ty(reduced)).as_str(),
+                want_term.raw_u32(),
+                p.format(ty(want_term)).as_str(),
+            );
     }
 }
 
@@ -3762,17 +3929,24 @@ test structural_projection_does_not_require_prior_body_publication {
         "pure comptime fn Project(comptime S: Type, comptime key: Symbol) -> Type "
         "{ .struct_field_type'builtin(S, key) } "
         "pure fn at(ptr: *S, comptime key: Symbol) -> &ptr *Project(S, key) where S; ";
-    let source = std.fmt.format(
-        "{}impl Score for Cell<T> where T :- Score {{ fn score(*self) -> u32 {{ "
-        "const Item = Project(Self, .item); Item.as(Score).score(at(self, .item)) }} }}",
-        prelude,
-    );
+    let source =
+        std
+            .fmt
+            .format(
+                "{}impl Score for Cell<T> where T :- Score {{ fn score(*self) -> u32 {{ "
+                "const Item = Project(Self, .item); Item.as(Score).score(at(self, .item)) }} }}",
+                prelude,
+            );
     for i in 0usize..2usize {
         var code = 0u16;
-        let _ = expr_tests.program(
-            source.as_str(), code.ref, .builtin_protocols = true, .nested_owner = true,
-            .publish_comptime = i == 1usize,
-        )! {
+        let _ = expr_tests
+            .program(
+                source.as_str(),
+                code.ref,
+                .builtin_protocols = true,
+                .nested_owner = true,
+                .publish_comptime = i == 1usize,
+            )! {
             err => std.panic.panic("projection failed {} {} {}", i, code, err'tag_name),
         }
     }
@@ -3811,7 +3985,9 @@ test collector_partitions_use_fixed_anchors_and_preserve_independent_packs {
     }
     var tuples = 0usize;
     for i in 0usize..body.ops_slice().len() {
-        if body.ops_slice()[i].* == RawOp.tuple { tuples += 1usize; }
+        if body.ops_slice()[i].* == RawOp.tuple {
+            tuples += 1usize;
+        }
     }
     std.panic.assert_eq(tuples, 4usize);
 }
@@ -3852,7 +4028,9 @@ test explicit_whole_records_reserve_slots_before_property_routing {
     }
     var records = 0usize;
     for i in 0usize..body.ops_slice().len() {
-        if body.ops_slice()[i].* == RawOp.anon_record { records += 1usize; }
+        if body.ops_slice()[i].* == RawOp.anon_record {
+            records += 1usize;
+        }
     }
     std.panic.assert_eq(records, 6usize);
     std.panic.assert(body.witnesses_slice().is_empty());

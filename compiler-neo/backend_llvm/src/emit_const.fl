@@ -35,7 +35,13 @@ impl:constants Writer {
         result
     }
 
-    fn frozen(*self, t: TermId, core: TermId, depth: u32, .site: ?luna_iir.IirInstId = null) -> !LlvmBackendErr Operand {
+    fn frozen(
+        *self,
+        t: TermId,
+        core: TermId,
+        depth: u32,
+        .site: ?luna_iir.IirInstId = null,
+    ) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let p = m.pool.*;
         return error LlvmBackendErr.VerificationFailed while not p.contains(t) or depth > 512u32;
@@ -44,9 +50,13 @@ impl:constants Writer {
 
         let data = p.data_of(t);
         tag match {
-            .runtime_global_val => self.frame.global_value(
-                self.ir, luna_base.GlobalRuntimeId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!,
-            )!,
+            .runtime_global_val =>
+                self
+                    .frame
+                    .global_value(
+                        self.ir,
+                        luna_base.GlobalRuntimeId.new(data).ok_or(LlvmBackendErr.VerificationFailed)!,
+                    )!,
             .runtime_global_addr =>
                 self
                     .frame
@@ -97,7 +107,9 @@ impl:constants Writer {
                     if has_tag {
                         let tag_bytes = base_bytes.min(4u64).min(total);
                         let tag_ty = LlvmTypeKind.integer(tag_bytes.as(u32) * 8u32);
-                        self.ir.put_at_byte(slot.ptr, total, self.ir.number(tag_ty, variant.as(u64)), 0u64)!;
+                        self
+                            .ir
+                            .put_at_byte(slot.ptr, total, self.ir.number(tag_ty, variant.as(u64)), 0u64)!;
                     }
                     for i in 0usize..count.as(usize) {
                         let loc = if named { 2usize * i + 2usize } else { i + 3usize }

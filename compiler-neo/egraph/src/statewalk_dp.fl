@@ -177,7 +177,8 @@ impl MicroarchCostModel {
             .x86_64 => {
                 let s = imm'bitvec.as(i64);
                 when {
-                    imm == 0u64 =>
+                    imm
+                        == 0u64 =>
                         MicroArchCost {
                             latency_x10: 2u32,
                             uops_x10: 5u32,
@@ -185,7 +186,8 @@ impl MicroarchCostModel {
                             code_bytes: 2u16,
                             frame_delta_bytes: 0u16,
                         },
-                    imm <= 0xFFFF_FFFFu64 or (s >= -2147483648i64 and s <= 2147483647i64) =>
+                    imm <= 0xFFFF_FFFFu64
+                        or (s >= -2147483648i64 and s <= 2147483647i64) =>
                         MicroArchCost {
                             latency_x10: 5u32,
                             uops_x10: 5u32,
@@ -260,7 +262,8 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
         }
     }
     row.sub_op match {
-        .int_sdiv or .int_udiv =>
+        .int_sdiv
+        or .int_udiv =>
             MicroArchCost {
                 latency_x10: 120u32,
                 uops_x10: 20u32,
@@ -269,7 +272,8 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 frame_delta_bytes: 0u16,
             },
         -- AArch64 computes remainder via `sdiv/udiv` + `msub` (2 fixed 4B instructions = 8B).
-        .int_srem or .int_urem =>
+        .int_srem
+        or .int_urem =>
             MicroArchCost {
                 latency_x10: 150u32,
                 uops_x10: 30u32,
@@ -286,7 +290,8 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 frame_delta_bytes: 0u16,
             },
         -- Fused `madd`/`msub`: same 3-cycle latency & 4B size as `mul`, beating separate `mul` + `add`.
-        .int_madd or .int_msub =>
+        .int_madd
+        or .int_msub =>
             MicroArchCost {
                 latency_x10: 30u32,
                 uops_x10: 10u32,
@@ -294,7 +299,10 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 code_bytes: 4u16,
                 frame_delta_bytes: 0u16,
             },
-        .int_mulhi_u or .int_mulhi_s or .int_mulhi_u32 or .int_mulhi_s32 =>
+        .int_mulhi_u
+        or .int_mulhi_s
+        or .int_mulhi_u32
+        or .int_mulhi_s32 =>
             MicroArchCost {
                 latency_x10: 35u32,
                 uops_x10: 10u32,
@@ -337,7 +345,9 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 frame_delta_bytes: 0u16,
             },
         -- `tzcnt` = `rbit` + `clz` (2 insts = 8B); `blsr`/`blsi` = `sub/neg` + `and` (2 insts = 8B).
-        .bit_tzcnt or .bit_blsr or .bit_blsi =>
+        .bit_tzcnt
+        or .bit_blsr
+        or .bit_blsi =>
             MicroArchCost {
                 latency_x10: 20u32,
                 uops_x10: 20u32,
@@ -355,7 +365,8 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 frame_delta_bytes: 0u16,
             },
         -- `pext`/`pdep` have no baseline AArch64 scalar instruction (emulated sequence).
-        .bit_pext or .bit_pdep =>
+        .bit_pext
+        or .bit_pdep =>
             MicroArchCost {
                 latency_x10: 120u32,
                 uops_x10: 80u32,
@@ -364,7 +375,10 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 frame_delta_bytes: 0u16,
             },
         -- NEON `tbl` 16B byte lookup / SIMD ops / scaled address.
-        .simd_byte_lut or .simd_prefix_xor or .simd_op or .ptr_elem =>
+        .simd_byte_lut
+        or .simd_prefix_xor
+        or .simd_op
+        or .ptr_elem =>
             MicroArchCost {
                 latency_x10: 20u32,
                 uops_x10: 10u32,
@@ -372,7 +386,8 @@ pure fn aarch64_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 code_bytes: 4u16,
                 frame_delta_bytes: 0u16,
             },
-        .float_unary or .float_binary =>
+        .float_unary
+        or .float_binary =>
             MicroArchCost {
                 latency_x10: 30u32,
                 uops_x10: 10u32,
@@ -820,7 +835,6 @@ where
             }
         }
     }
-
     (total_cost, total_frame, visited_nodes)
 }
 
@@ -1236,77 +1250,112 @@ test aarch64_microarch_cost_model_and_statewalk_extraction {
     let u64_ty = luna_pool.TypeId.from_term(sem_pool.ref, luna_pool.TermId.ty_u64).unwrap();
     var eg = SlottedEGraph.new();
     let zero_cert = luna_base.Digest128.ZERO;
-    let a =
-        eg
-            .try_add_node(.const_term, .none, u64_ty, null, null, null, 1u64, 0u32, .p5, false, false, zero_cert)! {
-            _ => std.panic.panic("leaf a"),
-        }
-    let b =
-        eg
-            .try_add_node(.const_term, .none, u64_ty, null, null, null, 2u64, 0u32, .p5, false, false, zero_cert)! {
-            _ => std.panic.panic("leaf b"),
-        }
-    let c =
-        eg
-            .try_add_node(.const_term, .none, u64_ty, null, null, null, 3u64, 0u32, .p5, false, false, zero_cert)! {
-            _ => std.panic.panic("leaf c"),
-        }
+    let a = eg
+        .try_add_node(
+            .const_term,
+            .none,
+            u64_ty,
+            null,
+            null,
+            null,
+            1u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("leaf a"),
+    }
+    let b = eg
+        .try_add_node(
+            .const_term,
+            .none,
+            u64_ty,
+            null,
+            null,
+            null,
+            2u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("leaf b"),
+    }
+    let c = eg
+        .try_add_node(
+            .const_term,
+            .none,
+            u64_ty,
+            null,
+            null,
+            null,
+            3u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("leaf c"),
+    }
 
-    let mul_ab =
-        eg
-            .try_add_node(
-                .int_binary,
-                .int_mul,
-                u64_ty,
-                a,
-                b,
-                null,
-                0u64,
-                0u32,
-                .p5,
-                false,
-                false,
-                zero_cert,
-            )! {
-            _ => std.panic.panic("mul_ab"),
-        }
-    let add_c =
-        eg
-            .try_add_node(
-                .int_binary,
-                .int_add,
-                u64_ty,
-                mul_ab,
-                c,
-                null,
-                0u64,
-                0u32,
-                .p5,
-                false,
-                false,
-                zero_cert,
-            )! {
-            _ => std.panic.panic("add_c"),
-        }
-    let madd_abc =
-        eg
-            .try_add_ternary_node(
-                .int_binary,
-                .int_madd,
-                u64_ty,
-                a,
-                b,
-                c,
-                0u64,
-                0u32,
-                .p5,
-                false,
-                false,
-                zero_cert,
-            )! {
-            _ => std.panic.panic("madd_abc"),
-        }
-    let _ = eg.try_union_applied(add_c, madd_abc)! { _ => std.panic.panic("union madd") }
+    let mul_ab = eg
+        .try_add_node(
+            .int_binary,
+            .int_mul,
+            u64_ty,
+            a,
+            b,
+            null,
+            0u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("mul_ab"),
+    }
+    let add_c = eg
+        .try_add_node(
+            .int_binary,
+            .int_add,
+            u64_ty,
+            mul_ab,
+            c,
+            null,
+            0u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("add_c"),
+    }
+    let madd_abc = eg
+        .try_add_ternary_node(
+            .int_binary,
+            .int_madd,
+            u64_ty,
+            a,
+            b,
+            c,
+            0u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("madd_abc"),
+    }
+    let _ = eg.try_union_applied(add_c, madd_abc)! {
+        _ => std.panic.panic("union madd")
+    }
 
     let arm_cfg = StatewalkExtractorConfig.for_target(TargetSpec.aarch64_linux_gnu());
     std.panic.assert_eq(arm_cfg.arch, TargetArch.aarch64);
@@ -1322,26 +1371,66 @@ test aarch64_microarch_cost_model_and_statewalk_extraction {
     std.panic.assert_eq(madd_cost.latency_x10, 30u32);
 
     -- Verify `bic` (`bit_andn`) beats `~b & a` under ARM64 Statewalk DP extraction.
-    let not_b =
-        eg
-            .try_add_node(.int_unary, .bit_not, u64_ty, b, null, null, 0u64, 0u32, .p5, false, false, zero_cert)! {
-            _ => std.panic.panic("not_b"),
-        }
-    let and_not =
-        eg
-            .try_add_node(.int_binary, .bit_and, u64_ty, a, not_b, null, 0u64, 0u32, .p5, false, false, zero_cert)! {
-            _ => std.panic.panic("and_not"),
-        }
-    let bic =
-        eg
-            .try_add_node(.int_binary, .bit_andn, u64_ty, b, a, null, 0u64, 0u32, .p5, false, false, zero_cert)! {
-            _ => std.panic.panic("bic"),
-        }
-    let _ = eg.try_union_applied(and_not, bic)! { _ => std.panic.panic("union bic") }
+    let not_b = eg
+        .try_add_node(
+            .int_unary,
+            .bit_not,
+            u64_ty,
+            b,
+            null,
+            null,
+            0u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("not_b"),
+    }
+    let and_not = eg
+        .try_add_node(
+            .int_binary,
+            .bit_and,
+            u64_ty,
+            a,
+            not_b,
+            null,
+            0u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("and_not"),
+    }
+    let bic = eg
+        .try_add_node(
+            .int_binary,
+            .bit_andn,
+            u64_ty,
+            b,
+            a,
+            null,
+            0u64,
+            0u32,
+            .p5,
+            false,
+            false,
+            zero_cert,
+        )! {
+        _ => std.panic.panic("bic"),
+    }
+    let _ = eg.try_union_applied(and_not, bic)! {
+        _ => std.panic.panic("union bic")
+    }
     let bic_plan = try_extract_statewalk_dp(eg.ref, and_not.class_id, arm_cfg)! {
         _ => std.panic.panic("extract bic"),
     }
     let bic_choice = bic_plan.chosen_nodes.get(eg.find(and_not.class_id).index()).unwrap().unwrap();
     std.panic.assert_eq(eg.node_row(bic_choice).unwrap().sub_op, AeSubOp.bit_andn);
-    std.panic.assert_eq(microarch_cost_for_arch(.aarch64, eg.node_row(bic_choice).unwrap()).code_bytes, 4u16);
+    std
+        .panic
+        .assert_eq(microarch_cost_for_arch(.aarch64, eg.node_row(bic_choice).unwrap()).code_bytes, 4u16);
 }

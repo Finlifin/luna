@@ -942,8 +942,11 @@ test p13_wave5_loop_inversion_single_latch_and_zero_iter_correctness {
             .execute_semantic(.dump_cmd(.flow_ir), SemanticRequest { path: src_path.as_str() })
             .unwrap();
     std.panic.assert_eq(flow.exit_code, 0i32);
-    let (_, after_ss_flow) =
-        flow.payload.as_str().split_once("(flow-graph (symbol \"sum_steps\")").unwrap();
+    let (_, after_ss_flow) = flow
+        .payload
+        .as_str()
+        .split_once("(flow-graph (symbol \"sum_steps\")")
+        .unwrap();
     let ss_flow = if after_ss_flow.split_once("(flow-graph ") is pair? do {
         let (head, _) = pair;
         head
@@ -1758,8 +1761,7 @@ test native_opt_private_returns_args {
             ("second", "(return-abi gprs (bytes 32))", 1usize),
             ("relay", "(return-abi gprs (bytes 32))", 2usize),
             ("main", "(return-abi gprs", 2usize),
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 
@@ -1790,8 +1792,7 @@ test native_opt_private_returns_partial_word {
             ("short", "(return-abi gprs (bytes 19))", 1usize),
             ("relay", "(return-abi gprs (bytes 19))", 1usize),
             ("relay", "(return-abi sret)", 1usize),
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 
@@ -1873,8 +1874,7 @@ test native_opt_private_returns_error_cleanup {
         [
             ("relay", "(return-abi gprs (bytes 32))", 1usize),
             ("recover", "(return-abi gprs (bytes 32))", 1usize),
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 
@@ -1907,8 +1907,7 @@ test native_opt_private_returns_escape {
             ("apply", "(op apply_indirect)", 1usize),
             ("visible", "(return-abi sret)", 1usize),
             ("main", "(return-abi gprs", 0usize),
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 

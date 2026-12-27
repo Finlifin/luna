@@ -69,8 +69,7 @@ impl Native {
         var methods = Vec<luna_iir.CodegenMethod>.new();
         let units =
             codegen
-                .instances<
-                    fc>(
+                .instances<fc>(
                     self.pkg.*,
                     selected,
                     opts,
@@ -126,8 +125,12 @@ impl Native {
 
     fn objects(*self, id: DeclId) -> !DriverErr Vec<Vec<u8>> where quote fc: *Fcu {
         self
-            .products<
-                fc>(id, id, if self.options.thin_lto.* { .thinlto_bitcode } else { .native_object }, false)
+            .products<fc>(
+                id,
+                id,
+                if self.options.thin_lto.* { .thinlto_bitcode } else { .native_object },
+                false,
+            )
     }
 }
 

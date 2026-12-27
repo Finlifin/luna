@@ -498,16 +498,15 @@ fn exercise_loan(mutable: bool) {
             )
             .unwrap();
 
-    let args =
-        [
-            luna_body_ir.BodyOperand.absent,
-            .word(1u32),
-            .word(0u32),
-            .env(luna_pool.RuntimeEnvId.empty),
-            .expr(fun),
-            .word(1u32),
-            .expr(read),
-        ];
+    let args = [
+        luna_body_ir.BodyOperand.absent,
+        .word(1u32),
+        .word(0u32),
+        .env(luna_pool.RuntimeEnvId.empty),
+        .expr(fun),
+        .word(1u32),
+        .expr(read),
+    ];
     let call = b.packet_expr(RawOp.call_trait_witness, .witness(slot), args.as_slice(), unit).unwrap();
     let stmts = [init, call, call];
     let root = b.block(stmts.as_slice(), read, t).unwrap();
@@ -574,16 +573,15 @@ test caller_assumption_witness_resolves_comptime_method_in_both_tiers {
                 execution_tests.ty(TermId.ty_any),
             )
             .unwrap();
-    let args =
-        [
-            luna_body_ir.BodyOperand.absent,
-            .word(1u32),
-            .word(0u32),
-            .env(luna_pool.RuntimeEnvId.empty),
-            .expr(fun),
-            .word(1u32),
-            .expr(read),
-        ];
+    let args = [
+        luna_body_ir.BodyOperand.absent,
+        .word(1u32),
+        .word(0u32),
+        .env(luna_pool.RuntimeEnvId.empty),
+        .expr(fun),
+        .word(1u32),
+        .expr(read),
+    ];
     let call = b.packet_expr(RawOp.call_trait_witness, .witness(slot), args.as_slice(), unit).unwrap();
     let stmts = [init, call, call];
     let root = b.block(stmts.as_slice(), read, t).unwrap();
@@ -689,7 +687,13 @@ test positional_type_param_caller_assumption_resolves_in_both_tiers {
             .unwrap();
 
     let read_x = b.local_read(p_x).unwrap();
-    let words = [luna_body_ir.BodyOperand.decl(iface), .word(1u32), .word(0u32), .ty(execution_tests.ty(bound_t)), .ty(x_ty)];
+    let words = [
+        luna_body_ir.BodyOperand.decl(iface),
+        .word(1u32),
+        .word(0u32),
+        .ty(execution_tests.ty(bound_t)),
+        .ty(x_ty),
+    ];
     let fun =
         b
             .packet_expr(
@@ -699,16 +703,15 @@ test positional_type_param_caller_assumption_resolves_in_both_tiers {
                 execution_tests.ty(TermId.ty_any),
             )
             .unwrap();
-    let args =
-        [
-            luna_body_ir.BodyOperand.absent,
-            .word(1u32),
-            .word(0u32),
-            .env(luna_pool.RuntimeEnvId.empty),
-            .expr(fun),
-            .word(1u32),
-            .expr(read_x),
-        ];
+    let args = [
+        luna_body_ir.BodyOperand.absent,
+        .word(1u32),
+        .word(0u32),
+        .env(luna_pool.RuntimeEnvId.empty),
+        .expr(fun),
+        .word(1u32),
+        .expr(read_x),
+    ];
     let call = b.packet_expr(RawOp.call_trait_witness, .witness(slot), args.as_slice(), u_ty).unwrap();
     let stmts = [call];
     let root = b.block(stmts.as_slice(), read_x, x_ty).unwrap();
@@ -741,7 +744,10 @@ test positional_type_param_caller_assumption_resolves_in_both_tiers {
                             saw_u32_iface_arg = pool.extra_word(closed, 4usize) == TermId.ty_u32.raw_u32();
                             engine.HostObserveReply.ready(val.ComptimeVal.from_term_id(target_term))
                         },
-                        .ensure_body(_) => engine.HostObserveReply.bytecode(engine.compile_body_to_bc(method.ref).unwrap()),
+                        .ensure_body(_) =>
+                            engine
+                                .HostObserveReply
+                                .bytecode(engine.compile_body_to_bc(method.ref).unwrap()),
                         _ => std.panic.panic("unexpected host observe"),
                     }
                     resume reply;
@@ -757,7 +763,10 @@ test positional_type_param_caller_assumption_resolves_in_both_tiers {
                             saw_u32_iface_arg = pool.extra_word(closed, 4usize) == TermId.ty_u32.raw_u32();
                             engine.HostObserveReply.ready(val.ComptimeVal.from_term_id(target_term))
                         },
-                        .ensure_body(_) => engine.HostObserveReply.bytecode(engine.compile_body_to_bc(method.ref).unwrap()),
+                        .ensure_body(_) =>
+                            engine
+                                .HostObserveReply
+                                .bytecode(engine.compile_body_to_bc(method.ref).unwrap()),
                         _ => std.panic.panic("unexpected host observe"),
                     }
                     resume reply;
@@ -857,16 +866,15 @@ test by_ref_receiver_evaluates_ordinary_args_before_locking_slot {
         pos_b.packet_expr(RawOp.call, .expr(p_inner_fn), p_inner_args.as_slice(), t).unwrap();
     let p_outer_fn =
         pos_b.push_expr(RawOp.function, outer_id.raw_u32().as(u64), execution_tests.ty(TermId.ty_any));
-    let p_outer_args =
-        [
-            luna_body_ir.BodyOperand.word(2u32),
-            .word(0u32),
-            .word(0u32),
-            .word(1u32),
-            .expr(p_rx0),
-            .word(256u32),
-            .expr(p_inner_call),
-        ];
+    let p_outer_args = [
+        luna_body_ir.BodyOperand.word(2u32),
+        .word(0u32),
+        .word(0u32),
+        .word(1u32),
+        .expr(p_rx0),
+        .word(256u32),
+        .expr(p_inner_call),
+    ];
     let p_outer_call =
         pos_b.packet_expr(RawOp.call, .expr(p_outer_fn), p_outer_args.as_slice(), t).unwrap();
     let p_root = pos_b.block([p_init].as_slice(), p_outer_call, t).unwrap();
@@ -893,16 +901,15 @@ test by_ref_receiver_evaluates_ordinary_args_before_locking_slot {
     let n_rx1 = neg_b.local_read(nx).unwrap();
     let n_outer_fn =
         neg_b.push_expr(RawOp.function, outer_id.raw_u32().as(u64), execution_tests.ty(TermId.ty_any));
-    let n_outer_args =
-        [
-            luna_body_ir.BodyOperand.word(2u32),
-            .word(0u32),
-            .word(0u32),
-            .word(1u32),
-            .expr(n_rx0),
-            .word(257u32),
-            .expr(n_rx1),
-        ];
+    let n_outer_args = [
+        luna_body_ir.BodyOperand.word(2u32),
+        .word(0u32),
+        .word(0u32),
+        .word(1u32),
+        .expr(n_rx0),
+        .word(257u32),
+        .expr(n_rx1),
+    ];
     let n_outer_call =
         neg_b.packet_expr(RawOp.call, .expr(n_outer_fn), n_outer_args.as_slice(), t).unwrap();
     let n_root = neg_b.block([n_init].as_slice(), n_outer_call, t).unwrap();

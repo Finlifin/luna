@@ -203,15 +203,14 @@ test authenticated_spec_operations_lower_without_executable_calls {
 
 test authenticated_spec_operations_reject_invalid_domains_and_runtime_use {
     var code = 0u16;
-    let bad =
-        [
-            "const test_arg = .mem_addr_ptr'builtin; spec fn bad(x:bool) -> *u8 { test_arg(x) }",
-            "const test_arg = .mem_addr_ptr'builtin; spec fn bad(x:usize) -> u32 { test_arg(x) }",
-            "const test_arg = .mem_reach_subset'builtin; spec fn bad(x:u32) -> bool { test_arg(x) }",
-            "const test_arg = .mem_reach_static'builtin; fn bad(x:u32) -> bool { test_arg(x) }",
-            "const test_arg = .mem_system'builtin; fn bad() { let f = test_arg; }",
-            "const test_arg:fn(u32)->bool = .mem_read'builtin; spec fn bad(x:u32) -> bool { test_arg(x) }",
-        ];
+    let bad = [
+        "const test_arg = .mem_addr_ptr'builtin; spec fn bad(x:bool) -> *u8 { test_arg(x) }",
+        "const test_arg = .mem_addr_ptr'builtin; spec fn bad(x:usize) -> u32 { test_arg(x) }",
+        "const test_arg = .mem_reach_subset'builtin; spec fn bad(x:u32) -> bool { test_arg(x) }",
+        "const test_arg = .mem_reach_static'builtin; fn bad(x:u32) -> bool { test_arg(x) }",
+        "const test_arg = .mem_system'builtin; fn bad() { let f = test_arg; }",
+        "const test_arg:fn(u32)->bool = .mem_read'builtin; spec fn bad(x:u32) -> bool { test_arg(x) }",
+    ];
     for i in 0usize..bad.len() {
         std.panic.assert(expr_tests.program(bad[i].*, code.ref, .builtin_protocols = true).is_err());
     }

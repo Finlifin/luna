@@ -4,7 +4,7 @@ use builtin.BitVec;
 ^attrs.layout.discrete_tag
 pub enum Byte {
     low: 0b0 (v: BitVec<7>),
-    high: 0b1 (_: BitVec<1>) (v: BitVec<6>),
+    high: 0b1 (_: BitVec<1>)(v: BitVec<6>),
 }
 
 pure comptime fn read_byte(code: u8) -> Byte {

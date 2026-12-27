@@ -111,20 +111,14 @@ impl Ord for CguAtomKey {
             self.role.* != other.role.* => self.role.*.cmp(other.role),
             self.physical.decl.* != other.physical.decl.* => self.physical.decl.*.cmp(other.physical.decl),
             self.physical.erased_abi_args.*
-                != other
-                    .physical
-                    .erased_abi_args
-                    .* => self.physical.erased_abi_args.*.cmp(other.physical.erased_abi_args),
+                != other.physical.erased_abi_args.* =>
+                self.physical.erased_abi_args.*.cmp(other.physical.erased_abi_args),
             self.physical.env_abi_kind.*
-                != other
-                    .physical
-                    .env_abi_kind
-                    .* => self.physical.env_abi_kind.*.cmp(other.physical.env_abi_kind),
+                != other.physical.env_abi_kind.* =>
+                self.physical.env_abi_kind.*.cmp(other.physical.env_abi_kind),
             self.physical.dispatch_hash.*
-                != other
-                    .physical
-                    .dispatch_hash
-                    .* => self.physical.dispatch_hash.*.cmp(other.physical.dispatch_hash),
+                != other.physical.dispatch_hash.* =>
+                self.physical.dispatch_hash.*.cmp(other.physical.dispatch_hash),
             else => self.augment_hash.*.cmp(other.augment_hash),
         }
     }

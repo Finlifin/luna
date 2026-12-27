@@ -60,11 +60,7 @@ fn hash_entry_slices(
             let end = start + atom.len.as(usize);
             let bytes = if
                 end <= src_len and is_utf8_boundary(src_bytes, start) and is_utf8_boundary(src_bytes, end)
-            {
-                src_bytes.slice(start, end).unwrap()
-            } else {
-                Slice<u8>.empty()
-            }
+            { src_bytes.slice(start, end).unwrap() } else { Slice<u8>.empty() }
             let dst = if atom.in_body { body } else { header }
             write_atom_bytes(dst, atom.kind'tag_name, bytes);
         }
@@ -85,7 +81,6 @@ fn hash_entry_slices(
             write_shape(dst, tag'tag_name, count);
         }
     }
-
     (header.finish_128(), body.finish_128())
 }
 

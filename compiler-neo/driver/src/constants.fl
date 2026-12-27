@@ -238,7 +238,13 @@ fn initializers(
     if started.is_some() {
         eprintln(
             "[analysis] roots={} discovery_us={} traversal_us={} constants={} constants_us={} functions={} functions_us={}",
-            roots, discovery_us, traversal_us, constants, constants_us, methods, methods_us,
+            roots,
+            discovery_us,
+            traversal_us,
+            constants,
+            constants_us,
+            methods,
+            methods_us,
         )! {
             _ => {},
         }

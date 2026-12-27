@@ -35,7 +35,9 @@ fn head(h: *FileHir, node: HirNodeId) -> ?DeclId {
             .resolved_def => return DeclId.new(h.expr_raw_data(e)?.as(u32)),
             -- A typed record literal has an explicit callee in ext_call.
             -- An object_expr has only properties and no nominal head.
-            .nf_call or .ext_call or .ty_ptr => id = h.child(id, 0usize)?,
+            .nf_call
+            or .ext_call
+            or .ty_ptr => id = h.child(id, 0usize)?,
             _ => return null,
         }
     }
@@ -172,14 +174,20 @@ impl Receivers {
                 _ => continue,
             }
             let span? = h.diag_span(binding) else { continue; }
-            rows.sites.push(ReceiverRow {
-                start: if projection { span.end() } else { span.start },
-                projection: projection,
-                candidate: ty,
-            });
+            rows
+                .sites
+                .push(
+                    ReceiverRow {
+                        start: if projection { span.end() } else { span.start },
+                        projection: projection,
+                        candidate: ty,
+                    }
+                );
         }
         rows.sites.as_slice().sort_by(|a, b| a.start.cmp(b.start));
-        rows.sites.try_shrink_to_fit()! { _ => {}, }
+        rows.sites.try_shrink_to_fit()! {
+            _ => {},
+        }
         rows
     }
 }
@@ -205,11 +213,12 @@ impl Index {
     -- Count allocated key/value slots and owned vector columns. Control
     -- bytes and allocator metadata are outside the resident payload budget.
     fn storage_bytes(*self) -> usize {
-        var bytes = self.scopes.bucket_count() * (Type.size_of(usize) + Type.size_of(Vec<CursorScope>))
-            + self.uses.bucket_count() * (Type.size_of(usize) + Type.size_of(Vec<LocalUse>))
-            + self.members.bucket_count() * (Type.size_of(DeclId) + Type.size_of(Vec<Member>))
-            + self.returns.bucket_count() * (Type.size_of(DeclId) + Type.size_of(DeclId))
-            + self.receivers.bucket_count() * (Type.size_of(usize) + Type.size_of(Receivers));
+        var bytes =
+            self.scopes.bucket_count() * (Type.size_of(usize) + Type.size_of(Vec<CursorScope>))
+                + self.uses.bucket_count() * (Type.size_of(usize) + Type.size_of(Vec<LocalUse>))
+                + self.members.bucket_count() * (Type.size_of(DeclId) + Type.size_of(Vec<Member>))
+                + self.returns.bucket_count() * (Type.size_of(DeclId) + Type.size_of(DeclId))
+                + self.receivers.bucket_count() * (Type.size_of(usize) + Type.size_of(Receivers));
         for file in self.receivers.values() {
             bytes += file.sites.capacity() * Type.size_of(ReceiverRow);
         }

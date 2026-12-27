@@ -16,62 +16,60 @@ use source_map.SourceMap;
 use std.prelude.*;
 use vfs_kit.Vfs;
 
-const SOFT_ARITH_SYMS: Array<str, 9usize> =
-    [
-        "flurry_int128",
-        "__udivti3",
-        "__divti3",
-        "__umodti3",
-        "__modti3",
-        "flurry_udivti3",
-        "flurry_sdivti3",
-        "flurry_umodti3",
-        "flurry_smodti3",
-    ];
+const SOFT_ARITH_SYMS: Array<str, 9usize> = [
+    "flurry_int128",
+    "__udivti3",
+    "__divti3",
+    "__umodti3",
+    "__modti3",
+    "flurry_udivti3",
+    "flurry_sdivti3",
+    "flurry_umodti3",
+    "flurry_smodti3",
+];
 
-const SOFT_MATH_SYMS: Array<str, 40usize> =
-    [
-        "flurry_f32_sin",
-        "flurry_f64_sin",
-        "flurry_f32_cos",
-        "flurry_f64_cos",
-        "flurry_f32_tan",
-        "flurry_f64_tan",
-        "flurry_f32_atan",
-        "flurry_f64_atan",
-        "flurry_f32_atan2",
-        "flurry_f64_atan2",
-        "flurry_f32_exp",
-        "flurry_f64_exp",
-        "flurry_f32_exp2",
-        "flurry_f64_exp2",
-        "flurry_f32_log",
-        "flurry_f64_log",
-        "flurry_f32_log2",
-        "flurry_f64_log2",
-        "flurry_f32_log10",
-        "flurry_f64_log10",
-        "flurry_f32_pow",
-        "flurry_f64_pow",
-        "flurry_f32_cbrt",
-        "flurry_f64_cbrt",
-        "flurry_f32_fma",
-        "flurry_f64_fma",
-        "flurry_f32_hypot",
-        "flurry_f64_hypot",
-        "flurry_f32_fmod",
-        "flurry_f64_fmod",
-        "flurry_f32_floor",
-        "flurry_f64_floor",
-        "flurry_f32_ceil",
-        "flurry_f64_ceil",
-        "flurry_f32_trunc",
-        "flurry_f64_trunc",
-        "flurry_f32_round",
-        "flurry_f64_round",
-        "flurry_f32_sqrt",
-        "flurry_f64_sqrt",
-    ];
+const SOFT_MATH_SYMS: Array<str, 40usize> = [
+    "flurry_f32_sin",
+    "flurry_f64_sin",
+    "flurry_f32_cos",
+    "flurry_f64_cos",
+    "flurry_f32_tan",
+    "flurry_f64_tan",
+    "flurry_f32_atan",
+    "flurry_f64_atan",
+    "flurry_f32_atan2",
+    "flurry_f64_atan2",
+    "flurry_f32_exp",
+    "flurry_f64_exp",
+    "flurry_f32_exp2",
+    "flurry_f64_exp2",
+    "flurry_f32_log",
+    "flurry_f64_log",
+    "flurry_f32_log2",
+    "flurry_f64_log2",
+    "flurry_f32_log10",
+    "flurry_f64_log10",
+    "flurry_f32_pow",
+    "flurry_f64_pow",
+    "flurry_f32_cbrt",
+    "flurry_f64_cbrt",
+    "flurry_f32_fma",
+    "flurry_f64_fma",
+    "flurry_f32_hypot",
+    "flurry_f64_hypot",
+    "flurry_f32_fmod",
+    "flurry_f64_fmod",
+    "flurry_f32_floor",
+    "flurry_f64_floor",
+    "flurry_f32_ceil",
+    "flurry_f64_ceil",
+    "flurry_f32_trunc",
+    "flurry_f64_trunc",
+    "flurry_f32_round",
+    "flurry_f64_round",
+    "flurry_f32_sqrt",
+    "flurry_f64_sqrt",
+];
 
 fn needs_any_sym_in(fc: *Fcu, rt_idx: *RtSymIndex, names: Slice<str>) -> bool {
     for i in 0usize..names.len() {
@@ -116,7 +114,8 @@ fn compile_pure_flurry_rt_source_aarch64(
     rt_opts.no_cache = true;
     rt_opts.no_sysroot = true;
     rt_opts.jobs = 1u16;
-    rt_opts.target = if opts.target.arch == .aarch64 { opts.target } else { TargetSpec.aarch64_linux_gnu() };
+    rt_opts.target = if opts.target.arch
+        == .aarch64 { opts.target } else { TargetSpec.aarch64_linux_gnu() };
     let backend = if opts.backend == .tpde { BackendKind.tpde } else { BackendKind.max_opt }
     rt_opts.backend = backend;
 
@@ -124,93 +123,133 @@ fn compile_pure_flurry_rt_source_aarch64(
     var sources = SourceMap.new();
     var diags = Vec<CompilerDiag>.new();
     let req = SemanticRequest { path: full.as_str(), sysroot: "" }
-    let proj =
-        project
-            .read_project(
-                req,
-                rt_opts,
-                sources.ref,
-                rt_fc.ref.strings,
-                .vfs = vfs.ref,
-                .diagnostics = diags.ref,
-            )! {
-                e => {
-                    let first = if diags.is_empty() { "" } else { diags[0usize].message.as_str() }
-                    let detail = std.fmt.format("{} read_project err={} ({} diags): {}", vfs_path, e'tag_name, diags.len(), first);
-                    return error codegen.failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT read", detail.as_str());
-                },
-            };
+    let proj = project
+        .read_project(
+            req,
+            rt_opts,
+            sources.ref,
+            rt_fc.ref.strings,
+            .vfs = vfs.ref,
+            .diagnostics = diags.ref,
+        )! {
+        e => {
+            let first = if diags.is_empty() { "" } else { diags[0usize].message.as_str() }
+            let detail =
+                std
+                    .fmt
+                    .format(
+                        "{} read_project err={} ({} diags): {}",
+                        vfs_path,
+                        e'tag_name,
+                        diags.len(),
+                        first,
+                    );
+            return error codegen
+                .failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT read", detail.as_str());
+        },
+    };
     if frontend.has_errors(diags.ref) {
         let first = diags[0usize].message.as_str();
         let detail = std.fmt.format("{} ({} diags): {}", vfs_path, diags.len(), first);
-        return error codegen.failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT read", detail.as_str());
+        return error codegen
+            .failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT read", detail.as_str());
     }
 
     var bindings = codegen.Bindings {}
     var origins = Vec<luna_resolve.ExpansionRecord>.new();
-    let _ =
-        semantic
-            .compile(
-                rt_fc.ref,
-                proj.ref,
-                sources.ref,
-                diags.ref,
-                1u16,
-                1_000_000u64,
-                "",
-                false,
-                bindings.ref,
-                origins.ref,
-            )! {
-                e => {
-                    let rt_diags = rt_fc.take_diagnostics().sorted(sources.ref);
-                    let first = if not diags.is_empty() {
-                        diags[0usize].message.as_str()
-                    } else if not rt_diags.is_empty() {
-                        rt_diags[0usize].message.as_str()
-                    } else {
-                        ""
-                    }
-                    let detail = std.fmt.format("{} semantic err={} ({}/{} diags): {}", vfs_path, e'tag_name, diags.len(), rt_diags.len(), first);
-                    return error codegen.failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT compile", detail.as_str());
-                },
-            };
+    let _ = semantic
+        .compile(
+            rt_fc.ref,
+            proj.ref,
+            sources.ref,
+            diags.ref,
+            1u16,
+            1_000_000u64,
+            "",
+            false,
+            bindings.ref,
+            origins.ref,
+        )! {
+        e => {
+            let rt_diags = rt_fc.take_diagnostics().sorted(sources.ref);
+            let first = if not diags.is_empty() {
+                diags[0usize].message.as_str()
+            } else if not rt_diags.is_empty() {
+                rt_diags[0usize].message.as_str()
+            } else {
+                ""
+            }
+            let detail =
+                std
+                    .fmt
+                    .format(
+                        "{} semantic err={} ({}/{} diags): {}",
+                        vfs_path,
+                        e'tag_name,
+                        diags.len(),
+                        rt_diags.len(),
+                        first,
+                    );
+            return error codegen
+                .failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT compile", detail.as_str());
+        },
+    };
     if frontend.has_errors(diags.ref) {
         let first = diags[0usize].message.as_str();
         let detail = std.fmt.format("{} ({} diags): {}", vfs_path, diags.len(), first);
-        return error codegen.failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT compile", detail.as_str());
+        return error codegen
+            .failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT compile", detail.as_str());
     }
 
     var atom_set = AtomicCguSet.new();
-    var session =
-        lower_all_units<
-            rt_fc.ref>(proj.primary, null, null, backend, rt_opts, bindings.ref, atom_set.ref)! {
-                e => {
-                    let rt_diags = rt_fc.take_diagnostics().sorted(sources.ref);
-                    let first = if rt_diags.is_empty() { "" } else { rt_diags[0usize].message.as_str() }
-                    let detail = std.fmt.format("{} lower err={} ({} diags): {}", vfs_path, e'tag_name, rt_diags.len(), first);
-                    return error codegen.failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT lower", detail.as_str());
-                },
-            };
+    var session = lower_all_units<rt_fc.ref>(
+        proj.primary,
+        null,
+        null,
+        backend,
+        rt_opts,
+        bindings.ref,
+        atom_set.ref,
+    )! {
+        e => {
+            let rt_diags = rt_fc.take_diagnostics().sorted(sources.ref);
+            let first = if rt_diags.is_empty() { "" } else { rt_diags[0usize].message.as_str() }
+            let detail =
+                std
+                    .fmt
+                    .format("{} lower err={} ({} diags): {}", vfs_path, e'tag_name, rt_diags.len(), first);
+            return error codegen
+                .failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT lower", detail.as_str());
+        },
+    };
     var facts = CguFactsTable.new();
-    let prods =
-        compile_aarch64_products(
-            rt_fc.ref,
-            session.ref,
-            atom_set.ref,
-            facts.ref,
-            backend,
-            rt_opts,
-            null,
-            .skip_rt_pull = true,
-        )! {
-            e => {
-                let rt_diags = rt_fc.take_diagnostics().sorted(sources.ref);
-                let first = if rt_diags.is_empty() { "" } else { rt_diags[0usize].message.as_str() }
-                let detail = std.fmt.format("{} codegen err={} ({} diags): {}", vfs_path, e'tag_name, rt_diags.len(), first);
-                return error codegen.failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT codegen", detail.as_str());
-            },
-        };
+    let prods = compile_aarch64_products(
+        rt_fc.ref,
+        session.ref,
+        atom_set.ref,
+        facts.ref,
+        backend,
+        rt_opts,
+        null,
+        .skip_rt_pull = true,
+    )! {
+        e => {
+            let rt_diags = rt_fc.take_diagnostics().sorted(sources.ref);
+            let first = if rt_diags.is_empty() { "" } else { rt_diags[0usize].message.as_str() }
+            let detail =
+                std
+                    .fmt
+                    .format(
+                        "{} codegen err={} ({} diags): {}",
+                        vfs_path,
+                        e'tag_name,
+                        rt_diags.len(),
+                        first,
+                    );
+            return error codegen
+                .failure(caller_fc, DeclId.new(0u32).unwrap(), "pure-Flurry RT codegen", detail.as_str());
+        },
+    };
     (rt_fc, prods)
 }
 

@@ -250,13 +250,11 @@ where
                 or tag == .gamma_switch
                 or tag == .theta
                 or tag == .lambda_fn
-                or tag
-                    == .handle => {
+                or tag == .handle => {
                 RegionNodePayload { op: r.op, packet: r.packet.unwrap(), child_region: r.child_region }
             },
             tag == .const_val => { ConstNodePayload { op: r.op, raw_data: r.raw_data } },
-            tag
-                == .dialect_ext => {
+            tag == .dialect_ext => {
                 DialectNodePayload { dialect_op: r.dialect_op.unwrap(), packet: r.packet.unwrap() }
             },
             else => { PacketNodePayload { op: r.op, packet: r.packet.unwrap() } },

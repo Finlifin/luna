@@ -172,10 +172,10 @@ where
     quote salloc: lift *SA,
     outcomes
         modify(
-            strings,
-            A.as(Allocator).alloc_state_view(allocator),
-            SA.as(Allocator).alloc_state_view(salloc),
-        )
+        strings,
+        A.as(Allocator).alloc_state_view(allocator),
+        SA.as(Allocator).alloc_state_view(salloc),
+    )
             and read(map.buffer(), macro_bindings, .external)
             and write(.external)
             and kill(strings.insertion_view(), .heap)

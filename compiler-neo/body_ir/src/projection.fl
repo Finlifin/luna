@@ -31,8 +31,7 @@ impl Projection {
     fn valid(self, expressions: usize) -> bool {
         return false while self.field == Self.ESCAPE;
         when {
-            self
-                .has_decl() =>
+            self.has_decl() =>
                 DeclId.new(self.owner).is_some() and (self.op == RawPatOp.variant_op or self.tag == 0u32),
             self.op
                 == RawPatOp.then_op =>

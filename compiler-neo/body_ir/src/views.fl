@@ -218,11 +218,7 @@ where
                         and x.as(usize) < body.locals_slice().len()
                         and y != u32.MAX
                         and y.as(usize) < exprs
-                {
-                    .local_write
-                } else {
-                    .invalid
-                },
+                { .local_write } else { .invalid },
             .return_op => if x == u32.MAX or x.as(usize) < exprs { .control_flow } else { .invalid },
             .discard_op
             or .unsafe_scope
@@ -234,11 +230,7 @@ where
                         and x.as(usize) < body.locals_slice().len()
                         and y != u32.MAX
                         and y.as(usize) < exprs
-                {
-                    .control_flow
-                } else {
-                    .invalid
-                },
+                { .control_flow } else { .invalid },
             .continue_op =>
                 if x != u32.MAX and x.as(usize) < body.locals_slice().len() {
                     .control_flow
@@ -250,11 +242,7 @@ where
                     x != u32.MAX
                         and x.as(usize) < body.locals_slice().len()
                         and (y == 0u32 or (y - 1u32 != u32.MAX and (y - 1u32).as(usize) < exprs))
-                {
-                    .control_flow
-                } else {
-                    .invalid
-                },
+                { .control_flow } else { .invalid },
             .int_neg
             or .float_neg
             or .not_op

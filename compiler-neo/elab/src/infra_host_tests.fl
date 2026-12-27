@@ -109,13 +109,12 @@ test type_member_calls_use_the_vm_and_the_selected_target {
     var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let names = ["width", "yes", "has", "absent"];
-    let expected =
-        [
-            fc.ref.pool.alloc_term(RawTermTag.val_int, 4u32),
-            TermId.val_true,
-            TermId.val_true,
-            TermId.val_false,
-        ];
+    let expected = [
+        fc.ref.pool.alloc_term(RawTermTag.val_int, 4u32),
+        TermId.val_true,
+        TermId.val_true,
+        TermId.val_false,
+    ];
     for i in 0usize..names.len() {
         let id = infra_tests.find(fc.ref, input, names[i].*);
         let result = elaborate_const_val(pt.ref, input, id)# {
@@ -392,11 +391,13 @@ test runtime_body_folds_closed_calls_and_retains_open_layout_queries {
             var cap = VmBudget.default_budget();
             let value =
                 host
-                    .fold<
-                        fc.ref,
-                        pt.ref,
-                        unit.ref,
-                        body.ref>(input, query, events.ref, cap.ref, .args = args.as_slice())
+                    .fold<fc.ref, pt.ref, unit.ref, body.ref>(
+                        input,
+                        query,
+                        events.ref,
+                        cap.ref,
+                        .args = args.as_slice(),
+                    )
                     .unwrap();
             std.panic.assert_eq(fc.ref.pool.data_of(value), if i == 0usize { 1u32 } else { 4u32 });
         }

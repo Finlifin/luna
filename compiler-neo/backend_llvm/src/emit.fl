@@ -289,9 +289,7 @@ fn emit_global_ctors(module: *Program) -> !LlvmBackendErr void {
     return while module.pending_ctors.is_empty();
     return error LlvmBackendErr.VerificationFailed while module.cgu.*.units.is_empty();
     let ctor_name = std.fmt.format(".ctor.opt{}", module.serial());
-    let f =
-        module
-            .declare(ctor_name.as_str(), .unit_type, Slice<LlvmTypeKind>.empty(), .c, .local = true)!;
+    let f = module.declare(ctor_name.as_str(), .unit_type, Slice<LlvmTypeKind>.empty(), .c, .local = true)!;
     var w = Writer.new(module.cgu.*.units[0usize], module, f, .unit_type);
     for i in 0usize..module.pending_ctors.len() {
         let item = module.pending_ctors.get(i).unwrap();

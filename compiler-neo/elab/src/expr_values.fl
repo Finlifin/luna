@@ -72,7 +72,14 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let decl? = self.nominal(t.core) else {
             if self.proven_concrete_type(t) is concrete? do {
                 return self
-                    .field(concrete, name, .constructing = constructing, .scope = scope, .access = access, .reflected = reflected);
+                    .field(
+                        concrete,
+                        name,
+                        .constructing = constructing,
+                        .scope = scope,
+                        .access = access,
+                        .reflected = reflected,
+                    );
             }
             return error ElabErr.InvalidType;
         }
@@ -257,7 +264,11 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let item = file.owner(d).unwrap();
             if
                 item.item_tag
-                    matches .struct_def or .enum_def or .union_def or .newtype_def or .typealias_def
+                    matches .struct_def
+                    or .enum_def
+                    or .union_def
+                    or .newtype_def
+                    or .typealias_def
             {
                 -- A header can demand this type before its layout is published.
                 -- Resolve the linked declaration without a second name lookup.
@@ -609,7 +620,9 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let decl? = self.direct_target(base) else { return null; }
             if fc.decls.source(decl) is row? do {
                 return null while not (row.owner.item_tag
-                    matches .enum_def or .union_def or .typealias_def);
+                    matches .enum_def
+                    or .union_def
+                    or .typealias_def);
             } else {
                 return null while not checked;
                 let meta = fc.metadata(decl)! {

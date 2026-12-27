@@ -103,8 +103,8 @@ fn closed_integer(pool: *SemanticPool, body: *BodyIr, id: ExprId) -> ?i128 {
     c match {
         .signed(n) => n.as(i128),
         .unsigned(n) => n.as(i128),
-        .comptime_value(t) or .staged_value(t) if t.env.is_empty() =>
-            scalar_flow.decode_comptime_scalar(pool, t.core),
+        .comptime_value(t) or .staged_value(t)
+            if t.env.is_empty() => scalar_flow.decode_comptime_scalar(pool, t.core),
         .term(t) => scalar_flow.decode_comptime_scalar(pool, t),
         _ => null,
     }
@@ -135,15 +135,14 @@ fn eval_comptime_bool(
         },
         .control_flow(.scope { op: _, child }) =>
             eval_comptime_bool(pool, body, child, bindings, depth + 1u32),
-        .control_flow(.block { statements, result: child?, ... }) if statements.is_empty() =>
-            eval_comptime_bool(pool, body, child, bindings, depth + 1u32),
+        .control_flow(.block { statements, result: child?, ... })
+            if statements.is_empty() => eval_comptime_bool(pool, body, child, bindings, depth + 1u32),
         .arithmetic(.unary { op: .not_op, value }) => {
             let inner = eval_comptime_bool(pool, body, value, bindings, depth + 1u32)?;
             not inner
         },
-        .arithmetic(.binary { op, left, right }) if
-            op matches .int_eq or .int_ne or .int_lt or .int_le or .int_gt or .int_ge =>
-        {
+        .arithmetic(.binary { op, left, right })
+            if op matches .int_eq or .int_ne or .int_lt or .int_le or .int_gt or .int_ge => {
             let store = pool?;
             let a = closed_integer(store, body, left)?;
             let b = closed_integer(store, body, right)?;
@@ -597,7 +596,10 @@ impl Builder {
                 var pending = Vec<ExprId>.new();
                 for j in 0usize..paths.len() {
                     let target = paths[j].*;
-                    if not starts.as_slice().contains(target.ref) and not pending.as_slice().contains(target.ref) {
+                    if
+                        not starts.as_slice().contains(target.ref)
+                            and not pending.as_slice().contains(target.ref)
+                    {
                         pending.push(target);
                     }
                 }
@@ -687,8 +689,10 @@ impl Builder {
             if op == RawOp.effect_handle {
                 for i in 0usize..self.slots.len() {
                     let slot = self.slots[i];
-                    return i while slot.owner.* == parent and slot.source.* == child
-                        and slot.operation.* == operation and slot.arguments.* == arguments;
+                    return i while slot.owner.* == parent
+                        and slot.source.* == child
+                        and slot.operation.* == operation
+                        and slot.arguments.* == arguments;
                 }
             }
             child = parent;
@@ -1093,8 +1097,8 @@ impl Builder {
 
             .reflection(.query { op: .reflect_unary, selector, operand })
                 if selector == RawOp.ENUM_VARIANT_INDEX_PTR => self.append(operand)!,
-            .reflection(.projection { op, subject, variant, field })
-                if op == RawOp.enum_variant_field_ptr => {
+            .reflection(.projection { op, subject, variant, field }) if op
+                == RawOp.enum_variant_field_ptr => {
                 self.append(subject)!;
                 self.append(variant)!;
                 self.append(field)!;
@@ -1112,7 +1116,8 @@ impl Builder {
             .spec_op(.capability { ... }) => {},
             .spec_op(.condition_check { role: _, condition }) => self.append(condition)!,
             -- A projected call is type checked but never executed.
-            .spec_op(.unary { kind: 4u8, ... }) or .spec_op(.unary { kind: 5u8, ... }) => {},
+            .spec_op(.unary { kind: 4u8, ... })
+            or .spec_op(.unary { kind: 5u8, ... }) => {},
             -- A spec primitive constructs a value. Its operands still
             -- execute in this region and must pass purity verification.
             .spec_op(.unary { kind: _, operand: x })
@@ -1336,7 +1341,9 @@ impl Builder {
 
             .handle { computation: inner, handlers, outer: _ } => {
                 self.append(inner)!;
-                self.pending_handlers.push(PendingHandle { owner: self.current.*, source: inner, packet: handlers });
+                self
+                    .pending_handlers
+                    .push(PendingHandle { owner: self.current.*, source: inner, packet: handlers });
             },
 
             .computation { body: inner, effects: _ }
@@ -1452,11 +1459,13 @@ test cfg_prunes_only_proven_integer_comparisons_after_specialization {
         let folded = pool.alloc_term(RawTermTag.val_int, n);
         let size = b.push_expr(.comptime_value, luna_body_ir.pack2(folded.raw_u32(), 0u32), word);
         let zero = b.push_expr(.lit_u64, 0u64, word);
-        let cond = b.push_expr(
-            .int_eq,
-            luna_body_ir.pack2(size.raw_u32(), zero.raw_u32()),
-            TypeRef.pure_core(TermId.ty_bool),
-        );
+        let cond =
+            b
+                .push_expr(
+                    .int_eq,
+                    luna_body_ir.pack2(size.raw_u32(), zero.raw_u32()),
+                    TypeRef.pure_core(TermId.ty_bool),
+                );
         let yes = b.push_expr(.lit_u64, 1u64, word);
         let no = b.push_expr(.lit_u64, 2u64, word);
         let arms = [BodyOperand.expr(yes), BodyOperand.expr(no)];
@@ -1613,13 +1622,12 @@ test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
     let left = b.push_expr(RawOp.lit_u64, 0u64, bit);
     let right = b.push_expr(RawOp.lit_u64, 1u64, bit);
     let logical = b.push_expr(RawOp.and_op, luna_body_ir.pack2(left.raw_u32(), right.raw_u32()), bit);
-    let operands =
-        [
-            BodyOperand.expr(logical),
-            BodyOperand.word(1u32),
-            BodyOperand.word(1u32),
-            BodyOperand.expr(index),
-        ];
+    let operands = [
+        BodyOperand.expr(logical),
+        BodyOperand.word(1u32),
+        BodyOperand.word(1u32),
+        BodyOperand.expr(index),
+    ];
     let store =
         b
             .packet_expr(
@@ -1653,12 +1661,19 @@ test cfg_handler_nested_pattern_computation_requires_lexical_authorization {
     let wild = b.push_pattern(.wild, 0u64);
     let pair = b.then_pattern(wild, op, wild).unwrap();
     let params = b.tuple_pattern([pair].as_slice()).unwrap();
-    let packet =
-        [
-            BodyOperand.word(1u32), .word(0u32),
-            .decl(owner), .word(0u32), .word(0u32), .absent, .ty(t), .word(1u32),
-            .pat(params), .absent, .expr(arm),
-        ];
+    let packet = [
+        BodyOperand.word(1u32),
+        .word(0u32),
+        .decl(owner),
+        .word(0u32),
+        .word(0u32),
+        .absent,
+        .ty(t),
+        .word(1u32),
+        .pat(params),
+        .absent,
+        .expr(arm),
+    ];
     let root = b.packet_expr(.effect_handle, .expr(comp), packet.as_slice(), t).unwrap();
     let body = b.finish(root).unwrap();
     let graph = build_cfg(body.ref).unwrap();
@@ -1692,15 +1707,31 @@ test cfg_handler_retries_candidates_in_slot_order_without_normal_guard_exit {
     let tuple = b.tuple_pattern([guarded].as_slice()).unwrap();
     let computed = b.then_pattern(wild, next, wild).unwrap();
     let retry = b.tuple_pattern([computed].as_slice()).unwrap();
-    let packet =
-        [
-            BodyOperand.word(2u32), .word(0u32),
-            .decl(owner), .word(0u32), .word(0u32), .absent, .ty(t), .word(2u32),
-            .pat(tuple), .expr(outer), .expr(first),
-            .pat(retry), .absent, .expr(last),
-            .decl(DeclId.new(2u32).unwrap()), .word(0u32), .word(1u32), .absent, .ty(t), .word(1u32),
-            .pat(wild), .absent, .expr(unrelated),
-        ];
+    let packet = [
+        BodyOperand.word(2u32),
+        .word(0u32),
+        .decl(owner),
+        .word(0u32),
+        .word(0u32),
+        .absent,
+        .ty(t),
+        .word(2u32),
+        .pat(tuple),
+        .expr(outer),
+        .expr(first),
+        .pat(retry),
+        .absent,
+        .expr(last),
+        .decl(DeclId.new(2u32).unwrap()),
+        .word(0u32),
+        .word(1u32),
+        .absent,
+        .ty(t),
+        .word(1u32),
+        .pat(wild),
+        .absent,
+        .expr(unrelated),
+    ];
     let root = b.packet_expr(.effect_handle, .expr(comp), packet.as_slice(), t).unwrap();
     let body = b.finish(root).unwrap();
     let graph = build_cfg(body.ref).unwrap();
@@ -1736,12 +1767,19 @@ test cfg_handler_forwards_last_miss_by_operation_identity_and_reinstalls_the_inn
         let guard = b.push_expr(.lit_bool, 1u64, t);
         let value = b.push_expr(.lit_bool, 1u64, t);
         let wild = b.push_pattern(.wild, 0u64);
-        let packet =
-            [
-                BodyOperand.word(1u32), .word(0u32),
-                .decl(owner), .word(0u32), .word(0u32), .absent, .ty(t), .word(1u32),
-                .pat(wild), .expr(guard), .expr(value),
-            ];
+        let packet = [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(owner),
+            .word(0u32),
+            .word(0u32),
+            .absent,
+            .ty(t),
+            .word(1u32),
+            .pat(wild),
+            .expr(guard),
+            .expr(value),
+        ];
         let inner = b.packet_expr(.effect_handle, .expr(comp), packet.as_slice(), t).unwrap();
         let constant = b.push_expr(.lit_bool, 0u64, t);
         let key = if mode == 0u32 { TermId.ty_u32.raw_u32() } else { 0u32 }
@@ -1754,12 +1792,19 @@ test cfg_handler_forwards_last_miss_by_operation_identity_and_reinstalls_the_inn
             mode == 3u32 => constant,
             else => inner,
         }
-        let outer =
-            [
-                BodyOperand.word(1u32), .word(0u32),
-                .decl(owner), .word(key), .word(0u32), .absent, .ty(t), .word(1u32),
-                .pat(wild), .absent, .expr(fallback),
-            ];
+        let outer = [
+            BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(owner),
+            .word(key),
+            .word(0u32),
+            .absent,
+            .ty(t),
+            .word(1u32),
+            .pat(wild),
+            .absent,
+            .expr(fallback),
+        ];
         let root = b.packet_expr(.effect_handle, .expr(source), outer.as_slice(), t).unwrap();
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
@@ -1896,11 +1941,10 @@ test cfg_enters_then_subject_after_left_guard_before_matching_the_right {
     let left = b.push_pattern(RawPatOp.guard, luna_body_ir.pack2(wild.raw_u32(), guard.raw_u32()));
     let right = b.push_pattern(RawPatOp.lit_inline, 0u64);
     let pair = b.then_pattern(left, subject, right).unwrap();
-    let arms =
-        [
-            luna_body_ir.MatchArm { pattern: pair, body: yes },
-            luna_body_ir.MatchArm { pattern: wild, body: no },
-        ];
+    let arms = [
+        luna_body_ir.MatchArm { pattern: pair, body: yes },
+        luna_body_ir.MatchArm { pattern: wild, body: no },
+    ];
     let plan = b.compile_match(t, arms.as_slice()).unwrap();
     let root = b.match_expr(input, plan, t).unwrap();
     let body = b.finish(root).unwrap();

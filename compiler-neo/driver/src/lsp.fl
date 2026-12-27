@@ -48,7 +48,9 @@ fn document_key(session: *Session, engine: *DriverEngine, lexical: str) -> !RpcE
     }
     -- The isolated text worker owns a copy keyed by the client path.
     return String.from_str(lexical) while engine.fs.overlay_size(lexical).is_some();
-    luna_resolve.editor_path(lexical)! { _ => return error RpcErr.InvalidParams, }
+    luna_resolve.editor_path(lexical)! {
+        _ => return error RpcErr.InvalidParams,
+    }
 }
 
 -- An unopened definition can be a sibling of a linked document. Walk
@@ -87,7 +89,9 @@ fn client_uri(file: str, docs: ?*Vec<Document>) -> String {
         for i in 0usize..opened.len() {
             let doc = opened[i];
             continue while doc.alias.is_empty();
-            if sibling(file, doc) is mapped? do { return mapped; }
+            if sibling(file, doc) is mapped? do {
+                return mapped;
+            }
         }
     }
     uri(file)
@@ -141,9 +145,8 @@ fn resolution_setting(json: *Json, root: usize) -> ?bool {
 
 fn configure(session: *Session, json: *Json, params: ?usize, initial: bool) {
     let p? = params else { return; }
-    let options? = json.field(p, if initial { "initializationOptions" } else { "settings" }) else {
-        return;
-    }
+    let options? = json
+        .field(p, if initial { "initializationOptions" } else { "settings" }) else { return; }
     if json.field(options, "flurry") is flurry? do {
         if resolution_setting(json, flurry) is ignore? do {
             session.ignore_resolve_errors.* = ignore;
@@ -204,7 +207,13 @@ fn publish(uri: str, version: ?i64, items: str) -> String {
 
 -- A change in one document can create or clear errors in another.
 -- Fan out the same checked snapshot, keeping each document's own version.
-fn neighbors(session: *Session, checked: *requests.DriverResponse, changed: str, root: str, .vfs: ?*vfs_kit.Vfs = null) {
+fn neighbors(
+    session: *Session,
+    checked: *requests.DriverResponse,
+    changed: str,
+    root: str,
+    .vfs: ?*vfs_kit.Vfs = null,
+) {
     -- Index the diagnostics once per result, even if the editor owns
     -- hundreds of buffers. A document losing its last error gets [].
     let aliases = linked(session).is_some();
@@ -225,12 +234,15 @@ fn neighbors(session: *Session, checked: *requests.DriverResponse, changed: str,
     for i in 0usize..session.documents.len() {
         let doc = session.documents[i];
         continue while not open.contains_key_ref(doc.file);
-        let items = diagnostics(
-            checked, doc.file.as_str(), usize.MAX,
-            .indices = groups[i].as_slice(),
-            .documents = if aliases { session.documents } else { null },
-            .ignore_resolve_errors = session.ignore_resolve_errors.*,
-        );
+        let items =
+            diagnostics(
+                checked,
+                doc.file.as_str(),
+                usize.MAX,
+                .indices = groups[i].as_slice(),
+                .documents = if aliases { session.documents } else { null },
+                .ignore_resolve_errors = session.ignore_resolve_errors.*,
+            );
         let digest = luna_base.Digest128.hash_str(items.as_str());
         continue while doc.last.* == digest;
         doc.last.* = digest;
@@ -261,13 +273,19 @@ where
         let owner = session.documents[index];
         if owner.client_path() != lexical {
             if method == "textDocument/didOpen" {
-                let message = std.fmt.format(
-                    "Luna is already editing {}. Close that document before opening {}.",
-                    owner.client_uri.as_str(), name,
-                );
-                var warning = String.from_str(
-                    "{\"jsonrpc\":\"2.0\",\"method\":\"window/showMessage\",\"params\":{\"type\":2,\"message\":",
-                );
+                let message =
+                    std
+                        .fmt
+                        .format(
+                            "Luna is already editing {}. Close that document before opening {}.",
+                            owner.client_uri.as_str(),
+                            name,
+                        );
+                var warning =
+                    String
+                        .from_str(
+                            "{\"jsonrpc\":\"2.0\",\"method\":\"window/showMessage\",\"params\":{\"type\":2,\"message\":",
+                        );
                 json_quote(warning.ref, message.as_str());
                 warning.push_str("}}");
                 session.notifications.push(warning);
@@ -375,7 +393,14 @@ fn symbol_kind(kind: str) -> u32 {
     }
 }
 
-fn render(session: *Session, cmd: DriverCommand, file: str, payload: str, replacement: str, include: bool) -> !RpcErr String {
+fn render(
+    session: *Session,
+    cmd: DriverCommand,
+    file: str,
+    payload: str,
+    replacement: str,
+    include: bool,
+) -> !RpcErr String {
     let json = Json.parse(payload).ok_or(RpcErr.Internal)!;
     let list = json.field(0usize, "items").ok_or(RpcErr.Internal)!;
     return error RpcErr.Internal while json.kind(list) != .array;
@@ -526,8 +551,11 @@ fn handle_type_definition(
         let mapped = client_uri(target.as_str(), aliases);
         return reply.payload while mapped.as_str() == raw;
         let span = result.field(i, "range").ok_or(RpcErr.Internal)!;
-        let start = position(result.ref, result.field(span, "start").ok_or(RpcErr.Internal)!).ok_or(RpcErr.Internal)!;
-        let end = position(result.ref, result.field(span, "end").ok_or(RpcErr.Internal)!).ok_or(RpcErr.Internal)!;
+        let start =
+            position(result.ref, result.field(span, "start").ok_or(RpcErr.Internal)!)
+                .ok_or(RpcErr.Internal)!;
+        let end =
+            position(result.ref, result.field(span, "end").ok_or(RpcErr.Internal)!).ok_or(RpcErr.Internal)!;
         var out = String.from_str("[{\"uri\":");
         json_quote(out.ref, mapped.as_str());
         out.push_str(",\"range\":");
@@ -642,7 +670,9 @@ fn handle_prepare_rename(
     let list? = j.field(0usize, "items") else { return String.from_str("null"); }
     let first? = j.first(list) else { return String.from_str("null"); }
     let owner? = j.text(first, "file") else { return String.from_str("null"); }
-    return String.from_str("null") while j.next(list, first).is_some() or j.boolean(first, "generated") == true
+    return String
+        .from_str("null") while j.next(list, first).is_some()
+        or j.boolean(first, "generated") == true
         or not lsp_locations.editable(session, engine, req.path, owner);
 
     var map = SourceMap.new(.line_breaks = .editor);
@@ -668,10 +698,14 @@ fn handle_pull_diagnostic(
         sysroot: session.sysroot.as_str(),
     }
     let items = engine.execute_semantic(.check_cmd, req) match {
-        checked! => diagnostics(
-            checked.ref, file, usize.MAX, .documents = linked(session),
-            .ignore_resolve_errors = session.ignore_resolve_errors.*,
-        ),
+        checked! =>
+            diagnostics(
+                checked.ref,
+                file,
+                usize.MAX,
+                .documents = linked(session),
+                .ignore_resolve_errors = session.ignore_resolve_errors.*,
+            ),
         error _ => String.from_str(lsp_sync.FAILED),
     }
     var out = String.from_str("{\"kind\":\"full\",\"items\":");
@@ -921,7 +955,13 @@ fn handle_completion(
 fn label_offsets(packet: *Json, params: ?usize) -> bool {
     let root? = params else { return false; }
     var cursor = root;
-    for name in ["capabilities", "textDocument", "signatureHelp", "signatureInformation", "parameterInformation"] {
+    for name in [
+        "capabilities",
+        "textDocument",
+        "signatureHelp",
+        "signatureInformation",
+        "parameterInformation",
+    ] {
         cursor = packet.field(cursor, name).unwrap_or(usize.MAX);
         return false while cursor == usize.MAX;
     }
@@ -960,10 +1000,12 @@ fn handle_inlay_hint(
     var start = 0usize;
     var end = current.len().as(usize);
     if json.field(p, "range") is rng? do {
-        let st = position(json, json.field(rng, "start").ok_or(RpcErr.InvalidParams)!)
-            .ok_or(RpcErr.InvalidParams)!;
-        let en = position(json, json.field(rng, "end").ok_or(RpcErr.InvalidParams)!)
-            .ok_or(RpcErr.InvalidParams)!;
+        let st =
+            position(json, json.field(rng, "start").ok_or(RpcErr.InvalidParams)!)
+                .ok_or(RpcErr.InvalidParams)!;
+        let en =
+            position(json, json.field(rng, "end").ok_or(RpcErr.InvalidParams)!)
+                .ok_or(RpcErr.InvalidParams)!;
         var map = SourceMap.new(.line_breaks = .editor);
         let fid = map.add(file, current);
         start = utf16_to_byte(map.ref, fid, st).ok_or(RpcErr.InvalidParams)!;
@@ -1039,10 +1081,11 @@ fn handle_semantic_tokens(file: str, current: str) -> !RpcErr String {
             tok_type = 7u32;
         } else if kind == .ident {
             let text = if tokens.sym(tid) is sym? do { pool.get(sym).unwrap_or("") } else { "" }
-            let prev_fn = i > 0usize
-                and tokens.kind(luna_lex.TokenId.new((i - 1usize).as(u32)).unwrap()) == .kw_fn;
-            let next_lparen = i + 1usize < total
-                and tokens.kind(luna_lex.TokenId.new((i + 1usize).as(u32)).unwrap()) == .punct_lparen;
+            let prev_fn =
+                i > 0usize and tokens.kind(luna_lex.TokenId.new((i - 1usize).as(u32)).unwrap()) == .kw_fn;
+            let next_lparen =
+                i + 1usize < total
+                    and tokens.kind(luna_lex.TokenId.new((i + 1usize).as(u32)).unwrap()) == .punct_lparen;
             let first_b = text.byte(0u64).unwrap_or(0u8);
             if prev_fn {
                 tok_type = 2u32;
@@ -1112,15 +1155,20 @@ fn handle_code_action(
             let fix = diag.suggestions[si];
             let sname = checked.sources.name(fix.span.file.*).unwrap_or("");
             continue while sname != file;
-            let start_pos? = byte_to_utf16(checked.ref.sources, fix.span.file.*, fix.span.start.*.as(usize))
-                else { continue; }
-            let end_pos? =
-                byte_to_utf16(
-                    checked.ref.sources,
-                    fix.span.file.*,
-                    (fix.span.start.* + fix.span.len.*).as(usize),
-                )
-                else { continue; }
+            let start_pos? = byte_to_utf16(
+                checked.ref.sources,
+                fix.span.file.*,
+                fix.span.start.*.as(usize),
+            ) else {
+                continue;
+            }
+            let end_pos? = byte_to_utf16(
+                checked.ref.sources,
+                fix.span.file.*,
+                (fix.span.start.* + fix.span.len.*).as(usize),
+            ) else {
+                continue;
+            }
             continue while end_pos.line < req_start or start_pos.line > req_end;
             if not first {
                 out.push_str(",");
@@ -1189,17 +1237,18 @@ where
     return String.new() while notification and not sync;
     return error RpcErr.InvalidRequest while sync and not notification;
 
-    if method
-        matches "textDocument/completion"
-        or "textDocument/signatureHelp"
-        or "textDocument/inlayHint"
-        or "textDocument/semanticTokens/full"
-        or "textDocument/codeAction"
-        or "textDocument/typeDefinition"
-        or "textDocument/prepareRename"
-        or "textDocument/diagnostic"
-        or "textDocument/foldingRange"
-        or "textDocument/selectionRange"
+    if
+        method
+            matches "textDocument/completion"
+            or "textDocument/signatureHelp"
+            or "textDocument/inlayHint"
+            or "textDocument/semanticTokens/full"
+            or "textDocument/codeAction"
+            or "textDocument/typeDefinition"
+            or "textDocument/prepareRename"
+            or "textDocument/diagnostic"
+            or "textDocument/foldingRange"
+            or "textDocument/selectionRange"
     {
         let p = params.ok_or(RpcErr.InvalidParams)!;
         let doc = json.field(p, "textDocument").ok_or(RpcErr.InvalidParams)!;
@@ -1265,7 +1314,11 @@ where
         _ => return error RpcErr.RequestFailed,
     }
 
-    let root = if cmd == .format_cmd { file.as_str() } else { project_root(file.as_str(), .vfs = engine.fs) }
+    let root = if cmd == .format_cmd {
+        file.as_str()
+    } else {
+        project_root(file.as_str(), .vfs = engine.fs)
+    }
     var req = SemanticRequest {
         path: root,
         file: file.as_str(),
@@ -1277,7 +1330,12 @@ where
         req.editor = .hover;
     }
     req.recover_index =
-        cmd matches .outline_cmd or .query_cmd(.def_q) or .query_cmd(.refs_q) or .query_cmd(.type_q) or .query_cmd(.impls_q);
+        cmd
+            matches .outline_cmd
+            or .query_cmd(.def_q)
+            or .query_cmd(.refs_q)
+            or .query_cmd(.type_q)
+            or .query_cmd(.impls_q);
     if cmd != .outline_cmd and cmd != .format_cmd {
         let pos =
             position(json, json.field(p, "position").ok_or(RpcErr.InvalidParams)!)
@@ -1294,8 +1352,9 @@ where
     if json.field(p, "context") is ctx? do {
         include = json.boolean(ctx, "includeDeclaration").unwrap_or(true);
     }
-    if session.workspace.roots.len() > 1usize
-        and (cmd == .rename_cmd or method == "textDocument/references")
+    if
+        session.workspace.roots.len() > 1usize
+            and (cmd == .rename_cmd or method == "textDocument/references")
     {
         return lsp_locations.collect(session, engine, cmd, req, include);
     }
@@ -1381,12 +1440,11 @@ test navigable_items_survive_an_unrelated_editor_diagnostic {
     json_quote(json.ref, path.as_str());
     json.push_str("},\"position\":{\"line\":5,\"character\":6}}");
     let packet = Json.parse(json.as_str()).unwrap();
-    let cases =
-        [
-            "pub fn load(x:u32)->u32{x} pub fn wrong()->u32{false}",
-            "pub fn load(x:u32)->u32{x} pub fn incomplete(",
-            "pub fn load(x:u32)->u32{x} use missing.name;",
-        ];
+    let cases = [
+        "pub fn load(x:u32)->u32{x} pub fn wrong()->u32{false}",
+        "pub fn load(x:u32)->u32{x} pub fn incomplete(",
+        "pub fn load(x:u32)->u32{x} use missing.name;",
+    ];
     for i in 0usize..cases.len() {
         engine.set_overlay(callee.as_str(), cases[i].*).unwrap();
         let checked = engine.execute(.check_cmd, root.as_str()).unwrap();
@@ -1426,7 +1484,8 @@ test lsp_completion_signature_inlay_semantic_tokens_code_action_didsave_cancel {
     opts.format = .json;
     var engine = DriverEngine.new(opts);
     let file = "/tmp/w6-lsp-parity.fl";
-    let src = "pub fn compute(alpha: u32, beta: u32) -> u32 { alpha + beta }\npub fn main() -> u32 {\n    let res = compute(1u32, 2u32);\n    res\n}\n";
+    let src =
+        "pub fn compute(alpha: u32, beta: u32) -> u32 { alpha + beta }\npub fn main() -> u32 {\n    let res = compute(1u32, 2u32);\n    res\n}\n";
     engine.set_overlay(file, src).unwrap();
     let doc_uri = uri(file);
 
@@ -1435,7 +1494,8 @@ test lsp_completion_signature_inlay_semantic_tokens_code_action_didsave_cancel {
     json_quote(comp_json.ref, doc_uri.as_str());
     comp_json.push_str("},\"position\":{\"line\":2,\"character\":17}}");
     let comp_p = Json.parse(comp_json.as_str()).unwrap();
-    let comp = route(session.ref, engine.ref, comp_p.ref, "textDocument/completion", 0usize, false).unwrap();
+    let comp =
+        route(session.ref, engine.ref, comp_p.ref, "textDocument/completion", 0usize, false).unwrap();
     std.panic.assert(comp.as_str().contains("\"label\":\"compute\""));
 
     -- signatureHelp (inside compute(1u32, |2u32))
@@ -1443,15 +1503,20 @@ test lsp_completion_signature_inlay_semantic_tokens_code_action_didsave_cancel {
     json_quote(sig_json.ref, doc_uri.as_str());
     sig_json.push_str("},\"position\":{\"line\":2,\"character\":28}}");
     let sig_p = Json.parse(sig_json.as_str()).unwrap();
-    let sig = route(session.ref, engine.ref, sig_p.ref, "textDocument/signatureHelp", 0usize, false).unwrap();
+    let sig =
+        route(session.ref, engine.ref, sig_p.ref, "textDocument/signatureHelp", 0usize, false).unwrap();
     std.panic.assert(sig.as_str().contains("compute") and sig.as_str().contains("\"activeParameter\":1"));
 
     -- inlayHint (infers `res: u32`)
     var hint_json = String.from_str("{\"textDocument\":{\"uri\":");
     json_quote(hint_json.ref, doc_uri.as_str());
-    hint_json.push_str("},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":4,\"character\":0}}}");
+    hint_json
+        .push_str(
+            "},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":4,\"character\":0}}}",
+        );
     let hint_p = Json.parse(hint_json.as_str()).unwrap();
-    let hints = route(session.ref, engine.ref, hint_p.ref, "textDocument/inlayHint", 0usize, false).unwrap();
+    let hints =
+        route(session.ref, engine.ref, hint_p.ref, "textDocument/inlayHint", 0usize, false).unwrap();
     std.panic.assert(hints.as_str().contains(": u32"));
 
     -- semanticTokens/full
@@ -1459,7 +1524,9 @@ test lsp_completion_signature_inlay_semantic_tokens_code_action_didsave_cancel {
     json_quote(tok_json.ref, doc_uri.as_str());
     tok_json.push_str("}}");
     let tok_p = Json.parse(tok_json.as_str()).unwrap();
-    let toks = route(session.ref, engine.ref, tok_p.ref, "textDocument/semanticTokens/full", 0usize, false).unwrap();
+    let toks =
+        route(session.ref, engine.ref, tok_p.ref, "textDocument/semanticTokens/full", 0usize, false)
+            .unwrap();
     std.panic.assert(toks.as_str().starts_with("{\"data\":[") and toks.len() > 20usize);
 
     -- codeAction
@@ -1520,7 +1587,11 @@ test lsp_audit_parity_declaration_impl_typedef_highlight_ws_symbol_prepare_renam
         "    c.bump()\n"
         "}\n";
     let doc_uri = uri(file);
-    var open_req = String.from_str("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":");
+    var open_req =
+        String
+            .from_str(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":",
+            );
     json_quote(open_req.ref, doc_uri.as_str());
     open_req.push_str(",\"languageId\":\"flurry\",\"version\":1,\"text\":");
     json_quote(open_req.ref, src);
@@ -1534,12 +1605,16 @@ test lsp_audit_parity_declaration_impl_typedef_highlight_ws_symbol_prepare_renam
     hover_p_s.push_str("},\"position\":{\"line\":12,\"character\":9}}");
     let hover_p = Json.parse(hover_p_s.as_str()).unwrap();
     let hover = route(session.ref, engine.ref, hover_p.ref, "textDocument/hover", 0usize, false).unwrap();
-    std.panic.assert(hover.as_str().contains("\"kind\":\"markdown\"") and hover.as_str().contains("Counter"));
+    std
+        .panic
+        .assert(hover.as_str().contains("\"kind\":\"markdown\"") and hover.as_str().contains("Counter"));
 
     -- textDocument/declaration & textDocument/typeDefinition on `c`
-    let decl = route(session.ref, engine.ref, hover_p.ref, "textDocument/declaration", 0usize, false).unwrap();
+    let decl =
+        route(session.ref, engine.ref, hover_p.ref, "textDocument/declaration", 0usize, false).unwrap();
     std.panic.assert(decl.as_str().contains("w4-lsp-audit-parity.fl"));
-    let tdef = route(session.ref, engine.ref, hover_p.ref, "textDocument/typeDefinition", 0usize, false).unwrap();
+    let tdef =
+        route(session.ref, engine.ref, hover_p.ref, "textDocument/typeDefinition", 0usize, false).unwrap();
     std.panic.assert(tdef.as_str().contains("\"line\":0"));
 
     -- textDocument/implementation on trait `Step` (line 3, col 7)
@@ -1547,11 +1622,14 @@ test lsp_audit_parity_declaration_impl_typedef_highlight_ws_symbol_prepare_renam
     json_quote(impl_p_s.ref, doc_uri.as_str());
     impl_p_s.push_str("},\"position\":{\"line\":3,\"character\":7}}");
     let impl_p = Json.parse(impl_p_s.as_str()).unwrap();
-    let impls = route(session.ref, engine.ref, impl_p.ref, "textDocument/implementation", 0usize, false).unwrap();
+    let impls =
+        route(session.ref, engine.ref, impl_p.ref, "textDocument/implementation", 0usize, false).unwrap();
     std.panic.assert(impls.as_str().contains("\"line\":6"));
 
     -- textDocument/documentHighlight on `c` (write at def line 12, read at use line 13)
-    let hl = route(session.ref, engine.ref, hover_p.ref, "textDocument/documentHighlight", 0usize, false).unwrap();
+    let hl =
+        route(session.ref, engine.ref, hover_p.ref, "textDocument/documentHighlight", 0usize, false)
+            .unwrap();
     std.panic.assert(hl.as_str().contains("\"kind\":3") and hl.as_str().contains("\"kind\":1"));
 
     -- workspace/symbol
@@ -1560,13 +1638,15 @@ test lsp_audit_parity_declaration_impl_typedef_highlight_ws_symbol_prepare_renam
     std.panic.assert(ws.as_str().contains("\"name\":\"Counter\"") and ws.as_str().contains("\"location\""));
 
     -- textDocument/prepareRename on `Counter` vs keyword `pub`
-    let prep_ok = route(session.ref, engine.ref, hover_p.ref, "textDocument/prepareRename", 0usize, false).unwrap();
+    let prep_ok =
+        route(session.ref, engine.ref, hover_p.ref, "textDocument/prepareRename", 0usize, false).unwrap();
     std.panic.assert(prep_ok.as_str().contains("\"placeholder\":\"c\""));
     var kw_p_s = String.from_str("{\"textDocument\":{\"uri\":");
     json_quote(kw_p_s.ref, doc_uri.as_str());
     kw_p_s.push_str("},\"position\":{\"line\":11,\"character\":1}}");
     let kw_p = Json.parse(kw_p_s.as_str()).unwrap();
-    let prep_kw = route(session.ref, engine.ref, kw_p.ref, "textDocument/prepareRename", 0usize, false).unwrap();
+    let prep_kw =
+        route(session.ref, engine.ref, kw_p.ref, "textDocument/prepareRename", 0usize, false).unwrap();
     std.panic.assert_eq(prep_kw.as_str(), "null");
 
     -- textDocument/diagnostic (pull diagnostics)
@@ -1574,19 +1654,32 @@ test lsp_audit_parity_declaration_impl_typedef_highlight_ws_symbol_prepare_renam
     json_quote(doc_only_s.ref, doc_uri.as_str());
     doc_only_s.push_str("}}");
     let doc_only_p = Json.parse(doc_only_s.as_str()).unwrap();
-    let pull_diag = route(session.ref, engine.ref, doc_only_p.ref, "textDocument/diagnostic", 0usize, false).unwrap();
-    std.panic.assert(pull_diag.as_str().contains("\"kind\":\"full\"") and pull_diag.as_str().contains("\"items\":[]"));
+    let pull_diag =
+        route(session.ref, engine.ref, doc_only_p.ref, "textDocument/diagnostic", 0usize, false).unwrap();
+    std
+        .panic
+        .assert(
+            pull_diag.as_str().contains("\"kind\":\"full\"")
+                and pull_diag.as_str().contains("\"items\":[]"),
+        );
 
     -- textDocument/foldingRange
-    let folds = route(session.ref, engine.ref, doc_only_p.ref, "textDocument/foldingRange", 0usize, false).unwrap();
-    std.panic.assert(folds.as_str().contains("\"startLine\":0,\"endLine\":2") and folds.as_str().contains("\"startLine\":11,\"endLine\":14"));
+    let folds =
+        route(session.ref, engine.ref, doc_only_p.ref, "textDocument/foldingRange", 0usize, false).unwrap();
+    std
+        .panic
+        .assert(
+            folds.as_str().contains("\"startLine\":0,\"endLine\":2")
+                and folds.as_str().contains("\"startLine\":11,\"endLine\":14"),
+        );
 
     -- textDocument/selectionRange
     var sel_s = String.from_str("{\"textDocument\":{\"uri\":");
     json_quote(sel_s.ref, doc_uri.as_str());
     sel_s.push_str("},\"positions\":[{\"line\":13,\"character\":7}]}");
     let sel_p = Json.parse(sel_s.as_str()).unwrap();
-    let sels = route(session.ref, engine.ref, sel_p.ref, "textDocument/selectionRange", 0usize, false).unwrap();
+    let sels =
+        route(session.ref, engine.ref, sel_p.ref, "textDocument/selectionRange", 0usize, false).unwrap();
     std.panic.assert(sels.as_str().contains("\"parent\":") and sels.as_str().contains("\"line\":13"));
 
     -- workspace/didChangeWatchedFiles notification handled cleanly
@@ -1594,12 +1687,24 @@ test lsp_audit_parity_declaration_impl_typedef_highlight_ws_symbol_prepare_renam
     json_quote(watch_s.ref, doc_uri.as_str());
     watch_s.push_str(",\"type\":2}]}");
     let watch_p = Json.parse(watch_s.as_str()).unwrap();
-    let watch_out = route(session.ref, engine.ref, watch_p.ref, "workspace/didChangeWatchedFiles", 0usize, true).unwrap();
+    let watch_out =
+        route(session.ref, engine.ref, watch_p.ref, "workspace/didChangeWatchedFiles", 0usize, true)
+            .unwrap();
     std.panic.assert(watch_out.is_empty());
 
     -- $/cancelRequest actually cancels matching request with -32800 RequestCancelled
-    let _ = session.handle(engine.ref, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":99}}");
-    let cancelled_resp = session.handle(engine.ref, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"\"}}");
+    let _ =
+        session
+            .handle(
+                engine.ref,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":99}}",
+            );
+    let cancelled_resp =
+        session
+            .handle(
+                engine.ref,
+                "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"\"}}",
+            );
     std.panic.assert(cancelled_resp.as_str().contains("-32800"));
     std.panic.assert(session.cancelled_ids.is_empty());
 }

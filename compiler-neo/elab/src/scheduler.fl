@@ -296,13 +296,11 @@ impl LocalScheduler {
 
     pub fn publish(*self, key: WaitKey) -> !ScheduleErr void
     where
-        outcomes self.mutate_outcomes() =
-        self.notify(key, false);
+        outcomes self.mutate_outcomes() = self.notify(key, false);
 
     pub fn producer_failed(*self, key: WaitKey) -> !ScheduleErr void
     where
-        outcomes self.mutate_outcomes() =
-        self.notify(key, true);
+        outcomes self.mutate_outcomes() = self.notify(key, true);
 
     pub fn drain(*self) -> !ScheduleErr void
     where

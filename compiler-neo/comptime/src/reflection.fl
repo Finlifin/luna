@@ -104,8 +104,11 @@ impl:reflection Vm {
     fn named(*self, v: ComptimeVal, name: u32) -> !ComptimeErr ?ComptimeVal {
         let object = self.object(v)!;
         let row = self.arena.row(object)!;
-        return error ComptimeErr.InvalidValue while row.width
-            != (if row.kind == ArenaObjKind.OBJECT { 2usize * row.count } else { row.count });
+        return error ComptimeErr.InvalidValue while row.width != (if row.kind == ArenaObjKind.OBJECT {
+            2usize * row.count
+        } else {
+            row.count
+        });
         for offset in 0usize..row.count {
             let j = row.count - offset - 1usize;
             return self.arena.field(object, j)! while self.arena.data.get(row.words + j) == name;
@@ -382,17 +385,23 @@ impl:reflection Vm {
                     }
                 }
                 let pool = self.pool.*;
-                let packed_words =
-                    [
-                        TermId.ty_unit.raw_u32(),
-                        u32.MAX,
-                        4u32,
-                        subj.raw_u32(),
-                        pool.alloc_term(RawTermTag.val_int, idx, .local = self.pool_local.*).raw_u32(),
-                        pool.alloc_term(RawTermTag.val_symbol, pkg_sym, .local = self.pool_local.*).raw_u32(),
-                        pool.alloc_term(RawTermTag.val_symbol, mod_sym, .local = self.pool_local.*).raw_u32(),
-                    ];
-                let packed = pool.intern(RawTermTag.val_nominal, 0u32, packed_words.as_slice(), .local = self.pool_local.*);
+                let packed_words = [
+                    TermId.ty_unit.raw_u32(),
+                    u32.MAX,
+                    4u32,
+                    subj.raw_u32(),
+                    pool.alloc_term(RawTermTag.val_int, idx, .local = self.pool_local.*).raw_u32(),
+                    pool.alloc_term(RawTermTag.val_symbol, pkg_sym, .local = self.pool_local.*).raw_u32(),
+                    pool.alloc_term(RawTermTag.val_symbol, mod_sym, .local = self.pool_local.*).raw_u32(),
+                ];
+                let packed =
+                    pool
+                        .intern(
+                            RawTermTag.val_nominal,
+                            0u32,
+                            packed_words.as_slice(),
+                            .local = self.pool_local.*,
+                        );
                 let req = HostObserveReq.reflect {
                     op: i.op,
                     selector: selector,
@@ -530,11 +539,17 @@ impl:reflection Vm {
                     or selector == SEL_UNION_FIELD_SPANS.as(u32)
                     or selector == SEL_ENUM_VARIANT_SPANS.as(u32)
             {
-                if pool.tag_of(i.ty) == RawTermTag.normal_form_type and pool.extra_word(i.ty, 1usize) == 1u32 {
+                if
+                    pool.tag_of(i.ty) == RawTermTag.normal_form_type
+                        and pool.extra_word(i.ty, 1usize) == 1u32
+                {
                     key = pool.extra_word(i.ty, 2usize).unwrap_or(u32.MAX);
                 }
             } else if selector == SEL_ENUM_VARIANT_FIELD_SPANS.as(u32) {
-                if pool.tag_of(i.ty) == RawTermTag.normal_form_type and pool.extra_word(i.ty, 1usize) == 1u32 {
+                if
+                    pool.tag_of(i.ty) == RawTermTag.normal_form_type
+                        and pool.extra_word(i.ty, 1usize) == 1u32
+                {
                     if TermId.from_raw(pool.extra_word(i.ty, 2usize).unwrap_or(u32.MAX)) is inner? do {
                         if
                             pool.tag_of(inner) == RawTermTag.normal_form_type
@@ -749,16 +764,20 @@ impl:reflection Vm {
                 found = self.unpack(stored_val, wanted)!;
             } else if pool.tag_of(wanted) == RawTermTag.optional {
                 let inner = TermId.from_raw(pool.data_of(wanted)).ok_or(ComptimeErr.InvalidValue)!;
-                let is_absent = stored_val.imm_subtag() == ComptimeVal.IMM_NULL
-                    or (stored_val.as_term_id() match {
-                        st? => pool.tag_of(st) == RawTermTag.val_opt_none,
-                        null => false,
-                    });
+                let is_absent =
+                    stored_val.imm_subtag() == ComptimeVal.IMM_NULL
+                        or (stored_val.as_term_id() match {
+                            st? => pool.tag_of(st) == RawTermTag.val_opt_none,
+                            null => false,
+                        });
                 if is_absent {
                     found = ComptimeVal.null_of(wanted);
                 } else if self.entry_domain_compatible(stored_ty, inner) {
                     let unwrapped = self.unpack(stored_val, inner)!;
-                    found = self.arena.aggregate(ArenaObjKind.OPTIONAL, wanted, u32.MAX, [unwrapped].as_slice())!;
+                    found =
+                        self
+                            .arena
+                            .aggregate(ArenaObjKind.OPTIONAL, wanted, u32.MAX, [unwrapped].as_slice())!;
                 }
             }
             break;
@@ -948,7 +967,8 @@ impl:reflection Vm {
         let pool = self.pool.*;
         if v.as_abstract_param() is site? do {
             return error ComptimeErr.InvalidValue while site >= 0x8000_0000u32;
-            return pool.alloc_term(RawTermTag.rigid_type, 0x8000_0000u32 + site, .local = self.pool_local.*);
+            return pool
+                .alloc_term(RawTermTag.rigid_type, 0x8000_0000u32 + site, .local = self.pool_local.*);
         }
         let id? = v.as_term_id() else { return error ComptimeErr.InvalidValue; }
         return error ComptimeErr.InvalidValue while not pool.contains(id) or pool.sort(id) != .ty;
@@ -1000,7 +1020,8 @@ impl:reflection Vm {
         }
 
         let pool = self.pool.*;
-        let bare = pool.intern_checked(RawTermTag.function, 0u32, words.as_slice(), .local = self.pool_local.*)! {
+        let bare = pool
+            .intern_checked(RawTermTag.function, 0u32, words.as_slice(), .local = self.pool_local.*)! {
             _ => return error ComptimeErr.InvalidValue,
         }
         let result = if is_unsafe {
@@ -1119,7 +1140,8 @@ impl:reflection Vm {
         return error ComptimeErr.InvalidValue while n.is_negative();
         let pool = self.pool.*;
         if n.bit_len() <= 31usize {
-            return pool.alloc_term(RawTermTag.val_int, n.magnitude_word(0usize), .local = self.pool_local.*);
+            return pool
+                .alloc_term(RawTermTag.val_int, n.magnitude_word(0usize), .local = self.pool_local.*);
         }
         let limbs = n.limb_count();
         var words = Vec<u32>.with_capacity(limbs + 1usize);
@@ -1237,19 +1259,18 @@ impl:reflection Vm {
                 + is_inline.select(16u32, 0u32)
                 + is_variadic.select(32u32, 0u32)
                 + is_weak.select(64u32, 0u32);
-        let fields =
-            [
-                pool.alloc_term(RawTermTag.val_symbol, m_name, .local = self.pool_local.*),
-                pool.alloc_term(RawTermTag.val_int, flags, .local = self.pool_local.*),
-                abi_term,
-                ret_ty,
-                err_row,
-                body_src,
-                self.pack_term_list(pnames.as_slice()),
-                self.pack_term_list(ptypes.as_slice()),
-                self.pack_term_list(tb_names.as_slice()),
-                self.pack_term_list(tb_vals.as_slice()),
-            ];
+        let fields = [
+            pool.alloc_term(RawTermTag.val_symbol, m_name, .local = self.pool_local.*),
+            pool.alloc_term(RawTermTag.val_int, flags, .local = self.pool_local.*),
+            abi_term,
+            ret_ty,
+            err_row,
+            body_src,
+            self.pack_term_list(pnames.as_slice()),
+            self.pack_term_list(ptypes.as_slice()),
+            self.pack_term_list(tb_names.as_slice()),
+            self.pack_term_list(tb_vals.as_slice()),
+        ];
         (m_name, self.pack_term_list(fields.as_slice()))
     }
 
@@ -1319,7 +1340,8 @@ impl:reflection Vm {
         let packet =
             self
                 .pack_term_list(
-                    [pool.alloc_term(RawTermTag.val_symbol, name, .local = self.pool_local.*), rep].as_slice(),
+                    [pool.alloc_term(RawTermTag.val_symbol, name, .local = self.pool_local.*), rep]
+                        .as_slice(),
                 );
         self.stage_packet("luna.comptime.synth.newtype.v1", .new_type, packet, ComptimeVal.UNIT)#
     }
@@ -1378,7 +1400,8 @@ impl:reflection Vm {
             let codes = self.encode_sym_list(self.arena.field(tuple, 6usize)!, true)!;
             return error ComptimeErr.InvalidValue while pool.extra_word(codes, 2usize) != vcount.as(u32);
             for k in 0usize..vcount {
-                return error ComptimeErr.InvalidValue while pool.extra_word(ftypes_items[k].*, 2usize) != 0u32;
+                return error ComptimeErr.InvalidValue while pool.extra_word(ftypes_items[k].*, 2usize)
+                    != 0u32;
             }
             parts.push(codes);
         } else if arity == 11usize {
@@ -1439,12 +1462,12 @@ impl:reflection Vm {
                         names,
                         types,
                         if is_c_abi { TermId.val_true } else { TermId.val_false },
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 );
 
         -- Expose field metadata on the staged union handle just like structs.
-        let payload = self.arena.allocate(ArenaObjKind.OBJECT, TermId.ty_object, 0u32, fcount, 2usize * fcount)!;
+        let payload =
+            self.arena.allocate(ArenaObjKind.OBJECT, TermId.ty_object, 0u32, fcount, 2usize * fcount)!;
         let prow = self.arena.row(payload)!;
         for k in 0usize..fcount {
             let fname_term = TermId.from_raw(pool.extra_word(names, 3usize + k).unwrap()).unwrap();
@@ -1497,8 +1520,7 @@ impl:reflection Vm {
                             pool.alloc_term(RawTermTag.val_symbol, aname, .local = self.pool_local.*),
                             if is_type { TermId.val_true } else { TermId.val_false },
                             item_ty,
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                     );
             encoded_assocs.push(packed);
         }
@@ -1528,8 +1550,7 @@ impl:reflection Vm {
                         supers,
                         self.pack_term_list(encoded_assocs.as_slice()),
                         self.pack_term_list(encoded_methods.as_slice()),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 );
         self.stage_packet("luna.comptime.synth.trait.v1", .trait_def, packet, ComptimeVal.UNIT)#
     }
@@ -1569,7 +1590,8 @@ impl:reflection Vm {
         let row = self.arena.row(tuple)!;
         return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.TUPLE or row.count != 3usize;
         let name = self.index_of(self.arena.field(tuple, 0usize)!)!;
-        return ComptimeVal.null_of(out_ty) while name == SymId.empty.raw_u32()
+        return ComptimeVal
+            .null_of(out_ty) while name == SymId.empty.raw_u32()
             or self.has_staged_named_item(.type_alias, name);
         let target_ty = self.impl_type_term(self.arena.field(tuple, 1usize)!)!;
         let is_public = self.impl_bool(self.arena.field(tuple, 2usize)!)!;
@@ -1580,8 +1602,7 @@ impl:reflection Vm {
                         pool.alloc_term(RawTermTag.val_symbol, name, .local = self.pool_local.*),
                         target_ty,
                         if is_public { TermId.val_true } else { TermId.val_false },
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 );
         let _ =
             self
@@ -1606,7 +1627,8 @@ impl:reflection Vm {
         let row = self.arena.row(tuple)!;
         return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.TUPLE or row.count != 4usize;
         let name = self.index_of(self.arena.field(tuple, 0usize)!)!;
-        return ComptimeVal.null_of(out_ty) while name == SymId.empty.raw_u32()
+        return ComptimeVal
+            .null_of(out_ty) while name == SymId.empty.raw_u32()
             or self.has_staged_named_item(.module_def, name);
         let is_public = self.impl_bool(self.arena.field(tuple, 1usize)!)!;
         let item_paths = self.encode_path_list(self.arena.field(tuple, 2usize)!)!;
@@ -1619,8 +1641,7 @@ impl:reflection Vm {
                         if is_public { TermId.val_true } else { TermId.val_false },
                         item_paths,
                         sub_paths,
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 );
         let _ =
             self
@@ -1766,10 +1787,10 @@ impl:reflection Vm {
                         self.pack_term_list(assoc_names.as_slice()),
                         self.pack_term_list(assoc_types.as_slice()),
                         self.pack_term_list(encoded_methods.as_slice()),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                 );
-        let _ = self.stage_packet("luna.comptime.synth.trait_impl.v1", .local_impl, packet, ComptimeVal.UNIT)#!;
+        let _ =
+            self.stage_packet("luna.comptime.synth.trait_impl.v1", .local_impl, packet, ComptimeVal.UNIT)#!;
         self.arena.aggregate(ArenaObjKind.OPTIONAL, out_ty, u32.MAX, [ComptimeVal.TRUE].as_slice())
     }
 }

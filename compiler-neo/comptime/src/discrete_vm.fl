@@ -134,13 +134,12 @@ impl:encoded Vm {
                 let whole = if pool.tag_of(field_ty) == .primitive_bitvec {
                     self.word_bits(raw, field_ty)!
                 } else {
-                    let words =
-                        [
-                            raw'bitvec[0..32].as(u32),
-                            raw.wrapping_shr(32u32)'bitvec[0..32].as(u32),
-                            raw.wrapping_shr(64u32)'bitvec[0..32].as(u32),
-                            raw.wrapping_shr(96u32)'bitvec[0..32].as(u32),
-                        ];
+                    let words = [
+                        raw'bitvec[0..32].as(u32),
+                        raw.wrapping_shr(32u32)'bitvec[0..32].as(u32),
+                        raw.wrapping_shr(64u32)'bitvec[0..32].as(u32),
+                        raw.wrapping_shr(96u32)'bitvec[0..32].as(u32),
+                    ];
                     let big = num_big.BigInt.from_words(words.as_slice())! {
                         _ => return error ComptimeErr.AllocationFailed,
                     }

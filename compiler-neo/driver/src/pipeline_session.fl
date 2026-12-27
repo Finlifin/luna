@@ -607,7 +607,10 @@ struct HydrationIndex {
     template_words: Vec<u32> = Vec<u32>.new(),
     templates: std
         .collections
-        .HashMap<usize, ExtraSlice> = std.collections.HashMap<usize, ExtraSlice>.new(),
+        .HashMap<usize, ExtraSlice> = std
+        .collections
+        .HashMap<usize, ExtraSlice>
+        .new(),
     initialized: bool = false,
     runtime: bool = false,
     derivers_loaded: bool = false,
@@ -1196,17 +1199,16 @@ fn number(fc: *Fcu, n: u64) -> TermId {
 
 fn handle(fc: *Fcu, unit: *IirUnit, job: Projection, session: *MetaSession) -> TermId {
     let seal = fc.pool.intern(RawTermTag.val_nominal, 0u32, [job.seal.raw_u32(), u32.MAX, 0u32].as_slice());
-    let words =
-        [
-            job.handle.raw_u32(),
-            u32.MAX,
-            5u32,
-            number(fc, session.id()).raw_u32(),
-            fc.pool.alloc_term(RawTermTag.val_str, unit.symbol.*.raw_u32()).raw_u32(),
-            number(fc, unit.params.len().as(u64)).raw_u32(),
-            TermId.val_true.raw_u32(),
-            seal.raw_u32(),
-        ];
+    let words = [
+        job.handle.raw_u32(),
+        u32.MAX,
+        5u32,
+        number(fc, session.id()).raw_u32(),
+        fc.pool.alloc_term(RawTermTag.val_str, unit.symbol.*.raw_u32()).raw_u32(),
+        number(fc, unit.params.len().as(u64)).raw_u32(),
+        TermId.val_true.raw_u32(),
+        seal.raw_u32(),
+    ];
     fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
 }
 
@@ -1505,15 +1507,14 @@ test pipeline_contracts_are_checked_even_when_no_iir_is_requested {
     let path = std.fmt.format("/tmp/luna-projection-{}.fl", std.process.id());
     var engine = DriverEngine.new(SessionOptions.default_options());
     let req = requests.SemanticRequest { path: path.as_str() }
-    let invalid =
-        [
-            "^{__flurry_pipeline:true} fn runtime() {}",
-            "comptime fn callback(ir:u32) {} ^{__flurry_pipeline_projection:callback} fn target() {}",
-            "^{__flurry_pipeline:true} comptime fn callback(ir:u32) {} const domain = "
-            "{__flurry_pipeline_projection:callback} ^domain fn target() {}",
-            "struct Func {} ^{__flurry_pipeline:true} comptime fn callback(ir:Func) {} "
-            "^{__flurry_pipeline_projection:callback} fn target() {}",
-        ];
+    let invalid = [
+        "^{__flurry_pipeline:true} fn runtime() {}",
+        "comptime fn callback(ir:u32) {} ^{__flurry_pipeline_projection:callback} fn target() {}",
+        "^{__flurry_pipeline:true} comptime fn callback(ir:u32) {} const domain = "
+        "{__flurry_pipeline_projection:callback} ^domain fn target() {}",
+        "struct Func {} ^{__flurry_pipeline:true} comptime fn callback(ir:Func) {} "
+        "^{__flurry_pipeline_projection:callback} fn target() {}",
+    ];
     for i in 0usize..invalid.len() {
         engine.set_overlay(req.path, invalid[i].*).unwrap();
         let result = engine.execute_semantic(.check_cmd, req).unwrap();

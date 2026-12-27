@@ -321,8 +321,7 @@ fn indirect_return_allowed(
             }
             let prefix = ob.place.prefix(ob.place.depth - 1u32, id)!;
             continue while not p.reached_through(prefix) or p.reached_through(ob.place);
-            return true while explicit_return
-                or alias_domain.raw_storage_handle_step(fc, body, prefix, p);
+            return true while explicit_return or alias_domain.raw_storage_handle_step(fc, body, prefix, p);
         }
     }
     false
@@ -441,8 +440,10 @@ impl ResourceGraph {
                     if st.region is .direct_slot { ty, owner_ty: _ } do {
                         let pool = unit.pool;
                         let resolved = alias_domain.resolve_in_env(pool, ty, st.env.as_slice());
-                        let field_ptr = pool.alloc_term(luna_pool.RawTermTag.pointer, resolved.core.raw_u32());
-                        let field_paths = alias_domain.default_allocations(unit, self.drop_trait.*, field_ptr)!;
+                        let field_ptr =
+                            pool.alloc_term(luna_pool.RawTermTag.pointer, resolved.core.raw_u32());
+                        let field_paths =
+                            alias_domain.default_allocations(unit, self.drop_trait.*, field_ptr)!;
                         let suffix = p.tail(2u32, Place { root: .param, ordinal: 0u32 }, id)!;
                         return true while field_paths.as_slice().contains(suffix.ref);
                     }
@@ -546,8 +547,8 @@ impl ResourceGraph {
                         if self.default_signature.* is fn_sig? do {
                             if unit.pool.tag_of(fn_sig) == luna_pool.RawTermTag.function {
                                 if signatures.term(unit.pool, fn_sig, 0usize) is ret_ty! do {
-                                    let rcore = alias_domain
-                                        .peel_type(unit.pool, ret_ty, .unwrap_optional = true);
+                                    let rcore =
+                                        alias_domain.peel_type(unit.pool, ret_ty, .unwrap_optional = true);
                                     if unit.pool.tag_of(rcore) != luna_pool.RawTermTag.pointer {
                                         if element_origins.transport(unit, ret_ty, fn_sig) is roots! do {
                                             for i in 0usize..roots.len() {
@@ -600,8 +601,9 @@ impl ResourceGraph {
             return error VerifyErr
                 .FootprintExceeded(
                     issue,
-                ) while fact.action == .kill and (p.root matches .param or .env_param)
-                    and not (self.permits_default_allocation_kill(fact, id, fc, body)!);
+                ) while fact.action == .kill
+                and (p.root matches .param or .env_param)
+                and not (self.permits_default_allocation_kill(fact, id, fc, body)!);
             if p.root == .global or p.root == .tls {
                 return error VerifyErr.FootprintExceeded(issue) while fact.action != .returned;
             }
@@ -662,9 +664,13 @@ impl ResourceGraph {
         -- Direct fields of proven distinct addresses remain disjoint.
         -- Following a stored pointer invalidates that proof.
         if
-            a.root == .env_param and b.root == .env_param and a.ordinal != b.ordinal
-                and a.indirect == 0u32 and b.indirect == 0u32
-                and a.projection.is_none() and b.projection.is_none()
+            a.root == .env_param
+                and b.root == .env_param
+                and a.ordinal != b.ordinal
+                and a.indirect == 0u32
+                and b.indirect == 0u32
+                and a.projection.is_none()
+                and b.projection.is_none()
         {
             if self.capture_origins.get(a.ordinal.as(usize)).unwrap_or(null) is first? do {
                 if self.capture_origins.get(b.ordinal.as(usize)).unwrap_or(null) is second? do {
@@ -745,7 +751,12 @@ impl ResourceGraph {
         for i in 0usize..self.obligations.len() {
             let action = self.obligations.get(i).unwrap().action;
             continue while action
-                matches .sub_view or .separated or .capability or .returned or .read or .empty;
+                matches .sub_view
+                or .separated
+                or .capability
+                or .returned
+                or .read
+                or .empty;
             if action == .trait_effect {
                 found = true;
                 continue;
@@ -1357,8 +1368,10 @@ impl DependencyGraph {
             let edge = self.edges.get(i).unwrap();
             continue while edge.place != place;
             if whole_element {
-                return false while not edge.transported_element or not edge.whole_element
-                    or edge.layout_owner.is_some() or edge.repacked;
+                return false while not edge.transported_element
+                    or not edge.whole_element
+                    or edge.layout_owner.is_some()
+                    or edge.repacked;
             } else {
                 return false while not edge.projected_result;
             }
@@ -1433,8 +1446,12 @@ impl DependencyGraph {
                 region = link.place;
             }
             let fresh = layout or (source matches .payload(_));
-            let preserves_record = (preserve or forward_record) and not fresh and not indirect_store
-                and component.is_none() and project.is_none();
+            let preserves_record =
+                (preserve or forward_record)
+                    and not fresh
+                    and not indirect_store
+                    and component.is_none()
+                    and project.is_none();
             self
                 .depend(
                     target,
@@ -1449,8 +1466,11 @@ impl DependencyGraph {
                         and (component.is_none() or (sum_payload and component.unwrap().depth == 2u32)),
                     .structural = preserve and link.structural,
                     .repacked = pack or (link.repacked and (project.is_none() or value_field)),
-                    .packed_address = not fresh and not indirect_store and component.is_none()
-                        and project.is_none() and link.layout_owner.is_none()
+                    .packed_address = not fresh
+                        and not indirect_store
+                        and component.is_none()
+                        and project.is_none()
+                        and link.layout_owner.is_none()
                         and ((pack and whole_address == p) or (preserves_record and link.packed_address)),
                     .record_field = if pack {
                         if record_field.is_some() and link.repacked { u32.MAX } else { record_field }
@@ -1624,12 +1644,25 @@ impl DependencyGraph {
                     and not link.structural
                     and link.place.covers(p)
                     and link.place.depth < p.depth
-                    and alias_domain.slot_is_direct_pointer_to_place(fc, body, link.slot, link.place, p, .scope = scope);
+                    and alias_domain
+                        .slot_is_direct_pointer_to_place(
+                            fc,
+                            body,
+                            link.slot,
+                            link.place,
+                            p,
+                            .scope = scope,
+                        );
             continue while not layout_only
-                and (link.structural or ptr_slot
-                    or (link.packed_address and link.repacked and not link.indirect_storage
-                        and link.place.depth == 0u32 and p.indirect == 0u32
-                        and p.projection.is_none() and not p.carried))
+                and (link.structural
+                    or ptr_slot
+                    or (link.packed_address
+                        and link.repacked
+                        and not link.indirect_storage
+                        and link.place.depth == 0u32
+                        and p.indirect == 0u32
+                        and p.projection.is_none()
+                        and not p.carried))
                 and link.place.covers(p)
                 and link.place.depth < p.depth;
             if not p.overlaps(link.place) and not indirect_dual {
@@ -1663,7 +1696,8 @@ impl DependencyGraph {
                     if body is ir? do {
                         continue while alias_domain.param_is_open_by_value(unit, ir, p, .scope = scope)
                             or alias_domain.param_is_open_by_value(unit, ir, link.place, .scope = scope);
-                        continue while not proof.aliases
+                        continue while not proof
+                            .aliases
                             .check(
                                 unit,
                                 ir,
@@ -1674,14 +1708,29 @@ impl DependencyGraph {
                                 .alloc_only = alloc_only,
                                 .scope = scope,
                             );
-                        if link.structural and link.capture_entry and link.place.root == .env_param
-                            and link.place.depth == 0u32 and p.indirect != 0u32
+                        if
+                            link.structural
+                                and link.capture_entry
+                                and link.place.root == .env_param
+                                and link.place.depth == 0u32
+                                and p.indirect != 0u32
                         {
-                            if proof.capture_origins.get(link.place.ordinal.as(usize)).unwrap_or(null) is origin? do {
-                                continue while alias_domain.typed_buffer_disjoint_from_direct_local_ordered(
-                                    unit, ir, p, origin,
-                                    .scope = scope, .drop_trait = proof.drop_trait.*, .whole_stack = true,
-                                );
+                            if
+                                proof
+                                    .capture_origins
+                                    .get(link.place.ordinal.as(usize))
+                                    .unwrap_or(null) is origin? do
+                            {
+                                continue while alias_domain
+                                    .typed_buffer_disjoint_from_direct_local_ordered(
+                                        unit,
+                                        ir,
+                                        p,
+                                        origin,
+                                        .scope = scope,
+                                        .drop_trait = proof.drop_trait.*,
+                                        .whole_stack = true,
+                                    );
                             }
                         }
                     }
@@ -1741,13 +1790,14 @@ impl DependencyGraph {
 
                     -- A callee connects an origin to the destination, but
                     -- gives no correspondence between their field numbers.
-                    self.depend(
-                        .local(slot),
-                        fact.place,
-                        .repacked = true,
-                        .indirect_storage = fact.target.indirect != 0u32,
-                        .created = at,
-                    );
+                    self
+                        .depend(
+                            .local(slot),
+                            fact.place,
+                            .repacked = true,
+                            .indirect_storage = fact.target.indirect != 0u32,
+                            .created = at,
+                        );
                 }
             },
             _ => {},
@@ -2016,7 +2066,6 @@ test indexed_join_agrees_with_ordered_insertion {
         std.panic.assert(expected.edges[i].* == left.edges[i].*);
     }
 }
-
 
 test slot_chains_follow_order_through_growth_projection_and_swap_removal {
     var graph = DependencyGraph {}

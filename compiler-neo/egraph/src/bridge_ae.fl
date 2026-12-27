@@ -19,8 +19,8 @@ use bridge_materialize.{
     ScopedU32ToU32Map,
     ScopedU32ToU64Map,
     ae_subop_to_flow_aux,
-    flow_subop_from_aux,
     comparable_operands,
+    flow_subop_from_aux,
     is_safe_pure_materialize_aux,
     is_safe_to_ingest_binary,
     pack_simd_aux_u64,
@@ -34,7 +34,6 @@ use bridge_materialize.{
 use builtin.math.bit_or;
 use errors.EGraphErr;
 use ids.AeNodeId;
-use superopt_rules.try_build_phase1_certified_rule_pool;
 use luna_base.deliver_domain_alloc;
 use luna_flow_ir.{
     FlowGraph,
@@ -51,6 +50,7 @@ use luna_pipeline.IsaFeatureMask;
 use luna_pool.TypeId;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect}
 use std.prelude.*;
+use superopt_rules.try_build_phase1_certified_rule_pool;
 
 struct OwnerChildIndex
 where
@@ -178,10 +178,10 @@ where
     requires separated(pre_nodes, graph.node_views()),
     outcomes
         graph
-            .mutate_view_outcomes(
-                alloc,
-                union_view(graph.node_views(), pre_nodes.buffer(), mat_memo.data_views()),
-            )
+        .mutate_view_outcomes(
+            alloc,
+            union_view(graph.node_views(), pre_nodes.buffer(), mat_memo.data_views()),
+        )
             and modify(pre_nodes, mat_memo, ae, ae_to_live_val)
             and read(ae_to_live_val.vals_view()),
 {
@@ -326,8 +326,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(graph, ae, ae_to_live_val, val_to_const, val_remap, stats)
-            and alloc_effect(alloc)
+        modify(graph, ae, ae_to_live_val, val_to_const, val_remap, stats) and alloc_effect(alloc)
             and kill(
                 graph.hot_view(),
                 graph.undo_view(),
@@ -1251,16 +1250,12 @@ where
                                                 let comm_swapped_only =
                                                     best_row.sub_op.is_commutative()
                                                         and new_aux0 == aux0
-                                                        and (if l_peek is lv? do {
-                                                            lv.raw_u32() == orig_rhs.raw_u32()
-                                                        } else {
-                                                            false
-                                                        })
-                                                        and (if r_peek is rv? do {
-                                                            rv.raw_u32() == orig_lhs.raw_u32()
-                                                        } else {
-                                                            false
-                                                        });
+                                                        and (if
+                                                        l_peek is lv? do
+                                                    { lv.raw_u32() == orig_rhs.raw_u32() } else { false })
+                                                        and (if
+                                                        r_peek is rv? do
+                                                    { rv.raw_u32() == orig_lhs.raw_u32() } else { false });
                                                 let will_change =
                                                     (new_aux0 != aux0 or not l_same or not r_same)
                                                         and not comm_swapped_only;
@@ -1368,12 +1363,11 @@ where
     let eff_rule_mask = if rule_mask is m? do {
         m
     } else {
-        let pool =
-            try_build_phase1_certified_rule_pool<.A = A, .alloc = alloc>(active_features)! {
-                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
-                AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
-                _ => return error EGraphErr.InvalidNodeId,
-            }
+        let pool = try_build_phase1_certified_rule_pool<.A = A, .alloc = alloc>(active_features)! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => return error EGraphErr.InvalidNodeId,
+        }
         pool.activation_mask()
     }
     let n_regs = graph.region_count();
@@ -1488,8 +1482,7 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
-    deliver_domain_alloc<
-        alloc>(
+    deliver_domain_alloc<alloc>(
         EGraphErr,
         try_apply_aegraph_to_flow(
             graph,

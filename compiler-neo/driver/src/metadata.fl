@@ -47,9 +47,8 @@ fn dependencies(project: *Project, package: usize, deps: *Vec<DepSpec>, dev: boo
             order.push(j);
         }
 
-        order
-            .as_slice()
-            .sort_unstable_by(|a, b| pkg_model.compare(deps[a.*].alias.as_str(), deps[b.*].alias.as_str()));
+        order.as_slice().sort_unstable_by(|a, b|
+            pkg_model.compare(deps[a.*].alias.as_str(), deps[b.*].alias.as_str()));
         if json {
             out.push_str("[");
         }

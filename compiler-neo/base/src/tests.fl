@@ -365,19 +365,18 @@ test target_spec_darwin_triple_normalization_and_malformed_suffix_parity {
     let arm_darwin = effects.TargetSpec.aarch64_apple_darwin();
     let x64_darwin = effects.TargetSpec.x86_64_apple_darwin();
 
-    let arm_cases =
-        [
-            "aarch64-apple-darwin",
-            "arm64-apple-darwin",
-            "aarch64-apple-darwin23",
-            "arm64-apple-macos14.0",
-            "arm64-apple-macosx14.2.1",
-            "arm64-darwin",
-            "aarch64-darwin23",
-            "arm64-macos14.0",
-            "  AARCH64-APPLE-DARWIN23  ",
-            "Arm64-Apple-MacOS14.0",
-        ];
+    let arm_cases = [
+        "aarch64-apple-darwin",
+        "arm64-apple-darwin",
+        "aarch64-apple-darwin23",
+        "arm64-apple-macos14.0",
+        "arm64-apple-macosx14.2.1",
+        "arm64-darwin",
+        "aarch64-darwin23",
+        "arm64-macos14.0",
+        "  AARCH64-APPLE-DARWIN23  ",
+        "Arm64-Apple-MacOS14.0",
+    ];
     for i in 0usize..arm_cases.len() {
         let raw = arm_cases[i].*;
         let norm = effects.TargetSpec.normalize_triple(raw).unwrap();
@@ -385,16 +384,15 @@ test target_spec_darwin_triple_normalization_and_malformed_suffix_parity {
         std.panic.assert_eq(effects.TargetSpec.from_triple(raw).unwrap(), arm_darwin);
     }
 
-    let x64_cases =
-        [
-            "x86_64-apple-darwin",
-            "amd64-apple-darwin",
-            "x86_64-apple-darwin22.6.0",
-            "x86_64-apple-macosx13.5",
-            "amd64-apple-macos14.0",
-            "x86_64-darwin22.6.0",
-            "  X86_64-Apple-MacOSX13.5  ",
-        ];
+    let x64_cases = [
+        "x86_64-apple-darwin",
+        "amd64-apple-darwin",
+        "x86_64-apple-darwin22.6.0",
+        "x86_64-apple-macosx13.5",
+        "amd64-apple-macos14.0",
+        "x86_64-darwin22.6.0",
+        "  X86_64-Apple-MacOSX13.5  ",
+    ];
     for i in 0usize..x64_cases.len() {
         let raw = x64_cases[i].*;
         let norm = effects.TargetSpec.normalize_triple(raw).unwrap();
@@ -410,25 +408,24 @@ test target_spec_darwin_triple_normalization_and_malformed_suffix_parity {
     std.panic.assert_eq(wasi.pointer_bits, 32u8);
 
     -- Malformed Darwin version suffixes & structural errors matching Stage-0 build_context.rs
-    let invalid_triples =
-        [
-            "",
-            "   ",
-            "aarch64-apple-darwinabc",
-            "arm64-apple-macos14foo",
-            "x86_64-apple-darwin.",
-            "aarch64-apple-darwin23.",
-            "aarch64-apple-darwin.23",
-            "x86_64-apple-macos14..0",
-            "x86_64-apple-macosx.",
-            "arm64-apple-macosx..13",
-            "-apple-darwin",
-            "aarch64--darwin",
-            "aarch64-apple-darwin-",
-            "aarch64-apple-extra-darwin23",
-            "aarch64-apple-darwin23-gnu",
-            "aarch64 apple darwin",
-        ];
+    let invalid_triples = [
+        "",
+        "   ",
+        "aarch64-apple-darwinabc",
+        "arm64-apple-macos14foo",
+        "x86_64-apple-darwin.",
+        "aarch64-apple-darwin23.",
+        "aarch64-apple-darwin.23",
+        "x86_64-apple-macos14..0",
+        "x86_64-apple-macosx.",
+        "arm64-apple-macosx..13",
+        "-apple-darwin",
+        "aarch64--darwin",
+        "aarch64-apple-darwin-",
+        "aarch64-apple-extra-darwin23",
+        "aarch64-apple-darwin23-gnu",
+        "aarch64 apple darwin",
+    ];
     for i in 0usize..invalid_triples.len() {
         let bad = invalid_triples[i].*;
         std.panic.assert(effects.TargetSpec.from_triple(bad).is_none());

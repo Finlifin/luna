@@ -75,9 +75,9 @@ struct LdStPairWord {
 }
 
 pub enum PairAddrMode {
-    offset,      -- [Rn, #imm]
-    pre_index,   -- [Rn, #imm]!
-    post_index,  -- [Rn], #imm
+    offset,     -- [Rn, #imm]
+    pre_index,  -- [Rn, #imm]!
+    post_index, -- [Rn], #imm
 }
 
 derive Clone, Copy, Eq, Debug for PairAddrMode;
@@ -182,8 +182,9 @@ pure fn encode_pair(
     let imm = byte_off / scale_bytes;
     return error Aarch64EncodeErr.InvalidImmediate while imm < -64i32 or imm > 63i32;
     -- Never emit negative unindexed `[sp - off]` (zero red zone!).
-    return error Aarch64EncodeErr.InvalidImmediate
-        while rn.is_sp() and (mode matches PairAddrMode.offset) and byte_off < 0i32;
+    return error Aarch64EncodeErr.InvalidImmediate while rn.is_sp()
+        and (mode matches PairAddrMode.offset)
+        and byte_off < 0i32;
     let w = LdStPairWord {
         rt: rt,
         rn: rn.enc5(),
@@ -205,7 +206,10 @@ where
     quote alloc: lift *A,
 {
     -- Unsigned scaled offset GP loads/stores
-    pub fn try_ldr_uoff(*self, width: RegWidth, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ldr_uoff(*self, width: RegWidth, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -214,7 +218,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_str_uoff(*self, width: RegWidth, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_str_uoff(*self, width: RegWidth, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -223,7 +230,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_ldrb_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ldrb_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -231,7 +241,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_strb_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_strb_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -239,7 +252,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_ldrh_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ldrh_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -247,7 +263,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_strh_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_strh_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -255,7 +274,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_ldrsw_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ldrsw_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -263,7 +285,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_ldrsb64_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ldrsb64_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -271,7 +296,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_ldrsh64_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ldrsh64_uoff(*self, rt: GprOrZr, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -279,7 +307,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_prfm_uoff(*self, op: PrefetchOp, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_prfm_uoff(*self, op: PrefetchOp, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -288,7 +319,10 @@ where
     }
 
     -- Unscaled signed 9-bit offset LDUR / STUR
-    pub fn try_ldur(*self, width: RegWidth, rt: GprOrZr, rn: GprOrSp, byte_off: i32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ldur(*self, width: RegWidth, rt: GprOrZr, rn: GprOrSp, byte_off: i32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -298,7 +332,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_stur(*self, width: RegWidth, rt: GprOrZr, rn: GprOrSp, byte_off: i32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_stur(*self, width: RegWidth, rt: GprOrZr, rn: GprOrSp, byte_off: i32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -345,7 +382,14 @@ where
     }
 
     -- Register-indexed loads/stores (`[Xn, Xm, LSL #0|#log2(size)]`)
-    pub fn try_ldr_reg_idx(*self, width: RegWidth, rt: GprOrZr, rn: GprOrSp, rm: GprOrZr, scale: MemScale) -> !AllocErr void
+    pub fn try_ldr_reg_idx(
+        *self,
+        width: RegWidth,
+        rt: GprOrZr,
+        rn: GprOrSp,
+        rm: GprOrZr,
+        scale: MemScale,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -353,7 +397,14 @@ where
         self.try_emit_word(encode_reg_idx(sz, false, 0b01, rt.enc5(), rn, rm, scale))
     }
 
-    pub fn try_str_reg_idx(*self, width: RegWidth, rt: GprOrZr, rn: GprOrSp, rm: GprOrZr, scale: MemScale) -> !AllocErr void
+    pub fn try_str_reg_idx(
+        *self,
+        width: RegWidth,
+        rt: GprOrZr,
+        rn: GprOrSp,
+        rm: GprOrZr,
+        scale: MemScale,
+    ) -> !AllocErr void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -485,7 +536,10 @@ where
     }
 
     -- FP / NEON scalar & vector loads/stores (S=32b, D=64b, Q=128b)
-    pub fn try_ldr_s_uoff(*self, vt: Vec128, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ldr_s_uoff(*self, vt: Vec128, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -493,7 +547,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_str_s_uoff(*self, vt: Vec128, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_str_s_uoff(*self, vt: Vec128, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -501,7 +558,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_ldr_d_uoff(*self, vt: Vec128, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ldr_d_uoff(*self, vt: Vec128, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -509,7 +569,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_str_d_uoff(*self, vt: Vec128, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_str_d_uoff(*self, vt: Vec128, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -517,7 +580,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_ldr_q_uoff(*self, vt: Vec128, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_ldr_q_uoff(*self, vt: Vec128, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -525,7 +591,10 @@ where
         self.try_emit_word(word)!;
     }
 
-    pub fn try_str_q_uoff(*self, vt: Vec128, rn: GprOrSp, byte_off: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    pub fn try_str_q_uoff(*self, vt: Vec128, rn: GprOrSp, byte_off: u32) -> ![
+        AllocErr,
+        Aarch64EncodeErr,
+    ] void
     where
         outcomes self.emit_outcomes(alloc),
     {
@@ -665,7 +734,11 @@ where
             }
             return;
         }
-        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
+        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 {
+            Gpr64.x17
+        } else {
+            Gpr64.x16
+        })!;
         sc match {
             1u32 => self.try_ldrb_uoff(rt.as_zr(), scratch.as_sp(), 0u32)!,
             2u32 => self.try_ldrh_uoff(rt.as_zr(), scratch.as_sp(), 0u32)!,
@@ -712,7 +785,11 @@ where
             return;
         }
         let addr_reg = if rt.as_gpr() == scratch { Gpr64.x17 } else { scratch }
-        self.try_addr_plus_off(addr_reg, base, off, .scratch = if addr_reg == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
+        self.try_addr_plus_off(addr_reg, base, off, .scratch = if addr_reg == Gpr64.x16 {
+            Gpr64.x17
+        } else {
+            Gpr64.x16
+        })!;
         sc match {
             1u32 => self.try_strb_uoff(rt, addr_reg.as_sp(), 0u32)!,
             2u32 => self.try_strh_uoff(rt, addr_reg.as_sp(), 0u32)!,
@@ -743,7 +820,11 @@ where
             self.try_ldur_q(vt, base, off)!;
             return;
         }
-        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
+        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 {
+            Gpr64.x17
+        } else {
+            Gpr64.x16
+        })!;
         self.try_ldr_q_uoff(vt, scratch.as_sp(), 0u32)!;
     }
 
@@ -768,7 +849,11 @@ where
             self.try_stur_q(vt, base, off)!;
             return;
         }
-        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
+        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 {
+            Gpr64.x17
+        } else {
+            Gpr64.x16
+        })!;
         self.try_str_q_uoff(vt, scratch.as_sp(), 0u32)!;
     }
 
@@ -794,7 +879,11 @@ where
             self.try_ldur_s(vt, base, off)!;
             return;
         }
-        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
+        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 {
+            Gpr64.x17
+        } else {
+            Gpr64.x16
+        })!;
         self.try_ldr_s_uoff(vt, scratch.as_sp(), 0u32)!;
     }
 
@@ -819,7 +908,11 @@ where
             self.try_stur_s(vt, base, off)!;
             return;
         }
-        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
+        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 {
+            Gpr64.x17
+        } else {
+            Gpr64.x16
+        })!;
         self.try_str_s_uoff(vt, scratch.as_sp(), 0u32)!;
     }
 
@@ -844,7 +937,11 @@ where
             self.try_ldur_d(vt, base, off)!;
             return;
         }
-        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
+        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 {
+            Gpr64.x17
+        } else {
+            Gpr64.x16
+        })!;
         self.try_ldr_d_uoff(vt, scratch.as_sp(), 0u32)!;
     }
 
@@ -869,7 +966,11 @@ where
             self.try_stur_d(vt, base, off)!;
             return;
         }
-        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
+        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 {
+            Gpr64.x17
+        } else {
+            Gpr64.x16
+        })!;
         self.try_str_d_uoff(vt, scratch.as_sp(), 0u32)!;
     }
 }

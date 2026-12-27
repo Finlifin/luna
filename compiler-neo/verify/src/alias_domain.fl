@@ -164,7 +164,14 @@ fn transported_prefix_is_owning_container(
         _ => return false,
     }
     var st = PlaceStorage {}
-    return false while not resolve_place_storage(unit, ir, prefix, st.ref, .allow_stack = true, .scope = scope);
+    return false while not resolve_place_storage(
+        unit,
+        ir,
+        prefix,
+        st.ref,
+        .allow_stack = true,
+        .scope = scope,
+    );
     let .direct_slot { ty, owner_ty: _ } = st.region else { return false; }
     let rt = resolve_in_env(unit.pool, ty, st.env.as_slice());
     let tag = rt.tag;
@@ -202,7 +209,14 @@ fn slot_is_direct_pointer_to_place(
     let slot_pt = peel_type(pool, raw_pt);
     return false while is_opaque_or_raw(pool, slot_pt, true);
     var st = PlaceStorage {}
-    return false while not resolve_place_storage(unit, ir, place, st.ref, .allow_stack = true, .scope = scope);
+    return false while not resolve_place_storage(
+        unit,
+        ir,
+        place,
+        st.ref,
+        .allow_stack = true,
+        .scope = scope,
+    );
     let .direct_slot { ty, owner_ty: _ } = st.region else { return false; }
     let place_rt = resolve_in_env(pool, ty, st.env.as_slice());
     return false while not place_rt.env.is_empty();
@@ -341,7 +355,9 @@ fn collect_open_trait_bounds(
         let count = if lane == 0u32 {
             fc.impl_index.positive_trait_count()
         } else {
-            let index = fc.mapped_candidates(lane)! { _ => continue, }
+            let index = fc.mapped_candidates(lane)! {
+                _ => continue,
+            }
             index.positive_count()
         }
         for i in 0usize..count {
@@ -464,7 +480,9 @@ fn closed_type_may_satisfy_trait_visited(
     var step = SubobjectStep {}
     return true while not expand_subobjects(fc, rt, step.ref);
     let child_env = stable_child_args(step.ref, rt.env);
-    if track { visited.push(core); }
+    if track {
+        visited.push(core);
+    }
     if step.nominal_decl is decl? do {
         let meta = fc.metadata(decl)! {
             _ => return true,
@@ -472,8 +490,12 @@ fn closed_type_may_satisfy_trait_visited(
         -- A closed, nullary empty struct has no inline subobject.
         -- Its own trait implementations were checked above. The default
         -- layout role of an opaque declaration is not evidence of this.
-        if tag == RawTermTag.nominal_nullary and meta.is_struct and meta.kind == .structure
-            and meta.fields.is_empty() and not meta.has_quote_params
+        if
+            tag == RawTermTag.nominal_nullary
+                and meta.is_struct
+                and meta.kind == .structure
+                and meta.fields.is_empty()
+                and not meta.has_quote_params
         {
             let drop? = drop_trait else { return true; }
             -- A declared view can be proven empty, including a derived
@@ -485,8 +507,11 @@ fn closed_type_may_satisfy_trait_visited(
         }
         if (not alloc_only or meta.fields.is_empty()) and nominal_has_direct_addr_field(fc, decl, meta) {
             let is_owning_or_unknown =
-                meta.fields.is_empty()
-                    or (if drop_trait is dt? do { nominal_has_drop_impl(fc, dt, core) } else { true });
+                meta.fields.is_empty() or (if drop_trait is dt? do {
+                    nominal_has_drop_impl(fc, dt, core)
+                } else {
+                    true
+                });
             if is_owning_or_unknown {
                 var buf_elems = Vec<TermId>.new();
                 return true while not collect_buffer_elems(
@@ -706,7 +731,13 @@ fn resolve_in_env(
     if not env.is_empty() and (base.tag matches .bound or .bound_large) {
         let (_, index, _) = pool.bound_parts(base.core);
         if index.as(usize) < env.len() {
-            return classify_type(pool, env[index.as(usize)].*, Slice<TermId>.empty(), peel, unwrap_optional);
+            return classify_type(
+                pool,
+                env[index.as(usize)].*,
+                Slice<TermId>.empty(),
+                peel,
+                unwrap_optional,
+            );
         }
     }
     base
@@ -1483,13 +1514,17 @@ fn resolved_may_alias(
     let next_a_env = ra.env;
     let next_b_env = rb.env;
     return true while a == b and next_a_env.is_empty() and next_b_env.is_empty();
-    if (ta matches .bound or .bound_large or .rigid_type)
-        and next_b_env.is_empty() and term_strictly_contains(pool, b, a, 0u32)
+    if
+        (ta matches .bound or .bound_large or .rigid_type)
+            and next_b_env.is_empty()
+            and term_strictly_contains(pool, b, a, 0u32)
     {
         return false;
     }
-    if (tb matches .bound or .bound_large or .rigid_type)
-        and next_a_env.is_empty() and term_strictly_contains(pool, a, b, 0u32)
+    if
+        (tb matches .bound or .bound_large or .rigid_type)
+            and next_a_env.is_empty()
+            and term_strictly_contains(pool, a, b, 0u32)
     {
         return false;
     }
@@ -1592,7 +1627,9 @@ fn contains_subobject(
     -- Preserve the bounded second peel for deeply nested wrappers.
     let candidate = if rt.tag matches .lift_op or .refinement or .effect_qualified {
         resolve_in_env(fc.pool, rt.core, rt.env)
-    } else { rt }
+    } else {
+        rt
+    }
     return true while resolved_may_alias(fc.pool, candidate, needle, depth == 0u32, 0u32);
     return true while depth >= 24u32;
     return false while rt.tag matches .primitive or .primitive_bitvec or .pointer;
@@ -1604,7 +1641,13 @@ fn contains_subobject(
         .nominal_args => step.nominal_args.as_slice(),
     }
     for i in 0usize..step.items.len() {
-        return true while contains_subobject(fc, step.items.get(i).unwrap(), needle, child_env, depth + 1u32);
+        return true while contains_subobject(
+            fc,
+            step.items.get(i).unwrap(),
+            needle,
+            child_env,
+            depth + 1u32,
+        );
     }
     false
 }
@@ -1637,15 +1680,21 @@ fn container_owns_buffer_of_elem_visited(
     if step.nominal_decl is decl? do {
         let meta = step.nominal_meta.unwrap();
         let skip_owning =
-            non_owning_only
-                and (if drop_trait is dt? do { nominal_has_drop_impl(fc, dt, rt.core) } else { false });
+            non_owning_only and (if drop_trait is dt? do {
+                nominal_has_drop_impl(fc, dt, rt.core)
+            } else {
+                false
+            });
         if not skip_owning and nominal_has_direct_addr_field(fc, decl, meta) {
             let pool = fc.pool;
             for i in 0usize..step.nominal_args.len() {
                 let a = step.nominal_args.get(i).unwrap();
                 continue while pool.sort(a) != .ty
                     or (pool.tag_of(a)
-                        matches .runtime_global_val or .runtime_global_addr or .hole or .lift_op);
+                        matches .runtime_global_val
+                        or .runtime_global_addr
+                        or .hole
+                        or .lift_op);
                 continue while is_quote_handle_arg(
                     fc,
                     body,
@@ -1698,7 +1747,9 @@ fn container_owns_buffer_of_elem_visited(
     var target_args = Vec<TermId>.new();
     target_args.extend_from_slice(target_env);
     let child_env = stable_child_args(step.ref, rt.env);
-    if track { visited.push(core); }
+    if track {
+        visited.push(core);
+    }
     for i in 0usize..step.items.len() {
         return true while container_owns_buffer_of_elem_visited(
             fc,
@@ -2017,7 +2068,11 @@ fn resolve_place_storage(
         if is_deref {
             return false while field_idx != 0u32;
             if pool.tag_of(cur) == RawTermTag.optional {
-                let (r_in, rep_in)? = resolve_unary_child(pool, cur, cur_env.as_slice()) else {
+                let (r_in, rep_in)? = resolve_unary_child(
+                    pool,
+                    cur,
+                    cur_env.as_slice(),
+                ) else {
                     return false;
                 }
                 if pool.tag_of(r_in) != RawTermTag.pointer {
@@ -2055,7 +2110,11 @@ fn resolve_place_storage(
                 }
             }
             if pool.tag_of(cur) == RawTermTag.pointer {
-                let (r_in, rep_in)? = resolve_unary_child(pool, cur, cur_env.as_slice()) else {
+                let (r_in, rep_in)? = resolve_unary_child(
+                    pool,
+                    cur,
+                    cur_env.as_slice(),
+                ) else {
                     return false;
                 }
                 if rep_in {
@@ -2217,7 +2276,11 @@ fn resolve_place_storage(
             }
             cur = r_in;
             if pool.tag_of(cur) == RawTermTag.pointer {
-                let (p_in, rep_p)? = resolve_unary_child(pool, cur, cur_env.as_slice()) else {
+                let (p_in, rep_p)? = resolve_unary_child(
+                    pool,
+                    cur,
+                    cur_env.as_slice(),
+                ) else {
                     return false;
                 }
                 if rep_p {
@@ -2454,7 +2517,8 @@ fn closed_scalar_storage(
         let meta = fc.metadata(decl)! {
             _ => return false,
         }
-        return false while meta.has_quote_params or meta.fields.is_empty()
+        return false while meta.has_quote_params
+            or meta.fields.is_empty()
             or meta.fields.len_usize() > remaining
             or decl_has_direct_memory_view_spec(fc, decl, .ignore_trait = clone_trait);
         -- The enum column holds every variant's payload (unit for no
@@ -2475,7 +2539,8 @@ fn closed_scalar_storage(
             -- its own and the names in its encoding are not types.
             if meta.kind == .enumeration and pool.tag_of(field) == RawTermTag.record {
                 let n? = pool.extra_word(field, 0usize) else { return false; }
-                return false while n == 0u32 or n.as(usize) > remaining
+                return false while n == 0u32
+                    or n.as(usize) > remaining
                     or pool.extra_slice(field).len_usize() != 1usize + n.as(usize) * 2usize;
                 for j in 0usize..n.as(usize) {
                     let raw? = pool.extra_word(field, 2usize + j * 2usize) else { return false; }
@@ -2506,7 +2571,13 @@ fn only_owner_pointer(fc: *luna_fcu.Fcu, value: TermId, owner: TermId) -> bool {
     return false while meta.kind != .structure or meta.has_quote_params;
     let empty = Slice<TermId>.empty();
     var args = Vec<TermId>.new();
-    return false while not resolve_nominal_args(pool, value, empty, args.ref, .reject_captured_bound = true);
+    return false while not resolve_nominal_args(
+        pool,
+        value,
+        empty,
+        args.ref,
+        .reject_captured_bound = true,
+    );
     var index: ?u32 = null;
     for i in 0usize..meta.fields.len_usize() {
         let field? = fc.field_type(decl, i) else { return false; }
@@ -2548,9 +2619,14 @@ fn repacked_range_field(
         or not (pool.tag_of(slot) matches .nominal or .nominal_nullary)
         or not luna_pool.all_closed(pool, [source, slot].as_slice());
     let origin? = luna_resolution.nominal_head(fc, source) else { return false; }
-    let meta = fc.metadata(origin)! { _ => return false, }
-    return false while meta.kind != .structure or meta.has_quote_params or meta.fields.is_empty()
-        or nominal_has_drop_impl(fc, drop, source) or not nominal_implements_view_protocol(fc, origin);
+    let meta = fc.metadata(origin)! {
+        _ => return false,
+    }
+    return false while meta.kind != .structure
+        or meta.has_quote_params
+        or meta.fields.is_empty()
+        or nominal_has_drop_impl(fc, drop, source)
+        or not nominal_implements_view_protocol(fc, origin);
     for i in 0usize..meta.fields.len_usize() {
         let field? = fc.field_type(origin, i) else { return false; }
         return false while not element_origins.scalar(pool, field);
@@ -2558,14 +2634,17 @@ fn repacked_range_field(
     let empty = Slice<TermId>.empty();
     var args = Vec<TermId>.new();
     return false while not resolve_nominal_args(pool, source, empty, args.ref)
-        or args.is_empty() or not nominal_has_direct_addr_field(fc, origin, meta);
+        or args.is_empty()
+        or not nominal_has_direct_addr_field(fc, origin, meta);
     for i in 0usize..args.len() {
         let element = args.get(i).unwrap();
         return false while pool.sort(element) != .ty
             or not closed_scalar_storage(fc, element, .drop_trait = drop_trait);
     }
     let aggregate? = luna_resolution.nominal_head(fc, slot) else { return false; }
-    let fields = fc.metadata(aggregate)! { _ => return false, }
+    let fields = fc.metadata(aggregate)! {
+        _ => return false,
+    }
     return false while fields.kind != .structure or fields.has_quote_params;
     var bindings = Vec<TermId>.new();
     return false while not resolve_nominal_args(pool, slot, empty, bindings.ref);
@@ -2611,13 +2690,22 @@ fn buffer_elem_may_invalidate_view_slot(
     let view_ty = peel_type(fc.pool, slot_ty);
     -- The direct slot branch has already checked the source, its
     -- pointer fields, and the killed element's inline subobjects.
-    if by_value_operand and link.repacked and not link.indirect_storage and not link.transported_element
-        and not link.projected_result and link.layout_owner.is_none()
-        and link.place.root == .param and link.place.depth == 0u32
-        and link.place.indirect == 0u32 and link.place.projection.is_none() and not link.place.carried
-        and sq_env.is_empty() and sq_ty_env.is_empty()
-        and luna_pool.all_closed(fc.pool, [rp.core].as_slice())
-        and repacked_range_field(fc, sq_ty, view_ty, drop_trait)
+    if
+        by_value_operand
+            and link.repacked
+            and not link.indirect_storage
+            and not link.transported_element
+            and not link.projected_result
+            and link.layout_owner.is_none()
+            and link.place.root == .param
+            and link.place.depth == 0u32
+            and link.place.indirect == 0u32
+            and link.place.projection.is_none()
+            and not link.place.carried
+            and sq_env.is_empty()
+            and sq_ty_env.is_empty()
+            and luna_pool.all_closed(fc.pool, [rp.core].as_slice())
+            and repacked_range_field(fc, sq_ty, view_ty, drop_trait)
     {
         return false;
     }
@@ -2751,8 +2839,11 @@ fn regions_may_alias(
             let p_elem_env = sp.elem_env.as_slice();
             let empty = Slice<TermId>.empty();
             let both_owning =
-                p_owning
-                    and (if drop_trait is dt? do { nominal_has_drop_impl(fc, dt, q_owner) } else { false });
+                p_owning and (if drop_trait is dt? do {
+                    nominal_has_drop_impl(fc, dt, q_owner)
+                } else {
+                    false
+                });
             let same_param_owning_siblings =
                 same_param and not sp.traversed_non_owning.* and not sq.traversed_non_owning.*;
             let disjoint_owning_roots =
@@ -2964,15 +3055,12 @@ fn regions_may_alias(
                             link,
                             .ptc = ptc,
                             .by_value_operand = not same_param and not q_is_ptr,
-                            .external_owner = if same_param
-                                and p_owning
-                                and sq.traversed_non_owning.*
-                                and link.place.projection.is_none()
-                            {
-                                sq_owner_ty
-                            } else {
-                                copy_owner
-                            },
+                            .external_owner = if
+                                same_param
+                                    and p_owning
+                                    and sq.traversed_non_owning.*
+                                    and link.place.projection.is_none()
+                            { sq_owner_ty } else { copy_owner },
                             .p_ty_env = sp_ty_env,
                             .drop_trait = drop_trait,
                             .alloc_only = alloc_only,
@@ -3043,16 +3131,24 @@ fn direct_owned_buffer(
     storage: *PlaceStorage,
     drop_trait: ?DeclId,
 ) -> bool {
-    return false while p.projection.is_some() or p.carried
-        or p.depth < 2u32 or p.indirect != 1u32 or p.field_from_end(0u32) != 0u32
-        or storage.traversed_non_owning.* or not (p.root matches .stack or .param);
+    return false while p.projection.is_some()
+        or p.carried
+        or p.depth < 2u32
+        or p.indirect != 1u32
+        or p.field_from_end(0u32) != 0u32
+        or storage.traversed_non_owning.*
+        or not (p.root matches .stack or .param);
     if p.root == .stack {
         let local? = body.locals_slice().get(p.ordinal.as(usize)) else { return false; }
-        return false while local.is_param or local.is_env_param
-            or fc.pool.tag_of(peel_type(fc.pool, local.ty.core, .unwrap_optional = true)) == RawTermTag.pointer;
+        return false while local.is_param
+            or local.is_env_param
+            or fc.pool.tag_of(peel_type(fc.pool, local.ty.core, .unwrap_optional = true))
+                == RawTermTag.pointer;
     }
     let .typed_buffer { owner } = storage.region.* else { return false; }
-    let paths = owned_allocations(fc, drop_trait, owner)! { _ => return false, }
+    let paths = owned_allocations(fc, drop_trait, owner)! {
+        _ => return false,
+    }
     for i in 0usize..paths.len() {
         return true while paths.get(i).unwrap().field_from_end(1u32) == p.field_from_end(1u32);
     }
@@ -3062,12 +3158,17 @@ fn direct_owned_buffer(
 -- Only storage of the literal or named inline array is independent.
 -- Elements that carry other borrows retain their own graph links.
 fn inline_array_local(fc: *luna_fcu.Fcu, body: *luna_body_ir.BodyIr, p: Place) -> bool {
-    return false while p.root != .stack or p.depth != 0u32 or p.indirect != 0u32
-        or p.projection.is_some() or p.carried;
+    return false while p.root != .stack
+        or p.depth != 0u32
+        or p.indirect != 0u32
+        or p.projection.is_some()
+        or p.carried;
     let local? = body.locals_slice().get(p.ordinal.as(usize)) else { return false; }
     return false while local.is_param or local.is_env_param;
     let decl? = luna_resolution.nominal_head(fc, local.ty.core) else { return false; }
-    let meta = fc.metadata(decl)! { _ => return false, }
+    let meta = fc.metadata(decl)! {
+        _ => return false,
+    }
     meta.kind == .array
 }
 
@@ -3083,19 +3184,26 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
     -- The register for an array literal owns its inline storage. The
     -- links for its elements are checked separately. In particular,
     -- neither a call returning a view nor a pointer load is a new array.
-    let literal = local_place.root == .temporary and local_place.depth == 0u32
-        and not whole_stack
-        and body.ops_slice().get(local_place.ordinal.as(usize)) == luna_body_ir.RawOp.array;
+    let literal =
+        local_place.root == .temporary
+            and local_place.depth == 0u32
+            and not whole_stack
+            and body.ops_slice().get(local_place.ordinal.as(usize)) == luna_body_ir.RawOp.array;
     let direct_ok =
         local_place.indirect == 0u32
-            and (local_place.root == .stack or (local_place.root == .param and buf_place.root == .stack)
+            and (local_place.root == .stack
+                or (local_place.root == .param and buf_place.root == .stack)
                 or literal);
     return false while not direct_ok;
     var sp = PlaceStorage {}
-    if buf_place.indirect > 1u32 and not whole_stack
-        and local_place.depth == 0u32 and local_place.projection.is_none() and not local_place.carried
-        and (buf_place.root != .stack or buf_place.ordinal != local_place.ordinal)
-        and (literal or inline_array_local(fc, body, local_place))
+    if
+        buf_place.indirect > 1u32
+            and not whole_stack
+            and local_place.depth == 0u32
+            and local_place.projection.is_none()
+            and not local_place.carried
+            and (buf_place.root != .stack or buf_place.ordinal != local_place.ordinal)
+            and (literal or inline_array_local(fc, body, local_place))
     {
         -- The outer handle can be shared. A proven inner allocation
         -- cannot be the inline array itself. Links carried by its
@@ -3103,23 +3211,42 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
         let dt? = drop_trait else { return false; }
         return projected_owned_storage(fc, body, buf_place, dt, scope, sp.ref);
     }
-    return false while not resolve_place_storage(fc, body, buf_place, sp.ref, .allow_stack = true, .scope = scope);
+    return false while not resolve_place_storage(
+        fc,
+        body,
+        buf_place,
+        sp.ref,
+        .allow_stack = true,
+        .scope = scope,
+    );
     let .typed_buffer { owner: p_owner } = sp.region else { return false; }
 
-    if not whole_stack and local_place.projection.is_none() and not local_place.carried
-        and local_place.depth == 0u32 and (buf_place.root != .stack or buf_place.ordinal != local_place.ordinal)
-        and direct_owned_buffer(fc, body, buf_place, sp.ref, drop_trait)
+    if
+        not whole_stack
+            and local_place.projection.is_none()
+            and not local_place.carried
+            and local_place.depth == 0u32
+            and (buf_place.root != .stack or buf_place.ordinal != local_place.ordinal)
+            and direct_owned_buffer(fc, body, buf_place, sp.ref, drop_trait)
     {
         return true while literal or inline_array_local(fc, body, local_place);
         if buf_place.root == .stack and local_place.root == .stack {
             let local? = body.locals_slice().get(local_place.ordinal.as(usize)) else { return false; }
-            return true while not local.is_param and not local.is_env_param
+            return true while not local.is_param
+                and not local.is_env_param
                 and element_origins.scalar(fc.pool, local.ty.core);
         }
     }
 
     var sq = PlaceStorage {}
-    return false while not resolve_place_storage(fc, body, local_place, sq.ref, .allow_stack = true, .scope = scope);
+    return false while not resolve_place_storage(
+        fc,
+        body,
+        local_place,
+        sq.ref,
+        .allow_stack = true,
+        .scope = scope,
+    );
     let .direct_slot { ty: sq_ty, owner_ty: sq_owner_ty } = sq.region else { return false; }
     let rt_owner = resolve_in_env(fc.pool, sq_owner_ty, sq.owner_env.as_slice());
     if whole_stack {
@@ -3131,7 +3258,14 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
         and term_mentions_bound_index(fc.pool, rt_owner.core, null, 0u32);
     var skip_param_owning = false;
     if local_place.root == .param {
-        let raw_q? = scoped_formal(body, local_place.root, local_place.ordinal, scope) else { return false; }
+        let raw_q? = scoped_formal(
+            body,
+            local_place.root,
+            local_place.ordinal,
+            scope,
+        ) else {
+            return false;
+        }
         let q_is_ptr =
             fc.pool.tag_of(peel_type(fc.pool, raw_q.core, .unwrap_optional = true)) == RawTermTag.pointer;
         return false while q_is_ptr and (rt_owner.core == TermId.ty_u8 or rt_owner.core == TermId.ty_void);
@@ -3188,8 +3322,22 @@ fn typed_buffer_disjoint_from_direct_local(
     .scope: ?graphs.ClosureScope = null,
 ) -> bool {
     return false while a.overlaps(b);
-    typed_buffer_disjoint_from_direct_local_ordered(fc, body, a, b, .drop_trait = drop_trait, .scope = scope)
-        or typed_buffer_disjoint_from_direct_local_ordered(fc, body, b, a, .drop_trait = drop_trait, .scope = scope)
+    typed_buffer_disjoint_from_direct_local_ordered(
+        fc,
+        body,
+        a,
+        b,
+        .drop_trait = drop_trait,
+        .scope = scope,
+    )
+        or typed_buffer_disjoint_from_direct_local_ordered(
+            fc,
+            body,
+            b,
+            a,
+            .drop_trait = drop_trait,
+            .scope = scope,
+        )
 }
 
 -- An owner can store its payload behind a header. The address dereference
@@ -3209,21 +3357,38 @@ fn payload_suffix(
     var found: ?u32 = null;
     for k in 0usize..1usize + fc.mounted_image_count() {
         let lane = luna_fcu.impl_source_lane(k);
-        var rows = SubjectRows.new(fc, lane, decl)! { _ => return null, }
+        var rows = SubjectRows.new(fc, lane, decl)! {
+            _ => return null,
+        }
         while rows.next(fc) is i? do {
-            let entry = fc.impl_entry(lane, i)! { _ => return null, }
-            continue while entry.negative or not entry.inherent or luna_resolution.nominal_head(fc, entry.subject) != decl;
-            let meta = fc.metadata(entry.impl_decl)! { _ => return null, }
+            let entry = fc.impl_entry(lane, i)! {
+                _ => return null,
+            }
+            continue while entry.negative
+                or not entry.inherent
+                or luna_resolution.nominal_head(fc, entry.subject) != decl;
+            let meta = fc.metadata(entry.impl_decl)! {
+                _ => return null,
+            }
             for j in 0usize..meta.associated.len_usize() {
-                let member = fc.associated(entry.impl_decl, j)! { _ => return null, }
+                let member = fc.associated(entry.impl_decl, j)! {
+                    _ => return null,
+                }
                 continue while not oracle.is_spec_decl(fc, member);
-                let stored = fc.signature(member)! { _ => return null, }
+                let stored = fc.signature(member)! {
+                    _ => return null,
+                }
                 let signature? = stored else { continue; }
                 let core? = pool.function_core(signature.term()) else { continue; }
                 continue while pool.extra_word(core, 1usize) != 1u32;
-                let input = signatures.term(pool, core, 2usize)! { _ => return null, }
-                let result = signatures.term(pool, core, 0usize)! { _ => return null, }
-                continue while pool.tag_of(input) != RawTermTag.pointer or pool.tag_of(result) != RawTermTag.pointer;
+                let input = signatures.term(pool, core, 2usize)! {
+                    _ => return null,
+                }
+                let result = signatures.term(pool, core, 0usize)! {
+                    _ => return null,
+                }
+                continue while pool.tag_of(input) != RawTermTag.pointer
+                    or pool.tag_of(result) != RawTermTag.pointer;
                 continue while TermId.from_raw(pool.data_of(input)) != entry.subject;
                 let pointee = TermId.from_raw(pool.data_of(result))?;
                 continue while not (pool.tag_of(pointee) matches .bound or .bound_large);
@@ -3232,7 +3397,9 @@ fn payload_suffix(
                 let (_, index, _) = pool.bound_parts(pointee);
                 var matches_element = false;
                 for pos in 0usize..args.len() {
-                    let ty = signatures.term(pool, entry.subject, pos + 2usize)! { _ => return null, }
+                    let ty = signatures.term(pool, entry.subject, pos + 2usize)! {
+                        _ => return null,
+                    }
                     continue while not (pool.tag_of(ty) matches .bound or .bound_large);
                     let (_, binder, _) = pool.bound_parts(ty);
                     if binder == index and args[pos].* == element {
@@ -3240,16 +3407,23 @@ fn payload_suffix(
                     }
                 }
                 continue while not matches_element;
-                let saved = fc.contract_words(member)! { _ => return null, }
+                let saved = fc.contract_words(member)! {
+                    _ => return null,
+                }
                 let words? = saved else { continue; }
                 continue while words.len() != places.Fact.WIDTH;
                 let fact = places.Fact.decode(words.as_slice(), 0usize)?;
                 continue while fact.action != .returned;
                 let p = fact.place;
-                continue while p.root != .param or p.ordinal != 0u32 or p.carried or p.projection.is_some()
-                    or p.depth < 3u32 or p.depth > offset;
+                continue while p.root != .param
+                    or p.ordinal != 0u32
+                    or p.carried
+                    or p.projection.is_some()
+                    or p.depth < 3u32
+                    or p.depth > offset;
                 let suffix = p.depth - 2u32;
-                continue while p.indirect != 1u32.wrapping_shl(suffix) or p.field_from_end(suffix) != 0u32
+                continue while p.indirect != 1u32.wrapping_shl(suffix)
+                    or p.field_from_end(suffix) != 0u32
                     or p.field_from_end(suffix + 1u32) != place.field_from_end(offset + 1u32);
                 var same = true;
                 for n in 1u32..suffix + 1u32 {
@@ -3278,8 +3452,11 @@ fn projected_owned_storage(
     scope: ?graphs.ClosureScope,
     out: *PlaceStorage,
 ) -> bool {
-    return false while nested.projection.is_some() or nested.indirect <= 1u32 or nested.carried
-        or builtin.math.bit_and(nested.indirect, 1u32) == 0u32 or nested.field_from_end(0u32) != 0u32;
+    return false while nested.projection.is_some()
+        or nested.indirect <= 1u32
+        or nested.carried
+        or builtin.math.bit_and(nested.indirect, 1u32) == 0u32
+        or nested.field_from_end(0u32) != 0u32;
     -- Exactly two address loads with room for an intervening field
     -- projection and the final descriptor's own address.
     var offset = 3u32;
@@ -3288,12 +3465,23 @@ fn projected_owned_storage(
     }
     return false while offset + 1u32 >= nested.depth or nested.field_from_end(offset) != 0u32;
     let site = luna_body_ir.ExprId.new(0u32).unwrap();
-    let descriptor = nested.prefix(nested.depth - offset - 2u32, site)! { _ => return false, }
+    let descriptor = nested.prefix(nested.depth - offset - 2u32, site)! {
+        _ => return false,
+    }
     var parent = PlaceStorage {}
-    return false while not resolve_place_storage(fc, body, descriptor, parent.ref, .allow_stack = true, .scope = scope)
+    return false while not resolve_place_storage(
+        fc,
+        body,
+        descriptor,
+        parent.ref,
+        .allow_stack = true,
+        .scope = scope,
+    )
         or parent.traversed_non_owning;
     let .direct_slot { ty: holder, owner_ty: _ } = parent.region else { return false; }
-    let allocations = owned_allocations(fc, dt, holder)! { _ => return false, }
+    let allocations = owned_allocations(fc, dt, holder)! {
+        _ => return false,
+    }
     return false while allocations.len() != 1usize
         or allocations.get(0usize).unwrap().field_from_end(1u32) != nested.field_from_end(offset + 1u32);
     var args = Vec<TermId>.new();
@@ -3301,16 +3489,38 @@ fn projected_owned_storage(
     return false while not resolve_nominal_args(fc.pool, holder, parent.env.as_slice(), args.ref)
         or not collect_buffer_elems(fc, body, holder, args.as_slice(), parent.ty_env, elements.ref)
         or elements.len() != 1usize;
-    let suffix? = payload_suffix(fc, holder, nested, offset, elements.get(0usize).unwrap(), args.as_slice())
-        else { return false; }
-    let allocation = nested.prefix(nested.depth - offset, site)! { _ => return false, }
-    let path = nested.tail(offset - suffix, allocation, site)! { _ => return false, }
+    let suffix? = payload_suffix(
+        fc,
+        holder,
+        nested,
+        offset,
+        elements.get(0usize).unwrap(),
+        args.as_slice(),
+    ) else {
+        return false;
+    }
+    let allocation = nested.prefix(nested.depth - offset, site)! {
+        _ => return false,
+    }
+    let path = nested.tail(offset - suffix, allocation, site)! {
+        _ => return false,
+    }
     var right = PlaceStorage {}
     return false while not resolve_place_storage(
-        fc, body, path, right.ref, .allow_stack = true, .drop_trait = dt, .scope = scope,
-    ) or right.traversed_non_owning or right.elems.len() != 1usize;
+        fc,
+        body,
+        path,
+        right.ref,
+        .allow_stack = true,
+        .drop_trait = dt,
+        .scope = scope,
+    )
+        or right.traversed_non_owning
+        or right.elems.len() != 1usize;
     let .typed_buffer { owner } = right.region else { return false; }
-    let targets = owned_allocations(fc, dt, owner)! { _ => return false, }
+    let targets = owned_allocations(fc, dt, owner)! {
+        _ => return false,
+    }
     return false while targets.len() != 1usize
         or targets.get(0usize).unwrap().field_from_end(1u32) != nested.field_from_end(1u32);
     out.* = right;
@@ -3331,8 +3541,16 @@ fn projected_owned_buffers(
 ) -> bool {
     return false while direct.indirect != 1u32;
     var left = PlaceStorage {}
-    return false while not resolve_place_storage(fc, body, direct, left.ref, .allow_stack = true, .scope = scope)
-        or not direct_owned_buffer(fc, body, direct, left.ref, dt) or left.elems.len() != 1usize;
+    return false while not resolve_place_storage(
+        fc,
+        body,
+        direct,
+        left.ref,
+        .allow_stack = true,
+        .scope = scope,
+    )
+        or not direct_owned_buffer(fc, body, direct, left.ref, dt)
+        or left.elems.len() != 1usize;
     var right = PlaceStorage {}
     return false while not projected_owned_storage(fc, body, nested, dt, scope, right.ref);
     -- This compares two complete allocation descriptors, not an arbitrary
@@ -3340,8 +3558,15 @@ fn projected_owned_buffers(
     let first = left.elems.get(0usize).unwrap();
     let second = right.elems.get(0usize).unwrap();
     luna_pool.all_closed(fc.pool, [first, second].as_slice())
-        and not types_directly_may_alias(fc.pool, first, left.elem_env.as_slice(), second, false, 0u32,
-            .b_env = right.elem_env.as_slice())
+        and not types_directly_may_alias(
+            fc.pool,
+            first,
+            left.elem_env.as_slice(),
+            second,
+            false,
+            0u32,
+            .b_env = right.elem_env.as_slice(),
+        )
 }
 
 -- Two distinct non-pointer stack locals that each directly own a `Drop`-managed
@@ -3398,7 +3623,8 @@ fn distinct_stack_owning_buffers(
     let la? = body.locals_slice().get(a.ordinal.as(usize)) else { return false; }
     let lb? = body.locals_slice().get(b.ordinal.as(usize)) else { return false; }
     let pool = fc.pool;
-    return false while pool.tag_of(peel_type(pool, la.ty.core, .unwrap_optional = true)) == RawTermTag.pointer
+    return false while pool.tag_of(peel_type(pool, la.ty.core, .unwrap_optional = true))
+        == RawTermTag.pointer
         or pool.tag_of(peel_type(pool, lb.ty.core, .unwrap_optional = true)) == RawTermTag.pointer;
     if a.indirect > 1u32 or b.indirect > 1u32 {
         return projected_owned_buffers(fc, body, a, b, dt, scope)
@@ -3421,7 +3647,9 @@ fn abstract_pointer_input(pool: *SemanticPool, signature: ?TermId, index: usize)
     let callable? = signature else { return false; }
     let count? = pool.extra_word(callable, 1usize) else { return false; }
     return false while index >= count.as(usize);
-    let formal = signatures.term(pool, callable, 2usize + index)! { _ => return false, }
+    let formal = signatures.term(pool, callable, 2usize + index)! {
+        _ => return false,
+    }
     return false while pool.tag_of(formal) != RawTermTag.pointer;
     let target? = TermId.from_raw(pool.data_of(formal)) else { return false; }
     element_origins.open_parameter(pool, target) or pool.tag_of(target) == RawTermTag.rigid_type
@@ -3462,15 +3690,27 @@ fn declared_allocations(fc: *luna_fcu.Fcu, owner: TermId) -> !passes.VerifyErr V
     let decl? = luna_resolution.nominal_head(fc, owner) else { return paths; }
     for k in 0usize..1usize + fc.mounted_image_count() {
         let lane = luna_fcu.impl_source_lane(k);
-        var rows = SubjectRows.new(fc, lane, decl)! { _ => return error passes.VerifyErr.CfgMalformed, }
+        var rows = SubjectRows.new(fc, lane, decl)! {
+            _ => return error passes.VerifyErr.CfgMalformed,
+        }
         while rows.next(fc) is i? do {
-            let entry = fc.impl_entry(lane, i)! { _ => return error passes.VerifyErr.CfgMalformed, }
-            continue while entry.negative or not entry.inherent or luna_resolution.nominal_head(fc, entry.subject) != decl;
-            let meta = fc.metadata(entry.impl_decl)! { _ => return error passes.VerifyErr.CfgMalformed, }
+            let entry = fc.impl_entry(lane, i)! {
+                _ => return error passes.VerifyErr.CfgMalformed,
+            }
+            continue while entry.negative
+                or not entry.inherent
+                or luna_resolution.nominal_head(fc, entry.subject) != decl;
+            let meta = fc.metadata(entry.impl_decl)! {
+                _ => return error passes.VerifyErr.CfgMalformed,
+            }
             for j in 0usize..meta.associated.len_usize() {
-                let member = fc.associated(entry.impl_decl, j)! { _ => return error passes.VerifyErr.CfgMalformed, }
+                let member = fc.associated(entry.impl_decl, j)! {
+                    _ => return error passes.VerifyErr.CfgMalformed,
+                }
                 continue while not oracle.is_spec_decl(fc, member);
-                let signature = fc.signature(member)! { _ => return error passes.VerifyErr.CfgMalformed, }
+                let signature = fc.signature(member)! {
+                    _ => return error passes.VerifyErr.CfgMalformed,
+                }
                 let ty? = signature else { continue; }
                 let core? = pool.function_core(ty.term()) else { continue; }
                 -- An associated specification may describe a different
@@ -3481,17 +3721,30 @@ fn declared_allocations(fc: *luna_fcu.Fcu, owner: TermId) -> !passes.VerifyErr V
                 continue while pool.tag_of(input) != RawTermTag.pointer;
                 let receiver? = TermId.from_raw(pool.data_of(input)) else { continue; }
                 continue while receiver != entry.subject;
-                let saved = fc.contract_words(member)! { _ => return error passes.VerifyErr.CfgMalformed, }
+                let saved = fc.contract_words(member)! {
+                    _ => return error passes.VerifyErr.CfgMalformed,
+                }
                 let words? = saved else { continue; }
                 return error passes.VerifyErr.CfgMalformed while words.len() % places.Fact.WIDTH != 0usize;
                 for n in 0usize..words.len() / places.Fact.WIDTH {
-                    let f = places.Fact.decode(words.as_slice(), n * places.Fact.WIDTH).ok_or(passes.VerifyErr.CfgMalformed)!;
+                    let f =
+                        places
+                            .Fact
+                            .decode(words.as_slice(), n * places.Fact.WIDTH)
+                            .ok_or(passes.VerifyErr.CfgMalformed)!;
                     let p = f.place;
-                    continue while f.action != .returned or f.target != Place.ALLOC_ONLY_KILL
-                        or p.root != .param or p.ordinal != 0u32 or p.indirect != 1u32
-                        or p.depth != 2u32 or p.projection.is_some() or p.carried;
+                    continue while f.action != .returned
+                        or f.target != Place.ALLOC_ONLY_KILL
+                        or p.root != .param
+                        or p.ordinal != 0u32
+                        or p.indirect != 1u32
+                        or p.depth != 2u32
+                        or p.projection.is_some()
+                        or p.carried;
                     continue while fc.field_type(decl, p.field_from_end(1u32).as(usize)) != TermId.ty_usize;
-                    if not paths.as_slice().contains(p.ref) { paths.push(p); }
+                    if not paths.as_slice().contains(p.ref) {
+                        paths.push(p);
+                    }
                 }
             }
         }
@@ -3503,7 +3756,9 @@ fn declared_allocations(fc: *luna_fcu.Fcu, owner: TermId) -> !passes.VerifyErr V
 -- dependencies of its contents. It is not an independent storage
 -- descriptor. Require a published proof, never absent contract data.
 fn content_view(fc: *luna_fcu.Fcu, member: DeclId, core: TermId, subject: TermId) -> bool {
-    let paths = fc.forwarded_views(member)! { _ => return false, }
+    let paths = fc.forwarded_views(member)! {
+        _ => return false,
+    }
     if paths is recipes? do {
         for i in 0usize..recipes.len() {
             return false while not signatures.empty_projection(fc.pool, recipes.get(i).unwrap());
@@ -3512,13 +3767,17 @@ fn content_view(fc: *luna_fcu.Fcu, member: DeclId, core: TermId, subject: TermId
     }
     return false while fc.pool.extra_word(core, 1usize) != 1u32
         or fc.pool.extra_word(core, 2usize) != subject.raw_u32();
-    let saved = fc.contract_words(member)! { _ => return false, }
+    let saved = fc.contract_words(member)! {
+        _ => return false,
+    }
     let words? = saved else { return false; }
     return false while words.is_empty() or words.len() % places.Fact.WIDTH != 0usize;
     let receiver = Place { root: .param, ordinal: 0u32 }
     for i in 0usize..words.len() / places.Fact.WIDTH {
         let fact? = places.Fact.decode(words.as_slice(), i * places.Fact.WIDTH) else { return false; }
-        return false while fact.action != .returned or fact.place != receiver or fact.target != Place.EXTERNAL;
+        return false while fact.action != .returned
+            or fact.place != receiver
+            or fact.target != Place.EXTERNAL;
     }
     true
 }
@@ -3647,7 +3906,9 @@ fn nominal_has_memory_view_spec(
                     continue while not entry.inherent and entry.trait_decl == ig;
                 }
                 return true while impl_entry_has_memory_view_spec(
-                    fc, entry.impl_decl, .content_subject = entry.subject,
+                    fc,
+                    entry.impl_decl,
+                    .content_subject = entry.subject,
                 );
             }
         }
@@ -3691,7 +3952,11 @@ fn decl_has_direct_memory_view_spec(
             if ignore_trait is ignored? do {
                 continue while not entry.inherent and entry.trait_decl == ignored;
             }
-            return true while impl_entry_has_memory_view_spec(fc, entry.impl_decl, .except_owner = except_owner);
+            return true while impl_entry_has_memory_view_spec(
+                fc,
+                entry.impl_decl,
+                .except_owner = except_owner,
+            );
         }
     }
     false
@@ -3725,7 +3990,10 @@ fn collect_non_owning_buffer_elems(
                 let a = step.nominal_args.get(i).unwrap();
                 continue while pool.sort(a) != .ty
                     or (pool.tag_of(a)
-                        matches .runtime_global_val or .runtime_global_addr or .hole or .lift_op);
+                        matches .runtime_global_val
+                        or .runtime_global_addr
+                        or .hole
+                        or .lift_op);
                 continue while is_quote_handle_arg(
                     fc,
                     body,
@@ -3985,7 +4253,10 @@ impl AliasMemo {
 
     fn check(
         *self,
-        fc: *luna_fcu.Fcu, body: *luna_body_ir.BodyIr, p: Place, link: graphs.Link,
+        fc: *luna_fcu.Fcu,
+        body: *luna_body_ir.BodyIr,
+        p: Place,
+        link: graphs.Link,
         .ptc: ?*luna_resolution.PtcSolver = null,
         .drop_trait: ?DeclId = null,
         .alloc_only: bool = false,
@@ -3993,15 +4264,23 @@ impl AliasMemo {
     ) -> bool {
         var capture: ?u32 = null;
         if link.capture_entry and link.structural {
-            if link.slot is .local(source) do { capture = source.raw_u32(); }
+            if link.slot is .local(source) do {
+                capture = source.raw_u32();
+            }
         }
         let ty = slot_type(body, link.slot);
         let key = AliasQuery {
-            kill: p, view: link.place, slot_type: ty, capture: capture,
-            structural: link.structural, projected: link.projected_result,
+            kill: p,
+            view: link.place,
+            slot_type: ty,
+            capture: capture,
+            structural: link.structural,
+            projected: link.projected_result,
             direct_repack: link.repacked and not link.indirect_storage and link.layout_owner.is_none(),
-            transported: link.transported_element, alloc_only: alloc_only,
-            with_solver: ptc.is_some(), drop_trait: drop_trait,
+            transported: link.transported_element,
+            alloc_only: alloc_only,
+            with_solver: ptc.is_some(),
+            drop_trait: drop_trait,
         }
         let word = if ty is t? do { t.raw_u32().as(u64) } else { u64.MAX }
         let slot = (place_hash(p) *% 65599u64 +% place_hash(link.place)) *% 16777619u64 +% word;
@@ -4010,9 +4289,17 @@ impl AliasMemo {
                 return row.result while row.key == key;
             }
         }
-        let result = kill_may_invalidate_view(
-            fc, body, p, link, .ptc = ptc, .drop_trait = drop_trait, .alloc_only = alloc_only, .scope = scope,
-        );
+        let result =
+            kill_may_invalidate_view(
+                fc,
+                body,
+                p,
+                link,
+                .ptc = ptc,
+                .drop_trait = drop_trait,
+                .alloc_only = alloc_only,
+                .scope = scope,
+            );
         if self.active.* and self.rows.len() < 4096usize {
             let _ = self.rows.insert(slot, CachedAlias { key: key, result: result });
         }
@@ -4087,13 +4374,13 @@ fn kill_may_invalidate_view(
             and q_is_opt_ptr
             and q.depth == 0u32
             and q.indirect == 0u32
-            and ((p.depth == 0u32 and p.indirect == 0u32)
-                or (p.depth == 1u32 and p.indirect == 1u32))
+            and ((p.depth == 0u32 and p.indirect == 0u32) or (p.depth == 1u32 and p.indirect == 1u32))
     {
         if
-            TermId.from_raw(fc.pool.data_of(p_opt_ptr_ty)) is a?
-                and TermId.from_raw(fc.pool.data_of(q_opt_ptr_ty)) is b?
-        do {
+            TermId
+                .from_raw(fc.pool.data_of(p_opt_ptr_ty)) is a? and TermId
+                .from_raw(fc.pool.data_of(q_opt_ptr_ty)) is b? do
+        {
             return false while not pointee_types_may_alias(fc, body, a, raw_p.env, b, raw_q.env);
             let pa = peel_type(fc.pool, a);
             let pb = peel_type(fc.pool, b);
@@ -4126,18 +4413,29 @@ fn kill_may_invalidate_view(
 
     var sp = PlaceStorage {}
     let via_payload = if drop_trait is dt? do {
-        alloc_only and not same_param and p_is_ptr and p.root == .param and p.indirect > 1u32
+        alloc_only
+            and not same_param
+            and p_is_ptr
+            and p.root == .param
+            and p.indirect > 1u32
             and projected_owned_storage(fc, body, p, dt, scope, sp.ref)
-    } else { false }
-    let has_sp = via_payload or resolve_place_storage(
-        fc,
-        body,
-        p,
-        sp.ref,
-        .formal_pointer_root = not same_param and p.root == .param and p_is_opt_ptr and not p_is_ptr,
-        .drop_trait = drop_trait,
-        .scope = scope,
-    );
+    } else {
+        false
+    }
+    let has_sp =
+        via_payload
+            or resolve_place_storage(
+                fc,
+                body,
+                p,
+                sp.ref,
+                .formal_pointer_root = not same_param
+                    and p.root == .param
+                    and p_is_opt_ptr
+                    and not p_is_ptr,
+                .drop_trait = drop_trait,
+                .scope = scope,
+            );
     if has_sp {
         sp.region match {
             .opaque_buffer => return true,
@@ -4174,7 +4472,10 @@ fn kill_may_invalidate_view(
                         body,
                         q,
                         sq.ref,
-                        .formal_pointer_root = not same_param and q.root == .param and q_is_opt_ptr and not q_is_ptr,
+                        .formal_pointer_root = not same_param
+                            and q.root == .param
+                            and q_is_opt_ptr
+                            and not q_is_ptr,
                         .drop_trait = drop_trait,
                         .transported_element = link.transported_element,
                         .scope = scope,
@@ -4225,7 +4526,8 @@ fn kill_may_invalidate_view(
                         false
                     }
                     if
-                        owner.env.is_empty() and distinct
+                        owner.env.is_empty()
+                            and distinct
                             and slot_is_direct_pointer_to_place(fc, body, link.slot, q, p, .scope = scope)
                     {
                         let slot? = slot_type(body, link.slot) else { return true; }
@@ -4291,8 +4593,7 @@ fn kill_may_invalidate_view(
             alloc_only
                 and link.structural
                 and q.depth == 0u32
-                and ((p.depth == 0u32 and p.indirect == 0u32)
-                    or (p.depth == 1u32 and p.indirect == 1u32))
+                and ((p.depth == 0u32 and p.indirect == 0u32) or (p.depth == 1u32 and p.indirect == 1u32))
         {
             let pa = peel_type(fc.pool, a);
             let pb = peel_type(fc.pool, b);
@@ -4354,12 +4655,18 @@ test typed_payload_suffix_requires_a_declared_receiver_and_exact_projection {
     let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
     std.panic.assert(fc.decls.set_signature(method, luna_pool.TypeId.from_term(pool, sig).unwrap()));
     std.panic.assert(fc.decls.mark_spec(method));
-    let allocation_sig = pool.intern(
-        RawTermTag.function,
-        0u32,
-        [TermId.ty_memory_view.raw_u32(), 1u32, receiver.raw_u32()].as_slice(),
-    );
-    std.panic.assert(fc.decls.set_signature(allocation, luna_pool.TypeId.from_term(pool, allocation_sig).unwrap()));
+    let allocation_sig =
+        pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [TermId.ty_memory_view.raw_u32(), 1u32, receiver.raw_u32()].as_slice(),
+            );
+    std
+        .panic
+        .assert(
+            fc.decls.set_signature(allocation, luna_pool.TypeId.from_term(pool, allocation_sig).unwrap()),
+        );
     std.panic.assert(fc.decls.mark_spec(allocation));
     std.panic.assert(fc.decls.set_associated(implementation, [method, allocation].as_slice()));
     var table = luna_fcu.ImplIndexBuilder.new();
@@ -4383,7 +4690,8 @@ test typed_payload_suffix_requires_a_declared_receiver_and_exact_projection {
     fc.impl_index.* = table.freeze();
 
     let site = luna_body_ir.ExprId.new(0u32).unwrap();
-    let receiver_addr = Place { root: .param, ordinal: 0u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    let receiver_addr =
+        Place { root: .param, ordinal: 0u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
     let payload = receiver_addr.project(1u32, site).unwrap();
     let other = receiver_addr.project(0u32, site).unwrap();
     let nested = payload.project(0u32, site).unwrap().pointee(site).unwrap();
@@ -4392,7 +4700,9 @@ test typed_payload_suffix_requires_a_declared_receiver_and_exact_projection {
     var facts = Vec<u32>.new();
     places.Fact { action: .returned, place: payload, target: Place.EXTERNAL }.encode(facts.ref);
     std.panic.assert(fc.decls.set_contract(method, facts.as_slice()));
-    std.panic.assert_eq(payload_suffix(fc, owner, nested, 3u32, TermId.ty_u64, args.as_slice()).unwrap(), 1u32);
+    std
+        .panic
+        .assert_eq(payload_suffix(fc, owner, nested, 3u32, TermId.ty_u64, args.as_slice()).unwrap(), 1u32);
     std.panic.assert(payload_suffix(fc, owner, header, 3u32, TermId.ty_u64, args.as_slice()).is_none());
     std.panic.assert(payload_suffix(fc, owner, nested, 3u32, TermId.ty_u16, args.as_slice()).is_none());
 
@@ -4404,14 +4714,19 @@ test typed_payload_suffix_requires_a_declared_receiver_and_exact_projection {
     let params = [holder, TermId.ty_u32, TermId.ty_u64];
     for i in 0usize..params.len() {
         let ptr = pool.alloc_term(.pointer, params[i].raw_u32());
-        let _ = b.push_local(luna_body_ir.LocalMeta {
-            name: luna_base.SymId.empty,
-            ty: TypeRef.pure_core(ptr),
-            is_param: true,
-            is_mutable: true,
-            is_comptime: false,
-            is_env_param: false,
-        }).unwrap();
+        let _ =
+            b
+                .push_local(
+                    luna_body_ir.LocalMeta {
+                        name: luna_base.SymId.empty,
+                        ty: TypeRef.pure_core(ptr),
+                        is_param: true,
+                        is_mutable: true,
+                        is_comptime: false,
+                        is_env_param: false,
+                    }
+                )
+                .unwrap();
     }
     let root = b.push_expr(.unit, 0u64, TypeRef.pure_core(TermId.ty_void));
     let body = b.finish(root).unwrap();
@@ -4419,7 +4734,9 @@ test typed_payload_suffix_requires_a_declared_receiver_and_exact_projection {
     var storage = PlaceStorage {}
     std.panic.assert(not projected_owned_storage(fc, body.ref, target, drop, null, storage.ref));
     var whole = Vec<u32>.new();
-    places.Fact { action: .returned, place: receiver_addr, target: Place.ALLOC_ONLY_KILL }.encode(whole.ref);
+    places
+        .Fact { action: .returned, place: receiver_addr, target: Place.ALLOC_ONLY_KILL }
+        .encode(whole.ref);
     std.panic.assert(fc.decls.set_contract(allocation, whole.as_slice()));
     std.panic.assert(projected_owned_storage(fc, body.ref, target, drop, null, storage.ref));
     std.panic.assert(storage.traversed_non_owning);
@@ -4430,9 +4747,15 @@ test typed_payload_suffix_requires_a_declared_receiver_and_exact_projection {
             structural: true,
             place: Place { root: .param, ordinal: i },
         }
-        let invalid = kill_may_invalidate_view(
-            fc, body.ref, target, link, .drop_trait = drop, .alloc_only = true,
-        );
+        let invalid =
+            kill_may_invalidate_view(
+                fc,
+                body.ref,
+                target,
+                link,
+                .drop_trait = drop,
+                .alloc_only = true,
+            );
         std.panic.assert_eq(invalid, i == 2u32);
     }
 }
@@ -4493,9 +4816,17 @@ test scalar_storage_checks_every_variant_inside_byte_packed_products {
     let quoted = fc.pool.alloc_term(RawTermTag.nominal_nullary, qualified.raw_u32());
     let fields = [TermId.ty_unit, TermId.ty_u32];
     std.panic.assert(fc.decls.set_fields(tag, fields.as_slice(), .kind = .enumeration));
-    std.panic.assert(fc.decls.set_fields(wrapper, [inline_tag, TermId.ty_u8].as_slice(), .kind = .packed_byte));
+    std
+        .panic
+        .assert(fc.decls.set_fields(wrapper, [inline_tag, TermId.ty_u8].as_slice(), .kind = .packed_byte));
     std.panic.assert(fc.decls.set_fields(borrowed, [TermId.ty_unit, ptr].as_slice(), .kind = .enumeration));
-    std.panic.assert(fc.decls.set_fields(qualified, fields.as_slice(), .kind = .enumeration, .has_quote_params = true));
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_fields(qualified, fields.as_slice(), .kind = .enumeration, .has_quote_params = true),
+        );
 
     std.panic.assert(closed_scalar_storage(fc, packed, .drop_trait = drop));
     std.panic.assert(not closed_scalar_storage(fc, mixed, .drop_trait = drop));
@@ -4519,8 +4850,12 @@ test scalar_storage_checks_every_variant_inside_byte_packed_products {
         let payload = fc.pool.intern(RawTermTag.record, 0u32, row.as_slice());
         let owner = fc.decls.add();
         let variant = fc.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32());
-        std.panic.assert(fc.decls.set_fields(owner, [TermId.ty_unit, payload].as_slice(), .kind = .enumeration));
-        std.panic.assert(closed_scalar_storage(fc, variant, .drop_trait = drop) == (child == TermId.ty_u32));
+        std
+            .panic
+            .assert(fc.decls.set_fields(owner, [TermId.ty_unit, payload].as_slice(), .kind = .enumeration));
+        std
+            .panic
+            .assert(closed_scalar_storage(fc, variant, .drop_trait = drop) == (child == TermId.ty_u32));
     }
 
     let impl_id = fc.decls.add();

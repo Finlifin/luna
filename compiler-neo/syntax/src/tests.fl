@@ -152,17 +152,16 @@ test delimiters_and_control_flow_report_precise_spans {
 }
 
 test macro_inputs_preserve_their_own_error_domain {
-    let cases =
-        [
-            ("const tokens = {{ incomplete", diag_codes.E1004),
-            ("define many 0 ... { }", diag_codes.E3001),
-            ("define missing 0", diag_codes.E3002),
-            ("define arg(x) { \$x } \$arg", diag_codes.E3003),
-            ("\$unknown(x)", diag_codes.E3004),
-            ("@call { [ ) }", diag_codes.E3011),
-            ("@call(,)", diag_codes.E3012),
-            ("@call {", diag_codes.E3018),
-        ];
+    let cases = [
+        ("const tokens = {{ incomplete", diag_codes.E1004),
+        ("define many 0 ... { }", diag_codes.E3001),
+        ("define missing 0", diag_codes.E3002),
+        ("define arg(x) { \$x } \$arg", diag_codes.E3003),
+        ("\$unknown(x)", diag_codes.E3004),
+        ("@call { [ ) }", diag_codes.E3011),
+        ("@call(,)", diag_codes.E3012),
+        ("@call {", diag_codes.E3018),
+    ];
     for i in 0usize..cases.len() {
         let (source, expected) = cases[i].*;
         let found = issues(source);
@@ -244,6 +243,7 @@ test replay_tokens_preserves_shape_symbols_and_both_hashes {
     let again = ast.RetainedTree.capture<next.ref, other>(recovered).unwrap();
     let replay = cursor.RetainedTokens.take(again);
     var changed = SourceMap.new();
-    let edited = changed.add("sum.fl", "pub struct Data { n: u32, } pub fn sum(x: Data) -> u32 { x.n + 2u32 }");
+    let edited =
+        changed.add("sum.fl", "pub struct Data { n: u32, } pub fn sum(x: Data) -> u32 { x.n + 2u32 }");
     std.panic.assert(replay.restore<changed.ref, edited>(strings.ref).is_none());
 }

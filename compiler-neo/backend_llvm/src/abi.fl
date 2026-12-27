@@ -184,15 +184,14 @@ fn parameter(
     return while plan.class != .indirect_sret and plan.class != .indirect_byval;
 
     let storage = ctx.array(ctx.integer(8u32).unwrap(), plan.byte_size).unwrap();
-    let attrs =
-        [
-            if plan.class == .indirect_sret {
-                llvm_kit.ParameterAttribute.sret(storage)
-            } else {
-                llvm_kit.ParameterAttribute.byval(storage)
-            },
-            llvm_kit.ParameterAttribute.align(plan.align),
-        ];
+    let attrs = [
+        if plan.class == .indirect_sret {
+            llvm_kit.ParameterAttribute.sret(storage)
+        } else {
+            llvm_kit.ParameterAttribute.byval(storage)
+        },
+        llvm_kit.ParameterAttribute.align(plan.align),
+    ];
 
     for i in 0usize..2usize {
         continue while i == 0usize
@@ -515,11 +514,7 @@ impl:abi_values IrEmit {
             let alloc_bytes = if
                 (src_k matches .registers { bytes: _, mask: _, lane: _ })
                     or (src_k matches .hva { count: _, width: _, lanes: _, real: _ })
-            {
-                n.max(src_k.byte_size(bits)).max(16u64)
-            } else {
-                n.max(src_k.byte_size(bits))
-            }
+            { n.max(src_k.byte_size(bits)).max(16u64) } else { n.max(src_k.byte_size(bits)) }
             let alloc_ty = if alloc_bytes < 536870912u64 {
                 LlvmTypeKind.aggregate(alloc_bytes.as(u32) * 8u32)
             } else {

@@ -589,9 +589,8 @@ impl Entry {
     -- Resolve the conditional chain independently of the traversal.
     -- The implementation intersects its alternatives. A declaration
     -- schedules all reachable alternatives on the effect work stack.
-    fn alternatives(*self, body: *BodyIr, id: ExprId, depth: u32, implementation: bool)
-        -> !VerifyErr Vec<Alternative>
-    {
+    fn alternatives(*self, body: *BodyIr, id: ExprId, depth: u32, implementation: bool) -> !VerifyErr Vec<
+        Alternative> {
         let mark = self.facts.len();
         var arms = Vec<Alternative>.new();
         var cursor = id;
@@ -1570,11 +1569,10 @@ fn conditional_write(when_true: ?bool, required: ?bool) -> !VerifyErr void {
     let store = b.push_expr(RawOp.write_ptr, pack2(location.raw_u32(), n.raw_u32()), void_ty);
     let root = if when_true is yes? do {
         let other_arm = b.push_expr(RawOp.unit, 0u64, void_ty);
-        let branches =
-            [
-                BodyOperand.expr(yes.select(store, other_arm)),
-                BodyOperand.expr(yes.select(other_arm, store)),
-            ];
+        let branches = [
+            BodyOperand.expr(yes.select(store, other_arm)),
+            BodyOperand.expr(yes.select(other_arm, store)),
+        ];
         b.packet_expr(RawOp.if_op, .expr(arg), branches.as_slice(), void_ty).unwrap()
     } else {
         store

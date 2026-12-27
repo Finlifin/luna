@@ -602,7 +602,12 @@ where
         }
     }
     for i in 0usize..relocs.len() {
-        verify_zero_flurry_tls_for_arch(plan.arch.*, flurry, "", compact_reloc_kind(relocs.get(i).unwrap()))!;
+        verify_zero_flurry_tls_for_arch(
+            plan.arch.*,
+            flurry,
+            "",
+            compact_reloc_kind(relocs.get(i).unwrap()),
+        )!;
     }
 }
 

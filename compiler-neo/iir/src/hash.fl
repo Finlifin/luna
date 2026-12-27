@@ -3,7 +3,7 @@
     capacity. Digest the physical ABI separately from executable content.
 -}
 use keys.PhysicalCodegenKey;
-use luna_base.{Digest128, Digest256, ExtraSlice, Blake3Hasher, StableHasher}
+use luna_base.{Blake3Hasher, Digest128, Digest256, ExtraSlice, StableHasher}
 use luna_body_ir.RawPatOp;
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId}
 use std.mem.Allocator;
@@ -338,7 +338,9 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             h.write_u32(edge.carried_insts.len());
             h.write_u64(term_content_hash(pool, edge.tag_term));
             h.write_u32(edge.callee.is_some().select(1u32, 0u32));
-            if edge.callee is target? do { dependency(h.ref, target); }
+            if edge.callee is target? do {
+                dependency(h.ref, target);
+            }
         }
 
         let barriers = self.c_barriers.as_slice();
@@ -486,13 +488,16 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         if transport {
             -- A class proven to carry only plain values cannot acquire
             -- any hidden dispatch or cleanup while being lowered.
-            return null while not self.callees.is_empty() or not self.instance_drops.is_empty()
-                or not self.switch_tag_calls.is_empty() or not self.match_leaf_drops.is_empty()
+            return null while not self.callees.is_empty()
+                or not self.instance_drops.is_empty()
+                or not self.switch_tag_calls.is_empty()
+                or not self.match_leaf_drops.is_empty()
                 or self.error_row.*.term() != TermId.val_empty_error_row
                 or self.effect_row.*.term() != TermId.val_empty_effect_row;
             return key;
         }
-        return key while self.key.type_args.*.is_empty() and self.key.receiver.*.is_none()
+        return key while self.key.type_args.*.is_empty()
+            and self.key.receiver.*.is_none()
             and self.key.env_shape.* == .empty;
         key.erased_abi_args = self.compute_abi_hash(pool);
         var h = Blake3Hasher.new();

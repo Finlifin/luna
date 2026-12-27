@@ -273,7 +273,10 @@ impl:projections Binder {
                 let subject = self.child(req, 0usize)!;
                 let .expr(e) = h.element(subject).unwrap() else { continue; }
                 continue while not (h.expr_tag(e).unwrap()
-                    matches .ty_self or .resolved_clause_param or .resolved_param or .path);
+                    matches .ty_self
+                    or .resolved_clause_param
+                    or .resolved_param
+                    or .path);
                 continue while self.resolve(subject)! != base;
                 found =
                     merge(

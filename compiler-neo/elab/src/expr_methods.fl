@@ -186,9 +186,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let u = self.unit.*;
         let plans = self.delivery(t)!;
         let items = plans.as_slice();
-        var norm = requirements
-            .ElabNormalizer<
-                fc> {
+        var norm = requirements.ElabNormalizer<fc> {
             pt: pt,
             input: self.input.*,
             steps: u.budgets.steps.*,
@@ -533,7 +531,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let instances = self.method_instances(iface, t)!;
             for j in 0usize..instances.len() {
                 let args = instances.get_ref(j).unwrap().as_slice();
-                let record? = self.trial_method(t, iface, args, false, .requested = phase)! else { continue; }
+                let record? = self
+                    .trial_method(t, iface, args, false, .requested = phase)! else { continue; }
                 continue while skip_blanket and self.is_blanket_impl(record);
 
                 -- Two heads can produce one interface instance. Different
@@ -629,7 +628,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let pool = fc.pool;
         var wrappers = Vec<RawTermTag>.new();
         var cur = sig.core;
-        while cur != TermId.ty_void and (pool.tag_of(cur) matches .pure_function or .comptime_function or .unsafe_function) {
+        while cur != TermId.ty_void
+            and (pool.tag_of(cur) matches .pure_function or .comptime_function or .unsafe_function) {
             wrappers.push(pool.tag_of(cur));
             cur = TermId.from_raw(pool.data_of(cur)).ok_or(ElabErr.InvalidCall)!;
         }
@@ -639,7 +639,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var idx = wrappers.len();
         while idx > 0usize {
             idx -= 1usize;
-            rewritten = pool.alloc_term(wrappers.get(idx).unwrap(), rewritten.raw_u32(), .local = self.pt.*.pool_local);
+            rewritten =
+                pool
+                    .alloc_term(
+                        wrappers.get(idx).unwrap(),
+                        rewritten.raw_u32(),
+                        .local = self.pt.*.pool_local,
+                    );
         }
         TypeRef.with_env(rewritten, sig.env)
     }
@@ -664,7 +670,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         return error ElabErr.InvalidCall while member_comptime != (self.phase() == .comptime_phase);
 
-        var sig = self.instance_signature(self.signature(member)!, iface, t, owned_arguments.as_slice(), member)!;
+        var sig =
+            self.instance_signature(self.signature(member)!, iface, t, owned_arguments.as_slice(), member)!;
         if consume_positional {
             sig = self.lower_operator_signature(sig, member)!;
         }
@@ -753,15 +760,16 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if pending {
             let checked = self.trial_method(t, iface, arguments, false, .requested = phase)!;
             return error ElabErr.InvalidCall while checked.is_none();
-            return self.dependent_trait_invocation(
-                n,
-                iface,
-                t,
-                name,
-                receiver,
-                arguments,
-                .consume_positional = consume_positional,
-            );
+            return self
+                .dependent_trait_invocation(
+                    n,
+                    iface,
+                    t,
+                    name,
+                    receiver,
+                    arguments,
+                    .consume_positional = consume_positional,
+                );
         }
         let record? = self.trial_method(t, iface, arguments, true, .requested = phase)! else {
             return error ElabErr.InvalidCall;
@@ -879,9 +887,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let unit = self.unit.*;
         let worker = self.pt.*;
         let phase = self.phase();
-        var norm = requirements
-            .ElabNormalizer<
-                fc> {
+        var norm = requirements.ElabNormalizer<fc> {
             pt: self.pt.*,
             input: self.input.*,
             steps: unit.budgets.steps.*,
@@ -891,8 +897,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         let result =
             luna_resolution
-                .match_inherent_with_normalizer<
-                    .N = requirements.ElabNormalizer<fc>>(
+                .match_inherent_with_normalizer<.N = requirements.ElabNormalizer<fc>>(
                     worker,
                     t,
                     entry,
@@ -1006,9 +1011,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         let unit = self.unit.*;
-        var norm = requirements
-            .ElabNormalizer<
-                fc> {
+        var norm = requirements.ElabNormalizer<fc> {
             pt: self.pt.*,
             input: self.input.*,
             steps: unit.budgets.steps.*,
@@ -1037,8 +1040,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
                 let result =
                     luna_resolution
-                        .match_inherent_with_normalizer<
-                            .N = requirements.ElabNormalizer<fc>>(
+                        .match_inherent_with_normalizer<.N = requirements.ElabNormalizer<fc>>(
                             self.pt.*,
                             t,
                             entry,
@@ -1172,17 +1174,21 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                             let arg_term = sort match {
                                 .ty => TermId.ty_any,
                                 .comptime_val =>
-                                    fc.pool.alloc_term(
-                                        RawTermTag.rigid_value,
-                                        t.core.raw_u32(),
-                                        .local = self.pt.*.pool_local,
-                                    ),
+                                    fc
+                                        .pool
+                                        .alloc_term(
+                                            RawTermTag.rigid_value,
+                                            t.core.raw_u32(),
+                                            .local = self.pt.*.pool_local,
+                                        ),
                                 .runtime_val =>
-                                    fc.pool.alloc_term(
-                                        RawTermTag.rigid_runtime,
-                                        t.core.raw_u32(),
-                                        .local = self.pt.*.pool_local,
-                                    ),
+                                    fc
+                                        .pool
+                                        .alloc_term(
+                                            RawTermTag.rigid_runtime,
+                                            t.core.raw_u32(),
+                                            .local = self.pt.*.pool_local,
+                                        ),
                             }
                             inputs.push(ty(arg_term));
                         }
@@ -1275,7 +1281,9 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let replacement: ?TermId = if fc.pool.tag_of(first) == RawTermTag.pointer {
             let pointee = TermId.from_raw(fc.pool.data_of(first)).ok_or(ElabErr.InvalidType)!;
             if fc.pool.tag_of(pointee) == RawTermTag.normal_form_type {
-                fc.pool.alloc_term(RawTermTag.pointer, expected_self.raw_u32(), .local = self.pt.*.pool_local)
+                fc
+                    .pool
+                    .alloc_term(RawTermTag.pointer, expected_self.raw_u32(), .local = self.pt.*.pool_local)
             } else {
                 null
             }
@@ -1290,7 +1298,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             words.push(fc.pool.extra_word(fn_core, i).unwrap());
         }
         words.set(2usize, next_first.raw_u32());
-        let rebuilt = fc.pool.intern(RawTermTag.function, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
+        let rebuilt =
+            fc.pool.intern(RawTermTag.function, 0u32, words.as_slice(), .local = self.pt.*.pool_local);
         TypeRef.with_env(infra_methods.wrap_signature(fc, specialized.core, rebuilt)!, specialized.env)
     }
 
@@ -1355,11 +1364,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     and not self.allow_open_defer.*
                     and self.quote_scope.*.is_none()
                     and (self.type_calls(receiver.core, 0u32, true)!).is_some()
-            {
-                self.reduce_type_call(receiver)!
-            } else {
-                receiver
-            }
+            { self.reduce_type_call(receiver)! } else { receiver }
             if fc.pool.sort(local.core) == .ty {
                 let key = n.name.ok_or(ElabErr.InvalidCall)!;
                 let issues_mark = self.issues.len();
@@ -1477,7 +1482,15 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let skip_blanket = qualified.is_none() and not static_call and self.pointee(t).is_some();
             if
                 self
-                    .method_at(n, t, name, receiver, qualified, arguments.as_slice(), .skip_blanket = skip_blanket)! is invocation? do
+                    .method_at(
+                        n,
+                        t,
+                        name,
+                        receiver,
+                        qualified,
+                        arguments.as_slice(),
+                        .skip_blanket = skip_blanket,
+                    )! is invocation? do
             {
                 return self.adapt_receiver(n, invocation, t);
             }
@@ -1530,7 +1543,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     and not t.has_runtime_env()
                     and (self.frame_dependent(t.core, 0u32)!)
             {
-                return self.dependent_trait_invocation(n, iface, t, name, receiver, owned_arguments.as_slice())!;
+                return self
+                    .dependent_trait_invocation(n, iface, t, name, receiver, owned_arguments.as_slice())!;
             }
             return error self
                 .missing_member(
@@ -1541,12 +1555,27 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     .iface = iface,
                 ) while self.method_id(iface, name).is_none();
             let phase = self.method_phase(iface, self.method_id(iface, name).unwrap())!;
-            if self.trial_method(t, iface, owned_arguments.as_slice(), false, .requested = phase)!.is_some() {
+            if
+                self
+                    .trial_method(t, iface, owned_arguments.as_slice(), false, .requested = phase)!
+                    .is_some()
+            {
                 return self.commit_method(n, t, name, receiver, iface, owned_arguments.as_slice())!;
             }
             if self.proven_concrete_type(t) is concrete? do {
-                if self.trial_method(concrete, iface, owned_arguments.as_slice(), false, .requested = phase)!.is_some() {
-                    var inv = self.commit_method(n, concrete, name, receiver, iface, owned_arguments.as_slice())!;
+                if
+                    self
+                        .trial_method(
+                            concrete,
+                            iface,
+                            owned_arguments.as_slice(),
+                            false,
+                            .requested = phase,
+                        )!
+                        .is_some()
+                {
+                    var inv =
+                        self.commit_method(n, concrete, name, receiver, iface, owned_arguments.as_slice())!;
                     inv.narrowed_receiver = concrete;
                     return inv;
                 }
@@ -1705,9 +1734,10 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
         let narrowed = resolved != subject;
-        if fc.pool.tag_of(first.core) == RawTermTag.pointer
-            and fc.pool.data_of(first.core) == expected.raw_u32()
-            and first.env == resolved.env
+        if
+            fc.pool.tag_of(first.core) == RawTermTag.pointer
+                and fc.pool.data_of(first.core) == expected.raw_u32()
+                and first.env == resolved.env
         {
             let target = self.pointer_to(subject);
             let adapted = if actual == subject {
@@ -1855,10 +1885,12 @@ test ordinary_trait_exposes_its_comptime_function_without_a_second_impl {
         "impl Describe for Val { pure comptime fn code() -> u8 { 42u8 } } ";
     var code = 0u16;
     let source =
-        std.fmt.format(
-            "{}fn run() -> u8 {{ const answer = comptime {{ Val.as(Describe).code() }} answer }}",
-            defs,
-        );
+        std
+            .fmt
+            .format(
+                "{}fn run() -> u8 {{ const answer = comptime {{ Val.as(Describe).code() }} answer }}",
+                defs,
+            );
     let _ = expr_tests.program(source.as_str(), code.ref).unwrap();
     let invalid =
         "trait Describe { fn code() -> u8; } struct Val {} "
@@ -1877,11 +1909,13 @@ test inherent_constraints_normalize_nested_closed_arguments {
     let valid = std.fmt.format("{}fn run() -> usize {{ Packet<width()>.size() }}", defs);
     let _ = expr_tests.program(valid.as_str(), code.ref).unwrap();
     let invalid =
-        std.fmt.format(
-            "{}pure comptime fn other() -> usize {{ 8usize }} "
-            "fn run() -> usize {{ Packet<other()>.size() }}",
-            defs,
-        );
+        std
+            .fmt
+            .format(
+                "{}pure comptime fn other() -> usize {{ 8usize }} "
+                "fn run() -> usize {{ Packet<other()>.size() }}",
+                defs,
+            );
     std.panic.assert(expr_tests.program(invalid.as_str(), code.ref).is_err());
 }
 
@@ -2621,25 +2655,38 @@ test frame_projection_inherent_constraints_check_all_immutable_alternatives {
         "    pub fn get() -> usize { N } "
         "} ";
     var code = 0u16;
-    let ok = std.fmt.format(
-        "{}fn run(comptime x: bool) -> usize {{ const k = if x {{ 3usize }} else {{ 7usize }} Width<k>.get() }}",
-        defs,
-    );
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn run(comptime x: bool) -> usize {{ const k = if x {{ 3usize }} else {{ 7usize }} Width<k>.get() }}",
+                defs,
+            );
     let _ = expr_tests.program(ok.as_str(), code.ref)! {
         e => std.panic.panic("frame-dependent constraint failed {} {}", code, e'tag_name),
     }
     std.panic.assert_eq(code, 0u16);
-    let branch = std.fmt.format(
-        "{}fn run(comptime x: bool) -> usize {{ inline if x {{ 0usize }} else {{ const k = 7usize; Width<k>.get() }} }}",
-        defs,
-    );
+    let branch =
+        std
+            .fmt
+            .format(
+                "{}fn run(comptime x: bool) -> usize {{ inline if x {{ 0usize }} else {{ const k = 7usize; Width<k>.get() }} }}",
+                defs,
+            );
     let _ = expr_tests.program(branch.as_str(), code.ref)! {
         e => std.panic.panic("inline frame constraint failed {} {}", code, e'tag_name),
     }
     std.panic.assert_eq(code, 0u16);
-    let bad = std.fmt.format(
-        "{}fn run(comptime x: bool) -> usize {{ const k = if x {{ 3usize }} else {{ 6usize }} Width<k>.get() }}",
-        defs,
-    );
-    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.UnresolvedMandatoryObligation);
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn run(comptime x: bool) -> usize {{ const k = if x {{ 3usize }} else {{ 6usize }} Width<k>.get() }}",
+                defs,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.UnresolvedMandatoryObligation,
+        );
 }

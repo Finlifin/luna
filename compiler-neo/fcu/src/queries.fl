@@ -241,9 +241,7 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
         requires L :- ImplLane,
     {
         let raw = lane.lane_u32();
-        let head? = Head.of(self.pool, core) else {
-            return error FlimgErr.InvalidHandle;
-        }
+        let head? = Head.of(self.pool, core) else { return error FlimgErr.InvalidHandle; }
         return self.impl_index.lookup(id.raw_u32(), head, false) while raw == 0u32;
         let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
         let key? = self.pool.disk_decl_in(img.image_idx.*, id) else { return ExtraSlice.EMPTY; }
@@ -256,9 +254,7 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
         requires L :- ImplLane,
     {
         let raw = lane.lane_u32();
-        let head? = Head.of(self.pool, core) else {
-            return error FlimgErr.InvalidHandle;
-        }
+        let head? = Head.of(self.pool, core) else { return error FlimgErr.InvalidHandle; }
         return self.impl_index.lookup(0u32, head, true) while raw == 0u32;
         let img? = self.image(raw) else { return error FlimgErr.InvalidHandle; }
         img.lookup(self.pool, 0u32, head, true)
@@ -551,7 +547,8 @@ unsafe impl Send for MountedEviction {}
 impl Task for MountedEviction {
     fn run(self, worker: usize) -> Control
     where
-        outcomes modify(self'cell, self'reach) and kill(self.fc.decls.storage, self.fc.pool) and io_effect(),
+        outcomes
+            modify(self'cell, self'reach) and kill(self.fc.decls.storage, self.fc.pool) and io_effect(),
     {
         if worker == 0usize {
             let reader = self.fc.body_or_load(self.id).unwrap().unwrap();
@@ -865,7 +862,9 @@ test image_body_storage_does_not_change_the_published_digest {
         let name = src.ref.strings.intern("stored").unwrap();
         let decl = src.ref.decls.add(.name = name, .exported = true);
         var builder = luna_body_ir.BodyIrBuilder.new(decl);
-        let root = builder.push_expr(luna_body_ir.RawOp.lit_i64, 37u64, luna_pool.TypeRef.pure_core(TermId.ty_i64));
+        let root =
+            builder
+                .push_expr(luna_body_ir.RawOp.lit_i64, 37u64, luna_pool.TypeRef.pure_core(TermId.ty_i64));
         std.panic.assert(src.ref.decls.set_body(decl, builder.finish(root).unwrap(), .transparent = true));
         let key = src.export_flimg(pkg, path.as_str(), .durability_fsync = false).unwrap();
         do {

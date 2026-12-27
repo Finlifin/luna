@@ -114,7 +114,10 @@ fn predicate_call(
     }
 
     return error ElabErr.Unsupported while not (kind
-        matches .path or .resolved_def or .projection or .nf_call);
+        matches .path
+        or .resolved_def
+        or .projection
+        or .nf_call);
     let pool = b.fc.*.pool;
     let call = b.recipe(id, false, .deferred = true)!;
     return error ElabErr.Unsupported while pool.tag_of(call) != RawTermTag.comptime_call;
@@ -910,8 +913,7 @@ fn is_builtin_target_type(b: *Binder, subject: TermId) -> bool {
         return ingest.trusted(b.input.*, src.pkg);
     }
     if fc.upstream(head) is img? do {
-        return b.input.*.sysroot_count != 0usize
-            and img.image_idx.*.as(usize) < b.input.*.sysroot_count;
+        return b.input.*.sysroot_count != 0usize and img.image_idx.*.as(usize) < b.input.*.sysroot_count;
     }
     false
 }
@@ -937,7 +939,11 @@ fn local_identity(b: *Binder, ty: TermId, binders: u32, depth: u32, budget: *u32
         return null;
     }
     return false while tag
-        matches .rigid_type or .rigid_value or .comptime_call or .associated_type or .associated_type_call;
+        matches .rigid_type
+        or .rigid_value
+        or .comptime_call
+        or .associated_type
+        or .associated_type_call;
     if luna_resolution.nominal_head(b.fc.*, ty) is head? do {
         return true while local_at_mount(b, head);
     }
@@ -1153,8 +1159,9 @@ fn entry_for(
 
         return error ElabErr.InvalidDeclaration while consumed != supplied;
     }
-    let depth = structural_precision(b.fc.*.pool, subject, .arguments = arguments.as_slice())
-        .ok_or(ElabErr.InvalidType)!;
+    let depth =
+        structural_precision(b.fc.*.pool, subject, .arguments = arguments.as_slice())
+            .ok_or(ElabErr.InvalidType)!;
     if args_out is out? do {
         out.extend_from_slice(arguments.as_slice());
     }
@@ -1266,7 +1273,12 @@ impl HeadUnifier {
         if data_is_term(tag) {
             if TermId.from_raw(pool.data_of(cur.term)) is child? do {
                 return true while self
-                    .occurs(side, idx, SidedTerm { term: child, side: cur.side, binders: inner }, depth + 1u32);
+                    .occurs(
+                        side,
+                        idx,
+                        SidedTerm { term: child, side: cur.side, binders: inner },
+                        depth + 1u32,
+                    );
             }
         }
         let count = pool.extra_slice(cur.term).len_usize();
@@ -1274,7 +1286,12 @@ impl HeadUnifier {
             continue while not pool.extra_is_term(cur.term, j);
             if TermId.from_raw(pool.extra_word(cur.term, j).unwrap()) is child? do {
                 return true while self
-                    .occurs(side, idx, SidedTerm { term: child, side: cur.side, binders: inner }, depth + 1u32);
+                    .occurs(
+                        side,
+                        idx,
+                        SidedTerm { term: child, side: cur.side, binders: inner },
+                        depth + 1u32,
+                    );
             }
         }
         false
@@ -1361,11 +1378,12 @@ fn overrides_final(
         return true while i >= higher.assoc_types.len_usize();
         let base? = builder.term(lower.assoc_types.start_usize() + i) else { return true; }
         let value? = builder.term(higher.assoc_types.start_usize() + i) else { return true; }
-        return true while not overlap.unify(
-            SidedTerm { term: base, side: lower_side },
-            SidedTerm { term: value, side: 1u8 - lower_side },
-            0u32,
-        );
+        return true while not overlap
+            .unify(
+                SidedTerm { term: base, side: lower_side },
+                SidedTerm { term: value, side: 1u8 - lower_side },
+                0u32,
+            );
     }
     false
 }
@@ -1827,15 +1845,14 @@ test lazy_associated_lambda_lookup_never_deadlocks_under_live_body_read {
     --    while invoking lazy `implementation_value` and `family_result` lookups.
     std.panic.assert(fc.ref.decls.set_body(impl_method, luna_body_ir.BodyIr.new(impl_method)));
     let tmp_name = fc.ref.strings.lookup("Tmp").unwrap();
-    let call_words =
-        [
-            trait_decl.raw_u32(),
-            trait_assoc.raw_u32(),
-            row.subject.raw_u32(),
-            0u32,
-            1u32,
-            TermId.ty_u32.raw_u32(),
-        ];
+    let call_words = [
+        trait_decl.raw_u32(),
+        trait_assoc.raw_u32(),
+        row.subject.raw_u32(),
+        0u32,
+        1u32,
+        TermId.ty_u32.raw_u32(),
+    ];
     let call_term = fc.ref.pool.intern(RawTermTag.associated_type_call, 0u32, call_words.as_slice());
 
     let guard = fc.ref.decls.body(impl_method).unwrap();
@@ -1907,13 +1924,16 @@ test orphan_rule_checks_unmounted_impls_and_6builtin_exemption_symmetry {
     let _ = core_eq_ty;
 
     -- Helper file in package 1 (`std`, trusted builtin package) with an unmounted impl block.
-    let hir_std = expr_tests.frontend("pub struct LocalStd {} impl LocalStd {} impl CoreEq for u32 {}", fc.ref.strings);
+    let hir_std =
+        expr_tests
+            .frontend("pub struct LocalStd {} impl LocalStd {} impl CoreEq for u32 {}", fc.ref.strings);
     var hir_std_mut = hir_std;
     hir_std_mut.pkg = luna_base.PackageId.new(1u16).unwrap();
     let rstd = ingest.ingest_file(fc.ref, hir_std_mut.ref);
 
     -- Helper file in package 3 (`user_b`, non-trusted user package) with unmounted impl blocks.
-    let hir_ub = expr_tests.frontend("pub struct LocalB {} impl LocalB {} impl CoreEq for u32 {}", fc.ref.strings);
+    let hir_ub =
+        expr_tests.frontend("pub struct LocalB {} impl LocalB {} impl CoreEq for u32 {}", fc.ref.strings);
     var hir_ub_mut = hir_ub;
     hir_ub_mut.pkg = luna_base.PackageId.new(3u16).unwrap();
     let rub = ingest.ingest_file(fc.ref, hir_ub_mut.ref);
@@ -1963,17 +1983,16 @@ test orphan_rule_checks_unmounted_impls_and_6builtin_exemption_symmetry {
 }
 
 test final_implementation_and_associated_slots_reject_overrides_in_either_order {
-    let conflicting =
-        [
-            "trait Flag {} final impl Flag for T where T {} impl Flag for bool {} ",
-            "trait Flag {} impl Flag for bool {} final impl Flag for T where T {} ",
-            "trait Family { assoc Item: Type; } "
-            "impl Family for T where T { final assoc Item: Type = T; } "
-            "impl Family for u32 { assoc Item: Type = bool; } ",
-            "trait Family { final assoc Item: Type; } "
-            "impl Family for u32 { assoc Item: Type = bool; } "
-            "impl Family for T where T { assoc Item: Type = T; } ",
-        ];
+    let conflicting = [
+        "trait Flag {} final impl Flag for T where T {} impl Flag for bool {} ",
+        "trait Flag {} impl Flag for bool {} final impl Flag for T where T {} ",
+        "trait Family { assoc Item: Type; } "
+        "impl Family for T where T { final assoc Item: Type = T; } "
+        "impl Family for u32 { assoc Item: Type = bool; } ",
+        "trait Family { final assoc Item: Type; } "
+        "impl Family for u32 { assoc Item: Type = bool; } "
+        "impl Family for T where T { assoc Item: Type = T; } ",
+    ];
     for text in conflicting {
         var code = 0u16;
         let src = std.fmt.format("{}fn main() {{}}", text);
@@ -1988,12 +2007,14 @@ test final_associated_equation_survives_mount_and_other_slots_can_specialize {
     let path = std.fmt.format("/tmp/luna-final-slot-{}.flimg", std.process.id());
     let (key, iface) = do {
         var provider = Fcu.new(target);
-        let file = expr_tests.frontend(
-            "pub trait Family { assoc Fixed: Type; assoc Open: Type; } "
-            "impl Family for T where T { assoc Open: Type = bool; final assoc Fixed: Type = T; } "
-            "impl Family for u32 { assoc Fixed: Type = u32; assoc Open: Type = u64; }",
-            provider.ref.strings,
-        );
+        let file =
+            expr_tests
+                .frontend(
+                    "pub trait Family { assoc Fixed: Type; assoc Open: Type; } "
+                    "impl Family for T where T { assoc Open: Type = bool; final assoc Fixed: Type = T; } "
+                    "impl Family for u32 { assoc Fixed: Type = u32; assoc Open: Type = u64; }",
+                    provider.ref.strings,
+                );
         let input = UnitInput.new(file.ref, ingest.ingest_file(provider.ref, file.ref)).unwrap();
         do {
             var thread = luna_fcu.PerThread<provider.ref>.new(0u16);
@@ -2016,10 +2037,18 @@ test final_associated_equation_survives_mount_and_other_slots_can_specialize {
     var pt = luna_fcu.PerThread<reader.ref>.new(0u16);
     for i in 0usize..4usize {
         let subject = if i < 2usize { abstract } else { TermId.ty_u32 }
-        let outcome = luna_resolution.normalize_assoc_type(
-            pt.ref, TypeRef.pure_core(subject), iface, (i % 2usize).as(u16), .runtime_phase,
-            unit.ref.overlay, unit.ref.inf, unit.ref.ptc,
-        );
+        let outcome =
+            luna_resolution
+                .normalize_assoc_type(
+                    pt.ref,
+                    TypeRef.pure_core(subject),
+                    iface,
+                    (i % 2usize).as(u16),
+                    .runtime_phase,
+                    unit.ref.overlay,
+                    unit.ref.inf,
+                    unit.ref.ptc,
+                );
         if i == 1usize {
             std.panic.assert(outcome matches .rigid_projection(_));
         } else {

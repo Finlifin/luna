@@ -232,8 +232,14 @@ fn verify_marker_type(
                     _ => return error ElabErr.InvalidType,
                 }
                 for i in 0usize..items.len() {
-                    verify_marker_type<
-                        fc>(tq, target_trait, phase, items.get(i).unwrap(), visited, depth + 1u32)!;
+                    verify_marker_type<fc>(
+                        tq,
+                        target_trait,
+                        phase,
+                        items.get(i).unwrap(),
+                        visited,
+                        depth + 1u32,
+                    )!;
                 }
                 return;
             }

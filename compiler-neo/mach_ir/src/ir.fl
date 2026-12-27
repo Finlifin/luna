@@ -97,8 +97,7 @@ impl Copy for MachInstFlags {}
 impl Eq for MachInstFlags {
     fn eq(*self, other: *Self) -> bool
     where
-        outcomes read(self, other) =
-        self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
+        outcomes read(self, other) = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
 }
 
 impl Debug for MachInstFlags {
@@ -507,7 +506,8 @@ where
 
     fn capture(*self, source: Slice<T>) -> !AllocErr void
     where
-        outcomes modify(self.first) and self.tail.grow_effect(alloc) and read(source) and connect(source, self),
+        outcomes
+            modify(self.first) and self.tail.grow_effect(alloc) and read(source) and connect(source, self),
     {
         for i in 0usize..source.len().min(4usize) {
             self.first[i].* = source[i].*;
@@ -639,12 +639,14 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     {
         self.blocks.len()
     }
+
     pub fn vreg_count(*self) -> usize
     where
         outcomes read(self),
     {
         self.vreg_classes.len()
     }
+
     pub fn spill_slot_count(*self) -> usize = self.spill_slots.len();
     pub fn spl_node_count(*self) -> usize = self.spl_nodes.len();
 
@@ -965,12 +967,13 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         var arguments = BlockIds<VReg, A, alloc>.new();
         arguments.capture(edge_args)!;
         self.block_insts.try_extend_from_slice(insts)!;
-        self.reserve_block_edges(
-            p_slice.len_usize(),
-            s_slice.len_usize(),
-            pr_slice.len_usize(),
-            ea_slice.len_usize(),
-        )! {
+        self
+            .reserve_block_edges(
+                p_slice.len_usize(),
+                s_slice.len_usize(),
+                pr_slice.len_usize(),
+                ea_slice.len_usize(),
+            )! {
             err => {
                 self.block_insts.truncate(i_start);
                 return error err;
@@ -1002,8 +1005,10 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     where
         outcomes self.mutate_outcomes(alloc) and read(insts, params, succs, preds, edge_args),
     {
-        deliver_domain_alloc<
-            alloc>(MachErr, self.try_set_block_contents(block, insts, params, succs, preds, edge_args))
+        deliver_domain_alloc<alloc>(
+            MachErr,
+            self.try_set_block_contents(block, insts, params, succs, preds, edge_args),
+        )
     }
 
     pub fn try_add_spl(*self, node: SplKind) -> ![AllocErr, MachErr] SplNodeId
@@ -1104,19 +1109,23 @@ test rewriting_a_block_can_exchange_its_own_edge_columns {
     }
     let inst = f.push_inst(1u16, Slice<MachOperand>.empty()).unwrap();
     let empty = Slice<VReg>.empty();
-    f.set_block_contents(center, [inst].as_slice(), empty, after.as_slice(), before.as_slice(), empty).unwrap();
+    f
+        .set_block_contents(center, [inst].as_slice(), empty, after.as_slice(), before.as_slice(), empty)
+        .unwrap();
 
     -- Each write can grow both backing columns. Read both source ranges
     -- from the function, including the portion beyond the inline prefix.
     for _ in 0usize..3usize {
-        f.set_block_contents(
-            center,
-            f.block_inst_slice(center),
-            empty,
-            f.block_pred_slice(center),
-            f.block_succ_slice(center),
-            empty,
-        ).unwrap();
+        f
+            .set_block_contents(
+                center,
+                f.block_inst_slice(center),
+                empty,
+                f.block_pred_slice(center),
+                f.block_succ_slice(center),
+                empty,
+            )
+            .unwrap();
     }
     std.panic.assert_eq(f.block_inst_slice(center)[0usize].*, inst);
     for i in 0usize..6usize {

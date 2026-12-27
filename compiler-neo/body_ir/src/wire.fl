@@ -763,8 +763,9 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                 op == RawPatOp.lit_pending => src.resolve_symbol(high_raw)!.raw_u32(),
                 else => high_raw,
             }
-            deliver_alloc<
-                alloc>(body.ref.patterns.hot.try_push(PatHotRow { op: op, data: pack2(low, high) }))!;
+            deliver_alloc<alloc>(
+                body.ref.patterns.hot.try_push(PatHotRow { op: op, data: pack2(low, high) }),
+            )!;
         }
 
         deliver_alloc<alloc>(body.ref.patterns.spans.try_reserve(p_cnt))!;
@@ -893,11 +894,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
                 kind == DecisionKind.test_literal
                     and pattern.is_some()
                     and body.ref.pat_op(pattern.unwrap()) == RawPatOp.lit_pending
-            {
-                decode_word(src, high_raw, .symbol)!
-            } else {
-                high_raw
-            }
+            { decode_word(src, high_raw, .symbol)! } else { high_raw }
             let yes = read_decision_opt(src, n_cnt)!;
             let no = read_decision_opt(src, n_cnt)!;
             let witness = read_witness_opt(src, w_cnt)!;
@@ -1116,9 +1113,14 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
             )
             .unwrap();
     let point = ItemRelSpan.direct(0u32, 0u32).unwrap();
-    let e_str = b.push_expr(
-        RawOp.lit_str, str_sym.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_str), .span = point,
-    );
+    let e_str =
+        b
+            .push_expr(
+                RawOp.lit_str,
+                str_sym.raw_u32().as(u64),
+                TypeRef.pure_core(TermId.ty_str),
+                .span = point,
+            );
     let e_fn = b.push_expr(RawOp.function, callee.raw_u32().as(u64), open_ty);
     let pat = b.push_pattern(RawPatOp.wild, 0u64);
     let arms = [MatchArm { pattern: pat, body: e_fn, guard: null, reachable: true }];
@@ -1220,7 +1222,9 @@ test projected_delivery_checks_the_owner_slot_and_reserved_field_column {
         source: .from_local_field { local: 3u32, field: 9u32 },
     }
     emit_delivery(wire.ref, item).unwrap();
-    let decoded = read_delivery(wire.ref, 4usize, 0usize)! { _ => std.panic.panic("decode delivery"), }
+    let decoded = read_delivery(wire.ref, 4usize, 0usize)! {
+        _ => std.panic.panic("decode delivery"),
+    }
     std.panic.assert_eq(decoded.source, item.source);
     std.panic.assert_eq(decoded.target_hole, item.target_hole);
     wire.pos = 0usize;

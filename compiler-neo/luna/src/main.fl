@@ -87,7 +87,14 @@ fn dispatch(args: *Arguments) -> i32 {
             or .inspect_cmd(_)
             or .dump_cmd(_)
             or .eval_cmd(_);
-    common.show(result, plan.opts, args.parsed.command_name(1usize).unwrap(), started, .payload_envelope = envelope)
+    common
+        .show(
+            result,
+            plan.opts,
+            args.parsed.command_name(1usize).unwrap(),
+            started,
+            .payload_envelope = envelope,
+        )
 }
 
 fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine) -> !DriverErr DriverResponse {
@@ -96,12 +103,13 @@ fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine) -> !DriverEr
     if cmd == .format_cmd {
         let count = args.parsed.count("path");
         if count <= 1usize {
-            return engine.execute_file(
-                cmd,
-                req.path,
-                plan.mode.*,
-                .stdin_filepath = args.value("stdin-filepath"),
-            );
+            return engine
+                .execute_file(
+                    cmd,
+                    req.path,
+                    plan.mode.*,
+                    .stdin_filepath = args.value("stdin-filepath"),
+                );
         }
         var combined = String.new();
         var exit_code = 0i32;

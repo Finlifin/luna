@@ -312,8 +312,7 @@ test wasm_mvp_bulk_simd_encoding {
             0x64u8,
             0xFDu8,
             0x79u8,
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 
@@ -323,7 +322,9 @@ test wasm_import_field_can_borrow_an_earlier_import_name {
     m.add_import("m", "borrowed", WasmImportDesc.func(t)).unwrap();
     let part = m.str_bytes_slice().slice(1usize, 9usize).unwrap();
     let field = std.text.from_utf8(part.ref).unwrap();
-    m.add_import("a second module name that grows the original slab", field, WasmImportDesc.func(t)).unwrap();
+    m
+        .add_import("a second module name that grows the original slab", field, WasmImportDesc.func(t))
+        .unwrap();
     let span = m.import_at(1usize).unwrap().field_name;
     let bytes = m.str_bytes_slice().slice(span.start_usize(), span.end_usize()).unwrap();
     std.panic.assert_eq(std.text.from_utf8(bytes.ref).unwrap(), "borrowed");
@@ -929,8 +930,7 @@ test flow_to_wasm_canonical_subops_ptr_elem_and_bit_slice {
                     n_px.raw_u32(),
                     n_cm.raw_u32(),
                     n_ret.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     g.try_update_region_row(root_rid, rrow)! {
         _ => std.panic.panic("update root region failed"),
@@ -1192,8 +1192,7 @@ test wave3_wasm_gamma_switch_dense_sparse_and_stack_slot_loop {
                     n_ld16b.raw_u32(),
                     n_dense.raw_u32(),
                     n_sparse.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     g.try_update_region_row(root_rid, rrow)! {
         _ => std.panic.panic("update root failed"),
@@ -1542,8 +1541,7 @@ test wave3_wasm_simd_op_simd_mem_err_and_runtime_bitops {
                     n_ew.raw_u32(),
                     n_ee.raw_u32(),
                     n_ee_catch.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     g.try_update_region_row(root_rid, rrow)! {
         _ => std.panic.panic("update root failed"),
@@ -1878,8 +1876,7 @@ test wave4_wasm_region_out_and_mulhi_27_to_30 {
                     n_gb.raw_u32(),
                     n_ro.raw_u32(),
                     n_add.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     g.try_update_region_row(root_rid, rrow)! {
         _ => std.panic.panic("update wave4 wasm root failed"),
@@ -2034,8 +2031,7 @@ test wasm_dedicated_memory_float_ref_and_table_ops {
             0x11u8,
             0x00u8,
             0x01u8,
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 }
 
@@ -2107,8 +2103,7 @@ test wasm_natural_align_and_exact_simd_lanes {
             0xFDu8,
             0x21u8,
             0x01u8, -- f64x2.extract_lane 1
-        ]
-            .as_slice(),
+        ].as_slice(),
     );
 
     -- Verify shuffle header `0xFD 0x0D` + 16 lanes (0..7, 16..22, 31)
@@ -2632,8 +2627,7 @@ test snd_nat_01_wasm_simd_swizzle_dyn_u8_u32_f32_and_32b_reject {
                             [
                                 FlowValId.out_at(n_t.raw_u32()).unwrap(),
                                 FlowValId.out_at(n_i.raw_u32()).unwrap(),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             Slice<StateChainId>.empty(),
                             [ty_i64].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -2827,136 +2821,131 @@ test wasm_core20_binary_structural_validator_accepts_and_rejects {
         );
 
     -- Reject out-of-order standard sections (Memory(5) before Type(1))
-    let bad_order =
-        [
-            0x00u8,
-            0x61u8,
-            0x73u8,
-            0x6Du8,
-            0x01u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            5u8,
-            3u8,
-            1u8,
-            0u8,
-            1u8,
-            1u8,
-            1u8,
-            0u8,
-        ];
+    let bad_order = [
+        0x00u8,
+        0x61u8,
+        0x73u8,
+        0x6Du8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        5u8,
+        3u8,
+        1u8,
+        0u8,
+        1u8,
+        1u8,
+        1u8,
+        0u8,
+    ];
     std.panic.assert(validate_wasm_binary(bad_order.as_slice()) matches error WasmErr.InvalidSectionId);
 
     -- Reject Function section without matching Code section count
-    let bad_fc_mismatch =
-        [
-            0x00u8,
-            0x61u8,
-            0x73u8,
-            0x6Du8,
-            0x01u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            1u8,
-            4u8,
-            1u8,
-            0x60u8,
-            0u8,
-            0u8,
-            3u8,
-            2u8,
-            1u8,
-            0u8,
-        ];
+    let bad_fc_mismatch = [
+        0x00u8,
+        0x61u8,
+        0x73u8,
+        0x6Du8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        1u8,
+        4u8,
+        1u8,
+        0x60u8,
+        0u8,
+        0u8,
+        3u8,
+        2u8,
+        1u8,
+        0u8,
+    ];
     std
         .panic
         .assert(validate_wasm_binary(bad_fc_mismatch.as_slice()) matches error WasmErr.SignatureMismatch);
 
     -- Reject duplicate export names in raw binary
-    let bad_dup_export =
-        [
-            0x00u8,
-            0x61u8,
-            0x73u8,
-            0x6Du8,
-            0x01u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            5u8,
-            3u8,
-            1u8,
-            0u8,
-            1u8,
-            7u8,
-            9u8,
-            2u8,
-            1u8,
-            0x61u8,
-            2u8,
-            0u8,
-            1u8,
-            0x61u8,
-            2u8,
-            0u8,
-        ];
+    let bad_dup_export = [
+        0x00u8,
+        0x61u8,
+        0x73u8,
+        0x6Du8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        5u8,
+        3u8,
+        1u8,
+        0u8,
+        1u8,
+        7u8,
+        9u8,
+        2u8,
+        1u8,
+        0x61u8,
+        2u8,
+        0u8,
+        1u8,
+        0x61u8,
+        2u8,
+        0u8,
+    ];
     std.panic.assert(validate_wasm_binary(bad_dup_export.as_slice()) matches error WasmErr.DuplicateExport);
 
     -- Reject memory limits > 65536 pages in raw binary (min = 65537 -> [0x81, 0x80, 0x04])
-    let bad_mem_cap =
-        [
-            0x00u8,
-            0x61u8,
-            0x73u8,
-            0x6Du8,
-            0x01u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            5u8,
-            5u8,
-            1u8,
-            0u8,
-            0x81u8,
-            0x80u8,
-            0x04u8,
-        ];
+    let bad_mem_cap = [
+        0x00u8,
+        0x61u8,
+        0x73u8,
+        0x6Du8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        5u8,
+        5u8,
+        1u8,
+        0u8,
+        0x81u8,
+        0x80u8,
+        0x04u8,
+    ];
     std.panic.assert(validate_wasm_binary(bad_mem_cap.as_slice()) matches error WasmErr.InvalidLimits);
 
     -- Reject non-void start function in raw binary
-    let bad_start =
-        [
-            0x00u8,
-            0x61u8,
-            0x73u8,
-            0x6Du8,
-            0x01u8,
-            0x00u8,
-            0x00u8,
-            0x00u8,
-            1u8,
-            5u8,
-            1u8,
-            0x60u8,
-            1u8,
-            0x7Fu8,
-            0u8,
-            3u8,
-            2u8,
-            1u8,
-            0u8,
-            8u8,
-            1u8,
-            0u8,
-            10u8,
-            4u8,
-            1u8,
-            2u8,
-            0u8,
-            0x0Bu8,
-        ];
+    let bad_start = [
+        0x00u8,
+        0x61u8,
+        0x73u8,
+        0x6Du8,
+        0x01u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        1u8,
+        5u8,
+        1u8,
+        0x60u8,
+        1u8,
+        0x7Fu8,
+        0u8,
+        3u8,
+        2u8,
+        1u8,
+        0u8,
+        8u8,
+        1u8,
+        0u8,
+        10u8,
+        4u8,
+        1u8,
+        2u8,
+        0u8,
+        0x0Bu8,
+    ];
     std.panic.assert(validate_wasm_binary(bad_start.as_slice()) matches error WasmErr.SignatureMismatch);
 }
 
@@ -3052,8 +3041,7 @@ test wasm_multiwidth_simd128_i16x8_i32x4_i64x2_lowering {
                             [
                                 FlowValId.out_at(n_splat32_a.raw_u32()).unwrap(),
                                 FlowValId.out_at(n_splat32_b.raw_u32()).unwrap(),
-                            ]
-                                .as_slice(),
+                            ].as_slice(),
                             Slice<StateChainId>.empty(),
                             [ty_i64].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -3134,8 +3122,7 @@ test wasm_multiwidth_simd128_i16x8_i32x4_i64x2_lowering {
                     n_bmask32.raw_u32(),
                     n_splat64.raw_u32(),
                     n_ext64.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
     rrow.results = g.push_extra_words([FlowValId.out_at(n_ext64.raw_u32()).unwrap().raw_u32()].as_slice());
     g.try_update_region_row(r0, rrow)! {

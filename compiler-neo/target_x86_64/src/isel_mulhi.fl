@@ -78,8 +78,7 @@ where
                         [
                             MachOperand.def_reg(dst, RegClass.gpr64),
                             MachOperand.use_reg(reused_r, RegClass.gpr64),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                         .flags = cf,
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
@@ -93,8 +92,7 @@ where
                         [
                             MachOperand.def_reg(dst, RegClass.gpr64),
                             MachOperand.use_reg(orig_r, RegClass.gpr64),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
@@ -120,8 +118,7 @@ where
                         MachOperand.def_reg(dst, RegClass.gpr64),
                         MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
                         MachOperand.imm_i32(rem_sh.as(i32)),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = sf,
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
@@ -142,8 +139,7 @@ where
                         MachOperand.def_reg(dst, RegClass.gpr64),
                         MachOperand.tied_use(ext_v, RegClass.gpr64, 0u8),
                         MachOperand.imm_i32(rem_sh.as(i32)),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = sf,
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
@@ -271,8 +267,7 @@ where
                             MachOperand.def_reg(prod, RegClass.gpr64),
                             MachOperand.use_reg(a_ext, RegClass.gpr64),
                             MachOperand.imm_i32(m_i32),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                         .flags = mf,
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
@@ -300,8 +295,7 @@ where
                             MachOperand.def_reg(prod, RegClass.gpr64),
                             MachOperand.tied_use(a_ext, RegClass.gpr64, 0u8),
                             MachOperand.use_reg(b_ext, RegClass.gpr64),
-                        ]
-                            .as_slice(),
+                        ].as_slice(),
                         .flags = mf,
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
@@ -319,8 +313,7 @@ where
                         MachOperand.def_reg(dst, RegClass.gpr64),
                         MachOperand.tied_use(prod, RegClass.gpr64, 0u8),
                         MachOperand.imm_i32(32i32),
-                    ]
-                        .as_slice(),
+                    ].as_slice(),
                     .flags = sf,
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
@@ -353,8 +346,7 @@ where
                     MachOperand.def_reg(prod, RegClass.gpr64),
                     MachOperand.tied_use(a_ext, RegClass.gpr64, 0u8),
                     MachOperand.use_reg(b_ext, RegClass.gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
                 .flags = mf,
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
@@ -370,8 +362,7 @@ where
                     MachOperand.def_reg(dst, RegClass.gpr64),
                     MachOperand.tied_use(prod, RegClass.gpr64, 0u8),
                     MachOperand.imm_i32(32i32),
-                ]
-                    .as_slice(),
+                ].as_slice(),
                 .flags = sf,
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
@@ -410,8 +401,7 @@ where
                     MachOperand.fixed_use_reg(a_copy, RegClass.gpr64, PReg.gp(0u8).unwrap()),
                     MachOperand.use_reg(b_copy, RegClass.gpr64),
                     MachOperand.clobber(PReg.gp(0u8).unwrap(), RegClass.gpr64),
-                ]
-                    .as_slice(),
+                ].as_slice(),
                 .flags = mf,
             )! {
             _ => return error X86CodegenErr.MachIrFailure,

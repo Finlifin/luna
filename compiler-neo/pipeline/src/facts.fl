@@ -239,9 +239,9 @@ where
 
 -- Call edge classification for Proposal 0004 bounded_stack_bytes closure aggregation.
 pub enum CallEdgeKind {
-    direct_call,          -- Ordinary direct call (or flurry_rt atomic CGU primitive)
-    osdc_suspend_trunc,   -- Unhandled Capturing/Async perform: truncated on S, handler runs on S0
-    osdc_drop_on_s0,      -- Unwind DropNode thunk executed on S0: 0 extra coroutine stack depth
+    direct_call,        -- Ordinary direct call (or flurry_rt atomic CGU primitive)
+    osdc_suspend_trunc, -- Unhandled Capturing/Async perform: truncated on S, handler runs on S0
+    osdc_drop_on_s0,    -- Unwind DropNode thunk executed on S0: 0 extra coroutine stack depth
 }
 
 derive Clone, Copy, Eq, Debug for CallEdgeKind;
@@ -447,76 +447,74 @@ test compute_all_closure_stack_bounds_matches_per_root {
     -- 3 (frame 16) -> 4 (frame 16) -> 3 (recursion cycle)
     -- 5 (frame 16) -> 3 (calls into cycle)
     -- 6 (frame 16, dynamic call)
-    let edges =
-        [
-            ClosureCallEdge { callee_idx: 1u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
-            ClosureCallEdge { callee_idx: 2u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
-            ClosureCallEdge { callee_idx: 2u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
-            ClosureCallEdge { callee_idx: 0u32, kind: .osdc_suspend_trunc, suspend_args_ret_bytes: 32u32 },
-            ClosureCallEdge { callee_idx: 0u32, kind: .osdc_drop_on_s0, suspend_args_ret_bytes: 0u32 },
-            ClosureCallEdge { callee_idx: 4u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
-            ClosureCallEdge { callee_idx: 3u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
-            ClosureCallEdge { callee_idx: 3u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
-        ];
-    let nodes =
-        [
-            ClosureFnFacts {
-                frame_bytes: 32u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 0usize,
-                edge_len: 2usize,
-            },
-            ClosureFnFacts {
-                frame_bytes: 48u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 2usize,
-                edge_len: 3usize,
-            },
-            ClosureFnFacts {
-                frame_bytes: 16u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 5usize,
-                edge_len: 0usize,
-            },
-            ClosureFnFacts {
-                frame_bytes: 16u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 5usize,
-                edge_len: 1usize,
-            },
-            ClosureFnFacts {
-                frame_bytes: 16u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 6usize,
-                edge_len: 1usize,
-            },
-            ClosureFnFacts {
-                frame_bytes: 16u32,
-                has_dynamic_call: false,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 7usize,
-                edge_len: 1usize,
-            },
-            ClosureFnFacts {
-                frame_bytes: 16u32,
-                has_dynamic_call: true,
-                has_unbounded_extern_c: false,
-                is_exact_machine: true,
-                edge_start: 8usize,
-                edge_len: 0usize,
-            },
-        ];
+    let edges = [
+        ClosureCallEdge { callee_idx: 1u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+        ClosureCallEdge { callee_idx: 2u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+        ClosureCallEdge { callee_idx: 2u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+        ClosureCallEdge { callee_idx: 0u32, kind: .osdc_suspend_trunc, suspend_args_ret_bytes: 32u32 },
+        ClosureCallEdge { callee_idx: 0u32, kind: .osdc_drop_on_s0, suspend_args_ret_bytes: 0u32 },
+        ClosureCallEdge { callee_idx: 4u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+        ClosureCallEdge { callee_idx: 3u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+        ClosureCallEdge { callee_idx: 3u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+    ];
+    let nodes = [
+        ClosureFnFacts {
+            frame_bytes: 32u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 0usize,
+            edge_len: 2usize,
+        },
+        ClosureFnFacts {
+            frame_bytes: 48u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 2usize,
+            edge_len: 3usize,
+        },
+        ClosureFnFacts {
+            frame_bytes: 16u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 5usize,
+            edge_len: 0usize,
+        },
+        ClosureFnFacts {
+            frame_bytes: 16u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 5usize,
+            edge_len: 1usize,
+        },
+        ClosureFnFacts {
+            frame_bytes: 16u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 6usize,
+            edge_len: 1usize,
+        },
+        ClosureFnFacts {
+            frame_bytes: 16u32,
+            has_dynamic_call: false,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 7usize,
+            edge_len: 1usize,
+        },
+        ClosureFnFacts {
+            frame_bytes: 16u32,
+            has_dynamic_call: true,
+            has_unbounded_extern_c: false,
+            is_exact_machine: true,
+            edge_start: 8usize,
+            edge_len: 0usize,
+        },
+    ];
 
     let all = compute_all_closure_stack_bounds(nodes.as_slice(), edges.as_slice());
     std.panic.assert_eq(all.len(), nodes.len());

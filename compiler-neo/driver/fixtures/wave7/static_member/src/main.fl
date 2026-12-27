@@ -1,7 +1,9 @@
 mod api;
+
 use api.Shift;
 
 struct Add {}
+
 struct Sub {}
 
 impl Shift for Add {
@@ -9,11 +11,10 @@ impl Shift for Add {
         n + amount
     }
 }
+
 impl Shift for Sub {}
 
-fn apply(n: i32, comptime by: i32) -> i32
-where T :- Shift
-{
+fn apply(n: i32, comptime by: i32) -> i32 where T :- Shift {
     T.adjust(n, by)
 }
 

@@ -349,7 +349,10 @@ impl LanguageItems {
                         primary
                             or (trusted(input, file.pkg.*)
                                 and (fc.strings.get(owner.name)
-                                    matches "AsCell"? or "Send"? or "Sync"? or "TuplePatternView"?))
+                                    matches "AsCell"?
+                                    or "Send"?
+                                    or "Sync"?
+                                    or "TuplePatternView"?))
                     {
                         record(result.ref.runtime, result.ref.runtime_keys, owner.name, id);
                         order.push(owner.name);

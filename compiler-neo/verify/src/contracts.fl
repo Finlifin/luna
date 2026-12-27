@@ -97,13 +97,14 @@ fn is_synthetic_optional(
         .control_flow(.block { op, statements, result: child?, ... })
             if statements.is_empty()
                 or op == .call_prep
-                or all_comptime_temp_stmts(body, statements) => is_synthetic_optional(
-            pool,
-            body,
-            child,
-            bindings,
-            .depth = depth + 1u32,
-        ),
+                or all_comptime_temp_stmts(body, statements) =>
+            is_synthetic_optional(
+                pool,
+                body,
+                child,
+                bindings,
+                .depth = depth + 1u32,
+            ),
         .local_read(local) => {
             for i in 0usize..bindings.len() {
                 let entry = bindings[i].*;
@@ -217,7 +218,16 @@ fn abstract_view(
     return error VerifyErr.CfgMalformed while pool.tag_of(carrier) != luna_pool.RawTermTag.pointer
         or pool.data_of(carrier) != subject.core.raw_u32();
 
-    jobs.push(.resolve { id: id, member: member, subject: subject.core, concrete_impl: concrete_impl, symbolic: symbolic.is_some() });
+    jobs
+        .push(
+            .resolve {
+                id: id,
+                member: member,
+                subject: subject.core,
+                concrete_impl: concrete_impl,
+                symbolic: symbolic.is_some(),
+            },
+        );
     jobs.push(.visit(receiver, depth + 1u32, ViewMode { with_fc: false }));
     jobs.push(.capture);
 }
@@ -263,27 +273,25 @@ impl PendingView {
         let actual = receiver_term(pool, self.path)!;
         if self.implementation is decl? do {
             let selected = pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, decl.raw_u32());
-            let args =
-                [
-                    self.member.raw_u32(),
-                    TermId.ty_memory_view.raw_u32(),
-                    2u32,
-                    1u32,
-                    self.subject.raw_u32(),
-                    selected.raw_u32(),
-                    actual.raw_u32(),
-                ];
-            return pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice());
-        }
-        let args =
-            [
+            let args = [
                 self.member.raw_u32(),
                 TermId.ty_memory_view.raw_u32(),
-                1u32,
+                2u32,
                 1u32,
                 self.subject.raw_u32(),
+                selected.raw_u32(),
                 actual.raw_u32(),
             ];
+            return pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice());
+        }
+        let args = [
+            self.member.raw_u32(),
+            TermId.ty_memory_view.raw_u32(),
+            1u32,
+            1u32,
+            self.subject.raw_u32(),
+            actual.raw_u32(),
+        ];
         pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice())
     }
 }
@@ -740,9 +748,7 @@ fn witnessed_pointer(
     expansions: *Vec<ViewExpansion>,
 ) -> !VerifyErr void {
     let head = BodyExprView<.body = body> { id: call.function.ok_or(VerifyErr.CfgMalformed)! }
-    let .call(.method { member, iface, subject, ... }) = head else {
-        return error VerifyErr.CfgMalformed;
-    }
+    let .call(.method { member, iface, subject, ... }) = head else { return error VerifyErr.CfgMalformed; }
     return error VerifyErr.CfgMalformed while subject != witness.subject or iface != witness.trait_decl;
     -- The method packet can name the provided method or the trait
     -- requirement. In both cases keep the requirement as the public
@@ -753,15 +759,18 @@ fn witnessed_pointer(
     return error VerifyErr.CfgMalformed while member != required and member != concrete;
     return error VerifyErr.CfgMalformed while (conformance.requirement(fc, concrete)!) != required;
     let sig = signatures.Signature.read(fc, required, .implementation = concrete)!;
-    return error VerifyErr.CfgMalformed while not sig.declares_reach or not sig.views.is_empty()
+    return error VerifyErr.CfgMalformed while not sig.declares_reach
+        or not sig.views.is_empty()
         or (sig.returns.is_empty() and not sig.proved_empty);
     var i = sig.returns.len();
     return error VerifyErr.MemoryBudgetExceeded(id) while i > 65536usize;
     while i > 0usize {
         i -= 1usize;
         let path = sig.returns.get(i).unwrap();
-        return error VerifyErr.CfgMalformed while path.root != .param or path.carried
-            or path.projection.is_some() or path.ordinal.as(usize) >= call.count();
+        return error VerifyErr.CfgMalformed while path.root != .param
+            or path.carried
+            or path.projection.is_some()
+            or path.ordinal.as(usize) >= call.count();
         let actual = call.argument(body, path.ordinal.as(usize))!;
         var roots = Vec<Place>.new();
         roots.push(path);
@@ -802,11 +811,14 @@ fn expand_spec_view_call(
         root_alloc.push(f.target == Place.ALLOC_ONLY_KILL);
     }
     return false while roots.is_empty();
-    expansions.push(ViewExpansion {
-        roots: roots,
-        root_alloc: root_alloc,
-        alloc_cell: spec_is_alloc_only_cell(fc, callee),
-    });
+    expansions
+        .push(
+            ViewExpansion {
+                roots: roots,
+                root_alloc: root_alloc,
+                alloc_cell: spec_is_alloc_only_cell(fc, callee),
+            }
+        );
     jobs.push(.expand(id, track));
     jobs.push(.visit(arg, depth + 1u32, ViewMode {}));
     jobs.push(.capture);
@@ -914,7 +926,11 @@ fn select_views(
     jobs: *Vec<ViewJob>,
 ) -> !VerifyErr Vec<Binding> {
     let v = BodyExprView<.body = body> { id: id }
-    let .control_flow(.select_arm { scrutinee, plan, ... }) = v else { return error VerifyErr.CfgMalformed; }
+    let .control_flow(
+        .select_arm { scrutinee, plan, ... },
+    ) = v else {
+        return error VerifyErr.CfgMalformed;
+    }
     let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
     var scope = Vec<Binding>.new();
     scope.extend_from_slice(bindings);
@@ -965,29 +981,26 @@ fn views(
     }
     jobs.push(.visit(id, depth, initial));
     while jobs.pop() is job? do {
-        let current = if scopes.is_empty() {
-            bindings
-        } else {
-            scopes[scopes.len() - 1usize].as_slice()
-        }
+        let current = if scopes.is_empty() { bindings } else { scopes[scopes.len() - 1usize].as_slice() }
         job match {
             .visit(expr, level, mode) => {
                 if mode.kills {
                     jobs.push(.sync);
                 }
-                let child = view_one(
-                    pool,
-                    body,
-                    expr,
-                    view_output(out, captures.ref),
-                    level,
-                    current,
-                    mode,
-                    if mode.symbolic { symbolic } else { null },
-                    if mode.with_fc { fc } else { null },
-                    jobs.ref,
-                    expansions.ref,
-                )!;
+                let child =
+                    view_one(
+                        pool,
+                        body,
+                        expr,
+                        view_output(out, captures.ref),
+                        level,
+                        current,
+                        mode,
+                        if mode.symbolic { symbolic } else { null },
+                        if mode.with_fc { fc } else { null },
+                        jobs.ref,
+                        expansions.ref,
+                    )!;
                 if child is nested? do {
                     scopes.push(nested);
                 }
@@ -1000,7 +1013,17 @@ fn views(
             .assign(expr, local, synth) =>
                 assign_view(expr, local, synth, captures.pop().unwrap(), scopes[scopes.len() - 1usize])!,
             .select(expr, level, mode) => {
-                let nested = select_views(pool, body, expr, level, mode, captures.pop().unwrap(), current, jobs.ref)!;
+                let nested =
+                    select_views(
+                        pool,
+                        body,
+                        expr,
+                        level,
+                        mode,
+                        captures.pop().unwrap(),
+                        current,
+                        jobs.ref,
+                    )!;
                 scopes.push(nested);
             },
             .resolve { id: expr, member, subject, concrete_impl, symbolic: record } => {
@@ -1107,7 +1130,17 @@ fn view_one(
                         let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
                         let result = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
                         if (is_pointer_carrier(unit.pool, result.core)!) {
-                            witnessed_pointer(unit, body, id, call, witness, impl_decl, depth, jobs, expansions)!;
+                            witnessed_pointer(
+                                unit,
+                                body,
+                                id,
+                                call,
+                                witness,
+                                impl_decl,
+                                depth,
+                                jobs,
+                                expansions,
+                            )!;
                             return null;
                         }
                         if call.count() == 1usize {
@@ -1168,8 +1201,8 @@ fn view_one(
             }
             abstract_view(pool.ok_or(VerifyErr.CfgMalformed)!, body, id, depth, symbolic, jobs)!;
         },
-        .call(.simple { ... }) or .call(.general { ... }) or .call(.planned { ... })
-            if symbolic.is_none() => {
+        .call(.simple { ... }) or .call(.general { ... }) or .call(.planned { ... }) if symbolic
+            .is_none() => {
             let out_ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core;
             let out_is_pointer = if pool is store? do { is_pointer_carrier(store, out_ty)! } else { false }
             return error VerifyErr.CfgMalformed while out_ty != TermId.ty_memory_view
@@ -1389,8 +1422,7 @@ fn view_one(
                 let arg = site.argument(body, i)!;
                 let arg_view = BodyExprView<.body = body> { id: arg }
                 continue while arg_view
-                    matches .unit_val
-                    or .constant(
+                    matches .unit_val or .constant(
                         .boolean(_) or .signed(_) or .unsigned(_) or .character(_) or .float_bits { ... },
                     );
                 jobs.push(.visit(arg, next, argument));
@@ -1399,8 +1431,8 @@ fn view_one(
                 jobs.push(.visit(callback, next, argument));
             }
         },
-        .spec_op(.unary { kind: _, operand: x }) or .memory(.unary { op: _, value: x }) =>
-            jobs.push(.visit(x, next, plain)),
+        .spec_op(.unary { kind: _, operand: x })
+        or .memory(.unary { op: _, value: x }) => jobs.push(.visit(x, next, plain)),
         .memory(.constant { decl: _, value: _ }) => out.push(Place { root: .constant, ordinal: 0u32 }),
         .memory(.address(d)) => out.push(Place { root: .global, ordinal: d.raw_u32() }),
         .reflection(.binary { op: .field_ptr, left, right }) => {
@@ -1693,10 +1725,10 @@ fn effect_step(
         .control_flow(.leave { ... }) or .control_flow(.repeat(_)) if in_inline_control => {},
         .control_flow(.scope { op: .unsafe_scope or .discard_op, child }) =>
             jobs.push(statement(child, next_depth, in_inline_control)),
-        .control_flow(.scope { op: .inline_control, child }) =>
-            jobs.push(statement(child, next_depth, true)),
-        .control_flow(.cycle { body: loop_body, ... }) if in_inline_control =>
-            jobs.push(statement(loop_body, next_depth, true)),
+        .control_flow(.scope { op: .inline_control, child }) => jobs
+            .push(statement(child, next_depth, true)),
+        .control_flow(.cycle { body: loop_body, ... })
+            if in_inline_control => jobs.push(statement(loop_body, next_depth, true)),
         .control_flow(.branch { yes, no, ... }) if in_inline_control => {
             if no is alt? do {
                 jobs.push(statement(alt, next_depth, true));
@@ -1792,26 +1824,29 @@ fn collect(
     -- stable while intersections and disjunctions update the result.
     var selected = Vec<Place>.new();
     let use_choices = choices.is_some();
-    if choices is entries? do { selected.extend_from_slice(entries); }
+    if choices is entries? do {
+        selected.extend_from_slice(entries);
+    }
     scopes.push(EffectScope.open(bindings, Slice<EffectBinding>.empty(), use_choices));
     jobs.push(visit(id, depth));
     while jobs.pop() is job? do {
         let scope = scopes[scopes.len() - 1usize];
         job match {
             .visit { id: expr, depth: level } => {
-                let child = collect_one(
-                    pool,
-                    body,
-                    expr,
-                    output(out, captures.ref),
-                    level,
-                    requirement,
-                    scope.views.as_slice(),
-                    scope.effects.as_slice(),
-                    if scope.use_choices.* { selected.as_slice() } else { null },
-                    jobs.ref,
-                    fc,
-                )!;
+                let child =
+                    collect_one(
+                        pool,
+                        body,
+                        expr,
+                        output(out, captures.ref),
+                        level,
+                        requirement,
+                        scope.views.as_slice(),
+                        scope.effects.as_slice(),
+                        if scope.use_choices.* { selected.as_slice() } else { null },
+                        jobs.ref,
+                        fc,
+                    )!;
                 if child is nested? do {
                     scopes.push(nested);
                 }
@@ -1948,8 +1983,8 @@ fn collect_one(
                 out.push(Fact { action: .call_argument, place: function, target: path });
             }
         },
-        .control_flow(.scope { op: .unsafe_scope or .inline_control, child }) if not requirement =>
-            jobs.push(visit(child, next_depth)),
+        .control_flow(.scope { op: .unsafe_scope or .inline_control, child })
+            if not requirement => jobs.push(visit(child, next_depth)),
         .call_witness(w) if not requirement => {
             let ty? = body.ty_of(id) else { return error VerifyErr.CfgMalformed; }
             return error VerifyErr.CfgMalformed while ty.core != luna_pool.TermId.ty_memory_effect;
@@ -2030,8 +2065,8 @@ fn collect_one(
                 jobs.push(visit(operand, next_depth));
             }
         },
-        .control_flow(.scope { op: .unsafe_scope, child }) if requirement =>
-            jobs.push(visit(child, next_depth)),
+        .control_flow(.scope { op: .unsafe_scope, child })
+            if requirement => jobs.push(visit(child, next_depth)),
         .spec_op(.atomic_effect { kind, view, target }) if not requirement => {
             action(
                 pool,
@@ -2480,14 +2515,15 @@ test nested_effect_collection_obeys_logical_depth_without_worker_recursion {
     let p = b.push_local(memory_tests.param(TypeRef.pure_core(TermId.ty_ptr_u8))).unwrap();
     let read = b.local_read(p).unwrap();
     let ty = TypeRef.pure_core(TermId.ty_memory_effect);
-    let leaf = b
-        .packet_expr(
-            RawOp.mem_effect_atomic,
-            .word(0u32),
-            [BodyOperand.expr(read), .word(u32.MAX)].as_slice(),
-            ty,
-        )
-        .unwrap();
+    let leaf =
+        b
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(0u32),
+                [BodyOperand.expr(read), .word(u32.MAX)].as_slice(),
+                ty,
+            )
+            .unwrap();
     var root = leaf;
     for _ in 0usize..96usize {
         root = b.push_expr(RawOp.mem_effect_join, pack2(root.raw_u32(), leaf.raw_u32()), ty);
@@ -2632,11 +2668,10 @@ test take_call_view_in_match_and_zero_arg_callback_extracts_places {
     let cv_g = b.push_expr(RawOp.mem_spec_unary, luna_body_ir.pack_sub(5u8, call_g.raw_u32()), view_ty);
     let none_pat = b.push_pattern(luna_body_ir.RawPatOp.optional_absent, 0u64);
 
-    let arms =
-        [
-            luna_body_ir.MatchArm { pattern: some_pat, body: cv_fv },
-            luna_body_ir.MatchArm { pattern: none_pat, body: cv_g },
-        ];
+    let arms = [
+        luna_body_ir.MatchArm { pattern: some_pat, body: cv_fv },
+        luna_body_ir.MatchArm { pattern: none_pat, body: cv_g },
+    ];
     let plan = b.compile_match(opt_ptr, arms.as_slice()).unwrap();
     let m = b.match_expr(opt_read, plan, view_ty).unwrap();
     let read_eff =

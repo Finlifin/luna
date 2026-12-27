@@ -758,11 +758,13 @@ test budget_round_trip_preserves_replacement_discard_and_slot_repair {
     let other = table.ref.add();
     std.panic.assert(table.ref.set_body(hot, BodyIr.new(hot)));
     var build = luna_body_ir.BodyIrBuilder.new(cold);
-    let value = build.push_expr(
-        RawOp.lit_u64,
-        0x99884433u64,
-        TypeRef.pure_core(luna_pool.TermId.ty_u64),
-    );
+    let value =
+        build
+            .push_expr(
+                RawOp.lit_u64,
+                0x99884433u64,
+                TypeRef.pure_core(luna_pool.TermId.ty_u64),
+            );
     std.panic.assert(table.ref.set_body(cold, build.finish(value).unwrap()));
     std.panic.assert(table.ref.set_body(other, BodyIr.new(other)));
     std.panic.assert(table.ref.has_cached_body(cold));

@@ -90,8 +90,7 @@ impl Builder {
         .identity: luna_base.Digest128 = luna_base.Digest128.ZERO,
         .container: ?DeclId = null,
     ) -> !ResolveErr ModuleId {
-        deliver_domain_alloc<
-            DefaultAllocator.default>(
+        deliver_domain_alloc<DefaultAllocator.default>(
             ResolveErr,
             self.tree.add_module(pkg, parent, name, vis, .identity = identity, .container = container),
         )
@@ -104,8 +103,10 @@ impl Builder {
         target: BindingTarget,
         vis: Visibility,
     ) -> !ResolveErr void {
-        deliver_domain_alloc<
-            DefaultAllocator.default>(ResolveErr, self.tree.declare(module, name, target, vis))
+        deliver_domain_alloc<DefaultAllocator.default>(
+            ResolveErr,
+            self.tree.declare(module, name, target, vis),
+        )
     }
 
     fn attach(*self, module: ModuleId, file: FileId) -> !ResolveErr void {
@@ -404,7 +405,8 @@ impl Builder {
                 if not (view matches .item(_)) {
                     let trace = self.tree.expansions.as_slice();
                     if origins.original(span, trace).expansion.is_some() {
-                        let error_kind = macro_diagnostics.failure(.InvalidItemExpansion, span, null, trace)#;
+                        let error_kind =
+                            macro_diagnostics.failure(.InvalidItemExpansion, span, null, trace)#;
                         return error ResolveErr.MacroFailed(error_kind);
                     }
                 }
@@ -586,9 +588,13 @@ impl Builder {
             }
 
             if not failed {
-                let batch = template_stream.expand_templates(
-                    tokens.ref, self.tree.expansions.as_slice(), depth, budget,
-                )#! {
+                let batch = template_stream
+                    .expand_templates(
+                        tokens.ref,
+                        self.tree.expansions.as_slice(),
+                        depth,
+                        budget,
+                    )#! {
                     err => return error ResolveErr.MacroFailed(err),
                 }
                 if batch is changes? do {
@@ -642,22 +648,28 @@ impl Builder {
             .vfs = vfs,
         )#! {
             err => {
-                if inputs is sink? do { sink.append(observed.ref); }
+                if inputs is sink? do {
+                    sink.append(observed.ref);
+                }
                 return error ResolveErr.MacroFailed(err);
             },
         }
 
         if changes is batch? do {
-            if inputs is sink? do { sink.append(observed.ref); }
+            if inputs is sink? do {
+                sink.append(observed.ref);
+            }
             return batch;
         }
 
         self.forward_warnings(warnings.ref)#;
-        self.publish_file<map, file>(
-            ast, module,
-            .cacheable = cacheable and not diagnosed,
-            .reused = reused,
-        )#!;
+        self
+            .publish_file<map, file>(
+                ast,
+                module,
+                .cacheable = cacheable and not diagnosed,
+                .reused = reused,
+            )#!;
         null
     }
 
@@ -707,9 +719,7 @@ impl Builder {
                     let map = sources;
                     let file = current;
                     let changes? = self
-                        .process<
-                            map,
-                            file>(
+                        .process<map, file>(
                             ctx.strings,
                             meta.id,
                             depth,
@@ -796,7 +806,9 @@ fn copy_base(base: *PackageSetBase) -> ModuleTree {
 
     for i in 0usize..src.implicit_packages.len() {
         let key = src.implicit_packages.key_at(i).unwrap();
-        deliver_alloc<DefaultAllocator.default>(out.ref.store_package(key, src.implicit_packages.value_at(i).unwrap().*));
+        deliver_alloc<DefaultAllocator.default>(
+            out.ref.store_package(key, src.implicit_packages.value_at(i).unwrap().*),
+        );
     }
 
     for i in 0usize..src.slots.len() {
@@ -833,7 +845,12 @@ fn build_package_set_internal(
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
     }
-    b.add_packages(packages, sources, Context { strings: strings, macro_limits: macro_limits, inputs: inputs, vfs: vfs })#!;
+    b
+        .add_packages(
+            packages,
+            sources,
+            Context { strings: strings, macro_limits: macro_limits, inputs: inputs, vfs: vfs },
+        )#!;
     let next_scope = b.ref.tree.module_count().as(u32);
     let next_decl = b.ref.tree.items.len().as(u32);
     var tree = b.tree;
@@ -860,18 +877,17 @@ pub fn build_package_set_base(
 where
     outcomes strings.intern_io_outcomes() and modify(sources, packages) and kill(sources.buffer()),
 {
-    let built =
-        build_package_set_internal(
-            packages,
-            sources,
-            strings,
-            recover,
-            macro_limits,
-            macro_registry,
-            false,
-        )# {
-            stop_resolution() => false,
-        }
+    let built = build_package_set_internal(
+        packages,
+        sources,
+        strings,
+        recover,
+        macro_limits,
+        macro_registry,
+        false,
+    )# {
+        stop_resolution() => false,
+    }
     let result = built!;
     result.base
 }
@@ -896,11 +912,17 @@ pub fn build_package_set_base_with_asts(
     .vfs: ?*vfs_kit.Vfs = null,
 ) -> #emit_diag &previous !ResolveErr PackageSetBaseWithAsts
 where
-    outcomes strings.intern_io_outcomes() and modify(sources, packages, inputs) and read(vfs)
-        and kill(sources.buffer()) and kill(include_paths_view(inputs)),
+    outcomes
+        strings.intern_io_outcomes()
+            and modify(sources, packages, inputs)
+            and read(vfs)
+            and kill(sources.buffer())
+            and kill(include_paths_view(inputs)),
 {
     build_package_set_observed(
-        packages, sources, strings,
+        packages,
+        sources,
+        strings,
         .recover = recover,
         .macro_limits = macro_limits,
         .macro_registry = macro_registry,
@@ -926,11 +948,21 @@ pub fn build_package_set_observed(
     .vfs: ?*vfs_kit.Vfs = null,
 ) -> #[emit_diag, stop_resolution] &previous !ResolveErr PackageSetBaseWithAsts
 where
-    outcomes strings.intern_io_outcomes() and modify(sources, packages, inputs) and read(vfs)
-        and kill(sources.buffer()) and kill(include_paths_view(inputs)),
+    outcomes
+        strings.intern_io_outcomes()
+            and modify(sources, packages, inputs)
+            and read(vfs)
+            and kill(sources.buffer())
+            and kill(include_paths_view(inputs)),
 {
     build_package_set_internal(
-        packages, sources, strings, recover, macro_limits, macro_registry, true,
+        packages,
+        sources,
+        strings,
+        recover,
+        macro_limits,
+        macro_registry,
+        true,
         .previous = previous,
         .jobs = jobs,
         .inputs = inputs,
@@ -949,19 +981,18 @@ pub fn extend_package_set(
 where
     outcomes strings.intern_io_outcomes() and modify(base, sources, packages) and kill(sources.buffer()),
 {
-    let extended =
-        extend_package_set_internal(
-            copy_base(base),
-            base.next_decl_raw.*,
-            packages,
-            sources,
-            strings,
-            macro_limits,
-            macro_registry,
-            false,
-        )# {
-            stop_resolution() => false,
-        }
+    let extended = extend_package_set_internal(
+        copy_base(base),
+        base.next_decl_raw.*,
+        packages,
+        sources,
+        strings,
+        macro_limits,
+        macro_registry,
+        false,
+    )# {
+        stop_resolution() => false,
+    }
     let result = extended!;
     result.scope
 }
@@ -985,7 +1016,10 @@ where
     outcomes strings.intern_io_outcomes() and modify(sources, packages) and kill(sources.buffer()),
 {
     extend_package_set_observed(
-        base, packages, sources, strings,
+        base,
+        packages,
+        sources,
+        strings,
         .macro_limits = macro_limits,
         .macro_registry = macro_registry,
     )# {

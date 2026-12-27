@@ -7,8 +7,14 @@ use tests.assert_bytes_eq;
 use zero_test.try_emit_zero_test;
 
 test zero_comparisons_preserve_width_and_refuse_live_auxiliary_flags {
-    let cases = [X86MachOp.cmp_ri8, X86MachOp.cmp_ri16, X86MachOp.cmp_ri32_w32,
-        X86MachOp.cmp_ri32, X86MachOp.cmp_ri32, X86MachOp.cmp_ri32];
+    let cases = [
+        X86MachOp.cmp_ri8,
+        X86MachOp.cmp_ri16,
+        X86MachOp.cmp_ri32_w32,
+        X86MachOp.cmp_ri32,
+        X86MachOp.cmp_ri32,
+        X86MachOp.cmp_ri32,
+    ];
     let registers = [6u8, 12u8, 0u8, 0u8, 0u8, 0u8];
     for i in 0usize..cases.len() {
         var f = MachFunc.new(SymId.empty);
@@ -20,31 +26,77 @@ test zero_comparisons_preserve_width_and_refuse_live_auxiliary_flags {
         var cmp = MachInstFlags.empty();
         cmp.defs_flags = true;
         let imm = if i == 4usize { 1i32 } else { 0i32 }
-        let id = f.push_inst(cases[i].*.code(), [
-            MachOperand.use_reg(x, .gpr64), MachOperand.imm_i32(imm),
-        ].as_slice(), .flags = cmp).unwrap();
+        let id =
+            f
+                .push_inst(
+                    cases[i].*.code(),
+                    [
+                        MachOperand.use_reg(x, .gpr64),
+                        MachOperand.imm_i32(imm),
+                    ].as_slice(),
+                    .flags = cmp
+                )
+                .unwrap();
         var term = MachInstFlags.empty();
         term.is_terminator = true;
         var read = term;
         read.uses_flags = true;
-        let branch = f.push_inst(X86MachOp.jcc_nz.code(),
-            [MachOperand.branch_target(right)].as_slice(), .flags = read).unwrap();
-        let jump = f.push_inst(X86MachOp.jmp.code(),
-            [MachOperand.branch_target(left)].as_slice(), .flags = term).unwrap();
+        let branch =
+            f
+                .push_inst(
+                    X86MachOp.jcc_nz.code(),
+                    [MachOperand.branch_target(right)].as_slice(),
+                    .flags = read,
+                )
+                .unwrap();
+        let jump =
+            f
+                .push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(left)].as_slice(),
+                    .flags = term,
+                )
+                .unwrap();
         let ret = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
         let other = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
         let regs = Slice<VReg>.empty();
         let blocks = Slice<MachBlockId>.empty();
-        f.set_block_contents(entry, [id, branch, jump].as_slice(), regs, [left, right].as_slice(), blocks, regs).unwrap();
+        f
+            .set_block_contents(
+                entry,
+                [id, branch, jump].as_slice(),
+                regs,
+                [left, right].as_slice(),
+                blocks,
+                regs,
+            )
+            .unwrap();
         f.set_block_contents(left, [ret].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
         if i == 5usize {
             let flags = f.new_vreg(.flags).unwrap();
-            let inspect = f.push_inst(X86MachOp.nop.code(), [
-                MachOperand.fixed_use_reg(flags, .flags, PReg.flags_reg()),
-            ].as_slice()).unwrap();
-            f.set_block_contents(right, [inspect, other].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+            let inspect =
+                f
+                    .push_inst(
+                        X86MachOp.nop.code(),
+                        [
+                            MachOperand.fixed_use_reg(flags, .flags, PReg.flags_reg()),
+                        ].as_slice()
+                    )
+                    .unwrap();
+            f
+                .set_block_contents(
+                    right,
+                    [inspect, other].as_slice(),
+                    regs,
+                    blocks,
+                    [entry].as_slice(),
+                    regs,
+                )
+                .unwrap();
         } else {
-            f.set_block_contents(right, [other].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+            f
+                .set_block_contents(right, [other].as_slice(), regs, blocks, [entry].as_slice(), regs)
+                .unwrap();
         }
         var code = CodeBuffer.new();
         let changed = try_emit_zero_test(f.ref, f.block_inst_slice(entry), 0usize, code.ref).unwrap();
@@ -77,26 +129,53 @@ test zero_comparison_folds_when_subsequent_alu_kills_flags {
 
     var cmpf = MachInstFlags.empty();
     cmpf.defs_flags = true;
-    let cmp_id = f.push_inst(X86MachOp.cmp_ri32.code(), [
-        MachOperand.use_reg(x, .gpr64), MachOperand.imm_i32(0i32),
-    ].as_slice(), .flags = cmpf).unwrap();
+    let cmp_id =
+        f
+            .push_inst(
+                X86MachOp.cmp_ri32.code(),
+                [
+                    MachOperand.use_reg(x, .gpr64),
+                    MachOperand.imm_i32(0i32),
+                ].as_slice(),
+                .flags = cmpf
+            )
+            .unwrap();
     var setf = MachInstFlags.empty();
     setf.uses_flags = true;
-    let set_id = f.push_inst(X86MachOp.setcc_r8.code(), [
-        MachOperand.def_reg(b_v, .gpr64), MachOperand.imm_i32(4i32),
-    ].as_slice(), .flags = setf).unwrap();
+    let set_id =
+        f
+            .push_inst(
+                X86MachOp.setcc_r8.code(),
+                [
+                    MachOperand.def_reg(b_v, .gpr64),
+                    MachOperand.imm_i32(4i32),
+                ].as_slice(),
+                .flags = setf
+            )
+            .unwrap();
     var addf = MachInstFlags.empty();
     addf.is_two_addr = true;
     addf.defs_flags = true;
-    let add_id = f.push_inst(X86MachOp.add_rr64.code(), [
-        MachOperand.def_reg(out, .gpr64), MachOperand.tied_use(y, .gpr64, 0u8), MachOperand.use_reg(z, .gpr64),
-    ].as_slice(), .flags = addf).unwrap();
+    let add_id =
+        f
+            .push_inst(
+                X86MachOp.add_rr64.code(),
+                [
+                    MachOperand.def_reg(out, .gpr64),
+                    MachOperand.tied_use(y, .gpr64, 0u8),
+                    MachOperand.use_reg(z, .gpr64),
+                ].as_slice(),
+                .flags = addf
+            )
+            .unwrap();
     var retf = MachInstFlags.empty();
     retf.is_terminator = true;
     let ret_id = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = retf).unwrap();
     let regs = Slice<VReg>.empty();
     let blocks = Slice<MachBlockId>.empty();
-    f.set_block_contents(bb, [cmp_id, set_id, add_id, ret_id].as_slice(), regs, blocks, blocks, regs).unwrap();
+    f
+        .set_block_contents(bb, [cmp_id, set_id, add_id, ret_id].as_slice(), regs, blocks, blocks, regs)
+        .unwrap();
 
     var code = CodeBuffer.new();
     let changed = try_emit_zero_test(f.ref, f.block_inst_slice(bb), 0usize, code.ref).unwrap();

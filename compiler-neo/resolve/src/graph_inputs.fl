@@ -70,7 +70,9 @@ impl GraphInputs {
 
     pub fn record_presence(*self, path: str, found: bool)
     where
-        outcomes std.mem.realloc_effect(self, self.probes.buffer(), std.mem.DefaultAllocator.default) and read(path),
+        outcomes
+            std.mem.realloc_effect(self, self.probes.buffer(), std.mem.DefaultAllocator.default)
+                and read(path),
     {
         self.observe(path, .path_present(found));
     }
@@ -145,7 +147,9 @@ impl GraphInputs {
                     let source = fs.read(path)! {
                         _ => return false,
                     }
-                    return false while not std.simd.eq_bytes(source.as_slice(), self.contents[index].as_bytes());
+                    return false while not std
+                        .simd
+                        .eq_bytes(source.as_slice(), self.contents[index].as_bytes());
                 },
                 .large_manifest(digest) => {
                     let source = fs.read(path)! {
@@ -175,9 +179,16 @@ test manifest_inputs_follow_virtual_members_and_entry_changes {
     fs.set_text(pkg, "pub const PACKAGE = { name: \"a\", version: \"0.1.0\" }\n").unwrap();
     fs.set_text(src, "pub fn main() -> i32 { 0i32 }\n").unwrap();
     var inputs = GraphInputs.new();
-    let graph = manifest.resolve_workspace_graph(
-        root, null, .member = "a", .vfs = fs.ref, .inputs = inputs.ref,
-    ).unwrap();
+    let graph =
+        manifest
+            .resolve_workspace_graph(
+                root,
+                null,
+                .member = "a",
+                .vfs = fs.ref,
+                .inputs = inputs.ref,
+            )
+            .unwrap();
     std.panic.assert_eq(graph.ref.packages[graph.ref.primary_index.*].entry_file.as_str(), src);
     std.panic.assert(inputs.current(.vfs = fs.ref));
     fs.set_text("/virtual-luna-workspace/units/a/src/lib.fl", "").unwrap();

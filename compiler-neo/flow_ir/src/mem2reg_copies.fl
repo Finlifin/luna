@@ -571,7 +571,11 @@ where
             continue while size <= 8u32;
             let dst_v = graph.packet_val_in(pkt, 0usize).unwrap();
             let src_v = graph.packet_val_in(pkt, 1usize).unwrap();
-            let (di, dbase)? = snapshot_base(owners.as_slice(), offsets.as_slice(), dst_v) else {
+            let (di, dbase)? = snapshot_base(
+                owners.as_slice(),
+                offsets.as_slice(),
+                dst_v,
+            ) else {
                 continue;
             }
             let doff = dbase.saturating_add(dst_disp);
@@ -1029,8 +1033,7 @@ struct ExtCopyEdge {
 
 derive Clone, Copy for ExtCopyEdge;
 
-pure fn is_simd_or_wide_term(t: TermId) -> bool =
-    t matches .ty_u128 or .ty_i128;
+pure fn is_simd_or_wide_term(t: TermId) -> bool = t matches .ty_u128 or .ty_i128;
 
 fn is_external_addr_source(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
@@ -1209,7 +1212,11 @@ where
             continue while size <= 8u32 or size > 64u32;
             let dst_v = graph.packet_val_in(pkt, 0usize).unwrap();
             let src_v = graph.packet_val_in(pkt, 1usize).unwrap();
-            let (di, dbase)? = snapshot_base(owners.as_slice(), offsets.as_slice(), dst_v) else {
+            let (di, dbase)? = snapshot_base(
+                owners.as_slice(),
+                offsets.as_slice(),
+                dst_v,
+            ) else {
                 continue;
             }
             let doff = dbase.saturating_add(dst_disp);
@@ -1289,11 +1296,7 @@ where
                                     snapshot_base(owners.as_slice(), offsets.as_slice(), src_v).is_some();
                                 if not src_is_owned_slot {
                                     -- Kind A: `const_str` packet (16B `{ptr, len}` rodata literal -> zero loads).
-                                    if
-                                        size == 16u32
-                                            and pointer_bytes == 8u32
-                                            and src_v.is_node_out()
-                                    {
+                                    if size == 16u32 and pointer_bytes == 8u32 and src_v.is_node_out() {
                                         let snid = FlowNodeId.from_index(src_v.slot_index()).unwrap();
                                         let shot = graph.hot_row(snid).unwrap();
                                         if

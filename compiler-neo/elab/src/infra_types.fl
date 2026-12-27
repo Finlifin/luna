@@ -125,8 +125,7 @@ fn collect_mounted_refine_steps(
             .ret(inner?),
         ) => return collect_mounted_refine_steps(fc, body, inner, target_slot, out, depth + 1u32),
         .control_flow(.block { statements, result: inner?, ... })
-            if statements
-                .is_empty() =>
+            if statements.is_empty() =>
             return collect_mounted_refine_steps(fc, body, inner, target_slot, out, depth + 1u32),
         .control_flow(
             .scope { op: .unsafe_scope, child },
@@ -345,7 +344,11 @@ fn collect_mapped_refine_steps(
                 out,
                 depth + 1u32,
             );
-        out.set(idx, if op_word == RawOp.and_op.code().as(u32) { .conj(lhs, rhs) } else { .disj(lhs, rhs) });
+        out
+            .set(
+                idx,
+                if op_word == RawOp.and_op.code().as(u32) { .conj(lhs, rhs) } else { .disj(lhs, rhs) },
+            );
         return idx;
     }
     if op_word == RawOp.if_op.code().as(u32) {
@@ -416,9 +419,11 @@ fn collect_mapped_refine_steps(
             _ => return idx,
         }
         return idx while lop != RawOp.local.code().as(u32);
-        let loc_idx = (mapped.word(32usize + n + 2usize * cur)! {
-            _ => return idx,
-        }).as(usize);
+        let loc_idx =
+            (mapped.word(32usize + n + 2usize * cur)! {
+                _ => return idx,
+            })
+                .as(usize);
         return idx while loc_idx >= local_count;
         let lflags = mapped.word(locals_start + loc_idx * 4usize + 3usize)! {
             _ => return idx,
@@ -482,9 +487,11 @@ fn collect_mapped_refine_steps(
                 _ => continue,
             }
             continue while aop != RawOp.local.code().as(u32);
-            let loc_idx = (mapped.word(32usize + n + 2usize * arg_idx)! {
-                _ => continue,
-            }).as(usize);
+            let loc_idx =
+                (mapped.word(32usize + n + 2usize * arg_idx)! {
+                    _ => continue,
+                })
+                    .as(usize);
             continue while loc_idx >= local_count;
             let lflags = mapped.word(locals_start + loc_idx * 4usize + 3usize)! {
                 _ => continue,
@@ -557,7 +564,8 @@ fn expand_mounted_refine_decl(
                 _ => return RefineOutcome {},
             }
             let extra_start = 32usize + 6usize * n + envs.as(usize);
-            let locals_start = extra_start + extra.as(usize) + 5usize * pats.as(usize) + pat_extra.as(usize);
+            let locals_start =
+                extra_start + extra.as(usize) + 5usize * pats.as(usize) + pat_extra.as(usize);
             collect_mapped_refine_steps(
                 mapped,
                 n,
@@ -786,16 +794,15 @@ fn apply_callback_mask(
     return base while mask == 0u8;
     let operand = pool.callback_base(base);
     return error ElabErr.InvalidType while not (pool.tag_of(operand)
-        matches .contextual_closure or .closure_qualified)
+        matches .contextual_closure
+        or .closure_qualified)
         and pool.function_core(operand).is_none();
     var out = base;
-    for
-        guarantee in [
-            luna_pool.CallbackPredicate.repeatable,
-            luna_pool.CallbackPredicate.nonescaping_args,
-            luna_pool.CallbackPredicate.returns_only,
-        ]
-    {
+    for guarantee in [
+        luna_pool.CallbackPredicate.repeatable,
+        luna_pool.CallbackPredicate.nonescaping_args,
+        luna_pool.CallbackPredicate.returns_only,
+    ] {
         let bit: u8 = guarantee match {
             .repeatable => 1u8,
             .nonescaping_args => 2u8,
@@ -923,9 +930,7 @@ impl:types Binder {
         let ty: luna_hir.HirExprTag = node.element match {
             .expr(e) => input.hir.expr_tag(e).unwrap(),
             .pattern(p)
-                if self
-                    .pattern_owner
-                    .* =>
+                if self.pattern_owner.* =>
                 input.hir.pat_tag(p).unwrap() match {
                     .binding => .path,
                     .nf_pat => .nf_call,
@@ -976,7 +981,9 @@ impl:types Binder {
                     return error ElabErr.InvalidType while kind != .path;
                 }
                 return error ElabErr.InvalidType while not (kind
-                    matches .resolved_def or .path or .projection);
+                    matches .resolved_def
+                    or .path
+                    or .projection);
                 self.address(base)
             },
 
@@ -1124,8 +1131,7 @@ impl:types Binder {
                 self.callable_type(id, family, true, null)
             },
 
-            .ty_fn
-            or .ty_nf_fn => {
+            .ty_fn or .ty_nf_fn => {
                 self.callable_type(id, node.flags'bitvec.as(FnModifiers), ty == .ty_nf_fn, null)
             },
 
@@ -1197,7 +1203,8 @@ impl:types Binder {
                 let child = input.hir.node(self.child(id, 0usize)!).unwrap();
                 let .expr(arg) = child.element else { return error ElabErr.InvalidType; }
                 return error ElabErr.InvalidType while not (input.hir.expr_tag(arg).unwrap()
-                    matches .lit or .lit_conv);
+                    matches .lit
+                    or .lit_conv);
                 self.scalar(child, true)
             },
 
@@ -1286,7 +1293,9 @@ impl:types Binder {
         let fc = self.fc.*;
         if ingest.builtin_binding(fc, self.input.*, "List") is list_decl? do {
             let nf = [list_decl.raw_u32(), 1u32, TermId.ty_type.raw_u32()];
-            return fc.pool.intern(RawTermTag.normal_form_type, 0u32, nf.as_slice(), .local = self.pool_local.*);
+            return fc
+                .pool
+                .intern(RawTermTag.normal_form_type, 0u32, nf.as_slice(), .local = self.pool_local.*);
         }
         TermId.ty_any
     }
@@ -1305,7 +1314,10 @@ impl:types Binder {
     fn list_domain_of(*self, id: HirNodeId, term: TermId) -> !ElabErr ?TermId {
         let pool = self.fc.*.pool;
         let tag = pool.tag_of(term);
-        if tag == RawTermTag.val_list_concat or (tag == RawTermTag.val_nominal and pool.extra_word(term, 1usize) == u32.MAX) {
+        if
+            tag == RawTermTag.val_list_concat
+                or (tag == RawTermTag.val_nominal and pool.extra_word(term, 1usize) == u32.MAX)
+        {
             let ty = TermId.from_raw(pool.extra_word(term, 0usize).unwrap()).unwrap();
             return ty while ty != TermId.ty_any;
         }
@@ -1527,7 +1539,11 @@ impl:types Binder {
         let scope? = self.input.*.for_decl(id) else { return false; }
         let entry? = scope.owner(id) else { return false; }
         return false while not (entry.item_tag
-            matches .struct_def or .union_def or .enum_def or .newtype_def or .typealias_def);
+            matches .struct_def
+            or .union_def
+            or .enum_def
+            or .newtype_def
+            or .typealias_def);
         let root = scope.hir.node(entry.node).unwrap();
         var found = false;
         for i in 0usize..root.children.len_usize() {
@@ -1604,7 +1620,8 @@ impl:types Binder {
                         if infra_eval.relocation_source(scope, value) is source? do {
                             let (reference, guarded) = source;
                             var target = self.nested(id)!;
-                            return target.address(target.child(reference, 0usize)!, .declaration_guard = guarded)!;
+                            return target
+                                .address(target.child(reference, 0usize)!, .declaration_guard = guarded)!;
                         }
                     }
 
@@ -1639,7 +1656,8 @@ impl:types Binder {
         -- Never manufacture a missing alias signature from its source.
         if fc.upstream(id).is_some() {
             let scope? = source else { return error ElabErr.InvalidMountedSignature; }
-            return error ElabErr.InvalidMountedSignature while scope.owner(id).unwrap().item_tag == .typealias_def;
+            return error ElabErr.InvalidMountedSignature while scope.owner(id).unwrap().item_tag
+                == .typealias_def;
         }
 
         var other = self.nested(id)!;
@@ -1648,9 +1666,7 @@ impl:types Binder {
             .struct_def or .enum_def or .newtype_def or .union_def or .trait_def => other.nominal(id),
             .typealias_def => other.resolve(row.body.ok_or(ElabErr.InvalidType)!),
             .static_def
-                if not row
-                    .modifiers
-                    .is_mutable =>
+                if not row.modifiers.is_mutable =>
                 fc.pool.alloc_term(RawTermTag.runtime_global_val, id.raw_u32(), .local = self.pool_local.*),
             _ => error ElabErr.InvalidType,
         }

@@ -1264,9 +1264,9 @@ where
                 let has_else = not e_nodes.is_empty();
                 let has_post = not p_nodes.is_empty();
                 let regions_hit =
-                    (if has_then { 1u32 } else { 0u32 })
-                        + (if has_else { 1u32 } else { 0u32 })
-                        + (if has_post { 1u32 } else { 0u32 });
+                    (if has_then { 1u32 } else { 0u32 }) + (if has_else { 1u32 } else { 0u32 }) + (if
+                        has_post
+                    { 1u32 } else { 0u32 });
                 continue while regions_hit < 2u32;
 
                 if not operands_dominate_point(graph, nesting, parent_rid, cur_gamma_pos, key) {

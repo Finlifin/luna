@@ -274,7 +274,12 @@ fn dst_variant_width(b: *Binder, id: HirNodeId) -> !ElabErr u32 {
     total
 }
 
-fn analyze(b: *Binder, base_type: ?TermId, declared_width: ?u32, .is_dst: bool = false) -> !ElabErr EncodingTable {
+fn analyze(
+    b: *Binder,
+    base_type: ?TermId,
+    declared_width: ?u32,
+    .is_dst: bool = false,
+) -> !ElabErr EncodingTable {
     let base = base_type.ok_or(ElabErr.InvalidType)!;
     let width = width_of(b, base)!;
     return error ElabErr.InvalidType while declared_width.unwrap_or(width) != width;
@@ -341,14 +346,13 @@ test representation_preserves_segment_order_and_requires_disjoint_coverage {
     std.panic.assert_eq(data.captures, 0u128);
     std.panic.assert(data.accepts(0x45u128) and data.accepts(0x65u128));
     std.panic.assert(not data.accepts(0x44u128));
-    let invalid =
-        [
-            "bad = 256,",
-            "bad: 0b0 (x:Bits<6>),",
-            "bad: 0b0 (x:Bits<8>),",
-            "reserved = 0xa5, data: 0xA (x:Bits<4>),",
-            "first: 0b0 (x:Bits<7>), second: 0b (x:Bits<7>) 1,",
-        ];
+    let invalid = [
+        "bad = 256,",
+        "bad: 0b0 (x:Bits<6>),",
+        "bad: 0b0 (x:Bits<8>),",
+        "reserved = 0xa5, data: 0xA (x:Bits<4>),",
+        "first: 0b0 (x:Bits<7>), second: 0b (x:Bits<7>) 1,",
+    ];
     for i in 0usize..invalid.len() {
         let _ = inspect(invalid[i].*)! {
             _ => continue,
@@ -394,14 +398,13 @@ test discrete_range_variants_support_hex_bounds_and_reject_overlaps {
         .panic
         .assert(mixed.entries()[4usize].accepts(0x20u128) and mixed.entries()[4usize].accepts(0xFEu128));
 
-    let bad =
-        [
-            "a: (0..=10) as x, b: (10..=20) as y,",
-            "a: 0b0 (x: Bits<7>), b: (100..=200) as y,",
-            "a: (0..0) as x,",
-            "a: (10..5) as x,",
-            "a: 0b0001 (x: Bits<4>) as raw,",
-        ];
+    let bad = [
+        "a: (0..=10) as x, b: (10..=20) as y,",
+        "a: 0b0 (x: Bits<7>), b: (100..=200) as y,",
+        "a: (0..0) as x,",
+        "a: (10..5) as x,",
+        "a: 0b0001 (x: Bits<4>) as raw,",
+    ];
     for i in 0usize..bad.len() {
         let _ = inspect(bad[i].*)! {
             _ => continue,

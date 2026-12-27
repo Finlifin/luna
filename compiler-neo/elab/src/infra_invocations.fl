@@ -6,10 +6,10 @@
 -}
 use input.UnitInput;
 use luna_base.{DeclId, emit_diag}
+use luna_body_ir.{ExprId, RawOp}
 use luna_comptime.VmBudget;
 use luna_fcu.{Fcu, Observation, PerThread}
 use luna_hir.HirNodeId;
-use luna_body_ir.{ExprId, RawOp}
 use luna_pool.{FrozenConstant, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -108,7 +108,8 @@ impl Invocations {
             site: site.expression,
             frames: Vec<exprs.Frame>.new(),
         }
-        let call = state.ref.protocol_call(result, .variadic_collector, .comptime_phase, Slice<TypeRef>.empty())!;
+        let call =
+            state.ref.protocol_call(result, .variadic_collector, .comptime_phase, Slice<TypeRef>.empty())!;
         var fields = Vec<ExprId>.new();
         for i in 0usize..self.args.len() {
             let item = self.args.get(i).unwrap();

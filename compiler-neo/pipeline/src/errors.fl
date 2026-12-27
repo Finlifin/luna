@@ -77,12 +77,16 @@ impl PipelineErr {
         self match {
             .ConflictingRoute or .UnknownDomain => diag_codes.PipelineRule.conflicting_route.diagnostic(),
             .InvalidPassAnchor => diag_codes.PipelineRule.invalid_anchor.diagnostic(),
-            .InvalidProfileMode or .InvalidJointRaMode => diag_codes.PipelineRule.invalid_profile.diagnostic(),
+            .InvalidProfileMode
+            or .InvalidJointRaMode => diag_codes.PipelineRule.invalid_profile.diagnostic(),
             .InvalidSectionName => diag_codes.PipelineRule.invalid_section.diagnostic(),
             .InvalidSectionAlign => diag_codes.PipelineRule.invalid_alignment.diagnostic(),
-            .InvalidFrameBound or .RelaxedFrameBound => diag_codes.PipelineRule.invalid_frame_bound.diagnostic(),
+            .InvalidFrameBound
+            or .RelaxedFrameBound => diag_codes.PipelineRule.invalid_frame_bound.diagnostic(),
             .DuplicateScalarAttr => diag_codes.PipelineRule.duplicate_attribute.diagnostic(),
-            .CyclicPassDag or .DuplicatePassNode or .StageMismatch => diag_codes.PipelineRule.invalid_pass_graph.diagnostic(),
+            .CyclicPassDag
+            or .DuplicatePassNode
+            or .StageMismatch => diag_codes.PipelineRule.invalid_pass_graph.diagnostic(),
             .InterfaceHashMutated => diag_codes.PipelineRule.mutated_interface.diagnostic(),
             .PluginSandboxTrap
             or .PluginFuelExhausted
@@ -129,7 +133,8 @@ impl ComplianceErr {
             .HostLayoutLeaked => diag_codes.PipelineRule.host_layout_leaked.diagnostic(),
             .UnsupportedTargetFeature => diag_codes.PipelineRule.unsupported_feature.diagnostic(),
             .CrossFeatureInlineForbidden => diag_codes.PipelineRule.cross_feature_inline.diagnostic(),
-            .UnsupportedPointerWidth or .UnsupportedAddressSpace => diag_codes.PipelineRule.unsupported_pointer.diagnostic(),
+            .UnsupportedPointerWidth
+            or .UnsupportedAddressSpace => diag_codes.PipelineRule.unsupported_pointer.diagnostic(),
         }
     }
 
@@ -180,8 +185,10 @@ impl ReflectErr {
 impl HydrateGraphErr {
     pub pure fn diagnostic_code(self) -> DiagCode {
         self match {
-            .CyclicHydrationGraph or .InvalidNodeHandle => diag_codes.PipelineRule.invalid_hydration_graph.diagnostic(),
-            .DanglingImportSymbol or .DuplicateExportSymbol => diag_codes.PipelineRule.invalid_linkage.diagnostic(),
+            .CyclicHydrationGraph
+            or .InvalidNodeHandle => diag_codes.PipelineRule.invalid_hydration_graph.diagnostic(),
+            .DanglingImportSymbol
+            or .DuplicateExportSymbol => diag_codes.PipelineRule.invalid_linkage.diagnostic(),
             .InterfaceContractMismatch
             or .CertifiedBoundViolated
             or .LayoutContractMismatch

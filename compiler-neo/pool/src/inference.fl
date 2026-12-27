@@ -282,10 +282,10 @@ where
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.undo_log.buffer(), self.metas.at_view(meta.index())),
-                alloc,
-            ),
+            self,
+            union_view(self.undo_log.buffer(), self.metas.at_view(meta.index())),
+            alloc,
+        ),
     {
         let cur? = self.metas.get(meta.index()) else { return; }
         self

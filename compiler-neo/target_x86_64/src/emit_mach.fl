@@ -148,7 +148,11 @@ where
                         is_trap = true;
                     }
                 }
-                if not meta.is_loop_header and meta.align_bytes <= 1u8 and func.block_succ_slice(id).is_empty() {
+                if
+                    not meta.is_loop_header
+                        and meta.align_bytes <= 1u8
+                        and func.block_succ_slice(id).is_empty()
+                {
                     for ii in 0usize..insts.len() {
                         if func.inst_row(insts[ii].*) is irow? do {
                             if irow.flags.is_call and irow.flags.is_cold {
@@ -987,8 +991,8 @@ where
                     builtin.math.bit_and(taken_dst_gpr, builtin.math.bit_or(prev_use_gpr, prev_def_gpr))
                         != 0u16
                         or builtin
-                            .math
-                            .bit_and(taken_dst_vec, builtin.math.bit_or(prev_use_vec, prev_def_vec))
+                                .math
+                                .bit_and(taken_dst_vec, builtin.math.bit_or(prev_use_vec, prev_def_vec))
                             != 0u32;
                 let src_hit_prev_def =
                     builtin.math.bit_and(taken_src_gpr, prev_def_gpr) != 0u16
@@ -1247,7 +1251,13 @@ where
         map_enc(code.try_jcc_label(inv_cc, skip_lbl))!;
         try_emit_edge_copies_for(func, b_id, taken_bb, code, .use_vex = use_vex)!;
         let ti = taken_bb.index();
-        try_emit_jmp_target(cur_sec, block_sec.get(ti).unwrap(), bb_labels.get(ti).unwrap(), cross_fixups, code)!;
+        try_emit_jmp_target(
+            cur_sec,
+            block_sec.get(ti).unwrap(),
+            bb_labels.get(ti).unwrap(),
+            cross_fixups,
+            code,
+        )!;
         code.bind_label(skip_lbl)! {
             e => return error X86CodegenErr.EncodeFailure(e),
         }
@@ -1261,9 +1271,8 @@ where
 -- write clears only overlapping frame offsets using final `rbp_offset` layout.
 struct ReloadState {
     known: u32 = 0u32,
-    values: Array<
-        PhysLoc,
-        16usize> = Array<PhysLoc, 16usize>.from_repeat(PhysLoc.from_reg(PReg.gp(0u8).unwrap())),
+    values: Array<PhysLoc, 16usize> = Array<PhysLoc, 16usize>
+        .from_repeat(PhysLoc.from_reg(PReg.gp(0u8).unwrap())),
 }
 
 impl ReloadState {
@@ -1752,7 +1761,14 @@ where
         if pos + 2usize == n_inst {
             if plan is .invert { cc, next, target } do {
                 let ti = target.index();
-                try_emit_jcc_target(cur_sec, block_sec.get(ti).unwrap(), cc, bb_labels.get(ti).unwrap(), cross_fixups, code)!;
+                try_emit_jcc_target(
+                    cur_sec,
+                    block_sec.get(ti).unwrap(),
+                    cc,
+                    bb_labels.get(ti).unwrap(),
+                    cross_fixups,
+                    code,
+                )!;
                 try_emit_edge_copies_for(func, b_id, next, code, .use_vex = use_vex)!;
                 return;
             }
@@ -2287,8 +2303,11 @@ where
         sec1_bytes.try_extend_from_slice(cold_emitted)!;
     }
 
-    let total_raw_relocs = hot_code.relocs().len()
-        + if emit_cold { cold_code.relocs().len() } else { 0usize }
+    let total_raw_relocs = hot_code.relocs().len() + if emit_cold {
+        cold_code.relocs().len()
+    } else {
+        0usize
+    }
     var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(total_raw_relocs)!;
     try_append_section_relocs(0u16, hot_code, hot_code, cold_code, cross_fixups, prod_relocs.ref)!;
     let sec0_reloc_count = prod_relocs.len();
@@ -2426,8 +2445,7 @@ where
 
     let product = CguProduct<.A = A, .allocator = alloc> {
         header: header,
-        payload: ProductPayload<.A = A, .allocator = alloc>
-            .native_sections {
+        payload: ProductPayload<.A = A, .allocator = alloc>.native_sections {
             sections: sections,
             relocs: prod_relocs,
             debug_bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
@@ -2539,9 +2557,10 @@ where
                 let (start, end) = edit_range(index, bi, pos);
                 for ei in start..end {
                     let ed = func.edits.get(index[ei].*).unwrap();
-                    if ed.src != ed.dst
-                        and (phys_loc_needs_frame(func, ed.src, frame_reg_mask)
-                            or phys_loc_needs_frame(func, ed.dst, frame_reg_mask))
+                    if
+                        ed.src != ed.dst
+                            and (phys_loc_needs_frame(func, ed.src, frame_reg_mask)
+                                or phys_loc_needs_frame(func, ed.dst, frame_reg_mask))
                     {
                         need = true;
                         break;
@@ -2565,7 +2584,9 @@ where
                         need = true;
                         break;
                     }
-                    if emit_vzeroupper and op.reg_class == .vec256 and op.is_def() and mop != .vpxor_zero_x {
+                    if
+                        emit_vzeroupper and op.reg_class == .vec256 and op.is_def() and mop != .vpxor_zero_x
+                    {
                         need = true;
                         break;
                     }
@@ -2592,9 +2613,10 @@ where
 
     for ci in 0usize..func.edge_copies.len() {
         let ec = func.edge_copies.get(ci).unwrap();
-        if ec.src != ec.dst
-            and (phys_loc_needs_frame(func, ec.src, frame_reg_mask)
-                or phys_loc_needs_frame(func, ec.dst, frame_reg_mask))
+        if
+            ec.src != ec.dst
+                and (phys_loc_needs_frame(func, ec.src, frame_reg_mask)
+                    or phys_loc_needs_frame(func, ec.dst, frame_reg_mask))
         {
             let fb = ec.from_block.index();
             if fb < n_blocks {
@@ -2730,9 +2752,10 @@ where
             save_block = f1;
         }
     }
-    if save_block == usize.MAX
-        or save_block == 0usize
-        or func.blocks.get(save_block).unwrap().loop_depth != 0u16
+    if
+        save_block == usize.MAX
+            or save_block == 0usize
+            or func.blocks.get(save_block).unwrap().loop_depth != 0u16
     {
         return try_default_shrink_wrap_plan<.A = A, .alloc = alloc>(n_blocks);
     }
@@ -3051,8 +3074,7 @@ where
     var patch_points = Vec<PatchPointEntry, .A = A, .allocator = alloc>.new();
     let has_frame = layout.total_frame_bytes > 0u32;
     var saved_regs = Vec<Gpr64, .A = A, .allocator = alloc>.new();
-    let callee_used =
-        builtin.math.bit_and(ipra_mach.gpr_clobber_mask, config.target.gpr_callee_saved_mask);
+    let callee_used = builtin.math.bit_and(ipra_mach.gpr_clobber_mask, config.target.gpr_callee_saved_mask);
 
     var saved_mask: u16 = if has_frame { 0x0020u16 } else { 0u16 }
     for r_idx in 0usize..16usize {
@@ -3070,7 +3092,8 @@ where
     } else {
         0u32
     }
-    let needs_stack_probe = aligned_below_rbp > saved_bytes and (aligned_below_rbp - saved_bytes) >= 4096u32;
+    let needs_stack_probe =
+        aligned_below_rbp > saved_bytes and (aligned_below_rbp - saved_bytes) >= 4096u32;
     if aligned_below_rbp > saved_bytes {
         -- This includes all pushes following MOV RBP, RSP. The prologue
         -- push patches are unpaired and cannot be removed by IPRA.
@@ -3111,15 +3134,16 @@ where
     let index = try_index_edits<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
     let (live_in_gpr, live_in_vec) =
         try_compute_block_phys_live_in<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func, index.as_slice())!;
-    let sw_plan = try_compute_shrink_wrap_plan<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(
-        func,
-        index.as_slice(),
-        has_frame,
-        saved_mask,
-        emit_vzeroupper,
-        needs_stack_probe,
-        live_in_gpr.as_slice(),
-    )!;
+    let sw_plan =
+        try_compute_shrink_wrap_plan<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(
+            func,
+            index.as_slice(),
+            has_frame,
+            saved_mask,
+            emit_vzeroupper,
+            needs_stack_probe,
+            live_in_gpr.as_slice(),
+        )!;
     let shrink_wrapped = sw_plan.save_block > 0usize;
 
     if not shrink_wrapped {
@@ -3176,7 +3200,15 @@ where
     -- loop always retains a real instruction and a bound target label.
     for bi in 0usize..n_blocks {
         var entry = placement.get(bi).unwrap();
-        if forwarding_target(func, index.as_slice(), bi, sw_plan.save_block, sw_plan.in_frame.as_slice()) is target? do {
+        if
+            forwarding_target(
+                func,
+                index.as_slice(),
+                bi,
+                sw_plan.save_block,
+                sw_plan.in_frame.as_slice(),
+            ) is target? do
+        {
             target match {
                 .jump(to) => {
                     entry.destination = label_root(placement.ref, to);
@@ -3293,10 +3325,11 @@ where
         let b_id = MachBlockId.from_index(bi).unwrap();
         let b_meta = func.blocks.get(bi).unwrap();
         let entry = placement.get(bi).unwrap();
-        if share_returns
-            and sw_plan.in_frame.get(bi).unwrap()
-            and entry.destination == bi
-            and ends_in_return(func, b_id)
+        if
+            share_returns
+                and sw_plan.in_frame.get(bi).unwrap()
+                and entry.destination == bi
+                and ends_in_return(func, b_id)
         {
             let weight = if entry.detached or b_meta.is_cold {
                 0u64
@@ -3640,8 +3673,7 @@ where
     quote .alloc: lift *A = DefaultAllocator.default,
     outcomes emit_mach_func_outcomes(func, fa, alloc),
 {
-    deliver_domain_alloc<
-        alloc>(
+    deliver_domain_alloc<alloc>(
         X86CodegenErr,
         try_emit_mach_func_x86<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func, config),
     )

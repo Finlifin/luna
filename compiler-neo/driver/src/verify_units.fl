@@ -447,7 +447,8 @@ fn certify(
         for _ in 0usize..batch.len() {
             slots.push(AssumptionsSlot {});
         }
-        return error QueryErr.Failed while not jobs.assumptions_wave(pool, cancel, fc, inputs, batch, slots.as_slice());
+        return error QueryErr.Failed while not jobs
+            .assumptions_wave(pool, cancel, fc, inputs, batch, slots.as_slice());
         for i in 0usize..batch.len() {
             if slots[i].diag.take() is d? do {
                 emit_diag(d)#;
@@ -569,8 +570,8 @@ fn publish(
 ) -> !DriverErr void where quote fc: *Fcu {
     let first = batch[0usize].decl.*;
     let leader = AnalUnit.of(.fn_verify, first.raw_u32());
-    let _ = pt
-        .ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group, checks, pool, cancel, capture))! {
+    let _ = pt.ensure_unit(leader, |worker, key|
+        provide(worker, inputs, batch, private_group, checks, pool, cancel, capture))! {
         _ => return error DriverErr.CompilationFailed,
     }
 
@@ -594,7 +595,9 @@ fn publish(
         for i in 0usize..batch.len() {
             let id = batch[i].decl.*;
             continue while fc.decls.metadata(id).unwrap().transparent;
-            if replay is plan? do { plan.observe(fc, id); }
+            if replay is plan? do {
+                plan.observe(fc, id);
+            }
             return error DriverErr.CompilationFailed while not fc.decls.discard_body(id);
         }
     }
@@ -838,7 +841,9 @@ fn check_private_deps(workers: u16) {
         let body = luna_fcu.Dependee.of(AnalUnit.of(.fn_body, id.raw_u32()));
         var found = false;
         for j in 0usize..edges.len() {
-            if edges.get(j).unwrap().dependee == body { found = true; }
+            if edges.get(j).unwrap().dependee == body {
+                found = true;
+            }
         }
         std.panic.assert(found);
     }

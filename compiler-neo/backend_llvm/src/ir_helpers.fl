@@ -180,14 +180,19 @@ impl IrEmit {
         self.values.reserve(2usize);
     }
 
-    fn keep_flagged(*self, ty: LlvmTypeKind, pair: llvm_kit.Value) -> !LlvmBackendErr Tuple<Operand, Operand> {
+    fn keep_flagged(*self, ty: LlvmTypeKind, pair: llvm_kit.Value) -> !LlvmBackendErr Tuple<
+        Operand,
+        Operand> {
         return error LlvmBackendErr.VerificationFailed while self.values.spare_capacity_len() < 2usize;
         let value = self.builder.extract(pair, 0u32).unwrap();
         let flag = self.builder.extract(pair, 1u32).unwrap();
         let at = self.values.len();
         let result: Operand = ValRef.new(ty, ValIdx.from_index(at));
         let status: Operand = ValRef.new(.integer(1u32), ValIdx.from_index(at + 1usize));
-        return error LlvmBackendErr.VerificationFailed while self.values.push_within_capacity(value).is_some();
+        return error LlvmBackendErr.VerificationFailed while self
+            .values
+            .push_within_capacity(value)
+            .is_some();
         if self.values.push_within_capacity(flag).is_some() {
             let _ = self.values.pop();
             return error LlvmBackendErr.VerificationFailed;
@@ -425,11 +430,13 @@ impl IrEmit {
             return ValRef.new(k, v.unwrap().id, .alignment = v.unwrap().alignment);
         }
         if f.is_bytes() {
-            return error LlvmBackendErr.UnsupportedIirOp while f.byte_size(bits) * 8u64 != k.width(bits).as(u64);
+            return error LlvmBackendErr.UnsupportedIirOp while f.byte_size(bits) * 8u64
+                != k.width(bits).as(u64);
             return self.load(k, self.byte_ptr(v));
         }
         if k.is_bytes() {
-            return error LlvmBackendErr.UnsupportedIirOp while f.width(bits).as(u64) != k.byte_size(bits) * 8u64;
+            return error LlvmBackendErr.UnsupportedIirOp while f.width(bits).as(u64)
+                != k.byte_size(bits) * 8u64;
             let slot = self.alloc_slot(k);
             self.store(slot.ptr, v);
             return self.slot_value(slot);
@@ -465,7 +472,13 @@ impl IrEmit {
         self.load(k, ptr)
     }
 
-    fn put_at_byte(*self, dst: PtrRef, dst_bytes: u64, v: Operand, byte_offset: u64) -> !LlvmBackendErr void {
+    fn put_at_byte(
+        *self,
+        dst: PtrRef,
+        dst_bytes: u64,
+        v: Operand,
+        byte_offset: u64,
+    ) -> !LlvmBackendErr void {
         return while kind_of(v) == .unit_type;
         let bits = self.bits.*;
         let field_bytes = kind_of(v).byte_size(bits);
@@ -480,7 +493,13 @@ impl IrEmit {
         self.store(ptr, v);
     }
 
-    fn put_at_ptr(*self, dst: PtrRef, dst_ty: LlvmTypeKind, v: Operand, offset: u32) -> !LlvmBackendErr void {
+    fn put_at_ptr(
+        *self,
+        dst: PtrRef,
+        dst_ty: LlvmTypeKind,
+        v: Operand,
+        offset: u32,
+    ) -> !LlvmBackendErr void {
         return while kind_of(v) == .unit_type;
         let bits = self.bits.*;
         let dst_bytes = dst_ty.byte_size(bits);

@@ -80,7 +80,10 @@ pub fn compute_global_link_plan(
     config: LinkConfig,
 ) -> ![AllocErr, HydrateErr] GlobalLinkPlan
 where
-    outcomes strings.intern_outcomes() and read(headers, headers'reach, config'reach) and write(headers, headers'reach),
+    outcomes
+        strings.intern_outcomes()
+            and read(headers, headers'reach, config'reach)
+            and write(headers, headers'reach),
 {
     let collected = collect_link_graph(headers, strings, config)!;
     layout_collected_link_graph(headers, strings, config, collected)!
@@ -201,7 +204,9 @@ where
                 next_off += AARCH64_VENEER_BYTES;
                 plan
                     .veneers
-                    .try_push(AArch64VeneerEntry { target_vaddr: tgt_va, veneer_vaddr: va, veneer_file_off: fo })!;
+                    .try_push(
+                        AArch64VeneerEntry { target_vaddr: tgt_va, veneer_vaddr: va, veneer_file_off: fo },
+                    )!;
                 va
             }
             plan
@@ -232,7 +237,9 @@ fn plan_direct_products(
     for i in 0usize..order.len() {
         headers.try_push(products[order[i].*].*.header)!;
     }
-    var plan = if not native_icf or not config.enable_icf or config.fast_debug_link or config.arch != .x86_64 {
+    var plan = if
+        not native_icf or not config.enable_icf or config.fast_debug_link or config.arch != .x86_64
+    {
         compute_global_link_plan(headers.as_slice(), strings, config)!
     } else {
         var no_fold = config;
@@ -343,7 +350,13 @@ where
         },
         .linux => {
             let out =
-                link_path_parallel_products(products, strings, config, .jobs = jobs, .native_icf = native_icf)!;
+                link_path_parallel_products(
+                    products,
+                    strings,
+                    config,
+                    .jobs = jobs,
+                    .native_icf = native_icf,
+                )!;
             LinkedImageOutput {
                 format: BinaryFormat.elf64,
                 bytes: out.bytes,

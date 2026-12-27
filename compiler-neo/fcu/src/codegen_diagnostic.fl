@@ -1,8 +1,8 @@
 -- Keep code generation diagnostics anchored to their defining declaration,
 -- including macro expansion provenance and declarations from mounted images.
 use luna_base.diag_codes;
-use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan}
 use fcu.Fcu;
+use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan}
 use std.prelude.*;
 
 pub fn report_codegen_failure(

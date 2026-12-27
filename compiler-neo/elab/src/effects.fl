@@ -219,7 +219,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let sig? = self.callable(self.signature(id)!) else { return error ElabErr.InvalidType; }
         let (abi, count, continuation) = operation_shape(fc, input, id)!;
-        var caller = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
+        var caller =
+            sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
 
         -- Group parameters are bound by the enclosing declaration.
         -- The operation identity and callable signature stay distinct.
@@ -254,7 +255,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let key = if terms.is_empty() {
             0u32
         } else {
-            fc.pool.effect_result(TermId.ty_void, id, terms.as_slice(), .local = self.pt.*.pool_local).raw_u32()
+            fc
+                .pool
+                .effect_result(TermId.ty_void, id, terms.as_slice(), .local = self.pt.*.pool_local)
+                .raw_u32()
         }
 
         let specialized = if terms.is_empty() {
@@ -416,7 +420,14 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         for i in 1usize..fc.pool.extra_slice(op.sig).len_usize() {
             words.push(fc.pool.extra_word(op.sig, i).ok_or(ElabErr.InvalidType)!);
         }
-        fc.pool.intern(RawTermTag.function, fc.pool.data_of(op.sig), words.as_slice(), .local = self.pt.*.pool_local)
+        fc
+            .pool
+            .intern(
+                RawTermTag.function,
+                fc.pool.data_of(op.sig),
+                words.as_slice(),
+                .local = self.pt.*.pool_local,
+            )
     }
 
     fn request(*self, n: HirNode, call: HirNode, op: Operation, slot: u32) -> !ElabErr ExprId {
@@ -542,7 +553,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let node = self.node(id);
         if node.element is .pattern(p) do {
             let tag = self.input.hir.*.pat_tag(p).unwrap();
-            var binder = sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
+            var binder =
+                sigs.Binder.open(fc, self.input.*, self.source_owner(), .local = self.pt.*.pool_local)!;
             binder.evidence = self.unit.*;
             if self.input.default_owner.*.is_none() {
                 binder.alias_args = sigs.unit_alias_args(self.unit.*);
@@ -678,11 +690,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             _ => return error ElabErr.InvalidPattern,
         }
 
-        let guard: ?ExprId = if condition is id? do {
-            self.check(id, ty(TermId.ty_bool))!
-        } else {
-            null
-        }
+        let guard: ?ExprId = if condition is id? do { self.check(id, ty(TermId.ty_bool))! } else { null }
         let target = if op.abi != 2u32 { ty(self.signature_term(op.sig, 0usize)!) } else { result }
         let outer = self.resume_type.*;
         let outer_returns = self.returns.*;
@@ -710,13 +718,14 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         arms: Slice<luna_body_ir.MatchArm>,
         domains: *PatternDomains,
     ) -> !ElabErr bool {
-        let evidence = luna_body_ir.try_extract_domain_evidence(
-            self.unit.*.body.body,
-            fc.pool,
-            op.sig,
-            .pointer_bits = fc.target.pointer_bits.*.as(u32),
-            .literal_types = domains.literal_types.as_slice(),
-        )! {
+        let evidence = luna_body_ir
+            .try_extract_domain_evidence(
+                self.unit.*.body.body,
+                fc.pool,
+                op.sig,
+                .pointer_bits = fc.target.pointer_bits.*.as(u32),
+                .literal_types = domains.literal_types.as_slice(),
+            )! {
             _ => return error ElabErr.InvalidPattern,
         }
         let mark = self.unit.*.body.checkpoint();
@@ -828,13 +837,12 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let buffer = self.pointer_to(ty(TermId.ty_u8));
         let size = ty(TermId.ty_usize);
         let result = if acquiring { buffer } else { ty(TermId.ty_void) }
-        let inputs =
-            [
-                self.pointer_to(subject),
-                if acquiring { size } else { buffer },
-                if acquiring { self.pointer_to(size) } else { size },
-                self.pointer_to(receipt),
-            ];
+        let inputs = [
+            self.pointer_to(subject),
+            if acquiring { size } else { buffer },
+            if acquiring { self.pointer_to(size) } else { size },
+            self.pointer_to(receipt),
+        ];
         return error ElabErr.InvalidType while self.signature_term(target, 0usize)! != result.core
             or fc.pool.extra_word(target, 1usize) != inputs.len().as(u32);
         for i in 0usize..inputs.len() {
@@ -959,10 +967,12 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     }
                     continue while not closed or errs.is_empty();
                     let base = if inner_r == TermId.ty_noreturn { TermId.ty_noreturn } else { ok_ty.core }
-                    let cand = TypeRef.with_env(
-                        pool.error_result(base, errs.as_slice(), .local = self.pt.*.pool_local),
-                        ok_ty.env,
-                    );
+                    let cand =
+                        TypeRef
+                            .with_env(
+                                pool.error_result(base, errs.as_slice(), .local = self.pt.*.pool_local),
+                                ok_ty.env,
+                            );
                     push_unique_type(candidates.ref, cand);
                 }
             }
@@ -1126,10 +1136,12 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             return self.finish_steps(n, setup.as_slice(), value);
         }
 
-        let out_ty = TypeRef.with_env(
-            fc.pool.error_result(ok_ty.core, out_errors.as_slice(), .local = self.pt.*.pool_local),
-            ok_ty.env,
-        );
+        let out_ty =
+            TypeRef
+                .with_env(
+                    fc.pool.error_result(ok_ty.core, out_errors.as_slice(), .local = self.pt.*.pool_local),
+                    ok_ty.env,
+                );
         var domains = PatternDomains {}
         var arms = Vec<luna_body_ir.MatchArm>.new();
         var row_errors = Vec<TermId>.new();
@@ -1337,8 +1349,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             context.push(t);
         }
 
-        let fn_words = [fc.pool.try_bound(1u32, 0u32, 0u32, .local = self.pt.*.pool_local).unwrap().raw_u32(), 0u32];
-        let fn_core = fc.pool.intern(RawTermTag.function, 0u32, fn_words.as_slice(), .local = self.pt.*.pool_local);
+        let fn_words =
+            [fc.pool.try_bound(1u32, 0u32, 0u32, .local = self.pt.*.pool_local).unwrap().raw_u32(), 0u32];
+        let fn_core =
+            fc.pool.intern(RawTermTag.function, 0u32, fn_words.as_slice(), .local = self.pt.*.pool_local);
         let fn_inputs = [comp_row];
         let inferred = fc.pool.subst_term(fn_core, fn_inputs.as_slice(), .local = self.pt.*.pool_local);
         let thunk_ty = closures.contextual(fc.pool, inferred, context.as_slice());
@@ -1383,7 +1397,8 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             ret_term = TermId.from_raw(fc.pool.extra_word(ret_term, 0usize).unwrap()).unwrap();
         }
         return error ElabErr.InvalidType while not (fc.pool.tag_of(ret_term)
-            matches .bound or .bound_large);
+            matches .bound
+            or .bound_large);
         let (r_depth, r_slot, _) = fc.pool.bound_parts(ret_term);
         return error ElabErr.InvalidType while r_depth != 0u32;
         let body_param_tag = fc.pool.tag_of(body_param);
@@ -1497,10 +1512,18 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
             }
         }
-        TypeRef.with_env(
-            fc.pool.intern(RawTermTag.effect_qualified, 0u32, words.as_slice(), .local = self.pt.*.pool_local),
-            result.env,
-        )
+        TypeRef
+            .with_env(
+                fc
+                    .pool
+                    .intern(
+                        RawTermTag.effect_qualified,
+                        0u32,
+                        words.as_slice(),
+                        .local = self.pt.*.pool_local,
+                    ),
+                result.env,
+            )
     }
 
     fn handler_block_ops(*self, n: HirNode) -> !ElabErr Vec<Operation> {
@@ -1654,7 +1677,13 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 }
                 return TypeRef
                     .with_env(
-                        fc.pool.alloc_term(RawTermTag.optional, concrete.core.raw_u32(), .local = self.pt.*.pool_local),
+                        fc
+                            .pool
+                            .alloc_term(
+                                RawTermTag.optional,
+                                concrete.core.raw_u32(),
+                                .local = self.pt.*.pool_local,
+                            ),
                         concrete.env,
                     );
             }
@@ -1783,7 +1812,13 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     retry_ty =
                         TypeRef
                             .with_env(
-                                fc.pool.alloc_term(RawTermTag.optional, base.core.raw_u32(), .local = self.pt.*.pool_local),
+                                fc
+                                    .pool
+                                    .alloc_term(
+                                        RawTermTag.optional,
+                                        base.core.raw_u32(),
+                                        .local = self.pt.*.pool_local,
+                                    ),
                                 base.env,
                             );
                 }
@@ -2453,12 +2488,15 @@ test effect_handler_guard_binds_the_candidate_and_preserves_the_forwarding_slot 
         var code = 0u16;
         let row = if complete { "" } else { "#[earlier,ask] " }
         let last = if complete { "ask(_) => 2u32," } else { "" }
-        let input = std.fmt.format(
-            "{}fn run(x: bool) -> {}u32 {{ ask_once(x)# {{ ask(v) if v => 1u32, {} }} }}",
-            defs,
-            row,
-            last,
-        );
+        let input =
+            std
+                .fmt
+                .format(
+                    "{}fn run(x: bool) -> {}u32 {{ ask_once(x)# {{ ask(v) if v => 1u32, {} }} }}",
+                    defs,
+                    row,
+                    last,
+                );
         let body = expr_tests.program(input.as_str(), code.ref)! {
             e => std.panic.panic("handler guard failed {} {}", code, e'tag_name),
         }

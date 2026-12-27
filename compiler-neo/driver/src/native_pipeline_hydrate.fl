@@ -7,7 +7,6 @@
 -}
 use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, SymId, deliver_domain_alloc, str_as_bytes}
 use luna_fcu.Fcu;
-use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
 use luna_hydrate.{
     DirtyCguPatch,
     HOTPATCH_MAX_DIRTY_PCT,
@@ -30,6 +29,7 @@ use luna_hydrate.{
     serialize_hotpatch_state,
     sort_indices_by_cgu_key,
 }
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
 use luna_pipeline.{
     CguAtomKey,
     CguProduct,
@@ -163,8 +163,7 @@ where
         sorted_hdrs.push(products.get_ref(orig_i).unwrap().header);
     }
 
-    let plan = deliver_domain_alloc<
-        DefaultAllocator.default>(
+    let plan = deliver_domain_alloc<DefaultAllocator.default>(
         HydrateErr,
         compute_global_link_plan(sorted_hdrs.as_slice(), fc.strings, link_cfg),
     )! {
@@ -379,8 +378,7 @@ where
         max_chunk_bytes: budget_bytes.min(16_777_216usize),
         separate_debug: opts.separate_debug,
     }
-    let out = deliver_domain_alloc<
-        DefaultAllocator.default>(
+    let out = deliver_domain_alloc<DefaultAllocator.default>(
         HydrateErr,
         hydrate_link_streaming(slices.as_slice(), fc.strings, scfg),
     )! {
@@ -457,12 +455,15 @@ where
         max_chunk_bytes: budget_bytes.min(16_777_216usize),
         separate_debug: opts.separate_debug,
     }
-    let _stream_out = deliver_domain_alloc<
-        DefaultAllocator.default>(
+    let _stream_out = deliver_domain_alloc<DefaultAllocator.default>(
         HydrateErr,
         link_path_streaming_to_file(
-            Slice<Slice<u8>>.empty(), fc.strings, output_path, scfg,
-            .products = pointers.as_slice(), .native_icf = true,
+            Slice<Slice<u8>>.empty(),
+            fc.strings,
+            output_path,
+            scfg,
+            .products = pointers.as_slice(),
+            .native_icf = true,
         ),
     )! {
         e => {
@@ -579,7 +580,10 @@ fn canonical_product_digest(fc: *Fcu, p: *CguProduct) -> Digest256 {
                     .imported { index } => {
                         h.write_u32(1u32);
                         let imp_name = if index.as(usize) < p.header.imports.len() {
-                            fc.strings.get(p.header.imports.get(index.as(usize)).unwrap().symbol).unwrap_or("")
+                            fc
+                                .strings
+                                .get(p.header.imports.get(index.as(usize)).unwrap().symbol)
+                                .unwrap_or("")
                         } else {
                             ""
                         }
@@ -737,13 +741,12 @@ where
             i += 1usize;
         }
     }
-    var link_cfg = (if backend == .tpde or (eff_mode == .hotpatch and not is_darwin) {
-        LinkConfig.default_debug()
-    } else {
-        LinkConfig.default_exec()
-    })
-        .with_arch(elf_arch)
-        .with_os(hydrate_os);
+    var link_cfg =
+        (if backend == .tpde or (eff_mode == .hotpatch and not is_darwin) {
+            LinkConfig.default_debug()
+        } else {
+            LinkConfig.default_exec()
+        }).with_arch(elf_arch).with_os(hydrate_os);
     link_cfg.extra_search_dirs = extra_dirs.as_slice();
     link_cfg.extra_libs = extra_libs.as_slice();
     if is_darwin {
@@ -770,10 +773,15 @@ where
     }
     -- Amortize thread startup on ordinary small executable links.
     let workers = requests.effective_workers(opts.jobs)!.min(1usize + products.len() / 256usize);
-    let out = deliver_domain_alloc<
-        DefaultAllocator.default>(
+    let out = deliver_domain_alloc<DefaultAllocator.default>(
         HydrateErr,
-        hydrate_link_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg, .jobs = workers, .native_icf = true),
+        hydrate_link_parallel_products(
+            prod_ptrs.as_slice(),
+            fc.strings,
+            link_cfg,
+            .jobs = workers,
+            .native_icf = true,
+        ),
     )! {
         e => {
             if e == HydrateErr.UnresolvedSymbol {
@@ -805,8 +813,10 @@ where
 
     if eff_mode == .hotpatch and not is_darwin {
         let hp_state = build_rebased_hotpatch_state(fc, products, order, link_cfg)!;
-        let hp_blob = deliver_domain_alloc<
-            DefaultAllocator.default>(HydrateErr, serialize_hotpatch_state(hp_state.ref))! {
+        let hp_blob = deliver_domain_alloc<DefaultAllocator.default>(
+            HydrateErr,
+            serialize_hotpatch_state(hp_state.ref),
+        )! {
             e => {
                 let dmsg = std.fmt.format("serialize_hotpatch_state failed: {}", e'tag_name);
                 return error fail_hydrate(fc, "hydrate hotpatch", dmsg.as_str());

@@ -561,7 +561,10 @@ test failed_assumption_publication_discards_arguments {
     world.arguments.try_reserve(1usize).unwrap();
     let mark = world.checkpoint();
     let space = arena.remaining();
-    let reserved = Vec<u8, .A = std.mem.FixedBufferAllocator, .allocator = arena.ref>.try_with_capacity(space).unwrap();
+    let reserved =
+        Vec<u8, .A = std.mem.FixedBufferAllocator, .allocator = arena.ref>
+            .try_with_capacity(space)
+            .unwrap();
     world.push_assumption(fact, .args = [subject].as_slice()) match {
         error std.mem.AllocErr.OutOfMemory => {},
         _ => std.panic.panic("expected assumption allocation failure"),

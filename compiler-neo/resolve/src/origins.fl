@@ -161,24 +161,36 @@ test editor_spans_cross_parallel_and_nested_expansions {
     let raw = source_map.FileId.from_raw(0u32).unwrap();
     let first = source_map.FileId.from_raw(1u32).unwrap();
     let second = source_map.FileId.from_raw(2u32).unwrap();
-    tree.expansions.push(ExpansionRecord {
-        id: luna_base.ExpansionId.new(1u32).unwrap(),
-        call: DiagSpan.new(raw, 2u32, 4u32),
-        output: DiagSpan.new(first, 2u32, 7u32),
-        included_path: null,
-    });
-    tree.expansions.push(ExpansionRecord {
-        id: luna_base.ExpansionId.new(2u32).unwrap(),
-        call: DiagSpan.new(raw, 8u32, 6u32),
-        output: DiagSpan.new(first, 11u32, 2u32),
-        included_path: null,
-    });
-    tree.expansions.push(ExpansionRecord {
-        id: luna_base.ExpansionId.new(3u32).unwrap(),
-        call: DiagSpan.new(first, 3u32, 5u32),
-        output: DiagSpan.new(second, 3u32, 1u32),
-        included_path: null,
-    });
+    tree
+        .expansions
+        .push(
+            ExpansionRecord {
+                id: luna_base.ExpansionId.new(1u32).unwrap(),
+                call: DiagSpan.new(raw, 2u32, 4u32),
+                output: DiagSpan.new(first, 2u32, 7u32),
+                included_path: null,
+            }
+        );
+    tree
+        .expansions
+        .push(
+            ExpansionRecord {
+                id: luna_base.ExpansionId.new(2u32).unwrap(),
+                call: DiagSpan.new(raw, 8u32, 6u32),
+                output: DiagSpan.new(first, 11u32, 2u32),
+                included_path: null,
+            }
+        );
+    tree
+        .expansions
+        .push(
+            ExpansionRecord {
+                id: luna_base.ExpansionId.new(3u32).unwrap(),
+                call: DiagSpan.new(first, 3u32, 5u32),
+                output: DiagSpan.new(second, 3u32, 1u32),
+                included_path: null,
+            }
+        );
 
     let between = DiagSpan.new(raw, 6u32, 2u32);
     let after = DiagSpan.new(raw, 16u32, 3u32);

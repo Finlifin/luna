@@ -812,15 +812,40 @@ pure fn make_encoded_mem(
     let d3 = d[24..32].as(u8);
     if sib is s? do {
         when {
-            mode == 0b01 => EncodedMem { bytes: [modrm, s, disp8, 0u8, 0u8, 0u8], len: 3u8, rex_x: rex_x, rex_b: rex_b },
-            mode == 0b10 => EncodedMem { bytes: [modrm, s, d0, d1, d2, d3], len: 6u8, rex_x: rex_x, rex_b: rex_b },
-            else => EncodedMem { bytes: [modrm, s, 0u8, 0u8, 0u8, 0u8], len: 2u8, rex_x: rex_x, rex_b: rex_b },
+            mode
+                == 0b01 =>
+                EncodedMem {
+                    bytes: [modrm, s, disp8, 0u8, 0u8, 0u8],
+                    len: 3u8,
+                    rex_x: rex_x,
+                    rex_b: rex_b,
+                },
+            mode
+                == 0b10 =>
+                EncodedMem { bytes: [modrm, s, d0, d1, d2, d3], len: 6u8, rex_x: rex_x, rex_b: rex_b },
+            else =>
+                EncodedMem { bytes: [modrm, s, 0u8, 0u8, 0u8, 0u8], len: 2u8, rex_x: rex_x, rex_b: rex_b },
         }
     } else {
         when {
-            mode == 0b01 => EncodedMem { bytes: [modrm, disp8, 0u8, 0u8, 0u8, 0u8], len: 2u8, rex_x: rex_x, rex_b: rex_b },
-            mode == 0b10 => EncodedMem { bytes: [modrm, d0, d1, d2, d3, 0u8], len: 5u8, rex_x: rex_x, rex_b: rex_b },
-            else => EncodedMem { bytes: [modrm, 0u8, 0u8, 0u8, 0u8, 0u8], len: 1u8, rex_x: rex_x, rex_b: rex_b },
+            mode
+                == 0b01 =>
+                EncodedMem {
+                    bytes: [modrm, disp8, 0u8, 0u8, 0u8, 0u8],
+                    len: 2u8,
+                    rex_x: rex_x,
+                    rex_b: rex_b,
+                },
+            mode
+                == 0b10 =>
+                EncodedMem { bytes: [modrm, d0, d1, d2, d3, 0u8], len: 5u8, rex_x: rex_x, rex_b: rex_b },
+            else =>
+                EncodedMem {
+                    bytes: [modrm, 0u8, 0u8, 0u8, 0u8, 0u8],
+                    len: 1u8,
+                    rex_x: rex_x,
+                    rex_b: rex_b,
+                },
         }
     }
 }
@@ -842,7 +867,14 @@ pub pure fn encode_mem_operand_scaled(
             let modrm = ModRmByte.mem(0b00, reg_field, 0b101);
             let d = disp'bitvec;
             EncodedMem {
-                bytes: [modrm.to_u8(), d[0..8].as(u8), d[8..16].as(u8), d[16..24].as(u8), d[24..32].as(u8), 0u8],
+                bytes: [
+                    modrm.to_u8(),
+                    d[0..8].as(u8),
+                    d[8..16].as(u8),
+                    d[16..24].as(u8),
+                    d[24..32].as(u8),
+                    0u8,
+                ],
                 len: 5u8,
                 rex_x: 0,
                 rex_b: 0,
@@ -889,7 +921,6 @@ pub pure fn encode_mem_operand(reg_field: BitVec<3>, addr: MemAddr) -> EncodedMe
 -- =============================================================================
 -- Structured Atomic Instruction Emitters (Canonical Prefix Order + <= 15B Guard)
 -- =============================================================================
-
 pub const MAX_X86_INST_BYTES: usize = 15usize;
 
 {- Stack-allocated single x86-64 instruction image guaranteed to satisfy `len <= 15`. -}
@@ -1068,8 +1099,9 @@ impl LegacyInst {
         .imm: InstImm = InstImm.none,
         .rm_is_byte_reg: bool = false,
     ) -> Self {
-        let byte_rex = (size == .b8 and (rm.needs_rex_for_byte_reg() or reg.needs_rex_for_byte_reg()))
-            or (rm_is_byte_reg and rm.needs_rex_for_byte_reg());
+        let byte_rex =
+            (size == .b8 and (rm.needs_rex_for_byte_reg() or reg.needs_rex_for_byte_reg()))
+                or (rm_is_byte_reg and rm.needs_rex_for_byte_reg());
         LegacyInst {
             size: size,
             lock: false,

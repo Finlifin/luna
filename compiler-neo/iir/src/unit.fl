@@ -973,10 +973,10 @@ where
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.patterns.hot.buffer(), self.patterns.spans.buffer()),
-                alloc,
-            ),
+            self,
+            union_view(self.patterns.hot.buffer(), self.patterns.spans.buffer()),
+            alloc,
+        ),
     {
         let idx = self.patterns.hot.len();
         let id = luna_body_ir.PatId.new(idx.as(u32)).ok_or(AllocErr.InvalidLayout)!;
@@ -996,10 +996,10 @@ where
     where
         outcomes
             realloc_effect(
-                self,
-                union_view(self.patterns.hot.buffer(), self.patterns.spans.buffer()),
-                alloc,
-            ),
+            self,
+            union_view(self.patterns.hot.buffer(), self.patterns.spans.buffer()),
+            alloc,
+        ),
     {
         deliver_alloc<alloc>(self.try_append_pattern(op, data, span))
     }

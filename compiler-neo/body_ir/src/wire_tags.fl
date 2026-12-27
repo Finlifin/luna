@@ -487,9 +487,8 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
             var offset = 0usize;
 
             while offset < node.path.len_usize() {
-                let step? = self.projection(node.path, offset) else {
-                    return error BodyErr.InvalidWireData;
-                }
+                let step? = self
+                    .projection(node.path, offset) else { return error BodyErr.InvalidWireData; }
 
                 let pos = node.path.start_usize() + offset;
                 when {
@@ -537,18 +536,17 @@ test anonymous_pattern_fields_and_decision_paths_are_ordinals {
 test error_handlers_relocate_only_the_type_column {
     var b = builder.BodyIrBuilder.new(tests.owner());
     let value = b.push_expr(body_ids.RawOp.lit_i64, 1u64, tests.num());
-    let packet =
-        [
-            operands.BodyOperand.absent,
-            operands.BodyOperand.absent,
-            operands.BodyOperand.absent,
-            operands.BodyOperand.absent,
-            operands.BodyOperand.word(2u32),
-            operands.BodyOperand.term(tests.num().core),
-            operands.BodyOperand.absent,
-            operands.BodyOperand.term(tests.num().core),
-            operands.BodyOperand.absent,
-        ];
+    let packet = [
+        operands.BodyOperand.absent,
+        operands.BodyOperand.absent,
+        operands.BodyOperand.absent,
+        operands.BodyOperand.absent,
+        operands.BodyOperand.word(2u32),
+        operands.BodyOperand.term(tests.num().core),
+        operands.BodyOperand.absent,
+        operands.BodyOperand.term(tests.num().core),
+        operands.BodyOperand.absent,
+    ];
     let _ = b.packet_expr(body_ids.RawOp.error_elim, .expr(value), packet.as_slice(), tests.num()).unwrap();
     let tags = b.body.extra_tags()! {
         _ => std.panic.panic("error handler tags"),
@@ -564,33 +562,31 @@ test error_handlers_relocate_only_the_type_column {
 test contextual_literal_tags_preserve_local_ordinals_and_relocate_shared_children {
     var b = builder.BodyIrBuilder.new(tests.owner());
     let e = b.push_expr(body_ids.RawOp.unit, 0u64, tests.num());
-    let literal =
-        [
-            operands.BodyOperand.word(0u32),
-            .word(1u32),
-            .word(2u32),
-            .word(100u32),
-            .word(102u32),
-            .word(2u32),
-            .word(9u32),
-        ];
+    let literal = [
+        operands.BodyOperand.word(0u32),
+        .word(1u32),
+        .word(2u32),
+        .word(100u32),
+        .word(102u32),
+        .word(2u32),
+        .word(9u32),
+    ];
     for op in [body_ids.RawOp.normal_form_type, body_ids.RawOp.planned_fn_instance] {
         let _ = b.packet_expr(op, .decl(tests.owner()), literal.as_slice(), tests.num()).unwrap();
     }
 
     -- Body offset 2 is shared by both arms. The first header word
     -- contains the plan flag, not a declaration.
-    let branch =
-        [
-            operands.BodyOperand.word(1u32),
-            .word(1u32),
-            .word(5u32),
-            .word(0u32),
-            .word(1u32),
-            .expr(e),
-            .word(2u32),
-            .word(2u32),
-        ];
+    let branch = [
+        operands.BodyOperand.word(1u32),
+        .word(1u32),
+        .word(5u32),
+        .word(0u32),
+        .word(1u32),
+        .expr(e),
+        .word(2u32),
+        .word(2u32),
+    ];
     let _ =
         b
             .packet_expr(
@@ -600,38 +596,36 @@ test contextual_literal_tags_preserve_local_ordinals_and_relocate_shared_childre
                 tests.num(),
             )
             .unwrap();
-    let nominal =
-        [
-            operands.BodyOperand.word(1u32),
-            .word(0u32),
-            .word(1u32),
-            .word(0u32),
-            .word(1u32),
-            .word(9u32),
-            .word(2u32),
-            .word(0u32),
-            .word(1u32),
-            .word(4u32),
-            .word(9u32),
-        ];
+    let nominal = [
+        operands.BodyOperand.word(1u32),
+        .word(0u32),
+        .word(1u32),
+        .word(0u32),
+        .word(1u32),
+        .word(9u32),
+        .word(2u32),
+        .word(0u32),
+        .word(1u32),
+        .word(4u32),
+        .word(9u32),
+    ];
     let _ =
         b
             .packet_expr(body_ids.RawOp.nominal_type, .decl(tests.owner()), nominal.as_slice(), tests.num())
             .unwrap();
-    let alias =
-        [
-            operands.BodyOperand.expr(e),
-            .word(0u32),
-            .word(0u32),
-            .word(0u32),
-            .word(0u32),
-            .word(1u32),
-            .word(2u32),
-            .word(0u32),
-            .word(1u32),
-            .word(5u32),
-            .word(9u32),
-        ];
+    let alias = [
+        operands.BodyOperand.expr(e),
+        .word(0u32),
+        .word(0u32),
+        .word(0u32),
+        .word(0u32),
+        .word(1u32),
+        .word(2u32),
+        .word(0u32),
+        .word(1u32),
+        .word(5u32),
+        .word(9u32),
+    ];
     let _ =
         b
             .packet_expr(
@@ -641,19 +635,18 @@ test contextual_literal_tags_preserve_local_ordinals_and_relocate_shared_childre
                 tests.num(),
             )
             .unwrap();
-    let inputs =
-        [
-            operands.BodyOperand.word(0u32),
-            .word(0u32),
-            .word(1u32),
-            .word(1u32),
-            .decl(tests.owner()),
-            .word(2u32),
-            .word(0u32),
-            .word(1u32),
-            .word(6u32),
-            .word(9u32),
-        ];
+    let inputs = [
+        operands.BodyOperand.word(0u32),
+        .word(0u32),
+        .word(1u32),
+        .word(1u32),
+        .decl(tests.owner()),
+        .word(2u32),
+        .word(0u32),
+        .word(1u32),
+        .word(6u32),
+        .word(9u32),
+    ];
     let _ =
         b.packet_expr(body_ids.RawOp.with_type_inputs, .expr(e), inputs.as_slice(), tests.num()).unwrap();
     let _ =

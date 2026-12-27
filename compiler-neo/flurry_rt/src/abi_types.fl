@@ -155,7 +155,12 @@ impl DropNode {
         Self { prev: null, thunk: 0usize, frame: 0usize, live_mask: 0u32, kind: CLEANUP_DROP }
     }
 
-    pub pure fn new_drop(prev: ?NonNull<DropNode>, thunk: usize, frame: usize, live_mask: u32) -> &prev Self {
+    pub pure fn new_drop(
+        prev: ?NonNull<DropNode>,
+        thunk: usize,
+        frame: usize,
+        live_mask: u32,
+    ) -> &prev Self {
         Self { prev: prev, thunk: thunk, frame: frame, live_mask: live_mask, kind: CLEANUP_DROP }
     }
 
@@ -308,11 +313,7 @@ derive Clone, Copy, Eq, Debug for RtTargetArch;
 
 impl RtTargetArch {
     pub pure comptime fn host() -> Self {
-        if build.target.is_arch(.aarch64) {
-            RtTargetArch.aarch64
-        } else {
-            RtTargetArch.x86_64
-        }
+        if build.target.is_arch(.aarch64) { RtTargetArch.aarch64 } else { RtTargetArch.x86_64 }
     }
 
     pub pure fn is_x86_64(self) -> bool = self matches .x86_64;
@@ -334,11 +335,7 @@ derive Clone, Copy, Eq, Debug for RtTargetOs;
 
 impl RtTargetOs {
     pub pure comptime fn host() -> Self {
-        if build.target.is_macos() {
-            RtTargetOs.macos
-        } else {
-            RtTargetOs.linux
-        }
+        if build.target.is_macos() { RtTargetOs.macos } else { RtTargetOs.linux }
     }
 
     pub pure fn is_linux(self) -> bool = self matches .linux;
@@ -393,66 +390,65 @@ derive Clone, Copy, Eq, Debug for RtSymbolSpec;
     Retained with x86-64 default `min_frame_bytes` for backward compatibility; arch-aware
     callers query `rt_primitive_min_frame_bytes(name, arch)` or `rt_primitive_specs_for_arch(arch)`.
 -}
-pub const RT_PRIMITIVE_SPECS: Array<RtSymbolSpec, 47usize> =
-    [
-        RtSymbolSpec { name: "_start", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_stack_probe", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_runtime_abort", min_frame_bytes: 16u32, zero_tls: true, cold: true },
-        RtSymbolSpec { name: "flurry_sys_write", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_sys_mmap", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_sys_munmap", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_sys_mprotect", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_sys_exit_group", min_frame_bytes: 0u32, zero_tls: true, cold: true },
-        RtSymbolSpec { name: "flurry_sys_gettid", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_syscall0", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_syscall1", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_syscall2", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_syscall3", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_syscall4", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_syscall5", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_syscall6", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_ctx_switch", min_frame_bytes: 64u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_ctx_trampoline", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_ctx_seed", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_osdc_drop_noop", min_frame_bytes: 0u32, zero_tls: true, cold: true },
-        RtSymbolSpec { name: "flurry_osdc_unwind", min_frame_bytes: 48u32, zero_tls: true, cold: true },
-        RtSymbolSpec { name: "flurry_udivti3", min_frame_bytes: 64u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_umodti3", min_frame_bytes: 64u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_sdivti3", min_frame_bytes: 64u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_smodti3", min_frame_bytes: 64u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_umuloti4", min_frame_bytes: 48u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_muloti4", min_frame_bytes: 48u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f32_to_f16", min_frame_bytes: 16u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_int128", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f32_exp", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f64_exp", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f32_cbrt", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f64_cbrt", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f32_pow", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f64_pow", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f32_atan2", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f64_atan2", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f32_sin", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f32_cos", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f64_sin", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_f64_cos", min_frame_bytes: 0u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_memcpy", min_frame_bytes: 32u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_memmove", min_frame_bytes: 48u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_memset", min_frame_bytes: 32u32, zero_tls: true, cold: false },
-        RtSymbolSpec { name: "flurry_memcmp", min_frame_bytes: 32u32, zero_tls: true, cold: false },
-        RtSymbolSpec {
-            name: "flurry_certified_slab_acquire_fast",
-            min_frame_bytes: 0u32,
-            zero_tls: true,
-            cold: false,
-        },
-        RtSymbolSpec {
-            name: "flurry_certified_slab_release_fast",
-            min_frame_bytes: 0u32,
-            zero_tls: true,
-            cold: false,
-        },
-    ];
+pub const RT_PRIMITIVE_SPECS: Array<RtSymbolSpec, 47usize> = [
+    RtSymbolSpec { name: "_start", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_stack_probe", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_runtime_abort", min_frame_bytes: 16u32, zero_tls: true, cold: true },
+    RtSymbolSpec { name: "flurry_sys_write", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_sys_mmap", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_sys_munmap", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_sys_mprotect", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_sys_exit_group", min_frame_bytes: 0u32, zero_tls: true, cold: true },
+    RtSymbolSpec { name: "flurry_sys_gettid", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_syscall0", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_syscall1", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_syscall2", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_syscall3", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_syscall4", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_syscall5", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_syscall6", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_ctx_switch", min_frame_bytes: 64u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_ctx_trampoline", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_ctx_seed", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_osdc_drop_noop", min_frame_bytes: 0u32, zero_tls: true, cold: true },
+    RtSymbolSpec { name: "flurry_osdc_unwind", min_frame_bytes: 48u32, zero_tls: true, cold: true },
+    RtSymbolSpec { name: "flurry_udivti3", min_frame_bytes: 64u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_umodti3", min_frame_bytes: 64u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_sdivti3", min_frame_bytes: 64u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_smodti3", min_frame_bytes: 64u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_umuloti4", min_frame_bytes: 48u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_muloti4", min_frame_bytes: 48u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f32_to_f16", min_frame_bytes: 16u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_int128", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f32_exp", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f64_exp", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f32_cbrt", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f64_cbrt", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f32_pow", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f64_pow", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f32_atan2", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f64_atan2", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f32_sin", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f32_cos", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f64_sin", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_f64_cos", min_frame_bytes: 0u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_memcpy", min_frame_bytes: 32u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_memmove", min_frame_bytes: 48u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_memset", min_frame_bytes: 32u32, zero_tls: true, cold: false },
+    RtSymbolSpec { name: "flurry_memcmp", min_frame_bytes: 32u32, zero_tls: true, cold: false },
+    RtSymbolSpec {
+        name: "flurry_certified_slab_acquire_fast",
+        min_frame_bytes: 0u32,
+        zero_tls: true,
+        cold: false,
+    },
+    RtSymbolSpec {
+        name: "flurry_certified_slab_release_fast",
+        min_frame_bytes: 0u32,
+        zero_tls: true,
+        cold: false,
+    },
+];
 
 {-
     Architecture-parameterized minimum stack frame budget for a `flurry_rt` primitive.
@@ -461,18 +457,24 @@ pub const RT_PRIMITIVE_SPECS: Array<RtSymbolSpec, 47usize> =
 -}
 pub fn rt_primitive_min_frame_bytes(name: str, arch: RtTargetArch) -> u32 {
     when {
-        name == "flurry_ctx_switch" => arch match {
-            .x86_64 => 64u32,
-            .aarch64 => 176u32,
-        },
-        name == "flurry_osdc_unwind" => arch match {
-            .x86_64 => 48u32,
-            .aarch64 => 64u32,
-        },
-        name == "flurry_runtime_abort" => arch match {
-            .x86_64 => 16u32,
-            .aarch64 => 0u32,
-        },
+        name
+            == "flurry_ctx_switch" =>
+            arch match {
+                .x86_64 => 64u32,
+                .aarch64 => 176u32,
+            },
+        name
+            == "flurry_osdc_unwind" =>
+            arch match {
+                .x86_64 => 48u32,
+                .aarch64 => 64u32,
+            },
+        name
+            == "flurry_runtime_abort" =>
+            arch match {
+                .x86_64 => 16u32,
+                .aarch64 => 0u32,
+            },
         else => {
             let specs = RT_PRIMITIVE_SPECS;
             for i in 0usize..specs.len() {

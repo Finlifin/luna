@@ -52,7 +52,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         continue while fc.pool.sort(candidate) == .comptime_val;
                         let cand_ref = self.component(current, candidate);
                         return true while cand_ref == member
-                            or (self.proven_equal(cand_ref, member)! { _ => false });
+                            or (self.proven_equal(cand_ref, member)! {
+                                _ => false
+                            });
                     }
                     let raw? = fc.pool.extra_word(current.core, 0usize) else { return false; }
                     let inner? = TermId.from_raw(raw) else { return false; }
@@ -465,7 +467,11 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 } else {
                     let single = [atom];
                     let one_env = pool.intern_env(single.as_slice());
-                    repls.push(TypeRef.with_env(pool.runtime_hole(0u16, .local = self.pt.*.pool_local), one_env));
+                    repls
+                        .push(
+                            TypeRef
+                                .with_env(pool.runtime_hole(0u16, .local = self.pt.*.pool_local), one_env),
+                        );
                 }
             }
             var cores = Vec<TermId>.new();
@@ -499,11 +505,14 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let words = body.extra_slice();
         let (tag, head, args) = view match {
             .local_read(slot) => {
-                if aliases.get(slot) is value? do { return value; }
+                if aliases.get(slot) is value? do {
+                    return value;
+                }
                 return null while slot.index() >= body.param_count.*.as(usize);
                 return actuals.get(where_count + slot.index());
             },
-            .constant(.type_value(t)) => return self.body_subst_type(t, decl, actuals.as_slice(), where_count),
+            .constant(.type_value(t)) =>
+                return self.body_subst_type(t, decl, actuals.as_slice(), where_count),
             .constant(.term(t)) => {
                 return null while not luna_pool.closed_identity(fc.pool, t);
                 return ty(t);
@@ -515,17 +524,36 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     let .local_write(.bind { local, value }) = stmt else { return null; }
                     let meta = body.locals_slice().get(local.index()).ok_or(ElabErr.InvalidType)!;
                     return null while meta.is_mutable or meta.is_param or aliases.contains_key(local);
-                    let arg? = self.identity_operand(
-                        body, value, decl, actuals, where_count, aliases, depth + 1u32,
-                    )! else { return null; }
+                    let arg? = self
+                        .identity_operand(
+                            body,
+                            value,
+                            decl,
+                            actuals,
+                            where_count,
+                            aliases,
+                            depth + 1u32,
+                        )! else {
+                        return null;
+                    }
                     let _ = aliases.insert(local, arg);
                 }
                 return self.identity_operand(body, tail, decl, actuals, where_count, aliases, depth + 1u32);
             },
-            .type_op(.nominal {
-                decl: d, flags: 0u32, preparations, bindings, order, arguments, body: null,
-            }) if preparations.is_empty() and bindings.is_empty() and order.is_empty() =>
-                (RawTermTag.nominal, d, arguments),
+            .type_op(
+                .nominal {
+                    decl: d,
+                    flags: 0u32,
+                    preparations,
+                    bindings,
+                    order,
+                    arguments,
+                    body: null,
+                }
+            )
+                if preparations.is_empty()
+                    and bindings.is_empty()
+                    and order.is_empty() => (RawTermTag.nominal, d, arguments),
             .type_op(.normal_form { head: d, has_plan: false, arguments }) =>
                 (RawTermTag.normal_form_type, d, arguments),
             _ => return null,
@@ -536,9 +564,18 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let pos = args.start_usize() + 2usize * j;
             return null while words[pos].* != 0u32;
             let arg = ExprId.new(words[pos + 1usize].*).ok_or(ElabErr.InvalidType)!;
-            let input? = self.identity_operand(
-                body, arg, decl, actuals, where_count, aliases, depth + 1u32,
-            )! else { return null; }
+            let input? = self
+                .identity_operand(
+                    body,
+                    arg,
+                    decl,
+                    actuals,
+                    where_count,
+                    aliases,
+                    depth + 1u32,
+                )! else {
+                return null;
+            }
             inputs.push(input);
         }
         var cores = Vec<TermId>.new();
@@ -573,13 +610,31 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             },
             .type_op(.binary { op: .type_equal, left, right }) => {
                 var aliases = HashMap<LocalIdx, TypeRef>.new();
-                let lhs? = self.identity_operand(
-                    body, left, decl, actuals, where_count, aliases.ref, depth + 1u32,
-                )! else { return null; }
+                let lhs? = self
+                    .identity_operand(
+                        body,
+                        left,
+                        decl,
+                        actuals,
+                        where_count,
+                        aliases.ref,
+                        depth + 1u32,
+                    )! else {
+                    return null;
+                }
                 aliases.clear();
-                let rhs? = self.identity_operand(
-                    body, right, decl, actuals, where_count, aliases.ref, depth + 1u32,
-                )! else { return null; }
+                let rhs? = self
+                    .identity_operand(
+                        body,
+                        right,
+                        decl,
+                        actuals,
+                        where_count,
+                        aliases.ref,
+                        depth + 1u32,
+                    )! else {
+                    return null;
+                }
                 return null while fc.pool.sort(lhs.core) != .ty or fc.pool.sort(rhs.core) != .ty;
                 unit_elab.TypeTest { lhs: lhs, rhs: rhs, equal: true }
             },
@@ -642,7 +697,10 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let pt = self.pt.*;
         if file is source? do {
             let owner? = source.owner(decl) else { return null; }
-            pt.observe(luna_fcu.Observation.new(.src_header_hash, decl.raw_u32().as(u64), owner.header_hash));
+            pt
+                .observe(
+                    luna_fcu.Observation.new(.src_header_hash, decl.raw_u32().as(u64), owner.header_hash),
+                );
             pt.observe(luna_fcu.Observation.new(.src_body_hash, decl.raw_u32().as(u64), owner.body_hash));
         }
         let owned = if sigs.load_owned_body(fc, decl) is saved? do {
@@ -654,7 +712,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let checked = freeze.elaborate_fn_body(pt, probe, decl)# {
                 luna_base.emit_diag(_) => {},
             }
-            checked! { _ => return null, }
+            checked! {
+                _ => return null,
+            }
         }
         let body = owned.ref;
         let root? = owned.root else { return null; }
@@ -684,7 +744,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         where_count: usize,
     ) -> !ElabErr ?Vec<TermId> {
         let snap: ?luna_body_ir.BodyIr = do {
-            let loaded = fc.body_or_load(decl)! { _ => return null, }
+            let loaded = fc.body_or_load(decl)! {
+                _ => return null,
+            }
             let guard? = loaded else { return null; }
             guard.view().try_snapshot()! {
                 _ => return null,
@@ -721,7 +783,8 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             .constant(.comptime_value(t)) => t,
                             _ => return null,
                         }
-                        let sub? = self.body_subst_type(raw_t, decl, actuals.as_slice(), where_count)! else {
+                        let sub? = self
+                            .body_subst_type(raw_t, decl, actuals.as_slice(), where_count)! else {
                             return null;
                         }
                         return null while sub.has_runtime_env()
@@ -779,7 +842,10 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 -- function environment slots. Preserve their binder depth.
                 return null while fc.pool.sort(term) != .runtime_val
                     or not (fc.pool.tag_of(term)
-                        matches .runtime_global_addr or .runtime_global_val or .bound or .bound_large);
+                        matches .runtime_global_addr
+                        or .runtime_global_val
+                        or .bound
+                        or .bound_large);
                 actuals.push(ty(term));
             }
         }
@@ -968,7 +1034,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return null;
             }
             if all_closed and self.unit.*.type_tests.is_empty() {
-                if self.closed_row(recipe, success)! is closed? do { return closed; }
+                if self.closed_row(recipe, success)! is closed? do {
+                    return closed;
+                }
             }
             b.alias_args = args.as_slice();
             let row? = self.selected_row(b.ref, body, recipe)! else {
@@ -989,7 +1057,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return null while not sigs.is_pure_comptime_decl(fc, decl);
         return null while not all_closed and self.unit.*.type_tests.is_empty();
         if all_closed and self.unit.*.type_tests.is_empty() {
-            if self.closed_row(recipe, success)! is closed? do { return closed; }
+            if self.closed_row(recipe, success)! is closed? do {
+                return closed;
+            }
         }
         -- Keep the mounted body guard inside selection, so it is released
         -- before publishing the reduced row.
@@ -1024,13 +1094,18 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn reduce_rows(
-        *self, value: TypeRef, depth: u32, memo: *HashMap<TermId, TermId>,
+        *self,
+        value: TypeRef,
+        depth: u32,
+        memo: *HashMap<TermId, TermId>,
     ) -> !ElabErr TermId {
         let pool = fc.pool;
         let core = value.core;
         return core while core.is_preinterned();
         return error ElabErr.BudgetExhausted while depth >= 128u32;
-        if memo.get(core) is cached? do { return cached; }
+        if memo.get(core) is cached? do {
+            return cached;
+        }
         let tag = pool.tag_of(core);
         if luna_pool.data_is_term(tag) {
             let old = TermId.from_raw(pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
@@ -1050,7 +1125,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let mapped = self.reduce_rows(TypeRef.with_env(old, value.env), depth + 1u32, memo)!;
             continue while mapped == old;
             if words.is_empty() {
-                for j in 0usize..count { words.push(pool.extra_word(core, j).unwrap()); }
+                for j in 0usize..count {
+                    words.push(pool.extra_word(core, j).unwrap());
+                }
             }
             words.set(i, mapped.raw_u32());
         }
@@ -1157,7 +1234,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var members = Vec<TermId>.new();
         for i in 2usize..fc.pool.extra_slice(row.core).len_usize() {
             let member = TermId.from_raw(fc.pool.extra_word(row.core, i)?)?;
-            if fc.pool.sort(member) == .comptime_val { members.push(member); }
+            if fc.pool.sort(member) == .comptime_val {
+                members.push(member);
+            }
         }
         let open = fc.pool.error_result(payload, members.as_slice(), .local = self.pt.*.pool_local);
         self.component(row, open)
@@ -1186,10 +1265,13 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- and propagation carry their input in the low word.
     fn row_operand_template(*self, n: HirNode, operation: RawOp) -> ?TypeRef {
         let unit = self.unit.*;
-        return null while not unit.normalized_instance.* or unit.owner.* != self.source_owner()
+        return null while not unit.normalized_instance.*
+            or unit.owner.* != self.source_owner()
             or n.span == luna_base.ItemRelSpan.SYNTHETIC;
         let snap: ?luna_body_ir.BodyIr = do {
-            let loaded = fc.body_or_load(unit.owner.*)! { _ => return null, }
+            let loaded = fc.body_or_load(unit.owner.*)! {
+                _ => return null,
+            }
             let guard? = loaded else { return null; }
             guard.view().try_snapshot()! {
                 _ => return null,
@@ -1199,8 +1281,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let body = owned.ref;
         var found: ?TypeRef = null;
         for i in 0usize..body.expr_count() {
-            continue while body.ops_slice()[i].* != operation
-                or body.spans_slice()[i].* != n.span;
+            continue while body.ops_slice()[i].* != operation or body.spans_slice()[i].* != n.span;
             let input = ExprId.new(body.data_slice()[i].*'bitvec[0..32].as(u32))?;
             let row = self.value_operand(body.ty_of(input)?)?;
             return null while not self.has_row_call(row.core);
@@ -1220,15 +1301,17 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             for i in 0usize..pool.env_len(row.env) {
                 var atom = pool.env_atom(row.env, i).unwrap();
                 if atom.kind == .rigid_param and atom.payload_a == unit.owner.*.raw_u32() {
-                    atom = pool.env_atom(unit.declared_runtime.*, atom.payload_b.as(usize))
-                        .ok_or(ElabErr.InvalidType)!;
+                    atom =
+                        pool
+                            .env_atom(unit.declared_runtime.*, atom.payload_b.as(usize))
+                            .ok_or(ElabErr.InvalidType)!;
                 }
                 atoms.push(atom);
             }
             row = TypeRef.with_env(row.core, pool.intern_env(atoms.as_slice()));
         }
-        let instance = unit.body.body.instance_type(pool, row, unit.subst.as_slice())
-            .ok_or(ElabErr.InvalidType)!;
+        let instance =
+            unit.body.body.instance_type(pool, row, unit.subst.as_slice()).ok_or(ElabErr.InvalidType)!;
         let reduced = self.call_rows(instance, 0u32)!;
         return false while pool.tag_of(reduced) matches .error_qualified;
         self.component(instance, reduced) == actual
@@ -1741,10 +1824,11 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 members.push(term);
             }
         }
-        TypeRef.with_env(
-            pool.error_result(payload, members.as_slice(), .local = self.pt.*.pool_local),
-            source.env,
-        )
+        TypeRef
+            .with_env(
+                pool.error_result(payload, members.as_slice(), .local = self.pt.*.pool_local),
+                source.env,
+            )
     }
 
     fn expr_may_produce_error(*self, id: HirNodeId, depth: u32) -> bool {
@@ -1796,8 +1880,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     fn error_handler_target(*self, target: ?TypeRef, out: TypeRef) -> ?TypeRef {
         let candidate = self.error_target(target)?;
-        return null while not (fc.pool.tag_of(candidate.core)
-            matches .error_qualified);
+        return null while not (fc.pool.tag_of(candidate.core) matches .error_qualified);
         var inner = candidate;
         for _ in 0usize..128usize {
             let tag = fc.pool.tag_of(inner.core);
@@ -1865,11 +1948,10 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             let skip_pat = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = pre_arm.span);
             let skip_body = self.emit(pre_arm, RawOp.unit, 0u64, ty(TermId.ty_void));
-            let pre_arms =
-                [
-                    MatchArm { pattern: pre_pat, body: pre_body },
-                    MatchArm { pattern: skip_pat, body: skip_body },
-                ];
+            let pre_arms = [
+                MatchArm { pattern: pre_pat, body: pre_body },
+                MatchArm { pattern: skip_pat, body: skip_body },
+            ];
             let pre_match =
                 self
                     .finish_match(
@@ -2440,9 +2522,12 @@ test error_alternatives_across_members_share_only_compatible_bindings {
     std
         .panic
         .assert(
-            expr_tests.program(
-                std.fmt.format("{}{}", defs, names).as_str(), code.ref, .expect_binding_error = true,
-            )
+            expr_tests
+                .program(
+                    std.fmt.format("{}{}", defs, names).as_str(),
+                    code.ref,
+                    .expect_binding_error = true,
+                )
                 matches error ElabErr.InvalidPattern,
         );
 }
@@ -2510,11 +2595,10 @@ test source_row_checks_only_proven_quote_branches {
             .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.error_propagate));
 
-    let bad =
-        [
-            "fn run() -> !OtherErr u32 { next<different.ref>()! }",
-            "fn run() -> !OtherErr u32 where quote x:lift *u32 { next<x>()! }",
-        ];
+    let bad = [
+        "fn run() -> !OtherErr u32 { next<different.ref>()! }",
+        "fn run() -> !OtherErr u32 where quote x:lift *u32 { next<x>()! }",
+    ];
     for i in 0usize..bad.as_slice().len() {
         let result =
             expr_tests
@@ -2543,12 +2627,11 @@ test constructing_an_error_requires_a_proven_member_of_the_active_row {
             .unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.error_convert));
 
-    let bad =
-        [
-            "inline if Key<a> == Key<special.ref> { error RetryErr.Busy } else { 0u32 } }",
-            "inline if Key<b> == Key<special.ref> { 0u32 } else { error RetryErr.Busy } }",
-            "error RetryErr.Busy }",
-        ];
+    let bad = [
+        "inline if Key<a> == Key<special.ref> { error RetryErr.Busy } else { 0u32 } }",
+        "inline if Key<b> == Key<special.ref> { 0u32 } else { error RetryErr.Busy } }",
+        "error RetryErr.Busy }",
+    ];
     for i in 0usize..bad.as_slice().len() {
         let result =
             expr_tests
@@ -2570,21 +2653,19 @@ test call_rows_compare_quote_origins_after_substitution {
         "if Key<t> == Key<special.ref> { [] } else { [RetryErr] } } "
         "fn choose(v:T) -> !choices(t) T where T, quote .t:lift *u32=special.ref { v } "
         "fn next() -> !choices(t) u32 where quote .t:lift *u32=special.ref {1u32} ";
-    let valid =
-        [
-            "fn run()->u32 { next() }",
-            "fn run()->u32 { choose(7u32) }",
-            "fn run()->u32 { next<.t=other.ref>()! { _ => 0u32, } }",
-            "fn run()->u32 { var x=5u32; next<.t=x.ref>()! { _ => 0u32, } }",
-            "fn run()->!choices(t) u32 where quote t:lift *u32 { next<.t=t>()! }",
-        ];
-    let invalid =
-        [
-            "fn run()->u32 { next<.t=other.ref>() }",
-            "fn run()->u32 { choose<.t=other.ref>(7u32) }",
-            "fn run()->u32 { var x=5u32; next<.t=x.ref>() }",
-            "fn run()->u32 where quote t:lift *u32 { next<.t=t>() }",
-        ];
+    let valid = [
+        "fn run()->u32 { next() }",
+        "fn run()->u32 { choose(7u32) }",
+        "fn run()->u32 { next<.t=other.ref>()! { _ => 0u32, } }",
+        "fn run()->u32 { var x=5u32; next<.t=x.ref>()! { _ => 0u32, } }",
+        "fn run()->!choices(t) u32 where quote t:lift *u32 { next<.t=t>()! }",
+    ];
+    let invalid = [
+        "fn run()->u32 { next<.t=other.ref>() }",
+        "fn run()->u32 { choose<.t=other.ref>(7u32) }",
+        "fn run()->u32 { var x=5u32; next<.t=x.ref>() }",
+        "fn run()->u32 where quote t:lift *u32 { next<.t=t>() }",
+    ];
     var code = 0u16;
     for i in 0usize..valid.as_slice().len() {
         let src = std.fmt.format("{}{}", header, valid[i].*);
@@ -2605,16 +2686,14 @@ test call_rows_merge_concrete_members_and_preserve_the_value_environment {
         "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> { "
         "if Key<t> != Key<special.ref> { [RetryErr] } else { [] } } "
         "fn next()->!choices(t) !LimitErr Key<u> where quote t:lift *u32, quote u:lift *u32 {Key<u> {}} ";
-    let valid =
-        [
-            "fn run() { var x=2u32; let k:!LimitErr Key<x.ref> = next<special.ref,x.ref>(); }",
-            "fn run() { var x=2u32; var y=3u32; let k:![RetryErr,LimitErr] Key<y.ref> = next<x.ref,y.ref>(); }",
-        ];
-    let invalid =
-        [
-            "fn run() { var x=2u32; let k:Key<x.ref> = next<special.ref,x.ref>(); }",
-            "fn run() { var x=2u32; var y=3u32; let k:![RetryErr,LimitErr] Key<x.ref> = next<x.ref,y.ref>(); }",
-        ];
+    let valid = [
+        "fn run() { var x=2u32; let k:!LimitErr Key<x.ref> = next<special.ref,x.ref>(); }",
+        "fn run() { var x=2u32; var y=3u32; let k:![RetryErr,LimitErr] Key<y.ref> = next<x.ref,y.ref>(); }",
+    ];
+    let invalid = [
+        "fn run() { var x=2u32; let k:Key<x.ref> = next<special.ref,x.ref>(); }",
+        "fn run() { var x=2u32; var y=3u32; let k:![RetryErr,LimitErr] Key<x.ref> = next<x.ref,y.ref>(); }",
+    ];
     var code = 0u16;
     for i in 0usize..valid.as_slice().len() {
         let src = std.fmt.format("{}{}", header, valid[i].*);
@@ -2638,13 +2717,17 @@ test closed_rows_execute_helper_calls_before_payload_coercion {
     var code = 0u16;
     let good = std.fmt.format("{}{}", prelude, "fn run()->u32 { next<first.ref>() }");
     let _ = expr_tests.program(good.as_str(), code.ref, .builtin_protocols = true).unwrap();
-    let nested = std.fmt.format(
-        "{}{}", prelude,
-        "struct Envelope where T { value:T, } "
-        "fn wrap()->Envelope<!labels(key) u32> where quote key:lift *u32 "
-        "{ Envelope<!labels(key) u32> { value: 7u32 } } "
-        "fn run()->u32 { wrap<first.ref>().value + 1u32 }",
-    );
+    let nested =
+        std
+            .fmt
+            .format(
+                "{}{}",
+                prelude,
+                "struct Envelope where T { value:T, } "
+                "fn wrap()->Envelope<!labels(key) u32> where quote key:lift *u32 "
+                "{ Envelope<!labels(key) u32> { value: 7u32 } } "
+                "fn run()->u32 { wrap<first.ref>().value + 1u32 }",
+            );
     let _ = expr_tests.program(nested.as_str(), code.ref, .builtin_protocols = true).unwrap();
     let wrong = std.fmt.format("{}{}", prelude, "fn run()->u32 { next<second.ref>() }");
     let bad = expr_tests.program(wrong.as_str(), code.ref, .builtin_protocols = true);
@@ -2662,11 +2745,23 @@ test only_proved_branches_may_reduce_identity_tests_inside_row_helpers {
         "{ choose(Identity<key> == Identity<first.ref>) } "
         "fn next()->!labels(key) u32 where quote key:lift *u32 ";
     var code = 0u16;
-    let good = std.fmt.format("{}{}", definitions,
-        "{ inline if Identity<key> == Identity<first.ref> { 7u32 } else { error ProbeErr.Rejected } }");
+    let good =
+        std
+            .fmt
+            .format(
+                "{}{}",
+                definitions,
+                "{ inline if Identity<key> == Identity<first.ref> { 7u32 } else { error ProbeErr.Rejected } }",
+            );
     let _ = expr_tests.program(good.as_str(), code.ref, .builtin_protocols = true).unwrap();
-    let bad = std.fmt.format("{}{}", definitions,
-        "{ inline if Identity<key> == Identity<first.ref> { error ProbeErr.Rejected } else { 7u32 } }");
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}{}",
+                definitions,
+                "{ inline if Identity<key> == Identity<first.ref> { error ProbeErr.Rejected } else { 7u32 } }",
+            );
     let refused = expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true);
     std.panic.assert(refused matches error ElabErr.TypeMismatch);
     let unknown = std.fmt.format("{}{}", definitions, "{ error ProbeErr.Rejected }");

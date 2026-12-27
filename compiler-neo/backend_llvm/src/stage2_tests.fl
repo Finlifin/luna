@@ -789,16 +789,15 @@ test dyn_trait_captures_runtime_env_and_supports_sret_return {
     let cast_inputs = [subj, env_bonus];
 
     -- dyn_cast aux: [iface, subject_core, subject_env, by_pointer(0), selected_impl, type_subst_count(0), env_term_0]
-    let cast_aux =
-        [
-            iface.raw_u32(),
-            TermId.ty_u32.raw_u32(),
-            0u32,
-            0u32,
-            target.decl.raw_u32(),
-            0u32,
-            TermId.ty_u32.raw_u32(),
-        ];
+    let cast_aux = [
+        iface.raw_u32(),
+        TermId.ty_u32.raw_u32(),
+        0u32,
+        0u32,
+        target.decl.raw_u32(),
+        0u32,
+        TermId.ty_u32.raw_u32(),
+    ];
     let cast_pkt = u.encode(cast_inputs.as_slice(), cast_aux.as_slice());
     let obj_val =
         u.append(RawIirOp.dyn_cast, cast_pkt, TypeId.from_term(pool.ref, iface_ty).unwrap(), e, s);
@@ -1036,44 +1035,42 @@ fn tuple_handler(forward: bool, .exit_kind: ArmResult = .deliver, .producer: boo
         } else {
             u.append(.unit, 0u64, op_ty, e, s)
         }
-        let partial =
-            [
-                1u32,
-                1u32,
-                op_decl.raw_u32(),
-                0u32,
-                0u32,
-                0u32,
-                op_sig.raw_u32(),
-                0u32,
-                1u32,
-                args.raw_u32(),
-                1u32,
-                2u32,
-                op_decl.raw_u32(),
-                0u32,
-            ];
+        let partial = [
+            1u32,
+            1u32,
+            op_decl.raw_u32(),
+            0u32,
+            0u32,
+            0u32,
+            op_sig.raw_u32(),
+            0u32,
+            1u32,
+            args.raw_u32(),
+            1u32,
+            2u32,
+            op_decl.raw_u32(),
+            0u32,
+        ];
         let inner = u.encode([req, guard, rejected].as_slice(), partial.as_slice());
         u.append(.effect_handle, inner, op_ty, e, s)
     } else {
         req
     }
     let h_in = [computation, arm_body];
-    let h_aux =
-        [
-            1u32,
-            0u32,
-            op_decl.raw_u32(),
-            0u32,
-            0u32,
-            u32.MAX,
-            op_sig.raw_u32(),
-            0u32,
-            1u32,
-            outer_tuple.raw_u32(),
-            u32.MAX,
-            1u32,
-        ];
+    let h_aux = [
+        1u32,
+        0u32,
+        op_decl.raw_u32(),
+        0u32,
+        0u32,
+        u32.MAX,
+        op_sig.raw_u32(),
+        0u32,
+        1u32,
+        outer_tuple.raw_u32(),
+        u32.MAX,
+        1u32,
+    ];
     let h_pkt = u.encode(h_in.as_slice(), h_aux.as_slice());
     let handled = u.append(RawIirOp.effect_handle, h_pkt, op_ty, e, s);
     u.root = if exit_kind matches .deliver {
@@ -1119,18 +1116,16 @@ fn tuple_handler(forward: bool, .exit_kind: ArmResult = .deliver, .producer: boo
 test multi_arch_linux_and_darwin_triples_datalayouts_and_objects {
     let backend = LlvmBackend.open().unwrap();
     var pool = SemanticPool.new();
-    let targets =
-        [
-            TargetSpec.aarch64_linux_gnu(),
-            TargetSpec.aarch64_apple_darwin(),
-            TargetSpec.x86_64_apple_darwin(),
-        ];
-    let expected_triples =
-        [
-            "target triple = \"aarch64-unknown-linux-gnu\"",
-            "target triple = \"aarch64-apple-darwin\"",
-            "target triple = \"x86_64-apple-darwin\"",
-        ];
+    let targets = [
+        TargetSpec.aarch64_linux_gnu(),
+        TargetSpec.aarch64_apple_darwin(),
+        TargetSpec.x86_64_apple_darwin(),
+    ];
+    let expected_triples = [
+        "target triple = \"aarch64-unknown-linux-gnu\"",
+        "target triple = \"aarch64-apple-darwin\"",
+        "target triple = \"x86_64-apple-darwin\"",
+    ];
 
     for idx in 0usize..targets.as_slice().len() {
         var cfg = tests.config(2u8, .llvm_ir_text);
@@ -1286,8 +1281,7 @@ test aapcs64_hfa_hva_and_packed_non_hfa_abi_classification {
                     v_f32x4.raw_u32(),
                     3u32,
                     v_f32x4.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
 
     -- 2. HVA: 3 x Simd<u8, 8> (24 bytes, 64-bit short vectors)
@@ -1326,8 +1320,7 @@ test aapcs64_hfa_hva_and_packed_non_hfa_abi_classification {
                     v_f32x4.raw_u32(),
                     4u32,
                     v_f32x4.raw_u32(),
-                ]
-                    .as_slice(),
+                ].as_slice(),
             );
 
     -- 5. Non-homogeneous mix of scalar f64 + 64-bit vector Simd<u8, 8> (16B)
@@ -1690,23 +1683,22 @@ fn nested_handler(abi: u32, accepts: bool, resumes: bool) {
     let ask = u.append(.effect_request, data, number, e, s);
     let guard = u.append(.lit_bool, accepts.select(1u64, 0u64), flag, e, s);
     let inner_value = u.append(.lit_u64, 17u64, number, e, s);
-    let partial =
-        [
-            1u32,
-            1u32,
-            op,
-            0u32,
-            abi,
-            0u32,
-            signature.raw_u32(),
-            0u32,
-            1u32,
-            pat.raw_u32(),
-            1u32,
-            2u32,
-            op,
-            0u32,
-        ];
+    let partial = [
+        1u32,
+        1u32,
+        op,
+        0u32,
+        abi,
+        0u32,
+        signature.raw_u32(),
+        0u32,
+        1u32,
+        pat.raw_u32(),
+        1u32,
+        2u32,
+        op,
+        0u32,
+    ];
 
     -- The addition can run only when the outer handler resumes
     -- the suspended request rather than abandoning its stack.

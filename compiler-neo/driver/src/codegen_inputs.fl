@@ -26,9 +26,15 @@ struct Reachable {
 
 impl Reachable {
     fn term(*self, fc: *Fcu, ty: TermId) {
-        pipeline_session.collect_term_decls(
-            fc.pool, ty, self.end.*, self.pending, self.terms, .globals = true,
-        );
+        pipeline_session
+            .collect_term_decls(
+                fc.pool,
+                ty,
+                self.end.*,
+                self.pending,
+                self.terms,
+                .globals = true,
+            );
     }
 
     fn unit(*self, fc: *Fcu, u: *IirUnit) {
@@ -86,8 +92,10 @@ impl Reachable {
                 .static_addr(decl) or .fn_ref(decl) => self.pending.push(decl),
                 .const_addr(addr) => self.pending.push(addr.decl),
                 .call_direct(call) or .intrinsic(call) => self.pending.push(call.target),
-                .record_value(m) or .variant_unit(m) or .variant_value(m) or .union_init(m) =>
-                    self.pending.push(m.decl),
+                .record_value(m)
+                or .variant_unit(m)
+                or .variant_value(m)
+                or .union_init(m) => self.pending.push(m.decl),
                 _ => {},
             }
         }
@@ -304,7 +312,11 @@ fn snapshot(
         }
 
         let id = units[i].key.decl.*;
-        let decl = if compute_digest { id.index() } else { positions.get(id).ok_or(DriverErr.CompilationFailed)! }
+        let decl = if compute_digest {
+            id.index()
+        } else {
+            positions.get(id).ok_or(DriverErr.CompilationFailed)!
+        }
         decls[decl].link.* = units[i].link_attrs.*;
     }
 
@@ -629,9 +641,14 @@ test native_snapshot_preserves_sparse_ids_and_static_references {
     unit.statics.push(storage);
     var units = Vec<IirUnit>.new();
     units.push(unit);
-    let info = snapshot(
-        fc.ref, units.as_slice(), Vec<luna_iir.CodegenOptionCase>.new(), .compute_digest = false,
-    ).unwrap();
+    let info =
+        snapshot(
+            fc.ref,
+            units.as_slice(),
+            Vec<luna_iir.CodegenOptionCase>.new(),
+            .compute_digest = false,
+        )
+            .unwrap();
     std.panic.assert_eq(info.declarations.len(), 2usize);
     std.panic.assert(info.ref.declaration(unused).is_none());
     std.panic.assert(info.ref.declaration(storage).is_some());
