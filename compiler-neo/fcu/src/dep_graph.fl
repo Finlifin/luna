@@ -415,6 +415,25 @@ impl DepGraph {
             self.shards'reach,
         );
 
+    -- Source refresh runs after all workers have joined. A slot can
+    -- fail before observing its first input. Its users still have to
+    -- retry, even when no source edge leaves the failed product.
+    fn invalidate_products(*self, units: Slice<AnalUnit>, changes: Slice<Observation>)
+    where
+        outcomes modify(self) and kill(self.state_view()) and read(units, changes) and io_effect(),
+    {
+        let guard = self.lock.write();
+        self.flush_pending_locked();
+        for i in 0usize..changes.len() {
+            let event = changes[i].*;
+            self.propagate(event.dependee, event.digest);
+        }
+        for i in 0usize..units.len() {
+            self.propagate(Dependee.of(units[i].*), Digest128.ZERO, .force = true);
+        }
+        self.dirty.store(not self.dirty_inputs.is_empty(), .release);
+    }
+
     pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool
     where
         outcomes modify(self) and kill(self.state_view()) and io_effect(),

@@ -4,7 +4,9 @@
     owns a packed word slab and never exposes borrowed data after unlocking.
     Public contracts have a separate lifetime, before any body is verified.
 -}
+use anal_unit.AnalUnit;
 use decl_table.DenseDeclTable;
+use dep_graph.Observation;
 use fcu.Fcu;
 use flimg.FlimgErr;
 use luna_base.{DeclId, ExtraSlice}
@@ -420,51 +422,100 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
         .reuse_body_slot: bool = false,
     ) -> bool
     where
-        outcomes self.decls_outcomes(),
+        outcomes self.decls_outcomes() and kill(self.deps.state_view()),
     {
         let guard = self.decls.storage.write();
         let cols = guard.as_ptr();
         let i? = cols.local_index(id) else { return false; }
         let old? = cols.source(id) else { return false; }
         return false while old.file != next.file
+            or old.pkg != next.pkg
             or old.owner.decl_id != next.owner.decl_id
             or old.owner.lexical_parent != next.owner.lexical_parent
+            or old.owner.module != next.owner.module
+            or old.owner.name != next.owner.name
             or old.owner.item_tag != next.owner.item_tag;
+        let raw = id.raw_u32();
+        let tag = next.owner.item_tag;
         let header = old.owner.header_hash != next.owner.header_hash;
-        return false while header and next.owner.item_tag != .fn_def;
+        let body = old.owner.body_hash != next.owner.body_hash;
+        let executable = tag matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def;
+        let signature = header or (body and not executable);
+        var changes = Vec<Observation>.new();
+        if header {
+            changes.push(Observation.new(.src_header_hash, raw.as(u64), next.owner.header_hash));
+        }
+        if body {
+            changes.push(Observation.new(.src_body_hash, raw.as(u64), next.owner.body_hash));
+        }
+        var units = Vec<AnalUnit>.new();
+        if signature {
+            units.push(AnalUnit.of(.decl_sig, raw));
+            tag match {
+                .struct_def or .union_def or .enum_def or .newtype_def => {
+                    units.push(AnalUnit.of(.nominal_header, raw));
+                    units.push(AnalUnit.of(.nominal_layout, raw));
+                },
+                .impl_def or .impl_trait_def => units.push(AnalUnit.of(.impl_header, raw)),
+                .trait_def => {
+                    units.push(AnalUnit.of(.trait_header, raw));
+                    units.push(AnalUnit.of(.trait_assoc, raw));
+                },
+                .typealias_def => units.push(AnalUnit.of(.alias_def, raw)),
+                .static_def => units.push(AnalUnit.of(.static_decl, raw)),
+                .const_def => units.push(AnalUnit.of(.const_val, raw)),
+                _ => {},
+            }
+        }
+        if executable or cols.body_indices.get(i).unwrap().is_some() {
+            units.push(AnalUnit.of(.fn_body, raw));
+            units.push(AnalUnit.of(.fn_verify, raw));
+        }
+
+        -- Validate the whole reset before replacing a single payload.
+        for j in 0usize..units.len() {
+            let entry? = self.units.lookup(units[j].*) else { continue; }
+            return false while entry.status() == .in_progress or entry.generation() >= slot.MAX_SLOT_EPOCH;
+        }
+        for j in 0usize..units.len() {
+            let entry? = self.units.lookup(units[j].*) else { continue; }
+            return false while not self.units.reset(entry);
+        }
+        if not units.is_empty() or not changes.is_empty() {
+            self.deps.invalidate_products(units.as_slice(), changes.as_slice());
+        }
+
         var refreshed = next;
         refreshed.trait_impl = old.trait_impl;
         cols.sources[i].* = refreshed;
-
-        if header {
-            if self.units.lookup(anal_unit.AnalUnit.of(.decl_sig, id.raw_u32())) is slot? do {
-                return false while not self.units.reset(slot);
-            }
-
+        if signature {
             cols.signatures[i].* = null;
-        }
-        if
-            not (next.owner.item_tag
-                matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def)
-        {
-            self.decls.published.publish(cols, id);
-            return true;
-        }
-        let units =
-            [
-                anal_unit.AnalUnit.of(.fn_body, id.raw_u32()),
-                anal_unit.AnalUnit.of(.fn_verify, id.raw_u32()),
-            ];
-        for unit in units {
-            if self.units.lookup(unit) is slot? do {
-                return false while not self.units.reset(slot);
+            cols.values[i].* = null;
+            cols.layouts[i].* = null;
+            let prior = cols.meta[i].*;
+            cols.meta[i].* = decl_table.DeclMeta {
+                name: prior.name,
+                module: prior.module,
+                exported: next.owner.visibility == .public
+                    and next.owner.lexical_parent.is_none()
+                    and next.owner.name != luna_base.SymId.empty,
+                transparent: false,
+                public_member: prior.public_member,
+                inherent_member: prior.inherent_member,
+                is_module: prior.is_module,
+                is_struct: prior.is_struct,
+                is_static: tag == .static_def,
+                is_mutable_static: tag == .static_def and next.owner.modifiers.is_mutable,
+                is_uninit_static: tag == .static_def and next.owner.body.is_none(),
+                is_spec: next.owner.modifiers.is_spec,
             }
         }
-
-        cols.contracts[i].* = null;
-        cols.summaries[i].* = null;
-        cols.summary_verified[i].* = false;
-        cols.effect_members[i].* = ExtraSlice.EMPTY;
+        if signature or executable {
+            cols.contracts[i].* = null;
+            cols.summaries[i].* = null;
+            cols.summary_verified[i].* = false;
+            cols.effect_members[i].* = ExtraSlice.EMPTY;
+        }
         self.decls.published.publish(cols, id);
         return true while cols.body_indices.get(i).unwrap().is_none();
         if reuse_body_slot { cols.vacate_body_for_reuse(id) } else { commit_discard_body(cols, id) }
@@ -639,4 +690,66 @@ test applied_trait_views_keep_their_own_fact_indices {
     }
     std.panic.assert_eq(table.contract_words(id).unwrap().len(), 1usize);
     std.panic.assert_eq(table.contract_words(id, .trait_bound = true).unwrap().len(), 2usize);
+}
+
+fn source_fixture(id: DeclId, kind: luna_hir.HirItemTag) -> decl_table.DeclSource {
+    decl_table.DeclSource {
+        pkg: luna_base.PackageId.new(0u16).unwrap(),
+        file: source_map.FileId.from_raw(0u32).unwrap(),
+        byte_origin: 0u32,
+        owner: luna_hir.HirOwnerRecord {
+            decl_id: id,
+            item_id: luna_hir.HirItemId.new(0u32).unwrap(),
+            node: luna_hir.HirNodeId.new(0usize).unwrap(),
+            body: null,
+            item_tag: kind,
+            name: luna_base.SymId.empty,
+            module: luna_base.ModuleId.new(0u32).unwrap(),
+            lexical_parent: null,
+            visibility: .private_vis,
+            modifiers: luna_base.FnModifiers.NONE,
+            named_impl_or_derive: null,
+            mount_parent: null,
+            mount_scopes: ExtraSlice.EMPTY,
+            is_transparent_body: false,
+            header_hash: luna_base.Digest128.ZERO,
+            body_hash: luna_base.Digest128.ZERO,
+            attrs: ExtraSlice.EMPTY,
+            configs: ExtraSlice.EMPTY,
+        },
+    }
+}
+
+test header_refresh_is_atomic_and_retries_transitive_failures {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let id = fc.ref.decls.add();
+    let source = source_fixture(id, .struct_def);
+    std.panic.assert(fc.ref.decls.set_source(id, source));
+    std.panic.assert(fc.ref.decls.set_fields(id, [TermId.ty_u8].as_slice()));
+    let header = AnalUnit.of(.nominal_header, id.raw_u32());
+    let layout = AnalUnit.of(.nominal_layout, id.raw_u32());
+    let root = AnalUnit.of(.fn_body, 5u32);
+    var pt = fcu.PerThread<fc.ref>.new(0u16);
+    let first = pt.ensure_unit(root, |p, _u| p.ensure_unit(header, |_q, _v| error slot.QueryErr.Failed));
+    std.panic.assert(first matches error slot.QueryErr.TransitiveFail);
+    var next = source;
+    next.owner.header_hash = luna_base.Digest128.hash_str("new fields");
+    let busy = slot.InFlightGuard<fc.ref>.begin(layout, 2u16)! {
+        _ => std.panic.panic("claim layout"),
+    }
+    let accepted = fc.refresh_source(id, next);
+    let closed = busy.publish_failed();
+    std.panic.assert(not accepted and closed);
+    std.panic.assert_eq(fc.ref.decls.source(id).unwrap(), source);
+    std.panic.assert_eq(fc.ref.units.status(header), slot.UnitState.failed);
+    std.panic.assert_eq(fc.ref.decls.field_type(id, 0usize), TermId.ty_u8);
+    std.panic.assert(fc.refresh_source(id, next));
+    std.panic.assert_eq(fc.ref.units.status(header), slot.UnitState.unstarted);
+    std.panic.assert_eq(fc.ref.units.status(layout), slot.UnitState.unstarted);
+    std.panic.assert(fc.ref.decls.field_type(id, 0usize).is_none());
+    std.panic.assert(fc.ref.deps.maybe_dirty(root));
+    let fresh = slot.UnitResult { handle: 9u32, digest: next.owner.header_hash }
+    let answer = pt.ensure_unit(root, |p, _u| p.ensure_unit(header, |_q, _v| fresh)).unwrap();
+    std.panic.assert_eq(answer, fresh);
+    std.panic.assert(not fc.ref.deps.maybe_dirty(root));
 }
