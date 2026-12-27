@@ -681,6 +681,7 @@ impl Vm {
         f: Frame,
         term: TermId,
         depth: u32,
+        .quoted_result: bool = false,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
         let pool = self.pool.*;
         let row = pool.row_info(term).ok_or(ComptimeErr.InvalidBody)!;
@@ -689,6 +690,12 @@ impl Vm {
         let tag = row.tag;
         return term while tag == RawTermTag.primitive;
         self.tick()!;
+        -- A quote may refer to a captured splice by its original slot.
+        -- Keep such references symbolic. Only an actual type computation
+        -- reads the current frame's ordinary arguments as frozen values.
+        if quoted_result and (tag matches .bound or .bound_large or .rigid_value) {
+            return self.specialize(f, term);
+        }
         return self.bound_operand(f, term) while (tag matches .bound or .bound_large);
         if tag == RawTermTag.rigid_value {
             return term while self.structural.* and self.depth.* == 1u32;
@@ -705,7 +712,7 @@ impl Vm {
 
         if luna_pool.data_is_term(tag) {
             let inner = TermId.from_raw(row.data).ok_or(ComptimeErr.InvalidBody)!;
-            let closed = self.resolve_operand(f, inner, depth + 1u32)#!;
+            let closed = self.resolve_operand(f, inner, depth + 1u32, .quoted_result = quoted_result)#!;
             return term while closed == inner;
 
             return pool.alloc_term(tag, closed.raw_u32(), .local = self.pool_local.*);
@@ -729,12 +736,13 @@ impl Vm {
         }
         return error ComptimeErr.InvalidBody while pool.copy_extra_words(term, row, words) != count;
         var roles = luna_pool.Roles.new(tag);
+        let symbolic = quoted_result and not (tag matches .comptime_call or .field_type);
         var changed = false;
         for i in 0usize..count {
             let raw = words[i].*;
             continue while roles.step(i, raw) != .term;
             let child = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidBody)!;
-            let closed = self.resolve_operand(f, child, depth + 1u32)#!;
+            let closed = self.resolve_operand(f, child, depth + 1u32, .quoted_result = symbolic)#!;
             if child != closed {
                 words[i].* = closed.raw_u32();
                 changed = true;
@@ -1152,7 +1160,7 @@ impl Vm {
                 self.unpack(ComptimeVal.from_term_id(frozen.term()), i.ty)
             },
 
-            153u8 or 154u8 => self.syntax(f, i, tail),
+            153u8 or 154u8 => self.syntax(f, i, tail)#,
             173u8 or 174u8 => self.compose_code(f, i, tail.as_slice()),
             56u8 => self.capture(f, i, tail),
             156u8 => {

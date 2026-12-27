@@ -469,7 +469,12 @@ impl:code Vm {
         }
     }
 
-    fn syntax(*self, f: Frame, i: Inst, tail: *Vec<u32>) -> !ComptimeErr ComptimeVal {
+    fn syntax(
+        *self,
+        f: Frame,
+        i: Inst,
+        tail: *Vec<u32>,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidQuote while tail.len() < QUOTE_HEADER
             or (tail.len() - QUOTE_HEADER) % 4usize != 0usize;
         let count = (tail.len() - QUOTE_HEADER) / 4usize;
@@ -539,6 +544,26 @@ impl:code Vm {
         -- The source fragment owns the slot identities. A splice checks
         -- its substitution above, then forwards the same sealed witness.
         return self.get(f, i.x) while not quoted;
+
+        -- Validate the source signature before replacing a dependent
+        -- result with its closed representation. Keep the exact port
+        -- order, safety bit and Any interface of the original quote.
+        if not pattern {
+            let source = TermId.from_raw(tail[4usize].*).ok_or(ComptimeErr.InvalidQuote)!;
+            let result = self.resolve_operand(f, source, 0u32, .quoted_result = true)#!;
+            return error ComptimeErr.InvalidQuote while pool.sort(result) != .ty;
+            if result != source {
+                tail[4usize].* = result.raw_u32();
+                if pool.extra_word(ty, 0usize) != TermId.ty_any.raw_u32() {
+                    var words = Vec<u32>.new();
+                    words.push(result.raw_u32());
+                    for j in 1usize..pool.extra_slice(ty).len_usize() {
+                        words.push(pool.extra_word(ty, j).ok_or(ComptimeErr.InvalidQuote)!);
+                    }
+                    ty = pool.intern(RawTermTag.contextual_code, 0u32, words.as_slice(), .local = self.pool_local.*);
+                }
+            }
+        }
 
         let v =
             self

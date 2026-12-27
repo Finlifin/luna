@@ -1,0 +1,24 @@
+use std.prelude.*;
+
+struct Input { value: u32 }
+
+pure comptime fn Shape(style: str) -> Type {
+    if style == "small" { Tuple<u32> } else { Tuple<u64> }
+}
+
+fn unpack(value: u32, comptime style: str) -> ?Shape(style) {
+    null
+}
+
+comptime fn generate(comptime style: str) -> < x: Input |- ?Shape(style) > {
+    '(unpack(x.value, style))
+}
+
+test a_quoted_result_closes_over_the_generators_arguments {
+    let input = Input { value: 7u32 }
+    const narrow = generate("small");
+    const wide = generate("large");
+    let left: ?Tuple<u32> = ~[x = input]<narrow>;
+    let right: ?Tuple<u64> = ~[x = input]<wide>;
+    std.panic.assert(left.is_none() and right.is_none());
+}
