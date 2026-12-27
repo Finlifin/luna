@@ -146,7 +146,8 @@ const INC_MAGIC_0: u8 = 70u8; -- 'F'
 const INC_MAGIC_1: u8 = 76u8; -- 'L'
 const INC_MAGIC_2: u8 = 73u8; -- 'I'
 const INC_MAGIC_3: u8 = 78u8; -- 'N'
-const INC_VERSION: u32 = 4u32;
+-- v5 uses owner-scoped helper symbols and has no global serial cursor.
+const INC_VERSION: u32 = 5u32;
 
 const INC_OWNER_PLAIN_FN: u8 = 1u8;
 const INC_OWNER_PUB: u8 = 2u8;
@@ -225,7 +226,6 @@ struct IncBundle {
     entry_sym_name: String,
     uses_effect_rt: bool,
     uses_capturing_rt: bool,
-    next_synth_serial: u32,
     first_local: u32,
     owners: Vec<IncOwnerEntry>,
     instances: Vec<IncInstanceEntry>,
@@ -360,14 +360,15 @@ fn is_inc_eligible_build(
     opts: SessionOptions,
     proj: *Project,
 ) -> bool {
-    let backend = native_pipeline.active_backend(cmd, opts);
+    -- Native dump routing may infer a pipeline from the optimization
+    -- level. An LLVM build must always go through the LLVM object cache.
     cmd == .build_cmd(.native_object)
         and not opts.no_cache
         and opts.hydrate_mode != .hotpatch
         and not req.emit_only
         and req.expression.is_empty()
         and not req.path.is_empty()
-        and (backend == .tpde or backend == .max_opt)
+        and (opts.backend == .tpde or opts.backend == .max_opt)
         and opts.debug == .none
         and not opts.separate_debug
         and proj.roots.len() == 1usize
@@ -701,7 +702,6 @@ fn serialize_inc_bundle(bundle: *IncBundle) -> Vec<u8> {
         rt_flags = bit_or(rt_flags, 2u8);
     }
     out.push(rt_flags);
-    inc_push_u32(out.ref, bundle.next_synth_serial.*);
     inc_push_u32(out.ref, bundle.first_local.*);
     inc_push_u32(out.ref, bundle.owners.len().as(u32));
     inc_push_u32(out.ref, bundle.instances.len().as(u32));
@@ -782,7 +782,6 @@ fn deserialize_inc_bundle_owned(raw_buf: Vec<u8>) -> ?IncBundle {
     let rt_flags = inc_read_u8(cur.ref)?;
     let uses_capturing_rt = bit_and(rt_flags, 1u8) != 0u8;
     let uses_effect_rt = bit_and(rt_flags, 2u8) != 0u8;
-    let next_synth_serial = inc_read_u32(cur.ref)?;
     let first_local = inc_read_u32(cur.ref)?;
     let n_owners = inc_read_u32(cur.ref)?.as(usize);
     let n_instances = inc_read_u32(cur.ref)?.as(usize);
@@ -927,7 +926,6 @@ fn deserialize_inc_bundle_owned(raw_buf: Vec<u8>) -> ?IncBundle {
         entry_sym_name: entry_sym_name,
         uses_effect_rt: uses_effect_rt,
         uses_capturing_rt: uses_capturing_rt,
-        next_synth_serial: next_synth_serial,
         first_local: first_local,
         owners: owners,
         instances: instances,
@@ -1258,8 +1256,7 @@ fn try_exact_bundle_hydrate(
     .prof: ?*timings.PhaseTimings = null,
 ) -> bool {
     return false while not is_inc_eligible_build(cmd, req, opts, proj);
-    let backend = native_pipeline.active_backend(cmd, opts);
-    return false while backend != .tpde and backend != .max_opt;
+    let backend = opts.backend;
     let cdir? = semantic.effective_cache_dir(req, opts) else { return false; }
     let bpath? = inc_bundle_path(cdir.as_str(), proj, backend, opts, req) else { return false; }
     let bundle? = load_inc_bundle(bpath.as_str()) else { return false; }
@@ -1453,7 +1450,6 @@ fn persist_full_session_bundle(
         entry_sym_name: entry_name,
         uses_effect_rt: session.uses_effect_rt.*,
         uses_capturing_rt: session.uses_capturing_rt.*,
-        next_synth_serial: session.next_synth_serial.*,
         first_local: fc.decls.first_local(),
         owners: owners_copy,
         instances: instances,
@@ -1561,7 +1557,6 @@ fn persist_spliced_bundle(
     dirty_max_frames: *Vec<?u32>,
     encoded_batch: *DirtyEncodedBatch,
     uses_effect_rt: bool,
-    next_synth_serial: u32,
 )
 where
     requires separated(fc, old_bundle),
@@ -1719,7 +1714,6 @@ where
         rt_flags = bit_or(rt_flags, 2u8);
     }
     out.push(rt_flags);
-    inc_push_u32(out.ref, next_synth_serial);
     inc_push_u32(out.ref, fc.decls.first_local());
     inc_push_u32(out.ref, cur_owners.len().as(u32));
     inc_push_u32(out.ref, n_inst_total.as(u32));

@@ -160,3 +160,39 @@ test dependency_wave_alias_cycle {
     std.panic.assert(providers.ensure_decl_sig(pt.ref, input, id) matches error _);
     std.panic.assert(fc.ref.wait_graph.cycle_count() > 0usize);
 }
+
+fn forwarder_edges(publish_first: bool) -> Vec<Observation> {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let hir =
+        lower_case(
+            fc.ref,
+            "pub fn leaf(x: usize) -> usize { x } "
+            "pub fn relay(x: usize) -> usize { leaf(x) } "
+            "pub fn caller(x: usize) -> usize { relay(x) }",
+        );
+    let input = UnitInput.new(hir.ref, luna_elab.ingest_file(fc.ref, hir.ref)).unwrap();
+    let relay = owner_named(fc.ref, input, "relay");
+    let caller = owner_named(fc.ref, input, "caller");
+    var pt = PerThread<fc.ref>.new(0u16);
+    for i in 0usize..input.range.len_usize() {
+        let _ = providers.ensure_decl_sig(pt.ref, input, input.decl(i).unwrap()).unwrap();
+    }
+    if publish_first {
+        let _ = providers.ensure_fn_body(pt.ref, input, relay).unwrap();
+    }
+    let _ = providers.ensure_fn_body(pt.ref, input, caller).unwrap();
+    let unit = AnalUnit.of(.fn_body, caller.raw_u32());
+    let edges = fc.ref.deps.dependencies(unit);
+    let edit = [Observation.new(.src_body_hash, relay.raw_u32().as(u64), luna_base.Digest128.hash_str("edit"))];
+    std.panic.assert(not fc.verify_or_invalidate(unit, edit.as_slice()));
+    edges
+}
+
+test forwarder_dependencies_ignore_body_publication_order {
+    let early = forwarder_edges(true);
+    let late = forwarder_edges(false);
+    std.panic.assert_eq(early.len(), late.len());
+    for i in 0usize..early.len() {
+        std.panic.assert_eq(early.get(i).unwrap(), late.get(i).unwrap());
+    }
+}

@@ -485,7 +485,8 @@ pub struct EffectSynthContext {
     pub frozen: bool = false,
     pub retry: bool = false,
     pub synth_units: Vec<SyntheticFlowUnit>,
-    pub synth_serial: u32,
+    owner: ?SymId = null,
+    next_helper: u32 = 0u32,
     pub uses_effect_rt: bool,
     pub uses_capturing_rt: bool,
 }
@@ -494,17 +495,27 @@ impl EffectSynthContext {
     pub fn new() -> Self {
         Self {
             synth_units: Vec<SyntheticFlowUnit>.new(),
-            synth_serial: 0u32,
             uses_effect_rt: false,
             uses_capturing_rt: false,
         }
     }
 
-    fn next_serial(*self) -> !LoweringErr u32 {
+    -- A helper is identified by the owning physical unit and its local
+    -- emission order. A splice can rebuild this unit alone, with the same
+    -- symbols and relocations as a complete build. Nested thunks share the
+    -- root counter. Never put a session-local SymId into an object name.
+    fn begin_unit(*self, symbol: SymId) {
+        self.owner.* = symbol;
+        self.next_helper.* = 0u32;
+    }
+
+    fn next_name(*self, fc: *Fcu, role: str) -> !LoweringErr String {
         return error LoweringErr.InvalidLowering while self.frozen.*;
-        let s = self.synth_serial.*;
-        self.synth_serial.* = s + 1u32;
-        s
+        let owner? = self.owner.* else { return error LoweringErr.InvalidLowering; }
+        let name? = fc.strings.get(owner) else { return error LoweringErr.InvalidLowering; }
+        let ordinal = self.next_helper.*;
+        self.next_helper.* = ordinal.checked_add(1u32).ok_or(LoweringErr.InvalidLowering)!;
+        std.fmt.format("flurry_{}_{}_{}", role, ordinal, name)
     }
 }
 
@@ -1860,6 +1871,9 @@ pub fn lower_codegen_unit(
     .effect_synth: ?*EffectSynthContext = null,
     .bound_call: ?BoundCall = null,
 ) -> !LoweringErr StructuredLowerOutput {
+    if effect_synth is synth? do {
+        synth.begin_unit(sym);
+    }
     var physical = unit.physical_key.*;
     if bound_call is bound? do {
         physical.dispatch_hash = bound.dispatch;

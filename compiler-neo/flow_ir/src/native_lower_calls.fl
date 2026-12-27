@@ -466,8 +466,7 @@ impl:calls FlowLowerer {
                 let prior = synth.bound_calls.get(j).unwrap();
                 return prior.symbol while prior.source.index == item.index and prior.arm == binding.arm;
             }
-            let serial = synth.next_serial()!;
-            let name = std.fmt.format("flurry_bound_{}", serial);
+            let name = synth.next_name(self.fc.*, "bound")!;
             let entry = self.runtime_symbol(name.as_str())!;
             let published? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
             published
@@ -1674,11 +1673,10 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !LoweringErr SymId {
-        let serial = do {
+        let name = do {
             let synth? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
-            synth.next_serial()!
+            synth.next_name(self.fc.*, "evidence")!
         }
-        let name = std.fmt.format("flurry_evidence_{}", serial);
         let symbol = self.runtime_symbol(name.as_str())!;
         var adapter = self.new_child_thunk(name.as_str(), symbol, 0usize, self.ty_unit.*, 0u32)!;
         let root = adapter.root_rid;
@@ -1781,11 +1779,10 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !LoweringErr Tuple<SymId, bool, CaptureLayout> {
-        let serial = do {
+        let name_str = do {
             let synth? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
-            synth.next_serial()!
+            synth.next_name(self.fc.*, "arm")!
         }
-        let name_str = std.fmt.format("flurry_arm_{}", serial);
         let thunk_sym = self.runtime_symbol(name_str.as_str())!;
 
         let arm_ret_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, arm_ret_ty.term());
@@ -2022,11 +2019,10 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !LoweringErr Tuple<SymId, CaptureLayout> {
-        let serial = do {
+        let name_str = do {
             let synth? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
-            synth.next_serial()!
+            synth.next_name(self.fc.*, "body")!
         }
-        let name_str = std.fmt.format("flurry_body_{}", serial);
         let thunk_sym = self.runtime_symbol(name_str.as_str())!;
 
         let out_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, out_ty.term());
@@ -3584,11 +3580,10 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr CleanupLink {
-        let serial = do {
+        let name = do {
             let synth? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
-            synth.next_serial()!
+            synth.next_name(self.fc.*, "cleanup")!
         }
-        let name = std.fmt.format("flurry_cleanup_{}", serial);
         let symbol = self.runtime_symbol(name.as_str())!;
         let cells = self.cleanup_cells(drops)!;
         let locals = self.local_slots.len();

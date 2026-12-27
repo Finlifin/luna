@@ -339,21 +339,36 @@ fn constant_term(fc: *Fcu, body: *luna_body_ir.BodyIr, id: ExprId) -> ?TermId {
     term
 }
 
--- A local caller can run before its forwarding method is published.
--- Probe a possible wrapper with the ordinary elaborator in that case.
--- The shape filter only limits speculative work. The typed body below
--- must still establish the exact target and argument mapping.
-fn probe_forwarder(
+-- A local probe must not depend on whether another worker has already
+-- published the callee. Inspect the same source and observe its inputs in
+-- both orders, including negative results from the shape filter. Mounted
+-- wrappers have no local source and use their frozen body instead.
+fn forwarder_body(
     state: *Expressions<fc, Phase>,
     file: UnitInput,
     decl: DeclId,
 ) -> ?luna_body_ir.BodyIr where quote fc: *Fcu, Phase: Type {
+    let local? = file.for_decl(decl) else { return sigs.load_owned_body(fc, decl); }
     return null while state.input.probing_projection.* or decl == state.source_owner();
-    var probe = file.for_decl(decl)?;
+    let item = local.owner(decl)?;
+    let header = item.header_hash;
+    let body = item.body_hash;
+    let candidate = probe_forwarder(state, local, decl);
+    let pt = state.pt.*;
+    let key = decl.raw_u32().as(u64);
+    pt.observe(luna_fcu.Observation.new(.src_header_hash, key, header));
+    pt.observe(luna_fcu.Observation.new(.src_body_hash, key, body));
+    candidate
+}
+
+fn probe_forwarder(
+    state: *Expressions<fc, Phase>,
+    local: UnitInput,
+    decl: DeclId,
+) -> ?luna_body_ir.BodyIr where quote fc: *Fcu, Phase: Type {
+    var probe = local;
     let item = probe.owner(decl)?;
     return null while item.item_tag != .fn_def or item.modifiers.is_quote;
-    let header_hash = item.header_hash;
-    let body_hash = item.body_hash;
     let h = probe.hir;
     var id = item.body?;
     while true {
@@ -370,8 +385,6 @@ fn probe_forwarder(
     let checked = freeze.elaborate_fn_body(pt, probe, decl)# {
         luna_base.emit_diag(_) => {},
     }
-    pt.observe(luna_fcu.Observation.new(.src_header_hash, decl.raw_u32().as(u64), header_hash));
-    pt.observe(luna_fcu.Observation.new(.src_body_hash, decl.raw_u32().as(u64), body_hash));
     checked.ok()
 }
 
@@ -437,15 +450,12 @@ fn forwarding_projection(
     var owned_caller_args = Vec<Argument>.new();
     owned_caller_args.extend_from_slice(caller_args);
     return null while sigs.is_comptime_decl(fc, decl);
-    let owned = if sigs.load_owned_body(fc, decl) is ready? do {
-        ready
-    } else {
-        let tag = fc.pool.tag_of(out.core);
-        return null while out.core != TermId.ty_usize
-            and not (tag matches .pointer or .optional or .refinement)
-            and not (owned_caller_args.len() == 2usize and (tag matches .nominal or .nominal_nullary));
-        probe_forwarder(state, file, decl)?
-    }
+    let tag = fc.pool.tag_of(out.core);
+    return null while out.core != TermId.ty_usize
+        and not (tag matches .pointer or .optional or .refinement)
+        and not (owned_caller_args.len() == 2usize and (tag matches .nominal or .nominal_nullary))
+        and fc.upstream(decl).is_none();
+    let owned = forwarder_body(state, file, decl)?;
     let root? = expr_stage.query_root(owned.ref) else { return null; }
     let outer = BodyExprView<.body = owned.ref> { id: root }
     -- A deferred comparison must be discharged against the selected
@@ -769,12 +779,7 @@ fn defer_tuple_method(
     return null while lhs_ty.core != TermId.ty_any
         or (not deferred(body, left) and not state.checking_inline.*);
     let file = state.input.*;
-    let owned = if sigs.load_owned_body(fc, decl) is ready? do {
-        ready
-    } else {
-        let candidate? = probe_forwarder(state, file, decl) else { return null; }
-        candidate
-    }
+    let owned? = forwarder_body(state, file, decl) else { return null; }
     let op? = product_method(fc, state.input.*, owned.ref) else { return null; }
     state.emit(n, op, pack2(left.raw_u32(), right.raw_u32()), ty(TermId.ty_any))
 }

@@ -3087,11 +3087,10 @@ impl:aggregates FlowLowerer {
             core_tag == RawTermTag.closure_qualified or core_tag == RawTermTag.contextual_closure;
         return error LoweringErr.InvalidLowering while n_captures > 0usize and not is_closure_struct;
 
-        let serial = do {
+        let name_str = do {
             let synth? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
-            synth.next_serial()!
+            synth.next_name(self.fc.*, "lambda")!
         }
-        let name_str = std.fmt.format("flurry_lambda_{}", serial);
         let thunk_sym = self.runtime_symbol(name_str.as_str())!;
 
         let body_term = self.unit.*.ty_of(cl.body).map(|t| t.term()).unwrap_or(TermId.ty_unit);

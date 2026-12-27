@@ -172,6 +172,22 @@ test inc_bundle_body_edit_reuses_unchanged_instances_and_handles_new_out_and_com
     -- 2. Same source, brand-new `-o` output path: exact `.flinc` hydrate hit!
     let bin2 = join_paths(out_dir.as_str(), "bin2");
     let req2 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin2.as_str() }
+    -- An LLVM build at the same optimization level cannot hydrate TPDE
+    -- products, even when the project and the output request are identical.
+    var llvm_opts = opts;
+    llvm_opts.backend = BackendKind.llvm;
+    var llvm_fc = Fcu.new(llvm_opts.target);
+    let hydrated =
+        codegen_cache
+            .try_exact_bundle_hydrate(
+                proj1.ref,
+                .build_cmd(.native_object),
+                req2,
+                llvm_opts,
+                llvm_fc.ref,
+                null,
+            );
+    std.panic.assert(not hydrated);
     let r2 = semantic.process(.build_cmd(.native_object), req2, opts).unwrap();
     std.panic.assert_eq(r2.exit_code, 0i32);
     std.panic.assert_eq(run_bin_exit_code(bin2.as_str()), 30i32);
@@ -659,7 +675,14 @@ test inc_bundle_for_loop_direct_effect_main_hits_splice {
     let bpath = codegen_cache.inc_bundle_path(cache_dir.as_str(), proj1.ref, .tpde, opts, req1).unwrap();
     let b1 = codegen_cache.load_inc_bundle(bpath.as_str()).unwrap();
     std.panic.assert(b1.uses_effect_rt);
-    std.panic.assert(b1.next_synth_serial > 0u32);
+    var saw_helper = false;
+    for i in 0usize..b1.extras.len() {
+        if b1.extras[i].kind.* == codegen_cache.INC_EXTRA_SYNTH {
+            saw_helper = true;
+            break;
+        }
+    }
+    std.panic.assert(saw_helper);
 
     -- Build 2: edit 1 line in `main()` containing `for` loop -> MUST hit `.flinc` (`units <= 3`)!
     std.fs.write_str(main_path.as_str(), src_v2).unwrap();
@@ -741,6 +764,21 @@ test inc_bundle_for_loop_direct_effect_main_hits_splice {
     let r2 = semantic.process(.build_cmd(.native_object), req2, opts).unwrap();
     std.panic.assert_eq(r2.exit_code, 0i32);
     std.panic.assert_eq(run_bin_exit_code(bin2.as_str()), 40i32);
+
+    -- A splice must preserve the cold build's helper symbols and layout.
+    let cold_dir = join_paths(root.as_str(), "fresh-cache");
+    let cold_bin = join_paths(out_dir.as_str(), "fresh-bin");
+    let fresh = SemanticRequest {
+        path: app.as_str(),
+        sysroot: "library",
+        cache_dir: cold_dir.as_str(),
+        output: cold_bin.as_str(),
+    }
+    let cold = semantic.process(.build_cmd(.native_object), fresh, opts).unwrap();
+    std.panic.assert_eq(cold.exit_code, 0i32);
+    let edited_bytes = std.fs.read_str(bin2.as_str()).unwrap();
+    let cold_bytes = std.fs.read_str(cold_bin.as_str()).unwrap();
+    std.panic.assert_eq(edited_bytes.as_slice(), cold_bytes.as_slice());
 
     remove_tree_flat(root.as_str());
 }

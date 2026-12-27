@@ -335,7 +335,6 @@ where
             compiled.dirty_max_frames.ref,
             encoded_batch.ref,
             compiled.uses_effect_rt,
-            compiled.next_synth_serial,
         );
     timings.add_hotpatch_persist_us(prof, t_pers);
     true

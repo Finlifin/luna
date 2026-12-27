@@ -280,7 +280,6 @@ struct LoweredSession {
     synth_helpers: Vec<SyntheticFlowUnit>,
     uses_effect_rt: bool = false,
     uses_capturing_rt: bool,
-    next_synth_serial: u32 = 0u32,
     rodata: RodataTable,
 }
 
@@ -1747,7 +1746,6 @@ where
         synth_helpers: effect_synth.synth_units,
         uses_effect_rt: effect_synth.uses_effect_rt,
         uses_capturing_rt: effect_synth.uses_capturing_rt,
-        next_synth_serial: effect_synth.synth_serial,
         rodata: rodata,
     }
 }
@@ -1955,7 +1953,6 @@ struct IncrementalCompileOutput {
     replaced_keys: std.collections.HashSet<PhysicalCodegenKey>,
     replaced_decls: std.collections.HashSet<DeclId>,
     uses_effect_rt: bool,
-    next_synth_serial: u32,
     skipped_count: usize,
 }
 
@@ -2131,7 +2128,6 @@ where
             replaced_keys: replaced_keys,
             replaced_decls: replaced_decls,
             uses_effect_rt: bundle.uses_effect_rt.*,
-            next_synth_serial: bundle.next_synth_serial.*,
             skipped_count: skip_keys.len(),
         }
     }
@@ -2245,7 +2241,6 @@ where
     let feat_superset = req_features.bits();
     var groups = HydrateGroupTable.new();
     var effect_synth = EffectSynthContext.new();
-    effect_synth.synth_serial = bundle.next_synth_serial.*;
 
     var lowered = Vec<LoweredFlowUnit>.with_capacity(dedup_units.len());
     var dirty_syms = Vec<SymId>.with_capacity(dedup_units.len());
@@ -2498,7 +2493,6 @@ where
         replaced_keys: replaced_keys,
         replaced_decls: replaced_decls,
         uses_effect_rt: effect_synth.uses_effect_rt or bundle.uses_effect_rt.*,
-        next_synth_serial: effect_synth.synth_serial,
         skipped_count: skipped_count,
     }
 }
