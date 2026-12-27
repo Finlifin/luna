@@ -56,7 +56,7 @@ use luna_target_aarch64.{
     lower_flow_to_mach_aarch64,
     mark_immediate_remats as aarch64_mark_immediate_remats,
 }
-use luna_target_wasm.{WasmLowerConfig, lower_flow_to_wasm}
+use luna_target_wasm.{WasmFunction, WasmLowerConfig, lower_wasm_program}
 use luna_target_x86_64.{
     CallingConv,
     EmitMachConfig,
@@ -1457,28 +1457,52 @@ fn compile_wasm_products(
     fc: *Fcu,
     session: *LoweredSession,
 ) -> !DriverErr Tuple<Vec<luna_target_wasm.WasmModule>, Vec<CguProduct>> {
-    var modules = Vec<luna_target_wasm.WasmModule>.with_capacity(session.lowered.len());
-    var products = Vec<CguProduct>.with_capacity(session.lowered.len());
+    return error DriverErr.LinkFailed while session.lowered.is_empty();
+    -- FlowIR uses per-unit import indices. Bind the complete program
+    -- before lowering any call, including calls to lifted closures.
+    var units = Vec<WasmFunction>.with_capacity(session.lowered.len() + session.synth_helpers.len());
     for i in 0usize..session.lowered.len() {
         let item = session.lowered[i];
         let u = session.units[item.unit_idx.*];
-        let sym_str = fc.strings.get(item.flow.symbol.*).unwrap_or("main");
-        let wcfg = WasmLowerConfig {
-            key: item.atom_key.*,
-            hydrate_group: item.plan.hydrate_group.*,
-            export_name: sym_str,
-            enable_simd128: true,
-            tier1_plugin: false,
-            interface_hash: u.abi_sig_hash.*,
-        }
-        let out = lower_flow_to_wasm(item.flow, wcfg)! {
-            _ =>
-                return error codegen
-                    .failure(fc, u.key.decl.*, "Wasm32 lowering", "failed to emit Wasm32 module"),
-        }
-        modules.push(out.module);
-        products.push(out.product);
+        let name = fc.strings.get(item.flow.symbol.*).ok_or(DriverErr.LinkFailed)!;
+        units.push(WasmFunction {
+            graph: item.flow,
+            imports: item.import_syms.as_slice(),
+            config: WasmLowerConfig {
+                key: item.atom_key.*,
+                hydrate_group: item.plan.hydrate_group.*,
+                export_name: name,
+                interface_hash: u.abi_sig_hash.*,
+            },
+        });
     }
+    let first = session.lowered[0usize];
+    for i in 0usize..session.synth_helpers.len() {
+        let helper = session.synth_helpers[i];
+        let name = fc.strings.get(helper.sym.*).ok_or(DriverErr.LinkFailed)!;
+        units.push(WasmFunction {
+            graph: helper.graph,
+            imports: helper.import_syms.as_slice(),
+            exported: false,
+            config: WasmLowerConfig {
+                key: first.atom_key.*,
+                hydrate_group: first.plan.hydrate_group.*,
+                export_name: name,
+            },
+        });
+    }
+    let out = lower_wasm_program(units.as_slice(), session.rodata.entries.as_slice())! {
+        _ => return error codegen.failure(
+            fc,
+            session.units[first.unit_idx.*].key.decl.*,
+            "Wasm32 lowering",
+            "failed to bind or emit the Wasm32 program",
+        ),
+    }
+    var modules = Vec<luna_target_wasm.WasmModule>.with_capacity(1usize);
+    var products = Vec<CguProduct>.with_capacity(1usize);
+    modules.push(out.module);
+    products.push(out.product);
     (modules, products)
 }
 

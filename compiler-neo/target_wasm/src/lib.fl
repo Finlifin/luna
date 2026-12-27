@@ -31,7 +31,15 @@ pub use leb128.{
     try_encode_uleb32,
     try_encode_uleb64,
 }
-pub use lower_flow.{WasmLowerConfig, WasmLowerOutput, lower_flow_to_wasm, try_lower_flow_to_wasm}
+pub use lower_flow.{
+    WasmFunction,
+    WasmLowerConfig,
+    WasmLowerOutput,
+    lower_flow_to_wasm,
+    lower_wasm_program,
+    try_lower_flow_to_wasm,
+    try_lower_wasm_program,
+}
 pub use module.{
     WASM_MAGIC_0,
     WASM_MAGIC_1,

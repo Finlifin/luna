@@ -11,6 +11,9 @@
 -}
 use encode.WasmFuncBody;
 use errors.WasmErr;
+use lower_symbols.{FuncBinding, WasmSymbols}
+use luna_base.SymId;
+use luna_flow_ir.native_rodata.RodataEntry;
 use lower_integer.{integer_bits, signed_term}
 use leb128.try_checked_u32_len;
 use luna_pool.{TermId, TypeId}
@@ -30,7 +33,7 @@ use luna_pipeline.{
 use module.{WasmExportTarget, WasmGlobalInit, WasmModule}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
-use types.{Align8, WasmMemOp, MemoryLimits, ValType, WasmGlobalId, WasmLocalId, WasmNullaryOp}
+use types.{WasmFuncId, Limits, RefType, Align8, WasmMemOp, MemoryLimits, ValType, WasmGlobalId, WasmLocalId, WasmNullaryOp}
 
 
 pure fn no_value(term: TermId) -> bool =
@@ -84,6 +87,8 @@ where
     -- Compact 4B zero-cost optional tables (`Type.size_of(?WasmLocalId) == 4usize`).
     arg_to_local: Vec<?WasmLocalId, .A = A, .allocator = allocator>,
     node_to_local: Vec<?WasmLocalId, .A = A, .allocator = allocator>,
+    imports: Slice<SymId>,
+    symbols: *WasmSymbols<.A = A, .allocator = allocator>,
     arg_wire: Vec<?ValType, .A = A, .allocator = allocator>,
     param_types: Vec<ValType, .A = A, .allocator = allocator>,
     result_types: Vec<ValType, .A = A, .allocator = allocator>,
@@ -442,7 +447,7 @@ where
                     body.try_i64_const(0i64)!;
                     body.try_local_set(dst)!;
                 },
-                .const_str => self.try_lower_const_str(graph, nid, hot.data, body)!,
+                .const_str => self.try_lower_const_str(graph, nid, body)!,
                 .fn_addr
                 or .static_addr
                 or .const_addr => self.try_lower_sym_addr(graph, nid, hot.data, body)!,
@@ -489,13 +494,16 @@ where
     }
 }
 
-fn compute_wasm_frame_bytes(graph: *FlowGraph<.A = GA, .allocator = ga>) -> u32
+fn compute_wasm_frame_bytes(
+    graph: *FlowGraph<.A = GA, .allocator = ga>,
+    need_table: *bool,
+) -> !WasmErr u32
 where
     GA: Type,
     requires GA :- Allocator,
     quote ga: lift *GA,
 {
-    var total = 0u32;
+    var total = 0u64;
     for ni in 0usize..graph.node_count() {
         let nid? = FlowNodeId.from_index(ni) else { continue; }
         let hot? = graph.hot_row(nid) else { continue; }
@@ -510,7 +518,15 @@ where
                     if raw == 0u32 { 8u32 } else { raw }
                 }
             },
-            .const_str => if graph.decode_packet(nid).is_some() { 16u32 } else { 0u32 },
+            .const_str => 16u32,
+            .fn_addr => {
+                need_table.* = true;
+                0u32
+            },
+            .apply_direct => {
+                let abi = graph.call_abi_attr(nid).ok_or(WasmErr.MalformedFlowGraph)!;
+                if abi.ret_abi == FLOW_RET_ABI_PAIR16 { 16u32 } else { 0u32 }
+            },
             .err_wrap => {
                 let pkt? = graph.decode_packet(nid) else { continue; }
                 graph.err_wrap_slot_bytes(pkt).unwrap_or(0u32)
@@ -541,32 +557,33 @@ where
             _ => 0u32,
         }
         if slot_sz > 0u32 {
-            total += builtin.math.bit_and(slot_sz + 7u32, 0xFFFF_FFF8u32);
+            total += (slot_sz.as(u64) + 7u64) / 8u64 * 8u64;
+            return error WasmErr.ModuleTooLarge while total + 15u64 > u32.MAX.as(u64);
         }
     }
-    if total == 0u32 { 0u32 } else { builtin.math.bit_and(total + 15u32, 0xFFFF_FFF0u32) }
+    ((total + 15u64) / 16u64 * 16u64).as(u32)
 }
 
-{-
-    Lower a structured RVSDG `FlowGraph` directly into a Wasm32 binary module and
-    wrap it into a canonical `.flprod` `CguProduct` (`ProductPayload.wasm_module`).
--}
-pub fn try_lower_flow_to_wasm(
+fn try_add_body(
+    module: *WasmModule<.A = A, .allocator = alloc>,
     graph: *FlowGraph<.A = GA, .allocator = ga>,
     config: WasmLowerConfig,
-) -> ![AllocErr, WasmErr] WasmLowerOutput<.A = A, .allocator = alloc>
+    imports: Slice<SymId>,
+    symbols: *WasmSymbols<.A = A, .allocator = alloc>,
+    sp_global: ?WasmGlobalId,
+    frame_bytes: u32,
+) -> ![AllocErr, WasmErr] WasmFuncId
 where
     GA: Type,
     requires GA :- Allocator,
     quote ga: lift *GA,
-    .A: Type = DefaultAllocator,
+    A: Type,
     requires A :- Allocator,
-    quote .alloc: lift *A = DefaultAllocator.default,
+    quote alloc: lift *A,
 {
     let root_rid? = graph.root_region.* else { return error WasmErr.MalformedFlowGraph; }
     let root_row? = graph.region_row(root_rid) else { return error WasmErr.MalformedFlowGraph; }
 
-    var module = WasmModule<.A = A, .allocator = alloc>.new();
     let param_count = root_row.args.len_usize();
     return error WasmErr.SignatureMismatch while not config.param_types.is_empty()
         and config.param_types.len() != param_count;
@@ -584,30 +601,27 @@ where
         params.try_push(wire)!;
     }
 
-    let mem_limits = MemoryLimits.new(config.initial_mem_pages, config.max_mem_pages)!;
-    let mem_id = module.try_add_memory(mem_limits)!;
-    module.try_add_export("memory", WasmExportTarget.memory(mem_id))!;
-
     var body = WasmFuncBody<.A = A, .allocator = alloc>.new(param_count_u32);
 
     -- Call/recursion-safe dynamic shadow-stack `$sp` prologue when frame slots are needed.
-    let frame_bytes = compute_wasm_frame_bytes(graph);
-    var sp_global: ?WasmGlobalId = null;
     var saved_sp_local: ?WasmLocalId = null;
     var frame_base_local: ?WasmLocalId = null;
     if frame_bytes > 0u32 {
-        let init_pages = if config.initial_mem_pages == 0u32 { 1u32 } else { config.initial_mem_pages }
-        let sp_init = (init_pages.wrapping_mul(65536u32))'bitvec.as(i32);
-        let sp_g = module.try_add_global(true, WasmGlobalInit.i32(sp_init))!;
+        let sp_g = sp_global.ok_or(WasmErr.InvalidGlobalIndex)!;
+        let floor = symbols.floor.*.as(u64) + frame_bytes.as(u64);
+        return error WasmErr.InvalidLimits while floor > u32.MAX.as(u64);
         let saved_sp = body.try_alloc_local(ValType.i32)!;
         let frame_base = body.try_alloc_local(ValType.i32)!;
         body.try_global_get(sp_g)!;
         body.try_local_tee(saved_sp)!;
+        body.try_i32_const(floor.as(u32)'bitvec.as(i32))!;
+        body.try_op(WasmNullaryOp.i32_lt_u)!;
+        WasmLowerCtx<.A = A, .allocator = alloc>.try_trap_if(body.ref)!;
+        body.try_local_get(saved_sp)!;
         body.try_i32_const(frame_bytes'bitvec.as(i32))!;
         body.try_op(WasmNullaryOp.i32_sub)!;
         body.try_local_tee(frame_base)!;
         body.try_global_set(sp_g)!;
-        sp_global = sp_g;
         saved_sp_local = saved_sp;
         frame_base_local = frame_base;
     }
@@ -615,6 +629,8 @@ where
     var ctx = WasmLowerCtx<.A = A, .allocator = alloc> {
         arg_to_local: Vec<?WasmLocalId, .A = A, .allocator = alloc>.new(),
         node_to_local: Vec<?WasmLocalId, .A = A, .allocator = alloc>.new(),
+        imports: imports,
+        symbols: symbols,
         arg_wire: Vec<?ValType, .A = A, .allocator = alloc>.new(),
         param_types: params,
         result_types: Vec<ValType, .A = A, .allocator = alloc>.new(),
@@ -674,9 +690,111 @@ where
         ctx.try_emit_results(graph, body.ref, root_row.results, FLOW_RET_ABI_SCALAR, 0u32)!;
         ctx.try_emit_restore_sp(body.ref)!;
     }
+    return error WasmErr.InvalidLimits while ctx.frame_cursor > frame_bytes;
     let type_id = module.try_add_type(ctx.param_types.as_slice(), ctx.result_types.as_slice())!;
-    let func_id = module.try_add_func(type_id, body)!;
-    module.try_add_export(config.export_name, WasmExportTarget.func(func_id))!;
+    module.try_add_func(type_id, body)!
+}
+
+pub struct WasmFunction
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub graph: *FlowGraph<.A = A, .allocator = allocator>,
+    pub imports: Slice<SymId>,
+    pub config: WasmLowerConfig,
+    pub exported: bool = true,
+}
+
+-- A Wasm component has one linear memory, one stack and one function
+-- index space. Bind every symbol before emitting the first body so a
+-- forward or recursive call never depends on the caller's import order.
+pub fn try_lower_wasm_program(
+    units: Slice<WasmFunction<.A = GA, .allocator = ga>>,
+    entries: Slice<RodataEntry>,
+) -> ![AllocErr, WasmErr] WasmLowerOutput<.A = A, .allocator = alloc>
+where
+    GA: Type,
+    requires GA :- Allocator,
+    quote ga: lift *GA,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    return error WasmErr.InvalidFuncIndex while units.is_empty();
+    let config = units[0usize].config.*;
+    let count = try_checked_u32_len(units.len())!;
+    return error WasmErr.ModuleTooLarge while count == u32.MAX;
+    var module = WasmModule<.A = A, .allocator = alloc>.new();
+    let limits = MemoryLimits.new(config.initial_mem_pages, config.max_mem_pages)!;
+    let mem_id = module.try_add_memory(limits)!;
+    module.try_add_export("memory", WasmExportTarget.memory(mem_id))!;
+    var symbols = WasmSymbols<.A = A, .allocator = alloc>.new();
+    let capacity = config.initial_mem_pages.as(u64) * 65536u64;
+    symbols.try_layout(entries, capacity)!;
+    symbols.try_publish_data(module.ref, mem_id, entries)!;
+
+    var frames = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(units.len())!;
+    var frame_max = 0u32;
+    var need_table = false;
+    var export_count = 0u32;
+    var interface_id = Blake3Hasher.new();
+    interface_id.write_str("flurry.wasm.signatures.1");
+    for i in 0usize..units.len() {
+        let unit = units[i];
+        let graph = unit.graph.*;
+        return error WasmErr.InvalidLimits while config.initial_mem_pages != unit.config.initial_mem_pages.*
+            or config.max_mem_pages != unit.config.max_mem_pages.*;
+        return error WasmErr.SandboxViolation while config.tier1_plugin != unit.config.tier1_plugin.*;
+        let root = graph.root_region.*.ok_or(WasmErr.MalformedFlowGraph)!;
+        let row = graph.region_row(root).ok_or(WasmErr.MalformedFlowGraph)!;
+        let binding = FuncBinding {
+            id: WasmFuncId.from_index(i).ok_or(WasmErr.InvalidFuncIndex)!,
+            arity: row.args.len_usize(),
+            sret_bytes: graph.sret_bytes.*,
+        }
+        return error WasmErr.MalformedFlowGraph while graph.has_sret() != (binding.sret_bytes > 0u32);
+        return error WasmErr.DuplicateExport while symbols.funcs.try_insert(graph.symbol.*, binding)!.is_some();
+        let frame = compute_wasm_frame_bytes(graph, need_table.ref)!;
+        frame_max = frame_max.max(frame);
+        frames.try_push(frame)!;
+        continue while not unit.exported.*;
+        export_count += 1u32;
+        interface_id.write_u64(unit.config.export_name.byte_length());
+        interface_id.write_str(unit.config.export_name.*);
+        let signature = unit.config.interface_hash.*.bytes;
+        interface_id.write_bytes(signature.as_slice());
+    }
+    var sp: ?WasmGlobalId = null;
+    if frame_max > 0u32 {
+        -- Keep the initial SP representable even at the 65536 page limit.
+        let top = capacity.min(0xFFFF_FFF0u64);
+        return error WasmErr.InvalidLimits while symbols.floor.as(u64) + frame_max.as(u64) > top;
+        let initial = top.as(u32)'bitvec.as(i32);
+        sp = module.try_add_global(true, WasmGlobalInit.i32(initial))!;
+    }
+    for i in 0usize..units.len() {
+        let unit = units[i];
+        let func_id = try_add_body(
+            module.ref,
+            unit.graph.*,
+            unit.config.*,
+            unit.imports.*,
+            symbols.ref,
+            sp,
+            frames.get(i).unwrap(),
+        )!;
+        if unit.exported.* {
+            module.try_add_export(unit.config.export_name.*, WasmExportTarget.func(func_id))!;
+        }
+    }
+    if need_table {
+        let table = module.try_add_table(RefType.funcref, Limits.new(count + 1u32, count + 1u32)!)!;
+        var indices = Vec<WasmFuncId, .A = A, .allocator = alloc>.try_with_capacity(units.len())!;
+        for i in 0usize..units.len() { indices.try_push(WasmFuncId.from_index(i).unwrap())!; }
+        module.try_add_element(table, 1i32, indices.as_slice())!;
+    }
     if config.tier1_plugin {
         module.validate_tier1_sandbox()!;
     }
@@ -690,30 +808,39 @@ where
     hasher.write_bytes(wasm_bytes.as_slice());
     let cgu_digest = hasher.finish_256();
 
+    var key = config.key;
+    if units.len() > 1usize or not entries.is_empty() {
+        var identity = Blake3Hasher.new();
+        identity.write_str("FLPROD1.wasm32.component");
+        let augment = key.augment_hash.bytes;
+        let digest = cgu_digest.bytes;
+        identity.write_bytes(augment.as_slice());
+        identity.write_bytes(digest.as_slice());
+        key.augment_hash = identity.finish_128();
+    }
     var header =
         CguProductHeader<.A = A, .allocator = alloc>
-            .new(config.key, config.hydrate_group, ProductPayloadKind.wasm_module);
+            .new(key, config.hydrate_group, ProductPayloadKind.wasm_module);
     var wire = header.wire;
     wire.target_arch = 2u8;
     wire.target_os = if config.tier1_plugin { 3u8 } else { 2u8 }
     wire.region1_offset = FLPROD_PAGE_ALIGN;
     wire.region1_bytes = wasm_len.as(u64);
     wire.cgu_digest = cgu_digest;
-    wire.interface_hash = config.interface_hash;
-    wire.export_count = 1u32;
+    wire.interface_hash = if count == 1u32 { config.interface_hash } else { interface_id.finish_128() }
+    wire.export_count = export_count;
     header.wire = wire;
-    header
-        .exports
-        .try_push(
-            ExportedSymbol {
-                name: graph.symbol.*,
-                section_idx: 0u32,
-                visibility: SymbolVisibility.global_export,
-                offset: 0u32,
-                size: wasm_len_u32,
-                align: 1u32,
-            },
-        )!;
+    for i in 0usize..units.len() {
+        continue while not units[i].exported.*;
+        header.exports.try_push(ExportedSymbol {
+            name: units[i].graph.*.symbol.*,
+            section_idx: 0u32,
+            visibility: SymbolVisibility.global_export,
+            offset: 0u32,
+            size: wasm_len_u32,
+            align: 1u32,
+        })!;
+    }
 
     let product = CguProduct<
         .A = A,
@@ -748,5 +875,43 @@ where
     deliver_domain_alloc<alloc>(
         WasmErr,
         try_lower_flow_to_wasm<.GA = GA, .ga = ga, .A = A, .alloc = alloc>(graph, config),
+    )
+}
+
+
+pub fn lower_wasm_program(
+    units: Slice<WasmFunction>,
+    entries: Slice<RodataEntry>,
+) -> !WasmErr WasmLowerOutput {
+    deliver_domain_alloc<DefaultAllocator.default>(
+        WasmErr,
+        try_lower_wasm_program<.GA = DefaultAllocator, .ga = DefaultAllocator.default>(units, entries),
+    )
+}
+
+{-
+    Lower a structured RVSDG `FlowGraph` directly into a Wasm32 binary module and
+    wrap it into a canonical `.flprod` `CguProduct` (`ProductPayload.wasm_module`).
+-}
+pub fn try_lower_flow_to_wasm(
+    graph: *FlowGraph<.A = GA, .allocator = ga>,
+    config: WasmLowerConfig,
+) -> ![AllocErr, WasmErr] WasmLowerOutput<.A = A, .allocator = alloc>
+where
+    GA: Type,
+    requires GA :- Allocator,
+    quote ga: lift *GA,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    let unit = WasmFunction<.A = GA, .allocator = ga> {
+        graph: graph,
+        imports: Slice<SymId>.empty(),
+        config: config,
+    }
+    try_lower_wasm_program<.GA = GA, .ga = ga, .A = A, .alloc = alloc>(
+        [unit].as_slice(),
+        Slice<RodataEntry>.empty(),
     )
 }

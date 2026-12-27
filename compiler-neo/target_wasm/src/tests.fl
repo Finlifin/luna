@@ -17,7 +17,9 @@ use leb128.{
     encode_uleb32,
     try_checked_u32_len,
 }
-use lower_flow.{WasmLowerConfig, lower_flow_to_wasm}
+use lower_flow.{WasmFunction, WasmLowerConfig, WasmLowerOutput, lower_flow_to_wasm, lower_wasm_program}
+use luna_base.Digest256;
+use luna_flow_ir.native_rodata.{DataRelocEntry, RodataEntry}
 use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PurityTier, SymId, str_as_bytes}
 use luna_flow_ir.{
     FlowGraph,
@@ -3474,4 +3476,74 @@ test integer_packet_rejects_unknown_modes_and_unary_opcodes {
         _ => false,
     }
     std.panic.assert(unknown_opcode);
+}
+
+fn wasm_link_fixture(sret: bool, bad_import: bool, length: u32) -> !WasmErr WasmLowerOutput {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let data_sym = SymId.new(3921u32).unwrap();
+    let callee_sym = SymId.new(104u32).unwrap();
+    var caller = control_fixture();
+    var callee = control_fixture();
+    callee.symbol = callee_sym;
+    let text = wasm_packet(callee.ref, .const_str, word, Slice<FlowValId>.empty(), [1u32, length].as_slice());
+    let abi = if sret { luna_flow_ir.FLOW_RET_ABI_SRET } else { luna_flow_ir.FLOW_RET_ABI_PAIR16 }
+    var values = Vec<FlowValId>.new();
+    var params = Vec<FlowValId>.new();
+    var args = Vec<FlowValId>.new();
+    values.push(text);
+    if sret {
+        let dest = callee.alloc_region_arg_val().unwrap();
+        callee.set_sret_param(dest, .bytes = 16u32);
+        params.push(dest);
+        values.push(dest);
+        args.push(wasm_node(caller.ref, .stack_slot, word, 16u64, false));
+    }
+    let _ = wasm_packet(callee.ref, .early_exit, word, values.as_slice(), [abi, 16u32].as_slice());
+    set_wasm_root(callee.ref, params.as_slice(), Slice<FlowValId>.empty());
+    let call = wasm_packet(caller.ref, .apply_direct, word, args.as_slice(), [0u32, abi].as_slice());
+    let ptr = wasm_packet(caller.ref, .mem_load, word, [call].as_slice(), [0u32, 8u32].as_slice());
+    let size = wasm_packet(caller.ref, .mem_load, word, [call].as_slice(), [8u32, 8u32].as_slice());
+    let first = wasm_packet(caller.ref, .mem_load, word, [ptr].as_slice(), [0u32, 1u32].as_slice());
+    set_wasm_root(caller.ref, Slice<FlowValId>.empty(), [first, size, ptr].as_slice());
+    let imports = [if bad_import { data_sym } else { callee_sym }, data_sym];
+    var helper = test_wasm_config();
+    helper.export_name = "text";
+    let functions = [
+        WasmFunction { graph: caller.ref, imports: imports.as_slice(), config: test_wasm_config() },
+        WasmFunction { graph: callee.ref, imports: imports.as_slice(), config: helper },
+    ];
+    var bytes = Vec<u8>.new();
+    bytes.extend_from_slice(str_as_bytes("Luna"));
+    var data = Vec<RodataEntry>.new();
+    data.push(RodataEntry {
+        sym: data_sym,
+        digest: Digest256.ZERO,
+        bytes: bytes,
+        relocs: Vec<DataRelocEntry>.new(),
+        align_bytes: 8u32,
+        is_mutable: false,
+    });
+    lower_wasm_program(functions.as_slice(), data.as_slice())
+}
+
+test calls_resolve_import_slots_and_share_memory_and_stack {
+    for i in 0usize..2usize {
+        let out = wasm_link_fixture(i == 0usize, false, 4u32).unwrap();
+        std.panic.assert_eq(out.module.defined_func_count(), 2usize);
+        std.panic.assert_eq(out.module.data_count(), 1usize);
+        std.panic.assert_eq(out.module.total_memory_count(), 1usize);
+        std.panic.assert_eq(out.module.total_global_count(), 1usize);
+        std.panic.assert_eq(out.product.header.exports.len(), 2usize);
+    }
+    let unresolved = wasm_link_fixture(true, true, 4u32) match {
+        error WasmErr.InvalidFuncIndex => true,
+        _ => false,
+    }
+    std.panic.assert(unresolved);
+    let oversized = wasm_link_fixture(false, false, 5u32) match {
+        error WasmErr.InvalidMemoryIndex => true,
+        _ => false,
+    }
+    std.panic.assert(oversized);
 }

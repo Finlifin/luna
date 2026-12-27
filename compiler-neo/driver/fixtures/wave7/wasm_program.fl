@@ -1,0 +1,27 @@
+pub fn add_seven(value: i32) -> i32 {
+    value + 7i32
+}
+
+pub fn twice(value: i32) -> i32 {
+    add_seven(value) + add_seven(value)
+}
+
+pub fn main() -> i32 {
+    twice(14i32)
+}
+
+pub fn word_bits() -> u32 {
+    usize.BITS
+}
+
+pub fn unsigned_limit() -> usize {
+    usize.MAX
+}
+
+pub fn signed_minimum() -> isize {
+    isize.MIN
+}
+
+pub fn signed_maximum() -> isize {
+    isize.MAX
+}

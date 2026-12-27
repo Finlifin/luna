@@ -4,6 +4,7 @@
 -}
 use encode.WasmFuncBody;
 use errors.WasmErr;
+use luna_flow_ir.FlowOpKind;
 use lower_flow.WasmLowerCtx;
 use luna_flow_ir.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SRET, FlowPacket, FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
 use std.mem.{AllocErr, Allocator}
@@ -20,7 +21,6 @@ where
         *self,
         graph: *FlowGraph<.A = GA, .allocator = ga>,
         nid: FlowNodeId,
-        fallback_data: u64,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
     where
@@ -28,21 +28,21 @@ where
         requires GA :- Allocator,
         quote ga: lift *GA,
     {
+        let pkt = graph.decode_packet(nid).ok_or(WasmErr.MalformedFlowGraph)!;
+        let slot = graph.packet_aux(pkt, 0usize).ok_or(WasmErr.MalformedFlowGraph)!;
+        let byte_len = graph.packet_aux(pkt, 1usize).ok_or(WasmErr.MalformedFlowGraph)!;
+        let sym = self.imports.get(slot.as(usize)).ok_or(WasmErr.InvalidMemoryIndex)!;
+        let data = self.symbols.*.data.get(sym).ok_or(WasmErr.InvalidMemoryIndex)!;
+        return error WasmErr.InvalidMemoryIndex while byte_len > data.length;
         let dst = self.try_ensure_node_out(body, nid)!;
-        if graph.decode_packet(nid) is pkt? do {
-            let sym_id = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
-            let byte_len = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
-            let slot_off = self.alloc_stack_slot(16u32);
-            self.try_emit_frame_base(body)!;
-            body.try_i64_const(sym_id.as(i64))!;
-            body.try_mem_op(WasmMemOp.i64_store(Align8.a8), slot_off)!;
-            self.try_emit_frame_base(body)!;
-            body.try_i64_const(byte_len.as(i64))!;
-            body.try_mem_op(WasmMemOp.i64_store(Align8.a8), slot_off + 8u32)!;
-            self.try_emit_slot_addr_i64(body, slot_off)!;
-        } else {
-            body.try_i64_const(fallback_data'bitvec.as(i64))!;
-        }
+        let slot_off = self.alloc_stack_slot(16u32);
+        self.try_emit_frame_base(body)!;
+        body.try_i64_const(data.address.as(i64))!;
+        body.try_mem_op(WasmMemOp.i64_store(Align8.a8), slot_off)!;
+        self.try_emit_frame_base(body)!;
+        body.try_i64_const(byte_len.as(i64))!;
+        body.try_mem_op(WasmMemOp.i64_store(Align8.a8), slot_off + 8u32)!;
+        self.try_emit_slot_addr_i64(body, slot_off)!;
         body.try_local_set(dst)!;
     }
 
@@ -58,13 +58,23 @@ where
         requires GA :- Allocator,
         quote ga: lift *GA,
     {
-        let dst = self.try_ensure_node_out(body, nid)!;
-        let imm = if graph.decode_packet(nid) is pkt? do {
-            graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(i64)
+        let index = if graph.decode_packet(nid) is pkt? do {
+            graph.packet_aux(pkt, 0usize).ok_or(WasmErr.MalformedFlowGraph)!
         } else {
-            fallback_data'bitvec.as(i64)
+            return error WasmErr.MalformedFlowGraph while fallback_data > u32.MAX.as(u64);
+            fallback_data.as(u32)
         }
-        body.try_i64_const(imm)!;
+        let sym = self.imports.get(index.as(usize)).ok_or(WasmErr.MalformedFlowGraph)!;
+        let op = graph.hot_row(nid).ok_or(WasmErr.MalformedFlowGraph)!.op;
+        let address = if op == FlowOpKind.fn_addr {
+            -- Slot zero is the null reference. Table slot n + 1 points
+            -- at function n in the program's definition order.
+            self.symbols.*.funcs.get(sym).ok_or(WasmErr.InvalidFuncIndex)!.id.raw_u32() + 1u32
+        } else {
+            self.symbols.*.data.get(sym).ok_or(WasmErr.InvalidMemoryIndex)!.address
+        }
+        let dst = self.try_ensure_node_out(body, nid)!;
+        body.try_i64_const(address.as(i64))!;
         body.try_local_set(dst)!;
     }
 

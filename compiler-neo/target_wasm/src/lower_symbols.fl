@@ -1,0 +1,106 @@
+{-
+    Flow packets refer to a unit-local import slot. Resolve it to a
+    symbol before selecting the Wasm function or linear-memory address.
+    Physical addresses start above null and the program-wide shadow stack
+    grows down from the end of the initial memory.
+-}
+use errors.WasmErr;
+use leb128.try_checked_u32_len;
+use luna_base.SymId;
+use luna_flow_ir.native_rodata.RodataEntry;
+use module.WasmModule;
+use std.collections.HashMap;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+use types.{WasmFuncId, WasmMemoryId}
+
+struct FuncBinding {
+    id: WasmFuncId,
+    arity: usize,
+    sret_bytes: u32,
+}
+
+derive Copy, Clone for FuncBinding;
+
+struct DataBinding {
+    address: u32,
+    length: u32,
+}
+
+derive Copy, Clone for DataBinding;
+
+struct WasmSymbols
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    funcs: HashMap<SymId, FuncBinding, .A = A, .allocator = allocator>,
+    data: HashMap<SymId, DataBinding, .A = A, .allocator = allocator>,
+    floor: u32,
+}
+
+impl WasmSymbols<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new() -> Self {
+        Self {
+            funcs: HashMap<SymId, FuncBinding, .A = A, .allocator = alloc>.new(),
+            data: HashMap<SymId, DataBinding, .A = A, .allocator = alloc>.new(),
+            floor: 16u32,
+        }
+    }
+
+    fn try_layout(*self, entries: Slice<RodataEntry>, capacity: u64) -> ![AllocErr, WasmErr] void {
+        var cursor = self.floor.*.as(u64);
+        for i in 0usize..entries.len() {
+            let row = entries[i];
+            let alignment = row.align_bytes.*.as(u64);
+            return error WasmErr.InvalidLimits while alignment == 0u64
+                or builtin.math.bit_and(alignment, alignment - 1u64) != 0u64;
+            cursor = (cursor + alignment - 1u64) / alignment * alignment;
+            let len = try_checked_u32_len(row.bytes.len())!;
+            let end = cursor + len.as(u64);
+            return error WasmErr.InvalidLimits while end > capacity or end > u32.MAX.as(u64);
+            let binding = DataBinding { address: cursor.as(u32), length: len }
+            return error WasmErr.DuplicateExport while self.data.try_insert(row.sym.*, binding)!.is_some();
+            cursor = end;
+        }
+        self.floor.* = cursor.as(u32);
+    }
+
+    fn try_publish_data(
+        *self,
+        module: *WasmModule<.A = A, .allocator = alloc>,
+        memory: WasmMemoryId,
+        entries: Slice<RodataEntry>,
+    ) -> ![AllocErr, WasmErr] void {
+        for i in 0usize..entries.len() {
+            let row = entries[i];
+            let data = self.data.get(row.sym.*).ok_or(WasmErr.InvalidMemoryIndex)!;
+            let offset = data.address'bitvec.as(i32);
+            if row.relocs.is_empty() {
+                module.try_add_data(memory, offset, row.bytes.as_slice())!;
+                continue;
+            }
+            -- Addresses in native FlowIR objects occupy a full little-endian
+            -- word even though Wasm32 uses only the low half to address memory.
+            var image = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(row.bytes.len())!;
+            image.try_extend_from_slice(row.bytes.as_slice())!;
+            for j in 0usize..row.relocs.len() {
+                let relocation = row.relocs.get(j).unwrap();
+                let target = self.data.get(relocation.target_sym).ok_or(WasmErr.InvalidMemoryIndex)!;
+                let start = relocation.byte_off.as(usize);
+                return error WasmErr.InvalidMemoryIndex while start > image.len() or image.len() - start < 8usize;
+                for byte in 0u32..8u32 {
+                    let word = builtin.math.wrapping_shr(target.address.as(u64), byte * 8u32);
+                    image.set(start + byte.as(usize), builtin.math.bit_and(word, 255u64).as(u8));
+                }
+            }
+            module.try_add_data(memory, offset, image.as_slice())!;
+        }
+    }
+}
