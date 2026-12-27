@@ -12,7 +12,8 @@ use luna_driver.{
     OutputFormat,
     SessionOptions,
     TargetCpuProfile,
-    diagnostic_report,
+    DiagnosticView,
+    selected_report,
     json_quote,
 }
 use std.io.Reader;
@@ -267,6 +268,7 @@ fn options(args: *Arguments) -> ?SessionOptions {
     }
     opts.no_ansi = flags.no_ansi;
     opts.quiet = diagnostics.quiet;
+    opts.errors_first = diagnostics.errors_first;
     opts.locked = flags.locked;
     opts.no_cache = session.no_cache;
     opts.no_sysroot = session.no_sysroot;
@@ -354,7 +356,8 @@ fn show(
     }
 
     let micros = start.elapsed().as_micros().as(u64);
-    let report = diagnostic_report(result.ref, command, opts.format, opts.max_diagnostics, micros);
+    let view = DiagnosticView.select(result.ref, opts.max_diagnostics, .errors_first = opts.errors_first);
+    let report = selected_report(result.ref, command, opts.format, view.ref, micros);
     if opts.format matches .json or .jsonl {
         try_print("{}", report.as_str())! {
             _ => return EXIT_FAIL,
@@ -365,8 +368,8 @@ fn show(
 
     if opts.format == .text {
         var stderr = std.io.stderr();
-        for i in 0usize..opts.max_diagnostics.min(result.diagnostics.len()) {
-            let diag = result.diagnostics.get_ref(i).unwrap();
+        for i in 0usize..view.shown {
+            let diag = result.diagnostics.get_ref(view.ref.index(i)).unwrap();
             luna_base
                 .render_diag_to_writer(
                     diag,

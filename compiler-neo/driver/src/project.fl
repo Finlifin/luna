@@ -36,6 +36,7 @@ use std.prelude.*;
 use vfs_kit.Vfs;
 
 struct Project {
+    analysis: requests.AnalysisProgress = requests.AnalysisProgress {},
     build_mode: luna_base.BuildMode,
     target_features: ?luna_target_x86_64.IsaFeatureMask,
     primary: PackageId,

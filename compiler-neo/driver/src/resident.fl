@@ -275,6 +275,7 @@ fn suspend_world(fc: Fcu, prior: Box<Baseline>) -> Tuple<Fcu, Box<Suspended>> {
 }
 
 struct Epoch {
+    analysis: requests.AnalysisProgress,
     suspended: ?Box<Suspended> = null,
     baseline_bytes: usize = 0usize,
     front_only: bool = false,
@@ -384,6 +385,7 @@ impl Epoch {
 }
 
 struct Hit {
+    analysis: requests.AnalysisProgress,
     slot: usize,
     diagnostics: Vec<CompilerDiag>,
     sources: ?SourceMap,
@@ -526,7 +528,7 @@ fn register(
         observed.push(links(revision, i));
     }
     if revision.incremental.* {
-        let _ = world.deps.verify_or_invalidate(root, observed.as_slice());
+        let _ = world.deps.verify_batch(root, observed.ref);
     }
 
     var outputs = Vec<Observation>.new();
@@ -708,7 +710,7 @@ where
 
 fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revision, epoch: Baseline) {
     let inputs = dependencies(project.configuration.*, map, project.original_files.*);
-    let _ = world.verify_or_invalidate(epoch.root, inputs.as_slice());
+    let _ = world.try_verify_batch(epoch.root, inputs.ref)! { _ => false, }
     rev.checked_inputs.* = inputs;
     rev.previous_failures.* = epoch.failures;
     rev.resume_bodies.* = epoch.stopped_at_contracts;
@@ -870,6 +872,7 @@ impl Session {
         self.stats.hits.* += 1usize;
         requests.DriverResponse {
             exit_code: epoch.code.*,
+            analysis: epoch.analysis.*,
             payload: String.new(),
             sources: epoch.sources.duplicate(),
             diagnostics: diagnostics,
@@ -962,7 +965,7 @@ impl Session {
         copy_diagnostics(epoch.messages, diagnostics.ref);
         let restored: ?SourceMap = if epoch.expanded.* { epoch.sources.duplicate() } else { null }
         self.stats.hits.* += 1usize;
-        Hit { slot: slot, status: epoch.code.*, text: payload, diagnostics: diagnostics, sources: restored }
+        Hit { slot: slot, analysis: epoch.analysis.*, status: epoch.code.*, text: payload, diagnostics: diagnostics, sources: restored }
     }
 
     fn store(
@@ -1092,6 +1095,7 @@ impl Session {
             .epochs
             .push(
                 Epoch {
+                    analysis: project.analysis.*,
                     suspended: suspended,
                     baseline_bytes: retained,
                     syntax: revision.syntax,

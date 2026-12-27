@@ -51,6 +51,11 @@ struct Diagnostics {
     ^cli_kit.attrs.value_name("N")
     ^cli_kit.attrs.help("Limit the number of diagnostics")
     pub max_diagnostics: ?u64,
+
+    ^cli_kit.attrs.shared
+    ^cli_kit.attrs.long("errors-first")
+    ^cli_kit.attrs.help("Show errors before warnings and notes, then apply --max-diagnostics")
+    pub errors_first: bool,
 }
 
 struct SessionFlags {

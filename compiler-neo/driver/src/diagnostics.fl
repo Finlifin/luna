@@ -18,14 +18,13 @@ fn severity(level: Severity) -> str =
     }
 
 fn location(map: *SourceMap, file: FileId, byte: usize) -> ?Tuple<usize, usize> {
-    let line = map.byte_line_index(file, byte)?;
-    let scalar = map.byte_to_char(file, byte)?;
-    (line + 1usize, scalar - map.line(file, line)?.char_start + 1usize)
+    let pos = map.byte_to_scalar_position(file, byte)?;
+    (pos.line + 1usize, pos.column + 1usize)
 }
 
 fn encoded_span(map: *SourceMap, span: DiagSpan) -> ?String {
     let start = span.start.as(usize);
-    let end = span.end().as(usize).min(map.text(span.file)?.len());
+    let end = span.start.checked_add(span.len)?.as(usize);
     let (line, col) = location(map, span.file, start)?;
     let (end_line, end_col) = location(map, span.file, end)?;
     var out = String.from_str("{\"file\":");
@@ -239,6 +238,18 @@ fn summary(
                 hundredths / 10u64 % 10u64,
                 hundredths % 10u64,
             );
+        if reply.analysis.blocked_at.* is barrier? do {
+            out.push_str(",\"incomplete\":{\"blocked_at\":");
+            json_quote(out, barrier.description());
+            out.push_str(",\"body_pass_started\":false");
+            if reply.analysis.entry.* is entry? do {
+                if reply.sources.name(entry).is_some() {
+                    out.push_str(",\"entry\":");
+                    json_quote(out, reply.sources.name(entry).unwrap());
+                }
+            }
+            out.push_char('}');
+        }
         if ok and command != "check" and not reply.payload.is_empty() {
             out.push_str(",\"output\":");
             json_quote(out, reply.payload.as_str());
@@ -246,6 +257,17 @@ fn summary(
 
         return;
     }
+    if reply.analysis.blocked_at.* is barrier? do {
+        out.push_str("Check incomplete");
+        if reply.analysis.entry.* is entry? do {
+            if reply.sources.name(entry).is_some() {
+                std.fmt.format_into(out, " for {}", reply.sources.name(entry).unwrap());
+            }
+        }
+        std.fmt.format_into(out, ": {} failed.\n", barrier.description());
+        out.push_str("  The function body pass did not run. Fix the prerequisite errors and check again.\n");
+    }
+
     if values.omitted != 0usize {
         std.fmt.format_into(out, "... {} more diagnostic(s) ", values.omitted);
         out
@@ -281,6 +303,33 @@ fn summary(
     }
 }
 
+-- Select once for all presentation formats. The canonical order remains
+-- available to resident queries. No index allocation for the default view.
+pub struct DiagnosticView {
+    pub shown: usize,
+    order: Vec<usize>,
+}
+
+impl DiagnosticView {
+    pub fn select(reply: *DriverResponse, limit: usize, .errors_first: bool = false) -> Self {
+        let count = limit.min(reply.diagnostics.len());
+        var order = Vec<usize>.new();
+        if errors_first and count != 0usize {
+            for errors in [true, false] {
+                for i in 0usize..reply.diagnostics.len() {
+                    break while order.len() == count;
+                    if (reply.diagnostics[i].severity.* == .error_sev) == errors {
+                        order.push(i);
+                    }
+                }
+            }
+        }
+        Self { shown: count, order: order }
+    }
+
+    pub fn index(*self, row: usize) -> usize = self.order.get(row).unwrap_or(row);
+}
+
 -- Rich text is streamed to the terminal by the caller. For that format
 -- only the omission notice and summary are returned here.
 pub fn diagnostic_report(
@@ -290,6 +339,18 @@ pub fn diagnostic_report(
     limit: usize,
     micros: u64,
 ) -> String {
+    let view = DiagnosticView.select(reply, limit);
+    selected_report(reply, command, format, view.ref, micros)
+}
+
+pub fn selected_report(
+    reply: *DriverResponse,
+    command: str,
+    format: OutputFormat,
+    view: *DiagnosticView,
+    micros: u64,
+) -> String {
+    let limit = view.shown.*;
     var out = String.new();
     if format == .json {
         summary(out.ref, command, reply, limit, micros, format);
@@ -297,8 +358,8 @@ pub fn diagnostic_report(
     }
 
     if format != .text {
-        for i in 0usize..limit.min(reply.diagnostics.len()) {
-            let diag = reply.diagnostics[i];
+        for i in 0usize..limit {
+            let diag = reply.diagnostics[view.index(i)];
 
             if format == .concise {
                 concise(out.ref, reply.sources, diag);
@@ -348,6 +409,10 @@ test report_preserves_warning_identity_scalar_positions_and_full_counts {
         );
     let reply = DriverResponse { exit_code: 1i32, payload: String.new(), sources: map, diagnostics: list }
     let json = diagnostic_report(reply.ref, "check", .json, 1usize, 1234u64);
+    let preferred = DiagnosticView.select(reply.ref, 1usize, .errors_first = true);
+    let first = selected_report(reply.ref, "check", .json, preferred.ref, 1234u64);
+    std.panic.assert(first.as_str().contains("body failed") and not first.as_str().contains("redundant"));
+    std.panic.assert_eq(reply.diagnostics[0usize].severity.*, Severity.warning);
     let value = Json.parse(json.as_str()).unwrap();
     std.panic.assert_eq(value.natural(0usize, "schema_version"), 1usize);
     std.panic.assert_eq(value.boolean(0usize, "ok"), false);
@@ -385,4 +450,38 @@ test report_preserves_warning_identity_scalar_positions_and_full_counts {
     let end = Json.parse(events.as_str()).unwrap();
     std.panic.assert_eq(end.text(0usize, "kind"), "summary");
     std.panic.assert_eq(end.natural(0usize, "truncated_count"), 2usize);
+}
+
+test blocked_analysis_preserves_counts_and_logical_eof {
+    use luna_base.diag_codes;
+    use rpc_json.Json;
+    var map = SourceMap.new();
+    let file = map.add("app.fl", "😀\r\n");
+    let span = DiagSpan.new(file, 6u32, 0u32);
+    var list = Vec<CompilerDiag>.new();
+    var diag = CompilerDiag.new(diag_codes.E9001, .error_sev, span, "cycle");
+    diag.try_add_suggestion(DiagSpan.new(file, 6u32, 1u32), "x", "out of bounds").unwrap();
+    list.push(diag);
+    let reply = DriverResponse {
+        exit_code: 1i32,
+        analysis: requests.AnalysisProgress { blocked_at: .initializers, entry: file },
+        payload: String.new(),
+        sources: map,
+        diagnostics: list,
+    }
+    let json = diagnostic_report(reply.ref, "check", .json, 1usize, 0u64);
+    let value = Json.parse(json.as_str()).unwrap();
+    let blocked = value.field(0usize, "incomplete").unwrap();
+    std.panic.assert_eq(value.boolean(blocked, "body_pass_started"), false);
+    std.panic.assert_eq(value.text(blocked, "entry"), "app.fl");
+    std.panic.assert_eq(value.natural(0usize, "error_count"), 1usize);
+    let d = value.first(value.field(0usize, "diagnostics").unwrap()).unwrap();
+    let pos = value.field(d, "primary_span").unwrap();
+    std.panic.assert_eq(value.natural(pos, "line"), 2usize);
+    std.panic.assert_eq(value.natural(pos, "col"), 1usize);
+    std.panic.assert(value.first(value.field(d, "suggestions").unwrap()).is_none());
+    let short = diagnostic_report(reply.ref, "check", .concise, 1usize, 0u64);
+    std.panic.assert(short.contains("app.fl:2:1") and short.contains("body pass did not run"));
+    let stream = diagnostic_report(reply.ref, "check", .jsonl, 0usize, 0u64);
+    std.panic.assert(stream.contains("body_pass_started") and stream.contains("\"truncated_count\":1"));
 }

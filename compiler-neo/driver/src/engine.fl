@@ -235,6 +235,7 @@ where
         artifacts.try_append(result.ref.artifacts)!;
         DriverResponse<.A = A, .allocator = alloc> {
             exit_code: result.exit_code,
+            analysis: result.analysis,
             payload: String<.A = A, .allocator = alloc>.try_from_str(result.payload.as_str())!,
             sources: result.sources,
             diagnostics: diags,
