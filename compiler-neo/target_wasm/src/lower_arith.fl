@@ -306,7 +306,7 @@ where
         let l_loc = self.try_ensure_val(body, lhs_v)!;
         let dst = self.try_ensure_node_out(body, nid)!;
 
-        -- Pre-resolve all operand locals and record `last_written` before emitting
+        -- Pre-resolve all operand locals before emitting
         -- code bytes into `body` (so `body.code` mutations never invalidate `self`).
         let r_loc_opt: ?WasmLocalId = if rhs_opt is rv? do { self.try_ensure_val(body, rv)! } else { null }
         let third_loc_opt: ?WasmLocalId = if third_opt is tv? do {
@@ -317,7 +317,6 @@ where
 
         bin_op match {
             .bit_blsr => {
-                self.last_written.* = dst;
                 body.try_local_get(l_loc)!;
                 body.try_local_get(l_loc)!;
                 body.try_i64_const(1i64)!;
@@ -325,7 +324,6 @@ where
                 body.try_op(WasmNullaryOp.i64_and)!;
             },
             .bit_blsi => {
-                self.last_written.* = dst;
                 body.try_local_get(l_loc)!;
                 body.try_i64_const(0i64)!;
                 body.try_local_get(l_loc)!;
@@ -333,23 +331,19 @@ where
                 body.try_op(WasmNullaryOp.i64_and)!;
             },
             .bit_popcnt => {
-                self.last_written.* = dst;
                 body.try_local_get(l_loc)!;
                 body.try_op(WasmNullaryOp.i64_popcnt)!;
             },
             .bit_tzcnt => {
-                self.last_written.* = dst;
                 body.try_local_get(l_loc)!;
                 body.try_op(WasmNullaryOp.i64_ctz)!;
             },
             .bit_lzcnt => {
-                self.last_written.* = dst;
                 body.try_local_get(l_loc)!;
                 body.try_op(WasmNullaryOp.i64_clz)!;
             },
             .bit_andn => {
                 let r_loc? = r_loc_opt else { return error WasmErr.MalformedFlowGraph; }
-                self.last_written.* = dst;
                 body.try_local_get(l_loc)!;
                 body.try_i64_const(-1i64)!;
                 body.try_op(WasmNullaryOp.i64_xor)!;
@@ -357,13 +351,11 @@ where
                 body.try_op(WasmNullaryOp.i64_and)!;
             },
             .simd_prefix_xor => {
-                self.last_written.* = dst;
                 try_emit_prefix_xor_body(body, l_loc, dst)!;
             },
             .cmov_select => {
                 let then_loc? = r_loc_opt else { return error WasmErr.MalformedFlowGraph; }
                 let else_loc? = third_loc_opt else { return error WasmErr.MalformedFlowGraph; }
-                self.last_written.* = dst;
                 body.try_local_get(then_loc)!;
                 body.try_local_get(else_loc)!;
                 body.try_local_get(l_loc)!;
@@ -373,28 +365,23 @@ where
             },
             .bit_pdep => {
                 let r_loc? = r_loc_opt else { return error WasmErr.MalformedFlowGraph; }
-                self.last_written.* = dst;
                 try_emit_bit_pdep_body(body, l_loc, r_loc)!;
             },
             .int_mulhi_u or .int_mulhi_s => {
                 let r_loc? = r_loc_opt else { return error WasmErr.MalformedFlowGraph; }
-                self.last_written.* = dst;
                 self.try_emit_mulhi_64(body, l_loc, r_loc, bin_op == .int_mulhi_s)!;
             },
             .int_mulhi_u32 => {
                 let r_loc? = r_loc_opt else { return error WasmErr.MalformedFlowGraph; }
-                self.last_written.* = dst;
                 self.try_emit_mulhi_u32(body, l_loc, r_loc)!;
             },
             .int_mulhi_s32 => {
                 let r_loc? = r_loc_opt else { return error WasmErr.MalformedFlowGraph; }
-                self.last_written.* = dst;
                 self.try_emit_mulhi_s32(body, l_loc, r_loc)!;
             },
             _ => {
                 let wop? = map_simple_binop_to_wasm(bin_op) else { return error WasmErr.UnsupportedFlowOp; }
                 let r_loc? = r_loc_opt else { return error WasmErr.MalformedFlowGraph; }
-                self.last_written.* = dst;
                 body.try_local_get(l_loc)!;
                 body.try_local_get(r_loc)!;
                 body.try_op(wop)!;
@@ -422,7 +409,6 @@ where
         body.try_local_get(s_loc)!;
         body.try_op(WasmNullaryOp.i64_sub)!;
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_scalar_cmp(
@@ -451,7 +437,6 @@ where
         body.try_op(map_cmp_kind_to_wasm(cmp_kind))!;
         body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_bit_slice(
@@ -487,7 +472,6 @@ where
             }
         }
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_bit_concat(
@@ -514,7 +498,6 @@ where
         body.try_local_get(lo_loc)!;
         body.try_op(WasmNullaryOp.i64_or)!;
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_bit_index(
@@ -542,7 +525,6 @@ where
         body.try_i64_const(1i64)!;
         body.try_op(WasmNullaryOp.i64_and)!;
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_bit_window(
@@ -635,7 +617,6 @@ where
             return error e;
         }
         body.try_end_else(outer_else)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_bool_logic(
@@ -676,7 +657,6 @@ where
             body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
         }
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_scalar_conv(
@@ -696,6 +676,5 @@ where
         let dst = self.try_ensure_node_out(body, nid)!;
         body.try_local_get(s_loc)!;
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 }

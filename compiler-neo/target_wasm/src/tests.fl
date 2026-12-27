@@ -558,7 +558,7 @@ fn build_structured_gamma_theta_simd_flow() -> FlowGraph {
                 owner_node: mut_loop.owner_node,
                 parent: mut_loop.parent,
                 args: mut_loop.args,
-                results: mut_loop.results,
+                results: g.push_extra_words([FlowValId.out_at(n_loop_body.raw_u32()).unwrap().raw_u32()].as_slice()),
                 state_in: mut_loop.state_in,
                 state_out: mut_loop.state_out,
                 nodes: loop_nodes,
@@ -654,7 +654,7 @@ test flow_to_wasm_structured_gamma_theta_simd_e2e {
     std.panic.assert(out.product.header.wire.is_valid_alignment());
 
     -- Inspect generated Wasm instruction stream for structured control + SIMD128 prefix
-    -- Also verify `region_arg(0..1)` (locals 0..1) did NOT collide with `node(0..2)` locals (>= 3)
+    -- Region arguments and node outputs occupy distinct local indices.
     let fn_body = out.module.code_at(0usize).unwrap();
     std.panic.assert(fn_body.total_locals.* >= 6u32);
     let code = fn_body.code_bytes();
@@ -1499,6 +1499,7 @@ test wave3_wasm_simd_op_simd_mem_err_and_runtime_bitops {
             );
     var crow = g.region_row(catch_rid).unwrap();
     crow.nodes = g.push_extra_words([n_catch_c.raw_u32()].as_slice());
+    crow.results = g.push_extra_words([FlowValId.out_at(n_catch_c.raw_u32()).unwrap().raw_u32()].as_slice());
     g.try_update_region_row(catch_rid, crow)! {
         _ => std.panic.panic("update catch_rid failed"),
     }
@@ -1526,6 +1527,21 @@ test wave3_wasm_simd_op_simd_mem_err_and_runtime_bitops {
                 RuntimeEnvId.empty,
             );
 
+    -- The normal arm and the propagation arm both return tag/payload.
+    let normal_ret = g.append_node(
+        FlowNodeHotRow {
+            op: .early_exit,
+            flags: FlowNodeFlags.PURE_PACKET,
+            region: root_rid,
+            result_ty: ty_i64,
+            data: g.encode_packet(
+                [v_ew].as_slice(), Slice<StateChainId>.empty(), Slice<TypeId>.empty(),
+                Slice<StateChainId>.empty(), [luna_flow_ir.FLOW_RET_ABI_PAIR16, 16u32].as_slice(),
+            ),
+        },
+        cold,
+        RuntimeEnvId.empty,
+    );
     var rrow = g.region_row(root_rid).unwrap();
     rrow.nodes =
         g
@@ -1541,6 +1557,7 @@ test wave3_wasm_simd_op_simd_mem_err_and_runtime_bitops {
                     n_ew.raw_u32(),
                     n_ee.raw_u32(),
                     n_ee_catch.raw_u32(),
+                    normal_ret.raw_u32(),
                 ].as_slice(),
             );
     g.try_update_region_row(root_rid, rrow)! {
@@ -3199,4 +3216,153 @@ test wasm_multiwidth_simd128_i16x8_i32x4_i64x2_lowering {
         _ => std.panic.panic("update rb failed"),
     }
     std.panic.assert(lower_flow_to_wasm(gbad.ref, cfg) matches error WasmErr.UnsupportedFlowOp);
+}
+
+fn control_fixture() -> FlowGraph {
+    var g = FlowGraph.new(make_wasm_cgu_key().physical, SymId.new(91u32).unwrap());
+    let root = g.append_region(FlowRegionRow {
+        kind: .fn_region,
+        purity_bound: .p4,
+        owner_node: null,
+        parent: null,
+        args: ExtraSlice.EMPTY,
+        results: ExtraSlice.EMPTY,
+        state_in: ExtraSlice.EMPTY,
+        state_out: ExtraSlice.EMPTY,
+        nodes: ExtraSlice.EMPTY,
+    });
+    g.root_region = root;
+    g
+}
+
+fn wasm_node(g: *FlowGraph, op: FlowOpKind, ty: TypeId, data: u64, packet: bool) -> FlowValId {
+    let flags = if packet { FlowNodeFlags.PURE_PACKET } else { FlowNodeFlags.PURE_INLINE }
+    let nid = g.append_node(
+        FlowNodeHotRow { op: op, flags: flags, region: g.root_region.*.unwrap(), result_ty: ty, data: data },
+        FlowNodeColdRow { span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+        RuntimeEnvId.empty,
+    );
+    FlowValId.out_at(nid.raw_u32()).unwrap()
+}
+
+fn wasm_packet(g: *FlowGraph, op: FlowOpKind, ty: TypeId, args: Slice<FlowValId>, aux: Slice<u32>) -> FlowValId {
+    let data = g.encode_packet(args, Slice<StateChainId>.empty(), [ty].as_slice(), Slice<StateChainId>.empty(), aux);
+    wasm_node(g, op, ty, data, true)
+}
+
+fn set_wasm_root(g: *FlowGraph, args: Slice<FlowValId>, results: Slice<FlowValId>) {
+    let root = g.root_region.*.unwrap();
+    var row = g.region_row(root).unwrap();
+    var words = Vec<u32>.new();
+    for i in 0usize..g.node_count() { words.push(i.as(u32)); }
+    row.nodes = g.push_extra_words(words.as_slice());
+    words.clear();
+    for i in 0usize..args.len() { words.push(args[i].*.raw_u32()); }
+    row.args = g.push_extra_words(words.as_slice());
+    words.clear();
+    for i in 0usize..results.len() { words.push(results[i].*.raw_u32()); }
+    row.results = g.push_extra_words(words.as_slice());
+    g.try_update_region_row(root, row)! {
+        _ => std.panic.panic("could not update root region"),
+    }
+}
+
+fn test_wasm_config() -> WasmLowerConfig {
+    WasmLowerConfig { key: make_wasm_cgu_key(), hydrate_group: HydrateGroupId.primary, export_name: "compute" }
+}
+
+test root_results_are_explicit_ordered_and_allow_zero_values {
+    var g = control_fixture();
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let arg = g.alloc_typed_arg(ty);
+    let first = wasm_node(g.ref, .const_int, ty, 7u64, false);
+    let _ = wasm_node(g.ref, .const_int, ty, 9u64, false);
+    set_wasm_root(g.ref, [arg].as_slice(), [first, arg].as_slice());
+    let pair = lower_flow_to_wasm(g.ref, test_wasm_config()).unwrap();
+    let sig = pair.module.type_at(0usize).unwrap();
+    std.panic.assert_eq(sig.results.len(), 2u32);
+    let code = pair.module.code_at(0usize).unwrap().code_bytes();
+    assert_bytes_eq(code, [
+        0x42u8, 7u8, 0x21u8, 1u8, 0x42u8, 9u8, 0x21u8, 2u8, 0x20u8, 1u8, 0x20u8, 0u8,
+    ].as_slice());
+    set_wasm_root(g.ref, [arg].as_slice(), Slice<FlowValId>.empty());
+    let empty = lower_flow_to_wasm(g.ref, test_wasm_config()).unwrap();
+    std.panic.assert_eq(empty.module.type_at(0usize).unwrap().results.len(), 0u32);
+    let missing = FlowValId.out_at(99u32).unwrap();
+    set_wasm_root(g.ref, [arg].as_slice(), [missing].as_slice());
+    let bad = lower_flow_to_wasm(g.ref, test_wasm_config()) match {
+        error WasmErr.MalformedFlowGraph => true,
+        _ => false,
+    }
+    std.panic.assert(bad);
+}
+
+test typed_local_boundaries_include_vector_returns_and_a_zero_shift {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var g = control_fixture();
+    let arg = g.alloc_region_arg_val().unwrap();
+    let out = wasm_packet(g.ref, .simd_op, ty, [arg].as_slice(), [14u32, 8u32, 16u32, 0u32].as_slice());
+    set_wasm_root(g.ref, [arg].as_slice(), [out].as_slice());
+    var cfg = test_wasm_config();
+    let vector_params = [ValType.v128];
+    cfg.param_types = vector_params.as_slice();
+    let vec = lower_flow_to_wasm(g.ref, cfg).unwrap();
+    let sig = vec.module.type_at(0usize).unwrap();
+    std.panic.assert_eq(vec.module.val_type_at(sig.params.start_usize()).unwrap(), ValType.v128);
+    std.panic.assert_eq(vec.module.val_type_at(sig.results.start_usize()).unwrap(), ValType.v128);
+    let bytes = vec.module.code_at(0usize).unwrap().code_bytes();
+    std.panic.assert_eq(bytes[2usize].*, OP_I32_CONST);
+    std.panic.assert_eq(bytes[3usize].*, 0u8);
+    let bad = lower_flow_to_wasm(g.ref, test_wasm_config()) match {
+        error WasmErr.SignatureMismatch => true,
+        _ => false,
+    }
+    std.panic.assert(bad);
+    let params = [ValType.i32, ValType.i64, ValType.f32, ValType.f64, ValType.v128, ValType.funcref, ValType.externref];
+    var identity = control_fixture();
+    var values = Vec<FlowValId>.new();
+    for _ in 0usize..params.len() { values.push(identity.alloc_region_arg_val().unwrap()); }
+    set_wasm_root(identity.ref, values.as_slice(), values.as_slice());
+    cfg.param_types = params.as_slice();
+    let typed = lower_flow_to_wasm(identity.ref, cfg).unwrap();
+    let ts = typed.module.type_at(0usize).unwrap();
+    std.panic.assert_eq(ts.results.len_usize(), params.len());
+    for i in 0usize..params.len() {
+        std.panic.assert_eq(typed.module.val_type_at(ts.results.start_usize() + i).unwrap(), params[i].*);
+    }
+}
+
+test wasm_early_exit_uses_separate_control_and_aggregate_abi_words {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    var pair = control_fixture();
+    let src = pair.alloc_region_arg_val().unwrap();
+    let _ = wasm_packet(pair.ref, .early_exit, ty, [src].as_slice(), [luna_flow_ir.FLOW_RET_ABI_PAIR16, 16u32].as_slice());
+    set_wasm_root(pair.ref, [src].as_slice(), Slice<FlowValId>.empty());
+    let ret_pair = lower_flow_to_wasm(pair.ref, test_wasm_config()).unwrap();
+    std.panic.assert_eq(ret_pair.module.type_at(0usize).unwrap().results.len(), 2u32);
+
+    var wide = control_fixture();
+    let from = wide.alloc_region_arg_val().unwrap();
+    let dest = wide.alloc_region_arg_val().unwrap();
+    let _ = wasm_packet(wide.ref, .early_exit, ty, [from, dest].as_slice(), [luna_flow_ir.FLOW_RET_ABI_SRET, 24u32].as_slice());
+    set_wasm_root(wide.ref, [from, dest].as_slice(), Slice<FlowValId>.empty());
+    let ret_wide = lower_flow_to_wasm(wide.ref, test_wasm_config()).unwrap();
+    std.panic.assert_eq(ret_wide.module.type_at(0usize).unwrap().results.len(), 0u32);
+    let code = ret_wide.module.code_at(0usize).unwrap().code_bytes();
+    assert_bytes_eq(code, [
+        0x20u8, 1u8, 0xA7u8, 0x20u8, 0u8, 0xA7u8, 0x41u8, 24u8, 0xFCu8, 10u8, 0u8, 0u8, 0x0Fu8, 0u8,
+    ].as_slice());
+
+    var broken = control_fixture();
+    let header = luna_flow_ir.EarlyExitKind.break_loop.control_header();
+    let _ = wasm_packet(broken.ref, .early_exit, ty, Slice<FlowValId>.empty(), header.as_slice());
+    set_wasm_root(broken.ref, Slice<FlowValId>.empty(), Slice<FlowValId>.empty());
+    let rejected = lower_flow_to_wasm(broken.ref, test_wasm_config()) match {
+        error WasmErr.InvalidControlNesting => true,
+        _ => false,
+    }
+    std.panic.assert(rejected);
 }

@@ -153,7 +153,6 @@ where
                 body.try_simd_op(bmask)!;
                 body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
                 body.try_local_set(dst)!;
-                self.last_written.* = dst;
             },
             sub == 14u32 => {
                 let a_loc = self.try_ensure_vec_val(body, v0)!;
@@ -164,7 +163,7 @@ where
                     32u32 => WasmSimdNullaryOp.i32x4_shr_u,
                     _ => WasmSimdNullaryOp.i64x2_shr_u,
                 }
-                let shift_imm = if imm_u32 == 0u32 { 4i32 } else { imm_u32.as(i32) }
+                let shift_imm = imm_u32'bitvec.as(i32);
                 body.try_local_get(a_loc)!;
                 body.try_i32_const(shift_imm)!;
                 body.try_simd_op(shr_op)!;
@@ -225,7 +224,6 @@ where
                     },
                 }
                 body.try_local_set(dst)!;
-                self.last_written.* = dst;
             },
             sub == 7u32 => {
                 let v1? = graph.packet_val_in(pkt, 1usize) else { return error WasmErr.MalformedFlowGraph; }
@@ -417,6 +415,5 @@ where
             body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
         }
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 }

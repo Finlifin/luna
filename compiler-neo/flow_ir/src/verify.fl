@@ -197,6 +197,10 @@ where
                     },
                 }
             }
+            if hot.op == .early_exit {
+                let kind = graph.early_exit_kind(pkt).ok_or(FlowErr.MalformedPacket)!;
+                return error FlowErr.MalformedPacket while kind == .continue_loop and pkt.val_in.len() != 0u32;
+            }
             if hot.op == .read_cycle_counter {
                 return error FlowErr.MalformedPacket while pkt.aux.len() != 0u32
                     or pkt.val_in.len() != 0u32
@@ -236,6 +240,7 @@ where
                 or hot.op.code() == FlowOpKind.region_out.code()
                 or hot.op.code() == FlowOpKind.atomic_op.code()
                 or hot.op.code() == FlowOpKind.cpu_hint.code()
+                or hot.op == .early_exit
                 or hot.op == .read_cycle_counter;
         }
     }

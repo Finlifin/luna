@@ -17,6 +17,10 @@ use luna_body_ir.pack2;
 use luna_iir.{IirInstId, PhysicalCodegenKey}
 use luna_pool.{RuntimeEnvId, TermId, TypeId}
 use ops.{
+    EarlyExitKind,
+    FLOW_RET_ABI_GPRS,
+    FLOW_RET_ABI_HFA,
+    FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
     FlowNodeFlags,
@@ -797,6 +801,34 @@ where
         8u32 + width
     }
 
+    -- Decode the control tag independently of the physical return ABI.
+    -- A lone 1/2/3 in older graphs ambiguously meant a control transfer
+    -- or a return convention. Do not silently turn it into a return.
+    pub fn early_exit_kind(*self, pkt: FlowPacket) -> ?EarlyExitKind
+    where
+        outcomes read(self, self.extra_view()),
+    {
+        let n = pkt.aux.len_usize();
+        return .ret_val while n == 0usize;
+        let abi? = self.packet_aux(pkt, 0usize) else { return null; }
+        if abi == FLOW_RET_ABI_SCALAR {
+            return .ret_val while n == 1usize;
+            return null while n < 4usize or self.packet_aux(pkt, 1usize) != 0u32
+                or self.packet_aux(pkt, 2usize) != 0u32;
+            return EarlyExitKind.decode(self.packet_aux(pkt, 3usize)?);
+        }
+        if abi == FLOW_RET_ABI_PAIR16 {
+            return null while n != 2usize or self.packet_aux(pkt, 1usize) != 16u32;
+        } else if abi == FLOW_RET_ABI_SRET {
+            return null while n != 2usize or self.packet_aux(pkt, 1usize).unwrap_or(0u32) == 0u32;
+        } else if abi == FLOW_RET_ABI_GPRS or abi == FLOW_RET_ABI_HFA {
+            return null while n != 3usize;
+        } else {
+            return null;
+        }
+        return EarlyExitKind.ret_val;
+    }
+
     pub fn packet_aux(*self, pkt: FlowPacket, i: usize) -> ?u32
     where
         outcomes read(self, self.extra_view()),
@@ -930,7 +962,7 @@ where
     -- without using allocation addresses or source spans.
     pub fn structural_digest(*self) -> Digest128 {
         var h = Blake3Hasher.new();
-        h.write_str("FLIR3.flow-graph");
+        h.write_str("FLIR4.flow-graph");
         h.write_u64(self.arg_types.len().as(u64));
         for i in 0usize..self.arg_types.len() {
             let ty = self.arg_types.get(i).unwrap();

@@ -557,6 +557,10 @@ pub enum WasmNullaryOp {
     i32_wrap_i64 = 0xA7,
     i64_extend_i32_s = 0xAC,
     i64_extend_i32_u = 0xAD,
+    i32_reinterpret_f32 = 0xBC,
+    i64_reinterpret_f64 = 0xBD,
+    f32_reinterpret_i32 = 0xBE,
+    f64_reinterpret_i64 = 0xBF,
 }
 
 derive Clone, Copy, Debug for WasmNullaryOp;

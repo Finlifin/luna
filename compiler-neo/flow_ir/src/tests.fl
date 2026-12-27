@@ -19109,3 +19109,34 @@ test immutable_reads_follow_exclusive_branches_and_respect_region_results {
         std.panic.assert_eq(graph.hot_row(load).unwrap().region, if mode == 0usize { left } else { root });
     }
 }
+
+test early_exit_control_and_return_convention_are_independent {
+    var g = FlowGraph.new(test_phys_key(1u32), SymId.empty);
+    var pkt = ops.FlowPacket {
+        val_in: ExtraSlice.EMPTY,
+        val_out_tys: ExtraSlice.EMPTY,
+        state_in: ExtraSlice.EMPTY,
+        state_out: ExtraSlice.EMPTY,
+        aux: ExtraSlice.EMPTY,
+    }
+    let kinds = [ops.EarlyExitKind.ret_val, ops.EarlyExitKind.break_loop, ops.EarlyExitKind.continue_loop, ops.EarlyExitKind.err_propagate];
+    for i in 0usize..kinds.len() {
+        let kind = kinds[i].*;
+        let header = kind.control_header();
+        pkt.aux = g.push_extra_words(header.as_slice());
+        std.panic.assert_eq(g.packet_aux(pkt, 0usize).unwrap(), FLOW_RET_ABI_SCALAR);
+        std.panic.assert_eq(g.early_exit_kind(pkt).unwrap(), kind);
+    }
+    pkt.aux = g.push_extra_words([FLOW_RET_ABI_PAIR16, 16u32].as_slice());
+    std.panic.assert_eq(g.early_exit_kind(pkt).unwrap(), ops.EarlyExitKind.ret_val);
+    pkt.aux = g.push_extra_words([FLOW_RET_ABI_SRET, 32u32].as_slice());
+    std.panic.assert_eq(g.early_exit_kind(pkt).unwrap(), ops.EarlyExitKind.ret_val);
+    pkt.aux = g.push_extra_words([FLOW_RET_ABI_GPRS, 24u32, 24u32].as_slice());
+    std.panic.assert_eq(g.early_exit_kind(pkt).unwrap(), ops.EarlyExitKind.ret_val);
+    for raw in 1u32..4u32 {
+        pkt.aux = g.push_extra_words([raw].as_slice());
+        std.panic.assert(g.early_exit_kind(pkt).is_none());
+    }
+    pkt.aux = g.push_extra_words([0u32, 0u32, 0u32, 4u32].as_slice());
+    std.panic.assert(g.early_exit_kind(pkt).is_none());
+}

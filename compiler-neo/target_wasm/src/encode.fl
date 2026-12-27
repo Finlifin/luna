@@ -184,6 +184,18 @@ where
 
     pub fn code_bytes(*self) -> &self.code_view() Slice<u8> = self.code.as_slice();
 
+    fn declared_local_type(*self, id: WasmLocalId) -> ?ValType {
+        let raw = id.raw_u32();
+        return null while raw < self.param_count.* or raw >= self.total_locals.*;
+        var index = raw - self.param_count.*;
+        for i in 0usize..self.local_runs.len() {
+            let run = self.local_runs.get(i).unwrap();
+            return run.ty while index < run.count;
+            index -= run.count;
+        }
+        null
+    }
+
     pub fn local_runs_slice(*self) -> &self.locals_view() Slice<LocalRun> = self.local_runs.as_slice();
 
     pub fn code_len(*self) -> usize = self.code.len();

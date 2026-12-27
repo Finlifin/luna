@@ -88,6 +88,11 @@ unsafe impl Send for EarlyExitKind {}
 unsafe impl Sync for EarlyExitKind {}
 
 impl EarlyExitKind {
+    -- The first three exit words belong to the return ABI (including
+    -- aggregate metadata). Control exits carry a distinct fourth word.
+    pub pure fn control_header(self) -> Array<u32, 4usize> =
+        [FLOW_RET_ABI_SCALAR, 0u32, 0u32, self.code()];
+
     pub pure fn code(self) -> u32 {
         self match {
             .ret_val => 0u32,

@@ -5,7 +5,7 @@
 use encode.WasmFuncBody;
 use errors.WasmErr;
 use lower_flow.WasmLowerCtx;
-use luna_flow_ir.{FlowGraph, FlowNodeId, FlowRegionId}
+use luna_flow_ir.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SRET, FlowPacket, FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use types.{Align1, Align2, Align4, Align8, BlockType, ValType, WasmLocalId, WasmMemOp, WasmNullaryOp}
@@ -44,7 +44,6 @@ where
             body.try_i64_const(fallback_data'bitvec.as(i64))!;
         }
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_sym_addr(
@@ -67,7 +66,6 @@ where
         }
         body.try_i64_const(imm)!;
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_stack_slot(
@@ -92,7 +90,6 @@ where
         let dst = self.try_ensure_node_out(body, nid)!;
         self.try_emit_slot_addr_i64(body, off)!;
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_agg_make(
@@ -121,7 +118,6 @@ where
         let dst = self.try_ensure_node_out(body, nid)!;
         self.try_emit_slot_addr_i64(body, slot_off)!;
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_variant_make(
@@ -157,7 +153,6 @@ where
         let dst = self.try_ensure_node_out(body, nid)!;
         self.try_emit_slot_addr_i64(body, slot_off)!;
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_field_get(
@@ -235,7 +230,6 @@ where
             },
         }
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_ptr_field(
@@ -258,7 +252,6 @@ where
         body.try_i64_const(offset.as(i64))!;
         body.try_op(WasmNullaryOp.i64_add)!;
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_ptr_elem(
@@ -292,7 +285,6 @@ where
             body.try_op(WasmNullaryOp.i64_add)!;
         }
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_mem_load(
@@ -349,7 +341,6 @@ where
             },
         }
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_mem_store(
@@ -433,7 +424,6 @@ where
             body.try_i64_const(0i64)!;
         }
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_err_wrap(
@@ -473,7 +463,6 @@ where
         }
         self.try_emit_slot_addr_i64(body, slot_off)!;
         body.try_local_set(dst)!;
-        self.last_written.* = dst;
     }
 
     fn try_lower_err_elim_inner(
@@ -481,7 +470,7 @@ where
         graph: *FlowGraph<.A = GA, .allocator = ga>,
         propagates: bool,
         catch_raw: u32,
-        s_loc: WasmLocalId,
+        pkt: FlowPacket,
         dst: WasmLocalId,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] void
@@ -492,15 +481,24 @@ where
     {
         when {
             propagates => {
+                let abi = graph.packet_aux(pkt, 3usize).unwrap_or(FLOW_RET_ABI_PAIR16);
+                return error WasmErr.MalformedFlowGraph while abi != FLOW_RET_ABI_PAIR16 and abi != FLOW_RET_ABI_SRET;
+                let width = graph.err_elim_error_bytes(pkt).ok_or(WasmErr.MalformedFlowGraph)!;
+                self.try_emit_results(graph, body, pkt.val_in, abi, width)!;
                 self.try_emit_restore_sp(body)!;
-                body.try_local_get(s_loc)!;
                 body.try_op(WasmNullaryOp.ret)!;
             },
             catch_raw != 0u32 => {
                 if FlowRegionId.new(catch_raw) is catch_rid? do {
                     self.try_lower_region(graph, catch_rid, body)!;
-                    body.try_local_get(self.last_written.*)!;
-                    body.try_local_set(dst)!;
+                    if not graph.arm_always_exits(catch_rid) {
+                        let row = graph.region_row(catch_rid).ok_or(WasmErr.MalformedFlowGraph)!;
+                        return error WasmErr.MalformedFlowGraph while row.results.len() != 1u32;
+                        let word = graph.extra_word(row.results.start_usize()).ok_or(WasmErr.MalformedFlowGraph)!;
+                        let value = FlowValId.new(word).ok_or(WasmErr.MalformedFlowGraph)!;
+                        body.try_local_get(self.try_ensure_val(body, value)!)!;
+                        body.try_local_set(dst)!;
+                    }
                 } else {
                     body.try_op(WasmNullaryOp.unreachable)!;
                 }
@@ -534,8 +532,13 @@ where
         body.try_local_set(tag_loc)!;
 
         body.try_local_get(s_loc)!;
-        body.try_op(WasmNullaryOp.i32_wrap_i64)!;
-        body.try_mem_op(WasmMemOp.i64_load(Align8.a8), 8u32)!;
+        if graph.packet_aux(pkt, 2usize).unwrap_or(8u32) > 8u32 {
+            body.try_i64_const(8i64)!;
+            body.try_op(WasmNullaryOp.i64_add)!;
+        } else {
+            body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+            body.try_mem_op(WasmMemOp.i64_load(Align8.a8), 8u32)!;
+        }
         body.try_local_set(dst)!;
 
         body.try_local_get(tag_loc)!;
@@ -543,12 +546,11 @@ where
         body.try_op(WasmNullaryOp.i64_ne)!;
         let if_g = body.try_if(BlockType.empty)!;
         self.nesting_depth.* += 1u32;
-        if self.try_lower_err_elim_inner(graph, propagates, catch_raw, s_loc, dst, body) is error e do {
+        if self.try_lower_err_elim_inner(graph, propagates, catch_raw, pkt, dst, body) is error e do {
             if_g.abort();
             return error e;
         }
         body.try_end_if(if_g)!;
         self.nesting_depth.* -= 1u32;
-        self.last_written.* = dst;
     }
 }

@@ -907,7 +907,7 @@ impl:state FlowLowerer {
         -- This graph path leaves the activation. Preserve the lexical
         -- stack for sibling regions still being lowered.
         var depth = self.cleanup_links.len();
-        while depth > 0usize {
+        while depth > 0usize and (kind == .ret_val or kind == .err_propagate) {
             depth -= 1usize;
             let link = self.cleanup_links.get(depth).unwrap();
             self.restore_cleanup_head(rid, link, span, origin);
@@ -949,8 +949,10 @@ impl:state FlowLowerer {
                 }
             }
             let vin = [ev];
-            let aux = [ret_abi];
+            let header = kind.control_header();
+            let pair = [FLOW_RET_ABI_PAIR16, 16u32];
             let reads_mem = ret_abi == FLOW_RET_ABI_PAIR16;
+            let exit_words = if reads_mem { pair.as_slice() } else { header.as_slice() }
             let st_arr = [self.state_plan.fallback_mem_chain()];
             let st_slice = if reads_mem { st_arr.as_slice() } else { Slice<StateChainId>.empty() }
             let flags = if reads_mem { FlowNodeFlags.STATEFUL_PACKET } else { FlowNodeFlags.PURE_PACKET }
@@ -965,13 +967,13 @@ impl:state FlowLowerer {
                         st_slice,
                         Slice<TypeId>.empty(),
                         st_slice,
-                        aux.as_slice(),
+                        exit_words,
                         span,
                         origin,
                     );
             return;
         }
-        let aux0 = [FLOW_RET_ABI_SCALAR];
+        let aux0 = kind.control_header();
         let _ =
             self
                 .emit_packet(

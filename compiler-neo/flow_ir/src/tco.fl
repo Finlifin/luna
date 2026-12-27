@@ -768,6 +768,7 @@ where
 
             if after_hot.op.code() == FlowOpKind.early_exit.code() {
                 let epkt? = graph.decode_packet(after_nid) else { return false; }
+                return false while graph.early_exit_kind(epkt) != ops.EarlyExitKind.ret_val;
                 let ret_abi = graph.packet_aux(epkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR);
                 return false while ret_abi != FLOW_RET_ABI_SCALAR;
                 if cur_void {
@@ -1019,6 +1020,7 @@ where
         return false while saw_early_exit;
         if hot.op.code() == FlowOpKind.early_exit.code() {
             let epkt? = graph.decode_packet(nid) else { return false; }
+            return false while graph.early_exit_kind(epkt) != ops.EarlyExitKind.ret_val;
             return false while graph.packet_aux(epkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR)
                 != FLOW_RET_ABI_SCALAR;
             return false while epkt.val_in.len_usize() != 1usize;
@@ -1383,6 +1385,7 @@ where
         continue while hot.flags.is_dead;
         if hot.op.code() == FlowOpKind.early_exit.code() {
             let epkt = graph.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
+            return error FlowErr.MalformedPacket while graph.early_exit_kind(epkt) != ops.EarlyExitKind.ret_val;
             tail_val_opt = graph.packet_val_in(epkt, 0usize);
             tail_exit_opt = nid;
             break;

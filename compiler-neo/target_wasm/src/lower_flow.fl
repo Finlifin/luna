@@ -12,8 +12,9 @@
 use encode.WasmFuncBody;
 use errors.WasmErr;
 use leb128.try_checked_u32_len;
-use luna_base.{Blake3Hasher, Digest128, deliver_domain_alloc}
-use luna_flow_ir.{FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
+use luna_pool.{TermId, TypeId}
+use luna_base.{ExtraSlice, Blake3Hasher, Digest128, deliver_domain_alloc}
+use luna_flow_ir.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
 use luna_pipeline.{
     CguAtomKey,
     CguProduct,
@@ -28,7 +29,24 @@ use luna_pipeline.{
 use module.{WasmExportTarget, WasmGlobalInit, WasmModule}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
-use types.{MemoryLimits, ValType, WasmGlobalId, WasmLocalId, WasmNullaryOp}
+use types.{Align8, WasmMemOp, MemoryLimits, ValType, WasmGlobalId, WasmLocalId, WasmNullaryOp}
+
+
+pure fn no_value(term: TermId) -> bool =
+    term == TermId.ty_unit or term == TermId.ty_void or term == TermId.ty_noreturn;
+
+pure fn small_signed(term: TermId) -> bool =
+    term == TermId.ty_i8 or term == TermId.ty_i16 or term == TermId.ty_i32 or term == TermId.ty_isize;
+
+pure fn wasm_scalar_type(ty: ?TypeId) -> ValType {
+    let t? = ty else { return .i64; }
+    let term = t.term();
+    return .f32 while term == TermId.ty_f32;
+    return .f64 while term == TermId.ty_f64;
+    return .i32 while small_signed(term) or term == TermId.ty_u8 or term == TermId.ty_u16
+        or term == TermId.ty_u32 or term == TermId.ty_usize or term == TermId.ty_bool or term == TermId.ty_char;
+    .i64
+}
 
 pub struct WasmLowerConfig {
     pub key: CguAtomKey,
@@ -37,6 +55,7 @@ pub struct WasmLowerConfig {
     pub enable_simd128: bool = true,
     pub tier1_plugin: bool = false,
     pub interface_hash: Digest128 = Digest128.ZERO,
+    pub param_types: Slice<ValType> = Slice<ValType>.empty(),
     pub initial_mem_pages: u32 = 1u32,
     pub max_mem_pages: ?u32 = null,
 }
@@ -64,8 +83,11 @@ where
     -- Compact 4B zero-cost optional tables (`Type.size_of(?WasmLocalId) == 4usize`).
     arg_to_local: Vec<?WasmLocalId, .A = A, .allocator = allocator>,
     node_to_local: Vec<?WasmLocalId, .A = A, .allocator = allocator>,
-    ret_local: WasmLocalId,
-    last_written: WasmLocalId,
+    arg_wire: Vec<?ValType, .A = A, .allocator = allocator>,
+    param_types: Vec<ValType, .A = A, .allocator = allocator>,
+    result_types: Vec<ValType, .A = A, .allocator = allocator>,
+    return_seen: bool,
+    loop_break_target: ?WasmLocalId,
     enable_simd128: bool,
     nesting_depth: u32,
     loop_break_depth: ?u32,
@@ -94,6 +116,138 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    fn bound_val(*self, value: FlowValId) -> ?WasmLocalId {
+        if value.is_region_arg() {
+            self.arg_to_local.get(value.slot_index())?
+        } else {
+            self.node_to_local.get(value.slot_index())?
+        }
+    }
+
+    fn local_ty(*self, body: *WasmFuncBody<.A = A, .allocator = alloc>, id: WasmLocalId) -> ?ValType {
+        if id.raw_u32() < body.param_count.* {
+            self.param_types.get(id.raw_u32().as(usize))
+        } else {
+            body.declared_local_type(id)
+        }
+    }
+
+    fn try_record_result(*self, index: usize, ty: ValType) -> ![AllocErr, WasmErr] void {
+        if self.return_seen.* {
+            return error WasmErr.SignatureMismatch while self.result_types.get(index) != ty;
+        } else {
+            self.result_types.try_push(ty)!;
+        }
+    }
+
+    fn finish_results(*self, count: usize) -> !WasmErr void {
+        return error WasmErr.SignatureMismatch while self.result_types.len() != count;
+        self.return_seen.* = true;
+    }
+
+    -- Integer register values and float payloads use one i64 internally.
+    -- Convert only at a typed Wasm boundary. Vectors remain v128 throughout.
+    fn try_import_scalar(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        ty: ValType,
+        signed: bool,
+    ) -> !AllocErr void {
+        ty match {
+            .i32 => body.try_op(if signed { WasmNullaryOp.i64_extend_i32_s } else { WasmNullaryOp.i64_extend_i32_u })!,
+            .f32 => {
+                body.try_op(WasmNullaryOp.i32_reinterpret_f32)!;
+                body.try_op(WasmNullaryOp.i64_extend_i32_u)!;
+            },
+            .f64 => body.try_op(WasmNullaryOp.i64_reinterpret_f64)!,
+            _ => {},
+        }
+    }
+
+    fn try_export_scalar(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        ty: ValType,
+    ) -> !AllocErr void {
+        ty match {
+            .i32 => body.try_op(WasmNullaryOp.i32_wrap_i64)!,
+            .f32 => {
+                body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+                body.try_op(WasmNullaryOp.f32_reinterpret_i32)!;
+            },
+            .f64 => body.try_op(WasmNullaryOp.f64_reinterpret_i64)!,
+            _ => {},
+        }
+    }
+
+    fn try_return_pair(
+        *self,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        source: WasmLocalId,
+    ) -> ![AllocErr, WasmErr] void {
+        for i in 0usize..2usize {
+            self.try_record_result(i, ValType.i64)!;
+            body.try_local_get(source)!;
+            body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+            body.try_mem_op(WasmMemOp.i64_load(Align8.a8), i.as(u32) * 8u32)!;
+        }
+        self.finish_results(2usize)!
+    }
+
+    fn try_emit_results(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        values: ExtraSlice,
+        abi: u32,
+        width: u32,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        if abi == FLOW_RET_ABI_PAIR16 or abi == FLOW_RET_ABI_SRET {
+            let expected = if abi == FLOW_RET_ABI_PAIR16 { 1u32 } else { 2u32 }
+            return error WasmErr.MalformedFlowGraph while values.len() != expected;
+            let raw = graph.extra_word(values.start_usize()).ok_or(WasmErr.MalformedFlowGraph)!;
+            let src = FlowValId.new(raw).ok_or(WasmErr.MalformedFlowGraph)!;
+            let source = self.try_ensure_val(body, src)!;
+            if abi == FLOW_RET_ABI_PAIR16 { return self.try_return_pair(body, source); }
+            let dest_word = graph.extra_word(values.start_usize() + 1usize).ok_or(WasmErr.MalformedFlowGraph)!;
+            let dest = FlowValId.new(dest_word).ok_or(WasmErr.MalformedFlowGraph)!;
+            let target = self.try_ensure_val(body, dest)!;
+            body.try_local_get(target)!;
+            body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+            body.try_local_get(source)!;
+            body.try_op(WasmNullaryOp.i32_wrap_i64)!;
+            body.try_i32_const(width'bitvec.as(i32))!;
+            body.try_memory_copy()!;
+            self.finish_results(0usize)!;
+            return;
+        }
+        return error WasmErr.UnsupportedFlowOp while abi != FLOW_RET_ABI_SCALAR;
+        var count = 0usize;
+        for i in values.start_usize()..values.end_usize() {
+            let raw = graph.extra_word(i).ok_or(WasmErr.MalformedFlowGraph)!;
+            let value = FlowValId.new(raw).ok_or(WasmErr.MalformedFlowGraph)!;
+            let logical = graph.value_type(value);
+            if logical is t? do { continue while no_value(t.term()); }
+            let source = self.bound_val(value).ok_or(WasmErr.MalformedFlowGraph)!;
+            let local = self.local_ty(body, source).ok_or(WasmErr.InvalidLocalIndex)!;
+            let wire = if local != .i64 {
+                local
+            } else if value.is_region_arg() {
+                self.arg_wire.get(value.slot_index()).unwrap_or(null).unwrap_or(wasm_scalar_type(logical))
+            } else {
+                wasm_scalar_type(logical)
+            }
+            self.try_record_result(count, wire)!;
+            body.try_local_get(source)!;
+            Self.try_export_scalar(body, wire)!;
+            count += 1usize;
+        }
+        self.finish_results(count)!;
+    }
+
     fn alloc_stack_slot(*self, size: u32) -> u32 {
         let sz = if size == 0u32 { 8u32 } else { size }
         let aligned = builtin.math.bit_and(sz + 7u32, 0xFFFF_FFF8u32);
@@ -150,6 +304,7 @@ where
             }
         }
         if table.get(slot).unwrap() is existing? do {
+            return error WasmErr.SignatureMismatch while body.declared_local_type(existing) != ty;
             return existing;
         }
         let local = body.try_alloc_local(ty)!;
@@ -183,11 +338,9 @@ where
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
         fv: FlowValId,
     ) -> ![AllocErr, WasmErr] WasmLocalId {
-        if fv.is_region_arg() {
-            Self.try_ensure_in_table(self.arg_to_local, body, fv.slot_index())
-        } else {
-            Self.try_ensure_in_table(self.node_to_local, body, fv.slot_index())
-        }
+        let id = self.bound_val(fv).ok_or(WasmErr.MalformedFlowGraph)!;
+        return error WasmErr.SignatureMismatch while self.local_ty(body, id) != ValType.i64;
+        id
     }
 
     fn try_ensure_vec_val(
@@ -195,11 +348,9 @@ where
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
         fv: FlowValId,
     ) -> ![AllocErr, WasmErr] WasmLocalId {
-        if fv.is_region_arg() {
-            Self.try_ensure_in_table_ty(self.arg_to_local, body, fv.slot_index(), ValType.v128)
-        } else {
-            Self.try_ensure_in_table_ty(self.node_to_local, body, fv.slot_index(), ValType.v128)
-        }
+        let id = self.bound_val(fv).ok_or(WasmErr.MalformedFlowGraph)!;
+        return error WasmErr.SignatureMismatch while self.local_ty(body, id) != ValType.v128;
+        id
     }
 
     fn try_ensure_node_out(
@@ -240,11 +391,13 @@ where
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
         owner_slot: usize,
         out_idx: usize,
+        ty: ValType,
     ) -> ![AllocErr, WasmErr] WasmLocalId {
         if self.lookup_region_extra_local(owner_slot, out_idx) is loc? do {
+            return error WasmErr.SignatureMismatch while self.local_ty(body, loc) != ty;
             return loc;
         }
-        let loc = body.try_alloc_local(ValType.i64)!;
+        let loc = body.try_alloc_local(ty)!;
         self.region_extra_owner.try_push(owner_slot)!;
         self.region_extra_idx.try_push(out_idx)!;
         self.region_extra_local.try_push(loc)!;
@@ -274,13 +427,11 @@ where
                     let dst = self.try_ensure_node_out(body, nid)!;
                     body.try_i64_const(hot.data'bitvec.as(i64))!;
                     body.try_local_set(dst)!;
-                    self.last_written.* = dst;
                 },
                 .const_unit or .opt_none => {
                     let dst = self.try_ensure_node_out(body, nid)!;
                     body.try_i64_const(0i64)!;
                     body.try_local_set(dst)!;
-                    self.last_written.* = dst;
                 },
                 .const_str => self.try_lower_const_str(graph, nid, hot.data, body)!,
                 .fn_addr
@@ -320,9 +471,10 @@ where
                 .seq_node => self.try_lower_seq_node(graph, nid, body)!,
                 .early_exit => self.try_lower_early_exit(graph, nid, body)!,
                 .runtime_trap => body.try_op(WasmNullaryOp.unreachable)!,
-                .osdc_drop_node => {},
+                .osdc_drop_node => return error WasmErr.UnsupportedFlowOp,
                 _ => return error WasmErr.UnsupportedFlowOp,
             }
+            break while hot.op == .early_exit or hot.op == .runtime_trap;
         }
     }
 }
@@ -406,19 +558,27 @@ where
 
     var module = WasmModule<.A = A, .allocator = alloc>.new();
     let param_count = root_row.args.len_usize();
+    return error WasmErr.SignatureMismatch while not config.param_types.is_empty()
+        and config.param_types.len() != param_count;
     let param_count_u32 = try_checked_u32_len(param_count)!;
     var params = Vec<ValType, .A = A, .allocator = alloc>.try_with_capacity(param_count)!;
-    for _ in 0usize..param_count {
-        params.try_push(ValType.i64)!;
+    for pi in 0usize..param_count {
+        let raw = graph.extra_word(root_row.args.start_usize() + pi).ok_or(WasmErr.MalformedFlowGraph)!;
+        let fv = FlowValId.new(raw).ok_or(WasmErr.MalformedFlowGraph)!;
+        return error WasmErr.MalformedFlowGraph while not fv.is_region_arg();
+        let ty = graph.value_type(fv);
+        let inferred = wasm_scalar_type(ty);
+        let wire = config.param_types.get(pi).unwrap_or(inferred);
+        return error WasmErr.SignatureMismatch while ty.is_some() and wire != inferred and wire != .v128;
+        return error WasmErr.UnsupportedFlowOp while wire == .v128 and not config.enable_simd128;
+        params.try_push(wire)!;
     }
-    let type_id = module.try_add_type(params.as_slice(), [ValType.i64].as_slice())!;
 
     let mem_limits = MemoryLimits.new(config.initial_mem_pages, config.max_mem_pages)!;
     let mem_id = module.try_add_memory(mem_limits)!;
     module.try_add_export("memory", WasmExportTarget.memory(mem_id))!;
 
     var body = WasmFuncBody<.A = A, .allocator = alloc>.new(param_count_u32);
-    let ret_local = body.try_alloc_local(ValType.i64)!;
 
     -- Call/recursion-safe dynamic shadow-stack `$sp` prologue when frame slots are needed.
     let frame_bytes = compute_wasm_frame_bytes(graph);
@@ -445,8 +605,11 @@ where
     var ctx = WasmLowerCtx<.A = A, .allocator = alloc> {
         arg_to_local: Vec<?WasmLocalId, .A = A, .allocator = alloc>.new(),
         node_to_local: Vec<?WasmLocalId, .A = A, .allocator = alloc>.new(),
-        ret_local: ret_local,
-        last_written: ret_local,
+        arg_wire: Vec<?ValType, .A = A, .allocator = alloc>.new(),
+        param_types: params,
+        result_types: Vec<ValType, .A = A, .allocator = alloc>.new(),
+        return_seen: false,
+        loop_break_target: null,
         enable_simd128: config.enable_simd128,
         nesting_depth: 0u32,
         loop_break_depth: null,
@@ -460,19 +623,40 @@ where
     }
 
     for pi in 0usize..param_count {
-        let arg_raw? = graph.extra_word(root_row.args.start_usize() + pi) else { continue; }
-        let val_id? = FlowValId.new(arg_raw) else { continue; }
-        let param_loc? = WasmLocalId.from_index(pi) else { continue; }
-        ctx.try_bind_val(val_id, param_loc)!;
+        let raw = graph.extra_word(root_row.args.start_usize() + pi).ok_or(WasmErr.MalformedFlowGraph)!;
+        let fv = FlowValId.new(raw).ok_or(WasmErr.MalformedFlowGraph)!;
+        let param = WasmLocalId.from_index(pi).ok_or(WasmErr.InvalidLocalIndex)!;
+        let wire = ctx.param_types.get(pi).unwrap();
+        while ctx.arg_wire.len() <= fv.slot_index() {
+            ctx.arg_wire.try_push(null)!;
+        }
+        return error WasmErr.MalformedFlowGraph while ctx.arg_wire.get(fv.slot_index()).unwrap().is_some();
+        ctx.arg_wire.set(fv.slot_index(), wire);
+        if wire matches .i32 or .f32 or .f64 {
+            let local = body.try_alloc_local(ValType.i64)!;
+            body.try_local_get(param)!;
+            let signed = if graph.value_type(fv) is t? do { small_signed(t.term()) } else { false }
+            WasmLowerCtx<.A = A, .allocator = alloc>.try_import_scalar(body.ref, wire, signed)!;
+            body.try_local_set(local)!;
+            ctx.try_bind_val(fv, local)!;
+        } else {
+            ctx.try_bind_val(fv, param)!;
+        }
     }
 
     ctx.try_lower_region(graph, root_rid, body.ref)!;
     return error WasmErr.InvalidControlNesting while ctx.nesting_depth != 0u32
         or body.control_depth() != 0u32;
 
-    ctx.try_emit_restore_sp(body.ref)!;
-    body.try_local_get(ctx.last_written)!;
-
+    if graph.arm_always_exits(root_rid) {
+        -- Wasm control joins reset polymorphism. This makes divergence
+        -- explicit after an if where both arms already returned.
+        body.try_op(WasmNullaryOp.unreachable)!;
+    } else {
+        ctx.try_emit_results(graph, body.ref, root_row.results, FLOW_RET_ABI_SCALAR, 0u32)!;
+        ctx.try_emit_restore_sp(body.ref)!;
+    }
+    let type_id = module.try_add_type(ctx.param_types.as_slice(), ctx.result_types.as_slice())!;
     let func_id = module.try_add_func(type_id, body)!;
     module.try_add_export(config.export_name, WasmExportTarget.func(func_id))!;
     if config.tier1_plugin {
