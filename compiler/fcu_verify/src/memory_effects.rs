@@ -13326,7 +13326,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             actuals,
                             arg_exprs.get(fp.slot as usize).copied(),
                         );
+                        // Only physical pointer origins are targets of
+                        // the callee's projected reads. Its quote accesses
+                        // are substituted independently via environment
+                        // slots. A witness must still be live at the call.
+                        let reads_pointer = fp.kind == FootprintKind::Read
+                            && arg_exprs.get(fp.slot as usize).is_some_and(|&arg| {
+                                arg.is_some()
+                                    && arg.index() < self.body.node_count()
+                                    && type_is_pointer(self.pt.fcu, self.body.ty(arg).core)
+                            })
+                            && targets.iter().any(|dep| !dep.env_witness);
                         for adep in &targets {
+                            if reads_pointer && adep.env_witness {
+                                self.check_dep_valid(state, adep, call_expr);
+                                continue;
+                            }
                             if self.value_receiver
                                 && fp.kind == FootprintKind::Read
                                 && !(receiver_callee && fp.slot == 0)

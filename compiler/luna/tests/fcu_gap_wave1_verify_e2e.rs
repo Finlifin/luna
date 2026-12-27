@@ -788,12 +788,16 @@ fn open_query(ptr: *Descriptor<.A = A, .allocator = alloc>) -> usize
 where
     A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(ptr),
 {
     ptr.limit(.capacity)
 }
 "#;
     let read = check_source("quoted_descriptor_read", source);
     assert_eq!(read.error_count, 0, "{:?}", read.diagnostics);
+    let caller = source.replace("outcomes read(ptr)", "outcomes empty_effect()");
+    let forwarded = check_source("quoted_descriptor_call", &caller);
+    assert_has_error_code(&forwarded, 7301, "the caller must allow the actual field read");
     let denied = source.replace("outcomes read(self)", "outcomes empty_effect()");
     let empty = check_source("quoted_descriptor_empty", &denied);
     assert_has_error_code(&empty, 7301, "the actual field read still needs permission");
