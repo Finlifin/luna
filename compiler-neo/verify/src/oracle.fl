@@ -508,27 +508,13 @@ impl Draft {
         write_owner and kill_target
     }
 
-    -- A view may select disjoint subobjects of a single formal, for
-    -- example the backing store of either variant. Require the complete
-    -- set of alternatives to have an explicit replacement contract.
-    -- A mutating container operation returning a transported element
-    -- (e.g. `insert` returning `?V`) renews only its replaced indirect
-    -- receiver paths while keeping non-replaced inputs subject to kills.
+    -- A returned aggregate can carry both a freshly replaced view and
+    -- ordinary borrowed inputs. Only the replacement is attached after
+    -- invalidation. Ordinary inputs remain subject to every kill, even
+    -- when an actual argument aliases the replaced storage.
     fn collect_renewals(*self, sig: *Signature) {
         return while not self.declared_bound.* or self.default_bound.* or not sig.views.is_empty();
-        if sig.declares_reach.* {
-            let first? = sig.returns.get(0usize) else { return; }
-            for i in 0usize..sig.returns.len() {
-                let path = sig.returns.get(i).unwrap();
-                return while path.ordinal != first.ordinal or not self.replaces(path);
-                for j in 0usize..i {
-                    return while path.overlaps(sig.returns.get(j).unwrap());
-                }
-            }
-            self.renewed_results.extend_from_slice(sig.returns.as_slice());
-            return;
-        }
-        return while not sig.transports_elements.*;
+        return while not sig.declares_reach.* and not sig.transports_elements.*;
 
         var owner: ?u32 = null;
         var replaced = Vec<Place>.new();
@@ -544,6 +530,17 @@ impl Draft {
                 return while path.overlaps(replaced.get(j).unwrap());
             }
             replaced.push(path);
+        }
+        if sig.declares_reach.* {
+            let slot? = owner else { return; }
+            -- Disjoint alternatives of one formal must all be refreshed.
+            -- A partial replacement cannot stand for the whole owner.
+            for i in 0usize..sig.returns.len() {
+                let path = sig.returns.get(i).unwrap();
+                return while path.root == .param
+                    and path.ordinal == slot
+                    and not replaced.as_slice().contains(path.ref);
+            }
         }
         self.renewed_results.extend_from_slice(replaced.as_slice());
     }
@@ -808,4 +805,37 @@ test malformed_projection_does_not_publish_callback_requirements {
     std.panic.assert(draft.required_callbacks.is_empty());
     draft.decode(words.as_slice(), .spec_projection = true).unwrap();
     std.panic.assert_eq(draft.required_callbacks.len(), 1usize);
+}
+
+test explicit_return_renews_only_one_owner_and_preserves_foreign_borrows {
+    let site = luna_body_ir.ExprId.new(1u32).unwrap();
+    let destination = Place { root: .param, ordinal: 1u32 }
+    let input = Place { root: .param, ordinal: 0u32 }
+    let storage = destination.project(0u32, site).unwrap().pointee(site).unwrap();
+    for mode in 0usize..4usize {
+        var d = Draft.seed();
+        d.declared_bound = true;
+        d.default_bound = false;
+        if mode != 1usize {
+            d.facts.push(Fact { action: .write, place: destination });
+        }
+        d.facts.push(Fact { action: .kill, place: storage });
+        var sig = Signature { declares_reach: true, returns: Vec<Place>.new() }
+        sig.returns.push(input.pointee(site).unwrap());
+        sig.returns.push(storage);
+        if mode == 2usize {
+            d.facts.push(Fact { action: .write, place: input });
+            d.facts.push(Fact { action: .kill, place: input.pointee(site).unwrap() });
+        }
+        if mode == 3usize {
+            sig.returns.push(destination.project(1u32, site).unwrap());
+        }
+        d.add_returns(sig.ref);
+        if mode == 0usize {
+            std.panic.assert_eq(d.renewed_results.len(), 1usize);
+            std.panic.assert_eq(d.renewed_results.get(0usize).unwrap(), storage);
+        } else {
+            std.panic.assert(d.renewed_results.is_empty());
+        }
+    }
 }
