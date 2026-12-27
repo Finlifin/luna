@@ -211,12 +211,22 @@ impl:data Writer {
             return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
             return emit_fn.pointer(self.ir.at_offset(addr_of(value), offset / 8u32));
         }
+        self.project_value(value, core, p.index.as(usize), self.frame.kind(id)!)
+    }
+
+    fn project_value(
+        *self,
+        value: Operand,
+        core: TermId,
+        index: usize,
+        result: LlvmTypeKind,
+    ) -> !LlvmBackendErr Operand {
         if kind_of(value).is_bytes() {
-            if self.frame.field_byte_offset(core, p.index.as(usize))! is byte_off? do {
-                return self.ir.take_at_byte(value, byte_off, self.frame.kind(id)!);
+            if self.frame.field_byte_offset(core, index)! is byte_off? do {
+                return self.ir.take_at_byte(value, byte_off, result);
             }
         }
-        self.ir.take(value, self.frame.field_offset(core, p.index.as(usize))!, self.frame.kind(id)!)
+        self.ir.take(value, self.frame.field_offset(core, index)!, result)
     }
 
     fn place(*self, id: IirInstId, s: Store) -> !LlvmBackendErr Operand {

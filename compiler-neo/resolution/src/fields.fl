@@ -186,3 +186,43 @@ where
         or (not all_layouts and (rep.kind matches .enumeration or .array or .shared_storage));
     rep.owned
 }
+
+-- Resolve the projected value after substituting the actual owner and
+-- its quote environment. Arrays store a single common element type.
+pub fn projected_field_type(fc: *Fcu, owner: TypeRef, index: u32) -> ?TypeRef
+where
+    outcomes modify(fc) and kill(fc.pool.bindings_view(), fc.pool.intern_view()) and io_effect(),
+{
+    if fc.pool.tag_of(owner.core) == RawTermTag.record {
+        return null while index >= fc.pool.extra_word(owner.core, 0usize)?;
+        let child = TermId.from_raw(fc.pool.extra_word(owner.core, 2usize + index.as(usize) * 2usize)?)?;
+
+        return fc.pool.try_instantiate(TypeRef.with_env(child, owner.env), Slice<TypeRef>.empty())! {
+            _ => return null,
+        }
+    }
+    let fields = resource_fields(fc, owner, .all_layouts = true)! {
+        _ => return null,
+    }
+
+    let tag = fc.pool.tag_of(owner.core);
+    if (tag matches .normal_form_type or .nominal) {
+        let decl = DeclId.new(fc.pool.extra_word(owner.core, 0usize)?)?;
+        let meta = fc.metadata(decl)! {
+            _ => return null,
+        }
+
+        if meta.kind == .array {
+            let n = TermId.from_raw(fc.pool.extra_word(owner.core, 3usize)?)?;
+            let bound = fc.pool.tag_of(n) match {
+                .val_int => fc.pool.data_of(n),
+                .val_int_big if fc.pool.extra_word(n, 0usize) == 1u32 => fc.pool.extra_word(n, 1usize)?,
+                _ => return null,
+            }
+
+            return null while index >= bound;
+            return fields.get(0usize);
+        }
+    }
+    fields.get(index.as(usize))
+}

@@ -387,7 +387,7 @@ fn structural_observation(
     fc: *Fcu,
     input: UnitInput,
     body: *BodyIr,
-    mark: luna_body_ir.BodyMark,
+    start: usize,
     req: luna_comptime.HostObserveReq,
 ) -> bool {
     req match {
@@ -398,7 +398,7 @@ fn structural_observation(
             return false while not sigs.is_comptime_decl(fc, d);
             -- The non-selected branch of a match may contain a diagnostic.
             -- Check root calls at execution, not while scanning all branches.
-            for i in mark.expr_len..body.expr_count() {
+            for i in start..body.expr_count() {
                 let id = ExprId.new(i.as(u32)).unwrap();
                 let view = BodyExprView<.body = body> { id: id }
                 view match {
@@ -681,9 +681,12 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn structural_term(*self, root: ExprId, mark: luna_body_ir.BodyMark) -> ?TermId {
+        self.structural_body_term(self.unit.*.body.body, root, mark.expr_len)
+    }
+
+    fn structural_body_term(*self, body: *BodyIr, root: ExprId, start: usize) -> ?TermId {
         let pt = self.pt.*;
         let u = self.unit.*;
-        let body = u.body.body;
         let input = self.input.*;
         var budget = VmBudget.default_budget();
         budget.max_steps = u.budgets.steps.*;
@@ -692,7 +695,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .expression = root, .structural = true, .local = pt.pool_local,
         )# {
             comptime_host_observe(req, k) => {
-                let response = if structural_observation(fc, input, body, mark, req) {
+                let response = if structural_observation(fc, input, body, start, req) {
                     host.observe<fc, pt, u, body>(req, input, .expression = root)
                 } else {
                     luna_comptime.HostObserveReply.rejected(ComptimeErr.UnsupportedOp)
@@ -2228,6 +2231,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             delivery.source = delivery.source match {
                 .from_local_addr(id) => .from_local_addr(self.local(id)!),
                 .from_local_value(id) => .from_local_value(self.local(id)!),
+                .from_local_field { local, field } => .from_local_field { local: self.local(local)!, field: field },
                 .from_env_param(_) => return error ElabErr.InvalidCall,
                 _ => delivery.source,
             }

@@ -3585,7 +3585,7 @@ impl:calls FlowLowerer {
     ) -> !LoweringErr void {
         let u = self.unit.*;
         for i in 0usize..deliveries.len_usize() {
-            let item? = u.deliveries.get(deliveries.start_usize() + i) else { continue; }
+            let item = u.deliveries.get(deliveries.start_usize() + i).ok_or(LoweringErr.InvalidLowering)!;
             item.source match {
                 .omitted_default_global => {},
                 .from_global_static(gref) or .from_global_val(gref) => {
@@ -3601,21 +3601,26 @@ impl:calls FlowLowerer {
                     }
                 },
                 .from_env_param(v) => {
-                    if u.env_params.get(v.as(usize)) is ep? do {
-                        let ety = TypeId.from_term(self.fc.*.pool, ep.ty).unwrap_or(self.ty_u64.*);
-                        args.push(self.lower_local_read(rid, ep.local, ety, span, inst));
-                    }
+                    let ep = u.env_params.get(v.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
+                    let ety = TypeId.from_term(self.fc.*.pool, ep.ty).ok_or(LoweringErr.InvalidLowering)!;
+                    args.push(self.lower_local_read(rid, ep.local, ety, span, inst));
                 },
                 .from_local_addr(v) => {
-                    let lcore = u.locals.get(v.as(usize)).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
-                    let lty = TypeId.from_term(self.fc.*.pool, lcore).unwrap_or(self.ty_u64.*);
+                    let local = u.locals.get(v.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
+                    let lty = TypeId.from_term(self.fc.*.pool, local.core).ok_or(LoweringErr.InvalidLowering)!;
                     args.push(self.ensure_local_slot(v.as(usize), lty, span));
                 },
-                .from_local_value(v) => {
-                    if luna_body_ir.LocalIdx.new(v) is lidx? do {
-                        let lcore = u.locals.get(v.as(usize)).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
-                        let lty = TypeId.from_term(self.fc.*.pool, lcore).unwrap_or(self.ty_u64.*);
-                        args.push(self.lower_local_read(rid, lidx, lty, span, inst));
+                .from_local_value(v) or .from_local_field { local: v, ... } => {
+                    let slot = luna_body_ir.LocalIdx.new(v).ok_or(LoweringErr.InvalidLowering)!;
+                    let owner = u.locals.get(slot.index()).ok_or(LoweringErr.InvalidLowering)!;
+                    let ty = TypeId.from_term(self.fc.*.pool, owner.core).ok_or(LoweringErr.InvalidLowering)!;
+                    let base = self.lower_local_read(rid, slot, ty, span, inst);
+                    if item.source is .from_local_field { field, ... } do {
+                        let part = luna_iir.field_type(self.fc.*, owner, field).ok_or(LoweringErr.InvalidLowering)!;
+                        let child = TypeId.from_term(self.fc.*.pool, part.core).ok_or(LoweringErr.InvalidLowering)!;
+                        args.push(self.extract_field_value(rid, base, owner.core, field, child, span, inst)!);
+                    } else {
+                        args.push(base);
                     }
                 },
             }

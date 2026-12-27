@@ -1,5 +1,5 @@
 {-
-    `luna_fcu.flimg` — 4 KiB 页对齐真正零拷贝 `.flimg`（FLIM v11）镜像契约与 `Linear` 段写入器。
+    `luna_fcu.flimg` — 4 KiB 页对齐真正零拷贝 `.flimg`（FLIM v12）镜像契约与 `Linear` 段写入器。
 
     核心不变量（根除 Stage-0 `flimg_codec.rs` 绕过零拷贝的缺陷）：
     - 12 个 4 KiB 对齐分区：Header / ChunkChecksumTable（64 KiB 按需核验） / ImportTable（1+31）
@@ -18,7 +18,8 @@ pub const FLIMG_MAGIC: Array<u8, 4usize> = [0x46u8, 0x4Cu8, 0x49u8, 0x4Du8]; -- 
 -- v10 preserves final declarations in header bit six. Wire term 20
 -- is retired. Rebuild older images rather than losing either contract.
 -- v11 carries public conditional effect predicates with relocated facts.
-pub const FLIMG_FORMAT_VERSION: u32 = 11u32;
+-- v12 retains field projections in BIR6 runtime delivery rows.
+pub const FLIMG_FORMAT_VERSION: u32 = 12u32;
 
 pub const FLIMG_PAGE_BYTES: usize = 4096usize;
 

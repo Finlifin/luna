@@ -1534,7 +1534,7 @@ impl Analysis {
             let wi = site.witness.ok_or(VerifyErr.MissingWitness)!;
             let plan = witness_env(body, body.witnesses_slice()[wi.index()].*, p.ordinal)!;
             let source = plan.ok_or(VerifyErr.MissingWitness)!;
-            let base = delivery_origin(body, source)!;
+            let base = delivery_origin(body, source, id)!;
 
             if base is mapped? do {
                 out.push(p.rebase(mapped, id)!);

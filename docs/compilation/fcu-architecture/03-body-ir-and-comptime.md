@@ -246,11 +246,23 @@ pub struct RuntimeEnvParam {
     pub ty: TypeRef,                    // 8 B（已剥离 lift 的运行时载体类型）
 }
 
-#[repr(C)]
+/// 环境交付记录。BIR6 用四个 u32 依次保存目标洞、来源种类、来源编号、字段序号。
+/// 非字段来源的末字为零。只有全局来源的编号随声明表重定位。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeDelivery {
-    pub hole_id: u32,
-    pub expr: ExprId,
+    pub target_hole: u16,
+    pub source: EnvDeliverySource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvDeliverySource {
+    OmittedDefaultGlobal,
+    FromEnvParam(u16),
+    FromLocalAddr(u32),
+    FromLocalValue(u32),
+    FromLocalField { local: u32, field: u32 },
+    FromGlobalStatic(GlobalRuntimeId),
+    FromGlobalVal(GlobalRuntimeId),
 }
 
 /// 扁平 SoA 模式池（所有 20 种 Pattern 变体，零 Box/Vec）。

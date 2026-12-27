@@ -437,7 +437,7 @@ test word_layout_and_relocations {
     body.write_words(out.ref).unwrap();
     let words = out.words.as_slice();
     std.panic.assert_eq(words.len(), body.word_count());
-    std.panic.assert_eq(words[0usize].*, 0x42495235u32);
+    std.panic.assert_eq(words[0usize].*, 0x42495236u32);
     std.panic.assert_eq(words[1usize].*, 20_001u32);
     std.panic.assert_eq(words[2usize].*, root.raw_u32());
     std.panic.assert_eq(words[6usize].*, 2u32);

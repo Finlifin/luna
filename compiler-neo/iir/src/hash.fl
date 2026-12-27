@@ -357,6 +357,10 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             let source = item.source match {
                 .omitted_default_global => 0u32,
                 .from_local_addr(x) or .from_local_value(x) => x,
+                .from_local_field { local, field } => {
+                    h.write_u32(field);
+                    local
+                },
                 .from_env_param(x) => x.as(u32),
                 .from_global_static(x) or .from_global_val(x) => x.raw_u32(),
             }

@@ -346,7 +346,13 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             var binder = sigs.Binder.open(fc, source, decl, .local = self.pt.*.pool_local)!;
             let actuals = self.recipe_inputs(recipe)!;
             binder.alias_args = actuals.as_slice();
-            return self.guaranteed_in(binder.ref, body, recipe, member, 0u32);
+            return true while (self.guaranteed_in(binder.ref, body, recipe, member, 0u32)!);
+            return false while requirements.constrained(source, owner.node);
+            let labels? = self.branch_members(recipe, decl, actuals.as_slice())! else { return false; }
+            for i in 0usize..labels.len() {
+                return true while TypeRef.pure_core(labels.get(i).unwrap()) == member;
+            }
+            return false;
         }
         return false while not sigs.is_pure_comptime_decl(fc, decl);
         let snap: ?luna_body_ir.BodyIr = do {
@@ -474,6 +480,73 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         inst
     }
 
+    -- A computed type application materializes its inputs in source
+    -- order. Recover their identities, without evaluating a quote as a
+    -- pointer or running arbitrary comptime work in the caller's context.
+    fn identity_operand(
+        *self,
+        body: *luna_body_ir.BodyIr,
+        id: ExprId,
+        decl: DeclId,
+        actuals: Slice<TypeRef>,
+        where_count: usize,
+        aliases: *HashMap<LocalIdx, TypeRef>,
+        depth: u32,
+    ) -> !ElabErr ?TypeRef {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        self.unit.*.budgets.spend(1u64)!;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: id }
+        let words = body.extra_slice();
+        let (tag, head, args) = view match {
+            .local_read(slot) => {
+                if aliases.get(slot) is value? do { return value; }
+                return null while slot.index() >= body.param_count.*.as(usize);
+                return actuals.get(where_count + slot.index());
+            },
+            .constant(.type_value(t)) => return self.body_subst_type(t, decl, actuals, where_count),
+            .constant(.term(t)) => {
+                return null while not luna_pool.closed_identity(fc.pool, t);
+                return ty(t);
+            },
+            .control_flow(.block { statements, result: tail?, ... }) => {
+                for j in statements.start_usize()..statements.end_usize() {
+                    let step = ExprId.new(words[j].*).ok_or(ElabErr.InvalidType)!;
+                    let stmt = luna_body_ir.BodyExprView<.body = body> { id: step }
+                    let .local_write(.bind { local, value }) = stmt else { return null; }
+                    let meta = body.locals_slice().get(local.index()).ok_or(ElabErr.InvalidType)!;
+                    return null while meta.is_mutable or meta.is_param or aliases.contains_key(local);
+                    let arg? = self.identity_operand(
+                        body, value, decl, actuals, where_count, aliases, depth + 1u32,
+                    )! else { return null; }
+                    let _ = aliases.insert(local, arg);
+                }
+                return self.identity_operand(body, tail, decl, actuals, where_count, aliases, depth + 1u32);
+            },
+            .type_op(.nominal {
+                decl: d, flags: 0u32, preparations, bindings, order, arguments, body: null,
+            }) if preparations.is_empty() and bindings.is_empty() and order.is_empty() =>
+                (RawTermTag.nominal, d, arguments),
+            .type_op(.normal_form { head: d, has_plan: false, arguments }) =>
+                (RawTermTag.normal_form_type, d, arguments),
+            _ => return null,
+        }
+        return null while args.len_usize() % 2usize != 0usize;
+        var inputs = Vec<TypeRef>.new();
+        for j in 0usize..args.len_usize() / 2usize {
+            let pos = args.start_usize() + 2usize * j;
+            return null while words[pos].* != 0u32;
+            let arg = ExprId.new(words[pos + 1usize].*).ok_or(ElabErr.InvalidType)!;
+            let input? = self.identity_operand(
+                body, arg, decl, actuals, where_count, aliases, depth + 1u32,
+            )! else { return null; }
+            inputs.push(input);
+        }
+        var cores = Vec<TermId>.new();
+        let env = self.share_environment(inputs.as_slice(), cores.ref);
+        let core = fc.pool.application(tag, head, cores.as_slice(), .local = self.pt.*.pool_local);
+        TypeRef.with_env(core, env)
+    }
+
     fn body_type_comparison(
         *self,
         body: *luna_body_ir.BodyIr,
@@ -499,18 +572,15 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 unit_elab.TypeTest { lhs: inner.lhs, rhs: inner.rhs, equal: not inner.equal }
             },
             .type_op(.binary { op: .type_equal, left, right }) => {
-                let lv = luna_body_ir.BodyExprView<.body = body> { id: left }
-                let rv = luna_body_ir.BodyExprView<.body = body> { id: right }
-                let lt = lv match {
-                    .constant(.type_value(t)) => t,
-                    _ => return null,
-                }
-                let rt = rv match {
-                    .constant(.type_value(t)) => t,
-                    _ => return null,
-                }
-                let lhs? = self.body_subst_type(lt, decl, actuals, where_count)! else { return null; }
-                let rhs? = self.body_subst_type(rt, decl, actuals, where_count)! else { return null; }
+                var aliases = HashMap<LocalIdx, TypeRef>.new();
+                let lhs? = self.identity_operand(
+                    body, left, decl, actuals, where_count, aliases.ref, depth + 1u32,
+                )! else { return null; }
+                aliases.clear();
+                let rhs? = self.identity_operand(
+                    body, right, decl, actuals, where_count, aliases.ref, depth + 1u32,
+                )! else { return null; }
+                return null while fc.pool.sort(lhs.core) != .ty or fc.pool.sort(rhs.core) != .ty;
                 unit_elab.TypeTest { lhs: lhs, rhs: rhs, equal: true }
             },
             _ => null,
@@ -554,6 +624,57 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         null
+    }
+
+    -- Preserve the ordinary call graph of a pure row producer. Substitute
+    -- only equalities proved in this branch, on a private copy. Structural
+    -- evaluation refuses unproved identity tests, access to runtime values,
+    -- effects and definition synthesis. No assumption enters a VM memo.
+    fn branch_members(
+        *self,
+        recipe: TypeRef,
+        decl: DeclId,
+        actuals: Slice<TypeRef>,
+    ) -> !ElabErr ?Vec<TermId> {
+        return null while self.unit.*.type_tests.is_empty() or self.input.probing_row.*;
+        let where_count = fc.pool.extra_word(recipe.core, 2usize).ok_or(ElabErr.InvalidType)!.as(usize);
+        let file = self.input.*.for_decl(decl);
+        let pt = self.pt.*;
+        if file is source? do {
+            let owner? = source.owner(decl) else { return null; }
+            pt.observe(luna_fcu.Observation.new(.src_header_hash, decl.raw_u32().as(u64), owner.header_hash));
+            pt.observe(luna_fcu.Observation.new(.src_body_hash, decl.raw_u32().as(u64), owner.body_hash));
+        }
+        let owned = if sigs.load_owned_body(fc, decl) is saved? do {
+            saved
+        } else {
+            let source? = file else { return null; }
+            var probe = source;
+            probe.probing_row = true;
+            let checked = freeze.elaborate_fn_body(pt, probe, decl)# {
+                luna_base.emit_diag(_) => {},
+            }
+            checked! { _ => return null, }
+        }
+        let body = owned.ref;
+        let root? = owned.root else { return null; }
+        var changed = false;
+        for i in 0usize..body.expr_count() {
+            continue while body.ops_slice()[i].* != RawOp.type_equal;
+            let id = ExprId.new(i.as(u32)).ok_or(ElabErr.InvalidType)!;
+            let comparison? = self.body_type_comparison(body, id, decl, actuals, where_count, 0u32)! else {
+                continue;
+            }
+            let result? = self.decide_type_test(comparison) else { continue; }
+            body.ops_slice()[i].* = RawOp.lit_bool;
+            body.data_slice()[i].* = result.select(1u64, 0u64);
+            changed = true;
+        }
+        return null while not changed;
+        let frozen? = self.structural_body_term(body, root, 0usize) else { return null; }
+        var members = Vec<TermId>.new();
+        return null while not specialization.extract_frozen_list(fc.pool, frozen, members.ref);
+        members
     }
 
     fn body_selected_row(
@@ -850,7 +971,10 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 if self.closed_row(recipe, success)! is closed? do { return closed; }
             }
             b.alias_args = args.as_slice();
-            let row? = self.selected_row(b.ref, body, recipe)! else { return null; }
+            let row? = self.selected_row(b.ref, body, recipe)! else {
+                let exact? = self.branch_members(recipe, decl, args.as_slice())! else { return null; }
+                return pool.error_result(success, exact.as_slice(), .local = self.pt.*.pool_local);
+            }
             let count = source.hir.node(row).unwrap().children.len_usize();
             var members = Vec<TermId>.new();
             for i in 0usize..count {
@@ -870,7 +994,10 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- Keep the mounted body guard inside selection, so it is released
         -- before publishing the reduced row.
         let where_count = pool.extra_word(recipe.core, 2usize).ok_or(ElabErr.InvalidType)!.as(usize);
-        let members? = self.body_selected_row(decl, args.as_slice(), where_count)! else { return null; }
+        let members? = self.body_selected_row(decl, args.as_slice(), where_count)! else {
+            let exact? = self.branch_members(recipe, decl, args.as_slice())! else { return null; }
+            return pool.error_result(success, exact.as_slice(), .local = self.pt.*.pool_local);
+        }
         pool.error_result(success, members.as_slice(), .local = self.pt.*.pool_local)
     }
 
@@ -2522,6 +2649,29 @@ test closed_rows_execute_helper_calls_before_payload_coercion {
     let wrong = std.fmt.format("{}{}", prelude, "fn run()->u32 { next<second.ref>() }");
     let bad = expr_tests.program(wrong.as_str(), code.ref, .builtin_protocols = true);
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test only_proved_branches_may_reduce_identity_tests_inside_row_helpers {
+    let definitions =
+        "pub const Group: pure comptime fn<T:Type> -> Type = .List'builtin; "
+        "static first:u32=1u32; enum ProbeErr { Rejected, } "
+        "struct Identity where quote key:lift Type.vars.Any {} "
+        "pure comptime fn choose(flag:bool) -> Group<Type> "
+        "{ if flag { [] } else { [ProbeErr] } } "
+        "pure comptime fn labels(quote key:lift Type.vars.Any) -> Group<Type> "
+        "{ choose(Identity<key> == Identity<first.ref>) } "
+        "fn next()->!labels(key) u32 where quote key:lift *u32 ";
+    var code = 0u16;
+    let good = std.fmt.format("{}{}", definitions,
+        "{ inline if Identity<key> == Identity<first.ref> { 7u32 } else { error ProbeErr.Rejected } }");
+    let _ = expr_tests.program(good.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    let bad = std.fmt.format("{}{}", definitions,
+        "{ inline if Identity<key> == Identity<first.ref> { error ProbeErr.Rejected } else { 7u32 } }");
+    let refused = expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true);
+    std.panic.assert(refused matches error ElabErr.TypeMismatch);
+    let unknown = std.fmt.format("{}{}", definitions, "{ error ProbeErr.Rejected }");
+    let unproved = expr_tests.program(unknown.as_str(), code.ref, .builtin_protocols = true);
+    std.panic.assert(unproved matches error ElabErr.TypeMismatch);
 }
 
 test selected_error_rows_require_the_producers_own_constraints {

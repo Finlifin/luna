@@ -612,7 +612,7 @@ fn payload(r: *Reader, comptime tag: Symbol) -> BodyExprViewPayload(tag) {
 }
 
 {-
-    The input contains one BIR5 payload in host word order. The caller
+    The input contains one BIR6 payload in host word order. The caller
     resolves disk handles before lookup. No graph or cache is allocated.
 -}
 pub struct FrozenBodyExprView {
@@ -628,7 +628,7 @@ impl FrozenBodyExprView {
         return null while id.index() >= n or (env != 0usize and env != n);
 
         let at = 32usize + n * 6usize + env;
-        let strides = [5usize, 1usize, 4usize, 4usize, 3usize, 10usize, 8usize, 9usize, 4usize];
+        let strides = [5usize, 1usize, 4usize, 4usize, 4usize, 10usize, 8usize, 9usize, 4usize];
         var count = at + len;
 
         for i in 0usize..strides.len() {

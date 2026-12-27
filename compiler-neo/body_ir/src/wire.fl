@@ -1,5 +1,5 @@
 {-
-    BIR5 transparent body, little-endian u32 words. Every section start
+    BIR6 transparent body, little-endian u32 words. Every section start
     is the prefix sum of its row count times the stride given below.
     The reader can skip all cold columns using just the 32-word header.
 
@@ -10,14 +10,14 @@
       28..32  impl_frame: tag (0 absent, 1 flat, 3 nested), ordinary, quotes, reserved zero
       32..    op[E], data[2E], core[E], env[V], span[2E], extra[X]
               pat_op[P], pat_data[2P], pat_span[2P], pat_extra[Q]
-              locals[4L], env_params[4R], deliveries[3D], witnesses[10W]
+              locals[4L], env_params[4R], deliveries[4D], witnesses[10W]
               plans[8M], decisions[9N], arms[4A]
 
     Pairs and u64 use low word first. Optional IDs use MAX. Sink callbacks
     distinguish raw words from relocatable disk handles without pointer casts.
 -}
--- BIR4 conflated a synthetic span with a zero-width item-start span.
-pub const BODY_WIRE_MAGIC: u32 = 0x42495235u32;
+-- BIR6 adds a field ordinal to delivery rows. Non-projections store zero.
+pub const BODY_WIRE_MAGIC: u32 = 0x42495236u32;
 
 use body.{
     BodyContracts,
@@ -178,6 +178,12 @@ fn emit_delivery(
             out.put(3u32)!;
             out.put(i)!;
         },
+        .from_local_field { local, field } => {
+            out.put(6u32)!;
+            out.put(local)!;
+            out.put(field)!;
+            return;
+        },
         .from_global_static(id) => {
             out.put(4u32)!;
             if DeclId.new(id.raw_u32()) is decl? do {
@@ -195,6 +201,7 @@ fn emit_delivery(
             }
         },
     }
+    out.put(0u32)!;
 }
 
 fn emit_kind(out: *W, kind: WitnessKind) -> !W.as(BodyWordSink).Err void where W :- BodyWordSink {
@@ -310,12 +317,22 @@ fn decode_flags(raw: u32) -> !BodyErr BodyFlags {
     }
 }
 
-fn read_delivery(src: *S) -> !S.as(BodyWordSource).Err !BodyErr RuntimeDelivery where S :- BodyWordSource {
+fn read_delivery(
+    src: *S,
+    locals: usize,
+    params: usize,
+) -> !S.as(BodyWordSource).Err !BodyErr RuntimeDelivery where S :- BodyWordSource {
     let hole = src.get()!;
     return error BodyErr.InvalidWireData while hole > u16.MAX.as(u32);
     let tag = src.get()!;
     let payload = src.get()!;
+    let ordinal = src.get()!;
+    return error BodyErr.InvalidWireData while tag != 6u32 and ordinal != 0u32;
+    return error BodyErr.InvalidWireData while (tag == 2u32 or tag == 3u32 or tag == 6u32)
+        and payload.as(usize) >= locals;
+    return error BodyErr.InvalidWireData while tag == 1u32 and payload.as(usize) >= params;
     let source: EnvDeliverySource = tag match {
+        6u32 => .from_local_field { local: payload, field: ordinal },
         0u32 => {
             return error BodyErr.InvalidWireData while payload != 0u32;
             .omitted_default_global
@@ -363,7 +380,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
             + self.patterns.extra.len()
             + 4usize * self.locals.len()
             + 4usize * self.env_params.len()
-            + 3usize * self.deliveries.len()
+            + 4usize * self.deliveries.len()
             + 10usize * self.witnesses.len()
             + 8usize * self.match_plans.len()
             + 9usize * self.decisions.len()
@@ -804,7 +821,7 @@ impl:write_body BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote a
 
         deliver_alloc<alloc>(body.ref.deliveries.try_reserve(d_cnt))!;
         for _ in 0usize..d_cnt {
-            let delivery = read_delivery(src)!;
+            let delivery = read_delivery(src, l_cnt, r_cnt)!;
             deliver_alloc<alloc>(body.ref.deliveries.try_push(delivery))!;
         }
 
@@ -1079,6 +1096,8 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
             .push_delivery(RuntimeDelivery { target_hole: 0u16, source: .from_global_static(global_id) })
             .unwrap();
     let _ = b.push_delivery(RuntimeDelivery { target_hole: 1u16, source: .from_env_param(0u16) }).unwrap();
+    let projected = EnvDeliverySource.from_local_field { local: res_local.raw_u32(), field: 2u32 }
+    let _ = b.push_delivery(RuntimeDelivery { target_hole: 2u16, source: projected }).unwrap();
     let subst = [open_ty];
     let deliveries = [RuntimeDelivery { target_hole: 0u16, source: .from_global_static(global_id) }];
     let _ =
@@ -1162,6 +1181,7 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
     std.panic.assert_eq(shifted.owner, DeclId.new(107u32).unwrap());
     std.panic.assert_eq(shifted.ref.locals_slice()[0usize].name.*, SymId.new(205u32).unwrap());
     std.panic.assert_eq(shifted.ref.locals_slice()[0usize].ty.env.*, RuntimeEnvId.new(13u32).unwrap());
+    std.panic.assert_eq(shifted.ref.deliveries_slice()[2usize].source.*, projected);
     std
         .panic
         .assert_eq(
@@ -1181,7 +1201,7 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
 
     -- Corruption rejection: bad magic, truncated stream, bad impl_frame tag.
     var bad_magic = TestWordBuffer { words: reencoded.words }
-    bad_magic.ref.words.as_slice()[0usize].* = 0x42495234u32;
+    bad_magic.ref.words.as_slice()[0usize].* = 0x42495235u32;
     std.panic.assert(BodyIr.read_words(bad_magic.ref) matches error BodyErr.InvalidWireData);
     bad_magic.ref.words.as_slice()[0usize].* = BODY_WIRE_MAGIC;
     bad_magic.pos = 0usize;
@@ -1191,4 +1211,21 @@ test write_and_read_words_round_trip_relocates_handles_and_impl_frame {
     bad_magic.pos = 0usize;
     bad_magic.ref.words.truncate(10usize);
     std.panic.assert(BodyIr.read_words(bad_magic.ref) matches error WireTestErr.Truncated);
+}
+
+test projected_delivery_checks_the_owner_slot_and_reserved_field_column {
+    var wire = TestWordBuffer { words: Vec<u32>.new() }
+    let item = RuntimeDelivery {
+        target_hole: 1u16,
+        source: .from_local_field { local: 3u32, field: 9u32 },
+    }
+    emit_delivery(wire.ref, item).unwrap();
+    let decoded = read_delivery(wire.ref, 4usize, 0usize)! { _ => std.panic.panic("decode delivery"), }
+    std.panic.assert_eq(decoded.source, item.source);
+    std.panic.assert_eq(decoded.target_hole, item.target_hole);
+    wire.pos = 0usize;
+    std.panic.assert(read_delivery(wire.ref, 3usize, 0usize) matches error BodyErr.InvalidWireData);
+    wire.pos = 0usize;
+    wire.ref.words.as_slice()[1usize].* = 3u32;
+    std.panic.assert(read_delivery(wire.ref, 4usize, 0usize) matches error BodyErr.InvalidWireData);
 }

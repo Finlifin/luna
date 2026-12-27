@@ -82,6 +82,10 @@ fn remap_env_slot(
                 let new_loc = local_remap.get(loc)?;
                 RuntimeAtom.local_slot(new_loc.raw_u32())
             },
+            .from_local_field { local, field } => {
+                let mapped = local_remap.get(LocalIdx.new(local)?)?;
+                RuntimeAtom { kind: .field_proj, payload_a: mapped.raw_u32(), payload_b: field }
+            },
             .from_local_addr(loc_raw) => {
                 let loc = LocalIdx.new(loc_raw)?;
                 let new_loc = local_remap.get(loc)?;

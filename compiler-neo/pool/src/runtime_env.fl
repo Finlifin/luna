@@ -58,6 +58,20 @@ impl RuntimeAtom {
         Self { kind: .global_addr, payload_a: id.raw_u32(), payload_b: 0u32 }
     }
 
+    -- Preserve the full access path independently of the hole used by
+    -- the open type. In particular a field delivers the projected value.
+    pub fn delivery_source(self) -> ?EnvDeliverySource {
+        self.kind match {
+            .rigid_param if self.payload_b <= u16.MAX.as(u32) => .from_env_param(self.payload_b.as(u16)),
+            .local_slot if self.payload_b == 0u32 => .from_local_value(self.payload_a),
+            .local_slot if self.payload_b == 1u32 => .from_local_addr(self.payload_a),
+            .field_proj => .from_local_field { local: self.payload_a, field: self.payload_b },
+            .global_addr => .from_global_static(GlobalRuntimeId.new(self.payload_a)?),
+            .global_val => .from_global_val(GlobalRuntimeId.new(self.payload_a)?),
+            _ => null,
+        }
+    }
+
     pub pure fn is_global(self) -> bool = self.kind matches .global_val or .global_addr;
 
     pub pure fn global_tag(self) -> ?RawTermTag {
@@ -96,6 +110,7 @@ pub enum EnvDeliverySource {
     from_env_param(u16),
     from_local_addr(u32),
     from_local_value(u32),
+    from_local_field { local: u32, field: u32 },
 
     -- The static relocation supplies the address. A value delivery reads
     -- the immutable object, even when its stored type is itself a pointer.

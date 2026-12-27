@@ -4,7 +4,7 @@
     an owned slot or temporary, including nested representation fields.
 -}
 use input.UnitInput;
-use luna_base.{GlobalRuntimeId, emit_diag}
+use luna_base.emit_diag;
 use luna_body_ir.{ExprId, RuntimeDelivery}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{EnvDeliverySource, TypeRef}
@@ -17,18 +17,7 @@ fn deliveries(fc: *Fcu, ty: TypeRef) -> !ElabErr Vec<RuntimeDelivery> {
     var result = Vec<RuntimeDelivery>.new();
     for i in 0usize..fc.pool.env_len(ty.env) {
         let a = fc.pool.env_atom(ty.env, i).ok_or(ElabErr.InvalidType)!;
-        let source: EnvDeliverySource = a.kind match {
-            .rigid_param => .from_env_param(a.payload_b.as(u16)),
-            -- Preserve the same address/value distinction as an explicit
-            -- call. Loading an addressed local copies the owner's state.
-            .local_slot if a.payload_b == 0u32 => .from_local_value(a.payload_a),
-            .local_slot if a.payload_b == 1u32 => .from_local_addr(a.payload_a),
-            .field_proj => .from_local_value(a.payload_a),
-            .global_val => .from_global_val(GlobalRuntimeId.new(a.payload_a).ok_or(ElabErr.InvalidType)!),
-            .global_addr =>
-                .from_global_static(GlobalRuntimeId.new(a.payload_a).ok_or(ElabErr.InvalidType)!),
-            .bound_var or .local_slot => return error ElabErr.InvalidType,
-        }
+        let source = a.delivery_source().ok_or(ElabErr.InvalidType)!;
         result.push(RuntimeDelivery { target_hole: i.as(u16), source: source });
     }
     result
@@ -285,12 +274,16 @@ test cleanup_delivery_keeps_local_addresses_distinct_from_stored_values {
     let local = luna_pool.RuntimeAtom.local_slot(3u32);
     var address = local;
     address.payload_b = 1u32;
-    let env = fc.ref.pool.intern_env([local, address].as_slice());
+    let projected = luna_pool.RuntimeAtom { kind: .field_proj, payload_a: 3u32, payload_b: 1u32 }
+    let env = fc.ref.pool.intern_env([local, address, projected].as_slice());
     let owner = fc.ref.decls.add();
-    let inputs = [fc.ref.pool.runtime_hole(0u16), fc.ref.pool.runtime_hole(1u16)];
+    let inputs = [
+        fc.ref.pool.runtime_hole(0u16), fc.ref.pool.runtime_hole(1u16), fc.ref.pool.runtime_hole(2u16),
+    ];
     let head = fc.ref.pool.application(.nominal, owner, inputs.as_slice());
     let plan = deliveries(fc.ref, TypeRef.with_env(head, env)).unwrap();
-    std.panic.assert_eq(plan.len(), 2usize);
+    std.panic.assert_eq(plan.len(), 3usize);
+    std.panic.assert(plan[2usize].source.* matches .from_local_field { local: 3u32, field: 1u32 });
     std.panic.assert_eq(plan[0usize].source.*, EnvDeliverySource.from_local_value(3u32));
     std.panic.assert_eq(plan[1usize].source.*, EnvDeliverySource.from_local_addr(3u32));
 }

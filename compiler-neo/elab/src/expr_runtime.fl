@@ -10,7 +10,7 @@ use luna_base.{DeclId, GlobalRuntimeId, SymId}
 use luna_body_ir.{ExprId, LocalIdx, RawOp, RuntimeDelivery, pack2}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
-use luna_pool.{EnvDeliverySource, InferTermId, RawTermTag, RuntimeAtom, RuntimeEnvId, TermId, TypeRef}
+use luna_pool.{InferTermId, RawTermTag, RuntimeAtom, RuntimeEnvId, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
 
@@ -309,16 +309,9 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     }
 
                     var atom = self.quote_local(local, info.is_env_param)!;
-                    var delivery: EnvDeliverySource = if info.is_env_param {
-                        .from_env_param(atom.payload_b.as(u16))
-                    } else {
-                        .from_local_value(local.raw_u32())
-                    }
-
                     let value = form match {
                         .refer => {
                             return error ElabErr.InvalidCall while info.is_env_param;
-                            delivery = .from_local_addr(local.raw_u32());
                             atom.payload_b = 1u32;
 
                             let ptr =
@@ -359,6 +352,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         return atom;
                     }
 
+                    let delivery = atom.delivery_source().ok_or(ElabErr.InvalidCall)!;
                     let _ = self
                         .unit
                         .*
@@ -587,7 +581,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             return self.inherited_delivery(n, a);
         }
         let body = self.unit.*.body.body;
-        var source = EnvDeliverySource.from_local_value(a.payload_a);
+        let source = a.delivery_source().ok_or(ElabErr.InvalidCall)!;
         let local = a.kind match {
             .rigid_param => {
                 let index = a.payload_b.as(usize);
@@ -595,7 +589,6 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 return error ElabErr.InvalidCall while a.payload_a != self.unit.*.owner.*.raw_u32()
                     or index >= params.len()
                     or params[index].hole_index.*.as(usize) != index;
-                source = .from_env_param(index.as(u16));
                 params[index].local.*
             },
             .local_slot or .field_proj => LocalIdx.new(a.payload_a).ok_or(ElabErr.InvalidCall)!,
@@ -615,7 +608,6 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 self.emit(n, op, pack2(read.raw_u32(), a.payload_b), field.t)
             },
             a.kind == .local_slot and a.payload_b == 1u32 => {
-                source = .from_local_addr(a.payload_a);
                 let ptr = fc.pool.alloc_term(RawTermTag.pointer, t.core.raw_u32(), .local = self.pt.*.pool_local);
                 self.emit(n, RawOp.address_of, read.raw_u32().as(u64), TypeRef.with_env(ptr, t.env))
             },
@@ -828,7 +820,7 @@ test quote_arguments_accept_address_and_field_delivery {
             )
             .unwrap();
     std.panic.assert(expr_tests.contains(b.ref, RawOp.field));
-    std.panic.assert(b.deliveries_slice()[0usize].source.* matches .from_local_value(0u32));
+    std.panic.assert(b.deliveries_slice()[0usize].source.* matches .from_local_field { local: 0u32, field: 0u32 });
 }
 
 test local_address_identity_binds_the_slot_and_pointer_carrier {

@@ -14,12 +14,16 @@ use passes.{CleanupSite, VerifyErr}
 use places.{Fact, Place}
 use std.prelude.*;
 
-fn delivery_origin(body: *BodyIr, source: EnvDeliverySource) -> !VerifyErr ?Place {
+fn delivery_origin(body: *BodyIr, source: EnvDeliverySource, at: ExprId) -> !VerifyErr ?Place {
     source match {
         .omitted_default_global => null,
         .from_env_param(k) => Place { root: .env_param, ordinal: k.as(u32) },
         .from_global_static(d) or .from_global_val(d) => Place { root: .global, ordinal: d.raw_u32() },
         .from_local_addr(i) => Place { root: .stack, ordinal: i },
+        .from_local_field { local, field } => {
+            let base = Place.local(body, LocalIdx.new(local).ok_or(VerifyErr.CfgMalformed)!)!;
+            base.project(field, at)!
+        },
         .from_local_value(i) => Place.local(body, LocalIdx.new(i).ok_or(VerifyErr.CfgMalformed)!)!,
     }
 }
@@ -72,19 +76,7 @@ impl DropTarget {
 
         let plan = witness_env(body, self.witness, p.ordinal)!;
         if plan is source? do {
-            -- The delivery plan names a retrievable value. Its identity
-            -- retains a field projection even for a plain local load.
-            if source is .from_local_value(slot) do {
-                if pool.env_atom(self.env, p.ordinal.as(usize)) is atom? do {
-                    if atom.kind == .field_proj and slot == atom.payload_a {
-                        let projected = atom_origin(body, atom, self.at)!;
-
-                        return p.rebase(projected.ok_or(VerifyErr.MissingWitness)!, self.at)!;
-                    }
-                }
-            }
-
-            let mapped = delivery_origin(body, source)!;
+            let mapped = delivery_origin(body, source, self.at)!;
             let base? = mapped else { return null; }
             return p.rebase(base, self.at)!;
         }
@@ -116,9 +108,13 @@ impl DropTarget {
             let atom = pool.env_atom(self.env, p.ordinal.as(usize));
             let delivery = witness_env(body, self.witness, p.ordinal)!;
             var local: ?u32 = null;
+            var projection: ?u32 = null;
 
             if delivery is .from_local_value(i)? do {
                 local = i;
+            } else if delivery is .from_local_field { local: slot, field }? do {
+                local = slot;
+                projection = field;
             }
 
             if atom is a? do {
@@ -127,6 +123,7 @@ impl DropTarget {
                         and (a.kind == .field_proj or (a.kind == .local_slot and a.payload_b == 0u32))
                 {
                     local = a.payload_a;
+                    if a.kind == .field_proj { projection = a.payload_b; }
                 }
             }
 
@@ -136,10 +133,8 @@ impl DropTarget {
 
                 for j in 0usize..origins.len() {
                     var base = origins.get(j).unwrap();
-                    if atom is a? do {
-                        if a.kind == .field_proj and a.payload_a == i {
-                            base = base.project(a.payload_b, self.at)!;
-                        }
+                    if projection is field? do {
+                        base = base.project(field, self.at)!;
                     }
 
                     result.push(p.rebase(base, self.at)!);
@@ -396,11 +391,11 @@ test implicit_drop_relocates_env_not_receiver {
             dropper.relocate(body.ref, pool.ref, via).unwrap().unwrap(),
             Place { root: .env_param, ordinal: 4u32 },
         );
-    std.panic.assert(delivery_origin(body.ref, .omitted_default_global).unwrap().is_none());
+    std.panic.assert(delivery_origin(body.ref, .omitted_default_global, expr).unwrap().is_none());
     let gid = GlobalRuntimeId.new(9u32).unwrap();
     std
         .panic
-        .assert_eq(delivery_origin(body.ref, .from_global_static(gid)).unwrap().unwrap().root, .global);
+        .assert_eq(delivery_origin(body.ref, .from_global_static(gid), expr).unwrap().unwrap().root, .global);
 }
 
 use cfg.build_cfg;
@@ -453,7 +448,7 @@ test frozen_drop_maps_self_to_temporary_and_environment_to_parameter_field {
         impl_subst: ExtraSlice.EMPTY,
         env_deliveries: ExtraSlice.EMPTY,
     }
-    let entries = [RuntimeDelivery { target_hole: 0u16, source: .from_local_value(a.raw_u32()) }];
+    let entries = [RuntimeDelivery { target_hole: 0u16, source: .from_local_field { local: a.raw_u32(), field: 2u32 } }];
     let wi = b.install_witness(w, Slice<TypeRef>.empty(), entries.as_slice()).unwrap();
     let body = b.finish(actual).unwrap();
     let graph = build_cfg(body.ref).unwrap();

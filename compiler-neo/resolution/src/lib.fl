@@ -52,5 +52,5 @@ use protocol_tests;
 use ptc_tests;
 use regression;
 use tests;
-pub use fields.resource_fields;
+pub use fields.{projected_field_type, resource_fields}
 pub use type_predicates.{nominal_head, type_kind, type_qualifier}

@@ -1278,6 +1278,11 @@ fn global_subject(fc: *Fcu, raw: u32, address: bool) -> !VerifyErr ?luna_pool.Ty
 fn atom_subject(fc: *Fcu, body: *BodyIr, atom: luna_pool.RuntimeAtom) -> !VerifyErr ?luna_pool.TypeRef {
     atom.kind match {
         .global_addr or .global_val => global_subject(fc, atom.payload_a, atom.kind == .global_addr),
+        .field_proj => {
+            let meta? = body.locals_slice().get(atom.payload_a.as(usize)) else { return null; }
+            let field? = luna_resolution.projected_field_type(fc, meta.ty, atom.payload_b) else { return null; }
+            pointer_subject(fc, field.core)
+        },
         .local_slot => {
             let local? = LocalIdx.new(atom.payload_a) else { return null; }
             let meta? = body.locals_slice().get(local.index()) else { return null; }
@@ -1307,7 +1312,6 @@ fn atom_subject(fc: *Fcu, body: *BodyIr, atom: luna_pool.RuntimeAtom) -> !Verify
             }
             null
         },
-        _ => null,
     }
 }
 
@@ -1323,6 +1327,9 @@ fn delivery_subject(
             let meta? = body.locals_slice().get(i.as(usize)) else { return null; }
             luna_pool.TypeRef.pure_core(meta.ty.core)
         },
+        .from_local_field { local, field } => atom_subject(
+            fc, body, luna_pool.RuntimeAtom { kind: .field_proj, payload_a: local, payload_b: field },
+        ),
         .from_local_value(i) => {
             let meta? = body.locals_slice().get(i.as(usize)) else { return null; }
             pointer_subject(fc, meta.ty.core)

@@ -317,7 +317,8 @@ pub fn verify_iir_unit(
     for i in 0usize..unit.deliveries.len() {
         let valid = unit.deliveries.get(i).unwrap().source match {
             .from_env_param(slot) => slot.as(usize) < unit.env_params.len(),
-            .from_local_addr(local) or .from_local_value(local) => local.as(usize) < unit.locals.len(),
+            .from_local_addr(local) or .from_local_value(local)
+            or .from_local_field { local, ... } => local.as(usize) < unit.locals.len(),
             _ => true,
         }
 

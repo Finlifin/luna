@@ -11,7 +11,7 @@ use luna_comptime.comptime_side_effect;
 use luna_fcu.Fcu;
 use luna_fcu.ImplIndexBuilder;
 use luna_hir.{HirNode, HirNodeId}
-use luna_pool.{EnvDeliverySource, RawTermTag, RuntimeEnvId, TermId, TypeRef}
+use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeRef}
 use luna_resolution.{LocalImplEntry, SelectOutcome, select_trait_impl_with_normalizer}
 use sigs.Binder;
 use std.prelude.*;
@@ -167,16 +167,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var plans = Vec<RuntimeDelivery>.new();
         for i in 0usize..fc.pool.env_len(t.env) {
             let a = fc.pool.env_atom(t.env, i).unwrap();
-            let source: EnvDeliverySource = a.kind match {
-                .rigid_param => .from_env_param(a.payload_b.as(u16)),
-                .local_slot =>
-                    a.payload_b match {
-                        0u32 => .from_local_value(a.payload_a),
-                        1u32 => .from_local_addr(a.payload_a),
-                        _ => return error ElabErr.InvalidType,
-                    },
-                _ => return error ElabErr.InvalidType,
-            }
+            let source = a.delivery_source().ok_or(ElabErr.InvalidType)!;
             plans.push(RuntimeDelivery { target_hole: i.as(u16), source: source });
         }
         plans

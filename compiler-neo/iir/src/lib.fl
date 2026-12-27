@@ -82,6 +82,7 @@ pub use verify_iir.verify_iir_unit;
 pub use views.{IirInstView, IirInstViewPayload, IirInstViewTag}
 use opt_tests;
 pub use discovery.Discovered;
+pub use projection.field_type;
 pub use lower.lower_body;
 pub use lower_env.{append_carrier, install_witness_frame}
 pub use mono.{Instance, MAX_MONO_TYPE_DEPTH, MonoErr, MonoQueue, term_nesting_depth}

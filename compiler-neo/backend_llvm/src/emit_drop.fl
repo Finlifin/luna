@@ -644,14 +644,24 @@ impl:drops Writer {
                         false,
                     ),
                 .from_local_addr(v) => (v.as(usize), true),
-                .from_local_value(v) => (v.as(usize), false),
+                .from_local_value(v) or .from_local_field { local: v, ... } => (v.as(usize), false),
                 _ => return error LlvmBackendErr.UnsupportedIirOp,
             }
             let pos = (FIRST_DELIVERY + i.as(u32)) * WORD_BYTES;
             self.ir.store(self.ir.at_offset(frame, pos), emit_fn.pointer(self.frame.slot(index)!.ptr));
             let base = thunk.ir.load(.pointer, thunk.ir.at_offset(addr_of(record), pos));
-            let kind = m.kind(u.locals.get(index).ok_or(LlvmBackendErr.VerificationFailed)!.core)!;
-            let value = if addr { base } else { thunk.ir.load(kind, addr_of(base)) }
+            let core = u.locals.get(index).ok_or(LlvmBackendErr.VerificationFailed)!.core;
+            let value = if addr {
+                base
+            } else {
+                let loaded = thunk.ir.load(m.kind(core)!, addr_of(base));
+                if item.source is .from_local_field { field, ... } do {
+                    let part = thunk.frame.member(core, field.as(usize))!;
+                    thunk.project_value(loaded, core, field.as(usize), m.kind(part)!)!
+                } else {
+                    loaded
+                }
+            }
             continue while kind_of(value) == .unit_type;
             args.push(value);
         }

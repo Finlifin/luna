@@ -191,6 +191,7 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
 
     fn valid_source(*self, delivery: RuntimeDelivery) -> bool {
         delivery.source match {
+            .from_local_field { local, ... } => local.as(usize) < self.body.locals.len(),
             .from_local_addr(i) or .from_local_value(i) => i.as(usize) < self.body.locals.len(),
             .from_env_param(i) => i < self.body.env_param_count.*,
             .omitted_default_global or .from_global_static(_) or .from_global_val(_) => true,

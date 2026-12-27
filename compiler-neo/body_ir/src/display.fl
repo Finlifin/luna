@@ -147,6 +147,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
         source match {
             .omitted_default_global => self.line.push_str(")")!,
             .from_env_param(i) => format_into(self.line, "{})", i)!,
+            .from_local_field { local, field } => format_into(self.line, "{} {})", local, field)!,
             .from_local_addr(i) or .from_local_value(i) => format_into(self.line, "{})", i)!,
             .from_global_static(id) or .from_global_val(id) => format_into(self.line, "{})", id.raw_u32())!,
         }

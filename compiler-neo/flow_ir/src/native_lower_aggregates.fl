@@ -2690,10 +2690,25 @@ impl:aggregates FlowLowerer {
     ) -> !LoweringErr FlowValId {
         let base_v = self.lower_inst(rid, proj.base)!;
         let base_term = self.unit.*.ty_of(proj.base).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+        self.extract_field_value(rid, base_v, base_term, proj.index, ty, span, inst)
+    }
+
+    -- Explicit projections and cleanup carriers share the representation
+    -- decision, including packed bits and address-backed aggregates.
+    fn extract_field_value(
+        *self,
+        rid: FlowRegionId,
+        base_v: FlowValId,
+        base_term: TermId,
+        index: u32,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !LoweringErr FlowValId {
         if self.packed_record(base_term) {
-            return self.packed_read(rid, base_v, base_term, proj.index.as(usize), ty, span, inst);
+            return self.packed_read(rid, base_v, base_term, index.as(usize), ty, span, inst);
         }
-        let byte_off = layout_field_byte_offset(self.layouts.*, self.fc.*, base_term, proj.index);
+        let byte_off = layout_field_byte_offset(self.layouts.*, self.fc.*, base_term, index);
         self
             .emit_extract_value(
                 rid,
@@ -2703,7 +2718,7 @@ impl:aggregates FlowLowerer {
                 ty.term(),
                 span,
                 inst,
-                .field_idx = proj.index,
+                .field_idx = index,
             )
     }
 

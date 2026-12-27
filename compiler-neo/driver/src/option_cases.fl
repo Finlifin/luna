@@ -113,15 +113,7 @@ impl Discovery {
         }
         for di in 0usize..n_env {
             let atom = fc.pool.env_atom(canon_env, di).ok_or(DriverErr.CompilationFailed)!;
-            let source: luna_pool.EnvDeliverySource = atom.kind match {
-                .rigid_param if atom.payload_b <= u16.MAX.as(u32) => .from_env_param(atom.payload_b.as(u16)),
-                .local_slot if atom.payload_b == 0u32 => .from_local_value(atom.payload_a),
-                .local_slot if atom.payload_b == 1u32 => .from_local_addr(atom.payload_a),
-                .field_proj => .from_local_value(atom.payload_a),
-                .global_addr => .from_global_static(luna_base.GlobalRuntimeId.new(atom.payload_a).unwrap()),
-                .global_val => .from_global_val(luna_base.GlobalRuntimeId.new(atom.payload_a).unwrap()),
-                _ => return error DriverErr.CompilationFailed,
-            }
+            let source = atom.delivery_source().ok_or(DriverErr.CompilationFailed)!;
             deliveries.push(RuntimeDelivery { target_hole: di.as(u16), source: source });
         }
         let hit =
