@@ -1990,7 +1990,6 @@ where
             .bit_tzcnt_fallback
             or .bit_lzcnt_fallback
             or .bit_popcnt_fallback
-            or .bit_bextr_fallback
             or .shl_cl64
             or .shr_cl64
             or .sar_cl64
@@ -2018,7 +2017,13 @@ where
             .jmp_tbl or .lut_load64 or .phf_tag_load32 => {
                 gpr = builtin.math.bit_or(gpr, 0x0C00u16); -- r10, r11
             },
-            .float_binary or .float_unary or .float_cmp or .float_conv or .ucomiss_rr or .ucomisd_rr => {
+            .bit_bextr_fallback
+            or .float_binary
+            or .float_unary
+            or .float_cmp
+            or .float_conv
+            or .ucomiss_rr
+            or .ucomisd_rr => {
                 gpr = (gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
                 vec = builtin.math.bit_or(vec, 0xC000u32);
             },
@@ -2986,8 +2991,7 @@ where
             }
         }
 
-        -- Bit counting and rounding (including truncation in a
-        -- remainder) can need the other reserved spill register when
+        -- Bit counting, rounding and remainder can need the other reserved spill register when
         -- the primary scratch itself is the output.
         if
             mop
@@ -3015,11 +3019,17 @@ where
             }
         }
         mop match {
-            .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback or .bit_bextr_fallback => {
+            .bit_tzcnt_fallback or .bit_lzcnt_fallback or .bit_popcnt_fallback => {
                 ipra_mach.gpr_clobber_mask =
                     builtin.math.bit_or(ipra_mach.gpr_clobber_mask, Gpr64.r11.bit_mask().as(u16).as(u32));
             },
-            .float_binary or .float_unary or .float_cmp or .float_conv or .ucomiss_rr or .ucomisd_rr => {
+            .bit_bextr_fallback
+            or .float_binary
+            or .float_unary
+            or .float_cmp
+            or .float_conv
+            or .ucomiss_rr
+            or .ucomisd_rr => {
                 ipra_mach.gpr_clobber_mask =
                     builtin.math.bit_or(ipra_mach.gpr_clobber_mask, Gpr64.r11.bit_mask().as(u16).as(u32));
                 ipra_mach.vec_clobber_mask = builtin.math.bit_or(ipra_mach.vec_clobber_mask, 0xC000u32);

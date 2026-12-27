@@ -13,7 +13,7 @@ use encode.CodeBuffer;
 use errors.X86EncodeErr;
 use isa.{EncodedMem, EvexInst, EvexLen, LegacyInst, LegacyPrefix, OpcodeBytes, VexMap, VexPp, WriteMask}
 use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowScalarConvKind}
-use regs.{CondCode, Gpr64, MemAddr, OpSize, XmmReg}
+use regs.{CondCode, Gpr64, OpSize, XmmReg}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -401,44 +401,38 @@ where
         -- Baseline x86-64 `BEXTR dst, src, ctrl` (zero BMI1, alias-safe even when `dst`/`src`/`ctrl` == `rcx`):
         -- `start = ctrl[7:0]`, `len = ctrl[15:8]`; returns `0` if `start >= 64` or `len == 0`,
         -- else `(src >> start) & ((1 << len) - 1)` (or `src >> start` when `len >= 64`).
-        let rz_src = MemAddr.disp(Gpr64.rsp, -8i32);
-        let rz_ctrl = MemAddr.disp(Gpr64.rsp, -16i32);
-        let rz_rcx = MemAddr.disp(Gpr64.rsp, -24i32);
+        let saved = XmmReg.from_u8(14u8).unwrap();
+        let control = XmmReg.from_u8(15u8).unwrap();
         let zero_lbl = self.try_alloc_label()!;
         let done_lbl = self.try_alloc_label()!;
-
-        self.try_mov_mr64(rz_src, src)!;
-        self.try_mov_mr64(rz_ctrl, ctrl)!;
         if dst != Gpr64.rcx {
-            self.try_mov_mr64(rz_rcx, Gpr64.rcx)!;
+            self.try_movq_xr(saved, Gpr64.rcx)!;
         }
-        self.try_mov_rm64(Gpr64.rcx, rz_ctrl)!;
-        self.try_and_ri32(Gpr64.rcx, 0xFFi32)!;
-        self.try_cmp_ri32(Gpr64.rcx, 64i32)!;
+        self.try_movq_xr(control, ctrl)!;
+        self.try_mov_rr64(Gpr64.r11, src)!;
+        self.try_movq_rx(Gpr64.rcx, control)!;
+        self.try_cmp_ri8(Gpr64.rcx, 64u8)!;
         self.try_jcc_label(CondCode.ae, zero_lbl)!;
-        self.try_mov_rm64(Gpr64.r11, rz_src)!;
         self.try_shr_cl(Gpr64.r11)!;
-        self.try_mov_mr64(rz_src, Gpr64.r11)!;
-        self.try_mov_rm64(Gpr64.rcx, rz_ctrl)!;
         self.try_shr_ri8(Gpr64.rcx, 8u6)!;
-        self.try_and_ri32(Gpr64.rcx, 0xFFi32)!;
-        self.try_test_rr64(Gpr64.rcx, Gpr64.rcx)!;
+        self.try_cmp_ri8(Gpr64.rcx, 0u8)!;
         self.try_jcc_label(CondCode.e, zero_lbl)!;
-        self.try_cmp_ri32(Gpr64.rcx, 64i32)!;
+        self.try_cmp_ri8(Gpr64.rcx, 64u8)!;
         self.try_jcc_label(CondCode.ae, done_lbl)!;
-        self.try_mov_ri32(Gpr64.r11, 1u32)!;
+
+        -- For 1..63, -len modulo 64 is the number of high bits to clear.
+        self.try_neg_r64(Gpr64.rcx)!;
         self.try_shl_cl(Gpr64.r11)!;
-        self.try_sub_ri32(Gpr64.r11, 1i32)!;
-        self.try_mov_rm64(Gpr64.rcx, rz_src)!;
-        self.try_and_rr64(Gpr64.r11, Gpr64.rcx)!;
+        self.try_shr_cl(Gpr64.r11)!;
         self.try_jmp_label(done_lbl)!;
         self.bind_label(zero_lbl)!;
         self.try_xor_rr32(Gpr64.r11, Gpr64.r11)!;
         self.bind_label(done_lbl)!;
         if dst != Gpr64.rcx {
-            self.try_mov_rm64(Gpr64.rcx, rz_rcx)!;
+            self.try_movq_rx(Gpr64.rcx, saved)!;
         }
         self.try_mov_rr64(dst, Gpr64.r11)!;
+        self.try_test_rr64(dst, dst)!;
     }
 
     -- =========================================================================
@@ -655,6 +649,158 @@ where
         }
     }
 
+    -- Put the leading one at bit 63 for unsigned long division. A
+    -- subnormal starts at the minimum normal exponent without the
+    -- implicit bit. The exponent offset keeps both counters positive
+    -- while shifting even the smallest subnormal into position.
+    fn try_normalize_significand(
+        *self,
+        value: Gpr64,
+        exponent: Gpr64,
+        fraction: u6,
+    ) -> ![AllocErr, X86EncodeErr] void {
+        let denorm = self.try_alloc_label()!;
+        let ready = self.try_alloc_label()!;
+        self.try_shl_ri8(value, (64u32 - fraction.as(u32)).as(u6))!;
+        self.try_cmp_ri32_w32(exponent, 64i32)!;
+        self.try_jcc_label(CondCode.e, denorm)!;
+        self.try_shr_ri8(value, 1u6)!;
+        self.try_btc_ri8(value, 63u6)!;
+        self.try_jmp_label(ready)!;
+        self.bind_label(denorm)!;
+        self.try_test_rr64(value, value)!;
+        self.try_jcc_label(CondCode.s, ready)!;
+        self.try_sub_ri32(exponent, 1i32)!;
+        self.try_add_rr64(value, value)!;
+        self.try_jmp_label(denorm)!;
+        self.bind_label(ready)!;
+    }
+
+    -- IEEE binary fmod (truncated quotient). Reducing significands
+    -- directly avoids a rounded quotient, overflow and cancellation.
+    -- Both tiers reserve xmm14/15; save two temporary counters there
+    -- so no stack storage or extra register clobbers are needed.
+    fn try_emit_float_rem(
+        *self,
+        dst: Gpr64,
+        lhs: Gpr64,
+        rhs: Gpr64,
+        single: bool,
+    ) -> ![AllocErr, X86EncodeErr] void {
+        let fraction = if single { 23u6 } else { 52u6 }
+        let sign = if single { 31u6 } else { 63u6 }
+        let clear = if single { 33u6 } else { 1u6 }
+        let inf = if single { 0x7F80_0000u64 } else { 0x7FF0_0000_0000_0000u64 }
+        let x = dst;
+        let y = scalar_scratch(dst);
+        let ex = when {
+            lhs != Gpr64.rax and dst != Gpr64.rax => Gpr64.rax,
+            lhs != Gpr64.rcx and dst != Gpr64.rcx => Gpr64.rcx,
+            else => Gpr64.rdx,
+        }
+        let ey = if dst == Gpr64.rsi { Gpr64.rdi } else { Gpr64.rsi }
+        let saved_ex = XmmReg.from_u8(14u8).unwrap();
+        let saved_ey = XmmReg.from_u8(15u8).unwrap();
+        self.try_movq_xr(saved_ex, ex)!;
+        self.try_movq_xr(saved_ey, ey)!;
+
+        -- Snapshot rhs first, including when the destination aliases
+        -- rhs or the dividend arrived in the reserved scratch register.
+        self.try_mov_rr64(ex, rhs)!;
+        if single {
+            self.try_mov_rr32(x, lhs)!;
+        } else {
+            self.try_mov_rr64(x, lhs)!;
+        }
+        self.try_mov_rr64(y, ex)!;
+        self.try_mov_rr64(ex, x)!;
+        self.try_shl_ri8(ex, clear)!;
+        self.try_shr_ri8(ex, clear)!;
+        self.try_shl_ri8(y, clear)!;
+        self.try_shr_ri8(y, clear)!;
+        let invalid = self.try_alloc_label()!;
+        let done = self.try_alloc_label()!;
+        self.try_jcc_label(CondCode.e, invalid)!;
+        self.try_mov_ri64(ey, inf)!;
+        self.try_cmp_rr64(ex, ey)!;
+        self.try_jcc_label(CondCode.ae, invalid)!;
+        self.try_cmp_rr64(y, ey)!;
+        self.try_jcc_label(CondCode.a, invalid)!;
+        self.try_cmp_rr64(ex, y)!;
+        self.try_jcc_label(CondCode.b, done)!;
+
+        -- Keep the original sign in ey's high bit. Only the low
+        -- halves participate in exponent comparisons.
+        self.try_mov_rr64(ey, y)!;
+        self.try_shr_ri8(ey, fraction)!;
+        self.try_add_ri32(ey, 64i32)!;
+        let positive = self.try_alloc_label()!;
+        self.try_cmp_rr64(x, ex)!;
+        self.try_jcc_label(CondCode.e, positive)!;
+        self.try_btc_ri8(ey, 63u6)!;
+        self.bind_label(positive)!;
+        self.try_mov_rr64(x, ex)!;
+        self.try_shr_ri8(ex, fraction)!;
+        self.try_add_ri32(ex, 64i32)!;
+        self.try_normalize_significand(x, ex, fraction)!;
+        self.try_normalize_significand(y, ey, fraction)!;
+
+        -- At each exponent x < 2*y. Carry from doubling x represents
+        -- a 65th bit, so the next subtraction is then unconditional.
+        let compare = self.try_alloc_label()!;
+        let subtract = self.try_alloc_label()!;
+        let next = self.try_alloc_label()!;
+        let pack = self.try_alloc_label()!;
+        let restore_sign = self.try_alloc_label()!;
+        self.bind_label(compare)!;
+        self.try_cmp_rr64(x, y)!;
+        self.try_jcc_label(CondCode.b, next)!;
+        self.bind_label(subtract)!;
+        self.try_sub_rr64(x, y)!;
+        self.try_jcc_label(CondCode.e, restore_sign)!;
+        self.bind_label(next)!;
+        self.try_cmp_rr32(ex, ey)!;
+        self.try_jcc_label(CondCode.e, pack)!;
+        self.try_sub_ri32(ex, 1i32)!;
+        self.try_add_rr64(x, x)!;
+        self.try_jcc_label(CondCode.b, subtract)!;
+        self.try_jmp_label(compare)!;
+
+        -- At the minimum exponent the implicit bit becomes explicit.
+        -- All discarded bits are zero since the remainder is a multiple
+        -- of the smaller operand's least significant representable bit.
+        let right = self.try_alloc_label()!;
+        let encode = self.try_alloc_label()!;
+        self.bind_label(pack)!;
+        self.try_cmp_ri32(ex, 65i32)!;
+        self.try_jcc_label(CondCode.b, right)!;
+        self.try_jcc_label(CondCode.e, encode)!;
+        self.try_test_rr64(x, x)!;
+        self.try_jcc_label(CondCode.s, encode)!;
+        self.try_sub_ri32(ex, 1i32)!;
+        self.try_add_rr64(x, x)!;
+        self.try_jmp_label(pack)!;
+        self.bind_label(right)!;
+        self.try_add_ri32(ex, 1i32)!;
+        self.try_shr_ri8(x, 1u6)!;
+        self.try_jmp_label(pack)!;
+        self.bind_label(encode)!;
+        self.try_sub_ri32(ex, 65i32)!;
+        self.try_shl_ri8(ex, fraction)!;
+        self.try_shr_ri8(x, 63u6 - fraction)!;
+        self.try_add_rr64(x, ex)!;
+        self.bind_label(restore_sign)!;
+        self.try_shr_ri8(ey, 63u6)!;
+        self.try_shl_ri8(ey, sign)!;
+        self.try_or_rr64(x, ey)!;
+        self.try_jmp_label(done)!;
+        self.bind_label(invalid)!;
+        self.try_mov_ri64(x, if single { 0x7FC0_0000u64 } else { 0x7FF8_0000_0000_0000u64 })!;
+        self.bind_label(done)!;
+        self.try_movq_rx(ex, saved_ex)!;
+        self.try_movq_rx(ey, saved_ey)!;
+    }
+
     pub fn try_emit_float_binary_gp(
         *self,
         dst: Gpr64,
@@ -674,40 +820,7 @@ where
         let x15 = XmmReg.from_u8(if swap_scratch { 14u8 } else { 15u8 }).unwrap();
 
         if op == .rem {
-            -- `a % b = a - trunc(a / b) * b`.
-            -- Save `lhs` / `rhs` in SysV red-zone slots `[rsp - 8]` / `[rsp - 16]` so
-            -- `dst == lhs` / `dst == rhs` aliasing is safe even when
-            -- truncation needs both reserved spill registers.
-            let rz_lhs = MemAddr.disp(Gpr64.rsp, -8i32);
-            let rz_rhs = MemAddr.disp(Gpr64.rsp, -16i32);
-            self.try_mov_mr64(rz_lhs, lhs)!;
-            self.try_mov_mr64(rz_rhs, rhs)!;
-            self.try_load_f_xmm(x14, lhs, is_f32)!;
-            self.try_load_f_xmm(x15, rhs, is_f32)!;
-            if is_f32 {
-                self.try_divss(x14, x15)!;
-            } else {
-                self.try_divsd(x14, x15)!;
-            }
-            self.try_store_f_xmm(dst, x14, is_f32)!;
-            self.try_emit_float_round_kernel(dst, dst, .trunc, is_f32)!;
-            self.try_load_f_xmm(x14, dst, is_f32)!;
-            self.try_mov_rm64(Gpr64.r11, rz_rhs)!;
-            self.try_load_f_xmm(x15, Gpr64.r11, is_f32)!;
-            if is_f32 {
-                self.try_mulss(x14, x15)!;
-            } else {
-                self.try_mulsd(x14, x15)!;
-            }
-            self.try_mov_rm64(Gpr64.r11, rz_lhs)!;
-            self.try_load_f_xmm(x15, Gpr64.r11, is_f32)!;
-            if is_f32 {
-                self.try_subss(x15, x14)!;
-            } else {
-                self.try_subsd(x15, x14)!;
-            }
-            self.try_store_f_xmm(dst, x15, is_f32)!;
-            return;
+            return self.try_emit_float_rem(dst, lhs, rhs, is_f32);
         }
 
         if not reuse_lhs {
@@ -977,7 +1090,7 @@ where
         -- Unsigned conversions modify the input. Preserve live SSA
         -- operands and copy spills before reusing the second scratch.
         if src != x14 {
-            self.try_vmovdqu_xx(x14, src)!;
+            self.try_movdqu_xx(x14, src)!;
         }
         kind match {
             .f32_to_u8_sat

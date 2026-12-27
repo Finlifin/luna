@@ -739,6 +739,7 @@ where
                 self.release_use(l_guard);
                 if not feats.bmi1 {
                     self.regs.mark_used(Gpr64.r11);
+                    self.vec_used.* = (self.vec_used.*'bitvec or 0xC000u16'bitvec).as(u16);
                 }
                 bx_res!;
             },

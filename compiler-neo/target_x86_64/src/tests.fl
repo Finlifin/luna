@@ -120,6 +120,7 @@ use luna_pipeline.{
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use regs.{ActiveMaskReg, CondCode, Gpr64, IndexReg, KMaskReg, MemAddr, OpSize, Scale, XmmReg, YmmReg, ZmmReg}
 use relax.{LayoutEdit, try_record_branches}
+use simd_swizzle_sse2_tests.{push_le64, run_x86_64_fn_3ptrs}
 use std.mem.ArenaAllocator;
 use std.prelude.*;
 use switch_phf.{SwitchDispatchKind, try_plan_gamma_switch, try_solve_switch_phf}
@@ -621,6 +622,147 @@ test float_rounding_keeps_the_original_when_spilled_to_scratch {
         _ => std.panic.panic("float negation failed"),
     }
     assert_bytes_eq(neg.finish().unwrap().as_bytes(), [0x49u8, 0x0Fu8, 0xBAu8, 0xFBu8, 63u8].as_slice());
+}
+
+-- Exercise actual register aliases with the ELF test runner. SysV gives
+-- the test stub a red zone; place sentinels there to check that the
+-- instruction sequence also works for ABIs with no such reservation.
+fn run_scalar_kernel(dst: Gpr64, lhs: Gpr64, rhs: Gpr64, a: u64, b: u64, width: u32) -> u64 {
+    let canary = 0x7812_E493_4321_1567u64;
+    var code = CodeBuffer.new();
+    code.mov_ri64(Gpr64.r8, canary);
+    for offset in [-8i32, -16i32, -24i32] {
+        code.mov_mr64(MemAddr.disp(Gpr64.rsp, offset), Gpr64.r8);
+    }
+    code.mov_ri64(Gpr64.rcx, canary);
+    code.mov_ri64(lhs, a);
+    code.mov_ri64(rhs, b);
+    if width == 0u32 {
+        code.try_emit_baseline_bextr(dst, lhs, rhs)! {
+            _ => std.panic.panic("failed to encode BEXTR fallback"),
+        }
+    } else {
+        code.try_emit_float_binary_gp(dst, lhs, rhs, .rem, width)! {
+            _ => std.panic.panic("failed to encode floating remainder"),
+        }
+    }
+    code.mov_rr64(Gpr64.rax, dst);
+    var offset = 0i32;
+    for disp in [-8i32, -16i32, -24i32] {
+        code.mov_rm64(Gpr64.r8, MemAddr.disp(Gpr64.rsp, disp));
+        code.mov_mr64(MemAddr.disp(Gpr64.rdx, offset), Gpr64.r8);
+        offset += 8i32;
+    }
+    code.mov_mr64(MemAddr.disp(Gpr64.rdx, offset), Gpr64.rcx);
+    code.ret();
+    let expected_rcx = when {
+        lhs == Gpr64.rcx => a,
+        rhs == Gpr64.rcx => b,
+        else => canary,
+    }
+    let resolved = code.finish().unwrap();
+    let (observed, result) =
+        run_x86_64_fn_3ptrs("scalar", resolved.as_bytes(), Slice<u8>.empty(), Slice<u8>.empty(), 32usize);
+    var expected = Vec<u8>.new();
+    for _ in 0usize..3usize {
+        push_le64(expected.ref, canary);
+    }
+    push_le64(expected.ref, if dst == Gpr64.rcx { result } else { expected_rcx });
+    assert_bytes_eq(observed.as_slice(), expected.as_slice());
+    result
+}
+
+test baseline_bextr_preserves_stack_and_shift_register {
+    for dst in [Gpr64.rax, Gpr64.rcx, Gpr64.r11] {
+        for start in [0u32, 3u32, 63u32, 64u32, 255u32] {
+            for length in [0u32, 1u32, 57u32, 64u32, 255u32] {
+                let value = 0x8CAD_BEEF_1357_2468u64;
+                let control = 0xBBBB_0000u64 + length.as(u64) * 256u64 + start.as(u64);
+                let shifted = if start >= 64u32 { 0u64 } else { value.wrapping_shr(start) }
+                let expected = if length >= 64u32 {
+                    shifted
+                } else {
+                    builtin.math.bit_and(shifted, 1u64.wrapping_shl(length) - 1u64)
+                }
+                std.panic.assert_eq(run_scalar_kernel(dst, .rcx, .r11, value, control, 0u32), expected);
+            }
+        }
+    }
+    std.panic.assert_eq(run_scalar_kernel(.r11, .r11, .rcx, 0xF2u64, 0x402u64, 0u32), 12u64);
+}
+
+test baseline_remainder_is_exact_and_preserves_stack {
+    for dst in [Gpr64.rax, Gpr64.r11, Gpr64.rcx] {
+        -- 2^100 mod 3 is 1. Truncating a rounded quotient loses the unit.
+        std
+            .panic
+            .assert_eq(
+                run_scalar_kernel(
+                    dst,
+                    .rcx,
+                    .r11,
+                    0x4630_0000_0000_0000u64,
+                    0x4008_0000_0000_0000u64,
+                    64u32,
+                ),
+                0x3FF0_0000_0000_0000u64,
+            );
+        std
+            .panic
+            .assert_eq(
+                run_scalar_kernel(dst, .r11, .rcx, 0xF180_0000u64, 0x4040_0000u64, 32u32),
+                0xBF80_0000u64,
+            );
+    }
+
+    -- Subnormal operands, both normal and subnormal dividends, signed
+    -- zero, finite modulo infinity, invalid divisors and NaNs.
+    std.panic.assert_eq(run_scalar_kernel(.rsi, .rdi, .rsi, 17u64, 6u64, 64u32), 5u64);
+    std.panic.assert_eq(run_scalar_kernel(.rcx, .rcx, .rdi, 0x7FEF_FFFF_FFFF_FFFFu64, 3u64, 64u32), 2u64);
+    std.panic.assert_eq(run_scalar_kernel(.r11, .r11, .r10, 0x0080_0001u64, 5u64, 32u32), 4u64);
+    std
+        .panic
+        .assert_eq(
+            run_scalar_kernel(.r10, .r11, .r10, 0xC000_0000u64, 0x3F80_0000u64, 32u32),
+            0x8000_0000u64,
+        );
+    std
+        .panic
+        .assert_eq(
+            run_scalar_kernel(.rax, .rax, .rsi, 0x8000_0000_0000_0001u64, 0x7FF0_0000_0000_0000u64, 64u32),
+            0x8000_0000_0000_0001u64,
+        );
+    std.panic.assert_eq(run_scalar_kernel(.rcx, .rax, .rsi, 42u64, 0u64, 32u32), 0x7FC0_0000u64);
+    std
+        .panic
+        .assert_eq(
+            run_scalar_kernel(.rdi, .rcx, .rax, 0x7FF0_0000_0000_0000u64, 1u64, 64u32),
+            0x7FF8_0000_0000_0000u64,
+        );
+    std.panic.assert_eq(run_scalar_kernel(.r11, .rcx, .r11, 0u64, 0x7FC0_0001u64, 32u32), 0x7FC0_0000u64);
+}
+
+test baseline_unsigned_conversion_copies_live_xmm_operands_with_sse2 {
+    for
+        kind in [
+            FlowScalarConvKind.f32_to_u64,
+            FlowScalarConvKind.f64_to_u64,
+            FlowScalarConvKind.f32_to_u8_sat,
+            FlowScalarConvKind.f64_to_u32_sat,
+        ]
+    {
+        var code = CodeBuffer.new();
+        code.try_float_to_int(.rax, XmmReg.from_u8(7u8).unwrap(), kind)! {
+            _ => std.panic.panic("failed to encode unsigned conversion"),
+        }
+        let resolved = code.finish().unwrap();
+
+        -- MOVDQU xmm14, xmm7, without an AVX prefix.
+        let prefix = [0xF3u8, 0x44u8, 0x0Fu8, 0x6Fu8, 0xF7u8];
+        for i in 0usize..prefix.len() {
+            std.panic.assert_eq(resolved.as_bytes()[i].*, prefix[i].*);
+        }
+    }
 }
 
 test float_to_unsigned_preserves_the_high_half_in_spill_registers {
