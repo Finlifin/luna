@@ -215,6 +215,29 @@ test zero_niche_handles_and_layout_invariants {
     std.panic.assert_eq(dop.opcode_u16(), 345u16);
 }
 
+test packet_aux_can_borrow_a_prior_extra_range_across_growth {
+    var g = FlowGraph.new(test_phys_key(1u32), SymId.empty);
+    let _ = g.push_extra_words([7u32, 8u32, 9u32, 10u32].as_slice());
+    for _ in 0usize..3usize {
+        let _ = g.push_extra_words(g.extra_slice());
+    }
+    let empty = Slice<StateChainId>.empty();
+    let widths = [0usize, 3usize, 8usize, 9usize, 28usize];
+    for sample in 0usize..widths.len() {
+        let width = widths[sample].*;
+        let start = g.extra_len();
+        let aux = g.extra_slice().slice(1usize, 1usize + width).unwrap();
+        let _ = g.encode_packet(Slice<FlowValId>.empty(), empty, Slice<TypeId>.empty(), empty, aux);
+        std.panic.assert_eq(g.extra_len(), start + 4usize + width);
+        for i in 0usize..4usize {
+            std.panic.assert_eq(g.extra_word(start + i).unwrap(), 0u32);
+        }
+        for i in 0usize..width {
+            std.panic.assert_eq(g.extra_word(start + 4usize + i).unwrap(), 7u32 + ((i + 1usize) % 4usize).as(u32));
+        }
+    }
+}
+
 test flow_tx_commit_rollback_monotonic_epoch_and_lazy_envs {
     var pool = SemanticPool.new();
     let ty_i32 = test_type_i32(pool.ref);

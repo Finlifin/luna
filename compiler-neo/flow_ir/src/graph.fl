@@ -539,10 +539,7 @@ where
         let start = self.extra.len();
         let count = words.len();
         return error AllocErr.InvalidLayout while start + count > u32.MAX.as(usize);
-        self.extra.try_reserve(count)!;
-        for i in 0usize..count {
-            self.extra.try_push(words[i].*)!;
-        }
+        self.extra.try_extend_from_slice(words)!;
         ExtraSlice.new(start.as(u32), count.as(u32)).ok_or(AllocErr.InvalidLayout)
     }
 
@@ -571,6 +568,20 @@ where
         let total =
             4usize + val_in.len() + state_in.len() + val_out_tys.len() + state_out.len() + aux.len();
         return error AllocErr.InvalidLayout while start + total > u32.MAX.as(usize);
+        -- An auxiliary slice can refer to an earlier packet in extra.
+        -- Finish reading it before any growth. Keep short operands inline
+        -- and use the graph's allocator for a larger temporary copy.
+        let count = aux.len();
+        var short_words = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+        var long_words = Vec<u32, .A = A, .allocator = alloc>.new();
+        if count <= short_words.len() {
+            for i in 0usize..count {
+                short_words[i].* = aux[i].*;
+            }
+        } else {
+            long_words.try_extend_from_slice(aux)!;
+        }
+
         self.extra.try_reserve(total)!;
         self.extra.try_push(val_in.len().as(u32))!;
         self.extra.try_push(state_in.len().as(u32))!;
@@ -588,8 +599,10 @@ where
         for i in 0usize..state_out.len() {
             self.extra.try_push(state_out[i].*.raw_u32())!;
         }
-        for i in 0usize..aux.len() {
-            self.extra.try_push(aux[i].*)!;
+        if count <= short_words.len() {
+            self.extra.try_extend_from_slice(short_words.as_slice().slice(0usize, count).unwrap())!;
+        } else {
+            self.extra.try_extend_from_slice(long_words.as_slice())!;
         }
         pack2(start.as(u32), total.as(u32))
     }
