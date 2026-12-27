@@ -451,7 +451,9 @@ where
                 .fn_addr
                 or .static_addr
                 or .const_addr => self.try_lower_sym_addr(graph, nid, hot.data, body)!,
-                .stack_slot => self.try_lower_stack_slot(graph, nid, hot.data, body)!,
+                -- The producer emits link, witness, mask and restoration
+                -- stores explicitly. Supply the frame-local address here.
+                .stack_slot or .osdc_drop_node => self.try_lower_stack_slot(graph, nid, hot.data, body)!,
                 .int_binary => self.try_lower_int_binary(graph, nid, body)!,
                 .float_binary or .float_unary => self.try_lower_float(graph, nid, body, hot.op == .float_binary)!,
                 .int_unary => self.try_lower_int_unary(graph, nid, body)!,
@@ -475,7 +477,7 @@ where
                 .simd_op => self.try_lower_simd_op(graph, nid, body)!,
                 .simd_mem => self.try_lower_simd_mem(graph, nid, body)!,
                 .byte_scan_vec => self.try_lower_byte_scan_vec(graph, nid, body)!,
-                .apply_direct => self.try_lower_apply_direct(graph, nid, body)!,
+                .apply_direct or .osdc_drop_call => self.try_lower_apply_direct(graph, nid, body)!,
                 .opt_some => self.try_lower_opt_some(graph, nid, body)!,
                 .err_wrap => self.try_lower_err_wrap(graph, nid, body)!,
                 .err_elim => self.try_lower_err_elim(graph, nid, body)!,
@@ -486,7 +488,6 @@ where
                 .seq_node => self.try_lower_seq_node(graph, nid, body)!,
                 .early_exit => self.try_lower_early_exit(graph, nid, body)!,
                 .runtime_trap => body.try_op(WasmNullaryOp.unreachable)!,
-                .osdc_drop_node => return error WasmErr.UnsupportedFlowOp,
                 _ => return error WasmErr.UnsupportedFlowOp,
             }
             break while hot.op == .early_exit or hot.op == .runtime_trap;
@@ -518,12 +519,17 @@ where
                     if raw == 0u32 { 8u32 } else { raw }
                 }
             },
+            .osdc_drop_node => {
+                return error WasmErr.MalformedFlowGraph while hot.flags.is_packet
+                    or hot.data != luna_flow_ir.OSDC_DROP_BYTES.as(u64);
+                luna_flow_ir.OSDC_DROP_BYTES
+            },
             .const_str => 16u32,
             .fn_addr => {
                 need_table.* = true;
                 0u32
             },
-            .apply_direct => {
+            .apply_direct or .osdc_drop_call => {
                 let abi = graph.call_abi_attr(nid).ok_or(WasmErr.MalformedFlowGraph)!;
                 if abi.ret_abi == FLOW_RET_ABI_PAIR16 { 16u32 } else { 0u32 }
             },

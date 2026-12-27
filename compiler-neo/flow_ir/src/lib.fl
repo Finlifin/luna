@@ -135,6 +135,7 @@ pub use ops.{
     FlowOpKind,
     FlowPacket,
     FlowScalarConvKind,
+    OSDC_DROP_BYTES,
     OverflowMode,
     RegionKind,
     SimdMemMode,

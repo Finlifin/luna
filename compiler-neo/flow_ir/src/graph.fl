@@ -321,7 +321,7 @@ where
         self.sret_bytes.* = if param.is_some() { bytes } else { 0u32 }
     }
 
-    -- Decode explicit `sret` and user argument port ranges for `apply_direct` / `apply_indirect` / `apply_dyn`.
+    -- Decode explicit sret and argument port ranges for calls and cleanup witnesses.
     pub fn call_abi_attr(*self, id: FlowNodeId) -> ?CallAbiAttr {
         let hot = self.hot_row(id)?;
         return null while not hot.flags.is_packet;
@@ -329,7 +329,13 @@ where
         let n_in = pkt.val_in.len_usize();
         let explicit = hot.flags.has_explicit_sret();
         hot.op match {
-            .apply_direct => {
+            .apply_direct or .osdc_drop_call => {
+                -- A cleanup witness consumes a target pointer followed by
+                -- zero or more delivery arguments and produces no value.
+                if hot.op == .osdc_drop_call {
+                    return null while n_in == 0usize or explicit or pkt.val_out_tys.len() != 0u32
+                        or pkt.aux.len() != 2u32 or self.packet_aux(pkt, 1usize) != FLOW_RET_ABI_SCALAR;
+                }
                 let ret_abi = self.packet_aux(pkt, 1usize).unwrap_or(FLOW_RET_ABI_SCALAR);
                 let ret_bytes = self.packet_aux(pkt, 2usize).unwrap_or(0u32);
                 let is_sret = explicit or ret_abi == FLOW_RET_ABI_SRET;

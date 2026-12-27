@@ -3547,3 +3547,84 @@ test calls_resolve_import_slots_and_share_memory_and_stack {
     }
     std.panic.assert(oversized);
 }
+
+fn wasm_effect(graph: *FlowGraph, op: FlowOpKind, unit: TypeId, args: Slice<FlowValId>, aux: Slice<u32>) {
+    let chain = [StateChainId.root_io];
+    let packet = graph.encode_packet(
+        args,
+        chain.as_slice(),
+        Slice<TypeId>.empty(),
+        chain.as_slice(),
+        aux,
+    );
+    let _ = graph.append_node(
+        FlowNodeHotRow {
+            op: op,
+            flags: FlowNodeFlags.STATEFUL_PACKET,
+            region: graph.root_region.*.unwrap(),
+            result_ty: unit,
+            data: packet,
+        },
+        FlowNodeColdRow { span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32 },
+        RuntimeEnvId.empty,
+    );
+}
+
+fn wasm_cleanup_fixture(size: u64, abi: u32) -> !WasmErr WasmLowerOutput {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let unit = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let symbol = SymId.new(104u32).unwrap();
+    var caller = control_fixture();
+    var cleanup = control_fixture();
+    cleanup.symbol = symbol;
+    let target = cleanup.alloc_typed_arg(word);
+    let delivery = cleanup.alloc_typed_arg(word);
+    wasm_effect(cleanup.ref, .mem_store, unit, [target, delivery].as_slice(), [24u32, 4u32].as_slice());
+    set_wasm_root(cleanup.ref, [target, delivery].as_slice(), Slice<FlowValId>.empty());
+
+    let prior = caller.alloc_typed_arg(word);
+    let mask = caller.alloc_typed_arg(word);
+    let head = wasm_node(caller.ref, .stack_slot, word, 8u64, false);
+    let node = wasm_node(caller.ref, .osdc_drop_node, word, size, false);
+    wasm_effect(caller.ref, .mem_store, unit, [node, prior].as_slice(), [0u32, 8u32].as_slice());
+    wasm_effect(caller.ref, .mem_store, unit, [head, node].as_slice(), [0u32, 8u32].as_slice());
+    let active = wasm_packet(caller.ref, .mem_load, word, [head].as_slice(), [0u32, 8u32].as_slice());
+    wasm_effect(caller.ref, .osdc_drop_call, unit, [active, mask].as_slice(), [0u32, abi].as_slice());
+    let observed = wasm_packet(caller.ref, .mem_load, word, [node].as_slice(), [24u32, 4u32].as_slice());
+    let prev = wasm_packet(caller.ref, .mem_load, word, [node].as_slice(), [0u32, 8u32].as_slice());
+    wasm_effect(caller.ref, .mem_store, unit, [head, prev].as_slice(), [0u32, 8u32].as_slice());
+    let restored = wasm_packet(caller.ref, .mem_load, word, [head].as_slice(), [0u32, 8u32].as_slice());
+    set_wasm_root(caller.ref, [prior, mask].as_slice(), [restored, observed].as_slice());
+    let imports = [symbol];
+    let functions = [
+        WasmFunction { graph: caller.ref, imports: imports.as_slice(), config: test_wasm_config() },
+        WasmFunction {
+            graph: cleanup.ref,
+            imports: Slice<SymId>.empty(),
+            config: test_wasm_config(),
+            exported: false,
+        },
+    ];
+    lower_wasm_program(functions.as_slice(), Slice<RodataEntry>.empty())
+}
+
+test wasm_cleanup_record_and_hidden_witness_have_distinct_storage_and_call_abis {
+    let bytes = luna_flow_ir.OSDC_DROP_BYTES.as(u64);
+    let out = wasm_cleanup_fixture(bytes, luna_flow_ir.FLOW_RET_ABI_SCALAR).unwrap();
+    std.panic.assert_eq(out.module.total_global_count(), 1usize);
+    std.panic.assert_eq(out.module.defined_func_count(), 2usize);
+    std.panic.assert_eq(out.product.header.exports.len(), 1usize);
+    std.panic.assert_eq(out.module.type_at(0usize).unwrap().results.len(), 2u32);
+    std.panic.assert_eq(out.module.type_at(1usize).unwrap().results.len(), 0u32);
+    let short = wasm_cleanup_fixture(bytes - 1u64, luna_flow_ir.FLOW_RET_ABI_SCALAR) match {
+        error WasmErr.MalformedFlowGraph => true,
+        _ => false,
+    }
+    std.panic.assert(short);
+    let invalid = wasm_cleanup_fixture(bytes, luna_flow_ir.FLOW_RET_ABI_SRET) match {
+        error WasmErr.MalformedFlowGraph => true,
+        _ => false,
+    }
+    std.panic.assert(invalid);
+}

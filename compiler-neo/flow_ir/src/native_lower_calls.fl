@@ -74,6 +74,7 @@ use ops.{
     FlowCmpKind,
     FlowIntBinOp,
     FlowNodeFlags,
+    OSDC_DROP_BYTES,
     OverflowMode,
 }
 use std.prelude.*;
@@ -85,7 +86,6 @@ const OSDC_DROP_THUNK_OFF: i32 = 8i32;
 const OSDC_DROP_FRAME_OFF: i32 = 16i32;
 const OSDC_DROP_MASK_OFF: i32 = 24i32;
 const OSDC_DROP_KIND_OFF: i32 = 28i32;
-const OSDC_DROP_BYTES: u32 = 32u32;
 
 struct CleanupLink {
     head: FlowValId,
