@@ -4690,3 +4690,60 @@ pub fn issue() -> &empty_view() ?builtin.Continuation {
         );
     }
 }
+
+#[test]
+fn nested_callback_carried_pointer_is_checked_against_input_elements() {
+    let dir = fresh_temp_dir("nested_callback_alias");
+    let source = r#"use std.prelude.*;
+struct Counter where T { address: usize, len: usize }
+struct Entry { address: usize, version: u64 }
+struct Log { entries: Vec<Entry> }
+fn apply(log: *Log, f: %c fn(*Log))
+where
+    c: Type.vars.Closure,
+    requires nonescaping_args(f),
+{
+    f(log);
+}
+fn inner(log: *Log, f: %c fn(*Log))
+where
+    c: Type.vars.Closure,
+    requires nonescaping_args(f),
+    requires separated(f'reach, log.entries.buffer()),
+{
+    f(log);
+}
+fn run(log: *Log, counter: *Counter<u64>) {
+    apply(log, |outer: *Log| {
+        inner(outer, |nested: *Log| { let _ = counter.len.*; });
+    });
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "disjoint", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let local = source.replace(
+        "fn run(log: *Log, counter: *Counter<u64>) {",
+        "fn run(log: *Log) { let owner = Counter<u64> { address: 0usize, len: 0usize } let counter = owner.ref;",
+    );
+    let (errors, diagnostics) = check_case(&dir, "local_capture", &local);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let paired = local
+        .replace("fn inner(log: *Log, f: %c fn(*Log))", "fn inner(log: *Log, f: %c fn(*Log), g: %d fn(*Log))")
+        .replace("requires separated(f'reach", "d: Type.vars.Closure, requires nonescaping_args(g), requires separated(g'reach, log.entries.buffer()), requires separated(f'reach")
+        .replace("counter.len.*; });", "counter.len.*; }, |other: *Log| { let _ = counter.address.*; });");
+    let (errors, diagnostics) = check_case(&dir, "two_callbacks", &paired);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (label, ty) in [("equal", "Counter<u64>"), ("inside", "EntryWithCounter")] {
+        let invalid = source
+            .replace(
+                "struct Log",
+                "struct EntryWithCounter { counter: Counter<u64>, version: u64 }\nstruct Log",
+            )
+            .replace("Vec<Entry>", &format!("Vec<{ty}>"));
+        let (errors, diagnostics) = check_case(&dir, label, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{label}: {diagnostics}"
+        );
+    }
+}

@@ -17568,6 +17568,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         mut frame: &SpecIrFrame<'_>,
         mut expr: ExprId,
         c: SeparatedCallContext,
+        captured: [Option<TermId>; 2],
     ) -> Option<(u32, TermId)> {
         let mut element = None;
         let mut carried = false;
@@ -17595,6 +17596,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 continue;
             }
             let ty = match slot {
+                _ if carried && slot == u32::from(c.param_a) => {
+                    captured[0].unwrap_or(TermId::ANY_TYPE)
+                }
+                _ if carried && slot == u32::from(c.param_b) => {
+                    captured[1].unwrap_or(TermId::ANY_TYPE)
+                }
+                // A different requirement can refer to a second callback.
+                // Retain its slot for pair filtering without assuming a type.
                 _ if carried => TermId::ANY_TYPE,
                 _ if slot != u32::from(c.param_a) && slot != u32::from(c.param_b) => {
                     TermId::ANY_TYPE
@@ -17628,6 +17637,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         frame: &SpecIrFrame<'_>,
         clause: ExprId,
         c: SeparatedCallContext,
+        captured: [Option<TermId>; 2],
         stack: &mut SmallVec<[DeclId; 8]>,
         found: &mut bool,
     ) -> bool {
@@ -17639,8 +17649,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             if let Some((l, r)) = self.range_condition(frame.body, expr) {
                 let (Some((a, x)), Some((b, y))) = (
-                    self.callback_storage(frame, l, c),
-                    self.callback_storage(frame, r, c),
+                    self.callback_storage(frame, l, c, captured),
+                    self.callback_storage(frame, r, c, captured),
                 ) else {
                     return false;
                 };
@@ -17686,7 +17696,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     let child = frame.child(spec.as_ref().as_ref(), args);
                     stack.push(decl);
-                    let ok = self.check_callback_clause(&child, spec.root, c, stack, found);
+                    let ok =
+                        self.check_callback_clause(&child, spec.root, c, captured, stack, found);
                     stack.pop();
                     if !ok {
                         return false;
@@ -17698,7 +17709,57 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         true
     }
 
-    fn callback_input_separated(&mut self, c: SeparatedCallContext) -> bool {
+    // A closure's carried view can contain a pointer from an enclosing
+    // capture. Use the actual origin of each dependency, never the type
+    // of the closure descriptor or an arbitrary first capture.
+    fn callback_capture_target(
+        &self,
+        dep: &ViewDep,
+        origin: Option<ResourceOrigin>,
+    ) -> Option<TermId> {
+        if dep.field != Projection::Whole
+            || dep.loaded_ptr
+            || dep.indirect_deref
+            || dep.from_connect
+            || dep.env_witness
+            || dep.interior_generation.is_some()
+            || dep.abstract_view.is_some()
+        {
+            return None;
+        }
+        let local = match origin? {
+            ResourceOrigin::Param(slot) if dep.origin_expr == self.body.root => slot as usize,
+            ResourceOrigin::Local(l)
+                if dep.origin_expr.is_some()
+                    && dep.origin_expr.index() < self.body.node_count()
+                    && matches!(self.body.expr_view(dep.origin_expr), ExprView::AddressOf(inner)
+                        if matches!(self.body.expr_view(inner), ExprView::Local(src) if src == l)) =>
+            {
+                return Some(self.body.locals.get(l.index())?.ty.core);
+            }
+            ResourceOrigin::Local(l)
+                if self
+                    .callback_aliases
+                    .iter()
+                    .any(|frame| frame.inputs.contains(&dep.node)) =>
+            {
+                l.index()
+            }
+            _ => return None,
+        };
+        let semantic_pool::TermData::Pointer(target) =
+            self.pt.fcu.pool.view(self.body.locals.get(local)?.ty.core)
+        else {
+            return None;
+        };
+        Some(target)
+    }
+
+    fn callback_input_separated(
+        &mut self,
+        c: SeparatedCallContext,
+        captured: [Option<TermId>; 2],
+    ) -> bool {
         let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(c.callee)) else {
             return false;
         };
@@ -17723,7 +17784,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         });
         let helpers = body.contracts.preconditions_slice(body.extra);
         for condition in primitive.chain(helpers.iter()) {
-            if !self.check_callback_clause(&frame, condition, c, &mut stack, &mut found) {
+            if !self.check_callback_clause(&frame, condition, c, captured, &mut stack, &mut found) {
                 return false;
             }
         }
@@ -17870,10 +17931,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         .iter()
                         .any(|frame| frame.may_alias(ld.node, rd.node))
                     && let Some(c) = call_ctx
-                    && !c.carried_a
-                    && !c.carried_b
                 {
-                    if !self.callback_input_separated(c)
+                    let captured = [
+                        self.callback_capture_target(ld, l_orig),
+                        self.callback_capture_target(rd, r_orig),
+                    ];
+                    if !self.callback_input_separated(c, captured)
                         && self.try_mark_reported(
                             diag_code::SEPARATED_UNPROVEN,
                             expr,
