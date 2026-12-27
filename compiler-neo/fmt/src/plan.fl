@@ -204,6 +204,14 @@ fn plan_node(
     let mark? = marks.get_ref(start.index()) else { return; }
     mark.note(tag, end.index());
 
+    -- Paths were visited in postorder. Keep nested macro imports in their
+    -- original order, including the subgroups of a public macro import.
+    if tag == AstTag.item_macro_use {
+        for i in start.index()..=end.index() {
+            marks.get_ref(i).unwrap().import_group.* = false;
+        }
+    }
+
     delimiter_plan(tree, id, tag, start, end, marks);
 
     if tag >= AstTag.expr_projection and tag <= AstTag.expr_nf_call {

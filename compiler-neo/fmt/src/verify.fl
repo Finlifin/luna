@@ -1,20 +1,20 @@
 {-
     Re-lex and re-parse a fresh snapshot. Ignore trivia and optional trailing
-    commas in structural AST hashes, count comments separately, and
-    canonicalize adjacent `use` / `@use` runs and grouped `{a, b}` import
+    commas in structural AST hashes, check ordered comment payloads and
+    canonicalize ordinary `use` runs and grouped `{a, b}` import
     sub-items while preserving multiplicity and all other declaration order.
 -}
 use config.FormatErr;
 use layout.token;
 use luna_base.{Blake3Hasher, Digest128, StringPool, emit_diag}
-use luna_lex.{TokenId, TokenKind, TokenStream, TriviaPiece, tokenize_file}
+use luna_lex.{TokenId, TokenKind, TokenStream, TriviaKind, TriviaPiece, tokenize_file}
 use luna_syntax.{AstId, AstTag, AstTree, parse_file}
 use source_map.{FileId, SourceMap}
 use std.prelude.*;
 
 struct Fingerprint {
     syntax: Digest128,
-    comments: usize,
+    comments: Digest128,
 }
 
 derive Clone, Copy, Eq for Fingerprint;
@@ -38,6 +38,34 @@ fn flush_sorted(items: *Vec<Digest128>, hash: *Blake3Hasher) {
         write_digest(hash, range[i].*);
     }
     items.clear();
+}
+
+-- Hash the punctuation and modifiers between children. Descendants are
+-- checked recursively, so commas synthesized inside a call stay optional.
+fn hash_shell(
+    tree: *AstTree<map, file>,
+    id: AstId,
+    hash: *Blake3Hasher,
+) where quote map: *SourceMap, quote file: FileId {
+    let first? = tree.first_token(id) else { return; }
+    let last = tree.last_token(id).unwrap_or(first);
+    var cursor = first.index();
+    for child in 0usize..=tree.child_count(id) {
+        let node = tree.child(id, child);
+        var end = last.index() + 1usize;
+        if node is c? do {
+            end = tree.first_token(c).unwrap_or(last).index();
+        }
+        while cursor < end {
+            let tok = TokenId.new(cursor.as(u32)).unwrap();
+            write_str_framed(hash, tree.token_text(tok).unwrap_or(""));
+            cursor += 1usize;
+        }
+        hash.write_u32(0u32);
+        if node is c? do {
+            cursor = tree.last_token(c).unwrap_or(last).index() + 1usize;
+        }
+    }
 }
 
 fn hash_ast_node(
@@ -96,6 +124,31 @@ fn hash_ast_node(
         }
     }
 
+    if
+        tag
+            matches .expr_range
+            or .pat_range
+            or .expr_return
+            or .expr_break
+            or .expr_continue
+            or .expr_resume
+            or .param_node
+            or .clause_param
+    {
+        hash_shell(tree, id, hash);
+    }
+
+    if tag == AstTag.item_macro_use {
+        let first? = tree.first_token(id) else { return; }
+        let last = tree.last_token(id).unwrap_or(first);
+        for i in first.index()..=last.index() {
+            let tok = TokenId.new(i.as(u32)).unwrap();
+            continue while tree.token_kind(tok) == TokenKind.punct_comma;
+            write_str_framed(hash, tree.token_text(tok).unwrap_or(""));
+        }
+        return;
+    }
+
     if tag matches .expr_token_buffer or .item_macro_define or .item_macro_call or .expr_macro_call {
         if tree.first_token(id) is first? do {
             let last = tree.last_token(id).unwrap_or(first);
@@ -145,14 +198,19 @@ fn hash_ast_node(
     }
 }
 
-fn comment_count(trivia: Slice<TriviaPiece>) -> usize {
-    var count = 0usize;
+fn hash_comments(hash: *Blake3Hasher, source: str, trivia: Slice<TriviaPiece>) {
     for i in 0usize..trivia.len() {
-        if trivia[i].*.is_comment() {
-            count += 1usize;
+        let piece = trivia[i].*;
+        continue while not piece.is_comment();
+        let text = source.slice(piece.start.as(u64), piece.end().as(u64)).unwrap();
+        write_str_framed(hash, piece.kind'tag_name);
+        if piece.kind == TriviaKind.line_comment {
+            -- normalize_comments may insert a space after the marker.
+            write_str_framed(hash, text.strip_prefix("--").unwrap_or(text).trim());
+        } else {
+            write_str_framed(hash, text);
         }
     }
-    count
 }
 
 fn fingerprint(
@@ -161,14 +219,13 @@ fn fingerprint(
     strings: *StringPool,
 ) -> Fingerprint where quote map: *SourceMap, quote file: FileId {
     var hash = Blake3Hasher.new();
-    var comments = 0usize;
+    var comments = Blake3Hasher.new();
+    let source = map.text(file).unwrap();
     for i in 0usize..tokens.len() {
-        comments +=
-            comment_count(tokens.leading_trivia(token(i)))
-                + comment_count(tokens.trailing_trivia(token(i)));
+        hash_comments(comments.ref, source, tokens.leading_trivia(token(i)));
+        hash_comments(comments.ref, source, tokens.trailing_trivia(token(i)));
     }
     var imports = Vec<Digest128>.new();
-    var active_import_tag: ?AstTag = null;
     let items = tree.top_levels();
     for i in 0usize..items.len() {
         let item = items[i].*;
@@ -176,20 +233,15 @@ fn fingerprint(
         var sub = Blake3Hasher.new();
         hash_ast_node(tree, strings, item.node, sub.ref);
         let key = sub.finish_128();
-        if tag == AstTag.item_use or tag == AstTag.item_macro_use {
-            if active_import_tag.is_some() and active_import_tag != tag {
-                flush_sorted(imports.ref, hash.ref);
-            }
-            active_import_tag = tag;
+        if tag == AstTag.item_use {
             imports.push(key);
         } else {
             flush_sorted(imports.ref, hash.ref);
-            active_import_tag = null;
             write_digest(hash.ref, key);
         }
     }
     flush_sorted(imports.ref, hash.ref);
-    Fingerprint { syntax: hash.finish_128(), comments: comments }
+    Fingerprint { syntax: hash.finish_128(), comments: comments.finish_128() }
 }
 
 use plan.Mark;
@@ -240,4 +292,23 @@ fn analyze_snapshot(layout: bool) -> !FormatErr Snapshot where quote map: *Sourc
         plan.plan(tree.ref, stream.ref, snapshot.marks.ref, snapshot.trivia.ref);
     }
     snapshot
+}
+
+fn distinct(before: str, after: str) {
+    let a = analyze(before, false).unwrap();
+    let b = analyze(after, false).unwrap();
+    std.panic.assert(a.fingerprint != b.fingerprint);
+}
+
+test semantic_tokens_and_comment_payloads_are_observable {
+    distinct("let x = 1..5;", "let x = 1..=5;");
+    distinct("let 1..5 = x;", "let 1..=5 = x;");
+    distinct("fn f() { return ok; }", "fn f() { return while ok; }");
+    distinct("fn f(self) {}", "fn f(*self) {}");
+    distinct("fn f(x: T) {}", "fn f(quote x: T) {}");
+    distinct("fn f(x: T) {}", "fn f(x :- T) {}");
+    distinct("-- alpha\nlet a = 1;", "-- beta\nlet a = 1;");
+    distinct("--% .max_width 40\nlet a = 1;", "--% .max_width 42\nlet a = 1;");
+    distinct("@use z.m; @use a.m;", "@use a.m; @use z.m;");
+    distinct("@use a.{z, b};", "@use a.{b, z};");
 }

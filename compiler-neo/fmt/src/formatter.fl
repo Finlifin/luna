@@ -2,7 +2,7 @@
     `luna_fmt.formatter` — 无损格式化主入口、差异检查与格式化后 AST 自验证契约。
 
     核心不变量：
-    - `verify = true` 时必须重 parse 格式化产物并核对：零词法/语法错误、注释条数完全守恒、
+    - `verify = true` 时必须重 parse 格式化产物并核对：零词法/语法错误、注释顺序与内容守恒（普通行注释忽略首尾空白）、
       规范 AST 结构指纹一致（允许在无内嵌注释时重排 `use` 语句）。
 -}
 use config.{FormatConfig, FormatErr}

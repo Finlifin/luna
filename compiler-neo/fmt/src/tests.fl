@@ -492,7 +492,7 @@ test unsafe_contextual_code_type_marks_angle_delimiter {
     std.panic.assert_eq(formatted(unspaced).as_str(), unspaced);
 }
 
-test grouped_imports_sub_sorting_and_at_use_reordering {
+test grouped_imports_sort_only_ordinary_use {
     let grouped = formatted("use std.collections.{VecDeque, HashMap, BTreeMap};\n");
     std.panic.assert_eq(grouped.as_str(), "use std.collections.{BTreeMap, HashMap, VecDeque};\n");
 
@@ -508,7 +508,7 @@ test grouped_imports_sub_sorting_and_at_use_reordering {
         );
 
     let macros = formatted("@use z.macro_b;\n@use a.macro_a;\nuse b.item;\nuse a.item;\n");
-    std.panic.assert_eq(macros.as_str(), "@use a.macro_a;\n@use z.macro_b;\nuse a.item;\nuse b.item;\n");
+    std.panic.assert_eq(macros.as_str(), "@use z.macro_b;\n@use a.macro_a;\nuse a.item;\nuse b.item;\n");
 }
 
 test wrapped_closure_params_synthesize_trailing_comma {
@@ -540,4 +540,11 @@ test preserve_normalizes_comments_and_shields_raw_macros {
     std.panic.assert(text.contains("    if true { -- tight\n"));
     std.panic.assert(text.contains("\n  keep_raw_indent --keep_comment\n"));
     std.panic.assert(text.contains("        let   v = 1; -- also_tight\n"));
+}
+
+
+test macro_import_groups_preserve_alias_precedence {
+    let source = "@use z.raw as text;\n@use a.raw as text;\npub @use a.{z, b.{d, c}};\n";
+    let output = formatted(source);
+    std.panic.assert_eq(output.as_str(), source);
 }

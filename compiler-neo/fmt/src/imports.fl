@@ -1,6 +1,6 @@
 {-
-    Sort adjacent, comment-free top-level `use` and `@use` imports within
-    their visibility/macro partition, and lexicographically sort comment-free
+    Sort adjacent, comment-free top-level ordinary `use` imports within
+    their visibility partition, and lexicographically sort comment-free
     sub-items inside grouped `{b, a}` import braces.
 -}
 use config.FormatErr;
@@ -39,6 +39,8 @@ impl:order_imports Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         return false while i >= self.marks.*.len();
         let mark = self.mark(i);
         return false while not mark.top or not mark.import or self.kind(i) == TokenKind.punct_caret;
+        -- A macro alias can change how subsequent payloads are lexed.
+        return false while self.import_partition(i) >= 3u8;
         return false while self.import_partition(i) != self.import_partition(first);
         return false while i != first and self.line_gap(mark) == .paragraph;
 
