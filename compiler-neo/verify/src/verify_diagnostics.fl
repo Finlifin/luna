@@ -298,7 +298,15 @@ impl Context {
 
     fn start(self, code: DiagCode, site: ?ExprId, message: str) -> CompilerDiag {
         let span = if site is id? do { self.span(id) } else { self.declaration(self.source) }
-        CompilerDiag.new(code, .error_sev, span, message)
+        var diag = CompilerDiag.new(code, .error_sev, span, message);
+        let owner = self.body.owner.*;
+        if self.fc.upstream(owner).is_some() {
+            diag.pending_decl = owner;
+            if site is id? do {
+                diag.pending_at = self.body.spans_slice().get(id.index()).unwrap_or(ItemRelSpan.SYNTHETIC);
+            }
+        }
+        diag
     }
 }
 
@@ -310,17 +318,40 @@ fn help(d: *CompilerDiag, text: str) {
     d.try_add_help(text).unwrap();
 }
 
+-- A mounted dependency has no local declaration row. Its replay input
+-- still identifies the exact source owner, including an expansion site.
+fn replay_source(hir: ?*FileHir, owner: ?luna_hir.HirOwnerRecord) -> ?DeclSource {
+    let file = hir?;
+    let record = owner?;
+    let span = file.diag_span(record.node)?;
+    let rel = file.node(record.node)?.span;
+    return null while not rel.is_expansion() and rel.rel_start() > span.start;
+    DeclSource {
+        declaration: span,
+        pkg: file.pkg.*,
+        byte_origin: if rel.is_expansion() { span.start } else { span.start - rel.rel_start() },
+        file: file.file.*,
+        owner: record,
+    }
+}
+
 fn diagnostic(
     fc: *Fcu,
     body: *BodyIr,
     e: VerifyErr,
     hir: ?*FileHir,
     .sig: ?*Signature = null,
+    .owner: ?luna_hir.HirOwnerRecord = null,
 ) -> #emit_diag VerifyErr
 where
     outcomes read(fc, body, hir, sig) and io_effect(),
 {
-    let source? = fc.decls.source(body.owner.*) else { return e; }
+    let source = if fc.decls.source(body.owner.*) is local? do {
+        local
+    } else {
+        let mounted? = replay_source(hir, owner) else { return e; }
+        mounted
+    }
     let ctx = Context { fc: fc, body: body, source: source, hir: hir, sig: sig }
     var d = build(ctx, e);
     let name = fc.strings.get(source.owner.name).unwrap_or("");

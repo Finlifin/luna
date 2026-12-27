@@ -431,6 +431,7 @@ fn specialize(
             body.ref,
             bindings.world,
             .hir = input.hir,
+            .owner = input.owner(id),
             .assumptions = scope.ref,
             .runtime = bound.runtime,
             .actuals = actuals,
