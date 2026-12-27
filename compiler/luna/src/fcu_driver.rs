@@ -59,7 +59,7 @@ const CANONICAL_SYSROOT_ORDER: [&str; 6] =
 
 /// Exact telemetry, phase timings, `.flimg` cache stats, and memory report returned by
 /// [`check_path_fcu`].
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct FcuCheckReport {
     pub entry_path: PathBuf,
     pub primary_package: String,
@@ -572,8 +572,18 @@ pub fn analyze_path_fcu_for_lsp(
 ) -> Result<FcuLspAnalysis, String> {
     let build_ctx = FlimgBuildContext::default();
     let target = FcuTargetSpec::host();
-    match prepare_fcu_session_once(
-        entry, sysroot, cache_dir, jobs, true, false, None, &target, &build_ctx, false, false, true,
+    match prepare_fcu_session_with_diagnostics(
+        entry,
+        sysroot,
+        cache_dir,
+        jobs,
+        true,
+        false,
+        None,
+        &target,
+        &build_ctx,
+        false,
+        SessionDiagnostics::Inspect,
     ) {
         Ok(sess) => {
             let structured = sess.structured_diagnostics;
@@ -590,43 +600,12 @@ pub fn analyze_path_fcu_for_lsp(
                 ran_full_fcu: true,
             })
         }
-        Err(SessionPrepError::CorruptFlimgCache) => {
-            match prepare_fcu_session_once(
-                entry, sysroot, cache_dir, jobs, true, false, None, &target, &build_ctx, false,
-                true, true,
-            ) {
-                Ok(sess) => {
-                    let structured = sess.structured_diagnostics;
-                    Ok(FcuLspAnalysis {
-                        snapshot: Some(FcuInspectSnapshot {
-                            fcu: sess.fcu,
-                            exec: sess.exec,
-                            primary_fcu_id: sess.primary_fcu_id,
-                            primary_package: sess.primary_package,
-                            error_count: sess.error_count,
-                            diagnostics: sess.diagnostics,
-                        }),
-                        diagnostics: structured,
-                        ran_full_fcu: true,
-                    })
-                }
-                Err(SessionPrepError::FrontendDiagnostics(diags)) => Ok(FcuLspAnalysis {
-                    snapshot: None,
-                    diagnostics: diags,
-                    ran_full_fcu: false,
-                }),
-                Err(SessionPrepError::CorruptFlimgCache) => {
-                    Err("persistent .flimg cache corruption after eviction".to_string())
-                }
-                Err(SessionPrepError::Fatal(msg)) => Err(msg),
-            }
-        }
         Err(SessionPrepError::FrontendDiagnostics(diags)) => Ok(FcuLspAnalysis {
             snapshot: None,
             diagnostics: diags,
             ran_full_fcu: false,
         }),
-        Err(SessionPrepError::Fatal(msg)) => Err(msg),
+        Err(err) => Err(err.into_message()),
     }
 }
 
@@ -806,7 +785,7 @@ pub fn check_path_fcu_with_context(
     let t_total = Instant::now();
     let default_target = FcuTargetSpec::host();
     let eff_target = target.unwrap_or(&default_target);
-    let sess = prepare_fcu_session(
+    let sess = match prepare_fcu_session_with_diagnostics(
         entry,
         sysroot,
         cache_dir,
@@ -817,7 +796,15 @@ pub fn check_path_fcu_with_context(
         eff_target,
         build_ctx,
         build_ctx.debug.enabled(),
-    )?;
+        SessionDiagnostics::Report,
+    ) {
+        Ok(sess) => sess,
+        Err(SessionPrepError::Rejected(mut report)) => {
+            report.total_ms = elapsed_ms(t_total);
+            return Ok(*report);
+        }
+        Err(err) => return Err(err.into_message()),
+    };
 
     // Capture streaming BodyIr telemetry before releasing remaining transparent bodies.
     let live_bodies_after_verify = sess.fcu.body_store.live_count();
@@ -876,10 +863,30 @@ pub fn check_path_fcu_with_context(
     })
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SessionDiagnostics {
+    Emit,
+    Report,
+    Inspect,
+}
+
 enum SessionPrepError {
+    Rejected(Box<FcuCheckReport>),
     CorruptFlimgCache,
     FrontendDiagnostics(Vec<FcuLspDiagnostic>),
     Fatal(String),
+}
+
+impl SessionPrepError {
+    fn into_message(self) -> String {
+        match self {
+            Self::CorruptFlimgCache => "persistent .flimg cache corruption after eviction".into(),
+            Self::FrontendDiagnostics(_) | Self::Rejected(_) => {
+                "frontend diagnostics failed".into()
+            }
+            Self::Fatal(msg) => msg,
+        }
+    }
 }
 
 impl From<String> for SessionPrepError {
@@ -901,7 +908,7 @@ fn prepare_fcu_session(
     build_ctx: &FlimgBuildContext,
     debug_sources: bool,
 ) -> Result<PreparedFcuSession, String> {
-    match prepare_fcu_session_once(
+    prepare_fcu_session_with_diagnostics(
         entry,
         sysroot,
         cache_dir,
@@ -912,41 +919,45 @@ fn prepare_fcu_session(
         target,
         build_ctx,
         debug_sources,
-        false,
-        false,
-    ) {
-        Ok(sess) => Ok(sess),
-        Err(SessionPrepError::CorruptFlimgCache) => {
-            // One automatic retry after corrupt `.flimg`/`.flres` entries have been evicted,
-            // performing full chunk verification on any remaining cached `.flimg` files.
-            prepare_fcu_session_once(
-                entry,
-                sysroot,
-                cache_dir,
-                jobs,
-                include_bodies,
-                include_dev_dependencies,
-                protocol_overrides,
-                target,
-                build_ctx,
-                debug_sources,
-                true,
-                false,
-            )
-            .map_err(|e| match e {
-                SessionPrepError::CorruptFlimgCache => {
-                    "persistent .flimg cache corruption after eviction".to_string()
-                }
-                SessionPrepError::FrontendDiagnostics(_) => {
-                    "frontend diagnostics failed".to_string()
-                }
-                SessionPrepError::Fatal(msg) => msg,
-            })
-        }
-        Err(SessionPrepError::FrontendDiagnostics(_)) => {
-            Err("frontend diagnostics failed".to_string())
-        }
-        Err(SessionPrepError::Fatal(msg)) => Err(msg),
+        SessionDiagnostics::Emit,
+    )
+    .map_err(SessionPrepError::into_message)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_fcu_session_with_diagnostics(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    jobs: usize,
+    include_bodies: bool,
+    include_dev_dependencies: bool,
+    protocol_overrides: Option<(&str, &str)>,
+    target: &FcuTargetSpec,
+    build_ctx: &FlimgBuildContext,
+    debug_sources: bool,
+    mode: SessionDiagnostics,
+) -> Result<PreparedFcuSession, SessionPrepError> {
+    let prepare = |verify| {
+        prepare_fcu_session_once(
+            entry,
+            sysroot,
+            cache_dir,
+            jobs,
+            include_bodies,
+            include_dev_dependencies,
+            protocol_overrides,
+            target,
+            build_ctx,
+            debug_sources,
+            verify,
+            mode,
+        )
+    };
+    // Retry only after eviction, with full validation of every remaining chunk.
+    match prepare(false) {
+        Err(SessionPrepError::CorruptFlimgCache) => prepare(true),
+        other => other,
     }
 }
 
@@ -963,7 +974,7 @@ fn prepare_fcu_session_once(
     build_ctx: &FlimgBuildContext,
     debug_sources: bool,
     verify_all_flimg_chunks: bool,
-    silent_diagnostics: bool,
+    mode: SessionDiagnostics,
 ) -> Result<PreparedFcuSession, SessionPrepError> {
     let effective_jobs = jobs.clamp(1, fcu::MAX_THREADS);
 
@@ -1106,10 +1117,43 @@ fn prepare_fcu_session_once(
         rustc_span::source_map::SourceMap::new(rustc_span::source_map::FilePathMapping::empty());
     // Reserve BytePos(0)..BytePos(1) so zero-width spans at byte 0 never collide with DUMMY_SP.
     let _ = source_map.new_source_file(rustc_span::FileName::Custom("dummy".into()), " ".into());
-    let diag_ctx = if silent_diagnostics {
+    let diag_ctx = if mode != SessionDiagnostics::Emit {
         diagnostic::DiagnosticContext::new_silent(&source_map)
     } else {
         diagnostic::DiagnosticContext::new(&source_map)
+    };
+
+    // A failed frontend is a compilation result, even when no FCU exists yet.
+    // Render while the source map and all source overlays are still alive.
+    let reject_frontend = |stage: &str| match mode {
+        SessionDiagnostics::Emit => {
+            SessionPrepError::Fatal(crate::diagnostic_render::failure_summary(&diag_ctx, stage))
+        }
+        SessionDiagnostics::Inspect => SessionPrepError::FrontendDiagnostics(
+            extract_structured_frontend_diagnostics(&source_map, &diag_ctx),
+        ),
+        SessionDiagnostics::Report => {
+            let diagnostics: Vec<_> = diag_ctx
+                .diagnostics()
+                .iter()
+                .map(|d| diag_ctx.render_to_string(d))
+                .collect();
+            let (vm_hwm_kib, vm_rss_kib) = read_proc_mem_kib();
+            SessionPrepError::Rejected(Box::new(FcuCheckReport {
+                entry_path: entry.to_path_buf(),
+                primary_package: graph.packages[primary_idx].name.clone(),
+                jobs: effective_jobs,
+                total_packages: graph.packages.len(),
+                warm_resolve_hit,
+                discover_ms,
+                error_count: diag_ctx.error_count(),
+                diagnostic_count: diagnostics.len(),
+                diagnostics,
+                vm_hwm_kib,
+                vm_rss_kib,
+                ..FcuCheckReport::default()
+            }))
+        }
     };
 
     let parse_start_idx = if warm_resolve_hit { primary_idx } else { 0 };
@@ -1229,28 +1273,14 @@ fn prepare_fcu_session_once(
                     Ok(ok) => ok,
                     Err(err) => {
                         err.emit(&diag_ctx, sf.start_pos);
-                        if silent_diagnostics {
-                            return Err(SessionPrepError::FrontendDiagnostics(
-                                extract_structured_frontend_diagnostics(&source_map, &diag_ctx),
-                            ));
-                        }
-                        return Err(SessionPrepError::Fatal(
-                            crate::diagnostic_render::failure_summary(&diag_ctx, "macro expansion"),
-                        ));
+                        return Err(reject_frontend("macro expansion"));
                     }
                 };
             for err in &lex_errors {
                 err.emit(&diag_ctx, sf.start_pos);
             }
             if diag_ctx.has_errors() {
-                if silent_diagnostics {
-                    return Err(SessionPrepError::FrontendDiagnostics(
-                        extract_structured_frontend_diagnostics(&source_map, &diag_ctx),
-                    ));
-                }
-                return Err(SessionPrepError::Fatal(
-                    crate::diagnostic_render::failure_summary(&diag_ctx, "lexing"),
-                ));
+                return Err(reject_frontend("lexing"));
             }
             let mut parser = parse::parser::Parser::new(
                 &source_map,
@@ -1260,14 +1290,7 @@ fn prepare_fcu_session_once(
             );
             parser.parse(&diag_ctx);
             if diag_ctx.has_errors() {
-                if silent_diagnostics {
-                    return Err(SessionPrepError::FrontendDiagnostics(
-                        extract_structured_frontend_diagnostics(&source_map, &diag_ctx),
-                    ));
-                }
-                return Err(SessionPrepError::Fatal(
-                    crate::diagnostic_render::failure_summary(&diag_ctx, "parsing"),
-                ));
+                return Err(reject_frontend("parsing"));
             }
             let ast = parser.finalize();
             ast.validate_structure().map_err(|e| e.to_string())?;
@@ -1293,7 +1316,7 @@ fn prepare_fcu_session_once(
         )
         .map_err(|e| {
             e.emit(&diag_ctx, rustc_span::BytePos(0));
-            crate::diagnostic_render::failure_summary(&diag_ctx, "package resolution")
+            reject_frontend("package resolution")
         })?
     } else if upstream_count > 0 {
         let upstream_edges: Vec<resolve::DependencyEdge> = graph
@@ -1313,7 +1336,7 @@ fn prepare_fcu_session_once(
         )
         .map_err(|e| {
             e.emit(&diag_ctx, rustc_span::BytePos(0));
-            crate::diagnostic_render::failure_summary(&diag_ctx, "package resolution")
+            reject_frontend("package resolution")
         })?;
         if base.tree.errors.is_empty() && !diag_ctx.has_errors() {
             let encoded = resolve::encode_package_set_base_for_downstream(&base);
@@ -1330,7 +1353,7 @@ fn prepare_fcu_session_once(
         )
         .map_err(|e| {
             e.emit(&diag_ctx, rustc_span::BytePos(0));
-            crate::diagnostic_render::failure_summary(&diag_ctx, "package resolution")
+            reject_frontend("package resolution")
         })?
     } else {
         resolve::build_package_set_with_preludes(
@@ -1343,7 +1366,7 @@ fn prepare_fcu_session_once(
         )
         .map_err(|e| {
             e.emit(&diag_ctx, rustc_span::BytePos(0));
-            crate::diagnostic_render::failure_summary(&diag_ctx, "package resolution")
+            reject_frontend("package resolution")
         })?
     };
 
@@ -1351,14 +1374,7 @@ fn prepare_fcu_session_once(
         error.emit(&diag_ctx, rustc_span::BytePos(0));
     }
     if diag_ctx.has_errors() {
-        if silent_diagnostics {
-            return Err(SessionPrepError::FrontendDiagnostics(
-                extract_structured_frontend_diagnostics(&source_map, &diag_ctx),
-            ));
-        }
-        return Err(SessionPrepError::Fatal(
-            crate::diagnostic_render::failure_summary(&diag_ctx, "package resolution"),
-        ));
+        return Err(reject_frontend("package resolution"));
     }
     let frontend_resolve_ms = elapsed_ms(t_resolve);
 
@@ -1434,14 +1450,7 @@ fn prepare_fcu_session_once(
         }
 
         if diag_ctx.has_errors() {
-            if silent_diagnostics {
-                return Err(SessionPrepError::FrontendDiagnostics(
-                    extract_structured_frontend_diagnostics(&source_map, &diag_ctx),
-                ));
-            }
-            return Err(SessionPrepError::Fatal(
-                crate::diagnostic_render::failure_summary(&diag_ctx, "HIR lowering"),
-            ));
+            return Err(reject_frontend("HIR lowering"));
         }
 
         lowered_packages.push(LoweredPackage {
@@ -1462,7 +1471,7 @@ fn prepare_fcu_session_once(
         target_features: target.features.clone(),
         ..FcuConfig::default()
     });
-    if silent_diagnostics {
+    if mode == SessionDiagnostics::Inspect {
         fcu.cold_meta.literal_impls = Some(Default::default());
     }
     let mut ingest_report = IngestReport::default();
@@ -1771,11 +1780,21 @@ fn prepare_fcu_session_once(
         .iter()
         .filter(|d| d.severity == fcu::Severity::Error)
         .count();
-    let diagnostics: Vec<String> = sorted_diags
-        .iter()
-        .map(|d| render_fcu_diagnostic(&fcu, &source_map, &diag_ctx, d))
-        .collect();
-    let structured_diagnostics = if silent_diagnostics {
+    let mut diagnostics = Vec::new();
+    if mode == SessionDiagnostics::Report {
+        diagnostics.extend(
+            diag_ctx
+                .diagnostics()
+                .iter()
+                .map(|d| diag_ctx.render_to_string(d)),
+        );
+    }
+    diagnostics.extend(
+        sorted_diags
+            .iter()
+            .map(|d| render_fcu_diagnostic(&fcu, &source_map, &diag_ctx, d)),
+    );
+    let structured_diagnostics = if mode == SessionDiagnostics::Inspect {
         extract_structured_fcu_diagnostics(&fcu, &source_map, &sorted_diags)
     } else {
         Vec::new()

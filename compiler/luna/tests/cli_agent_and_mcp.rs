@@ -605,3 +605,50 @@ fn build_uses_dependency_overlays_without_contaminating_the_disk_build() {
         assert_eq!(std::fs::read_to_string(&src).unwrap(), original);
     }
 }
+
+#[test]
+fn frontend_failures_produce_one_json_report_without_stderr() {
+    let dir = fresh_temp_dir("frontend_reports");
+    let src = dir.join("broken.fl");
+    for (code, source) in [
+        ("E1001", r#"fn greeting() -> str { "hello }"#),
+        ("E2006", "fn f(a:bool, b:bool) -> bool { a && b }"),
+        ("E3004", "const X: u32 = $missing(1u32);"),
+        ("E4005", "fn f(carry:u32) -> u32 { carrx }"),
+        ("E4007", "fn f() {} fn f() {}"),
+        ("E5011", "fn add(x: i32, x: i32) -> i32 { x + x }"),
+    ] {
+        std::fs::write(&src, source).unwrap();
+        let response = Command::new(luna_bin())
+            .args([
+                "check",
+                "--format",
+                "json",
+                "--no-ansi",
+                "-j",
+                "2",
+                "--cache-dir",
+            ])
+            .arg(dir.join("cache"))
+            .arg(&src)
+            .output()
+            .unwrap();
+        assert_eq!(response.status.code(), Some(1), "{code}");
+        assert!(
+            response.stderr.is_empty(),
+            "{code}: {}",
+            String::from_utf8_lossy(&response.stderr)
+        );
+        let output = String::from_utf8(response.stdout).unwrap();
+        let report = JsonValue::parse(output.trim()).unwrap();
+        assert_eq!(report.get_bool("ok"), Some(false));
+        assert!(
+            report
+                .get_array("diagnostics")
+                .unwrap()
+                .iter()
+                .any(|d| d.get_str("code") == Some(code)),
+            "{output}"
+        );
+    }
+}
