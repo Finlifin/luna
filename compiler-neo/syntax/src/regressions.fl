@@ -953,3 +953,25 @@ test trailing_do_in_calls_method_chains_and_postfixes {
     std.panic.assert(saw_post_in_proj);
     std.panic.assert(saw_post_in_prop);
 }
+
+test declaration_modifiers_enforce_independent_axes_and_normal_form_heads {
+    for bad in [
+        "pure pure fn f() {}",
+        "comptime pure comptime fn f() {}",
+        "comptime quote fn f() {}",
+        "quote comptime fn f() {}",
+        "spec unsafe fn f() {}",
+        "async spec fn f() {}",
+        "verified atomic fn f() {}",
+    ] {
+        std.panic.assert(not issues(bad).is_empty());
+    }
+    for bad in ["fn Head<T: Type> -> Type = T;", "comptime fn Head<T: Type> -> Type = T;"] {
+        let found = issues(bad);
+        std.panic.assert_eq(found.len(), 1usize);
+        std.panic.assert_eq(found[0usize].code.*, diag_codes.E5010);
+    }
+    std.panic.assert(issues("pure unsafe fn f() {}").is_empty());
+    std.panic.assert(issues("pure comptime fn Head<T: Type> -> Type = T;").is_empty());
+    std.panic.assert(issues("quote fn f() {}").is_empty());
+}

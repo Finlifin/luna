@@ -124,7 +124,7 @@ where
     }
 
     fn effect_variant(*self, cp: ParseCheckpoint) -> !AllocErr void {
-        let info = Header.new(.package, self.modifiers());
+        let info = Header.new(.package, self.modifiers()!);
         let focus = self.tok();
         let key = self.name()!;
         self.require(.punct_lparen)!;

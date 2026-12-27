@@ -20,9 +20,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn modifiers(*self) -> FnModifiers {
+    fn modifiers(*self) -> !AllocErr FnModifiers {
         var flags = FnModifiers.NONE;
         while true {
+            let before = flags;
             self.peek() match {
                 .kw_pure => flags.is_pure = true,
                 .kw_unsafe => flags.is_unsafe = true,
@@ -38,7 +39,23 @@ where
                         and self.ahead(1usize) == TokenKind.kw_fn => flags.is_open = true,
                 _ => break,
             }
+            if before == flags {
+                self.complain("duplicate declaration modifier")!;
+            }
             self.bump();
+        }
+        if self.peek() == TokenKind.kw_fn {
+            let modes = flags.is_unsafe.as(u8) + flags.is_spec.as(u8)
+                + flags.is_verified.as(u8) + flags.is_atomic.as(u8);
+            if modes > 1u8 {
+                self.complain("choose one of unsafe, spec, verified and atomic")!;
+            }
+            if flags.is_quote and flags.is_comptime {
+                self.complain("quote functions cannot be comptime functions")!;
+            }
+            if flags.is_spec and flags.is_async {
+                self.complain("specification functions cannot be async")!;
+            }
         }
         flags
     }
@@ -106,7 +123,7 @@ where
         let entered = self.enter()!;
         return while not entered;
         let template_head = self.eat(.kw_template);
-        let flags = self.modifiers();
+        let flags = self.modifiers()!;
         let op = self.peek();
         self.bump();
 
@@ -210,6 +227,9 @@ where
                     self.bump();
                     self.parameters(.punct_rparen, false)!;
                 } else {
+                    if not header.flags.is_pure or not header.flags.is_comptime {
+                        self.complain("normal-form heads require pure comptime fn", .code = diag_codes.E5010)!;
+                    }
                     tag = AstTag.item_nf_head;
                 }
             },

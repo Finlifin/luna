@@ -78,7 +78,7 @@ where
     }
 
     fn fn_type(*self, cp: ParseCheckpoint, b: ParseBoundary) -> !AllocErr void {
-        let header = Header.new(.package, self.modifiers());
+        let header = Header.new(.package, self.modifiers()!);
         let focus = self.tok();
         self.require(.kw_fn)!;
         if self.eat(.punct_lt) {
