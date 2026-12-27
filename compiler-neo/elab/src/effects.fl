@@ -515,18 +515,24 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.packet(n, RawOp.effect_run, .expr(value), words.as_slice(), self.operand_type(row).unwrap())
     }
 
-    fn arm_pattern(*self, arm: HirNode) -> !ElabErr Tuple<HirNode, bool> {
-        let pattern = self.node(self.child(arm, 0usize)!);
+    fn arm_pattern(*self, arm: HirNode) -> !ElabErr Tuple<HirNode, bool, ?HirNodeId> {
+        var pattern = self.node(self.child(arm, 0usize)!);
+        let .pattern(head) = pattern.element else { return error ElabErr.InvalidPattern; }
+        var guard: ?HirNodeId = null;
+        if self.input.hir.*.pat_tag(head) == .guard_pat {
+            guard = self.child(pattern, 1usize)!;
+            pattern = self.node(self.child(pattern, 0usize)!);
+        }
         let .pattern(p) = pattern.element else { return error ElabErr.InvalidPattern; }
-        return (
-            self.node(self.child(pattern, 0usize)!),
-            true,
-        ) while self.input.hir.*.pat_tag(p) == .async_pat;
-        (pattern, false)
+        let asynchronous = self.input.hir.*.pat_tag(p) == .async_pat;
+        if asynchronous {
+            pattern = self.node(self.child(pattern, 0usize)!);
+        }
+        (pattern, asynchronous, guard)
     }
 
     fn arm_operation(*self, arm: HirNode) -> !ElabErr DeclId {
-        let (p, _) = self.arm_pattern(arm)!;
+        let (p, _, _) = self.arm_pattern(arm)!;
         let head = self.child(p, 0usize)!;
         operation_ref(fc, self.input.*, head).ok_or(ElabErr.UnknownName)
     }
@@ -593,7 +599,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn arm_explicit_operation(*self, arm: HirNode, op_id: DeclId) -> !ElabErr ?Operation {
-        let (p, _) = self.arm_pattern(arm)!;
+        let (p, _, _) = self.arm_pattern(arm)!;
         let head_id = self.child(p, 0usize)!;
         let head_node = self.node(head_id);
         if head_node.element is .pattern(pat_idx) do {
@@ -621,7 +627,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn check_arm_phase(*self, arm: HirNode, op: Operation) -> !ElabErr void {
-        let (_, asynchronous) = self.arm_pattern(arm)!;
+        let (_, asynchronous, _) = self.arm_pattern(arm)!;
         let id = op.id;
         if asynchronous != (op.abi == 3u32) {
             let source = self.input.*.span(self.child(arm, 0usize)!);
@@ -656,24 +662,27 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         arm: HirNode,
         op: Operation,
         result: TypeRef,
-        words: *Vec<BodyOperand>,
-    ) -> !ElabErr void {
+        domains: *PatternDomains,
+    ) -> !ElabErr luna_body_ir.MatchArm {
         let mark = self.unit.*.slots.len();
         self.check_arm_phase(arm, op)!;
-        let (app, _) = self.arm_pattern(arm)!;
+        let (app, _, condition) = self.arm_pattern(arm)!;
         return error ElabErr.InvalidPattern while app.children.len_usize() != op.count + 1usize;
         var patterns = Vec<PatId>.new();
-        var domains = PatternDomains {}
-
         for i in 0usize..op.count {
             let t = ty(self.signature_term(op.sig, i + 2usize)!);
-            patterns.push(self.pattern(self.child(app, i + 1usize)!, t, domains.ref)!);
+            patterns.push(self.pattern(self.child(app, i + 1usize)!, t, domains)!);
         }
 
         let pat = self.unit.*.body.tuple_pattern(patterns.as_slice(), .span = arm.span)! {
             _ => return error ElabErr.InvalidPattern,
         }
 
+        let guard: ?ExprId = if condition is id? do {
+            self.check(id, ty(TermId.ty_bool))!
+        } else {
+            null
+        }
         let target = if op.abi != 2u32 { ty(self.signature_term(op.sig, 0usize)!) } else { result }
         let outer = self.resume_type.*;
         let outer_returns = self.returns.*;
@@ -688,10 +697,45 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.resume_type.* = outer;
         self.returns.* = outer_returns;
         let branch = checked!;
-        words.push(.pat(pat));
-        words.push(.absent);
-        words.push(.expr(branch));
         self.unit.*.slots.truncate(mark);
+        luna_body_ir.MatchArm { pattern: pat, guard: guard, body: branch }
+    }
+
+    -- The root of this matrix is the operation's argument frame. All
+    -- scalar domains belong to its typed projections, never to a scalar
+    -- scrutinee at the root. Only the coverage result survives the probe.
+    fn handler_exhaustive(
+        *self,
+        op: Operation,
+        arms: Slice<luna_body_ir.MatchArm>,
+        domains: *PatternDomains,
+    ) -> !ElabErr bool {
+        let evidence = luna_body_ir.try_extract_domain_evidence(
+            self.unit.*.body.body,
+            fc.pool,
+            op.sig,
+            .pointer_bits = fc.target.pointer_bits.*.as(u32),
+            .literal_types = domains.literal_types.as_slice(),
+        )! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let mark = self.unit.*.body.checkpoint();
+        let plan = self
+            .unit
+            .*
+            .body
+            .compile_match(
+                ty(op.sig),
+                arms,
+                .domains = domains.variants.as_slice(),
+                .error_domains = domains.errors.view(),
+                .domain_evidence = evidence.as_evidence(),
+            )! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let exhaustive = self.unit.*.body.body.plan_of(plan).unwrap().is_exhaustive;
+        self.unit.*.body.rollback(mark);
+        exhaustive
     }
 
     fn handled_computation(*self, source: HirNodeId, .handler_node: ?HirNode = null) -> !ElabErr ExprId {
@@ -1549,10 +1593,10 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             self.resume_type.* = ty(res_sig);
 
             var ok = true;
-            let (app, _) = self.arm_pattern(arm)! {
+            let (app, _, condition) = self.arm_pattern(arm)! {
                 _ => {
                     ok = false;
-                    (arm, false)
+                    (arm, false, null)
                 },
             }
             if ok and app.children.len_usize() == op.count + 1usize {
@@ -1581,6 +1625,11 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 ok = false;
             }
 
+            if ok {
+                if condition is id? do {
+                    ok = self.check(id, ty(TermId.ty_bool)).is_ok();
+                }
+            }
             var found: ?TypeRef = null;
             if ok {
                 if self.child(arm, 1usize) is rhs! do {
@@ -1671,12 +1720,31 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             handled.push(.decl(id));
             handled.push(.word(op.key));
             handled.push(.word(op.abi));
-            handled.push(.absent);
-            handled.push(.ty(ty(self.request_signature(op)!)));
-            handled.push(.word(arms.len().as(u32)));
-
+            let signature = self.request_signature(op)!;
+            var domains = PatternDomains {}
+            var rows = Vec<luna_body_ir.MatchArm>.with_capacity(arms.len());
             for j in 0usize..arms.len() {
-                self.handle_arm(self.node(arms.get(j).unwrap()), op, result, handled.ref)!;
+                let source_arm = self.node(arms.get(j).unwrap());
+                rows.push(self.handle_arm(source_arm, op, result, domains.ref)!);
+            }
+            if (self.handler_exhaustive(op, rows.as_slice(), domains.ref)!) {
+                handled.push(.absent);
+            } else {
+                handled.push(.word(self.slot_for(op)!));
+                forwarded.push(.decl(id));
+                forwarded.push(.word(op.key));
+            }
+            handled.push(.ty(ty(signature)));
+            handled.push(.word(rows.len().as(u32)));
+            for j in 0usize..rows.len() {
+                let row = rows.get(j).unwrap();
+                handled.push(.pat(row.pattern));
+                if row.guard is guard? do {
+                    handled.push(.expr(guard));
+                } else {
+                    handled.push(.absent);
+                }
+                handled.push(.expr(row.body));
             }
         }
 
@@ -2375,4 +2443,59 @@ test reachability_refined_effect_row_installs_ambient_ops_and_runs_at_callsite {
             );
     std.panic.assert(expr_tests.program(bad_op.as_str(), code.ref, .nested_owner = true).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
+}
+
+test effect_handler_guard_binds_the_candidate_and_preserves_the_forwarding_slot {
+    let defs =
+        "effect ask(x: bool) -> u32; effect earlier(); "
+        "fn ask_once(x: bool) -> #ask u32 { ask(x)# } ";
+    for complete in [false, true] {
+        var code = 0u16;
+        let row = if complete { "" } else { "#[earlier,ask] " }
+        let last = if complete { "ask(_) => 2u32," } else { "" }
+        let input = std.fmt.format(
+            "{}fn run(x: bool) -> {}u32 {{ ask_once(x)# {{ ask(v) if v => 1u32, {} }} }}",
+            defs,
+            row,
+            last,
+        );
+        let body = expr_tests.program(input.as_str(), code.ref)! {
+            e => std.panic.panic("handler guard failed {} {}", code, e'tag_name),
+        }
+        std.panic.assert_eq(body.match_plans_slice().len(), 0usize);
+        var found = false;
+        for i in 0usize..body.expr_count() {
+            let view = luna_body_ir.BodyExprView<.body = body.ref> { id: ExprId.new(i.as(u32)).unwrap() }
+            let .effect_op(.handle { handlers, outer, ... }) = view else { continue; }
+            found = true;
+            let at = handlers.start_usize();
+            let words = body.extra_slice();
+            std.panic.assert_eq(words[at + 6usize].*, complete.select(2u32, 1u32));
+            std.panic.assert_eq(words[at + 3usize].*, complete.select(u32.MAX, 1u32));
+            std.panic.assert_eq(outer.len(), complete.select(0u32, 2u32));
+            let guard = ExprId.new(words[at + 8usize].*).unwrap();
+            std.panic.assert_eq(body.ty_of(guard).unwrap().core, TermId.ty_bool);
+            let read = luna_body_ir.BodyExprView<.body = body.ref> { id: guard }
+            let .local_read(local) = read else { std.panic.panic("expected a candidate read"); }
+            std.panic.assert(not body.locals_slice()[local.index()].is_param.*);
+        }
+        std.panic.assert(found);
+    }
+}
+
+test effect_handler_rejects_uncovered_and_ill_typed_guards {
+    var code = 0u16;
+    let uncovered =
+        "effect ask(x: bool) -> u32; "
+        "fn run(x: bool) -> u32 { ask(x)# { ask(v) if v => 1u32, } }";
+    std.panic.assert(expr_tests.program(uncovered, code.ref) matches error ElabErr.InvalidCall);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2243.number);
+    let ill_typed =
+        "effect ask(x: u32) -> u32; "
+        "fn run(x: u32) -> u32 { ask(x)# { ask(v) if v => 1u32, ask(_) => 2u32, } }";
+    std.panic.assert(expr_tests.program(ill_typed, code.ref) matches error ElabErr.TypeMismatch);
+    let covered =
+        "effect ask(x: bool) -> u32; "
+        "fn run(x: bool) -> u32 { ask(x)# { ask(true) => 1u32, ask(false) => 2u32, } }";
+    let _ = expr_tests.program(covered, code.ref).unwrap();
 }
