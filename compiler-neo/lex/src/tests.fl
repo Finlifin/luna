@@ -133,3 +133,22 @@ test raw_aliases_and_globs_do_not_change_lexing_in_sibling_modules {
     }
     std.panic.assert_eq(raw, 2usize);
 }
+
+test deep_import_groups_restore_the_enclosing_raw_prefix {
+    let source =
+        "mod inner { @use builtin.str.{a.{b.{c.{d.{e.{f.{g.{h.{i.{j.{leaf}}}}}}}}}}, "
+        "raw as text}; const a = @text { \" }; } "
+        "mod sibling { const b = @text { ordinary }; }";
+    var map = SourceMap.new();
+    let file = map.add("deep_groups.fl", source);
+    var strings = StringPool.new();
+    let tokens = read_tokens<map.ref, file>(strings.ref).unwrap();
+    var count = 0usize;
+    for i in 0usize..tokens.len() {
+        let id = TokenId.new(i.as(u32)).unwrap();
+        continue while tokens.kind(id) != TokenKind.macro_raw_text;
+        std.panic.assert_eq(tokens.span(id).unwrap().text().unwrap(), " \" ");
+        count += 1usize;
+    }
+    std.panic.assert_eq(count, 1usize);
+}

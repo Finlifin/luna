@@ -6,7 +6,7 @@
 use cursor.Cursor;
 use errors.LexErr;
 use luna_base.{BaseErr, ExtraSlice, OpPostfix, StringPool, emit_diag, str_as_bytes}
-use raw_input.{Alias, Paths, capture}
+use raw_input.{Alias, Paths, Prefix, capture}
 use scanner.{Step, StringFrame, update_modes}
 
 use source_map.{FileId, SourceMap, SourceSpan}
@@ -113,6 +113,7 @@ where
         var cur = Cursor.new(text);
         var modes = Vec<StringFrame, .A = A, .allocator = alloc>.new();
         var paths = Paths {}
+        var groups = Vec<Prefix, .A = A, .allocator = alloc>.new();
         var aliases = Vec<Alias, .A = A, .allocator = alloc>.new();
         var gap = 0u32;
         var newline: ?u32 = null;
@@ -167,11 +168,11 @@ where
             gap = self.trivia.len().as(u32);
             newline = null;
             if kind == TokenKind.punct_lbrace or kind == TokenKind.punct_rbrace {
-                paths.boundary(kind, aliases.ref);
+                paths.boundary(kind, not groups.is_empty(), aliases.ref);
             }
             if
                 (paths.active or kind == .punct_at)
-                    and (paths.feed(kind, cur.since(start), payload, aliases.ref)!)
+                    and (paths.feed(kind, cur.since(start), payload, groups.ref, aliases.ref)!)
             {
                 let begin = cur.pos;
                 capture(cur.ref);

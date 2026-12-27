@@ -35,10 +35,6 @@ struct Paths {
     path: Prefix = .initial,
     symbol: u32 = 0u32,
     depth: usize = 0usize,
-    group_stack: Array<
-        Prefix,
-        8> = [.initial, .initial, .initial, .initial, .initial, .initial, .initial, .initial],
-    group_depth: usize = 0usize,
 }
 
 impl Paths {
@@ -84,6 +80,7 @@ impl Paths {
     fn boundary(
         *self,
         kind: TokenKind,
+        in_group: bool,
         names: *Vec<Alias, .A = A, .allocator = alloc>,
     ) where A: Type, requires A :- Allocator, quote alloc: lift *A
     {
@@ -91,7 +88,7 @@ impl Paths {
             return while self.active.* and self.imports.* and self.expect_member.*;
             self.depth.* += 1usize;
         } else if kind == TokenKind.punct_rbrace {
-            return while self.active.* and self.imports.* and self.group_depth.* > 0usize;
+            return while self.active.* and self.imports.* and in_group;
             return while self.depth.* == 0usize;
             self.depth.* -= 1usize;
             while not names.is_empty() and names[names.len() - 1usize].depth.* > self.depth.* {
@@ -105,6 +102,7 @@ impl Paths {
         kind: TokenKind,
         word: str,
         symbol: u32,
+        groups: *Vec<Prefix, .A = A, .allocator = alloc>,
         names: *Vec<Alias, .A = A, .allocator = alloc>,
     ) -> !AllocErr bool
     where
@@ -119,7 +117,7 @@ impl Paths {
             self.renaming.* = false;
             self.star_seen.* = false;
             self.imports.* = false;
-            self.group_depth.* = 0usize;
+            groups.clear();
 
             return false;
         }
@@ -129,7 +127,7 @@ impl Paths {
             kind == .kw_use
                 and self.path.* == .initial
                 and not self.imports.*
-                and self.group_depth.* == 0usize
+                and groups.is_empty()
         {
             self.imports.* = true;
             return false;
@@ -146,15 +144,8 @@ impl Paths {
 
             return false;
         }
-        if
-            self.imports.*
-                and self.expect_member.*
-                and kind == .punct_lbrace
-                and self.group_depth.* < 8usize
-        {
-            let depth = self.group_depth.*;
-            self.group_stack[depth].* = self.path.*;
-            self.group_depth.* = depth + 1usize;
+        if self.imports.* and self.expect_member.* and kind == .punct_lbrace {
+            groups.try_push(self.path.*)!;
             self.expect_member.* = true;
             self.renaming.* = false;
             self.star_seen.* = false;
@@ -166,7 +157,7 @@ impl Paths {
             }
             self.expect_member.* = false;
             self.star_seen.* = true;
-            if self.group_depth.* == 0usize {
+            if groups.is_empty() {
                 self.active.* = false;
             }
             return false;
@@ -179,10 +170,10 @@ impl Paths {
                 return false;
             }
         }
-        if self.imports.* and self.group_depth.* > 0usize {
+        if self.imports.* and not groups.is_empty() {
             if kind == .punct_comma {
                 self.record_alias(names)!;
-                self.path.* = self.group_stack[self.group_depth.* - 1usize].*;
+                self.path.* = groups[groups.len() - 1usize].*;
                 self.expect_member.* = true;
                 self.renaming.* = false;
                 self.star_seen.* = false;
@@ -190,12 +181,12 @@ impl Paths {
             }
             if kind == .punct_rbrace {
                 self.record_alias(names)!;
-                self.group_depth.* -= 1usize;
+                let _ = groups.pop();
                 self.renaming.* = false;
                 self.star_seen.* = true;
                 self.expect_member.* = false;
-                if self.group_depth.* > 0usize {
-                    self.path.* = self.group_stack[self.group_depth.* - 1usize].*;
+                if not groups.is_empty() {
+                    self.path.* = groups[groups.len() - 1usize].*;
                 }
                 return false;
             }
