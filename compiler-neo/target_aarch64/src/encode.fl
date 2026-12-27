@@ -34,6 +34,8 @@ where
 {
     bytes: Vec<u8, .A = A, .allocator = allocator>,
     fixups: FixupTable<.A = A, .allocator = allocator>,
+    -- A dynamic frame stores its incoming stack reference at FP + 16.
+    realigned_frame: bool = false,
 
     impl use encode_alu.alu;
     impl use encode_mem.mem;
@@ -108,6 +110,7 @@ where
                 )
                 and system(),
     {
+        self.realigned_frame.* = false;
         self.bytes.clear();
         self.fixups.clear();
     }

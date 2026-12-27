@@ -608,7 +608,7 @@ impl TpdeFrameAllocator<.A = A, .allocator = alloc> where A :- Allocator, quote 
             self.cursor.* = start + sz;
             start.as(i32)
         } else {
-            let aligned = tpde_align_up_u32(self.cursor.*, al) + sz;
+            let aligned = tpde_align_up_u32(self.cursor.* + sz, al);
             self.cursor.* = aligned;
             0i32 - aligned.as(i32)
         }
@@ -666,7 +666,7 @@ impl TpdeFrameAllocator<.A = A, .allocator = alloc> where A :- Allocator, quote 
                 frame_payload_bytes: payload,
                 save_bytes: save_bytes,
                 sub_imm_bytes: total,
-                needs_stack_probe: total > 4096u32,
+                needs_stack_probe: total >= 4096u32,
             }
         } else {
             let frame = tpde_align_up_u32(self.cursor.* + save_bytes, policy.stack_align_bytes);

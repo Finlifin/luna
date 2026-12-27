@@ -343,11 +343,11 @@ pub struct RegTargetConfig {
     pub vec_callee_saved_mask: u32,
     pub vec_caller_saved_mask: u32,
     pub gpr_scratch: ?PReg,
-    pub gpr_scratch2: ?PReg = PReg.gp(10u8),
+    pub gpr_scratch2: ?PReg,
     pub vec_scratch: ?PReg,
-    pub vec_scratch2: ?PReg = PReg.vec_reg(14u8),
+    pub vec_scratch2: ?PReg,
     pub issue_width: u8,
-    pub arch: TargetArch = .x86_64,
+    pub arch: TargetArch,
 }
 
 derive Clone, Copy, Eq, Debug for RegTargetConfig;
@@ -399,11 +399,11 @@ impl RegTargetConfig {
 
     pub pure fn aarch64_flurry_fast() -> Self = Self.aarch64_aapcs64();
 
-    pub pure fn for_target(arch: TargetArch, c_abi: bool) -> Self {
+    pub pure fn for_target(arch: TargetArch, c_abi: bool) -> ?Self {
         arch match {
             .x86_64 => if c_abi { Self.x86_64_sysv() } else { Self.x86_64_flurry_fast() },
             .aarch64 => if c_abi { Self.aarch64_aapcs64() } else { Self.aarch64_flurry_fast() },
-            .wasm32 => Self.x86_64_flurry_fast(),
+            .wasm32 => null,
         }
     }
 
@@ -432,6 +432,8 @@ impl RegTargetConfig {
         when {
             bank == 0usize => self.gpr_caller_saved_mask,
             bank == 1usize => self.vec_caller_saved_mask,
+            bank == 2usize and self.arch == .x86_64 => 0xFFu32,
+            bank == 3usize => 1u32,
             else => 0u32,
         }
     }
@@ -468,6 +470,8 @@ derive Clone, Copy, Eq, Debug for EditMove;
 
 -- Post-RA control-flow edge parallel copy move.
 pub struct EdgeCopy {
+    -- Index into the predecessor's successor slice, including repeated targets.
+    pub succ_pos: u32 = 0u32,
     pub from_block: MachBlockId,
     pub to_block: MachBlockId,
     pub src: PhysLoc,
@@ -529,6 +533,34 @@ where
     }
 }
 
+-- Only writes to existing rows need an undo entry. Appended columns
+-- roll back by truncation. A nested transaction has independent bounds.
+pub struct UndoBoundary {
+    pub operands: usize = 0usize,
+    pub schedule: usize = 0usize,
+    pub edits: usize = 0usize,
+    pub slots: usize = 0usize,
+    pub assignments: usize = 0usize,
+    pub vregs: usize = 0usize,
+    pub blocks: usize = 0usize,
+    pub depth: usize = 0usize,
+}
+
+derive Clone, Copy, Eq, Debug for UndoBoundary;
+
+pub enum MachUndo {
+    operand(usize, MachOperand),
+    schedule(usize, MachInstId),
+    edit(usize, EditMove),
+    slot(usize, SpillSlotDesc),
+    assignment(usize, ?PhysLoc),
+    definition(usize, ?MachInstId),
+    alias(usize, ?VReg),
+    block_row(usize, MachBlock),
+}
+
+derive Clone, Copy for MachUndo;
+
 -- Owning DOD MachIR function container (does NOT implement AsCell; uses named spec fn views).
 pub struct MachFunc
 where
@@ -541,6 +573,8 @@ where
     pub budget: FrameBudget = FrameBudget {},
     pub ssa_valid: bool = true,
     pub epoch: u64 = 0u64,
+    pub undo_boundary: UndoBoundary = UndoBoundary {},
+    pub undo_log: Vec<MachUndo, .A = A, .allocator = allocator>,
     pub spl_root: ?SplNodeId = null,
 
     pub hot: SoaVec<MachInstHotRow, .A = A, .allocator = allocator>,
@@ -575,6 +609,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     pub spec fn state_view(*self) -> MemoryView {
         union_view(
             self.hot.buffer(),
+            self.undo_log.storage_view(),
             self.operands.storage_view(),
             self.vreg_classes.storage_view(),
             self.vreg_def_inst.storage_view(),
@@ -610,6 +645,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         Self {
             name: name,
             call_conv: call_conv,
+            undo_log: Vec<MachUndo, .A = A, .allocator = alloc>.new(),
             hot: SoaVec<MachInstHotRow, .A = A, .allocator = alloc>.new(),
             operands: Vec<MachOperand, .A = A, .allocator = alloc>.new(),
             vreg_classes: Vec<RegClass, .A = A, .allocator = alloc>.new(),
@@ -709,6 +745,41 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         all.slice(b.preds.start_usize(), b.preds.end_usize()).unwrap_or(Slice<MachBlockId>.empty())
     }
 
+    -- Multiple branches to one block carry separate phi arguments. For
+    -- repeated targets the n-th branch operand names the n-th matching
+    -- successor. No instruction scan is needed on ordinary edges.
+    pub fn branch_successor(*self, from: MachBlockId, to: MachBlockId, branch: MachInstId) -> ?u32
+    where
+        outcomes read(self) and system(),
+    {
+        let succs = self.block_succ_slice(from);
+        var first: ?u32 = null;
+        var repeated = false;
+        for i in 0usize..succs.len() {
+            continue while succs[i].* != to;
+            if first.is_some() {
+                repeated = true;
+                break;
+            }
+            first = i.as(u32);
+        }
+        return first while not repeated;
+        let ids = self.block_inst_slice(from);
+        var pos = 0usize;
+        for i in 0usize..ids.len() {
+            let id = ids[i].*;
+            let ops = self.inst_operands(id);
+            for j in 0usize..ops.len() {
+                continue while ops[j].*.as_block() != to;
+                while pos < succs.len() and succs[pos].* != to { pos += 1usize; }
+                return null while pos == succs.len();
+                return pos.as(u32) while id == branch;
+                pos += 1usize;
+            }
+        }
+        null
+    }
+
     pub fn block_edge_args_for_succ(
         *self,
         from: MachBlockId,
@@ -751,15 +822,29 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         cur
     }
 
-    pub fn set_vreg_orig_alias(*self, temp_v: VReg, orig_v: VReg)
+    pub fn try_set_vreg_orig_alias(*self, temp_v: VReg, orig_v: VReg) -> !AllocErr void
     where
-        outcomes
-            modify(self, .heap) and kill(self.vreg_orig_alias.at_view(temp_v.index()), .heap) and system(),
+        outcomes self.mutate_view_outcomes(alloc, union_view(
+            self.vreg_orig_alias.at_view(temp_v.index()), self.undo_log.storage_view(),
+        )),
     {
         let i = temp_v.index();
         if i < self.vreg_orig_alias.len() {
+            if i < self.undo_boundary.vregs.* {
+                let old = self.vreg_orig_alias.get(i).unwrap();
+                self.undo_log.try_push(.alias(i, old))!;
+            }
             self.vreg_orig_alias.set(i, orig_v);
         }
+    }
+
+    pub fn set_vreg_orig_alias(*self, temp_v: VReg, orig_v: VReg) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.mutate_view_outcomes(alloc, union_view(
+            self.vreg_orig_alias.at_view(temp_v.index()), self.undo_log.storage_view(),
+        )),
+    {
+        deliver_alloc<alloc>(self.try_set_vreg_orig_alias(temp_v, orig_v))
     }
 
     -- Growing the virtual register tables preserves instruction and
@@ -816,11 +901,23 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         self.hot.try_reserve(1usize)!;
         self.debug_spans.try_reserve(1usize)!;
         self.operands.try_extend_from_slice(ops)!;
+        if self.undo_boundary.vregs.* != 0usize {
+            self.undo_log.try_reserve(slice.len_usize())! {
+                e => {
+                    self.operands.truncate(op_start);
+                    return error e;
+                },
+            }
+        }
         for i in op_start..self.operands.len() {
             let op = self.operands.get(i).unwrap();
             if op.is_def() {
                 if op.as_vreg() is v? do {
                     if v.index() < self.vreg_def_inst.len() {
+                        if v.index() < self.undo_boundary.vregs.* {
+                            let old = self.vreg_def_inst.get(v.index()).unwrap();
+                            self.undo_log.try_push(.definition(v.index(), old))!;
+                        }
                         self.vreg_def_inst.set(v.index(), id);
                     }
                 }
@@ -913,10 +1010,13 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         )
     }
 
-    fn reserve_block_edges(*self, params: usize, succs: usize, preds: usize, args: usize) -> !AllocErr void
+    fn reserve_block_edges(*self, block: MachBlockId, params: usize, succs: usize, preds: usize, args: usize) -> !AllocErr void
     where
         outcomes self.mutate_outcomes(alloc),
     {
+        if block.index() < self.undo_boundary.blocks.* {
+            self.undo_log.try_reserve(1usize)!;
+        }
         self.block_params.try_reserve(params)!;
         self.block_succs.try_reserve(succs)!;
         self.block_preds.try_reserve(preds)!;
@@ -969,6 +1069,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         self.block_insts.try_extend_from_slice(insts)!;
         self
             .reserve_block_edges(
+                block,
                 p_slice.len_usize(),
                 s_slice.len_usize(),
                 pr_slice.len_usize(),
@@ -985,6 +1086,10 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         block_preds.append_to(self.block_preds)!;
         arguments.append_to(self.edge_args)!;
 
+        if block.index() < self.undo_boundary.blocks.* {
+            let old = self.blocks.get(block.index()).unwrap();
+            self.undo_log.try_push(.block_row(block.index(), old))!;
+        }
         let b = self.blocks.get_ref(block.index()).unwrap();
         b.insts.* = i_slice;
         b.params.* = p_slice;
@@ -1045,6 +1150,62 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         deliver_domain_alloc<alloc>(MachErr, self.try_add_spill_slot(desc))
     }
 
+    fn try_replace_operand(*self, i: usize, value: MachOperand) -> !AllocErr void
+    where outcomes self.mutate_outcomes(alloc)
+    {
+        if i < self.undo_boundary.operands.* {
+            let prev = self.operands.get(i).unwrap();
+            self.undo_log.try_push(.operand(i, prev))!;
+        }
+        self.operands.set(i, value);
+    }
+
+    fn try_replace_inst(*self, i: usize, value: MachInstId) -> !AllocErr void
+    where outcomes self.mutate_outcomes(alloc)
+    {
+        let prev = self.block_insts.get(i).unwrap();
+        return while prev == value;
+        if i < self.undo_boundary.schedule.* {
+            self.undo_log.try_push(.schedule(i, prev))!;
+        }
+        self.block_insts.set(i, value);
+    }
+
+    fn try_replace_assignment(*self, i: usize, value: ?PhysLoc) -> !AllocErr void
+    where outcomes self.mutate_outcomes(alloc)
+    {
+        let prev = self.vreg_assigned.get(i).unwrap();
+        return while prev == value;
+        if i < self.undo_boundary.assignments.* {
+            self.undo_log.try_push(.assignment(i, prev))!;
+        }
+        self.vreg_assigned.set(i, value);
+    }
+
+    -- Repacking can touch every prior slot, including the offsets of
+    -- aliases not listed in the physical order. Save exactly that prefix.
+    fn try_save_slots(*self) -> !AllocErr void
+    where outcomes self.mutate_outcomes(alloc)
+    {
+        let count = self.undo_boundary.slots.*;
+        self.undo_log.try_reserve(count)!;
+        for i in 0usize..count {
+            let slot = self.spill_slots.get(i).unwrap();
+            self.undo_log.try_push(.slot(i, slot))!;
+        }
+    }
+
+    fn try_save_edits(*self) -> !AllocErr void
+    where outcomes self.mutate_outcomes(alloc)
+    {
+        let count = self.undo_boundary.edits.*;
+        self.undo_log.try_reserve(count)!;
+        for i in 0usize..count {
+            let edit = self.edits.get(i).unwrap();
+            self.undo_log.try_push(.edit(i, edit))!;
+        }
+    }
+
     -- Lazy allocation of vreg_assigned: stays 0B until first assignment.
     pub fn try_assign_vreg(*self, v: VReg, loc: PhysLoc) -> ![AllocErr, MachErr] void
     where
@@ -1059,7 +1220,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
                 self.vreg_assigned.try_push(null)!;
             }
         }
-        self.vreg_assigned.set(idx, loc);
+        self.try_replace_assignment(idx, loc)!;
     }
 
     pub fn assign_vreg(*self, v: VReg, loc: PhysLoc) -> !DecideAllocErr(alloc) !MachErr void

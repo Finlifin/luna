@@ -63,8 +63,13 @@ fn select_scratch(
     primary: ?PReg,
     secondary: ?PReg,
     vector: ?PReg,
+    vector2: ?PReg,
 ) -> ?PReg {
-    return free_scratch(moves, pending, vector) while cls.bank_index() != 0usize;
+    if cls.bank_index() == 1usize {
+        if free_scratch(moves, pending, vector) is r? do { return r; }
+        return free_scratch(moves, pending, vector2);
+    }
+    return null while cls.bank_index() != 0usize;
     if free_scratch(moves, pending, primary) is r? do { return r; }
     free_scratch(moves, pending, secondary)
 }
@@ -77,6 +82,7 @@ pub fn lower_parallel_moves(
     gpr_scratch: ?PReg,
     vec_scratch: ?PReg,
     .gpr_scratch2: ?PReg = null,
+    .vec_scratch2: ?PReg = null,
 ) -> !RegAllocErr Vec<SeqMove> {
     var pending = Vec<ParallelMove>.new();
     for i in 0usize..moves.len() {
@@ -108,7 +114,7 @@ pub fn lower_parallel_moves(
             }
             if not dst_is_read {
                 if (cand.src.is_stack() or cand.src.as_recipe().is_some()) and cand.dst.is_stack() {
-                    transit = select_scratch(moves, pending.ref, cand.reg_class, gpr_scratch, gpr_scratch2, vec_scratch);
+                    transit = select_scratch(moves, pending.ref, cand.reg_class, gpr_scratch, gpr_scratch2, vec_scratch, vec_scratch2);
                     if transit.is_none() {
                         -- An independent move may release a scratch source.
                         blocked_transfer = true;
@@ -140,7 +146,7 @@ pub fn lower_parallel_moves(
 
         -- 2. All remaining moves form disjoint permutation cycles; break the first cycle.
         let head = pending.get(0usize).unwrap();
-        let scratch_opt = select_scratch(moves, pending.ref, head.reg_class, gpr_scratch, gpr_scratch2, vec_scratch);
+        let scratch_opt = select_scratch(moves, pending.ref, head.reg_class, gpr_scratch, gpr_scratch2, vec_scratch, vec_scratch2);
 
         if scratch_opt is scratch? do {
             let s_loc = PhysLoc.from_reg(scratch);
@@ -766,6 +772,7 @@ where
                 target.gpr_scratch,
                 target.vec_scratch,
                 .gpr_scratch2 = target.gpr_scratch2,
+                .vec_scratch2 = target.vec_scratch2,
             )!;
             for mi in 0usize..seq.len() {
                 let sm = seq.get(mi).unwrap();
@@ -776,6 +783,7 @@ where
                                 EdgeCopy {
                                     from_block: bid,
                                     to_block: succ_id,
+                                    succ_pos: si.as(u32),
                                     src: src,
                                     dst: dst,
                                     reg_class: reg_class,
@@ -803,6 +811,7 @@ where
                                 EdgeCopy {
                                     from_block: bid,
                                     to_block: succ_id,
+                                    succ_pos: si.as(u32),
                                     src: la,
                                     dst: scratch_loc,
                                     reg_class: reg_class,
@@ -815,6 +824,7 @@ where
                                 EdgeCopy {
                                     from_block: bid,
                                     to_block: succ_id,
+                                    succ_pos: si.as(u32),
                                     src: lb,
                                     dst: la,
                                     reg_class: reg_class,
@@ -827,6 +837,7 @@ where
                                 EdgeCopy {
                                     from_block: bid,
                                     to_block: succ_id,
+                                    succ_pos: si.as(u32),
                                     src: scratch_loc,
                                     dst: lb,
                                     reg_class: reg_class,
@@ -871,9 +882,12 @@ where
     var mask = Array<u32, 4usize>.from_repeat(0u32);
     let row = func.inst_row(iid).unwrap();
     if row.flags.is_call {
-        mask[0usize].* = builtin.math.bit_or(mask[0usize].*, target.caller_saved_mask(0usize));
-        mask[1usize].* = builtin.math.bit_or(mask[1usize].*, target.caller_saved_mask(1usize));
-        mask[2usize].* = builtin.math.bit_or(mask[2usize].*, 0xFFu32);
+        for bank in 0usize..4usize {
+            mask[bank].* = target.caller_saved_mask(bank);
+        }
+    }
+    if row.flags.defs_flags or row.flags.is_macro_fusible {
+        mask[3usize].* = 1u32;
     }
     let ops = func.inst_operands(iid);
     for oi in 0usize..ops.len() {
@@ -1333,7 +1347,8 @@ where
     for bi in 0usize..nb {
         let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
         for ii in 0usize..insts.len() {
-            if func.inst_row(insts[ii].*).unwrap().flags.is_call {
+            let flags = func.inst_row(insts[ii].*).unwrap().flags;
+            if flags.is_call or flags.defs_flags or flags.is_macro_fusible {
                 has_constraints = true;
             }
             let ops = func.inst_operands(insts[ii].*);
@@ -1422,6 +1437,9 @@ where
             -- Fixed inputs and results stay hard constraints. In
             -- particular a restore may never overwrite a call result.
             var hard = if call { Array<u32, 4usize>.from_repeat(0u32) } else { inst_kill_mask }
+            -- A condition-code value cannot be moved through the ordinary
+            -- spill/reload path. Calls unconditionally destroy that bank.
+            hard[3usize].* = inst_kill_mask[3usize].*;
 
             for oi in 0usize..ops.len() {
                 let op = ops[oi].*;

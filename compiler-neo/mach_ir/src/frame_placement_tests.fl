@@ -254,13 +254,14 @@ test short_frame_offsets_respect_every_alias_constraint {
 }
 
 test arm64_reg_target_config_masks_and_for_target {
+    std.panic.assert(RegTargetConfig.for_target(.wasm32, false).is_none());
     let aapcs = RegTargetConfig.aarch64_aapcs64();
     let fast = RegTargetConfig.aarch64_flurry_fast();
     std.panic.assert_eq(aapcs, fast);
-    std.panic.assert_eq(RegTargetConfig.for_target(.aarch64, true), aapcs);
-    std.panic.assert_eq(RegTargetConfig.for_target(.aarch64, false), fast);
-    std.panic.assert_eq(RegTargetConfig.for_target(.x86_64, true), RegTargetConfig.x86_64_sysv());
-    std.panic.assert_eq(RegTargetConfig.for_target(.x86_64, false), RegTargetConfig.x86_64_flurry_fast());
+    std.panic.assert_eq(RegTargetConfig.for_target(.aarch64, true).unwrap(), aapcs);
+    std.panic.assert_eq(RegTargetConfig.for_target(.aarch64, false).unwrap(), fast);
+    std.panic.assert_eq(RegTargetConfig.for_target(.x86_64, true).unwrap(), RegTargetConfig.x86_64_sysv());
+    std.panic.assert_eq(RegTargetConfig.for_target(.x86_64, false).unwrap(), RegTargetConfig.x86_64_flurry_fast());
 
     std.panic.assert_eq(aapcs.arch, TargetArch.aarch64);
     std.panic.assert_eq(aapcs.allocable_count(0usize), 26usize);
@@ -528,7 +529,7 @@ test arm64_ipra_summary_exact_32bit_masks {
         )
         .unwrap();
     let layout = compute_frame_layout(f.ref, target).unwrap();
-    let ipra = compute_ipra_summary(f.ref, layout, .target = target);
+    let ipra = compute_ipra_summary(f.ref, layout, target);
 
     let expected_gpr =
         builtin
@@ -644,7 +645,7 @@ test arm64_microarch_profiles_reservation_table_and_macro_fusion {
             b,
             .apple_m1,
             test_arm64_sched_desc,
-            .target = target,
+            target,
             .macro_fuse_hook = test_arm64_fuse_hook,
         )
             .unwrap();
@@ -658,7 +659,7 @@ test arm64_microarch_profiles_reservation_table_and_macro_fusion {
             b,
             .neoverse_n1,
             test_arm64_sched_desc,
-            .target = target,
+            target,
             .macro_fuse_hook = test_arm64_fuse_hook,
         )
             .unwrap();
@@ -739,4 +740,76 @@ test tpde_core_arm64_32reg_cache_loop_pins_frame_and_plan {
             .unwrap();
     std.panic.assert_eq(plan.len(), 1usize);
     std.panic.assert_eq(plan.get(p_idx).unwrap().byte_len, 64u32);
+}
+
+test frame_alignment_tracks_slot_bases_and_reserves_dynamic_padding {
+    var f = MachFunc.new(SymId.empty);
+    let a = f.add_spill_slot(SpillSlotDesc {
+        kind: .local_var, size_bytes: 3u32, align_bytes: 8u32,
+    }).unwrap();
+    let b = f.add_spill_slot(SpillSlotDesc {
+        kind: .local_var, size_bytes: 9u32, align_bytes: 16u32, hot_group: 1u16,
+    }).unwrap();
+    let x86 = RegTargetConfig.x86_64_sysv();
+    let arm = RegTargetConfig.aarch64_flurry_fast();
+    let fixed = compute_frame_layout(f.ref, x86).unwrap();
+    std.panic.assert_eq(f.spill_slots[a.index()].frame_offset(), -8i32);
+    std.panic.assert_eq(f.spill_slots[b.index()].frame_offset(), -32i32);
+    std.panic.assert_eq(fixed.realign_bytes, 0u32);
+    var fast = TpdeFrameAllocator.new(.x86_64_sysv);
+    std.panic.assert_eq(fast.alloc_slot(3u32, 8u32), -8i32);
+    std.panic.assert_eq(fast.alloc_slot(9u32, 16u32), -32i32);
+
+    let over = f.add_spill_slot(SpillSlotDesc {
+        kind: .local_var, size_bytes: 17u32, align_bytes: 64u32, hot_group: 2u16,
+    }).unwrap();
+    for target in [x86, arm] {
+        let layout = compute_frame_layout(f.ref, target).unwrap();
+        std.panic.assert_eq(layout.frame_alignment, 64u32);
+        std.panic.assert_eq(f.spill_slots[over.index()].frame_offset() % 64i32, 0i32);
+        let fixed_size = layout.aligned_below_rbp + 16u32;
+        std.panic.assert_eq(layout.total_frame_bytes, fixed_size + layout.realign_bytes);
+        std.panic.assert_eq(layout.realign_bytes, (target.arch == arm.arch).select(48u32, 80u32));
+        f.budget.certified_max_bytes = layout.total_frame_bytes - 1u32;
+        std.panic.assert(compute_frame_layout(f.ref, target) matches error MachErr.FrameBoundExceeded { ... });
+        f.budget.certified_max_bytes = null;
+    }
+}
+
+test frame_probe_threshold_and_displacement_overflow {
+    var f = MachFunc.new(SymId.empty);
+    let slot = f.add_spill_slot(SpillSlotDesc {
+        kind: .local_var, size_bytes: 4080u32, align_bytes: 8u32,
+    }).unwrap();
+    let arm = RegTargetConfig.aarch64_flurry_fast();
+    let layout = compute_frame_layout(f.ref, arm).unwrap();
+    std.panic.assert_eq(layout.total_frame_bytes, 4096u32);
+    std.panic.assert(layout.needs_stack_probe);
+    var fast = TpdeFrameAllocator.new(.aarch64_aapcs64);
+    let _ = fast.alloc_slot(4080u32, 8u32);
+    std.panic.assert(fast.finalize_frame(0u32, 0u32, false).needs_stack_probe);
+    f.spill_slots[slot.index()].size_bytes.* = u32.MAX;
+    std.panic.assert(compute_frame_layout(f.ref, arm) matches error MachErr.FrameBoundExceeded { ... });
+}
+
+test spill_owner_with_a_larger_alignment_may_have_an_incompatible_offset {
+    var f = MachFunc.new(SymId.empty);
+    let owner = f.add_spill_slot(SpillSlotDesc {
+        size_bytes: 16u32,
+        align_bytes: 8u32,
+        kind: .spill,
+        live_start: 1u32,
+        live_end: 2u32,
+    }).unwrap();
+    let second = f.add_spill_slot(SpillSlotDesc {
+        size_bytes: 8u32,
+        align_bytes: 3u32,
+        kind: .spill,
+        live_start: 3u32,
+        live_end: 4u32,
+    }).unwrap();
+    let frame = compute_frame_layout(f.ref, RegTargetConfig.x86_64_flurry_fast()).unwrap();
+    std.panic.assert_eq(frame.reused_spill_slots, 0u32);
+    std.panic.assert_eq(f.spill_slots.get(owner.index()).unwrap().rbp_offset, -16i32);
+    std.panic.assert_eq(f.spill_slots.get(second.index()).unwrap().rbp_offset, -24i32);
 }

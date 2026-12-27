@@ -79,7 +79,7 @@ use luna_pipeline.{
     SectionToc,
     SymbolVisibility,
 }
-use regs.{CondCode, Gpr64, XmmReg}
+use regs.{CondCode, Gpr64, MemAddr, XmmReg}
 use relax.{LayoutEdit, try_record_branches}
 use setcc.{EarlyClear, plan_early_clear}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
@@ -425,6 +425,7 @@ fn try_emit_edge_copies_for(
     to_bb: MachBlockId,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     .use_vex: bool = true,
+    .branch: ?MachInstId = null,
 ) -> ![AllocErr, X86CodegenErr] void
 where
     FA: Type,
@@ -436,9 +437,11 @@ where
 {
     for ci in 0usize..func.edge_copies.len() {
         let ec = func.edge_copies.get(ci).unwrap();
-        if ec.from_block == from_bb and ec.to_block == to_bb {
-            try_emit_phys_move(func, code, ec.src, ec.dst, ec.reg_class, .use_vex = use_vex)!;
+        continue while ec.from_block != from_bb or ec.to_block != to_bb;
+        if branch is id? do {
+            continue while func.branch_successor(from_bb, to_bb, id) != ec.succ_pos;
         }
+        try_emit_phys_move(func, code, ec.src, ec.dst, ec.reg_class, .use_vex = use_vex)!;
     }
 }
 
@@ -446,6 +449,7 @@ fn has_edge_copies_for(
     func: *MachFunc<.A = FA, .allocator = fa>,
     from_bb: MachBlockId,
     to_bb: MachBlockId,
+    .branch: ?MachInstId = null,
 ) -> bool
 where
     FA: Type,
@@ -454,7 +458,11 @@ where
 {
     for ci in 0usize..func.edge_copies.len() {
         let ec = func.edge_copies.get(ci).unwrap();
-        return true while ec.from_block == from_bb and ec.to_block == to_bb and ec.src != ec.dst;
+        continue while ec.from_block != from_bb or ec.to_block != to_bb;
+        if branch is id? do {
+            continue while func.branch_successor(from_bb, to_bb, id) != ec.succ_pos;
+        }
+        return true while ec.src != ec.dst;
     }
     false
 }
@@ -1229,7 +1237,7 @@ where
 
     if term_op == .jmp {
         let target_bb? = ops[0usize].*.as_block() else { return false; }
-        try_emit_edge_copies_for(func, b_id, target_bb, code, .use_vex = use_vex)!;
+        try_emit_edge_copies_for(func, b_id, target_bb, code, .use_vex = use_vex, .branch = inst_id)!;
         return pos + 1usize == inst_len
             and placement[bi].*.following == placement[target_bb.index()].*.destination
             and not has_non_noop_edit_at(func, index, b_id, pos, false);
@@ -1237,7 +1245,7 @@ where
 
     if term_op == .jcc_nz or term_op == .jcc_z or term_op == .jcc_cc {
         let taken_bb? = ops[0usize].*.as_block() else { return false; }
-        return false while not has_edge_copies_for(func, b_id, taken_bb);
+        return false while not has_edge_copies_for(func, b_id, taken_bb, .branch = inst_id);
 
         let skip_lbl = map_enc(code.try_alloc_label())!;
         let inv_cc = when {
@@ -1249,7 +1257,7 @@ where
             },
         }
         map_enc(code.try_jcc_label(inv_cc, skip_lbl))!;
-        try_emit_edge_copies_for(func, b_id, taken_bb, code, .use_vex = use_vex)!;
+        try_emit_edge_copies_for(func, b_id, taken_bb, code, .use_vex = use_vex, .branch = inst_id)!;
         let ti = taken_bb.index();
         try_emit_jmp_target(
             cur_sec,
@@ -2967,7 +2975,7 @@ where
         } => return error X86CodegenErr.FrameBoundExceeded { actual: actual, limit: limit },
         _ => return error X86CodegenErr.MachIrFailure,
     }
-    var ipra_mach = compute_ipra_summary(func, layout, .target = config.target);
+    var ipra_mach = compute_ipra_summary(func, layout, config.target);
     let (own_gpr_init, own_vec_init, own_kmask_init, has_indirect_call) = compute_own_clobber_masks(func);
     var own_gpr = own_gpr_init;
     var own_vec = own_vec_init;
@@ -3087,13 +3095,12 @@ where
     }
 
     let saved_bytes = (saved_regs.len() * 8usize).as(u32);
-    let aligned_below_rbp = if layout.total_frame_bytes >= 16u32 {
-        layout.total_frame_bytes - 16u32
-    } else {
-        0u32
-    }
-    let needs_stack_probe =
-        aligned_below_rbp > saved_bytes and (aligned_below_rbp - saved_bytes) >= 4096u32;
+    let aligned_below_rbp = layout.aligned_below_rbp;
+    let realigned = layout.realign_bytes != 0u32;
+    code.realigned_frame = realigned;
+    cold_code.realigned_frame = realigned;
+    let needs_stack_probe = layout.realign_bytes >= 4096u32
+        or (aligned_below_rbp > saved_bytes and (aligned_below_rbp - saved_bytes) >= 4096u32);
     if aligned_below_rbp > saved_bytes {
         -- This includes all pushes following MOV RBP, RSP. The prologue
         -- push patches are unpaired and cannot be removed by IPRA.
@@ -3138,7 +3145,7 @@ where
         try_compute_shrink_wrap_plan<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(
             func,
             index.as_slice(),
-            has_frame,
+            has_frame and not realigned,
             saved_mask,
             emit_vzeroupper,
             needs_stack_probe,
@@ -3150,6 +3157,26 @@ where
         if has_frame {
             code.try_push_r(Gpr64.rbp)!;
             code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
+            if realigned {
+                -- Probe before rounding down so large alignments cannot
+                -- skip a guard page. The incoming arguments stay intact.
+                if layout.realign_bytes >= 4096u32 {
+                    map_enc(code.try_emit_inline_stack_probe_r11(layout.realign_bytes))!;
+                    code.try_mov_rr64(Gpr64.rsp, Gpr64.rbp)!;
+                }
+                code.try_sub_ri32(Gpr64.rsp, 32i32)!;
+                code.try_and_ri32(Gpr64.rsp, 0i32 - layout.frame_alignment.as(i32))!;
+                -- Keep the normal frame chain and return PC at offsets
+                -- zero and eight. The original frame link locates both
+                -- incoming arguments and the true return stack.
+                code.try_mov_mr64(MemAddr.disp(Gpr64.rsp, 16i32), Gpr64.rbp)!;
+                code.try_mov_rm64(Gpr64.rbp, MemAddr.disp(Gpr64.rbp, 8i32))!;
+                code.try_mov_mr64(MemAddr.disp(Gpr64.rsp, 8i32), Gpr64.rbp)!;
+                code.try_mov_rm64(Gpr64.rbp, MemAddr.disp(Gpr64.rsp, 16i32))!;
+                code.try_mov_rm64(Gpr64.rbp, MemAddr.base(Gpr64.rbp))!;
+                code.try_mov_mr64(MemAddr.base(Gpr64.rsp), Gpr64.rbp)!;
+                code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
+            }
         }
         for si in 0usize..saved_regs.len() {
             let gpr = saved_regs.get(si).unwrap();

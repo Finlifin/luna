@@ -5,7 +5,8 @@
     stale observations can never pass freshness checks across nested rollbacks.
 -}
 use ids.{PhysLoc, SplNodeId}
-use ir.MachFunc;
+use ir.{FrameBudget, MachCallConv, MachFunc, UndoBoundary}
+use luna_base.SymId;
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -29,6 +30,11 @@ pub struct MachMark {
     pub spl_root: ?SplNodeId,
     pub ssa_valid: bool,
     pub start_epoch: u64,
+    pub undo_len: usize,
+    pub previous: UndoBoundary,
+    pub name: SymId,
+    pub call_conv: MachCallConv,
+    pub budget: FrameBudget,
 }
 
 derive Clone, Copy, Eq, Debug for MachMark;
@@ -46,8 +52,24 @@ impl MachTx {
         quote alloc: lift *A,
         outcomes modify(func, .heap) and system(),
     {
+        let previous = func.undo_boundary.*;
+        func.undo_boundary.* = UndoBoundary {
+            operands: func.operands.len(),
+            schedule: func.block_insts.len(),
+            edits: func.edits.len(),
+            slots: func.spill_slots.len(),
+            assignments: func.vreg_assigned.len(),
+            vregs: func.vreg_classes.len(),
+            blocks: func.blocks.len(),
+            depth: previous.depth + 1usize,
+        }
         Self {
             mark: MachMark {
+                undo_len: func.undo_log.len(),
+                previous: previous,
+                name: func.name.*,
+                call_conv: func.call_conv.*,
+                budget: func.budget.*,
                 inst_len: func.hot.len(),
                 operand_len: func.operands.len(),
                 vreg_len: func.vreg_classes.len(),
@@ -75,9 +97,15 @@ impl MachTx {
     where
         A :- Allocator,
         quote alloc: lift *A,
-        outcomes modify(func),
+        outcomes func.mutate_outcomes(alloc),
     {
-        let MachTx { mark: _ } = self;
+        let MachTx { mark } = self;
+        std.panic.assert_eq(func.undo_boundary.depth.*, mark.previous.depth + 1usize);
+        func.undo_boundary.* = mark.previous;
+        -- A child commit must remain undoable by the parent.
+        if mark.previous.depth == 0usize {
+            func.undo_log.truncate(mark.undo_len);
+        }
         func.epoch.* += 1u64;
     }
 
@@ -88,6 +116,25 @@ impl MachTx {
         outcomes func.mutate_outcomes(alloc),
     {
         let MachTx { mark } = self;
+        std.panic.assert_eq(func.undo_boundary.depth.*, mark.previous.depth + 1usize);
+        func.undo_boundary.* = mark.previous;
+        -- Replay before truncating, including writes by committed children
+        -- to rows first allocated inside the parent.
+        while func.undo_log.len() > mark.undo_len {
+            func.undo_log.pop().unwrap() match {
+                .operand(i, old) => func.operands.set(i, old),
+                .schedule(i, old) => func.block_insts.set(i, old),
+                .edit(i, old) => func.edits.set(i, old),
+                .slot(i, old) => func.spill_slots.set(i, old),
+                .assignment(i, old) => func.vreg_assigned.set(i, old),
+                .definition(i, old) => func.vreg_def_inst.set(i, old),
+                .alias(i, old) => func.vreg_orig_alias.set(i, old),
+                .block_row(i, old) => func.blocks.set(i, old),
+            }
+        }
+        func.name.* = mark.name;
+        func.call_conv.* = mark.call_conv;
+        func.budget.* = mark.budget;
         func.hot.truncate(mark.inst_len);
         func.operands.truncate(mark.operand_len);
         func.vreg_classes.truncate(mark.vreg_len);

@@ -54,7 +54,7 @@ test linear_tag_pair_preserves_both_flag_consumers_through_scheduling {
                 root,
                 MicroArchProfile.zen4_5,
                 test_default_sched_desc,
-                .target = target,
+                target,
             )
                 .unwrap();
         apply_post_ra_schedule(f.ref, root, post.ref);

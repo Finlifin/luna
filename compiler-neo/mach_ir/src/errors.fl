@@ -35,6 +35,12 @@ pub enum RegAllocErr {
 derive Clone, Copy, Eq, Debug for RegAllocErr;
 
 pub enum VerifyAllocErr {
+    InvalidEdit { block: u32, position: u32 },
+    InvalidBlock { block: u32 },
+    InvalidOperand { block: u32, inst: u32 },
+    InvalidAssignment { vreg: u32 },
+    OverlappingDefinitions { block: u32, inst: u32 },
+    InvalidEdgeCopy { from_block: u32, succ_pos: u32 },
     UseValueMismatch { block: u32, inst: u32, expected_vreg: u32 },
     FixedConstraintViolated { block: u32, inst: u32 },
     EarlyClobberOverlap { block: u32, inst: u32 },

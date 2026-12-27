@@ -225,6 +225,7 @@ test branch_layout_preserves_existing_edges_and_relaxes_the_new_order {
                     EdgeCopy {
                         from_block: entry,
                         to_block: other,
+                        succ_pos: 1u32,
                         src: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
                         dst: PhysLoc.from_reg(PReg.gp(1u8).unwrap()),
                         reg_class: .gpr64,

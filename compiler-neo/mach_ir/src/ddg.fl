@@ -560,8 +560,8 @@ pub fn build_block_ddg_latencies(
     func: *MachFunc<.A = A, .allocator = alloc>,
     block: MachBlockId,
     latencies: Slice<u16>,
+    target: RegTargetConfig,
     .post_ra: bool = false,
-    .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
 ) -> !SchedErr MachDdg
 where
     A :- Allocator,
@@ -1064,8 +1064,8 @@ pub fn build_block_ddg(
     func: *MachFunc<.A = A, .allocator = alloc>,
     block: MachBlockId,
     lat_of: fn(u16) -> u16,
+    target: RegTargetConfig,
     .post_ra: bool = false,
-    .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
 ) -> !SchedErr MachDdg
 where
     A :- Allocator,
@@ -1078,7 +1078,7 @@ where
         let op = func.inst_row(insts[i].*).unwrap().scheduling_key();
         lats.push(lat_of(op));
     }
-    build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = post_ra, .target = target)
+    build_block_ddg_latencies(func, block, lats.as_slice(), target, .post_ra = post_ra)
 }
 
 -- Shobaki CC '22 optimality-preserving DDG graph transformations:

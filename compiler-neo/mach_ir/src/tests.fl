@@ -312,7 +312,7 @@ test ddg_latency_uses_scheduling_class_without_changing_opcode {
             Slice<VReg>.empty(),
         )
         .unwrap();
-    let ddg = build_block_ddg(f.ref, b, test_latency).unwrap();
+    let ddg = build_block_ddg(f.ref, b, test_latency, RegTargetConfig.x86_64_sysv()).unwrap();
     std.panic.assert_eq(ddg.edges[0usize].latency.*, 4u16);
     std.panic.assert_eq(f.inst_row(a).unwrap().opcode, 1u16);
     std.panic.assert_eq(f.inst_row(u).unwrap().scheduling_key(), 2u16);
@@ -390,7 +390,7 @@ test ho_dosl_disjoint_mem_chains_emit_zero_false_ddg_edges_and_schedule {
         )
         .unwrap();
 
-    let ddg = build_block_ddg(f.ref, b0, test_latency).unwrap();
+    let ddg = build_block_ddg(f.ref, b0, test_latency, RegTargetConfig.x86_64_sysv()).unwrap();
     std.panic.assert(not ddg.has_edge(0usize, 1usize));
     std.panic.assert(ddg.has_edge(0usize, 2usize));
     std.panic.assert(ddg.has_edge(1usize, 2usize));
@@ -407,7 +407,7 @@ test ho_dosl_disjoint_mem_chains_emit_zero_false_ddg_edges_and_schedule {
     let _ = allocate_chordal(f.ref, target).unwrap();
     verify_allocation(f.ref, target).unwrap();
 
-    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc).unwrap();
+    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc, RegTargetConfig.x86_64_sysv()).unwrap();
     std.panic.assert_eq(post.order.len(), 5usize);
     std.panic.assert_eq(post.fused_pairs, 1u32);
     std.panic.assert_eq(post.loop_align_bytes, 32u8);
@@ -792,7 +792,7 @@ test frame_layout_reuses_spill_slots_and_enforces_certified_bound {
     std.panic.assert_eq(ok_layout.reused_spill_slots, 1u32);
     std.panic.assert(ok_layout.total_frame_bytes <= 64u32);
 
-    let ipra = compute_ipra_summary(f.ref, ok_layout);
+    let ipra = compute_ipra_summary(f.ref, ok_layout, RegTargetConfig.x86_64_sysv());
     std.panic.assert_eq(ipra.actual_frame_bytes, ok_layout.total_frame_bytes);
     std.panic.assert_eq(ipra.certified_bound_bytes.unwrap(), 64u32);
 
@@ -880,7 +880,7 @@ test ddg_preserves_all_war_edges_and_mem_chain_zero_barrier {
         )
         .unwrap();
 
-    let ddg = build_block_ddg(f.ref, b0, test_latency).unwrap();
+    let ddg = build_block_ddg(f.ref, b0, test_latency, RegTargetConfig.x86_64_sysv()).unwrap();
 
     -- Multi-reader WAR: BOTH i0 -> i2 and i1 -> i2 must exist.
     std.panic.assert(ddg.has_edge(0usize, 2usize));
@@ -1345,7 +1345,7 @@ test frame_callee_save_no_double_count_wide_vec_ipra_and_live_scratch_parmov {
     let v_x30 = f.new_vreg(.gpr64).unwrap();
     f.assign_vreg(v_x20, PhysLoc.from_reg(PReg.gp(20u8).unwrap())).unwrap();
     f.assign_vreg(v_x30, PhysLoc.from_reg(PReg.gp(30u8).unwrap())).unwrap();
-    let ipra = compute_ipra_summary(f.ref, layout);
+    let ipra = compute_ipra_summary(f.ref, layout, RegTargetConfig.x86_64_sysv());
     std
         .panic
         .assert_eq(
@@ -1767,7 +1767,7 @@ test post_ra_scheduler_preserves_macro_fusion_hides_latency_and_stamps_32b_loop_
     let _ = allocate_chordal(f.ref, target).unwrap();
     verify_allocation(f.ref, target).unwrap();
 
-    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc).unwrap();
+    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc, RegTargetConfig.x86_64_sysv()).unwrap();
     std.panic.assert_eq(post.fused_pairs, 1u32);
     std.panic.assert_eq(post.loop_align_bytes, 32u8);
 
@@ -1978,7 +1978,7 @@ test ddg_and_schedulers_preserve_rflags_raw_war_waw_across_setcc_cmovcc_and_jcc 
         )
         .unwrap();
 
-    let ddg = build_block_ddg(f.ref, b0, test_latency).unwrap();
+    let ddg = build_block_ddg(f.ref, b0, test_latency, RegTargetConfig.x86_64_sysv()).unwrap();
 
     -- Exact RAW / WAR / WAW RFLAGS edges (Pre-RA, before register allocation!):
     std.panic.assert(ddg.has_edge(0usize, 1usize));
@@ -2000,7 +2000,7 @@ test ddg_and_schedulers_preserve_rflags_raw_war_waw_across_setcc_cmovcc_and_jcc 
     let _ = allocate_chordal(f.ref, target).unwrap();
     verify_allocation(f.ref, target).unwrap();
 
-    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc).unwrap();
+    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc, RegTargetConfig.x86_64_sysv()).unwrap();
     std.panic.assert_eq(post.order.len(), 8usize);
     std.panic.assert_eq(post.fused_pairs, 1u32);
 
@@ -2094,7 +2094,7 @@ test post_ra_schedule_preserves_edit_positions_and_ddg_rejects_false_ret_macro_f
     std.panic.assert(f.edits.len() >= 2usize);
     verify_allocation(f.ref, target).unwrap();
 
-    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc).unwrap();
+    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc, RegTargetConfig.x86_64_sysv()).unwrap();
     std.panic.assert_eq(post.order.get(0usize).unwrap(), i0);
     std.panic.assert_eq(post.order.get(1usize).unwrap(), i1);
     std.panic.assert_eq(post.order.get(2usize).unwrap(), i2);
@@ -2147,7 +2147,7 @@ test post_ra_schedule_preserves_edit_positions_and_ddg_rejects_false_ret_macro_f
         )
         .unwrap();
 
-    let ddg = build_block_ddg(f2.ref, d0, test_latency).unwrap();
+    let ddg = build_block_ddg(f2.ref, d0, test_latency, RegTargetConfig.x86_64_sysv()).unwrap();
 
     -- Pre-RA explicit `.flags` VReg `k0` -> implicit `defs_flags` `k1` WAW edge must exist:
     std.panic.assert(ddg.has_edge(0usize, 1usize));
@@ -2453,6 +2453,17 @@ test wave3_materialize_two_spilled_sources_and_spilled_def_uses_scratch0_and_scr
     std.panic.assert_eq(target.gpr_scratch2.unwrap(), PReg.gp(10u8).unwrap());
     std.panic.assert_eq(target.vec_scratch2.unwrap(), PReg.vec_reg(14u8).unwrap());
 
+    -- An abandoned allocation cannot leave reload operands or edits behind.
+    let trial = MachTx.begin(f.ref);
+    std.panic.assert_eq(materialize_spills_and_remats(f.ref, target).unwrap(), 3u32);
+    trial.rollback(f.ref);
+    std.panic.assert_eq(f.inst_operands(i0)[0usize].*.as_vreg().unwrap(), v_sum);
+    std.panic.assert_eq(f.inst_operands(i0)[1usize].*.as_vreg().unwrap(), v_a);
+    std.panic.assert_eq(f.inst_operands(i0)[2usize].*.as_vreg().unwrap(), v_b);
+    std.panic.assert_eq(f.spill_slot_count(), 3usize);
+    std.panic.assert(f.edits.is_empty());
+    std.panic.assert(f.undo_log.is_empty());
+
     let mat = materialize_spills_and_remats(f.ref, target).unwrap();
     std.panic.assert_eq(mat, 3u32);
 
@@ -2702,7 +2713,7 @@ test wave3_ipra_summary_unions_caller_saved_clobbers_on_is_call {
     -- Must NOT falsely inflate callee_save_bytes!
     std.panic.assert_eq(layout.callee_save_bytes, 0u32);
 
-    let ipra = compute_ipra_summary(f.ref, layout, .target = target);
+    let ipra = compute_ipra_summary(f.ref, layout, target);
     std
         .panic
         .assert_eq(
@@ -3272,12 +3283,12 @@ test post_ra_scheduler_never_hoists_caller_saved_def_above_call {
 
     verify_allocation(f.ref, target).unwrap();
 
-    let ddg = build_block_ddg(f.ref, b0, test_latency, .post_ra = true, .target = target).unwrap();
+    let ddg = build_block_ddg(f.ref, b0, test_latency, target, .post_ra = true).unwrap();
     std.panic.assert(ddg.has_edge(0usize, 1usize));
     std.panic.assert(ddg.has_edge(1usize, 2usize));
     std.panic.assert(ddg.has_edge(1usize, 3usize));
 
-    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc, .target = target).unwrap();
+    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc, target).unwrap();
     apply_post_ra_schedule(f.ref, b0, post.ref);
 
     -- Verify ordering: i0 < i1 < i2 and i1 < i3, and full post-sched symbolic verification passes.
@@ -3718,7 +3729,7 @@ test post_ra_spill_forwarding_respects_other_readers_and_clobbers {
                 }
             )
             .unwrap();
-        let _ = elide_redundant_post_ra_moves(f.ref, .target = target);
+        let _ = elide_redundant_post_ra_moves(f.ref, target);
         var saved = false;
         var reloaded = false;
         var copied = false;
@@ -3892,7 +3903,7 @@ test post_ra_multi_edit_and_multi_inst_spill_forwarding_passes_verifier {
         }
 
         verify_allocation(f.ref, target).unwrap();
-        let _ = elide_redundant_post_ra_moves(f.ref, .target = target);
+        let _ = elide_redundant_post_ra_moves(f.ref, target);
         verify_allocation(f.ref, target).unwrap();
 
         var has_st0_store = false;
@@ -4084,7 +4095,7 @@ test wave4_post_ra_elides_self_moves_dead_overwrites_and_remaps_edits {
     verify_allocation(f.ref, target).unwrap();
 
     -- Expect 5 removals: 1 noop edit + 1 noop edge_copy + i0 + i1 + i2.
-    let removed = elide_redundant_post_ra_moves(f.ref, .target = target);
+    let removed = elide_redundant_post_ra_moves(f.ref, target);
     std.panic.assert_eq(removed, 5u32);
     std.panic.assert_eq(f.block_inst_slice(b0).len(), 4usize);
     std.panic.assert_eq(f.block_inst_slice(b0)[0usize].*, i3);
@@ -4228,7 +4239,7 @@ test wave5_loop_backedge_peer_avoid_and_transitive_affinity_eliminate_r11_swaps 
 
         if mode == 0u32 {
             let out = allocate_spl_dp(f.ref, target).unwrap();
-            std.panic.assert(out matches .solved { ... });
+            if out is .fallback(reason) do { std.panic.panic("expected first exact loop coloring, got {}", reason'tag_name); }
         } else {
             let _ = allocate_chordal(f.ref, target).unwrap();
         }
@@ -4365,7 +4376,7 @@ test wave5_loop_backedge_peer_avoid_and_transitive_affinity_eliminate_r11_swaps 
 
         if mode == 0u32 {
             let out = allocate_spl_dp(f.ref, target).unwrap();
-            std.panic.assert(out matches .solved { ... });
+            if out is .fallback(reason) do { std.panic.panic("expected exact loop coloring, got {}", reason'tag_name); }
         } else {
             let _ = allocate_chordal(f.ref, target).unwrap();
         }
@@ -5394,7 +5405,7 @@ test ddg_pins_entry_block_fixed_def_abi_args_across_pre_and_post_ra_sched {
         .unwrap();
 
     -- Every leading entry-arg `e in 0..5` must have a DDG barrier edge to every body inst `j in 5..16`.
-    let ddg = build_block_ddg(f.ref, b0, test_latency).unwrap();
+    let ddg = build_block_ddg(f.ref, b0, test_latency, RegTargetConfig.x86_64_sysv()).unwrap();
     for e in 0usize..5usize {
         for j in 5usize..16usize {
             std.panic.assert(ddg.has_edge(e, j));
@@ -5417,7 +5428,7 @@ test ddg_pins_entry_block_fixed_def_abi_args_across_pre_and_post_ra_sched {
     let _ = allocate_chordal(f.ref, target).unwrap();
     verify_allocation(f.ref, target).unwrap();
 
-    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc, .target = target).unwrap();
+    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc, target).unwrap();
     std.panic.assert_eq(post.order.len(), 16usize);
     for pos in 0usize..5usize {
         let cur = post.order.get(pos).unwrap();
@@ -5457,7 +5468,7 @@ test entry_scratch_argument_is_captured_before_unrelated_body_work {
                 Slice<VReg>.empty(),
             )
             .unwrap();
-        let ddg = build_block_ddg(f.ref, b, test_latency, .target = target).unwrap();
+        let ddg = build_block_ddg(f.ref, b, test_latency, target).unwrap();
         std.panic.assert_eq(ddg.has_edge(1usize, 2usize), preg == target.gpr_scratch2.unwrap());
     }
 }
@@ -6055,7 +6066,7 @@ test spill_slot_liveness_tied_extension_global_brackets_and_post_ra_edit_alias {
         )
         .unwrap();
 
-    let ddg4 = build_block_ddg(f4.ref, d0, test_latency, .post_ra = true, .target = target).unwrap();
+    let ddg4 = build_block_ddg(f4.ref, d0, test_latency, target, .post_ra = true).unwrap();
     std.panic.assert(ddg4.has_edge(0usize, 1usize));
     std.panic.assert(ddg4.has_edge(1usize, 2usize));
     std.panic.assert(ddg4.has_edge(0usize, 2usize));
@@ -6149,7 +6160,7 @@ test pre_ra_ddg_preserves_fixed_use_order_across_call_and_chordal_spills_fixed_u
         .unwrap();
     f1.spl_root = f1.add_spl(.leaf_block(b0)).unwrap();
 
-    let ddg1 = build_block_ddg(f1.ref, b0, test_latency, .post_ra = false, .target = target).unwrap();
+    let ddg1 = build_block_ddg(f1.ref, b0, test_latency, target, .post_ra = false).unwrap();
     std.panic.assert(ddg1.has_edge(3usize, 5usize));
     std.panic.assert(ddg1.has_edge(4usize, 5usize));
 
@@ -6337,7 +6348,7 @@ test stack_operands_share_hazards_with_edits_despite_disjoint_source_chains {
         reg_class: .gpr64,
     });
     for post in [false, true] {
-        let graph = build_block_ddg(f.ref, b, test_latency, .post_ra = post).unwrap();
+        let graph = build_block_ddg(f.ref, b, test_latency, RegTargetConfig.x86_64_sysv(), .post_ra = post).unwrap();
         std.panic.assert(graph.has_edge(0usize, 1usize));
         std.panic.assert(graph.has_edge(0usize, 3usize));
         std.panic.assert(graph.has_edge(1usize, 3usize));
@@ -6379,4 +6390,267 @@ test stack_copy_cycles_keep_saved_values_and_already_written_destinations_live {
     let first = lower_parallel_moves(source.as_slice(), scratch, null).unwrap();
     std.panic.assert_eq(first.len(), 3usize);
     std.panic.assert_eq(first.get(0usize).unwrap(), SeqMove.copy_move { src: r11, dst: r0, reg_class: .gpr64 });
+}
+
+test parallel_edges_to_one_block_apply_only_their_own_argument_copies {
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let entry = f.add_block().unwrap();
+    let join = f.add_block().unwrap();
+    let a = f.new_vreg(.gpr64).unwrap();
+    let b = f.new_vreg(.gpr64).unwrap();
+    let phi = f.new_vreg(.gpr64).unwrap();
+    let i0 = f.push_inst(4u16, [MachOperand.def_reg(a, .gpr64)].as_slice()).unwrap();
+    let i1 = f.push_inst(4u16, [MachOperand.def_reg(b, .gpr64)].as_slice()).unwrap();
+    let first = f.push_inst(5u16, [MachOperand.branch_target(join)].as_slice()).unwrap();
+    let last = f.push_inst(6u16, [MachOperand.branch_target(join)].as_slice()).unwrap();
+    f.set_block_contents(entry, [i0, i1, first, last].as_slice(), Slice<VReg>.empty(),
+        [join, join].as_slice(), Slice<MachBlockId>.empty(), [a, b].as_slice()).unwrap();
+    f.set_block_contents(join, Slice<MachInstId>.empty(), [phi].as_slice(),
+        Slice<MachBlockId>.empty(), [entry, entry].as_slice(), Slice<VReg>.empty()).unwrap();
+    f.assign_vreg(a, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    f.assign_vreg(b, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+    f.assign_vreg(phi, PhysLoc.from_reg(PReg.gp(2u8).unwrap())).unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    std.panic.assert_eq(lower_all_edge_copies(f.ref, target).unwrap(), 2u32);
+    std.panic.assert_eq(f.branch_successor(entry, join, first).unwrap(), 0u32);
+    std.panic.assert_eq(f.branch_successor(entry, join, last).unwrap(), 1u32);
+    std.panic.assert_eq(f.edge_copies.get(0usize).unwrap().succ_pos, 0u32);
+    std.panic.assert_eq(f.edge_copies.get(1usize).unwrap().succ_pos, 1u32);
+    verify_allocation(f.ref, target).unwrap();
+    f.edge_copies[0usize].succ_pos.* = 1u32;
+    verify_allocation(f.ref, target) match {
+        error VerifyAllocErr.PhiEdgeMismatch { from_block: _, to_block: _, expected_vreg: _ } => {},
+        _ => std.panic.panic("a copy on another edge cannot supply a phi argument"),
+    }
+    f.edge_copies[0usize].succ_pos.* = 2u32;
+    verify_allocation(f.ref, target) match {
+        error VerifyAllocErr.InvalidEdgeCopy { from_block: _, succ_pos: _ } => {},
+        _ => std.panic.panic("a non-existent successor must be rejected"),
+    }
+}
+
+test mach_transaction_reverses_overwrites_even_after_inner_commit {
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let v = f.new_vreg(.gpr64).unwrap();
+    let a = f.new_vreg(.gpr64).unwrap();
+    let b = f.new_vreg(.gpr64).unwrap();
+    let reg0 = PhysLoc.from_reg(PReg.gp(0u8).unwrap());
+    let reg1 = PhysLoc.from_reg(PReg.gp(1u8).unwrap());
+    let reg2 = PhysLoc.from_reg(PReg.gp(2u8).unwrap());
+    f.assign_vreg(v, reg0).unwrap();
+    f.set_vreg_orig_alias(v, a);
+    let id = f.push_inst(1u16, [MachOperand.def_reg(v, .gpr64)].as_slice()).unwrap();
+    let entry = f.add_block().unwrap();
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [id].as_slice(), regs, blocks, blocks, regs).unwrap();
+    let prev = f.blocks.get(0usize).unwrap();
+    let outer = MachTx.begin(f.ref);
+    f.assign_vreg(v, reg1).unwrap();
+    f.set_vreg_orig_alias(v, b);
+    let trial = MachTx.begin(f.ref);
+    f.assign_vreg(v, reg2).unwrap();
+    trial.rollback(f.ref);
+    std.panic.assert_eq(f.assigned_loc(v).unwrap(), reg1);
+    let inner = MachTx.begin(f.ref);
+    let other = f.push_inst(2u16, [MachOperand.def_reg(v, .gpr64)].as_slice()).unwrap();
+    f.set_block_contents(entry, [other].as_slice(), regs, blocks, blocks, regs).unwrap();
+    f.assign_vreg(v, reg2).unwrap();
+    inner.commit(f.ref);
+    std.panic.assert_eq(f.assigned_loc(v).unwrap(), reg2);
+    std.panic.assert_eq(f.vreg_def_inst.get(v.index()).unwrap().unwrap(), other);
+    outer.rollback(f.ref);
+    std.panic.assert_eq(f.assigned_loc(v).unwrap(), reg0);
+    std.panic.assert_eq(f.vreg_def_inst.get(v.index()).unwrap().unwrap(), id);
+    std.panic.assert_eq(f.canonical_vreg(v), a);
+    std.panic.assert_eq(f.blocks.get(0usize).unwrap(), prev);
+    std.panic.assert_eq(f.block_inst_slice(entry)[0usize].*, id);
+    std.panic.assert(f.undo_log.is_empty());
+    let final_tx = MachTx.begin(f.ref);
+    f.assign_vreg(v, reg2).unwrap();
+    final_tx.commit(f.ref);
+    std.panic.assert_eq(f.assigned_loc(v).unwrap(), reg2);
+    std.panic.assert(f.undo_log.is_empty());
+}
+
+test implicit_native_flags_clobbers_are_checked_on_both_targets {
+    for target in [RegTargetConfig.x86_64_sysv(), RegTargetConfig.aarch64_aapcs64()] {
+        for mode in 0usize..3usize {
+            var f = MachFunc.new(luna_base.SymId.empty);
+            let b = f.add_block().unwrap();
+            let cc = f.new_vreg(.flags).unwrap();
+            let src = f.push_inst(1u16, [MachOperand.def_reg(cc, .flags)].as_slice()).unwrap();
+            var flags = MachInstFlags.empty();
+            flags.defs_flags = mode == 1usize;
+            flags.is_call = mode == 2usize;
+            let mid = f.push_inst(2u16, Slice<MachOperand>.empty(), .flags = flags).unwrap();
+            let dst = f.push_inst(3u16, [MachOperand.use_reg(cc, .flags)].as_slice()).unwrap();
+            let regs = Slice<VReg>.empty();
+            let blocks = Slice<MachBlockId>.empty();
+            f.set_block_contents(b, [src, mid, dst].as_slice(), regs, blocks, blocks, regs).unwrap();
+            f.assign_vreg(cc, PhysLoc.from_reg(PReg.flags_reg())).unwrap();
+            if mode == 0usize {
+                verify_allocation(f.ref, target).unwrap();
+            } else {
+                verify_allocation(f.ref, target) match {
+                    error VerifyAllocErr.UseValueMismatch { block: _, inst: _, expected_vreg: _ } => {},
+                    error VerifyAllocErr.ClobberedLiveReg { block: _, inst: _ } => {},
+                    _ => std.panic.panic("overwritten flags cannot remain live"),
+                }
+            }
+        }
+    }
+}
+
+test unison_backtracks_register_choices_when_a_later_fixed_use_conflicts {
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let b = f.add_block(.exec_weight = 100u32, .loop_depth = 1u16).unwrap();
+    let v = f.new_vreg(.gpr64).unwrap();
+    let r1 = PReg.gp(1u8).unwrap();
+    let def = f.push_inst(1u16, [MachOperand.def_reg(v, .gpr64)].as_slice()).unwrap();
+    let take = f.push_inst(2u16, [MachOperand.fixed_use_reg(v, .gpr64, r1)].as_slice()).unwrap();
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(b, [def, take].as_slice(), regs, blocks, blocks, regs).unwrap();
+    var target = RegTargetConfig.x86_64_sysv();
+    target.gpr_allocable_mask = 3u32;
+    let result = solve_unison_block(f.ref, b, target, .zen4_5, test_sched_desc).unwrap();
+    std.panic.assert(result matches .optimal { makespan: _, nodes_explored: _, frame: _ });
+    std.panic.assert_eq(f.assigned_loc(v).unwrap(), PhysLoc.from_reg(r1));
+    verify_allocation(f.ref, target).unwrap();
+}
+
+test spl_frontier_scores_hot_transfers_and_leaves_no_partial_budget_assignment {
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let entry = f.add_block().unwrap();
+    let cold = f.add_block(.exec_weight = 1u32).unwrap();
+    let hot = f.add_block(.exec_weight = 50u32).unwrap();
+    let source = f.new_vreg(.gpr64).unwrap();
+    let a = f.new_vreg(.gpr64).unwrap();
+    let b = f.new_vreg(.gpr64).unwrap();
+    let r0 = PReg.gp(0u8).unwrap();
+    let r1 = PReg.gp(1u8).unwrap();
+    var move_flags = MachInstFlags.empty();
+    move_flags.is_copy = true;
+    let start = f.push_inst(1u16, [MachOperand.def_reg(source, .gpr64)].as_slice()).unwrap();
+    let slow = f.push_inst(2u16, [
+        MachOperand.fixed_def_reg(a, .gpr64, r0),
+        MachOperand.use_reg(source, .gpr64),
+    ].as_slice(), .flags = move_flags).unwrap();
+    let fast = f.push_inst(2u16, [
+        MachOperand.fixed_def_reg(b, .gpr64, r1),
+        MachOperand.use_reg(source, .gpr64),
+    ].as_slice(), .flags = move_flags).unwrap();
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [start].as_slice(), regs, [cold, hot].as_slice(), blocks, regs).unwrap();
+    f.set_block_contents(cold, [slow].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(hot, [fast].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+    let left = f.add_spl(.leaf_block(cold)).unwrap();
+    let right = f.add_spl(.leaf_block(hot)).unwrap();
+    f.spl_root = f.add_spl(.gamma_branch {
+        header: entry,
+        then_node: left,
+        else_node: right,
+        merge: null,
+    }).unwrap();
+    var target = RegTargetConfig.x86_64_sysv();
+    target.gpr_allocable_mask = 3u32;
+    let limited = allocate_spl_dp(f.ref, target, .cfg = SplDpConfig { max_dp_states: 1usize }).unwrap();
+    std.panic.assert(limited matches .fallback(.dp_budget_exceeded));
+    std.panic.assert(f.assigned_loc(source).is_none());
+    std.panic.assert(f.edge_copies.is_empty());
+    let result = allocate_spl_dp(f.ref, target).unwrap();
+    let .solved { total_cost, coalesced_copies, ... } = result else {
+        std.panic.panic("a forest with two colors is within the frontier budget");
+    }
+    std.panic.assert_eq(total_cost, 1u64);
+    std.panic.assert_eq(coalesced_copies, 1u32);
+    std.panic.assert_eq(f.assigned_loc(source).unwrap(), PhysLoc.from_reg(r1));
+    verify_allocation(f.ref, target).unwrap();
+}
+
+test dead_sibling_outputs_cannot_alias_a_second_definition_in_any_tier {
+    let target = RegTargetConfig.x86_64_sysv();
+    for mode in 0usize..4usize {
+        var f = MachFunc.new(luna_base.SymId.empty);
+        let b = f.add_block(.exec_weight = 100u32, .loop_depth = 1u16).unwrap();
+        let a = f.new_vreg(.gpr64).unwrap();
+        let c = f.new_vreg(.gpr64).unwrap();
+        let reg = PReg.gp(0u8).unwrap();
+        let first = f.push_inst(1u16, [
+            MachOperand.def_reg(a, .gpr64),
+            MachOperand.fixed_def_reg(c, .gpr64, reg),
+        ].as_slice()).unwrap();
+        let taken = f.push_inst(2u16, [MachOperand.use_reg(c, .gpr64)].as_slice()).unwrap();
+        let regs = Slice<VReg>.empty();
+        let blocks = Slice<MachBlockId>.empty();
+        f.set_block_contents(b, [first, taken].as_slice(), regs, blocks, blocks, regs).unwrap();
+        if mode == 0usize {
+            let _ = allocate_chordal(f.ref, target).unwrap();
+        } else if mode == 1usize {
+            f.spl_root = f.add_spl(.leaf_block(b)).unwrap();
+            let out = allocate_spl_dp(f.ref, target).unwrap();
+            std.panic.assert(out matches .solved { ... });
+        } else if mode == 2usize {
+            let out = solve_unison_block(f.ref, b, target, .zen4_5, test_sched_desc).unwrap();
+            std.panic.assert(out matches .optimal { ... });
+        } else {
+            f.assign_vreg(a, PhysLoc.from_reg(reg)).unwrap();
+            f.assign_vreg(c, PhysLoc.from_reg(reg)).unwrap();
+            verify_allocation(f.ref, target) match {
+                error VerifyAllocErr.OverlappingDefinitions { ... } => {},
+                _ => std.panic.panic("dead output aliases its sibling"),
+            }
+            continue;
+        }
+        std.panic.assert(f.assigned_loc(a) != f.assigned_loc(c));
+        std.panic.assert_eq(f.assigned_loc(c).unwrap(), PhysLoc.from_reg(reg));
+        verify_allocation(f.ref, target).unwrap();
+    }
+}
+
+test verifier_rejects_invalid_assignments_edits_and_uninitialized_join_paths {
+    let target = RegTargetConfig.x86_64_sysv();
+    var f = MachFunc.new(luna_base.SymId.empty);
+    let entry = f.add_block().unwrap();
+    let defined = f.add_block().unwrap();
+    let missing = f.add_block().unwrap();
+    let join = f.add_block().unwrap();
+    let a = f.new_vreg(.gpr64).unwrap();
+    let id = f.push_inst(1u16, [MachOperand.def_reg(a, .gpr64)].as_slice()).unwrap();
+    let read = f.push_inst(2u16, [MachOperand.use_reg(a, .gpr64)].as_slice()).unwrap();
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    let empty = Slice<MachInstId>.empty();
+    f.set_block_contents(entry, empty, regs, [defined, missing].as_slice(), blocks, regs).unwrap();
+    f.set_block_contents(defined, [id].as_slice(), regs, [join].as_slice(), [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(missing, empty, regs, [join].as_slice(), [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(join, [read].as_slice(), regs, blocks, [defined, missing].as_slice(), regs).unwrap();
+    let phys = PhysLoc.from_reg(PReg.gp(0u8).unwrap());
+    f.assign_vreg(a, phys).unwrap();
+    verify_allocation(f.ref, target) match {
+        error VerifyAllocErr.UseValueMismatch { ... } => {},
+        _ => std.panic.panic("one missing predecessor definition must invalidate the value"),
+    }
+    for bad in [
+        PhysLoc.from_remat(95u32).unwrap(),
+        PhysLoc.from_stack(0u32).unwrap(),
+        PhysLoc.from_reg(PReg.vec_reg(0u8).unwrap()),
+    ] {
+        f.assign_vreg(a, bad).unwrap();
+        verify_allocation(f.ref, target) match {
+            error VerifyAllocErr.InvalidAssignment { ... } => {},
+            _ => std.panic.panic("invalid location"),
+        }
+    }
+    f.assign_vreg(a, phys).unwrap();
+    f.try_record_edit(EditMove {
+        block: join, pos_in_block: 1u32, before_inst: false,
+        src: phys, dst: phys, reg_class: .gpr64,
+    }).unwrap();
+    verify_allocation(f.ref, target) match {
+        error VerifyAllocErr.InvalidEdit { ... } => {},
+        _ => std.panic.panic("edits beyond the last instruction cannot disappear"),
+    }
 }

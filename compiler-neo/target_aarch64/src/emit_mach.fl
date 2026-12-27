@@ -1068,6 +1068,7 @@ fn has_edge_copies_for(
     func: *MachFunc<.A = FA, .allocator = fa>,
     from_b: MachBlockId,
     to_b: MachBlockId,
+    branch: MachInstId,
 ) -> bool
 where
     FA :- Allocator,
@@ -1075,7 +1076,8 @@ where
 {
     for i in 0usize..func.edge_copies.len() {
         let ec = func.edge_copies.get(i).unwrap();
-        return true while ec.from_block == from_b and ec.to_block == to_b and ec.src != ec.dst;
+        return true while ec.from_block == from_b and ec.to_block == to_b and ec.src != ec.dst
+            and func.branch_successor(from_b, to_b, branch) == ec.succ_pos;
     }
     false
 }
@@ -1085,6 +1087,7 @@ fn try_emit_edge_copies_for(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     from_b: MachBlockId,
     to_b: MachBlockId,
+    branch: MachInstId,
     ext: *ExtState,
     scratch_moves: *Vec<ResolvedEdit, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, Aarch64CodegenErr] void
@@ -1097,7 +1100,8 @@ where
     scratch_moves.clear();
     for i in 0usize..func.edge_copies.len() {
         let ec = func.edge_copies.get(i).unwrap();
-        if ec.from_block == from_b and ec.to_block == to_b and ec.src != ec.dst {
+        if ec.from_block == from_b and ec.to_block == to_b and ec.src != ec.dst
+            and func.branch_successor(from_b, to_b, branch) == ec.succ_pos {
             scratch_moves.try_push(ResolvedEdit { src: ec.src, dst: ec.dst, reg_class: ec.reg_class })!;
         }
     }
@@ -1142,7 +1146,7 @@ where
     A :- Allocator,
     quote alloc: lift *A,
 {
-    var off = 16i32;
+    var off = code.realigned_frame.*.select(24i32, 16i32);
     var gi = 0usize;
     while gi + 1usize < gp_list.len() {
         let r0 = gp_list[gi].*;
@@ -1186,6 +1190,26 @@ where
     }
 }
 
+-- An over-aligned frame has a variable gap above its fixed payload.
+-- Recover the incoming argument base instead of adding the frame bound.
+fn incoming_address(
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    total: u32,
+    offset: u32,
+) -> ![AllocErr, Aarch64CodegenErr] Tuple<GprOrSp, i32>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    if code.realigned_frame.* {
+        map_enc(code.try_ldr_uoff(RegWidth.w64, GprOrZr.x17, Gpr64.fp.as_sp(), 16u32))!;
+        return (Gpr64.x17.as_sp(), offset.as(i32));
+    }
+    let base = if total == 0u32 { GprOrSp.sp } else { Gpr64.fp.as_sp() }
+    let off = total.as(i32).checked_add(offset.as(i32)).ok_or(Aarch64CodegenErr.InvalidMachOperand)!;
+    return (base, off);
+}
+
 fn try_emit_epilogue_teardown(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     gp_list: Slice<Gpr64>,
@@ -1198,7 +1222,12 @@ where
 {
     return while total == 0u32;
     try_emit_mach_callee_saves(code, gp_list, vec_list, true)!;
-    if total <= 504u32 {
+    if code.realigned_frame.* {
+        -- x17 can hold the destination of an indirect tail branch.
+        map_enc(code.try_ldr_uoff(RegWidth.w64, GprOrZr.x16, Gpr64.fp.as_sp(), 16u32))!;
+        map_enc(code.try_ldp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
+        map_enc(code.try_mov_sp(GprOrSp.sp, Gpr64.x16.as_sp()))!;
+    } else if total <= 504u32 {
         map_enc(
             code
                 .try_ldp_gp(
@@ -2172,16 +2201,14 @@ where
         .ldr_stack_param => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
             let stack_idx = ops[1usize].*.payload;
-            let base = if total_frame_bytes > 0u32 { Gpr64.fp.as_sp() } else { GprOrSp.sp }
-            let off = total_frame_bytes.as(i32) + (stack_idx * 8u32).as(i32);
+            let (base, off) = incoming_address(code, total_frame_bytes, stack_idx * 8u32)!;
             map_enc(code.try_ldr_any_off(8u32, d, base, off))!;
             ext.forget(d);
         },
         .ldr_stack_param_off => {
             let byte_off = ops[1usize].*.payload;
             let width_b = if ops.len() >= 3usize { ops[2usize].*.payload } else { 8u32 }
-            let base = if total_frame_bytes > 0u32 { Gpr64.fp.as_sp() } else { GprOrSp.sp }
-            let off = total_frame_bytes.as(i32) + byte_off.as(i32);
+            let (base, off) = incoming_address(code, total_frame_bytes, byte_off)!;
             if ops[0usize].*.reg_class == .vec128 {
                 let d = resolve_op_vec(func, ops[0usize].*)!;
                 map_enc(code.try_ldr_q_any_off(d, base, off))!;
@@ -2199,8 +2226,7 @@ where
         .addr_stack_param => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
             let byte_off = ops[1usize].*.payload;
-            let base = if total_frame_bytes > 0u32 { Gpr64.fp.as_sp() } else { GprOrSp.sp }
-            let off = total_frame_bytes.as(i32) + byte_off.as(i32);
+            let (base, off) = incoming_address(code, total_frame_bytes, byte_off)!;
             map_enc(code.try_addr_plus_off(d, base, off))!;
             ext.forget(d);
         },
@@ -2845,7 +2871,7 @@ where
             let tgt_b = ops[0usize].*.as_block().unwrap();
             let dst_sec = block_sec[tgt_b.index()].*;
             let dst_label = block_labels[tgt_b.index()].*;
-            try_emit_edge_copies_for(func, code, cur_bid, tgt_b, ext, scratch_moves)!;
+            try_emit_edge_copies_for(func, code, cur_bid, tgt_b, iid, ext, scratch_moves)!;
             if cur_sec != dst_sec or next_bid != tgt_b {
                 try_emit_b_target(cur_sec, dst_sec, dst_label, cross_fixups, code)!;
             }
@@ -2855,11 +2881,11 @@ where
             let tgt_b = ops[1usize].*.as_block().unwrap();
             let dst_sec = block_sec[tgt_b.index()].*;
             let dst_label = block_labels[tgt_b.index()].*;
-            let has_ec = has_edge_copies_for(func, cur_bid, tgt_b);
+            let has_ec = has_edge_copies_for(func, cur_bid, tgt_b, iid);
             if has_ec {
                 let skip_lbl = map_enc(code.try_alloc_label())!;
                 map_enc(code.try_b_cond_label(cc.invert(), skip_lbl))!;
-                try_emit_edge_copies_for(func, code, cur_bid, tgt_b, ext, scratch_moves)!;
+                try_emit_edge_copies_for(func, code, cur_bid, tgt_b, iid, ext, scratch_moves)!;
                 try_emit_b_target(cur_sec, dst_sec, dst_label, cross_fixups, code)!;
                 map_enc_only(code.bind_label(skip_lbl))!;
             } else if cur_sec != dst_sec {
@@ -2874,7 +2900,7 @@ where
             let tgt_b = ops[1usize].*.as_block().unwrap();
             let dst_sec = block_sec[tgt_b.index()].*;
             let dst_label = block_labels[tgt_b.index()].*;
-            let has_ec = has_edge_copies_for(func, cur_bid, tgt_b);
+            let has_ec = has_edge_copies_for(func, cur_bid, tgt_b, iid);
             if has_ec {
                 let skip_lbl = map_enc(code.try_alloc_label())!;
                 if op == .cbz {
@@ -2882,7 +2908,7 @@ where
                 } else {
                     map_enc(code.try_cbz_label(RegWidth.w64, r.as_zr(), skip_lbl))!;
                 }
-                try_emit_edge_copies_for(func, code, cur_bid, tgt_b, ext, scratch_moves)!;
+                try_emit_edge_copies_for(func, code, cur_bid, tgt_b, iid, ext, scratch_moves)!;
                 try_emit_b_target(cur_sec, dst_sec, dst_label, cross_fixups, code)!;
                 map_enc_only(code.bind_label(skip_lbl))!;
             } else if cur_sec != dst_sec {
@@ -2904,7 +2930,7 @@ where
             let tgt_b = ops[2usize].*.as_block().unwrap();
             let dst_sec = block_sec[tgt_b.index()].*;
             let dst_label = block_labels[tgt_b.index()].*;
-            let has_ec = has_edge_copies_for(func, cur_bid, tgt_b);
+            let has_ec = has_edge_copies_for(func, cur_bid, tgt_b, iid);
             if has_ec {
                 let skip_lbl = map_enc(code.try_alloc_label())!;
                 if op == .tbz {
@@ -2912,7 +2938,7 @@ where
                 } else {
                     map_enc(code.try_tbz_label(r.as_zr(), bit, skip_lbl))!;
                 }
-                try_emit_edge_copies_for(func, code, cur_bid, tgt_b, ext, scratch_moves)!;
+                try_emit_edge_copies_for(func, code, cur_bid, tgt_b, iid, ext, scratch_moves)!;
                 try_emit_b_target(cur_sec, dst_sec, dst_label, cross_fixups, code)!;
                 map_enc_only(code.bind_label(skip_lbl))!;
             } else if cur_sec != dst_sec {
@@ -3164,7 +3190,10 @@ where
             return error Aarch64CodegenErr.FrameBoundExceeded { actual: actual, limit: limit },
         error _ => return error Aarch64CodegenErr.MachIrFailure,
     }
-    let ipra = compute_ipra_summary(func, layout, .target = config.target);
+    var ipra = compute_ipra_summary(func, layout, config.target);
+    if layout.realign_bytes != 0u32 {
+        ipra.gpr_clobber_mask = builtin.math.bit_or(ipra.gpr_clobber_mask, 0x00030000u32);
+    }
 
     let saved_gp_mask = builtin.math.bit_and(ipra.gpr_clobber_mask, config.target.gpr_callee_saved_mask);
     let saved_vec_mask = builtin.math.bit_and(ipra.vec_clobber_mask, config.target.vec_callee_saved_mask);
@@ -3180,7 +3209,21 @@ where
     -- Prologue (`stp x29, x30, [sp, #-total]!; mov x29, sp; stp callee saves`)
     let total = layout.total_frame_bytes;
     if total > 0u32 {
-        if total <= 512u32 {
+        if layout.realign_bytes != 0u32 {
+            code.realigned_frame = true;
+            cold_code.realigned_frame = true;
+            -- Probe the entire reservation, then align down from the
+            -- fixed payload. x16 and x17 are reserved ABI temporaries.
+            map_enc(code.try_mov_sp(Gpr64.x17.as_sp(), GprOrSp.sp))!;
+            map_enc(code.try_emit_inline_stack_probe(total))!;
+            map_enc(code.try_add_sp_imm(layout.realign_bytes))!;
+            map_enc(code.try_mov_sp(Gpr64.x16.as_sp(), GprOrSp.sp))!;
+            let mask = 0u64 -% layout.frame_alignment.as(u64);
+            map_enc(code.try_and_const64(Gpr64.x16, Gpr64.x16, mask))!;
+            map_enc(code.try_mov_sp(GprOrSp.sp, Gpr64.x16.as_sp()))!;
+            map_enc(code.try_stp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
+            map_enc(code.try_str_uoff(RegWidth.w64, GprOrZr.x17, GprOrSp.sp, 16u32))!;
+        } else if total <= 512u32 {
             map_enc(
                 code
                     .try_stp_gp(

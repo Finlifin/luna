@@ -432,6 +432,9 @@ where
         code.try_pop_r(saved_regs[idx].*)!;
     }
     if has_frame {
+        if code.realigned_frame.* {
+            code.try_mov_rm64(Gpr64.rsp, MemAddr.disp(Gpr64.rbp, 16i32))!;
+        }
         code.try_pop_r(Gpr64.rbp)!;
     }
 }
@@ -2408,7 +2411,10 @@ where
         .load_stack_arg => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let arg_idx = ops[1usize].*.payload'bitvec.as(i32);
-            let addr = if has_frame {
+            let addr = if code.realigned_frame.* {
+                code.try_mov_rm64(dst, MemAddr.disp(Gpr64.rbp, 16i32))!;
+                MemAddr.disp(dst, 16i32 + arg_idx * 8i32)
+            } else if has_frame {
                 MemAddr.disp(Gpr64.rbp, 16i32 + arg_idx * 8i32)
             } else {
                 MemAddr.disp(Gpr64.rsp, 8i32 + arg_idx * 8i32)

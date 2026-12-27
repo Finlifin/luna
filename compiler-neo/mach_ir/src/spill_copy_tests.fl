@@ -202,7 +202,7 @@ test post_ra_elides_redundant_respill_and_tracks_copy_equivalence {
             },
         );
 
-    let removed = elide_redundant_post_ra_moves(f.ref, .target = target);
+    let removed = elide_redundant_post_ra_moves(f.ref, target);
     std.panic.assert(removed >= 1u32);
     -- Re-spill must be gone (only initial reload + reg-to-reg forwarded move remain)!
     std.panic.assert_eq(f.edits.len(), 2usize);
@@ -256,7 +256,7 @@ test post_ra_elides_redundant_respill_and_tracks_copy_equivalence {
                 reg_class: RegClass.gpr64,
             },
         );
-    let _ = elide_redundant_post_ra_moves(f2.ref, .target = target);
+    let _ = elide_redundant_post_ra_moves(f2.ref, target);
     std.panic.assert_eq(f2.edits.len(), 2usize);
     std.panic.assert_eq(f2.edits[1usize].*.dst, s1_loc);
 }

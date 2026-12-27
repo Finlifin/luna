@@ -903,7 +903,7 @@ where
 -- Returns total number of instructions and no-op moves removed.
 pub fn elide_redundant_post_ra_moves(
     func: *MachFunc<.A = A, .allocator = alloc>,
-    .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
+    target: RegTargetConfig,
 ) -> u32
 where
     A :- Allocator,
@@ -1078,10 +1078,19 @@ where
             if deleted {
                 if alias_dv is adv? do {
                     if alias_src is asrc? do {
-                        func.set_vreg_orig_alias(adv, asrc);
+                        func.try_set_vreg_orig_alias(adv, asrc)! {
+                            _ => {
+                                -- Retain the original copy when recording its
+                                -- equivalence would exhaust the undo log.
+                                keep.set(ii, true);
+                                removed_in_block -= 1u32;
+                                deleted = false;
+                            },
+                        }
                     }
                 }
-            } else {
+            }
+            if not deleted {
                 if writes_f {
                     rflags_live = false;
                 }

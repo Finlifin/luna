@@ -162,6 +162,20 @@ where
 
 fn format_verify_err(e: VerifyAllocErr) -> String {
     e match {
+        .InvalidEdit { block, position } => {
+            std.fmt.format("InvalidEdit(bb={}, position={})", block, position)
+        },
+        .InvalidBlock { block } => std.fmt.format("InvalidBlock(bb={})", block),
+        .InvalidOperand { block, inst } => {
+            std.fmt.format("InvalidOperand(bb={}, inst={})", block, inst)
+        },
+        .InvalidAssignment { vreg } => std.fmt.format("InvalidAssignment(v={})", vreg),
+        .OverlappingDefinitions { block, inst } => {
+            std.fmt.format("OverlappingDefinitions(bb={}, inst={})", block, inst)
+        },
+        .InvalidEdgeCopy { from_block, succ_pos } => {
+            std.fmt.format("InvalidEdgeCopy(from={}, successor={})", from_block, succ_pos)
+        },
         .UseValueMismatch { block, inst, expected_vreg } => {
             std.fmt.format("UseValueMismatch(bb={}, inst={}, v={})", block, inst, expected_vreg)
         },
@@ -314,7 +328,7 @@ fn compile_flow_to_allocated_mach_x86(
     for bi in 0usize..mfunc.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
         continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-        let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, .target = reg_target)! {
+        let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, reg_target)! {
             e => {
                 let dmsg = std.fmt.format("schedule_post_ra failed: {}", e'tag_name);
                 return error fail_mach_stage(fc, decl, "max-opt post_ra_sched", dmsg.as_str());
@@ -322,7 +336,7 @@ fn compile_flow_to_allocated_mach_x86(
         }
         apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
-    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, reg_target);
     if verify_ra {
         verify_allocation(mfunc.ref, reg_target)! {
             e => {
@@ -661,12 +675,12 @@ fn compile_x86_synth_unit(
     for bi in 0usize..mfunc.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
         continue while mfunc.block_inst_slice(bid).len() <= 1usize;
-        let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, .target = reg_target)! {
+        let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, reg_target)! {
             _ => return error codegen.failure(fc, decl, "synth post_ra_sched", sname),
         }
         apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
-    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, reg_target);
     if verify_ra {
         verify_allocation(mfunc.ref, reg_target)! {
             _ => return error codegen.failure(fc, decl, "synth verify_ra_post", sname),
@@ -818,7 +832,7 @@ fn compile_flow_to_allocated_mach_aarch64(
             bid,
             uarch,
             aarch64_post_ra_desc,
-            .target = reg_target,
+            reg_target,
             .macro_fuse_hook = aarch64_macro_fuse_hook,
         )! {
             e => {
@@ -828,7 +842,7 @@ fn compile_flow_to_allocated_mach_aarch64(
         }
         apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
-    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, reg_target);
     if verify_ra {
         verify_allocation(mfunc.ref, reg_target)! {
             e => {
@@ -1052,14 +1066,14 @@ fn compile_aarch64_synth_unit(
             bid,
             uarch,
             aarch64_post_ra_desc,
-            .target = reg_target,
+            reg_target,
             .macro_fuse_hook = aarch64_macro_fuse_hook,
         )! {
             _ => return error codegen.failure(fc, decl, "AArch64 synth post_ra_sched", sname),
         }
         apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
-    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, reg_target);
     if verify_ra {
         verify_allocation(mfunc.ref, reg_target)! {
             _ => return error codegen.failure(fc, decl, "AArch64 synth verify_ra_post", sname),

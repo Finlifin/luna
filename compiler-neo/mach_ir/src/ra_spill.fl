@@ -149,7 +149,9 @@ where
     let tv = func.try_new_vreg(cls, .remat_const = remat_c)! {
         _ => return error RegAllocErr.NoAllocatableRegister,
     }
-    func.set_vreg_orig_alias(tv, orig_v);
+    func.try_set_vreg_orig_alias(tv, orig_v)! {
+        _ => return error RegAllocErr.NoAllocatableRegister,
+    }
     func.try_assign_vreg(tv, PhysLoc.from_reg(dst_pr))! {
         _ => return error RegAllocErr.InvalidSsaForm,
     }
@@ -168,7 +170,9 @@ where
     }
     var updated = op;
     updated.payload = tv.raw_u32();
-    func.operands.set(op_pos, updated);
+    func.try_replace_operand(op_pos, updated)! {
+        _ => return error RegAllocErr.NoAllocatableRegister,
+    }
     tv
 }
 
@@ -194,6 +198,13 @@ where
         } else {
             existing_post.push(ed);
         }
+    }
+    -- No growth may fail after clearing the original prefix.
+    func.edits.try_reserve(post_def_edits.len())! {
+        _ => return error RegAllocErr.NoAllocatableRegister,
+    }
+    func.try_save_edits()! {
+        _ => return error RegAllocErr.NoAllocatableRegister,
     }
     func.edits.clear();
     for ei in 0usize..pre_edits.len() {
@@ -421,7 +432,9 @@ where
                     if reused_tv is prev_tv? do {
                         var updated = op;
                         updated.payload = prev_tv.raw_u32();
-                        func.operands.set(op_start + oi, updated);
+                        func.try_replace_operand(op_start + oi, updated)! {
+                            _ => return error RegAllocErr.NoAllocatableRegister,
+                        }
                         continue;
                     }
                 }
@@ -675,13 +688,17 @@ where
                 let tv = func.try_new_vreg(cls, .remat_const = remat_c)! {
                     _ => return error RegAllocErr.NoAllocatableRegister,
                 }
-                func.set_vreg_orig_alias(tv, v);
+                func.try_set_vreg_orig_alias(tv, v)! {
+                    _ => return error RegAllocErr.NoAllocatableRegister,
+                }
                 func.try_assign_vreg(tv, PhysLoc.from_reg(dst_pr))! {
                     _ => return error RegAllocErr.InvalidSsaForm,
                 }
                 var updated = op;
                 updated.payload = tv.raw_u32();
-                func.operands.set(op_start + oi, updated);
+                func.try_replace_operand(op_start + oi, updated)! {
+                    _ => return error RegAllocErr.NoAllocatableRegister,
+                }
                 def_scratch_used[bk].* =
                     builtin
                         .math

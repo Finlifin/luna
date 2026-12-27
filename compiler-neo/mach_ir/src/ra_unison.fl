@@ -16,6 +16,7 @@ use ra_chordal.{
     compute_vreg_affinities,
 }
 use sched.{MicroArchProfile, ReservationTable, SchedInstDesc}
+use tx.MachTx;
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -103,8 +104,110 @@ struct SearchState {
     -- Recursive branches share the buffers and restore each suffix on
     -- backtracking, including when the search runs out of fuel.
     saved_uses: Vec<Tuple<usize, u32>>,
-    assigned: Vec<usize>,
     saved_ready: Vec<Tuple<usize, u32>>,
+}
+
+-- Explore every legal physical destination with the same DDG and issue
+-- time. A choice can fail much later at a fixed use or a clobber. Restoring
+-- only the affected register leaves the sibling branch independent.
+fn search_destinations(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    insts: Slice<MachInstId>,
+    ddg: *MachDdg,
+    target: RegTargetConfig,
+    affinity: *Vec<?VReg>,
+    cfg: UnisonConfig,
+    step: usize,
+    cur_order: *Vec<usize>,
+    colors: *Vec<?PReg>,
+    rem_in: *Vec<u16>,
+    rem_uses: *Vec<u32>,
+    ready_cyc: *Vec<u32>,
+    used: Array<u32, 4usize>,
+    table: *ReservationTable,
+    makespan: u32,
+    state: *SearchState,
+    input_mask: Array<u32, 4usize>,
+    inst_def_mask: Array<u32, 4usize>,
+    first: usize,
+    lower_bound: u32,
+) where A :- Allocator, quote alloc: lift *A {
+    let iid = insts[cur_order.get(step).unwrap()].*;
+    let ops = func.inst_operands(iid);
+    for oi in first..ops.len() {
+        let op = ops[oi].*;
+        continue while not op.is_def();
+        let dv? = op.as_vreg() else { return; }
+        let di = dv.index();
+        let bk = func.vreg_class(dv).unwrap_or(.gpr64).bank_index();
+        var forbid = builtin.math.bit_or(used[bk].*, inst_def_mask[bk].*);
+        if op.role == .early_def_vreg {
+            forbid = builtin.math.bit_or(forbid, input_mask[bk].*);
+        }
+
+        let previous = colors.get(di).unwrap();
+        var fixed = previous;
+        if op.role == .fixed_def {
+            let req? = op.as_fixed_preg() else { return; }
+            return while fixed.is_some() and fixed != req;
+            fixed = req;
+        }
+        for tj in 0usize..ops.len() {
+            let tied = ops[tj].*;
+            continue while tied.role != .tied_use_vreg or tied.aux_u8.as(usize) != oi;
+            let tv? = tied.as_vreg() else { return; }
+            return while rem_uses.get(tv.index()).unwrap() != 0u32;
+            let req? = colors.get(tv.index()).unwrap() else { return; }
+            return while fixed.is_some() and fixed != req;
+            fixed = req;
+        }
+        var choices = target.allocable_mask(bk);
+        if fixed is req? do {
+            return while req.bank_bits().as(usize) != bk;
+            choices = 1u32.wrapping_shl(req.hw_index().as(u32));
+        }
+        choices = builtin.math.bit_and(choices, builtin.math.bit_xor(forbid, u32.MAX));
+        var preferred = 0u32;
+        if affinity.get(di).unwrap() is partner? do {
+            if colors.get(partner.index()).unwrap() is reg? do {
+                if reg.bank_bits().as(usize) == bk {
+                    preferred = builtin.math.bit_and(choices, 1u32.wrapping_shl(reg.hw_index().as(u32)));
+                }
+            }
+        }
+        while choices != 0u32 {
+            return while state.fuel_exhausted.* or (state.has_incumbent.* and lower_bound >= state.best_makespan.*);
+            state.nodes_explored.* += 1u64;
+            if state.nodes_explored.* > cfg.max_search_nodes {
+                state.fuel_exhausted.* = true;
+                return;
+            }
+            let bits = if preferred != 0u32 { preferred } else { choices }
+            preferred = 0u32;
+            let hw = bits.trailing_zeros().as(u8);
+            let bit = 1u32.wrapping_shl(hw.as(u32));
+            choices = builtin.math.bit_xor(choices, bit);
+            let reg? = RegTargetConfig.preg_for_bit(bk, hw) else { continue; }
+            colors.set(di, reg);
+            var defs = inst_def_mask;
+            defs[bk].* = builtin.math.bit_or(defs[bk].*, bit);
+            var live = used;
+            if rem_uses.get(di).unwrap() > 0u32 {
+                live[bk].* = builtin.math.bit_or(live[bk].*, bit);
+            }
+            search_destinations(
+                func, insts, ddg, target, affinity, cfg, step, cur_order, colors,
+                rem_in, rem_uses, ready_cyc, live, table, makespan, state,
+                input_mask, defs, oi + 1usize, lower_bound,
+            );
+            colors.set(di, previous);
+        }
+        return;
+    }
+    search_joint(
+        func, insts, ddg, target, affinity, cfg, step + 1usize, cur_order, colors,
+        rem_in, rem_uses, ready_cyc, used, table.*, makespan, state,
+    );
 }
 
 fn search_joint(
@@ -226,117 +329,6 @@ fn search_joint(
             }
         }
 
-        let def_base = state.assigned.len();
-        if feasible {
-            for oi in 0usize..ops.len() {
-                let op = ops[oi].*;
-                continue while not op.is_def();
-                let dv = op.as_vreg().unwrap();
-                let di = dv.index();
-                let cls = func.vreg_class(dv).unwrap_or(.gpr64);
-                let bk = cls.bank_index();
-                let forbid = if op.role == .early_def_vreg {
-                    builtin.math.bit_or(bank_used[bk].*, input_mask[bk].*)
-                } else {
-                    bank_used[bk].*
-                }
-                let alloc_mask = target.allocable_mask(bk);
-                let free = builtin.math.bit_and(alloc_mask, builtin.math.bit_xor(forbid, u32.MAX));
-
-                -- Check tied_use targeting this def operand index (tied use must be killed here).
-                var tied_reg: ?PReg = null;
-                for tj in 0usize..ops.len() {
-                    let top = ops[tj].*;
-                    if top.role == .tied_use_vreg and top.aux_u8.as(usize) == oi {
-                        if top.as_vreg() is tv? do {
-                            if rem_uses.get(tv.index()).unwrap() != 0u32 {
-                                feasible = false;
-                                break;
-                            }
-                            tied_reg = cur_vreg_reg.get(tv.index()).unwrap();
-                        }
-                    }
-                }
-                break while not feasible;
-
-                -- Pre-assigned live-out / edge-arg def: verify non-collision, fixed & tied constraints,
-                -- and mark its physical register occupied for the remainder of the block.
-                if cur_vreg_reg.get(di).unwrap() is existing_pr? do {
-                    let ebit = 1u32.wrapping_shl(existing_pr.hw_index().as(u32));
-                    if builtin.math.bit_and(forbid, ebit) != 0u32 {
-                        feasible = false;
-                        break;
-                    }
-                    if op.role == .fixed_def {
-                        if op.as_fixed_preg() is req? do {
-                            if req != existing_pr {
-                                feasible = false;
-                                break;
-                            }
-                        }
-                    }
-                    if tied_reg is tr? do {
-                        if tr != existing_pr {
-                            feasible = false;
-                            break;
-                        }
-                    }
-                    if rem_uses.get(di).unwrap() > 0u32 {
-                        bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, ebit);
-                    }
-                    continue;
-                }
-
-                var picked: ?PReg = null;
-                if op.role == .fixed_def {
-                    if op.as_fixed_preg() is req? do {
-                        let rbit = 1u32.wrapping_shl(req.hw_index().as(u32));
-                        if builtin.math.bit_and(forbid, rbit) == 0u32 {
-                            if tied_reg is tr? do {
-                                if tr == req {
-                                    picked = req;
-                                }
-                            } else {
-                                picked = req;
-                            }
-                        }
-                    }
-                } else if tied_reg is tr? do {
-                    let tbit = 1u32.wrapping_shl(tr.hw_index().as(u32));
-                    if builtin.math.bit_and(forbid, tbit) == 0u32 {
-                        picked = tr;
-                    }
-                } else if free != 0u32 {
-                    -- Prefer bidirectional loop/phi/copy affinity partner's PReg when free.
-                    if vreg_affinity.get(di).unwrap() is av_partner? do {
-                        if cur_vreg_reg.get(av_partner.index()).unwrap() is pref_pr? do {
-                            if pref_pr.bank_bits().as(usize) == bk {
-                                let pbit = 1u32.wrapping_shl(pref_pr.hw_index().as(u32));
-                                if builtin.math.bit_and(free, pbit) != 0u32 {
-                                    picked = pref_pr;
-                                }
-                            }
-                        }
-                    }
-                    if picked.is_none() {
-                        picked = RegTargetConfig.preg_for_bit(bk, free.trailing_zeros().as(u8));
-                    }
-                }
-
-                if picked is pr? do {
-                    cur_vreg_reg.set(di, pr);
-                    state.assigned.push(di);
-                    if rem_uses.get(di).unwrap() > 0u32 {
-                        let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
-                        bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
-                    }
-                } else {
-                    feasible = false;
-                    break;
-                }
-            }
-        }
-
         if feasible {
             cur_order.push(u);
 
@@ -358,23 +350,10 @@ fn search_joint(
             }
 
             let next_mk = if finish_cyc > cur_makespan { finish_cyc } else { cur_makespan }
-            search_joint(
-                func,
-                insts,
-                ddg,
-                target,
-                vreg_affinity,
-                cfg,
-                step + 1usize,
-                cur_order,
-                cur_vreg_reg,
-                rem_in,
-                rem_uses,
-                ready_cyc,
-                bank_used,
-                next_table,
-                next_mk,
-                state,
+            search_destinations(
+                func, insts, ddg, target, vreg_affinity, cfg, step, cur_order, cur_vreg_reg,
+                rem_in, rem_uses, ready_cyc, bank_used, next_table.ref, next_mk, state,
+                input_mask, Array<u32, 4usize>.from_repeat(0u32), 0usize, lb.max(next_mk),
             );
 
             -- Undo DDG successor updates.
@@ -387,10 +366,7 @@ fn search_joint(
             let _ = cur_order.pop();
         }
 
-        -- Undo register & rem_uses state.
-        while state.assigned.len() > def_base {
-            cur_vreg_reg.set(state.assigned.pop().unwrap(), null);
-        }
+        -- Restore uses after all register choices have been explored.
         while state.saved_uses.len() > use_base {
             let (ui, old_r) = state.saved_uses.pop().unwrap();
             rem_uses.set(ui, old_r);
@@ -461,7 +437,7 @@ where
                 },
             );
     }
-    let ddg = build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = false, .target = target)! {
+    let ddg = build_block_ddg_latencies(func, block, lats.as_slice(), target, .post_ra = false)! {
         _ => return .fallback,
     }
     let vc = func.vreg_count();
@@ -604,7 +580,6 @@ where
         best_vreg_reg: Vec<?PReg>.with_capacity(vc),
         candidates: candidates,
         saved_uses: Vec<Tuple<usize, u32>>.with_capacity(n),
-        assigned: Vec<usize>.with_capacity(n),
         saved_ready: Vec<Tuple<usize, u32>>.with_capacity(ddg.edge_count()),
     }
 
@@ -630,57 +605,46 @@ where
 
     return .fallback while not state.has_incumbent;
 
-    -- Snapshot prior assignments & block_insts so FrameBoundExceeded never leaves partial mutations.
-    var prev_assigned = Vec<?PhysLoc>.new();
-    for vi in 0usize..func.vreg_assigned.len() {
-        prev_assigned.push(func.vreg_assigned.get(vi).unwrap());
-    }
-    let prev_assigned_len = func.vreg_assigned.len();
-
-    -- Commit jointly optimal register assignments and reordered block instructions.
+    -- Publish only changed rows. A containing hybrid trial may still
+    -- decline the candidate after independent verification.
+    let tx = MachTx.begin(func);
     for vi in 0usize..vc {
         if state.best_vreg_reg.get(vi).unwrap() is pr? do {
             func.try_assign_vreg(VReg.from_index(vi).unwrap(), PhysLoc.from_reg(pr))! {
                 _ => {
-                    func.vreg_assigned.truncate(prev_assigned_len);
-                    for pi in 0usize..prev_assigned_len {
-                        func.vreg_assigned.set(pi, prev_assigned.get(pi).unwrap());
-                    }
+                    tx.rollback(func);
                     return error RegAllocErr.InvalidSsaForm;
                 },
             }
         }
     }
-
     let b_slice = func.blocks.get(block.index()).unwrap().insts;
-
-    -- insts is a private snapshot, independent of the destination range.
     for i in 0usize..state.best_order.len() {
-        func.block_insts.set(b_slice.start_usize() + i, insts[state.best_order.get(i).unwrap()].*);
+        let id = insts[state.best_order.get(i).unwrap()].*;
+        func.try_replace_inst(b_slice.start_usize() + i, id)! {
+            _ => {
+                tx.rollback(func);
+                return error RegAllocErr.NoAllocatableRegister;
+            },
+        }
     }
-
+    func.try_save_slots()! {
+        _ => {
+            tx.rollback(func);
+            return error RegAllocErr.NoAllocatableRegister;
+        },
+    }
     let layout = compute_frame_layout(func, target)! {
         MachErr.FrameBoundExceeded { actual, limit } => {
-            func.vreg_assigned.truncate(prev_assigned_len);
-            for pi in 0usize..prev_assigned_len {
-                func.vreg_assigned.set(pi, prev_assigned.get(pi).unwrap());
-            }
-            for i in 0usize..insts.len() {
-                func.block_insts.set(b_slice.start_usize() + i, insts[i].*);
-            }
+            tx.rollback(func);
             return error RegAllocErr.CertifiedFrameBoundExceeded { actual: actual, limit: limit }
         },
         _ => {
-            func.vreg_assigned.truncate(prev_assigned_len);
-            for pi in 0usize..prev_assigned_len {
-                func.vreg_assigned.set(pi, prev_assigned.get(pi).unwrap());
-            }
-            for i in 0usize..insts.len() {
-                func.block_insts.set(b_slice.start_usize() + i, insts[i].*);
-            }
+            tx.rollback(func);
             return error RegAllocErr.InvalidSsaForm;
         },
     }
+    tx.commit(func);
 
     if state.fuel_exhausted {
         .incumbent { makespan: state.best_makespan, nodes_explored: state.nodes_explored, frame: layout }

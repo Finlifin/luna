@@ -8405,6 +8405,7 @@ test perf_single_branch_macro_fused_loop_latch_hoist {
                 EdgeCopy {
                     from_block: bb_hdr,
                     to_block: if case_idx == 2usize { bb_exit } else { bb_hdr },
+                    succ_pos: if exit_first and case_idx != 2usize { 1u32 } else { 0u32 },
                     src: PhysLoc.from_reg(PReg.gp(2u8).unwrap()),
                     dst: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
                     reg_class: RegClass.gpr64,
@@ -15547,7 +15548,7 @@ test entry_abi_args_contiguous_prefix_pinned_across_sched_and_hybrid_ra_e2e {
         b0,
         MicroArchProfile.zen4_5,
         test_default_sched_desc,
-        .target = target,
+        target,
     )! {
         _ => std.panic.panic("5-arg schedule_post_ra failed"),
     }

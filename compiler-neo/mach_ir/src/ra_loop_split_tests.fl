@@ -508,7 +508,7 @@ test vec256_spill_edit_forwarding_eliminates_stack_reload {
                 reg_class: RegClass.vec256,
             },
         );
-    let _ = elide_redundant_post_ra_moves(f.ref);
+    let _ = elide_redundant_post_ra_moves(f.ref, RegTargetConfig.x86_64_sysv());
 
     -- The dead spill store is retired and the reload becomes a direct `ymm0 -> ymm1` reg move!
     std.panic.assert_eq(f.edits.len(), 1usize);

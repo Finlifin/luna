@@ -335,7 +335,7 @@ where
         }
     }
 
-    var ddg = build_block_ddg(func, block, lat_of, .post_ra = false, .target = target)!;
+    var ddg = build_block_ddg(func, block, lat_of, target, .post_ra = false)!;
     let reductions = apply_cc22_reductions(ddg.ref, func, block)!;
 
     -- Map only VRegs referenced in `block` to dense local IDs 0..local_vc (O(n) instead of O(vcount)!).
@@ -628,7 +628,7 @@ pub fn schedule_post_ra(
     block: MachBlockId,
     profile: MicroArchProfile,
     desc_of: fn(u16) -> SchedInstDesc,
-    .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
+    target: RegTargetConfig,
     .macro_fuse_hook: ?(fn(MicroArchProfile, u16, u16) -> bool) = null,
 ) -> !SchedErr PostRaSchedResult
 where
@@ -695,7 +695,7 @@ where
         let op = func.inst_row(insts[i].*).unwrap().scheduling_key();
         lats.push(desc_of(op).latency.as(u16));
     }
-    var ddg = build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = true, .target = target)!;
+    var ddg = build_block_ddg_latencies(func, block, lats.as_slice(), target, .post_ra = true)!;
     var table = ReservationTable.for_profile(profile);
 
     -- Identify macro-fusion partner: if instruction u has a `macro_fuse` edge or matches

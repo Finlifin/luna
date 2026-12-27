@@ -7,7 +7,7 @@
 use edit_index.{edit_range, index_edits}
 use errors.VerifyAllocErr;
 use ids.{MachBlockId, PReg, PhysLoc, VReg}
-use ir.{EditMove, MachFunc, OperandRole, RegTargetConfig}
+use ir.{EditMove, MachFunc, OperandRole, RegClass, RegTargetConfig}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -99,6 +99,165 @@ fn apply_edits_at(
     }
 }
 
+fn valid_location(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+    loc: PhysLoc,
+    cls: RegClass,
+    destination: bool,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    if loc.as_reg() is reg? do {
+        let bank = reg.bank_bits().as(usize);
+        return bank == cls.bank_index() and reg.hw_index() < target.reg_count(bank);
+    }
+    if loc.as_stack_slot() is slot? do {
+        let desc? = func.spill_slots.get(slot.as(usize)) else { return false; }
+        let size = if desc.size_bytes == 0u32 { 8u32 } else { desc.size_bytes }
+        return size >= cls.byte_size() and cls != .flags;
+    }
+    return false while destination;
+    if loc.as_recipe() is inst? do {
+        return inst.index() < func.inst_count();
+    }
+    loc.as_remat().is_some()
+}
+
+fn validate_edits(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+) -> !VerifyAllocErr void where A :- Allocator, quote alloc: lift *A {
+    -- Reject invalid edits before index construction. Indexing deliberately
+    -- skips out-of-range entries, which would otherwise conceal them.
+    for i in 0usize..func.edits.len() {
+        let e = func.edits.get(i).unwrap();
+        if e.block.index() >= func.block_count()
+            or e.pos_in_block.as(usize) >= func.block_inst_slice(e.block).len()
+            or not valid_location(func, target, e.src, e.reg_class, false)
+            or not valid_location(func, target, e.dst, e.reg_class, true)
+        {
+            return error VerifyAllocErr.InvalidEdit { block: e.block.raw_u32(), position: e.pos_in_block }
+        }
+    }
+    for i in 0usize..func.edge_copies.len() {
+        let e = func.edge_copies.get(i).unwrap();
+        let succs = func.block_succ_slice(e.from_block);
+        if e.succ_pos.as(usize) >= succs.len() or succs[e.succ_pos.as(usize)].* != e.to_block
+            or not valid_location(func, target, e.src, e.reg_class, false)
+            or not valid_location(func, target, e.dst, e.reg_class, true)
+        {
+            return error VerifyAllocErr.InvalidEdgeCopy { from_block: e.from_block.raw_u32(), succ_pos: e.succ_pos }
+        }
+    }
+}
+
+fn check_vreg(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+    v: VReg,
+) -> !VerifyAllocErr PhysLoc where A :- Allocator, quote alloc: lift *A {
+    let cls? = func.vreg_class(v) else {
+        return error VerifyAllocErr.UnassignedVReg { vreg: v.raw_u32() }
+    }
+    let loc? = func.assigned_loc(v) else {
+        return error VerifyAllocErr.UnassignedVReg { vreg: v.raw_u32() }
+    }
+    if not valid_location(func, target, loc, cls, false)
+        or (loc.is_remat() and loc.remat_token() != func.vreg_remat_const.get(v.index()).unwrap_or(null))
+    {
+        return error VerifyAllocErr.InvalidAssignment { vreg: v.raw_u32() }
+    }
+    loc
+}
+
+-- Check before any unguarded symbolic-state lookup, including instructions
+-- in unreachable blocks and VRegs crossing edges with no recorded moves.
+fn validate_rows(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+) -> !VerifyAllocErr void where A :- Allocator, quote alloc: lift *A {
+    for bi in 0usize..func.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let row = func.blocks.get(bi).unwrap();
+        let params = func.block_param_slice(bid);
+        let instructions = func.block_inst_slice(bid);
+        let succs = func.block_succ_slice(bid);
+        if params.len() != row.params.len_usize() or instructions.len() != row.insts.len_usize()
+            or succs.len() != row.succs.len_usize()
+        {
+            return error VerifyAllocErr.InvalidBlock { block: bi.as(u32) }
+        }
+        for pi in 0usize..params.len() {
+            let pv = params[pi].*;
+            let at = check_vreg(func, target, pv)!;
+            -- Equal rematerializations occupy no writable location. Their
+            -- individual token witnesses were checked by check_vreg.
+            continue while at.is_remat();
+            for j in 0usize..pi {
+                if func.assigned_loc(params[j].*) == at {
+                    return error VerifyAllocErr.InvalidAssignment { vreg: pv.raw_u32() }
+                }
+            }
+        }
+        for ii in 0usize..instructions.len() {
+            let iid = instructions[ii].*;
+            let bad = VerifyAllocErr.InvalidOperand { block: bi.as(u32), inst: iid.raw_u32() }
+            let inst? = func.inst_row(iid) else { return error bad; }
+            let ops = func.inst_operands(iid);
+            return error bad while ops.len() != inst.operands.len_usize();
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.role matches .fixed_use or .fixed_def or .clobber_preg {
+                    let reg? = op.as_fixed_preg() else { return error bad; }
+                    return error bad while not valid_location(func, target, PhysLoc.from_reg(reg), op.reg_class, true);
+                }
+                if op.role == .mem_slot {
+                    return error bad while op.payload.as(usize) >= func.spill_slot_count();
+                }
+                if op.role == .block_target {
+                    return error bad while op.payload.as(usize) >= func.block_count();
+                }
+                continue while not op.is_use() and not op.is_def();
+                let v? = op.as_vreg() else { return error bad; }
+                let loc = check_vreg(func, target, v)!;
+                return error bad while op.reg_class.bank_index() != func.vreg_class(v).unwrap().bank_index();
+                continue while not op.is_def() or loc.is_remat();
+                for j in 0usize..oi {
+                    let other = ops[j].*;
+                    if other.is_def() and func.assigned_loc(other.as_vreg().unwrap()) == loc {
+                        return error VerifyAllocErr.OverlappingDefinitions { block: bi.as(u32), inst: iid.raw_u32() }
+                    }
+                }
+            }
+        }
+        var supplied = 0usize;
+        for si in 0usize..succs.len() {
+            let succ = succs[si].*;
+            if succ.index() >= func.block_count() {
+                return error VerifyAllocErr.InvalidBlock { block: bi.as(u32) }
+            }
+            let args = func.block_edge_args_for_succ(bid, si);
+            let formals = func.block_param_slice(succ);
+            if args.len() < formals.len() {
+                return error VerifyAllocErr.PhiEdgeMismatch {
+                    from_block: bi.as(u32),
+                    to_block: succ.raw_u32(),
+                    expected_vreg: formals[args.len()].*.raw_u32(),
+                }
+            }
+            for ai in 0usize..args.len() {
+                let _ = check_vreg(func, target, args[ai].*)!;
+                if func.vreg_class(args[ai].*) != func.vreg_class(formals[ai].*) {
+                    return error VerifyAllocErr.InvalidAssignment { vreg: args[ai].*.raw_u32() }
+                }
+            }
+            supplied += args.len();
+        }
+        if supplied != row.edge_args.len_usize() {
+            return error VerifyAllocErr.InvalidBlock { block: bi.as(u32) }
+        }
+    }
+}
+
 -- Independent linear-time symbolic verifier for any Tier A / Tier B / Tier C allocation.
 -- When `.check_callee_saved = true` (or when explicit `.callee_save` slots exist in the frame),
 -- also verifies that every callee-saved PReg holds its entry value at every return block.
@@ -112,6 +271,8 @@ where
     quote alloc: lift *A,
     outcomes read(alloc) and modify(func, .heap) and kill(.heap) and system(),
 {
+    validate_edits(func, target)!;
+    validate_rows(func, target)!;
     let n_blocks = func.block_count();
     return while n_blocks == 0usize;
 
@@ -128,53 +289,6 @@ where
     }
     let enforce_callee_saved = check_callee_saved or has_explicit_callee_save;
 
-    -- Every referenced VReg (block params, edge args, and live block instructions) must have an assigned PhysLoc.
-    let vcount = func.vreg_count();
-    var vreg_referenced = Vec<bool>.with_capacity(vcount);
-    for _ in 0usize..vcount {
-        vreg_referenced.push(false);
-    }
-    for bi in 0usize..n_blocks {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        let b_params = func.block_param_slice(bid);
-        for pi in 0usize..b_params.len() {
-            let vi = b_params[pi].*.index();
-            if vi < vcount {
-                vreg_referenced.set(vi, true);
-            }
-        }
-        let b_insts = func.block_inst_slice(bid);
-        for ii in 0usize..b_insts.len() {
-            let b_ops = func.inst_operands(b_insts[ii].*);
-            for oi in 0usize..b_ops.len() {
-                if b_ops[oi].*.as_vreg() is rv? do {
-                    let vi = rv.index();
-                    if vi < vcount {
-                        vreg_referenced.set(vi, true);
-                    }
-                }
-            }
-        }
-        let b_succs = func.block_succ_slice(bid);
-        for si in 0usize..b_succs.len() {
-            let b_args = func.block_edge_args_for_succ(bid, si);
-            for ai in 0usize..b_args.len() {
-                let vi = b_args[ai].*.index();
-                if vi < vcount {
-                    vreg_referenced.set(vi, true);
-                }
-            }
-        }
-    }
-    for v_i in 0usize..vcount {
-        if vreg_referenced.get(v_i).unwrap() {
-            let v = VReg.from_index(v_i).unwrap();
-            if func.assigned_loc(v).is_none() {
-                return error VerifyAllocErr.UnassignedVReg { vreg: v.raw_u32() }
-            }
-        }
-    }
-
     -- Index edge copies by `from_block` in O(B + C) to avoid O(E * C) scans in the fixpoint loop.
     var ec_offsets = Vec<usize>.new();
     var ec_indices = Vec<usize>.new();
@@ -186,9 +300,7 @@ where
         }
         for eci in 0usize..n_ec {
             let fb = func.edge_copies.get(eci).unwrap().from_block.index();
-            if fb < n_blocks {
-                ec_offsets.set(fb + 1usize, ec_offsets.get(fb + 1usize).unwrap() + 1usize);
-            }
+            ec_offsets.set(fb + 1usize, ec_offsets.get(fb + 1usize).unwrap() + 1usize);
         }
         for bi in 1usize..(n_blocks + 1usize) {
             ec_offsets.set(bi, ec_offsets.get(bi - 1usize).unwrap() + ec_offsets.get(bi).unwrap());
@@ -216,6 +328,10 @@ where
     for _ in 0usize..(n_blocks * total_locs) {
         entry_states.push(.unvisited);
     }
+
+    -- Reachable but undefined is different from an unvisited predecessor.
+    -- The latter is neutral at joins and must never erase an undefined path.
+    for i in 0usize..total_locs { entry_states.set(i, .unknown); }
 
     -- Seed block 0 entry sentinels for callee-saved PRegs before binding entry params.
     for hw in 0u8..32u8 {
@@ -383,32 +499,14 @@ where
 
             -- Step 4: apply clobbers (invalidate caller-saved on calls + explicit clobber PRegs).
             let row = func.inst_row(iid).unwrap();
-            if row.flags.is_call {
-                for hw in 0u8..32u8 {
-                    let bit = 1u32.wrapping_shl(hw.as(u32));
-                    if builtin.math.bit_and(target.gpr_caller_saved_mask, bit) != 0u32 {
-                        if PReg.gp(hw) is p? do {
-                            cur_state.set(p.flat_index(), .unknown);
-                        }
-                    }
-                    if builtin.math.bit_and(target.vec_caller_saved_mask, bit) != 0u32 {
-                        if PReg.vec_reg(hw) is p? do {
-                            cur_state.set(p.flat_index(), .unknown);
-                        }
-                    }
-                }
-                for hw in 0u8..8u8 {
-                    if PReg.kmask_reg(hw) is p? do {
-                        cur_state.set(p.flat_index(), .unknown);
-                    }
-                }
-            }
-            for oi in 0usize..ops.len() {
-                let op = ops[oi].*;
-                if op.role == .clobber_preg {
-                    if op.as_fixed_preg() is cp? do {
-                        cur_state.set(cp.flat_index(), .unknown);
-                    }
+            let killed = ra_liveness.compute_inst_clobber_mask(func, iid, target);
+            for bank in 0usize..4usize {
+                var bits = killed[bank].*;
+                while bits != 0u32 {
+                    let hw = bits.trailing_zeros().as(u8);
+                    let reg = RegTargetConfig.preg_for_bit(bank, hw).unwrap();
+                    cur_state.set(reg.flat_index(), .unknown);
+                    bits = builtin.math.bit_and(bits, bits - 1u32);
                 }
             }
 
@@ -486,7 +584,7 @@ where
             -- Execute explicit parallel copy sequence recorded for this edge via indexed lookup.
             for k in ec_start..ec_end {
                 let ec = func.edge_copies.get(ec_indices.get(k).unwrap()).unwrap();
-                if ec.to_block == succ_id {
+                if ec.to_block == succ_id and ec.succ_pos.as(usize) == si {
                     let ed = EditMove {
                         block: bid,
                         pos_in_block: 0u32,
@@ -517,7 +615,15 @@ where
                 let canon_arg = func.canonical_vreg(arg_v);
                 let ploc = func.assigned_loc(param_v).unwrap();
                 let arg_loc = func.assigned_loc(arg_v).unwrap();
-                if not ploc.is_remat() {
+                if ploc.is_remat() {
+                    if ploc.remat_token() != func.vreg_remat_const.get(arg_v.index()).unwrap_or(null) {
+                        return error VerifyAllocErr.PhiEdgeMismatch {
+                            from_block: bi.as(u32),
+                            to_block: succ_i.as(u32),
+                            expected_vreg: arg_v.raw_u32(),
+                        }
+                    }
+                } else {
                     let li? = loc_index(ploc, slot_count) else {
                         return error VerifyAllocErr.PhiEdgeMismatch {
                             from_block: bi.as(u32),
