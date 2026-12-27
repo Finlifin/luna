@@ -1477,9 +1477,11 @@ impl Analysis {
             .call(.dyn_cast { value, env_args, by_pointer, ... }) => {
                 graph.transfer(.register(value), reg, id)!;
 
-                if not by_pointer {
-                    -- The erased value has an additional address dependency
-                    -- on its in-place storage, including for scalar values.
+                if not by_pointer or not env_args.is_empty() {
+                    -- Erasure needs local storage for an owned subject or for
+                    -- a captured environment. A borrowed subject can outlive
+                    -- the view's environment frame, even if all captures are
+                    -- scalar values or pointers supplied by the caller.
                     graph.depend(reg, Place { root: .temporary, ordinal: id.raw_u32() });
                 }
 

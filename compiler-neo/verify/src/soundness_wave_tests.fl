@@ -228,6 +228,47 @@ test wave1_dyn_cast_by_value_and_env_args_reject_stack_escape_e7306 {
         );
 }
 
+test borrowed_dyn_view_cannot_return_a_local_environment_frame {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let iface = fc.decls.add();
+    let subject = ty(TermId.ty_u32);
+    let input = ptr_of(fc, TermId.ty_u32);
+    let erased = fc.pool.alloc_term(RawTermTag.trait_object_nullary, iface.raw_u32());
+    let view = ptr_of(fc, erased);
+    for captured in [false, true] {
+        var b = BodyIrBuilder.new(fc.decls.add());
+        let _ = b.push_witness(witness_rec(subject, iface)).unwrap();
+        let arg = b.push_local(param_meta(input)).unwrap();
+        let address = b.local_read(arg).unwrap();
+        let cast = if captured {
+            let literal = b.push_expr(RawOp.lit_u64, 7u64, subject);
+            let packet =
+                [
+                    BodyOperand.decl(iface),
+                    .word(1u32),
+                    .ty(subject),
+                    .word(1u32),
+                    .word(1u32),
+                    .expr(literal),
+                    .word(TermId.ty_u32.raw_u32()),
+                ];
+            b.packet_expr(RawOp.dyn_cast, .expr(address), packet.as_slice(), view).unwrap()
+        } else {
+            let packet = [BodyOperand.decl(iface), .word(1u32), .ty(subject), .word(1u32), .word(0u32)];
+            b.packet_expr(RawOp.dyn_cast, .expr(address), packet.as_slice(), view).unwrap()
+        }
+        let ir = b.finish(cast).unwrap();
+        let cfg = build_cfg(ir.ref).unwrap();
+        let effects = verify_memory_effects(fc, ir.ref, cfg.ref, Slice<CleanupSite>.empty());
+        if captured {
+            std.panic.assert(effects matches error VerifyErr.StackEscape(_));
+        } else {
+            let _ = effects.unwrap();
+        }
+    }
+}
+
 test wave1_loop_break_bypassing_linear_consumption_rejected_e7409 {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;

@@ -208,7 +208,7 @@ impl IrEmit {
         unsafe { self.builder.indirect(self.get(ptr), self.ty(ty)) }.unwrap()
     }
 
-    fn alloc_slot(*self, ty: LlvmTypeKind) -> SlotRef {
+    fn alloc_slot(*self, ty: LlvmTypeKind, .minimum_alignment: u32 = 1u32) -> SlotRef {
         let repr = if ty == .unit_type { LlvmTypeKind.integer(8u32) } else { ty }
         let bytes = repr.byte_size(self.bits.*);
         var alignment = 1u32;
@@ -218,6 +218,7 @@ impl IrEmit {
         while alignment < limit and alignment.as(u64) < bytes {
             alignment *= 2u32;
         }
+        alignment = alignment.max(minimum_alignment);
         let slot = self.f.*.aligned_slot(self.ty(repr), alignment).unwrap();
         let address = self.retain(.pointer, slot.address(), alignment);
         SlotRef { ptr: addr_of(address), ty: ty }

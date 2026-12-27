@@ -24,6 +24,7 @@ impl:dynamic Writer {
     fn erased_method(
         *self,
         entry: *CodegenMethod,
+        borrowed: bool,
         captured_envs: Slice<CapturedEnvField>,
     ) -> &self !LlvmBackendErr llvm_kit.Function {
         let m = self.frame.module.*;
@@ -87,7 +88,7 @@ impl:dynamic Writer {
         }
         let erased_ptr = thunk.ir.param(.pointer, param_idx);
         param_idx += 1u32;
-        let subject_ptr = if captured_envs.is_empty() {
+        let subject_ptr = if not borrowed or captured_envs.is_empty() {
             erased_ptr
         } else {
             thunk.ir.load(.pointer, addr_of(erased_ptr))
@@ -160,7 +161,7 @@ impl:dynamic Writer {
         let f = m.declare(name.as_str(), .unit_type, sig.as_slice(), .fast, .role = .internal)!;
         var thunk = Writer.new(self.frame.unit.*, m, f, .unit_type);
         let erased = thunk.ir.param(.pointer, 0u32);
-        let root = if captured_envs.is_empty() { erased } else { thunk.ir.load(.pointer, addr_of(erased)) }
+        let root = erased;
         for i in 0usize..entry.steps.len() {
             let step = entry.steps.get(i).unwrap();
             let next = thunk.fresh();
@@ -189,7 +190,8 @@ impl:dynamic Writer {
             } else {
                 let tag = m.pool.*.tag_of(field.ty);
                 return error LlvmBackendErr.VerificationFailed while not (tag
-                    matches .trait_object or .trait_object_nullary);
+                    matches .trait_object
+                    or .trait_object_nullary);
                 thunk.invoke_dynamic_drop(field.address, next)!;
             }
             thunk.jump(next);
@@ -246,7 +248,7 @@ impl:dynamic Writer {
             let f = if j == 0usize {
                 self.erased_destructor(method, captured_envs)!
             } else {
-                self.erased_method(method, captured_envs)!
+                self.erased_method(method, borrowed, captured_envs)!
             }
             array.push(self.ir.f.*.function_address(f).unwrap());
         }
@@ -261,51 +263,51 @@ impl:dynamic Writer {
         return error LlvmBackendErr.VerificationFailed while c.arguments.len() == 0usize;
         let arg = u.input(c.arguments, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
 
-        let subject_ptr = if c.by_pointer {
-            self.visit(arg)!
-        } else {
-            -- Move the value into this cast's storage, never the source
-            -- variable's address. A later assignment can reuse that variable.
-            let value = self.visit(arg)!;
-            let address =
-                self
-                    .ir
-                    .result_slot(
-                        if kind_of(value) == .unit_type { .integer(8u32) } else { kind_of(value) },
-                    );
-            self.ir.store(address, value);
-            emit_fn.pointer(address)
-        }
+        let value = self.visit(arg)!;
+        return null while self.ir.terminated.*;
+        return error LlvmBackendErr.VerificationFailed while c.by_pointer and kind_of(value) != .pointer;
 
-        return error LlvmBackendErr.VerificationFailed while kind_of(subject_ptr) != .pointer;
+        -- A plain view only carries the original borrow. Otherwise the
+        -- verifier anchors the frame to this cast. Store the moved subject
+        -- inline at offset zero, or the original pointer for a borrowed
+        -- subject, and place environment fields after it.
         var captured_envs = Vec<CapturedEnvField>.new();
         var env_vals = Vec<Operand>.new();
         let ptr_bytes = (m.bits() / 8u32).as(u64);
-        var frame_bytes = ptr_bytes;
+        let subject_bytes = kind_of(value).byte_size(m.bits());
+        var frame_bytes = subject_bytes.max(1u64);
+        var alignment = if c.by_pointer {
+            ptr_bytes.as(u32)
+        } else {
+            m.layout(c.subject.core)!.align.max(1u32)
+        }
         for i in 1usize..c.arguments.len() {
             let env_inst = u.input(c.arguments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let env_val = self.visit(env_inst)!;
+            return null while self.ir.terminated.*;
             let env_core = self.frame.core(env_inst)!;
             let env_kind = kind_of(env_val);
             let env_layout = m.layout(env_core)!;
+            alignment = alignment.max(env_layout.align);
             let a = env_layout.align.as(u64).max(1u64);
             frame_bytes += (a - frame_bytes % a) % a;
             captured_envs
                 .push(CapturedEnvField { core: env_core, kind: env_kind, byte_offset: frame_bytes });
             env_vals.push(env_val);
             frame_bytes += env_kind.byte_size(m.bits());
+            return error LlvmBackendErr.UnsupportedIirOp while frame_bytes > u32.MAX.as(u64);
         }
 
-        let data = if captured_envs.is_empty() {
-            subject_ptr
+        let data = if c.by_pointer and captured_envs.is_empty() {
+            value
         } else {
             let frame_ty = if frame_bytes < 536870912u64 {
                 LlvmTypeKind.aggregate(frame_bytes.as(u32) * 8u32)
             } else {
                 LlvmTypeKind.byte_array(frame_bytes.as(u32))
             }
-            let frame_slot = self.ir.zero_bytes_slot(frame_ty);
-            self.ir.put_at_byte(frame_slot.ptr, frame_bytes, subject_ptr, 0u64)!;
+            let frame_slot = self.ir.alloc_slot(frame_ty, .minimum_alignment = alignment);
+            self.ir.put_at_byte(frame_slot.ptr, frame_bytes, value, 0u64)!;
             for i in 0usize..captured_envs.len() {
                 let field = captured_envs.get(i).unwrap();
                 self
@@ -438,7 +440,12 @@ test borrowed_dynamic_view_passes_the_original_address {
     check_receiver(false, true);
 }
 
-fn check_receiver(pointer_value: bool, borrow: bool) {
+test captured_methods_distinguish_inline_owned_values_and_original_borrows {
+    check_receiver(false, false, .captured = true);
+    check_receiver(false, true, .captured = true);
+}
+
+fn check_receiver(pointer_value: bool, borrow: bool, .captured: bool = false) {
     let view = borrow and not pointer_value;
     var pool = SemanticPool.new();
     var strings = StringPool.new();
@@ -513,10 +520,25 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
 
     let values = [a];
     let cast = [iface.raw_u32(), ty.raw_u32(), 0u32, view.select(1u32, 0u32), target.decl.raw_u32(), 0u32];
-    let encoded = u.encode(values.as_slice(), cast.as_slice());
+    let encoded = if captured {
+        let env_value = u.append(RawIirOp.lit_u64, 2u64, u.return_ty, env, span);
+        let packet =
+            [
+                iface.raw_u32(),
+                ty.raw_u32(),
+                0u32,
+                view.select(1u32, 0u32),
+                target.decl.raw_u32(),
+                0u32,
+                TermId.ty_u32.raw_u32(),
+            ];
+        u.encode([a, env_value].as_slice(), packet.as_slice())
+    } else {
+        u.encode(values.as_slice(), cast.as_slice())
+    }
     let subject =
         u.append(RawIirOp.dyn_cast, encoded, TypeId.from_term(pool.ref, object).unwrap(), env, span);
-    let offset = u.append(RawIirOp.lit_u64, 3u64, u.return_ty, env, span);
+    let offset = u.append(RawIirOp.lit_u64, captured.select(1u64, 3u64), u.return_ty, env, span);
     let args = [subject, offset];
     let method = [member.raw_u32(), iface.raw_u32(), borrow.select(0u32, 1u32), 1u32, 0u32];
 
@@ -536,7 +558,7 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
         let ctx = llvm_kit.Context.new(api.ref);
         let ir = ctx.module("method_test").unwrap();
         let name = tests.companion_symbol(ctx.ref, ir.ref, plan.groups[0usize], pool.ref, cfg.ref, target);
-        method_object(ctx.ref, ir.ref, name.as_str(), pointer_value or view, borrow and not view);
+        method_object(ctx.ref, ir.ref, name.as_str(), pointer_value or view, borrow and not view, captured);
         let obj = backend.compile_cgu(plan.groups[0usize], pool.ref, cfg.ref).unwrap();
         let companion = session.compile(api.ref, ir, cfg.ref).unwrap();
         std.panic.assert_eq(tests.run(obj.as_slice(), .runtime = companion.as_slice()), 42i32);
@@ -549,10 +571,14 @@ fn method_object(
     name: str,
     pointer_value: bool,
     borrow: bool,
+    captured: bool,
 ) {
     let word = ctx.integer(32u32).unwrap();
-    let inputs = [if pointer_value { ctx.pointer() } else { word }, word];
-    let f = ir.declare(name, word, inputs.as_slice(), .convention = .fast).unwrap();
+    let receiver_ty = if pointer_value { ctx.pointer() } else { word }
+    let plain = [receiver_ty, word];
+    let extended = [receiver_ty, word, word];
+    let inputs = if captured { extended.as_slice() } else { plain.as_slice() }
+    let f = ir.declare(name, word, inputs, .convention = .fast).unwrap();
     let b = f.entry().builder();
     let first = f.parameter(0u32).unwrap();
     let value = if pointer_value {
@@ -567,7 +593,9 @@ fn method_object(
     } else {
         first
     }
-    b.ret(b.add(value, f.parameter(1u32).unwrap()).unwrap()).unwrap();
+    let sum = b.add(value, f.parameter(1u32).unwrap()).unwrap();
+    let result = if captured { b.add(sum, f.parameter(2u32).unwrap()).unwrap() } else { sum }
+    b.ret(result).unwrap();
 }
 
 -- No user methods. A marker vtable still contains slot zero. The
