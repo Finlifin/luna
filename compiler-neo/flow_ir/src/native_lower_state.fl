@@ -904,7 +904,16 @@ impl:state FlowLowerer {
         span: ItemRelSpan,
         origin: ?IirInstId,
     ) {
+        -- This graph path leaves the activation. Preserve the lexical
+        -- stack for sibling regions still being lowered.
+        var depth = self.cleanup_links.len();
+        while depth > 0usize {
+            depth -= 1usize;
+            let link = self.cleanup_links.get(depth).unwrap();
+            self.restore_cleanup_head(rid, link, span, origin);
+        }
         let ret_abi = if kind == .ret_val { self.fn_ret_abi.* } else { FLOW_RET_ABI_SCALAR }
+
         -- A void expression has already executed its effects. Its last
         -- control node need not define a register. Only an entry point
         -- needs a concrete exit code. Error rows still return their tag.

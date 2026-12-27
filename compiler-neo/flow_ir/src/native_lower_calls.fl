@@ -79,6 +79,21 @@ use ops.{
 use std.prelude.*;
 
 const OSDC_CTX_BYTES: u32 = 64u32;
+const OSDC_CTX_CLEANUP_HEAD_OFF: i32 = 0i32;
+const OSDC_DROP_PREV_OFF: i32 = 0i32;
+const OSDC_DROP_THUNK_OFF: i32 = 8i32;
+const OSDC_DROP_FRAME_OFF: i32 = 16i32;
+const OSDC_DROP_MASK_OFF: i32 = 24i32;
+const OSDC_DROP_KIND_OFF: i32 = 28i32;
+const OSDC_DROP_BYTES: u32 = 32u32;
+
+struct CleanupLink {
+    head: FlowValId,
+    previous: FlowValId,
+}
+
+derive Clone, Copy for CleanupLink;
+
 const OSDC_CTX_POOL_OFF: i32 = 16i32;
 const OSDC_CTX_STATE_FLAGS_OFF: i32 = 24i32;
 const OSDC_CTX_EVIDENCE_HEAD_OFF: i32 = 48i32;
@@ -1492,6 +1507,7 @@ impl:calls FlowLowerer {
         layout: CaptureLayout,
         span: ItemRelSpan,
         origin: IirInstId,
+        .cleanup_cells: ?*Vec<FlowDropCell> = null,
     ) -> !LoweringErr FlowValId {
         let words = layout.header_words + layout.locals.ref.len();
         let frame = self.alloc_root_stack_slot((words * 8usize).as(u32), span);
@@ -1503,11 +1519,14 @@ impl:calls FlowLowerer {
             let offset = layout.offsets.ref.get(i).unwrap();
             self.emit_mem_store(rid, frame, slot, self.ty_u64.*, offset, false, span, origin);
         }
-        let dest = self.direct_return.*.unwrap();
-        self.emit_mem_store(rid, frame, dest, self.ty_u64.*, 0i32, false, span, origin);
+        if cleanup_cells.is_none() {
+            let dest = self.direct_return.*.ok_or(LoweringErr.InvalidLowering)!;
+            self.emit_mem_store(rid, frame, dest, self.ty_u64.*, 0i32, false, span, origin);
+        }
         var offset = 8i32;
-        for i in 0usize..self.drop_cells.len() {
-            let cell = self.drop_cells.get(i).unwrap();
+        let cells = cleanup_cells.unwrap_or(self.drop_cells);
+        for i in 0usize..cells.len() {
+            let cell = cells.get(i).unwrap();
             self.emit_mem_store(rid, frame, cell.flag_slot, self.ty_u64.*, offset, false, span, origin);
             offset += 8i32;
             if cell.temporary {
@@ -3590,6 +3609,125 @@ impl:calls FlowLowerer {
         }
     }
 
+    -- The cleanup thunk runs on the outer stack during cancellation.
+    -- Capture addresses, never the pre-suspension values of flags or
+    -- delivery slots. Moves and local reassignment can change both.
+    fn cleanup_cells(*self, drops: InstList) -> !LoweringErr Vec<FlowDropCell> {
+        let u = self.unit.*;
+        var cells = Vec<FlowDropCell>.with_capacity(drops.len());
+        for i in 0usize..drops.len() {
+            let id = u.input(drops, i).ok_or(LoweringErr.InvalidLowering)!;
+            let view = IirInstView<.unit = u> { id: id }
+            let cell = view match {
+                .drop_call(d) or .drop_trait_object(d)
+                    if d.unwind => self.find_drop_cell(d.local.raw_u32(), d.field, false, d.path),
+                .drop_call_ptr(d)
+                    if d.unwind => self.find_drop_cell(d.value.raw_u32(), u32.MAX, true, d.path),
+                _ => return error LoweringErr.InvalidLowering,
+            }
+            cells.push(cell.ok_or(LoweringErr.InvalidLowering)!);
+        }
+        cells
+    }
+
+    fn publish_cleanup(
+        *self,
+        rid: FlowRegionId,
+        drops: InstList,
+        ctx: FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !LoweringErr CleanupLink {
+        let serial = do {
+            let synth? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
+            synth.next_serial()!
+        }
+        let name = std.fmt.format("flurry_cleanup_{}", serial);
+        let symbol = self.runtime_symbol(name.as_str())!;
+        let cells = self.cleanup_cells(drops)!;
+        let locals = self.local_slots.len();
+        var thunk = self.new_child_thunk(name.as_str(), symbol, locals, self.ty_unit.*, 0u32)!;
+        let root = thunk.root_rid;
+
+        -- Proposal 0004 callback ABI: (frame, live_mask, context).
+        -- The runtime has tested and consumed the aggregate live mask.
+        -- Per-resource flags remain shared with the resumed activation.
+        let frame_arg = thunk.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
+        let mask_arg = thunk.graph.alloc_typed_arg(thunk.ty_u32);
+        let ctx_arg = thunk.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
+        thunk.ref.set_region_args(root, [frame_arg, mask_arg, ctx_arg].as_slice())!;
+        thunk.active_ctx = ctx_arg;
+        thunk.capture_layout = CaptureLayout.new(locals, cells.as_slice())!;
+        thunk.ref.import_capture_frame(frame_arg, cells.as_slice(), span);
+        let _ = thunk.ref.emit_const_unit(root, span);
+        thunk.ref.emit_unwind_cleanup_drops(root, drops)!;
+        thunk.ref.emit_early_exit(root, .ret_val, null, thunk.ty_unit, span, inst);
+        thunk.ref.flush_all_regions()!;
+        verify_flow_graph(thunk.graph.ref)! {
+            _ => return error LoweringErr.InvalidLowering,
+        }
+        let frame =
+            self.emit_capture_frame(rid, thunk.capture_layout, span, inst, .cleanup_cells = cells.ref)!;
+        let synth? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
+        synth
+            .synth_units
+            .push(
+                SyntheticFlowUnit {
+                    owner_decl: self.unit.*.key.decl.*,
+                    sym: symbol,
+                    graph: thunk.graph,
+                    import_syms: thunk.import_syms,
+                    call_facts: thunk.call_facts,
+                    is_rt_helper: false,
+                },
+            );
+
+        -- A context-taking function can be called with a null hidden
+        -- pointer from a context-free caller. Leave its cleanup list
+        -- private until there is a real continuation to unwind.
+        let word = self.ty_u64.*;
+        let zero = self.emit_const_int(rid, word, 0u64, span);
+        let local_head = self.alloc_root_stack_slot(8u32, span);
+        self.emit_mem_store(rid, local_head, zero, word, 0i32, false, span, inst);
+        let active = self.emit_scalar_cmp(rid, .ne, self.ty_bool.*, ctx, zero, span, inst);
+        let head = self.emit_scalar_select(rid, active, ctx, local_head, word, span, inst)!;
+        let previous = self.emit_mem_load(rid, head, OSDC_CTX_CLEANUP_HEAD_OFF, word, false, span, inst);
+        let imported = self.intern_import(symbol);
+        let callback = self.emit_inline(rid, .fn_addr, word, imported.as(u64), span, inst);
+        let mask = self.emit_const_int(rid, self.ty_u32.*, 1u64, span);
+        let kind = self.emit_const_int(rid, self.ty_u32.*, 0u64, span);
+        self.call_facts.local_frame_est_bytes.* =
+            self.call_facts.local_frame_est_bytes.*.saturating_add(OSDC_DROP_BYTES);
+        let node = self.emit_inline(rid, .osdc_drop_node, word, OSDC_DROP_BYTES.as(u64), span, inst);
+        self.emit_mem_store(rid, node, previous, word, OSDC_DROP_PREV_OFF, false, span, inst);
+        self.emit_mem_store(rid, node, callback, word, OSDC_DROP_THUNK_OFF, false, span, inst);
+        self.emit_mem_store(rid, node, frame, word, OSDC_DROP_FRAME_OFF, false, span, inst);
+        self.emit_mem_store(rid, node, mask, self.ty_u32.*, OSDC_DROP_MASK_OFF, false, span, inst);
+        self.emit_mem_store(rid, node, kind, self.ty_u32.*, OSDC_DROP_KIND_OFF, false, span, inst);
+        self.emit_mem_store(rid, head, node, word, OSDC_CTX_CLEANUP_HEAD_OFF, false, span, inst);
+        CleanupLink { head: head, previous: previous }
+    }
+
+    fn restore_cleanup_head(
+        *self,
+        rid: FlowRegionId,
+        link: CleanupLink,
+        span: ItemRelSpan,
+        inst: ?IirInstId,
+    ) {
+        self
+            .emit_mem_store(
+                rid,
+                link.head,
+                link.previous,
+                self.ty_u64.*,
+                OSDC_CTX_CLEANUP_HEAD_OFF,
+                false,
+                span,
+                inst,
+            );
+    }
+
     fn lower_cleanup_scope(
         *self,
         rid: FlowRegionId,
@@ -3597,11 +3735,26 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
-        if not cl.unwind.is_empty() {
-            self.call_facts.local_frame_est_bytes.* =
-                self.call_facts.local_frame_est_bytes.*.saturating_add(32u32);
-            let _ = self.emit_inline(rid, .osdc_drop_node, self.ty_u64.*, 32u64, span, inst);
+        let ctx? = self.active_ctx.* else { return self.cleanup_body(rid, cl, span, inst); }
+        return self.cleanup_body(rid, cl, span, inst) while cl.unwind.is_empty();
+        let link = self.publish_cleanup(rid, cl.unwind, ctx, span, inst)!;
+        self.cleanup_links.push(link);
+        let result = self.cleanup_body(rid, cl, span, inst);
+        let _ = self.cleanup_links.pop();
+        let value = result!;
+        if not region_ends_with_exit(self, rid) {
+            self.restore_cleanup_head(rid, link, span, inst);
         }
+        value
+    }
+
+    fn cleanup_body(
+        *self,
+        rid: FlowRegionId,
+        cl: Cleanup,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !LoweringErr FlowValId {
         let u = self.unit.*;
         let val_span = u.span_of(cl.value).unwrap_or(span);
         let val_ty = u.ty_of(cl.value).unwrap_or(self.ty_unit.*);
@@ -4240,4 +4393,158 @@ test closed_runtime_primitives_distinguish_user_calls {
     std.panic.assert(is_closed_rt_primitive_name("flurry_runtime_abort"));
     std.panic.assert(is_closed_rt_primitive_name("flurry_f32_pow"));
     std.panic.assert(not is_closed_rt_primitive_name("user_effectful_fn"));
+}
+
+fn check_native_unwind(with_ctx: bool, returns: bool) {
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let symbol = fc.strings.intern("unwind_probe").unwrap();
+    let owner = fc.decls.add(.name = symbol, .exported = true);
+    let name = fc.strings.intern("request").unwrap();
+    let op = fc.decls.add(.name = name).raw_u32();
+    let number = TypeId.from_term(fc.ref.pool, TermId.ty_u32).unwrap();
+
+    let key = luna_iir.MonoKey {
+        decl: owner,
+        type_args: ExtraSlice.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.empty,
+    }
+    let phys = luna_iir.PhysicalCodegenKey {
+        decl: owner,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: .empty_env,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    var u = IirUnit.new(key, phys, number);
+    u.symbol = symbol;
+    let e = luna_pool.RuntimeEnvId.empty;
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+
+    let void_ty = TypeId.from_term(fc.ref.pool, TermId.ty_unit).unwrap();
+    let bottom = TypeId.from_term(fc.ref.pool, TermId.ty_noreturn).unwrap();
+    let dispose = fc.strings.intern("dispose").unwrap();
+    let target = fc.decls.add(.name = dispose);
+    var drop_key = phys;
+    drop_key.decl = target;
+    if with_ctx {
+        let op_ty = fc.pool.intern(.nominal, 0u32, [op, 0u32].as_slice());
+        let row = fc.pool.intern(.effect_row, 0u32, [1u32, op_ty.raw_u32()].as_slice());
+        u.effect_row = luna_pool.EffectRowId.from_term(fc.ref.pool, row).unwrap();
+        u.non_direct_effect_verified = true;
+        u.behavior.has_capturing_effect = true;
+    }
+    u.locals.push(luna_pool.TypeRef.pure_core(TermId.ty_u32));
+    let initial = u.append(.lit_u64, 11u64, number, e, s);
+    let bind = u.encode([initial].as_slice(), [0u32].as_slice());
+    let init = u.append(.let_local, bind, void_ty, e, s);
+    let value = u.append(.lit_u64, 42u64, number, e, s);
+    let result = if returns {
+        let ret = u.encode([value].as_slice(), Slice<u32>.empty());
+        u.append(.return_op, ret, bottom, e, s)
+    } else {
+        value
+    }
+    let ty = if returns { bottom } else { number }
+    let words = [0u32, u32.MAX, 1u32, target.raw_u32(), 0u32, 0u32, 0u32];
+    let data = u.encode(Slice<IirInstId>.empty(), words.as_slice());
+    let drop = u.append(.drop_call, data, void_ty, e, s);
+    u.bind_callee(drop, drop_key);
+    let cleanup = u.encode([result, drop].as_slice(), [drop.raw_u32()].as_slice());
+    let scope = u.append(.cleanup_scope, cleanup, ty, e, s);
+    let block = u.encode([init, scope].as_slice(), [1u32].as_slice());
+    u.root = u.append(.block, block, ty, e, s);
+    u.refresh_hash(fc.ref.pool);
+    luna_iir.verify_iir_unit(u.ref, fc.ref.pool).unwrap();
+
+    var syms = native_lower.UnitSymTable.from_units(fc.ref, Slice<IirUnit>.empty());
+    var info = luna_iir.CodegenInfo {
+        strings: fc.ref.strings,
+        declarations: Vec<luna_iir.CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: luna_base.Digest256.ZERO,
+    }
+    var layouts = luna_pool.PoolLayoutWorld.new(fc.ref.pool);
+    var rodata = native_rodata.RodataTable.new();
+    var synth = native_lower.EffectSynthContext.new();
+    let out =
+        native_lower
+            .lower_codegen_unit(
+                fc.ref,
+                u.ref,
+                syms.ref,
+                info.ref,
+                symbol,
+                null,
+                Slice<u32>.empty(),
+                layouts.ref,
+                rodata.ref,
+                false,
+                .effect_synth = synth.ref,
+            )
+            .unwrap();
+
+    let g = out.graph.ref;
+    std.panic.assert(out.call_facts.osdc_drop_count == 0u32);
+    if not with_ctx {
+        std.panic.assert(synth.synth_units.is_empty());
+        for i in 0usize..g.node_count() {
+            std.panic.assert(g.op_of(FlowNodeId.from_index(i).unwrap()) != .osdc_drop_node);
+        }
+        return;
+    }
+    std.panic.assert(synth.synth_units.len() == 1usize);
+    let callback = synth.synth_units[0usize];
+    let root = callback.graph.root_region.*.unwrap();
+    std.panic.assert(callback.graph.region_row(root).unwrap().args.len() == 3u32);
+    std.panic.assert(callback.call_facts.osdc_drop_count.* == 1u32);
+    let expected = syms.ref.lookup_decl(fc.ref, target);
+    std.panic.assert(callback.import_syms.as_slice().contains(expected.ref));
+    var node: ?FlowValId = null;
+    var head: ?FlowValId = null;
+    var prev: ?FlowValId = null;
+    var fields = 0usize;
+    var restored = false;
+    let offsets = [0u32, 8u32, 16u32, 24u32, 28u32];
+    for i in 0usize..g.node_count() {
+        let id = FlowNodeId.from_index(i).unwrap();
+        let row = g.hot_row(id).unwrap();
+        if row.op == .osdc_drop_node {
+            std.panic.assert(node.is_none() and row.data == 32u64);
+            node = FlowValId.out_at(id.raw_u32()).unwrap();
+        }
+        if row.op == .early_exit {
+            std.panic.assert(restored);
+        }
+        continue while row.op != .mem_store or node.is_none();
+        let packet = g.decode_packet(id).unwrap();
+        let ptr = g.packet_val_in(packet, 0usize).unwrap();
+        let val = g.packet_val_in(packet, 1usize).unwrap();
+        if ptr == node {
+            std.panic.assert(g.packet_aux(packet, 0usize) == offsets[fields].*);
+            if fields == 0usize {
+                prev = val;
+            }
+            if fields == 1usize {
+                let addr = g.hot_row(FlowNodeId.from_index(val.slot_index()).unwrap()).unwrap();
+                std
+                    .panic
+                    .assert(
+                        addr.op == .fn_addr and out.import_syms.get(addr.data.as(usize)) == callback.sym.*,
+                    );
+            }
+            fields += 1usize;
+        } else if val == node {
+            std.panic.assert(fields == offsets.len() and head.is_none());
+            head = ptr;
+        } else if ptr == head {
+            std.panic.assert(val == prev and not restored);
+            restored = true;
+        }
+    }
+    std.panic.assert(restored);
+}
+
+test native_unwind_thunk_publishes_then_restores_the_previous_head {
+    check_native_unwind(true, false);
+    check_native_unwind(true, true);
+    check_native_unwind(false, false);
 }

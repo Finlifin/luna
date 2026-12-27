@@ -1225,6 +1225,7 @@ struct FlowLowerer {
     local_request_root: ?IirInstId = null,
     active_cont_cell: ?FlowValId,
     direct_return: ?FlowValId = null,
+    cleanup_links: Vec<native_lower_calls.CleanupLink> = Vec<native_lower_calls.CleanupLink>.new(),
     unwind_sites: Vec<luna_iir.InstList> = Vec<luna_iir.InstList>.new(),
     arm_out_ptr: ?FlowValId,
     arm_ret_ty: TypeId,
