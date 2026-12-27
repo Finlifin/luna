@@ -16430,9 +16430,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if explicit
                     && owned(left)
                     && !owned(right)
-                    && self
-                        .separation_element(self.body.ty(c.arg_a_expr).core)
-                        .is_some() =>
+                    && (c.carried_a
+                        || self
+                            .separation_element(self.body.ty(c.arg_a_expr).core)
+                            .is_some()) =>
             {
                 (a, left, c.param_a, b, right, c.param_b)
             }
@@ -16440,16 +16441,28 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if explicit
                     && owned(right)
                     && !owned(left)
-                    && self
-                        .separation_element(self.body.ty(c.arg_b_expr).core)
-                        .is_some() =>
+                    && (c.carried_b
+                        || self
+                            .separation_element(self.body.ty(c.arg_b_expr).core)
+                            .is_some()) =>
             {
                 (b, right, c.param_b, a, left, c.param_a)
             }
             _ => return None,
         };
-        if c.carried_a
-            || c.carried_b
+        // Carried aggregate views may refer to a buffer beneath the
+        // receiver. Check the precise allocation path of each dependency
+        // independently. A proof about the aggregate slot alone says
+        // nothing about the allocation or a pointer stored in it.
+        let allocation = self.separation_source(source).is_none();
+        let carried = if source == a {
+            c.carried_a
+        } else {
+            c.carried_b
+        };
+        let receiver_carried = if owner == a { c.carried_a } else { c.carried_b };
+        if receiver_carried
+            || (carried && (!allocation || !owned(range)))
             || !self.body.locals.get(owner as usize).is_some_and(|p| {
                 matches!(
                     self.pt.fcu.pool.view(p.ty.core),
@@ -16459,7 +16472,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         {
             return None;
         }
-        let allocation = self.separation_source(source).is_none();
         let loaded = (range.loaded_ptr || range.field_aliased || range.indirect_deref)
             && !(explicit
                 && range.field == Projection::Whole
@@ -16486,8 +16498,43 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         {
             return Some(false);
         }
-        let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(c.callee)) else {
-            return Some(false);
+        Some(self.check_required_regions(
+            c.callee,
+            view_formal,
+            owner_formal,
+            carried,
+            |verifier, path| {
+                let target = RangeView {
+                    slot: owner,
+                    path: receiver.field.project(&path.path),
+                    target: path.target,
+                };
+                if allocation {
+                    verifier
+                        .separate_allocations
+                        .contains(&(target, source, range.field.clone()))
+                } else if loaded {
+                    verifier.separate_carried_ranges.contains(&(target, source))
+                } else {
+                    verifier.separate_ranges.contains(&(target, source))
+                }
+            },
+        ))
+    }
+
+    // A summarized slot pair may describe multiple independent conditions.
+    // Require a positive proof for every matching receiver region, including
+    // every term of a union, with the original direction of 'reach.
+    fn check_required_regions(
+        &mut self,
+        decl: DeclId,
+        view_formal: u16,
+        owner_formal: u16,
+        carried: bool,
+        mut prove: impl FnMut(&Self, RangeView) -> bool,
+    ) -> bool {
+        let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(decl)) else {
+            return false;
         };
         let callee = arc.as_ref().as_ref();
         let mut found = false;
@@ -16507,6 +16554,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 continue;
             };
             for (view, region) in [(l, r), (r, l)] {
+                let inner = self.carried_view_operand_in(callee, view);
+                if carried != inner.is_some() {
+                    continue;
+                }
+                let view = inner.unwrap_or(view);
                 if Self::extract_direct_param_field_path(callee, view, &FxHashMap::default())
                     != Some((view_formal as u32, Projection::Whole))
                 {
@@ -16514,30 +16566,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 let mut paths = Vec::new();
                 if !self.range_views(callee, region, false, 0, &mut paths) {
-                    return Some(false);
+                    return false;
                 }
                 for path in paths.into_iter().filter(|p| p.slot == owner_formal as u32) {
-                    let target = RangeView {
-                        slot: owner,
-                        path: receiver.field.project(&path.path),
-                        target: path.target,
-                    };
-                    let proved = if allocation {
-                        self.separate_allocations
-                            .contains(&(target, source, range.field.clone()))
-                    } else if loaded {
-                        self.separate_carried_ranges.contains(&(target, source))
-                    } else {
-                        self.separate_ranges.contains(&(target, source))
-                    };
-                    if !proved {
-                        return Some(false);
+                    if !prove(self, path) {
+                        return false;
                     }
                     found = true;
                 }
             }
         }
-        Some(found)
+        found
     }
 
     /// A direct view of owned storage may be paired with another independent
@@ -16550,9 +16589,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         other: &ViewDep,
         destination: Option<ResourceOrigin>,
         owner_arg: ExprId,
-        carried: bool,
+        ctx: SeparatedCallContext,
         origins: &[ViewDep],
     ) -> bool {
+        // The opposite argument is checked as a direct owner by the caller.
+        let carried = ctx.carried_a || ctx.carried_b;
         // A temporary array contributes an additional projection. A
         // named array instead records each descriptor at its original
         // depth. For a recorded descriptor, distinguish its indirect
@@ -16560,7 +16601,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if range.interior_generation.is_none()
             || !(range.buffer_depth == 1 || (carried && range.buffer_depth == 2))
             || range.nested
-            || (range.loaded_ptr && (carried || !range.projected_allocation))
+            || (range.loaded_ptr && !range.projected_allocation)
             || range.field_aliased
             || (range.from_connect
                 && !(carried
@@ -16607,9 +16648,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         else {
             return false;
         };
-        if !has_owned_storage(self.pt.fcu, owner, 0) {
-            return false;
-        }
         let Some(local) = (match source {
             Some(ResourceOrigin::Local(l)) => Some(l),
             Some(ResourceOrigin::Param(slot)) => Some(LocalIdx(slot)),
@@ -16635,6 +16673,43 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         else {
             return false;
         };
+        // A carried buffer may occur within a descriptor aggregate.
+        // Check the original owner and exact allocation, not the type
+        // of the aggregate. Pointer loads need an explicit allocation
+        // witness. Borrowed elements are separate obligations.
+        if carried
+            && range.buffer_depth == 1
+            && range.indirect_deref
+            && !range.from_connect
+            && matches!(source, Some(ResourceOrigin::Local(_)))
+            && let Some(ResourceOrigin::Local(slot)) = destination
+            && slot != local
+            && self.inline_address_local(owner_arg) == Some(slot)
+            && self.inline_address_local(range.origin_expr) == Some(local)
+            && let Some(target) = self.body.locals.get(slot.index())
+            && target.ty.core == owner
+            && target.ty.is_closed()
+            && meta.ty.is_closed()
+            && matches!(self.pt.fcu.pool.view(self.body.ty(range.origin_expr).core),
+                semantic_pool::TermData::Pointer(ty) if ty == root)
+            && has_owned_storage(self.pt.fcu, storage, 0)
+            && (range.projected_allocation
+                || (!range.loaded_ptr && range.field == Projection::Whole))
+            && (crate::provider::type_is_proven_noncarrying(
+                self.pt.fcu,
+                target.ty,
+                &self.view_protocol_traits,
+            ) || (range.projected_allocation && has_owned_storage(self.pt.fcu, owner, 0)))
+            && self.carried_targets_direct_slot(ctx)
+        {
+            return true;
+        }
+        if carried && range.loaded_ptr {
+            return false;
+        }
+        if !has_owned_storage(self.pt.fcu, owner, 0) {
+            return false;
+        }
         let Some(mut elem) = self.range_element(self.body.ty(range_arg).core) else {
             return false;
         };
@@ -16712,6 +16787,38 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         false
     }
 
+    // Writability applies to the direct receiver, not its stored
+    // pointers. Verify the callee asks about that very slot, as the
+    // slot-pair summary alone also represents named buffer views.
+    fn carried_vs_writable_slot(
+        &mut self,
+        ctx: SeparatedCallContext,
+        constant_left: bool,
+        slot: u32,
+    ) -> bool {
+        if !self.reach_facts.writable.contains(&slot)
+            || !self
+                .body
+                .locals
+                .get(slot as usize)
+                .is_some_and(|m| type_is_pointer(self.pt.fcu, m.ty.core))
+        {
+            return false;
+        }
+        constant_left == ctx.carried_a && self.carried_targets_direct_slot(ctx)
+    }
+
+    fn carried_targets_direct_slot(&mut self, ctx: SeparatedCallContext) -> bool {
+        let (src, dst) = match (ctx.carried_a, ctx.carried_b) {
+            (true, false) => (ctx.param_a, ctx.param_b),
+            (false, true) => (ctx.param_b, ctx.param_a),
+            _ => return false,
+        };
+        self.check_required_regions(ctx.callee, src, dst, true, |_, path| {
+            path.path == Projection::Whole && path.target == RangeTarget::Direct
+        })
+    }
+
     fn verify_separated(
         &mut self,
         state: &TwoGraphState,
@@ -16770,18 +16877,36 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
 
-        let origins = |deps: &[ViewDep], arg: Option<ExprId>, other: &[ViewDep], carried: bool| {
-            if !carried
-                && deps.len() > 1
-                && let Some(id) =
-                    arg.filter(|id| id.is_some() && id.index() < self.body.node_count())
-                && let ExprView::Local(local) = self.body.expr_view(id)
-                && let Some(origin) = self.closure_pointer_origin(state, id, local, deps, other)
-            {
-                return origin;
-            }
-            self.address_origins(state, deps, arg)
-        };
+        let mut origins =
+            |deps: &[ViewDep], arg: Option<ExprId>, other: &[ViewDep], carried: bool| {
+                if !carried
+                    && deps.len() > 1
+                    && let Some(id) =
+                        arg.filter(|id| id.is_some() && id.index() < self.body.node_count())
+                    && let ExprView::Local(local) = self.body.expr_view(id)
+                    && let Some(origin) = self.closure_pointer_origin(state, id, local, deps, other)
+                {
+                    return origin;
+                }
+                // A direct pointer designates its pointee. Its quote
+                // witnesses keep the pointer valid but are not alternative
+                // pointees. Keep them in carried views, and fail closed
+                // if a direct pointer has no physical origin.
+                let mut targets = self.address_origins(state, deps, arg);
+                if !carried
+                    && arg.is_some_and(|id| {
+                        id.is_some()
+                            && id.index() < self.body.node_count()
+                            && type_is_pointer(self.pt.fcu, self.body.ty(id).core)
+                    })
+                {
+                    for dep in deps.iter().filter(|dep| dep.env_witness) {
+                        self.check_dep_valid(state, dep, expr);
+                    }
+                    targets.retain(|dep| !dep.env_witness);
+                }
+                targets
+            };
         let lhs = origins(
             left,
             arg_pair.map(|(l, _)| l),
@@ -16837,7 +16962,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             rd,
                             r_orig,
                             c.arg_b_expr,
-                            c.carried_a,
+                            c,
                             left,
                         )
                         || !c.carried_a
@@ -16848,7 +16973,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 ld,
                                 l_orig,
                                 c.arg_a_expr,
-                                c.carried_b,
+                                c,
                                 right,
                             ))
                 {
@@ -16878,16 +17003,45 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     ) if a != b && both_direct => {
                         // Distinct static globals with direct addresses are provably disjoint.
                     }
+                    (Some(ResourceOrigin::Constant), Some(ResourceOrigin::Param(slot)))
+                    | (Some(ResourceOrigin::Param(slot)), Some(ResourceOrigin::Constant))
+                        if both_direct
+                            && [ld, rd].iter().all(|dep| {
+                                !dep.from_connect
+                                    && dep.field == Projection::Whole
+                                    && !dep.field_aliased
+                                    && dep.interior_generation.is_none()
+                                    && dep.rebind_generation.is_none()
+                                    && dep.abstract_view.is_none()
+                                    && !dep.env_witness
+                            })
+                            && call_ctx.is_some_and(|c| {
+                                self.carried_vs_writable_slot(
+                                    c,
+                                    l_orig == Some(ResourceOrigin::Constant),
+                                    slot,
+                                )
+                            }) =>
+                    {
+                        // A constant cannot be the writable slot itself.
+                    }
                     (Some(ResourceOrigin::Constant), Some(ResourceOrigin::Local(_)))
                     | (Some(ResourceOrigin::Local(_)), Some(ResourceOrigin::Constant))
                         if both_direct
                             && !ld.from_connect
                             && !rd.from_connect
-                            && ld.interior_generation.is_none()
-                            && rd.interior_generation.is_none() =>
+                            && !ld.nested
+                            && !rd.nested
+                            && (ld.interior_generation.is_none()
+                                || l_orig == Some(ResourceOrigin::Constant)
+                                    && ld.buffer_depth == 1)
+                            && (rd.interior_generation.is_none()
+                                || r_orig == Some(ResourceOrigin::Constant)
+                                    && rd.buffer_depth == 1) =>
                     {
-                        // Immutable constant storage cannot contain the fresh
-                        // local slot. Loaded pointers do not inherit this fact.
+                        // An immutable constant and its own byte range cannot
+                        // contain a fresh local slot. A pointer loaded from a
+                        // constant or a local buffer does not inherit this fact.
                     }
                     (
                         Some(ResourceOrigin::Local(_) | ResourceOrigin::Temporary(_)),
@@ -22427,19 +22581,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     // Issue #0413: detect `carried_view(x)` expressions and check whether an actual value has a
     // provably non-carrying scalar type (empty carried external dependencies).
     fn carried_view_operand(&self, expr: ExprId) -> Option<ExprId> {
-        if expr.is_none() || expr.index() >= self.body.node_count() {
+        self.carried_view_operand_in(self.body, expr)
+    }
+
+    fn carried_view_operand_in(&self, body: BodyIrRef<'_>, expr: ExprId) -> Option<ExprId> {
+        if expr.is_none() || expr.index() >= body.node_count() {
             return None;
         }
-        match self.body.expr_view(expr) {
+        match body.expr_view(expr) {
             ExprView::MemSpecUnary {
                 op: MemSpecUnaryOp::ReachView,
                 operand,
             } => Some(operand),
             ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }
-                if extract_direct_callee_decl(self.body, callee)
+                if extract_direct_callee_decl(body, callee)
                     .is_some_and(|d| Some(d) == self.pt.fcu.protocols.carried_view) =>
             {
-                let args = view_call_args(self.body, expr);
+                let args = view_call_args(body, expr);
                 let &[(_, arg)] = args.as_slice() else {
                     return None;
                 };

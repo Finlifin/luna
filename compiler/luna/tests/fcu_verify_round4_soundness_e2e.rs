@@ -538,6 +538,192 @@ fn literal() {
 }
 
 #[test]
+fn carried_local_allocation_preserves_the_provenance_of_its_elements() {
+    let dir = fresh_temp_dir("carried-buffer-elements");
+    let independent = r#"use std.prelude.*;
+
+struct Sink { calls: usize, }
+struct Label { message: ?str, }
+struct Report { labels: Slice<Label>, }
+derive Clone, Copy for Label;
+derive Clone, Copy for Report;
+
+fn write(report: Report, out: *Sink)
+where requires separated(report'reach, out)
+{
+    out.calls.* += report.labels.len();
+}
+
+pub fn main() {
+    let one = Label { message: "ok" }
+    let labels = [one];
+    var report = Report { labels: labels.as_slice() }
+    var writer = Sink { calls: 0usize }
+    write(report, writer.ref);
+    var many = Vec<Label>.new();
+    for i in 0usize..8usize { many.push(one); }
+    report.labels = many.as_slice();
+    write(report, writer.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "independent", independent);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let borrowed = r#"use std.prelude.*;
+
+struct Sink { calls: usize, }
+struct Label { message: *Sink, }
+struct Report { labels: Slice<Label>, }
+
+fn write(report: Report, out: *Sink)
+where requires separated(report'reach, out)
+{
+    out.calls.* += report.labels.len();
+}
+
+pub fn main() {
+    var writer = Sink { calls: 0usize }
+    var many = Vec<Label>.new();
+    many.push(Label { message: writer.ref });
+    let report = Report { labels: many.as_slice() }
+    write(report, writer.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "borrowed", borrowed);
+    assert!(
+        errors > 0 && diagnostics.contains("E7307") && diagnostics.contains("same local `writer`"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn carried_local_projected_allocation_requires_distinct_owners() {
+    let dir = fresh_temp_dir("carried-projected-allocation");
+    let source = r#"use std.prelude.*;
+
+struct Value { text: str }
+struct Batch { values: Slice<Value> }
+fn append(batch: Batch, out: *String)
+where requires separated(batch'reach, out)
+{
+    out.push_str(batch.values[0usize].text.*);
+}
+pub fn replay() {
+    var sink = String.from_str("borrowed");
+    let input: Value = Value { text: sink.as_str() }
+    let items = [input];
+    var dest = String.new();
+    append(Batch { values: items.as_slice() }, dest.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "independent", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let alias = source.replace("dest.ref", "sink.ref");
+    let (errors, diagnostics) = check_case(&dir, "alias", &alias);
+    assert!(
+        errors > 0 && diagnostics.contains("E7307") && diagnostics.contains("same local `sink`"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn carried_local_forwarding_requires_the_buffer_path_and_slot_capability() {
+    let dir = fresh_temp_dir("carried-project-forwarding");
+    let source = r#"use std.prelude.*;
+
+struct Pair { left: String, right: String, }
+struct Payload { text: str, tag: str, }
+fn send(input: Payload, out: *T)
+where T, requires separated(input'reach, out)
+{}
+fn forward(pair: *Pair, out: *T)
+where
+    T,
+    requires separated(pair.left.buffer(), out),
+    requires out.ghost.mutability == .writable,
+{
+    send(Payload { text: pair.left.as_str(), tag: "x" }, out);
+}
+"#;
+    // The usual shared cache is already warm. Retain the declared
+    // allocation path even if verifying the sysroot evicted a body.
+    let entry = dir.join("forward.fl");
+    let cache = dir.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(&entry, source).unwrap();
+    for phase in ["cold", "warm"] {
+        let result = check_path_fcu(&entry, &repo_root().join("library"), &cache, 2).unwrap();
+        assert_eq!(result.error_count, 0, "{phase}: {:?}", result.diagnostics);
+    }
+    for (name, invalid) in [
+        (
+            "sibling",
+            source.replace("text: pair.left", "text: pair.right"),
+        ),
+        (
+            "receiver",
+            source.replace("pair.left.buffer()", "pair.left"),
+        ),
+        (
+            "no_capability",
+            source.replace("requires out.ghost.mutability == .writable,", ""),
+        ),
+        ("read_only", source.replace(".writable", ".read_only")),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn carried_local_quote_witness_does_not_replace_the_output_pointer() {
+    let dir = fresh_temp_dir("separated-pointer-quote");
+    let source = r#"use std.prelude.*;
+use std.mem.{Allocator, ArenaAllocator, DecideAllocErr}
+
+fn render(output: *String<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) void
+where A :- Allocator, quote alloc: lift *A
+{
+    std.fmt.format_into(output, "({}:{})", 3usize, 1usize)
+}
+
+pub fn main() -> i32 {
+    var arena = ArenaAllocator.new();
+    var output = String<.A = ArenaAllocator, .allocator = arena.ref>.new();
+    render(output.ref).unwrap();
+    std.panic.assert_eq(output.as_str(), "(3:1)");
+    0
+}
+"#;
+    let cache = dir.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    let entry = dir.join("format.fl");
+    let bin = dir.join("format");
+    fs::write(&entry, source).unwrap();
+    for phase in ["cold", "warm"] {
+        let opts = FcuBuildOptions {
+            jobs: 2,
+            opt_level: OptimizationLevel::O0,
+            ..Default::default()
+        };
+        build_path_fcu(&entry, &repo_root().join("library"), &cache, &bin, opts)
+            .unwrap_or_else(|e| panic!("{phase}: {e}"));
+        assert!(Command::new(&bin).status().unwrap().success(), "{phase}");
+    }
+    let alias = source.replace(
+        "render(output.ref).unwrap();",
+        r#"std.fmt.format_into(output.ref, "{}", output.as_str()).unwrap();"#,
+    );
+    let (errors, diagnostics) = check_case(&dir, "alias", &alias);
+    assert!(
+        errors > 0 && diagnostics.contains("E7307") && diagnostics.contains("same local `output`"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
 fn projected_range_requires_an_independent_inline_owner() {
     let dir = fresh_temp_dir("projected-range-separation");
     let base = r#"use std.prelude.*;

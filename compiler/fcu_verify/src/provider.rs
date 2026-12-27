@@ -1559,17 +1559,28 @@ pub trait VerifyBodyProvider: Sync {
         // Preserve the checked declarations for callers after SCC eviction.
         if let VerifyKey::Decl(decl) = key
             && let Some(sig) = fcu.decls.sigs.get(decl.0)
-            && SignatureGuarantee::decode(fcu.pool.extra_slice(sig.result_guarantees))
-                .any(|g| match g {
+            && SignatureGuarantee::decode(fcu.pool.extra_slice(sig.result_guarantees)).any(|g| {
+                match g {
                     SignatureGuarantee::KillInterior(_)
                     | SignatureGuarantee::KillAllocation(_)
                     | SignatureGuarantee::KillInteriorPath(..)
-                    | SignatureGuarantee::KillAllocationPath(..) => body.contracts.outcomes.is_some(),
-                    SignatureGuarantee::Separated(..) => {
+                    | SignatureGuarantee::KillAllocationPath(..) => {
+                        body.contracts.outcomes.is_some()
+                    }
+                    // An opaque receiver-level return guarantee can hide
+                    // a nested allocation path. Keep the checked target for
+                    // the same field refinement after cold SCC publication
+                    // that callers get from a loaded package image.
+                    SignatureGuarantee::Reach(_, []) => {
+                        !body.contracts.result_reachability.is_empty()
+                    }
+                    SignatureGuarantee::Separated(..)
+                    | SignatureGuarantee::SeparatedCarried(..) => {
                         body.header.flags.contains(BodyFlags::HAS_SPEC_OPS)
                     }
                     _ => false,
-                })
+                }
+            })
         {
             return false;
         }
