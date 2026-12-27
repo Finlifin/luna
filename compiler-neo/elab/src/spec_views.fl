@@ -41,6 +41,37 @@ fn contract_origin(b: *sigs.Binder, value: TermId) -> !ElabErr TermId {
     }
 }
 
+-- Recover the type reached by a prefix of inline fields. A load in
+-- the spec, a pointer field or an unknown shape ends the inline prefix.
+-- Crossing it would change which storage the returned view depends on.
+fn inline_owner(fc: *Fcu, root: TermId, path: TermId, depth: u32) -> ?TermId {
+    let pool = fc.pool;
+    return null while depth > 16u32;
+    if pool.tag_of(path) matches .bound or .bound_large {
+        return root;
+    }
+    return null while pool.tag_of(path) != RawTermTag.runtime_field;
+    let slot = pool.extra_word(path, 1usize)?;
+    return null while slot >= u32.MAX - 1u32;
+    let parent = TermId.from_raw(pool.extra_word(path, 0usize)?)?;
+    let owner = inline_owner(fc, root, parent, depth + 1u32)?;
+    let tag = pool.tag_of(owner);
+    if tag == RawTermTag.record {
+        return null while slot >= pool.extra_word(owner, 0usize)?;
+        return TermId.from_raw(pool.extra_word(owner, 2usize + 2usize * slot.as(usize))?);
+    }
+    return null while not (tag matches .nominal or .nominal_nullary);
+    let head = if tag == RawTermTag.nominal { pool.extra_word(owner, 0usize)? } else { pool.data_of(owner) }
+    let field = fc.field_type(DeclId.new(head)?, slot.as(usize))?;
+    return field while tag == RawTermTag.nominal_nullary;
+    var args = Vec<TypeRef>.new();
+    for j in 2usize..pool.extra_slice(owner).len_usize() {
+        let t = TermId.from_raw(pool.extra_word(owner, j)?)?;
+        args.push(TypeRef.pure_core(t));
+    }
+    pool.subst_term(field, args.as_slice()).core
+}
+
 -- Rebase the returned field chain of a single-receiver spec on the
 -- caller's receiver. Never transfer a result from an unrelated formal.
 fn on_receiver(
@@ -48,7 +79,7 @@ fn on_receiver(
     path: TermId,
     receiver: TermId,
     depth: u32,
-    .value_receiver: bool = false,
+    .value_receiver: ?TermId = null,
 ) -> ?TermId {
     if fc.pool.tag_of(path) matches .bound or .bound_large {
         let (_, slot, sort) = fc.pool.bound_parts(path);
@@ -81,15 +112,14 @@ fn on_receiver(
     let base = on_receiver(fc, parent, receiver, depth + 1u32, .value_receiver = value_receiver)?;
     let ordinal = fc.pool.extra_word(path, 1usize)?;
 
-    -- A nominal AsCell receives its argument by value. Only its first
-    -- field is known to project that value. Later steps may follow a
-    -- separate pointer and cannot commute with a load.
-    if
-        value_receiver
-            and ordinal < u32.MAX - 1u32
-            and (fc.pool.tag_of(parent) matches .bound or .bound_large)
-    {
-        return infra_scopes.projected_field(fc.pool, base, ordinal, false);
+    if value_receiver is root? do {
+        if ordinal < u32.MAX - 1u32 {
+            if inline_owner(fc, root, parent, 0u32) is owner? do {
+                if fc.pool.tag_of(owner) matches .nominal or .nominal_nullary or .record {
+                    return infra_scopes.projected_field(fc.pool, base, ordinal, false);
+                }
+            }
+        }
     }
     let pair = [base.raw_u32(), ordinal];
     fc.pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice())
@@ -146,7 +176,7 @@ fn cell_view_roots(
                 member_roots.get(i).unwrap(),
                 actual,
                 0u32,
-                .value_receiver = nominal,
+                .value_receiver = if nominal { ty } else { null },
             ) else {
                 out.truncate(mark);
                 return false;
@@ -5354,4 +5384,22 @@ test replayed_spec_method_uses_impl_quote_in_generic_caller {
         found = true;
     }
     std.panic.assert(found);
+}
+
+test value_receiver_projects_nested_storage_only_through_inline_fields {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let formal = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let receiver = pool.try_bound(0u32, 2u32, 2u32).unwrap();
+    let load = pool.intern(RawTermTag.runtime_field, 0u32, [receiver.raw_u32(), u32.MAX].as_slice());
+    let first = infra_scopes.projected_field(pool, formal, 0u32, false);
+    let path = infra_scopes.projected_field(pool, first, 0u32, false);
+    let inner = pool.intern(RawTermTag.record, 0u32, [1u32, 0u32, TermId.ty_u8.raw_u32()].as_slice());
+    let pointer = pool.alloc_term(RawTermTag.pointer, inner.raw_u32());
+    let a = infra_scopes.projected_field(pool, load, 0u32, false);
+    for field in [inner, pointer] {
+        let root = pool.intern(RawTermTag.record, 0u32, [1u32, 0u32, field.raw_u32()].as_slice());
+        let mapped = on_receiver(fc.ref, path, load, 0u32, .value_receiver = root).unwrap();
+        std.panic.assert_eq(mapped, infra_scopes.projected_field(pool, a, 0u32, field == pointer));
+    }
 }
