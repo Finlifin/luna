@@ -27,6 +27,68 @@ fn projection_contracts_preserve_the_root_and_every_field() {
         }
     };
 
+    let product = r#"use std.prelude.*;
+struct Table { rows: Vec<u32>, current: ?*u32, }
+struct State { borrowed: *u32, owned: Table, other: *u32, }
+struct Out { owned: Table, count: u32, }
+struct Wrapper { inner: State, sibling: *u32, }
+fn first(s: State) -> *u32 { s.borrowed }
+fn finish(s: State) -> Out { Out { owned: s.owned, count: s.borrowed.* } }
+pub fn run(left: *u32, right: *u32) -> RETURN_TYPE {
+    var s = State {
+        borrowed: left,
+        owned: Table { rows: Vec<u32>.new(), current: null },
+        other: right,
+    };
+    BODY
+}
+"#;
+    for (name, result, body, error) in [
+        (
+            "owned",
+            "Out",
+            "Out { owned: s.owned, count: s.borrowed.* }",
+            None,
+        ),
+        ("owned_call", "Out", "finish(s)", None),
+        ("borrow", "&left *u32", "s.borrowed", None),
+        ("borrow_call", "&left *u32", "first(s)", None),
+        (
+            "borrow_nested",
+            "&left *u32",
+            "let w = Wrapper { inner: s, sibling: right }; w.inner.borrowed",
+            None,
+        ),
+        ("borrow_sibling", "&left *u32", "s.other", Some("E7304")),
+        (
+            "borrow_sibling_call",
+            "&right *u32",
+            "first(s)",
+            Some("E7304"),
+        ),
+        (
+            "borrow_write",
+            "&left *u32",
+            "s.borrowed = right; s.borrowed",
+            Some("E7304"),
+        ),
+        (
+            "borrow_local",
+            "&left *u32",
+            "var x = 42u32; s.borrowed = x.ref; s.borrowed",
+            Some("E7306"),
+        ),
+        (
+            "borrow_local_sibling",
+            "&left *u32",
+            "var x = 42u32; s.other = x.ref; s.borrowed",
+            None,
+        ),
+    ] {
+        let src = product.replace("RETURN_TYPE", result).replace("BODY", body);
+        check(name, &src, usize::from(error.is_some()), error.as_slice());
+    }
+
     let cache = r#"use std.prelude.*;
 struct Plane { pixels: Vec<u8> }
 struct Cache { plane: Plane, index: Vec<u8> }
@@ -89,9 +151,19 @@ where outcomes write(.global)
 }
 "#;
     check("global_root", globals, 0, &[]);
+    // DR-0016 treats initialized immutable data as constant storage.
+    // A wrong read root requires an actual mutable global read.
+    check(
+        "global_root_immutable",
+        &globals.replace("read(.global)", "read(second'cell)"),
+        0,
+        &[],
+    );
     check(
         "global_root_wrong",
         &globals
+            .replace("static first:", "static var first:")
+            .replace("    first\n", "    unsafe { first }\n")
             .replace("read(.global)", "read(second'cell)")
             .replace("write(.global)", "read(.global)"),
         2,
@@ -212,9 +284,15 @@ impl Size {
     );
     check(
         "generic_view",
-        "pub fn f(x: T) where T :- AsCell, outcomes read(x) {}",
+        "pub fn f(x: T) where T :- AsCell, outcomes read(x) and x'drop_outcomes {}",
         0,
         &[],
+    );
+    check(
+        "generic_view_without_cleanup",
+        "pub fn f(x: T) where T :- AsCell, outcomes read(x) {}",
+        1,
+        &["[E7301]", "x'drop_outcomes"],
     );
 
     check(

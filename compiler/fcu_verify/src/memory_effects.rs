@@ -879,6 +879,10 @@ struct ViewDep {
     /// buffer. Preserve existing epochs (e.g. an allocator inside a vector)
     /// without borrowing another buffer from the environment on each call.
     env_witness: bool,
+    /// Where the dependency is stored inside a constructed product. This
+    /// path is independent of `field`, which addresses the borrowed resource.
+    /// Whole denotes an unknown or product-wide dependency.
+    stored_at: Projection,
 }
 
 impl ViewDep {
@@ -917,6 +921,7 @@ impl ViewDep {
             abstract_view: None,
             explicit_handle: false,
             env_witness: false,
+            stored_at: Projection::Whole,
         }
     }
 
@@ -982,6 +987,7 @@ fn insert_dep(set: &mut DepSet, dep: ViewDep) {
     if let Some(existing) = set.iter_mut().find(|d| {
         d.node == dep.node
             && d.env_witness == dep.env_witness
+            && d.stored_at == dep.stored_at
             && d.field == dep.field
             && d.strength == dep.strength
             && d.nested == dep.nested
@@ -1314,6 +1320,7 @@ impl TwoGraphState {
                             abstract_view: None,
                             explicit_handle: false,
                             env_witness: false,
+                            stored_at: Projection::Whole,
                         },
                     );
                 }
@@ -1339,6 +1346,7 @@ impl TwoGraphState {
                         abstract_view: None,
                         explicit_handle: false,
                         env_witness: false,
+                        stored_at: Projection::Whole,
                     },
                 );
             }
@@ -2081,6 +2089,7 @@ struct LoopFixpointSnapshot {
         Vec<(
             ResourceOrigin,
             Projection,
+            Projection,
             DepStrength,
             bool,
             bool,
@@ -2094,6 +2103,7 @@ struct LoopFixpointSnapshot {
     local_slot_layout_deps: Vec<
         Vec<(
             ResourceOrigin,
+            Projection,
             Projection,
             DepStrength,
             bool,
@@ -2141,6 +2151,7 @@ impl LoopFixpointSnapshot {
                             Some((
                                 node.origin,
                                 d.field.clone(),
+                                d.stored_at.clone(),
                                 d.strength,
                                 is_dead,
                                 gen_stale,
@@ -2462,6 +2473,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             abstract_view: None,
                             explicit_handle: false,
                             env_witness: true,
+                            stored_at: Projection::Whole,
                         },
                     );
                 }
@@ -2710,7 +2722,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return;
         }
         for (set, _) in &mut self.effect_comp_dep_sets {
-            union_deps(set, deps);
+            for dep in deps {
+                let mut captured = dep.clone();
+                captured.stored_at = Projection::Whole;
+                insert_dep(set, captured);
+            }
         }
     }
 
@@ -2755,6 +2771,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             abstract_view: None,
             explicit_handle: false,
             env_witness: false,
+            stored_at: Projection::Whole,
         };
         for (set, suspended) in &mut self.effect_comp_dep_sets {
             if *suspended {
@@ -3116,6 +3133,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         abstract_view: None,
                         explicit_handle: false,
                         env_witness: false,
+                        stored_at: Projection::Whole,
                     };
                     self.record_access_for_dep_at(state, &dep, fp.kind, field, site);
                 }
@@ -6548,6 +6566,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 abstract_view: None,
                 explicit_handle: false,
                 env_witness: false,
+                stored_at: Projection::Whole,
             },
         );
         out
@@ -6617,6 +6636,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn eval_expr(&mut self, state: &mut TwoGraphState, expr: ExprId) -> DepSet {
+        self.eval_value(state, expr, false)
+    }
+
+    /// Keep input product paths only for operations preserving the value's
+    /// structure. Conversions, containers, callbacks and opaque results may
+    /// rearrange fields and must conservatively forget these paths.
+    fn eval_product(&mut self, state: &mut TwoGraphState, expr: ExprId) -> DepSet {
+        self.eval_value(state, expr, true)
+    }
+
+    fn eval_value(
+        &mut self,
+        state: &mut TwoGraphState,
+        expr: ExprId,
+        keep_product: bool,
+    ) -> DepSet {
         if expr.is_none() || expr.index() >= self.body.node_count() || state.diverged {
             return DepSet::new();
         }
@@ -6733,6 +6768,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         abstract_view: None,
                         explicit_handle: false,
                         env_witness: false,
+                        stored_at: Projection::Whole,
                     },
                 );
                 deps
@@ -6777,7 +6813,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 }
                 let res = if !state.diverged && result.is_some() {
-                    self.eval_expr(state, result)
+                    self.eval_value(state, result, keep_product)
                 } else {
                     DepSet::new()
                 };
@@ -6806,7 +6842,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::Let { binding, value } => {
-                let val_deps = self.eval_expr(state, value);
+                let val_deps = self.eval_product(state, value);
                 if !state.diverged {
                     state.declare_at(
                         binding,
@@ -6997,7 +7033,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::AssignLocal { root, value } => {
-                let val_deps = self.eval_expr(state, value);
+                let val_deps = self.eval_product(state, value);
                 self.record_comp_local_node(state, root, expr);
                 if !state.diverged {
                     state.clear_path_fact(root);
@@ -7104,7 +7140,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::AssignPlace { place, value } => {
-                let val_deps = self.eval_expr(state, value);
+                let mut val_deps = self.eval_product(state, value);
                 self.record_comp_local_node(state, place.root, expr);
                 if !state.diverged {
                     self.check_scheduled_drops_at_expr(state, expr);
@@ -7135,6 +7171,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     let dst_desc = self.describe_resource(ResourceOrigin::Local(place.root));
                     self.check_scoped_stack_escape(state, &val_deps, dst_depth, expr, &dst_desc);
                     if let Some(slot) = state.local_deps.get_mut(place.root.index()) {
+                        let path: SmallVec<[u32; 4]> = place.fields().map(|f| f.index).collect();
+                        let target = Projection::fields(&path);
+                        for dep in &mut val_deps {
+                            dep.stored_at = target.project(&dep.stored_at);
+                        }
                         union_deps(slot, &val_deps);
                     }
                     let cb_borrows = self.callable_borrows_of_expr(state, value);
@@ -7185,7 +7226,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 let pre_comp_susp: SmallVec<[bool; 4]> =
                     self.effect_comp_dep_sets.iter().map(|(_, s)| *s).collect();
-                let then_deps = self.eval_expr(&mut then_state, then_branch);
+                let then_deps = self.eval_value(&mut then_state, then_branch, keep_product);
                 let then_comp_susp: SmallVec<[bool; 4]> =
                     self.effect_comp_dep_sets.iter().map(|(_, s)| *s).collect();
                 for ((_, s), &p) in self
@@ -7196,7 +7237,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     *s = p;
                 }
                 let else_deps = if else_branch.is_some() {
-                    self.eval_expr(&mut else_state, else_branch)
+                    self.eval_value(&mut else_state, else_branch, keep_product)
                 } else {
                     DepSet::new()
                 };
@@ -7651,6 +7692,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             abstract_view: None,
                             explicit_handle: false,
                             env_witness: false,
+                            stored_at: Projection::Whole,
                         },
                     );
                     self.record_comp_deps(&out);
@@ -7688,6 +7730,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 abstract_view: None,
                                 explicit_handle: false,
                                 env_witness: false,
+                                stored_at: Projection::Whole,
                             },
                         );
                         union_deps(&mut out, &inner_deps);
@@ -8449,7 +8492,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let mut arg_exprs: SmallVec<[ExprId; 6]> = SmallVec::new();
                 for arg in arguments.iter() {
                     arg_exprs.push(arg.value);
-                    arg_deps.push(self.eval_expr(state, arg.value));
+                    arg_deps.push(self.eval_product(state, arg.value));
                 }
                 let mut env_deps: SmallVec<[DepSet; 4]> = SmallVec::new();
                 let mut env_arg_exprs: SmallVec<[ExprId; 4]> = SmallVec::new();
@@ -8467,7 +8510,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     state,
                     expr,
                     callee,
-                    &arg_deps,
+                    &mut arg_deps,
                     &arg_exprs,
                     &env_deps,
                     &env_arg_exprs,
@@ -8481,10 +8524,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let mut arg_exprs: SmallVec<[ExprId; 6]> = SmallVec::new();
                 for arg in arguments.iter() {
                     arg_exprs.push(arg);
-                    arg_deps.push(self.eval_expr(state, arg));
+                    arg_deps.push(self.eval_product(state, arg));
                 }
                 let call_deps =
-                    self.eval_call(state, expr, callee, &arg_deps, &arg_exprs, &[], &[]);
+                    self.eval_call(state, expr, callee, &mut arg_deps, &arg_exprs, &[], &[]);
                 self.mark_comp_may_suspend();
                 call_deps
             }
@@ -9289,6 +9332,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             abstract_view: None,
                             explicit_handle: false,
                             env_witness: false,
+                            stored_at: Projection::Whole,
                         },
                     );
                     return out;
@@ -9761,6 +9805,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         abstract_view: None,
                                         explicit_handle: false,
                                         env_witness: false,
+                                        stored_at: Projection::Whole,
                                     };
                                     if let Some(slot_deps) =
                                         arm_state.local_deps.get_mut(ploc.index())
@@ -10360,8 +10405,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             | ExprView::TypeList(items)
             | ExprView::AnonRecord(items) => {
                 let mut out = DepSet::new();
-                for it in items.iter() {
-                    let d = self.eval_expr(state, it);
+                for (index, it) in items.iter().enumerate() {
+                    let mut d = self.eval_value(state, it, keep_product);
+                    if keep_product {
+                        for dep in &mut d {
+                            dep.stored_at = Projection::Field(index as u32).project(&dep.stored_at);
+                        }
+                    }
                     self.check_no_borrowing_callable_escape(state, it, "a tuple, array, or record");
                     union_deps(&mut out, &d);
                 }
@@ -10374,7 +10424,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             } => {
                 let mut out = DepSet::new();
                 for (fi, f) in fields.iter().enumerate() {
-                    let d = self.eval_expr(state, f);
+                    let mut d = self.eval_value(state, f, keep_product);
+                    if keep_product {
+                        for dep in &mut d {
+                            dep.stored_at = Projection::Field(fi as u32).project(&dep.stored_at);
+                        }
+                    }
                     self.check_no_borrowing_callable_escape(state, f, "a struct or enum field");
                     self.check_refined_field_call_contract(state, declaration, fi as u32, f);
                     union_deps(&mut out, &d);
@@ -10403,7 +10458,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
-                let mut deps = self.eval_expr(state, value);
+                let mut deps = self.eval_product(state, value);
+                let selected = Projection::Field(index);
+                deps.retain(|d| !d.stored_at.disjoint(&selected));
                 // Reading a view-free scalar field (e.g. `self.raw: usize` in `Ptr<U>.cast`,
                 // `iter.index: usize`) delivers an independent value carrying no memory view
                 // (`docs/resource-management/reachability.md:7`).
@@ -10419,6 +10476,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         && deps.iter().any(|d| d.explicit_handle)
                     {
                         deps.retain(|d| d.explicit_handle);
+                        for dep in &mut deps {
+                            dep.stored_at = Projection::Whole;
+                        }
                         return deps;
                     }
                     return DepSet::new();
@@ -10427,7 +10487,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && value.index() < self.body.node_count()
                     && type_is_pointer(self.pt.fcu, self.body.ty(value).core);
                 for d in &mut deps {
-                    d.field = d.field.project(&Projection::Field(index));
+                    if d.stored_at == Projection::Whole {
+                        d.field = d.field.project(&selected);
+                    } else if let Some(path) = d.stored_at.indices() {
+                        // Selecting the field that stored a pointer leaves
+                        // its pointee and the original borrow path unchanged.
+                        d.stored_at = Projection::fields(&path[1..]);
+                    }
                     if !val_is_ptr {
                         // Issue 0178: reading a pointer/view value out of a by-value struct/tuple
                         // field (`pr.a` on `pr: Pair`) loads an indirect pointer value rather than
@@ -10524,6 +10590,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 abstract_view: None,
                                 explicit_handle: false,
                                 env_witness: false,
+                                stored_at: Projection::Whole,
                             };
                             if let Some(slot_deps) = closure_state.local_deps.get_mut(ploc.index())
                             {
@@ -10904,6 +10971,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             abstract_view: None,
                             explicit_handle: false,
                             env_witness: false,
+                            stored_at: Projection::Whole,
                         },
                     );
                     self.record_comp_deps(&deps);
@@ -11111,6 +11179,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         // onto value-producing expressions so escaping a `quote`-dependent value past its
         // local environment's scope is caught at use, drop, and return (Issue 0023).
         let mut out = out;
+        if !out.is_empty()
+            && !(keep_product
+                && matches!(
+                    self.body.expr_view(expr),
+                    ExprView::Local(_)
+                        | ExprView::Block { .. }
+                        | ExprView::CallPrep { .. }
+                        | ExprView::If { .. }
+                        | ExprView::Record { .. }
+                        | ExprView::AnonRecord(_)
+                        | ExprView::Tuple(_)
+                        | ExprView::Field { .. }
+                        | ExprView::AnonField { .. }
+                ))
+        {
+            for dep in &mut out {
+                dep.stored_at = Projection::Whole;
+            }
+        }
         if expr.is_some() && expr.index() < self.body.tys.envs.len() {
             let env_id = self.body.tys.envs[expr.index()];
             if env_id != semantic_pool::RuntimeEnvId::EMPTY
@@ -11382,11 +11469,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         state: &mut TwoGraphState,
         call_expr: ExprId,
         callee_expr: ExprId,
-        arg_deps: &[DepSet],
+        arg_deps: &mut [DepSet],
         arg_exprs: &[ExprId],
         env_deps: &[DepSet],
         env_arg_exprs: &[ExprId],
     ) -> DepSet {
+        // The callee's result may have a different shape. Retain argument
+        // layout only while resolving a by-value parameter projection.
+        let mut input_paths = FxHashMap::default();
+        for (slot, deps) in arg_deps.iter_mut().enumerate() {
+            for (index, dep) in deps.iter_mut().enumerate() {
+                if dep.stored_at != Projection::Whole {
+                    input_paths.insert((slot, index), std::mem::take(&mut dep.stored_at));
+                }
+            }
+        }
+        let arg_deps = &*arg_deps;
         if !self.effect_comp_borrowed.is_empty() {
             for deps in arg_deps {
                 for dep in deps {
@@ -13047,7 +13145,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     join_purity_tier(self.output.purity_tier, PurityTier::P3);
                             }
                             self.check_dep_valid(state, adep, call_expr);
-                            let eff_field = adep.field.project(&fp.field_or_target);
+                            // A loaded field still names the source in the
+                            // caller's outcomes. It does not establish that
+                            // its pointee is disjoint from sibling buffers.
+                            let eff_field = match (&adep.field, &fp.field_or_target) {
+                                (Projection::DerefPath(path), Projection::Interior) => {
+                                    Projection::InteriorPath(path.clone())
+                                }
+                                _ => adep.field.project(&fp.field_or_target),
+                            };
                             if fp.kind == FootprintKind::Write {
                                 writes.write(adep, &eff_field);
                             }
@@ -13159,7 +13265,27 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         } else {
                                             (1u8, u8::MAX)
                                         };
-                                    let kill_proj = if !adep.field_aliased
+                                    let inline = match &fp.field_or_target {
+                                        Projection::InteriorPath(path) => arg_exprs
+                                            .get(fp.slot as usize)
+                                            .filter(|ae| {
+                                                ae.is_some() && ae.index() < self.body.node_count()
+                                            })
+                                            .and_then(|&ae| {
+                                                let ty = self.body.ty(ae).core;
+                                                let root = match self.pt.fcu.pool.view(ty) {
+                                                    semantic_pool::TermData::Pointer(inner) => {
+                                                        inner
+                                                    }
+                                                    _ => ty,
+                                                };
+                                                inline_projection_type(self.pt, root, path)
+                                            })
+                                            .is_some(),
+                                        _ => true,
+                                    };
+                                    let kill_proj = if inline
+                                        && !adep.field_aliased
                                         && !adep.from_connect
                                         && !matches!(adep.field, Projection::DerefPath(_))
                                     {
@@ -14199,6 +14325,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         });
                     if let Some(actuals) = arg_deps.get(edge.param_slot as usize) {
                         for (adep_idx, adep) in actuals.iter().enumerate() {
+                            let mut source_path = edge.field_index.clone();
+                            if let Some(stored) =
+                                input_paths.get(&(edge.param_slot as usize, adep_idx))
+                                && !edge.field_index.is_deref_value()
+                                && let Some(path) = edge.field_index.indices()
+                                && let Some(prefix) = stored.indices()
+                            {
+                                if stored.disjoint(&edge.field_index) {
+                                    continue;
+                                }
+                                source_path =
+                                    Projection::fields(&path[prefix.len().min(path.len())..]);
+                            }
                             if edge.field_index.is_deref_value()
                                 && let Some(param_slot) = by_val_param_addr_slot
                                 && state
@@ -14559,7 +14698,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && edge.field_index != PARAMETRIC_ELEM_PROVENANCE_FIELD
                                 && edge.field_index != PARAMETRIC_VALUE_PROVENANCE_FIELD
                             {
-                                propagated.field = adep.field.project(&edge.field_index);
+                                propagated.field = adep.field.project(&source_path);
                             }
                             // Preserve value provenance across inferred helper contracts.
                             // A copied element can carry borrowed data without borrowing
@@ -14720,6 +14859,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             abstract_view: None,
                             explicit_handle: false,
                             env_witness: false,
+                            stored_at: Projection::Whole,
                         },
                     );
                 }
@@ -14746,6 +14886,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             abstract_view: None,
                             explicit_handle: false,
                             env_witness: false,
+                            stored_at: Projection::Whole,
                         },
                     );
                 }
@@ -14771,6 +14912,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             abstract_view: None,
                             explicit_handle: false,
                             env_witness: false,
+                            stored_at: Projection::Whole,
                         },
                     );
                 }
@@ -14822,6 +14964,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 abstract_view: None,
                                                 explicit_handle: false,
                                                 env_witness: false,
+                                                stored_at: Projection::Whole,
                                             },
                                         );
                                     }
@@ -14848,6 +14991,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 abstract_view: None,
                                                 explicit_handle: false,
                                                 env_witness: false,
+                                                stored_at: Projection::Whole,
                                             },
                                         );
                                     }
@@ -14883,6 +15027,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             abstract_view: None,
                                             explicit_handle: false,
                                             env_witness: false,
+                                            stored_at: Projection::Whole,
                                         },
                                     );
                                 }
@@ -16115,6 +16260,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             abstract_view: None,
                             explicit_handle: false,
                             env_witness: false,
+                            stored_at: Projection::Whole,
                         };
                         insert_dep(&mut slot_layout_deps, layout_dep);
                     }
@@ -24031,6 +24177,41 @@ fn pointer_params_may_alias(fcu: &fcu::Fcu, p_ty: TermId, q_ty: TermId) -> bool 
         || pointer_kill_buffer_invalidates_target_slot(fcu, q_ty, p_ty)
 }
 
+/// Resolve fields contained inline in an aggregate, without following a
+/// loaded pointer to other storage. An opaque projection cannot prove
+/// sibling allocations disjoint.
+fn inline_projection_type(pt: &PerThread<'_>, mut ty: TermId, path: &[u32]) -> Option<TermId> {
+    use semantic_pool::TermData;
+    let pool = &pt.fcu.pool;
+    for &index in path {
+        ty = match pool.view(ty) {
+            TermData::Nominal { decl, args } => {
+                let Some(header) = pt.fcu.decls.nominals.get(decl.0) else {
+                    return None;
+                };
+                if !matches!(
+                    header.kind,
+                    fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
+                ) {
+                    return None;
+                }
+                let fields = pool.extra_slice(header.fields);
+                let Some(field) = fields.chunks_exact(2).nth(index as usize) else {
+                    return None;
+                };
+                let raw = TermId(field[1]);
+                if args.is_empty() {
+                    raw
+                } else {
+                    semantic_pool::subst_term(pool, pt.tid, raw, 0, &args)
+                }
+            }
+            _ => return None,
+        };
+    }
+    (!matches!(pool.view(ty), TermData::Pointer(_))).then_some(ty)
+}
+
 /// An interior kill of a direct field of a parameter does not invalidate
 /// addresses into unrelated sibling allocations. Resolve the same inline
 /// prefix used by the epoch bump. Never project through a pointer load,
@@ -24058,8 +24239,7 @@ fn projected_storage_excludes_target(
         return false;
     }
     let pool = &pt.fcu.pool;
-    let (TermData::Pointer(mut ty), TermData::Pointer(target)) =
-        (pool.view(root), pool.view(other))
+    let (TermData::Pointer(ty), TermData::Pointer(target)) = (pool.view(root), pool.view(other))
     else {
         return false;
     };
@@ -24074,32 +24254,9 @@ fn projected_storage_excludes_target(
     let Some(path) = projection.indices().filter(|p| !p.is_empty()) else {
         return false;
     };
-    for &index in path {
-        ty = match pool.view(ty) {
-            TermData::Nominal { decl, args } => {
-                let Some(header) = pt.fcu.decls.nominals.get(decl.0) else {
-                    return false;
-                };
-                if !matches!(
-                    header.kind,
-                    fcu::DeclKind::Struct | fcu::DeclKind::SyntheticStruct
-                ) {
-                    return false;
-                }
-                let fields = pool.extra_slice(header.fields);
-                let Some(field) = fields.chunks_exact(2).nth(index as usize) else {
-                    return false;
-                };
-                let raw = TermId(field[1]);
-                if args.is_empty() {
-                    raw
-                } else {
-                    semantic_pool::subst_term(pool, pt.tid, raw, 0, &args)
-                }
-            }
-            _ => return false,
-        };
-    }
+    let Some(ty) = inline_projection_type(pt, ty, path) else {
+        return false;
+    };
     if !has_owned_storage(pt.fcu, ty, 0) {
         return false;
     }
