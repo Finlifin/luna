@@ -1567,11 +1567,18 @@ impl DependencyGraph {
             link.validate(id)!;
             var p = link.place;
 
-            -- Projecting a field address always descends into storage.
-            -- Extracting a value from a repacked record instead retains
-            -- every possible source. Appending the new field ordinal to
-            -- those sources invents subobjects on every loop iteration.
-            if not (value_field and link.repacked) {
+            -- A freshly built record records the supplying field on each
+            -- edge. Filter only a known sibling on a value extraction.
+            -- Conflicting selectors, indirect stores and nested repacking
+            -- have no unique field and must retain all possible sources.
+            -- Address projections still descend into the original storage.
+            if value_field and link.repacked {
+                if project is idx? do {
+                    if link.record_field is field? do {
+                        continue while field != u32.MAX and field != idx;
+                    }
+                }
+            } else {
                 if project is idx? do {
                     p = p.project(idx, id)! {
                         .MemoryBudgetExceeded(_) => p,
@@ -2369,6 +2376,51 @@ test packed_addresses_keep_only_whole_pointer_evidence {
     std.panic.assert_eq(flow.origins(saved, site).unwrap().get(0usize).unwrap(), root);
     flow.invalidate(root, site);
     std.panic.assert(flow.origins(saved, site) matches error VerifyErr.UseAfterKill(_));
+}
+
+test record_value_field_extraction_filters_only_known_siblings {
+    let site = ExprId.new(9u32).unwrap();
+    let input = Slot.register(ExprId.new(1u32).unwrap());
+    let value = Slot.register(ExprId.new(2u32).unwrap());
+    let stored = Slot.local(LocalIdx.new(3u32).unwrap());
+    let read = Slot.register(ExprId.new(4u32).unwrap());
+    let field = Slot.register(ExprId.new(5u32).unwrap());
+    let sibling = Slot.register(ExprId.new(6u32).unwrap());
+    let source = Place { root: .param, ordinal: 1u32 }
+    var g = DependencyGraph {}
+    g.depend(input, source);
+    g.transfer(input, value, site, .pack = true, .record_field = 1u32).unwrap();
+    g.transfer(value, stored, site, .preserve = true).unwrap();
+    g.transfer(stored, read, site, .preserve = true).unwrap();
+    g.transfer(read, field, site, .project = 1u32, .value_field = true).unwrap();
+    g.transfer(read, sibling, site, .project = 2u32, .value_field = true).unwrap();
+    std.panic.assert_eq(g.origins(field, site).unwrap().get(0usize).unwrap(), source);
+    std.panic.assert(not g.has_origin(sibling));
+
+    -- If another path puts the same origin into a different field, its
+    -- correspondence is lost. Every value extraction must keep it.
+    var other = DependencyGraph {}
+    other.depend(input, source);
+    other.transfer(input, stored, site, .pack = true, .record_field = 2u32).unwrap();
+    var joined = g.copy();
+    std.panic.assert(joined.join(other.ref));
+    joined.transfer(stored, sibling, site, .project = 2u32, .value_field = true).unwrap();
+    std.panic.assert_eq(joined.origins(sibling, site).unwrap().get(0usize).unwrap(), source);
+
+    -- An indirect update can introduce another dependency in any field.
+    var changed = g.copy();
+    let pointer = Slot.register(ExprId.new(7u32).unwrap());
+    let updated = Place { root: .param, ordinal: 2u32 }
+    changed.depend(pointer, updated);
+    changed.transfer(pointer, stored, site, .indirect_store = true).unwrap();
+    changed.transfer(stored, sibling, site, .project = 2u32, .value_field = true).unwrap();
+    std.panic.assert_eq(changed.origins(sibling, site).unwrap().len(), 1usize);
+
+    -- Repacking an aggregate must not reuse its inner field number.
+    let nested = Slot.register(ExprId.new(8u32).unwrap());
+    g.transfer(value, nested, site, .pack = true, .record_field = 2u32).unwrap();
+    g.transfer(nested, sibling, site, .project = 2u32, .value_field = true).unwrap();
+    std.panic.assert_eq(g.origins(sibling, site).unwrap().get(0usize).unwrap(), source);
 }
 
 test record_selectors_survive_merges_without_inventing_field_indices {
