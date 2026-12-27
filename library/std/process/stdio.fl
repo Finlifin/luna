@@ -215,6 +215,8 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     pub status: ExitStatus,
+    -- Distinct from a child that voluntarily returns the same exit code.
+    pub timed_out: bool = false,
     pub stdout: Vec<u8, .A = A, .allocator = allocator>,
     pub stderr: Vec<u8, .A = A, .allocator = allocator>,
 }
