@@ -1822,7 +1822,7 @@ fn elaborate_expr_guarded(
                 );
                 return Err(ElabError::Failed(diag));
             }
-            let evaluated_const_val = if decl.comptime
+            let init_value = if decl.comptime
                 && !elab.in_const_eval_probe
                 && !init_is_ct_block
                 && !init_is_undefined
@@ -1832,15 +1832,22 @@ fn elaborate_expr_guarded(
                         Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
                     )) {
                 match decl.init {
-                    Some(init_id) => {
-                        eval_const_local_init_impl(exec, elab, file, init_id, ann_ty, span, true)?
-                    }
+                    Some(init_id) => eval_const_local_init_impl(
+                        exec,
+                        elab,
+                        file,
+                        init_id,
+                        ann_ty,
+                        span,
+                        LocalInitRequest::Binding,
+                    )?,
                     None => None,
                 }
             } else {
                 None
             };
 
+            let evaluated_const_val = init_value.and_then(LocalInitValue::term);
             let mut mark_uninit_after_alloc = false;
             let (init_expr, init_ty) = if init_is_undefined {
                 if !decl.mutable {
@@ -1896,6 +1903,10 @@ fn elaborate_expr_guarded(
                 }
                 mark_uninit_after_alloc = true;
                 (elab.body.emit_unit(ty, range), ty)
+            } else if let Some(LocalInitValue::Generated(handle, ty)) = init_value {
+                let ir = elab.body.emit_unit(ty, range);
+                elab.expr_code_handles.insert(ir, handle);
+                (ir, ty)
             } else if let Some((cv_term, cv_ty)) = evaluated_const_val {
                 let effective_ty = ann_ty
                     .filter(|t| t.core != TermId::ANY_TYPE)
@@ -5572,9 +5583,40 @@ fn try_eval_const_local_init(
     ann_ty: Option<TypeRef>,
     span: SourceSpan,
 ) -> Option<(TermId, TypeRef)> {
-    eval_const_local_init_impl(exec, elab, file, init_id, ann_ty, span, false)
-        .ok()
-        .flatten()
+    eval_const_local_init_impl(
+        exec,
+        elab,
+        file,
+        init_id,
+        ann_ty,
+        span,
+        LocalInitRequest::Probe,
+    )
+    .ok()
+    .flatten()
+    .and_then(LocalInitValue::term)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalInitRequest {
+    Probe,
+    Argument,
+    Binding,
+}
+
+#[derive(Clone, Copy)]
+enum LocalInitValue {
+    Term(TermId, TypeRef),
+    Generated(comptime_vm::CodeHandleId, TypeRef),
+}
+
+impl LocalInitValue {
+    fn term(self) -> Option<(TermId, TypeRef)> {
+        match self {
+            Self::Term(term, ty) => Some((term, ty)),
+            Self::Generated(..) => None,
+        }
+    }
 }
 
 fn eval_const_local_init_impl(
@@ -5584,15 +5626,21 @@ fn eval_const_local_init_impl(
     init_id: OwnedExprId,
     ann_ty: Option<TypeRef>,
     span: SourceSpan,
-    strict: bool,
-) -> ElabResult<Option<(TermId, TypeRef)>> {
-    // Staged CMTT code handles (`const code: < |- Any > = do { ... inline for ... };`) are
-    // elaborated directly in the enclosing staged context rather than the comptime VM probe.
-    if ann_ty.is_some_and(|t| {
-        matches!(
-            elab.pool().view(t.core),
-            TermData::CodeExpr { .. } | TermData::CodePattern { .. }
-        )
+    request: LocalInitRequest,
+) -> ElabResult<Option<LocalInitValue>> {
+    let strict = request != LocalInitRequest::Probe;
+    // Live code handles belong to the active elaboration unit. Term-only
+    // probes and symbolic generators must defer to the staged context.
+    let generate = request == LocalInitRequest::Binding
+        && !elab
+            .modal
+            .intersects(UnitModalFlags::IN_COMPTIME | UnitModalFlags::IN_QUOTE)
+        && !elab.in_symbolic_inline_fallback
+        && !elab.undo.in_speculative_probe();
+    if ann_ty.is_some_and(|t| match elab.pool().view(t.core) {
+        TermData::CodeExpr { .. } => !generate,
+        TermData::CodePattern { .. } => true,
+        _ => false,
     }) {
         return Ok(None);
     }
@@ -5601,7 +5649,10 @@ fn eval_const_local_init_impl(
         if let Some(loc) = lookup_local_from_expr(elab, file, *inner) {
             let t = elab.current_local_ty(loc).core;
             if t != TermId::ANY_TYPE {
-                return Ok(Some((t, TypeRef::from_closed(TermId::TYPE))));
+                return Ok(Some(LocalInitValue::Term(
+                    t,
+                    TypeRef::from_closed(TermId::TYPE),
+                )));
             }
         }
     }
@@ -5683,10 +5734,10 @@ fn eval_const_local_init_impl(
             return Ok(None);
         }
     };
-    if matches!(
-        elab.pool().view(ty.core),
-        TermData::CodeExpr { .. } | TermData::CodePattern { .. }
-    ) || resolve_expr_code_handle_in(&ct_builder, &ct_locals, &probe_handles, root).is_some()
+    let code = matches!(elab.pool().view(ty.core), TermData::CodeExpr { .. });
+    if (code && !generate)
+        || matches!(elab.pool().view(ty.core), TermData::CodePattern { .. })
+        || resolve_expr_code_handle_in(&ct_builder, &ct_locals, &probe_handles, root).is_some()
     {
         return Ok(None);
     }
@@ -5703,7 +5754,34 @@ fn eval_const_local_init_impl(
         &mut diags,
     )
     .with_closures(saved_closures);
-    let eval_res = vm.eval_body(&ct_body, &[]);
+    // A conditional or match may choose among different fragments.
+    // Use the ordinary VM and preserve the live handle instead of
+    // attempting to intern it as a TermId.
+    let eval_res = if code {
+        std::mem::swap(&mut vm.code_store, &mut elab.code_store);
+        let result = vm.eval_body_val(&ct_body, &[]);
+        std::mem::swap(&mut vm.code_store, &mut elab.code_store);
+        match result {
+            Ok(value) => {
+                elab.comptime_closures = vm.into_closures();
+                if let Some(id) = crate::unit_elab::flush_vm_diagnostics(
+                    elab.pt.fcu,
+                    elab.unit,
+                    elab.file,
+                    span,
+                    diags,
+                ) {
+                    return Err(ElabError::Failed(id));
+                }
+                return Ok(value
+                    .as_code()
+                    .map(|handle| LocalInitValue::Generated(handle, ty)));
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        vm.eval_body(&ct_body, &[])
+    };
     elab.comptime_closures = vm.into_closures();
     let val = match eval_res {
         Ok(v) => {
@@ -5771,7 +5849,7 @@ fn eval_const_local_init_impl(
     if val == TermId::ANY_TYPE {
         return Ok(None);
     }
-    Ok(Some((val, ty)))
+    Ok(Some(LocalInitValue::Term(val, ty)))
 }
 
 fn extract_simple_const_term(elab: &UnitElab<'_, '_, '_>, expr: ExprId) -> Option<TermId> {
@@ -16043,8 +16121,16 @@ fn finish_decl_call_with_carried_env(
     // also handles arithmetic and nested calls, not just literal arguments.
     let elaborate_arg = |elab: &mut UnitElab<'_, '_, '_>, arg, exp| {
         if closed_comptime_call
-            && let Some((term, ty)) =
-                eval_const_local_init_impl(exec, elab, file, arg, exp, file.expr(arg).span, true)?
+            && let Some((term, ty)) = eval_const_local_init_impl(
+                exec,
+                elab,
+                file,
+                arg,
+                exp,
+                file.expr(arg).span,
+                LocalInitRequest::Argument,
+            )?
+            .and_then(LocalInitValue::term)
         {
             let ir = elab.body.emit_comptime_value(
                 TypeRef::from_closed(term),

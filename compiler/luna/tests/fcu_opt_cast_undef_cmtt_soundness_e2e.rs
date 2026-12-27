@@ -1129,6 +1129,31 @@ fn main() -> i32 { run(true) + run(false) }
 }
 
 #[test]
+fn generator_selects_open_fragment_at_specialization() {
+    let source = r#"use std.prelude.*;
+
+pub fn select(comptime flag: bool, n: u32) -> u32 {
+    const code: < x: u32 |- u32 > = do {
+        if flag { '(x + 1u32) } else { '(x + 2u32) }
+    }
+    ~[x = n]<code>
+}
+
+pub fn main() -> i32 {
+    (select(true, 1u32) * 10u32 + select(false, 1u32)).as(i32)
+}
+"#;
+    for level in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("open_fragment", source, level), 23);
+    }
+    assert_check_rejects(
+        "wrong_fragment_type",
+        &source.replace("'(x + 2u32)", "'(false)"),
+        &["E2202"],
+    );
+}
+
+#[test]
 fn issue_0334_generator_errors_prevent_splicing_trailing_quotes() {
     assert_check_rejects(
         "generator_assert",
