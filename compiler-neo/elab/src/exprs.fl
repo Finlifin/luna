@@ -712,6 +712,36 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     var formal = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
                     let binding = formal.ref.resolve(id)!;
                     let unit = self.unit.*;
+                    -- Replaying a receiver spec replaces the lexical impl
+                    -- frame, but the hidden quote locals still belong to
+                    -- the enclosing body. A substituted runtime hole must
+                    -- read the caller's delivery instead of freezing the
+                    -- callee's bound slot in an unrelated scope.
+                    if self.spec_call.* is active? do {
+                        if active.binds_impl and (fc.pool.tag_of(binding) matches .bound or .bound_large) {
+                            let frame = unit.body.body.impl_frame.*.ok_or(ElabErr.InvalidCall)!;
+                            let (depth, index, sort) = fc.pool.bound_parts(binding);
+                            if sort == 2u32 and frame.owns_quote(depth, index) {
+                                let actual = unit.subst.get(index.as(usize)).ok_or(ElabErr.InvalidCall)!;
+                                let atom = self.runtime_origin(actual).ok_or(ElabErr.InvalidCall)!;
+                                let ir = unit.body.body;
+                                return error ElabErr.InvalidCall while atom.kind != .rigid_param
+                                    or atom.payload_a != ir.owner.*.raw_u32();
+                                let entry = ir.env_params_slice().get(atom.payload_b.as(usize))
+                                    .ok_or(ElabErr.InvalidCall)!;
+                                let local = ir.locals_slice().get(entry.local.index()).ok_or(ElabErr.InvalidCall)!;
+                                let domain = binder.ref.clause_domain(name)!;
+                                return error ElabErr.InvalidCall while entry.hole_index.as(u32) != atom.payload_b
+                                    or not local.is_env_param
+                                    or local.ty.core != entry.ty
+                                    or entry.ty != domain;
+                                let read = unit.body.local_read(entry.local, .span = n.span)! {
+                                    _ => return error ElabErr.InvalidExpression,
+                                }
+                                return self.capture_delivery(n, entry.local, atom, read);
+                            }
+                        }
+                    }
                     if
                         unit.type_carriers.* > 0usize
                             and not unit.subst.is_empty()

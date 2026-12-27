@@ -38,6 +38,18 @@ test pointer_read_requires_a_declared_footprint {
     );
 }
 
+test spec_quote_follows_the_callers_exact_carrier {
+    let prefix =
+        "static count:u32=0u32; pub struct Buffer where quote .counter:lift "
+        "*u32=count.ref { position:usize } impl Buffer<.counter=p> where quote p:lift "
+        "*u32 { pub spec fn usage(*self)->MemoryEffect=verification.read(p'refcell); } "
+        "pub fn consume(buf:*Buffer<.counter=ptr>) where quote other:lift *u32, quote "
+        "ptr:lift *u32, outcomes buf.usage(), { let _ = ";
+    let invalid = std.fmt.format("{}{}", prefix, "other.*; }");
+    let valid = std.fmt.format("{}{}", prefix, "ptr.*; }");
+    repair(7301u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test immediate_handler_arm_requests_use_the_outer_row {
     repair(
         2243u16,
