@@ -603,6 +603,7 @@ fn eval_has_field(pool: *SemanticPool, g: *TheoryGraph, tr: TypeRef, field: SymI
     let provably_fieldless = tag match {
         .primitive
         or .primitive_bitvec
+        or .primitive_application
         or .domain_marker
         or .optional
         or .pointer
@@ -746,7 +747,7 @@ fn eval_not_sized(pool: *SemanticPool, ty: TermId, depth: usize) -> NotSizedEval
             }
             if is_ct { .comptime_only } else { .known(false) }
         },
-        .primitive_bitvec => .known(false),
+        .primitive_bitvec or .primitive_application => .known(false),
         .domain_marker
         or .comptime_function
         or .nf_function
@@ -851,6 +852,7 @@ fn eval_matches(
                 or .normal_form_runtime => DeclId.new(pool.extra_word(t, 0usize).unwrap_or(u32.MAX)),
                 .primitive
                 or .primitive_bitvec
+                or .primitive_application
                 or .optional
                 or .pointer
                 or .record
@@ -893,6 +895,7 @@ fn eval_matches(
                         and (tag
                             matches .primitive
                             or .primitive_bitvec
+                            or .primitive_application
                             or .pointer
                             or .optional
                             or .record

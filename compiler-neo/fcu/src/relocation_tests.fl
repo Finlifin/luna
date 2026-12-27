@@ -728,3 +728,68 @@ test diamond_imports_share_the_root_and_relocate_each_sibling {
         std.fs.remove_file(path).unwrap();
     }
 }
+
+fn check_width_dispatch(fc: *Fcu, lane: u32, iface: DeclId, alias: DeclId) -> !FlimgErr void {
+    let width = fc.pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let open = fc.pool.primitive_type(.bitvec, width).unwrap();
+    let heads = [open, TermId.ty_bv8, fc.pool.alloc_term(.primitive_bitvec, 31u32)];
+    for i in 0usize..heads.len() {
+        let subject = heads[i].*;
+        let traits = fc.impl_bucket_for(lane, iface, subject)!;
+        let methods = fc.inherent_bucket_for(lane, subject)!;
+        std.panic.assert_eq(traits.len(), 1u32);
+        std.panic.assert_eq(methods.len(), 1u32);
+        let item = fc.impl_entry(lane, traits.start_usize())!;
+        let inherent = fc.impl_entry(lane, methods.start_usize())!;
+        std.panic.assert_eq(item.subject, open);
+        std.panic.assert_eq(inherent.subject, open);
+        std.panic.assert(not item.inherent and inherent.inherent);
+    }
+
+    -- Neither a declaration with the same spelling nor the old deferred
+    -- call shape may borrow the primitive's method or trait buckets.
+    let args = [width];
+    let nf = fc.pool.application(.normal_form_type, alias, args.as_slice());
+    let words = [alias.raw_u32(), TermId.ty_type.raw_u32(), 0u32, 1u32, width.raw_u32()];
+    let call = fc.pool.intern(.comptime_call, 0u32, words.as_slice());
+    let unrelated = [nf, call, fc.pool.primitive_type(.signed_integer, width).unwrap()];
+    for i in 0usize..unrelated.len() {
+        let subject = unrelated[i].*;
+        std.panic.assert_eq(fc.impl_bucket_for(lane, iface, subject)!.len(), 0u32);
+        std.panic.assert_eq(fc.inherent_bucket_for(lane, subject)!.len(), 0u32);
+    }
+}
+
+test open_primitive_dispatch_survives_lane_relocation_without_a_callable_hint {
+    let a = std.fmt.format("/tmp/luna-width-base-{}.flimg", std.process.id());
+    let b = std.fmt.format("/tmp/luna-width-family-{}.flimg", std.process.id());
+    let base = save(a.as_str(), "unrelated").unwrap();
+    var source = Fcu.new(TargetSpec.host_x86_64_linux());
+    let iface = source.ref.decls.add();
+    let symbol = source.ref.strings.intern("BitVec").unwrap();
+    let alias = source.ref.decls.add(.name = symbol);
+    std.panic.assert(source.ref.decls.set_builtin_callable(alias, symbol));
+    let width = source.ref.pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    var item = ImplEntry {
+        impl_decl: source.ref.decls.add(),
+        trait_decl: iface,
+        subject: source.ref.pool.primitive_type(.bitvec, width).unwrap(),
+        phase: .runtime,
+        params: 1u32,
+    }
+    var index = ImplIndexBuilder.new();
+    std.panic.assert(index.add_for(source.ref.pool, item));
+    item.inherent = true;
+    item.impl_decl = source.ref.decls.add();
+    std.panic.assert(index.add_for(source.ref.pool, item));
+    source.impl_index = index.freeze();
+    check_width_dispatch(source.ref, 0u32, iface, alias).unwrap();
+    let image = source.export_flimg(PackageId.new(1u16).unwrap(), b.as_str()).unwrap();
+
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(a.as_str(), base).unwrap();
+    fc.mount_upstream_flimg(b.as_str(), image).unwrap();
+    check_width_dispatch(fc.ref, 129u32, DeclId.new(1u32).unwrap(), DeclId.new(2u32).unwrap()).unwrap();
+    std.fs.remove_file(a.as_str()).unwrap();
+    std.fs.remove_file(b.as_str()).unwrap();
+}

@@ -147,6 +147,7 @@ fn verify_marker_type(
         .pointer or .contextual_closure => return error ElabErr.TypeMismatch,
         .primitive
         or .primitive_bitvec
+        or .primitive_application
         or .domain_marker
         or .function
         or .pure_function

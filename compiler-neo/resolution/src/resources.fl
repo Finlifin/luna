@@ -89,8 +89,7 @@ fn has_reach_bound(pool: *SemanticPool, t: TermId) -> bool =
 -- supplies operations for this particular width. Never infer a method
 -- implementation or grant copying to a nominal wrapper here.
 fn copyable_scalar(pool: *SemanticPool, t: TermId) -> bool =
-    pool.integer_shape(t).is_some()
-        or pool.tag_of(t) == RawTermTag.primitive_bitvec
+    pool.primitive_family(t).is_some()
         -- A callback predicate constrains calls but leaves a bare function
         -- address copyable. A closure still has an environment.
         or pool.function_core(pool.callback_base(t)).is_some();

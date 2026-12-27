@@ -154,15 +154,21 @@ fn class_bv_width_const(pool: *SemanticPool, g: *TheoryGraph, root: usize) -> In
     .none
 }
 
-fn class_is_bv_term(pool: *SemanticPool, g: *TheoryGraph, root: usize) -> bool {
+fn width_variable(pool: *SemanticPool, g: *TheoryGraph, root: usize) -> DiffVar {
     for i in 0usize..g.nodes.len() {
         continue while g.find(i) != root;
         let t = g.nodes.get(i).unwrap().core;
         continue while not pool.contains(t);
-        let tag = pool.tag_of(t);
-        return true while tag == RawTermTag.primitive_bitvec or tag == RawTermTag.val_bitvec;
+        if pool.dispatch_tag(t) == RawTermTag.primitive_bitvec {
+            if g.width_node(pool, i) is w? do {
+                return DiffVar { is_bv_width: false, root: g.find(w) }
+            }
+        }
+        if pool.tag_of(t) == RawTermTag.val_bitvec {
+            return DiffVar { is_bv_width: true, root: root }
+        }
     }
-    false
+    DiffVar { is_bv_width: false, root: root }
 }
 
 struct DiffVar {
@@ -331,8 +337,8 @@ fn solve_difference_logic(
         let item = constraints.bv_width_eqs.get(i).unwrap();
         let ra = g.find(item.left);
         let rb = g.find(item.right);
-        let ka = DiffVar { is_bv_width: class_is_bv_term(pool, g, ra), root: ra }
-        let kb = DiffVar { is_bv_width: class_is_bv_term(pool, g, rb), root: rb }
+        let ka = width_variable(pool, g, ra);
+        let kb = width_variable(pool, g, rb);
         let a? = get_diff_var(pool, g, ka, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
             return .unknown;
         }

@@ -767,6 +767,11 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         words: Slice<u32>,
         local: ?*PoolLocal,
     ) -> ![AllocErr, PoolErr] TermId {
+        -- A substitution or a solver rewrite can close an open width.
+        -- Normalize at the common interning boundary, before hashing.
+        if tag == RawTermTag.primitive_application {
+            return self.insert_primitive(words, local);
+        }
         if
             (tag matches .error_row or .effect_row)
                 and words.len() >= 3usize

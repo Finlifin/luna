@@ -86,11 +86,9 @@ impl Head {
     fn of(
         pool: *SemanticPool<.A = A, .allocator = a>,
         core: TermId,
-        .symbolic_bitvec: bool = false,
     ) -> ?Self where A :- Allocator, quote a: lift *A {
         return null while not pool.contains(core);
-        return Self { tag: RawTermTag.primitive_bitvec.code().as(u32) } while symbolic_bitvec;
-        let tag = pool.tag_of(core);
+        let tag = pool.dispatch_tag(core);
         let raw = when {
             (tag matches .nominal_nullary or .trait_object_nullary) => pool.data_of(core),
             (tag
@@ -248,14 +246,13 @@ impl ImplIndexBuilder {
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
         e: ImplEntry,
-        .symbolic_bitvec: bool = false,
     ) -> bool
     where
         A :- Allocator,
         quote a: lift *A,
         outcomes modify(self, pool) and kill(self.header_views()) and io_effect(),
     {
-        let head? = Head.of(pool, e.subject, .symbolic_bitvec = symbolic_bitvec) else { return false; }
+        let head? = Head.of(pool, e.subject) else { return false; }
         self.insert(head, e)
     }
 

@@ -7,6 +7,7 @@ use term_ids.{RawTermTag, TermId}
 pub enum TermViewTag {
     primitive,
     bitvec,
+    primitive_application,
     domain,
     optional,
     pointer,
@@ -111,6 +112,7 @@ where
         pool.tag_of(self.id.*) match {
             .primitive => .primitive,
             .primitive_bitvec => .bitvec,
+            .primitive_application => .primitive_application,
             .domain_marker => .domain,
             .optional => .optional,
             .pointer => .pointer,

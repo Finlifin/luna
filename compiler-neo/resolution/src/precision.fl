@@ -36,10 +36,20 @@ impl Shape {
         }
 
         let refine = tag == RawTermTag.refinement and pool.extra_slice(id).len() == 2u32;
-        let step = if tag == RawTermTag.primitive_bitvec { 2u32 } else { refine.select(0u32, 1u32) }
-        let next = level + step;
+        let next = level + refine.select(0u32, 1u32);
         self.concrete.* = self.concrete.*.max(next);
 
+        if pool.primitive_family(id) is family? do {
+            -- The width distinguishes scalar leaves such as i32 and
+            -- i64 at the same frontier. A constructor with an explicit
+            -- width argument introduces a further parameter position.
+            let argument = if family.storage_tag() == RawTermTag.primitive { level } else { next }
+            if pool.open_width_argument(id) is width? do {
+                return self.count(pool, width, argument, binders, fuel);
+            }
+            self.concrete.* = self.concrete.*.max(argument + 1u32);
+            return true;
+        }
         if data_is_term(tag) {
             let sub = TermId.from_raw(pool.data_of(id)).unwrap();
             return self.count(pool, sub, next, binders, fuel);

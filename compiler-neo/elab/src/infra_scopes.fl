@@ -92,8 +92,8 @@ impl:scopes Binder {
     }
 
     -- Only the defining builtin view can introduce a primitive constructor.
-    -- Its public spelling is immaterial. Open widths retain an ordinary
-    -- deferred type computation until alias application supplies a value.
+    -- Its public spelling is immaterial. Select the primitive once,
+    -- while processing the builtin symbol in its defining alias.
     fn primitive_application(*self, id: HirNodeId, key: SymId, args: Slice<TermId>) -> !ElabErr TermId {
         let input = self.input.*;
         let fc = self.fc.*;
@@ -102,22 +102,9 @@ impl:scopes Binder {
             or self.owner.body.* != id;
         return error ElabErr.UnknownName while fc.strings.get(key) != "BitVec";
         return error ElabErr.InvalidCall while args.len() != 1usize;
-        let _ = fc.decls.set_builtin_callable(self.decl.*, key);
-        let width = args[0usize].*;
-        let tag = fc.pool.tag_of(width);
-        if tag == RawTermTag.val_int {
-            return fc.pool.alloc_term(RawTermTag.primitive_bitvec, fc.pool.data_of(width));
+        fc.pool.primitive_type(.bitvec, args[0usize].*)! {
+            _ => return error ElabErr.InvalidType,
         }
-        return error ElabErr.InvalidType while fc.pool.sort(width) != .comptime_val
-            or not ((tag
-                matches .bound
-                or .bound_large
-                or .rigid_value
-                or .associated_value
-                or .normal_form_value
-                or .comptime_call));
-        let recipe = [self.decl.*.raw_u32(), TermId.ty_type.raw_u32(), 0u32, 1u32, width.raw_u32()];
-        fc.pool.intern(RawTermTag.comptime_call, 0u32, recipe.as_slice())
     }
 
     -- Resolve the parent in the candidate's file. A name bucket cannot

@@ -81,6 +81,16 @@ where
         let node? = self.expand(value, binders)! else { return .requires_input; }
         let actual = node.core;
         if abstract_head(pool.tag_of(actual)) {
+            if pool.sort(actual) != .ty {
+                return .rejected while pool.sort(pattern) != pool.sort(actual);
+                return .wildcard while actual == pattern;
+                if pool.sort(actual) == .comptime_val {
+                    let proof = self.prove(.val_eq(pattern, actual));
+                    return .rejected while proof.outcome matches .refuted(_);
+                    return .wildcard while proof.outcome matches .proved(_);
+                }
+                return .requires_input;
+            }
             if self.constructor_of(actual)! is rep? do {
                 return self.fits(pattern, Open { core: rep }, binders, depth + 1u32);
             }
@@ -92,7 +102,13 @@ where
 
             return .wildcard;
         }
-        return .rejected while tag != pool.tag_of(actual);
+        let left = pool.try_constructor_view(pattern, .local = self.local.*)! {
+            _ => return error TrialErr.Allocation,
+        }
+        let right = pool.try_constructor_view(actual, .local = self.local.*)! {
+            _ => return error TrialErr.Allocation,
+        }
+        return .rejected while left.tag != right.tag;
 
         if data_is_term(tag) {
             let next = TermId.from_raw(pool.data_of(pattern)).unwrap();
@@ -100,17 +116,17 @@ where
 
             return self.fits(next, Open { core: child, args: node.args }, binders, depth + 1u32);
         }
-        let n = pool.extra_slice(pattern).len_usize();
-        return .rejected while n != pool.extra_slice(actual).len_usize();
+        let n = left.len;
+        return .rejected while n != right.len;
         return .rejected while n == 0usize and pool.data_of(pattern) != pool.data_of(actual);
 
         let inner = binders + (tag == RawTermTag.function).select(1u32, 0u32);
         var result = Fit.wildcard;
         for i in 0usize..n {
-            let x = pool.extra_word(pattern, i).unwrap();
-            let y = pool.extra_word(actual, i).unwrap();
-            let term = pool.extra_is_term(pattern, i);
-            return .rejected while term != pool.extra_is_term(actual, i);
+            let x = left.word(pool, i);
+            let y = right.word(pool, i);
+            let term = left.is_term(pool, i);
+            return .rejected while term != right.is_term(pool, i);
 
             if not term {
                 return .rejected while x != y;
@@ -147,8 +163,8 @@ where
         var matched = false;
         var choices = Candidates {}
         let parallel = self.world.*.lookup(.comptime_trait(iface));
-        for layer in 0u8..4u8 {
-            break while matched;
+        var layer = 0u8;
+        while layer < 4u8 {
             choices.clear();
             self.world.*.append_layer(self.unit.*, iface, parallel, head, layer, choices.ref)! {
                 e => return error TrialErr.InvalidImage(e),
@@ -180,6 +196,7 @@ where
                     certain_depth = certain_depth.max(shape.depth());
                 }
             }
+            layer = overlay.next_layer(layer, matched);
         }
 
         return .no_matching_impl while not matched;

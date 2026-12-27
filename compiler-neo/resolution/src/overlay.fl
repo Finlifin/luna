@@ -208,9 +208,8 @@ where
         output
     }
 
-    -- Only the current visibility layer participates in ranking. Paired
-    -- traits share this layer, with ordinary candidates preceding staged
-    -- ones. Do not touch a lower layer while a better answer is pending.
+    -- Paired traits share each candidate source. Ordinary candidates
+    -- precede staged ones. next_layer groups sources for ranking.
     fn append_layer(
         *self,
         fcu: *Fcu,
@@ -413,8 +412,29 @@ impl Candidates {
 
 fn lane(i: usize) -> u32 = luna_fcu.impl_source_lane(i);
 
+-- A block-local implementation has lexical priority. A mounted named
+-- implementation joins the canonical world, so a match there must still
+-- compete with anonymous implementations, including across images.
+fn next_layer(layer: u8, matched: bool) -> u8 {
+    return layer + 1u8 while not matched;
+    if layer == 1u8 { 3u8 } else { 4u8 }
+}
+
+fn canonical_layer(layer: u8) -> bool = layer == 1u8 or layer == 3u8;
+
+-- Deferred computations do not have injective heads. Their result
+-- constructor can change after substitution, even in a value slot.
 fn abstract_head(tag: RawTermTag) -> bool {
-    (tag matches .rigid_type or .associated_type or .associated_type_call or .bound or .bound_large)
+    tag
+        matches .rigid_type
+        or .rigid_value
+        or .associated_type
+        or .associated_type_call
+        or .associated_value
+        or .comptime_call
+        or .val_list_concat
+        or .bound
+        or .bound_large
 }
 
 fn add_range(

@@ -691,17 +691,12 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return self.convert_bits(n, value, t);
             }
 
-            let src_sym_bv = fc.symbolic_bitvec_width(src).is_some();
-            let dst_sym_bv = fc.symbolic_bitvec_width(t).is_some();
-            if src_sym_bv or dst_sym_bv {
-                let src_ok =
-                    src_sym_bv
-                        or fc.pool.tag_of(src) == RawTermTag.primitive_bitvec
-                        or scalar_cast_type(fc, src, true);
-                let dst_ok =
-                    dst_sym_bv
-                        or fc.pool.tag_of(t) == RawTermTag.primitive_bitvec
-                        or scalar_cast_type(fc, t, false);
+            if
+                fc.pool.tag_of(src) == RawTermTag.primitive_application
+                    or fc.pool.tag_of(t) == RawTermTag.primitive_application
+            {
+                let src_ok = fc.pool.primitive_family(src).is_some() or scalar_cast_type(fc, src, true);
+                let dst_ok = fc.pool.primitive_family(t).is_some() or scalar_cast_type(fc, t, false);
                 if src_ok and dst_ok {
                     return self.emit(n, RawOp.unary_conv, pack_sub(0u8, value.raw_u32()), target);
                 }

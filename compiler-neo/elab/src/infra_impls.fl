@@ -867,7 +867,7 @@ fn local_at_mount(b: *Binder, decl: DeclId) -> bool {
 fn is_builtin_type_head(pool: *luna_pool.SemanticPool, term: TermId) -> bool {
     var cur = term;
     for _ in 0usize..16usize {
-        let tag = pool.tag_of(cur);
+        let tag = pool.dispatch_tag(cur);
         if tag == RawTermTag.refinement {
             let inner? = TermId.from_raw(pool.extra_word(cur, 0usize).unwrap_or(u32.MAX)) else {
                 return false;
@@ -1285,8 +1285,10 @@ impl HeadUnifier {
             return true;
         }
         let pool = self.pool.*;
-        let ta = pool.tag_of(a.term);
-        return false while ta != pool.tag_of(b.term);
+        let left = pool.try_constructor_view(a.term).unwrap();
+        let right = pool.try_constructor_view(b.term).unwrap();
+        let ta = left.tag;
+        return false while ta != right.tag;
         if data_is_term(ta) {
             let ca? = TermId.from_raw(pool.data_of(a.term)) else { return false; }
             let cb? = TermId.from_raw(pool.data_of(b.term)) else { return false; }
@@ -1297,16 +1299,16 @@ impl HeadUnifier {
                     depth + 1u32,
                 );
         }
-        let count = pool.extra_slice(a.term).len_usize();
+        let count = left.len;
         if count == 0usize {
             return pool.data_of(a.term) == pool.data_of(b.term);
         }
-        return false while count != pool.extra_slice(b.term).len_usize();
+        return false while count != right.len;
         for j in 0usize..count {
-            if pool.extra_is_term(a.term, j) {
-                return false while not pool.extra_is_term(b.term, j);
-                let ca? = TermId.from_raw(pool.extra_word(a.term, j).unwrap()) else { return false; }
-                let cb? = TermId.from_raw(pool.extra_word(b.term, j).unwrap()) else { return false; }
+            if left.is_term(pool, j) {
+                return false while not right.is_term(pool, j);
+                let ca? = TermId.from_raw(left.word(pool, j)) else { return false; }
+                let cb? = TermId.from_raw(right.word(pool, j)) else { return false; }
                 return false while not self
                     .unify(
                         SidedTerm { term: ca, side: a.side },
@@ -1314,7 +1316,7 @@ impl HeadUnifier {
                         depth + 1u32,
                     );
             } else {
-                return false while pool.extra_word(a.term, j) != pool.extra_word(b.term, j);
+                return false while left.word(pool, j) != right.word(pool, j);
             }
         }
         true
@@ -1337,26 +1339,28 @@ fn match_subsumes(
         subst[idx].* = s;
         return true;
     }
-    let tg = pool.tag_of(g);
-    return false while tg != pool.tag_of(s);
+    let left = pool.try_constructor_view(g).unwrap();
+    let right = pool.try_constructor_view(s).unwrap();
+    let tg = left.tag;
+    return false while tg != right.tag;
     if data_is_term(tg) {
         let cg? = TermId.from_raw(pool.data_of(g)) else { return false; }
         let cs? = TermId.from_raw(pool.data_of(s)) else { return false; }
         return match_subsumes(pool, general_params, subst, cg, cs, depth + 1u32);
     }
-    let count = pool.extra_slice(g).len_usize();
+    let count = left.len;
     if count == 0usize {
         return pool.data_of(g) == pool.data_of(s);
     }
-    return false while count != pool.extra_slice(s).len_usize();
+    return false while count != right.len;
     for j in 0usize..count {
-        if pool.extra_is_term(g, j) {
-            return false while not pool.extra_is_term(s, j);
-            let cg? = TermId.from_raw(pool.extra_word(g, j).unwrap()) else { return false; }
-            let cs? = TermId.from_raw(pool.extra_word(s, j).unwrap()) else { return false; }
+        if left.is_term(pool, j) {
+            return false while not right.is_term(pool, j);
+            let cg? = TermId.from_raw(left.word(pool, j)) else { return false; }
+            let cs? = TermId.from_raw(right.word(pool, j)) else { return false; }
             return false while not match_subsumes(pool, general_params, subst, cg, cs, depth + 1u32);
         } else {
-            return false while pool.extra_word(g, j) != pool.extra_word(s, j);
+            return false while left.word(pool, j) != right.word(pool, j);
         }
     }
     true
@@ -1396,7 +1400,7 @@ fn overlapping_impl(
 ) -> ?DeclId {
     return null while e.inherent or e.name.is_some();
     let accepted? = groups.get_ptr(e.trait_decl.ref) else { return null; }
-    let tag = pool.tag_of(e.subject);
+    let tag = pool.dispatch_tag(e.subject);
     let rigid = free_impl_var(pool, e.subject, e.params).is_none();
     for i in 0usize..accepted.len() {
         let prior = accepted.get_ref(i).unwrap();
@@ -1407,9 +1411,10 @@ fn overlapping_impl(
         -- Reject only heads that unify() itself would reject before
         -- descending. A free variable on either side remains a candidate.
         if rigid and free_impl_var(pool, pe.subject, pe.params).is_none() {
-            continue while tag != pool.tag_of(pe.subject);
+            continue while tag != pool.dispatch_tag(pe.subject);
             continue while not data_is_term(tag)
                 and pool.extra_slice(e.subject).is_empty()
+                and pool.extra_slice(pe.subject).is_empty()
                 and pool.data_of(pe.subject) != pool.data_of(e.subject);
         }
         var u = HeadUnifier.new(pool, pe.params, e.params);
@@ -1578,8 +1583,7 @@ where
             continue;
         }
 
-        let sym_bv = fc.symbolic_bitvec_width(candidate.subject).is_some();
-        if not builder.add_for(fc.pool, candidate, .symbolic_bitvec = sym_bv) {
+        if not builder.add_for(fc.pool, candidate) {
             diagnostic(
                 input,
                 owner.node,

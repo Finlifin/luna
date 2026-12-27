@@ -103,6 +103,10 @@ where
         let tag = pool.tag_of(a);
         let other = pool.tag_of(b);
         if congruence.constructor(tag) and congruence.constructor(other) {
+            if tag == RawTermTag.primitive_application or other == RawTermTag.primitive_application {
+                return error TrialErr.Rejected while pool.primitive_family(a) != pool.primitive_family(b);
+                return self.discharge(.ty_eq(a, b), .matching = true);
+            }
             return error TrialErr.Rejected while tag != other;
             let n = pool.extra_slice(a).len();
             return error TrialErr.Rejected while n != pool.extra_slice(b).len();
@@ -147,34 +151,13 @@ where
             }
         }
 
-        if pool.tag_of(b) == RawTermTag.primitive_bitvec {
-            if self.unit.*.symbolic_bitvec_width(a) is w_pat? do {
-                let w_val = pool.alloc_term(RawTermTag.val_int, pool.data_of(b), .local = self.local.*);
-                return self
-                    .visit(
-                        slots,
-                        TypeRef.with_env(w_pat, pattern.env),
-                        TypeRef.pure_core(w_val),
-                        binders,
-                        depth + 1u32,
-                    );
-            }
+        let left_view = pool.try_constructor_view(a, .local = self.local.*)! {
+            _ => return error TrialErr.Allocation,
         }
-        if tag == RawTermTag.primitive_bitvec {
-            if self.unit.*.symbolic_bitvec_width(b) is w_val? do {
-                let w_pat = pool.alloc_term(RawTermTag.val_int, pool.data_of(a), .local = self.local.*);
-                return self
-                    .visit(
-                        slots,
-                        TypeRef.pure_core(w_pat),
-                        TypeRef.with_env(w_val, value.env),
-                        binders,
-                        depth + 1u32,
-                    );
-            }
+        let right_view = pool.try_constructor_view(b, .local = self.local.*)! {
+            _ => return error TrialErr.Allocation,
         }
-
-        return self.equivalent(pattern, value) while tag != pool.tag_of(b);
+        return self.equivalent(pattern, value) while left_view.tag != right_view.tag;
         let next = depth + 1u32;
         if data_is_term(tag) {
             let x = TermId.from_raw(pool.data_of(a)).unwrap();
@@ -190,16 +173,16 @@ where
                 );
         }
 
-        let n = pool.extra_slice(a).len_usize();
+        let n = left_view.len;
         return self.equivalent(pattern, value) while n == 0usize;
-        return error TrialErr.Rejected while n != pool.extra_slice(b).len_usize();
+        return error TrialErr.Rejected while n != right_view.len;
 
         let inner = binders + (tag == RawTermTag.function).select(1u32, 0u32);
         for i in 0usize..n {
-            let x = pool.extra_word(a, i).unwrap();
-            let y = pool.extra_word(b, i).unwrap();
-            let term = pool.extra_is_term(a, i);
-            return error TrialErr.Rejected while term != pool.extra_is_term(b, i);
+            let x = left_view.word(pool, i);
+            let y = right_view.word(pool, i);
+            let term = left_view.is_term(pool, i);
+            return error TrialErr.Rejected while term != right_view.is_term(pool, i);
 
             if not term {
                 return error TrialErr.Rejected while x != y;
@@ -244,10 +227,11 @@ where
 
             -- A suspended type computation has no constructor of its own.
             -- It can match a concrete head only through a caller equation.
-            let open = abstract_head(tag) or tag == RawTermTag.comptime_call;
+            let open = abstract_head(tag);
             if open and congruence.constructor(target) and not self.has_pending_fact() {
                 let rep? = self.constructor_of(subject.core)! else { return error TrialErr.Rejected; }
-                return error TrialErr.Rejected while self.unit.*.pool.tag_of(rep) != target;
+                return error TrialErr.Rejected while self.unit.*.pool.dispatch_tag(rep)
+                    != self.unit.*.pool.dispatch_tag(q.subject.core);
             }
             self.equivalent(subject, q.subject)!;
 

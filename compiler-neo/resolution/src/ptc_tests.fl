@@ -790,3 +790,25 @@ test ptc_boolean_formulas_and_scoped_rollback {
     solver.rollback(mark);
     std.panic.assert_eq(solver.prove(.ty_eq(a, TermId.ty_u32), .pool = pool.ref), PtcOutcome.unknown(.unprovable));
 }
+
+test primitive_width_congruence_injectivity_and_rollback {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let w = pool.alloc_term(.rigid_value, 1u32);
+    let open = pool.primitive_type(.bitvec, w).unwrap();
+    let signed = pool.primitive_type(.signed_integer, w).unwrap();
+    let n = pool.alloc_term(.val_int, 8u32);
+    let mark = solver.checkpoint();
+    solver.assume(.val_eq(w, n));
+    std.panic.assert(solver.prove(.ty_eq(open, TermId.ty_bv8), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.ty_eq(signed, TermId.ty_i8), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.ty_eq(signed, TermId.ty_u8), .pool = pool.ref) matches .refuted(_));
+    solver.rollback(mark);
+    std.panic.assert(not (solver.prove(.ty_eq(open, TermId.ty_bv8), .pool = pool.ref) matches .proved(_)));
+    solver.assume(.ty_eq(open, TermId.ty_bv8));
+    std.panic.assert(solver.prove(.val_eq(w, n), .pool = pool.ref) matches .proved(_));
+    solver.rollback(mark);
+    std.panic.assert(solver.prove(.bitvec_width_eq(open, w), .pool = pool.ref) matches .proved(_));
+    solver.assume(.bitvec_width_eq(open, TermId.ty_bv8));
+    std.panic.assert(solver.prove(.val_eq(w, n), .pool = pool.ref) matches .proved(_));
+}

@@ -21,6 +21,71 @@ fn decoded_sort(code: u32) -> Sort {
     }
 }
 
+-- The constructor of a width-parametric primitive is independent of the
+-- source alias. Closed applications retain the compact scalar encoding.
+pub enum PrimitiveFamily {
+    bitvec,
+    unsigned_integer,
+    signed_integer,
+}
+
+derive Clone, Copy, Eq, Debug for PrimitiveFamily;
+
+impl PrimitiveFamily {
+    fn code(self) -> u32 =
+        self match {
+            .bitvec => 0u32,
+            .unsigned_integer => 1u32,
+            .signed_integer => 2u32,
+        }
+
+    fn decode(code: u32) -> ?Self =
+        code match {
+            0u32 => .bitvec,
+            1u32 => .unsigned_integer,
+            2u32 => .signed_integer,
+            _ => null,
+        }
+
+    pub fn storage_tag(self) -> RawTermTag =
+        if self == .bitvec { RawTermTag.primitive_bitvec } else { RawTermTag.primitive }
+}
+
+-- Logical constructor view used by matching and congruence. Only compact
+-- primitives differ from their physical representation. The constructed
+-- width is a normal comptime integer, never an extra argument category.
+pub struct ConstructorView {
+    pub tag: RawTermTag,
+    pub data: u32,
+    pub len: usize,
+    id: TermId,
+    width: ?TermId = null,
+}
+
+derive Clone, Copy for ConstructorView;
+
+impl ConstructorView {
+    pub fn word(self, pool: *SemanticPool<.A = A, .allocator = alloc>, i: usize) -> u32
+    where
+        A :- Allocator,
+        quote alloc: lift *A,
+    {
+        if self.width is n? do {
+            return (i == 0usize).select(self.data, n.raw_u32());
+        }
+        pool.extra_word(self.id, i).unwrap()
+    }
+
+    pub fn is_term(self, pool: *SemanticPool<.A = A, .allocator = alloc>, i: usize) -> bool
+    where
+        A :- Allocator,
+        quote alloc: lift *A,
+    {
+        return i == 1usize while self.width.is_some();
+        pool.extra_is_term(self.id, i)
+    }
+}
+
 -- Scalar refinement selectors below the high bit describe type
 -- predicates. Value predicates are discharged by program verification.
 pub enum CallbackPredicate {
@@ -58,6 +123,134 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         tag != RawTermTag.trait_object_nullary and tag != RawTermTag.trait_object
     }
 
+    pub fn primitive_family(*self, id: TermId) -> ?PrimitiveFamily {
+        return null while not self.contains(id);
+        self.tag_of(id) match {
+            .primitive_application => PrimitiveFamily.decode(self.extra_word(id, 0usize)?),
+            .primitive_bitvec => .bitvec,
+            .primitive => {
+                let shape = self.integer_shape(id)?;
+                if shape.signed { .signed_integer } else { .unsigned_integer }
+            },
+            _ => null,
+        }
+    }
+
+    -- One dispatch rule for indexing, mounting and querying. Signed and
+    -- unsigned integers share the primitive bucket. Matching checks the
+    -- complete family before examining width arguments.
+    pub fn dispatch_tag(*self, id: TermId) -> RawTermTag {
+        let tag = self.tag_of(id);
+        return tag while tag != RawTermTag.primitive_application;
+        self.primitive_family(id).unwrap().storage_tag()
+    }
+
+    pub fn primitive_type(
+        *self,
+        family: PrimitiveFamily,
+        width: TermId,
+        .local: ?*PoolLocal = null,
+    ) -> !DecideAllocErr(alloc) !PoolErr TermId
+    where
+        outcomes self.intern_local_outcomes(alloc, local),
+    {
+        let words = [family.code(), width.raw_u32()];
+        self.intern_checked(RawTermTag.primitive_application, 0u32, words.as_slice(), .local = local)
+    }
+
+    pub fn open_width_argument(*self, id: TermId) -> ?TermId {
+        return null while not self.contains(id) or self.tag_of(id) != RawTermTag.primitive_application;
+        TermId.from_raw(self.extra_word(id, 1usize)?)
+    }
+
+    -- Decode the ordinary comptime integer argument for structural
+    -- matching. A compact unsigned width may exceed the signed small
+    -- integer range, in which case it needs one positive big-int limb.
+    pub fn try_width_argument(
+        *self,
+        id: TermId,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr ?TermId
+    where
+        outcomes self.intern_local_outcomes(alloc, local),
+    {
+        return null while not self.contains(id);
+        let width = self.tag_of(id) match {
+            .primitive_application => return self.open_width_argument(id),
+            .primitive_bitvec => self.data_of(id),
+            .primitive => {
+                let shape? = self.integer_shape(id) else { return null; }
+                shape.width.as(u32)
+            },
+            _ => return null,
+        }
+        if width > i32.MAX.as(u32) {
+            let words = [1u32, width];
+            return self.try_intern(RawTermTag.val_int_big, 0u32, words.as_slice(), .local = local)!;
+        }
+        self.try_alloc_term(RawTermTag.val_int, width, .local = local)!
+    }
+
+    pub fn try_constructor_view(
+        *self,
+        id: TermId,
+        .expand_widths: bool = true,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr ConstructorView
+    where
+        outcomes self.intern_local_outcomes(alloc, local),
+    {
+        let info = self.lookup(id).unwrap();
+        if expand_widths and (info.tag matches .primitive or .primitive_bitvec) {
+            if self.primitive_family(id) is family? do {
+                let width = self.try_width_argument(id, .local = local)!;
+                return ConstructorView {
+                    tag: .primitive_application,
+                    data: family.code(),
+                    len: 2usize,
+                    id: id,
+                    width: width,
+                }
+            }
+        }
+        ConstructorView { tag: info.tag, data: info.data, len: info.len.as(usize), id: id }
+    }
+
+    fn insert_primitive(
+        *self,
+        words: Slice<u32>,
+        local: ?*PoolLocal,
+    ) -> ![AllocErr, PoolErr] TermId {
+        return error PoolErr.InvalidPayload while words.len() != 2usize;
+        let family = PrimitiveFamily.decode(words[0usize].*).ok_or(PoolErr.InvalidPayload)!;
+        let arg = TermId.from_raw(words[1usize].*).ok_or(PoolErr.InvalidReference)!;
+        let width = self.tag_of(arg) match {
+            .val_int => {
+                let n = self.data_of(arg);
+                return error PoolErr.InvalidPayload while n > i32.MAX.as(u32);
+                n
+            },
+            .val_int_big => {
+                return error PoolErr.InvalidPayload while self.extra_word(arg, 0usize) != 1u32;
+                self.extra_word(arg, 1usize).ok_or(PoolErr.InvalidPayload)!
+            },
+            .bound or .bound_large or .rigid_value or .associated_value or .normal_form_value or .comptime_call => {
+                return error PoolErr.InvalidPayload while self.sort(arg) != .comptime_val;
+                return self.insert_ordered(RawTermTag.primitive_application, 0u32, words, local);
+            },
+            _ => return error PoolErr.InvalidPayload,
+        }
+        if family == .bitvec {
+            return self.insert_ordered(family.storage_tag(), width, Slice<u32>.empty(), local);
+        }
+        return error PoolErr.InvalidPayload while width == 0u32 or width > u16.MAX.as(u32);
+        let shape = IntegerShape { width: width.as(u16), signed: family == .signed_integer }
+        if shape.reserved() is native? do {
+            return native;
+        }
+        self.insert_ordered(family.storage_tag(), shape.payload(), Slice<u32>.empty(), local)
+    }
+
     pub fn integer_type(
         *self,
         width: u16,
@@ -72,8 +265,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         if shape.reserved() is native? do {
             return native;
         }
-        let payload = signed.select(131072u32, 65536u32) + width.as(u32);
-        self.alloc_term(RawTermTag.primitive, payload, .local = local)!
+        self.alloc_term(RawTermTag.primitive, shape.payload(), .local = local)!
     }
 
     pub fn integer_shape(*self, id: TermId) -> ?IntegerShape {
@@ -668,6 +860,8 @@ pub struct IntegerShape {
 derive Clone, Copy, Eq, Debug for IntegerShape;
 
 impl IntegerShape {
+    fn payload(self) -> u32 = self.signed.select(131072u32, 65536u32) + self.width.as(u32);
+
     fn reserved(self) -> ?TermId {
         self.width match {
             8u16 => self.signed.select(TermId.ty_i8, TermId.ty_u8),

@@ -259,6 +259,12 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
             return pool.try_list_concat(list_ty, parts.as_slice(), .local = self.local.*);
         }
+        if tag == RawTermTag.primitive_application {
+            return pool.try_intern_checked(tag, 0u32, buf, .local = self.local.*)! {
+                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                _ => return error AllocErr.InvalidLayout,
+            }
+        }
         pool.try_intern(tag, 0u32, buf, .local = self.local.*)
     }
 }

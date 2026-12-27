@@ -372,6 +372,17 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
                 }
                 continue;
             }
+            -- Match a compact scalar against an open constructor in
+            -- either direction. The ordinary width equation participates
+            -- in the same transaction as all the other arguments.
+            if tag != right and (tag == .primitive_application or right == .primitive_application) {
+                let family? = pool.primitive_family(a) else { return false; }
+                return false while pool.primitive_family(b) != family;
+                let x? = pool.try_width_argument(a)! else { return false; }
+                let y? = pool.try_width_argument(b)! else { return false; }
+                stack.try_push(Pair { pattern: x, value: y, depth: pair.depth, path: pair.path })!;
+                continue;
+            }
             return false while tag != right;
             let row_a = pool.lookup(a).unwrap();
             let row_b = pool.lookup(b).unwrap();
@@ -566,4 +577,33 @@ test frozen_unification_compares_canonical_runtime_origins {
     let meta_id = inf.try_intern_term(.meta(m)).unwrap();
     std.panic.assert(inf.unify_in(pool.ref, meta_id, left).unwrap());
     std.panic.assert(inf.unify_in(pool.ref, meta_id, right).unwrap());
+}
+
+test infer_width_from_compact_scalar_in_either_direction {
+    var pool = SemanticPool.new();
+    let width = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let open = pool.primitive_type(.bitvec, width).unwrap();
+    let compact = pool.alloc_term(.primitive_bitvec, 31u32);
+    let expected = pool.alloc_term(.val_int, 31u32);
+    for reverse in [false, true] {
+        var inf = InferenceArena.new();
+        let m = inf.fresh_meta(.comptime_val, luna_base.ItemRelSpan.SYNTHETIC);
+        let w = inf.try_intern_term(.meta(m)).unwrap();
+        let args = [w];
+        let app = inf.try_instantiate(open, .empty, args.as_slice()).unwrap();
+        let wrong = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.ty_i32))).unwrap();
+        std.panic.assert(not inf.unify_in(pool.ref, app, wrong).unwrap());
+        std.panic.assert(inf.solution(m).is_none());
+        let actual = inf.try_intern_term(.frozen(TypeRef.pure_core(compact))).unwrap();
+        let ok = if reverse {
+            inf.unify_in(pool.ref, actual, app).unwrap()
+        } else {
+            inf.unify_in(pool.ref, app, actual).unwrap()
+        }
+        std.panic.assert(ok);
+        let result = inf.try_freeze_to_type_ref(pool.ref, w, 0u32)! {
+            _ => std.panic.panic("missing inferred width"),
+        }
+        std.panic.assert_eq(result.core, expected);
+    }
 }

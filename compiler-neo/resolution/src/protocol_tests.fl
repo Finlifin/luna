@@ -976,3 +976,93 @@ test type_computation_evidence_requires_a_proven_constructor {
             not classify_resource_traits(pt.ref, value, world.ref, inf.ref, ptc.ref).unwrap().is_linear,
         );
 }
+
+test open_associated_projection_waits_across_canonical_sources_in_both_directions {
+    for mounted_blanket in [true, false] {
+        var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+        let iface = unit.ref.decls.add();
+        let member = unit.ref.decls.add();
+        let wrapper = unit.ref.decls.add();
+        let factory = unit.ref.decls.add();
+        let wide = unit.ref.decls.add();
+        let exact = unit.ref.decls.add();
+        std.panic.assert(unit.ref.decls.set_associated(iface, [member].as_slice()));
+        let pool = unit.ref.pool;
+        let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+        let name = SymId.new(11u32).unwrap();
+        let integer = pool.alloc_term(.val_int, 8u32);
+        let scalar = pool.application(.nominal, wrapper, [integer].as_slice());
+        var index = ImplIndexBuilder.new();
+        let base = ImplEntry {
+            impl_decl: wide,
+            trait_decl: iface,
+            subject: bound,
+            phase: .runtime,
+            params: 1u32,
+            name: if mounted_blanket { name } else { null },
+            assoc_types: index.terms([TermId.ty_bool].as_slice()),
+        }
+        let specific = ImplEntry {
+            impl_decl: exact,
+            trait_decl: iface,
+            subject: scalar,
+            phase: .runtime,
+            name: if mounted_blanket { null } else { name },
+            assoc_types: index.terms([TermId.ty_u32].as_slice()),
+        }
+        std.panic.assert(index.add_for(pool, base));
+        std.panic.assert(index.add_for(pool, specific));
+        unit.ref.impl_index.* = index.freeze();
+
+        var pt = PerThread<unit.ref>.new(0u16);
+        var overlay = ImplOverlay.new();
+        var inf = InferenceArena.new();
+        var ptc = PtcSolver.new();
+        overlay.mount_named_impl(if mounted_blanket { wide } else { exact });
+        let pending_slot = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+        let pending_subject = pool.application(.nominal, wrapper, [pending_slot].as_slice());
+        let m = inf.fresh_meta(.comptime_val, ItemRelSpan.SYNTHETIC);
+        let unknown = inf.try_intern_term(.meta(m)).unwrap();
+        let root = inf.try_instantiate(pending_subject, RuntimeEnvId.empty, [unknown].as_slice()).unwrap();
+        let wait = select_infer_impl(
+            pt.ref, root, iface, Slice<TypeRef>.empty(), .runtime_phase, overlay.ref, inf.ref, ptc.ref,
+        );
+        std.panic.assert(wait matches .blocked { higher_precision_pending: true, ... });
+        let value = pool.alloc_term(.rigid_value, factory.raw_u32());
+        let projection = [iface.raw_u32(), member.raw_u32(), bound.raw_u32(), 0u32];
+        let projected = pool.intern(.associated_value, 0u32, projection.as_slice());
+        let call = [factory.raw_u32(), TermId.ty_type.raw_u32(), 0u32, 1u32, bound.raw_u32()];
+        let deferred = pool.intern(.comptime_call, 0u32, call.as_slice());
+        let value_call = [factory.raw_u32(), TermId.ty_integer.raw_u32(), 0u32, 1u32, bound.raw_u32()];
+        let number = pool.intern(.comptime_call, 0u32, value_call.as_slice());
+        let concat = pool.list_concat(TermId.ty_any, [integer, integer].as_slice());
+        std.panic.assert(associated.contains_abstract(pool, concat, 0u32));
+        let opaque_head = pool.application(.normal_form_type, factory, [bound].as_slice());
+        let separate = normalize_assoc_type(
+            pt.ref, ty(opaque_head), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref,
+        );
+        std.panic.assert_eq(separate, AssocOutcome.normalized(ty(TermId.ty_bool)));
+        let open = [
+            deferred,
+            pool.application(.nominal, wrapper, [value].as_slice()),
+            pool.application(.nominal, wrapper, [projected].as_slice()),
+            pool.application(.nominal, wrapper, [number].as_slice()),
+        ];
+        for i in 0usize..open.len() {
+            let current = open[i].*;
+            let result = normalize_assoc_type(
+                pt.ref, ty(current), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref,
+            );
+            let .rigid_projection(q) = result else { std.panic.panic("open projection reduced {}", i); }
+            std.panic.assert_eq(pool.extra_word(q.core, 2usize), current.raw_u32());
+        }
+        let closed = normalize_assoc_type(
+            pt.ref, ty(scalar), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref,
+        );
+        std.panic.assert_eq(closed, AssocOutcome.normalized(ty(TermId.ty_u32)));
+        let fallback = normalize_assoc_type(
+            pt.ref, ty(TermId.ty_f32), iface, 0u16, .runtime_phase, overlay.ref, inf.ref, ptc.ref,
+        );
+        std.panic.assert_eq(fallback, AssocOutcome.normalized(ty(TermId.ty_bool)));
+    }
+}

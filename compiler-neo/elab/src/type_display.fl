@@ -217,6 +217,16 @@ impl TypePrinter {
         }
 
         when {
+            tag == RawTermTag.primitive_application => {
+                let name = pool.primitive_family(term).unwrap() match {
+                    .bitvec => "BitVec<",
+                    .signed_integer => "i<",
+                    .unsigned_integer => "u<",
+                }
+                out.push_str(name);
+                self.child(out, children, 1usize);
+                out.push_str(">");
+            },
             tag == RawTermTag.primitive_bitvec => out.push_str(std.fmt.format("BitVec<{}>", data).as_str()),
             (tag matches .bound or .bound_large) => self.bound_name(out, term),
             tag == RawTermTag.hole => out.push_str(self.origin(env, (data % 65536u32).as(usize))),

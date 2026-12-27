@@ -5,7 +5,7 @@
 -}
 use congruence.constructor;
 use luna_base.{DeclId, ExtraSlice}
-use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef, data_is_term}
+use luna_pool.{ConstructorView, RawTermTag, SemanticPool, TermId, TypeRef, data_is_term}
 use ptc.{
     Assertion,
     FormulaAssumption,
@@ -50,6 +50,7 @@ derive Clone, Copy, Eq for TheoryOutcome;
 
 pub struct TheoryGraph {
     pub nodes: Vec<TypeRef>,
+    views: Vec<ConstructorView>,
     pub node_ids: HashMap<TypeRef, usize>,
     pub uf: RollbackUnionFind,
     pub diseqs: Vec<Tuple<usize, usize>>,
@@ -72,6 +73,7 @@ impl TheoryGraph {
     pub fn new(fuel: u32) -> Self {
         Self {
             nodes: Vec<TypeRef>.new(),
+            views: Vec<ConstructorView>.new(),
             node_ids: HashMap<TypeRef, usize>.new(),
             uf: RollbackUnionFind.try_new(0usize).unwrap(),
             diseqs: Vec<Tuple<usize, usize>>.new(),
@@ -138,36 +140,55 @@ impl TheoryGraph {
             self.reason.* = .unsupported_fragment;
             return null;
         }
+        let view = pool.try_constructor_view(tr.core)! {
+            _ => {
+                self.reason.* = .allocation_failed;
+                return null;
+            },
+        }
         let idx = self.nodes.len();
         self.nodes.push(tr);
+        self.views.push(view);
         let _ = self.node_ids.insert(tr, idx);
         return null while not self.ensure_uf();
 
         -- Recursively intern subterms so congruence & decomposition see full structure.
-        let tag = pool.tag_of(tr.core);
+        let tag = view.tag;
         if data_is_term(tag) {
             let child = TermId.from_raw(pool.data_of(tr.core)).unwrap();
             let _ = self.intern_type_ref(pool, TypeRef.with_env(child, tr.env))?;
         }
-        let n = pool.extra_slice(tr.core).len_usize();
+        let n = view.len;
         for j in 0usize..n {
             return null while not self.tick();
-            continue while not pool.extra_is_term(tr.core, j);
-            let child = TermId.from_raw(pool.extra_word(tr.core, j).unwrap()).unwrap();
+            continue while not view.is_term(pool, j);
+            let child = TermId.from_raw(view.word(pool, j)).unwrap();
             let _ = self.intern_type_ref(pool, TypeRef.with_env(child, tr.env))?;
         }
         idx
+    }
+
+    -- Both compact and open width constructors expose their integer
+    -- argument as a node. Integer theory must use the same equivalence
+    -- class as congruence when observing the width of a type.
+    fn width_node(*self, pool: *SemanticPool, i: usize) -> ?usize {
+        let view = self.views.get(i)?;
+        return null while view.tag != RawTermTag.primitive_application;
+        let w = TermId.from_raw(view.word(pool, 1usize))?;
+        self.node_ids.get(TypeRef.with_env(w, self.nodes.get(i)?.env))
     }
 
     fn congruent_nodes(*self, pool: *SemanticPool, ai: usize, bi: usize) -> bool {
         let ta = self.nodes.get(ai).unwrap();
         let tb = self.nodes.get(bi).unwrap();
         return false while ta.env != tb.env;
-        let tag_a = pool.tag_of(ta.core);
-        let tag_b = pool.tag_of(tb.core);
+        let view_a = self.views.get(ai).unwrap();
+        let tag_a = view_a.tag;
+        let view_b = self.views.get(bi).unwrap();
+        let tag_b = view_b.tag;
         return false while tag_a != tag_b;
-        let na = pool.extra_slice(ta.core).len_usize();
-        let nb = pool.extra_slice(tb.core).len_usize();
+        let na = view_a.len;
+        let nb = view_b.len;
         return false while na != nb;
         if na == 0usize {
             return pool.data_of(ta.core) == pool.data_of(tb.core) while not data_is_term(tag_a);
@@ -178,10 +199,10 @@ impl TheoryGraph {
             return self.same(ia, ib);
         }
         for j in 0usize..na {
-            let is_t = pool.extra_is_term(ta.core, j);
-            return false while is_t != pool.extra_is_term(tb.core, j);
-            let wa = pool.extra_word(ta.core, j).unwrap();
-            let wb = pool.extra_word(tb.core, j).unwrap();
+            let is_t = view_a.is_term(pool, j);
+            return false while is_t != view_b.is_term(pool, j);
+            let wa = view_a.word(pool, j);
+            let wb = view_b.word(pool, j);
             continue while wa == wb;
             return false while not is_t;
             let ia? = self.node_ids.get(TypeRef.with_env(TermId.from_raw(wa).unwrap(), ta.env)) else {
@@ -200,15 +221,17 @@ impl TheoryGraph {
         let ta = self.nodes.get(ai).unwrap();
         let tb = self.nodes.get(bi).unwrap();
         return true while ta.env != tb.env;
-        let tag_a = pool.tag_of(ta.core);
-        let tag_b = pool.tag_of(tb.core);
+        let view_a = self.views.get(ai).unwrap();
+        let tag_a = view_a.tag;
+        let view_b = self.views.get(bi).unwrap();
+        let tag_b = view_b.tag;
         return false while not constructor(tag_a) or not constructor(tag_b);
         return true while tag_a != tag_b;
         -- ErrorResult and EffectQualified may have distinct syntactic shapes while being
         -- row-equivalent (flattened/reordered); row theory handles their conflicts!
         return false while tag_a == RawTermTag.error_qualified or tag_a == RawTermTag.effect_qualified;
-        let na = pool.extra_slice(ta.core).len_usize();
-        let nb = pool.extra_slice(tb.core).len_usize();
+        let na = view_a.len;
+        let nb = view_b.len;
         return true while na != nb;
         if na == 0usize {
             return pool.data_of(ta.core) != pool.data_of(tb.core) while not data_is_term(tag_a);
@@ -219,10 +242,10 @@ impl TheoryGraph {
             return self.are_provably_distinct_depth(pool, ia, ib, depth + 1usize);
         }
         for j in 0usize..na {
-            let is_t = pool.extra_is_term(ta.core, j);
-            return true while is_t != pool.extra_is_term(tb.core, j);
-            let wa = pool.extra_word(ta.core, j).unwrap();
-            let wb = pool.extra_word(tb.core, j).unwrap();
+            let is_t = view_a.is_term(pool, j);
+            return true while is_t != view_b.is_term(pool, j);
+            let wa = view_a.word(pool, j);
+            let wb = view_b.word(pool, j);
             continue while wa == wb;
             return true while not is_t;
             let ia? = self.node_ids.get(TypeRef.with_env(TermId.from_raw(wa).unwrap(), ta.env)) else {
@@ -263,13 +286,15 @@ impl TheoryGraph {
         let ta = self.nodes.get(ai).unwrap();
         let tb = self.nodes.get(bi).unwrap();
         return .conflict while ta.env != tb.env;
-        let tag_a = pool.tag_of(ta.core);
-        let tag_b = pool.tag_of(tb.core);
+        let view_a = self.views.get(ai).unwrap();
+        let tag_a = view_a.tag;
+        let view_b = self.views.get(bi).unwrap();
+        let tag_b = view_b.tag;
         return .consistent while not constructor(tag_a) or not constructor(tag_b);
         return .conflict while tag_a != tag_b;
         return .consistent while tag_a == RawTermTag.error_qualified or tag_a == RawTermTag.effect_qualified;
-        let na = pool.extra_slice(ta.core).len_usize();
-        let nb = pool.extra_slice(tb.core).len_usize();
+        let na = view_a.len;
+        let nb = view_b.len;
         return .conflict while na != nb;
         if na == 0usize {
             return if pool.data_of(ta.core) == pool.data_of(tb.core) { .consistent } else { .conflict }
@@ -284,10 +309,10 @@ impl TheoryGraph {
         }
         for j in 0usize..na {
             return .unknown(.budget_exhausted) while not self.tick();
-            let is_t = pool.extra_is_term(ta.core, j);
-            return .conflict while is_t != pool.extra_is_term(tb.core, j);
-            let wa = pool.extra_word(ta.core, j).unwrap();
-            let wb = pool.extra_word(tb.core, j).unwrap();
+            let is_t = view_a.is_term(pool, j);
+            return .conflict while is_t != view_b.is_term(pool, j);
+            let wa = view_a.word(pool, j);
+            let wb = view_b.word(pool, j);
             continue while wa == wb;
             return .conflict while not is_t;
             let ia = self.node_ids.get(TypeRef.with_env(TermId.from_raw(wa).unwrap(), ta.env)).unwrap();
@@ -355,9 +380,9 @@ fn check_signed_literals(
     super_traits: Slice<SuperTraitEdge>,
     patterns: Slice<PtcMatchPattern>,
     pat_children: Slice<u32>,
-    fuel: *u32,
-) -> TheoryOutcome {
-    var g = TheoryGraph.new(fuel.*);
+    fuel: u32,
+) -> SatResult {
+    var g = TheoryGraph.new(fuel);
     var int_c = IntConstraints.new();
     var row_c = RowConstraints.new();
     var rel_c = RelationConstraints.new();
@@ -367,29 +392,24 @@ fn check_signed_literals(
 
     for i in 0usize..lits.len() {
         if not g.tick() {
-            fuel.* = g.fuel;
-            return .unknown(.budget_exhausted);
+            return SatResult { status: .unknown(.budget_exhausted), fuel: g.fuel };
         }
         let lit = lits[i].*;
         let truth = lit.truth;
         lit.prop match {
             .unsupported_fragment => {
-                fuel.* = g.fuel;
-                return .unknown(.unsupported_fragment);
+                return SatResult { status: .unknown(.unsupported_fragment), fuel: g.fuel };
             },
             .ty_eq(a, b) or .val_eq(a, b) => {
                 let ia? = g.ref.intern_term(pool, a) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ib? = g.ref.intern_term(pool, b) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 if truth {
                     let _? = g.ref.merge(ia, ib) else {
-                        fuel.* = g.fuel;
-                        return .unknown(g.reason);
+                        return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                 } else {
                     g.diseqs.push((ia, ib));
@@ -397,35 +417,29 @@ fn check_signed_literals(
             },
             .ty_neq(a, b) => {
                 let ia? = g.ref.intern_term(pool, a) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ib? = g.ref.intern_term(pool, b) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 if truth {
                     g.diseqs.push((ia, ib));
                 } else {
                     let _? = g.ref.merge(ia, ib) else {
-                        fuel.* = g.fuel;
-                        return .unknown(g.reason);
+                        return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                 }
             },
             .type_ref_eq(a, b) => {
                 let ia? = g.ref.intern_type_ref(pool, a) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ib? = g.ref.intern_type_ref(pool, b) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 if truth {
                     let _? = g.ref.merge(ia, ib) else {
-                        fuel.* = g.fuel;
-                        return .unknown(g.reason);
+                        return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                 } else {
                     g.diseqs.push((ia, ib));
@@ -433,58 +447,48 @@ fn check_signed_literals(
             },
             .type_ref_neq(a, b) => {
                 let ia? = g.ref.intern_type_ref(pool, a) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ib? = g.ref.intern_type_ref(pool, b) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 if truth {
                     g.diseqs.push((ia, ib));
                 } else {
                     let _? = g.ref.merge(ia, ib) else {
-                        fuel.* = g.fuel;
-                        return .unknown(g.reason);
+                        return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                 }
             },
             .subtype(sub, sup) => {
                 let isub? = g.ref.intern_type_ref(pool, sub) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let isup? = g.ref.intern_type_ref(pool, sup) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 rel_c.subtypes.push(SubtypeItem { sub: isub, sup: isup, truth: truth });
             },
             .compatible { domain, left, right } => {
                 let il? = g.ref.intern_type_ref(pool, left) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ir? = g.ref.intern_type_ref(pool, right) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 rel_c.compatibles.push(CompatItem { domain: domain, left: il, right: ir, truth: truth });
             },
             .trait_sat { subject, trait_decl, args: r, phase } => {
                 if r.end_usize() > args.len() {
-                    fuel.* = g.fuel;
-                    return .unknown(.unsupported_fragment);
+                    return SatResult { status: .unknown(.unsupported_fragment), fuel: g.fuel };
                 }
                 let isubj? = g.ref.intern_type_ref(pool, subject) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let start = rel_c.trait_arg_nodes.len();
                 for k in r.start_usize()..r.end_usize() {
                     let ia? = g.ref.intern_type_ref(pool, args[k].*) else {
-                        fuel.* = g.fuel;
-                        return .unknown(g.reason);
+                        return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                     rel_c.trait_arg_nodes.push(ia);
                 }
@@ -503,18 +507,15 @@ fn check_signed_literals(
             },
             .trait_not_sat { subject, trait_decl, args: r, phase } => {
                 if r.end_usize() > args.len() {
-                    fuel.* = g.fuel;
-                    return .unknown(.unsupported_fragment);
+                    return SatResult { status: .unknown(.unsupported_fragment), fuel: g.fuel };
                 }
                 let isubj? = g.ref.intern_type_ref(pool, subject) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let start = rel_c.trait_arg_nodes.len();
                 for k in r.start_usize()..r.end_usize() {
                     let ia? = g.ref.intern_type_ref(pool, args[k].*) else {
-                        fuel.* = g.fuel;
-                        return .unknown(g.reason);
+                        return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                     rel_c.trait_arg_nodes.push(ia);
                 }
@@ -533,14 +534,12 @@ fn check_signed_literals(
             },
             .predicate_app(decl, r) => {
                 if r.end_usize() > args.len() {
-                    fuel.* = g.fuel;
-                    return .unknown(.unsupported_fragment);
+                    return SatResult { status: .unknown(.unsupported_fragment), fuel: g.fuel };
                 }
                 let start = pred_args.len();
                 for k in r.start_usize()..r.end_usize() {
                     let ia? = g.ref.intern_type_ref(pool, args[k].*) else {
-                        fuel.* = g.fuel;
-                        return .unknown(g.reason);
+                        return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                     pred_args.push(ia);
                 }
@@ -548,20 +547,17 @@ fn check_signed_literals(
             },
             .has_kind(term, kind) => {
                 let it? = g.ref.intern_term(pool, term) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 rel_c.kinds.push(KindItem { node: it, kind: kind, truth: truth });
             },
             .has_field { subject, field, field_ty } => {
                 let isubj? = g.ref.intern_term(pool, subject) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ifty: ?usize = if field_ty is ft? do {
                     let idx? = g.ref.intern_term(pool, ft) else {
-                        fuel.* = g.fuel;
-                        return .unknown(g.reason);
+                        return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                     idx
                 } else {
@@ -571,20 +567,17 @@ fn check_signed_literals(
             },
             .int_cmp { op, left, right } => {
                 let il? = g.ref.intern_term(pool, left) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ir? = g.ref.intern_term(pool, right) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let eff_op = if truth { op } else { op.negate() }
                 int_c.cmps.push(IntCmpItem { op: eff_op, left: il, right: ir });
             },
             .int_congruent { term, remainder, modulus } => {
                 let it? = g.ref.intern_term(pool, term) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 int_c
                     .congruences
@@ -592,106 +585,87 @@ fn check_signed_literals(
             },
             .bitvec_width_eq(left, right) => {
                 let il? = g.ref.intern_term(pool, left) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ir? = g.ref.intern_term(pool, right) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 int_c.bv_width_eqs.push(BvWidthEqItem { left: il, right: ir, truth: truth });
             },
             .bv_unsigned_le { left, right, width } => {
                 let il? = g.ref.intern_term(pool, left) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ir? = g.ref.intern_term(pool, right) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 int_c.bv_les.push(BvLeItem { width: width, signed: false, left: il, right: ir, truth: truth });
             },
             .bv_signed_le { left, right, width } => {
                 let il? = g.ref.intern_term(pool, left) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ir? = g.ref.intern_term(pool, right) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 int_c.bv_les.push(BvLeItem { width: width, signed: true, left: il, right: ir, truth: truth });
             },
             .error_row_subset(left, right) => {
                 let il? = g.ref.intern_term(pool, left) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ir? = g.ref.intern_term(pool, right) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 row_c.error_subsets.push(RowPairItem { left: il, right: ir, truth: truth });
             },
             .error_row_disjoint(left, right) => {
                 let il? = g.ref.intern_term(pool, left) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ir? = g.ref.intern_term(pool, right) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 row_c.error_disjoints.push(RowPairItem { left: il, right: ir, truth: truth });
             },
             .error_row_contains { row, label } => {
                 let ir? = g.ref.intern_term(pool, row) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let il? = g.ref.intern_term(pool, label) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 row_c.error_contains.push(RowPairItem { left: ir, right: il, truth: truth });
             },
             .effect_row_subset(left, right) => {
                 let il? = g.ref.intern_term(pool, left) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ir? = g.ref.intern_term(pool, right) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 row_c.effect_subsets.push(RowPairItem { left: il, right: ir, truth: truth });
             },
             .effect_row_disjoint(left, right) => {
                 let il? = g.ref.intern_term(pool, left) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let ir? = g.ref.intern_term(pool, right) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 row_c.effect_disjoints.push(RowPairItem { left: il, right: ir, truth: truth });
             },
             .effect_row_contains { row, op, args: r } => {
                 if r.end_usize() > args.len() {
-                    fuel.* = g.fuel;
-                    return .unknown(.unsupported_fragment);
+                    return SatResult { status: .unknown(.unsupported_fragment), fuel: g.fuel };
                 }
                 let ir? = g.ref.intern_term(pool, row) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 let start = row_c.effect_arg_nodes.len();
                 for k in r.start_usize()..r.end_usize() {
                     let ia? = g.ref.intern_type_ref(pool, args[k].*) else {
-                        fuel.* = g.fuel;
-                        return .unknown(g.reason);
+                        return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                     }
                     row_c.effect_arg_nodes.push(ia);
                 }
@@ -709,15 +683,13 @@ fn check_signed_literals(
             },
             .not_sized(term) => {
                 let it? = g.ref.intern_term(pool, term) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 rel_c.not_sized.push(NotSizedItem { node: it, truth: truth });
             },
             .matches_pat { domain, subject, pattern } => {
                 let isubj? = g.ref.intern_term(pool, subject) else {
-                    fuel.* = g.fuel;
-                    return .unknown(g.reason);
+                    return SatResult { status: .unknown(g.reason), fuel: g.fuel };
                 }
                 rel_c
                     .match_items
@@ -733,8 +705,7 @@ fn check_signed_literals(
     for _ in 0usize..32usize {
         let sat = g.ref.saturate(pool);
         if sat != .consistent {
-            fuel.* = g.fuel;
-            return sat;
+            return SatResult { status: sat, fuel: g.fuel };
         }
 
         -- Check predicate_app contradictions modulo EUF.
@@ -745,8 +716,7 @@ fn check_signed_literals(
                 let b = preds.get(pj).unwrap();
                 continue while b.truth or a.decl != b.decl;
                 if same_pred_args(g.ref, pred_args.as_slice(), a.args_start, a.args_len, b.args_start, b.args_len) {
-                    fuel.* = g.fuel;
-                    return .conflict;
+                    return SatResult { status: .conflict, fuel: g.fuel };
                 }
             }
         }
@@ -756,25 +726,21 @@ fn check_signed_literals(
         check_integer_and_bitvec(pool, g.ref, int_c.ref, implied.ref) match {
             .consistent => {},
             .conflict => {
-                fuel.* = g.fuel;
-                return .conflict;
+                return SatResult { status: .conflict, fuel: g.fuel };
             },
             .unknown => saw_unknown = true,
             .budget_exhausted => {
-                fuel.* = g.fuel;
-                return .unknown(.budget_exhausted);
+                return SatResult { status: .unknown(.budget_exhausted), fuel: g.fuel };
             },
         }
 
         check_rows(pool, g.ref, row_c.ref, implied.ref, err_sub.ref) match {
             .consistent => {},
             .conflict => {
-                fuel.* = g.fuel;
-                return .conflict;
+                return SatResult { status: .conflict, fuel: g.fuel };
             },
             .budget_exhausted => {
-                fuel.* = g.fuel;
-                return .unknown(.budget_exhausted);
+                return SatResult { status: .unknown(.budget_exhausted), fuel: g.fuel };
             },
         }
 
@@ -790,13 +756,11 @@ fn check_signed_literals(
         ) match {
             .consistent => {},
             .conflict => {
-                fuel.* = g.fuel;
-                return .conflict;
+                return SatResult { status: .conflict, fuel: g.fuel };
             },
             .unknown => saw_unknown = true,
             .budget_exhausted => {
-                fuel.* = g.fuel;
-                return .unknown(.budget_exhausted);
+                return SatResult { status: .unknown(.budget_exhausted), fuel: g.fuel };
             },
         }
 
@@ -804,16 +768,14 @@ fn check_signed_literals(
         for ui in 0usize..implied.len() {
             let (a, b) = implied.get(ui).unwrap();
             let linked? = g.ref.merge(a, b) else {
-                fuel.* = g.fuel;
-                return .unknown(g.reason);
+                return SatResult { status: .unknown(g.reason), fuel: g.fuel };
             }
             merged_any = merged_any or linked;
         }
         break while not merged_any;
     }
 
-    fuel.* = g.fuel;
-    if saw_unknown { .unknown(.unprovable) } else { .consistent }
+    SatResult { status: if saw_unknown { .unknown(.unprovable) } else { .consistent }, fuel: g.fuel }
 }
 
 -- ── Boolean Formula Tableau / DPLL Satisfiability ────────────────────────────
@@ -922,12 +884,13 @@ fn check_formula_sat_rec(
         super_traits,
         patterns,
         pat_children,
-        fuel.ref,
+        fuel,
     );
-    if base_status != .consistent {
+    if base_status.status != .consistent {
         lits.truncate(saved_lits);
-        return SatResult { status: base_status, fuel: fuel };
+        return base_status;
     }
+    fuel = base_status.fuel;
 
     -- 3. If no disjunctive branches remain, the conjunction is satisfiable!
     if branches.is_empty() {

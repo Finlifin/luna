@@ -853,11 +853,12 @@ fn normalize_associated(scope: *Binder, unit: *UnitElab, ty: TypeRef, depth: u32
                 {
                     current = TypeRef.pure_core(TermId.from_raw(words.get(1usize).unwrap()).unwrap());
                 } else {
-                    current =
-                        TypeRef
-                            .pure_core(
-                                pool.intern(tag, pool.data_of(ty.core), words.as_slice(), .local = local),
-                            );
+                    -- A normalized projection can supply the final width
+                    -- of a primitive. Reject an invalid value at this site.
+                    let core = pool.intern_checked(tag, pool.data_of(ty.core), words.as_slice(), .local = local)! {
+                        _ => return error ElabErr.InvalidType,
+                    }
+                    current = TypeRef.pure_core(core);
                 }
             } else {
                 var shape_words = Vec<u32>.new();

@@ -86,7 +86,7 @@ fn decode(unit: *Fcu, source: TypeRef, .local: ?*PoolLocal = null) -> ?Projectio
 }
 
 fn contains_abstract(pool: *SemanticPool, term: TermId, depth: u32) -> bool {
-    return false while depth >= 64u32;
+    return true while depth >= 64u32;
     let tag = pool.tag_of(term);
     return true while abstract_head(tag);
     if data_is_term(tag) {

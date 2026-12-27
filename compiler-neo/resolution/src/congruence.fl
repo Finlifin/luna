@@ -110,6 +110,14 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
     }
 
+    fn has_open_primitive(*self, pool: *SemanticPool) -> bool {
+        for i in 0usize..self.terms.len() {
+            let term = self.terms.get(i).unwrap();
+            return true while pool.tag_of(term) == RawTermTag.primitive_application;
+        }
+        false
+    }
+
     fn expand(*self, context: ?*SemanticPool, start: usize) -> bool {
         let pool? = context else { return self.terms.is_empty() or self.unsupported(); }
         let orig_len = self.terms.len();
@@ -172,6 +180,21 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     let _ = self.ids.remove(term);
                     return self.failed();
                 },
+            }
+        }
+        -- Compact primitives are atomic until an open application
+        -- appears. Include widths from the retained prefix as well as
+        -- the query so either side can supply a constructor argument.
+        let count = self.terms.len();
+        if count > start and self.has_open_primitive(pool) {
+            for j in 0usize..count {
+                let term = self.terms.get(j).unwrap();
+                let width = pool.try_width_argument(term)! {
+                    _ => return self.failed(),
+                }
+                if width is w? do {
+                    return false while not self.add(w);
+                }
             }
         }
         true
@@ -292,6 +315,7 @@ fn constructor(tag: RawTermTag) -> bool {
     tag match {
         .primitive
         or .primitive_bitvec
+        or .primitive_application
         or .domain_marker
         or .optional
         or .pointer
@@ -449,16 +473,20 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
             _ => return self.graph.failed(),
         }
         var extras = Vec<ExtraEntry, .A = A, .allocator = alloc>.new();
+        let expand_widths = self.graph.has_open_primitive(p);
         for idx in 0usize..n_terms {
             let t = self.graph.terms.get(idx).unwrap();
-            let tag = p.tag_of(t);
-            let data = p.data_of(t);
+            let view = p.try_constructor_view(t, .expand_widths = expand_widths)! {
+                _ => return self.graph.failed(),
+            }
+            let tag = view.tag;
+            let data = view.data;
             let extra_start = extras.len();
-            let extra_len = p.extra_slice(t).len_usize();
+            let extra_len = view.len;
             for j in 0usize..extra_len {
                 extras
                     .try_push(
-                        ExtraEntry { word: p.extra_word(t, j).unwrap(), is_term: p.extra_is_term(t, j) },
+                        ExtraEntry { word: view.word(p, j), is_term: view.is_term(p, j) },
                     )! {
                     _ => return self.graph.failed(),
                 }

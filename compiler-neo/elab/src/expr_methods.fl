@@ -1662,19 +1662,41 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         -- A generic method keeps its own frame until its arguments
         -- have been inferred. Compare Self in that frame, but take
         -- the address of the actual receiver in the caller's frame.
-        let resolved = invocation.narrowed_receiver.unwrap_or(subject);
-        let narrowed = invocation.narrowed_receiver.is_some() and resolved != subject;
+        var resolved = invocation.narrowed_receiver.unwrap_or(subject);
         var expected = resolved.core;
         if fc.pool.tag_of(first.core) == RawTermTag.pointer {
             let member =
                 calls
                     .static_target(self.unit.*.body.body, invocation.callee, invocation.witness.is_some())!;
+            var under_binder = false;
             if member is decl? do {
-                if (self.member_binder(decl)!) {
+                under_binder = self.member_binder(decl)!;
+                if under_binder {
                     expected = fc.pool.try_lift_under_binders(resolved.core, 1u32).unwrap();
                 }
             }
+
+            -- A caller equation can select an impl directly on the
+            -- abstract subject. Its witness still names that subject,
+            -- but the impl signature can already contain the proven
+            -- constructor. Adapt the borrow in the caller's frame and
+            -- keep the same equality check as for fallback lookup.
+            let pointee = fc.pool.data_of(first.core);
+            if invocation.narrowed_receiver.is_none() and pointee != expected.raw_u32() {
+                if self.proven_concrete_type(subject) is concrete? do {
+                    let candidate = if under_binder {
+                        fc.pool.try_lift_under_binders(concrete.core, 1u32).unwrap()
+                    } else {
+                        concrete.core
+                    }
+                    if pointee == candidate.raw_u32() and first.env == concrete.env {
+                        resolved = concrete;
+                        expected = candidate;
+                    }
+                }
+            }
         }
+        let narrowed = resolved != subject;
         if fc.pool.tag_of(first.core) == RawTermTag.pointer
             and fc.pool.data_of(first.core) == expected.raw_u32()
             and first.env == resolved.env

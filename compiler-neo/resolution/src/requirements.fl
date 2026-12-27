@@ -257,8 +257,10 @@ where
         q: TermId,
         depth: u32,
     ) -> bool {
-        return false while depth >= 64u32;
+        -- Failure to disprove an overlap must preserve the projection.
+        return true while depth >= 64u32;
         let pool = self.unit.*.pool;
+        return false while pool.sort(p) != pool.sort(q);
         let tp = pool.tag_of(p);
         if tp matches .bound or .bound_large {
             let (level, idx, _) = pool.bound_parts(p);
@@ -276,25 +278,29 @@ where
         }
         let tq = pool.tag_of(q);
         if overlay.abstract_head(tq) {
-            if self.prove(.ty_neq(q, p)).outcome matches .proved(_) {
-                return false;
-            }
-            let eq = self.prove(.ty_eq(q, q));
-            if eq.outcome matches .proved(_) {
-                if eq.representative is rep? do {
-                    if not overlay.abstract_head(pool.tag_of(rep)) {
-                        return self
-                            .match_rigid_spec(
-                                cand_params,
-                                cand_slots,
-                                rigid_keys,
-                                rigid_vals,
-                                p,
-                                rep,
-                                depth + 1u32,
-                            );
+            if pool.sort(q) == .ty {
+                if self.prove(.ty_neq(q, p)).outcome matches .proved(_) {
+                    return false;
+                }
+                let eq = self.prove(.ty_eq(q, q));
+                if eq.outcome matches .proved(_) {
+                    if eq.representative is rep? do {
+                        if not overlay.abstract_head(pool.tag_of(rep)) {
+                            return self
+                                .match_rigid_spec(
+                                    cand_params,
+                                    cand_slots,
+                                    rigid_keys,
+                                    rigid_vals,
+                                    p,
+                                    rep,
+                                    depth + 1u32,
+                                );
+                        }
                     }
                 }
+            } else if pool.sort(q) == .comptime_val {
+                return false while self.prove(.val_eq(q, p)).outcome matches .refuted(_);
             }
             for k in 0usize..rigid_keys.len() {
                 continue while rigid_keys.get(k).unwrap() != q;
@@ -303,8 +309,9 @@ where
                     not (pool.tag_of(prev) matches .bound or .bound_large)
                         and not (tp matches .bound or .bound_large)
                 {
-                    return false while pool.tag_of(prev) != tp;
-                    return false while pool.extra_slice(prev).len() == 0u32
+                    return false while pool.dispatch_tag(prev) != pool.dispatch_tag(p);
+                    return false while pool.extra_slice(prev).is_empty()
+                        and pool.extra_slice(p).is_empty()
                         and not luna_pool.data_is_term(tp)
                         and pool.data_of(prev) != pool.data_of(p);
                 }
@@ -313,23 +320,29 @@ where
             rigid_vals.push(p);
             return true;
         }
-        return false while tp != tq;
+        let left = pool.try_constructor_view(p, .local = self.local.*)! {
+            _ => return true,
+        }
+        let right = pool.try_constructor_view(q, .local = self.local.*)! {
+            _ => return true,
+        }
+        return false while left.tag != right.tag;
         if luna_pool.data_is_term(tp) {
             let cp? = TermId.from_raw(pool.data_of(p)) else { return false; }
             let cq? = TermId.from_raw(pool.data_of(q)) else { return false; }
             return self
                 .match_rigid_spec(cand_params, cand_slots, rigid_keys, rigid_vals, cp, cq, depth + 1u32);
         }
-        let count = pool.extra_slice(p).len_usize();
+        let count = left.len;
         if count == 0usize {
             return pool.data_of(p) == pool.data_of(q);
         }
-        return false while count != pool.extra_slice(q).len_usize();
+        return false while count != right.len;
         for j in 0usize..count {
-            if pool.extra_is_term(p, j) {
-                return false while not pool.extra_is_term(q, j);
-                let cp? = TermId.from_raw(pool.extra_word(p, j).unwrap()) else { return false; }
-                let cq? = TermId.from_raw(pool.extra_word(q, j).unwrap()) else { return false; }
+            if left.is_term(pool, j) {
+                return false while not right.is_term(pool, j);
+                let cp? = TermId.from_raw(left.word(pool, j)) else { return false; }
+                let cq? = TermId.from_raw(right.word(pool, j)) else { return false; }
                 return false while not self
                     .match_rigid_spec(
                         cand_params,
@@ -341,7 +354,7 @@ where
                         depth + 1u32,
                     );
             } else {
-                return false while pool.extra_word(p, j) != pool.extra_word(q, j);
+                return false while left.word(pool, j) != right.word(pool, j);
             }
         }
         true
@@ -361,12 +374,12 @@ where
         return false while not has_abs;
 
         let winner_shape = self.precision(winner)! {
-            _ => return false,
+            _ => return true,
         }
         let winner_depth = winner_shape.depth();
 
         let choices = self.world.*.collect(self.unit.*, query.trait_decl, query.subject.core)! {
-            _ => return false,
+            _ => return true,
         }
         for i in 0usize..choices.len() {
             let cand = choices.get(i).unwrap();
@@ -375,13 +388,14 @@ where
                 or cand.assumed.is_some()
                 or e.negative
                 or e.args.len_usize() != query.args.len();
-            continue while cand.layer > winner_layer;
+            let canonical = overlay.canonical_layer(cand.layer) and overlay.canonical_layer(winner_layer);
+            continue while not canonical and cand.layer > winner_layer;
             continue while not two_phase.available(e.phase, query.phase);
 
             let cand_shape = self.precision(e)! {
-                _ => continue,
+                _ => return true,
             }
-            continue while cand.layer == winner_layer and cand_shape.depth() <= winner_depth;
+            continue while (canonical or cand.layer == winner_layer) and cand_shape.depth() <= winner_depth;
 
             var cand_slots = Vec<?TermId>.new();
             for _ in 0usize..e.params.as(usize) {
@@ -403,10 +417,7 @@ where
             if ok {
                 for j in 0usize..query.args.len() {
                     let arg = self.unit.*.impl_term(e.lane, e.args.start_usize() + j)! {
-                        _ => {
-                            ok = false;
-                            break;
-                        },
+                        _ => return true,
                     }
                     ok =
                         ok
@@ -825,7 +836,8 @@ where
                     words.push(w);
                 }
                 if changed {
-                    current = pool.try_intern(tag, 0u32, words.as_slice(), .local = self.local.*)! {
+                    current = pool.try_intern_checked(tag, 0u32, words.as_slice(), .local = self.local.*)! {
+                        luna_pool.PoolErr.InvalidPayload => return error TrialErr.Rejected,
                         _ => return error TrialErr.Allocation,
                     }
                 }
@@ -907,7 +919,7 @@ where
 
                 let tag = self.unit.*.pool.tag_of(raw);
                 let axis = code % 0x80000000u32;
-                let open_term = overlay.abstract_head(tag) or tag == luna_pool.RawTermTag.comptime_call;
+                let open_term = overlay.abstract_head(tag);
                 let known_axis = if axis < 16u32 {
                     type_predicates.type_qualifier(tag, axis).is_some()
                 } else {

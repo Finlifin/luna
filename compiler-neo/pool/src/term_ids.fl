@@ -290,6 +290,9 @@ pub enum RawTermTag {
     -- [callable path, arity, actual paths...]. No executable call or DeclId.
     call_view = 72,
     runtime_global_addr = 73,
+
+    -- [PrimitiveFamily code, width term]. Only an open width is stored.
+    primitive_application = 74,
 }
 
 impl Clone for RawTermTag {

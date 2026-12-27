@@ -93,7 +93,10 @@ fn result_category(b: *Binder, ty: TermId) -> !ElabErr ?Evidence {
 }
 
 fn evidence(b: *Binder, ty: TermId, symbol: ?SymId) -> !ElabErr ?Evidence {
-    if infra_reflect.head(b.fc.*, ty).is_some() or b.fc.*.pool.tag_of(ty) == RawTermTag.primitive {
+    if
+        infra_reflect.head(b.fc.*, ty).is_some()
+            or (b.fc.*.pool.dispatch_tag(ty) matches .primitive or .primitive_bitvec)
+    {
         return Evidence.known(ty);
     }
     if result_category(b, ty)! is category? do {
@@ -121,6 +124,13 @@ fn applicable(b: *Binder, proven: Evidence, candidate: TermId) -> bool {
     let fc = b.fc.*;
     if proven is .known(ty) do {
         return true while ty == candidate;
+        if fc.pool.primitive_family(candidate) is family? do {
+            return false while fc.pool.primitive_family(ty) != family;
+            let width? = fc.pool.open_width_argument(candidate) else { return false; }
+            return false while not (fc.pool.tag_of(width) matches .bound or .bound_large);
+            let (depth, _, _) = fc.pool.bound_parts(width);
+            return depth == 0u32;
+        }
     }
     let head? = infra_reflect.head(fc, candidate) else { return false; }
     proven match {

@@ -235,35 +235,13 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
         img.slabs()!.entries
     }
 
-    pub fn is_builtin_bitvec(*self, id: DeclId) -> bool {
-        let meta = self.metadata(id)! {
-            _ => return false,
-        }
-        if meta.builtin_callable is sym? do {
-            return self.strings.get(sym) == "BitVec";
-        }
-        false
-    }
-
-    pub fn symbolic_bitvec_width(*self, core: TermId) -> ?TermId {
-        return null while not self.pool.contains(core);
-        return null while self.pool.tag_of(core) != RawTermTag.comptime_call;
-        return null while self.pool.extra_slice(core).len() != 5u32;
-        let callee_raw = self.pool.extra_word(core, 0usize)?;
-        let callee = DeclId.new(callee_raw)?;
-        return null while not self.is_builtin_bitvec(callee);
-        let width_raw = self.pool.extra_word(core, 4usize)?;
-        TermId.from_raw(width_raw)
-    }
-
     pub fn impl_bucket_for(*self, lane: L, id: DeclId, core: TermId) -> !FlimgErr ExtraSlice
     where
         L: Type,
         requires L :- ImplLane,
     {
         let raw = lane.lane_u32();
-        let sym_bv = self.symbolic_bitvec_width(core).is_some();
-        let head? = Head.of(self.pool, core, .symbolic_bitvec = sym_bv) else {
+        let head? = Head.of(self.pool, core) else {
             return error FlimgErr.InvalidHandle;
         }
         return self.impl_index.lookup(id.raw_u32(), head, false) while raw == 0u32;
@@ -278,8 +256,7 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
         requires L :- ImplLane,
     {
         let raw = lane.lane_u32();
-        let sym_bv = self.symbolic_bitvec_width(core).is_some();
-        let head? = Head.of(self.pool, core, .symbolic_bitvec = sym_bv) else {
+        let head? = Head.of(self.pool, core) else {
             return error FlimgErr.InvalidHandle;
         }
         return self.impl_index.lookup(0u32, head, true) while raw == 0u32;

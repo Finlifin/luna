@@ -13,24 +13,21 @@ pub fn nominal_head(fc: *Fcu, id: TermId) -> ?DeclId {
 
 fn primitive_kind(pool: *luna_pool.SemanticPool, t: TermId, axis: u32) -> ?bool {
     let n = t.raw_u32();
+    if pool.primitive_family(t) is family? do {
+        return axis match {
+            3u32 => family != .bitvec,
+            4u32 => family == .signed_integer,
+            5u32 => family == .unsigned_integer,
+            _ => false,
+        }
+    }
     axis match {
         0u32 => t == TermId.ty_bool,
         1u32 => t == TermId.ty_char,
         2u32 => t == TermId.ty_symbol,
-        3u32 =>
-            t == TermId.ty_integer
-                or t == TermId.ty_isize
-                or t == TermId.ty_usize
-                or pool.integer_shape(t).is_some(),
-        4u32 or 5u32 => {
-            let signed = axis == 4u32;
-
-            if pool.integer_shape(t) is shape? do {
-                return shape.signed == signed;
-            }
-
-            t == signed.select(TermId.ty_isize, TermId.ty_usize)
-        },
+        3u32 => t == TermId.ty_integer or t == TermId.ty_isize or t == TermId.ty_usize,
+        4u32 => t == TermId.ty_isize,
+        5u32 => t == TermId.ty_usize,
         6u32 => t == TermId.ty_float or (n >= TermId.ty_f16.raw_u32() and n <= TermId.ty_f64.raw_u32()),
         _ => null,
     }
@@ -86,7 +83,7 @@ pub fn type_kind(fc: *Fcu, t: TermId, axis: u32) -> ?bool {
         },
         14u32 => tag == RawTermTag.pointer,
         15u32 => fc.pool.function_core(t).is_some(),
-        16u32 => tag == RawTermTag.primitive_bitvec,
+        16u32 => fc.pool.dispatch_tag(t) == RawTermTag.primitive_bitvec,
 
         _ => null,
     }

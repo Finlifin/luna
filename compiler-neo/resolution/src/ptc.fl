@@ -143,6 +143,14 @@ impl PtcTypeKind {
     pub fn evaluate_pool(self, pool: *SemanticPool, ty: TermId) -> ?bool {
         return null while not pool.contains(ty);
         let tag = pool.tag_of(ty);
+        if pool.primitive_family(ty) is family? do {
+            let actual = family match {
+                .bitvec => Self.bitvec,
+                .signed_integer => Self.signed_integer,
+                .unsigned_integer => Self.unsigned_integer,
+            }
+            return actual.implies(self);
+        }
         if tag == RawTermTag.primitive {
             if ty == TermId.ty_bool {
                 return Self.boolean.implies(self);
@@ -163,10 +171,6 @@ impl PtcTypeKind {
             if ty == TermId.ty_usize {
                 return Self.unsigned_integer.implies(self);
             }
-            if pool.integer_shape(ty) is shape? do {
-                let actual = if shape.signed { Self.signed_integer } else { Self.unsigned_integer }
-                return actual.implies(self);
-            }
             let n = ty.raw_u32();
             if ty == TermId.ty_float or (n >= TermId.ty_f16.raw_u32() and n <= TermId.ty_f64.raw_u32()) {
                 return Self.floating_point.implies(self);
@@ -175,7 +179,6 @@ impl PtcTypeKind {
             return false;
         }
         let actual: ?Self = tag match {
-            .primitive_bitvec => .bitvec,
             .record => .record,
             .pointer => .pointer,
             .function

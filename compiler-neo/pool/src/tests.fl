@@ -1208,15 +1208,16 @@ test a_global_value_and_its_address_have_distinct_zero_slot_identities {
 test checked_rawtermtag_wire_codes {
     std.panic.assert_eq(RawTermTag.runtime_global_val.code(), 42u8);
     std.panic.assert_eq(RawTermTag.runtime_global_addr.code(), 73u8);
+    std.panic.assert_eq(RawTermTag.primitive_application.code(), 74u8);
     std.panic.assert_eq(Type.size_of(RawTermTag), 1usize);
     std.panic.assert_eq(RawTermTag.val_store_handle.code(), 71u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawTermTag.try_from(code) is op? do {
-            std.panic.assert(i < 74usize and code != 10u8);
+            std.panic.assert(i < 75usize and code != 10u8);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 74usize or code == 10u8);
+            std.panic.assert(i >= 75usize or code == 10u8);
         }
     }
 }
@@ -1938,4 +1939,50 @@ test type_id_rejects_comptime_only_and_guarantees_non_zero {
             world.abi_type_id(TypeRef.pure_core(er1)).unwrap(),
             world.abi_type_id(TypeRef.pure_core(er2)).unwrap(),
         );
+}
+
+test primitive_family_preserves_open_widths_and_normalizes_after_substitution {
+    var pool = SemanticPool.new();
+    let slot = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let n = pool.alloc_term(.val_int, 32u32);
+    let args = [TypeRef.pure_core(n)];
+    let families = [
+        constructors.PrimitiveFamily.bitvec,
+        constructors.PrimitiveFamily.unsigned_integer,
+        constructors.PrimitiveFamily.signed_integer,
+    ];
+    let expected = [TermId.ty_bv32, TermId.ty_u32, TermId.ty_i32];
+    for i in 0usize..families.len() {
+        let family = families[i].*;
+        let open = pool.primitive_type(family, slot).unwrap();
+        let closed = expected[i].*;
+        std.panic.assert_eq(pool.tag_of(open), RawTermTag.primitive_application);
+        std.panic.assert_eq(pool.primitive_family(open), family);
+        std.panic.assert_eq(pool.primitive_family(closed), family);
+        std.panic.assert_eq(pool.dispatch_tag(open), pool.dispatch_tag(closed));
+        std.panic.assert_eq(pool.try_width_argument(open).unwrap(), slot);
+        std.panic.assert_eq(pool.try_width_argument(closed).unwrap(), n);
+        std.panic.assert_eq(pool.primitive_type(family, n).unwrap(), closed);
+        let reduced = pool.try_instantiate(TypeRef.pure_core(open), args.as_slice()).unwrap();
+        std.panic.assert_eq(reduced.core, closed);
+    }
+    let unusual = pool.alloc_term(.val_int, 37u32);
+    std.panic.assert_eq(
+        pool.primitive_type(.signed_integer, unusual).unwrap(),
+        pool.integer_type(37u16, true).unwrap(),
+    );
+    let zero = pool.alloc_term(.val_int, 0u32);
+    std.panic.assert_eq(pool.primitive_type(.bitvec, zero).unwrap(), pool.alloc_term(.primitive_bitvec, 0u32));
+    std.panic.assert(pool.primitive_type(.unsigned_integer, zero) matches error PoolErr.InvalidPayload);
+    let negative = pool.alloc_term(.val_int, u32.MAX);
+    std.panic.assert(pool.primitive_type(.bitvec, negative) matches error PoolErr.InvalidPayload);
+    let wide = pool.alloc_term(.primitive_bitvec, u32.MAX);
+    let width = pool.try_width_argument(wide).unwrap().unwrap();
+    std.panic.assert_eq(pool.primitive_type(.bitvec, width).unwrap(), wide);
+    let ty = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    std.panic.assert(pool.primitive_type(.bitvec, ty) matches error PoolErr.InvalidPayload);
+    let bad = [u32.MAX, slot.raw_u32()];
+    std.panic.assert(
+        pool.try_intern_checked(.primitive_application, 0u32, bad.as_slice()) matches error PoolErr.InvalidPayload,
+    );
 }
