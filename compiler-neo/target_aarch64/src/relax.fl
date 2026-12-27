@@ -74,7 +74,7 @@ where
 {
     pub fn try_relax_and_resolve_fixups(*self) -> ![AllocErr, Aarch64EncodeErr] void
     where
-        outcomes self.emit_fixup_outcomes(alloc),
+        outcomes self.emit_fixup_outcomes(alloc) and kill(self.bytes.live_view()),
     {
         let fixup_count = self.fixups.fixup_count();
         return while fixup_count == 0usize;

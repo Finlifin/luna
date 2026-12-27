@@ -1638,6 +1638,11 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires
+        separated(
+            union_view(index, exclusive_slots),
+            union_view(cross_fixups.buffer(), pending_tables.buffer(), pending_call_patches.buffer()),
+        ),
 {
     let inst_slice = func.block_inst_slice(b_id);
     let n_inst = inst_slice.len();
