@@ -1,5 +1,5 @@
 {-
-    Build only same-module private call edges. Iterative Tarjan uses
+    Build private summary dependencies and direct call edges. Tarjan uses
     heap-backed DFS frames so large or cyclic modules do not consume
     verifier stack. Components are returned in callee-first order.
 -}
@@ -132,7 +132,7 @@ struct PrivateGroup {
     indices: HashMap<DeclId, usize>,
     order: Vec<Component>,
     calls: Csr,
-    reads: Vec<Tuple<usize, usize>>,
+    dependencies: Csr,
 }
 
 -- Recovery and invalidation only. Include nested and unreachable
@@ -178,6 +178,7 @@ pub fn uses_local_summary(fc: *Fcu, owner: DeclId, .unavailable: ?Slice<usize> =
 fn private_group(fc: *Fcu, members: Slice<Member>) -> !VerifyErr PrivateGroup {
     var indices = HashMap<DeclId, usize>.new();
     var graph = Graph<DeclId, ExprId>.new();
+    var direct = Graph<DeclId, ExprId>.new();
     var owners = Vec<DeclId>.new();
     var pkg: ?PackageId = null;
     var module: ?u32 = null;
@@ -207,16 +208,17 @@ fn private_group(fc: *Fcu, members: Slice<Member>) -> !VerifyErr PrivateGroup {
         owners.push(id);
 
         let _ = graph.add_node(id);
+        let _ = direct.add_node(id);
     }
+
     -- The summary builder also inspects function values and unreachable
     -- sites. Decode both edge sets together with separate stamps: an
     -- earlier value reference must not hide a later reachable call.
-    var reads = Vec<Tuple<usize, usize>>.new();
-    var read_by = Vec<usize>.new();
-    var called_by = Vec<usize>.new();
+    var read_by = Vec<?usize>.new();
+    var called_by = Vec<?usize>.new();
     for _ in 0usize..members.len() {
-        read_by.push(usize.MAX);
-        called_by.push(usize.MAX);
+        read_by.push(null);
+        called_by.push(null);
     }
     for i in 0usize..members.len() {
         let lease = members[i].source.*.open();
@@ -230,11 +232,13 @@ fn private_group(fc: *Fcu, members: Slice<Member>) -> !VerifyErr PrivateGroup {
             let next? = indices.get(callee) else { continue; }
             if read_by[next].* != i {
                 read_by[next].* = i;
-                reads.push((i, next));
+                let _ = graph.add_edge(i, next, id)! {
+                    _ => return error VerifyErr.CfgMalformed,
+                }
             }
             continue while call.is_none() or called_by[next].* == i or not cfg.reachable(id);
             called_by[next].* = i;
-            let _ = graph.add_edge(i, next, id)! {
+            let _ = direct.add_edge(i, next, id)! {
                 _ => return error VerifyErr.CfgMalformed,
             }
         }
@@ -242,16 +246,14 @@ fn private_group(fc: *Fcu, members: Slice<Member>) -> !VerifyErr PrivateGroup {
 
     let frozen = graph.csr();
     let order = components(frozen.ref, owners.as_slice());
-    PrivateGroup { indices: indices, order: order, calls: frozen, reads: reads }
+    PrivateGroup { indices: indices, order: order, calls: direct.csr(), dependencies: frozen }
 }
 
 {-
-    The call graph defines recursion and failure propagation. The schedule
-    additionally preserves Tarjan order for reads of function values (e.g.
-    callback proofs) and unreachable expressions inspected by the summary
-    builder. Such reads must neither create a recursive call nor block an
-    independent diagnostic. Every ordering edge increases the component
-    number. Repeated dependencies between two components count once.
+    A function argument can supply a callback contract without a direct
+    call in the caller's body. Run Tarjan and schedule its components on
+    the same dependency graph. Keep reachable direct calls separately so
+    diagnostic recovery can still report unrelated failures.
 -}
 struct Schedule {
     remaining: Vec<usize> = Vec<usize>.new(),
@@ -260,12 +262,9 @@ struct Schedule {
 }
 
 impl Schedule {
-    fn before(*self, a: usize, b: usize) {
-        return while a == b;
-        let first = a.min(b);
-        let last = a.max(b);
-        self.consumers[first].push(last);
-        self.remaining[last].* += 1usize;
+    fn before(*self, callee: usize, caller: usize) {
+        self.consumers[callee].push(caller);
+        self.remaining[caller].* += 1usize;
     }
 
     fn start(*self) {
@@ -303,16 +302,26 @@ impl PrivateGroup {
                 owner.set(members[j].*, i);
             }
         }
-        var pairs = HashMap<u64, bool>.new();
-        for i in 0usize..self.reads.len() {
-            let (caller, callee) = self.reads.get(i).unwrap();
-            let a = owner[caller].*;
-            let b = owner[callee].*;
-            continue while a == b;
-            -- There are at most as many components as distinct u32 DeclIds.
-            let key = a.min(b).as(u64).wrapping_shl(32u32) + a.max(b).as(u64);
-            continue while pairs.insert(key, true).is_some();
-            plan.before(a, b);
+
+        -- A whole SCC may read the same dependency through many sites.
+        -- Count it once per consumer without encoding component indices.
+        var last_reader = Vec<?usize>.with_capacity(self.order.len());
+        for _ in 0usize..self.order.len() {
+            last_reader.push(null);
+        }
+        for caller in 0usize..self.order.len() {
+            let group = self.order[caller].members;
+            for i in 0usize..group.len() {
+                let member = group[i].*;
+                let degree = self.dependencies.degree(member).ok_or(VerifyErr.CfgMalformed)!;
+                for j in 0usize..degree {
+                    let target = self.dependencies.neighbor(member, j).ok_or(VerifyErr.CfgMalformed)!;
+                    let callee = owner[target].*;
+                    continue while callee == caller or last_reader[callee].* == caller;
+                    last_reader[callee].* = caller;
+                    plan.before(callee, caller);
+                }
+            }
         }
         plan.start();
         plan
@@ -350,4 +359,34 @@ test tarjan_orders_private_cycles_and_self_edges {
     std.panic.assert_eq(order[1usize].members.get(0usize).unwrap(), 5usize);
     std.panic.assert_eq(order[2usize].members.len(), 2usize);
     std.panic.assert(not order[3usize].cyclic.*);
+}
+
+test private_schedule_obeys_dependency_direction_independently_of_component_numbers {
+    -- The first two members share a consumer component, with two reads
+    -- from the same producer. Deliberately present the SCCs caller-first.
+    var graph = Graph<usize, u8>.new();
+    for i in 0usize..3usize {
+        let _ = graph.add_node(i);
+    }
+    let _ = graph.add_edge(0usize, 1usize, 0u8).unwrap();
+    let _ = graph.add_edge(1usize, 0usize, 0u8).unwrap();
+    let _ = graph.add_edge(0usize, 2usize, 0u8).unwrap();
+    let _ = graph.add_edge(1usize, 2usize, 0u8).unwrap();
+    let owners = [DeclId.new(0u32).unwrap(), DeclId.new(1u32).unwrap(), DeclId.new(2u32).unwrap()];
+    let dependencies = graph.csr();
+    var order = components(dependencies.ref, owners.as_slice());
+    order.as_slice().reverse();
+    let group = PrivateGroup {
+        indices: HashMap<DeclId, usize>.new(),
+        order: order,
+        calls: graph.csr(),
+        dependencies: dependencies,
+    }
+    var plan = group.schedule(3usize).unwrap();
+    std.panic.assert_eq(plan.remaining[0usize].*, 1usize);
+    std.panic.assert_eq(plan.ready.len(), 1usize);
+    std.panic.assert_eq(plan.ready.pop().unwrap(), 1usize);
+    plan.finish(1usize);
+    std.panic.assert_eq(plan.ready.len(), 1usize);
+    std.panic.assert_eq(plan.ready.pop().unwrap(), 0usize);
 }

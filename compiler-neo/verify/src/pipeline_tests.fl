@@ -458,6 +458,133 @@ test private_waves_separate_dependencies_and_preserve_certificate_order {
     }
 }
 
+-- The only edge from caller to helper is an argument of a function
+-- whose contract projects the invocation of that argument.
+fn callback_waves(recursive_helper: bool, order: Array<usize, 3usize>) -> Digest128 {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u16);
+    var overlay = ImplOverlay.new();
+    let caller = fc.ref.decls.add();
+    let outer = fc.ref.decls.add();
+    let helper = fc.ref.decls.add();
+    let apply = fc.ref.decls.add(.exported = true);
+    let pool = fc.ref.pool;
+    let plain = pool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+    let wrapper =
+        pool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 1u32, plain.raw_u32(), 2u32].as_slice());
+    for id in [caller, outer, helper] {
+        std.panic.assert(fc.ref.decls.set_signature(id, TypeId.from_term(pool, plain).unwrap()));
+    }
+    std.panic.assert(fc.ref.decls.set_signature(apply, TypeId.from_term(pool, wrapper).unwrap()));
+    var facts = Vec<u32>.new();
+    places.Fact {
+        action: .call_outcomes,
+        place: places.Place { root: .param, ordinal: 0u32 },
+        target: places.Place { root: .external, ordinal: 0u32 },
+    }
+        .encode(facts.ref);
+    std.panic.assert(fc.ref.decls.set_contract(apply, facts.as_slice()));
+
+    var c = BodyIrBuilder.new(caller);
+    let invoke = c.push_expr(.function, apply.raw_u32().as(u64), TypeRef.pure_core(wrapper));
+    let cb = c.push_expr(.function, helper.raw_u32().as(u64), TypeRef.pure_core(plain));
+    let projected = c.call(invoke, [cb].as_slice(), u32_ty()).unwrap();
+    let first = c.finish(projected).unwrap();
+    var o = BodyIrBuilder.new(outer);
+    let invoke_caller = o.push_expr(.function, caller.raw_u32().as(u64), TypeRef.pure_core(plain));
+    let call = o.call(invoke_caller, Slice<ExprId>.empty(), u32_ty()).unwrap();
+    let second = o.finish(call).unwrap();
+    var h = BodyIrBuilder.new(helper);
+    let storage = fc.ref.decls.add();
+    let root = if recursive_helper {
+        let back = h.push_expr(.function, caller.raw_u32().as(u64), TypeRef.pure_core(plain));
+        h.call(back, Slice<ExprId>.empty(), u32_ty()).unwrap()
+    } else {
+        let ptr = TypeRef.pure_core(pool.alloc_term(.pointer, TermId.ty_u32.raw_u32()));
+        let address = h.push_expr(.static_address, storage.raw_u32().as(u64), ptr);
+        h.push_expr(.read_ptr, address.raw_u32().as(u64), u32_ty())
+    }
+    let third = h.finish(root).unwrap();
+    let original = [first.ref, second.ref, third.ref];
+    var bodies = Vec<*BodyIr>.new();
+    var outer_slot = 0usize;
+    for i in 0usize..order.len() {
+        let j = order[i].*;
+        bodies.push(original[j].*);
+        if j == 1usize {
+            outer_slot = i;
+        }
+    }
+    var rounds = 0usize;
+    let result = verify_scheduled(pt.ref, bodies.as_slice(), overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected callback verification diagnostic"),
+        run_verification(tasks) => {
+            if tasks[0usize].phase() == "infer" {
+                if not recursive_helper {
+                    let expected = [helper, caller, outer];
+                    std.panic.assert_eq(tasks.len(), 1usize);
+                    std.panic.assert_eq(tasks[0usize].owner(), expected[rounds].*);
+                } else if rounds == 0usize {
+                    std.panic.assert_eq(tasks.len(), 2usize);
+                    std.panic.assert(tasks[0usize].owner() != outer and tasks[1usize].owner() != outer);
+                }
+                rounds += 1usize;
+            }
+            for i in 0usize..tasks.len() {
+                tasks[tasks.len() - i - 1usize].run(i);
+            }
+        },
+    }
+    let outputs = result.unwrap();
+    std.panic.assert_eq(outputs.len(), 3usize);
+    if recursive_helper {
+        for i in 0usize..outputs.len() {
+            let s = outputs[i].summary.*;
+            std.panic.assert(not s.flags.terminates and s.purity < 5u8);
+            std.panic.assert_eq(s.stack_bound_kind, 0u8);
+        }
+    } else {
+        std.panic.assert_eq(rounds, 3usize);
+
+        -- The callback reads this particular static. Even the outer
+        -- caller must have the same observation in its frozen footprint.
+        for i in 0usize..outputs.len() {
+            let output = outputs[i];
+            let words = output.summary.*.words(output.extra_words.as_slice(), 0usize).unwrap();
+            var seen = false;
+            for j in 0usize..words.len() / places.Fact.WIDTH {
+                let fact = places.Fact.decode(words, j * places.Fact.WIDTH).unwrap();
+                if
+                    fact.action == .read
+                        and fact.place.root == .global
+                        and fact.place.ordinal == storage.raw_u32()
+                {
+                    seen = true;
+                }
+            }
+            std.panic.assert(seen);
+        }
+    }
+    outputs[outer_slot].summary.summary_hash.*
+}
+
+test private_callback_reads_order_the_whole_chain_and_close_mixed_cycles {
+    for cycle in [false, true] {
+        let expected = callback_waves(cycle, [0usize, 1usize, 2usize]);
+        for
+            order in [
+                [0usize, 2usize, 1usize],
+                [1usize, 0usize, 2usize],
+                [1usize, 2usize, 0usize],
+                [2usize, 0usize, 1usize],
+                [2usize, 1usize, 0usize],
+            ]
+        {
+            std.panic.assert_eq(callback_waves(cycle, order), expected);
+        }
+    }
+}
+
 test specialized_trait_view_tracks_the_selected_field_of_the_actual_parameter {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let f = fc.ref;
