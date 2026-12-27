@@ -379,6 +379,9 @@ impl Import {
             let slot? = found else { return Missing { key: key, site: site, lexical: lexical } }
             let last = i + 1usize == self.names.len();
             if not last or glob {
+                -- Recovery can preserve a leaf for diagnostics, but that
+                -- binding never grants access to a new namespace.
+                return error ResolveErr.PrivateImport while invalid or slot.recovered;
                 scope = tree.as_module(slot.entry.target)! {
                     .InvalidPath => {
                         let text = strings.get(name).unwrap_or("");
@@ -454,7 +457,7 @@ impl Import {
 
             return null;
         }
-        if glob {
+        if glob and not invalid {
             luna_base
                 .deliver_domain_alloc<
                     DefaultAllocator.default>(ResolveErr, tree.add_glob(caller, scope, self.vis.*))!;
@@ -578,7 +581,7 @@ fn link_imports(
         for k in 0usize..count {
             let index = work.get(k).unwrap();
             let dependency = pending[index].apply(tree, strings, standalone)#! {
-                .InvalidPath or .AmbiguousName or .DuplicateName if standalone => continue,
+                .InvalidPath or .AmbiguousName or .DuplicateName or .PrivateImport if standalone => continue,
                 err => return error err,
             }
 

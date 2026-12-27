@@ -1112,3 +1112,55 @@ test retained_asts_match_expanded_files_and_validate_identity {
     let unconsumed = second.unwrap();
     std.panic.assert_eq(unconsumed.asts.retained_count(), 2usize);
 }
+
+test private_paths_cannot_install_named_or_glob_imports {
+    var map = SourceMap.new();
+    var pool = StringPool.new();
+    let app = PackageId.new(1u16).unwrap();
+    let dep = PackageId.new(0u16).unwrap();
+    let alias = sym(pool.ref, "upstream");
+    let root = sym(pool.ref, "app");
+    let entry = map.add("lib.fl", "private mod hidden { pub const value = 1; } pub use hidden.value;");
+    for text in ["use upstream.hidden.*;", "use upstream.hidden.value;", "use upstream.hidden as h; use h.*;"] {
+        let file = map.add("app.fl", text);
+        var user = PackageSources.new(app, root, file);
+        user.add_dependency(alias, dep);
+        let inputs = [PackageSources.new(dep, alias, entry), user];
+        var diags = Vec<CompilerDiag>.new();
+        let outcome = build_package_set_base(inputs.as_slice(), map.ref, pool.ref)# {
+            emit_diag(d) => record_diag(diags.ref, d),
+        }
+        std.panic.assert(outcome matches error ResolveErr.PrivateImport);
+        std.panic.assert_eq(diags.len(), 1usize);
+        std.panic.assert_eq(diags[0usize].code.*, diag_codes.E4012);
+    }
+    let file = map.add("ok.fl", "use upstream.value;");
+    var user = PackageSources.new(app, root, file);
+    user.add_dependency(alias, dep);
+    let inputs = [PackageSources.new(dep, alias, entry), user];
+    var base = build(inputs.as_slice(), map.ref, pool.ref).unwrap();
+    let value = sym(pool.ref, "value");
+    std.panic.assert(base.tree.local(base.tree.package_root(app).unwrap(), value).is_some());
+}
+
+test lexical_hits_watch_only_the_absent_slots_before_the_winner {
+    var map = SourceMap.new();
+    var pool = StringPool.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let file = map.add("lib.fl", "pub const value = 1; mod mid { mod inner {} } mod other {}");
+    let inputs = [PackageSources.new(pkg, sym(pool.ref, "app"), file)];
+    var base = build(inputs.as_slice(), map.ref, pool.ref).unwrap();
+    let root = base.tree.package_root(pkg).unwrap();
+    let mid = child(base.ref.tree, root, sym(pool.ref, "mid"));
+    let inner = child(base.ref.tree, mid, sym(pool.ref, "inner"));
+    let other = child(base.ref.tree, root, sym(pool.ref, "other"));
+    let value = sym(pool.ref, "value");
+    let hit = base.tree.lookup(inner, value).unwrap().unwrap();
+    std.panic.assert_eq(hit, base.tree.local(root, value).unwrap().target);
+    for id in [inner, mid] {
+        std.panic.assert(base.tree.invalidated(inner, ExportSlotKey { module: id, name: value }));
+    }
+    for id in [root, other] {
+        std.panic.assert(not base.tree.invalidated(inner, ExportSlotKey { module: id, name: value }));
+    }
+}

@@ -470,12 +470,22 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         self.push_glob_indexed(Glob { module: scope, source: source })!
     }
 
+    fn watch_absence(*self, caller: ModuleId, scope: ModuleId, name: SymId) -> !AllocErr void {
+        let watch = NegativeExportDep { subscriber: caller, watched: scope, absent_name: name }
+        if not self.negative_deps.contains(watch) {
+            let _ = self.negative_deps.try_insert(watch, true)!;
+        }
+    }
+
     fn lookup_one(*self, caller: ModuleId, scope: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?Slot {
         if self.slots.get(ExportSlotKey { module: scope, name: name }) is hit? do {
             return error ResolveErr.PrivateImport while not self.visible(caller, scope, hit);
             return hit;
         }
 
+        -- A later local declaration shadows both glob and parent hits.
+        -- Subscribe before searching either, including package fallbacks.
+        self.watch_absence(caller, scope, name)!;
         var result: ?Slot = null;
         var cur = self.glob_head(scope);
         while cur != u32.MAX {
@@ -490,15 +500,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
                 null => false,
             }
             if not visible {
-                let watch = NegativeExportDep {
-                    subscriber: caller,
-                    watched: edge.source,
-                    absent_name: name,
-                }
-
-                if not self.negative_deps.contains(watch) {
-                    let _ = self.negative_deps.try_insert(watch, true)!;
-                }
+                self.watch_absence(caller, edge.source, name)!;
                 continue;
             }
 
@@ -575,7 +577,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
     }
 }
 
-pub const FLRES_FORMAT_VERSION: u32 = 4u32;
+pub const FLRES_FORMAT_VERSION: u32 = 5u32;
 
 pub enum FlresErr {
     InvalidMagic,
