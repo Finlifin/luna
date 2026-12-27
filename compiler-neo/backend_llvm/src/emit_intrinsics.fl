@@ -88,6 +88,7 @@ impl IntrinsicCall {
                 null
             },
 
+            .x86_pause or .x86_lfence or .x86_sfence or .x86_mfence or .aarch64_yield_hint => self.cpu_hint(),
             .x86_syscall0
             or .x86_syscall1
             or .x86_syscall2
@@ -198,6 +199,31 @@ impl IntrinsicCall {
             or .scalar_remquo_quo => self.libm(),
             _ => self.native_intrinsic(first),
         }
+    }
+
+    fn cpu_hint(*self) -> !LlvmBackendErr Operand {
+        let w = self.writer.*;
+        let arch = w.frame.module.*.cfg.*.target.arch.*;
+        let op = self.op.*;
+        if op == .aarch64_yield_hint {
+            return error LlvmBackendErr.UnsupportedIirOp while arch != .aarch64;
+        } else {
+            return error LlvmBackendErr.UnsupportedIirOp while arch != .x86_64;
+        }
+        return error LlvmBackendErr.VerificationFailed while self.ty.* != .unit_type or not self.arguments.is_empty();
+        let source = op match {
+            .x86_pause => "pause",
+            .x86_lfence => "lfence",
+            .x86_sfence => "sfence",
+            .x86_mfence => "mfence",
+            .aarch64_yield_hint => "yield",
+            _ => return error LlvmBackendErr.UnsupportedIirOp,
+        }
+        let instruction = llvm_kit.InlineAsm { source: source, constraints: "~{memory}" }
+        unsafe { w.ir.builder.inline_asm_void(instruction, Slice<llvm_kit.Value>.empty()) }! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        null
     }
 
     fn x86_system_call(*self) -> !LlvmBackendErr Operand {
@@ -429,6 +455,50 @@ test x86_system_calls_preserve_argument_order_and_memory_clobbers {
         cfg.artifact = .native_object;
         std.panic.assert(not compiler.compile_cgu(group, pool.ref, cfg.ref).unwrap().is_empty());
         cfg.target = luna_base.TargetSpec.aarch64_linux_gnu();
+        std.panic.assert(compiler.compile_cgu(group, pool.ref, cfg.ref) matches error LlvmBackendErr.UnsupportedIirOp);
+    }
+}
+
+test processor_hints_preserve_side_effects_and_architecture {
+    let ops = [
+        IntrinsicOperation.x86_pause, .x86_lfence, .x86_sfence, .x86_mfence, .aarch64_yield_hint,
+    ];
+    let names = ["pause", "lfence", "sfence", "mfence", "yield"];
+    var strings = StringPool.new();
+    let compiler = backend.LlvmBackend.open().unwrap();
+    for i in 0usize..ops.len() {
+        var info = CodegenInfo {
+            strings: strings.ref,
+            declarations: Vec<CodegenDecl>.new(),
+            fields: Vec<TermId>.new(),
+            digest: Digest256.ZERO,
+        }
+        let family = DeclId.new(1u32).unwrap();
+        let op = ops[i].*;
+        info.intrinsics.push(CodegenIntrinsic { family: family, variant: i.as(u32), operation: op });
+        var pool = SemanticPool.new();
+        var u = emit_data.test_unit(pool.ref);
+        u.return_ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
+        u.unsafe_function = true;
+        let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
+        let aux = [family.raw_u32(), i.as(u32), op.code(), 0u32];
+        let data = u.encode(Slice<IirInstId>.empty(), aux.as_slice());
+        u.root = u.append(RawIirOp.intrinsic_op, data, u.return_ty, RuntimeEnvId.empty, origin);
+        var cfg = tests.config(0u8, .llvm_ir_text);
+        let x86 = luna_base.TargetSpec.host_x86_64_linux();
+        let arm = luna_base.TargetSpec.aarch64_linux_gnu();
+        cfg.target = if op == .aarch64_yield_hint { arm } else { x86 }
+        cfg.info = info.ref;
+        var units = Vec<luna_iir.IirUnit>.new();
+        units.push(u);
+        let plan = luna_iir.CguPlan.build(units, cfg, pool.ref);
+        let group = plan.groups[0usize];
+        let ir = String.from_utf8_vec(compiler.compile_cgu(group, pool.ref, cfg.ref).unwrap()).unwrap();
+        std.panic.assert(ir.as_str().contains("asm sideeffect") and ir.as_str().contains("~{memory}"));
+        std.panic.assert(ir.as_str().contains(names[i].*));
+        cfg.artifact = .native_object;
+        std.panic.assert(not compiler.compile_cgu(group, pool.ref, cfg.ref).unwrap().is_empty());
+        cfg.target = if op == .aarch64_yield_hint { x86 } else { arm }
         std.panic.assert(compiler.compile_cgu(group, pool.ref, cfg.ref) matches error LlvmBackendErr.UnsupportedIirOp);
     }
 }
