@@ -1952,6 +1952,102 @@ struct FootprintSite {
     drop_ty: Option<TermId>,
 }
 
+type GuardedFootprint = (FootprintEntry, SmallVec<[(PathFact, bool); 4]>);
+
+#[derive(Default)]
+struct FootprintRecord {
+    site: Option<FootprintSite>,
+    guards: SmallVec<[usize; 1]>,
+}
+
+// The vectors own emission and diagnostic order. Only compare path facts
+// for occurrences of the same projection. In particular, an unguarded
+// summary entry cannot displace the first concrete diagnostic site.
+#[derive(Default)]
+struct FootprintIndex(FxHashMap<FootprintEntry, FootprintRecord>);
+
+impl FootprintIndex {
+    fn record(
+        &mut self,
+        ordered: &mut Vec<FootprintEntry>,
+        entry: &FootprintEntry,
+    ) -> &mut FootprintRecord {
+        self.0.entry(entry.clone()).or_insert_with(|| {
+            ordered.push(entry.clone());
+            FootprintRecord::default()
+        })
+    }
+
+    fn site(&self, entry: &FootprintEntry) -> FootprintSite {
+        self.0
+            .get(entry)
+            .and_then(|record| record.site)
+            .unwrap_or_default()
+    }
+}
+
+impl FootprintRecord {
+    fn guard(
+        &mut self,
+        guarded: &mut Vec<GuardedFootprint>,
+        entry: FootprintEntry,
+        facts: &[(PathFact, bool)],
+        site: FootprintSite,
+    ) {
+        self.site.get_or_insert(site);
+        if !self
+            .guards
+            .iter()
+            .any(|&i| guarded[i].1.as_slice() == facts)
+        {
+            self.guards.push(guarded.len());
+            guarded.push((entry, SmallVec::from_slice(facts)));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn footprint_index_preserves_order_guards_and_first_concrete_site() {
+    let mut index = FootprintIndex::default();
+    let mut ordered = Vec::new();
+    let mut guarded = Vec::new();
+    let entry = FootprintEntry {
+        kind: FootprintKind::Read,
+        root_kind: FootprintRootKind::Param,
+        slot: 0,
+        field_or_target: Projection::fields(&[2, 5, 1]),
+    };
+    let other = FootprintEntry {
+        field_or_target: Projection::fields(&[2, 5, 2]),
+        ..entry.clone()
+    };
+    index.record(&mut ordered, &entry);
+    let guard = PathFact::Entry(ExprId::new(1));
+    for (i, current, value) in [
+        (2, &entry, false),
+        (3, &other, false),
+        (4, &entry, true),
+        (5, &entry, false),
+    ] {
+        let site = FootprintSite {
+            expr: ExprId::new(i),
+            ..Default::default()
+        };
+        index.record(&mut ordered, current).guard(
+            &mut guarded,
+            current.clone(),
+            &[(guard, value)],
+            site,
+        );
+    }
+    assert_eq!(ordered, [entry.clone(), other.clone()]);
+    assert_eq!(guarded.len(), 3);
+    assert_eq!(guarded[1].0, other);
+    assert_eq!(guarded[2].1.as_slice(), &[(guard, true)]);
+    assert_eq!(index.site(&entry).expr, ExprId::new(2));
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SeparatedCallContext {
     callee: DeclId,
@@ -2039,10 +2135,9 @@ struct MemoryVerifier<'a, 'fcu> {
     view_protocol_traits: SmallVec<[DeclId; 4]>,
     /// Footprints paired with the active boolean `path_facts` at the point they occurred,
     /// used to verify conditional `outcomes case <cond> => ...` contracts path-sensitively.
-    guarded_footprints: Vec<(FootprintEntry, SmallVec<[(PathFact, bool); 4]>)>,
-    /// First source expression / drop / callee provenance for each recorded `FootprintEntry`.
+    guarded_footprints: Vec<GuardedFootprint>,
     matched_conditions: FxHashSet<ExprId>,
-    footprint_sites: FxHashMap<FootprintEntry, FootprintSite>,
+    footprint_index: FootprintIndex,
     /// First `(return_expr, dep_origin_expr)` recorded for each `ReachabilityEdge`.
     reach_sites: FxHashMap<ReachabilityEdge, (ExprId, ExprId)>,
     /// First impure call expression (for `E7501` pinpointing when purity drops below P4).
@@ -5652,16 +5747,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         facts: &[(PathFact, bool)],
         site: FootprintSite,
     ) {
-        self.record_footprint(entry.clone());
-        self.footprint_sites.entry(entry.clone()).or_insert(site);
-        let key = SmallVec::from_slice(facts);
-        if !self
-            .guarded_footprints
-            .iter()
-            .any(|(e, f)| *e == entry && *f == key)
-        {
-            self.guarded_footprints.push((entry, key));
-        }
+        self.footprint_index
+            .record(&mut self.output.footprint, &entry)
+            .guard(&mut self.guarded_footprints, entry.clone(), facts, site);
+        self.apply_footprint(entry);
     }
 
     // Keep the physical read in the footprint. An indirect load is separately
@@ -5678,9 +5767,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn record_footprint(&mut self, entry: FootprintEntry) {
-        if !self.output.footprint.contains(&entry) {
-            self.output.footprint.push(entry.clone());
-        }
+        self.footprint_index
+            .record(&mut self.output.footprint, &entry);
+        self.apply_footprint(entry);
+    }
+
+    fn apply_footprint(&mut self, entry: FootprintEntry) {
         match (entry.kind, entry.root_kind) {
             (FootprintKind::System, _) => {
                 self.output.memory_effect = MemoryEffect::Unknown;
@@ -19879,11 +19971,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         failing_case: Option<(Option<String>, body_ir::SourceRange)>,
     ) {
         let fp_text = self.format_footprint_entry(&actual);
-        let site = self
-            .footprint_sites
-            .get(&actual)
-            .copied()
-            .unwrap_or_default();
+        let site = self.footprint_index.site(&actual);
         let primary_expr = if site.expr.is_some() {
             site.expr
         } else {
@@ -23075,7 +23163,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             {
                 let mut notes = Vec::new();
                 let (primary_expr, span_override, msg) = if let Some(sfp) = system_fp {
-                    let site = self.footprint_sites.get(&sfp).copied().unwrap_or_default();
+                    let site = self.footprint_index.site(&sfp);
                     let expr = if site.expr.is_some() {
                         site.expr
                     } else {
@@ -23106,7 +23194,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     };
                     (expr, sp, msg)
                 } else if let Some(efp) = external_fp {
-                    let site = self.footprint_sites.get(&efp).copied().unwrap_or_default();
+                    let site = self.footprint_index.site(&efp);
                     let expr = if site.expr.is_some() {
                         site.expr
                     } else {
@@ -23484,11 +23572,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 .collect();
             for actual in connects {
                 let fp_text = self.format_footprint_entry(&actual);
-                let site = self
-                    .footprint_sites
-                    .get(&actual)
-                    .copied()
-                    .unwrap_or_default();
+                let site = self.footprint_index.site(&actual);
                 let primary_expr = if site.expr.is_some() {
                     site.expr
                 } else {
@@ -23533,11 +23617,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             for actual in param_kills {
                 let fp_text = self.format_footprint_entry(&actual);
-                let site = self
-                    .footprint_sites
-                    .get(&actual)
-                    .copied()
-                    .unwrap_or_default();
+                let site = self.footprint_index.site(&actual);
                 let primary_expr = if site.expr.is_some() {
                     site.expr
                 } else {
@@ -24039,7 +24119,7 @@ pub fn verify_memory_effects(
         view_protocol_traits,
         guarded_footprints: Vec::new(),
         matched_conditions: FxHashSet::default(),
-        footprint_sites: FxHashMap::default(),
+        footprint_index: FootprintIndex::default(),
         reach_sites: FxHashMap::default(),
         impure_call_site: None,
         impure_drop_site: affine.impure_drop_site,
