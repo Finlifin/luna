@@ -905,6 +905,9 @@ struct Prover {
     loop_stack: Vec<LoopFrame> = Vec<LoopFrame>.new(),
     self_dec_param_measures: ?Vec<LinExpr> = null,
     self_dec_entry_measures: ?Vec<LinExpr> = null,
+    -- Only the normal exits of the enclosing function contribute.
+    -- False dominates unknown, which dominates a proof on one path.
+    exit_conditions: Vec<?bool> = Vec<?bool>.new(),
 }
 
 impl Prover {
@@ -1574,6 +1577,129 @@ impl Prover {
         ValInfo { iv: range }
     }
 
+    fn branch_states(*self, env: *ArithEnv, condition: ExprId) -> Tuple<ArithEnv, ArithEnv> {
+        let pool = self.pool.*;
+        let body = self.body.*;
+        let cv = self.walk_expr(env, condition);
+        let exact = cv.iv.as_exact();
+        var yes_env = env.copy();
+        var no_env = env.copy();
+        if exact == 0i128 {
+            yes_env.unreachable = true;
+        } else if exact.is_some() or cv.is_nonzero() {
+            no_env.unreachable = true;
+        } else {
+            refine_env_with_expr(pool, body, yes_env.ref, condition, true);
+            refine_env_with_expr(pool, body, no_env.ref, condition, false);
+        }
+        (yes_env, no_env)
+    }
+
+    fn normal_exit(*self, env: *ArithEnv, result: *ValInfo) {
+        return while env.unreachable.* or self.in_probe.*;
+        let body = self.body.*;
+        var output = env.copy();
+        if body.contracts.result_local.* is slot? do {
+            let lin: ?*LinExpr = if result.lin is l? do { l } else { null }
+            output.ref.assign_val(slot.raw_u32(), result.iv.*, lin, result.nonzero.*, result.tag.*, result.length.*);
+        }
+        let claims = body.contracts.ensures_exprs.*;
+        for i in 0usize..claims.len_usize() {
+            continue while self.exit_conditions[i].* == false;
+            let value = if extra_expr(body, claims, i) is claim! do {
+                eval_bool_predicate(self.pool.*, body, output.ref, claim)
+            } else {
+                null
+            }
+            if value != true {
+                self.exit_conditions[i].* = value;
+            }
+        }
+    }
+
+    -- A join can discard the equation that identifies the return value.
+    -- Check each tail branch against its own environment before joining.
+    fn walk_exit(*self, env: *ArithEnv, id: ExprId) {
+        return while env.unreachable.*;
+        let body = self.body.*;
+        let node = BodyExprView<.body = body> { id: id }
+        node match {
+            .control_flow(.block { statements, result, ... }) => {
+                for i in 0usize..statements.len_usize() {
+                    return while env.unreachable.*;
+                    if extra_expr(body, statements, i) is stmt! do {
+                        let _ = self.walk_expr(env, stmt);
+                    }
+                }
+                if result is tail? do {
+                    self.walk_exit(env, tail);
+                } else {
+                    let unit = ValInfo {}
+                    self.normal_exit(env, unit.ref);
+                }
+            },
+            .control_flow(.scope { child, ... }) => self.walk_exit(env, child),
+            .control_flow(.branch { condition, yes, no }) => {
+                let (yes_env, no_env) = self.branch_states(env, condition);
+                self.walk_exit(yes_env.ref, yes);
+                if no is other? do {
+                    self.walk_exit(no_env.ref, other);
+                } else {
+                    let unit = ValInfo {}
+                    self.normal_exit(no_env.ref, unit.ref);
+                }
+            },
+            .control_flow(.select_arm { scrutinee, plan, ... }) => {
+                let value = self.walk_expr(env, scrutinee);
+                let p = body.plan_of(plan).unwrap();
+                for i in p.arms.start_usize()..p.arms.end_usize() {
+                    let arm = body.arms_slice()[i].*;
+                    continue while not arm.reachable;
+                    if value.tag is known? and discriminant(body, i.as(u32)) is expected? do {
+                        continue while known != expected;
+                    }
+                    var branch = env.copy();
+                    if arm.guard is guard? do {
+                        let checked = self.walk_expr(branch.ref, guard);
+                        continue while checked.iv.as_exact() == 0i128;
+                        refine_env_with_expr(self.pool.*, body, branch.ref, guard, true);
+                    }
+                    self.walk_exit(branch.ref, arm.body);
+                }
+            },
+            .error_op(.convert { conversion: 1u8, value }) => {
+                -- An injected error is not a normal result.
+                let _ = self.walk_expr(env, value);
+            },
+            .error_op(.convert { conversion: 0u8, value }) => self.walk_exit(env, value),
+            .call(.intrinsic { checked_op, inputs, ... })
+                if checked_op == luna_body_ir.IntrinsicOperation.scalar_abs.code()
+                    and inputs.len() == 1u32 => {
+                let input = extra_expr(body, inputs, 0usize).unwrap();
+                let original = self.walk_expr(env, input);
+                if body.ty_of(input) != body.ty_of(id) {
+                    let unknown = ValInfo {}
+                    self.normal_exit(env, unknown.ref);
+                    return;
+                }
+                -- Integer abs can deliver the operand or its negation.
+                -- Keep the operand case even at the minimum signed value,
+                -- where wrapping abs is negative. No nonnegative bound is
+                -- inferred from the operation itself.
+                self.normal_exit(env, original.ref);
+                if not original.iv.lo.ge(.finite(0i128)) {
+                    let opposite = ValInfo { lin: if original.ref.lin is x? do { x.neg() } else { null } }
+                    self.normal_exit(env, opposite.ref);
+                }
+            },
+            _ => {
+                let result = self.walk_expr(env, id);
+                return while body.ty_of(id).unwrap().core == TermId.ty_noreturn;
+                self.normal_exit(env, result.ref);
+            },
+        }
+    }
+
     fn walk_expr(*self, env: *ArithEnv, id: ExprId) -> ValInfo {
         return ValInfo {} while env.unreachable.* or id.index() >= self.body.*.expr_count();
         let body = self.body.*;
@@ -1663,19 +1789,7 @@ impl Prover {
             .control_flow(.scope { op: _, child }) => self.walk_expr(env, child),
 
             .control_flow(.branch { condition, yes, no }) => {
-                let cv = self.walk_expr(env, condition);
-                let exact = cv.iv.as_exact();
-                var yes_env = env.copy();
-                var no_env = env.copy();
-                if exact == 0i128 {
-                    yes_env.unreachable = true;
-                } else if exact.is_some() or cv.is_nonzero() {
-                    no_env.unreachable = true;
-                } else {
-                    refine_env_with_expr(pool, body, yes_env.ref, condition, true);
-                    refine_env_with_expr(pool, body, no_env.ref, condition, false);
-                }
-
+                let (yes_env, no_env) = self.branch_states(env, condition);
                 let yes_val = if not yes_env.unreachable {
                     self.walk_expr(yes_env.ref, yes)
                 } else {
@@ -1760,7 +1874,14 @@ impl Prover {
             },
 
             .control_flow(.ret(value)) => {
-                if value is v? do {
+                if not self.in_probe.* and not self.exit_conditions.is_empty() {
+                    if value is v? do {
+                        self.walk_exit(env, v);
+                    } else {
+                        let unit = ValInfo {}
+                        self.normal_exit(env, unit.ref);
+                    }
+                } else if value is v? do {
                     let _ = self.walk_expr(env, v);
                 }
                 env.unreachable.* = true;
@@ -2026,14 +2147,13 @@ impl Prover {
     }
 }
 
-pub fn verify_scalar_flow(
+fn prepare(
     pool: *SemanticPool,
     body: *BodyIr,
-    graph: *Cfg,
-    .require_static_assertions: bool = true,
-    .is_verified: bool = false,
-    .fc: ?*Fcu = null,
-) -> !VerifyErr ScalarFlow {
+    require_static_assertions: bool,
+    is_verified: bool,
+    fc: ?*Fcu,
+) -> Prover {
     let n = body.expr_count();
     var is_comptime_body = false;
     if fc is unit? do {
@@ -2103,6 +2223,43 @@ pub fn verify_scalar_flow(
         }
     }
 
+    p
+}
+
+fn prove_normal_exits(fc: *Fcu, body: *BodyIr) -> !VerifyErr Vec<?bool>
+where
+    outcomes read(fc, body) and io_effect(),
+{
+    let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
+    var p = prepare(fc.pool, body, false, false, fc);
+    var env = ArithEnv.new();
+    p.ref.seed_entry_env(env.ref);
+    let snapshots = body.contracts.entry_snapshots.*;
+    for i in 0usize..snapshots.len_usize() {
+        let id = extra_expr(body, snapshots, i)!;
+        let node = BodyExprView<.body = body> { id: id }
+        let .local_write(.bind { local, value }) = node else { return error VerifyErr.CfgMalformed; }
+        let original = BodyExprView<.body = body> { id: value }
+        let .local_read(source) = original else { return error VerifyErr.CfgMalformed; }
+        env.ref.bind_snapshot(local.raw_u32(), source.raw_u32());
+    }
+    for _ in 0usize..body.contracts.ensures_exprs.len_usize() {
+        p.exit_conditions.push(true);
+    }
+    p.ref.walk_exit(env.ref, root);
+    p.exit_conditions
+}
+
+pub fn verify_scalar_flow(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    graph: *Cfg,
+    .require_static_assertions: bool = true,
+    .is_verified: bool = false,
+    .fc: ?*Fcu = null,
+) -> !VerifyErr ScalarFlow {
+    let n = body.expr_count();
+    var p = prepare(pool, body, require_static_assertions, is_verified, fc);
     -- Walk each region (main body + nested closure regions).
     for r in 0usize..graph.regions.len() {
         var env = ArithEnv.new();

@@ -2930,6 +2930,22 @@ test prove_scalar_exit_before_forwarding_the_call {
     repair(7504u16, bad.as_str(), good.as_str());
 }
 
+test every_normal_exit_must_prove_every_postcondition {
+    let start =
+        "pub fn identity(n:u32, early:bool) -> r:u32 "
+        "where ensures r == n, ensures r == n'old, { let x = n; ";
+    let good = assemble(start, "if early { return x; }", " x }");
+    let bad_return = assemble(start, "if early { return 0u32; }", " x }");
+    let bad_tail = assemble(start, "if early { return x; }", " 0u32 }");
+    repair(7504u16, bad_return.as_str(), good.as_str());
+    repair(7504u16, bad_tail.as_str(), good.as_str());
+    repair(
+        7504u16,
+        "pub fn f() -> r:u32 where ensures r == 1u32, ensures false, { 1u32 }",
+        "pub fn f() -> r:u32 where ensures r == 1u32, ensures true, { 1u32 }",
+    );
+}
+
 test prove_optional_discriminants_before_excluding_cleanup {
     let start =
         "pub enum FullErr { Full, } pub struct Pair where T { used:usize, room:usize, } "
@@ -2944,7 +2960,9 @@ test prove_optional_discriminants_before_excluding_cleanup {
     let cycle = assemble(start, "self.next()", end);
     let good = assemble(start, "if self.used.* < self.room.* { self.used.* } else { null }", end);
     repair(7504u16, wrong.as_str(), good.as_str());
-    repair(7301u16, cycle.as_str(), good.as_str());
+    -- The cycle fails at the exit barrier, before the downstream
+    -- cleanup proof can attempt to consume its missing relation.
+    repair(7504u16, cycle.as_str(), good.as_str());
 }
 
 test checked_exit_uses_public_observations_and_a_strict_capacity_bound {
