@@ -67,7 +67,7 @@ pub fn compute_rflags_live_out(
 where
     A :- Allocator,
     quote alloc: lift *A,
-    outcomes read(func, alloc) and heap_effect(),
+    outcomes read(func) and heap_effect(),
 {
     let n_blocks = func.block_count();
     if

@@ -8,7 +8,7 @@ use errors.MachErr;
 use ids.{MachBlockId, MachInstId, MachSymId, PReg, PhysLoc, SpillSlotId, SplNodeId, VReg}
 use luna_base.{ExtraSlice, ItemRelSpan, SymId, deliver_domain_alloc}
 use soa_kit.{SoaRecord, SoaVec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, deliver_alloc}
 use std.prelude.*;
 
 ^attrs.layout.base_type(u8)
@@ -485,51 +485,64 @@ derive Clone, Copy, Eq, Debug for EdgeCopy;
 -- in opposite order (preds from succs, or edge arguments from params).
 -- Freeze those short lists before any column grows. The instruction
 -- stream stays on Vec's direct, overlap-aware bulk append path.
+-- Store only the dense index. A generic Copy can contain views, but
+-- these snapshots must survive replacement of the source columns.
 struct BlockIds
 where
     T :- Copy,
+    requires T == VReg or T == MachBlockId,
     A :- Allocator,
     quote alloc: lift *A,
 {
-    first: Array<?T, 4usize>,
-    tail: Vec<T, .A = A, .allocator = alloc>,
+    first: Array<u32, 4usize>,
+    count: usize,
+    tail: Vec<u32, .A = A, .allocator = alloc>,
 }
 
 impl BlockIds<T, A, alloc>
 where
     T :- Copy,
+    requires T == VReg or T == MachBlockId,
     A :- Allocator,
     quote alloc: lift *A,
 {
-    fn new() -> Self {
-        Self {
-            first: Array<?T, 4usize>.from_fn(|_i| null),
-            tail: Vec<T, .A = A, .allocator = alloc>.new(),
-        }
-    }
-
-    fn capture(*self, source: Slice<T>) -> !AllocErr void
+    fn capture(source: Slice<T>) -> !AllocErr Self
     where
-        outcomes
-            modify(self.first) and self.tail.grow_effect(alloc) and read(source) and connect(source, self),
+        outcomes alloc_effect(alloc) and read(source),
     {
-        for i in 0usize..source.len().min(4usize) {
-            self.first[i].* = source[i].*;
+        let n = source.len();
+        var first = [0u32, 0u32, 0u32, 0u32];
+        var tail = Vec<u32, .A = A, .allocator = alloc>.new();
+        if n > 4usize {
+            tail.try_reserve(n - 4usize)!;
         }
-        if source.len() > 4usize {
-            self.tail.try_extend_from_slice(source.slice(4usize, source.len()).unwrap())!;
+        for i in 0usize..n {
+            let raw = inline if T == VReg {
+                VReg.raw_u32(source[i].*)
+            } else {
+                MachBlockId.raw_u32(source[i].*)
+            }
+            if i < 4usize {
+                first[i].* = raw;
+            } else {
+                tail.try_push(raw)!;
+            }
         }
+        Self { first: first, count: n, tail: tail }
     }
 
     fn append_to(*self, dst: *Vec<T, .A = A, .allocator = alloc>) -> !AllocErr void
     where
         outcomes read(self) and dst.grow_effect(alloc),
     {
-        for i in 0usize..4usize {
-            let id? = self.first.get(i).unwrap() else { return; }
-            dst.try_push(id)!;
+        for i in 0usize..self.count.* {
+            let raw = if i < 4usize { self.first[i].* } else { self.tail.get(i - 4usize).unwrap() }
+            inline if T == VReg {
+                dst.try_push(VReg.new(raw).unwrap())!;
+            } else {
+                dst.try_push(MachBlockId.new(raw).unwrap())!;
+            }
         }
-        dst.try_extend_from_slice(self.tail.as_slice())
     }
 }
 
@@ -1058,14 +1071,10 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
             return error MachErr.MalformedOperandSlice;
         }
 
-        var block_params = BlockIds<VReg, A, alloc>.new();
-        block_params.capture(params)!;
-        var block_succs = BlockIds<MachBlockId, A, alloc>.new();
-        block_succs.capture(succs)!;
-        var block_preds = BlockIds<MachBlockId, A, alloc>.new();
-        block_preds.capture(preds)!;
-        var arguments = BlockIds<VReg, A, alloc>.new();
-        arguments.capture(edge_args)!;
+        let block_params = BlockIds<VReg, A, alloc>.capture(params)!;
+        let block_succs = BlockIds<MachBlockId, A, alloc>.capture(succs)!;
+        let block_preds = BlockIds<MachBlockId, A, alloc>.capture(preds)!;
+        let arguments = BlockIds<VReg, A, alloc>.capture(edge_args)!;
         self.block_insts.try_extend_from_slice(insts)!;
         self
             .reserve_block_edges(
@@ -1292,5 +1301,44 @@ test rewriting_a_block_can_exchange_its_own_edge_columns {
     for i in 0usize..6usize {
         std.panic.assert_eq(f.block_succ_slice(center)[i].*, before.get(i).unwrap());
         std.panic.assert_eq(f.block_pred_slice(center)[i].*, after.get(i).unwrap());
+    }
+}
+
+test rewriting_a_loop_can_exchange_parameters_with_its_backedge {
+    var f = MachFunc.new(SymId.empty);
+    let center = f.add_block().unwrap();
+    var params = Vec<VReg>.new();
+    var args = Vec<VReg>.new();
+    for i in 0usize..6usize {
+        params.push(VReg.from_index(2usize * i).unwrap());
+        args.push(VReg.from_index(2usize * i + 1usize).unwrap());
+    }
+    let edge = [center];
+    let insts = Slice<MachInstId>.empty();
+    f
+        .set_block_contents(
+            center,
+            insts,
+            params.as_slice(),
+            edge.as_slice(),
+            edge.as_slice(),
+            args.as_slice(),
+        )
+        .unwrap();
+    for _ in 0usize..3usize {
+        f
+            .set_block_contents(
+                center,
+                insts,
+                f.block_edge_args_for_succ(center, 0usize),
+                edge.as_slice(),
+                edge.as_slice(),
+                f.block_param_slice(center),
+            )
+            .unwrap();
+    }
+    for i in 0usize..6usize {
+        std.panic.assert_eq(f.block_param_slice(center)[i].*, args.get(i).unwrap());
+        std.panic.assert_eq(f.block_edge_args_for_succ(center, 0usize)[i].*, params.get(i).unwrap());
     }
 }
