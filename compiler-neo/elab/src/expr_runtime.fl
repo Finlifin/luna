@@ -842,6 +842,13 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         let env = fc.pool.intern_env(atoms.as_slice());
                         self.unit.*.inf.try_instantiate(term, env, clauses.metas.as_slice()).unwrap()
                     }
+                } else if sort == .comptime_val and self.kind(src) == .symbol {
+                    -- An unqualified constructor needs the formal domain.
+                    -- Resolving it as a type expression would erase the
+                    -- distinction between a Symbol and an enum value.
+                    let domain = binder.ref.parameter(id)!;
+                    let term = self.fold_selector(src, ty(domain))!.ok_or(ElabErr.InvalidCall)!;
+                    self.unit.*.inf.try_intern_term(.frozen(ty(term))).unwrap()
                 } else {
                     -- An explicit operand belongs to the caller. Reduce
                     -- available type computations before fixing the meta.

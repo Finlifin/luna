@@ -580,3 +580,9 @@ test quoted_reach_preserves_lifetime_without_freezing_separate_storage {
         }
     }
 }
+
+test symbols_and_enum_arguments_use_the_declared_clause_domain {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/clause_domain.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "clause_domain");
+}
