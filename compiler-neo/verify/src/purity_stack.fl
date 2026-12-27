@@ -518,7 +518,8 @@ fn staged_binding(sig: *Signature, code: ?u32, variant: u32, inputs: usize) -> b
 fn safety(fc: *Fcu, body: *BodyIr, graph: *Cfg, sig: *Signature) -> !VerifyErr void {
     let ops = body.ops_slice();
     for i in 0usize..ops.len() {
-        continue while not (ops[i].* matches .intrinsic_op or .call_simple or .call or .dyn_call);
+        continue while not (ops[i].*
+            matches .intrinsic_op or .call_simple or .call or .call_trait_witness or .dyn_call);
         let id = ExprId.new(i.as(u32)).unwrap();
         continue while not graph.reachable_including_closures(id);
 
@@ -533,6 +534,22 @@ fn safety(fc: *Fcu, body: *BodyIr, graph: *Cfg, sig: *Signature) -> !VerifyErr v
                 let t = body.ty_of(callee).ok_or(VerifyErr.CfgMalformed)!;
                 let call = Signature.decode(fc.pool, t.core)!;
                 call.is_unsafe
+            },
+
+            .call_witness(_) => {
+                -- A witness selects an implementation. It cannot discharge
+                -- the lexical obligation of the applied or declared method.
+                let site = calls.Call.read(body, id)!.ok_or(VerifyErr.CfgMalformed)!;
+                let head = site.function.ok_or(VerifyErr.CfgMalformed)!;
+                let t = body.ty_of(head).ok_or(VerifyErr.CfgMalformed)!;
+                let applied = Signature.decode_shape(fc.pool, t.core)!;
+                let declared = if site.callee is member? do {
+                    let shape = Signature.declared_shape(fc, member)!;
+                    shape.info.is_unsafe
+                } else {
+                    false
+                }
+                applied.info.is_unsafe or declared
             },
 
             .call(.dyn_call { member, ... }) => {
