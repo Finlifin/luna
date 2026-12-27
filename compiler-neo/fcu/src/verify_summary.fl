@@ -129,6 +129,16 @@ impl VerifyFlags {
     }
 }
 
+-- The portable fact layout is [action, place, target]. Each four-word
+-- place packs its root into the low byte. The second word is a declaration
+-- only for global and thread-local storage. Other ordinals are body-local.
+fn fact_decl(index: usize, root_word: u32) -> bool {
+    let column = index % 9usize;
+    return false while column != 2usize and column != 6usize;
+    let root = root_word'bitvec[0..8].as(u32);
+    root == 3u32 or root == 4u32
+}
+
 pub enum SummaryErr {
     InvalidRow,
     InvalidRange,
@@ -210,7 +220,13 @@ impl FnVerificationSummary {
             let data? = self.words(extra, i) else { return error SummaryErr.InvalidRange; }
             hash.write_u32(data.len().as(u32));
             for j in 0usize..data.len() {
-                hash.write_u32(data[j].*);
+                if i < 2usize and j > 0usize and fact_decl(j, data[j - 1usize].*) {
+                    let decl? = luna_base.DeclId.new(data[j].*) else { return error SummaryErr.InvalidRow; }
+                    var key = pool.canonical_decl_key(decl).bytes;
+                    hash.write_bytes(key.as_slice());
+                } else {
+                    hash.write_u32(data[j].*);
+                }
             }
         }
         var result = self;

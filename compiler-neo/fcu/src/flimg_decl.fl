@@ -207,7 +207,12 @@ fn append_outcomes(table: *DeclColumns, out: *Section, plan: *TermPlan, applied:
                 let word = table.contract_extra.get(span.start_usize() + j).unwrap();
 
                 -- Each projection is (fact index, member, interface).
-                out.word(if projections and j % 3usize != 0usize { plan.decl(word)! } else { word });
+                let declaration = if projections {
+                    j % 3usize != 0usize
+                } else {
+                    j > 0usize and verify_summary.fact_decl(j, table.contract_extra.get(span.start_usize() + j - 1usize).unwrap())
+                }
+                out.word(if declaration { plan.decl(word)! } else { word });
             }
         }
     }
@@ -498,7 +503,7 @@ fn declarations(
     (plan, out)
 }
 
-fn cold_meta(table: *DeclColumns, pkg: u32, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
+fn cold_meta(table: *DeclColumns, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
     var plan = input;
     var out = Section.with_capacity(.cold_meta, table.len(), 4usize + table.len() * 32usize + table.synth.len() * 32usize);
     var extended = false;
@@ -510,7 +515,9 @@ fn cold_meta(table: *DeclColumns, pkg: u32, input: TermPlan) -> !FlimgErr Tuple<
         }
     }
 
-    out.word(if extended { pkg + 0x80000000u32 } else { pkg });
+    -- PackageId belongs to the loading session. Only the extension bit
+    -- describes the serialized metadata, and the low bits are reserved.
+    out.word(if extended { 0x80000000u32 } else { 0u32 });
     for i in 0usize..table.len() {
         let src = table.sources.get(i).unwrap();
         let (header, body) = src match {
@@ -668,7 +675,12 @@ impl:decl_access MappedFlimg {
         (at + 4usize, total)
     }
 
-    pub fn contract_words(*self, index: u32, .trait_bound: bool = false) -> !FlimgErr ?Vec<u32> {
+    pub fn contract_words(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+        .trait_bound: bool = false,
+    ) -> !FlimgErr ?Vec<u32> where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
         let (base, total) = self.contract_column_info(v, if trait_bound { 2usize } else { 0usize })!;
@@ -687,7 +699,13 @@ impl:decl_access MappedFlimg {
                 )!;
         var result = Vec<u32>.with_capacity(range.len_usize());
         for i in 0usize..range.len_usize() {
-            result.push(col(data, i));
+            let raw = col(data, i);
+            if i > 0usize and verify_summary.fact_decl(i, col(data, i - 1usize)) {
+                let d = pool.mapped_decl_in(self.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!;
+                result.push(d.raw_u32());
+            } else {
+                result.push(raw);
+            }
         }
         result
     }

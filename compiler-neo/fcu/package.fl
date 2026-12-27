@@ -1,7 +1,7 @@
 {-
     `luna_fcu`: Core FCU concurrency engine, 24-kind AnalUnit single-flight UnitSlot,
     Linear InFlightGuard, WaitGraph cycle detection, DepGraph early-cutoff, DenseDeclTable,
-    FrozenImplIndex, 96B Pod FnVerificationSummary, and true zero-copy 4KiB-aligned .flimg v4.
+    FrozenImplIndex, 96B Pod FnVerificationSummary, and true zero-copy 4KiB-aligned .flimg v7.
 -}
 pub const PACKAGE = {
     namespace: "lang.flurry.compiler",
@@ -9,7 +9,7 @@ pub const PACKAGE = {
     version: "0.1.0",
     entry: "src/lib.fl",
     description: "FCU single-flight concurrency, WaitGraph, DepGraph, DenseDeclTable, 96B "
-        ++ "FnVerificationSummary and zero-copy .flimg v4",
+        ++ "FnVerificationSummary and zero-copy .flimg v7",
     dependencies: {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },

@@ -22,7 +22,7 @@ Layer 1 — 无损前端（编译器 / fmt / lsp / manifest 共用）
 Layer 2 — FCU 终态中端（零 nir::Package，对齐 docs/compilation/fcu-architecture/00..04）
   pool (luna_pool)             -> base             (1+31 分页 SemanticPool + 16K 分块 Slab + TypeRef{core,env} + TermView + InferenceArena)
   body_ir (luna_body_ir)       -> base, pool       (扁平 SoA BodyIr + 懒 TypeRefColumn + Witness 槽 + BodyIrBudget)
-  fcu (luna_fcu)               -> base, hir, pool, body_ir (24 AnalUnit + Linear InFlightGuard + 96B FnVerificationSummary + .flimg v5)
+  fcu (luna_fcu)               -> base, hir, pool, body_ir (24 AnalUnit + Linear InFlightGuard + 96B FnVerificationSummary + .flimg v7)
   resolution (luna_resolution) -> base, pool, body_ir, fcu (唯一权威 TraitSolver + ImplOverlay + PtcSolver)
   comptime (luna_comptime)     -> base, pool, body_ir, fcu, resolution (64-bit ComptimeVal + ComptimeArena + 无指针 Slots + 32-bit Bc + 效应回调)
   elab (luna_elab)             -> base, hir, pool, body_ir, fcu, resolution, comptime (direct_passing + await_fact/BoundedStackPool + probe_candidate + Linear TrialTx)
@@ -57,6 +57,8 @@ Layer 4 — 统一请求引擎与单二进制入口
 - `64..2^31`（`0x0000_0040..0x8000_0000`）：本地可写 16K 分块无锁 Slab 空间（最多 131,072 块、21.4 亿项，每块拥有独立 `extra` 缓冲，2 层无锁目录 O(1) 读取）；
 - `2^31..2^32-1`（`0x8000_0000..0xFFFF_FFFF`）：只读 `mmap` `.flimg` 连续虚拟挂载空间（21.4 亿项，跨无限数量上游镜像共享，64K 粗粒度目录 O(1) 定位，结构前缀入统一分片表 O(1) 去重，锚定项按单调 `decl_base..decl_end` 二分单镜像探测）；
 - `0xFFFF_FFFF`：未编码空值 niche。
+
+`.flimg` v7 为结构项和声明保存 128 位规范键。契约与验证摘要中的全局及线程局部存储引用以磁盘句柄写入，在挂载时重定位。局部位置编号保持原值，冷元数据不保存会话包编号。旧镜像需要重新生成。
 
 `.flimg` v5 同步将单镜像项上限放宽至 `2^31`（与 31 位 `DiskHandle` 同宽），并将 `DeclTable` 记录的 ABI/内建符号索引从 `flags` 高 26 位独立为专用 31 位字段（84 字节步长）。`DiskHandle` 的最高位区分本地项和导入项，其余 31 位保存索引。密集 ID 只接收最高位为零的值，越界时受检构造器返回空值。
 

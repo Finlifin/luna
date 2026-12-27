@@ -533,7 +533,14 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
             for j in 0usize..7usize {
                 let data = image.summary_extra(s.range(j).unwrap())!;
                 for k in 0usize..s.range(j).unwrap().len_usize() {
-                    words.push(flimg_reader.uint(data, k * 4usize, 4usize).as(u32));
+                    let raw = flimg_reader.uint(data, k * 4usize, 4usize).as(u32);
+                    let previous = if k == 0usize { 0u32 } else { words.get(words.len() - 1usize).unwrap() }
+                    if j < 2usize and verify_summary.fact_decl(k, previous) {
+                        let d = self.pool.mapped_decl_in(image.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!;
+                        words.push(d.raw_u32());
+                    } else {
+                        words.push(raw);
+                    }
                 }
             }
             s
@@ -752,4 +759,57 @@ test header_refresh_is_atomic_and_retries_transitive_failures {
     let answer = pt.ensure_unit(root, |p, _u| p.ensure_unit(header, |_q, _v| fresh)).unwrap();
     std.panic.assert_eq(answer, fresh);
     std.panic.assert(not fc.ref.deps.maybe_dirty(root));
+}
+
+test mounted_facts_relocate_both_place_ordinals_before_certificate_validation {
+    let prefix_path = std.fmt.format("/tmp/luna-place-prefix-{}.flimg", std.process.id());
+    let path = std.fmt.format("/tmp/luna-place-facts-{}.flimg", std.process.id());
+    let pkg = luna_base.PackageId.new(0u16).unwrap();
+    let host_target = luna_base.TargetSpec.host_x86_64_linux();
+    let first = do {
+        var src = Fcu.new(host_target);
+        let _ = src.ref.decls.add(.name = src.ref.strings.intern("unrelated").unwrap(), .exported = true);
+        src.export_flimg(pkg, prefix_path.as_str()).unwrap()
+    }
+    let (key, sealed_hash) = do {
+        var src = Fcu.new(host_target);
+        let global = src.ref.decls.add(.name = src.ref.strings.intern("global").unwrap(), .exported = true);
+        let tls = src.ref.decls.add(.name = src.ref.strings.intern("tls").unwrap(), .exported = true);
+        let method = src.ref.decls.add(.name = src.ref.strings.intern("load").unwrap(), .exported = true);
+        let words = [
+            4u32, 3u32, global.raw_u32(), 1u32, 4u32, 4u32, tls.raw_u32(), 0u32, 0u32,
+            1u32, 6u32, 3u32, 0u32, 0u32, 3u32, global.raw_u32(), 0u32, 0u32,
+        ];
+        std.panic.assert(src.ref.decls.set_contract(method, words.as_slice(), .trait_bound = words.as_slice()));
+        var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+        cert.footprint = ExtraSlice.new(0u32, 9u32).unwrap();
+        cert.reachability = ExtraSlice.new(9u32, 9u32).unwrap();
+        let sealed = cert.seal(src.ref.pool, words.as_slice()).unwrap();
+        let item = VerificationRecord { decl: method, summary: sealed, words: words.as_slice() }
+        std.panic.assert(src.ref.decls.publish_verified(src.ref.pool, [item].as_slice()));
+        let original = src.export_flimg(pkg, path.as_str()).unwrap();
+        let renumbered = src.export_flimg(luna_base.PackageId.new(77u16).unwrap(), path.as_str()).unwrap();
+        std.panic.assert_eq(original, renumbered);
+        (renumbered, sealed.summary_hash)
+    }
+    var fc = Fcu.new(host_target);
+    fc.mount_upstream_flimg(prefix_path.as_str(), first).unwrap();
+    fc.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let d = DeclId.new(3u32).unwrap();
+    let expected = [
+        4u32, 3u32, 1u32, 1u32, 4u32, 4u32, 2u32, 0u32, 0u32,
+        1u32, 6u32, 3u32, 0u32, 0u32, 3u32, 1u32, 0u32, 0u32,
+    ];
+    let saved = fc.certificate(d).unwrap().unwrap();
+    std.panic.assert_eq(saved.summary.summary_hash, sealed_hash);
+    for bound in [false, true] {
+        let words = fc.contract_words(d, .trait_bound = bound).unwrap().unwrap();
+        std.panic.assert_eq(words.len(), expected.len());
+        for j in 0usize..expected.len() {
+            std.panic.assert_eq(words.get(j).unwrap(), expected[j].*);
+            std.panic.assert_eq(saved.words.get(j).unwrap(), expected[j].*);
+        }
+    }
+    std.fs.remove_file(prefix_path.as_str()).unwrap();
+    std.fs.remove_file(path.as_str()).unwrap();
 }
