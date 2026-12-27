@@ -77,6 +77,7 @@ where
     impl use encode_bmi.bmi;
     impl use encode_avx2.avx2;
     impl use encode_float.float;
+    impl use encode_literal.scalar_literal;
 }
 
 impl CodeBuffer<.A = A, .allocator = alloc>
