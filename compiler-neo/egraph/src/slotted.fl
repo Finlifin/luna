@@ -550,15 +550,15 @@ where
         mix_enode_u64(acc)
     }
 
-    fn try_build_slot_map(*self, vals: Slice<u16>) -> ![AllocErr, EGraphErr] SmallSlotMap
+    fn try_build_slot_map(*self, vals: Vec<u16, .A = A, .allocator = alloc>) -> ![AllocErr, EGraphErr] SmallSlotMap
     where
-        outcomes self.mutate_view_outcomes(alloc, self.classes_view()) and read(vals),
+        outcomes self.mutate_view_outcomes(alloc, self.classes_view()) and read(vals'cell, vals.buffer()),
     {
         let n = vals.len();
         if n <= MAX_INLINE_SLOTS {
             var fits_inline = true;
             for i in 0usize..n {
-                let v = vals[i].*;
+                let v = vals.get(i).unwrap();
                 if v >= 0xFEu16 and v != SLOT_BOUND_U16 {
                     fits_inline = false;
                     break;
@@ -568,7 +568,7 @@ where
                 var out = SmallSlotMap.EMPTY;
                 out.len = n.as(u8);
                 for i in 0usize..n {
-                    let v = vals[i].*;
+                    let v = vals.get(i).unwrap();
                     out.slots[i].* = if v == SLOT_BOUND_U16 { SLOT_BOUND_U8 } else { v.as(u8) }
                 }
                 return out;
@@ -578,7 +578,7 @@ where
         let slice_meta = ExtraSlice.new(start.as(u32), n.as(u32)).ok_or(EGraphErr.SlotArityOverflow)!;
         self.extra_slots.try_reserve(n)!;
         for i in 0usize..n {
-            let sid = SlotId.new(vals[i].*).ok_or(EGraphErr.InvalidSlotId)!;
+            let sid = SlotId.new(vals.get(i).unwrap()).ok_or(EGraphErr.InvalidSlotId)!;
             self.extra_slots.try_push(sid)!;
         }
         var out = SmallSlotMap.EMPTY;
@@ -661,7 +661,10 @@ where
         }
     }
 
-    pub fn find(*self, id: EClassId) -> EClassId {
+    pub fn find(*self, id: EClassId) -> EClassId
+    where
+        outcomes read(self, self.uf_parent.buffer()) and system(),
+    {
         var cur = id.raw_u32();
         var hops: usize = 0usize;
         while cur.as(usize) < self.uf_parent.len() {
@@ -994,9 +997,9 @@ where
                 }
             }
             n_free = free_vec.len();
-            free_order = self.try_build_slot_map(free_vec.as_slice())!;
-            norm_l = self.try_build_slot_map(norm_l_vec.as_slice())!;
-            norm_r = self.try_build_slot_map(norm_r_vec.as_slice())!;
+            free_order = self.try_build_slot_map(free_vec)!;
+            norm_l = self.try_build_slot_map(norm_l_vec)!;
+            norm_r = self.try_build_slot_map(norm_r_vec)!;
         }
 
         var lc = if lhs is l? do { self.find(l.class_id) } else { null }
@@ -1572,7 +1575,7 @@ where
                 out_vals.try_push(s)!;
             }
         }
-        let out_slots = self.try_build_slot_map(out_vals.as_slice())!;
+        let out_slots = self.try_build_slot_map(out_vals)!;
         AppliedId { class_id: body.class_id, slots: out_slots }
     }
 

@@ -1092,8 +1092,8 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(graph, db, table, eg)
-            and read(db.separated_view(), db.sep_buckets_view(), db.sep_next_view())
+        modify(graph, db, table)
+            and read(eg'cell, eg'reach, db.separated_view(), db.sep_buckets_view(), db.sep_next_view())
             and kill(table.all_views())
             and heap_effect(),
 {
