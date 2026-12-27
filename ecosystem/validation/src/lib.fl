@@ -10,3 +10,15 @@ pub use traits.Validate;
 pub mod attrs {
     pub use .attrs_impl.{custom_rule, format, max_len, min_len, nested, non_empty, pattern, range_f64, range_i64, range_u64}
 }
+
+test report_retires_owned_paths_and_reuses_its_storage {
+    let report = ValidationReport.new();
+    std.panic.assert(report.ref.is_valid());
+    report.ref.push_issue("profile.name", "empty", "a name is required");
+    report.ref.push_issue("profile.age", "range", "out of range");
+    std.panic.assert(report.ref.issue_count() == 2usize);
+    report.ref.clear();
+    std.panic.assert(report.ref.is_valid());
+    report.ref.push_issue("other", "empty", "value required");
+    std.panic.assert(report.into_result() matches error ValidationErr.RuleFailed);
+}
