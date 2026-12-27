@@ -333,6 +333,22 @@ impl:binders Binder {
             .receiver = receiver, .local = self.pool_local.*,
         )! { _ => return error ElabErr.InvalidType, }
         return error ElabErr.InvalidType while domain.has_runtime_env();
+        let pending = if self.invocations.*.is_some() { self.invocations.* } else { self.collectors.* }
+        if pending is calls? do {
+            if ingest.builtin_trait(self.fc.*, self.input.*, "VariadicCollector") is iface? do {
+                let target = [domain.core];
+                if luna_pool.all_closed(pool, target.as_slice()) and luna_pool.all_closed(pool, args) {
+                    let site = infra_invocations.Site {
+                        caller: self.decl.*,
+                        expression: self.owner.node.*,
+                        callee: iface,
+                        domain: domain.core,
+                        collector: true,
+                    }
+                    return calls.demand(site, Slice<TypeRef>.empty(), args);
+                }
+            }
+        }
         var words = Vec<u32>.with_capacity(args.len() + 3usize);
         words.push(domain.core.raw_u32());
         words.push(u32.MAX);

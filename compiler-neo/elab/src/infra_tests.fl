@@ -2497,3 +2497,71 @@ fn check_collector_bitmap(fc: *Fcu, pair: DeclId, mixed: DeclId) {
     std.panic.assert_eq(fc.pool.variadic_arity(c), 1u32);
     std.panic.assert_eq(fc.strings.get(fc.pool.function_abi(c).unwrap()).unwrap(), "c");
 }
+
+test normal_form_arguments_run_the_comptime_collector_before_interning {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src =
+        "pub struct Seq where T {} "
+        "pub const Tuple: pure comptime fn<...Es: Seq<Type>> -> Type = .Tuple'builtin; "
+        "pub trait VariadicCollector { "
+        "    comptime fn comptime_variadic_collect(args: S) -> Self where S; "
+        "} "
+        "pub struct Batch { accepted: bool, } "
+        "comptime impl VariadicCollector for Batch { "
+        "    comptime fn comptime_variadic_collect(args: S) -> Batch where S { Batch { accepted: true } } "
+        "} "
+        "pub pure comptime fn Pack<...elements: Batch> -> Type; "
+        "typealias Static = Pack<u8, bool>; "
+        "typealias Empty = Pack<>; "
+        "comptime fn Make(t: Type) -> Type { Pack<t, bool> } "
+        "const Computed: Type = Make(u8); "
+        "const Lexical: Type = Pack<u8, bool>; "
+        "pub pure comptime fn Tagged<...elements: Batch, .tag: bool = false> -> Type; "
+        "comptime fn Ordered() -> Type { "
+        "    var trace = 0u32; "
+        "    let result = Tagged<do { trace = trace * 10u32 + 1u32; true }, "
+        "        .tag = do { trace = trace * 10u32 + 2u32; true }, "
+        "        ...do { trace = trace * 10u32 + 3u32; (false, true) }>; "
+        "    if trace == 123u32 { result } else { u8 } "
+        "} "
+        "const Mixed: Type = Ordered();";
+    let file = frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    var builder = ImplIndexBuilder.new();
+    let indexed = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => std.panic.panic("collector impl {} {}", d.code.number, d.message.as_str()),
+    }
+    indexed.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = PerThread<fc.ref>.new(0u16);
+    register(input, pt.ref);
+    let direct = sigs.published_sig(fc.ref, find(fc.ref, input, "Static")).unwrap();
+    let empty = sigs.published_sig(fc.ref, find(fc.ref, input, "Empty")).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(direct), RawTermTag.normal_form_type);
+    std.panic.assert_eq(fc.ref.pool.extra_word(direct, 1usize), 1u32);
+    let carrier = TermId.from_raw(fc.ref.pool.extra_word(direct, 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(carrier), RawTermTag.val_nominal);
+    std.panic.assert_eq(fc.ref.pool.extra_word(carrier, 2usize), 1u32);
+    let accepted = TermId.from_raw(fc.ref.pool.extra_word(carrier, 3usize).unwrap()).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(accepted), RawTermTag.val_bool);
+    std.panic.assert_eq(fc.ref.pool.data_of(accepted), 1u32);
+    std.panic.assert_eq(direct, empty);
+    let computed = infra_eval.elaborate_const_val(pt.ref, input, find(fc.ref, input, "Computed"))# {
+        emit_diag(d) => std.panic.panic("computed pack {} {}", d.code.number, d.message.as_str()),
+    }
+    std.panic.assert_eq(computed.unwrap(), direct);
+    let lexical = infra_eval.elaborate_const_val(pt.ref, input, find(fc.ref, input, "Lexical"))# {
+        emit_diag(d) => std.panic.panic("lexical pack {} {}", d.code.number, d.message.as_str()),
+    }
+    std.panic.assert_eq(lexical.unwrap(), direct);
+    let mixed = infra_eval.elaborate_const_val(pt.ref, input, find(fc.ref, input, "Mixed"))# {
+        emit_diag(d) => std.panic.panic("ordered inputs {} {}", d.code.number, d.message.as_str()),
+    }
+    let tagged = mixed.unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(tagged), RawTermTag.normal_form_type);
+    std.panic.assert_eq(fc.ref.pool.extra_word(tagged, 0usize), find(fc.ref, input, "Tagged").raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(tagged, 2usize), carrier.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.extra_word(tagged, 3usize), accepted.raw_u32());
+}

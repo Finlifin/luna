@@ -186,7 +186,35 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         } else if self.input.default_owner.*.is_none() or unit.owner.* == self.source_owner() {
             binder.alias_args = sigs.unit_alias_args(unit);
         }
-        binder.resolve(id)
+        self.resolve_collectors(binder, id)
+    }
+
+    -- The lexical and item-header binders share the same invocation path.
+    -- Retry just the term walk and reuse earlier answers by occurrence.
+    fn resolve_collectors(*self, scope: sigs.Binder, id: HirNodeId) -> !ElabErr TermId {
+        var binder = scope;
+        var calls = infra_invocations.Invocations.new();
+        let pt = self.pt.*;
+        let unit = self.unit.*;
+        binder.collectors = calls.ref;
+        while true {
+            return binder.resolve(id)! {
+                .UnresolvedMandatoryObligation if calls.pending.is_some() => {
+                    let site = calls.pending.unwrap();
+                    let scope = self.input.*.for_decl(site.caller).ok_or(ElabErr.InvalidDeclaration)!;
+                    let mark = unit.body.checkpoint();
+                    let answer = calls.collect(pt, scope, site, unit) match {
+                        root! => self.fold_term(root, .failure = luna_base.diag_codes.E2502),
+                        error err => error err,
+                    }
+                    unit.body.rollback(mark);
+                    calls.ref.complete(site, answer!);
+                    continue;
+                },
+                err => return error err,
+            }
+        }
+        error ElabErr.UnresolvedMandatoryObligation
     }
 
     -- Resolve the formal in the lexical frame before substituting the

@@ -229,7 +229,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             binder.alias_args = sigs.unit_alias_args(self.unit.*);
         }
 
-        let core = binder.resolve(id)!;
+        let core = self.resolve_collectors(binder, id)!;
         let env = fc.pool.intern_env(scope.atoms.as_slice());
         fc.pool.try_instantiate(TypeRef.with_env(core, env), Slice<TypeRef>.empty(), .local = self.pt.*.pool_local).unwrap()
     }

@@ -351,6 +351,9 @@ struct Binder {
     inline_indices: ?Slice<expr_iteration.InlineIndex> = null,
     quote_captures: ?cmtt.QuoteCaptures = null,
     invocations: ?*infra_invocations.Invocations = null,
+    -- Local type queries must request collectors without forcing unrelated
+    -- ordinary comptime calls that are still allowed to remain residual.
+    collectors: ?*infra_invocations.Invocations = null,
     runtime_scope: ?*expr_runtime.RuntimeScope = null,
 
     -- An enclosing impl shares type substitution slots, but must not
@@ -412,6 +415,7 @@ impl Binder {
         child.failure = self.failure.*;
         child.evidence = self.evidence.*;
         child.invocations = self.invocations.*;
+        child.collectors = self.collectors.*;
         child.obligations = self.obligations.*;
         child.depth = self.depth.* + 1u32;
         return error ElabErr.BudgetExhausted while child.depth >= 128u32;

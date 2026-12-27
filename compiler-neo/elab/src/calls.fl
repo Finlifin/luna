@@ -38,6 +38,7 @@ struct Argument {
     via_protocol: bool = false,
     item_start: usize = 0usize,
     item_count: usize = 0usize,
+    position: ?usize = null,
     extended: bool = false,
     c_argument: bool = false,
     static_input: bool = false,
@@ -46,6 +47,30 @@ struct Argument {
 }
 
 derive Clone, Copy for Argument;
+
+-- Keep a producer slot per written argument, not per eventual tuple
+-- field. One spread can supply many fields but runs exactly once.
+struct SourceOrder {
+    positions: Vec<usize> = Vec<usize>.new(),
+    bindings: Vec<?ExprId> = Vec<?ExprId>.new(),
+}
+
+impl SourceOrder {
+    fn bind(*self, at: usize, item: expr_sequences.Temporary) -> !ElabErr ExprId {
+        return error ElabErr.InvalidCall while at >= self.bindings.len()
+            or self.bindings.get(at).unwrap().is_some();
+        self.bindings.set(at, item.binding);
+        item.value
+    }
+
+    fn steps(*self) -> !ElabErr Vec<ExprId> {
+        var result = Vec<ExprId>.with_capacity(self.bindings.len());
+        for i in 0usize..self.bindings.len() {
+            result.push(self.bindings.get(i).unwrap().ok_or(ElabErr.InvalidCall)!);
+        }
+        result
+    }
+}
 
 fn static_target(body: *BodyIr, id: ExprId, witness: bool) -> !ElabErr ?DeclId {
     let view = BodyExprView<.body = body> { id: id }
@@ -1484,7 +1509,11 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         .c_variadic: bool = false,
         .ext_call: bool = false,
         .ext_items: ?*Vec<HirNodeId> = null,
+        .order: ?*SourceOrder = null,
     ) -> !ElabErr void {
+        if order is plan? do {
+            for i in 1usize..n.children.len_usize() { plan.bindings.push(null); }
+        }
         var reserved = Vec<bool>.new();
         for i in 0usize..count {
             if self.collects_at(signature, input, params, i) {
@@ -1608,13 +1637,20 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             item_start: items.len(), item_count: 1usize,
                         });
                     } else {
-                        let last = args.len() - 1usize;
+                        var last = args.len() - 1usize;
+                        if order.is_some() {
+                            while last > 0usize and args.get(last).unwrap().index != index {
+                                last -= 1usize;
+                            }
+                        }
                         let prior = args.get(last).unwrap();
                         return error ElabErr.InvalidCall while prior.index != index
-                            or not prior.via_protocol or prior.extended;
+                            or not prior.via_protocol or prior.extended
+                            or prior.item_start + prior.item_count != items.len();
                         args[last].item_count.* += 1usize;
                     }
 
+                    if order is plan? do { plan.positions.push(i - 1usize); }
                     items.push(source);
                     next = index;
                     continue;
@@ -1623,7 +1659,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 next = index + 1usize;
             }
             return error ElabErr.InvalidCall while index >= count or parameter_at(args.as_slice(), index);
-            args.push(Argument { source: source, index: index });
+            args.push(Argument { source: source, index: index, position: i - 1usize });
         }
 
         for i in 0usize..count {
@@ -1754,7 +1790,14 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         shape
     }
 
-    fn collect_spread(*self, n: HirNode, target_type: TypeRef, items: Slice<HirNodeId>) -> !ElabErr ExprId {
+    fn collect_spread(
+        *self,
+        n: HirNode,
+        target_type: TypeRef,
+        items: Slice<HirNodeId>,
+        .order: ?*SourceOrder = null,
+        .offset: usize = 0usize,
+    ) -> !ElabErr ExprId {
         -- Specification operands are checked as views in source order.
         -- Only ordinary custom destinations need a collector witness.
         let views = target_type == ty(TermId.ty_memory_view) and self.in_spec_context();
@@ -1779,14 +1822,22 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             if item.element matches .clause(.expand_argument) {
                 let value = self.check(self.child(item, 0usize)!, null)!;
-                let one = self.materialize(item, value)!.append(steps.ref);
+                let temp = self.materialize(item, value)!;
+                let one = if order is plan? do {
+                    plan.bind(plan.positions.get(offset + j).ok_or(ElabErr.InvalidCall)!, temp)!
+                } else {
+                    temp.append(steps.ref)
+                }
                 self.expand_sequence(item, one, values.ref)!;
                 continue;
             }
 
             let want: ?TypeRef = if fields.ref is shape? do { shape.at(values.len()) } else { null }
             let value = if views { infra_contracts.view(self, id)! } else { self.check(id, want)! }
-            if spread {
+            if order is plan? do {
+                let temp = self.materialize(item, value)!;
+                values.push(plan.bind(plan.positions.get(offset + j).ok_or(ElabErr.InvalidCall)!, temp)!);
+            } else if spread {
                 values.push(self.materialize(item, value)!.append(steps.ref));
             } else {
                 values.push(value);

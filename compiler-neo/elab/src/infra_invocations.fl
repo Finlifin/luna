@@ -9,6 +9,7 @@ use luna_base.{DeclId, emit_diag}
 use luna_comptime.VmBudget;
 use luna_fcu.{Fcu, Observation, PerThread}
 use luna_hir.HirNodeId;
+use luna_body_ir.{ExprId, RawOp}
 use luna_pool.{FrozenConstant, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -18,6 +19,7 @@ struct Site {
     expression: HirNodeId,
     callee: DeclId,
     domain: TermId,
+    collector: bool = false,
 }
 
 derive Copy, Clone, Eq for Site;
@@ -75,19 +77,52 @@ impl Invocations {
         error ElabErr.UnresolvedMandatoryObligation
     }
 
+    -- The header walk has already reduced these inputs in lexical order.
+    -- Build the ordinary comptime collector call from the frozen operands.
+    -- Rechecking their syntax would run producers twice on replay.
+    fn collect(
+        *self,
+        pt: *PerThread<fc>,
+        input: UnitInput,
+        site: Site,
+        unit: *UnitElab,
+    ) -> !ElabErr ExprId where quote fc: *Fcu {
+        let result = TypeRef.pure_core(site.domain);
+        let n = input.hir.node(site.expression).ok_or(ElabErr.InvalidDeclaration)!;
+        var state = exprs.Expressions<fc, exprs.ComptimeOwner> {
+            pt: pt,
+            input: input,
+            unit: unit,
+            returns: result,
+            site: site.expression,
+            frames: Vec<exprs.Frame>.new(),
+        }
+        let call = state.ref.protocol_call(result, .variadic_collector, .comptime_phase, Slice<TypeRef>.empty())!;
+        var fields = Vec<ExprId>.new();
+        for i in 0usize..self.args.len() {
+            let item = self.args.get(i).unwrap();
+            let domain = frozen_domain(fc, item)!;
+            let op = if domain == TermId.ty_type { RawOp.type_value } else { RawOp.comptime_value }
+            fields.push(state.ref.emit(n, op, item.raw_u32().as(u64), TypeRef.pure_core(domain)));
+        }
+        let product = state.ref.argument_tuple(n, Slice<ExprId>.empty(), fields.as_slice())!;
+        state.ref.collect_arguments(n, call, product)!
+    }
+
     fn evaluate(
         *self,
         pt: *PerThread<fc>,
         source: UnitInput,
     ) -> #emit_diag !ElabErr void where quote fc: *Fcu {
         let site = self.pending.*.ok_or(ElabErr.InvalidDeclaration)!;
-        let d = site.callee;
+        let d = if site.collector { site.caller } else { site.callee }
         let input = source.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
         let owner = input.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
-        return error ElabErr.InvalidCall while owner.body.is_none();
-        pt.observe(Observation.new(.src_body_hash, d.raw_u32().as(u64), owner.body_hash));
-
-        if owner.item_tag == .const_def {
+        if not site.collector {
+            return error ElabErr.InvalidCall while owner.body.is_none();
+            pt.observe(Observation.new(.src_body_hash, d.raw_u32().as(u64), owner.body_hash));
+        }
+        if not site.collector and owner.item_tag == .const_def {
             var cached_in_fcu = false;
             let term = if
                 fc.const_value(d)! {
@@ -121,18 +156,28 @@ impl Invocations {
 
         var unit = UnitElab.new(d);
         unit.ref.subst.extend_from_slice(self.substitutions.as_slice());
-        sigs.bind_parameters<fc>(input, unit.ref)!;
+        if site.collector {
+            ingest.register_protocols<fc>(input, unit.ref);
+        } else {
+            sigs.bind_parameters<fc>(input, unit.ref)!;
+        }
 
         let result = TypeRef.pure_core(site.domain);
         unit.result = result;
         unit.expected = site.domain;
 
-        let value = exprs.elaborate_body(pt, input, unit.ref)#! {
-            err => {
-                self.diagnosed.* = true;
-
-                return error err;
-            },
+        let value = if site.collector {
+            let root = self.collect(pt, input, site, unit.ref)!;
+            -- The values are already operands of the new root.
+            self.args.truncate(0usize);
+            root
+        } else {
+            exprs.elaborate_body(pt, input, unit.ref)#! {
+                err => {
+                    self.diagnosed.* = true;
+                    return error err;
+                },
+            }
         }
 
         infra_eval.flush_source_diags(unit.ref)#!;
@@ -160,8 +205,36 @@ impl Invocations {
 
         return error ElabErr.InvalidType while site.domain == TermId.ty_type and fc.pool.sort(term) != .ty;
         self.remaining.* = budget.max_steps.saturating_sub(1u64);
-        self.done.push(Answer { site: site, value: term });
+        self.complete(site, term);
+    }
+
+    fn complete(*self, site: Site, value: TermId) {
+        self.done.push(Answer { site: site, value: value });
         self.pending.* = null;
         self.cursor.* = 0usize;
+    }
+}
+
+-- Only reconstruct domains carried by the value itself. Open and erased
+-- values require the expression checker and its lexical type information.
+fn frozen_domain(fc: *Fcu, t: TermId) -> !ElabErr TermId {
+    return TermId.ty_type while fc.pool.sort(t) == .ty;
+    fc.pool.tag_of(t) match {
+        .val_unit => TermId.ty_unit,
+        .val_bool => TermId.ty_bool,
+        .val_char => TermId.ty_char,
+        .val_str => TermId.ty_str,
+        .val_symbol => TermId.ty_symbol,
+        .val_int or .val_int_big => TermId.ty_integer,
+        .val_decimal => TermId.ty_float,
+        .val_f16 => TermId.ty_f16,
+        .val_bf16 => TermId.ty_bf16,
+        .val_f32 => TermId.ty_f32,
+        .val_f64 => TermId.ty_f64,
+        .val_nominal or .val_list_concat => {
+            let raw = fc.pool.extra_word(t, 0usize).ok_or(ElabErr.InvalidType)!;
+            TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!
+        },
+        _ => error ElabErr.UnresolvedMandatoryObligation,
     }
 }
