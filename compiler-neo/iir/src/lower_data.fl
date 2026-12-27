@@ -110,11 +110,11 @@ impl:values Lower {
     -- Only open identities consume a physical argument. An unresolved
     -- binder must never reach the backend as a literal.
     fn term_value(*self, f: Frame, t: TermId) -> !IirVerifyErr IirInstId {
-        let pool = self.fc.*.pool;
-        if pool.sort(t) != .runtime_val {
+        if self.fc.*.pool.sort(t) != .runtime_val {
             return self.push(f, RawIirOp.lit_term, t.raw_u32().as(u64));
         }
         let actual = self.specialize(TypeRef.pure_core(t))!;
+        let pool = self.fc.*.pool;
         let tag = pool.tag_of(actual.core);
         if tag.is_runtime_global() {
             let id =

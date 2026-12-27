@@ -413,8 +413,7 @@ where A :- Allocator, quote alloc: lift *A, requires separated(unit, side)
     let spans = unit.spans.as_slice();
     let envs = unit.envs.as_slice();
     let has_envs = not envs.is_empty();
-    let extra = unit.extra.as_slice();
-    let extra_len = extra.len();
+    let extra_len = unit.extra.len();
     let locals = unit.locals.as_slice();
     let locals_len = locals.len();
     for i in 0usize..n {
@@ -429,6 +428,9 @@ where A :- Allocator, quote alloc: lift *A, requires separated(unit, side)
         let env = if has_envs { envs[i].* } else { RuntimeEnvId.empty }
         types.check(TypeRef.with_env(ty, env))!;
 
+        -- Type checking may intern a new term. Borrow the packet data
+        -- for this instruction only, after resolving its type.
+        let extra = unit.extra.as_slice();
         let data = datas[i].*;
         if not op.is_packet() {
             op match {

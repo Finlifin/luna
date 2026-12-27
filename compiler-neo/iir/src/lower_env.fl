@@ -48,10 +48,10 @@ where
 
 impl:carriers Lower {
     fn carried_atoms(*self, arguments: InstanceArgs) -> !IirVerifyErr Vec<RuntimeAtom> {
-        let body = self.body.*;
         var atoms = Vec<RuntimeAtom>.new();
         for i in 0usize..arguments.len() {
-            let arg = arguments.get(body.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            let words = self.body.*.extra_slice();
+            let arg = arguments.get(words, i).ok_or(IirVerifyErr.MalformedTypeRef)!;
             let t = self.specialize(arg)!;
             self.append_origins(t, atoms.ref)!;
         }

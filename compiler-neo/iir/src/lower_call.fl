@@ -89,17 +89,20 @@ impl:calls Lower {
         w: BodyWitnessRecord,
         trait_args: Slice<TypeRef>,
     ) -> !IirVerifyErr SelectedWitness {
+        -- Specialization may append declarations. Bind the solver's
+        -- runtime identity only after the subject has been specialized.
+        let actual = self.specialize(w.subject)!;
         let fc = self.fc.*;
-        self.select_witness_impl_in<fc>(w, trait_args)
+        self.select_witness_impl_in<fc>(w, trait_args, actual)
     }
 
     fn select_witness_impl_in(
         *self,
         w: BodyWitnessRecord,
         trait_args: Slice<TypeRef>,
+        actual: TypeRef,
     ) -> !IirVerifyErr SelectedWitness where quote fc: *Fcu {
         let world = self.overlay.*.ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
-        let actual = self.specialize(w.subject)!;
         var witness = BodyIrBuilder.new(self.body.*.owner.*);
         var delivery = Vec<RuntimeDelivery>.new();
         let (_, canonical_env) =

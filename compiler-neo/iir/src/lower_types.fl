@@ -228,6 +228,9 @@ impl:types Lower {
 
         if self.carried.* is carriers? do {
             return error IirVerifyErr.DanglingRuntimeEnv while carriers.len() + count > u16.MAX.as(usize);
+            -- Publish the complete prefix before mapping incoming atoms.
+            -- No partial table escapes if a carrier is ill-typed.
+            var prefix = Vec<RuntimeEnvParam>.with_capacity(carriers.len() + count);
             for i in 0usize..carriers.len() {
                 let t = carriers[i].core.*;
                 let local =
@@ -243,10 +246,7 @@ impl:types Lower {
                             payload_b: i.as(u32),
                         },
                     );
-                self
-                    .out
-                    .*
-                    .env_params
+                prefix
                     .push(
                         RuntimeEnvParam {
                             local: local,
@@ -256,6 +256,7 @@ impl:types Lower {
                         },
                     );
             }
+            self.out.*.env_params.* = prefix;
         }
 
         for i in 0usize..count {

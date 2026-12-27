@@ -377,14 +377,15 @@ impl:control Lower {
         } else {
             let label = self.error_label(part.tag)!;
             let tag = self.row_tag(owner, label)!;
-            if tag == 0u32 { pool.extra_word(owner, 0usize).ok_or(invalid)! } else { label }
+            if tag == 0u32 { self.fc.*.pool.extra_word(owner, 0usize).ok_or(invalid)! } else { label }
         }
         let child = TermId.from_raw(raw).ok_or(invalid)!;
+        let current = self.fc.*.pool;
 
         -- A borrowed projection continues at the address of the active
         -- payload. Preserve its pointer layer even when T itself is *U.
-        let core = if owner == t.core { child } else { pool.alloc_term(RawTermTag.pointer, raw) }
-        pool.try_instantiate(TypeRef.with_env(core, t.env), Slice<TypeRef>.empty()).unwrap()
+        let core = if owner == t.core { child } else { current.alloc_term(RawTermTag.pointer, raw) }
+        current.try_instantiate(TypeRef.with_env(core, t.env), Slice<TypeRef>.empty()).unwrap()
     }
 
     fn projected_error_row(
