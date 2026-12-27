@@ -1233,3 +1233,29 @@ pub fn main() -> i32 {
     );
     assert_has_error_code(&bad, 7302, "sibling view must remain invalidated");
 }
+
+#[test]
+fn empty_result_view_excludes_implicit_element_sources_only() {
+    let detached = check_source(
+        "detached_generic_input",
+        r#"use std.prelude.*;
+struct Reader where T { input: str }
+impl Reader<T> where T {
+    pub fn next(*self) -> &empty_view() ?T { null }
+}
+pub fn collect(comptime T: Type, input: str) -> &empty_view() Vec<T> {
+    var reader = Reader<T> { input: input }
+    var result = Vec<T>.new();
+    while reader.ref.next() is item? do { result.push(item); }
+    result
+}
+"#,
+    );
+    assert_eq!(detached.error_count, 0, "{:?}", detached.diagnostics);
+
+    let retained = check_source(
+        "retained_generic_input",
+        "pub fn invalid(value: T) -> &empty_view() T where T { value }",
+    );
+    assert_has_error_code(&retained, 7304, "a real input dependency must remain visible");
+}

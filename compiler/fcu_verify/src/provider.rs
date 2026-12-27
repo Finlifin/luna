@@ -314,7 +314,7 @@ impl CalleeContractView {
         }
 
         if let Some(s) = sig {
-            crate::memory_effects::append_parametric_reachability(fcu, s.sig, &mut reachability);
+            crate::memory_effects::append_parametric_reachability(fcu, &s, &mut reachability);
         }
 
         let (purity_tier, memory_effect) = if is_pure {

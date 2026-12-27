@@ -594,10 +594,19 @@ fn callable_param_returns_any_tparam(
 /// (or produced via a higher-order callback parameter returning `T`, Issue 0103).
 pub(crate) fn append_parametric_reachability(
     fcu: &fcu::Fcu,
-    sig_term: TermId,
+    signature: &fcu::DeclSigData,
     reachability: &mut Vec<ReachabilityEdge>,
 ) {
     use semantic_pool::{Primitive, TermData};
+    // Only the exact, resolved empty-view contract excludes implicit sources.
+    // Keep all inferred edges: the boundary must reject an implementation
+    // that actually returns an input despite declaring an empty result.
+    if SignatureGuarantee::decode(fcu.pool.extra_slice(signature.result_guarantees))
+        .any(|g| g == SignatureGuarantee::ReachEmpty)
+    {
+        return;
+    }
+    let sig_term = signature.sig;
     let has_explicit_param_reach = reachability.iter().any(|e| e.source_kind.is_param());
     let mut cur = sig_term;
     let (params, result) = loop {
@@ -2958,7 +2967,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             }
             let mut param_edges = Vec::new();
-            append_parametric_reachability(self.pt.fcu, sig.sig, &mut param_edges);
+            append_parametric_reachability(self.pt.fcu, sig, &mut param_edges);
             for pe in param_edges {
                 if !edges.contains(&pe) {
                     edges.push(pe);
@@ -23732,7 +23741,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             && let Some(impl_sig) = self.pt.fcu.decls.sigs.get(self.body.header.decl.0)
         {
             let mut param_edges = Vec::new();
-            append_parametric_reachability(self.pt.fcu, impl_sig.sig, &mut param_edges);
+            append_parametric_reachability(self.pt.fcu, impl_sig, &mut param_edges);
             for pe in param_edges {
                 if pe.source_kind.is_param() && !parametric_slots.contains(&pe.param_slot) {
                     parametric_slots.push(pe.param_slot);
@@ -24867,7 +24876,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         })
                         .collect();
                     let before_len = param_edges.len();
-                    append_parametric_reachability(self.pt.fcu, sig.sig, &mut param_edges);
+                    append_parametric_reachability(self.pt.fcu, sig, &mut param_edges);
                     for pe in param_edges.into_iter().skip(before_len) {
                         if pe.source_kind.is_param() {
                             declared.push((pe.param_slot, Projection::Whole));
@@ -25641,7 +25650,7 @@ pub fn verify_memory_effects(
         }
     }
     if let Some(sig) = verifier.pt.fcu.decls.sigs.get(body.header.decl.0) {
-        append_parametric_reachability(verifier.pt.fcu, sig.sig, &mut verifier.output.reachability);
+        append_parametric_reachability(verifier.pt.fcu, sig, &mut verifier.output.reachability);
     }
 
     // 5. Certify `param_contracts` (`noalias`, `readonly`, `writeonly`, `nocapture`).
