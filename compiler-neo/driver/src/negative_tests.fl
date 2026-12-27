@@ -263,6 +263,30 @@ test an_inferred_field_retains_the_original_borrow {
     );
 }
 
+test a_disjoint_writer_cannot_alias_a_direct_or_nested_buffer {
+    let valid =
+        "use std.prelude.*; struct Item { name: String } struct Batch { name: String, items: "
+        "Vec<Item> } pub fn render(batch: *Batch, out: *W) where W :- "
+        "builtin.fmt.ByteWriter, requires separated(batch, out), requires "
+        "separated(batch.items.buffer(), out), requires "
+        "separated(batch.items.elements().name.buffer(), out) { out.write_byte(1u8)! { _ => "
+        "{}, }; } fn run() { var items = Vec<Item>.new(); items.push(Item { name: "
+        "String.new() }); var data = Vec<Batch>.new(); data.push(Batch { name: String.new(), "
+        "items: items }); var out = String.new(); for i in 0usize..data.len() { "
+        "render(data[i], out.ref); } }";
+    let bad0 =
+        "use std.prelude.*; struct Item { name: String } struct Batch { name: String, items: "
+        "Vec<Item> } pub fn render(batch: *Batch, out: *W) where W :- "
+        "builtin.fmt.ByteWriter, requires separated(batch, out), requires "
+        "separated(batch.items.buffer(), out), requires "
+        "separated(batch.items.elements().name.buffer(), out) { out.write_byte(1u8)! { _ => "
+        "{}, }; } fn run() { var items = Vec<Item>.new(); items.push(Item { name: "
+        "String.new() }); var data = Vec<Batch>.new(); data.push(Batch { name: String.new(), "
+        "items: items }); var out = String.new(); for i in 0usize..data.len() { "
+        "render(data[i], data[i].items[0usize].name); } }";
+    repair(7307u16, bad0, valid, .sysroot = "library");
+}
+
 test a_single_footprint_resolves_overlapping_actuals_before_invalidation {
     repair(
         7302u16,
