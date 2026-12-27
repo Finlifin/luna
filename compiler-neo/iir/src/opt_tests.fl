@@ -490,3 +490,78 @@ test remap_type_ref_env_remaps_local_field_rigid_bound_and_keeps_globals {
         remap_type_ref_env(pool.ref, src.ref, local_remap.ref, TypeRef.pure_core(TermId.ty_u64));
     std.panic.assert(mapped_empty.env.is_empty());
 }
+
+test effect_permissions_include_instantiated_arguments_and_fallback_evidence {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let op = DeclId.new(7u32).unwrap();
+    let a = pool.effect_result(TermId.ty_void, op, [TermId.ty_bool].as_slice()).raw_u32();
+    let b = pool.effect_result(TermId.ty_void, op, [TermId.ty_u32].as_slice()).raw_u32();
+    let sig = pool.intern(.function, 0u32, [ty.term().raw_u32(), 0u32].as_slice()).raw_u32();
+    let granted = pool.application(.nominal, op, [TermId.ty_bool].as_slice());
+    let row = pool.intern(.effect_row, 0u32, [1u32, granted.raw_u32()].as_slice());
+    let allowed = luna_pool.EffectRowId.from_term(pool.ref, row).unwrap();
+
+    for key in [a, b, 0u32] {
+        var ir = empty(ty);
+        let request = [7u32, 0u32, 0u32, key, sig, 0u32];
+        let req = emit(ir.ref, .effect_request, Slice<IirInstId>.empty(), request.as_slice(), ty);
+        ir.root = req;
+        ir.effect_row = allowed;
+        if key == a {
+            verify_iir_unit(ir.ref, pool.ref).unwrap();
+        } else {
+            std
+                .panic
+                .assert(
+                    verify_iir_unit(ir.ref, pool.ref) matches error pipeline.IirVerifyErr.UnverifiedEffect,
+                );
+        }
+
+        ir.patterns.hot.push(PatHotRow { op: RawPatOp.tuple, data: 0u64 });
+        ir.patterns.spans.push(origin());
+        let arm = literal(ir.ref, .lit_u64, 42u64, ty);
+        let slot = [1u32, 0u32, 7u32, a, 0u32, u32.MAX, sig, 0u32, 1u32, 0u32, u32.MAX, 1u32];
+        ir.root = emit(ir.ref, .effect_handle, [req, arm].as_slice(), slot.as_slice(), ty);
+        ir.effect_row = luna_pool.EffectRowId.EMPTY;
+        if key == a {
+            verify_iir_unit(ir.ref, pool.ref).unwrap();
+        } else {
+            std
+                .panic
+                .assert(
+                    verify_iir_unit(ir.ref, pool.ref) matches error pipeline.IirVerifyErr.UnverifiedEffect,
+                );
+        }
+    }
+}
+
+test partial_handler_cannot_supply_its_own_fallback {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var ir = empty(ty);
+    ir.patterns.hot.push(PatHotRow { op: RawPatOp.tuple, data: 0u64 });
+    ir.patterns.spans.push(origin());
+    let sig = pool.intern(.function, 0u32, [ty.term().raw_u32(), 0u32].as_slice()).raw_u32();
+    let req =
+        emit(
+            ir.ref,
+            .effect_request,
+            Slice<IirInstId>.empty(),
+            [7u32, 0u32, 0u32, 0u32, sig, 0u32].as_slice(),
+            ty,
+        );
+    let arm = literal(ir.ref, .lit_u64, 42u64, ty);
+    let slots = [1u32, 1u32, 7u32, 0u32, 0u32, 0u32, sig, 0u32, 1u32, 0u32, u32.MAX, 1u32, 7u32, 0u32];
+    ir.root = emit(ir.ref, .effect_handle, [req, arm].as_slice(), slots.as_slice(), ty);
+    std
+        .panic
+        .assert(verify_iir_unit(ir.ref, pool.ref) matches error pipeline.IirVerifyErr.UnverifiedEffect);
+    ir.effect_row = tests.operation_row(pool.ref, 7u32);
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+    let missing = [1u32, 0u32, 7u32, 0u32, 0u32, 0u32, sig, 0u32, 1u32, 0u32, u32.MAX, 1u32];
+    ir.root = emit(ir.ref, .effect_handle, [req, arm].as_slice(), missing.as_slice(), ty);
+    std
+        .panic
+        .assert(verify_iir_unit(ir.ref, pool.ref) matches error pipeline.IirVerifyErr.UnverifiedEffect);
+}

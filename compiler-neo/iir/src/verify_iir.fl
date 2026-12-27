@@ -989,8 +989,45 @@ fn mark(site: ?*VerificationSite, span: ?ItemRelSpan) {
 -- Each lexical scope points to an immutable list of operations. Branches
 -- share list tails. An instruction with several parents may rely only on
 -- the operations allowed by every parent.
-struct Grant {
+-- Row entries, closures and installed slots store their type arguments
+-- in different packets. Compare the term sequence without interning new
+-- keys while verifying a frozen unit.
+struct OperationKey {
     operation: DeclId,
+    source: TermId = TermId.ty_void,
+    start: usize = 0usize,
+    count: usize = 0usize,
+}
+
+derive Clone, Copy for OperationKey;
+
+impl OperationKey {
+    fn packet(pool: *SemanticPool, op: DeclId, raw: u32) -> !IirVerifyErr Self {
+        return Self { operation: op } while raw == 0u32;
+        let term = TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        return error IirVerifyErr.MalformedTypeRef while not pool.contains(term)
+            or pool.tag_of(term) != RawTermTag.effect_qualified
+            or pool.extra_word(term, 0usize) != TermId.ty_void.raw_u32()
+            or pool.extra_word(term, 1usize) != 1u32
+            or pool.extra_word(term, 2usize) != op.raw_u32();
+        let n = pool.extra_word(term, 3usize).ok_or(IirVerifyErr.MalformedTypeRef)!.as(usize);
+        return error IirVerifyErr.MalformedTypeRef while n == 0usize
+            or n + 4usize != pool.extra_slice(term).len_usize();
+        Self { operation: op, source: term, start: 4usize, count: n }
+    }
+
+    fn same(self, pool: *SemanticPool, other: Self) -> bool {
+        return false while self.operation != other.operation or self.count != other.count;
+        for i in 0usize..self.count {
+            return false while pool.extra_word(self.source, self.start + i)
+                != pool.extra_word(other.source, other.start + i);
+        }
+        true
+    }
+}
+
+struct Grant {
+    key: OperationKey,
     parent: ?usize,
 }
 
@@ -1001,31 +1038,31 @@ struct Permissions {
 }
 
 impl Permissions {
-    fn allows(*self, head: ?usize, operation: DeclId) -> bool {
+    fn allows(*self, pool: *SemanticPool, head: ?usize, key: OperationKey) -> bool {
         var current = head;
         while current is id? do {
             let grant = self.grants.get(id).unwrap();
-            return true while grant.operation == operation;
+            return true while grant.key.same(pool, key);
             current = grant.parent;
         }
         false
     }
 
-    fn add(*self, head: ?usize, operation: DeclId) -> usize {
+    fn add(*self, head: ?usize, key: OperationKey) -> usize {
         let index = self.grants.len();
-        self.grants.push(Grant { operation: operation, parent: head });
+        self.grants.push(Grant { key: key, parent: head });
         index
     }
 
-    fn intersect(*self, a: ?usize, b: ?usize) -> ?usize {
+    fn intersect(*self, pool: *SemanticPool, a: ?usize, b: ?usize) -> ?usize {
         return a while a == b;
         return null while a.is_none() or b.is_none();
         var current = a;
         var shared: ?usize = null;
         while current is id? do {
             let grant = self.grants.get(id).unwrap();
-            if self.allows(b, grant.operation) {
-                shared = self.add(shared, grant.operation);
+            if self.allows(pool, b, grant.key) {
+                shared = self.add(shared, grant.key);
             }
             current = grant.parent;
         }
@@ -1041,12 +1078,24 @@ impl Permissions {
             let tag = pool.tag_of(term);
             if tag == RawTermTag.nominal_nullary {
                 if DeclId.new(pool.data_of(term)) is operation? do {
-                    allowed = self.add(allowed, operation);
+                    allowed = self.add(allowed, OperationKey { operation: operation });
                 }
             } else if tag == RawTermTag.nominal {
                 let id? = pool.extra_word(term, 0usize) else { continue; }
                 if DeclId.new(id) is operation? do {
-                    allowed = self.add(allowed, operation);
+                    let n? = pool.extra_word(term, 1usize) else { continue; }
+                    continue while n.as(usize) + 2usize != pool.extra_slice(term).len_usize();
+                    allowed =
+                        self
+                            .add(
+                                allowed,
+                                OperationKey {
+                                    operation: operation,
+                                    source: term,
+                                    start: 2usize,
+                                    count: n.as(usize),
+                                },
+                            );
                 }
             }
         }
@@ -1070,7 +1119,18 @@ impl Permissions {
                             .extra_word(current, at + 1usize)
                             .ok_or(IirVerifyErr.InvalidTableIndex)!
                             .as(usize);
-                    allowed = self.add(allowed, DeclId.new(op).ok_or(IirVerifyErr.InvalidTableIndex)!);
+                    return error IirVerifyErr.InvalidTableIndex while at + 2usize + count > end;
+                    allowed =
+                        self
+                            .add(
+                                allowed,
+                                OperationKey {
+                                    operation: DeclId.new(op).ok_or(IirVerifyErr.InvalidTableIndex)!,
+                                    source: current,
+                                    start: at + 2usize,
+                                    count: count,
+                                },
+                            );
                     at += 2usize + count;
                 }
 
@@ -1152,8 +1212,9 @@ fn scopes(
         if op == RawIirOp.effect_request {
             let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
             let .effect_request(req) = view else { return error IirVerifyErr.MalformedInstruction; }
+            let requested = OperationKey.packet(pool, req.operation, req.operation_arguments)!;
             return error IirVerifyErr.UnverifiedEffect while not permissions
-                .allows(active.effects, req.operation);
+                .allows(pool, active.effects, requested);
         }
 
         continue while not op.is_packet();
@@ -1183,8 +1244,22 @@ fn scopes(
                 let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
                 let .effect_handle(h) = view else { return error IirVerifyErr.MalformedInstruction; }
 
+                var forwarded: ?usize = null;
                 if j != 0usize {
                     next.resume_allowed = false;
+                } else {
+                    -- Validate the entire forwarding row against the enclosing
+                    -- scope before granting any locally installed operation.
+                    let n = extra[h.slots.start_usize() + 1usize].*.as(usize);
+                    let base = h.slots.end_usize() - 2usize * n;
+                    for index in 0usize..n {
+                        let at = base + 2usize * index;
+                        let operation = DeclId.new(extra[at].*).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                        let key = OperationKey.packet(pool, operation, extra[at + 1usize].*)!;
+                        return error IirVerifyErr.UnverifiedEffect while not permissions
+                            .allows(pool, active.effects, key);
+                        forwarded = permissions.add(forwarded, key);
+                    }
                 }
 
                 for k in 0usize..extra[h.slots.start_usize()].*.as(usize) {
@@ -1192,7 +1267,12 @@ fn scopes(
 
                     -- An arm's requests are discharged by the outer row.
                     if j == 0usize {
-                        next.effects = permissions.add(next.effects, slot.operation);
+                        let key = OperationKey.packet(pool, slot.operation, slot.operation_arguments)!;
+                        if slot.fallback.is_some() {
+                            return error IirVerifyErr.UnverifiedEffect while not permissions
+                                .allows(pool, forwarded, key);
+                        }
+                        next.effects = permissions.add(next.effects, key);
                         continue;
                     }
 
@@ -1208,7 +1288,7 @@ fn scopes(
             if incoming[child_idx].* is other? do {
                 next.unsafe_allowed = next.unsafe_allowed and other.unsafe_allowed;
                 next.resume_allowed = next.resume_allowed and other.resume_allowed;
-                next.effects = permissions.intersect(next.effects, other.effects);
+                next.effects = permissions.intersect(pool, next.effects, other.effects);
             }
 
             incoming.set(child_idx, next);
