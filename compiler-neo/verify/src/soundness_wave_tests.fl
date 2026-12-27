@@ -15035,3 +15035,59 @@ test shared_element_slot_classifies_the_instantiated_payload {
         std.panic.assert(connected == (mode != 0usize));
     }
 }
+
+test public_trait_call_keeps_write_and_return_bounds_after_certification {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let iface = fc.decls.add(.exported = true);
+    let owner = fc.decls.add();
+    let name = fc.strings.intern("inspect").unwrap();
+    let req = fc.decls.add(.exported = true, .name = name);
+    let member = fc.decls.add(.exported = true, .name = name);
+    let caller = fc.decls.add(.exported = true);
+    let ptr = ptr_of(fc, TermId.ty_u32);
+    let input = pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let words = [ptr.core.raw_u32(), TermId.ty_reachability.raw_u32(), input.raw_u32()];
+    let ret = pool.intern(RawTermTag.refinement, 0u32, words.as_slice());
+    set_fn_sig(fc, req, [ptr.core].as_slice(), ret);
+    set_fn_sig(fc, member, [ptr.core].as_slice(), ret);
+    std.panic.assert(fc.decls.set_associated(iface, [req].as_slice()));
+    std.panic.assert(fc.decls.set_associated(owner, [member].as_slice()));
+    var index = ImplIndexBuilder.new();
+    let entry = ImplEntry {
+        impl_decl: owner,
+        trait_decl: iface,
+        subject: TermId.ty_u32,
+        phase: .runtime,
+    }
+    std.panic.assert(index.add_for(pool, entry));
+    fc.impl_index.* = index.freeze();
+    std.panic.assert(conformance.requirement(fc, member).unwrap() == req);
+
+    var calls = oracle.Oracle {}
+    let before = calls.resolve(fc, caller, member).unwrap();
+    let returned = Fact { action: .returned, place: Place { root: .param, ordinal: 0u32 } }
+    std.panic.assert(before.default_bound and before.facts.as_slice().contains(returned.ref));
+
+    -- The implementation happens to return an independent value and
+    -- never writes its receiver. Neither fact is a public guarantee.
+    var summary = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    summary.contract_boundary = 3u8;
+    summary.purity = 3u8;
+    summary.memory_effect = 1u8;
+    summary.flags.no_free = true;
+    summary.flags.no_sync = true;
+    let cert = VerifyOutput {
+        summary: summary,
+        effect_members: Vec<u32>.new(),
+        extra_words: Vec<u32>.new(),
+        cleanup_sites: Vec<CleanupSite>.new(),
+        drop_glue_roots: Vec<TermId>.new(),
+    }
+    publish_cert(fc, member, cert.ref);
+    let after = calls.resolve(fc, caller, member).unwrap();
+    std.panic.assert(after.default_bound and not after.empty_result);
+    std.panic.assert(after.facts.as_slice().contains(returned.ref));
+    std.panic.assert(before.behavior == after.behavior);
+}

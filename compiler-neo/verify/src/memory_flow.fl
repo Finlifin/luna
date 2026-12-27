@@ -473,7 +473,6 @@ impl:origins Analysis {
         .projected: bool = false,
         .result_view: bool = false,
         .observe: bool = false,
-        .skip_write: bool = false,
     ) -> !VerifyErr void {
         let t = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
         return while not carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*);
@@ -509,7 +508,6 @@ impl:origins Analysis {
             -- authorize a real write and must still be checked.
             if
                 not observe
-                    and not skip_write
                     and not read_only_view_type(self.fc.*, carrier)
                     and (not origin_is_read_only_param(self.fc.*, self.body.*, p) or pointer)
                     and (p.root != .constant or pointer)

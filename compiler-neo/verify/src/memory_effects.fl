@@ -2350,7 +2350,6 @@ impl Analysis {
                         .projected = projected,
                         .result_view = result_view,
                         .observe = observe,
-                        .skip_write = i == 0usize and d.read_only_receiver,
                     )!;
             }
 
@@ -2610,8 +2609,7 @@ impl Analysis {
         }
         if d.default_bound.* {
             for slot in 0usize..count {
-                continue while (slot == 0usize and d.read_only_receiver.*)
-                    or written_slots.as_slice().contains(slot.ref);
+                continue while written_slots.as_slice().contains(slot.ref);
                 let actual = site.argument(body, slot)!;
                 let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
                 let carrier = memory_flow.argument_carrier(fc.pool, ty.core)!;
