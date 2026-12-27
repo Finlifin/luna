@@ -186,7 +186,7 @@ impl:calls Lower {
         f: Frame,
         env: ExtraSlice,
         frozen: RuntimeEnvId,
-        carried: Slice<luna_pool.RuntimeAtom>,
+        carried: *Vec<RuntimeAtom>,
         delivered: *Vec<ExprId>,
     ) -> !IirVerifyErr RuntimeEnvId {
         let body = self.body.*;
@@ -205,7 +205,7 @@ impl:calls Lower {
             let atom = pool.env_atom(runtime, i).unwrap();
             continue while atom.is_global();
 
-            var repeated = carried.contains(atom.ref);
+            var repeated = carried.as_slice().contains(atom.ref);
             for j in 0usize..i {
                 if pool.env_atom(runtime, j) == atom {
                     repeated = true;
@@ -356,7 +356,7 @@ impl:calls Lower {
                 _ => RuntimeEnvId.empty,
             }
 
-            runtime = self.runtime_arguments(f, env, frozen, carried.as_slice(), delivered.ref)!;
+            runtime = self.runtime_arguments(f, env, frozen, carried.ref, delivered.ref)!;
         } else {
             for i in env.start_usize()..env.end_usize() {
                 delivered.push(self.edge(i)!);
@@ -587,7 +587,7 @@ impl:calls Lower {
                         f,
                         call.environments,
                         call.runtime,
-                        carried.as_slice(),
+                        carried.ref,
                         delivered.ref,
                     )!;
 
@@ -662,7 +662,7 @@ impl:calls Lower {
             }
         }
         let runtime =
-            self.runtime_arguments(f, call.environments, call.runtime, carried.as_slice(), delivered.ref)!;
+            self.runtime_arguments(f, call.environments, call.runtime, carried.ref, delivered.ref)!;
 
         let omit = self.static_positions(member)!;
         return error IirVerifyErr.MalformedTypeRef while omit.len() > count;

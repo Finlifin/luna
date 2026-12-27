@@ -135,7 +135,6 @@ fn pattern_consumption(
     var recorded = std.collections.HashSet<u32>.new();
     work.push((root, projected, true));
     var moves = false;
-    let words = body.pat_extra_slice();
     while work.pop() is task? do {
         let (pat, part, source) = task;
         let key = 4u64 * pat.raw_u32().as(u64) + part.select(2u64, 0u64) + source.select(1u64, 0u64);
@@ -167,7 +166,7 @@ fn pattern_consumption(
             },
             .optional_present or .error_result or .guard or .remap or .then_op => {
                 if op == .then_op and bound.is_some() {
-                    let raw = words.get(start + 1usize).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                    let raw = body.pat_extra_slice().get(start + 1usize).ok_or(IirVerifyErr.InvalidTableIndex)!;
                     let next = iir_pat_child(body, pat, raw).ok_or(IirVerifyErr.InvalidTableIndex)!;
                     work.push((next, false, false));
                 }
@@ -180,7 +179,7 @@ fn pattern_consumption(
             },
             .variant_op or .record or .nominal_type or .normal_form => {
                 if op == .variant_op { start += 1usize; }
-                count = words.get(start).ok_or(IirVerifyErr.InvalidTableIndex)!.as(usize);
+                count = body.pat_extra_slice().get(start).ok_or(IirVerifyErr.InvalidTableIndex)!.as(usize);
                 start += 1usize;
             },
             .anon_record => {
@@ -194,7 +193,7 @@ fn pattern_consumption(
         -- Reverse pushes preserve the original left-to-right binding order.
         while count != 0usize {
             count -= 1usize;
-            let raw = words.get(start + count * stride).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            let raw = body.pat_extra_slice().get(start + count * stride).ok_or(IirVerifyErr.InvalidTableIndex)!;
             let child = iir_pat_child(body, pat, raw).ok_or(IirVerifyErr.InvalidTableIndex)!;
             work.push((child, field, source));
         }
