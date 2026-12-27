@@ -699,7 +699,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
             return self.emit(n, RawOp.lit_str, name.raw_u32().as(u64), text);
         }
-        let source = self.check(id, null)!;
+        let checked = self.check(id, null)!;
+        let source = self.value_expression(n, checked)!;
         let t = self.value_type(source);
         return source while t.core == TermId.ty_noreturn;
 

@@ -320,25 +320,23 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
     }
 
+    -- A reachability clause belongs to the producing expression. Keep
+    -- that expression intact for verification, but give operators its
+    -- value type. A transparent block preserves single evaluation.
+    fn value_expression(*self, n: HirNode, source: ExprId) -> !ElabErr ExprId {
+        let original = self.value_type(source);
+        let t = self.value_operand(original).ok_or(ElabErr.InvalidType)!;
+        return source while original == t;
+        self.unit.*.body.block(Slice<ExprId>.empty(), source, t, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+
     fn apply_binary(*self, n: HirNode, raw_a: ExprId, raw_right: ExprId) -> !ElabErr ExprId {
-        let raw_t = self.value_type(raw_a);
-        let raw_rhs = self.value_type(raw_right);
-        let t = self.value_operand(raw_t).ok_or(ElabErr.InvalidType)!;
-        let rhs = self.value_operand(raw_rhs).ok_or(ElabErr.InvalidType)!;
-        let a = if raw_t == t {
-            raw_a
-        } else {
-            self.unit.*.body.block(Slice<ExprId>.empty(), raw_a, t, .span = n.span)! {
-                _ => return error ElabErr.InvalidExpression,
-            }
-        }
-        let right = if raw_rhs == rhs {
-            raw_right
-        } else {
-            self.unit.*.body.block(Slice<ExprId>.empty(), raw_right, rhs, .span = n.span)! {
-                _ => return error ElabErr.InvalidExpression,
-            }
-        }
+        let a = self.value_expression(n, raw_a)!;
+        let right = self.value_expression(n, raw_right)!;
+        let t = self.value_type(a);
+        let rhs = self.value_type(right);
 
         -- Only identity evidence can make the operands homogeneous.
         -- Arbitrary conversions would preempt heterogeneous overloads.
@@ -687,8 +685,9 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 }
             }
 
-            if self.bit_vector(self.value_type(value)) {
-                return self.convert_bits(n, value, t);
+            if self.bit_vector(operand) {
+                let projected = self.value_expression(n, value)!;
+                return self.convert_bits(n, projected, t);
             }
 
             if
@@ -818,7 +817,8 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return self.number(self.node(a), want, true);
         }
 
-        let value = self.check(a, null)!;
+        let checked = self.check(a, null)!;
+        let value = self.value_expression(n, checked)!;
         let t = self.value_type(value);
         let symbol = fc.strings.get(n.token.unwrap_or(SymId.empty)).unwrap_or("");
         if self.scalar_operation(t, symbol, true)! is common? do {
@@ -1448,6 +1448,35 @@ test null_comparison_observes_the_optional_tag_through_reachability {
 
     let invalid = "fn borrow(p:*u8) -> &p *u8 { p } fn run(p:*u8) -> bool { borrow(p) == null }";
     std.panic.assert(expr_tests.program(invalid, code.ref) matches error ElabErr.TypeMismatch);
+}
+
+test unary_and_postfix_operators_preserve_single_evaluation_of_qualified_calls {
+    var code = 0u16;
+    let source =
+        "enum Color { red, blue, } fn keep(x:T) -> &x T where T { x } "
+        "fn run(flag:bool, n:i32, raw:u32, color:Color) -> str { "
+        "let inverse = not keep(flag); let negative = -keep(n); "
+        "let bits = keep(raw)'bitvec; let first = keep(bits)[0..8].as(u32); "
+        "keep(color)'tag_name }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.not_op));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.int_neg));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.take_view));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.bit_slice));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+    let ops = body.ops_slice();
+    var calls = 0usize;
+    for i in 0usize..ops.len() {
+        if ops[i].* matches .call or .call_simple {
+            calls += 1usize;
+        }
+    }
+    std.panic.assert_eq(calls, 5usize);
+
+    let narrow = "fn keep(x:u32) -> &x u32 { x } fn f(v:u32) -> u8 { keep(v)'bitvec.as(u8) }";
+    std.panic.assert(expr_tests.program(narrow, code.ref) matches error ElabErr.TypeMismatch);
+    let invalid = "fn keep(x:u32) -> &x u32 { x } fn f(v:u32) -> str { keep(v)'tag_name }";
+    std.panic.assert(expr_tests.program(invalid, code.ref) matches error ElabErr.InvalidType);
 }
 
 test scalar_operators_use_local_equality_without_converting_other_operands {
