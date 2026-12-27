@@ -1187,8 +1187,8 @@ fn try_handle_term_edge_split(
     inst_len: usize,
     inst_id: MachInstId,
     cur_sec: u16,
-    block_sec: Slice<u16>,
-    bb_labels: Slice<LabelId>,
+    block_sec: *Vec<u16, .A = A, .allocator = alloc>,
+    bb_labels: *Vec<LabelId, .A = A, .allocator = alloc>,
     epilogue: ?SharedEpilogue,
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
@@ -1247,7 +1247,7 @@ where
         map_enc(code.try_jcc_label(inv_cc, skip_lbl))!;
         try_emit_edge_copies_for(func, b_id, taken_bb, code, .use_vex = use_vex)!;
         let ti = taken_bb.index();
-        try_emit_jmp_target(cur_sec, block_sec[ti].*, bb_labels[ti].*, cross_fixups, code)!;
+        try_emit_jmp_target(cur_sec, block_sec.get(ti).unwrap(), bb_labels.get(ti).unwrap(), cross_fixups, code)!;
         code.bind_label(skip_lbl)! {
             e => return error X86CodegenErr.EncodeFailure(e),
         }
@@ -1597,8 +1597,8 @@ fn try_emit_block_body(
     b_id: MachBlockId,
     bi: usize,
     cur_sec: u16,
-    block_sec: Slice<u16>,
-    bb_labels: Slice<LabelId>,
+    block_sec: *Vec<u16, .A = A, .allocator = alloc>,
+    bb_labels: *Vec<LabelId, .A = A, .allocator = alloc>,
     live_in_gpr: Slice<u16>,
     live_in_vec: Slice<u32>,
     saved_regs: Slice<Gpr64>,
@@ -1752,7 +1752,7 @@ where
         if pos + 2usize == n_inst {
             if plan is .invert { cc, next, target } do {
                 let ti = target.index();
-                try_emit_jcc_target(cur_sec, block_sec[ti].*, cc, bb_labels[ti].*, cross_fixups, code)!;
+                try_emit_jcc_target(cur_sec, block_sec.get(ti).unwrap(), cc, bb_labels.get(ti).unwrap(), cross_fixups, code)!;
                 try_emit_edge_copies_for(func, b_id, next, code, .use_vex = use_vex)!;
                 return;
             }
@@ -3406,8 +3406,8 @@ where
                     b_id,
                     bi,
                     cur_sec,
-                    block_sec.as_slice(),
-                    bb_labels.as_slice(),
+                    block_sec.ref,
+                    bb_labels.ref,
                     live_in_gpr.as_slice(),
                     live_in_vec.as_slice(),
                     block_saved_regs,
@@ -3472,8 +3472,8 @@ where
                     b_id,
                     bi,
                     cur_sec,
-                    block_sec.as_slice(),
-                    bb_labels.as_slice(),
+                    block_sec.ref,
+                    bb_labels.ref,
                     live_in_gpr.as_slice(),
                     live_in_vec.as_slice(),
                     block_saved_regs,
@@ -3582,9 +3582,9 @@ where
     try_emit_pending_inline_tables_in_sec(
         func,
         0u16,
-        block_sec.as_slice(),
-        bb_labels.as_slice(),
-        pending_tables.as_slice(),
+        block_sec.ref,
+        bb_labels.ref,
+        pending_tables.ref,
         cross_fixups.ref,
         code.ref,
     )!;
@@ -3592,9 +3592,9 @@ where
         try_emit_pending_inline_tables_in_sec(
             func,
             1u16,
-            block_sec.as_slice(),
-            bb_labels.as_slice(),
-            cold_pending_tables.as_slice(),
+            block_sec.ref,
+            bb_labels.ref,
+            cold_pending_tables.ref,
             cross_fixups.ref,
             cold_code.ref,
         )!;

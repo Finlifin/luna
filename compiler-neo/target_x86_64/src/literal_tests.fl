@@ -40,7 +40,8 @@ test scalar_literal_fixups_survive_relaxation_and_preserve_bits {
     try_record_branches(edits.ref, code.fixup_table().fixups_slice(), 0usize).unwrap();
     code.try_relax_mach_branches(edits.as_slice(), Vec<BbLayoutEntry>.new().as_slice()).unwrap();
     var f = MachFunc.new(SymId.empty);
-    try_emit_pending_inline_tables(f.ref, Slice<LabelId>.empty(), tables.as_slice(), code.ref)! {
+    var labels = Vec<LabelId>.new();
+    try_emit_pending_inline_tables(f.ref, labels.ref, tables.ref, code.ref)! {
         _ => std.panic.panic("failed to emit scalar literals"),
     }
     let resolved = code.finish().unwrap();

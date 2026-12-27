@@ -2099,8 +2099,8 @@ fn try_emit_mach_inst(
     func: *MachFunc<.A = FA, .allocator = fa>,
     inst_id: MachInstId,
     cur_sec: u16,
-    block_sec: Slice<u16>,
-    bb_labels: Slice<LabelId>,
+    block_sec: *Vec<u16, .A = A, .allocator = alloc>,
+    bb_labels: *Vec<LabelId, .A = A, .allocator = alloc>,
     saved_regs: Slice<Gpr64>,
     has_frame: bool,
     emit_vzeroupper: bool,
@@ -2203,7 +2203,7 @@ where
                 return error X86CodegenErr.InvalidMachOperand;
             }
             let ti = target_bb.index();
-            try_emit_jmp_target(cur_sec, block_sec[ti].*, bb_labels[ti].*, cross_fixups, code)!;
+            try_emit_jmp_target(cur_sec, block_sec.get(ti).unwrap(), bb_labels.get(ti).unwrap(), cross_fixups, code)!;
         },
         .jmp_sym => {
             try_emit_epilogue_teardown(code, saved_regs, has_frame, emit_vzeroupper)!;
@@ -2288,7 +2288,7 @@ where
             }
             let cc = if op == .jcc_nz { CondCode.ne } else { CondCode.e }
             let ti = target_bb.index();
-            try_emit_jcc_target(cur_sec, block_sec[ti].*, cc, bb_labels[ti].*, cross_fixups, code)!;
+            try_emit_jcc_target(cur_sec, block_sec.get(ti).unwrap(), cc, bb_labels.get(ti).unwrap(), cross_fixups, code)!;
         },
         .jcc_cc => {
             let target_bb? = ops[0usize].*.as_block() else {
@@ -2297,7 +2297,7 @@ where
             let cc_raw = if ops.len() > 1usize { ops[1usize].*.payload.as(u8) } else { 4u8 }
             let cc = CondCode.from_u8(cc_raw).unwrap_or(CondCode.e);
             let ti = target_bb.index();
-            try_emit_jcc_target(cur_sec, block_sec[ti].*, cc, bb_labels[ti].*, cross_fixups, code)!;
+            try_emit_jcc_target(cur_sec, block_sec.get(ti).unwrap(), cc, bb_labels.get(ti).unwrap(), cross_fixups, code)!;
         },
         .call_sym => {
             if emit_vzeroupper { code.try_vzeroupper()!; }
@@ -2326,8 +2326,8 @@ where
 
 fn try_emit_pending_inline_tables(
     func: *MachFunc<.A = FA, .allocator = fa>,
-    bb_labels: Slice<LabelId>,
-    pending_tables: Slice<PendingInlineTable>,
+    bb_labels: *Vec<LabelId, .A = A, .allocator = alloc>,
+    pending_tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
 where
@@ -2338,11 +2338,12 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    var sections = Vec<u16, .A = A, .allocator = alloc>.new();
     var unused_fixups = Vec<CrossSectionFixup, .A = A, .allocator = alloc>.new();
     try_emit_pending_inline_tables_in_sec(
         func,
         0u16,
-        Slice<u16>.empty(),
+        sections.ref,
         bb_labels,
         pending_tables,
         unused_fixups.ref,
@@ -2353,9 +2354,9 @@ where
 fn try_emit_pending_inline_tables_in_sec(
     func: *MachFunc<.A = FA, .allocator = fa>,
     cur_sec: u16,
-    block_sec: Slice<u16>,
-    bb_labels: Slice<LabelId>,
-    pending_tables: Slice<PendingInlineTable>,
+    block_sec: *Vec<u16, .A = A, .allocator = alloc>,
+    bb_labels: *Vec<LabelId, .A = A, .allocator = alloc>,
+    pending_tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
@@ -2368,7 +2369,7 @@ where
     quote alloc: lift *A,
 {
     for ti in 0usize..pending_tables.len() {
-        let tbl = pending_tables[ti].*;
+        let tbl = pending_tables.get(ti).unwrap();
         tbl.kind match {
             .scalar_literal { value, narrow } => {
                 code.try_align_to(if narrow { 4usize } else { 8usize })!;
@@ -2394,9 +2395,9 @@ where
                         return error X86CodegenErr.InvalidMachOperand;
                     }
                     let ti = tbb.index();
-                    let dst_sec = if ti < block_sec.len() { block_sec[ti].* } else { cur_sec }
+                    let dst_sec = if ti < block_sec.len() { block_sec.get(ti).unwrap() } else { cur_sec }
                     if dst_sec == cur_sec {
-                        map_enc(code.try_emit_label_rel32_from(bb_labels[ti].*, base_off))!;
+                        map_enc(code.try_emit_label_rel32_from(bb_labels.get(ti).unwrap(), base_off))!;
                     } else {
                         let patch_off = code.cur_offset_u32()! {
                             e => return error X86CodegenErr.EncodeFailure(e),
@@ -2411,7 +2412,7 @@ where
                                     src_sec: cur_sec,
                                     dst_sec: dst_sec,
                                     reloc_idx: reloc_idx,
-                                    dst_label: bb_labels[ti].*,
+                                    dst_label: bb_labels.get(ti).unwrap(),
                                     extra_addend: extra,
                                 },
                             )!;

@@ -234,14 +234,14 @@ struct LoopLatch {
     source: ?MachBlockId = null,
 }
 
--- A private call and its immediate, single-use error check. Keep all
--- returned words live until the error branch has its own address.
-struct RegisterError {
+-- Private results occupy at most four registers. Keep the active
+-- prefix by value across block growth and recursive field projection.
+struct RegisterWords {
     words: Array<VReg, 4usize>,
     count: usize,
 }
 
-derive Clone, Copy for RegisterError;
+derive Clone, Copy for RegisterWords;
 
 -- A propagating elimination can accept the success word alone when
 -- every error leaf has already returned through the enclosing pair ABI.
@@ -1937,7 +1937,7 @@ where
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         nid: FlowNodeId,
-        words: Slice<VReg>,
+        result: RegisterWords,
         .origin: u32 = 0u32,
     ) -> ![AllocErr, X86CodegenErr] void
     where
@@ -1961,10 +1961,12 @@ where
             raw = self.projection_links.get(slot).unwrap();
             self.projection_links.set(slot, id.raw_u32());
             if width > 8u32 {
-                self.try_bind_word_fields(graph, insts, id, words, .origin = off)!;
+                self.try_bind_word_fields(graph, insts, id, result, .origin = off)!;
                 continue;
             }
-            let word = words[(off / 8u32).as(usize)].*;
+            let index = (off / 8u32).as(usize);
+            return error X86CodegenErr.MalformedFlowGraph while index >= result.count;
+            let word = result.words[index].*;
             let shift = (off % 8u32) * 8u32;
             let src = self.try_shift_field_word(insts, word, shift)!;
             self.try_ensure_node(slot)!;
@@ -2108,11 +2110,10 @@ where
             shift += widths[k].* * 8u32;
         }
         let code = self.try_emit_load_imm64(bb.insts, tag.as(u64))!;
-        var regs = Vec<VReg, .A = A, .allocator = alloc>.new();
-        regs.try_push(code)!;
-        for k in 0usize..prefix { regs.try_push(fields[k].*)!; }
-        regs.try_push(tail.unwrap())!;
-        self.try_emit_return_words(bb, regs.as_slice())!;
+        var regs = Array<VReg, 4usize>.from_repeat(code);
+        for k in 0usize..prefix { regs[k + 1usize].* = fields[k].*; }
+        regs[prefix + 1usize].* = tail.unwrap();
+        self.try_emit_return_words(bb, RegisterWords { words: regs, count: prefix + 2usize })!;
         true
     }
 
@@ -2155,13 +2156,15 @@ where
             and graph.extra_word(row.results.start_usize()) == slot.raw_u32();
         let uses = n.as(u32) + mirrored.select(2u32, 1u32);
         let words? = self.private_words(graph, slot, start, uses, .count = n) else { return false; }
-        var regs = Vec<VReg, .A = A, .allocator = alloc>.new();
-        for i in 0usize..n {
+        let head? = self.lookup_existing_val_vreg(words[0usize].*) else { return false; }
+        return false while self.func.vreg_class(head) != RegClass.gpr64;
+        var regs = Array<VReg, 4usize>.from_repeat(head);
+        for i in 1usize..n {
             let reg? = self.lookup_existing_val_vreg(words[i].*) else { return false; }
             return false while self.func.vreg_class(reg) != RegClass.gpr64;
-            regs.try_push(reg)!;
+            regs[i].* = reg;
         }
-        self.try_emit_return_words(bb, regs.as_slice())!;
+        self.try_emit_return_words(bb, RegisterWords { words: regs, count: n })!;
         true
     }
 
@@ -2312,7 +2315,7 @@ where
         .loop_latch: ?*LoopLatch = null,
         .pair_out: ?*?Tuple<VReg, VReg> = null,
         .propagate: ?*Propagation = null,
-        .error_frame: ?RegisterError = null,
+        .error_frame: ?RegisterWords = null,
         .in_tail_pos: bool = false,
         .exec_weight_override: ?u32 = null,
     ) -> ![AllocErr, X86CodegenErr] Tuple<MachBlockId, MachBlockId, SplNodeId>
@@ -2436,8 +2439,7 @@ where
                         if error_frame is frame? do {
                             -- A terminal catch receives the original error
                             -- address, materialized only on this cold edge.
-                            self.try_store_call_result(bb.insts.ref, v,
-                                frame.words.as_slice().slice(0usize, frame.count).unwrap())!;
+                            self.try_store_call_result(bb.insts.ref, v, frame)!;
                         } else {
                             bb.params.try_push(v)!;
                         }
@@ -2447,7 +2449,7 @@ where
         }
 
         var pair: ?Tuple<VReg, VReg> = null;
-        var wide: ?RegisterError = null;
+        var wide: ?RegisterWords = null;
         var propagated = Propagation { error_bytes: 0u32 }
         var merged_copy: ?FlowNodeId = null;
         var result = self.direct_result(graph, row);
@@ -2590,7 +2592,7 @@ where
                     }
                     var capture: ?*?Tuple<VReg, VReg> = null;
                     var sret: ?FlowValId = null;
-                    var projected: ?*?RegisterError = null;
+                    var projected: ?*?RegisterWords = null;
                     if hot.op == .apply_direct {
                         if self.direct_consumer(graph, row, ni, nid) is consumer? do {
                             let pkt = graph.decode_packet(consumer).unwrap();
@@ -2718,7 +2720,8 @@ where
                     )!;
                     if projected {
                         let (lo, hi) = pair.unwrap();
-                        self.try_bind_word_fields(graph, bb.insts.ref, nid, [lo, hi].as_slice())!;
+                        let result = RegisterWords { words: [lo, hi, lo, hi], count: 2usize }
+                        self.try_bind_word_fields(graph, bb.insts.ref, nid, result)!;
                         pair = null;
                     }
                     self.clear_block_ext32_cache();

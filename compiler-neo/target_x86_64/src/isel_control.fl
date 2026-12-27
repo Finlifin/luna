@@ -16,7 +16,7 @@ use isel_state.{
     IselState,
     LoopLatch,
     Propagation,
-    RegisterError,
+    RegisterWords,
     block_has_terminator,
     try_add_block_pred,
     try_patch_block_tail,
@@ -63,6 +63,14 @@ use switch_phf.{
     try_plan_gamma_switch,
     try_push_u64_lut_pool,
 }
+
+struct CmovSelect {
+    dst: VReg,
+    then_reg: VReg,
+    else_reg: VReg,
+}
+
+derive Clone, Copy for CmovSelect;
 
 pure fn is_flow_tail_call_flagged(hot: FlowNodeHotRow) -> bool =
     builtin.math.bit_and(hot.flags._reserved.as(u8), 1u8) != 0u8;
@@ -380,30 +388,33 @@ where
         *self,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         cond_v: FlowValId,
-        dsts: Slice<VReg>,
-        t_rs: Slice<VReg>,
-        e_rs: Slice<VReg>,
+        selects: Array<?CmovSelect, 2usize>,
+        count: usize,
     ) -> ![AllocErr, X86CodegenErr] void {
-        let count = dsts.len();
         return while count == 0usize;
-        if count == 1usize and t_rs[0usize].* != e_rs[0usize].* {
-            self.try_emit_cond_cmov(insts, cond_v, dsts[0usize].*, t_rs[0usize].*, e_rs[0usize].*)!;
-            return;
+        if count == 1usize {
+            let first = selects[0usize].*.unwrap();
+            if first.then_reg != first.else_reg {
+                self.try_emit_cond_cmov(insts, cond_v, first.dst, first.then_reg, first.else_reg)!;
+                return;
+            }
         }
         var copy_flags = MachInstFlags.empty();
         copy_flags.is_copy = true;
         var e_copies = Array<?VReg, 2usize>.from_repeat(null);
         var need_cmov = false;
         for i in 0usize..count {
-            let t_r = t_rs[i].*;
-            let e_r = e_rs[i].*;
+            let item = selects[i].*.unwrap();
+            let dst = item.dst;
+            let t_r = item.then_reg;
+            let e_r = item.else_reg;
             if t_r == e_r {
                 let mid = self
                     .func
                     .try_push_inst(
                         X86MachOp.mov_rr64.code(),
                         [
-                            MachOperand.def_reg(dsts[i].*, RegClass.gpr64),
+                            MachOperand.def_reg(dst, RegClass.gpr64),
                             MachOperand.use_reg(e_r, RegClass.gpr64),
                         ]
                             .as_slice(),
@@ -520,14 +531,17 @@ where
         cf.uses_flags = true;
         for i in 0usize..count {
             if e_copies[i].* is e_copy? do {
+                let item = selects[i].*.unwrap();
+                let dst = item.dst;
+                let t_r = item.then_reg;
                 let cid = self
                     .func
                     .try_push_inst(
                         X86MachOp.cmovcc_rr64.code(),
                         [
-                            MachOperand.def_reg(dsts[i].*, RegClass.gpr64),
+                            MachOperand.def_reg(dst, RegClass.gpr64),
                             MachOperand.tied_use(e_copy, RegClass.gpr64, 0u8),
-                            MachOperand.use_reg(t_rs[i].*, RegClass.gpr64),
+                            MachOperand.use_reg(t_r, RegClass.gpr64),
                             MachOperand.imm_i32(cc_i32),
                         ]
                             .as_slice(),
@@ -901,8 +915,8 @@ where
     fn try_emit_switch_bst(
         *self,
         scrut_r: VReg,
-        tags: Slice<u32>,
-        arm_entries: Slice<MachBlockId>,
+        tags: *Vec<u32, .A = A, .allocator = alloc>,
+        arm_entries: *Vec<MachBlockId, .A = A, .allocator = alloc>,
         lo: usize,
         hi: usize,
         default_entry: MachBlockId,
@@ -914,8 +928,8 @@ where
             return default_entry;
         }
         let mid = lo + (hi - lo) / 2usize;
-        let tag_val = tags[mid].*;
-        let arm_bb = arm_entries[mid].*;
+        let tag_val = tags.get(mid).unwrap();
+        let arm_bb = arm_entries.get(mid).unwrap();
 
         let cmp_bb = self
             .func
@@ -1206,13 +1220,13 @@ where
         *self,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         dst: VReg,
-        words: Slice<VReg>,
+        result: RegisterWords,
     ) -> ![AllocErr, X86CodegenErr] void {
         let slot_id = self
             .func
             .try_add_spill_slot(
                 SpillSlotDesc {
-                    size_bytes: words.len().as(u32) * 8u32,
+                    size_bytes: result.count.as(u32) * 8u32,
                     align_bytes: 8u32,
                     kind: SpillSlotKind.local_var,
                 },
@@ -1229,8 +1243,8 @@ where
             _ => return error X86CodegenErr.MachIrFailure,
         }
         insts.try_push(lid)!;
-        for i in 0usize..words.len() {
-            self.try_store_result_word(insts, dst, words[i].*, (i * 8usize).as(i32))!;
+        for i in 0usize..result.count {
+            self.try_store_result_word(insts, dst, result.words[i].*, (i * 8usize).as(i32))!;
         }
     }
 
@@ -1244,7 +1258,7 @@ where
         tail_ret_abi: ?u32,
         capture: ?*?Tuple<VReg, VReg>,
         sret: ?FlowValId,
-        projected: ?*?RegisterError,
+        projected: ?*?RegisterWords,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -1409,7 +1423,7 @@ where
             -- the argument area, keep a matching private result in the
             -- return registers when the following exit forwards it whole.
             if ret_abi == FLOW_RET_ABI_GPRS and tail_ret_abi == ret_abi {
-                self.try_emit_return_words(bb, returned.as_slice().slice(0usize, word_count).unwrap())!;
+                self.try_emit_return_words(bb, RegisterWords { words: returned, count: word_count })!;
                 return;
             }
 
@@ -1449,18 +1463,18 @@ where
                 for i in 0usize..word_count {
                     returned[i].* = self.try_copy_gpr(insts, returned[i].*)!;
                 }
-                dest.* = RegisterError { words: returned, count: word_count }
+                dest.* = RegisterWords { words: returned, count: word_count }
                 return;
             }
             if self.projected_words(graph, nid, bytes) {
                 for i in 0usize..word_count {
                     returned[i].* = self.try_copy_gpr(insts, returned[i].*)!;
                 }
-                self.try_bind_word_fields(graph, insts, nid, returned.as_slice())!;
+                self.try_bind_word_fields(graph, insts, nid, RegisterWords { words: returned, count: word_count })!;
                 return;
             }
             let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
-            self.try_store_call_result(insts, dst, returned.as_slice().slice(0usize, word_count).unwrap())!;
+            self.try_store_call_result(insts, dst, RegisterWords { words: returned, count: word_count })!;
         } else {
             let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
             var cf = MachInstFlags.empty();
@@ -1727,7 +1741,7 @@ where
         out_slot: usize,
         pair: ?Tuple<VReg, VReg>,
         propagated: ?VReg,
-        wide: ?RegisterError,
+        wide: ?RegisterWords,
     ) -> ![AllocErr, X86CodegenErr] void
     where
         FA: Type,
@@ -1833,7 +1847,7 @@ where
                         .try_store_call_result(
                             einst.ref,
                             address,
-                            result.words.as_slice().slice(0usize, result.count).unwrap(),
+                            result,
                         )!;
                     slot = address;
                 }
@@ -2035,7 +2049,7 @@ where
                         graph,
                         ok_insts.ref,
                         nid,
-                        result.words.as_slice(),
+                        result,
                         .origin = 8u32,
                     )!;
             } else if pair is (_, word)? do {
@@ -2380,15 +2394,8 @@ where
                                         if t_cost + e_cost <= 4usize {
                                             self.try_lower_cmov_arm_inline(graph, bb.insts, pkt, trow)!;
                                             self.try_lower_cmov_arm_inline(graph, bb.insts, pkt, erow)!;
-                                            var dsts =
-                                                Vec<VReg, .A = A, .allocator = alloc>
-                                                    .try_with_capacity(want_res)!;
-                                            var t_rs =
-                                                Vec<VReg, .A = A, .allocator = alloc>
-                                                    .try_with_capacity(want_res)!;
-                                            var e_rs =
-                                                Vec<VReg, .A = A, .allocator = alloc>
-                                                    .try_with_capacity(want_res)!;
+                                            var selects =
+                                                Array<?CmovSelect, 2usize>.from_repeat(null);
                                             for ri in 0usize..want_res {
                                                 let tfv =
                                                     FlowValId
@@ -2417,17 +2424,18 @@ where
                                                     self.try_record_region_extra_out(out_slot, ri, ev)!;
                                                     ev
                                                 }
-                                                dsts.try_push(dst)!;
-                                                t_rs.try_push(t_r)!;
-                                                e_rs.try_push(e_r)!;
+                                                selects[ri].* = CmovSelect {
+                                                    dst: dst,
+                                                    then_reg: t_r,
+                                                    else_reg: e_r,
+                                                }
                                             }
                                             self
                                                 .try_emit_cond_cmov_batch(
                                                     bb.insts,
                                                     cond_v,
-                                                    dsts.as_slice(),
-                                                    t_rs.as_slice(),
-                                                    e_rs.as_slice(),
+                                                    selects,
+                                                    want_res,
                                                 )!;
                                             did_cmov = true;
                                         }
@@ -2947,11 +2955,8 @@ where
         *self,
         slot_r: VReg,
         tbl_targets: Slice<MachBlockId>,
-        block_id: MachBlockId,
-        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
-        params: Slice<VReg>,
-        preds: Slice<MachBlockId>,
-        edge_args: Slice<VReg>,
+        bb: *IselBlockBuilder<A, alloc>,
+        .dispatch: ?MachBlockId = null,
     ) -> ![AllocErr, X86CodegenErr] void {
         let n = tbl_targets.len();
         var jt_ops = Vec<MachOperand, .A = A, .allocator = alloc>.try_with_capacity(4usize + n)!;
@@ -2981,18 +2986,30 @@ where
             .try_push_inst(X86MachOp.jmp_tbl.code(), jt_ops.as_slice(), .flags = br_flags)! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
-        insts.try_push(jtid)!;
-        self
-            .func
-            .try_set_block_contents(
+        let block_id = dispatch.unwrap_or(bb.cur_bb.*);
+        if dispatch.is_some() {
+            self.func.try_set_block_contents(
                 block_id,
-                insts.as_slice(),
-                params,
+                [jtid].as_slice(),
+                Slice<VReg>.empty(),
                 uniq_succs.as_slice(),
-                preds,
-                edge_args,
+                [bb.cur_bb.*].as_slice(),
+                Slice<VReg>.empty(),
             )! {
-            _ => return error X86CodegenErr.MachIrFailure,
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+        } else {
+            bb.insts.try_push(jtid)!;
+            self.func.try_set_block_contents(
+                block_id,
+                bb.insts.as_slice(),
+                bb.params.as_slice(),
+                uniq_succs.as_slice(),
+                bb.preds.as_slice(),
+                bb.edge_args.as_slice(),
+            )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
         }
         for ui in 0usize..uniq_succs.len() {
             try_add_block_pred(self.func, uniq_succs.get(ui).unwrap(), block_id)!;
@@ -4140,28 +4157,9 @@ where
                         _ => return error X86CodegenErr.MachIrFailure,
                     }
                     try_add_block_pred(self.func, def_entry, bb.cur_bb.*)!;
-                    var dinsts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
-                    self
-                        .try_emit_jmp_tbl_block(
-                            idx_r,
-                            tbl_targets.as_slice(),
-                            dispatch_bb,
-                            dinsts.ref,
-                            Slice<VReg>.empty(),
-                            [bb.cur_bb.*].as_slice(),
-                            Slice<VReg>.empty(),
-                        )!;
+                    self.try_emit_jmp_tbl_block(idx_r, tbl_targets.as_slice(), bb, .dispatch = dispatch_bb)!;
                 } else {
-                    self
-                        .try_emit_jmp_tbl_block(
-                            idx_r,
-                            tbl_targets.as_slice(),
-                            bb.cur_bb.*,
-                            bb.insts,
-                            bb.params.as_slice(),
-                            bb.preds.as_slice(),
-                            bb.edge_args.as_slice(),
-                        )!;
+                    self.try_emit_jmp_tbl_block(idx_r, tbl_targets.as_slice(), bb)!;
                 }
             },
             .phf_jump_table { params } => {
@@ -4266,29 +4264,10 @@ where
                         _ => return error X86CodegenErr.MachIrFailure,
                     }
                     try_add_block_pred(self.func, def_entry, bb.cur_bb.*)!;
-                    var dinsts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
-                    self
-                        .try_emit_jmp_tbl_block(
-                            slot_r,
-                            tbl_targets.as_slice(),
-                            dispatch_bb,
-                            dinsts.ref,
-                            Slice<VReg>.empty(),
-                            [bb.cur_bb.*].as_slice(),
-                            Slice<VReg>.empty(),
-                        )!;
+                    self.try_emit_jmp_tbl_block(slot_r, tbl_targets.as_slice(), bb, .dispatch = dispatch_bb)!;
                 } else {
                     -- Exhaustive (`default_rid == 0`): omit tag-verify load + cmp/jne completely!
-                    self
-                        .try_emit_jmp_tbl_block(
-                            slot_r,
-                            tbl_targets.as_slice(),
-                            bb.cur_bb.*,
-                            bb.insts,
-                            bb.params.as_slice(),
-                            bb.preds.as_slice(),
-                            bb.edge_args.as_slice(),
-                        )!;
+                    self.try_emit_jmp_tbl_block(slot_r, tbl_targets.as_slice(), bb)!;
                 }
             },
             _ => {
@@ -4309,8 +4288,8 @@ where
                     self
                         .try_emit_switch_bst(
                             scrut_r,
-                            tags.as_slice(),
-                            arm_entries.as_slice(),
+                            tags.ref,
+                            arm_entries.ref,
                             0usize,
                             num_cases,
                             def_entry,
@@ -4663,17 +4642,17 @@ where
         w0: VReg,
         w1: VReg,
     ) -> ![AllocErr, X86CodegenErr] void {
-        self.try_emit_return_words(bb, [w0, w1].as_slice())
+        self.try_emit_return_words(bb, RegisterWords { words: [w0, w1, w0, w1], count: 2usize })
     }
 
     fn try_emit_return_words(
         *self,
         bb: *IselBlockBuilder<A, alloc>,
-        words: Slice<VReg>,
+        result: RegisterWords,
     ) -> ![AllocErr, X86CodegenErr] void {
         var ops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
-        for i in 0usize..words.len() {
-            let value = self.try_pair_word(bb.insts, words[i].*)!;
+        for i in 0usize..result.count {
+            let value = self.try_pair_word(bb.insts, result.words[i].*)!;
             let reg = if i == 1usize { 2u8 } else { self.abi.gp_rets[i].*.raw_u8() }
             ops.try_push(MachOperand.fixed_use_reg(value, RegClass.gpr64, PReg.gp(reg).unwrap()))!;
         }

@@ -38,8 +38,8 @@ where
 {
     fn try_emit_switch_bst(
         *self,
-        tags: Slice<u32>,
-        arm_lbls: Slice<LabelId>,
+        tags: *Vec<u32, .A = A, .allocator = alloc>,
+        arm_lbls: *Vec<LabelId, .A = A, .allocator = alloc>,
         lo: usize,
         hi: usize,
         def_lbl: LabelId,
@@ -49,14 +49,14 @@ where
             return;
         }
         let mid = lo + (hi - lo) / 2usize;
-        let tag_val = tags[mid].*;
+        let tag_val = tags.get(mid).unwrap();
         if tag_val <= 0x7FFF_FFFFu32 {
             self.code.try_cmp_ri32(Gpr64.r11, tag_val.as(i32))!;
         } else {
             self.code.try_mov_ri64(Gpr64.rax, tag_val.as(u64))!;
             self.code.try_cmp_rr64(Gpr64.r11, Gpr64.rax)!;
         }
-        map_tpde_enc(self.code.try_jcc_label(CondCode.e, arm_lbls[mid].*))!;
+        map_tpde_enc(self.code.try_jcc_label(CondCode.e, arm_lbls.get(mid).unwrap()))!;
         if hi - lo == 1usize {
             map_tpde_enc(self.code.try_jmp_label(def_lbl))!;
             return;
@@ -556,7 +556,7 @@ where
                     j -= 1usize;
                 }
             }
-            self.try_emit_switch_bst(tags.as_slice(), arm_lbls.as_slice(), 0usize, num_cases, def_lbl)!;
+            self.try_emit_switch_bst(tags.ref, arm_lbls.ref, 0usize, num_cases, def_lbl)!;
         }
 
         for ci in 0usize..num_cases {

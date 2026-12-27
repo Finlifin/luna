@@ -137,7 +137,7 @@ where
                 ok = false;
                 break;
             }
-            stamps.set(slot, st);
+            stamps[slot].* = st;
         }
         if ok {
             return SwitchPhfParams {
@@ -335,9 +335,7 @@ where
     outcomes func.mutate_view_outcomes(alloc, func.imm64_pool.buffer()) and read(vals),
 {
     let start = func.imm64_pool.len().as(u32);
-    for i in 0usize..vals.len() {
-        func.imm64_pool.try_push(vals[i].*)!;
-    }
+    func.imm64_pool.try_extend_from_slice(vals)!;
     start
 }
 

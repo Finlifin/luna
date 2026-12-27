@@ -137,12 +137,19 @@ fn set_region_states(
     state_out: Slice<u32>,
     nodes: Slice<u32>,
     results: Slice<u32>,
-) {
+)
+where
+    requires separated(state_out, g.extra_view()),
+    requires separated(results, g.extra_view()),
+{
+    -- Preserve the node list if it is a view into the graph's extra words.
+    var node_ids = Vec<u32>.new();
+    node_ids.extend_from_slice(nodes);
     var row = g.region_row(rid).unwrap();
     row.owner_node = owner;
     row.state_in = g.push_extra_words(state_in);
     row.state_out = g.push_extra_words(state_out);
-    row.nodes = g.push_extra_words(nodes);
+    row.nodes = g.push_extra_words(node_ids.as_slice());
     row.results = g.push_extra_words(results);
     expect(g.try_update_region_row(rid, row));
 }
