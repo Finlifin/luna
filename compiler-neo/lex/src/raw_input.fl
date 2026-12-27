@@ -1,15 +1,27 @@
 {-
     A raw-source argument is opaque to the Flurry lexer. Track only the
-    delimiter mode of built-in paths and preceding @use aliases. Visibility,
+    delimiter mode of registered paths and preceding @use aliases. Visibility,
     conflicts and the actual macro invocation still belong to resolution.
 -}
 use cursor.Cursor;
+use luna_base.SymId;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use token.TokenKind;
 
+-- Symbol IDs belong to the StringPool used to scan the caller. An
+-- ordinary macro can shadow a source macro in an enclosing scope.
+pub struct MacroLexBinding {
+    pub namespace: SymId,
+    pub name: SymId,
+    pub raw: bool,
+}
+
+derive Clone, Copy for MacroLexBinding;
+
 enum Prefix {
     initial,
+    provider(u32),
     builtin_root,
     strings,
     text,
@@ -26,7 +38,25 @@ struct Alias {
 
 derive Clone, Copy for Alias;
 
+fn member(prefix: Prefix, word: str, symbol: u32, bindings: Slice<MacroLexBinding>) -> ?Prefix {
+    if prefix is .provider(root) do {
+        for binding in bindings {
+            if binding.namespace.raw_u32() == root and binding.name.raw_u32() == symbol {
+                return if binding.raw.* { Prefix.text } else { Prefix.other }
+            }
+        }
+    }
+    if prefix == .builtin_root and word == "str" {
+        return .strings;
+    }
+    if prefix == .strings and (word == "raw" or word == "raw_aligned") {
+        return .text;
+    }
+    null
+}
+
 struct Paths {
+    bindings: Slice<MacroLexBinding>,
     active: bool = false,
     imports: bool = false,
     expect_member: bool = false,
@@ -39,28 +69,31 @@ struct Paths {
 
 impl Paths {
     fn next(*self, word: str, symbol: u32, names: Slice<Alias>) -> Prefix {
-        if self.path.* == .initial {
-            var i = names.len();
-            var wildcard: ?usize = null;
-            while i > 0usize {
-                i -= 1usize;
-                let entry = names.get(i).unwrap();
-                if wildcard is level? do {
-                    break while entry.depth < level;
-                }
-                if entry.symbol.is_none() and (word == "raw" or word == "raw_aligned") {
-                    wildcard = entry.depth;
-                }
-                return entry.path while entry.symbol == symbol;
+        if self.path.* != .initial {
+            return member(self.path.*, word, symbol, self.bindings.*).unwrap_or(Prefix.other);
+        }
+        var i = names.len();
+        var wildcard: ?usize = null;
+        var mode = Prefix.other;
+        while i > 0usize {
+            i -= 1usize;
+            let entry = names.get(i).unwrap();
+            if wildcard is level? do {
+                break while entry.depth < level;
             }
-            return .builtin_root while word == "builtin";
-            return .other while wildcard.is_none();
+            return entry.path while entry.symbol == symbol;
+            if entry.symbol.is_none() {
+                if member(entry.path, word, symbol, self.bindings.*) is found? do {
+                    wildcard = entry.depth;
+                    mode = found;
+                }
+            }
         }
-        if self.path.* == .builtin_root {
-            return if word == "str" { Prefix.strings } else { Prefix.other }
+        return mode while wildcard.is_some();
+        return .builtin_root while word == "builtin";
+        for binding in self.bindings.* {
+            return .provider(symbol) while binding.namespace.raw_u32() == symbol;
         }
-        return .other while self.path.* != .initial and self.path.* != .strings;
-        return .text while word == "raw" or word == "raw_aligned";
         .other
     }
 
@@ -77,12 +110,11 @@ impl Paths {
 
     -- Import groups use braces but do not introduce lexical scopes.
     -- The same is true of the optional alias on a nested group.
-    fn boundary(
-        *self,
-        kind: TokenKind,
-        in_group: bool,
-        names: *Vec<Alias, .A = A, .allocator = alloc>,
-    ) where A: Type, requires A :- Allocator, quote alloc: lift *A
+    fn boundary(*self, kind: TokenKind, in_group: bool, names: *Vec<Alias, .A = A, .allocator = alloc>)
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
     {
         if kind == TokenKind.punct_lbrace {
             return while self.active.* and self.imports.* and self.expect_member.*;
@@ -123,12 +155,7 @@ impl Paths {
         }
         return false while not self.active.*;
 
-        if
-            kind == .kw_use
-                and self.path.* == .initial
-                and not self.imports.*
-                and groups.is_empty()
-        {
+        if kind == .kw_use and self.path.* == .initial and not self.imports.* and groups.is_empty() {
             self.imports.* = true;
             return false;
         }
@@ -152,8 +179,8 @@ impl Paths {
             return false;
         }
         if self.imports.* and self.expect_member.* and kind == .punct_star {
-            if self.path.* == .strings {
-                names.try_push(Alias { symbol: null, path: .strings, depth: self.depth.* })!;
+            if self.path.* matches .strings or .provider(_) {
+                names.try_push(Alias { symbol: null, path: self.path.*, depth: self.depth.* })!;
             }
             self.expect_member.* = false;
             self.star_seen.* = true;

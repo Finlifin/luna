@@ -9,16 +9,19 @@
 -}
 use diagnostics.{label, report}
 use luna_base.{DiagSpan, ModuleId, PackageId, SymId, Visibility, diag_codes, emit_diag}
+use luna_lex.MacroLexBinding;
+use luna_syntax.{AstId, AstTag, AstTree}
 use macro_diagnostics.describe;
 use macros.{MacroBudget, MacroCallSite, MacroErr}
 use peg.Grammar;
-use luna_syntax.{AstId, AstTag, AstTree}
 use scopes.ModuleTree;
 use source_map.{FileId, SourceMap}
+use sources.PackageSources;
 use std.prelude.*;
 use templates.pieces;
 
 pub enum MacroInput {
+    source,
     tokens,
     ast_arguments,
     peg(String),
@@ -80,6 +83,31 @@ pub struct MacroRegistry {
 
 impl MacroRegistry {
     pub fn new() -> Self = Self { entries: Vec<Prepared>.new() }
+
+    -- Project only direct dependency names into the caller's symbol pool.
+    -- Delimiter selection is needed before parsing. Access checks and
+    -- ambiguous imports remain the responsibility of MacroScope.
+    fn lex_bindings(*self, source: *PackageSources) -> Vec<MacroLexBinding> {
+        var result = Vec<MacroLexBinding>.new();
+        for i in 0usize..self.entries.len() {
+            let p = self.entries[i].provider;
+            let binding = MacroLexBinding {
+                namespace: p.namespace.*,
+                name: p.name.*,
+                raw: p.input matches .source,
+            }
+            if p.owner.* == source.pkg.* {
+                result.push(binding);
+                continue;
+            }
+            for j in 0usize..source.dependencies.len() {
+                let (alias, owner, _) = source.dependencies[j].*;
+                continue while owner != p.owner.*;
+                result.push(MacroLexBinding { namespace: alias, name: binding.name, raw: binding.raw });
+            }
+        }
+        result
+    }
 
     pub fn register(*self, provider: MacroProvider) -> usize
     where

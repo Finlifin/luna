@@ -6,7 +6,7 @@
 use cursor.Cursor;
 use errors.LexErr;
 use luna_base.{BaseErr, ExtraSlice, OpPostfix, StringPool, emit_diag, str_as_bytes}
-use raw_input.{Alias, Paths, Prefix, capture}
+use raw_input.{Alias, MacroLexBinding, Paths, Prefix, capture}
 use scanner.{Step, StringFrame, update_modes}
 
 use source_map.{FileId, SourceMap, SourceSpan}
@@ -93,6 +93,7 @@ where
         text: str,
         strings: *StringPool<.A = SA, .allocator = salloc>,
         limit: usize,
+        bindings: Slice<MacroLexBinding>,
     ) -> #emit_diag ![AllocErr, LexErr] void
     where
         SA: Type,
@@ -112,7 +113,7 @@ where
         let needs_span_check = byte_len > 0x3FFF_FFFFusize;
         var cur = Cursor.new(text);
         var modes = Vec<StringFrame, .A = A, .allocator = alloc>.new();
-        var paths = Paths {}
+        var paths = Paths { bindings: bindings }
         var groups = Vec<Prefix, .A = A, .allocator = alloc>.new();
         var aliases = Vec<Alias, .A = A, .allocator = alloc>.new();
         var gap = 0u32;

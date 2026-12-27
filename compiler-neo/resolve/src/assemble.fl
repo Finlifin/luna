@@ -22,7 +22,7 @@ use luna_base.{
     diag_codes,
     emit_diag,
 }
-use luna_lex.{TokenId, tokenize_file}
+use luna_lex.{MacroLexBinding, TokenId, tokenize_file}
 use luna_syntax.{AstId, AstNodeView, AstTag, AstTree, parse_file}
 use macros.MacroBudget;
 use ordered_map.OrderedSet;
@@ -515,6 +515,7 @@ impl Builder {
         depth: usize,
         budget: *MacroBudget,
         source: *PackageSources,
+        bindings: Slice<MacroLexBinding>,
         inputs: ?*Vec<String>,
         vfs: ?*vfs_kit.Vfs,
     ) -> #emit_diag !ResolveErr ?Changes
@@ -529,13 +530,16 @@ impl Builder {
         -- Keep parser warnings only from the final parsed revision so that
         -- further construction macro rounds cannot duplicate them.
         var warnings = Vec<CompilerDiag>.new();
-        let restored = if depth == 0usize { self.previous.restore<map, file>(strings) } else { null }
+        -- Syntax snapshots currently have no registry key. Never reuse
+        -- tokens across a possible change of macro input mode.
+        let cacheable = depth == 0usize and bindings.is_empty();
+        let restored = if cacheable { self.previous.restore<map, file>(strings) } else { null }
         var reused = false;
         var ast = if restored is prior? do {
             reused = true;
             prior
         } else {
-            let result = tokenize_file<map, file>(strings)# {
+            let result = tokenize_file<map, file>(strings, .macro_bindings = bindings)# {
                 emit_diag(d) => {
                     diagnosed = true;
                     failed = failed or d.severity == .error_sev;
@@ -629,7 +633,7 @@ impl Builder {
         if self.retain_asts.* {
             self.asts.insert<map, file>(
                 module, ast,
-                .cacheable = depth == 0usize and not diagnosed,
+                .cacheable = cacheable and not diagnosed,
                 .reused = reused,
             );
         }
@@ -668,6 +672,7 @@ impl Builder {
             }
 
             let end = self.tree.module_count();
+            let bindings = self.registry.lex_bindings(packages[index]);
             for i in first..end {
                 let meta = self.tree.modules[i].*;
                 continue while meta.files.is_empty();
@@ -683,7 +688,16 @@ impl Builder {
                     let changes? = self
                         .process<
                             map,
-                            file>(ctx.strings, meta.id, depth, budget.ref, packages[index], ctx.inputs, ctx.vfs)#! else {
+                            file>(
+                            ctx.strings,
+                            meta.id,
+                            depth,
+                            budget.ref,
+                            packages[index],
+                            bindings.as_slice(),
+                            ctx.inputs,
+                            ctx.vfs,
+                        )#! else {
                         break;
                     }
 

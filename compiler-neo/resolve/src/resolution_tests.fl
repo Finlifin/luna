@@ -948,6 +948,12 @@ fn declare_constant(call: MacroCallSite, input: str) -> !MacroErr String {
     std.fmt.format("pub const {} = 1;", input.trim())
 }
 
+fn declare_from_source(call: MacroCallSite, input: str) -> !MacroErr String {
+    return error MacroErr.HandlerFailed while not call.in_item_position
+        or input != "  SELECT 'unclosed { \" }  ";
+    String.from_str("pub const generated = 1;")
+}
+
 fn construct(
     input: str,
     grammar: str,
@@ -955,6 +961,7 @@ fn construct(
     .cycle: bool = false,
     .dependency: ?str = "tools",
     .ast: bool = false,
+    .raw: bool = false,
 ) -> Vec<CompilerDiag> {
     var map = SourceMap.new();
     var pool = StringPool.new();
@@ -972,24 +979,26 @@ fn construct(
 
     let inputs = [provider_package, consumer];
     var registry = MacroRegistry.new();
-    let provider =
-        registry
-            .register(
-                MacroProvider {
-                    namespace: namespace,
-                    name: sym(pool.ref, "declare"),
-                    owner: dep,
-                    module_file: declaration,
-                    definition: DiagSpan.new(declaration, 0u32, grammar.len().as(u32)),
-                    visibility: vis,
-                    input: if ast {
-                        MacroInput.ast_arguments
-                    } else {
-                        MacroInput.peg(String.from_str(grammar))
-                    },
-                    handler: declare_constant,
-                },
-            );
+    var descriptor = MacroProvider {
+        namespace: namespace,
+        name: sym(pool.ref, "declare"),
+        owner: dep,
+        module_file: declaration,
+        definition: DiagSpan.new(declaration, 0u32, grammar.len().as(u32)),
+        visibility: vis,
+        input: if raw {
+            MacroInput.source
+        } else if ast {
+            MacroInput.ast_arguments
+        } else {
+            MacroInput.peg(String.from_str(grammar))
+        },
+        handler: declare_constant,
+    }
+    if raw {
+        descriptor.handler = declare_from_source;
+    }
+    let provider = registry.register(descriptor);
 
     if cycle {
         let extra =
@@ -1023,6 +1032,28 @@ fn construct(
         std.panic.assert_eq(base.tree.expansions[0usize].definition.*.unwrap().file, declaration);
     }
     diags
+}
+
+test source_providers_receive_exact_bytes_before_flurry_lexing {
+    let bytes = "{  SELECT 'unclosed { \" }  }";
+    for
+        path in [
+            "@tools.declare",
+            "@use tools.declare as make; @make",
+            "@use tools.{declare as make}; @make",
+            "@use tools.*; @declare",
+        ]
+    {
+        let text = std.fmt.format("{} {}", path, bytes);
+        std.panic.assert(construct(text.as_str(), "", .raw = true).is_empty());
+    }
+    let aliased = std.fmt.format("@dep.declare {}", bytes);
+    std.panic.assert(construct(aliased.as_str(), "", .dependency = "dep", .raw = true).is_empty());
+    let hidden = std.fmt.format("@tools.declare {}", bytes);
+    let errors = construct(hidden.as_str(), "", .vis = .private_vis, .raw = true);
+    std.panic.assert_eq(errors[0usize].code.*, diag_codes.E3010);
+    let ordinary = construct(hidden.as_str(), "Entry -> FlurryIdent;");
+    std.panic.assert(not ordinary.is_empty());
 }
 
 test construction_macro_preparation_and_execution {

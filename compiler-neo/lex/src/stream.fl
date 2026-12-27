@@ -14,6 +14,7 @@ impl use columns.tokenize;
 
 use errors.LexErr;
 use luna_base.{ExtraSlice, OpPostfix, StringPool, SymId, deliver_domain_alloc, emit_diag}
+use raw_input.MacroLexBinding;
 use soa_kit.{SoaRecord, SoaVec}
 use source_map.{FileId, SourceMap, SourceSpan}
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
@@ -158,6 +159,7 @@ where
 pub fn tokenize_file(
     strings: *StringPool<.A = SA, .allocator = salloc>,
     .max_interp_depth: usize = 32usize,
+    .macro_bindings: Slice<MacroLexBinding> = Slice<MacroLexBinding>.empty(),
 ) -> #emit_diag !DecideAllocErr(allocator) !LexErr TokenStream<map, file, .A = A, .allocator = allocator>
 where
     quote map: *SourceMap,
@@ -174,13 +176,13 @@ where
             A.as(Allocator).alloc_state_view(allocator),
             SA.as(Allocator).alloc_state_view(salloc),
         )
-            and read(map.buffer(), .external)
+            and read(map.buffer(), macro_bindings, .external)
             and write(.external)
             and kill(strings.insertion_view(), .heap)
             and system(),
 {
     let text? = map.text(file) else { return error LexErr.UnknownFile; }
     var stream = empty_stream<map, file, A, allocator>();
-    deliver_domain_alloc<allocator>(LexErr, stream.scan(text, strings, max_interp_depth)#)!;
+    deliver_domain_alloc<allocator>(LexErr, stream.scan(text, strings, max_interp_depth, macro_bindings)#)!;
     stream
 }

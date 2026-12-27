@@ -152,3 +152,37 @@ test deep_import_groups_restore_the_enclosing_raw_prefix {
     }
     std.panic.assert_eq(count, 1usize);
 }
+
+test provider_modes_follow_shadowing_and_restore_on_scope_exit {
+    let src =
+        "@use text.*; @render { alpha } "
+        "mod inner { @use tokens.*; @render { beta } } "
+        "mod sibling { @use tokens.render; @render { gamma } } "
+        "@render { delta }";
+    var map = SourceMap.new();
+    let file = map.add("shadow.fl", src);
+    var strings = StringPool.new();
+    let name = strings.intern("render").unwrap();
+    let modes =
+        [
+            raw_input.MacroLexBinding { namespace: strings.intern("text").unwrap(), name: name, raw: true },
+            raw_input.MacroLexBinding {
+                namespace: strings.intern("tokens").unwrap(),
+                name: name,
+                raw: false,
+            },
+        ];
+    let result = tokenize_file<map.ref, file>(strings.ref, .macro_bindings = modes.as_slice())# {
+        emit_diag(_) => std.panic.panic("unexpected lexical error"),
+    }
+    let tokens = result.unwrap();
+    var count = 0usize;
+    for i in 0usize..tokens.len() {
+        let id = TokenId.new(i.as(u32)).unwrap();
+        continue while tokens.kind(id) != TokenKind.macro_raw_text;
+        let text = tokens.span(id).unwrap().text().unwrap().trim();
+        std.panic.assert_eq(text, if count == 0usize { "alpha" } else { "delta" });
+        count += 1usize;
+    }
+    std.panic.assert_eq(count, 2usize);
+}
