@@ -51,6 +51,8 @@ where
 {
     pub spec fn buffer(*self) -> MemoryView = self.bytes.buffer();
 
+    pub spec fn label_view(*self, label: LabelId) -> MemoryView = self.fixups.label_view(label);
+
     pub spec fn fixups_labels_view(*self) -> MemoryView = self.fixups.labels_view();
 
     pub spec fn label_storage_view(*self) -> MemoryView = self.fixups.labels_storage_view();
@@ -72,6 +74,10 @@ where
 
     pub spec fn emit_fixup_outcomes(*self, allocator: *A) -> MemoryEffect =
         self.emit_outcomes(allocator) and kill(self.fixups_all_view());
+
+    pub spec fn emit_label_fixup_outcomes(*self, allocator: *A) -> MemoryEffect =
+        self.emit_outcomes(allocator)
+            and kill(self.label_storage_view(), self.fixups_fixups_view(), self.fixups_relocs_view());
 
     pub fn new() -> Self {
         Self {
@@ -158,7 +164,7 @@ where
 
     pub fn read_word_at(*self, byte_off: usize) -> !Aarch64EncodeErr u32 {
         return error Aarch64EncodeErr.PatchOffsetOutOfBounds
-            while byte_off + 4usize > self.bytes.len();
+            while byte_off > self.bytes.len() or self.bytes.len() - byte_off < 4usize;
         let b0 = self.bytes.get(byte_off).unwrap().as(u32);
         let b1 = self.bytes.get(byte_off + 1usize).unwrap().as(u32);
         let b2 = self.bytes.get(byte_off + 2usize).unwrap().as(u32);
@@ -171,15 +177,15 @@ where
 
     pub fn write_word_at(*self, byte_off: usize, word: u32) -> !Aarch64EncodeErr void
     where
-        outcomes modify(self, .heap) and kill(self.buffer(), .heap) and system(),
+        outcomes modify(self) and system(),
     {
         return error Aarch64EncodeErr.PatchOffsetOutOfBounds
-            while byte_off + 4usize > self.bytes.len();
+            while byte_off > self.bytes.len() or self.bytes.len() - byte_off < 4usize;
         let b = EncodedInst.from_u32(word).to_le_bytes();
-        self.bytes.set(byte_off, b[0usize].*);
-        self.bytes.set(byte_off + 1usize, b[1usize].*);
-        self.bytes.set(byte_off + 2usize, b[2usize].*);
-        self.bytes.set(byte_off + 3usize, b[3usize].*);
+        self.bytes[byte_off].* = b[0usize].*;
+        self.bytes[byte_off + 1usize].* = b[1usize].*;
+        self.bytes[byte_off + 2usize].* = b[2usize].*;
+        self.bytes[byte_off + 3usize].* = b[3usize].*;
     }
 
     pub fn try_align_to(*self, align_bytes: usize) -> !AllocErr void
@@ -213,7 +219,7 @@ where
 
     pub fn bind_label(*self, label: LabelId) -> !Aarch64EncodeErr void
     where
-        outcomes modify(self, .heap) and kill(self.fixups_labels_view(), .heap) and system(),
+        outcomes modify(self, .heap) and kill(self.label_view(label), .heap) and system(),
     {
         let off = self.cur_offset()!;
         self.fixups.bind_label(label, off)
@@ -368,13 +374,12 @@ where
     pub fn try_finish(self) -> ![AllocErr, Aarch64EncodeErr] ResolvedCode<.A = A, .allocator = alloc> {
         var buf = self;
         buf.try_relax_and_resolve_fixups()!;
-        let reloc_slice = buf.fixups.relocs_slice();
-        var relocs = Vec<CodeReloc, .A = A, .allocator = alloc>.try_with_capacity(reloc_slice.len())!;
-        relocs.try_extend_from_slice(reloc_slice)!;
-        let label_slice = buf.fixups.labels_slice();
-        var labels = Vec<LabelEntry, .A = A, .allocator = alloc>.try_with_capacity(label_slice.len())!;
-        labels.try_extend_from_slice(label_slice)!;
-        ResolvedCode<.A = A, .allocator = alloc> { bytes: buf.bytes, relocs: relocs, labels: labels }
+        let table = buf.fixups;
+        ResolvedCode<.A = A, .allocator = alloc> {
+            bytes: buf.bytes,
+            relocs: table.relocs,
+            labels: table.labels,
+        }
     }
 
     pub fn finish(self) -> !DecideAllocErr(alloc) !Aarch64EncodeErr ResolvedCode<.A = A, .allocator = alloc> {

@@ -875,7 +875,7 @@ where
         width_bits: u32,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes self.emit_fixup_outcomes(alloc),
+        outcomes self.emit_label_fixup_outcomes(alloc),
     {
         let is_f32 = width_bits == 32u32;
         let x14 = XmmReg.from_u8(14u8).unwrap();
@@ -895,7 +895,7 @@ where
         is_f32: bool,
     ) -> ![AllocErr, X86EncodeErr] void
     where
-        outcomes self.emit_fixup_outcomes(alloc),
+        outcomes self.emit_label_fixup_outcomes(alloc),
     {
         -- Compare in the direction that makes unordered fail A and AE.
         let swap = cc matches .slt or .ult or .sle or .ule;

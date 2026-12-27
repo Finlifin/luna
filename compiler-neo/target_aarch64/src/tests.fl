@@ -2615,3 +2615,21 @@ test track2_madd_msub_shifted_add_sub_scaled_ldst_and_branchless_csel {
 test track2_ldp_stp_pair_folding_reload_state_and_redundant_ext_elim {
     run_ldp_stp_reload_and_ext_peepholes_test()! { _ => std.panic.panic("ldp_stp_reload_ext failed") };
 }
+
+test patch_ranges_reject_short_and_wrapping_offsets_without_writing {
+    var buf = CodeBuffer.new();
+    let empty = buf.read_word_at(0usize);
+    std.panic.assert(empty matches error Aarch64EncodeErr.PatchOffsetOutOfBounds);
+    buf.try_emit_word(0x1234_5678u32).unwrap();
+    let offsets = [1usize, 3usize, 4usize, usize.MAX - 2usize, usize.MAX];
+    for i in 0usize..offsets.len() {
+        let off = offsets[i].*;
+        let invalid_read = buf.read_word_at(off);
+        let invalid_write = buf.write_word_at(off, 0u32);
+        std.panic.assert(invalid_read matches error Aarch64EncodeErr.PatchOffsetOutOfBounds);
+        std.panic.assert(invalid_write matches error Aarch64EncodeErr.PatchOffsetOutOfBounds);
+        std.panic.assert_eq(buf.read_word_at(0usize).unwrap(), 0x1234_5678u32);
+    }
+    buf.write_word_at(0usize, 0xCDEF_ABCDu32).unwrap();
+    std.panic.assert_eq(buf.read_word_at(0usize).unwrap(), 0xCDEF_ABCDu32);
+}

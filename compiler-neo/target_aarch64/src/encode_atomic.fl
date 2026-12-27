@@ -504,7 +504,7 @@ where
         desired: Gpr64,
     ) -> ![AllocErr, Aarch64EncodeErr] void
     where
-        outcomes self.emit_outcomes(alloc),
+        outcomes self.emit_label_fixup_outcomes(alloc),
     {
         let width_b: u32 = sz match {
             .b8 => 1u32,

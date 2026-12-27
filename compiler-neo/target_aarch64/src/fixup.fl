@@ -349,6 +349,8 @@ where
 {
     pub spec fn labels_storage_view(*self) -> MemoryView = self.labels.storage_view();
 
+    pub spec fn label_view(*self, label: LabelId) -> MemoryView = self.labels.at_view(label.index());
+
     pub spec fn labels_view(*self) -> MemoryView = self.labels.buffer();
 
     pub spec fn fixups_view(*self) -> MemoryView = self.fixups.buffer();
@@ -424,7 +426,7 @@ where
 
     pub fn bind_label(*self, label: LabelId, offset: CodeOffset) -> !Aarch64EncodeErr void
     where
-        outcomes modify(self, .heap) and kill(self.labels_view(), .heap) and system(),
+        outcomes modify(self, .heap) and kill(self.label_view(label), .heap) and system(),
     {
         let idx = label.index();
         return error Aarch64EncodeErr.InvalidLabel while idx >= self.labels.len();
