@@ -366,6 +366,14 @@ pub fn verify_iir_unit(
             and op != RawIirOp.call_indirect;
     }
 
+    for i in 0usize..unit.cold_calls.len() {
+        let call = unit.cold_calls.get(i).unwrap();
+        let op = unit.op_of(call);
+        return error IirVerifyErr.InvalidTableIndex while op != RawIirOp.call_direct
+            and op != RawIirOp.call_indirect;
+        return error IirVerifyErr.ErrorEffectAbiMismatch while unit.c_barriers.as_slice().contains(call.ref);
+    }
+
     var side = SideInputs {}
     let flags = check_instructions(unit, types, site, info, side.ref)!;
     if flags.needs_label_check {

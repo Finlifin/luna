@@ -406,23 +406,27 @@ impl:calls Lower {
 
             if meta.abi is sym? do {
                 let abi = self.fc.*.strings.get(sym).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
-                if abi != "cold" {
+                if abi == "cold" {
+                    self.out.*.cold_calls.push(call);
+                } else {
                     self.out.*.c_barriers.push(call);
                 }
             }
         } else {
             let pool = self.fc.*.pool;
-            var sig = self.body.*.ty_of(callee).ok_or(IirVerifyErr.MalformedTypeRef)!.core;
-            while
-                pool.tag_of(sig) == RawTermTag.pure_function
-                    or pool.tag_of(sig) == RawTermTag.unsafe_function
-            {
-                sig = TermId.from_raw(pool.data_of(sig)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            let declared = self.body.*.ty_of(callee).ok_or(IirVerifyErr.MalformedTypeRef)!.core;
+            -- Recover the function ABI even when a borrowed binding
+            -- returns a callable with an outer reachability clause.
+            var sig = lower_rows.value_core(pool, declared)!;
+            while pool.tag_of(sig) matches .pure_function or .unsafe_function {
+                let inner = TermId.from_raw(pool.data_of(sig)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                sig = lower_rows.value_core(pool, inner)!;
             }
-
             if pool.function_abi(sig) is sym? do {
                 let abi = self.fc.*.strings.get(sym).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
-                if abi != "cold" {
+                if abi == "cold" {
+                    self.out.*.cold_calls.push(call);
+                } else {
                     self.out.*.c_barriers.push(call);
                 }
             }

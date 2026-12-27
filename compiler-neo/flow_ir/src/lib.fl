@@ -130,6 +130,7 @@ pub use ops.{
     FlowFloatBinOp,
     FlowFloatUnOp,
     FlowIntBinOp,
+    FlowCallAbi,
     FlowNodeFlags,
     FlowOpKind,
     FlowPacket,

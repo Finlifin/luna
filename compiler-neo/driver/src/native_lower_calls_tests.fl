@@ -25,6 +25,56 @@ test native_nested_effect_direct_lowering_and_u32_range {
         .assert_native_tpde_and_max_opt_exit("nested-u32-effects", source, 42i32, .sysroot = "library");
 }
 
+test native_platform_calls_use_callee_argument_registers {
+    let source =
+        "typealias CFn = ^attrs.abi(.c) fn(i32, i32, i32, i32, i32, i32, i32, i32, i32) -> i32;\n"
+        "^attrs.compilation.inline_never\n"
+        "^attrs.abi(.c)\n"
+        "pub fn weighted(\n"
+        "    a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32,\n"
+        ") -> i32 {\n"
+        "    a + b + c + d + e + f + g * 100i32 + h * 10i32 + i\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "fn via(f: CFn) -> i32 {\n"
+        "    let wrapped = Binding<CFn> { callee: f }\n"
+        "    wrapped.get()(1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 8i32, 7i32, 6i32)\n"
+        "}\n"
+        "struct Binding where F { callee: F }\n"
+        "impl Binding<F> where F :- Copy {\n"
+        "    pub fn get(*self) -> &self.callee.* F { self.callee.* }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let direct = weighted(2i32, 1i32, 3i32, 4i32, 5i32, 6i32, 9i32, 7i32, 5i32);\n"
+        "    return 1i32 while direct != 996i32;\n"
+        "    return 2i32 while via(weighted) != 897i32;\n"
+        "    42i32\n"
+        "}\n";
+    native_pipeline_tests
+        .assert_native_tpde_and_max_opt_exit("platform-args", source, 42i32, .sysroot = "library");
+}
+
+test native_platform_export_can_call_a_private_function {
+    let source =
+        "^attrs.compilation.inline_never\n"
+        "fn weighted(\n"
+        "    a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32,\n"
+        ") -> i32 {\n"
+        "    a + b + c + d + e + f + g * 100i32 + h * 10i32 + i\n"
+        "}\n"
+        "^attrs.compilation.inline_never\n"
+        "^attrs.abi(.c)\n"
+        "pub fn exported() -> i32 {\n"
+        "    weighted(1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 8i32, 7i32, 6i32)\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    return 3i32 while exported() != 897i32;\n"
+        "    42i32\n"
+        "}\n";
+    native_pipeline_tests
+        .assert_native_tpde_and_max_opt_exit("export-args", source, 42i32, .sysroot = "library");
+}
+
 test native_lexical_error_returns_keep_the_private_result_layout {
     let source =
         "use std.prelude.*;\n"
