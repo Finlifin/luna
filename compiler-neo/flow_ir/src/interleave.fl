@@ -25,7 +25,7 @@ fn factor(
     for r in reductions {
         -- A second independent float accumulator changes associativity,
         -- including NaN payloads and ties, without a reassociation proof.
-        return 1u32 while reduction_is_float(r.*.kind);
+        return 1u32 while reduction_is_float(r.*.kind) or r.*.kind == .bitmask;
     }
     if flow_const_int_of(graph, info.iv_init) is lo? do {
         if flow_const_int_of(graph, info.limit_val) is hi? do {

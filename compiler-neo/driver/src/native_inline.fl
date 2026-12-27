@@ -52,7 +52,6 @@ use luna_flow_ir.{
     VectorizeConfig,
     analyze_flow_liveness,
     auto_vectorize_loops,
-    auto_vectorize_scan_loops,
     build_inline_summary,
     build_nesting_tree,
     eliminate_dead_flow_nodes,
@@ -5009,8 +5008,8 @@ fn prepare_phase1_rule_pool(
          sibling tail-call flagging (`optimize_tail_calls_and_tre`);
       7. At `max-opt` / `release_safe`: post-TRE SCCP, SPL-PCSP $O(n)$ liveness, HO-DOSL + LOSPRE
          LICM (`hoist_loop_invariants_with_lospre`), LOSPRE PRE
-         (`eliminate_partial_redundancies_with_lospre`), AVX2-gated scan/loop/SLP vectorization
-         (`auto_vectorize_scan_loops`, `auto_vectorize_loops`, `slp_vectorize_graph`),
+         (`eliminate_partial_redundancies_with_lospre`), target-guided loop and SLP vectorization
+         (`auto_vectorize_loops`, `slp_vectorize_graph`),
          frame-budgeted counted loop unrolling (`unroll_counted_loops`), final DCE, and
          mandatory `verify_flow_graph`.
 -}
@@ -5167,16 +5166,6 @@ fn optimize_flow_midend(
         if active_features.avx2 or target.arch == .aarch64 {
             let flow_feats = FlowIsaMask { bits: active_features.bits() }
             let vec_cfg = VectorizeConfig.for_target(target, flow_feats);
-            var scan_lifted = 0u32;
-            if active_features.avx2 {
-                let _scan = auto_vectorize_scan_loops(graph)! {
-                    e => {
-                        let dmsg = std.fmt.format("auto_vectorize_scan_loops failed: {}", e'tag_name);
-                        return error fail_midend(fc, decl, "max-opt scan_vec", dmsg.as_str());
-                    },
-                }
-                scan_lifted = _scan.scan_loops_lifted;
-            }
             let _vloop = auto_vectorize_loops(graph, .config = vec_cfg)! {
                 e => {
                     let dmsg = std.fmt.format("auto_vectorize_loops failed: {}", e'tag_name);
@@ -5195,7 +5184,7 @@ fn optimize_flow_midend(
             }
             counters.slp = _slp.bundles_emitted;
             counters.loops = _vloop.loops_vectorized;
-            counters.scans = scan_lifted;
+            counters.scans = _vloop.scan_loops_lifted;
             counters.scanned = _vloop.loops_scanned;
             counters.not_counted = _vloop.skipped_not_counted;
             counters.unsupported = _vloop.skipped_unsupported_op;

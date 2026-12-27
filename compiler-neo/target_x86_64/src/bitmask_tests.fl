@@ -1,0 +1,235 @@
+-- Dynamic n, a nonzero IV and a live initial mask. Exercise both scalar
+-- fallbacks, packed chunks and the transfer to a partial tail.
+use isa.IsaFeatureMask;
+use luna_base.SymId;
+use luna_flow_ir.{
+    FlowCmpKind,
+    FlowGraph,
+    FlowIntBinOp,
+    OverflowMode,
+    StateChainKind,
+    TargetVecPolicy,
+    VectorizeConfig,
+    auto_vectorize_loops,
+    verify_flow_graph,
+}
+use luna_pool.{SemanticPool, TermId, TypeId}
+use simd_swizzle_sse2_tests.{
+    compile_max_opt_code,
+    compile_tpde_code,
+    make_test_key,
+    push_le64,
+    run_x86_64_fn_3ptrs,
+}
+use std.prelude.*;
+use vector_loop_tests.{can_execute_avx2, inline_node, node, region, set_region_states, stateful_node, value}
+
+fn make_scan(
+    bytes: u32,
+    cc: FlowCmpKind,
+    policy: TargetVecPolicy,
+    .mode: OverflowMode = OverflowMode.wrapping,
+) -> FlowGraph {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let kind = bytes match {
+        1u32 => TermId.ty_u8,
+        2u32 => TermId.ty_u16,
+        4u32 => TermId.ty_u32,
+        _ => TermId.ty_u64,
+    }
+    let elem = TypeId.from_term(pool.ref, kind).unwrap();
+    let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    var g = FlowGraph.new(make_test_key(9226u32).physical, SymId.new(995u32).unwrap());
+    let src = g.alloc_region_arg_val().unwrap();
+    let b = g.alloc_region_arg_val().unwrap();
+    let dst = g.alloc_region_arg_val().unwrap();
+    let cb = g.push_state_chain(StateChainKind.mem_disjoint(1u32));
+    let root = region(g.ref, .fn_region, null, [src.raw_u32(), b.raw_u32(), dst.raw_u32()].as_slice());
+    g.root_region = root;
+    let iv = g.alloc_region_arg_val().unwrap();
+    let acc = g.alloc_region_arg_val().unwrap();
+    let body = region(g.ref, .theta, root, [iv.raw_u32(), acc.raw_u32()].as_slice());
+    let one = inline_node(g.ref, root, .const_int, word, 1u64);
+    let c = inline_node(g.ref, root, .const_int, elem, 128u64);
+    let n = node(g.ref, root, .mem_load, word, [b].as_slice(), [0u32, 8u32].as_slice());
+    let seed = node(g.ref, root, .mem_load, word, [b].as_slice(), [8u32, 8u32].as_slice());
+    let addr = node(g.ref, body, .ptr_elem, word, [src, iv].as_slice(), [bytes, 0u32].as_slice());
+    let ld = node(g.ref, body, .mem_load, elem, [value(addr)].as_slice(), [0u32, bytes].as_slice());
+    let test_val =
+        node(g.ref, body, .scalar_cmp, boolean, [value(ld), value(c)].as_slice(), [cc.code()].as_slice());
+    let sh =
+        node(
+            g.ref,
+            body,
+            .int_binary,
+            word,
+            [value(test_val), iv].as_slice(),
+            [FlowIntBinOp.bit_shl.code(), mode.code()].as_slice(),
+        );
+    let add =
+        node(
+            g.ref,
+            body,
+            .int_binary,
+            word,
+            [value(sh), acc].as_slice(),
+            [FlowIntBinOp.bit_or.code(), OverflowMode.wrapping.code()].as_slice(),
+        );
+    let next =
+        node(
+            g.ref,
+            body,
+            .int_binary,
+            word,
+            [iv, value(one)].as_slice(),
+            [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+        );
+    let cmp =
+        node(
+            g.ref,
+            body,
+            .scalar_cmp,
+            boolean,
+            [value(next), value(n)].as_slice(),
+            [FlowCmpKind.ult.code()].as_slice(),
+        );
+    let theta =
+        stateful_node(
+            g.ref,
+            root,
+            .theta_loop,
+            word,
+            [value(one), value(seed)].as_slice(),
+            [cb].as_slice(),
+            [word, word].as_slice(),
+            [cb].as_slice(),
+            [body.raw_u32(), 2u32].as_slice(),
+        );
+    let state = [cb.raw_u32()];
+    let work =
+        [
+            addr.raw_u32(),
+            ld.raw_u32(),
+            test_val.raw_u32(),
+            sh.raw_u32(),
+            add.raw_u32(),
+            next.raw_u32(),
+            cmp.raw_u32(),
+        ];
+    set_region_states(
+        g.ref,
+        body,
+        theta,
+        state.as_slice(),
+        state.as_slice(),
+        work.as_slice(),
+        [value(cmp).raw_u32(), value(next).raw_u32(), value(add).raw_u32()].as_slice(),
+    );
+    let ret = node(g.ref, root, .region_out, word, [value(theta)].as_slice(), [1u32].as_slice());
+    let exit =
+        node(
+            g.ref,
+            root,
+            .early_exit,
+            word,
+            [value(ret)].as_slice(),
+            [luna_flow_ir.FLOW_RET_ABI_SCALAR].as_slice(),
+        );
+    let roots =
+        [
+            one.raw_u32(),
+            c.raw_u32(),
+            n.raw_u32(),
+            seed.raw_u32(),
+            theta.raw_u32(),
+            ret.raw_u32(),
+            exit.raw_u32(),
+        ];
+    set_region_states(
+        g.ref,
+        root,
+        null,
+        state.as_slice(),
+        state.as_slice(),
+        roots.as_slice(),
+        [value(ret).raw_u32()].as_slice(),
+    );
+    verify_flow_graph(g.ref).unwrap();
+    let report = auto_vectorize_loops(g.ref, .config = VectorizeConfig.for_policy(policy)).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    let expected = if mode == .checked_trap or policy.arch != .x86_64 { 0u32 } else { 1u32 }
+    std.panic.assert_eq(report.loops_vectorized, expected);
+    std.panic.assert_eq(report.scan_loops_lifted, expected);
+    std.panic.assert_eq(report.reductions_vectorized, expected);
+    g
+}
+
+fn datum(i: u32) -> u8 {
+    ((i * 5u32 + i / 3u32) % 7u32 + 125u32).as(u8)
+}
+
+fn execute(opt: bool, bytes: u32, cc: FlowCmpKind, policy: TargetVecPolicy) {
+    var g = make_scan(bytes, cc, policy);
+    let avx = IsaFeatureMask.x86_64_v3();
+    let code = if opt { compile_max_opt_code(g.ref, avx) } else { compile_tpde_code(g.ref, avx) }
+    return while not can_execute_avx2();
+    var src = Vec<u8>.new();
+    let count = 64u32 / bytes;
+    let lanes = policy.preferred_vec_bytes / bytes;
+    for i in 0u32..count {
+        src.push(datum(i));
+        for _ in 1u32..bytes {
+            src.push(0u8);
+        }
+    }
+    let seed = 0x4000_0000_0000_0001u64;
+    for n in [2u32, lanes, lanes + 1u32, lanes + 2u32, count - 1u32, count] {
+        var control = Vec<u8>.new();
+        push_le64(control.ref, n.as(u64));
+        push_le64(control.ref, seed);
+        var want = seed;
+        for i in 1u32..n {
+            let x = datum(i);
+            let yes = cc match {
+                .eq => x == 128u8,
+                .ne => x != 128u8,
+                .ult => x < 128u8,
+                .uge => x >= 128u8,
+                _ => std.panic.panic("unknown comparison"),
+            }
+            if yes {
+                want = builtin.math.bit_or(want, 1u64.wrapping_shl(i));
+            }
+        }
+        let (_, result) =
+            run_x86_64_fn_3ptrs("mask", code.as_slice(), src.as_slice(), control.as_slice(), 0usize);
+        std.panic.assert_eq(result, want);
+    }
+}
+
+test bitmask_without_movemask_keeps_scalar_loop {
+    let _ = make_scan(1u32, .eq, TargetVecPolicy.AARCH64_NEON);
+}
+
+test bitmask_checked_shift_keeps_scalar_loop {
+    let _ = make_scan(1u32, .eq, TargetVecPolicy.X86_64_AVX2, .mode = .checked_trap);
+}
+
+test bitmask_tpde {
+    for p in [TargetVecPolicy.X86_64_SSE2, TargetVecPolicy.X86_64_AVX2] {
+        execute(false, 1u32, .ne, p);
+        execute(false, 2u32, .eq, p);
+        execute(false, 4u32, .ult, p);
+        execute(false, 8u32, .uge, p);
+    }
+}
+
+test bitmask_opt {
+    for p in [TargetVecPolicy.X86_64_SSE2, TargetVecPolicy.X86_64_AVX2] {
+        execute(true, 1u32, .ne, p);
+        execute(true, 2u32, .eq, p);
+        execute(true, 4u32, .ult, p);
+        execute(true, 8u32, .uge, p);
+    }
+}

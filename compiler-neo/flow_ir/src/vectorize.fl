@@ -14,11 +14,9 @@
     - **标量归约自动向量化**：支持同宽 `add`/`xor`/`min_u`/`max_u`/`min_s`/`max_s` 向量累加器 +
       循环外水平规约（`reduce_add`/`reduce_xor`/`reduce_min_*`/`reduce_max_*`）；扩宽 `scalar_conv`
       归约保守拒绝以避免 `reduce_add` 窄通道截断；
-    - **`try_auto_vectorize_scan_loops`**：识别 32B 标量字节扫描 / 32B 块拷贝 `theta_loop`，通过
-      `FlowCursor.vectorize_scan_theta(32u32)` 事务性提升为 `byte_scan_vec`。
+    - 位图归约、连续拷贝与逐通道运算共用目标策略、进入守卫及标量尾处理。
 -}
 use abi.TargetArch;
-use cursor.FlowCursor;
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
 use ho_dosl.mem_accesses_separated;
@@ -47,7 +45,6 @@ use std.prelude.*;
 use std.sync.{Send, Sync}
 use unroll.{
     CountedThetaInfo,
-    analyze_counted_theta,
     analyze_counted_theta_for_vectorize,
     carried_slot_ty,
     flow_const_int_of,
@@ -161,6 +158,9 @@ pub struct VectorizeConfig {
     pub width_bytes: u32,
     pub max_body_nodes: u32,
     pub allow_reductions: bool,
+
+    -- Native byte movemask is required until a portable lowering is available.
+    pub has_byte_movemask: bool = false,
     pub preferred_unroll_factor: u8 = 1u8,
     pub vec_reg_count: u8 = 16u8,
 }
@@ -178,6 +178,7 @@ impl VectorizeConfig {
         width_bytes: TargetVecPolicy.X86_64_AVX2.preferred_vec_bytes,
         max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
         allow_reductions: true,
+        has_byte_movemask: true,
         preferred_unroll_factor: TargetVecPolicy.X86_64_AVX2.preferred_unroll_factor,
         vec_reg_count: TargetVecPolicy.X86_64_AVX2.vec_reg_count,
     }
@@ -186,6 +187,7 @@ impl VectorizeConfig {
         width_bytes: DEFAULT_VECTOR_WIDTH_BYTES,
         max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
         allow_reductions: true,
+        has_byte_movemask: true,
         preferred_unroll_factor: 1u8,
     }
 
@@ -202,6 +204,7 @@ impl VectorizeConfig {
             width_bytes: policy.preferred_vec_bytes,
             max_body_nodes: DEFAULT_VEC_MAX_BODY_NODES,
             allow_reductions: true,
+            has_byte_movemask: policy.arch == .x86_64,
             preferred_unroll_factor: policy.preferred_unroll_factor,
             vec_reg_count: policy.vec_reg_count,
         }
@@ -257,6 +260,7 @@ struct UnitStrideAddr {
 derive Clone, Copy, Eq, Debug for UnitStrideAddr;
 
 enum ReductionKind {
+    bitmask,
     add,
     bit_xor,
     min_u,
@@ -280,7 +284,7 @@ struct ReductionInfo {
     acc_arg: FlowValId,
     acc_init: FlowValId,
     update_nid: FlowNodeId,
-    aux_cmp_nid: ?FlowNodeId,
+    aux_nid: ?FlowNodeId,
     lane_val: FlowValId,
     kind: ReductionKind,
     acc_ty: TypeId,
@@ -562,20 +566,17 @@ where
 
 -- 判断 `scalar_cmp` 比较条件在给定 `lane_bits` 下是否可直接降级为全位宽 SIMD 掩码（0x00..00 / 0xFF..FF）
 pure fn scalar_cmp_supports_simd_mask(cc: FlowCmpKind, lane_bits: u32) -> bool {
-    cc match {
-        .eq or .ne or .sgt or .slt => lane_bits == 8u32 or lane_bits == 32u32 or lane_bits == 64u32,
-        .ult or .ugt => lane_bits == 8u32,
-        _ => false,
-    }
+    simd_shift.supported_width(lane_bits)
+        and (cc matches .eq or .ne or .slt or .sgt or .sle or .sge or .ult or .ugt or .ule or .uge)
 }
 
--- 校验 `cmp_nid` 的输出在循环体和结果口中**仅**作为 `cmov_select` 或纯单输出 `gamma_branch` 的条件端 `val_in[0]` 被消费
--- （杜绝 `0/1` 标量 bool 与 `0x00..00`/`0xFF..FF` SIMD 掩码语义混用！）
-fn cmp_only_used_as_cmov_cond(
+-- Only mask consumers may observe the all-bits representation of a comparison.
+fn cmp_only_used_as_mask(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     body_nodes: Slice<FlowNodeId>,
     body_row: FlowRegionRow,
     cmp_nid: FlowNodeId,
+    reductions: Slice<ReductionInfo>,
 ) -> bool
 where
     A: Type,
@@ -602,7 +603,10 @@ where
         for vi in 0usize..pkt.val_in.len_usize() {
             if graph.packet_val_in(pkt, vi) is fv? do {
                 if fv.raw_u32() == target {
-                    return false while (not is_cmov and not is_pure_select_gamma) or vi != 0usize;
+                    return false while (not is_cmov
+                        and not is_pure_select_gamma
+                        and not bitmask.is_shift(reductions, nid))
+                        or vi != 0usize;
                     select_cond_uses += 1u32;
                 }
             }
@@ -1945,11 +1949,11 @@ fn find_reduction_by_update(reds: Slice<ReductionInfo>, nid: FlowNodeId) -> ?usi
     null
 }
 
--- 查找归约辅助比较节点（min/max）
-fn is_reduction_aux_cmp(reds: Slice<ReductionInfo>, nid: FlowNodeId) -> bool {
+-- 查找归约辅助节点（min/max 比较或位图移位）
+fn is_reduction_aux(reds: Slice<ReductionInfo>, nid: FlowNodeId) -> bool {
     let raw = nid.raw_u32();
     for i in 0usize..reds.len() {
-        if reds[i].*.aux_cmp_nid is cn? do {
+        if reds[i].*.aux_nid is cn? do {
             return true while cn.raw_u32() == raw;
         }
     }
@@ -2046,6 +2050,7 @@ fn try_vectorize_one_theta_inner(
     width_bytes: u32,
     cfg: VectorizeConfig,
     report: *VectorizeReport,
+    .scan_only: bool = false,
 ) -> ![AllocErr, FlowErr] bool
 where
     A: Type,
@@ -2189,6 +2194,7 @@ where
         slot_tys.try_push(carried_slot_ty(graph, body_row, i, theta_hot.result_ty))!;
     }
 
+    var mask_bits: ?u32 = null;
     var reductions = Vec<ReductionInfo, .A = A, .allocator = alloc>.new();
     for s in 0usize..n_carried {
         continue while s == info.iv_slot;
@@ -2309,6 +2315,33 @@ where
                 }
             }
             bin_op match {
+                .bit_or => {
+                    if not cfg.has_byte_movemask {
+                        report.skipped_unsupported_op.* += 1u32;
+                        return false;
+                    }
+                    let (
+                        shift,
+                        test_val,
+                    )? = bitmask
+                        .recognize(
+                            graph,
+                            info,
+                            body_row,
+                            body_nodes.as_slice(),
+                            upd_nid,
+                            acc_arg,
+                            slot_tys[s].*,
+                        ) else {
+                        report.skipped_loop_carried_dep.* += 1u32;
+                        return false;
+                    }
+                    let (bits, _) = sccp.scalar_int_info(slot_tys[s].*).unwrap();
+                    mask_bits = mask_bits.unwrap_or(bits).min(bits);
+                    matched_kind = ReductionKind.bitmask;
+                    matched_lane = test_val;
+                    matched_cmp = shift;
+                },
                 .int_add or .bit_xor => {
                     if upd_pkt.val_in.len_usize() != 2usize {
                         report.skipped_loop_carried_dep.* += 1u32;
@@ -2381,7 +2414,7 @@ where
                 report.skipped_unsupported_op.* += 1u32;
                 return false;
             }
-        } else {
+        } else if rk != .bitmask {
             if map_reduction_finish_subop(rk).is_none() {
                 report.skipped_unsupported_op.* += 1u32;
                 return false;
@@ -2399,13 +2432,32 @@ where
                     acc_arg: acc_arg,
                     acc_init: orig_init[s].*,
                     update_nid: upd_nid,
-                    aux_cmp_nid: matched_cmp,
+                    aux_nid: matched_cmp,
                     lane_val: lane_v,
                     kind: rk,
                     acc_ty: slot_tys[s].*,
                 },
             )!;
     }
+
+    -- A contiguous copy is the memory-only case of the same loop
+    -- transform. Keep the scan-only compatibility entry point narrow.
+    var copy = reductions.is_empty();
+    var stores = 0usize;
+    for access in accesses.as_slice() {
+        continue while not access.*.is_store;
+        stores += 1usize;
+        let store = graph.decode_packet(access.*.nid).unwrap();
+        let val? = graph.packet_val_in(store, 1usize) else { return false; }
+        if
+            val.is_region_arg()
+                or graph.op_of(FlowNodeId.from_index(val.slot_index()).unwrap()) != .mem_load
+        {
+            copy = false;
+        }
+    }
+    let scan = mask_bits.is_some() or (copy and stores > 0usize);
+    return false while scan_only and not scan;
 
     -- 4. 收集纯地址计算节点与验证循环体剩余节点 100% 纯且可 lane-wise 向量化
     var addr_only = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
@@ -2416,7 +2468,8 @@ where
         let nid = body_nodes[k].*;
         continue while nid.raw_u32() == info.iv_next_nid.raw_u32()
             or nid.raw_u32() == info.cmp_nid.raw_u32()
-            or slice_contains_nid(addr_only.as_slice(), nid);
+            or slice_contains_nid(addr_only.as_slice(), nid)
+            or bitmask.is_shift(reductions.as_slice(), nid);
         let hot? = graph.hot_row(nid) else { continue; }
         continue while hot.flags.is_dead or not hot.flags.is_packet;
         let pkt? = graph.decode_packet(nid) else { continue; }
@@ -2537,7 +2590,7 @@ where
             or nid.raw_u32() == info.cmp_nid.raw_u32()
             or slice_contains_nid(addr_only.as_slice(), nid)
             or find_reduction_by_update(reductions.as_slice(), nid).is_some()
-            or is_reduction_aux_cmp(reductions.as_slice(), nid);
+            or is_reduction_aux(reductions.as_slice(), nid);
 
         if hot.op.code() == FlowOpKind.mem_load.code() or hot.op.code() == FlowOpKind.mem_store.code() {
             continue;
@@ -2646,8 +2699,16 @@ where
                 }
             },
             .scalar_cmp => {
-                -- 仅允许被 `cmov_select` / 纯选择 `gamma_branch` 条件端独家消费的 `scalar_cmp`
-                if not cmp_only_used_as_cmov_cond(graph, body_nodes.as_slice(), body_row, nid) {
+                -- Comparisons must feed only vector predicates.
+                if
+                    not cmp_only_used_as_mask(
+                        graph,
+                        body_nodes.as_slice(),
+                        body_row,
+                        nid,
+                        reductions.as_slice(),
+                    )
+                {
                     report.skipped_unsupported_op.* += 1u32;
                     return false;
                 }
@@ -2752,7 +2813,7 @@ where
             c_lanes,
             prefix_nodes.ref,
         )!;
-    let can_vec =
+    var can_vec =
         try_emit_bool_binary(
             graph,
             info.parent_rid,
@@ -2762,6 +2823,54 @@ where
             ge_lanes,
             prefix_nodes.ref,
         )!;
+
+    if mask_bits is bits? do {
+        -- The original scalar body remains responsible for every
+        -- out-of-range shift. In particular, never mask a shift by 64.
+        let bound = try_emit_const_int(graph, info.parent_rid, info.iv_ty, bits.as(u64), prefix_nodes.ref)!;
+        let in_range =
+            try_emit_scalar_cmp(
+                graph,
+                info.parent_rid,
+                info.cmp_ty,
+                .ule,
+                info.limit_val,
+                bound,
+                prefix_nodes.ref,
+            )!;
+        can_vec =
+            try_emit_bool_binary(
+                graph,
+                info.parent_rid,
+                info.cmp_ty,
+                BOOL_OP_AND,
+                can_vec,
+                in_range,
+                prefix_nodes.ref,
+            )!;
+        if info.is_signed {
+            let nonnegative =
+                try_emit_scalar_cmp(
+                    graph,
+                    info.parent_rid,
+                    info.cmp_ty,
+                    .ult,
+                    info.iv_init,
+                    info.limit_val,
+                    prefix_nodes.ref,
+                )!;
+            can_vec =
+                try_emit_bool_binary(
+                    graph,
+                    info.parent_rid,
+                    info.cmp_ty,
+                    BOOL_OP_AND,
+                    can_vec,
+                    nonnegative,
+                    prefix_nodes.ref,
+                )!;
+        }
+    }
 
     -- 5.2 构建 `vec_then_rid` 与 `vec_else_rid`
     let st_slice = graph.try_push_extra_words(st_words.as_slice())!;
@@ -2823,6 +2932,11 @@ where
 
     for ri in 0usize..reductions.len() {
         let rinfo = reductions[ri].*;
+        if rinfo.kind == .bitmask {
+            red_slots.try_push(null)!;
+            red_chains.try_push(null)!;
+            continue;
+        }
         let slot_nid =
             graph
                 .try_append_node(
@@ -2894,7 +3008,7 @@ where
         red_chains.try_push(rchain)!;
     }
 
-    -- 5.3 构建向量主循环体 `vec_body_rid`（theta 仅携带 GPR `iv`！）
+    -- 5.3 构建向量主循环体 `vec_body_rid`（theta 携带 IV 与位置相关的位图累加器）
     let vec_st_slice = graph.try_push_extra_words(vec_theta_st_words.as_slice())!;
     let vec_body_rid =
         graph
@@ -2921,6 +3035,18 @@ where
     vec_theta_arg_words.try_push(v_iv_arg.raw_u32())!;
     vec_theta_out_raw.try_push(info.iv_ty.term().raw_u32())!;
 
+    var mask_slots = Vec<usize, .A = A, .allocator = alloc>.new();
+    var mask_next = Vec<u32, .A = A, .allocator = alloc>.new();
+    for r in reductions.as_slice() {
+        mask_slots.try_push(vec_theta_inits.len())!;
+        continue while r.*.kind != .bitmask;
+        let arg = graph.alloc_region_arg_val().ok_or(FlowErr.InvalidValId)!;
+        vec_theta_inits.try_push(r.*.acc_init)!;
+        vec_theta_arg_words.try_push(arg.raw_u32())!;
+        vec_theta_out_raw.try_push(r.*.acc_ty.term().raw_u32())!;
+        mask_next.try_push(arg.raw_u32())!;
+    }
+
     var vec_body_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
     var vec_keys = Vec<u32, .A = A, .allocator = alloc>.new();
     var vec_vals = Vec<FlowValId, .A = A, .allocator = alloc>.new();
@@ -2933,7 +3059,7 @@ where
         continue while nid.raw_u32() == info.iv_next_nid.raw_u32()
             or nid.raw_u32() == info.cmp_nid.raw_u32()
             or slice_contains_nid(addr_only.as_slice(), nid)
-            or is_reduction_aux_cmp(reductions.as_slice(), nid)
+            or is_reduction_aux(reductions.as_slice(), nid)
             or slice_contains_nid(vec_cmp_for_cmov.as_slice(), nid);
 
         if
@@ -2961,6 +3087,25 @@ where
                     splat_vals.ref,
                     vec_then_nodes.ref,
                 )!;
+            if rinfo.kind == .bitmask {
+                let pos = mask_slots[ri].*;
+                let acc = FlowValId.new(vec_theta_arg_words[pos].*).unwrap();
+                let next =
+                    bitmask
+                        .append(
+                            graph,
+                            vec_body_rid,
+                            rinfo.acc_ty,
+                            v_lane,
+                            lanes,
+                            elem_bytes,
+                            v_iv_arg,
+                            acc,
+                            vec_body_nodes.ref,
+                        )!;
+                mask_next.set(pos - 1usize, next.raw_u32());
+                continue;
+            }
             let rslot = red_slots[ri].*.unwrap();
             let rchain = red_chains[ri].*.unwrap();
             let rst = [rchain];
@@ -3525,94 +3670,18 @@ where
                         vec_body_nodes.ref,
                     )!
                 } else {
-                    cc match {
-                        .eq =>
-                            try_emit_simd_op(
-                                graph,
-                                vec_body_rid,
-                                vec_ty,
-                                SimdSubOp.cmpeq.code(),
-                                lane_bits,
-                                lanes,
-                                0u32,
-                                [v_l, v_r].as_slice(),
-                                vec_body_nodes.ref,
-                            )!,
-                        .ne => {
-                            let eq_v =
-                                try_emit_simd_op(
-                                    graph,
-                                    vec_body_rid,
-                                    vec_ty,
-                                    SimdSubOp.cmpeq.code(),
-                                    lane_bits,
-                                    lanes,
-                                    0u32,
-                                    [v_l, v_r].as_slice(),
-                                    vec_body_nodes.ref,
-                                )!;
-                            try_emit_simd_op(
-                                graph,
-                                vec_body_rid,
-                                vec_ty,
-                                SimdSubOp.bit_not.code(),
-                                lane_bits,
-                                lanes,
-                                0u32,
-                                [eq_v].as_slice(),
-                                vec_body_nodes.ref,
-                            )!
-                        },
-                        .sgt =>
-                            try_emit_simd_op(
-                                graph,
-                                vec_body_rid,
-                                vec_ty,
-                                SimdSubOp.cmpgt_s.code(),
-                                lane_bits,
-                                lanes,
-                                0u32,
-                                [v_l, v_r].as_slice(),
-                                vec_body_nodes.ref,
-                            )!,
-                        .slt =>
-                            try_emit_simd_op(
-                                graph,
-                                vec_body_rid,
-                                vec_ty,
-                                SimdSubOp.cmpgt_s.code(),
-                                lane_bits,
-                                lanes,
-                                0u32,
-                                [v_r, v_l].as_slice(),
-                                vec_body_nodes.ref,
-                            )!,
-                        .ult =>
-                            try_emit_simd_op(
-                                graph,
-                                vec_body_rid,
-                                vec_ty,
-                                SimdSubOp.cmplt_u.code(),
-                                lane_bits,
-                                lanes,
-                                0u32,
-                                [v_l, v_r].as_slice(),
-                                vec_body_nodes.ref,
-                            )!,
-                        .ugt =>
-                            try_emit_simd_op(
-                                graph,
-                                vec_body_rid,
-                                vec_ty,
-                                SimdSubOp.cmplt_u.code(),
-                                lane_bits,
-                                lanes,
-                                0u32,
-                                [v_r, v_l].as_slice(),
-                                vec_body_nodes.ref,
-                            )!,
-                        _ => return error FlowErr.MalformedPacket,
-                    }
+                    bitmask
+                        .compare(
+                            graph,
+                            vec_body_rid,
+                            vec_ty,
+                            cc,
+                            lane_bits,
+                            lanes,
+                            v_l,
+                            v_r,
+                            vec_body_nodes.ref,
+                        )!
                 }
                 vec_keys.try_push(old_out.raw_u32())!;
                 vec_vals.try_push(v_cmp)!;
@@ -3685,7 +3754,12 @@ where
             vec_body_nodes.ref,
         )!;
 
-    let vec_body_res = [vec_cmp.raw_u32(), v_iv_next.raw_u32()];
+    var vec_body_res = Vec<u32, .A = A, .allocator = alloc>.new();
+    vec_body_res.try_push(vec_cmp.raw_u32())!;
+    vec_body_res.try_push(v_iv_next.raw_u32())!;
+    for next in mask_next.as_slice() {
+        vec_body_res.try_push(next.*)!;
+    }
 
     var vb_row = graph.region_row(vec_body_rid).unwrap();
     vb_row.args = graph.try_push_extra_words(vec_theta_arg_words.as_slice())!;
@@ -3693,7 +3767,7 @@ where
     vb_row.results = graph.try_push_extra_words(vec_body_res.as_slice())!;
     graph.try_update_region_row(vec_body_rid, vb_row)!;
 
-    let vt_aux = [vec_body_rid.raw_u32(), 1u32];
+    let vt_aux = [vec_body_rid.raw_u32(), vec_theta_inits.len().as(u32)];
     let vt_data =
         try_encode_packet_raw_tys(
             graph,
@@ -3747,6 +3821,20 @@ where
         }
         let ri = found_ri.unwrap();
         let rinfo = reductions[ri].*;
+        if rinfo.kind == .bitmask {
+            let projected =
+                try_bind_region_output(
+                    graph,
+                    vec_then_rid,
+                    vec_theta_nid,
+                    mask_slots[ri].*,
+                    rinfo.acc_ty,
+                    vec_then_nodes.ref,
+                )!;
+            vec_then_res.try_push(projected.raw_u32())!;
+            report.reductions_vectorized.* += 1u32;
+            continue;
+        }
         let rslot = red_slots[ri].*.unwrap();
         let rchain = red_chains[ri].*.unwrap();
         let rst = [rchain];
@@ -4069,6 +4157,9 @@ where
     graph.try_update_hot_row(info.theta_nid, rewritten_hot)!;
 
     try_insert_nodes_before(graph, info.parent_rid, info.theta_nid, prefix_nodes.as_slice())!;
+    if scan {
+        report.scan_loops_lifted.* += 1u32;
+    }
     report.loops_vectorized.* += 1u32;
     true
 }
@@ -4137,7 +4228,8 @@ where
 }
 
 -- 整图扫描：对所有符合 HO-DOSL `separated` 条件的单步计数 `theta_loop` 执行自动向量化
-pub fn try_auto_vectorize_loops(
+fn try_vectorize_candidates(
+    scan_only: bool,
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .config: VectorizeConfig = VectorizeConfig.AVX2,
 ) -> ![AllocErr, FlowErr] VectorizeReport
@@ -4168,7 +4260,15 @@ where
         }
         let saved_report = report;
         let tx = graph.begin_tx();
-        let res = try_vectorize_one_theta_inner(graph, info, config.width_bytes, config, report.ref);
+        let res =
+            try_vectorize_one_theta_inner(
+                graph,
+                info,
+                config.width_bytes,
+                config,
+                report.ref,
+                .scan_only = scan_only,
+            );
         var committed = false;
         res match {
             did_vec! => {
@@ -4199,7 +4299,15 @@ where
         if not committed and config.width_bytes == 32u32 {
             var retry_report = saved_report;
             let tx16 = graph.begin_tx();
-            let res16 = try_vectorize_one_theta_inner(graph, info, 16u32, config, retry_report.ref);
+            let res16 =
+                try_vectorize_one_theta_inner(
+                    graph,
+                    info,
+                    16u32,
+                    config,
+                    retry_report.ref,
+                    .scan_only = scan_only,
+                );
             res16 match {
                 did_vec! => {
                     if not did_vec {
@@ -4241,203 +4349,9 @@ where
     deliver_domain_alloc<alloc>(FlowErr, try_auto_vectorize_loops(graph, .config = config))
 }
 
--- ============================================================================
--- 标量 32B 字节扫描 / 32B 块拷贝 `theta_loop` 识别与 `FlowCursor.vectorize_scan_theta(32)` 提升
--- ============================================================================
-struct ScanTileMatch {
-    mode: u32,
-    arg0: FlowValId,
-    arg1: FlowValId,
-}
-
-derive Clone, Copy, Eq, Debug for ScanTileMatch;
-
--- 识别精确 32B 标量字节扫描（`mode=0`: `mask |= (ptr[i] == needle) << i`, `i in 0..32`）
--- 或 32B 块拷贝（`mode=2`: `dst[i] = src[i]`, `i in 0..32`, HO-DOSL `separated`）
-fn match_32b_scan_or_copy_theta(
+pub fn try_auto_vectorize_loops(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    info: CountedThetaInfo,
-) -> ?ScanTileMatch
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    return null while info.step != 1u64;
-    return null while flow_const_int_of(graph, info.iv_init) != 0u64;
-    return null while flow_const_int_of(graph, info.limit_val) != 32u64;
-
-    let theta_pkt = graph.decode_packet(info.theta_nid)?;
-    let body_row = graph.region_row(info.body_rid)?;
-    let body_nodes = try_collect_region_node_ids(graph, info.body_rid)! {
-        _ => return null,
-    }
-
-    -- 收集 1B 连续读写节点并严格拦截任何循环体内的其他带状态/副作用节点（如 `simd_mem`/`bit_mem_write`！）
-    var loads = Vec<MemAccessRecord, .A = A, .allocator = alloc>.new();
-    var stores = Vec<MemAccessRecord, .A = A, .allocator = alloc>.new();
-    var all_accesses = Vec<MemAccessRecord, .A = A, .allocator = alloc>.new();
-    for k in 0usize..body_nodes.len() {
-        let nid = body_nodes[k].*;
-        let hot = graph.hot_row(nid)?;
-        continue while hot.flags.is_dead;
-        return null while hot.flags.is_volatile;
-        if hot.op.code() == FlowOpKind.mem_load.code() {
-            let pkt = graph.decode_packet(nid)?;
-            let w = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
-            let d = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
-            return null while w != 1u32 or d != 0i32;
-            let ptr_v = graph.packet_val_in(pkt, 0usize)?;
-            let addr = resolve_unit_stride_addr(graph, info.body_rid, body_row, info.iv_arg, ptr_v, 1u32)?;
-            return null while addr.disp != 0i32;
-            let rec = MemAccessRecord { nid: nid, order_idx: k, is_store: false, addr: addr }
-            loads.try_push(rec)! {
-                _ => return null,
-            }
-            all_accesses.try_push(rec)! {
-                _ => return null,
-            }
-        } else if hot.op.code() == FlowOpKind.mem_store.code() {
-            let pkt = graph.decode_packet(nid)?;
-            let w = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
-            let d = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
-            return null while w != 1u32 or d != 0i32;
-            let ptr_v = graph.packet_val_in(pkt, 0usize)?;
-            let addr = resolve_unit_stride_addr(graph, info.body_rid, body_row, info.iv_arg, ptr_v, 1u32)?;
-            return null while addr.disp != 0i32;
-            let rec = MemAccessRecord { nid: nid, order_idx: k, is_store: true, addr: addr }
-            stores.try_push(rec)! {
-                _ => return null,
-            }
-            all_accesses.try_push(rec)! {
-                _ => return null,
-            }
-        } else if
-            hot.flags.has_state_edge
-                or hot.op.code() == FlowOpKind.simd_mem.code()
-                or hot.op.code() == FlowOpKind.bit_mem_write.code()
-        {
-            return null;
-        }
-    }
-
-    var addr_only = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
-    collect_addr_only_nodes(graph, body_nodes.as_slice(), all_accesses.as_slice(), addr_only.ref)! {
-        _ => return null,
-    }
-
-    -- 模式 2：32B 块拷贝 `for i in 0..32 { dst[i] = src[i]; }`（HO-DOSL separated，严格白名单所有存活节点）
-    if info.n_carried == 1usize and loads.len() == 1usize and stores.len() == 1usize {
-        let ld = loads[0usize].*;
-        let st = stores[0usize].*;
-        return null while not mem_pair_ho_dosl_separated(graph, st, ld);
-        let st_pkt = graph.decode_packet(st.nid)?;
-        let st_val = graph.packet_val_in(st_pkt, 1usize)?;
-        let ld_val = FlowValId.out_at(ld.nid.raw_u32())?;
-        return null while st_val.raw_u32() != ld_val.raw_u32();
-        let allowed = [ld.nid, st.nid, info.iv_next_nid, info.cmp_nid];
-        for k in 0usize..body_nodes.len() {
-            let bn = body_nodes[k].*;
-            let bhot = graph.hot_row(bn)?;
-            continue while bhot.flags.is_dead;
-            continue while slice_contains_nid(allowed.as_slice(), bn)
-                or slice_contains_nid(addr_only.as_slice(), bn)
-                or (bhot.op.code() == FlowOpKind.const_int.code() and not bhot.flags.is_packet);
-            return null;
-        }
-        return ScanTileMatch { mode: 2u32, arg0: ld.addr.base_val, arg1: st.addr.base_val }
-    }
-
-    -- 模式 0：32B 字节等值位图扫描 `mask |= (ptr[i] == needle) << i`（支持 `(mask, iv)` 与 `(iv, mask)` 两种槽位序）
-    if info.n_carried == 2usize and loads.len() == 1usize and stores.len() == 0usize {
-        return null while info.iv_slot > 1usize;
-        let mask_slot = 1usize - info.iv_slot;
-        let mask_init = graph.packet_val_in(theta_pkt, mask_slot)?;
-        return null while flow_const_int_of(graph, mask_init) != 0u64;
-        let mask_arg = FlowValId.new(graph.extra_word(body_row.args.start_usize() + mask_slot)?)?;
-        let mask_back =
-            FlowValId.new(graph.extra_word(body_row.results.start_usize() + 1usize + mask_slot)?)?;
-        return null while mask_back.is_region_arg();
-        let or_nid = FlowNodeId.from_index(mask_back.slot_index())?;
-        let or_hot = graph.hot_row(or_nid)?;
-        return null while or_hot.op.code() != FlowOpKind.int_binary.code();
-        let or_pkt = graph.decode_packet(or_nid)?;
-        return null while graph.packet_aux(or_pkt, 0usize) != FlowIntBinOp.bit_or.code();
-        let or_l = graph.packet_val_in(or_pkt, 0usize)?;
-        let or_r = graph.packet_val_in(or_pkt, 1usize)?;
-        let shl_val = if or_l.raw_u32() == mask_arg.raw_u32() {
-            or_r
-        } else if or_r.raw_u32() == mask_arg.raw_u32() {
-            or_l
-        } else {
-            return null;
-        }
-        return null while shl_val.is_region_arg();
-        let shl_nid = FlowNodeId.from_index(shl_val.slot_index())?;
-        let shl_hot = graph.hot_row(shl_nid)?;
-        return null while shl_hot.op.code() != FlowOpKind.int_binary.code();
-        let shl_pkt = graph.decode_packet(shl_nid)?;
-        return null while graph.packet_aux(shl_pkt, 0usize) != FlowIntBinOp.bit_shl.code();
-        let shl_lhs = graph.packet_val_in(shl_pkt, 0usize)?;
-        let shl_rhs = graph.packet_val_in(shl_pkt, 1usize)?;
-        return null while shl_rhs.raw_u32() != info.iv_arg.raw_u32();
-        return null while shl_lhs.is_region_arg();
-        let eq_nid = FlowNodeId.from_index(shl_lhs.slot_index())?;
-        let eq_hot = graph.hot_row(eq_nid)?;
-        return null while eq_hot.op.code() != FlowOpKind.scalar_cmp.code();
-        let eq_pkt = graph.decode_packet(eq_nid)?;
-        return null while graph.packet_aux(eq_pkt, 0usize) != FlowCmpKind.eq.code();
-        let eq_l = graph.packet_val_in(eq_pkt, 0usize)?;
-        let eq_r = graph.packet_val_in(eq_pkt, 1usize)?;
-        let ld_val = FlowValId.out_at(loads[0usize].*.nid.raw_u32())?;
-        let needle = if eq_l.raw_u32() == ld_val.raw_u32() {
-            eq_r
-        } else if eq_r.raw_u32() == ld_val.raw_u32() {
-            eq_l
-        } else {
-            return null;
-        }
-        return null while not is_val_loop_invariant(graph, info.body_rid, body_row, needle);
-        let allowed = [loads[0usize].*.nid, eq_nid, shl_nid, or_nid, info.iv_next_nid, info.cmp_nid];
-        for k in 0usize..body_nodes.len() {
-            let bn = body_nodes[k].*;
-            let bhot = graph.hot_row(bn)?;
-            continue while bhot.flags.is_dead;
-            continue while slice_contains_nid(allowed.as_slice(), bn)
-                or slice_contains_nid(addr_only.as_slice(), bn)
-                or (bhot.op.code() == FlowOpKind.const_int.code() and not bhot.flags.is_packet);
-            return null;
-        }
-        return ScanTileMatch { mode: 0u32, arg0: loads[0usize].*.addr.base_val, arg1: needle }
-    }
-
-    null
-}
-
--- 检查外部是否存在消费 `theta_nid` 额外投影口（`out_idx >= 1`）的 `region_out`
-fn theta_has_extra_region_out(graph: *FlowGraph<.A = A, .allocator = alloc>, theta_nid: FlowNodeId) -> bool
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let t_val? = FlowValId.out_at(theta_nid.raw_u32()) else { return true; }
-    let target = t_val.raw_u32();
-    for i in 0usize..graph.node_count() {
-        let nid? = FlowNodeId.from_index(i) else { continue; }
-        let hot? = graph.hot_row(nid) else { continue; }
-        continue while hot.flags.is_dead or hot.op.code() != FlowOpKind.region_out.code();
-        let pkt? = graph.decode_packet(nid) else { continue; }
-        if graph.packet_val_in(pkt, 0usize) is ov? do {
-            return true while ov.raw_u32() == target;
-        }
-    }
-    false
-}
-
--- 驱动可调用 Pass：扫描符合条件的标量字节扫描 / 32B 块拷贝 `theta_loop`，经 `FlowCursor.vectorize_scan_theta(32)` 提升
-pub fn try_auto_vectorize_scan_loops(
-    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    .config: VectorizeConfig = VectorizeConfig.AVX2,
 ) -> ![AllocErr, FlowErr] VectorizeReport
 where
     A: Type,
@@ -4445,109 +4359,25 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
-    var report = VectorizeReport.EMPTY;
-    let init_nodes = graph.node_count();
-    var cands = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
-    for i in 0usize..init_nodes {
-        let nid = FlowNodeId.from_index(i).ok_or(FlowErr.InvalidNodeId)!;
-        let hot? = graph.hot_row(nid) else { continue; }
-        continue while hot.flags.is_dead;
-        continue while hot.op.code() != FlowOpKind.theta_loop.code();
-        continue while hot.flags.is_vector_hint;
-        cands.try_push(nid)!;
-    }
+    try_vectorize_candidates(false, graph, .config = config)
+}
 
-    for ci in 0usize..cands.len() {
-        let tid = cands[ci].*;
-        report.loops_scanned += 1u32;
-        let info? = analyze_counted_theta(graph, tid) else {
-            report.skipped_not_counted += 1u32;
-            continue;
-        }
-        continue while theta_has_extra_region_out(graph, tid);
-        let matched? = match_32b_scan_or_copy_theta(graph, info) else {
-            report.skipped_unsupported_op += 1u32;
-            continue;
-        }
-
-        let orig_hot = graph.hot_row(tid).ok_or(FlowErr.InvalidNodeId)!;
-        let orig_pkt = graph.decode_packet(tid).ok_or(FlowErr.MalformedPacket)!;
-        var st_in = Vec<StateChainId, .A = A, .allocator = alloc>.new();
-        for si in 0usize..orig_pkt.state_in.len_usize() {
-            st_in.try_push(graph.packet_state_in(orig_pkt, si).ok_or(FlowErr.InvalidStateChain)!)!;
-        }
-        var st_out = Vec<StateChainId, .A = A, .allocator = alloc>.new();
-        for si in 0usize..orig_pkt.state_out.len_usize() {
-            st_out.try_push(graph.packet_state_out(orig_pkt, si).ok_or(FlowErr.InvalidStateChain)!)!;
-        }
-
-        -- 先编码新 Packet（若 OOM 绝不提前修改 `tid`），再通过 `FlowCursor.vectorize_scan_theta(32u32)` 提升；
-        -- 若后续更新或 `verify_flow_graph` 失败，显式恢复 `orig_hot` 杜绝半改写状态！
-        let vin = [matched.arg0, matched.arg1];
-        let vout = [orig_hot.result_ty];
-        let aux = [matched.mode, 32u32];
-        let new_data =
-            graph
-                .try_encode_packet(
-                    vin.as_slice(),
-                    st_in.as_slice(),
-                    vout.as_slice(),
-                    st_out.as_slice(),
-                    aux.as_slice(),
-                )!;
-
-        let cur = FlowCursor<.graph = graph, .A = A, .allocator = alloc>.at(tid)! {
-            _ => continue,
-        }
-        let lift_res = cur.ref.vectorize_scan_theta(32u32);
-        lift_res match {
-            (_, _)! => {
-                let tx = graph.begin_tx();
-                var scan_hot = graph.hot_row(tid).unwrap();
-                scan_hot.data = new_data;
-                let upd = graph.try_update_hot_row(tid, scan_hot);
-                upd match {
-                    _! => {
-                        -- 解除已吸收原循环体的 owner_node 关联，保持图结构洁净
-                        if graph.region_row(info.body_rid) is old_b? do {
-                            var cleared = old_b;
-                            cleared.nodes = ExtraSlice.EMPTY;
-                            cleared.results = ExtraSlice.EMPTY;
-                            cleared.owner_node = null;
-                            let _ = graph.try_update_region_row(info.body_rid, cleared);
-                        }
-                        let vres = verify_flow_graph(graph);
-                        vres match {
-                            _! => {
-                                tx.commit(graph);
-                                report.scan_loops_lifted += 1u32;
-                            },
-                            error e => {
-                                tx.rollback(graph);
-                                let _ = graph.try_update_hot_row(tid, orig_hot);
-                                return error e;
-                            },
-                        }
-                    },
-                    error e => {
-                        tx.rollback(graph);
-                        let _ = graph.try_update_hot_row(tid, orig_hot);
-                        return error e;
-                    },
-                }
-            },
-            error AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
-            error AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
-            error _ => {
-                report.skipped_purity_or_trap += 1u32;
-            },
-        }
-    }
-    report
+pub fn try_auto_vectorize_scan_loops(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    .config: VectorizeConfig = VectorizeConfig.AVX2,
+) -> ![AllocErr, FlowErr] VectorizeReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes graph.mutate_outcomes(alloc),
+{
+    try_vectorize_candidates(true, graph, .config = config)
 }
 
 pub fn auto_vectorize_scan_loops(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
+    .config: VectorizeConfig = VectorizeConfig.AVX2,
 ) -> !DecideAllocErr(alloc) !FlowErr VectorizeReport
 where
     A: Type,
@@ -4555,5 +4385,5 @@ where
     quote alloc: lift *A,
     outcomes graph.mutate_outcomes(alloc),
 {
-    deliver_domain_alloc<alloc>(FlowErr, try_auto_vectorize_scan_loops(graph))
+    deliver_domain_alloc<alloc>(FlowErr, try_auto_vectorize_scan_loops(graph, .config = config))
 }

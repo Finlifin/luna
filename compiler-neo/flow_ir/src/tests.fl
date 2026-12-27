@@ -8453,10 +8453,18 @@ test wave8_auto_vectorize_scan_loops_eq_and_copy32 {
 
     let rep = auto_vectorize_scan_loops(g.ref).unwrap();
     std.panic.assert_eq(rep.scan_loops_lifted, 2u32);
-    std.panic.assert_eq(g.op_of(n_eq_theta).unwrap().code(), FlowOpKind.byte_scan_vec.code());
-    std.panic.assert_eq(g.op_of(n_cp_theta).unwrap().code(), FlowOpKind.byte_scan_vec.code());
-    std.panic.assert_eq(g.packet_aux(g.decode_packet(n_eq_theta).unwrap(), 0usize).unwrap(), 0u32);
-    std.panic.assert_eq(g.packet_aux(g.decode_packet(n_cp_theta).unwrap(), 0usize).unwrap(), 2u32);
+    -- Both original result tuples now pass through a guarded vector
+    -- loop and a scalar epilogue. Only the equality reduction packs bits.
+    std.panic.assert_eq(rep.loops_vectorized, 2u32);
+    std.panic.assert_eq(rep.reductions_vectorized, 1u32);
+    std.panic.assert_eq(g.op_of(n_eq_theta).unwrap(), FlowOpKind.gamma_branch);
+    std.panic.assert_eq(g.op_of(n_cp_theta).unwrap(), FlowOpKind.gamma_branch);
+    std.panic.assert_eq(g.decode_packet(n_eq_theta).unwrap().val_out_tys.len(), 2u32);
+    std.panic.assert_eq(g.decode_packet(n_cp_theta).unwrap().val_out_tys.len(), 1u32);
+    std.panic.assert_eq(w8_count_live_simd_sub(g.ref, SimdSubOp.cmpeq.code()), 1usize);
+    std.panic.assert_eq(w8_count_live_simd_sub(g.ref, SimdSubOp.msb_mask.code()), 1usize);
+    std.panic.assert_eq(w8_count_live_op(g.ref, .simd_mem), 3usize);
+    std.panic.assert_eq(w8_count_live_op(g.ref, .byte_scan_vec), 0usize);
     verify_flow_graph(g.ref).unwrap();
 }
 

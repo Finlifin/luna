@@ -1,0 +1,185 @@
+-- A bitmask reduction places one predicate bit at each absolute IV.
+-- The packed comparison produces all-ones or all-zeroes per lane.
+-- Keep the original scalar loop for partial vectors and any execution
+-- whose shifts are not proved in range.
+use errors.FlowErr;
+use graph.{FlowGraph, FlowRegionRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId}
+use luna_pool.TypeId;
+use ops.{FlowCmpKind, FlowIntBinOp, OverflowMode, SimdSubOp, purity_rank}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use unroll.{CountedThetaInfo, try_emit_const_int, try_emit_int_binary}
+use vectorize.{ReductionInfo, count_uses_in_body_except, try_emit_simd_op}
+
+fn operands(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    ty: TypeId,
+    id: FlowNodeId,
+    op: FlowIntBinOp,
+) -> ?Tuple<FlowValId, FlowValId> where A :- Allocator, quote alloc: lift *A {
+    let h = graph.hot_row(id)?;
+    return null while h.region != region
+        or h.op != .int_binary
+        or h.result_ty != ty
+        or h.flags.is_dead
+        or not h.flags.is_packet
+        or h.flags.has_state_edge
+        or h.flags.is_volatile
+        or not h.flags.no_trap
+        or h.flags.has_dialect_ext
+        or purity_rank(h.flags.purity()) < 4u8;
+    let p = graph.decode_packet(id)?;
+    return null while p.val_in.len() != 2u32
+        or p.val_out_tys.len() != 1u32
+        or not p.state_in.is_empty()
+        or not p.state_out.is_empty()
+        or graph.packet_aux(p, 0usize)? != op.code();
+    let mode = OverflowMode.decode(graph.packet_aux(p, 1usize).unwrap_or(OverflowMode.wrapping.code()))?;
+    return null while not (mode matches .wrapping or .elided_proven);
+    return (graph.packet_val_in(p, 0usize)?, graph.packet_val_in(p, 1usize)?);
+}
+
+fn recognize(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    info: CountedThetaInfo,
+    row: FlowRegionRow,
+    nodes: Slice<FlowNodeId>,
+    update: FlowNodeId,
+    acc: FlowValId,
+    ty: TypeId,
+) -> ?Tuple<FlowNodeId, FlowValId> where A :- Allocator, quote alloc: lift *A {
+    let (width, signed) = sccp.scalar_int_info(ty)?;
+    return null while signed or (width != 32u32 and width != 64u32);
+    let (a, b) = operands(graph, info.body_rid, ty, update, .bit_or)?;
+    let shifted = if a == acc {
+        b
+    } else if b == acc {
+        a
+    } else {
+        return null;
+    }
+    return null while shifted.is_region_arg();
+    let sh = FlowNodeId.from_index(shifted.slot_index())?;
+    let (test_val, position) = operands(graph, info.body_rid, ty, sh, .bit_shl)?;
+    return null while position != info.iv_arg or test_val.is_region_arg();
+    let cond = FlowNodeId.from_index(test_val.slot_index())?;
+    let cmp = graph.hot_row(cond)?;
+    return null while cmp.op != .scalar_cmp
+        or cmp.region != info.body_rid
+        or cmp.flags.is_dead
+        or cmp.flags.has_state_edge
+        or not cmp.flags.no_trap
+        or cmp.flags.is_volatile
+        or cmp.flags.has_dialect_ext
+        or cond == info.cmp_nid;
+    let pkt = graph.decode_packet(cond)?;
+    return null while pkt.val_in.len() != 2u32
+        or not pkt.state_in.is_empty()
+        or not pkt.state_out.is_empty();
+
+    -- Absorbing a shift is legal only when no other computation or
+    -- result consumes it. The update itself cannot be read mid-loop.
+    let result = FlowValId.out_at(update.raw_u32())?;
+    return null while count_uses_in_body_except(graph, nodes, shifted, update, null) != 0u32
+        or count_uses_in_body_except(graph, nodes, result, update, null) != 0u32;
+    for i in row.results.start_usize()..row.results.end_usize() {
+        return null while graph.extra_word(i) == shifted.raw_u32();
+    }
+    return (sh, test_val);
+}
+
+fn is_shift(reds: Slice<ReductionInfo>, id: FlowNodeId) -> bool {
+    for r in reds {
+        return true while r.*.kind == .bitmask and r.*.aux_nid == id;
+    }
+    false
+}
+
+-- Collapse repeated byte sign bits with a binary shuffle network.
+-- For example a four-byte lane contributes four identical bits, of
+-- which only the first is retained before closing the gaps.
+pure fn stripe(step: u32, bytes: u32, width: u32) -> u64 {
+    let bits = 1u64.wrapping_shl(step) - 1u64;
+    var out = 0u64;
+    var offset = 0u32;
+    while offset < width {
+        out = builtin.math.bit_or(out, bits.wrapping_shl(offset));
+        offset += step * bytes;
+    }
+    out
+}
+
+fn append(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    ty: TypeId,
+    mask: FlowValId,
+    lanes: u32,
+    bytes: u32,
+    index: FlowValId,
+    acc: FlowValId,
+    out: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out, graph.node_views()),
+{
+    let width = bytes * lanes;
+    var bits =
+        try_emit_simd_op(
+            graph,
+            region,
+            ty,
+            SimdSubOp.msb_mask.code(),
+            8u32,
+            width,
+            0u32,
+            [mask].as_slice(),
+            out,
+        )!;
+    if bytes > 1u32 {
+        var step = 1u32;
+        while true {
+            let pattern = try_emit_const_int(graph, region, ty, stripe(step, bytes, width), out)!;
+            bits = try_emit_int_binary(graph, region, ty, .bit_and, bits, pattern, out)!;
+            break while step >= lanes;
+            let amount = try_emit_const_int(graph, region, ty, (step * (bytes - 1u32)).as(u64), out)!;
+            let moved = try_emit_int_binary(graph, region, ty, .bit_shr, bits, amount, out)!;
+            bits = try_emit_int_binary(graph, region, ty, .bit_or, bits, moved, out)!;
+            step *= 2u32;
+        }
+    }
+    let shifted = try_emit_int_binary(graph, region, ty, .bit_shl, bits, index, out)!;
+    try_emit_int_binary(graph, region, ty, .bit_or, acc, shifted, out)
+}
+
+fn compare(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    ty: TypeId,
+    cc: FlowCmpKind,
+    bits: u32,
+    lanes: u32,
+    lhs: FlowValId,
+    rhs: FlowValId,
+    out: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out, graph.node_views()),
+{
+    let op = cc match {
+        .eq or .ne => SimdSubOp.cmpeq,
+        .slt or .sgt or .sle or .sge => SimdSubOp.cmpgt_s,
+        .ult or .ugt or .ule or .uge => SimdSubOp.cmplt_u,
+        _ => return error FlowErr.MalformedPacket,
+    }
+    let args = if cc matches .slt or .sge or .ugt or .ule { [rhs, lhs] } else { [lhs, rhs] }
+    let cmp = try_emit_simd_op(graph, region, ty, op.code(), bits, lanes, 0u32, args.as_slice(), out)!;
+    return cmp while not (cc matches .ne or .sle or .sge or .ule or .uge);
+    try_emit_simd_op(graph, region, ty, SimdSubOp.bit_not.code(), bits, lanes, 0u32, [cmp].as_slice(), out)
+}
