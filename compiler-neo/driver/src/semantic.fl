@@ -1613,7 +1613,7 @@ fn test_roots(
     for i in 0usize..project.roots.len() {
         let pkg = project.roots.get(i).unwrap();
         let name = fc.strings.get(project.packages[pkg.index()].name.*).unwrap();
-        std.fmt.format_into(payload, "Testing {}\n", name);
+        payload.push_str(std.fmt.format("Testing {}\n", name).as_str());
 
         let outcome = native_build
             .execute<fc>(host, pkg, null, cmd, req, opts, bindings, payload, .sources = sources)! {

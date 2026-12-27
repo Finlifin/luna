@@ -1089,15 +1089,18 @@ test tpde_cached_and_no_cache_produce_identical_elf_text {
         for di in 0usize..cap {
             let d = r1.diagnostics[di];
             let fname = r1.sources.name(d.primary.*.file).unwrap_or("<none>");
-            std
-                .fmt
-                .format_into(
-                    diag_dump.ref,
-                    "[{} {}@{}: {}] ",
-                    d.code.*.format_code().as_str(),
-                    fname,
-                    d.primary.*.start,
-                    d.message.as_str(),
+            diag_dump
+                .push_str(
+                    std
+                        .fmt
+                        .format(
+                            "[{} {}@{}: {}] ",
+                            d.code.*.format_code().as_str(),
+                            fname,
+                            d.primary.*.start,
+                            d.message.as_str(),
+                        )
+                        .as_str()
                 );
         }
         std

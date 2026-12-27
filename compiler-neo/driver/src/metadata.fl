@@ -228,7 +228,7 @@ fn text(p: *Project) -> String {
     for j in 0usize..p.order.len() {
         let i = p.order[j].*;
         let m = p.manifests[i];
-        std.fmt.format_into(out.ref, "\npackage {} v{}\n", m.name.as_str(), version(m).as_str());
+        out.push_str(std.fmt.format("\npackage {} v{}\n", m.name.as_str(), version(m).as_str()).as_str());
 
         if copy_text(m.namespace) is ns? do {
             std.fmt.format_into(out.ref, "  namespace: {}\n", ns.as_str());

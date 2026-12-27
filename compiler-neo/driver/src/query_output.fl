@@ -65,10 +65,13 @@ fn show(
     } else {
         let kind = if row.kind is id? do { strings.get(id).unwrap() } else { "expression" }
         let name = strings.get(row.spelling).unwrap_or("");
-        std.fmt.format_into(out, "{}:{}:{} {} {}", path, line + 1usize, column + 1usize, kind, name);
+        out
+            .push_str(
+                std.fmt.format("{}:{}:{} {} {}", path, line + 1usize, column + 1usize, kind, name).as_str(),
+            );
 
         if format == .text and not detail.is_empty() {
-            std.fmt.format_into(out, "  {}", detail);
+            out.push_str(std.fmt.format("  {}", detail).as_str());
         }
     }
 }

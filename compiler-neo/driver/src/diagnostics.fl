@@ -173,15 +173,15 @@ fn emit_record(out: *String, map: *SourceMap, diag: *CompilerDiag, event: bool) 
 fn concise(out: *String, map: *SourceMap, diag: *CompilerDiag) {
     let span = diag.primary.*;
     if location(map, span.file, span.start.as(usize)) is (line, col)? do {
-        std.fmt.format_into(out, "{}:{}:{}: ", map.name(span.file).unwrap_or(""), line, col);
+        out.push_str(std.fmt.format("{}:{}:{}: ", map.name(span.file).unwrap_or(""), line, col).as_str());
     }
     out.push_str(severity(diag.severity.*));
     if diag.code.* != DiagCode.USER_MESSAGE {
-        std.fmt.format_into(out, "[{}]", diag.code.*.format_code().as_str());
+        out.push_str(std.fmt.format("[{}]", diag.code.*.format_code().as_str()).as_str());
     }
-    std.fmt.format_into(out, ": {}\n", diag.message.as_str());
+    out.push_str(std.fmt.format(": {}\n", diag.message.as_str()).as_str());
     if diag.helps.get_ref(0usize) is first? do {
-        std.fmt.format_into(out, "  help: {}\n", first.as_str());
+        out.push_str(std.fmt.format("  help: {}\n", first.as_str()).as_str());
     }
 }
 
@@ -260,17 +260,20 @@ fn summary(
 
     let errors = if values.errors == 1usize { "error" } else { "errors" }
     let warnings = if values.warnings == 1usize { "warning" } else { "warnings" }
-    std
-        .fmt
-        .format_into(
-            out,
-            "{}: {} ({} {}, {} {}, ",
-            command,
-            if ok { "ok" } else { "FAILED" },
-            values.errors,
-            errors,
-            values.warnings,
-            warnings,
+    out
+        .push_str(
+            std
+                .fmt
+                .format(
+                    "{}: {} ({} {}, {} {}, ",
+                    command,
+                    if ok { "ok" } else { "FAILED" },
+                    values.errors,
+                    errors,
+                    values.warnings,
+                    warnings,
+                )
+                .as_str()
         );
     if micros >= 1000000u64 {
         let ticks = micros.saturating_add(5000u64) / 10000u64;

@@ -166,20 +166,23 @@ fn link(
 
     let report = command.output()! {
         _ => {
-            std.fmt.format_into(log, "luna: unable to start {}\n", program.as_str());
+            log.push_str(std.fmt.format("luna: unable to start {}\n", program.as_str()).as_str());
 
             return error DriverErr.LinkFailed;
         },
     }
 
     if not report.status.success() {
-        std
-            .fmt
-            .format_into(
-                log,
-                "luna: {} failed to link (exit {})\n",
-                program.as_str(),
-                exit_code(report.status),
+        log
+            .push_str(
+                std
+                    .fmt
+                    .format(
+                        "luna: {} failed to link (exit {})\n",
+                        program.as_str(),
+                        exit_code(report.status),
+                    )
+                    .as_str()
             );
         log
             .push_str(

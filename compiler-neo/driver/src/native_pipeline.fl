@@ -579,7 +579,7 @@ where
                 continue;
             }
             if req.list_tests {
-                std.fmt.format_into(log, "{}\n", name);
+                log.push_str(std.fmt.format("{}\n", name).as_str());
                 continue;
             }
         }
@@ -614,14 +614,17 @@ where
         let micros = then.elapsed().as_micros().as(u64);
         let ok = report.ok;
         let test_name = fc.strings.get(name_sym).unwrap_or("");
-        std
-            .fmt
-            .format_into(
-                log,
-                "test {} ... {} ({} us)\n",
-                test_name,
-                if ok { "ok" } else { "FAILED" },
-                micros,
+        log
+            .push_str(
+                std
+                    .fmt
+                    .format(
+                        "test {} ... {} ({} us)\n",
+                        test_name,
+                        if ok { "ok" } else { "FAILED" },
+                        micros,
+                    )
+                    .as_str()
             );
         if ok {
             passed += 1usize;
@@ -640,16 +643,19 @@ where
     }
     return 0i32 while req.list_tests;
 
-    std
-        .fmt
-        .format_into(
-            log,
-            "test result: {}. {} passed; {} failed; {} filtered out ({} ms)\n",
-            if failed == 0usize { "ok" } else { "FAILED" },
-            passed,
-            failed,
-            filtered,
-            start.elapsed().as_millis().as(u64),
+    log
+        .push_str(
+            std
+                .fmt
+                .format(
+                    "test result: {}. {} passed; {} failed; {} filtered out ({} ms)\n",
+                    if failed == 0usize { "ok" } else { "FAILED" },
+                    passed,
+                    failed,
+                    filtered,
+                    start.elapsed().as_millis().as(u64),
+                )
+                .as_str()
         );
     (failed == 0usize).select(0i32, 1i32)
 }
@@ -669,7 +675,7 @@ where
     for i in 0usize..project.roots.len() {
         let pkg = project.roots.get(i).unwrap();
         let name = fc.strings.get(project.packages[pkg.index()].name.*).unwrap();
-        std.fmt.format_into(payload, "Testing {}\n", name);
+        payload.push_str(std.fmt.format("Testing {}\n", name).as_str());
         let outcome = run_tests<fc>(pkg, req, opts, bindings, payload)! {
             .CompilationFailed or .LinkFailed => 1i32,
             err => return error err,

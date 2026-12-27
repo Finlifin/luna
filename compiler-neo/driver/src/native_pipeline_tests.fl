@@ -2093,11 +2093,11 @@ test native_baseline_scalar_spill_pressure {
     }
     src.push_str("    true\n}\n");
     for name in ["count_ones", "leading_zeros", "trailing_zeros"] {
-        std.fmt.format_into(src.ref, "^attrs.compilation.inline_never\nfn check_{}", name);
+        src.push_str(std.fmt.format("^attrs.compilation.inline_never\nfn check_{}", name).as_str());
         src.push_str("(x: u32) -> bool {\n");
         for i in 0u32..count {
             let value = if i == 1u32 { 0u32 } else { 1u32.wrapping_shl(i) }
-            std.fmt.format_into(src.ref, "    let v{} = (x + {}u32).{}();\n", i, value, name);
+            src.push_str(std.fmt.format("    let v{} = (x + {}u32).{}();\n", i, value, name).as_str());
         }
         for i in 0u32..count {
             let expected = name match {

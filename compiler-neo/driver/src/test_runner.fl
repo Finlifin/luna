@@ -31,7 +31,7 @@ fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
             continue;
         }
         if request.list_tests {
-            std.fmt.format_into(log, "{}\n", name);
+            log.push_str(std.fmt.format("{}\n", name).as_str());
             continue;
         }
 
@@ -75,7 +75,13 @@ fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
             let report = linker.run_test_binary(path.as_str(), request.timeout_ms, .ordinal = index)!;
             let micros = then.elapsed().as_micros().as(u64);
             let ok = report.ok;
-            std.fmt.format_into(log, "test {} ... {} ({} us)\n", name, if ok { "ok" } else { "FAILED" }, micros);
+            log
+                .push_str(
+                    std
+                        .fmt
+                        .format("test {} ... {} ({} us)\n", name, if ok { "ok" } else { "FAILED" }, micros)
+                        .as_str(),
+                );
             if ok {
                 passed += 1usize;
             } else {
@@ -96,16 +102,19 @@ fn run(build: *Native, log: *String) -> !DriverErr i32 where quote fc: *Fcu {
         start_index = end;
     }
 
-    std
-        .fmt
-        .format_into(
-            log,
-            "test result: {}. {} passed; {} failed; {} filtered out ({} ms)\n",
-            if failed == 0usize { "ok" } else { "FAILED" },
-            passed,
-            failed,
-            filtered,
-            start.elapsed().as_millis().as(u64),
+    log
+        .push_str(
+            std
+                .fmt
+                .format(
+                    "test result: {}. {} passed; {} failed; {} filtered out ({} ms)\n",
+                    if failed == 0usize { "ok" } else { "FAILED" },
+                    passed,
+                    failed,
+                    filtered,
+                    start.elapsed().as_millis().as(u64),
+                )
+                .as_str()
         );
     (failed == 0usize).select(0i32, 1i32)
 }

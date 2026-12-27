@@ -85,7 +85,7 @@ fn constants(
 
             out.push_str("}");
         } else {
-            std.fmt.format_into(out, "-- comptime {} = {}\n", name, mut_value);
+            out.push_str(std.fmt.format("-- comptime {} = {}\n", name, mut_value).as_str());
         }
     }
 }

@@ -205,11 +205,17 @@ fn show(out: *String, image: Image, item: *Symbol, pc: u64, format: OutputFormat
         }
 
         if site is location? do {
-            std.fmt.format_into(out, "  {}:{}:{}", location.file, location.row.number, location.row.column);
+            out
+                .push_str(
+                    std
+                        .fmt
+                        .format("  {}:{}:{}", location.file, location.row.number, location.row.column)
+                        .as_str(),
+                );
         }
 
         if item.name.as_str() != item.display.as_str() and format == .text {
-            std.fmt.format_into(out, "  {}", item.name.as_str());
+            out.push_str(std.fmt.format("  {}", item.name.as_str()).as_str());
         }
     }
 }
