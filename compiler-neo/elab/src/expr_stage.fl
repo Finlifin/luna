@@ -665,10 +665,10 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     -- Layout queries (`Type.size_of`, `Type.align_of`, `Type.stride_of`,
-    -- `Type.bit_width_of`) depend only on the type's representation core,
+    -- `Type.bit_width_of`, `Type.has_niche`) depend on the representation core,
     -- never on phantom runtime `quote` identities in `TypeRef.env`. When
     -- `PoolLayoutWorld` proves the layout completely, fold directly to a
-    -- `lit_u64` constant so verification and codegen observe the exact
+    -- typed constant so verification and codegen observe the exact
     -- value without leaving a residual comptime call.
     fn fixed_layout_value(*self, id: ExprId, mark: luna_body_ir.BodyMark) -> ?u64 {
         let body = self.unit.*.body.body;
@@ -748,7 +748,8 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t) while open_receiver;
                 if self.fixed_layout_value(root, mark) is measured? do {
                     self.unit.*.body.rollback(mark);
-                    return self.emit(n, RawOp.lit_u64, measured, t);
+                    let op = if t.core == TermId.ty_bool { RawOp.lit_bool } else { RawOp.lit_u64 }
+                    return self.emit(n, op, measured, t);
                 }
                 return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t);
             }

@@ -19,6 +19,8 @@ enum TypeMember {
 
 derive Clone, Copy, Eq for TypeMember;
 
+const HAS_NICHE: u32 = 5u32;
+
 const ENUM_KIND: u32 = 24u32;
 const PRODUCT: u32 = 29u32;
 
@@ -95,6 +97,7 @@ fn resolve(b: *Binder, head: HirNodeId) -> !ElabErr ?TypeMember {
         "align_of" => 1u32,
         "stride_of" => 2u32,
         "bit_width_of" => 3u32,
+        "has_niche" => HAS_NICHE,
         _ => return null,
     }
 
@@ -147,4 +150,25 @@ test module_predicate_uses_owner_identity_before_and_after_mount {
     }
     std.panic.assert(not luna_resolution.type_kind(mounted.ref, TermId.ty_bool, axis).unwrap());
     std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test has_niche_follows_option_case_evidence_instead_of_payload_size {
+    let declarations =
+        "pub unsafe trait OptionCase {} struct Slot { id:u32, } struct Plain { id:u32, } "
+        "unsafe impl OptionCase for Slot {} ";
+    for name in ["Slot", "Plain"] {
+        let text = std.fmt.format("{}fn inspect() -> bool {{ Type.has_niche({}) }}", declarations, name);
+        var code = 0u16;
+        let body = expr_tests.program(text.as_str(), code.ref, .builtin_protocols = true)! {
+            err => std.panic.panic("has_niche({}) {} {}", name, code, err'tag_name),
+        }
+        let expected = if name == "Slot" { TermId.val_true } else { TermId.val_false }
+        var found = false;
+        for i in 0usize..body.expr_count() {
+            continue while body.ops_slice()[i].* != luna_body_ir.RawOp.comptime_value;
+            std.panic.assert_eq(body.data_slice()[i].*, expected.raw_u32().as(u64));
+            found = true;
+        }
+        std.panic.assert(found);
+    }
 }

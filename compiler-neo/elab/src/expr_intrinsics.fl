@@ -253,7 +253,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                         n,
                         RawOp.type_layout,
                         luna_body_ir.pack_sub(selector.as(u8), operand.raw_u32()),
-                        ty(TermId.ty_usize),
+                        ty(if selector == type_members.HAS_NICHE { TermId.ty_bool } else { TermId.ty_usize }),
                     ),
             .test_type(selector) => {
                 let op = if selector < 16u32 { RawOp.type_qualified } else { RawOp.type_kind }

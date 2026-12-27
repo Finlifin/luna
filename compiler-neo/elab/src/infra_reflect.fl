@@ -31,6 +31,14 @@ fn measure(fc: *Fcu, id: TermId, selector: u32, value: TypeLayout) -> ?u64 {
 
 fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32, .input: ?UnitInput = null) -> ?u64 {
     return null while not fc.pool.contains(id);
+    if selector == type_members.HAS_NICHE {
+        -- The payload's own layout may have been cached before an
+        -- optional wrapper queried the concrete OptionCase witness.
+        -- Require both a valid layout and a definite protocol answer.
+        return null while not luna_pool.all_closed(fc.pool, [id].as_slice());
+        let _ = layout(fc, id, 0u32, u32.MAX, .input = input)?;
+        return custom_optional<fc>(input?, id)?.select(1u64, 0u64);
+    }
     let tag = fc.pool.tag_of(id);
     if tag == RawTermTag.nominal_nullary and selector != 3u32 {
         let head = DeclId.new(fc.pool.data_of(id))?;
@@ -1421,6 +1429,9 @@ fn query(
 
     if op == RawOp.type_layout.code() {
         let size? = layout(fc, t, selector, key, .input = input) else { return failed(); }
+        if selector == type_members.HAS_NICHE {
+            return HostObserveReply.ready(ComptimeVal.from_bool(size != 0u64));
+        }
         let result? = ComptimeVal.from_u64(size, .size = true) else { return failed(); }
 
         return HostObserveReply.ready(result);
