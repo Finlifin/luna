@@ -797,7 +797,11 @@ where
     assert_eq!(read.error_count, 0, "{:?}", read.diagnostics);
     let caller = source.replace("outcomes read(ptr)", "outcomes empty_effect()");
     let forwarded = check_source("quoted_descriptor_call", &caller);
-    assert_has_error_code(&forwarded, 7301, "the caller must allow the actual field read");
+    assert_has_error_code(
+        &forwarded,
+        7301,
+        "the caller must allow the actual field read",
+    );
     let denied = source.replace("outcomes read(self)", "outcomes empty_effect()");
     let empty = check_source("quoted_descriptor_empty", &denied);
     assert_has_error_code(&empty, 7301, "the actual field read still needs permission");
@@ -1257,7 +1261,11 @@ pub fn collect(comptime T: Type, input: str) -> &empty_view() Vec<T> {
         "retained_generic_input",
         "pub fn invalid(value: T) -> &empty_view() T where T { value }",
     );
-    assert_has_error_code(&retained, 7304, "a real input dependency must remain visible");
+    assert_has_error_code(
+        &retained,
+        7304,
+        "a real input dependency must remain visible",
+    );
 }
 
 #[test]
@@ -1355,5 +1363,59 @@ where
         &invalid,
         7307,
         "the sibling override cannot establish the selected region",
+    );
+}
+
+#[test]
+fn delegated_trait_effects_compare_only_the_bound_arguments() {
+    let source = r#"pub trait Sink {
+    spec fn usage(*self) -> MemoryEffect;
+    fn put(*self, byte: u8) -> void
+    where outcomes Self.as(Sink).usage(self);
+
+    fn forward(*self, other: *Self, byte: u8) -> void
+    where outcomes Self.as(Sink).usage(self)
+    {
+        self.put(byte);
+    }
+}
+"#;
+    let valid = check_source("effect_delegate", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    let invalid = check_source(
+        "effect_wrong_receiver",
+        &source.replace("self.put", "other.put"),
+    );
+    assert_has_error_code(
+        &invalid,
+        7308,
+        "an unrelated receiver cannot reuse the caller's delegated effect",
+    );
+}
+
+#[test]
+fn delegated_trait_effects_preserve_unrelated_reads() {
+    let source = r#"pub trait Sink {
+    spec fn usage(*self) -> MemoryEffect;
+    fn put(*self, ptr: *u8) -> void
+    where outcomes Self.as(Sink).usage(self) and read(ptr);
+
+    fn forward(*self, ptr: *u8) -> void
+    where outcomes Self.as(Sink).usage(self) and read(ptr)
+    {
+        self.put(ptr);
+    }
+}
+"#;
+    let valid = check_source("effect_with_read", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    let invalid = check_source(
+        "effect_missing_read",
+        &source.replace(" and read(ptr)\n", "\n"),
+    );
+    assert_has_error_code(
+        &invalid,
+        7308,
+        "the callee's independent read still needs a declared outcome",
     );
 }

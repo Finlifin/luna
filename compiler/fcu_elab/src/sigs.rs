@@ -1515,9 +1515,13 @@ fn elaborate_fn_sig_data(
                             }
                         }
                         if outcome_words.is_empty() && !has_own_trait_effect {
-                            for g in SignatureGuarantee::decode(words)
-                                .filter(|g| matches!(g, SignatureGuarantee::TraitEffect(_)))
-                            {
+                            for g in SignatureGuarantee::decode(words).filter(|g| {
+                                matches!(
+                                    g,
+                                    SignatureGuarantee::TraitEffect(_)
+                                        | SignatureGuarantee::TraitEffectArgs(..)
+                                )
+                            }) {
                                 g.encode(&mut guarantee_words);
                             }
                         }
@@ -13754,6 +13758,27 @@ fn collect_sig_accesses_env(
                     trait_effect_spec(exec, pt, env.file, expr, members, parent_trait)
             {
                 SignatureGuarantee::TraitEffect(ord).encode(out);
+                let slots: Option<SmallVec<[u32; 4]>> = args
+                    .iter()
+                    .map(|arg| {
+                        let OwnedArg::Positional(e) = arg else {
+                            return None;
+                        };
+                        if !matches!(
+                            &env.file.expr(*e).kind,
+                            OwnedExprKind::SelfValue
+                                | OwnedExprKind::UnresolvedIdent(_)
+                                | OwnedExprKind::ResolvedLocal(..)
+                                | OwnedExprKind::ResolvedFnParam(..)
+                        ) {
+                            return None;
+                        }
+                        env_root_param(env, *e)
+                    })
+                    .collect();
+                if let Some(slots) = slots {
+                    SignatureGuarantee::TraitEffectArgs(ord, &slots).encode(out);
+                }
                 return true;
             }
             if matches!(

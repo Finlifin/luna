@@ -679,6 +679,9 @@ pub enum SignatureGuarantee<'a> {
     /// Associated `spec fn` effect member ordinal within the declaring trait
     /// (e.g. `outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other)`).
     TraitEffect(u32),
+    /// Direct positional arguments for a trait effect, in the enclosing method's
+    /// parameter slots. Absent for nested expressions with no direct slot.
+    TraitEffectArgs(u32, &'a [u32]),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -711,6 +714,10 @@ impl<'a> SignatureGuarantee<'a> {
             }
             Self::DropOutcomesParam(slot) => out.extend([40, slot]),
             Self::TraitEffect(member_ordinal) => out.extend([41, member_ordinal]),
+            Self::TraitEffectArgs(member, slots) => {
+                out.extend([46, member, slots.len() as u32]);
+                out.extend_from_slice(slots);
+            }
             Self::System => out.push(2),
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
@@ -811,6 +818,10 @@ impl<'a> SignatureGuarantee<'a> {
                         }
                         40 => Self::DropOutcomesParam(slot),
                         41 => Self::TraitEffect(slot),
+                        46 => {
+                            let n = *words.split_off_first()? as usize;
+                            Self::TraitEffectArgs(slot, words.split_off(..n)?)
+                        }
                         42 => {
                             let dst = *words.split_off_first()?;
                             let n = *words.split_off_first()? as usize;
@@ -1350,4 +1361,26 @@ fn allocation_paths_preserve_independent_depths() {
         facts
     );
     assert!(SignatureGuarantee::decode(&[44, 0, 2, 3]).next().is_none());
+}
+
+#[test]
+fn trait_effect_arguments_preserve_parameter_order_and_arity() {
+    use SignatureGuarantee::*;
+    let facts = [
+        TraitEffect(4),
+        TraitEffectArgs(4, &[2, 0, 2]),
+        Read(1, &[]),
+        TraitEffect(5),
+        TraitEffectArgs(5, &[]),
+        System,
+    ];
+    let mut words = Vec::new();
+    for fact in facts {
+        fact.encode(&mut words);
+    }
+    assert_eq!(
+        SignatureGuarantee::decode(&words).collect::<Vec<_>>(),
+        facts
+    );
+    assert!(SignatureGuarantee::decode(&[46, 4, 2, 0]).next().is_none());
 }

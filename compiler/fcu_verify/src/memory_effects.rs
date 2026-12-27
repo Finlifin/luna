@@ -2449,6 +2449,15 @@ struct SpecEffectAcc {
     has_system: bool,
 }
 
+fn trait_effect_slots(words: &[u32], ordinal: u32) -> Option<&[u32]> {
+    let mut slots = SignatureGuarantee::decode(words).filter_map(|g| match g {
+        SignatureGuarantee::TraitEffectArgs(ord, slots) if ord == ordinal => Some(slots),
+        _ => None,
+    });
+    let first = slots.next()?;
+    slots.next().is_none().then_some(first)
+}
+
 impl SpecEffectAcc {
     fn empty() -> Self {
         Self::default()
@@ -2460,6 +2469,37 @@ impl SpecEffectAcc {
             symbolic_effects: SmallVec::new(),
             has_system: true,
         }
+    }
+
+    // A method may pass only a subset of its parameters to a spec member.
+    // Preserve the unrelated effects declared alongside it.
+    fn bind_trait_effect(&mut self, words: &[u32], ordinal: u32) -> Option<()> {
+        if let Some(slots) = trait_effect_slots(words, ordinal) {
+            for fp in &mut self.footprints {
+                if fp.root_kind == FootprintRootKind::Param {
+                    fp.slot = *slots.get(fp.slot as usize)?;
+                }
+            }
+            for obligation in &mut self.symbolic_effects {
+                for origins in &mut obligation.arg_origins {
+                    for origin in origins {
+                        if let SpecViewOrigin::Param(i) = origin {
+                            *i = *slots.get(*i as usize)?;
+                        }
+                    }
+                }
+            }
+        }
+        for g in SignatureGuarantee::decode(words) {
+            if matches!(g, SignatureGuarantee::System) {
+                self.has_system = true;
+            } else if let Some(fp) = FootprintEntry::from_guarantee(g)
+                && !self.footprints.contains(&fp)
+            {
+                self.footprints.push(fp);
+            }
+        }
+        Some(())
     }
 
     fn push_origin(&mut self, kind: FootprintKind, origin: SpecViewOrigin) {
@@ -13448,7 +13488,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 entry.push(slot);
             }
         };
-        for fp in if ho_instantiated_effects || delegated_trait_effect_call {
+        if delegated_trait_effect_call && let Some(sig) = self.pt.fcu.decls.sigs.get(callee_decl.0)
+        {
+            contract.footprint.clear();
+            contract.footprint.extend(
+                SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees))
+                    .filter_map(FootprintEntry::from_guarantee),
+            );
+        }
+        for fp in if ho_instantiated_effects {
             &[][..]
         } else {
             contract.footprint.as_slice()
@@ -22161,7 +22209,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             self.resolve_trait_effect_spec_target(callee_expr, callee_decl, trait_effect_ord)?;
 
         let mut visiting = FxHashSet::default();
-        let acc = self.eval_ground_spec_effect_fn(spec_decl, &spec_type_args, &mut visiting, 0);
+        let mut acc = self.eval_ground_spec_effect_fn(spec_decl, &spec_type_args, &mut visiting, 0);
+        acc.bind_trait_effect(
+            self.pt.fcu.pool.extra_slice(sig_data.result_guarantees),
+            trait_effect_ord,
+        )?;
         if !acc.symbolic_effects.is_empty() {
             return None;
         }
@@ -24204,14 +24256,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         acc.footprints.push(fp);
                     }
                 }
-                let param_count = self
-                    .body
-                    .locals
+                let Some(slots) = trait_effect_slots(words, ord) else {
+                    self.declared_trait_effect = Some(acc);
+                    return;
+                };
+                let arg_origins = slots
                     .iter()
-                    .filter(|l| l.flags.contains(body_ir::LocalFlags::PARAM))
-                    .count();
-                let arg_origins: SmallVec<[SmallVec<[SpecViewOrigin; 2]>; 3]> = (0..param_count)
-                    .map(|i| smallvec::smallvec![SpecViewOrigin::Param(i as u32)])
+                    .map(|&i| smallvec::smallvec![SpecViewOrigin::Param(i)])
                     .collect();
                 acc.symbolic_effects.push(SymbolicTraitEffectObligation {
                     trait_decl: parent,
@@ -24262,7 +24313,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     .find(|&m| fcu.decls.meta(m).is_some_and(|meta| meta.name == name))
                     .unwrap_or(tr_member);
                 let mut visiting = FxHashSet::default();
-                let acc = self.eval_ground_spec_effect_fn(spec_decl, &[], &mut visiting, 0);
+                let mut acc = self.eval_ground_spec_effect_fn(spec_decl, &[], &mut visiting, 0);
+                if acc.bind_trait_effect(words, ord).is_none() {
+                    acc = SpecEffectAcc::empty();
+                }
                 self.declared_trait_effect = Some(acc);
                 self.declared_trait_effect_spec_decl = Some(spec_decl);
             }
@@ -24505,16 +24559,36 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         else {
             return false;
         };
+        let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
+        let Some(slots) = trait_effect_slots(words, callee_ord) else {
+            return false;
+        };
+        // Only the symbolic effect is delegated. An explicit system effect
+        // or an additional symbolic effect still requires normal checking.
+        if SignatureGuarantee::decode(words)
+            .filter(|g| {
+                matches!(
+                    g,
+                    SignatureGuarantee::TraitEffect(_) | SignatureGuarantee::System
+                )
+            })
+            .count()
+            != 1
+        {
+            return false;
+        }
         te.symbolic_effects.iter().any(|ob| {
             ob.trait_decl == interface
                 && ob.effect_ord == callee_ord
                 && self.trait_effect_subjects_match(ob.subject, subject.core, 0)
-                && ob.arg_origins.len() == arg_deps.len()
-                && arg_deps
+                && ob.arg_origins.len() == slots.len()
+                && slots
                     .iter()
                     .zip(ob.arg_origins.iter())
-                    .all(|(deps, allowed)| {
-                        self.dep_origins_covered_by_spec(state, deps, allowed, 0)
+                    .all(|(&slot, allowed)| {
+                        arg_deps.get(slot as usize).is_some_and(|deps| {
+                            self.dep_origins_covered_by_spec(state, deps, allowed, 0)
+                        })
                     })
         })
     }
