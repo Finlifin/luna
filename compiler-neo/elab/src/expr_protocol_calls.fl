@@ -30,7 +30,8 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         params: Slice<TypeRef>,
     ) -> !ElabErr ProtocolCall {
         let u = self.unit.*;
-        let plans = self.delivery(t)!;
+        let iface = u.overlay.lookup(.capability(cap)).ok_or(ElabErr.InvalidCall)!;
+        let plans = self.witness_delivery(t, iface, params)!;
         let index = u.body.body.witnesses_slice().len();
         let slot = WitnessIdx.new(index.as(u32)).unwrap();
         let result =

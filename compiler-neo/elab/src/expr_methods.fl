@@ -164,13 +164,41 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn delivery(*self, t: TypeRef) -> !ElabErr Vec<RuntimeDelivery> {
+        self.env_delivery(t.env)
+    }
+
+    fn env_delivery(*self, env: RuntimeEnvId) -> !ElabErr Vec<RuntimeDelivery> {
         var plans = Vec<RuntimeDelivery>.new();
-        for i in 0usize..fc.pool.env_len(t.env) {
-            let a = fc.pool.env_atom(t.env, i).unwrap();
+        for i in 0usize..fc.pool.env_len(env) {
+            let a = fc.pool.env_atom(env, i).unwrap();
             let source = a.delivery_source().ok_or(ElabErr.InvalidType)!;
             plans.push(RuntimeDelivery { target_hole: i.as(u16), source: source });
         }
         plans
+    }
+
+    -- Mirror resolution's witness order. A dependent trait argument can
+    -- supply a carrier even when the receiver is closed, and repeated
+    -- origins in the arguments and receiver occupy a single slot.
+    fn witness_delivery(
+        *self,
+        t: TypeRef,
+        iface: DeclId,
+        args: Slice<TypeRef>,
+    ) -> !ElabErr Vec<RuntimeDelivery> {
+        for i in 0usize..args.len() {
+            continue while not args[i].*.has_runtime_env();
+            let (_, env) = fc.pool.canonicalize_open_key(
+                iface,
+                args,
+                Slice<?TypeRef>.empty(),
+                t,
+                Slice<TypeRef>.empty(),
+                .local = self.pt.*.pool_local,
+            );
+            return self.env_delivery(env);
+        }
+        self.delivery(t)
     }
 
     fn trial_method(
@@ -184,7 +212,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let stage = requested.unwrap_or(self.phase());
         let pt = self.pt.*;
         let u = self.unit.*;
-        let plans = self.delivery(t)!;
+        let plans = self.witness_delivery(t, iface, arguments)!;
         let items = plans.as_slice();
         var norm = requirements.ElabNormalizer<fc> {
             pt: pt,

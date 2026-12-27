@@ -1,0 +1,43 @@
+use std.prelude.*;
+use std.mem.{Allocator, AllocErr, DefaultAllocator};
+
+enum InputErr { Failed }
+enum OutputErr { Failed }
+struct Adapt {}
+impl HandleError<InputErr, !OutputErr T> for Adapt where T {
+    fn handle_error(*self, _value: InputErr) -> !OutputErr T {
+        error OutputErr.Failed
+    }
+}
+const adapt: Adapt = Adapt {};
+
+fn parse(flag: bool) -> ![AllocErr, InputErr] Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    if flag { return error InputErr.Failed; }
+    Vec<u8, .A = A, .allocator = allocator>.new()
+}
+
+fn decode(flag: bool) -> ![AllocErr, OutputErr] usize
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let bytes = parse<.A = A, .allocator = allocator>(flag).use(adapt)!;
+    bytes.len()
+}
+
+test error_handler_delivers_a_dependent_success_type {
+    let count = decode(false)! {
+        _ => std.panic.panic("unexpected parse error"),
+    }
+    std.panic.assert_eq(count, 0usize);
+    decode(true) match {
+        error OutputErr.Failed => {},
+        _ => std.panic.panic("input error was not translated"),
+    }
+}
