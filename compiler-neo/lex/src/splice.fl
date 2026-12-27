@@ -1,0 +1,50 @@
+{-
+    Preserve token boundaries when materializing two independently lexed
+    fragments. A space after a prefix operator could turn it into a separated
+    infix operator. In that case use trivia with non-whitespace edges.
+-}
+use builtin.text.{decode_utf8_char, decode_utf8_char_back}
+use bytes.{AsciiByte, is_ascii_ident_continue}
+use luna_base.is_valid_op_postfix_byte;
+use std.prelude.*;
+use unicode_kit.{Unicode, UnicodeProperties}
+
+fn word_edge(ch: char, byte: u8) -> bool {
+    return is_ascii_ident_continue(byte) while byte < 0x80u8;
+    let db = Unicode {}
+    db.is_xid_continue(ch)
+}
+
+pub fn splice_separator(left: str, right: str) -> str {
+    let (a, pos)? = decode_utf8_char_back(left, left.len().as(u64)) else { return ""; }
+    let (b, next)? = decode_utf8_char(right, 0u64) else { return ""; }
+    let last = left.byte(pos).unwrap();
+    let first = right.byte(0u64).unwrap();
+    if word_edge(a, last) and word_edge(b, first) {
+        return " ";
+    }
+
+    -- A decimal point can bind in either fragment (1 + .2 or 1. + 2).
+    if a.is_ascii_digit() and b == '.' {
+        if decode_utf8_char(right, next) is (following, _)? do {
+            return " " while following.is_ascii_digit();
+        }
+    }
+    if a == '.' and b.is_ascii_digit() {
+        if decode_utf8_char_back(left, pos) is (previous, _)? do {
+            return " " while previous.is_ascii_digit();
+        }
+    }
+
+    let op = AsciiByte.try_from(last) matches .sep_op_head?;
+    if (op and (is_valid_op_postfix_byte(first) or b == '='))
+        or (a == '<' and b == ':')
+        or (a == '{' and b == '-')
+        or (a == ':' and (b matches ':' or '~' or '-'))
+        or ((a matches '=' or '!') and b == '=')
+        or ((a matches '=' or '~' or '|') and b == '>')
+    {
+        return "{- -}";
+    }
+    ""
+}

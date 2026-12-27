@@ -1263,3 +1263,30 @@ test includes_read_overlay_bytes_and_revalidate_the_same_view {
         fs.set_text(asset.as_str(), "ab").unwrap();
     }
 }
+
+test template_splices_preserve_prefix_operators_and_following_items {
+    var map = SourceMap.new();
+    var pool = StringPool.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let text =
+        "define neg(x) { -\$x } define identity(x) {\$x} "
+        "const first = 10 + \$neg(-1) + 100; const second = -\$identity(-2); "
+        "pub const after = 9;";
+    let file = map.add("lib.fl", text);
+    let inputs = [PackageSources.new(pkg, sym(pool.ref, "pkg"), file)];
+    let base = build(inputs.as_slice(), map.ref, pool.ref)! {
+        _ => std.panic.panic("unary operators must stay separate"),
+    }
+    let root = base.tree.package_root(pkg).unwrap();
+    std.panic.assert_eq(base.tree.expansions.len(), 2usize);
+    for name in ["first", "second", "after"] {
+        std.panic.assert(base.tree.local(root, sym(pool.ref, name)).is_some());
+    }
+    let span = base.tree.expansions[1usize].output.*;
+    let generated = map.text(span.file).unwrap();
+    std.panic.assert(generated.slice(span.start.as(u64), span.end().as(u64)).unwrap().ends_with("-2"));
+    let original = DiagSpan.new(file, (text.len() - "after = 9;".len()).as(u32), 5u32);
+    let mapped = origins.expanded(original, base.tree.expansions.as_slice());
+    std.panic.assert_eq(map.slice_bytes(mapped.file, mapped.start.as(usize), mapped.end().as(usize)).unwrap(), "after");
+    std.panic.assert_eq(origins.original(mapped, base.tree.expansions.as_slice()), original);
+}

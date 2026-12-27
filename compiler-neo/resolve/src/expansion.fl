@@ -321,15 +321,21 @@ fn expand_file(
         }
 
         output.push_str(source.slice(cursor, start).unwrap());
+        -- The record owns both separators. Positions after the splice must
+        -- translate by exactly output.len minus call.len, even for an empty body.
+        let target_start = output.len().as(u32);
+        templates.append_fragment(output.ref, replacement.ref.expanded_source.as_str());
+        let rest = source.slice(consumed, source.len().as(u64)).unwrap();
+        let tail = luna_lex.splice_separator(output.as_str(), rest);
+        output.push_str(tail);
         let target =
             DiagSpan
                 .new(
                     file,
-                    output.len().as(u32),
-                    replacement.ref.expanded_source.len().as(u32),
+                    target_start,
+                    output.len().as(u32) - target_start,
                     .expansion = replacement.expansion_id,
                 );
-        output.push_str(replacement.ref.expanded_source.as_str());
         replacements
             .push(
                 Replacement {

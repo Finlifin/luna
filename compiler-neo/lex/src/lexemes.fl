@@ -208,3 +208,25 @@ test simd_and_scalar_stop_at_the_same_lane {
         "0123456789abcdef0123456789abcdef\\abcdefghijklmnop\$1234567890abcdef\"abcdefghijklmnop中",
     );
 }
+
+fn check_splice(left: str, right: str, expected: Array<TokenKind, N>) where N: usize {
+    var text = String.from_str(left);
+    text.push_str(splice.splice_separator(left, right));
+    text.push_str(right);
+    check_kinds(text.as_str(), expected);
+}
+
+test splice_boundaries_preserve_token_kinds {
+    check_splice(" -", "-1", [K.punct_minus, K.punct_minus, K.lit_int_dec]);
+    check_splice("{", "-1}", [K.punct_lbrace, K.punct_minus, K.lit_int_dec, K.punct_rbrace]);
+    check_splice(":", ":", [K.punct_colon, K.punct_colon]);
+    check_splice("=", ">", [K.punct_eq, K.punct_gt]);
+    check_splice("π", "变量", [K.ident, K.ident]);
+    check_splice("let", "name", [K.kw_let, K.ident]);
+    check_splice("1", ".2", [K.lit_int_dec, K.punct_dot, K.lit_int_dec]);
+    check_splice("1.", "2", [K.lit_int_dec, K.punct_dot, K.lit_int_dec]);
+    check_splice("12", "34", [K.lit_int_dec, K.lit_int_dec]);
+    check_splice("x + ", "y", [K.ident, K.sep_plus, K.ident]);
+    std.panic.assert_eq(splice.splice_separator("f", "(1)"), "");
+    std.panic.assert_eq(splice.splice_separator("x.", "field"), "");
+}

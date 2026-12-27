@@ -294,6 +294,13 @@ fn validate_definition(definition: str, context: str) -> !MacroErr void {
     }
 }
 
+-- Keep each captured fragment intact, including trivia inside the argument.
+fn append_fragment(output: *String, fragment: str) {
+    let separator = luna_lex.splice_separator(output.as_str(), fragment);
+    output.push_str(separator);
+    output.push_str(fragment);
+}
+
 fn substitute(
     definition: str,
     input: str,
@@ -326,15 +333,15 @@ fn substitute(
         var cursor = def[pattern.body].end.*;
         for i in 0usize..refs.len() {
             let slot = refs[i].*;
-            output.push_str(definition.slice(cursor, slot.start).unwrap());
+            append_fragment(output.ref, definition.slice(cursor, slot.start).unwrap());
 
             let capture = args[group * pattern.count + slot.index].*;
             budget.consume(capture.count, 1usize)!;
-            output.push_str(capture.text(input));
+            append_fragment(output.ref, capture.text(input));
             cursor = slot.end;
         }
 
-        output.push_str(definition.slice(cursor, def[last].start.*).unwrap());
+        append_fragment(output.ref, definition.slice(cursor, def[last].start.*).unwrap());
     }
     if item and not context.is_empty() and output.contains("\$") {
         let _ = pieces(output.as_str(), false)!;
