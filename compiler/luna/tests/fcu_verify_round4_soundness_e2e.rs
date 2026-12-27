@@ -456,9 +456,17 @@ fn independent() -> void {
 "#;
     let (errors, diagnostics) = check_case(&dir, "independent", source);
     assert_eq!(errors, 0, "{diagnostics}");
-    let alias = source.replace("src.as_slice()]", "dst.as_slice()]");
-    let (errors, diagnostics) = check_case(&dir, "one_alias", &alias);
-    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+    let named = source.replace(
+        "accept([src.as_slice(), src.as_slice()].as_slice(), dst.ref);",
+        "let batch = [src.as_slice(), src.as_slice()]; accept(batch.as_slice(), dst.ref);",
+    );
+    let (errors, diagnostics) = check_case(&dir, "named", &named);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, input) in [("inline_alias", source), ("named_alias", named.as_str())] {
+        let alias = input.replace("src.as_slice()]", "dst.as_slice()]");
+        let (errors, diagnostics) = check_case(&dir, name, &alias);
+        assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+    }
 }
 
 #[test]

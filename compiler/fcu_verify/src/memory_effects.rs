@@ -16091,12 +16091,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         owner_arg: ExprId,
         carried: bool,
     ) -> bool {
-        // A range inside a descriptor array adds one buffer step to
-        // each constituent's origin. A direct view proves only its own
-        // storage. Do not use either proof at the other depth.
-        let depth = if carried { 2 } else { 1 };
+        // A temporary array contributes an additional projection. A
+        // named array instead records each descriptor at its original
+        // depth. For a recorded descriptor, distinguish its indirect
+        // element storage from the array's own direct storage.
         if range.interior_generation.is_none()
-            || range.buffer_depth != depth
+            || !(range.buffer_depth == 1 || (carried && range.buffer_depth == 2))
             || range.nested
             || range.loaded_ptr
             || range.field_aliased
@@ -16171,6 +16171,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if carried {
             // The outer range stores descriptors. The carried proof must
             // concern their element storage, not the descriptor array.
+            if range.buffer_depth == 1
+                && (!range.indirect_deref
+                    || container_owns_buffer_of_elem(self.pt.fcu, storage, elem, &[], 0))
+            {
+                return false;
+            }
             let Some(inner) = self.range_element(elem) else {
                 return false;
             };
