@@ -31,6 +31,7 @@ pub enum EdgeKind {
     guard_miss(u32),
     handler(u32),
     handler_back(u32),
+    handler_miss { previous: u32, next: u32 },
     back,
 }
 
@@ -256,21 +257,69 @@ struct Jump {
 
 derive Clone, Copy for Jump;
 
+struct PendingHandle {
+    owner: ExprId,
+    source: ExprId,
+    packet: ExtraSlice,
+}
+
+derive Clone, Copy for PendingHandle;
+
+struct HandlerEntry {
+    target: ExprId,
+    offset: u32,
+}
+
+derive Clone, Copy for HandlerEntry;
+
+-- The header encodes the operation and its instantiated argument key.
+-- Its ordered arm triples are the only candidates for this slot.
+struct Dispatch {
+    owner: ExprId,
+    source: ExprId,
+    operation: u32,
+    arguments: u32,
+    entries: Vec<HandlerEntry> = Vec<HandlerEntry>.new(),
+    returns: Vec<ExprId> = Vec<ExprId>.new(),
+}
+
+struct HandlerAttempt {
+    at: u32,
+    later: Slice<HandlerEntry>,
+}
+
+derive Clone, Copy for HandlerAttempt;
+
+impl HandlerAttempt {
+    fn destination(self, target: ExprId) -> ?u32 {
+        for i in 0usize..self.later.len() {
+            let entry = self.later[i].*;
+            return entry.offset while entry.target == target;
+        }
+        null
+    }
+}
+
 -- Match plans collect misses until the next reachable arm is known.
 -- A let pattern already knows its failure continuation (possibly empty).
 enum PatternMiss {
     next_arms(*Vec<ExprId>),
-    retry(Slice<ExprId>),
+    retry(Slice<ExprId>, ?HandlerAttempt),
 }
 
 derive Clone, Copy for PatternMiss;
 
 impl PatternMiss {
-    fn edge(self, target: ExprId) -> EdgeKind {
-        if self is .retry(paths) do {
-            return .no while paths.contains(target.ref);
+    fn edge(self, target: ExprId, .success: EdgeKind = .normal) -> EdgeKind {
+        if self is .retry(paths, attempt) do {
+            if attempt is arm? do {
+                if arm.destination(target) is offset? do {
+                    return .handler_miss { previous: arm.at, next: offset }
+                }
+            }
+            return .no while success == .normal and paths.contains(target.ref);
         }
-        .normal
+        success
     }
 }
 
@@ -281,6 +330,8 @@ struct Builder {
     terminal: Vec<bool>,
     links: Vec<Arc>,
     pending: Vec<Jump>,
+    pending_handlers: Vec<PendingHandle> = Vec<PendingHandle>.new(),
+    slots: Vec<Dispatch> = Vec<Dispatch>.new(),
     loops: Vec<?LocalIdx>,
     tail: ?ExprId = null,
     pruned_branch: bool = false,
@@ -378,7 +429,7 @@ impl Builder {
         let node = pattern_tree.Node.read(body, id)!;
         if node.op == RawPatOp.or_op {
             return error VerifyErr.CfgMalformed while node.children == 0usize;
-            if miss is .retry(paths) do {
+            if miss is .retry(paths, attempt) do {
                 -- Only failure of a candidate retries the following one.
                 -- Every candidate shares the same success continuation,
                 -- so a later outer guard cannot restart the choice.
@@ -393,7 +444,7 @@ impl Builder {
                             body,
                             child,
                             entries.ref,
-                            .retry(later.as_slice()),
+                            .retry(later.as_slice(), attempt),
                             depth + 1usize,
                         )!;
                     later = entries;
@@ -465,13 +516,15 @@ impl Builder {
                 let entry = self.child(value)!;
                 for j in 0usize..starts.len() {
                     let target = starts[j].*;
-                    self.link(value, target, if guarded { EdgeKind.yes } else { miss.edge(target) });
+                    let kind = if guarded { EdgeKind.yes } else { EdgeKind.normal }
+                    self.link(value, target, miss.edge(target, .success = kind));
                 }
                 miss match {
                     .next_arms(misses) => misses.push(value),
-                    .retry(paths) if guarded => {
+                    .retry(paths, _) if guarded => {
                         for j in 0usize..paths.len() {
-                            self.link(value, paths[j].*, .no);
+                            let target = paths[j].*;
+                            self.link(value, target, miss.edge(target, .success = .no));
                         }
                     },
                     _ => {},
@@ -486,7 +539,7 @@ impl Builder {
         -- A tag or literal test runs before its children. Its failure
         -- bypasses all of their computations. Products and plain binds
         -- only fail through their children.
-        if miss is .retry(paths) do {
+        if miss is .retry(paths, _) do {
             if
                 node.op
                     matches .optional_absent
@@ -581,9 +634,65 @@ impl Builder {
         }
     }
 
-    -- A selected effect arm has an argument pattern, an optional guard
-    -- and a body. Both guarded and unguarded bodies must be verified even
-    -- when the enclosing expression also has a normal continuation.
+    -- The next lexical installation only applies to the computation,
+    -- never to its own handler arms or to a separately invoked closure.
+    fn outer_slot(*self, body: *BodyIr, operation: u32, arguments: u32) -> ?usize {
+        var child = self.current.*;
+        while self.parent[child.index()].* is parent? do {
+            let op = body.op_of(parent)?;
+            break while op == RawOp.closure;
+            if op == RawOp.effect_handle {
+                for i in 0usize..self.slots.len() {
+                    let slot = self.slots[i];
+                    return i while slot.owner.* == parent and slot.source.* == child
+                        and slot.operation.* == operation and slot.arguments.* == arguments;
+                }
+            }
+            child = parent;
+        }
+        null
+    }
+
+    fn handler_arm(
+        *self,
+        body: *BodyIr,
+        pos: usize,
+        next: Slice<HandlerEntry>,
+    ) -> !VerifyErr Vec<HandlerEntry> {
+        let words = body.extra_slice();
+        let pat = PatId.new(words[pos].*).ok_or(VerifyErr.CfgMalformed)!;
+        let arm = ExprId.new(words[pos + 2usize].*).ok_or(VerifyErr.CfgMalformed)!;
+        let entry = self.child(arm)!;
+        let at = pos.as(u32);
+        let attempt = HandlerAttempt { at: at, later: next }
+        var starts = Vec<ExprId>.new();
+        if ExprId.new(words[pos + 1usize].*) is guard? do {
+            starts.push(self.child(guard)!);
+            self.link(guard, entry, .yes);
+            for i in 0usize..next.len() {
+                let path = next[i].*;
+                self.link(guard, path.target, .handler_miss { previous: at, next: path.offset });
+            }
+        } else {
+            starts.push(entry);
+        }
+        self.link(arm, self.current.*, .normal);
+        var failures = Vec<ExprId>.with_capacity(next.len());
+        for i in 0usize..next.len() {
+            failures.push(next[i].target.*);
+        }
+        self.pattern_entries(body, pat, starts.ref, .retry(failures.as_slice(), attempt), 0usize)!;
+
+        -- Structural tests have no instruction. If they can reject before
+        -- the first executable guard, preserve the later arm's identity.
+        var routes = Vec<HandlerEntry>.with_capacity(starts.len());
+        for i in 0usize..starts.len() {
+            let target = starts[i].*;
+            routes.push(HandlerEntry { target: target, offset: attempt.destination(target).unwrap_or(at) });
+        }
+        routes
+    }
+
     fn handlers(*self, body: *BodyIr, source: ExprId, packet: ExtraSlice) -> !VerifyErr void {
         let words = body.extra_slice();
         var requests = Vec<Edge>.new();
@@ -593,40 +702,80 @@ impl Builder {
             return error VerifyErr.CfgMalformed while packet.end_usize() - p < 7usize;
             let abi = words[p + 2usize].*;
             let count = words[p + 6usize].*.as(usize);
+            var slot = Dispatch {
+                owner: self.current.*,
+                source: source,
+                operation: words[p].*,
+                arguments: words[p + 1usize].*,
+            }
             p += 7usize;
             return error VerifyErr.CfgMalformed while count > (packet.end_usize() - p) / 3usize;
-            for _ in 0usize..count {
-                return error VerifyErr.CfgMalformed while words[p].*.as(usize) >= body.pat_count();
-                let arm = ExprId.new(words[p + 2usize].*).ok_or(VerifyErr.CfgMalformed)!;
-                let entry = self.child(arm)!;
-                var first = entry;
-                if ExprId.new(words[p + 1usize].*) is guard? do {
-                    first = self.child(guard)!;
-                    self.link(guard, entry, .yes);
-                    self.link(guard, self.current.*, .no);
-                }
-                self.link(source, first, .handler(p.as(u32)));
-                self.link(arm, self.current.*, .normal);
-                if abi != 1u32 {
-                    requests.push(Edge { to: first, kind: .handler_back(p.as(u32)) });
-                }
-                if abi == 0u32 {
-                    returns.push(arm);
-                }
-                p += 3usize;
+            let end = p + 3usize * count;
+
+            -- Build the ordered decision chain from its last alternative.
+            -- An unmatched request leaves this region unless a matching
+            -- outer installation is present. It never completes the handle.
+            let outer = self.outer_slot(body, slot.operation, slot.arguments);
+            if outer is k? do {
+                slot.entries.extend_from_slice(self.slots[k].entries.as_slice());
             }
+            let begin = self.links.len();
+            for i in 0usize..count {
+                let pos = end - 3usize * (i + 1usize);
+                let entries = self.handler_arm(body, pos, slot.entries.as_slice())!;
+                slot.entries = entries;
+                if abi == 0u32 {
+                    slot.returns.push(ExprId.new(words[pos + 2usize].*).unwrap());
+                }
+            }
+
+            var forwards = false;
+            for i in 0usize..slot.entries.len() {
+                let path = slot.entries[i].*;
+                forwards = forwards or path.offset.as(usize) < p or path.offset.as(usize) >= end;
+                self.link(source, path.target, .handler(path.offset));
+                if abi != 1u32 {
+                    requests.push(Edge { to: path.target, kind: .handler_back(path.offset) });
+                }
+            }
+            if outer is k? do {
+                for i in begin..self.links.len() {
+                    if self.links[i].edge.kind.* is .handler_miss { previous: _, next } do {
+                        forwards = forwards or next.as(usize) < p or next.as(usize) >= end;
+                    }
+                }
+                -- Returning from a forwarded direct request reinstalls
+                -- this handler for subsequent requests in the computation.
+                if forwards and abi == 0u32 {
+                    let resumed = self.slots[k].returns.as_slice();
+                    for i in 0usize..resumed.len() {
+                        self.link(resumed[i].*, self.current.*, .back);
+                    }
+                    slot.returns.extend_from_slice(self.slots[k].returns.as_slice());
+                }
+            }
+            returns.extend_from_slice(slot.returns.as_slice());
+            self.slots.push(slot);
+            p = end;
         }
 
-        -- A direct arm returns to the suspended computation. Its next
-        -- request can select any installed operation, including the same
-        -- arm. Carry the outer state forward, but bind fresh arguments on
-        -- each edge. Never replay the call or a direct-passing initializer.
+        -- Ordinary direct operations may recur. An installation-time
+        -- direct-passing initializer must never run a second time.
         for i in 0usize..returns.len() {
             let arm = returns.get(i).unwrap();
             for j in 0usize..requests.len() {
                 let next = requests.get(j).unwrap();
                 self.link(arm, next.to, next.kind);
             }
+        }
+    }
+
+    fn resolve_handlers(*self, body: *BodyIr) -> !VerifyErr void {
+        -- In reverse postorder all enclosing installations have already
+        -- published their entry points before an inner handler needs them.
+        while self.pending_handlers.pop() is item? do {
+            self.current.* = item.owner;
+            self.handlers(body, item.source, item.packet)!;
         }
     }
 
@@ -975,10 +1124,10 @@ impl Builder {
                 } else {
                     starts.push(bind);
                 }
-                self.pattern_entries(body, pattern, starts.ref, .retry(failure.as_slice()), 0usize)!;
+                self.pattern_entries(body, pattern, starts.ref, .retry(failure.as_slice(), null), 0usize)!;
                 for j in 0usize..starts.len() {
                     let target = starts[j].*;
-                    self.link(value, target, PatternMiss.retry(failure.as_slice()).edge(target));
+                    self.link(value, target, PatternMiss.retry(failure.as_slice(), null).edge(target));
                 }
                 self.tail.* = null;
             },
@@ -1144,7 +1293,7 @@ impl Builder {
 
             .handle { computation: inner, handlers, outer: _ } => {
                 self.append(inner)!;
-                self.handlers(body, inner, handlers)!;
+                self.pending_handlers.push(PendingHandle { owner: self.current.*, source: inner, packet: handlers });
             },
 
             .computation { body: inner, effects: _ }
@@ -1204,6 +1353,7 @@ pub fn build_cfg(
         owner.push(null);
     }
 
+    b.resolve_handlers(body)!;
     b.resolve_jumps()!;
     var edges = Vec<Edge>.with_capacity(b.links.len());
     for i in 0usize..b.links.len() {
@@ -1414,6 +1564,149 @@ test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
         let next = graph.outgoing(order[i - 1usize].*);
         std.panic.assert_eq(next.len(), 1usize);
         std.panic.assert_eq(next[0usize].to.*, order[i].*);
+    }
+}
+
+test cfg_handler_nested_pattern_computation_requires_lexical_authorization {
+    var unit = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let owner = fc.decls.add();
+    let t = TypeRef.pure_core(TermId.ty_bool);
+    var b = BodyIrBuilder.new(owner);
+    let comp = b.push_expr(RawOp.lit_bool, 1u64, t);
+    let x = b.push_expr(RawOp.lit_bool, 0u64, t);
+    let args = [BodyOperand.decl(owner), .word(0u32), .word(1u32), .expr(x)];
+    let op = b.packet_expr(RawOp.intrinsic_op, .absent, args.as_slice(), t).unwrap();
+    let arm = b.push_expr(RawOp.lit_bool, 0u64, t);
+    let wild = b.push_pattern(.wild, 0u64);
+    let pair = b.then_pattern(wild, op, wild).unwrap();
+    let params = b.tuple_pattern([pair].as_slice()).unwrap();
+    let packet =
+        [
+            BodyOperand.word(1u32), .word(0u32),
+            .decl(owner), .word(0u32), .word(0u32), .absent, .ty(t), .word(1u32),
+            .pat(params), .absent, .expr(arm),
+        ];
+    let root = b.packet_expr(.effect_handle, .expr(comp), packet.as_slice(), t).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let sig = signatures.Signature.empty();
+    let rejected = purity_stack.safety(fc, body.ref, graph.ref, sig.ref) match {
+        error VerifyErr.UnsafeOperation(site) => site == op,
+        _ => false,
+    }
+    std.panic.assert(rejected);
+    std.panic.assert_eq(graph.parent(op), root);
+    std.panic.assert_eq(graph.outgoing(op)[0usize].to.*, arm);
+    let again = graph.outgoing(arm);
+    std.panic.assert_eq(again.len(), 2usize);
+    std.panic.assert_eq(again[1usize].to.*, x);
+    std.panic.assert(again[1usize].kind.* matches .handler_back(_));
+}
+
+test cfg_handler_retries_candidates_in_slot_order_without_normal_guard_exit {
+    let owner = DeclId.new(1u32).unwrap();
+    var b = BodyIrBuilder.new(owner);
+    let t = TypeRef.pure_core(TermId.ty_bool);
+    let comp = b.push_expr(.lit_bool, 1u64, t);
+    let inner = b.push_expr(.lit_bool, 0u64, t);
+    let outer = b.push_expr(.lit_bool, 1u64, t);
+    let first = b.push_expr(.lit_bool, 0u64, t);
+    let next = b.push_expr(.lit_bool, 1u64, t);
+    let last = b.push_expr(.lit_bool, 1u64, t);
+    let unrelated = b.push_expr(.lit_bool, 0u64, t);
+    let wild = b.push_pattern(.wild, 0u64);
+    let guarded = b.push_pattern(.guard, luna_body_ir.pack2(wild.raw_u32(), inner.raw_u32()));
+    let tuple = b.tuple_pattern([guarded].as_slice()).unwrap();
+    let computed = b.then_pattern(wild, next, wild).unwrap();
+    let retry = b.tuple_pattern([computed].as_slice()).unwrap();
+    let packet =
+        [
+            BodyOperand.word(2u32), .word(0u32),
+            .decl(owner), .word(0u32), .word(0u32), .absent, .ty(t), .word(2u32),
+            .pat(tuple), .expr(outer), .expr(first),
+            .pat(retry), .absent, .expr(last),
+            .decl(DeclId.new(2u32).unwrap()), .word(0u32), .word(1u32), .absent, .ty(t), .word(1u32),
+            .pat(wild), .absent, .expr(unrelated),
+        ];
+    let root = b.packet_expr(.effect_handle, .expr(comp), packet.as_slice(), t).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    std.panic.assert(graph.reachable(inner));
+    std.panic.assert(graph.reachable(next));
+    std.panic.assert(graph.reachable(unrelated));
+    for guard in [inner, outer] {
+        let edges = graph.outgoing(guard);
+        std.panic.assert_eq(edges.len(), 2usize);
+        std.panic.assert_eq(edges[0usize].kind.*, EdgeKind.yes);
+        std.panic.assert_eq(edges[0usize].to.*, if guard == inner { outer } else { first });
+        std.panic.assert_eq(edges[1usize].to.*, next);
+    }
+    std.panic.assert_eq(graph.outgoing(next)[0usize].to.*, last);
+    for arm in [first, last] {
+        let edges = graph.outgoing(arm);
+        std.panic.assert_eq(edges.len(), 2usize);
+        std.panic.assert_eq(edges[1usize].to.*, inner);
+        std.panic.assert(edges[1usize].kind.* matches .handler_back(_));
+    }
+    std.panic.assert_eq(graph.outgoing(unrelated).len(), 1usize);
+}
+
+test cfg_handler_forwards_last_miss_by_operation_identity_and_reinstalls_the_inner_handler {
+    let owner = DeclId.new(1u32).unwrap();
+    let t = TypeRef.pure_core(TermId.ty_bool);
+    -- 0: different instantiation, 1: installed in the computation,
+    -- 2: inside a closure, 3: inside the installing handler's own arm.
+    for mode in 0u32..4u32 {
+        let can_forward = mode == 1u32;
+        var b = BodyIrBuilder.new(owner);
+        let comp = b.push_expr(.lit_bool, 0u64, t);
+        let guard = b.push_expr(.lit_bool, 1u64, t);
+        let value = b.push_expr(.lit_bool, 1u64, t);
+        let wild = b.push_pattern(.wild, 0u64);
+        let packet =
+            [
+                BodyOperand.word(1u32), .word(0u32),
+                .decl(owner), .word(0u32), .word(0u32), .absent, .ty(t), .word(1u32),
+                .pat(wild), .expr(guard), .expr(value),
+            ];
+        let inner = b.packet_expr(.effect_handle, .expr(comp), packet.as_slice(), t).unwrap();
+        let constant = b.push_expr(.lit_bool, 0u64, t);
+        let key = if mode == 0u32 { TermId.ty_u32.raw_u32() } else { 0u32 }
+        let fallback = if mode == 3u32 { inner } else { constant }
+        let source = when {
+            mode == 2u32 => {
+                let capture = [BodyOperand.word(0u32), .word(0u32)];
+                b.packet_expr(.closure, .expr(inner), capture.as_slice(), t).unwrap()
+            },
+            mode == 3u32 => constant,
+            else => inner,
+        }
+        let outer =
+            [
+                BodyOperand.word(1u32), .word(0u32),
+                .decl(owner), .word(key), .word(0u32), .absent, .ty(t), .word(1u32),
+                .pat(wild), .absent, .expr(fallback),
+            ];
+        let root = b.packet_expr(.effect_handle, .expr(source), outer.as_slice(), t).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        std.panic.assert(graph.reachable_including_closures(guard));
+        let paths = graph.outgoing(guard);
+        std.panic.assert_eq(paths.len(), if can_forward { 2usize } else { 1usize });
+        std.panic.assert_eq(paths[0usize].to.*, value);
+        if can_forward {
+            std.panic.assert_eq(paths[1usize].to.*, fallback);
+        }
+        var reinstalls = false;
+        let resumes = graph.outgoing(fallback);
+        for j in 0usize..resumes.len() {
+            if resumes[j].to.* == guard {
+                std.panic.assert(resumes[j].kind.* matches .handler_back(_));
+                reinstalls = true;
+            }
+        }
+        std.panic.assert_eq(reinstalls, can_forward);
     }
 }
 

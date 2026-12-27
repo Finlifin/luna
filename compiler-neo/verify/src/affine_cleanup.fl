@@ -100,6 +100,8 @@ impl Slot {
         edge match {
             .arm(index) or .guard_miss(index) if self.life.arm == index => .live,
             .handler(offset) or .handler_back(offset) if self.life.handler == offset => .live,
+            .handler_miss { previous: _, next } if self.life.handler == next => .live,
+            .handler_miss { previous, next: _ } if self.life.handler == previous => .absent,
             _ => if self.life.guard == id and edge != .yes { State.absent } else { outgoing },
         }
     }

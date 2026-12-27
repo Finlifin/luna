@@ -408,6 +408,55 @@ test repeated_observation_retains_noncopy_captures_for_reverse_cleanup {
     }
 }
 
+test cfg_handler_miss_revokes_the_first_binding_and_installs_the_second {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<unit.ref>.new(0u16);
+    var ov = ImplOverlay.new();
+    let token = typed(unit.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
+    let empty = typed(TermId.ty_void);
+    for stale in [false, true] {
+        var b = BodyIrBuilder.new(id(1u32));
+        let first = b.push_local(local(token)).unwrap();
+        let second = b.push_local(local(token)).unwrap();
+        let computation = b.push_expr(.unit, 0u64, empty);
+        let guard = b.push_expr(.lit_bool, 0u64, typed(TermId.ty_bool));
+        let wild = b.push_pattern(.wild, 0u64);
+        let a = b.bind_pattern(first, wild).unwrap();
+        let pat = b.push_pattern(.guard, pack2(a.raw_u32(), guard.raw_u32()));
+        let other = b.bind_pattern(second, wild).unwrap();
+        let x = b.local_read(first).unwrap();
+        let yes = b.block([x].as_slice(), null, empty).unwrap();
+        let y = b.local_read(if stale { first } else { second }).unwrap();
+        let no = b.block([y].as_slice(), null, empty).unwrap();
+        let packet =
+            [
+                BodyOperand.word(1u32),
+                .word(0u32),
+                .decl(id(2u32)),
+                .word(0u32),
+                .word(0u32),
+                .absent,
+                .ty(empty),
+                .word(2u32),
+                .pat(pat),
+                .absent,
+                .expr(yes),
+                .pat(other),
+                .absent,
+                .expr(no),
+            ];
+        let root = b.packet_expr(.effect_handle, .expr(computation), packet.as_slice(), empty).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let ok = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref) match {
+            error VerifyErr.UseAfterMove(at) => stale and at.id == y and at.kind == .uninitialized,
+            error _ => false,
+            _ => not stale,
+        }
+        std.panic.assert(ok);
+    }
+}
+
 test direct_handler_cannot_reissue_an_affine_parameter {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let token = typed(unit.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
