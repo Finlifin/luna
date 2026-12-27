@@ -9,7 +9,7 @@ use source_map.{FileId, SourceMap}
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
-use graph.{HirNode, HirNodeId}
+use graph.HirNodeId;
 use ir.HirExprTag;
 use lower_item.item_kind;
 use luna_base.{
@@ -56,15 +56,17 @@ where
 }
 
 fn reserve_links(hir: *FileHir<.A = A, .allocator = allocator>, count: usize) -> !AllocErr void
-where A: Type, requires A :- Allocator, quote allocator: lift *A,
+where
+    A: Type,
+    requires A :- Allocator,
+    quote allocator: lift *A,
 {
-    inline if std.mem.is_default_allocator(allocator) {
-        -- A materialized link usually corresponds to one syntax node.
-        -- Fused nodes need fewer slots and synthetic nodes can grow normally.
-        if count >= 32usize {
-            hir.nodes.try_reserve(count)!;
-            hir.extra.try_reserve(count)!;
-        }
+    -- A materialized link usually corresponds to one syntax node.
+    -- Reserve once also for arenas, where growing a vector can retain
+    -- every old backing allocation until the arena is released.
+    if count >= 32usize {
+        hir.nodes.try_reserve(count)!;
+        hir.extra.try_reserve(count)!;
     }
 }
 
@@ -333,34 +335,6 @@ where
             )
     }
 
-    -- A trailing body is evaluated by the callee. Give it the same
-    -- region and capture boundary as an explicit zero-argument lambda.
-    fn trailing_closure(*self, start: usize) -> !AllocErr void {
-        return while self.pending.len() != start + 2usize;
-        let body = self.hir.*.node(self.pending.get(start + 1usize).unwrap()).unwrap();
-        let .expr(e) = body.element else { return; }
-        return while self.hir.*.expr_tag(e) == HirExprTag.closure;
-        let edges = self.edges(start + 1usize)!;
-        let data = (edges.len()'bitvec ++ edges.start()'bitvec).as(u64);
-        let id? = HirNodeId.new(self.hir.*.nodes.len()) else { return error AllocErr.OutOfMemory; }
-        let inner = self.hir.*.try_push_expr(HirExprTag.closure, data, body.span)!;
-        self
-            .hir
-            .*
-            .push_link(
-                HirNode {
-                    element: .expr(inner),
-                    children: edges,
-                    name: null,
-                    token: null,
-                    flags: 0u16,
-                    view: null,
-                    span: body.span,
-                },
-            )!;
-        self.pending.set(start + 1usize, id);
-    }
-
     fn leave(*self, frame: Frame) -> !AllocErr void {
         self.locals.truncate(frame.saved);
         self.storage.truncate(frame.saved_storage);
@@ -368,7 +342,7 @@ where
             return while self.pending.len() == frame.start + 1usize;
         }
         if frame.tag == AstTag.expr_post_lambda {
-            self.trailing_closure(frame.start)!;
+            self.normalize_post_lambda(frame)!;
         }
         let id? = HirNodeId.new(self.hir.*.nodes.len()) else { return error AllocErr.OutOfMemory; }
         let children = if self.separates_member_attrs(frame.tag) and self.has_pending_attr(frame.start) {
