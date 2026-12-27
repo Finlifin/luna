@@ -3181,6 +3181,158 @@ fn typed_buffer_disjoint_from_direct_local(
         or typed_buffer_disjoint_from_direct_local_ordered(fc, body, b, a, .drop_trait = drop_trait, .scope = scope)
 }
 
+-- An owner can store its payload behind a header. The address dereference
+-- then points at the header, and the pointer-returning specification
+-- publishes the complete path from that address to the typed payload.
+-- Recover this suffix only for a single, unambiguous receiver projection.
+fn payload_suffix(
+    fc: *luna_fcu.Fcu,
+    owner: TermId,
+    place: Place,
+    offset: u32,
+    element: TermId,
+    args: Slice<TermId>,
+) -> ?u32 {
+    let pool = fc.pool;
+    let decl = luna_resolution.nominal_head(fc, owner)?;
+    var found: ?u32 = null;
+    for k in 0usize..1usize + fc.mounted_image_count() {
+        let lane = luna_fcu.impl_source_lane(k);
+        var rows = SubjectRows.new(fc, lane, decl)! { _ => return null, }
+        while rows.next(fc) is i? do {
+            let entry = fc.impl_entry(lane, i)! { _ => return null, }
+            continue while entry.negative or not entry.inherent or luna_resolution.nominal_head(fc, entry.subject) != decl;
+            let meta = fc.metadata(entry.impl_decl)! { _ => return null, }
+            for j in 0usize..meta.associated.len_usize() {
+                let member = fc.associated(entry.impl_decl, j)! { _ => return null, }
+                continue while not oracle.is_spec_decl(fc, member);
+                let stored = fc.signature(member)! { _ => return null, }
+                let signature? = stored else { continue; }
+                let core? = pool.function_core(signature.term()) else { continue; }
+                continue while pool.extra_word(core, 1usize) != 1u32;
+                let input = signatures.term(pool, core, 2usize)! { _ => return null, }
+                let result = signatures.term(pool, core, 0usize)! { _ => return null, }
+                continue while pool.tag_of(input) != RawTermTag.pointer or pool.tag_of(result) != RawTermTag.pointer;
+                continue while TermId.from_raw(pool.data_of(input)) != entry.subject;
+                let pointee = TermId.from_raw(pool.data_of(result))?;
+                continue while not (pool.tag_of(pointee) matches .bound or .bound_large);
+                -- Bind by the subject argument, not the position of the
+                -- method clause in the declaration's parameter list.
+                let (_, index, _) = pool.bound_parts(pointee);
+                var matches_element = false;
+                for pos in 0usize..args.len() {
+                    let ty = signatures.term(pool, entry.subject, pos + 2usize)! { _ => return null, }
+                    continue while not (pool.tag_of(ty) matches .bound or .bound_large);
+                    let (_, binder, _) = pool.bound_parts(ty);
+                    if binder == index and args[pos].* == element {
+                        matches_element = true;
+                    }
+                }
+                continue while not matches_element;
+                let saved = fc.contract_words(member)! { _ => return null, }
+                let words? = saved else { continue; }
+                continue while words.len() != places.Fact.WIDTH;
+                let fact = places.Fact.decode(words.as_slice(), 0usize)?;
+                continue while fact.action != .returned;
+                let p = fact.place;
+                continue while p.root != .param or p.ordinal != 0u32 or p.carried or p.projection.is_some()
+                    or p.depth < 3u32 or p.depth > offset;
+                let suffix = p.depth - 2u32;
+                continue while p.indirect != 1u32.wrapping_shl(suffix) or p.field_from_end(suffix) != 0u32
+                    or p.field_from_end(suffix + 1u32) != place.field_from_end(offset + 1u32);
+                var same = true;
+                for n in 1u32..suffix + 1u32 {
+                    if p.field_from_end(suffix - n) != place.field_from_end(offset - n) {
+                        same = false;
+                        break;
+                    }
+                }
+                continue while not same;
+                return null while found.is_some() and found != suffix;
+                found = suffix;
+            }
+        }
+    }
+    found
+}
+
+-- Resolve an inner allocation in an owner with a typed payload view.
+-- The outer allocation can be shared even if its descriptor has Drop.
+-- Its path carries element layout information, never unique ownership.
+fn projected_owned_storage(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    nested: Place,
+    dt: DeclId,
+    scope: ?graphs.ClosureScope,
+    out: *PlaceStorage,
+) -> bool {
+    return false while nested.projection.is_some() or nested.indirect <= 1u32 or nested.carried
+        or builtin.math.bit_and(nested.indirect, 1u32) == 0u32 or nested.field_from_end(0u32) != 0u32;
+    -- Exactly two address loads with room for an intervening field
+    -- projection and the final descriptor's own address.
+    var offset = 3u32;
+    while offset + 1u32 < nested.depth and nested.indirect != 1u32 + 1u32.wrapping_shl(offset) {
+        offset += 1u32;
+    }
+    return false while offset + 1u32 >= nested.depth or nested.field_from_end(offset) != 0u32;
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let descriptor = nested.prefix(nested.depth - offset - 2u32, site)! { _ => return false, }
+    var parent = PlaceStorage {}
+    return false while not resolve_place_storage(fc, body, descriptor, parent.ref, .allow_stack = true, .scope = scope)
+        or parent.traversed_non_owning;
+    let .direct_slot { ty: holder, owner_ty: _ } = parent.region else { return false; }
+    let allocations = owned_allocations(fc, dt, holder)! { _ => return false, }
+    return false while allocations.len() != 1usize
+        or allocations.get(0usize).unwrap().field_from_end(1u32) != nested.field_from_end(offset + 1u32);
+    var args = Vec<TermId>.new();
+    var elements = Vec<TermId>.new();
+    return false while not resolve_nominal_args(fc.pool, holder, parent.env.as_slice(), args.ref)
+        or not collect_buffer_elems(fc, body, holder, args.as_slice(), parent.ty_env, elements.ref)
+        or elements.len() != 1usize;
+    let suffix? = payload_suffix(fc, holder, nested, offset, elements.get(0usize).unwrap(), args.as_slice())
+        else { return false; }
+    let allocation = nested.prefix(nested.depth - offset, site)! { _ => return false, }
+    let path = nested.tail(offset - suffix, allocation, site)! { _ => return false, }
+    var right = PlaceStorage {}
+    return false while not resolve_place_storage(
+        fc, body, path, right.ref, .allow_stack = true, .drop_trait = dt, .scope = scope,
+    ) or right.traversed_non_owning or right.elems.len() != 1usize;
+    let .typed_buffer { owner } = right.region else { return false; }
+    let targets = owned_allocations(fc, dt, owner)! { _ => return false, }
+    return false while targets.len() != 1usize
+        or targets.get(0usize).unwrap().field_from_end(1u32) != nested.field_from_end(1u32);
+    out.* = right;
+    out.traversed_non_owning.* = true;
+    true
+}
+
+-- Compare a direct stack owner to an allocation in another owner's
+-- typed payload. The payload handle itself may be shared. Never infer
+-- two such handles are independent from their different local ordinals.
+fn projected_owned_buffers(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    direct: Place,
+    nested: Place,
+    dt: DeclId,
+    scope: ?graphs.ClosureScope,
+) -> bool {
+    return false while direct.indirect != 1u32;
+    var left = PlaceStorage {}
+    return false while not resolve_place_storage(fc, body, direct, left.ref, .allow_stack = true, .scope = scope)
+        or not direct_owned_buffer(fc, body, direct, left.ref, dt) or left.elems.len() != 1usize;
+    var right = PlaceStorage {}
+    return false while not projected_owned_storage(fc, body, nested, dt, scope, right.ref);
+    -- This compares two complete allocation descriptors, not an arbitrary
+    -- byte address into an object. An opaque byte view has no such proof.
+    let first = left.elems.get(0usize).unwrap();
+    let second = right.elems.get(0usize).unwrap();
+    luna_pool.all_closed(fc.pool, [first, second].as_slice())
+        and not types_directly_may_alias(fc.pool, first, left.elem_env.as_slice(), second, false, 0u32,
+            .b_env = right.elem_env.as_slice())
+}
+
 -- Two distinct non-pointer stack locals that each directly own a `Drop`-managed
 -- backing allocation (`Vec`, `String`, `VecDeque`, etc., without traversing any
 -- non-owning reference) hold disjoint heap allocations even after earlier
@@ -3225,6 +3377,10 @@ fn distinct_stack_owning_buffers(
     let pool = fc.pool;
     return false while pool.tag_of(peel_type(pool, la.ty.core, .unwrap_optional = true)) == RawTermTag.pointer
         or pool.tag_of(peel_type(pool, lb.ty.core, .unwrap_optional = true)) == RawTermTag.pointer;
+    if a.indirect > 1u32 or b.indirect > 1u32 {
+        return projected_owned_buffers(fc, body, a, b, dt, scope)
+            or projected_owned_buffers(fc, body, b, a, dt, scope);
+    }
     var sp = PlaceStorage {}
     return false while not resolve_place_storage(fc, body, a, sp.ref, .allow_stack = true, .scope = scope);
     let .typed_buffer { owner: pa } = sp.region else { return false; }
@@ -3946,7 +4102,11 @@ fn kill_may_invalidate_view(
     }
 
     var sp = PlaceStorage {}
-    let has_sp = resolve_place_storage(
+    let via_payload = if drop_trait is dt? do {
+        alloc_only and not same_param and p_is_ptr and p.root == .param and p.indirect > 1u32
+            and projected_owned_storage(fc, body, p, dt, scope, sp.ref)
+    } else { false }
+    let has_sp = via_payload or resolve_place_storage(
         fc,
         body,
         p,
@@ -4122,6 +4282,110 @@ fn kill_may_invalidate_view(
     }
     return false while q_is_ptr and memory_flow.read_only_view_type(fc, p_ty);
     true
+}
+
+test typed_payload_suffix_requires_a_declared_receiver_and_exact_projection {
+    var unit = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let decl = fc.decls.add();
+    let implementation = fc.decls.add();
+    let allocation = fc.decls.add();
+    let destructor = fc.decls.add();
+    let drop = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(decl, [TermId.ty_usize].as_slice()));
+    let method = fc.decls.add();
+    let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let pattern = pool.application(RawTermTag.nominal, decl, [bound].as_slice());
+    let args = [TermId.ty_u64];
+    let owner = pool.application(RawTermTag.nominal, decl, args.as_slice());
+    let receiver = pool.alloc_term(RawTermTag.pointer, pattern.raw_u32());
+    let result = pool.alloc_term(RawTermTag.pointer, bound.raw_u32());
+    let words = [result.raw_u32(), 1u32, receiver.raw_u32()];
+    let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    std.panic.assert(fc.decls.set_signature(method, luna_pool.TypeId.from_term(pool, sig).unwrap()));
+    std.panic.assert(fc.decls.mark_spec(method));
+    let allocation_sig = pool.intern(
+        RawTermTag.function,
+        0u32,
+        [TermId.ty_memory_view.raw_u32(), 1u32, receiver.raw_u32()].as_slice(),
+    );
+    std.panic.assert(fc.decls.set_signature(allocation, luna_pool.TypeId.from_term(pool, allocation_sig).unwrap()));
+    std.panic.assert(fc.decls.mark_spec(allocation));
+    std.panic.assert(fc.decls.set_associated(implementation, [method, allocation].as_slice()));
+    var table = luna_fcu.ImplIndexBuilder.new();
+    let entry = luna_fcu.ImplEntry {
+        impl_decl: implementation,
+        trait_decl: decl,
+        subject: pattern,
+        phase: .runtime,
+        inherent: true,
+        params: 1u32,
+    }
+    std.panic.assert(table.add_for(pool, entry));
+    let drop_entry = luna_fcu.ImplEntry {
+        impl_decl: destructor,
+        trait_decl: drop,
+        subject: pattern,
+        phase: .runtime,
+        params: 1u32,
+    }
+    std.panic.assert(table.add_for(pool, drop_entry));
+    fc.impl_index.* = table.freeze();
+
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let receiver_addr = Place { root: .param, ordinal: 0u32 }.project(0u32, site).unwrap().pointee(site).unwrap();
+    let payload = receiver_addr.project(1u32, site).unwrap();
+    let other = receiver_addr.project(0u32, site).unwrap();
+    let nested = payload.project(0u32, site).unwrap().pointee(site).unwrap();
+    let header = other.project(0u32, site).unwrap().pointee(site).unwrap();
+    std.panic.assert(payload_suffix(fc, owner, nested, 3u32, TermId.ty_u64, args.as_slice()).is_none());
+    var facts = Vec<u32>.new();
+    places.Fact { action: .returned, place: payload, target: Place.EXTERNAL }.encode(facts.ref);
+    std.panic.assert(fc.decls.set_contract(method, facts.as_slice()));
+    std.panic.assert_eq(payload_suffix(fc, owner, nested, 3u32, TermId.ty_u64, args.as_slice()).unwrap(), 1u32);
+    std.panic.assert(payload_suffix(fc, owner, header, 3u32, TermId.ty_u64, args.as_slice()).is_none());
+    std.panic.assert(payload_suffix(fc, owner, nested, 3u32, TermId.ty_u16, args.as_slice()).is_none());
+
+    let rows = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(rows, [TermId.ty_u32, owner].as_slice()));
+    let rows_ty = pool.alloc_term(.nominal_nullary, rows.raw_u32());
+    let holder = pool.application(.nominal, decl, [rows_ty].as_slice());
+    var b = luna_body_ir.BodyIrBuilder.new(fc.decls.add());
+    let params = [holder, TermId.ty_u32, TermId.ty_u64];
+    for i in 0usize..params.len() {
+        let ptr = pool.alloc_term(.pointer, params[i].raw_u32());
+        let _ = b.push_local(luna_body_ir.LocalMeta {
+            name: luna_base.SymId.empty,
+            ty: TypeRef.pure_core(ptr),
+            is_param: true,
+            is_mutable: true,
+            is_comptime: false,
+            is_env_param: false,
+        }).unwrap();
+    }
+    let root = b.push_expr(.unit, 0u64, TypeRef.pure_core(TermId.ty_void));
+    let body = b.finish(root).unwrap();
+    let target = payload.project(1u32, site).unwrap().project(0u32, site).unwrap().pointee(site).unwrap();
+    var storage = PlaceStorage {}
+    std.panic.assert(not projected_owned_storage(fc, body.ref, target, drop, null, storage.ref));
+    var whole = Vec<u32>.new();
+    places.Fact { action: .returned, place: receiver_addr, target: Place.ALLOC_ONLY_KILL }.encode(whole.ref);
+    std.panic.assert(fc.decls.set_contract(allocation, whole.as_slice()));
+    std.panic.assert(projected_owned_storage(fc, body.ref, target, drop, null, storage.ref));
+    std.panic.assert(storage.traversed_non_owning);
+    std.panic.assert_eq(storage.elems.get(0usize).unwrap(), TermId.ty_u64);
+    for i in 1u32..3u32 {
+        let link = graphs.Link {
+            slot: .register(site),
+            structural: true,
+            place: Place { root: .param, ordinal: i },
+        }
+        let invalid = kill_may_invalidate_view(
+            fc, body.ref, target, link, .drop_trait = drop, .alloc_only = true,
+        );
+        std.panic.assert_eq(invalid, i == 2u32);
+    }
 }
 
 test nominal_memory_view_candidates_survive_image_mount {
