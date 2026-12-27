@@ -54,6 +54,10 @@ where
 
     pub spec fn buffer(*self) -> MemoryView = union_view(self.slots.buffer(), self.log.buffer());
 
+    -- Inserting a slot can grow the table and the inverse log. The
+    -- checkpoint marks remain in place while recording the edit.
+    pub spec fn insert_storage(*self) -> MemoryView = union_view(self.slots.buffer(), self.log.entries.buffer());
+
     spec fn checkpoint_effect(*self, allocator: *A) -> MemoryEffect {
         realloc_effect(self, self.log.buffer(), allocator)
     }
@@ -114,6 +118,7 @@ where
 
     pub fn try_insert(*self, key: K, value: V) -> !AllocErr void
     where
+        requires separated(self.insert_storage(), union_view(key'reach, value'reach)),
         outcomes self.insert_effect(key'cell, value'cell, alloc),
     {
         let fresh = not self.contains(key);
@@ -127,6 +132,7 @@ where
 
     pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) void
     where
+        requires separated(self.insert_storage(), union_view(key'reach, value'reach)),
         outcomes self.insert_effect(key'cell, value'cell, alloc),
     {
         deliver_alloc<alloc>(self.try_insert(key, value))
@@ -258,6 +264,7 @@ where
 
     pub fn try_bind_name(*self, key: K, value: V) -> !AllocErr void
     where
+        requires separated(self.names.insert_storage(), union_view(key'reach, value'reach)),
         outcomes self.bind_effect(key'cell, value'cell, alloc),
     {
         self.names.try_insert(key, value)
@@ -265,6 +272,7 @@ where
 
     pub fn bind_name(*self, key: K, value: V) -> !DecideAllocErr(alloc) void
     where
+        requires separated(self.names.insert_storage(), union_view(key'reach, value'reach)),
         outcomes self.bind_effect(key'cell, value'cell, alloc),
     {
         self.names.insert(key, value)
