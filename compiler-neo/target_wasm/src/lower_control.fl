@@ -79,35 +79,40 @@ where
         let pkt = graph.decode_packet(nid).ok_or(WasmErr.MalformedFlowGraph)!;
         let import_index = graph.packet_aux(pkt, 0usize).ok_or(WasmErr.MalformedFlowGraph)!;
         let symbol = self.imports.get(import_index.as(usize)).ok_or(WasmErr.InvalidFuncIndex)!;
-        let callee = self.symbols.*.funcs.get(symbol).ok_or(WasmErr.InvalidFuncIndex)!;
         let abi = graph.call_abi_attr(nid).ok_or(WasmErr.MalformedFlowGraph)!;
-        return error WasmErr.SignatureMismatch while callee.arity != pkt.val_in.len_usize()
-            or abi.has_sret != (callee.sret_bytes > 0u32)
-            or abi.has_sret != (abi.ret_abi == FLOW_RET_ABI_SRET);
-        if abi.has_sret {
-            let destination = abi.sret_arg.ok_or(WasmErr.MalformedFlowGraph)!;
-            if destination.is_node_out() {
-                let node = FlowNodeId.from_index(destination.slot_index()).ok_or(WasmErr.MalformedFlowGraph)!;
-                let storage = graph.hot_row(node).ok_or(WasmErr.MalformedFlowGraph)!;
-                if storage.op == .stack_slot {
-                    let capacity = if graph.decode_packet(node) is slot? do {
-                        graph.packet_aux(slot, 0usize).ok_or(WasmErr.MalformedFlowGraph)!
-                    } else {
-                        storage.data.as(u32)
+        if self.symbols.*.funcs.get(symbol) is callee? do {
+            return error WasmErr.SignatureMismatch while callee.arity != pkt.val_in.len_usize()
+                or abi.has_sret != (callee.sret_bytes > 0u32)
+                or abi.has_sret != (abi.ret_abi == FLOW_RET_ABI_SRET);
+            if abi.has_sret {
+                let destination = abi.sret_arg.ok_or(WasmErr.MalformedFlowGraph)!;
+                if destination.is_node_out() {
+                    let node = FlowNodeId.from_index(destination.slot_index()).ok_or(WasmErr.MalformedFlowGraph)!;
+                    let storage = graph.hot_row(node).ok_or(WasmErr.MalformedFlowGraph)!;
+                    if storage.op == .stack_slot {
+                        let capacity = if graph.decode_packet(node) is slot? do {
+                            graph.packet_aux(slot, 0usize).ok_or(WasmErr.MalformedFlowGraph)!
+                        } else {
+                            storage.data.as(u32)
+                        }
+                        return error WasmErr.SignatureMismatch while capacity < callee.sret_bytes;
                     }
-                    return error WasmErr.SignatureMismatch while capacity < callee.sret_bytes;
                 }
             }
+            for ai in 0usize..callee.arity {
+                let arg = graph.packet_val_in(pkt, ai).ok_or(WasmErr.MalformedFlowGraph)!;
+                let local = self.bound_val(arg).ok_or(WasmErr.MalformedFlowGraph)!;
+                let register = self.local_ty(body, local).ok_or(WasmErr.InvalidLocalIndex)!;
+                let wire = if register == .i64 { wasm_scalar_type(graph.value_type(arg)) } else { register }
+                body.try_local_get(local)!;
+                Self.try_export_scalar(body, wire)!;
+            }
+            body.try_call(callee.id)!;
+        } else {
+            return error WasmErr.InvalidFuncIndex while self.int128_runtime.* != symbol;
+            return error WasmErr.SignatureMismatch while abi.has_sret;
+            self.try_emit_wide_call(graph, nid, pkt, abi.ret_abi, body)!;
         }
-        for ai in 0usize..callee.arity {
-            let arg = graph.packet_val_in(pkt, ai).ok_or(WasmErr.MalformedFlowGraph)!;
-            let local = self.bound_val(arg).ok_or(WasmErr.MalformedFlowGraph)!;
-            let register = self.local_ty(body, local).ok_or(WasmErr.InvalidLocalIndex)!;
-            let wire = if register == .i64 { wasm_scalar_type(graph.value_type(arg)) } else { register }
-            body.try_local_get(local)!;
-            Self.try_export_scalar(body, wire)!;
-        }
-        body.try_call(callee.id)!;
         if abi.has_sret {
             -- The slot came from the caller's stack_slot and remains live
             -- after the callee restores the shared stack pointer.

@@ -1460,6 +1460,7 @@ fn compile_wasm_products(
     return error DriverErr.LinkFailed while session.lowered.is_empty();
     -- FlowIR uses per-unit import indices. Bind the complete program
     -- before lowering any call, including calls to lifted closures.
+    let int128_runtime = fc.strings.lookup("flurry_int128");
     var units = Vec<WasmFunction>.with_capacity(session.lowered.len() + session.synth_helpers.len());
     for i in 0usize..session.lowered.len() {
         let item = session.lowered[i];
@@ -1472,6 +1473,7 @@ fn compile_wasm_products(
                 key: item.atom_key.*,
                 hydrate_group: item.plan.hydrate_group.*,
                 export_name: name,
+                int128_runtime: int128_runtime,
                 interface_hash: u.abi_sig_hash.*,
             },
         });
@@ -1488,6 +1490,7 @@ fn compile_wasm_products(
                 key: first.atom_key.*,
                 hydrate_group: first.plan.hydrate_group.*,
                 export_name: name,
+                int128_runtime: int128_runtime,
             },
         });
     }

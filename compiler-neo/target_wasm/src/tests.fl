@@ -3684,3 +3684,58 @@ test wire_validator_checks_operand_indices_and_compressed_local_runs {
     std.panic.assert(validate_i32_body(memory.as_slice()) matches error WasmErr.InvalidMemoryIndex);
     std.panic.assert(validate_i32_body(global.as_slice()) matches error WasmErr.InvalidGlobalIndex);
 }
+
+fn wasm_wide_fixture(mode: u64, bind: bool) -> !WasmErr WasmLowerOutput {
+    var pool = SemanticPool.new();
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let symbol = SymId.new(330u32).unwrap();
+    let signed = builtin.math.bit_and(mode, 8u64) != 0u64;
+    let pred_only = builtin.math.bit_and(mode, 64u64) != 0u64;
+    let wide = if signed { TermId.ty_i128 } else { TermId.ty_u128 }
+    let term = if pred_only { TermId.ty_bool } else { wide }
+    let ty = TypeId.from_term(pool.ref, term).unwrap();
+    var g = control_fixture();
+    let a = g.alloc_typed_arg(word);
+    let b = g.alloc_typed_arg(word);
+    let flags = wasm_node(g.ref, .const_int, word, mode, false);
+    let input = [a, b, flags];
+    let abi = if pred_only { luna_flow_ir.FLOW_RET_ABI_SCALAR } else { luna_flow_ir.FLOW_RET_ABI_PAIR16 }
+    let value = wasm_packet(g.ref, .apply_direct, ty, input.as_slice(), [0u32, abi].as_slice());
+    if pred_only {
+        set_wasm_root(g.ref, [a, b].as_slice(), [value].as_slice());
+    } else {
+        let _ = wasm_packet(g.ref, .early_exit, word, [value].as_slice(), [abi, 16u32].as_slice());
+        set_wasm_root(g.ref, [a, b].as_slice(), Slice<FlowValId>.empty());
+    }
+    var cfg = test_wasm_config();
+    if bind { cfg.int128_runtime = symbol; }
+    let imports = [symbol];
+    let functions = [WasmFunction { graph: g.ref, imports: imports.as_slice(), config: cfg }];
+    lower_wasm_program(functions.as_slice(), Slice<RodataEntry>.empty())
+}
+
+test wasm_wide_runtime_obeys_pair_and_predicate_abis_and_requires_a_resolved_symbol {
+    let modes = [2u64, 10u64, 18u64, 26u64, 82u64, 90u64, 3u64, 11u64, 4u64, 12u64];
+    for i in 0usize..modes.len() {
+        let out = wasm_wide_fixture(modes[i].*, true).unwrap();
+        let sig = out.module.type_at(0usize).unwrap();
+        let pred_only = builtin.math.bit_and(modes[i].*, 64u64) != 0u64;
+        std.panic.assert_eq(sig.params.len(), 2u32);
+        std.panic.assert_eq(sig.results.len(), pred_only.select(1u32, 2u32));
+        let expected = if pred_only { ValType.i32 } else { ValType.i64 }
+        for j in sig.results.start_usize()..sig.results.end_usize() {
+            std.panic.assert_eq(out.module.val_type_at(j).unwrap(), expected);
+        }
+        std.panic.assert_eq(out.module.imported_func_count(), 0u32);
+    }
+    let unresolved = wasm_wide_fixture(2u64, false) match {
+        error WasmErr.InvalidFuncIndex => true,
+        _ => false,
+    }
+    std.panic.assert(unresolved);
+    let invalid = wasm_wide_fixture(7u64, true) match {
+        error WasmErr.UnsupportedFlowOp => true,
+        _ => false,
+    }
+    std.panic.assert(invalid);
+}

@@ -57,6 +57,7 @@ pub struct WasmLowerConfig {
     pub hydrate_group: HydrateGroupId,
     pub export_name: str,
     pub enable_simd128: bool = true,
+    pub int128_runtime: ?SymId = null,
     pub tier1_plugin: bool = false,
     pub interface_hash: Digest128 = Digest128.ZERO,
     pub param_types: Slice<ValType> = Slice<ValType>.empty(),
@@ -95,6 +96,7 @@ where
     return_seen: bool,
     loop_break_target: ?WasmLocalId,
     enable_simd128: bool,
+    int128_runtime: ?SymId,
     nesting_depth: u32,
     loop_break_depth: ?u32,
 
@@ -112,6 +114,7 @@ where
     impl use lower_arith.arith;
     impl use lower_float.floats;
     impl use lower_integer.integer;
+    impl use lower_wide.wide;
     impl use lower_mulhi.mulhi;
     impl use lower_mem.mem;
     impl use lower_control.control;
@@ -643,6 +646,7 @@ where
         return_seen: false,
         loop_break_target: null,
         enable_simd128: config.enable_simd128,
+        int128_runtime: config.int128_runtime,
         nesting_depth: 0u32,
         loop_break_depth: null,
         sp_global: sp_global,

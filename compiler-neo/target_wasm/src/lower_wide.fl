@@ -1,0 +1,367 @@
+{-
+    The native FlowIR wide-value representation is a pointer to two
+    little-endian words. The producer expands addition, subtraction, shifts,
+    bit operations and comparisons. Multiplication, division, remainder
+    and the checked multiply pred_only use the flurry_int128 runtime ABI.
+    Inline those operations at the resolved runtime symbol, preserving
+    the same two-word return protocol as a call to a linked definition.
+-}
+use encode.WasmFuncBody;
+use errors.WasmErr;
+use lower_flow.WasmLowerCtx;
+use luna_flow_ir.{FlowGraph, FlowNodeId, FlowPacket, FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR}
+use luna_pool.TermId;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use types.{Align8, BlockType, WasmLocalId}
+
+struct Limbs {
+    lo: WasmLocalId,
+    hi: WasmLocalId,
+}
+
+derive Clone, Copy for Limbs;
+
+impl:wide WasmLowerCtx<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new_limbs(body: *WasmFuncBody<.A = A, .allocator = alloc>) -> ![AllocErr, WasmErr] Limbs {
+        Limbs { lo: body.try_alloc_local(.i64)!, hi: body.try_alloc_local(.i64)! }
+    }
+
+    fn load_limbs(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        address: WasmLocalId,
+    ) -> ![AllocErr, WasmErr] Limbs {
+        let pair = Self.new_limbs(body)!;
+        body.try_local_get(address)!;
+        body.try_op(.i32_wrap_i64)!;
+        body.try_mem_op(.i64_load(Align8.a8), 0u32)!;
+        body.try_local_set(pair.lo)!;
+        body.try_local_get(address)!;
+        body.try_op(.i32_wrap_i64)!;
+        body.try_mem_op(.i64_load(Align8.a8), 8u32)!;
+        body.try_local_set(pair.hi)!;
+        pair
+    }
+
+    -- A sign mask of -1 negates both words, propagating the carry from
+    -- the low word. A zero mask is the identity, including on zero.
+    fn apply_sign(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        pair: Limbs,
+        mask: WasmLocalId,
+    ) -> !AllocErr void {
+        body.try_local_get(pair.lo)!;
+        body.try_local_get(mask)!;
+        body.try_op(.i64_xor)!;
+        body.try_local_get(mask)!;
+        body.try_op(.i64_sub)!;
+        body.try_local_set(pair.lo)!;
+        body.try_local_get(pair.hi)!;
+        body.try_local_get(mask)!;
+        body.try_op(.i64_xor)!;
+        body.try_local_get(pair.lo)!;
+        body.try_op(.i64_eqz)!;
+        body.try_op(.i64_extend_i32_u)!;
+        body.try_local_get(mask)!;
+        body.try_op(.i64_and)!;
+        body.try_op(.i64_add)!;
+        body.try_local_set(pair.hi)
+    }
+
+    fn magnitude(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        pair: Limbs,
+    ) -> ![AllocErr, WasmErr] WasmLocalId {
+        let mask = body.try_alloc_local(.i64)!;
+        body.try_local_get(pair.hi)!;
+        body.try_i64_const(63i64)!;
+        body.try_op(.i64_shr_s)!;
+        body.try_local_set(mask)!;
+        Self.apply_sign(body, pair, mask)!;
+        mask
+    }
+
+    fn cross_product(
+        *self,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        a: WasmLocalId,
+        b: WasmLocalId,
+        result: Limbs,
+        overflow: ?WasmLocalId,
+    ) -> ![AllocErr, WasmErr] void {
+        -- A cross product is added at bit 64. Both its high half and
+        -- any carry out of the addition contribute to unsigned overflow.
+        if overflow is flag? do {
+            body.try_local_get(flag)!;
+            self.try_emit_mulhi_64(body, a, b, false)!;
+            body.try_op(.i64_or)!;
+            body.try_local_get(result.hi)!;
+        }
+        body.try_local_get(result.hi)!;
+        body.try_local_get(a)!;
+        body.try_local_get(b)!;
+        body.try_op(.i64_mul)!;
+        body.try_op(.i64_add)!;
+        if overflow is flag? do {
+            body.try_local_tee(result.hi)!;
+            body.try_op(.i64_gt_u)!;
+            body.try_op(.i64_extend_i32_u)!;
+            body.try_op(.i64_or)!;
+            body.try_local_set(flag)!;
+        } else {
+            body.try_local_set(result.hi)!;
+        }
+    }
+
+    fn product(
+        *self,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        a: Limbs,
+        b: Limbs,
+        overflow: ?WasmLocalId,
+    ) -> ![AllocErr, WasmErr] Limbs {
+        let result = Self.new_limbs(body)!;
+        body.try_local_get(a.lo)!;
+        body.try_local_get(b.lo)!;
+        body.try_op(.i64_mul)!;
+        body.try_local_set(result.lo)!;
+        self.try_emit_mulhi_64(body, a.lo, b.lo, false)!;
+        body.try_local_set(result.hi)!;
+        if overflow is flag? do {
+            body.try_local_get(a.hi)!;
+            body.try_op(.i64_eqz)!;
+            body.try_local_get(b.hi)!;
+            body.try_op(.i64_eqz)!;
+            body.try_op(.i32_or)!;
+            body.try_op(.i32_eqz)!;
+            body.try_op(.i64_extend_i32_u)!;
+            body.try_local_set(flag)!;
+        }
+        self.cross_product(body, a.lo, b.hi, result, overflow)!;
+        self.cross_product(body, a.hi, b.lo, result, overflow)!;
+        result
+    }
+
+    fn shift_limb(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        value: WasmLocalId,
+        incoming: ?WasmLocalId,
+    ) -> !AllocErr void {
+        body.try_local_get(value)!;
+        body.try_i64_const(1i64)!;
+        body.try_op(.i64_shl)!;
+        if incoming is src? do {
+            body.try_local_get(src)!;
+            body.try_i64_const(63i64)!;
+            body.try_op(.i64_shr_u)!;
+            body.try_op(.i64_or)!;
+        }
+        body.try_local_set(value)
+    }
+
+    fn subtract_divisor(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        q: Limbs,
+        r: Limbs,
+        d: Limbs,
+    ) -> !AllocErr void {
+        body.try_local_get(r.hi)!;
+        body.try_local_get(d.hi)!;
+        body.try_op(.i64_sub)!;
+        body.try_local_get(r.lo)!;
+        body.try_local_get(d.lo)!;
+        body.try_op(.i64_lt_u)!;
+        body.try_op(.i64_extend_i32_u)!;
+        body.try_op(.i64_sub)!;
+        body.try_local_set(r.hi)!;
+        body.try_local_get(r.lo)!;
+        body.try_local_get(d.lo)!;
+        body.try_op(.i64_sub)!;
+        body.try_local_set(r.lo)!;
+        body.try_local_get(q.lo)!;
+        body.try_i64_const(1i64)!;
+        body.try_op(.i64_or)!;
+        body.try_local_set(q.lo)
+    }
+
+    fn quotient_bit(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        q: Limbs,
+        r: Limbs,
+        d: Limbs,
+        remaining: WasmLocalId,
+    ) -> ![AllocErr, WasmErr] void {
+        -- The high half of r:q is the current prefix remainder. The
+        -- low half holds the unconsumed dividend and completed bits.
+        Self.shift_limb(body, r.hi, r.lo)!;
+        Self.shift_limb(body, r.lo, q.hi)!;
+        Self.shift_limb(body, q.hi, q.lo)!;
+        Self.shift_limb(body, q.lo, null)!;
+        body.try_local_get(r.hi)!;
+        body.try_local_get(d.hi)!;
+        body.try_op(.i64_gt_u)!;
+        body.try_local_get(r.hi)!;
+        body.try_local_get(d.hi)!;
+        body.try_op(.i64_eq)!;
+        body.try_local_get(r.lo)!;
+        body.try_local_get(d.lo)!;
+        body.try_op(.i64_ge_u)!;
+        body.try_op(.i32_and)!;
+        body.try_op(.i32_or)!;
+        let guard = body.try_if(BlockType.empty)!;
+        if Self.subtract_divisor(body, q, r, d) is error err do {
+            guard.abort();
+            return error err;
+        }
+        body.try_end_if(guard)!;
+        body.try_local_get(remaining)!;
+        body.try_i32_const(1i32)!;
+        body.try_op(.i32_sub)!;
+        body.try_local_tee(remaining)!;
+        body.try_br_if(0u32)
+    }
+
+    fn divmod(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        q: Limbs,
+        d: Limbs,
+    ) -> ![AllocErr, WasmErr] Limbs {
+        body.try_local_get(d.lo)!;
+        body.try_local_get(d.hi)!;
+        body.try_op(.i64_or)!;
+        body.try_op(.i64_eqz)!;
+        Self.try_trap_if(body)!;
+        let r = Self.new_limbs(body)!;
+        body.try_i64_const(0i64)!;
+        body.try_local_set(r.lo)!;
+        body.try_i64_const(0i64)!;
+        body.try_local_set(r.hi)!;
+        let remaining = body.try_alloc_local(.i32)!;
+        body.try_i32_const(128i32)!;
+        body.try_local_set(remaining)!;
+        let guard = body.try_loop(BlockType.empty)!;
+        if Self.quotient_bit(body, q, r, d, remaining) is error err do {
+            guard.abort();
+            return error err;
+        }
+        body.try_end_loop(guard)!;
+        r
+    }
+
+    -- A signed product admits magnitude 2^127 only for a negative
+    -- result. Test the still-unsigned magnitude before applying its sign.
+    fn signed_overflow(
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        value: Limbs,
+        negative: WasmLocalId,
+    ) -> !AllocErr void {
+        body.try_local_get(value.hi)!;
+        body.try_i64_const(i64.MIN)!;
+        body.try_op(.i64_gt_u)!;
+        body.try_local_get(value.hi)!;
+        body.try_i64_const(i64.MIN)!;
+        body.try_op(.i64_eq)!;
+        body.try_local_get(value.lo)!;
+        body.try_op(.i64_eqz)!;
+        body.try_op(.i32_eqz)!;
+        body.try_local_get(negative)!;
+        body.try_op(.i64_eqz)!;
+        body.try_op(.i32_or)!;
+        body.try_op(.i32_and)!;
+        body.try_op(.i32_or)
+    }
+
+    fn try_emit_wide_call(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        pkt: FlowPacket,
+        ret_abi: u32,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        return error WasmErr.SignatureMismatch while pkt.val_in.len() != 3u32
+            or pkt.val_out_tys.len() != 1u32;
+        let x = graph.packet_val_in(pkt, 0usize).ok_or(WasmErr.MalformedFlowGraph)!;
+        let y = graph.packet_val_in(pkt, 1usize).ok_or(WasmErr.MalformedFlowGraph)!;
+        let mode = graph.packet_val_in(pkt, 2usize).ok_or(WasmErr.MalformedFlowGraph)!;
+        return error WasmErr.UnsupportedFlowOp while not mode.is_node_out();
+        let id = FlowNodeId.from_index(mode.slot_index()).ok_or(WasmErr.MalformedFlowGraph)!;
+        let row = graph.hot_row(id).ok_or(WasmErr.MalformedFlowGraph)!;
+        return error WasmErr.UnsupportedFlowOp while row.op != .const_int or row.flags.is_dead
+            or row.data >= 96u64 or builtin.math.bit_and(row.data, 32u64) != 0u64;
+        let op = builtin.math.bit_and(row.data, 7u64);
+        let signed = builtin.math.bit_and(row.data, 8u64) != 0u64;
+        let checked = builtin.math.bit_and(row.data, 16u64) != 0u64;
+        let pred_only = builtin.math.bit_and(row.data, 64u64) != 0u64;
+        return error WasmErr.UnsupportedFlowOp while op < 2u64 or op > 4u64
+            or (pred_only and (op != 2u64 or not checked));
+        let declared = graph.result_ty_of(nid).ok_or(WasmErr.MalformedFlowGraph)!;
+        if pred_only {
+            return error WasmErr.SignatureMismatch while ret_abi != FLOW_RET_ABI_SCALAR
+                or declared.term() != TermId.ty_bool;
+        } else {
+            let expected = if signed { TermId.ty_i128 } else { TermId.ty_u128 }
+            return error WasmErr.SignatureMismatch while ret_abi != FLOW_RET_ABI_PAIR16
+                or declared.term() != expected;
+        }
+        let px = self.bound_val(x).ok_or(WasmErr.MalformedFlowGraph)!;
+        let py = self.bound_val(y).ok_or(WasmErr.MalformedFlowGraph)!;
+        let a = Self.load_limbs(body, px)!;
+        let b = Self.load_limbs(body, py)!;
+        var dividend_sign: ?WasmLocalId = null;
+        var sign: ?WasmLocalId = null;
+        if signed {
+            let left = Self.magnitude(body, a)!;
+            let right = Self.magnitude(body, b)!;
+            let result = body.try_alloc_local(.i64)!;
+            body.try_local_get(left)!;
+            body.try_local_get(right)!;
+            body.try_op(.i64_xor)!;
+            body.try_local_set(result)!;
+            dividend_sign = left;
+            sign = result;
+        }
+        let output = if op == 2u64 {
+            let overflow: ?WasmLocalId = if checked { body.try_alloc_local(.i64)! } else { null }
+            let product = self.product(body, a, b, overflow)!;
+            if overflow is flag? do {
+                body.try_local_get(flag)!;
+                body.try_op(.i64_eqz)!;
+                body.try_op(.i32_eqz)!;
+                if sign is mask? do {
+                    Self.signed_overflow(body, product, mask)!;
+                    body.try_op(.i32_or)!;
+                }
+                return while pred_only;
+                Self.try_trap_if(body)!;
+            }
+            product
+        } else {
+            let remainder = Self.divmod(body, a, b)!;
+            -- Both signed quotient and remainder reject MIN / -1.
+            if sign is mask? do {
+                Self.signed_overflow(body, a, mask)!;
+                Self.try_trap_if(body)!;
+            }
+            if op == 4u64 {
+                sign = dividend_sign;
+                remainder
+            } else {
+                a
+            }
+        }
+        if sign is mask? do { Self.apply_sign(body, output, mask)!; }
+        body.try_local_get(output.lo)!;
+        body.try_local_get(output.hi)
+    }
+}
