@@ -518,6 +518,40 @@ test inline_receiver_refinement_is_local_to_the_strategy_branch {
     }
 }
 
+test generated_methods_distinguish_fixed_layout_queries_from_ordinary_conditions {
+    let path = overlay_path("derive-representation");
+    let req = SemanticRequest { path: path.as_str(), sysroot: "library" }
+    var engine = DriverEngine.new(SessionOptions.default_options());
+    let defs =
+        "struct Plain { word:u32, } enum Color { red, blue, } "
+        "derive Eq for Plain; derive Eq for Color; ";
+    engine.set_overlay(req.path, defs).unwrap();
+    let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(checked.exit_code, 0i32);
+
+    let cases = [
+        "inline if Self.is_bit_packed() { true } else { 1u8 }",
+        "inline if false { 1u8 } else { true }",
+        "inline if Self == bool { 1u8 } else { true }",
+    ];
+    for i in 0usize..cases.len() {
+        let source =
+            std
+                .fmt
+                .format(
+                    "{}trait Report {{ fn enabled(*self) -> bool; }} "
+                    "derive fn report for Report {{ fn enabled(*self) -> bool {{ {} }} }} "
+                    "derive Report.use(report) for Plain;",
+                    defs,
+                    cases[i].*,
+                );
+        engine.set_overlay(req.path, source.as_str()).unwrap();
+        let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(rejected.exit_code, 1i32);
+        std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, luna_base.diag_codes.E2202.number);
+    }
+}
+
 test opaque_closure_results_keep_only_their_declared_or_owned_origins {
     let path = overlay_path("closure-origins");
     let req = SemanticRequest { path: path.as_str() }
