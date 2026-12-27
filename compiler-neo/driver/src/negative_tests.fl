@@ -38,6 +38,19 @@ test pointer_read_requires_a_declared_footprint {
     );
 }
 
+test selected_effect_member_uses_the_receivers_quote_slots {
+    let prefix =
+        "static count:u32=0u32; pub trait ReadCap { spec fn usage(*self)->MemoryEffect; } "
+        "pub struct Buffer where quote .counter:lift *u32=count.ref { position:usize } "
+        "impl ReadCap for Buffer<.counter=p> where quote p:lift *u32 { "
+        "spec fn usage(*self)->MemoryEffect=verification.read(p'refcell); } "
+        "pub fn consume(buf:*Buffer<.counter=ptr>)->u32 where quote other:lift *u32, quote "
+        "ptr:lift *u32, outcomes Buffer<.counter=ptr>.as(ReadCap).usage(buf), { ";
+    let invalid = std.fmt.format("{}{}", prefix, "other.* }");
+    let valid = std.fmt.format("{}{}", prefix, "ptr.* }");
+    repair(7301u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test spec_quote_follows_the_callers_exact_carrier {
     let prefix =
         "static count:u32=0u32; pub struct Buffer where quote .counter:lift "

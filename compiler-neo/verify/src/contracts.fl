@@ -1668,6 +1668,98 @@ fn formal_path(
     path
 }
 
+-- A closed witness can select a more precise effect than the symbolic
+-- projection. In particular the implementation's quote slots describe
+-- dependencies of the receiver type, not the method's explicit inputs.
+-- Never publish an expansion unless every fact is in caller coordinates.
+fn instantiate_effect_place(
+    fc: *Fcu,
+    body: *BodyIr,
+    site: calls.Call,
+    id: ExprId,
+    bindings: Slice<Binding>,
+    path: Place,
+) -> !VerifyErr ?Place {
+    if path.root == .param {
+        return null while path.ordinal.as(usize) >= site.count();
+        let actual = site.argument(body, path.ordinal.as(usize))!;
+        let formal = formal_path(fc.pool, body, actual, bindings, .fc = fc)! {
+            .CfgMalformed => return null,
+            err => return error err,
+        }
+        return path.rebase(formal, id)!;
+    }
+    if path.root == .impl_quote {
+        -- The declaration has no live locals. An unresolved delivery must
+        -- remain symbolic until the executable instance is available.
+        let args = site.instance_args(body)!;
+        var graph = graphs.DependencyGraph {}
+        let paths = quote_origins.instantiate(body, fc.pool, graph.ref, id, path, args)! {
+            .CfgMalformed => return null,
+            err => return error err,
+        }
+        return null while paths.len() != 1usize;
+        let single = paths.get(0usize).unwrap();
+        return null while single.private_storage();
+        return single;
+    }
+    return null while path.root == .env_param or path.private_storage();
+    path
+}
+
+fn expand_witness_effect(
+    fc: *Fcu,
+    body: *BodyIr,
+    site: calls.Call,
+    id: ExprId,
+    bindings: Slice<Binding>,
+    out: *Vec<Fact>,
+) -> !VerifyErr bool {
+    let slot? = site.witness else { return false; }
+    let record = body.witness_of(slot).ok_or(VerifyErr.CfgMalformed)!;
+    let owner = record.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        _ => return false,
+    }
+    let member? = site.callee else { return false; }
+    let iface = record.trait_decl;
+    let required = (conformance.member_for(fc, owner, iface, member)!).unwrap_or(member);
+    let callee? = conformance.implementation_member(fc, owner, iface, required)! else { return false; }
+    return false while member != required and member != callee;
+    return false while not oracle.is_spec_decl(fc, callee);
+    let contract = fc.contract_words(callee)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let words? = contract else { return false; }
+    return false while words.is_empty();
+    let projections = fc.effect_views(callee)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    var draft = oracle.Draft.seed();
+    if projections is list? do {
+        draft.decode(words.as_slice(), .spec_projection = true, .views = list.ref)!;
+    } else {
+        draft.decode(words.as_slice(), .spec_projection = true)!;
+    }
+    return false while draft.facts.is_empty();
+    var ready = Vec<Fact>.new();
+    for i in 0usize..draft.facts.len() {
+        let f = draft.facts.get(i).unwrap();
+        return false while not (f.action matches .read or .write or .kill or .move or .connect
+            or .system_event or .empty);
+        let place? = instantiate_effect_place(fc, body, site, id, bindings, f.place)! else { return false; }
+        var target = f.target;
+        if f.action == .connect {
+            let mapped? = instantiate_effect_place(fc, body, site, id, bindings, target)! else { return false; }
+            target = mapped;
+        }
+        return error VerifyErr.MemoryBudgetExceeded(id) while out.len() + ready.len() >= 65536usize;
+        ready.push(Fact { action: f.action, place: place, target: target });
+    }
+    out.extend_from_slice(ready.as_slice());
+    true
+}
+
 struct EffectBinding {
     local: luna_body_ir.LocalIdx,
     facts: Vec<Fact>,
@@ -2018,6 +2110,11 @@ fn collect_one(
             return error VerifyErr.CfgMalformed while ty.core != luna_pool.TermId.ty_memory_effect;
             let record = body.witness_of(w.witness).ok_or(VerifyErr.MissingWitness)!;
             let site = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
+            if fc is unit? do {
+                if (expand_witness_effect(unit, body, site, id, bindings, out)!) {
+                    return null;
+                }
+            }
             let member = site.callee.ok_or(VerifyErr.CfgMalformed)!;
             var place = Place { root: .global, ordinal: record.trait_decl.raw_u32() }
             if site.count() > 0usize {
