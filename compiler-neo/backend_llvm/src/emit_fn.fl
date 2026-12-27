@@ -671,6 +671,7 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
                     out.may_read_mem = true;
                 },
                 .write_ptr(_) => {
+                    out.may_read_mem = true;
                     out.may_write_mem = true;
                 },
                 .static_addr(_) => {
@@ -971,7 +972,8 @@ impl Writer {
     fn write_pointer(*self, b: luna_iir.Binary) -> !LlvmBackendErr Operand {
         let ptr = self.visit(b.left)!;
         let value = self.visit(b.right)!;
-        self.ir.store(addr_of(ptr), value);
+        let slot = SlotRef { ptr: addr_of(ptr), ty: kind_of(value) }
+        self.ir.store_slot(slot, value, .preserve = true);
         null
     }
 

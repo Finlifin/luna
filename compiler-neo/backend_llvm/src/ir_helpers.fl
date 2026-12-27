@@ -269,6 +269,47 @@ impl IrEmit {
         slot
     }
 
+    -- LLVM iN values need byte-complete memory operations when the
+    -- producer may have been a byte copy or a differently typed store.
+    fn load_scalar(
+        *self,
+        ptr: PtrRef,
+        kind: LlvmTypeKind,
+        access: llvm_kit.Access,
+    ) -> !LlvmBackendErr Operand {
+        let wire = kind.storage_width();
+        let data = self.builder.load_with(self.storage(ptr, wire), access)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        let value = self.keep(wire, data);
+        if wire == kind { value } else { self.convert(.trunc, value, kind) }
+    }
+
+    fn store_scalar(
+        *self,
+        ptr: PtrRef,
+        value: Operand,
+        access: llvm_kit.Access,
+        preserve: bool,
+    ) -> !LlvmBackendErr void {
+        let kind = kind_of(value);
+        let wire = kind.storage_width();
+        let data = if wire == kind {
+            value
+        } else if preserve and not access.is_volatile and kind != .integer(1u32) {
+            -- Preserve neighbouring bits on writes through a view. A
+            -- standalone boolean occupies one canonical zero-extended
+            -- byte. Volatile stores must never add a read from the device.
+            let previous = self.load_scalar(ptr, wire, access)!;
+            self.put(previous, value, 0u32, true)!
+        } else {
+            self.convert(.zext, value, wire)
+        }
+        self.builder.store_with(self.storage(ptr, wire), self.resolve_value(data), access)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+    }
+
     fn load_slot(*self, slot: SlotRef) -> Operand {
         return null while self.terminated.* or slot.ty == .unit_type;
         if slot.ty.is_bytes() {
@@ -277,11 +318,10 @@ impl IrEmit {
             return self.slot_value(copy);
         }
         let access = llvm_kit.Access { alignment: slot.ptr.alignment }
-        let data = self.builder.load_with(self.storage(slot.ptr, slot.ty), access).unwrap();
-        self.keep(slot.ty, data)
+        self.load_scalar(slot.ptr, slot.ty, access).unwrap()
     }
 
-    fn store_slot(*self, slot: SlotRef, value: Operand) {
+    fn store_slot(*self, slot: SlotRef, value: Operand, .preserve: bool = false) {
         return while self.terminated.* or slot.ty == .unit_type;
         std.panic.assert(kind_of(value) == slot.ty);
         if slot.ty.is_bytes() {
@@ -289,10 +329,7 @@ impl IrEmit {
             return;
         }
         let access = llvm_kit.Access { alignment: slot.ptr.alignment }
-        self
-            .builder
-            .store_with(self.storage(slot.ptr, slot.ty), self.resolve_value(value), access)
-            .unwrap();
+        self.store_scalar(slot.ptr, value, access, preserve).unwrap();
     }
 
     fn load(*self, ty: LlvmTypeKind, address: PtrRef) -> Operand {
@@ -503,7 +540,7 @@ impl IrEmit {
         return while kind_of(v) == .unit_type;
         let bits = self.bits.*;
         let dst_bytes = dst_ty.byte_size(bits);
-        if offset % 8u32 == 0u32 {
+        if offset % 8u32 == 0u32 and kind_of(v).width(bits) % 8u32 == 0u32 {
             return self.put_at_byte(dst, dst_bytes, v, (offset / 8u32).as(u64));
         }
         let byte_off = (offset / 8u32).as(u64);
@@ -650,4 +687,59 @@ fn emit_slot_probe(context: *llvm_kit.Context, module: *llvm_kit.Module, cfg: lu
         w.finish(w.ir.load_slot(data));
         std.panic.assert(w.ir.load_slot(data).is_none());
     }
+}
+
+test integer_views_truncate_dirty_padding_and_preserve_adjacent_bits {
+    let owner = backend.LlvmBackend.open().unwrap();
+    let api = owner.api().unwrap();
+    for level in [0u8, 2u8] {
+        let context = llvm_kit.Context.new(api.ref);
+        let module = context.module("integer_views").unwrap();
+        let cfg = tests.config(level, .native_object);
+        emit_integer_views(context.ref, module.ref, cfg);
+        let text = module.ir();
+        let ir = text.as_str().unwrap();
+        std.panic.assert(not ir.contains("load i20,") and not ir.contains("store i20 "));
+        std.panic.assert(not ir.contains("load i33,") and not ir.contains("store i33 "));
+        std.panic.assert(ir.contains("load i24,") and ir.contains("store i40 "));
+        let image = session.compile(api.ref, module, cfg.ref).unwrap();
+        std.panic.assert_eq(tests.run(image.as_slice()), 42i32);
+    }
+}
+
+fn emit_integer_views(context: *llvm_kit.Context, module: *llvm_kit.Module, cfg: luna_iir.CodegenConfig) {
+    var pool = luna_pool.SemanticPool.new();
+    let plan = tests.plan(pool.ref, cfg);
+    var world = luna_pool.PoolLayoutWorld.new(pool.ref);
+    let group = plan.groups[0usize];
+    let program = emit.Program {
+        ctx: context,
+        ir: module,
+        cgu: group,
+        pool: pool.ref,
+        cfg: cfg.ref,
+        world: world.ref,
+    }
+    let word = LlvmTypeKind.integer(32u32);
+    let f = program.declare("main", word, Slice<LlvmTypeKind>.empty(), .c).unwrap();
+    var w = Writer.new(group.units[0usize], program.ref, f, word);
+    let ir = w.ir.ref;
+    var ok = ir.number(.integer(1u32), 1u64);
+    for bits in [20u32, 33u32] {
+        let kind = LlvmTypeKind.integer(bits);
+        let wide = LlvmTypeKind.integer((bits + 7u32) / 8u32 * 8u32);
+        let mask = 1u64.wrapping_shl(bits) - 1u64;
+        let slot = ir.alloc_slot(wide);
+        ir.store_slot(slot, ir.signed_number(wide, -1i64));
+        let read = ir.load(kind, slot.ptr);
+        let value = ir.cast(read, .integer(64u32), false, false).unwrap();
+        let clean = ir.cmp(.eq, value, ir.number(.integer(64u32), mask));
+        ok = ir.math(.bit_and, ok, clean);
+        let target = SlotRef { ptr: slot.ptr, ty: kind }
+        ir.store_slot(target, ir.number(kind, 0u64), .preserve = true);
+        let left = ir.load_slot(slot);
+        let expected = ir.number(wide, u64.MAX - mask);
+        ok = ir.math(.bit_and, ok, ir.cmp(.eq, left, expected));
+    }
+    w.finish(ir.choose(ok, ir.number(word, 42u64), ir.number(word, 0u64)));
 }
