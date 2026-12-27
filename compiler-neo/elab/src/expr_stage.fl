@@ -518,11 +518,12 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         .failure: ?luna_base.DiagCode = null,
         .at: ?luna_base.DiagSpan = null,
         .scope: Slice<ExprId> = Slice<ExprId>.empty(),
+        .source: ?*BodyIr = null,
     ) -> !ElabErr TermId {
         var budget = VmBudget.default_budget();
         let pt = self.pt.*;
         let u = self.unit.*;
-        let body = u.body.body;
+        let body = source.unwrap_or(u.body.body);
         budget.max_steps = u.budgets.steps.*;
         var events = Vec<host.Event>.new();
         let answer =
@@ -1844,11 +1845,45 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.packet(RawOp.function_instance, .decl(decl), words.as_slice(), target_ty)
     }
 
+    fn evaluate_operand(*self, value: ExprId) -> !ElabErr TermId {
+        let root = self.copy_node(value.raw_u32())!;
+        self.caller.*.fold_term(root, .source = self.dest.*.body)
+    }
+
+    -- A quoted runtime call can have comptime arguments that are open
+    -- in the generator. Rebuild them using the witness snapshots before
+    -- selecting the callee instance. The VM receives no runtime ports.
+    -- Keep the temporary nodes out of the discovery and relocation tables.
+    fn replay_operand(*self, value: ExprId, t: TypeRef) -> !ElabErr ExprId {
+        return error ElabErr.InvalidCall while t.has_runtime_env();
+        let dest = self.dest.*;
+        let mark = dest.checkpoint();
+        var probe = Remap<fc, OwnerPhase> {
+            caller: self.caller.*,
+            source: self.source.*,
+            active: self.active.*,
+            witness: self.witness.*,
+            dest: dest,
+            plan: self.plan.*,
+            span: self.span.*,
+            cache: Vec<?ExprId>.new(),
+            depth: self.depth.*,
+        }
+        for i in 0usize..self.cache.len() {
+            probe.cache.push(null);
+        }
+        let result = probe.evaluate_operand(value);
+        dest.rollback(mark);
+        let term = result!;
+        dest.push_expr(RawOp.comptime_value, term.raw_u32().as(u64), t, .span = self.span.*)
+    }
+
     fn emit(*self, id: ExprId, op: RawOp, t: TypeRef) -> !ElabErr ExprId {
         let src = self.source.*;
         let view = BodyExprView<.body = src> { id: id }
         let mapped: u64 = view match {
             .splice(s) => return self.insert_splice(s.code, s.ports, t),
+            .residual(value) => return self.replay_operand(value, t),
             .invalid or .other(_) => return error ElabErr.InvalidExpression,
             .unit_val => 0u64,
             .constant(

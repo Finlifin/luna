@@ -1,0 +1,22 @@
+use std.prelude.*;
+
+struct Screen { value: u32 }
+
+fn unpack(value: u32, comptime style: str) -> ?Tuple<u32> {
+    if style == "ok" { (value,) } else { null }
+}
+
+comptime fn generate(comptime style: str) -> < x: Screen |- ?Tuple<u32> > {
+    '(unpack(x.value, style))
+}
+
+test spliced_static_arguments_are_scoped_to_the_generator {
+    let item = Screen { value: 19u32 }
+    const yes = generate("ok");
+    const no = generate("no");
+    let pair? = ~[x = item]<yes> else { std.panic.panic("missing value"); }
+    let (actual,) = pair;
+    std.panic.assert_eq(actual, 19u32);
+    let rejected = ~[x = item]<no>;
+    std.panic.assert(rejected.is_none());
+}
