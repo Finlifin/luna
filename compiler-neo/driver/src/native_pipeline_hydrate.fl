@@ -150,7 +150,7 @@ fn publish_file_atomic(
 fn build_rebased_hotpatch_state(
     fc: *Fcu,
     products: *Vec<CguProduct>,
-    order: Slice<usize>,
+    order: *Vec<usize>,
     link_cfg: LinkConfig,
 ) -> !DriverErr HotpatchState
 where
@@ -192,15 +192,14 @@ where
     var entries = Vec<HotpatchCguEntry>.with_capacity(n);
     var total_alloc: u64 = 0u64;
     for si in 0usize..n {
-        let orig_i = order[si].*;
-        let p = products.get_ref(orig_i).unwrap();
-        let exp_sym = if not p.header.exports.is_empty() {
-            p.header.exports.get(0usize).unwrap().name
+        let h = sorted_hdrs.get(si).unwrap();
+        let exp_sym = if not h.exports.is_empty() {
+            h.exports.get(0usize).unwrap().name
         } else {
             SymId.empty
         }
-        let pwire = p.header.wire.*;
-        let ipra = p.header.ipra.*;
+        let pwire = h.wire.*;
+        let ipra = h.ipra.*;
         let bound_val: ?u32 = if ipra.certified_bound_bytes > 0u32 {
             ipra.certified_bound_bytes
         } else {
@@ -211,7 +210,7 @@ where
         var alloc_cap: u64 = 0u64;
         var text_len: u64 = 0u64;
         let base_sec = plan.cgu_sec_base.get(si).unwrap();
-        if not p.header.section_tocs.is_empty() and base_sec < plan.placed_sections.len() {
+        if not h.section_tocs.is_empty() and base_sec < plan.placed_sections.len() {
             let placed = plan.placed_sections.get(base_sec).unwrap();
             if placed.alive and is_text_section_kind(placed.kind) and placed.file_off > 0u64 {
                 vaddr = placed.vaddr;
@@ -224,7 +223,7 @@ where
         entries
             .push(
                 HotpatchCguEntry {
-                    key: p.header.key.*,
+                    key: h.key.*,
                     export_sym: exp_sym,
                     interface_hash: pwire.interface_hash,
                     digest: pwire.cgu_digest,
@@ -695,7 +694,7 @@ fn restore_product_keys(products: *Vec<CguProduct>, saved: *Vec<CguAtomKey>) {
 fn hydrate_and_publish_elf64_inner(
     fc: *Fcu,
     products: *Vec<CguProduct>,
-    order: Slice<usize>,
+    order: *Vec<usize>,
     backend: BackendKind,
     opts: SessionOptions,
     output_path: str,
@@ -762,7 +761,7 @@ where
 
     -- Path 1: Try warm in-place `pwrite` hot-patch BEFORE doing any full ELF64 link.
     if eff_mode == .hotpatch and not is_darwin {
-        return while try_warm_hotpatch_elf(output_path, products, order);
+        return while try_warm_hotpatch_elf(output_path, products, order.as_slice());
     }
 
     -- Path 2 (and Path 1 cold build / safe fallback): OS-dispatched zero-roundtrip hydration
@@ -845,7 +844,7 @@ where
         hydrate_and_publish_elf64_inner(
             fc,
             products,
-            order.as_slice(),
+            order.ref,
             backend,
             opts,
             output_path,

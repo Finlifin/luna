@@ -218,9 +218,6 @@ fn lower_batch(
     workers: usize,
     results: *Vec<?LowerResult>,
 ) -> !DriverErr void {
-    for _ in 0usize..units.len() {
-        results.push(null);
-    }
     if workers > 1usize {
         var batch = FlowBatch {
             fc: fc,
@@ -507,8 +504,7 @@ where
             and kill(imports.buffer())
             and kill(data.entries.buffer()),
 {
-    let (lo, hi, table)? = native_finite
-        .byte_predicate(unit, graph, imports.as_slice(), data) else { return; }
+    let (lo, hi, table)? = native_finite.byte_predicate(unit, graph, imports, data) else { return; }
 
     -- Prefer one range check for a contiguous interval. Sparse sets
     -- confined to one word use a bounded bit index. Larger sets share
@@ -628,7 +624,7 @@ where
 fn collect_call_sites(
     graph: *FlowGraph,
     caller: usize,
-    imports: Slice<SymId>,
+    imports: *Vec<SymId>,
     sites: *Vec<Tuple<u32, SymId>>,
 ) {
     for i in 0usize..graph.node_count() {
@@ -779,7 +775,7 @@ where
             let round_res = run_cross_cgu_inlining_round(
                 fc.pool,
                 caller_flow.ref,
-                m.import_syms.as_slice(),
+                m.import_syms,
                 metas,
                 pending.ref,
                 m.plan,
@@ -787,7 +783,7 @@ where
                 u.link_attrs.is_cold.*,
                 m.frame_est_bytes.*,
                 positions.ref,
-                changed_at.as_slice(),
+                changed_at.ref,
                 flows,
                 summaries,
                 deps.ref,
@@ -1135,6 +1131,9 @@ where
 
     let workers = requests.effective_workers(opts.jobs)!.min(1usize + units.len() / 16usize);
     var results = Vec<?LowerResult>.with_capacity(units.len());
+    for _ in 0usize..units.len() {
+        results.push(null);
+    }
     lower_batch(
         fc,
         units.as_slice(),
@@ -1226,7 +1225,7 @@ where
                     flow_features,
                     low.call_facts.local_frame_est_bytes,
                 );
-            collect_call_sites(low.graph.ref, metas.len(), low.import_syms.as_slice(), sites.ref);
+            collect_call_sites(low.graph.ref, metas.len(), low.import_syms.ref, sites.ref);
             unit_syms.push(sym);
             summaries.push(inline_sum);
         }
@@ -1342,7 +1341,7 @@ where
                     run_cross_cgu_inlining_round(
                         fc.pool,
                         helper.graph.ref,
-                        helper.import_syms.as_slice(),
+                        helper.import_syms.ref,
                         metas.ref,
                         extra.ref,
                         default_plan.ref,
@@ -1350,7 +1349,7 @@ where
                         false,
                         helper.call_facts.local_frame_est_bytes,
                         positions.ref,
-                        changed_at.as_slice(),
+                        changed_at.ref,
                         flows.ref,
                         summaries.ref,
                         dependencies.ref,
@@ -1384,7 +1383,7 @@ where
                         run_cross_cgu_inlining_round(
                             fc.pool,
                             helper.graph.ref,
-                            helper.import_syms.as_slice(),
+                            helper.import_syms.ref,
                             metas.ref,
                             post_extra.ref,
                             default_plan.ref,
@@ -1392,7 +1391,7 @@ where
                             false,
                             helper.call_facts.local_frame_est_bytes,
                             positions.ref,
-                            changed_at.as_slice(),
+                            changed_at.ref,
                             flows.ref,
                             summaries.ref,
                             dependencies.ref,
@@ -1457,7 +1456,7 @@ where
         for i in 0usize..count {
             let item = effect_synth.synth_units[i];
             continue while item.is_rt_helper.* or (item.bound_arm.*.is_none() and item.arm_ctx.*.is_none());
-            collect_call_sites(item.graph, i, item.import_syms.as_slice(), producer_sites.ref);
+            collect_call_sites(item.graph, i, item.import_syms, producer_sites.ref);
         }
         var counts = Vec<u32>.new();
         let order = order_inline_sites(loop_positions.ref, producer_sites.as_slice(), count, counts.ref)!;
@@ -1867,7 +1866,7 @@ where
         plan.section,
         plan.align_section,
         plan.is_naked,
-        low.import_syms.as_slice(),
+        low.import_syms.ref,
         req_features.bits(),
         extern_c.ref,
         .target = opts.target,
@@ -2403,7 +2402,7 @@ where
             item.plan.section.*,
             item.plan.align_section.*,
             item.plan.is_naked.*,
-            item.import_syms.as_slice(),
+            item.import_syms,
             feat_superset,
             extern_c.ref,
             .compact_imports = backend != .tpde,

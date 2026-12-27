@@ -134,7 +134,7 @@ derive Clone, Copy for InlineRoundResult;
 fn run_cross_cgu_inlining_round(
     pool: *SemanticPool,
     caller: *FlowGraph,
-    caller_imports: Slice<SymId>,
+    caller_imports: *Vec<SymId>,
     metas: *Vec<native_pipeline_lower.LoweredFlowMeta>,
     pending: *Vec<SymId>,
     caller_plan: *AugmentPlan,
@@ -142,7 +142,7 @@ fn run_cross_cgu_inlining_round(
     caller_is_cold: bool,
     caller_frame_est: u32,
     positions: *std.collections.HashMap<SymId, usize>,
-    changed_at: Slice<u32>,
+    changed_at: *Vec<u32>,
     callee_graphs: *Vec<?FlowGraph>,
     summaries: *Vec<InlineSummary>,
     dep_hashes: *Vec<Digest128>,
@@ -153,7 +153,8 @@ fn run_cross_cgu_inlining_round(
     .allow_wrapper: bool = true,
 ) -> !DriverErr InlineRoundResult
 where
-    requires separated(union_view(caller, pool), early)
+    requires separated(union_view(caller, pool, changed_at), early)
+        and separated(changed_at, callee_graphs)
         and inline_graphs_separated(pool, caller, callee_graphs),
 {
     let profile = caller_plan.profile.*.unwrap_or(.debug);
@@ -183,7 +184,7 @@ where
         continue while caller_component.is_some() and caller_component == metas[si].component.*;
 
         -- Only old sites can reuse a rejection from an earlier round.
-        continue while i < previous_end and changed_at[si].* < round;
+        continue while i < previous_end and changed_at.get(si).unwrap() < round;
         let in_loop = region_is_inside_loop(caller, hot.region);
         let callee_sum = summaries.get_ref(si).unwrap();
         dep_hashes.push(callee_sum.summary_hash.*);
@@ -251,7 +252,7 @@ where
                             cfg,
                             in_loop,
                             metas[si].import_syms.as_slice(),
-                            caller_imports,
+                            caller_imports.as_slice(),
                             pending,
                             .allow_wrapper = allow_wrapper or is_always,
                             .call_limit = if is_always {
@@ -276,7 +277,7 @@ where
                                             cfg,
                                             in_loop,
                                             metas[si].import_syms.as_slice(),
-                                            caller_imports,
+                                            caller_imports.as_slice(),
                                             pending,
                                         );
                                 }
@@ -318,7 +319,7 @@ where
                         cfg,
                         in_loop,
                         metas[si].import_syms.as_slice(),
-                        caller_imports,
+                        caller_imports.as_slice(),
                         pending,
                         .call_limit = if in_loop { 3usize } else { 1usize },
                     );

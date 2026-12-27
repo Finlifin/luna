@@ -353,6 +353,8 @@ fn expand_cached(
     .unchanged: ?Slice<bool> = null,
     .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr Tuple<Vec<FileHir>, Replay> {
+    var markers = Vec<DeclId>.new();
+    markers.extend_from_slice(structural_markers);
     var prior = saved.unwrap_or(Vec<Saved>.new());
     var replay = Replay {}
     var strategies = Vec<Strategy>.new();
@@ -458,7 +460,7 @@ fn expand_cached(
                     continue;
                 }
 
-                if not explicit and is_structural_marker(fc, files, structural_markers, file, head) {
+                if not explicit and is_structural_marker(fc, files, markers.as_slice(), file, head) {
                     if unchanged is source_hits? do {
                         let key = Origin {
                             site: i,

@@ -1005,14 +1005,14 @@ fn pwrite_slice_range(fd: i32, buf: Slice<u8>, off: usize, len: usize) -> bool {
     true
 }
 
-fn fill_int3_padded_slot(dst: *Vec<u8>, code: Slice<u8>, slot_cap: usize) -> bool {
+fn fill_int3_padded_slot(dst: *Vec<u8>, code: *Vec<u8>, slot_cap: usize) -> bool {
     dst.clear();
     let code_len = code.len();
     return false while slot_cap == 0usize or code_len > slot_cap or slot_cap > dst.capacity();
     unsafe {
         let base = dst.as_addr();
         if code_len > 0usize {
-            builtin.mem.copy_bytes_nonoverlapping(base, code.as_addr(), code_len);
+            builtin.mem.copy_bytes_nonoverlapping(base, code.as_slice().as_addr(), code_len);
         }
         let pad = slot_cap - code_len;
         if pad > 0usize {
@@ -1302,7 +1302,7 @@ fn restore_calls(
     compiled: *CompiledLeafPatch,
     original: Digest128,
     entry: FlpatchEntryView,
-    image: Slice<u8>,
+    image: *Vec<u8>,
 ) -> bool {
     return false while compiled.calls.* != original;
     return compiled.call_offsets.is_empty() while original == Digest128.ZERO;
@@ -2129,7 +2129,7 @@ fn surgical_elaborate_leaf_subset(
     scope: *luna_resolve.ResolvedPackageSet,
     lowered: Vec<luna_hir.FileHir>,
     target_file_idx: usize,
-    changed_ords: Slice<usize>,
+    changed_ords: Vec<usize>,
     fuel: u64,
 ) -> ?SurgicalElabResult {
     var files = Vec<luna_hir.FileHir>.new();
@@ -2461,7 +2461,7 @@ fn compile_dirty_file_patches(
             scope.ref,
             lowered,
             target_file_idx,
-            changed_ords.as_slice(),
+            changed_ords,
             req.fuel,
         ) else {
             return false;
@@ -2765,7 +2765,7 @@ where
                 _ => return false,
             }
             var compiled? = result else { return false; }
-            return false while not restore_calls(compiled.ref, old.calls, entry, image.as_slice());
+            return false while not restore_calls(compiled.ref, old.calls, entry, image.ref);
             let cm = ChangedLeafMeta {
                 ord: ordinal - 1usize,
                 snap_owner_idx: owner,
@@ -2975,7 +2975,7 @@ fn apply_and_persist_leaf_patches(
                 let p = pending[pi];
                 let file_off = p.file_off.*;
                 let cap = p.alloc_cap.*.as(usize);
-                if not fill_int3_padded_slot(slot_buf.ref, p.new_code.as_slice(), cap) {
+                if not fill_int3_padded_slot(slot_buf.ref, p.new_code, cap) {
                     elf_ok = false;
                     break;
                 }

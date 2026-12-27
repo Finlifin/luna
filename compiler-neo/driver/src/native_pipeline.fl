@@ -316,6 +316,7 @@ where
     )!;
     timings.add_hydrate_us(prof, t_hyd);
 
+    let dirty_aug_hashes = compiled.dirty_aug_hashes;
     let t_pers = timings.mark_opt(prof);
     codegen_cache
         .persist_spliced_bundle(
@@ -327,11 +328,11 @@ where
             inc_ctx.owners.as_slice(),
             compiled.replaced_keys.ref,
             compiled.replaced_decls.ref,
-            compiled.dirty_units.as_slice(),
-            compiled.dirty_syms.as_slice(),
-            compiled.dirty_aug_hashes.as_slice(),
-            compiled.dirty_takes_ctx.as_slice(),
-            compiled.dirty_max_frames.as_slice(),
+            compiled.dirty_units.ref,
+            compiled.dirty_syms.ref,
+            dirty_aug_hashes,
+            compiled.dirty_takes_ctx.ref,
+            compiled.dirty_max_frames.ref,
             encoded_batch.ref,
             compiled.uses_effect_rt,
             compiled.next_synth_serial,

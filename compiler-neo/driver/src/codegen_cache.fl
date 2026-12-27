@@ -237,7 +237,7 @@ struct IncBundle {
 }
 
 impl IncBundle {
-    fn payload_slice(*self) -> &self Slice<u8> {
+    fn payload_slice(*self) -> &self.raw_buf.buffer() Slice<u8> {
         let base = self.raw_buf.as_slice();
         let off = self.payload_off.*;
         let end = off + self.payload_len.*;
@@ -1182,8 +1182,13 @@ fn decode_bundle_products(
     strings: *StringPool,
     skip_keys: ?*HashSet<PhysicalCodegenKey>,
     .skip_owner_decls: ?*HashSet<DeclId> = null,
-) -> ?Vec<CguProduct> {
-    let payload = bundle.payload_slice();
+) -> ?Vec<CguProduct>
+where
+    requires separated(strings.meta_view(), bundle.raw_buf.buffer()),
+{
+    let begin = bundle.payload_off.*;
+    let end = begin.checked_add(bundle.payload_len.*)?;
+    let payload = bundle.raw_buf.as_slice().slice(begin, end)?;
     var out = Vec<CguProduct>.with_capacity(bundle.instances.len() + bundle.extras.len() + 4usize);
     for i in 0usize..bundle.instances.len() {
         let inst = bundle.instances[i];
@@ -1226,7 +1231,10 @@ fn hydrate_from_cached_bundle(
     output_path: str,
     image_digest: ?*Digest128,
     .link_args: ?Slice<str> = null,
-) -> bool {
+) -> bool
+where
+    requires separated(fc.strings.meta_view(), bundle.raw_buf.buffer()),
+{
     var products? = decode_bundle_products(bundle, fc.strings, null) else { return false; }
     let entry_sym: ?SymId = if bundle.entry_sym_name.is_empty() {
         null
@@ -1560,11 +1568,11 @@ fn persist_spliced_bundle(
     cur_owners: Slice<IncOwnerEntry>,
     replaced_keys: *HashSet<PhysicalCodegenKey>,
     replaced_decls: *HashSet<DeclId>,
-    dirty_units: Slice<IirUnit>,
-    dirty_syms: Slice<SymId>,
-    dirty_aug_hashes: Slice<Digest128>,
-    dirty_takes_ctx: Slice<bool>,
-    dirty_max_frames: Slice<?u32>,
+    dirty_units: *Vec<IirUnit>,
+    dirty_syms: *Vec<SymId>,
+    dirty_aug_hashes: Vec<Digest128>,
+    dirty_takes_ctx: *Vec<bool>,
+    dirty_max_frames: *Vec<?u32>,
     encoded_batch: *DirtyEncodedBatch,
     uses_effect_rt: bool,
     next_synth_serial: u32,

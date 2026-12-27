@@ -245,7 +245,7 @@ fn finalize_user_product_pre_seal(
     plan_section: ?SymId,
     plan_align_section: ?u32,
     plan_is_naked: bool,
-    import_syms: Slice<SymId>,
+    import_syms: *Vec<SymId>,
     target_feature_superset: u64,
     extern_c: *SymSet,
     .compact_imports: bool = false,
@@ -346,14 +346,15 @@ where
 
     for i in 0usize..import_syms.len() {
         continue while not slots.is_empty() and slots.get(i).unwrap() == u32.MAX;
+        let symbol = import_syms.get(i).unwrap();
         product
             .header
             .imports
             .push(
                 ImportedRef {
-                    symbol: import_syms[i].*,
+                    symbol: symbol,
                     expected_interface: null,
-                    is_extern_c: extern_c.contains(import_syms[i].*),
+                    is_extern_c: extern_c.contains(symbol),
                     is_weak_extern: false,
                 },
             );
@@ -381,6 +382,9 @@ fn build_rt_code_cgu(
     relocs: Vec<CompactReloc>,
     imports: Vec<ImportedRef>,
 ) -> !DriverErr CguProduct {
+    var code = Vec<u8>.new();
+    code.extend_from_slice(code_slice);
+
     let exp_sym = intern_rt_sym(fc, sym_name)!;
     let text_sym = intern_rt_sym(fc, if sec_kind == .text_cold { ".text.cold" } else { ".text" })!;
     let rt_decl = DeclId.new(decl_raw).unwrap();
@@ -396,9 +400,6 @@ fn build_rt_code_cgu(
             dispatch_hash: Digest128.hash_str(sym_name),
         },
     }
-
-    var code = Vec<u8>.new();
-    code.extend_from_slice(code_slice);
 
     let icf_digest =
         compute_canonical_section_hash(
@@ -2588,6 +2589,7 @@ test extern_c_import_flags_detect_local_and_mounted_bodyless_c_fns_only {
 test native_text_placement_preserves_explicit_sections_and_alignment {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let externs = SymSet.with_capacity(0usize);
+    let imports = Vec<SymId>.new();
     let custom = fc.strings.intern(".text.special").unwrap();
     let cold = fc.strings.intern(".text.cold").unwrap();
     let sections = [cold, custom, cold];
@@ -2613,7 +2615,7 @@ test native_text_placement_preserves_explicit_sections_and_alignment {
             named,
             align,
             false,
-            Slice<SymId>.empty(),
+            imports.ref,
             u64.MAX,
             externs.ref,
             .cold_hint = i != 2usize,

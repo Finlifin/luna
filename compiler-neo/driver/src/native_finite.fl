@@ -101,7 +101,7 @@ impl Evaluation {
         *self,
         g: *FlowGraph,
         r: FlowRegionId,
-        imports: Slice<SymId>,
+        imports: *Vec<SymId>,
         data: *RodataTable,
         depth: usize,
         .begin: usize = 0usize,
@@ -119,7 +119,7 @@ impl Evaluation {
         *self,
         g: *FlowGraph,
         r: FlowRegionId,
-        imports: Slice<SymId>,
+        imports: *Vec<SymId>,
         data: *RodataTable,
         depth: usize,
         begin: usize,
@@ -318,7 +318,7 @@ impl Evaluation {
 fn byte_predicate(
     unit: *IirUnit,
     graph: *FlowGraph,
-    imports: Slice<SymId>,
+    imports: *Vec<SymId>,
     data: *RodataTable,
 ) -> ?Tuple<u64, u64, Vec<u8>> {
     return null while unit.return_ty.*.term() != TermId.ty_bool
@@ -359,7 +359,7 @@ fn checked_byte_map(
     begin: usize,
     end: usize,
     id: FlowNodeId,
-    imports: Slice<SymId>,
+    imports: *Vec<SymId>,
     data: *RodataTable,
 ) -> ?Vec<u8> {
     let pkt = g.decode_packet(id)?;
@@ -518,7 +518,7 @@ fn byte_dispatch(
     input: FlowValId,
     mapped: FlowNodeId,
     values: Slice<u8>,
-    imports: Slice<SymId>,
+    imports: *Vec<SymId>,
     data: *RodataTable,
 ) -> ?Tuple<Dispatch, Vec<u8>> {
     let row = g.region_row(rid)?;
@@ -776,7 +776,7 @@ fn fold_byte_selections(
                 begin,
                 k + 1usize,
                 id,
-                imports.as_slice(),
+                imports,
                 data,
             ) else {
                 continue;
@@ -784,18 +784,7 @@ fn fold_byte_selections(
             for i in copied..k {
                 nodes.push(g.extra_word(start + i).unwrap());
             }
-            if
-                byte_dispatch(
-                    g,
-                    rid,
-                    k + 1usize,
-                    src,
-                    id,
-                    bytes.as_slice(),
-                    imports.as_slice(),
-                    data,
-                ) is pair? do
-            {
+            if byte_dispatch(g, rid, k + 1usize, src, id, bytes.as_slice(), imports, data) is pair? do {
                 let (plan, routes) = pair;
                 let map = data.intern_byte_map(fc, routes)! {
                     _ => return error DriverErr.CompilationFailed,
