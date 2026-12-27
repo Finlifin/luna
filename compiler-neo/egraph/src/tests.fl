@@ -5,13 +5,12 @@
     3. `SlottedEGraph` `α`-等价自动合并、冗余槽位剪枝（`x * 0 == 0`）、对称性记录与 `Linear EGraphTx` 回滚；
     4. `egglog` 4 张格表 `:merge`、矛盾检测、半朴素有界饱和与燃料耗尽安全停机；
     5. `Statewalk DP` 微架构最优提取、`CertifiedBound` 硬过滤、非法状态交错/分叉拦截与超宽 Reference Lowering 回退；
-    6. Tier-0 穷举 `bv8` `ProofCert` 证明 Proposal 0008 JSON 单表 `vpmaxub+vpshufb` 规则并捕获错误规则反例；
+    6. Tier-0 位向量规则 AST 全域判定、证书绑定、位宽和反例；
     7. Tier 0/1/2 `RulePool` 证书完整性、DR-0017 特性、WASM 沙箱限额与 Tier-2 白名单门禁；
     8. `EGraphDisplay` / `AeGraphDisplay` / `ProofCertDisplay` 纯 Lisp 平衡括号与转义验证；
     9. 自定义 Arena 分配器（非默认分配器路径）验证。
 -}
-use aegraph.{AeGraph, AeSubOp, small_const_mul_decomp}
-use builtin.math.{bit_and, bit_xor}
+use aegraph.{AeGraph, AeSubOp, IntegerContext, bit_width_of_ty, small_const_mul_decomp, type_all_ones_mask}
 use display.{ProofCertDisplay, dump_aegraph, dump_slotted_egraph}
 use egglog.{BitRangeFact, EgglogRelDb, PatternDomainFact, SaturationBudget, try_run_bounded_saturation}
 use errors.{EGraphErr, RulePkgErr}
@@ -58,7 +57,8 @@ use magic_div.{
     verify_magic_u32_edges,
     verify_magic_u64_edges,
 }
-use proof_cert.{ProofCert, export_rule_smtlib2, verify_bv8_predicate_rule}
+use proof_cert.{export_rule_smtlib2, verify_word_rule}
+use rule_ir.{RuleExpr, RuleFamily, decide_word_rule}
 use rule_loader.{DeclarativeRule, RulePackageDescriptor, RulePool, SandboxRunTelemetry}
 use slotted.{AppliedId, SlottedEGraph, SmallSlotMap}
 use statewalk_dp.{
@@ -71,8 +71,7 @@ use statewalk_dp.{
 use std.mem.{AllocErr, ArenaAllocator}
 use std.prelude.*;
 use superopt_rules.{
-    PHASE1_RULE_BMI1_BLSR,
-    PHASE1_RULE_JSON_STOP_LUT,
+
     build_phase1_certified_rule_pool,
     phase1_rule_label,
 }
@@ -630,49 +629,12 @@ test statewalk_dp_extraction_interleaving_rejection_and_certified_bound {
     std.panic.assert(wide_plan.used_reference_fallback);
 }
 
-test proof_cert_tier0_json_byte_rule_and_rule_pool_gates {
-    -- 验证 Proposal 0008 JSON 字符串停止集单表规则：
-    --   P(x) = (x < 32) or (x == 34) or (x == 92)
-    --   rhs: y = max(x, 31); z = if y >= 128 { 0 } else { T[y & 15] }; hit = (y == z)
-    var tbl = Array<u8, 16usize>.from_repeat(0u8);
-    for i in 0usize..16usize {
-        tbl[i].* = bit_xor(i, 1usize).as(u8);
-    }
-    tbl[15usize].* = 31u8; -- 31 & 15 == 15 (覆盖全部控制字节 < 32)
-    tbl[2usize].* = 34u8;  -- 34 & 15 == 2  ('"')
-    tbl[12usize].* = 92u8; -- 92 & 15 == 12 ('\\')
-
+test proof_cert_tier0_rule_binding_and_package_gates {
     var strings = StringPool.new();
-    let rname = strings.intern("json_stop_vpmaxub_vpshufb").unwrap();
-    let cert =
-        verify_bv8_predicate_rule(
-            rname,
-            Digest256.ZERO,
-            avx2_features(),
-            true,
-            |_x: u8| true,
-            |x: u8| x < 32u8 or x == 34u8 or x == 92u8,
-            |x: u8| {
-                let y = if x > 31u8 { x } else { 31u8 }
-                let z = if y >= 128u8 { 0u8 } else { tbl[bit_and(y, 15u8).as(usize)].* }
-                y == z
-            },
-        )
-            .unwrap();
+    let rname = strings.intern("pow2_rem_mask").unwrap();
+    let body = RuleFamily.pow2_rem_mask.body(rname, -2i16);
+    let cert = verify_word_rule(body, avx2_features(), .max_bits = 16u16).unwrap();
     cert.verify_integrity().unwrap();
-
-    -- 篡改规则必被 Tier-0 穷举验真捕获精确反例 witness = 34 (引号漏检!)
-    let bad_cert =
-        verify_bv8_predicate_rule(
-            rname,
-            Digest256.ZERO,
-            avx2_features(),
-            true,
-            |_x: u8| true,
-            |x: u8| x < 32u8 or x == 34u8 or x == 92u8,
-            |x: u8| x < 32u8 or x == 92u8,
-        );
-    std.panic.assert(bad_cert.contains_err(RulePkgErr.CounterexampleFound { witness: 34u64 }));
 
     -- 导出 QF_BV SMT-LIB2 验证条件
     let smt =
@@ -695,26 +657,18 @@ test proof_cert_tier0_json_byte_rule_and_rule_pool_gates {
     var pool_avx2 = RulePool.new(avx2_features(), .tier2_authorized = false, .require_constant_time = true);
 
     -- 1. 无 ProofCert 规则必拒
-    let uncertified = DeclarativeRule {
-        rule_name: rname,
-        match_op: .int_mul,
-        replace_op: .bit_shl,
-        imm_mask: 2u64,
-        cost_delta: -2i16,
-        cert: null,
-    }
+    let uncertified = DeclarativeRule { body: body }
     std.panic.assert(pool_avx2.admit_rule(uncertified).contains_err(RulePkgErr.MissingProofCert));
-
-    -- 2. 已认证 AVX2 + constant-time 规则准入成功
-    let ok_rule = DeclarativeRule {
-        rule_name: rname,
-        match_op: .int_mul,
-        replace_op: .bit_shl,
-        imm_mask: 2u64,
-        cost_delta: -2i16,
-        cert: cert,
-    }
-    pool_avx2.admit_rule(ok_rule).unwrap();
+    var copied = DeclarativeRule { body: body, cert: cert }
+    copied.body.cost_delta = -3i16;
+    std.panic.assert(pool_avx2.admit_rule(copied).contains_err(RulePkgErr.InvalidProofCert));
+    copied.body = RuleFamily.redundant_mask.body(rname, -2i16);
+    std.panic.assert(pool_avx2.admit_rule(copied).contains_err(RulePkgErr.InvalidProofCert));
+    var edited = cert;
+    edited.verified_bitwidth_max = 64u16;
+    std.panic.assert(pool_avx2.admit_rule(DeclarativeRule { body: body, cert: edited }).contains_err(RulePkgErr.InvalidProofCert));
+    pool_avx2.admit_rule(DeclarativeRule { body: body, cert: cert }).unwrap();
+    std.panic.assert(not pool_avx2.allows_rewrite(.pow2_rem_mask, 16u32));
 
     -- 3. 未授权 Tier-2 包必拒
     let t2_desc = RulePackageDescriptor {
@@ -752,6 +706,57 @@ test proof_cert_tier0_json_byte_rule_and_rule_pool_gates {
     std
         .panic
         .assert(pool_avx2.load_package(t1_desc, over_fuel).contains_err(RulePkgErr.SandboxFuelExceeded));
+    std.panic.assert(pool_avx2.load_package(t1_desc, null).contains_err(RulePkgErr.MissingSandboxTelemetry));
+    var sample = SandboxRunTelemetry {
+        fuel_used: 1000u64,
+        peak_linear_mem_bytes: 65537u32,
+        elapsed_ms: 500u32,
+    }
+    std.panic.assert(pool_avx2.load_package(t1_desc, sample).contains_err(RulePkgErr.SandboxMemoryExceeded));
+    sample.peak_linear_mem_bytes = 65536u32;
+    sample.elapsed_ms = 501u32;
+    std.panic.assert(pool_avx2.load_package(t1_desc, sample).contains_err(RulePkgErr.SolverTimeout));
+    sample.elapsed_ms = 500u32;
+    var no_timeout = t1_desc;
+    no_timeout.limits.wall_timeout_ms = 0u32;
+    std.panic.assert(pool_avx2.load_package(no_timeout, sample).contains_err(RulePkgErr.InvalidSandboxLimits));
+    var oversized = t1_desc;
+    oversized.limits.fuel_budget = u64.MAX;
+    var excess = sample;
+    excess.fuel_used = SandboxLimits.standard().fuel_budget + 1u64;
+    std.panic.assert(pool_avx2.load_package(oversized, excess).contains_err(RulePkgErr.SandboxFuelExceeded));
+    std.panic.assert_eq(pool_avx2.package_count(), 0usize);
+    pool_avx2.load_package(t1_desc, sample).unwrap();
+    std.panic.assert_eq(pool_avx2.package_count(), 1usize);
+    std.panic.assert(pool_avx2.allows_rewrite(.pow2_rem_mask, 16u32));
+    std.panic.assert(not pool_avx2.allows_rewrite(.pow2_rem_mask, 17u32));
+    std.panic.assert(not pool_avx2.allows_rewrite(.pow2_rem_mask, 0u32));
+    var sem = SemanticPool.new();
+    let mask = pool_avx2.activation_mask();
+    for term in [TermId.ty_u16, TermId.ty_u32] {
+        let ty = TypeId.from_term(sem.ref, term).unwrap();
+        let enabled = term == TermId.ty_u16;
+        var ae = AeGraph.new(.active_features = avx2_features(), .rule_mask = mask);
+        ae.try_push_scope().unwrap();
+        let x = ok_eg(ae.try_add_param(ty, 1u64));
+        let d = ok_eg(ae.try_add_const(ty, 4u64));
+        let rem = ok_eg(ae.try_add_binary(.int_binary, .int_urem, ty, x, d));
+        std.panic.assert_eq(ae.row(ae.best_of(rem).unwrap()).unwrap().sub_op == .bit_and, enabled);
+        var eg = SlottedEGraph.new();
+        var db = EgglogRelDb.new();
+        let y = ok_eg(eg.try_add_slot_var(ty, 1u8));
+        let divisor = ok_eg(eg.try_add_const(ty, 4u64));
+        let _ = ok_eg(
+            eg.try_add_node(.int_binary, .int_urem, ty, y, divisor, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO),
+        );
+        var budget = SaturationBudget.DEFAULT;
+        budget.active_features = avx2_features();
+        budget.rule_mask = mask;
+        let report = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, budget));
+        std.panic.assert_eq(report.pool_rules_fired != 0u32, enabled);
+    }
+    let mismatch = mask.for_target(IsaFeatureMask.AARCH64_BASELINE);
+    std.panic.assert(not mismatch.allows(.pow2_rem_mask, 16u32));
 }
 
 test custom_arena_allocator_path {
@@ -803,7 +808,8 @@ test phase1_bmi_bitvec_and_pow2_superopt_rewrites {
     bmi1_mask.bmi1 = true;
 
     -- 1. -O1 AeGraph (启用 BMI1): pow2 mul/udiv/urem, BMI1 blsr/andn/bextr, 64-bit rotl
-    var ae = AeGraph.new(.max_nodes = 256u32, .active_features = bmi1_mask);
+    let certified = build_phase1_certified_rule_pool(bmi1_mask).unwrap();
+    var ae = AeGraph.new(.max_nodes = 256u32, .active_features = bmi1_mask, .rule_mask = certified.activation_mask());
     ae.try_push_scope().unwrap();
     let x = ok_eg(ae.try_add_param(u64_ty, 1u64));
     let y = ok_eg(ae.try_add_param(u64_ty, 2u64));
@@ -971,7 +977,10 @@ test phase1_bmi_bitvec_and_pow2_superopt_rewrites {
         );
 
     var db = EgglogRelDb.new();
-    let _rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+    var budget = SaturationBudget.DEFAULT;
+    budget.active_features = bmi1_mask;
+    budget.rule_mask = certified.activation_mask();
+    let _rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, budget));
     std.panic.assert_eq(eg.find(m_outer.class_id).raw_u32(), eg.find(m_inner.class_id).raw_u32());
 
     let plan = ok_eg(try_extract_statewalk_dp(eg.ref, e_rem.class_id, StatewalkExtractorConfig.DEFAULT));
@@ -982,29 +991,24 @@ test phase1_bmi_bitvec_and_pow2_superopt_rewrites {
 }
 
 test phase1_tier0_certified_rule_pool_and_feature_gating {
-    -- Baseline x86_64 仅准入 4 条不依赖 AVX2/BMI1 的基线认证规则
     let base_pool = build_phase1_certified_rule_pool(IsaFeatureMask.X86_64_BASELINE).unwrap();
-    std.panic.assert_eq(base_pool.rule_count(), 4usize);
     std.panic.assert_eq(base_pool.package_count(), 1usize);
-
-    -- 完整 AVX2 + BMI1 目标准入全部 8 条现场 256 态穷举验证通过的 Tier-0 ProofCert 规则
+    std.panic.assert(base_pool.allows_rewrite(.pow2_rem_mask, 128u32));
+    std.panic.assert(base_pool.allows_rewrite(.redundant_mask, 128u32));
+    std.panic.assert(not base_pool.allows_rewrite(.blsr, 32u32));
     var native_mask = avx2_features();
     native_mask.bmi1 = true;
     let full_pool = build_phase1_certified_rule_pool(native_mask, .require_constant_time = true).unwrap();
-    std.panic.assert_eq(full_pool.rule_count(), 8usize);
     std.panic.assert_eq(full_pool.package_count(), 1usize);
-    std
-        .panic
-        .assert(
-            phase1_rule_label(SymId.new(PHASE1_RULE_JSON_STOP_LUT).unwrap()).unwrap()
-                == "json_stop_vpmaxub_vpshufb",
-        );
-    std
-        .panic
-        .assert(
-            phase1_rule_label(SymId.new(PHASE1_RULE_BMI1_BLSR).unwrap()).unwrap()
-                == "bmi1_blsr_power_of_two_or_zero",
-        );
+    std.panic.assert(full_pool.allows_rewrite(.blsr, 64u32));
+    std.panic.assert(full_pool.allows_rewrite(.andn, 64u32));
+    std.panic.assert(full_pool.allows_rewrite(.bextr, 64u32));
+    std.panic.assert(not full_pool.allows_rewrite(.madd, 64u32));
+    for i in 0usize..full_pool.rule_count() {
+        let rule = full_pool.rule_at(i).unwrap();
+        std.panic.assert(phase1_rule_label(rule.body.rule_name).is_some());
+        std.panic.assert(full_pool.allows_rewrite(rule.body.family().unwrap(), 128u32));
+    }
 }
 
 test flow_bridge_inplace_aegraph_and_statewalk_writeback {
@@ -6534,32 +6538,75 @@ test integer_folding_respects_register_and_operand_widths {
     std.panic.assert(ae.row(ae.best_of(product).unwrap()).unwrap().sub_op != .bit_shl);
 }
 
-test comparison_cannot_assume_reflexivity_of_a_float_parameter_in_either_engine {
+test comparisons_require_a_known_reflexive_domain_in_either_engine {
     var pool = SemanticPool.new();
     let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
-    for operand in [TermId.ty_f16, TermId.ty_bf16, TermId.ty_f32, TermId.ty_f64, TermId.ty_u32] {
+    let wrapped = pool.application(.nominal, DeclId.new(92u32).unwrap(), [TermId.ty_f64].as_slice());
+    let opaque_type = pool.alloc_term(.nominal_nullary, 93u32);
+    let bv = pool.alloc_term(.primitive_bitvec, 13u32);
+    var snapshot = aegraph.IntegerSnapshot.new();
+    for term in [bv, wrapped, opaque_type] {
+        snapshot.try_observe(pool.ref, term).unwrap();
+    }
+    let integers = IntegerContext { snapshot: snapshot.ref }
+    for operand in [
+        TermId.ty_f16,
+        TermId.ty_bf16,
+        TermId.ty_f32,
+        TermId.ty_f64,
+        wrapped,
+        opaque_type,
+        TermId.ty_u32,
+        TermId.ty_bool,
+        bv,
+    ] {
         let ty = TypeId.from_term(pool.ref, operand).unwrap();
-        let cc = FlowCmpKind.ne.code().as(u64);
-        var ae = AeGraph.new();
-        ae.try_push_scope().unwrap();
-        let x = ok_eg(ae.try_add_param(ty, 1u64));
-        let cmp = ok_eg(ae.try_add_binary_data(.scalar_cmp, .scalar_cmp, boolean, x, x, cc));
-        var eg = SlottedEGraph.new();
-        var db = EgglogRelDb.new();
-        let y = ok_eg(eg.try_add_slot_var(ty, 1u8));
-        let neq = ok_eg(
-            eg.try_add_node(
-                .scalar_cmp, .scalar_cmp, boolean, y, y, null, cc, 0u32, .p5, false, false, Digest128.ZERO,
-            ),
-        );
-        let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
-        let fact = db.lookup_bit_range_canonical(eg.ref, neq.class_id);
-        if operand == TermId.ty_u32 {
-            std.panic.assert_eq(ae.const_val_of(cmp).unwrap(), 0u64);
-            std.panic.assert_eq(fact.unwrap().umin, 0u64);
-        } else {
-            std.panic.assert(ae.const_val_of(cmp).is_none());
-            std.panic.assert(fact.is_none());
+        let known = operand == TermId.ty_u32 or operand == TermId.ty_bool or operand == bv;
+        var g = make_test_flow_graph();
+        let param = g.alloc_typed_arg(ty);
+        std
+            .panic
+            .assert_eq(
+                bridge_materialize.comparable_operands(g.ref, param, param, .integers = integers),
+                known,
+            );
+        for cmp_op in [FlowCmpKind.ne, FlowCmpKind.eq] {
+            let cc = cmp_op.code().as(u64);
+            let result = if cmp_op == .eq { 1u64 } else { 0u64 }
+            var ae = AeGraph.new(.integers = integers);
+            ae.try_push_scope().unwrap();
+            let x = ok_eg(ae.try_add_param(ty, 1u64));
+            let cmp = ok_eg(ae.try_add_binary_data(.scalar_cmp, .scalar_cmp, boolean, x, x, cc));
+            var eg = SlottedEGraph.new(.integers = integers);
+            var db = EgglogRelDb.new();
+            let y = ok_eg(eg.try_add_slot_var(ty, 1u8));
+            let neq =
+                ok_eg(
+                    eg
+                        .try_add_node(
+                            .scalar_cmp,
+                            .scalar_cmp,
+                            boolean,
+                            y,
+                            y,
+                            null,
+                            cc,
+                            0u32,
+                            .p5,
+                            false,
+                            false,
+                            Digest128.ZERO,
+                        ),
+                );
+            let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+            let fact = db.lookup_bit_range_canonical(eg.ref, neq.class_id);
+            if known {
+                std.panic.assert_eq(ae.const_val_of(cmp).unwrap(), result);
+                std.panic.assert_eq(fact.unwrap().umin, result);
+            } else {
+                std.panic.assert(ae.const_val_of(cmp).is_none());
+                std.panic.assert(fact.is_none());
+            }
         }
     }
 }
@@ -6572,4 +6619,130 @@ test shifts_check_the_untruncated_distance {
         std.panic.assert(aegraph.fold_integer_binary(op, u8_ty, 1u64, 8u64).is_none());
         std.panic.assert(aegraph.fold_integer_binary(op, u8_ty, 1u64, 256u64).is_none());
     }
+}
+
+test integer_domains_follow_the_pool_and_target_without_guessing_the_host {
+    var pool = SemanticPool.new();
+    let bv17 = TypeId.from_term(pool.ref, pool.alloc_term(.primitive_bitvec, 17u32)).unwrap();
+    let bv65 = TypeId.from_term(pool.ref, pool.alloc_term(.primitive_bitvec, 65u32)).unwrap();
+    let i13 = TypeId.from_term(pool.ref, pool.integer_type(13u16, true).unwrap()).unwrap();
+    let word = TypeId.from_term(pool.ref, TermId.ty_usize).unwrap();
+    let hostless = IntegerContext {}
+    std.panic.assert(hostless.width(bv17).is_none());
+    std.panic.assert(hostless.width(word).is_none());
+    var graph = make_test_flow_graph();
+    let arg = graph.alloc_typed_arg(bv17);
+    let region =
+        graph
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: graph.push_extra_words([arg.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    graph.root_region = region;
+    for ty in [bv65, i13] {
+        let _ =
+            graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: region,
+                        result_ty: ty,
+                        data: 1u64,
+                    },
+                    synth_cold(),
+                    RuntimeEnvId.empty,
+                );
+    }
+    let snapshot = aegraph.IntegerSnapshot.try_capture(graph.ref, pool.ref).unwrap();
+    let context = IntegerContext { snapshot: snapshot.ref, pointer_bits: 32u32 }
+    std.panic.assert_eq(context.width(word).unwrap(), 32u32);
+    std.panic.assert_eq(context.width(bv17).unwrap(), 17u32);
+    std.panic.assert_eq(context.width(bv65).unwrap(), 65u32);
+    std.panic.assert(context.mask(bv65).is_none());
+    std.panic.assert_eq(context.fold(.int_add, bv17, 0x1FFFFu64, 2u64).unwrap(), 1u64);
+    std.panic.assert_eq(context.fold(.int_sub, i13, 0u64, 1u64).unwrap(), u64.MAX);
+    let slt = luna_flow_ir.FlowCmpKind.slt.code();
+    std.panic.assert_eq(aegraph.eval_const_scalar_cmp(slt, 13u32, 4096u64, 1u64).unwrap(), 1u64);
+    std.panic.assert(aegraph.eval_const_scalar_cmp(slt, 0u32, 0u64, 1u64).is_none());
+    std.panic.assert(aegraph.eval_const_scalar_cmp(slt, 65u32, 0u64, 1u64).is_none());
+}
+
+test wide_integer_masks_do_not_turn_a_low_word_into_an_identity {
+    var pool = SemanticPool.new();
+    let wide = TypeId.from_term(pool.ref, TermId.ty_u128).unwrap();
+    std.panic.assert_eq(bit_width_of_ty(wide).unwrap(), 128u32);
+    std.panic.assert(type_all_ones_mask(wide).is_none());
+    var ae = AeGraph.new(.max_nodes = 64u32);
+    ae.try_push_scope().unwrap();
+    let x = ok_eg(ae.try_add_param(wide, 1u64));
+    let mask = ok_eg(ae.try_add_const(wide, u64.MAX));
+    let masked = ok_eg(ae.try_add_binary(.int_binary, .bit_and, wide, x, mask));
+    std.panic.assert(ae.best_of(masked).unwrap() != x);
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let y = ok_eg(eg.try_add_slot_var(wide, 1u8));
+    let bits = ok_eg(eg.try_add_const(wide, u64.MAX));
+    let both =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .bit_and,
+                    wide,
+                    y,
+                    bits,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+    std.panic.assert(eg.find(y.class_id) != eg.find(both.class_id));
+}
+
+
+test word_decider_checks_all_variables_guards_and_field_origins {
+    let name = SymId.new(1u32).unwrap();
+    let arch = IsaFeatureMask.AARCH64_BASELINE;
+    let correct = RuleFamily.andn.body(name, -2i16);
+    for w in [1u16, 2u16, 7u16, 32u16, 64u16, 127u16, 128u16] {
+        let cert = verify_word_rule(correct, arch, .max_bits = w).unwrap();
+        std.panic.assert_eq(cert.max_width(), w);
+        decide_word_rule(RuleFamily.bextr.body(name, -1i16), w).unwrap();
+        decide_word_rule(RuleFamily.sbfx.body(name, -1i16), w).unwrap();
+        decide_word_rule(RuleFamily.madd.body(name, -1i16), w).unwrap();
+    }
+    std.panic.assert(decide_word_rule(correct, 0u16).contains_err(RulePkgErr.InvalidProofCert));
+    std.panic.assert(decide_word_rule(correct, 129u16).contains_err(RulePkgErr.InvalidProofCert));
+    std.panic.assert(verify_word_rule(correct, IsaFeatureMask.EMPTY).contains_err(RulePkgErr.TargetFeatureUnsupported));
+    var swapped = correct;
+    swapped.rhs.a = .y;
+    swapped.rhs.b = .x;
+    std.panic.assert(decide_word_rule(swapped, 128u16).contains_err(RulePkgErr.CounterexampleFound { witness: 1u64 }));
+    var lost_z = RuleFamily.madd.body(name, -1i16);
+    lost_z.rhs.c = .x;
+    std.panic.assert(decide_word_rule(lost_z, 128u16).contains_err(RulePkgErr.CounterexampleFound { witness: 1u64 }));
+    var no_guard = RuleFamily.redundant_mask.body(name, -1i16);
+    no_guard.guard = .total;
+    std.panic.assert(decide_word_rule(no_guard, 128u16).contains_err(RulePkgErr.CounterexampleFound { witness: 1u64 }));
+    var wrong_extension = RuleFamily.bextr.body(name, -1i16);
+    wrong_extension.rhs.op = .bit_sbfx;
+    std.panic.assert(decide_word_rule(wrong_extension, 128u16).contains_err(RulePkgErr.CounterexampleFound { witness: 33554689u64 }));
+    var invalid = correct;
+    invalid.rhs = RuleExpr { op: .int_udiv, a: .x, b: .y }
+    std.panic.assert(verify_word_rule(invalid, arch).contains_err(RulePkgErr.SolverUnknown));
 }

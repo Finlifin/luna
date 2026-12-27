@@ -369,7 +369,7 @@ where
         let raw_r = graph.packet_val_in(pkt, 1usize).unwrap();
         let l_res = FlowValId.new(val_remap.resolve_transitive(raw_l.raw_u32())).unwrap_or(raw_l);
         let r_res = FlowValId.new(val_remap.resolve_transitive(raw_r.raw_u32())).unwrap_or(raw_r);
-        return null while not comparable_operands(graph, l_res, r_res);
+        return null while not comparable_operands(graph, l_res, r_res, .integers = eg.integers.*);
         let (lv, l_app) = try_get_or_add_app_val(graph, eg, val_to_app, val_remap, l_res, hot.result_ty)!;
         let (rv, r_app) = try_get_or_add_app_val(graph, eg, val_to_app, val_remap, r_res, hot.result_ty)!;
         let app =
@@ -767,7 +767,14 @@ where
         let lhs_v_res = FlowValId.new(val_remap.resolve_transitive(raw_l.raw_u32())).unwrap_or(raw_l);
         let rhs_v_res = FlowValId.new(val_remap.resolve_transitive(raw_r.raw_u32())).unwrap_or(raw_r);
         let rhs_const = val_to_const.get(rhs_v_res.raw_u32());
-        return null while not is_safe_to_ingest_binary(graph, hot, pkt, sub, rhs_const);
+        return null while not is_safe_to_ingest_binary(
+            graph,
+            hot,
+            pkt,
+            sub,
+            rhs_const,
+            .integers = eg.integers.*,
+        );
 
         let (lhs_v, lhs_app) =
             try_get_or_add_app_val(graph, eg, val_to_app, val_remap, lhs_v_res, hot.result_ty)!;
@@ -1277,7 +1284,14 @@ where
         return FlowValId.new(row.imm.as(u32));
     }
     if row.op.code() == FlowOpKind.const_int.code() {
-        let cv = try_materialize_const_node(graph, region, row.ty, row.imm, pre_nodes)!;
+        let cv =
+            try_materialize_const_node(
+                graph,
+                region,
+                row.ty,
+                eg.integers.*.canonical(row.ty, row.imm),
+                pre_nodes,
+            )!;
         mat_memo.try_insert(root_c.raw_u32(), cv.raw_u32())!;
         return cv;
     }
@@ -1431,12 +1445,13 @@ fn try_apply_statewalk_body(
     budget: SaturationBudget,
     extract_cfg: StatewalkExtractorConfig,
     active_features: IsaFeatureMask,
+    integers: aegraph.IntegerContext,
 ) -> ![AllocErr, EGraphErr] FlowRewriteStats
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and read(integers'reach),
 {
     var stats = FlowRewriteStats.ZERO;
     var val_remap = ScopedU32ToU32Map<.A = A, .allocator = alloc>.new();
@@ -1511,7 +1526,7 @@ where
         stats.regions_visited += 1u32;
         continue while rrow.nodes.len() == 0u32;
 
-        var eg = SlottedEGraph<.A = A, .allocator = alloc>.new();
+        var eg = SlottedEGraph<.A = A, .allocator = alloc>.new(.integers = integers);
         var db = EgglogRelDb<.A = A, .allocator = alloc>.new();
         var val_to_app = U32ToAppMap<.A = A, .allocator = alloc>.new();
         var seed_live_pairs = Vec<Tuple<EClassId, u32>, .A = A, .allocator = alloc>.new();
@@ -1999,7 +2014,7 @@ where
                     flags: FlowNodeFlags.PURE_INLINE,
                     region: hot.region,
                     result_ty: hot.result_ty,
-                    data: aegraph.canonical_integer(hot.result_ty, best_row.imm),
+                    data: integers.canonical(hot.result_ty, best_row.imm),
                 }
                 graph.try_update_hot_row(cand.nid, folded_hot)! {
                     AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
@@ -2248,15 +2263,16 @@ pub fn try_apply_statewalk_extraction_to_flow(
     .budget: SaturationBudget = SaturationBudget.DEFAULT,
     .extract_cfg: StatewalkExtractorConfig = StatewalkExtractorConfig.DEFAULT,
     .active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
+    .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> ![AllocErr, EGraphErr] FlowRewriteStats
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and read(integers'reach),
 {
     let tx = graph.begin_tx();
-    let res = try_apply_statewalk_body(graph, budget, extract_cfg, active_features);
+    let res = try_apply_statewalk_body(graph, budget, extract_cfg, active_features, integers);
     res match {
         stats! => {
             tx.commit(graph);
@@ -2274,12 +2290,13 @@ pub fn apply_statewalk_extraction_to_flow(
     .budget: SaturationBudget = SaturationBudget.DEFAULT,
     .extract_cfg: StatewalkExtractorConfig = StatewalkExtractorConfig.DEFAULT,
     .active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
+    .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> !DecideAllocErr(alloc) !EGraphErr FlowRewriteStats
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes graph.mutate_outcomes(alloc),
+    outcomes graph.mutate_outcomes(alloc) and read(integers'reach),
 {
     deliver_domain_alloc<alloc>(
         EGraphErr,
@@ -2288,6 +2305,7 @@ where
             .budget = budget,
             .extract_cfg = extract_cfg,
             .active_features = active_features,
+            .integers = integers,
         ),
     )
 }

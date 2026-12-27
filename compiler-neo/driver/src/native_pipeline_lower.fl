@@ -67,9 +67,9 @@ use native_attrs.{
     resolve_item_attrs,
 }
 use native_inline.{
+    MidendRules,
     optimize_flow_midend,
     pre_inline_clean_flow,
-    prepare_phase1_rule_pool,
     run_cross_cgu_inlining_round,
 }
 use native_pipeline_hydrate.is_text_section_kind;
@@ -910,6 +910,7 @@ where
     let layout_spec =
         target_backend.layout_spec_for_target(opts.target, .domain = domain, .domain_sym = domain_sym);
     let req_features = target_backend.features_for_target(backend, opts.target, opts.target_cpu);
+    var midend_rules = MidendRules.new(req_features);
     let flow_features = FlowIsaMask { bits: req_features.bits() }
     var groups = HydrateGroupTable.new();
 
@@ -1265,14 +1266,8 @@ where
     timings.add_flow_lower_us(prof, t_flow);
     let t_opt = timings.mark_opt(prof);
 
-    -- Phase 2A: Verify certified Tier-0 rule pool once, then run multi-round cross-CGU inlining.
+    -- Phase 2A: Run multi-round cross-CGU inlining.
     if run_inlining {
-        let rule_decl = if not units.is_empty() {
-            units[0usize].key.decl.*
-        } else {
-            DeclId.new(0u32).unwrap()
-        }
-        let _admitted_rules = prepare_phase1_rule_pool(req_features, .fc = fc, .decl = rule_decl)!;
         var early = Vec<luna_flow_ir.native_inline.EarlyBody>.new();
         let (index, changed_at) =
             run_inlining_rounds(
@@ -1640,7 +1635,7 @@ where
             flow.ref,
             plan.ref,
             prof,
-            req_features,
+            midend_rules.ref,
             ptr_bytes,
             .self_sym_raw = self_imp_idx,
             .frame_est_bytes = frame,
@@ -1688,8 +1683,9 @@ where
             su.graph,
             default_plan.ref,
             synth_prof,
-            req_features,
+            midend_rules.ref,
             ptr_bytes,
+            .fc = fc,
             .target = opts.target,
         )!;
     }
@@ -1810,6 +1806,7 @@ where
         target_backend
             .layout_spec_for_target(opts.target, .domain = DomainId.HOST_NATIVE, .domain_sym = domain_sym);
     let req_features = target_backend.features_for_target(.tpde, opts.target, opts.target_cpu);
+    var midend_rules = MidendRules.new(req_features);
     var groups = HydrateGroupTable.new();
 
     let resolved_attrs = resolve_item_attrs(fc, u, bindings, .tpde, opts, groups.ref)!;
@@ -1874,7 +1871,15 @@ where
 
     let profile = plan.profile.unwrap_or(.debug);
     pre_inline_clean_flow(low.graph.ref, profile, ptr_bytes)!;
-    optimize_flow_midend(low.graph.ref, plan.ref, profile, req_features, ptr_bytes, .target = opts.target)!;
+    optimize_flow_midend(
+        low.graph.ref,
+        plan.ref,
+        profile,
+        midend_rules.ref,
+        ptr_bytes,
+        .fc = fc,
+        .target = opts.target,
+    )!;
 
     var prod? = target_backend
         .compile_leaf_tpde_for_target(u, low.graph.ref, atom_key, plan.ref, opts) else {
@@ -2236,6 +2241,7 @@ where
         target_backend
             .layout_spec_for_target(opts.target, .domain = DomainId.HOST_NATIVE, .domain_sym = domain_sym);
     let req_features = target_backend.features_for_target(backend, opts.target, opts.target_cpu);
+    var midend_rules = MidendRules.new(req_features);
     let feat_superset = req_features.bits();
     var groups = HydrateGroupTable.new();
     var effect_synth = EffectSynthContext.new();
@@ -2338,7 +2344,7 @@ where
             low.graph.ref,
             plan_mut.ref,
             prof_kind,
-            req_features,
+            midend_rules.ref,
             ptr_bytes,
             .self_sym_raw = self_imp_idx,
             .frame_est_bytes = low.call_facts.local_frame_est_bytes,
@@ -2396,7 +2402,7 @@ where
                 su.graph,
                 default_plan.ref,
                 synth_prof,
-                req_features,
+                midend_rules.ref,
                 ptr_bytes,
                 .fc = fc,
                 .target = opts.target,

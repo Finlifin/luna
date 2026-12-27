@@ -13,13 +13,11 @@
 use aegraph.{
     AeSubOp,
     CertifiedRuleMask,
-    bit_width_of_ty,
     cont_low_mask_len,
     eval_const_scalar_cmp,
     eval_reflexive_cmp,
     pow2_shift_u64,
     small_const_mul_decomp,
-    type_all_ones_mask,
 }
 use builtin.math.{bit_and, bit_or, bit_xor}
 use errors.EGraphErr;
@@ -848,8 +846,8 @@ where
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     if class_const_val(eg, l_root) is raw_a? do {
-        if type_all_ones_mask(ty) is ty_mask? do {
-            let fv = bit_xor(bit_and(raw_a, ty_mask), ty_mask);
+        if eg.integers.*.mask(ty) is ty_mask? do {
+            let fv = eg.integers.*.canonical(ty, bit_xor(bit_and(raw_a, ty_mask), ty_mask));
             let c_app = eg.try_add_const(ty, fv)!;
             let added = try_union_if_distinct(eg, pc, p_app, c_app)!;
             if added > 0u32 {
@@ -890,7 +888,7 @@ where
 {
     let raw_a? = eff_l else { return (false, 0u32); }
     let raw_b? = eff_r else { return (false, 0u32); }
-    let folded = aegraph.fold_integer_binary(sub, ty, raw_a, raw_b);
+    let folded = eg.integers.*.fold(sub, ty, raw_a, raw_b);
     let fv? = folded else { return (false, 0u32); }
     let c_app = eg.try_add_const(ty, fv)!;
     let added = try_union_if_distinct(eg, pc, p_app, c_app)!;
@@ -915,14 +913,14 @@ where
     outcomes eg.mutate_outcomes(alloc),
 {
     if pow2_shift_u64(c_val) is sh_amt? do {
-        let width? = bit_width_of_ty(ty) else { return 0u32; }
+        let width? = eg.integers.*.width(ty) else { return 0u32; }
         return 0u32 while sh_amt >= width;
         let sh_c = eg.try_add_const(ty, sh_amt.as(u64))!;
         let shl_app = try_add_pure_bin(eg, .bit_shl, ty, x_app, sh_c)!;
         return try_union_if_distinct(eg, pc, p_app, shl_app)!;
     }
     let (sh_k, is_add)? = small_const_mul_decomp(c_val) else { return 0u32; }
-    let bw? = bit_width_of_ty(ty) else { return 0u32; }
+    let bw? = eg.integers.*.width(ty) else { return 0u32; }
     return 0u32 while sh_k >= bw;
     let sh_c = eg.try_add_const(ty, sh_k.as(u64))!;
     let shl_app = try_add_pure_bin(eg, .bit_shl, ty, x_app, sh_c)!;
@@ -987,7 +985,7 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
-    let ty_mask? = type_all_ones_mask(ty) else { return 0u32; }
+    let ty_mask? = eg.integers.*.mask(ty) else { return 0u32; }
     let c2 = bit_and(c2_raw, ty_mask);
     return 0u32 while c2 <= 1u64;
     let scrow? = eg.class_row(side_root) else { return 0u32; }
@@ -1025,7 +1023,7 @@ where
             prod == 1u64 => x_app,
             prod == c1 or prod == c2 => continue,
             else => {
-                let pc_app = eg.try_add_const(ty, prod)!;
+                let pc_app = eg.try_add_const(ty, eg.integers.*.canonical(ty, prod))!;
                 try_add_pure_bin(eg, .int_mul, ty, x_app, pc_app)!
             },
         }
@@ -1049,7 +1047,7 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
-    return (0u32, 0u32) while aegraph.is_signed_int_ty(row.ty);
+    return (0u32, 0u32) while eg.integers.*.signed(row.ty);
     let is_udiv = row.sub_op.code() == AeSubOp.int_udiv.code();
     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
     if eff_r == 1u64 {
@@ -1057,7 +1055,7 @@ where
         return (try_union_if_distinct(eg, pc, p_app, target)!, 0u32);
     }
     let rv? = eff_r else { return (0u32, 0u32); }
-    let bw? = bit_width_of_ty(row.ty) else { return (0u32, 0u32); }
+    let bw? = eg.integers.*.width(row.ty) else { return (0u32, 0u32); }
     if pow2_shift_u64(rv) is sh_amt? do {
         return (0u32, 0u32) while sh_amt >= bw;
         if is_udiv {
@@ -1065,7 +1063,7 @@ where
             let target = try_add_pure_bin(eg, .bit_shr, row.ty, l_app, sh_c)!;
             return (try_union_if_distinct(eg, pc, p_app, target)!, 0u32);
         }
-        return (0u32, 0u32) while not rules.has_pow2_rem_mask();
+        return (0u32, 0u32) while not rules.allows(.pow2_rem_mask, eg.integers.*.width(row.ty));
         let mask_c = eg.try_add_const(row.ty, rv - 1u64)!;
         let target = try_add_pure_bin(eg, .bit_and, row.ty, l_app, mask_c)!;
         let u = try_union_if_distinct(eg, pc, p_app, target)!;
@@ -1110,7 +1108,7 @@ where
         return try_union_if_distinct(eg, pc, p_app, target)!;
     }
     let rv? = eff_r else { return 0u32; }
-    let bw? = bit_width_of_ty(row.ty) else { return 0u32; }
+    let bw? = eg.integers.*.width(row.ty) else { return 0u32; }
     let q_opt = try_build_signed_magic_quotient(eg, row.ty, bw, l_app, rv)!;
     let q_app? = q_opt else { return 0u32; }
     if is_sdiv {
@@ -1155,7 +1153,7 @@ where
         let ix_c? = lnr.lhs_class else { continue; }
         let is_c? = lnr.rhs_class else { continue; }
         let start_b? = class_const_val(eg, is_c) else { continue; }
-        let ctrl? = aegraph.bit_extract_control(ty, start_b, bit_len) else { continue; }
+        let ctrl? = eg.integers.*.extract_control(ty, start_b, bit_len) else { continue; }
         let ctrl_app = eg.try_add_const(ty, ctrl)!;
         let ix_app = AppliedId { class_id: eg.find(ix_c), slots: lnr.lhs_slots }
         let bx_app = try_add_pure_bin(eg, .bit_bextr, ty, ix_app, ctrl_app)!;
@@ -1244,8 +1242,8 @@ where
         let zero_app = eg.try_add_const(row.ty, 0u64)!;
         added += try_union_if_distinct(eg, pc, p_app, zero_app)!;
     } else if mask_side is (mask_c, other_root, other_app)? do {
-        let ty_mask? = type_all_ones_mask(row.ty) else { return (added, fired); }
-        let eff_mask = aegraph.canonical_integer(row.ty, bit_and(mask_c, ty_mask));
+        let ty_mask? = eg.integers.*.mask(row.ty) else { return (added, fired); }
+        let eff_mask = eg.integers.*.canonical(row.ty, bit_and(mask_c, ty_mask));
         let inv_mask = bit_xor(u64.MAX, eff_mask);
         db
             .try_assert_bit_range(
@@ -1257,7 +1255,7 @@ where
                     umax: eff_mask,
                 },
             )!;
-        if rules.has_redundant_mask() {
+        if rules.allows(.redundant_mask, eg.integers.*.width(row.ty)) {
             if db.lookup_bit_range_canonical(eg, other_root) is lbr? do {
                 if bit_and(lbr.known_zero, inv_mask) == inv_mask {
                     let u = try_union_if_distinct(eg, pc, p_app, other_app)!;
@@ -1266,16 +1264,16 @@ where
                 }
             }
         }
-        if rules.has_bit_bextr() {
+        if rules.allows(.bextr, eg.integers.*.width(row.ty)) {
             let u = try_saturate_bmi1_bextr(eg, pc, p_app, row.ty, other_root, eff_mask)!;
             added += u;
             fired += u;
         }
     }
-    let allow_andn = rules.has_bit_andn();
-    let allow_blsr = rules.has_bit_blsr();
+    let allow_andn = rules.allows(.andn, eg.integers.*.width(row.ty));
+    let allow_blsr = rules.allows(.blsr, eg.integers.*.width(row.ty));
     if allow_andn or allow_blsr {
-        let all_ones = type_all_ones_mask(row.ty);
+        let all_ones = eg.integers.*.mask(row.ty);
         let u1 =
             try_saturate_bmi1_and_side(
                 eg,
@@ -1369,7 +1367,7 @@ where
     outcomes eg.mutate_outcomes(alloc),
 {
     let r_amt? = eff_r else { return 0u32; }
-    let bw? = bit_width_of_ty(ty) else { return 0u32; }
+    let bw? = eg.integers.*.width(ty) else { return 0u32; }
     let w64 = bw.as(u64);
     return 0u32 while r_amt == 0u64 or r_amt >= w64;
     let lcrow? = eg.class_row(l_root) else { return 0u32; }
@@ -1385,7 +1383,7 @@ where
         continue while l_amt == 0u64 or l_amt > r_amt;
         let lsb = r_amt - l_amt;
         let width = w64 - r_amt;
-        let ctrl? = aegraph.bit_extract_control(ty, lsb, width.as(u32)) else { continue; }
+        let ctrl? = eg.integers.*.extract_control(ty, lsb, width.as(u32)) else { continue; }
         let ctrl_app = eg.try_add_const(ty, ctrl)!;
         let ix_app = AppliedId { class_id: eg.find(ix_c), slots: lnr.lhs_slots }
         let sbfx_app = try_add_pure_bin(eg, .bit_sbfx, ty, ix_app, ctrl_app)!;
@@ -1409,7 +1407,7 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
-    let bw? = bit_width_of_ty(ty) else { return 0u32; }
+    let bw? = eg.integers.*.width(ty) else { return 0u32; }
     let w64 = bw.as(u64);
     let lcrow? = eg.class_row(l_root) else { return 0u32; }
     let rcrow? = eg.class_row(r_root) else { return 0u32; }
@@ -1458,7 +1456,7 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
-    let bw? = bit_width_of_ty(ty) else { return 0u32; }
+    let bw? = eg.integers.*.width(ty) else { return 0u32; }
     let w64 = bw.as(u64);
     let lcrow? = eg.class_row(l_root) else { return 0u32; }
     let rcrow? = eg.class_row(r_root) else { return 0u32; }
@@ -1507,7 +1505,7 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
-    let ty_mask? = type_all_ones_mask(ty) else { return 0u32; }
+    let ty_mask? = eg.integers.*.mask(ty) else { return 0u32; }
     let c2 = bit_and(c2_raw, ty_mask);
     return 0u32 while c2 == 0u64;
     let scrow? = eg.class_row(side_root) else { return 0u32; }
@@ -1548,7 +1546,7 @@ where
             if sum == 0u64 {
                 x_app
             } else {
-                let sc = eg.try_add_const(ty, sum)!;
+                let sc = eg.try_add_const(ty, eg.integers.*.canonical(ty, sum))!;
                 let op = if outer_is_sub { AeSubOp.int_sub } else { AeSubOp.int_add }
                 try_add_pure_bin(eg, op, ty, x_app, sc)!
             }
@@ -1557,19 +1555,19 @@ where
         } else if inner_is_add {
             -- `(x + c1) - c2`
             if c1 > c2 {
-                let dc = eg.try_add_const(ty, c1 - c2)!;
+                let dc = eg.try_add_const(ty, eg.integers.*.canonical(ty, c1 - c2))!;
                 try_add_pure_bin(eg, .int_add, ty, x_app, dc)!
             } else {
-                let dc = eg.try_add_const(ty, c2 - c1)!;
+                let dc = eg.try_add_const(ty, eg.integers.*.canonical(ty, c2 - c1))!;
                 try_add_pure_bin(eg, .int_sub, ty, x_app, dc)!
             }
         } else {
             -- `(x - c1) + c2`
             if c2 > c1 {
-                let dc = eg.try_add_const(ty, c2 - c1)!;
+                let dc = eg.try_add_const(ty, eg.integers.*.canonical(ty, c2 - c1))!;
                 try_add_pure_bin(eg, .int_add, ty, x_app, dc)!
             } else {
-                let dc = eg.try_add_const(ty, c1 - c2)!;
+                let dc = eg.try_add_const(ty, eg.integers.*.canonical(ty, c1 - c2))!;
                 try_add_pure_bin(eg, .int_sub, ty, x_app, dc)!
             }
         }
@@ -1640,7 +1638,7 @@ where
     quote alloc: lift *A,
     outcomes eg.mutate_outcomes(alloc),
 {
-    let ty_mask? = type_all_ones_mask(ty) else { return 0u32; }
+    let ty_mask? = eg.integers.*.mask(ty) else { return 0u32; }
     let c2 = bit_and(c2_raw, ty_mask);
     return 0u32 while c2 == 0u64;
     let is_or = sub.code() == AeSubOp.bit_or.code();
@@ -1743,8 +1741,8 @@ where
     -- int_neg: 常量折叠 `(0 - c) & mask` + 双重取负 `--x => x`
     if row.sub_op.code() == AeSubOp.int_neg.code() {
         if resolve_effective_const(eg, db, l_root) is raw_a? do {
-            if type_all_ones_mask(row.ty) is ty_mask? do {
-                let fv = bit_and(0u64.wrapping_sub(bit_and(raw_a, ty_mask)), ty_mask);
+            if eg.integers.*.mask(row.ty) is ty_mask? do {
+                let fv = eg.integers.*.canonical(row.ty, 0u64.wrapping_sub(raw_a));
                 let c_app = eg.try_add_const(row.ty, fv)!;
                 db.try_assert_bit_range(BitRangeFact.exact_const(pc, fv))!;
                 return try_union_if_distinct(eg, pc, p_app, c_app)!;
@@ -1767,7 +1765,7 @@ where
 
     -- scalar_conv: 幂等 `conv(T, k, conv(T, k, x)) => conv(T, k, x)` + 常量 movsxd 折叠
     if row.sub_op.code() == AeSubOp.scalar_conv.code() {
-        if row.imm == 1u64 and bit_width_of_ty(row.ty) == 64u32 {
+        if row.imm == 1u64 and eg.integers.*.width(row.ty) == 64u32 {
             if resolve_effective_const(eg, db, l_root) is raw_a? do {
                 let sext_v = raw_a.as(u32)'bitvec.as(i32).as(i64)'bitvec.as(u64);
                 let c_app = eg.try_add_const(row.ty, sext_v)!;
@@ -1942,7 +1940,7 @@ where
     let cc_raw = row.imm.as(u32);
     let lhs_ty? = class_type_of(eg, l_root) else { return 0u32; }
     let rhs_ty? = class_type_of(eg, r_root) else { return 0u32; }
-    return 0u32 while lhs_ty != rhs_ty or aegraph.is_float_ty(lhs_ty);
+    return 0u32 while lhs_ty != rhs_ty or not eg.integers.*.ordered(lhs_ty);
     if l_root.raw_u32() == r_root.raw_u32() and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots) {
         if eval_reflexive_cmp(cc_raw) is fv? do {
             let c_app = eg.try_add_const(row.ty, fv)!;
@@ -1953,7 +1951,7 @@ where
     if class_const_with_ty(eg, l_root) is (l_ty, l_val)? do {
         if class_const_with_ty(eg, r_root) is (r_ty, r_val)? do {
             if l_ty.term().raw_u32() == r_ty.term().raw_u32() {
-                if bit_width_of_ty(l_ty) is bw? do {
+                if eg.integers.*.width(l_ty) is bw? do {
                     if eval_const_scalar_cmp(cc_raw, bw, l_val, r_val) is fv? do {
                         let c_app = eg.try_add_const(row.ty, fv)!;
                         db.try_assert_bit_range(BitRangeFact.exact_const(pc, fv))!;
@@ -1966,7 +1964,7 @@ where
     if class_type_of(eg, l_root) is l_ty? do {
         if class_type_of(eg, r_root) is r_ty? do {
             if l_ty.term().raw_u32() == r_ty.term().raw_u32() {
-                if type_all_ones_mask(l_ty) is ty_mask? do {
+                if eg.integers.*.mask(l_ty) is ty_mask? do {
                     let (l_min, l_max) = class_unsigned_range(eg, db, l_root, ty_mask);
                     let (r_min, r_max) = class_unsigned_range(eg, db, r_root, ty_mask);
                     if eval_unsigned_range_cmp(cc_raw, l_min, l_max, r_min, r_max) is fv? do {
@@ -2000,7 +1998,7 @@ where
     var fuel: u32 = 0u32;
     var hit_budget = false;
     var saturated = false;
-    let active_rules = budget.rule_mask.unwrap_or(CertifiedRuleMask.for_features(budget.active_features));
+    let active_rules = budget.rule_mask.unwrap_or(CertifiedRuleMask.EMPTY).for_target(budget.active_features);
 
     while iters < budget.max_iters {
         if
@@ -2028,8 +2026,8 @@ where
             let pc = eg.find(row.parent_class);
 
             if row.op.code() == FlowOpKind.const_int.code() {
-                continue while bit_width_of_ty(row.ty).is_none();
-                let constant = aegraph.canonical_integer(row.ty, row.imm);
+                continue while eg.integers.*.mask(row.ty).is_none();
+                let constant = eg.integers.*.canonical(row.ty, row.imm);
                 db.try_assert_bit_range(BitRangeFact.exact_const(pc, constant))!;
                 continue;
             }
@@ -2106,7 +2104,7 @@ where
                 .int_udiv or .int_urem => {
                     if row.sub_op.code() == AeSubOp.int_urem.code() {
                         if eff_r is rv? do {
-                            if type_all_ones_mask(row.ty) is ty_mask? do {
+                            if eg.integers.*.mask(row.ty) is ty_mask? do {
                                 let d = bit_and(rv, ty_mask);
                                 if d > 0u64 {
                                     let max_v = d - 1u64;
@@ -2163,7 +2161,7 @@ where
                     pool_fired += pf;
                 },
                 .bit_sar => {
-                    if active_rules.has_bit_sbfx() {
+                    if active_rules.allows(.sbfx, eg.integers.*.width(row.ty)) {
                         let u = try_saturate_bit_sbfx(eg, pc, p_app, row.ty, l_root, eff_r)!;
                         rewrites += u;
                         pool_fired += u;
@@ -2171,9 +2169,9 @@ where
                 },
                 .bit_shr => {
                     if eff_r is sh_k? do {
-                        let width? = bit_width_of_ty(row.ty) else { continue; }
-                        if sh_k > 0u64 and sh_k < width.as(u64) and not aegraph.is_signed_int_ty(row.ty) {
-                            let ty_mask = type_all_ones_mask(row.ty).unwrap();
+                        let width? = eg.integers.*.width(row.ty) else { continue; }
+                        if sh_k > 0u64 and sh_k < width.as(u64) and not eg.integers.*.signed(row.ty) {
+                            let ty_mask? = eg.integers.*.mask(row.ty) else { continue; }
                             let max_v = ty_mask.wrapping_shr(sh_k.as(u32));
                             db
                                 .try_assert_bit_range(
@@ -2189,7 +2187,7 @@ where
                     }
                 },
                 .bit_or => {
-                    let all_ones = type_all_ones_mask(row.ty);
+                    let all_ones = eg.integers.*.mask(row.ty);
                     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
                     let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
                     let hit_all_ones = if all_ones is ao? do { eff_r == ao or eff_l == ao } else { false }
@@ -2229,7 +2227,7 @@ where
                                 )!;
                             }
                             rewrites += try_saturate_bit_or_rotl(eg, pc, p_app, row.ty, l_root, r_root)!;
-                            if active_rules.has_bit_extr() {
+                            if active_rules.allows(.extr, eg.integers.*.width(row.ty)) {
                                 let u = try_saturate_bit_or_extr(eg, pc, p_app, row.ty, l_root, r_root)!;
                                 rewrites += u;
                                 pool_fired += u;
@@ -2239,7 +2237,7 @@ where
                 },
                 .int_add => {
                     rewrites += try_saturate_add_sub(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!;
-                    if active_rules.has_int_madd() {
+                    if active_rules.allows(.madd, eg.integers.*.width(row.ty)) {
                         let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
                         let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
                         let u1 = try_saturate_int_madd_side(eg, pc, p_app, row.ty, l_root, r_app)!;
@@ -2329,7 +2327,6 @@ where
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.domain_views()) and read(pool'reach),
 {
     var b = budget;
-    b.active_features = pool.active_features.*;
     b.rule_mask = pool.activation_mask();
     try_run_bounded_saturation(eg, db, b)
 }

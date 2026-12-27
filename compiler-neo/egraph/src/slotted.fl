@@ -266,6 +266,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    integers: aegraph.IntegerContext,
     pub completed_iters: u16,
     tx_depth: u32,
     classes: SoaVec<EClassRow, .A = A, .allocator = allocator>,
@@ -484,8 +485,9 @@ where
     pub spec fn mutate_view_outcomes(*self, allocator: *A, killed: MemoryView) -> MemoryEffect =
         realloc_effect(self, killed, allocator);
 
-    pub fn new() -> Self {
+    pub fn new(.integers: aegraph.IntegerContext = aegraph.IntegerContext {}) -> &integers'reach Self {
         Self {
+            integers: integers,
             completed_iters: 0u16,
             tx_depth: 0u32,
             classes: SoaVec<EClassRow, .A = A, .allocator = alloc>.new(),

@@ -17,6 +17,7 @@ use luna_base.{
     TargetSpec,
 }
 use luna_egraph.{
+    CertifiedRuleMask,
     SaturationBudget,
     StatewalkExtractorConfig,
     apply_aegraph_to_flow,
@@ -340,23 +341,40 @@ where
     InlineRoundResult { inlined: round_inlined, frame_est: frame_est }
 }
 
-{-
-    Verify & admit the Tier-0 Phase-1 certified superoptimization rule pool once per
-    session under DR-0017 (`rule.target_features <= active_features`).
--}
-fn prepare_phase1_rule_pool(
-    active_features: PipelineIsaMask,
-    .fc: ?*Fcu = null,
-    .decl: ?DeclId = null,
-) -> !DriverErr usize {
-    let pool = build_phase1_certified_rule_pool(active_features)! {
-        e => {
-            let d = decl.unwrap_or(DeclId.new(0u32).unwrap());
-            let dmsg = std.fmt.format("build_phase1_certified_rule_pool failed: {}", e'tag_name);
-            return error fail_midend(fc, d, "max-opt rule_pool", dmsg.as_str());
-        },
+-- The target and its proof widths travel together for the lifetime of
+-- one lowering batch. Debug-only batches never invoke the verifier.
+struct MidendRules {
+    target: PipelineIsaMask,
+    cached: ?CertifiedRuleMask,
+}
+
+impl MidendRules {
+    fn new(target: PipelineIsaMask) -> Self = Self { target: target, cached: null }
+
+    fn prepare_phase1_rule_pool(*self, fc: ?*Fcu, decl: DeclId) -> !DriverErr CertifiedRuleMask {
+        if self.cached.* is ready? do { return ready; }
+        let pool = build_phase1_certified_rule_pool(self.target.*)! {
+            e => {
+                let dmsg = std.fmt.format("build_phase1_certified_rule_pool failed: {}", e'tag_name);
+                return error fail_midend(fc, decl, "max-opt rule_pool", dmsg.as_str());
+            },
+        }
+        let mask = pool.activation_mask();
+        self.cached.* = mask;
+        mask
     }
-    pool.rule_count()
+}
+
+test midend_rules_are_local_to_one_lowering_target {
+    var arm = MidendRules.new(PipelineIsaMask.AARCH64_BASELINE);
+    var x86 = MidendRules.new(PipelineIsaMask.X86_64_BASELINE);
+    std.panic.assert(arm.cached.is_none());
+    let decl = DeclId.new(0u32).unwrap();
+    let mask = arm.prepare_phase1_rule_pool(null, decl).unwrap();
+    std.panic.assert(mask.allows(.madd, 64u32));
+    std.panic.assert(x86.cached.is_none());
+    std.panic.assert_eq(arm.prepare_phase1_rule_pool(null, decl).unwrap(), mask);
+    std.panic.assert(not x86.prepare_phase1_rule_pool(null, decl).unwrap().allows(.madd, 64u32));
 }
 
 {-
@@ -381,7 +399,7 @@ fn optimize_flow_midend(
     graph: *FlowGraph,
     plan: *AugmentPlan,
     profile: OptProfile,
-    active_features: PipelineIsaMask,
+    rules: *MidendRules,
     ptr_bytes: u32,
     .self_sym_raw: ?u32 = null,
     .frame_est_bytes: u32 = 0u32,
@@ -390,6 +408,8 @@ fn optimize_flow_midend(
 ) -> !DriverErr void {
     return while profile == .debug;
     let decl = graph.physical_key.*.decl;
+    let active_features = rules.target.*;
+    let rule_mask = rules.prepare_phase1_rule_pool(fc, decl)!;
     let _nest = build_nesting_tree(graph);
 
     let _m2r = promote_stack_slots_to_ssa(graph, .pointer_bytes = ptr_bytes)! {
@@ -427,8 +447,18 @@ fn optimize_flow_midend(
         },
     }
 
+    let pool: ?*SemanticPool = if fc is unit? do { unit.pool } else { null }
+    let snapshot = luna_egraph.IntegerSnapshot.try_capture(graph, pool)! {
+        e => return error fail_midend(fc, decl, "integer domains", e'tag_name),
+    }
+    let integers = luna_egraph.IntegerContext { snapshot: snapshot.ref, pointer_bits: ptr_bytes * 8u32 }
     if profile == .o1 {
-        let _stats = apply_aegraph_to_flow(graph, .active_features = active_features)! {
+        let _stats = apply_aegraph_to_flow(
+            graph,
+            .active_features = active_features,
+            .integers = integers,
+            .rule_mask = rule_mask,
+        )! {
             e => {
                 let dmsg = std.fmt.format("apply_aegraph_to_flow failed: {}", e'tag_name);
                 return error fail_midend(fc, decl, "max-opt aegraph", dmsg.as_str());
@@ -438,11 +468,14 @@ fn optimize_flow_midend(
         var ext_cfg = StatewalkExtractorConfig.for_target(target);
         ext_cfg.certified_frame_headroom = plan.max_frame_bytes.*;
         ext_cfg.prefer_code_size = profile == .release_small;
+        var budget = SaturationBudget.DEFAULT;
+        budget.rule_mask = rule_mask;
         let _stats = apply_statewalk_extraction_to_flow(
             graph,
-            .budget = SaturationBudget.DEFAULT,
+            .budget = budget,
             .extract_cfg = ext_cfg,
             .active_features = active_features,
+            .integers = integers,
         )! {
             e => {
                 let dmsg = std.fmt.format("apply_statewalk_extraction_to_flow failed: {}", e'tag_name);

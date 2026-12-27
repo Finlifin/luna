@@ -1,14 +1,6 @@
-{-
-    `luna_egraph.proof_cert` — SMT 等价精化验证证书（`ProofCert`）与内置 Tier-0 定宽 BV 验真器。
-
-    核心语义契约（对齐 Proposal 0001 / 0007 / 0008）：
-    - 每条后验重写规则必须满足：
-      `forall x. P(x) => defined(rhs, x) and rhs(x) == lhs(x)`
-    - 依托 Flurry 零 `undef` / 零 `poison` 的精确 `BitVec<N>` 语义：
-      * 内置 Tier-0 验真器对 `<= 8` 位（如字节分类、Proposal 0008 JSON `vpmaxub + vpshufb` 单表规则、
-        UTF-8 查表规则）在 256 态上执行穷举精化判定，发现反例立即返回 `RulePkgErr.CounterexampleFound`；
-      * 为重型位宽规则导出独立标准 `QF_BV` SMT-LIB2 验证条件供 Tier-2 `z3`/`bitwuzla` 核验。
--}
+-- The built-in checker is specific to the closed word-rule grammar.
+-- Exporting an SMT-LIB query never issues a certificate.
+use rule_ir.{RuleBody, decide_word_rule}
 use errors.RulePkgErr;
 use luna_base.{Blake3Hasher, Digest128, Digest256, SymId}
 use luna_pipeline.IsaFeatureMask;
@@ -38,14 +30,14 @@ impl SmtSolverKind {
 }
 
 pub struct ProofCert {
-    pub rule_name: SymId,
-    pub rule_digest: Digest256,
-    pub solver: SmtSolverKind,
-    pub smt_query_hash: Digest256,
-    pub cert_digest: Digest128,
-    pub target_features: IsaFeatureMask,
-    pub preserves_constant_time: bool,
-    pub verified_bitwidth_max: u16,
+    rule_name: SymId,
+    rule_digest: Digest256,
+    solver: SmtSolverKind,
+    smt_query_hash: Digest256,
+    cert_digest: Digest128,
+    target_features: IsaFeatureMask,
+    preserves_constant_time: bool,
+    verified_bitwidth_max: u16,
 }
 
 derive Clone, Copy, Eq, Hash, Debug for ProofCert;
@@ -55,9 +47,9 @@ unsafe impl Send for ProofCert {}
 unsafe impl Sync for ProofCert {}
 
 impl ProofCert {
-    pub fn compute_expected_digest(*self) -> Digest128 {
+    fn compute_expected_digest(*self) -> Digest128 {
         var h = Blake3Hasher.new();
-        h.write_str("FLPC1.proof-cert");
+        h.write_str("FLPC2.proof-cert");
         h.write_u32(self.rule_name.*.raw_u32());
         let rd = self.rule_digest.*.bytes;
         h.write_bytes(rd.as_slice());
@@ -70,58 +62,49 @@ impl ProofCert {
         h.finish_128()
     }
 
+    pub pure fn max_width(self) -> u16 = self.verified_bitwidth_max;
+
+    pub pure fn features(self) -> IsaFeatureMask = self.target_features;
+
     pub fn verify_integrity(*self) -> !RulePkgErr void {
-        let expected = self.compute_expected_digest();
-        return error RulePkgErr.InvalidProofCert while self.cert_digest.* != expected;
-        return error RulePkgErr.InvalidProofCert while self.verified_bitwidth_max.* == 0u16;
+        return error RulePkgErr.InvalidProofCert while self.verified_bitwidth_max.* == 0u16
+            or self.verified_bitwidth_max.* > 128u16
+            or self.solver.* != .builtin_bv_decider
+            or self.cert_digest.* != self.compute_expected_digest();
+    }
+
+    fn verify_for(*self, body: RuleBody) -> !RulePkgErr void {
+        self.verify_integrity()!;
+        let valid =
+            verify_word_rule(body, self.target_features.*, .max_bits = self.verified_bitwidth_max.*)!;
+        return error RulePkgErr.InvalidProofCert while valid.cert_digest != self.cert_digest.*;
     }
 }
 
--- Tier-0 内置 8-bit 穷举精化验真器（零外部进程！用于验证 256 态字节/SIMD 单表规则）
--- 要求对全部 x ∈ [0..255]：若 precond(x) 成立，则 lhs(x) == rhs(x)；否则立即返回反例 witness！
-pub fn verify_bv8_predicate_rule(
-    rule_name: SymId,
-    rule_digest: Digest256,
-    target_features: IsaFeatureMask,
-    preserves_constant_time: bool,
-    precond: %c1 fn(u8) -> bool,
-    lhs: %c2 fn(u8) -> bool,
-    rhs: %c3 fn(u8) -> bool,
-) -> !RulePkgErr ProofCert
-where
-    c1: Type.vars.Closure,
-    c2: Type.vars.Closure,
-    c3: Type.vars.Closure,
-    requires repeatable(precond),
-    requires repeatable(lhs),
-    requires repeatable(rhs),
-{
-    var qh = Blake3Hasher.new();
-    qh.write_str("FLBV8.exhaustive-256");
-    let rd_bytes = rule_digest.bytes;
-    qh.write_bytes(rd_bytes.as_slice());
-
-    for raw in 0u32..256u32 {
-        let b = raw.as(u8);
-        continue while not precond(b);
-        let lv = lhs(b);
-        let rv = rhs(b);
-        if lv != rv {
-            return error RulePkgErr.CounterexampleFound { witness: raw.as(u64) }
-        }
-        qh.write_u32(if lv { 1u32 } else { 0u32 });
-    }
-
-    let query_hash = qh.finish_256();
+pub fn verify_word_rule(
+    body: RuleBody,
+    target: IsaFeatureMask,
+    .max_bits: u16 = 128u16,
+) -> !RulePkgErr ProofCert {
+    decide_word_rule(body, max_bits)!;
+    let family? = body.family() else { return error RulePkgErr.SolverUnknown; }
+    return error RulePkgErr.TargetFeatureUnsupported while not family.supported(target);
+    let digest = body.digest();
+    var query = Blake3Hasher.new();
+    query.write_str("FLBV2.word-equivalence");
+    let words = digest.bytes;
+    query.write_bytes(words.as_slice());
+    query.write_u32(max_bits.as(u32));
     var cert = ProofCert {
-        rule_name: rule_name,
-        rule_digest: rule_digest,
+        rule_name: body.rule_name,
+        rule_digest: digest,
         solver: .builtin_bv_decider,
-        smt_query_hash: query_hash,
+        smt_query_hash: query.finish_256(),
         cert_digest: Digest128.ZERO,
-        target_features: target_features,
-        preserves_constant_time: preserves_constant_time,
-        verified_bitwidth_max: 8u16,
+        target_features: target,
+        -- The grammar has no branches or data-dependent addresses.
+        preserves_constant_time: true,
+        verified_bitwidth_max: max_bits,
     }
     cert.cert_digest = cert.compute_expected_digest();
     cert

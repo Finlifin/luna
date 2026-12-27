@@ -168,6 +168,7 @@ fn is_safe_to_ingest_binary(
     pkt: FlowPacket,
     sub: AeSubOp,
     rhs_const: ?u64,
+    .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> bool
 where
     A: Type,
@@ -178,7 +179,7 @@ where
     -- it to the width of the shifted value before checking its range.
     if sub matches .bit_shl or .bit_shr or .bit_sar {
         let count? = rhs_const else { return false; }
-        let bits? = aegraph.bit_width_of_ty(hot.result_ty) else { return false; }
+        let bits? = integers.width(hot.result_ty) else { return false; }
         return false while count >= bits.as(u64);
     }
     -- A no-trap annotation cannot prove a division safe. Check the
@@ -186,7 +187,7 @@ where
     -- rewrite is allowed to discard its evaluation.
     if sub matches .int_udiv or .int_urem or .int_sdiv or .int_srem {
         let divisor? = rhs_const else { return false; }
-        let mask? = aegraph.type_all_ones_mask(hot.result_ty) else { return false; }
+        let mask? = integers.mask(hot.result_ty) else { return false; }
         let normalized = bit_and(divisor, mask);
         return false while normalized == 0u64;
         return false while (sub matches .int_sdiv or .int_srem) and normalized == mask;
@@ -199,6 +200,7 @@ fn comparable_operands(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     left: FlowValId,
     right: FlowValId,
+    .integers: aegraph.IntegerContext = aegraph.IntegerContext {},
 ) -> bool
 where
     A: Type,
@@ -207,7 +209,7 @@ where
 {
     let a? = graph.value_type(left) else { return false; }
     let b? = graph.value_type(right) else { return false; }
-    a == b and not aegraph.is_float_ty(a)
+    a == b and integers.ordered(a)
 }
 
 pure fn hash_u32_key(k: u32) -> usize {
@@ -544,13 +546,16 @@ where
         }
     }
 
-    fn get(*self, key: u32) -> ?u64 {
+    fn get(*self, key: u32) -> ?u64
+    where
+        outcomes read(self'reach),
+    {
         let cap = self.buckets.len();
         return null while cap == 0usize;
         let b = bit_and(hash_u32_key(key), cap - 1usize);
         var cur = self.buckets.get(b).unwrap_or(0u32);
         while cur != 0u32 {
-            let e = self.entries[(cur - 1u32).as(usize)].*;
+            let e = self.entries.get((cur - 1u32).as(usize))?;
             return e.val while e.key == key;
             cur = e.prev;
         }
@@ -946,7 +951,7 @@ where
                     flags: FlowNodeFlags.PURE_INLINE,
                     region: region,
                     result_ty: ty,
-                    data: aegraph.canonical_integer(ty, val),
+                    data: val,
                 },
                 FlowNodeColdRow {
                     span: ItemRelSpan.SYNTHETIC,
