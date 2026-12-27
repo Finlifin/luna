@@ -221,3 +221,36 @@ pub fn main() -> i32 {
     );
     program.run();
 }
+
+#[test]
+fn positional_variadics_check_refinements_on_each_field() {
+    let program = Program::new(
+        r#"
+pub fn main() -> i32 {
+    let label: str = "ok";
+    let answer = std.fmt.format("{}{}", label, 42i32);
+    if answer.as_str() == "ok42" { 0i32 } else { 1i32 }
+}
+"#,
+    );
+    program.run();
+}
+
+#[test]
+fn positional_variadics_reject_unsatisfied_field_refinements() {
+    let p = Program::new(
+        r#"
+struct NoFormat {}
+pub fn main() -> i32 {
+    let answer = std.fmt.format("{}{}", "ok", NoFormat {});
+    0i32
+}
+"#,
+    );
+    let report = check_path_fcu(&p.0.join("main.fl"), &sysroot(), &p.0.join("cache"), 2).unwrap();
+    let errors = report.diagnostics.join("\n");
+    assert!(
+        errors.contains("E2237") && errors.contains("NoFormat"),
+        "{errors}"
+    );
+}

@@ -33886,6 +33886,34 @@ fn unify_expected_inner(
             let envs_compatible = expected_unwrapped.env == found_unwrapped.env
                 || (!term_contains_hole(elab.pool(), expected_unwrapped.core, 0)
                     && !term_contains_hole(elab.pool(), found_unwrapped.core, 0));
+            // Contextual refinements belong to the fields, including when
+            // the inferred pack keeps its registered normal-form identity.
+            if envs_compatible
+                && let Some(exp_vec) = tuple_field_types(elab.pt.fcu, expected_unwrapped.core)
+                && let Some(fnd_vec) = tuple_field_types(elab.pt.fcu, found_unwrapped.core)
+                && exp_vec.len() == fnd_vec.len()
+            {
+                let cp = elab.begin_attempt(AttemptMode::Probe);
+                let mut ok = true;
+                for (&fe, &ee) in fnd_vec.iter().zip(exp_vec.iter()) {
+                    if unify_expected_inner(
+                        elab,
+                        TypeRef::new(fe, found_unwrapped.env),
+                        TypeRef::new(ee, expected_unwrapped.env),
+                        span,
+                        false,
+                    )
+                    .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                elab.rollback_attempt(cp, ok);
+                if ok {
+                    return Ok(());
+                }
+            }
             match (
                 elab.pool().view(expected_unwrapped.core),
                 elab.pool().view(found_unwrapped.core),
@@ -33915,32 +33943,6 @@ fn unify_expected_inner(
                         false,
                     )
                     .is_ok();
-                    elab.rollback_attempt(cp, ok);
-                    if ok {
-                        return Ok(());
-                    }
-                }
-                (TermData::Tuple(exp_es), TermData::Tuple(fnd_es))
-                    if envs_compatible && exp_es.len() == fnd_es.len() =>
-                {
-                    let exp_vec: SmallVec<[TermId; 8]> = exp_es.into_iter().collect();
-                    let fnd_vec: SmallVec<[TermId; 8]> = fnd_es.into_iter().collect();
-                    let cp = elab.begin_attempt(AttemptMode::Probe);
-                    let mut ok = true;
-                    for (&fe, &ee) in fnd_vec.iter().zip(exp_vec.iter()) {
-                        if unify_expected_inner(
-                            elab,
-                            TypeRef::new(fe, found_unwrapped.env),
-                            TypeRef::new(ee, expected_unwrapped.env),
-                            span,
-                            false,
-                        )
-                        .is_err()
-                        {
-                            ok = false;
-                            break;
-                        }
-                    }
                     elab.rollback_attempt(cp, ok);
                     if ok {
                         return Ok(());
