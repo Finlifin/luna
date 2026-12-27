@@ -893,11 +893,13 @@ impl:control Lower {
             let link = next.unwrap().as(usize);
             next = self.cleanup_next.get(link).unwrap();
 
-            let site = self.cleanup_sites.get(link).unwrap();
-            let batch = self.concrete_drop(site)!;
+            let original = self.cleanup_sites.get(link).unwrap();
+            let ty = self.cleanup_source(original)!;
+            let site = lower_drop.runtime_site(fc.pool, ty.core, original, self.words.*)!;
+            let batch = self.concrete_drop(original, site, ty)!;
             for i in 0usize..batch.steps.len() {
                 let plan = batch.steps.get(i).unwrap();
-                self.drop_step(frame, raw, link, plan, batch.paths.as_slice(), mut_ty, scope.ref)!;
+                self.drop_step(frame, raw, link, site, plan, batch.paths.as_slice(), mut_ty, scope.ref)!;
             }
         }
 
@@ -910,12 +912,12 @@ impl:control Lower {
         frame: Frame,
         raw: IirInstId,
         link: usize,
+        site: luna_verify.CleanupSite,
         plan: lower_drop.Evidence,
         paths: Slice<u32>,
         mut_ty: TypeId,
         scope: *Packet,
     ) -> !IirVerifyErr void {
-        let site = self.cleanup_sites.get(link).unwrap();
         let (op, local, field) = site.kind match {
             .drop_local(
                 slot,

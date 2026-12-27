@@ -64,6 +64,50 @@ fn drop_member(fc: *Fcu, owner: TypeRef, index: u32) -> ?TypeRef {
         .unwrap()
 }
 
+-- Verification paths start at the declared type. IIR locals and
+-- temporaries start at value_core, where signature-only qualifiers
+-- have already been erased. Retain all actual storage projections,
+-- including the zero that selects an optional payload.
+fn runtime_site(
+    pool: *luna_pool.SemanticPool,
+    source: TermId,
+    original: CleanupSite,
+    words: Slice<u32>,
+) -> !IirVerifyErr CleanupSite {
+    return error IirVerifyErr.MalformedTypeRef while not pool.contains(source);
+    let value = lower_rows.value_core(pool, source)!;
+    var current = source;
+    var site = original;
+    while current != value {
+        if not site.path.is_empty() {
+            let start = site.path.start_usize();
+            return error IirVerifyErr.InvalidControlTarget while site.path.end_usize() > words.len()
+                or words[start].* != 0u32;
+            site.path = ExtraSlice.new(site.path.start() + 1u32, site.path.len() - 1u32).unwrap();
+            if site.kind is .drop_field { local, field_idx: _ } do {
+                if site.path.is_empty() {
+                    site.kind = .drop_local(local);
+                } else {
+                    let field = words[site.path.start_usize()].*;
+                    return error IirVerifyErr.InvalidControlTarget while field > u16.MAX.as(u32);
+                    site.kind = .drop_field { local: local, field_idx: field.as(u16) }
+                    if site.path.len() == 1u32 {
+                        site.path = ExtraSlice.EMPTY;
+                    }
+                }
+            }
+        } else if site.kind is .drop_field { local, field_idx } do {
+            return error IirVerifyErr.InvalidControlTarget while field_idx != 0u16;
+            site.kind = .drop_local(local);
+        } else {
+            -- A whole-value witness does not project through the wrapper.
+            break;
+        }
+        current = lower_rows.item(pool, current, 0usize)!;
+    }
+    site
+}
+
 impl:drops Lower {
     -- A frozen witness describes logical holes on the open subject. Drop
     -- has no method quote parameters. Its physical inputs follow the impl
@@ -87,7 +131,27 @@ impl:drops Lower {
         packet
     }
 
-    fn concrete_drop(*self, site: CleanupSite) -> !IirVerifyErr Batch {
+    fn cleanup_source(*self, site: CleanupSite) -> !IirVerifyErr TypeRef {
+        let body = self.body.*;
+        let t = site.kind match {
+            .drop_local(local)
+            or .drop_trait_object(local)
+            or .drop_field {
+                local,
+                field_idx: _,
+            } => body.locals_slice().get(local.index()).ok_or(IirVerifyErr.InvalidControlTarget)!.ty,
+            .drop_temporary(e) => body.ty_of(e).ok_or(IirVerifyErr.InvalidControlTarget)!,
+        }
+
+        t
+    }
+
+    fn concrete_drop(
+        *self,
+        original: CleanupSite,
+        site: CleanupSite,
+        t: TypeRef,
+    ) -> !IirVerifyErr Batch {
         let body = self.body.*;
         if site.witness is idx? do {
             let w = body.witness_of(idx).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
@@ -102,16 +166,6 @@ impl:drops Lower {
             let atoms = self.carried_atoms(args)!;
             let packet = self.drop_packet(atoms.as_slice())!;
             return Batch.single(Evidence { method: resolved, deliveries: packet });
-        }
-
-        let t = site.kind match {
-            .drop_local(local)
-            or .drop_trait_object(local)
-            or .drop_field {
-                local,
-                field_idx: _,
-            } => body.locals_slice().get(local.index()).ok_or(IirVerifyErr.InvalidControlTarget)!.ty,
-            .drop_temporary(e) => body.ty_of(e).ok_or(IirVerifyErr.InvalidControlTarget)!,
         }
 
         var actual = self.specialize(t)!;
@@ -138,7 +192,7 @@ impl:drops Lower {
         }
         let last = self.out.*.instance_drops.len();
         if first != last {
-            let projected = luna_verify.projected_cleanup(fc, self.body.*, site, self.words.*)! {
+            let projected = luna_verify.projected_cleanup(fc, self.body.*, original, self.words.*)! {
                 _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
             }
             if projected {
@@ -230,4 +284,39 @@ impl:drops Lower {
         let packet = self.drop_packet(atoms.as_slice())!;
         Evidence { method: method, deliveries: packet, edge: edge }
     }
+}
+
+test runtime_cleanup_projects_from_the_erased_value_and_preserves_storage_guards {
+    var pool = luna_pool.SemanticPool.new();
+    let value = pool.alloc_term(RawTermTag.optional, TermId.ty_u32.raw_u32());
+    let reach = [value.raw_u32(), TermId.ty_reachability.raw_u32(), TermId.val_true.raw_u32()];
+    let qualified = pool.intern(RawTermTag.refinement, 0u32, reach.as_slice());
+    let refined = pool.intern(RawTermTag.refinement, 0u32, [value.raw_u32(), TermId.val_true.raw_u32()].as_slice());
+    let id = luna_body_ir.ExprId.new(0u32).unwrap();
+    let local = luna_body_ir.LocalIdx.new(1u32).unwrap();
+    let path = [0u32, 0u32, 7u32, 0u32];
+    var source = CleanupSite {
+        site_expr: id,
+        kind: .drop_temporary(id),
+        path: ExtraSlice.new(0u32, 4u32).unwrap(),
+        runs_on_unwind: true,
+        conditional: true,
+    }
+    let drop = runtime_site(pool.ref, qualified, source, path.as_slice()).unwrap();
+    std.panic.assert_eq(drop.path, ExtraSlice.new(1u32, 3u32).unwrap());
+    std.panic.assert(drop.conditional and drop.runs_on_unwind);
+    std.panic.assert_eq(runtime_site(pool.ref, refined, source, path.as_slice()).unwrap(), source);
+    std.panic.assert(
+        runtime_site(pool.ref, qualified, source, [1u32, 0u32, 7u32, 0u32].as_slice())
+            matches error IirVerifyErr.InvalidControlTarget,
+    );
+
+    source.kind = .drop_field { local: local, field_idx: 0u16 }
+    source.path = ExtraSlice.new(0u32, 2u32).unwrap();
+    let payload = runtime_site(pool.ref, qualified, source, path.as_slice()).unwrap();
+    std.panic.assert_eq(payload.kind, source.kind);
+    std.panic.assert(payload.path.is_empty());
+    source.path = ExtraSlice.EMPTY;
+    let whole = runtime_site(pool.ref, qualified, source, path.as_slice()).unwrap();
+    std.panic.assert_eq(whole.kind, luna_verify.CleanupKind.drop_local(local));
 }
