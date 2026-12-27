@@ -83,19 +83,25 @@ comptime fn checked(ok:bool) -> u32 {
     if ok { 9u32 } else { fail("bad operand") }
 }
 const x:u32 = checked(false);""",
-    "E2505": """use builtin.ImplicitPassing;
-struct Context { callable_name_val: str, }
-struct CallDescription {}
-impl ImplicitPassing<.chosen> for u32 {
+    "E2505": """use builtin.{ImplicitPassing, Context, CallDescription}
+struct Expected {}
+impl ImplicitPassing<.chosen> for Expected {
     assoc ArgType: Type = bool;
     pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> <|- bool> { '(false) }
 }
-fn f(implicit chosen:u32) -> u32 { chosen }
-fn run() -> u32 { f() }""",
+fn f(implicit chosen:Expected) -> Expected { chosen }
+fn run() -> Expected { f() }""",
     "E2301": 'enum Mode { read, write, close } fn f(mode:Mode) -> bool { mode match { .read => true } }',
     "E2502": 'pure comptime fn bad(x:u32) -> u32 { x / 0u32 } fn f() -> u32 { bad(3u32) }',
     "E2503": 'const x:u32 = 1u32 / 0u32;',
     "E2504": 'fn f() { let _ = comptime { 1u32 / 0u32 }; }',
+    "E2510": """struct Packet {}
+comptime fn install() -> bool {
+    let method = meta.FunctionBuilder.new(.size, u32).with_body_source("let n = ;");
+    let draft = meta.ImplBuilder.new_inherent(Packet).with_method(method);
+    draft.publish() match { _! => true, error _ => false }
+}
+const ready: bool = install();""",
     "E2511": '^attrs.purity.value_receiver pure fn invalid(p: *u32) -> u32 { p.* }',
     "E2601": 'trait Marker {} struct Item {} impl Marker for Item {} impl Marker for Item {}',
     "E2602": 'trait Family { assoc Map: for<S: Type> Type; } impl Family for i32 { assoc Map: for<S: Type> Type = |x: u32| -> Type { i32 } }',
@@ -115,6 +121,7 @@ fn run() -> u32 { f() }""",
     "E3016": 'define bad(x) { $x + * } const value = $bad(1);',
     "E3018": '@call {',
     "E4002": 'mod missing;',
+    "E4003": 'fn f(x:u32) { use x.child; }',
     "E4006": 'mod a { pub use .b.f; } mod b { pub use .a.f; }',
     "E4008": 'mod api { pub fn parse() {} } use api.{prse}',
     "E4010": 'pub const UMBRELLA = { name: "example", members: [], tier: 42 }',
@@ -131,6 +138,17 @@ fn run() -> u32 { f() }""",
     "E5007": 'enum Token { value(.x = T) }',
     "E5010": 'typealias Bad = fn<T: Type> -> Type;',
     "E6002": 'fn f(x:?u32) -> u32 { x }',
+    "E6003": """struct Counter { n:u32 }
+pure comptime trait Reset { comptime fn reset(self); }
+comptime impl Reset for Counter {
+    comptime fn reset(self) { self = Counter { n: 0u32 } }
+}
+comptime fn clear(seed:T) -> T where T :- Reset {
+    let value = seed;
+    value.reset();
+    value
+}
+const result = clear(Counter { n: 1u32 });""",
     "E6004": 'struct Scalar where quote .allocator:lift u32 = default {} fn f(x:Scalar<.allocator=a>)->Scalar<.allocator=b> where quote .a:lift u32 = default, quote .b:lift u32 = default { x }',
     "E6005": """struct Pt {}
 trait Read { fn read(self) -> u32; }
@@ -143,12 +161,14 @@ comptime fn bad(x:Pt) -> u32 { x.read() }""",
     "E7307": 'pub fn disjoint(a:*u32,b:*u32) where requires separated(a,b) {} fn alias(n:u32) { disjoint(n.ref,n.ref); }',
     "E7308": 'struct Pt {} trait Read { fn value(self,p:*u32) -> u32 where outcomes empty(); } impl Read for Pt { fn value(self,p:*u32) -> u32 { p.* } }',
     "E7309": propagation_cycle(18),
-    "E7405": 'async effect ping() -> u32; fn f() -> u32 { var v = 0u32; ping()# { async ping() => { v = 2u32; v } } }',
+    "E7405": 'async effect ping() -> u32; fn f() -> u32 { var v = 0u32; do { let _ = ping()#; 0u32 }# { async ping() => { v = 2u32; v } } }',
     "E7406": 'struct Pt {} fn run(x:Pt, flag:bool) { while flag { let _ = x; } }',
     "E7409": 'use builtin.Linear; struct Pt {} impl Linear for Pt {} fn run(x:Pt) {}',
     "E7501": 'pure fn f(p:*u32) { p.* = 1u32; }',
+    "E7502": 'unsafe fn raw() -> u32; fn f() -> u32 { raw() }',
     "E7503": 'fn f(x:u32) -> u32 { x / 0u32 }',
-    "E7504": 'fn run(x:u32) { asserts x == 1u32; }',
+    "E7504": 'verified fn run(x:u32) { asserts x == 1u32; }',
+    "E7505": 'fn borrow(p:*u8) -> &p str; fn f() -> str { let b = 65u8; borrow(b.ref) }',
     "E8102": 'pub fn main(value:T) -> T where T { value }',
     "W2902": 'fn f(ptr:*u32, x:u32) { *ptr = x; }',
     "W2903": 'fn f(pred:bool) { if pred {} { 1u32 } }',

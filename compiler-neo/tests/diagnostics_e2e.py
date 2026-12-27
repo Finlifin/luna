@@ -256,7 +256,8 @@ const aligned = @raw_aligned {
     schema(report, raw_text)
     assert report["ok"] and not report["diagnostics"]
     source = CASES["layout"][1]
-    for valid in (source.replace("v = Value.flag(true);", "p.* = 8i32;"),
+    for valid in (NEGATIVE["E7504"].removeprefix("verified "),
+                  source.replace("v = Value.flag(true);", "p.* = 8i32;"),
                   source.replace("*i32", "i32").replace("n.ref", "n").replace("p.*", "p")):
         path = directory / "live_payload.fl"
         path.write_text(valid)
@@ -270,8 +271,8 @@ const aligned = @raw_aligned {
     with (sysroot / "builtin/lib.fl").open("a") as bindings:
         bindings.write("""
 pub trait Linear {}
+pub struct AsyncHandle where T { value: T, }
 pub const compile_error: comptime fn(str) -> NoReturn = .compile_error'builtin;
-pub trait ImplicitPassing where param_name:Symbol { assoc ArgType: Type; }
 """)
     for program, expected in (
             (NEGATIVE["E2501"].replace("checked(false)", "checked(true)"), []),
@@ -295,13 +296,23 @@ pub trait ImplicitPassing where param_name:Symbol { assoc ArgType: Type; }
             path = package / "umbrella.fl"
         path.write_text(source)
         args = ["check", path]
+        if code == "E2510":
+            args += ["--sysroot", "library", "--cache-dir", directory / "stage1-cache"]
         if code == "E8102":
             args = ["dump", "iir", path, "--entry", "main"]
-        if code in {"E2101", "E2211", "E2236", "E2501", "E2505", "E2511", "E7409"}:
+        if code in {"E2101", "E2211", "E2236", "E2501", "E2505", "E2511", "E7405", "E7409"}:
             args += ["--sysroot", sysroot]
+        if code == "E2290":
+            serial = execute(binary, *args, "--format", "json", "--no-ansi", "-j", "1")
+            serial_report = json.loads(serial.stdout)
+            schema(serial_report, source, args[0])
+            assert serial.returncode == 1
+            args += ["-j", "4"]
         response = execute(binary, *args, "--format", "json", "--no-ansi")
         report = json.loads(response.stdout)
         schema(report, source, args[0])
+        if code == "E2290":
+            assert report["diagnostics"] == serial_report["diagnostics"]
         ds = report["diagnostics"]
         assert response.returncode == int(report["error_count"] > 0), code
         assert report["warning_count"] == sum(d["severity"] == "warning" for d in ds)
@@ -373,6 +384,15 @@ def protocol(binary, name, requests):
             return f"Content-Length: {len(body)}\r\n\r\n".encode() + body
         return body + b"\n"
 
+    if name == "lsp":
+        # didOpen queues analysis. Ask for the snapshot before shutdown,
+        # which is allowed to cancel outstanding background work.
+        requests = list(requests)
+        for i in reversed(range(len(requests))):
+            if requests[i]["method"] == "textDocument/didOpen":
+                uri = requests[i]["params"]["textDocument"]["uri"]
+                requests.insert(i + 1, dict(id=f"pull-{i}", method="textDocument/diagnostic",
+                                            params=dict(textDocument=dict(uri=uri))))
     response = execute(binary, name, "--no-cache", stdin=b"".join(map(encode, requests)))
     assert not response.returncode and not response.stderr, response.stderr
     output = response.stdout
@@ -385,6 +405,9 @@ def protocol(binary, name, requests):
             body, output = output.split(b"\n", 1)
         message = json.loads(body)
         assert "error" not in message, message
+        if name == "lsp" and str(message.get("id", "")).startswith("pull-"):
+            assert message["result"]["kind"] == "full"
+            assert message["result"]["items"]
         yield message
 
 
@@ -495,9 +518,11 @@ def protocols(binary, directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage0", type=Path, default=ORACLE, help="Rust Luna used for reference diagnostics")
     parser.add_argument("--stage1", required=True, type=Path)
     parser.add_argument("--strict", action="store_true")
     args = parser.parse_args()
+    ORACLE = args.stage0.resolve()
     binary = args.stage1.resolve()
     with tempfile.TemporaryDirectory(prefix="luna-diag-") as tmp:
         work = Path(tmp)
