@@ -601,9 +601,15 @@ pub enum ReachSourceKind {
     StackPool = 5,
     /// Handler frames enclosing a capture boundary created in this function.
     HandlerFrames = 6,
+    /// Address of a field contained directly in a pointer parameter's slot.
+    ParamSlot = 7,
 }
 
 impl ReachSourceKind {
+    pub const fn is_param(self) -> bool {
+        matches!(self, Self::Param | Self::ParamSlot)
+    }
+
     #[inline]
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
@@ -614,6 +620,7 @@ impl ReachSourceKind {
             4 => Some(Self::Heap),
             5 => Some(Self::StackPool),
             6 => Some(Self::HandlerFrames),
+            7 => Some(Self::ParamSlot),
             _ => None,
         }
     }
@@ -627,6 +634,7 @@ impl ReachSourceKind {
             Self::Heap => "heap",
             Self::StackPool => "stack-pool",
             Self::HandlerFrames => "handler-frames",
+            Self::ParamSlot => "param-slot",
         }
     }
 }

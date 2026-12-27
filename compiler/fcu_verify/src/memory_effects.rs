@@ -565,9 +565,7 @@ pub(crate) fn append_parametric_reachability(
     reachability: &mut Vec<ReachabilityEdge>,
 ) {
     use semantic_pool::{Primitive, TermData};
-    let has_explicit_param_reach = reachability
-        .iter()
-        .any(|e| e.source_kind == ReachSourceKind::Param);
+    let has_explicit_param_reach = reachability.iter().any(|e| e.source_kind.is_param());
     let mut cur = sig_term;
     let (params, result) = loop {
         match fcu.pool.view(cur) {
@@ -608,9 +606,9 @@ pub(crate) fn append_parametric_reachability(
             // When explicit `&param` reachability is already declared (e.g. `Box.with_ref(*self, f) -> &self.pointee() R`),
             // only add parametric reachability for callbacks returning `R` whose captures the caller owns.
             if !is_ret_callback
-                || reachability.iter().any(|e| {
-                    e.source_kind == ReachSourceKind::Param && e.param_slot == slot_idx as u32
-                })
+                || reachability
+                    .iter()
+                    .any(|e| e.source_kind.is_param() && e.param_slot == slot_idx as u32)
             {
                 continue;
             }
@@ -2252,7 +2250,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         &self.view_protocol_traits,
                     );
                     for edge in &contract.reachability {
-                        if edge.source_kind != ReachSourceKind::Param {
+                        if !edge.source_kind.is_param() {
                             continue;
                         }
                         if edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD {
@@ -3771,25 +3769,33 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             .filter(|name| !name.is_empty() && !name.starts_with("__"))
     }
 
-    fn param_name(&self, slot: u32) -> String {
-        if let Some(name) = self.local_name(LocalIdx::new(slot)) {
-            return name.to_string();
-        }
-        let param_count = self.body.header.param_count as u32;
-        if slot >= param_count
-            && let Some(sig) = self.pt.fcu.decls.sigs.get(self.body.header.decl.0)
-            && let Some(param) = fcu_tyres::decode_param_decls(&self.pt.fcu.pool, sig.type_params)
-                .into_iter()
-                .filter(|p| p.sort == fcu::Sort::Runtime)
-                .nth((slot - param_count) as usize)
-            && let Some(sym) = param.name.get()
+    fn env_param_name(&self, idx: u32) -> Option<&str> {
+        if idx < self.body.header.env_param_count as u32
+            && let Some(name) =
+                self.local_name(LocalIdx::new(self.body.header.param_count as u32 + idx))
         {
-            let name = self.pt.fcu.pool.sym_str(sym);
-            if !name.is_empty() {
-                return name.to_string();
-            }
+            return Some(name);
         }
-        format!("param #{slot}")
+        // Open quote parameters can have a logical identity but no physical
+        // local. In that case the next slot is an unrelated body local.
+        let sig = self.pt.fcu.decls.sigs.get(self.body.header.decl.0)?;
+        let param = fcu_tyres::decode_param_decls(&self.pt.fcu.pool, sig.type_params)
+            .into_iter()
+            .filter(|p| p.sort == fcu::Sort::Runtime)
+            .nth(idx as usize)?;
+        let name = self.pt.fcu.pool.sym_str(param.name.get()?);
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn param_name(&self, slot: u32) -> String {
+        let count = self.body.header.param_count as u32;
+        let name = if slot < count {
+            self.local_name(LocalIdx::new(slot))
+        } else {
+            self.env_param_name(slot - count)
+        };
+        name.map(str::to_string)
+            .unwrap_or_else(|| format!("param #{slot}"))
     }
 
     fn decl_short_name(&self, decl: DeclId) -> String {
@@ -3870,13 +3876,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 Some(name) => format!("parameter `{name}`"),
                 None => format!("parameter #{idx}"),
             },
-            ResourceOrigin::EnvParam(idx) => {
-                let local = LocalIdx::new(self.body.header.param_count as u32 + idx);
-                match self.local_name(local) {
-                    Some(name) => format!("environment parameter `{name}`"),
-                    None => format!("environment parameter #{idx}"),
-                }
-            }
+            ResourceOrigin::EnvParam(idx) => match self.env_param_name(idx) {
+                Some(name) => format!("environment parameter `{name}`"),
+                None => format!("environment parameter #{idx}"),
+            },
             ResourceOrigin::Temporary(_) => "temporary value".to_string(),
             ResourceOrigin::HeapAlloc(_) => "heap allocation".to_string(),
             ResourceOrigin::GlobalStatic(decl) => {
@@ -3893,9 +3896,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         match origin {
             ResourceOrigin::Local(l) => self.local_name(l).map(str::to_string),
             ResourceOrigin::Param(idx) => self.local_name(LocalIdx::new(idx)).map(str::to_string),
-            ResourceOrigin::EnvParam(idx) => self
-                .local_name(LocalIdx::new(self.body.header.param_count as u32 + idx))
-                .map(str::to_string),
+            ResourceOrigin::EnvParam(idx) => self.env_param_name(idx).map(str::to_string),
             ResourceOrigin::GlobalStatic(decl) => Some(self.decl_short_name(decl)),
             ResourceOrigin::RootRegion(root) => {
                 Some(Self::format_root_region(root as u32).to_string())
@@ -6281,6 +6282,44 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    /// Only a direct inline field address proves that a buffer reallocation
+    /// cannot invalidate this particular borrow. A pointer read, an indexing
+    /// operation or an opaque view must retain its ordinary validity checks.
+    fn returns_inline_field(&self, slot: u32, dep: &ViewDep) -> bool {
+        if self.boundary != ContractBoundary::Private
+            || dep.indirect_deref
+            || dep.loaded_ptr
+            || dep.field_aliased
+            || dep.from_connect
+            || dep.explicit_handle
+            || dep.env_witness
+            || dep.interior_generation.is_some()
+            || dep.abstract_view.is_some()
+            || dep.strength != DepStrength::Alive
+            || !matches!(dep.field, Projection::Field(_) | Projection::Path(_))
+        {
+            return false;
+        }
+        let ty = self.body.locals[slot as usize].ty.core;
+        let semantic_pool::TermData::Pointer(root) = self.pt.fcu.pool.view(ty) else {
+            return false;
+        };
+        inline_projection_type(self.pt, root, dep.field.indices().unwrap_or_default()).is_some()
+    }
+
+    /// A declared upper bound must still cover every inferred source. Keep a
+    /// private implementation's more precise slot proof when the declaration
+    /// covers that same path, rather than adding a synthetic buffer borrow.
+    fn covered_inline_field(&self, edge: &ReachabilityEdge) -> bool {
+        self.boundary == ContractBoundary::Private
+            && edge.source_kind == ReachSourceKind::Param
+            && self.output.reachability.iter().any(|actual| {
+                actual.source_kind == ReachSourceKind::ParamSlot
+                    && actual.param_slot == edge.param_slot
+                    && edge.field_index.covers(&actual.field_index)
+            })
+    }
+
     fn verify_return_deps(&mut self, state: &TwoGraphState, deps: &[ViewDep], ret_expr: ExprId) {
         // `ExprView::Return(val)` itself has type `TermId::NEVER`; inspect the returned value
         // expression `val` so explicit `return ...` and `!` propagation check the real return type.
@@ -6431,7 +6470,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         *cap = true;
                     }
                     let edge = ReachabilityEdge {
-                        source_kind: ReachSourceKind::Param,
+                        source_kind: if self.returns_inline_field(idx, dep) {
+                            ReachSourceKind::ParamSlot
+                        } else {
+                            ReachSourceKind::Param
+                        },
                         strength: dep.strength,
                         param_slot: idx,
                         field_index: dep.field.clone(),
@@ -9647,7 +9690,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         let reach_edges = self.effect_declared_reach_edges(operation.declaration);
                         let mut ret_deps = DepSet::new();
                         for edge in &reach_edges {
-                            if edge.source_kind == ReachSourceKind::Param
+                            if edge.source_kind.is_param()
                                 && let Some(actuals) = per_arg_deps.get(edge.param_slot as usize)
                             {
                                 for adep in actuals {
@@ -9704,7 +9747,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     let declared_reach_slots: SmallVec<[u32; 4]> = self
                         .effect_declared_reach_edges(op_decl)
                         .into_iter()
-                        .filter(|e| e.source_kind == ReachSourceKind::Param)
+                        .filter(|e| e.source_kind.is_param())
                         .map(|e| e.param_slot)
                         .collect();
                     let mut op_kills: SmallVec<[(ResourceNodeId, ArmInvalidationKind); 4]> =
@@ -14219,7 +14262,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 ReachSourceKind::HandlerFrames => {
                     self.add_enclosing_frame_deps(state, call_expr, &mut ret_deps)
                 }
-                ReachSourceKind::Param => {
+                ReachSourceKind::Param | ReachSourceKind::ParamSlot => {
                     let is_parametric = edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD
                         || edge.field_index == PARAMETRIC_VALUE_PROVENANCE_FIELD;
                     if is_parametric
@@ -14623,12 +14666,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             // A direct slot reborrow from inline storage has no buffer
                             // generation of its own. Never erase a generation already
                             // carried by the input, including one borrowed from a container.
-                            let is_direct_inline_root = addr_root_local.is_some_and(|l| {
-                                state.local_nodes.get(l.index()) == Some(&adep.node)
-                            }) || state
-                                .nodes
-                                .get(adep.node.0 as usize)
-                                .is_some_and(|n| matches!(n.origin, ResourceOrigin::Param(_)));
+                            let is_direct_inline_root =
+                                addr_root_local.is_some_and(|l| {
+                                    state.local_nodes.get(l.index()) == Some(&adep.node)
+                                }) || state.nodes.get(adep.node.0 as usize).is_some_and(|n| {
+                                    matches!(
+                                        n.origin,
+                                        ResourceOrigin::Param(_) | ResourceOrigin::EnvParam(_)
+                                    )
+                                });
                             let is_slot_reborrow = ptr_ty.is_some_and(|ptr| {
                                 is_inline_slot_reborrow(
                                     self.pt,
@@ -14637,7 +14683,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     &self.view_protocol_traits,
                                 )
                             });
-                            let slot_only = edge.field_index == Projection::Whole
+                            let slot_only = (edge.source_kind == ReachSourceKind::ParamSlot
+                                || (edge.field_index == Projection::Whole && is_slot_reborrow))
                                 && edge.strength == DepStrength::Alive
                                 && adep.strength == DepStrength::Alive
                                 && !matches!(adep.field, Projection::DerefPath(_))
@@ -14646,8 +14693,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && !adep.indirect_deref
                                 && !adep.loaded_ptr
                                 && !adep.from_connect
-                                && is_direct_inline_root
-                                && is_slot_reborrow;
+                                && is_direct_inline_root;
                             if slot_only
                                 && let Some(ptr) = ptr_ty
                                 && let semantic_pool::TermData::Pointer(slot_ty) =
@@ -15191,7 +15237,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
             let mut ret_terms = Vec::new();
             for edge in &contract.reachability {
-                if edge.source_kind == ReachSourceKind::Param {
+                if edge.source_kind.is_param() {
                     ret_terms.push(ViewTerm::param(edge.param_slot));
                 }
             }
@@ -20697,7 +20743,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let returns_param = contract
             .reachability
             .iter()
-            .any(|e| e.source_kind == ReachSourceKind::Param);
+            .any(|e| e.source_kind.is_param());
         let connects_param = contract.footprint.iter().any(|fp| {
             fp.kind == FootprintKind::Connect && fp.root_kind == FootprintRootKind::Param
         });
@@ -21208,9 +21254,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             let mut param_edges = Vec::new();
             append_parametric_reachability(self.pt.fcu, impl_sig.sig, &mut param_edges);
             for pe in param_edges {
-                if pe.source_kind == ReachSourceKind::Param
-                    && !parametric_slots.contains(&pe.param_slot)
-                {
+                if pe.source_kind.is_param() && !parametric_slots.contains(&pe.param_slot) {
                     parametric_slots.push(pe.param_slot);
                 }
             }
@@ -22328,7 +22372,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     field_index: path.clone(),
                     strength: DepStrength::Alive,
                 };
-                if !self.output.reachability.contains(&edge) {
+                if !self.output.reachability.contains(&edge) && !self.covered_inline_field(&edge) {
                     self.output.reachability.push(edge);
                 }
             }
@@ -22346,7 +22390,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     let before_len = param_edges.len();
                     append_parametric_reachability(self.pt.fcu, sig.sig, &mut param_edges);
                     for pe in param_edges.into_iter().skip(before_len) {
-                        if pe.source_kind == ReachSourceKind::Param {
+                        if pe.source_kind.is_param() {
                             declared.push((pe.param_slot, Projection::Whole));
                             if !self.output.reachability.contains(&pe) {
                                 self.output.reachability.push(pe);
@@ -22361,7 +22405,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     [((u32, Projection), Option<(ExprId, ExprId)>); 4],
                 > = SmallVec::new();
                 for edge in edges {
-                    if edge.source_kind == ReachSourceKind::Param
+                    if edge.source_kind.is_param()
                         && !declared
                             .iter()
                             .any(|(s, p)| *s == edge.param_slot && p.covers(&edge.field_index))
@@ -23083,6 +23127,7 @@ pub fn verify_memory_effects(
     // accesses that may not occur on every branch of the implementation.
     for g in SignatureGuarantee::decode(words) {
         if let Some(edge) = ReachabilityEdge::from_guarantee(g)
+            && !verifier.covered_inline_field(&edge)
             && !verifier.output.reachability.contains(&edge)
         {
             verifier.output.reachability.push(edge);

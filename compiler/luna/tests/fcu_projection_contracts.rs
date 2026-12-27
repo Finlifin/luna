@@ -799,3 +799,79 @@ pub fn main() -> i32 {
         }
     }
 }
+
+#[test]
+fn private_reach_distinguishes_a_field_address_from_a_buffer_view() {
+    let dir = TempDir::new("field_slot");
+    let sysroot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let source = r#"use std.prelude.*;
+struct Table { data: Vec<u32>, }
+struct Session { table: Table, }
+struct Info { table: *Table, }
+fn snapshot(s: *Session) -> &s Info { Info { table: s.table } }
+fn append(s: *Session) { s.table.data.push(42u32); }
+fn count(info: *Info) -> usize { info.table.*.data.len() }
+fn run(s: *Session) -> usize {
+    let result = snapshot(s);
+    append(s);
+    count(result.ref)
+}
+"#;
+    let quote = |code: &str| {
+        code.replace(
+            "fn run(s: *Session) -> usize {",
+            "fn run() -> usize\nwhere quote s: *Session\n{\n    let marker = 1u32;",
+        )
+    };
+    let buffer = source
+        .replace("table: *Table", "table: Slice<u32>")
+        .replace("table: s.table", "table: s.table.data.as_slice()")
+        .replace("info.table.*.data.len()", "info.table.*.len()");
+    let mixed = source
+        .replace("table: *Table,", "table: *Table, body: Slice<u32>,")
+        .replace(
+            "Info { table: s.table }",
+            "Info { table: s.table, body: s.table.data.as_slice() }",
+        );
+    let wrong = source
+        .replace("struct Session {", "struct Session { other: Table,")
+        .replace("&s Info", "&s.other Info");
+    let dead = format!(
+        "{source}\n{}",
+        r#"
+fn stale() -> Info {
+    var s = Session { table: Table { data: Vec<u32>.new() } };
+    snapshot(s.ref)
+}
+"#
+    );
+    for (name, code, error) in [
+        ("slot", source.to_owned(), None),
+        ("quoted_slot", quote(source), None),
+        ("inferred_slot", source.replace("&s Info", "Info"), None),
+        ("quoted_buffer", quote(&buffer), Some("E7302")),
+        ("buffer", buffer, Some("E7302")),
+        ("mixed", mixed, Some("E7302")),
+        ("wrong_field", wrong, Some("E7304")),
+        ("dead", dead, Some("E7306")),
+    ] {
+        let path = dir.join(format!("{name}.fl"));
+        fs::write(&path, code).unwrap();
+        let report = check_path_fcu(&path, &sysroot, &dir.join("cache"), 2).unwrap();
+        let diagnostics = report.diagnostics.join("\n");
+        assert_eq!(
+            report.error_count as usize,
+            usize::from(error.is_some()),
+            "{name}\n{diagnostics}"
+        );
+        if let Some(code) = error {
+            assert!(diagnostics.contains(code), "{name}\n{diagnostics}");
+        }
+        if name == "quoted_buffer" {
+            assert!(
+                diagnostics.contains("environment parameter `s`"),
+                "{diagnostics}"
+            );
+        }
+    }
+}
