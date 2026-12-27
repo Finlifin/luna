@@ -1164,3 +1164,25 @@ test lexical_hits_watch_only_the_absent_slots_before_the_winner {
         std.panic.assert(not base.tree.invalidated(inner, ExportSlotKey { module: id, name: value }));
     }
 }
+
+test retained_asts_reject_a_replaced_map_at_the_same_address {
+    var map = SourceMap.new();
+    var pool = StringPool.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let file = map.add("same.fl", "pub const old_value = 1;");
+    let inputs = [PackageSources.new(pkg, sym(pool.ref, "app"), file)];
+    let result = build_package_set_base_with_asts(inputs.as_slice(), map.ref, pool.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic"),
+    }
+    var built = result.unwrap();
+    let root = built.base.tree.package_root(pkg).unwrap();
+    let generation = map.generation();
+    map = SourceMap.new();
+    let replacement = map.add("same.fl", "pub const new_value = 2;");
+    std.panic.assert_eq(file, replacement);
+    std.panic.assert(generation != map.generation());
+    std.panic.assert(built.asts.take<map.ref, replacement>(root).is_none());
+    std.panic.assert_eq(built.asts.retained_count(), 1usize);
+    built.asts.clear();
+    std.panic.assert(built.asts.is_empty());
+}

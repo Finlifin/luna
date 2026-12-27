@@ -1,0 +1,66 @@
+{-
+    Source-independent storage for the default-allocator parser cache.
+    Only owned columns and scalar identities survive detachment. FileId
+    selects an immutable snapshot within one SourceMap generation.
+-}
+use ast.{AstColdRow, AstHotRow, AstId, AstTree, Atom, Header, TopLevelEntry}
+use soa_kit.SoaVec;
+use source_map.{FileId, SourceMap}
+use std.prelude.*;
+
+pub struct AstSnapshot {
+    generation: u64,
+    source: FileId,
+    hot: SoaVec<AstHotRow>,
+    cold: SoaVec<AstColdRow>,
+    extra: Vec<u32>,
+    atoms: Vec<Atom>,
+    modifiers: Vec<Header>,
+    top_levels: Vec<TopLevelEntry>,
+    root: ?AstId,
+    reused: usize,
+    had_errors: bool,
+}
+
+impl AstSnapshot {
+    pub fn detach(tree: AstTree<map, file>) -> &tree.hot &tree.cold Self
+    where quote map: *SourceMap, quote file: FileId,
+    {
+        Self {
+            generation: map.generation(),
+            source: file,
+            hot: tree.hot,
+            cold: tree.cold,
+            extra: tree.extra,
+            atoms: tree.atoms,
+            modifiers: tree.modifiers,
+            top_levels: tree.top_levels,
+            root: tree.root,
+            reused: tree.reused,
+            had_errors: tree.had_errors,
+        }
+    }
+
+    pub fn belongs_to(*self) -> bool
+    where quote map: *SourceMap, quote file: FileId,
+    {
+        self.generation.* == map.generation() and self.source.* == file
+    }
+
+    pub fn restore(self) -> &self.hot &self.cold ?AstTree<map, file>
+    where quote map: *SourceMap, quote file: FileId,
+    {
+        return null while not self.belongs_to<map, file>();
+        AstTree<map, file> {
+            hot: self.hot,
+            cold: self.cold,
+            extra: self.extra,
+            atoms: self.atoms,
+            modifiers: self.modifiers,
+            top_levels: self.top_levels,
+            root: self.root,
+            reused: self.reused,
+            had_errors: self.had_errors,
+        }
+    }
+}
