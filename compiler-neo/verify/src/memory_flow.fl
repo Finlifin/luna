@@ -691,7 +691,7 @@ impl:origins Analysis {
         }
 
         return false while not (op
-            matches .mem_ptr_addr or .mem_ptr_read or .mem_borrow_str or .mem_representation_byte);
+            matches .mem_ptr_addr or .mem_ptr_read or .atomic_load or .mem_borrow_str or .mem_representation_byte);
         return error VerifyErr.CfgMalformed while inputs.len_usize() != op.arity();
         let body = self.body.*;
         let base = extra_expr(body, inputs, 0usize)!;
@@ -700,8 +700,8 @@ impl:origins Analysis {
         return error VerifyErr.CfgMalformed while self.fc.*.pool.tag_of(ptr.core) != RawTermTag.pointer;
         for i in 1usize..inputs.len_usize() {
             let offset = extra_expr(body, inputs, i)!;
-            return error VerifyErr.CfgMalformed while body.ty_of(offset)
-                != TypeRef.pure_core(TermId.ty_usize);
+            let arg_type = if op == .atomic_load { TermId.ty_u8 } else { TermId.ty_usize }
+            return error VerifyErr.CfgMalformed while body.ty_of(offset) != TypeRef.pure_core(arg_type);
         }
 
         op match {
@@ -712,11 +712,21 @@ impl:origins Analysis {
                     graph.clear_unescaped_addr(origins.get(i).unwrap());
                 }
             },
-            .mem_ptr_read => {
+            .mem_ptr_read or .atomic_load => {
                 return error VerifyErr.CfgMalformed while self.fc.*.pool.data_of(ptr.core)
                     != result.core.raw_u32()
                     or ptr.env != result.env;
                 self.pointers(graph, id, base, null, false)!;
+                if op == .atomic_load {
+                    self
+                        .output
+                        .resources
+                        .record(
+                            Fact { action: .system_event, place: Place.EXTERNAL },
+                            id,
+                            .fc = self.fc.*,
+                        )!;
+                }
             },
             .mem_representation_byte => {
                 return error VerifyErr.CfgMalformed while result != TypeRef.pure_core(TermId.ty_u8);
