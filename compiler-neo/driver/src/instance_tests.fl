@@ -140,6 +140,12 @@ test numeric_conversions_and_comparisons_consume_comptime_inputs {
     assert_instance_exit(source.as_str(), "numeric_boundary");
 }
 
+test product_lowering_preserves_operand_effects_and_empty_products {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/product_effects.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "product_effects");
+}
+
 test sparse_enum_casts_preserve_declared_codes_and_pattern_identity {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/enum_codes.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();

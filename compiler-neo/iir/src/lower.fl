@@ -318,6 +318,8 @@ impl Lower {
                 if selector == RawOp.ENUM_VARIANT_INDEX_PTR => self.variant_index(frame, operand),
             .reflection(.binary { op, left, right })
                 if op == RawOp.field_ptr => self.reflected_pointer(frame, left, right, null),
+            .reflection(.binary { op, left, right })
+                if op matches .list_concat or .tuple_append => self.product(frame, op, left, right),
             .reflection(.projection { op, subject, variant, field })
                 if op
                     == RawOp.enum_variant_field_ptr =>

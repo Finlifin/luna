@@ -1461,6 +1461,84 @@ test frozen_data_reads_materialize_literals_without_runtime_storage {
     std.panic.assert_eq(x, term);
 }
 
+fn product_type(fc: *Fcu, head: DeclId, list: DeclId, items: Slice<TermId>) -> TypeRef {
+    var words = Vec<u32>.new();
+    words.push(list.raw_u32());
+    words.push(u32.MAX);
+    words.push(items.len().as(u32));
+    for i in 0usize..items.len() {
+        words.push(items[i].raw_u32());
+    }
+    let pack = fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice());
+    TypeRef.pure_core(fc.pool.application(RawTermTag.normal_form_type, head, [pack].as_slice()))
+}
+
+test product_operations_preserve_order_and_reject_mistyped_fields {
+    for op in [RawOp.list_concat, RawOp.tuple_append] {
+        for valid in [true, false] {
+            var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+            let head = fc.decls.add();
+            let list = fc.decls.add();
+            std.panic.assert(fc.decls.set_fields(head, Slice<TermId>.empty(), .kind = .product));
+            let lhs = product_type(fc.ref, head, list, [TermId.ty_u32, TermId.ty_bool].as_slice());
+            let rhs = if op == RawOp.tuple_append {
+                TypeRef.pure_core(TermId.ty_u16)
+            } else {
+                product_type(fc.ref, head, list, [TermId.ty_u16].as_slice())
+            }
+            let end = if valid { TermId.ty_u16 } else { TermId.ty_u32 }
+            let result = product_type(fc.ref, head, list, [TermId.ty_u32, TermId.ty_bool, end].as_slice());
+            let decl = fc.decls.add();
+            var b = BodyIrBuilder.new(decl);
+            var reads = Vec<luna_body_ir.ExprId>.new();
+            for t in [lhs, rhs] {
+                let slot = b.push_local(LocalMeta {
+                    name: SymId.empty,
+                    ty: t,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: true,
+                }).unwrap();
+                reads.push(b.local_read(slot).unwrap());
+            }
+            let pair = b.binary(op, reads.get(0usize).unwrap(), reads.get(1usize).unwrap(), result).unwrap();
+            let body = b.finish(pair).unwrap();
+            let summary = certificate();
+            let ir = lower_body(
+                fc.ref,
+                body.ref,
+                summary.ref,
+                Slice<u32>.empty(),
+                logical(decl),
+                physical(decl),
+                Slice<TypeRef>.empty(),
+            )! {
+                IirVerifyErr.MalformedTypeRef => {
+                    std.panic.assert(not valid);
+                    continue;
+                },
+                e => std.panic.panic("failed to lower product {}", e'tag_name),
+            }
+            std.panic.assert(valid);
+            verify_iir.verify_iir_unit(ir.ref, fc.pool.ref).unwrap();
+            let root = IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+            let .block(block) = root else { std.panic.panic("expected ordered product"); }
+            let n = block.statements.len().as(usize);
+            std.panic.assert_eq(n, (op == RawOp.list_concat).select(3usize, 2usize));
+            let value = IirInstView<.unit = ir.ref> { id: ir.input(block.statements, n - 1usize).unwrap() }
+            let .tuple_value(items) = value else { std.panic.panic("expected tuple"); }
+            std.panic.assert_eq(items.len(), 3usize);
+            for i in 0usize..2usize {
+                let field = IirInstView<.unit = ir.ref> { id: ir.input(items, i).unwrap() }
+                let .anon_field(projection) = field else { std.panic.panic("expected field"); }
+                std.panic.assert_eq(projection.index, i.as(u32));
+                std.panic.assert_eq(ir.op_of(projection.base), RawIirOp.local);
+            }
+        }
+    }
+}
+
 test enum_variant_index_is_checked_after_specialization {
     for is_enum in [true, false] {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());

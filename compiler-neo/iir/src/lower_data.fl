@@ -546,6 +546,95 @@ impl:values Lower {
         }
     }
 
+    -- A generic product can retain its operation until the actual list
+    -- arguments have been substituted. Resolve fields through the ordinary
+    -- representation query and keep each field's own runtime environment.
+    fn product_fields(*self, t: TypeRef) -> !IirVerifyErr Vec<TypeRef> {
+        return Vec<TypeRef>.new() while t.core == TermId.ty_unit or t.core == TermId.ty_void;
+        let fc = self.fc.*;
+        let head = luna_resolution.nominal_head(fc, t.core).ok_or(IirVerifyErr.PendingComptimeType)!;
+        let decl = fc.metadata(head)! {
+            _ => return error IirVerifyErr.MalformedTypeRef,
+        }
+        return error IirVerifyErr.PendingComptimeType while decl.kind != .product;
+        luna_resolution.resource_fields(fc, t, .require_resolved = true)! {
+            _ => return error IirVerifyErr.PendingComptimeType,
+        }
+    }
+
+    fn unpack_product(
+        *self,
+        f: Frame,
+        value: IirInstId,
+        owner: TypeRef,
+        steps: *Packet,
+        elements: *Packet,
+    ) -> !IirVerifyErr void {
+        let fields = self.product_fields(owner)!;
+        if fields.is_empty() {
+            -- Empty operands can still have observable effects.
+            steps.push(value);
+            return;
+        }
+
+        -- Instruction references are expression edges. Sharing a producer
+        -- between projections would repeat it on a recursive backend.
+        let slot = self.out.*.locals.len();
+        return error IirVerifyErr.InvalidControlTarget while slot >= u32.MAX.as(usize);
+        self.out.*.locals.push(owner);
+        if not self.out.*.local_is_copy.is_empty() {
+            self.out.*.local_is_copy.push(false);
+        }
+        var binding = f;
+        binding.ty = luna_pool.TypeId.from_term(self.fc.*.pool, TermId.ty_void).unwrap();
+        binding.env = luna_pool.RuntimeEnvId.empty;
+        steps.push(self.emit_1_1(binding, RawIirOp.let_local, value, slot.as(u32)));
+        var source = f;
+        source.ty = self.out.*.ty_of(value).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        source.env = owner.env;
+        let read = self.push(source, RawIirOp.local, slot.as(u64));
+        for i in 0usize..fields.len() {
+            let item = fields.get(i).unwrap();
+            var field = f;
+            field.ty = luna_pool.TypeId.from_term(self.fc.*.pool, item.core).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            field.env = item.env;
+            elements.push(self.emit_1_1(field, RawIirOp.anon_field, read, i.as(u32)));
+        }
+    }
+
+    fn product(
+        *self,
+        f: Frame,
+        op: RawOp,
+        left: ExprId,
+        right: ExprId,
+    ) -> !IirVerifyErr IirInstId {
+        let result = TypeRef.with_env(f.ty.term(), f.env);
+        let expected = self.product_fields(result)!;
+        var steps = Packet.new();
+        var elements = Packet.new();
+        for part in 0usize..2usize {
+            let value = self.visit(if part == 0usize { left } else { right })!;
+            let core = self.out.*.ty_of(value).ok_or(IirVerifyErr.MalformedTypeRef)!.term();
+            let env = self.out.*.env_of(value).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+            if part == 1usize and op == RawOp.tuple_append {
+                elements.push(value);
+            } else {
+                self.unpack_product(f, value, TypeRef.with_env(core, env), steps.ref, elements.ref)!;
+            }
+        }
+        return error IirVerifyErr.MalformedTypeRef while expected.len() != elements.inputs.len();
+        for i in 0usize..expected.len() {
+            let item = expected.get(i).unwrap();
+            let value = elements.inputs.get(i).unwrap();
+            return error IirVerifyErr.MalformedTypeRef while self.out.*.ty_of(value).unwrap().term() != item.core
+                or self.out.*.env_of(value) != item.env;
+        }
+        steps.push(self.emit(f, RawIirOp.tuple, elements.ref));
+        steps.word(1u32);
+        self.emit(f, RawIirOp.block, steps.ref)
+    }
+
     fn aggregate(*self, f: Frame, a: AggregateExpr) -> !IirVerifyErr IirInstId {
         a match {
             .field { op, value, index } => {
