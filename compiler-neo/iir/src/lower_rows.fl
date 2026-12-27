@@ -58,6 +58,31 @@ test runtime_carriers_discard_only_verified_reach_paths {
     std.panic.assert_eq(value_core(pool.ref, formal).unwrap(), formal);
 }
 
+test pointer_payload_and_loaded_callback_share_a_carrier {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    let resolver = InstanceTypes { fc: fc.ref }
+    let words = [TermId.ty_u32.raw_u32(), 1u32, TermId.ty_u32.raw_u32(), 0u32];
+    let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    let selector = luna_pool.CallbackPredicate.nonescaping_args.selector();
+    let guard = pool.alloc_term(RawTermTag.val_int, selector);
+    let args = [sig.raw_u32(), guard.raw_u32()];
+    let callback = pool.intern(RawTermTag.refinement, 0u32, args.as_slice());
+    let field = pool.alloc_term(RawTermTag.pointer, callback.raw_u32());
+    let optional = pool.alloc_term(RawTermTag.optional, field.raw_u32());
+    let expected = pool.alloc_term(RawTermTag.pointer, sig.raw_u32());
+    let owner = fc.decls.add();
+    let nominal = pool.application(RawTermTag.normal_form_type, owner, [field].as_slice());
+    let ordinary = pool.intern(RawTermTag.refinement, 0u32, [sig.raw_u32(), TermId.val_true.raw_u32()].as_slice());
+    let other = pool.alloc_term(RawTermTag.pointer, ordinary.raw_u32());
+    std.panic.assert_eq(resolver.resolve(TypeRef.pure_core(callback)).unwrap().ty.core, sig);
+    std.panic.assert_eq(resolver.resolve(TypeRef.pure_core(field)).unwrap().ty.core, expected);
+    let nested = resolver.resolve(TypeRef.pure_core(optional)).unwrap().ty.core;
+    std.panic.assert_eq(fc.ref.pool.data_of(nested), expected.raw_u32());
+    std.panic.assert_eq(resolver.resolve(TypeRef.pure_core(nominal)).unwrap().ty.core, nominal);
+    std.panic.assert_eq(resolver.resolve(TypeRef.pure_core(other)).unwrap().ty.core, other);
+}
+
 fn publish_pure_signature(fc: *Fcu, id: DeclId, result: TermId, args: Slice<TermId>) {
     let pool = fc.pool;
     var words = Vec<u32>.new();
@@ -192,6 +217,12 @@ test nested_effect_and_callable_carriers_use_frozen_declarations {
     let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let reach_words = [TermId.ty_u32.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()];
     let reached = pool.intern(RawTermTag.refinement, 0u32, reach_words.as_slice());
+    let direct = pool.effect_result(reached, op_decl, Slice<TermId>.empty());
+    let direct_result = resolver.resolve(TypeRef.pure_core(direct)).unwrap();
+    let expected = pool.effect_result(TermId.ty_u32, op_decl, Slice<TermId>.empty());
+    std.panic.assert_eq(direct_result.ty, TypeRef.pure_core(expected));
+    std.panic.assert(not direct_result.row_emptied);
+
     let deferred = pool.error_result(reached, [delayed].as_slice());
 
     -- Effect-qualified deferred result strips the verified reachability path.
