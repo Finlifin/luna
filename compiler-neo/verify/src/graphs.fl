@@ -231,6 +231,7 @@ fn immutable_storage(
     .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
 ) -> bool {
     return true while p.root == .constant;
+    return false while distinct_singleton_payload(fc, p);
     return false while p.root != .global
         or (p.indirect != 0u32 and not (allow_array and p.depth == 1u32 and p.indirect == 1u32));
     let unit? = fc else { return false; }
@@ -324,6 +325,23 @@ fn stateless_global_singleton(fc: ?*luna_fcu.Fcu, p: Place) -> bool {
     }
     let lay? = ty_layout else { return false; }
     lay.size == 0u64
+}
+
+-- A dependency on an immutable empty owner still supplies the
+-- lifetime of separate storage. Do not confuse that storage with
+-- bytes of the owner, or a global pointer stored in the owner.
+fn distinct_singleton_payload(fc: ?*luna_fcu.Fcu, p: Place) -> bool {
+    return false while not p.distinct_payload or p.root != .global;
+    let root = Place { root: .global, ordinal: p.ordinal }
+    return false while not stateless_global_singleton(fc, root);
+    let unit? = fc else { return false; }
+    let decl? = luna_base.DeclId.new(p.ordinal) else { return false; }
+    let saved = unit.signature(decl)! {
+        _ => return false,
+    }
+    let ty? = saved else { return false; }
+    let core = alias_domain.peel_type(unit.pool, ty.term());
+    unit.pool.tag_of(core) matches .nominal or .nominal_nullary
 }
 
 fn indirect_return_allowed(
@@ -690,7 +708,7 @@ impl ResourceGraph {
                 ) while fact.action == .kill
                 and (p.root matches .param or .env_param)
                 and not (self.permits_default_allocation_kill(fact, id, fc, body)!);
-            if p.root == .global or p.root == .tls {
+            if p.root == .tls or (p.root == .global and not distinct_singleton_payload(fc, p)) {
                 return error VerifyErr.FootprintExceeded(issue) while fact.action != .returned;
             }
         }

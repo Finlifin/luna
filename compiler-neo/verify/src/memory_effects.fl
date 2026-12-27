@@ -277,6 +277,37 @@ fn field_index(body: *BodyIr, id: ExprId) -> ?u32 {
     }
 }
 
+-- A quote returned as a pointer may be its lifetime anchor.
+-- Keep the root intact until specialization proves that it is
+-- an empty singleton. Only types that cannot be such a singleton
+-- can establish this distinction.
+fn quoted_pointer_target(fc: *Fcu, body: *BodyIr, id: ExprId, formal: Place, source: Place) -> bool {
+    return false while not (formal.root matches .impl_quote or .env_param)
+        or formal.depth != 0u32
+        or formal.projection.is_some()
+        or not (source.root matches .impl_quote or .env_param or .global)
+        or source.depth != 0u32
+        or source.projection.is_some();
+    let ty? = body.ty_of(id) else { return false; }
+    let pool = fc.pool;
+    let carrier = alias_domain.peel_type(pool, ty.core);
+    return false while pool.tag_of(carrier) != RawTermTag.pointer;
+    let raw? = TermId.from_raw(pool.data_of(carrier)) else { return false; }
+    let pointee = alias_domain.peel_type(pool, raw);
+    let tag = pool.tag_of(pointee);
+    if tag matches .nominal or .nominal_nullary {
+        let head? = luna_resolution.nominal_head(fc, pointee) else { return false; }
+        let meta = fc.metadata(head)! {
+            _ => return false,
+        }
+        return meta.kind == .structure and not meta.fields.is_empty();
+    }
+    pool.integer_shape(pointee).is_some()
+        or (pointee matches .ty_bool or .ty_char or .ty_usize or .ty_isize
+            or .ty_f16 or .ty_f32 or .ty_f64 or .ty_bf16)
+        or (tag matches .pointer or .function or .optional or .primitive_bitvec)
+}
+
 -- Field pointers preserve the value receiver's storage. A pointer
 -- loaded from that storage has a different target, even if the two
 -- values share a dependency origin in the memory graph.
@@ -2130,7 +2161,11 @@ impl Analysis {
                 continue while self.fc.*.pool.tag_of(carrier) != RawTermTag.pointer;
             }
             if f.action == .returned {
-                self.return_path(graph, id, p, 4u32, .elements = elements, .result_view = result_view)!;
+                var path = p;
+                if quoted_pointer_target(self.fc.*, self.body.*, id, f.place, p) {
+                    path.distinct_payload = true;
+                }
+                self.return_path(graph, id, path, 4u32, .elements = elements, .result_view = result_view)!;
                 continue;
             }
 

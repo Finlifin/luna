@@ -397,3 +397,55 @@ test mounted_cleanup_checks_follow_the_selected_implementation {
         }
     }
 }
+
+test quoted_reach_preserves_lifetime_without_freezing_separate_storage {
+    let cases = [
+        "use std.mem.Box; "
+        "fn make() -> *u32 { Box<u32>.new(3u32).into_raw() } "
+        "pub fn main() -> i32 { let p = make(); p.* = 42u32; "
+        "let b = unsafe { Box<u32>.from_raw(p) } b.get().as(i32) }",
+        "struct Marker {} const GLOBAL: Marker = Marker {} "
+        "fn borrow() -> &value *Marker where quote value: lift *Marker { value } "
+        "pub fn main() -> i32 { let p = borrow<GLOBAL.ref>(); p.* = Marker {}; 0 }",
+        "struct Holder { value: u32, } const GLOBAL: Holder = Holder { value: 8u32 } "
+        "fn field_of() -> &owner *u32 where quote owner: lift *Holder { owner.value } "
+        "pub fn main() -> i32 { let p = field_of<GLOBAL.ref>(); p.* = 5u32; 0 }",
+        "use std.mem.{AllocErr, ArenaAllocator, Box} "
+        "fn leave() -> !AllocErr *u32 { var arena = ArenaAllocator.new(); "
+        "let b = Box<u32, .A = ArenaAllocator, .allocator = arena.ref>.new(3u32)!; b.into_raw() } "
+        "pub fn main() -> i32 { let _ = leave(); 0 }",
+        "use std.mem.{AllocErr, Allocator, Box, DefaultAllocator} "
+        "fn roundtrip(x: u32) -> !AllocErr u32 where A :- Allocator, quote alloc: lift *A "
+        "{ let b = Box<u32, .A = A, .allocator = alloc>.try_new(x)!; "
+        "let p = b.into_raw(); p.* = p.* + 1u32; "
+        "let r = unsafe { Box<u32, .A = A, .allocator = alloc>.from_raw(p) } r.get() } "
+        "pub fn main() -> i32 { roundtrip<DefaultAllocator, DefaultAllocator.default>(41u32).unwrap().as(i32) }",
+        "struct Marker {} const GLOBAL: Marker = Marker {} "
+        "fn write_back() where quote value: lift *Marker { value.* = Marker {}; } "
+        "pub fn main() -> i32 { write_back<GLOBAL.ref>(); 0 }",
+    ];
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    var options = SessionOptions.default_options();
+    options.backend = .tpde;
+    var engine = DriverEngine.new(options);
+    for i in 0usize..cases.len() {
+        let name = std.fmt.format("/tmp/luna-quoted-{}-{}.fl", std.process.id(), i);
+        let request = SemanticRequest {
+            path: name.as_str(),
+            sysroot: "library",
+            cache_dir: scratch.path.as_str(),
+        }
+        engine.set_overlay(name.as_str(), cases[i].*).unwrap();
+        let result = engine.execute_semantic(.run_cmd, request).unwrap();
+        if i == 0usize or i == 4usize {
+            std.panic.assert(result.diagnostics.is_empty());
+            std.panic.assert_eq(result.exit_code, 42i32);
+        } else {
+            let expected = if i == 3usize { luna_base.diag_codes.E7306 } else { luna_base.diag_codes.E7301 }
+            std.panic.assert_eq(result.exit_code, 1i32);
+            std.panic.assert(not result.diagnostics.is_empty());
+            std.panic.assert_eq(result.diagnostics[0usize].code.*, expected);
+        }
+    }
+}
