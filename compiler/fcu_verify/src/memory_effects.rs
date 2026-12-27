@@ -727,6 +727,73 @@ pub(crate) fn append_parametric_reachability(
     }
 }
 
+// A join may replay a whole branch's writes. Keep the first-occurrence
+// order for diagnostic tie breaking, and avoid a scan per replayed path
+// when a resource has accumulated many independent projections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectionWrites<K: Eq + std::hash::Hash> {
+    entries: Vec<(K, u32, ExprId)>,
+    positions: Option<Box<FxHashMap<K, usize>>>,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> ProjectionWrites<K> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            positions: None,
+        }
+    }
+
+    fn record(&mut self, key: K, epoch: u32, site: ExprId) {
+        if self.positions.is_none() && self.entries.len() >= 16 {
+            self.positions = Some(Box::new(
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (k, _, _))| (k.clone(), i))
+                    .collect(),
+            ));
+        }
+        let position = if let Some(map) = self.positions.as_mut() {
+            *map.entry(key.clone()).or_insert(self.entries.len())
+        } else {
+            self.entries
+                .iter()
+                .position(|(k, _, _)| *k == key)
+                .unwrap_or(self.entries.len())
+        };
+        if let Some((_, previous, cause)) = self.entries.get_mut(position) {
+            if epoch > *previous {
+                *previous = epoch;
+                *cause = site;
+            }
+        } else {
+            self.entries.push((key, epoch, site));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn projection_writes_preserve_first_site_at_equal_epochs_and_depth_ranges() {
+    let mut events = ProjectionWrites::new();
+    for i in 0..64 {
+        events.record((Projection::fields(&[0, i]), 1u8, 2u8), 5, ExprId::new(i));
+    }
+    let mut fork = events.clone();
+    let path = Projection::fields(&[0, 7]);
+    for epoch in [4, 5] {
+        fork.record((path.clone(), 1, 2), epoch, ExprId::new(100));
+    }
+    assert_eq!(fork, events);
+    fork.record((path.clone(), 1, 2), 6, ExprId::new(101));
+    fork.record((path, 2, 2), 5, ExprId::new(102));
+    assert_eq!(fork.entries.len(), 65);
+    assert_eq!(fork.entries[7].2, ExprId::new(101));
+    assert_eq!(fork.entries[64].2, ExprId::new(102));
+    assert_eq!(events.entries[7].2, ExprId::new(7));
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ResourceNode {
     origin: ResourceOrigin,
@@ -736,7 +803,7 @@ struct ResourceNode {
     interior_generation: u32,
     nested_generation: u32,
     interior_gen_bump_expr: ExprId,
-    interior_kills: Vec<(Projection, u32, u8, u8, ExprId)>,
+    interior_kills: ProjectionWrites<(Projection, u8, u8)>,
     /// Whole-value overwrite/rebind epoch (bumped on `AssignLocal`/`AssignPlace`/`WritePtr`
     /// overwriting a `Drop`-owning resource or whole-slot `kill`, NOT on interior buffer
     /// reallocations like `ArenaAllocator.allocate` during `String.push_str`; Issue 0089).
@@ -744,7 +811,7 @@ struct ResourceNode {
     rebind_bump_expr: ExprId,
     reallocated: bool,
     layout_epoch: u32,
-    layout_writes: Vec<(Projection, u32, ExprId)>,
+    layout_writes: ProjectionWrites<Projection>,
     decl_expr: ExprId,
     is_enum: bool,
     /// When `Some(depth)`, this node represents a lexical-block/loop-iteration-scoped stack
@@ -784,19 +851,8 @@ impl ResourceNode {
         }
         self.interior_gen_bump_expr = site;
         self.reallocated = true;
-        if let Some((_, previous, _, _, cause)) = self
-            .interior_kills
-            .iter_mut()
-            .find(|(f, _, lo, hi, _)| f == field && *lo == min_depth && *hi == max_depth)
-        {
-            if epoch > *previous {
-                *previous = epoch;
-                *cause = site;
-            }
-        } else {
-            self.interior_kills
-                .push((field.clone(), epoch, min_depth, max_depth, site));
-        }
+        self.interior_kills
+            .record((field.clone(), min_depth, max_depth), epoch, site);
     }
 
     fn interior_invalidation(&self, dep: &ViewDep) -> Option<ExprId> {
@@ -810,19 +866,20 @@ impl ResourceNode {
         let dep_depth = dep.effective_buffer_depth();
         let matched = self
             .interior_kills
+            .entries
             .iter()
-            .filter(|(field, epoch, min_depth, max_depth, _)| {
+            .filter(|((field, min_depth, max_depth), epoch, _)| {
                 *epoch > ig
                     && dep_depth >= *min_depth
                     && dep_depth <= *max_depth
                     && (!can_use_field || !field.disjoint(&dep.field))
             })
-            .max_by_key(|(_, epoch, _, _, _)| *epoch)
-            .map(|(_, _, _, _, site)| *site);
+            .max_by_key(|(_, epoch, _)| *epoch)
+            .map(|(_, _, site)| *site);
         if matched.is_some() {
             return matched;
         }
-        if self.interior_kills.is_empty() {
+        if self.interior_kills.entries.is_empty() {
             Some(self.interior_gen_bump_expr)
         } else {
             None
@@ -833,16 +890,7 @@ impl ResourceNode {
     // which sibling was replaced, especially after a branch join.
     fn record_layout_write(&mut self, field: &Projection, epoch: u32, site: ExprId) {
         self.layout_epoch = self.layout_epoch.max(epoch);
-        if let Some((_, previous, cause)) =
-            self.layout_writes.iter_mut().find(|(f, _, _)| f == field)
-        {
-            if epoch > *previous {
-                *previous = epoch;
-                *cause = site;
-            }
-        } else {
-            self.layout_writes.push((field.clone(), epoch, site));
-        }
+        self.layout_writes.record(field.clone(), epoch, site);
     }
 
     fn layout_invalidation(&self, dep: &ViewDep) -> Option<ExprId> {
@@ -850,6 +898,7 @@ impl ResourceNode {
             return None;
         }
         self.layout_writes
+            .entries
             .iter()
             .filter(|(field, epoch, _)| *epoch > dep.layout_epoch && !field.disjoint(&dep.field))
             .max_by_key(|(_, epoch, _)| *epoch)
@@ -1314,12 +1363,12 @@ impl TwoGraphState {
                 interior_generation: 0,
                 nested_generation: 0,
                 interior_gen_bump_expr: ExprId::NONE,
-                interior_kills: Vec::new(),
+                interior_kills: ProjectionWrites::new(),
                 rebind_generation: 0,
                 rebind_bump_expr: ExprId::NONE,
                 reallocated: false,
                 layout_epoch: 0,
-                layout_writes: Vec::new(),
+                layout_writes: ProjectionWrites::new(),
                 decl_expr: ExprId::NONE,
                 is_enum,
                 scoped_stack_depth: None,
@@ -1543,12 +1592,12 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
-            interior_kills: Vec::new(),
+            interior_kills: ProjectionWrites::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_writes: Vec::new(),
+            layout_writes: ProjectionWrites::new(),
             decl_expr: expr,
             is_enum: false,
             scoped_stack_depth: None,
@@ -1572,12 +1621,12 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
-            interior_kills: Vec::new(),
+            interior_kills: ProjectionWrites::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_writes: Vec::new(),
+            layout_writes: ProjectionWrites::new(),
             decl_expr: expr,
             is_enum: false,
             scoped_stack_depth: Some(depth),
@@ -1601,12 +1650,12 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
-            interior_kills: Vec::new(),
+            interior_kills: ProjectionWrites::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_writes: Vec::new(),
+            layout_writes: ProjectionWrites::new(),
             decl_expr: expr,
             is_enum: false,
             scoped_stack_depth: None,
@@ -1632,12 +1681,12 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
-            interior_kills: Vec::new(),
+            interior_kills: ProjectionWrites::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_writes: Vec::new(),
+            layout_writes: ProjectionWrites::new(),
             decl_expr: expr,
             is_enum: false,
             scoped_stack_depth: None,
@@ -1659,12 +1708,12 @@ impl TwoGraphState {
             interior_generation: 0,
             nested_generation: 0,
             interior_gen_bump_expr: ExprId::NONE,
-            interior_kills: Vec::new(),
+            interior_kills: ProjectionWrites::new(),
             rebind_generation: 0,
             rebind_bump_expr: ExprId::NONE,
             reallocated: false,
             layout_epoch: 0,
-            layout_writes: Vec::new(),
+            layout_writes: ProjectionWrites::new(),
             decl_expr: ExprId::NONE,
             is_enum: false,
             scoped_stack_depth: None,
@@ -1854,10 +1903,12 @@ impl TwoGraphState {
                 self.nodes[i].rebind_bump_expr = other.nodes[i].rebind_bump_expr;
                 self.nodes[i].reallocated |= other.nodes[i].reallocated;
             }
-            for (field, epoch, min_depth, max_depth, site) in &other.nodes[i].interior_kills {
+            for ((field, min_depth, max_depth), epoch, site) in
+                &other.nodes[i].interior_kills.entries
+            {
                 self.nodes[i].record_interior_kill(field, *epoch, *min_depth, *max_depth, *site);
             }
-            for (field, epoch, site) in &other.nodes[i].layout_writes {
+            for (field, epoch, site) in &other.nodes[i].layout_writes.entries {
                 self.nodes[i].record_layout_write(field, *epoch, *site);
             }
             if self.nodes[i].decl_expr.is_none() && other.nodes[i].decl_expr.is_some() {
@@ -10490,6 +10541,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 }
                                 let cause = after
                                     .layout_writes
+                                    .entries
                                     .iter()
                                     .max_by_key(|(_, ep, _)| *ep)
                                     .map_or(arm.body, |(_, _, s)| *s);
