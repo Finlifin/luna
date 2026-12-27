@@ -17,11 +17,15 @@ pub fn encode_percent_into(
     out: *W,
     .uppercase: bool = true,
     .space_as_plus: bool = false,
-) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+) -> ![CodecErr, W.Err] void
+where W :- ByteWriter, requires separated(input, out)
+{
     write_percent(input, out, uppercase, space_as_plus)
 }
 
-fn write_percent(input: Slice<u8>, out: *W, uppercase: bool, space_as_plus: bool) -> !W.Err void where W :- ByteWriter {
+fn write_percent(input: Slice<u8>, out: *W, uppercase: bool, space_as_plus: bool) -> !W.Err void
+where W :- ByteWriter, requires separated(input, out)
+{
     let len = input.len();
     return while len == 0usize;
 
@@ -174,7 +178,9 @@ impl PercentCodec {
 }
 
 impl WireEncode<.percent> for PercentCodec {
-    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void
+    where W :- ByteWriter, requires separated(input, out)
+    {
         encode_percent_into(input, out, .uppercase = self.uppercase.*, .space_as_plus = self.space_as_plus.*)
     }
 

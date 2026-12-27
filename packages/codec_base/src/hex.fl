@@ -117,7 +117,9 @@ unsafe fn decode_hex_raw(src_base: *u8, pair_count: usize, dst_base: *u8, dec_lu
     }
 }
 
-pub fn encode_hex_into(input: Slice<u8>, out: *W, .uppercase: bool = false) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+pub fn encode_hex_into(input: Slice<u8>, out: *W, .uppercase: bool = false) -> ![CodecErr, W.Err] void
+where W :- ByteWriter, requires separated(input, out)
+{
     let len = input.len();
     return while len == 0usize;
 
@@ -233,7 +235,9 @@ impl HexCodec {
 }
 
 impl WireEncode<.hex_lower> for HexCodec {
-    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void
+    where W :- ByteWriter, requires separated(input, out)
+    {
         encode_hex_into(input, out, .uppercase = false)
     }
 
@@ -243,7 +247,9 @@ impl WireEncode<.hex_lower> for HexCodec {
 }
 
 impl WireEncode<.hex_upper> for HexCodec {
-    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter {
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void
+    where W :- ByteWriter, requires separated(input, out)
+    {
         encode_hex_into(input, out, .uppercase = true)
     }
 

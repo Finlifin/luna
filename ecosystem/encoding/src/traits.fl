@@ -65,7 +65,10 @@ pub trait TextCodec where charset: Symbol {
 }
 
 pub trait WireEncode where scheme: Symbol {
-    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter;
+    -- A sink may grow between writes. Its mutable storage must stay
+    -- disjoint from the source for the entire streaming operation.
+    fn encode_wire(*self, input: Slice<u8>, out: *W) -> ![CodecErr, W.Err] void
+    where W :- ByteWriter, requires separated(input, out);
 
     fn decode_wire(*self, input: str, out: *W) -> ![CodecErr, W.Err] void where W :- ByteWriter;
 
