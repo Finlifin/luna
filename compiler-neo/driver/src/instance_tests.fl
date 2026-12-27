@@ -104,6 +104,36 @@ test mounted_row_helpers_evaluate_the_callers_identity_branch {
     }
 }
 
+-- Carrier 0 belongs to the enclosing type. The method's allocator
+-- controls its row independently on both success and failure edges.
+test method_rows_ignore_the_enclosing_type_carrier_prefix {
+    let source =
+        "use std.prelude.*;\n"
+        "use std.mem.{Allocator, ArenaAllocator, DefaultAllocator, DecideAllocErr}\n"
+        "enum ParseErr {\n"
+        "    Failed,\n"
+        "}\n"
+        "struct Label where A: Type, quote alloc: lift *A {}\n"
+        "impl Label<A, alloc> where A: Type, quote alloc: lift *A {\n"
+        "    fn make(fail: bool) -> !DecideAllocErr(allocator) !ParseErr u32\n"
+        "    where\n"
+        "        .B: Type = DefaultAllocator,\n"
+        "        requires B :- Allocator,\n"
+        "        quote .allocator: lift *B = DefaultAllocator.default,\n"
+        "    {\n"
+        "        return error ParseErr.Failed while fail;\n"
+        "        1u32\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var a = ArenaAllocator.new();\n"
+        "    let x = Label<ArenaAllocator, a.ref>.make(false).unwrap();\n"
+        "    let failed = Label<ArenaAllocator, a.ref>.make(true);\n"
+        "    if x == 1u32 and failed matches error ParseErr.Failed { 42 } else { 1 }\n"
+        "}\n";
+    assert_instance_exit(source, "row-prefix");
+}
+
 test physical_instances_retain_owner_cleanup_and_runtime_addresses {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/instance_cleanup.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();

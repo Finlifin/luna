@@ -61,6 +61,7 @@ struct Lower {
     words: Slice<u32>,
     args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
+    declared_env_start: usize = 0usize,
     carried: ?Slice<TypeRef>,
     input: ?luna_elab.UnitInput,
     memo: ?*luna_elab.ComptimeMemo,
@@ -445,6 +446,9 @@ pub fn lower_body(
     type_args: Slice<TypeRef>,
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
     .declared_result: ?TypeRef = null,
+    -- A specialized body may already include the carriers of the
+    -- enclosing type. The declaration's quote indices start after them.
+    .declared_env_start: usize = 0usize,
     .carried: ?Slice<TypeRef> = null,
     .input: ?luna_elab.UnitInput = null,
     .memo: ?*luna_elab.ComptimeMemo = null,
@@ -489,6 +493,7 @@ where
             edges,
             root,
             declared_result,
+            declared_env_start,
         )!;
     verify_iir_unit(ir.ref, fc.pool, .site = verification)!;
     if not pending_discovery {
@@ -512,6 +517,7 @@ fn materialize(
     edges: ?*discovery.Discovered,
     root: ExprId,
     declared_result: ?TypeRef,
+    declared_env_start: usize,
 ) -> !IirVerifyErr IirInstId {
     let expr_n = body.expr_count();
     var ctx = Lower {
@@ -521,6 +527,7 @@ fn materialize(
         words: words,
         args: type_args,
         runtime: runtime,
+        declared_env_start: declared_env_start,
         carried: carried,
         input: input,
         memo: memo,

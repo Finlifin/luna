@@ -796,7 +796,15 @@ fn specialize(
     }
     let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
     let lowered =
-        lower_verified(queue, bound, bindings, body.ref, local.ref, .declared_result = declared_result)!;
+        lower_verified(
+            queue,
+            bound,
+            bindings,
+            body.ref,
+            local.ref,
+            .declared_result = declared_result,
+            .declared_env_start = item.type_carriers.as(usize),
+        )!;
     for i in 0usize..access.len() {
         proofs.fields.push(PendingFieldAccess { target: item.key, access: access.get(i).unwrap() });
     }
@@ -855,6 +863,7 @@ fn lower_verified(
     body: *luna_body_ir.BodyIr,
     cert: *luna_fcu.Certificate,
     .declared_result: ?luna_pool.TypeRef = null,
+    .declared_env_start: usize = 0usize,
 ) -> !DriverErr IirUnit where quote fc: *Fcu {
     let id = item.key.decl;
     ensure_body_callees_for_codegen(fc, body, bindings)!;
@@ -883,6 +892,7 @@ fn lower_verified(
             actuals,
             .runtime = item.runtime,
             .declared_result = declared_result,
+            .declared_env_start = declared_env_start,
             .carried = queue.carriers(item),
             .overlay = bindings.world,
             .edges = edges.ref,
