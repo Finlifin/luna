@@ -1542,6 +1542,23 @@ impl:calls FlowLowerer {
         }
     }
 
+    fn effect_argument_cell(
+        *self,
+        rid: FlowRegionId,
+        value: FlowValId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> FlowValId {
+        let size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term());
+        return value while size > 8u32;
+        let cell = self.alloc_root_stack_slot(8u32, span);
+        if size != 0u32 {
+            self.emit_mem_store(rid, cell, value, ty, 0i32, false, span, origin);
+        }
+        cell
+    }
+
     fn emit_pack_effect_args(
         *self,
         rid: FlowRegionId,
@@ -1550,23 +1567,13 @@ impl:calls FlowLowerer {
         origin: IirInstId,
     ) -> !DriverErr FlowValId {
         let u = self.unit.*;
-        let pool = self.fc.*.pool;
         let n_args = er.arguments.len();
         let arr_slot = self.alloc_root_stack_slot((n_args.max(1usize) * 8usize).as(u32), span);
         for i in 0usize..n_args {
             let child = u.input(er.arguments, i).ok_or(DriverErr.CompilationFailed)!;
             let val = self.lower_inst(rid, child)!;
             let cty = u.ty_of(child).unwrap_or(self.ty_u64.*);
-            let csz = flow_value_size_bytes(pool, self.layouts.*, cty.term());
-            let cell_ptr = if csz == 0u32 {
-                self.alloc_root_stack_slot(8u32, span)
-            } else if csz <= 8u32 {
-                let s = self.alloc_root_stack_slot(8u32, span);
-                self.emit_mem_store(rid, s, val, cty, 0i32, false, span, origin);
-                s
-            } else {
-                val
-            }
+            let cell_ptr = self.effect_argument_cell(rid, val, cty, span, origin);
             self
                 .emit_mem_store(
                     rid,
@@ -1714,6 +1721,62 @@ impl:calls FlowLowerer {
                 },
             );
         symbol
+    }
+
+    -- Arm thunks run with the installing scope already removed from ctx.
+    -- Forward the original request to that outer evidence. The caller of
+    -- this thunk restores the inner scope and handles lexical returns.
+    fn forward_direct_arm(
+        *self,
+        rid: FlowRegionId,
+        slot: EffectSlot,
+        result_ty: TypeId,
+        ctx: FlowValId,
+        arguments: FlowValId,
+        output: FlowValId,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !DriverErr void {
+        let key = effect_op_key(self.fc.*, slot.operation, slot.operation_arguments);
+        let word = self.ty_u64.*;
+        let tag = self.emit_const_int(rid, word, key, span);
+        let binding = self.lookup_binding(rid, ctx, tag, span, origin)!;
+        let entry = self.emit_mem_load(rid, binding, OSDC_EV_ENTRY_OFF, word, false, span, origin);
+        if slot.abi == .direct_passing {
+            -- The outer initializer has already run. Its entry is a
+            -- result cell, not executable code.
+            let value = self.emit_load_from_out_ptr(rid, entry, result_ty, span, origin);
+            self.emit_store_to_out_ptr(rid, output, value, result_ty, span, origin)!;
+        } else {
+            let args = if self.direct_argument(slot) is term? do {
+                -- A specialized thunk receives one scalar or an indirect
+                -- aggregate address. Published evidence always expects
+                -- an array of cell addresses, even for a single pointer.
+                let ty = TypeId.from_term(self.fc.*.pool, term).ok_or(DriverErr.CompilationFailed)!;
+                let cell = self.effect_argument_cell(rid, arguments, ty, span, origin);
+                let array = self.alloc_root_stack_slot(8u32, span);
+                self.emit_mem_store(rid, array, cell, word, 0i32, false, span, origin);
+                array
+            } else {
+                arguments
+            }
+            let env = self.emit_mem_load(rid, binding, OSDC_EV_ENV_OFF, word, false, span, origin);
+            let prev = self.emit_mem_load(rid, binding, OSDC_EV_PREV_OFF, word, false, span, origin);
+            let zero = self.emit_const_int(rid, word, 0u64, span);
+            self.emit_call_arm_with_outer_evidence(
+                rid,
+                entry,
+                env,
+                ctx,
+                args,
+                zero,
+                output,
+                prev,
+                span,
+                origin,
+            );
+        }
+        self.emit_early_exit(rid, .ret_val, null, self.ty_unit.*, span, origin);
     }
 
     fn emit_arm_thunk(
@@ -1907,7 +1970,36 @@ impl:calls FlowLowerer {
         }
 
         if not exhaustive {
-            child.ref.emit_runtime_trap(crid, span, origin);
+            if slot.fallback.is_some() and not is_cap {
+                child
+                    .ref
+                    .forward_direct_arm(
+                        crid,
+                        slot,
+                        arm_ret_ty,
+                        ctx_arg,
+                        args_arg,
+                        out_arg,
+                        span,
+                        origin,
+                    )!;
+            } else if slot.fallback.is_some() {
+                -- The dispatcher has restored the enclosing evidence chain.
+                -- Yield the original request and answer slot. If the outer arm
+                -- abandons the stack, control never reaches the token clear.
+                child.call_facts.osdc_suspend_count += 1u32;
+                let token =
+                    child.ref.emit_mem_load(crid, cont_arg, 0i32, child.ty_u64, false, span, origin);
+                let forward = child.ref.runtime_symbol("flurry_cont_forward")!;
+                let args = [ctx_arg, token];
+                let _ =
+                    child
+                        .ref
+                        .emit_apply_direct(crid, forward, child.ty_unit, args.as_slice(), span, origin);
+                child.ref.finish_resumption(crid, cont_arg, span, origin);
+            } else {
+                child.ref.emit_runtime_trap(crid, span, origin);
+            }
         }
         child.ref.flush_all_regions()!;
         verify_flow_graph(child.graph.ref)! {
@@ -2970,6 +3062,13 @@ impl:calls FlowLowerer {
         self.emit_load_from_out_ptr(rid, res_slot, val_ty, span, inst)
     }
 
+    -- Only a prepared continuation is ready for the dispatcher's continue path.
+    fn finish_resumption(*self, rid: FlowRegionId, cell: FlowValId, span: ItemRelSpan, inst: IirInstId) {
+        let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+        self.emit_mem_store(rid, cell, zero, self.ty_u64.*, 0i32, false, span, inst);
+        self.emit_early_exit(rid, .ret_val, null, self.ty_unit.*, span, inst);
+    }
+
     fn lower_effect_resume(
         *self,
         rid: FlowRegionId,
@@ -3001,9 +3100,7 @@ impl:calls FlowLowerer {
             let prep_sym = self.runtime_symbol("flurry_cont_prepare")!;
             let prep_args = [k_v, y_ptr, y_len_v];
             let _ = self.emit_apply_direct(rid, prep_sym, self.ty_unit.*, prep_args.as_slice(), span, inst);
-            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
-            self.emit_mem_store(rid, cell, zero, self.ty_u64.*, 0i32, false, span, inst);
-            self.emit_early_exit(rid, .ret_val, null, self.ty_unit.*, span, inst);
+            self.finish_resumption(rid, cell, span, inst);
             return self.emit_const_unit(rid, span);
         }
 
@@ -3998,4 +4095,197 @@ test native_nested_effect_direct_lowering_and_u32_range {
         "}\n";
     native_pipeline_tests
         .assert_native_tpde_and_max_opt_exit("nested-u32-effects", source, 42i32, .sysroot = "library");
+}
+
+test native_partial_handler_word_once {
+    let source =
+        "effect visit(x: i64) -> i64;\n"
+        "fn source() -> #visit i64 {\n"
+        "    var sequence = 0i64;\n"
+        "    let a = visit(do { sequence += 1i64; sequence })#;\n"
+        "    let b = visit(do { sequence += 1i64; sequence })#;\n"
+        "    let c = visit(do { sequence += 1i64; sequence })#;\n"
+        "    if sequence == 3i64 { a + b + c } else { 0i64 }\n"
+        "}\n"
+        "fn partial() -> #visit i64 {\n"
+        "    source()# { visit(x) if x == 2i64 => 20i64, }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var calls = 0i64;\n"
+        "    let total = partial()# { visit(x) => { calls += 1i64; x + 8i64 }, };\n"
+        "    (total + calls).as(i32)\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-word_once", source, 42i32);
+}
+
+test native_partial_handler_indirect {
+    let source =
+        "struct Pair { x: i64, y: i64, }\n"
+        "effect visit(p: Pair) -> i64;\n"
+        "fn source() -> #visit i64 { visit(Pair { x: 17i64, y: 25i64 })# }\n"
+        "fn partial() -> #visit i64 {\n"
+        "    source()# { visit(p) if p.x == 0i64 => p.y, }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let total = partial()# { visit(p) => p.x + p.y, };\n"
+        "    total.as(i32)\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-indirect", source, 42i32);
+}
+
+test native_partial_handler_keys {
+    let source =
+        "effect visit(x: T, bias: i32) -> i32 where T;\n"
+        "fn source() -> #visit<i32> i32 { visit<i32>(23i32, 19i32)# }\n"
+        "fn partial() -> #[visit<i32>, visit<bool>] i32 {\n"
+        "    let total = source()# { visit<i32>(x, bias) if x == 0i32 => bias, };\n"
+        "    total + visit<bool>(true, 0i32)#\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    partial()# {\n"
+        "        visit<i32>(x, bias) => x + bias,\n"
+        "        visit<bool>(_, bias) => bias,\n"
+        "    }\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-keys", source, 42i32);
+}
+
+test native_partial_handler_installed {
+    let source =
+        "^attrs.effects.direct_passing\n"
+        "effect setting() -> i32;\n"
+        "fn twice() -> #setting i32 { setting()# + setting()# }\n"
+        "fn choose(enabled: bool) -> #setting i32 {\n"
+        "    twice()# { setting() if enabled => 3i32, }\n"
+        "}\n"
+        "fn source() -> #setting i32 {\n"
+        "    choose(false)# + choose(true)# + setting()#\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var installed = 0i32;\n"
+        "    let total = source()# { setting() => { installed += 1i32; 12i32 }, };\n"
+        "    if installed == 1i32 { total } else { 0i32 }\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-installed", source, 42i32);
+}
+
+test native_partial_handler_capture_resume {
+    let source =
+        "effect step(x: i32, catch k: Continuation) -> i32;\n"
+        "fn source() -> #step i32 {\n"
+        "    let first = step(1i32)#;\n"
+        "    let second = step(first)#;\n"
+        "    step(second)# + 1i32\n"
+        "}\n"
+        "fn partial() -> #step i32 {\n"
+        "    source()# { step(x, k) if x == 11i32 => { resume (x + 20i32); }, }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    partial()# { step(x, k) => { resume (x + 10i32); }, }\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-capRes", source, 42i32);
+}
+
+test native_partial_handler_capture_abandon {
+    let source =
+        "effect step(x: i32, catch k: Continuation) -> i32;\n"
+        "fn source() -> #step i32 {\n"
+        "    step(20i32)# + 100i32\n"
+        "}\n"
+        "fn partial() -> #step i32 {\n"
+        "    source()# { step(x, k) if x < 10i32 => { resume (x + 7i32); }, }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    partial()# { step(x, _) => x + 22i32, }\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-capNo", source, 42i32);
+}
+
+-- Audit the suspended-operation ABI on either side of the handler boundary.
+-- The async frontend's AsyncHandle<T> delivery is a separate contract.
+test native_partial_handler_async_forwarding_edge {
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let symbol = fc.strings.intern("async_handler_probe").unwrap();
+    let owner = fc.decls.add(.name = symbol, .exported = true);
+    let name = fc.strings.intern("request").unwrap();
+    let op = fc.decls.add(.name = name).raw_u32();
+    let number = TypeId.from_term(fc.ref.pool, TermId.ty_u32).unwrap();
+    let flag = TypeId.from_term(fc.ref.pool, TermId.ty_bool).unwrap();
+    let key = luna_iir.MonoKey {
+        decl: owner,
+        type_args: ExtraSlice.EMPTY,
+        env_shape: luna_iir.RuntimeEnvShapeId.empty,
+    }
+    let phys = luna_iir.PhysicalCodegenKey {
+        decl: owner,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: .empty_env,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    var u = IirUnit.new(key, phys, number);
+    u.symbol = symbol;
+    let e = luna_pool.RuntimeEnvId.empty;
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    let sig = fc.pool.intern(.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice()).raw_u32();
+    let pat = u.append_pattern(RawPatOp.tuple, 0u64, s).raw_u32();
+    let abi = 3u32;
+    let request = [op, abi, 0u32, 0u32, sig, 0u32];
+    let data = u.encode(Slice<IirInstId>.empty(), request.as_slice());
+    let ask = u.append(.effect_request, data, number, e, s);
+    let guard = u.append(.lit_bool, 0u64, flag, e, s);
+    let inner_value = u.append(.lit_u64, 17u64, number, e, s);
+    let partial = [1u32, 1u32, op, 0u32, abi, 0u32, sig, 0u32, 1u32, pat, 1u32, 2u32, op, 0u32];
+    let inner_data = u.encode([ask, guard, inner_value].as_slice(), partial.as_slice());
+    let inner = u.append(.effect_handle, inner_data, number, e, s);
+    let answer = u.append(.lit_u64, 42u64, number, e, s);
+    let complete = [1u32, 0u32, op, 0u32, abi, u32.MAX, sig, 0u32, 1u32, pat, u32.MAX, 1u32];
+    let outer_data = u.encode([inner, answer].as_slice(), complete.as_slice());
+    u.root = u.append(.effect_handle, outer_data, number, e, s);
+    u.non_direct_effect_verified = true;
+    u.behavior.has_capturing_effect = true;
+    u.refresh_hash(fc.ref.pool);
+    luna_iir.verify_iir_unit(u.ref, fc.ref.pool).unwrap();
+
+    var syms = native_lower.UnitSymTable.from_units(fc.ref, Slice<IirUnit>.empty());
+    var info = luna_iir.CodegenInfo {
+        strings: fc.ref.strings,
+        declarations: Vec<luna_iir.CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: luna_base.Digest256.ZERO,
+    }
+    var layouts = luna_pool.PoolLayoutWorld.new(fc.ref.pool);
+    var rodata = native_rodata.RodataTable.new();
+    var synth = native_lower.EffectSynthContext.new();
+    let _ =
+        native_lower
+            .lower_unit_structured(
+                fc.ref,
+                u.ref,
+                syms.ref,
+                info.ref,
+                symbol,
+                null,
+                Slice<u32>.empty(),
+                layouts.ref,
+                rodata.ref,
+                false,
+                .effect_synth = synth.ref,
+            )
+            .unwrap();
+    var arms = 0usize;
+    var forwards = 0usize;
+    for i in 0usize..synth.synth_units.len() {
+        let item = synth.synth_units[i];
+        continue while item.arm_ctx.*.is_none();
+        arms += 1usize;
+        var yields = false;
+        for j in 0usize..item.import_syms.len() {
+            let callee = item.import_syms.get(j).unwrap();
+            yields = yields or fc.strings.get(callee) == "flurry_cont_forward";
+        }
+        std.panic.assert_eq(item.call_facts.osdc_suspend_count.*, yields.select(1u32, 0u32));
+        forwards += yields.select(1usize, 0usize);
+    }
+    std.panic.assert_eq(arms, 2usize);
+    std.panic.assert_eq(forwards, 1usize);
 }
