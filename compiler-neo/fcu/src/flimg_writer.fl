@@ -1,5 +1,5 @@
 {-
-    Build FLIM v12 in directory order. The checksum table describes the
+    Build FLIM v13 in directory order. The checksum table describes the
     payload from ImportTable to EOF, excluding itself and the header.
     Header bytes 56..72 are zero while hashing the complete header page.
 -}

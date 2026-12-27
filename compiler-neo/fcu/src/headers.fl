@@ -101,7 +101,7 @@ struct Row {
     summary: ?FnVerificationSummary,
     contract_raw: ?decl_columns.Contract,
     contract: ?Arc<PublishedContract>,
-    fields: Vec<Tuple<SymId, TermId>>,
+    fields: Vec<Tuple<SymId, TermId, bool>>,
     associated: Vec<DeclId>,
 }
 
@@ -219,10 +219,17 @@ impl Headers {
                 }
             }
         }
-        var fields = Vec<Tuple<SymId, TermId>>.with_capacity(meta.fields.len_usize());
+        var fields = Vec<Tuple<SymId, TermId, bool>>.with_capacity(meta.fields.len_usize());
         for k in 0usize..meta.fields.len_usize() {
             let j = meta.fields.start_usize() + k;
-            fields.push((cols.field_names.get(j).unwrap(), cols.fields.get(j).unwrap()));
+            fields
+                .push(
+                    (
+                        cols.field_names.get(j).unwrap(),
+                        cols.fields.get(j).unwrap(),
+                        cols.field_public.get(j).unwrap(),
+                    ),
+                );
         }
         var associated = Vec<DeclId>.with_capacity(meta.associated.len_usize());
         for k in 0usize..meta.associated.len_usize() {

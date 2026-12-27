@@ -1,5 +1,5 @@
 {-
-    DeclTable contains 21-word local records followed by field TermIds,
+    DeclTable contains 21-word local records followed by field (term, name/visibility) pairs,
     associated DeclIds and u64 layout offsets. Word 20 carries the full
     31-bit ABI or builtin-callable disk symbol index (u32.MAX when absent).
     All references are disk handles except image-local symbol and module
@@ -26,6 +26,11 @@ const STRIDE: usize = 84usize;
 -- Older readers reject the unknown role instead of adding a second tag.
 const ENCODED_ENUM: u32 = 9u32;
 const REPR_WORDS: u32 = 2u32;
+
+-- Symbol slots occupy 31 bits. A field's high bit records whether
+-- importers may access it without the declaring package's privileges.
+const FIELD_PUBLIC: u32 = 0x8000_0000u32;
+const FIELD_WORDS: u32 = 2u32;
 
 -- Word four has an eight-bit nominal role and independent declaration
 -- flags. Keep the ABI symbol index in word two at its original width.
@@ -296,7 +301,10 @@ fn declarations(
             return error FlimgErr.InvalidRecord while row.kind != .enumeration;
             field_end = field_end.checked_add(REPR_WORDS).ok_or(FlimgErr.ImageTooLarge)!;
         }
-        field_end = field_end.checked_add(row.fields.len()).ok_or(FlimgErr.ImageTooLarge)!;
+        field_end =
+            field_end
+                .checked_add(row.fields.len().checked_mul(FIELD_WORDS).ok_or(FlimgErr.ImageTooLarge)!)
+                .ok_or(FlimgErr.ImageTooLarge)!;
         assoc_len = assoc_len.checked_add(row.associated.len()).ok_or(FlimgErr.ImageTooLarge)!;
 
         if table.layouts.get(i).unwrap() is layout? do {
@@ -414,7 +422,7 @@ fn declarations(
         check_roles(kind, flags, abi_sym, row.fields.len())!;
         out.word(kind);
         out.word(fields);
-        fields += row.fields.len();
+        fields += row.fields.len() * FIELD_WORDS;
         out.word(row.fields.len());
         out.word(items);
         items += row.associated.len();
@@ -451,6 +459,9 @@ fn declarations(
         let span = row.fields;
         for j in span.start_usize()..span.end_usize() {
             out.word(plan.term(table.fields.get(j).unwrap())!);
+            let name = plan.symbol(table.field_names.get(j).unwrap().raw_u32())!;
+            let visible = table.field_public.get(j).unwrap();
+            out.word(name + visible.select(FIELD_PUBLIC, 0u32));
         }
     }
 
@@ -1016,7 +1027,11 @@ impl:decl_access MappedFlimg {
         }
 
         let code = col(v, 4usize) % PACKAGE_SOURCE;
+        -- The start is a word offset. The length counts logical fields.
         let fields = span(v, 5usize, col(v, 17usize))!;
+        return error FlimgErr.InvalidRecord while fields.len()
+            > (col(v, 17usize) - fields.start()) / FIELD_WORDS
+            or fields.start() % FIELD_WORDS != 0u32;
         var encoding: ?luna_pool.EnumRepr = null;
         if code == ENCODED_ENUM {
             return error FlimgErr.InvalidRecord while fields.start() < REPR_WORDS;
@@ -1102,6 +1117,22 @@ impl:decl_access MappedFlimg {
         valid
     }
 
+    pub fn field_identity(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+        i: usize,
+    ) -> !FlimgErr Tuple<SymId, bool> where A :- Allocator, quote a: lift *A {
+        let r = self.metadata(pool, index)!.fields;
+        return error FlimgErr.InvalidHandle while i >= r.len_usize();
+        let start = self.section(.decl_table).entry_count.as(usize) * STRIDE;
+        let word = r.start_usize() + i * FIELD_WORDS.as(usize) + 1usize;
+        let packed = self.word(.decl_table, start + word * 4usize)!;
+        let name =
+            pool.mapped_symbol_in(self.image_idx.*, packed % FIELD_PUBLIC).ok_or(FlimgErr.InvalidHandle)!;
+        (name, packed >= FIELD_PUBLIC)
+    }
+
     pub fn field_type(
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
@@ -1111,7 +1142,7 @@ impl:decl_access MappedFlimg {
         let r = self.metadata(pool, index)!.fields;
         return error FlimgErr.InvalidHandle while i >= r.len_usize();
         let start = self.section(.decl_table).entry_count.as(usize) * STRIDE;
-        let raw = self.word(.decl_table, start + (r.start_usize() + i) * 4usize)!;
+        let raw = self.word(.decl_table, start + (r.start_usize() + i * FIELD_WORDS.as(usize)) * 4usize)!;
         decode_term_in(pool, self.image_idx.*, raw)
     }
 
@@ -1179,7 +1210,22 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
         let contract = [42u32, 4u32];
         std.panic.assert(upstream.ref.decls.set_contract(compact, contract.as_slice()));
         let fields = [TermId.ty_bool];
-        std.panic.assert(upstream.ref.decls.set_fields(compact, fields.as_slice(), .kind = .packed_bit));
+        let tag = upstream.ref.strings.intern("payload_tag").unwrap();
+        let data = upstream.ref.strings.intern("payload_data").unwrap();
+        std
+            .panic
+            .assert(
+                upstream
+                    .ref
+                    .decls
+                    .set_fields(
+                        compact,
+                        [TermId.ty_bool, TermId.ty_u16].as_slice(),
+                        .names = [tag, data].as_slice(),
+                        .public_fields = [true, false].as_slice(),
+                        .kind = .packed_bit,
+                    ),
+            );
         let shared = upstream.ref.decls.add();
         let observer = upstream.ref.decls.add();
         std
@@ -1254,6 +1300,14 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.panic.assert_eq(fc.ref.strings.get(row.abi.unwrap()), "system");
     let layout = fc.metadata(DeclId.new(1u32).unwrap()).unwrap();
     std.panic.assert_eq(layout.kind, NominalKind.packed_bit);
+    let compact = DeclId.new(1u32).unwrap();
+    std.panic.assert_eq(fc.ref.strings.get(fc.field_name(compact, 0usize).unwrap()), "payload_tag");
+    std.panic.assert_eq(fc.ref.strings.get(fc.field_name(compact, 1usize).unwrap()), "payload_data");
+    std.panic.assert_eq(fc.field_type(compact, 1usize), TermId.ty_u16);
+    std.panic.assert(fc.field_is_public(compact, 0usize));
+    std.panic.assert(not fc.field_is_public(compact, 1usize));
+    std.panic.assert(not fc.field_is_public(compact, 2usize));
+    std.panic.assert(fc.field_name(compact, 2usize).is_none());
     std.panic.assert(layout.abi.is_none() and not layout.comptime_phase);
     let shared = fc.metadata(DeclId.new(2u32).unwrap()).unwrap();
     std.panic.assert_eq(shared.kind, NominalKind.shared_storage);

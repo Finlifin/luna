@@ -544,6 +544,7 @@ impl DenseDeclTable {
         id: DeclId,
         fields: Slice<TermId>,
         .names: Slice<SymId> = Slice<SymId>.empty(),
+        .public_fields: Slice<bool> = Slice<bool>.empty(),
         .kind: NominalKind = .structure,
         .encoding: ?luna_pool.EnumRepr = null,
         .has_quote_params: bool = false,
@@ -558,6 +559,7 @@ impl DenseDeclTable {
                 id,
                 fields,
                 .names = names,
+                .public_fields = public_fields,
                 .kind = kind,
                 .encoding = encoding,
                 .has_quote_params = has_quote_params,
@@ -569,7 +571,14 @@ impl DenseDeclTable {
     -- Name and type come from the same published version.
     pub fn named_field(*self, id: DeclId, index: usize) -> ?Tuple<SymId, TermId> {
         let row = self.published.get(id)?;
-        row.fields.get(index)
+        let (name, ty, _) = row.fields.get(index)?;
+        (name, ty)
+    }
+
+    pub fn field_is_public(*self, id: DeclId, index: usize) -> bool {
+        let row? = self.published.get(id) else { return false; }
+        let (_, _, visible)? = row.fields.get(index) else { return false; }
+        visible
     }
 
     pub fn field_type(*self, id: DeclId, index: usize) -> ?TermId {
@@ -740,6 +749,21 @@ test field_names_follow_the_published_domain_range {
     std.panic.assert(table.set_fields(b, field.as_slice(), .names = names.as_slice()));
     let bad = [TermId.ty_bool, TermId.ty_str];
     std.panic.assert(not table.set_fields(b, bad.as_slice(), .names = names.as_slice()));
+    std.panic.assert(not table.field_is_public(b, 0usize));
+    std.panic.assert(not table.set_fields(b, field.as_slice(), .public_fields = [true, false].as_slice()));
+    std
+        .panic
+        .assert(
+            table
+                .set_fields(
+                    b,
+                    field.as_slice(),
+                    .names = names.as_slice(),
+                    .public_fields = [true].as_slice(),
+                ),
+        );
+    std.panic.assert(table.field_is_public(b, 0usize));
+    std.panic.assert(not table.field_is_public(b, 1usize));
     let (key, ty) = table.named_field(b, 0usize).unwrap();
     std.panic.assert_eq(key, names[0usize].*);
     std.panic.assert_eq(ty, TermId.ty_i32);

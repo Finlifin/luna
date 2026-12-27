@@ -126,6 +126,7 @@ struct DeclColumns {
     budget: BodyIrBudget,
     fields: Vec<TermId>,
     field_names: Vec<SymId>,
+    field_public: Vec<bool>,
     associated: Vec<DeclId>,
     summary_extra: Vec<u32>,
 }
@@ -158,6 +159,7 @@ impl DeclColumns {
             budget: BodyIrBudget.new(.cap_bytes = body_store.configured_limit()),
             fields: Vec<TermId>.new(),
             field_names: Vec<SymId>.new(),
+            field_public: Vec<bool>.new(),
             associated: Vec<DeclId>.new(),
             summary_extra: Vec<u32>.new(),
         }
@@ -405,14 +407,20 @@ impl DeclColumns {
         id: DeclId,
         fields: Slice<TermId>,
         .names: Slice<SymId> = Slice<SymId>.empty(),
+        .public_fields: Slice<bool> = Slice<bool>.empty(),
         .kind: NominalKind = .structure,
         .encoding: ?luna_pool.EnumRepr = null,
         .has_quote_params: bool = false,
     ) -> bool
     where
-        outcomes self.mutate_heap(union_view(self.fields.buffer(), self.field_names.buffer())),
+        outcomes
+            self
+            .mutate_heap(
+                union_view(self.fields.buffer(), self.field_names.buffer(), self.field_public.buffer()),
+            ),
     {
         let i? = self.local_index(id) else { return false; }
+        return false while not public_fields.is_empty() and public_fields.len() != fields.len();
         return false while not names.is_empty() and names.len() != fields.len();
         return false while encoding.is_some() and kind != .enumeration;
         return false while self.fields.len() > u32.MAX.as(usize)
@@ -434,6 +442,13 @@ impl DeclColumns {
             }
         } else {
             self.field_names.extend_from_slice(names);
+        }
+        if public_fields.is_empty() {
+            for _ in 0usize..r.len_usize() {
+                self.field_public.push(false);
+            }
+        } else {
+            self.field_public.extend_from_slice(public_fields);
         }
         self.meta[i].fields.* = r;
         self.meta[i].encoding.* = encoding;

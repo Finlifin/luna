@@ -516,7 +516,7 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
     -- Mounted contracts reconstruct only the portable subset.
     pub fn declaration_digest(*self, id: DeclId, core: TermId) -> !flimg.FlimgErr luna_base.Digest128 {
         var h = Blake3Hasher.new();
-        h.write_str("luna.decl-signature.v8");
+        h.write_str("luna.decl-signature.v9");
         hash_key(h.ref, self.pool.canonical_decl_key(id));
         hash_key(h.ref, self.pool.canonical_term_digest(core));
         let published = self.decls.published.get(id);
@@ -571,12 +571,16 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
         h.write_u32(m.fields.len());
         for i in 0usize..m.fields.len_usize() {
             if published is r? do {
-                let (name, ty) = r.fields.get(i).unwrap();
+                let (name, ty, visible) = r.fields.get(i).unwrap();
+                h.write_u32(visible.select(1u32, 0u32));
                 hash_symbol(h.ref, self.strings, name)!;
                 hash_key(h.ref, self.pool.canonical_term_digest(ty));
             } else {
                 let ty = self.field_type(id, i).ok_or(flimg.FlimgErr.InvalidHandle)!;
-                hash_symbol(h.ref, self.strings, null)!;
+                let img = self.upstream(id).ok_or(flimg.FlimgErr.InvalidHandle)!;
+                let (name, visible) = img.field_identity(self.pool, id.raw_u32() - img.decl_base.*, i)!;
+                h.write_u32(visible.select(1u32, 0u32));
+                hash_symbol(h.ref, self.strings, name)!;
                 hash_key(h.ref, self.pool.canonical_term_digest(ty));
             }
         }
@@ -674,6 +678,23 @@ test signature_digest_covers_calling_convention_and_verification_boundary {
     std.panic.assert(base != signature_fixture(.outcome = 2u32));
     std.panic.assert(base != signature_fixture(.proved = true));
     std.panic.assert(base != signature_fixture(.pending = true));
+}
+
+test member_identity_and_export_changes_invalidate_signatures {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let id = fc.ref.decls.add();
+    let domain = [TermId.ty_u32];
+    let name = [fc.ref.strings.intern("first").unwrap()];
+    let next = [fc.ref.strings.intern("second").unwrap()];
+    std.panic.assert(fc.ref.decls.set_fields(id, domain.as_slice(), .names = name.as_slice()));
+    let initial = fc.declaration_digest(id, TermId.ty_u32).unwrap();
+    std.panic.assert(fc.ref.decls.set_fields(id, domain.as_slice(), .names = next.as_slice()));
+    let renamed = fc.declaration_digest(id, TermId.ty_u32).unwrap();
+    std.panic.assert(initial != renamed);
+    std.panic.assert(
+        fc.ref.decls.set_fields(id, domain.as_slice(), .names = next.as_slice(), .public_fields = [true].as_slice()),
+    );
+    std.panic.assert(renamed != fc.declaration_digest(id, TermId.ty_u32).unwrap());
 }
 
 test provisional_signature_tracks_clauses_before_verification {

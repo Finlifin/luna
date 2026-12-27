@@ -409,6 +409,27 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         row.fields.len_usize()
     }
 
+    pub fn field_name(*self, id: DeclId, index: usize) -> ?SymId {
+        if self.upstream(id) is img? do {
+            let (name, _) = img.field_identity(self.pool, id.raw_u32() - img.decl_base.*, index)! {
+                _ => return null,
+            }
+            return name;
+        }
+        let (name, _) = self.decls.named_field(id, index)?;
+        name
+    }
+
+    pub fn field_is_public(*self, id: DeclId, index: usize) -> bool {
+        if self.upstream(id) is img? do {
+            let (_, visible) = img.field_identity(self.pool, id.raw_u32() - img.decl_base.*, index)! {
+                _ => return false,
+            }
+            return visible;
+        }
+        self.decls.field_is_public(id, index)
+    }
+
     pub fn field_type(*self, id: DeclId, index: usize) -> ?TermId {
         if self.upstream(id) is img? do {
             return img.field_type(self.pool, id.raw_u32() - img.decl_base.*, index)! {
