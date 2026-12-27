@@ -1910,6 +1910,9 @@ struct MemoryVerifier<'a, 'fcu> {
     assumed_buffer_separated: FxHashSet<SeparatedPair>,
     range_elements: FxHashMap<u32, TermId>,
     separate_ranges: FxHashSet<(RangeView, u32)>,
+    // A range's own storage and the dependencies of its elements have
+    // distinct proofs. Only an explicit reach precondition covers a load.
+    separate_carried_ranges: FxHashSet<(RangeView, u32)>,
     value_receiver: bool,
     param_read: Vec<bool>,
     param_written: Vec<bool>,
@@ -16010,10 +16013,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         {
             return None;
         }
-        if range.field != Projection::Whole
-            || range.loaded_ptr
-            || range.field_aliased
-            || range.indirect_deref
+        let loaded = range.loaded_ptr || range.field_aliased || range.indirect_deref;
+        if !matches!(range.field, Projection::Whole | Projection::DerefValue)
+            || (range.field == Projection::DerefValue && !loaded)
+            || range.abstract_view.is_some()
+            || range.env_witness
+            || range.rebind_generation.is_some()
             || range.from_connect
             || receiver.loaded_ptr
             || receiver.field_aliased
@@ -16059,7 +16064,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         path: receiver.field.project(&path.path),
                         target: path.target,
                     };
-                    if !self.separate_ranges.contains(&(target, source)) {
+                    let proofs = if loaded {
+                        &self.separate_carried_ranges
+                    } else {
+                        &self.separate_ranges
+                    };
+                    if !proofs.contains(&(target, source)) {
                         return Some(false);
                     }
                     found = true;
@@ -17136,6 +17146,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn record_range_separation(&mut self, allocation: ExprId, view: ExprId) {
+        let carried = self.carried_view_operand(view);
+        let view = carried.unwrap_or(view);
         let Some((q, Projection::Whole)) =
             Self::extract_direct_param_field_path(self.body, view, &FxHashMap::default())
         else {
@@ -17147,8 +17159,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let mut paths = Vec::new();
         // Each proved member of a separated union is independently usable.
         self.range_views(self.body, allocation, true, 0, &mut paths);
+        let proofs = if carried.is_some() {
+            &mut self.separate_carried_ranges
+        } else {
+            &mut self.separate_ranges
+        };
         for v in paths {
-            self.separate_ranges.insert((v, q));
+            proofs.insert((v, q));
         }
     }
 
@@ -21805,43 +21822,42 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
     // Issue #0413: detect `carried_view(x)` expressions and check whether an actual value has a
     // provably non-carrying scalar type (empty carried external dependencies).
-    fn is_carried_view_expr(&self, expr: ExprId) -> bool {
+    fn carried_view_operand(&self, expr: ExprId) -> Option<ExprId> {
         if expr.is_none() || expr.index() >= self.body.node_count() {
-            return false;
+            return None;
         }
         match self.body.expr_view(expr) {
             ExprView::MemSpecUnary {
                 op: MemSpecUnaryOp::ReachView,
-                ..
-            } => true,
-            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
-                extract_direct_callee_decl(self.body, callee) == self.pt.fcu.protocols.carried_view
+                operand,
+            } => Some(operand),
+            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }
+                if extract_direct_callee_decl(self.body, callee)
+                    .is_some_and(|d| Some(d) == self.pt.fcu.protocols.carried_view) =>
+            {
+                let args = view_call_args(self.body, expr);
+                let &[(_, arg)] = args.as_slice() else {
+                    return None;
+                };
+                Some(arg)
             }
-            _ => false,
+            _ => None,
         }
+    }
+
+    fn is_carried_view_expr(&self, expr: ExprId) -> bool {
+        self.carried_view_operand(expr).is_some()
     }
 
     fn is_proven_empty_carried_operand(&self, expr: ExprId, is_carried_formal: bool) -> bool {
         if expr.is_none() || expr.index() >= self.body.node_count() {
             return false;
         }
-        let mut target = match self.body.expr_view(expr) {
-            ExprView::MemSpecUnary {
-                op: MemSpecUnaryOp::ReachView,
-                operand,
-            } => operand,
-            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }
-                if extract_direct_callee_decl(self.body, callee)
-                    == self.pt.fcu.protocols.carried_view =>
-            {
-                let args = view_call_args(self.body, expr);
-                let Some(&(_, arg)) = args.first() else {
-                    return false;
-                };
-                arg
-            }
-            _ if is_carried_formal => expr,
-            _ => return false,
+        let Some(mut target) = self
+            .carried_view_operand(expr)
+            .or_else(|| is_carried_formal.then_some(expr))
+        else {
+            return false;
         };
         for _ in 0..16 {
             if target.is_none() || target.index() >= self.body.node_count() {
@@ -23728,6 +23744,7 @@ pub fn verify_memory_effects(
         assumed_buffer_separated: FxHashSet::default(),
         range_elements: FxHashMap::default(),
         separate_ranges: FxHashSet::default(),
+        separate_carried_ranges: FxHashSet::default(),
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],
         drop_receivers: &affine.drop_receivers,

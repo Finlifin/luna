@@ -442,6 +442,49 @@ where requires separated(src, dst.right.buffer())
 }
 
 #[test]
+fn forwarded_range_needs_the_reach_of_nested_elements() {
+    let dir = fresh_temp_dir("nested-range-forwarding");
+    let source = r#"use std.prelude.*;
+struct Pair { left: Vec<u32>, right: Vec<u32> }
+fn insert(dst: *Vec<u32>, src: Slice<u32>) -> u32
+where requires separated(src, dst.buffer())
+{
+    dst.reserve(1usize);
+    src[0usize].*
+}
+fn relay(dst: *Pair, rows: Slice<Slice<u32>>) -> u32
+where requires separated(rows'reach, dst.left.buffer())
+{
+    insert(dst.left, rows[0usize].*)
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "carried", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        ("outer_only", source.replace("rows'reach", "rows")),
+        (
+            "sibling",
+            source.replace("dst.left.buffer()", "dst.right.buffer()"),
+        ),
+        (
+            "wrong_source",
+            source
+                .replace(
+                    "rows: Slice<Slice<u32>>",
+                    "other: Slice<Slice<u32>>, rows: Slice<Slice<u32>>",
+                )
+                .replace("rows'reach", "other'reach"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn interface_write_does_not_store_into_every_owner_of_a_view() {
     let dir = fresh_temp_dir("container-owner");
     let source = r#"struct Parent { p: *i32 }
