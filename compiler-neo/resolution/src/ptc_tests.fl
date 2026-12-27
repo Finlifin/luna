@@ -7,6 +7,29 @@ use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use ptc.{PtcOutcome, PtcSolver}
 use std.prelude.*;
 
+test guard_prefix_counts_stay_inside_each_alternative {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let x = pool.alloc_term(RawTermTag.rigid_type, 1u32);
+    let a = luna_fcu.ImplRequirement.equal(x, TermId.ty_u8);
+    let b = luna_fcu.ImplRequirement.equal(x, TermId.ty_u16);
+    let pair = luna_fcu.ImplRequirement.either(1u32, 1u32);
+    let arms = luna_fcu.ImplRequirement.either(3u32, 3u32);
+    let valid = [arms, pair, a, b, pair, b, a];
+    std.panic.assert(solver.assume_guard(pool.ref, valid.as_slice()));
+
+    -- A nested right branch cannot consume the outer right branch.
+    let crossing = [luna_fcu.ImplRequirement.either(2u32, 1u32), pair, a, b];
+    std.panic.assert(not solver.assume_guard(pool.ref, crossing.as_slice()));
+    let empty = [arms, pair, a, b, luna_fcu.ImplRequirement.either(2u32, 0u32), b, a];
+    std.panic.assert(not solver.assume_guard(pool.ref, empty.as_slice()));
+    let oversized = [luna_fcu.ImplRequirement.either(u32.MAX, 2u32), a];
+    std.panic.assert(not solver.assume_guard(pool.ref, oversized.as_slice()));
+    let mark = solver.checkpoint();
+    std.panic.assert_eq(mark.guard_len, valid.len());
+    solver.rollback(mark);
+}
+
 test guard_implications_are_scoped_and_require_refuted_alternatives {
     var pool = SemanticPool.new();
     var solver = PtcSolver.new();
@@ -21,6 +44,7 @@ test guard_implications_are_scoped_and_require_refuted_alternatives {
     std.panic.assert(solver.assume_guard(pool.ref, guards.as_slice()));
     solver.assume(.ty_neq(x, TermId.ty_u8));
     std.panic.assert(solver.next_guard_implication(pool.ref, 0usize).is_none());
+
     -- Rejecting a later leaf must leave the earlier guard untouched.
     let rejected = [pair, a, luna_fcu.ImplRequirement.test_type(TermId.ty_memory_view, 0u32)];
     std.panic.assert(not solver.assume_guard(pool.ref, rejected.as_slice()));
@@ -817,17 +841,19 @@ test ptc_has_field_not_sized_and_matches {
                 [2u32, fx.raw_u32(), TermId.ty_i32.raw_u32(), fy.raw_u32(), dyn_obj.raw_u32()].as_slice(),
             );
     std.panic.assert(solver.prove(.not_sized(TermId.ty_void), .pool = pool.ref) matches .refuted(_));
-    let markers = [
-        TermId.ty_unit,
-        TermId.ty_closure_context,
-        TermId.ty_effect_row,
-        TermId.ty_error_row,
-        TermId.ty_any,
-    ];
+    let markers =
+        [
+            TermId.ty_unit,
+            TermId.ty_closure_context,
+            TermId.ty_effect_row,
+            TermId.ty_error_row,
+            TermId.ty_any,
+        ];
     for i in 0usize..markers.as_slice().len() {
         let result = solver.prove(.not_sized(markers[i].*), .pool = pool.ref);
         std.panic.assert_eq(result, PtcOutcome.unknown(.unprovable));
     }
+
     -- Program-state terms never enter the type-only solver.
     let forbidden = solver.prove(.not_sized(TermId.ty_reachability), .pool = pool.ref);
     std.panic.assert_eq(forbidden, PtcOutcome.unknown(.unsupported_fragment));
@@ -940,6 +966,7 @@ test ptc_has_field_not_sized_and_matches {
             solver.prove(.matches_pat { domain: .ty, subject: tup_ty, pattern: ptup_bad }, .pool = pool.ref)
                 matches .refuted(_),
         );
+
     -- Value and type patterns share recursively interned child identities.
     let second = solver.pat_exact(TermId.ty_bool);
     let pair = solver.pat_tuple([pe_i32, second].as_slice());

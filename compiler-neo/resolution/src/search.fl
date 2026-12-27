@@ -330,6 +330,7 @@ where
 
         let shape = if cand.assumed.is_some() { Shape {} } else { self.precision(entry)! }
         return error TrialErr.Budget while shape.slots > self.fuel.*;
+
         -- Rollback can revoke the borrowed arguments carried by query.
         let phase = query.phase;
         let foreign_track = cand.track.is_some() and phase == .runtime_phase;
@@ -370,50 +371,59 @@ where
                 }
             },
             .pending(wait, generation, depth) => rank.suspend(wait, generation, depth),
-            .ready(cand, depth, args, phase) =>
-                rank.ready(self.unit.*, self.world.*, cand, depth, args, phase)!,
+            .ready(
+                cand,
+                depth,
+                args,
+                phase,
+            ) => rank.ready(self.unit.*, self.world.*, cand, depth, args, phase)!,
         }
     }
 
     -- Only a concrete environment can justify a structural thread-safety
     -- marker. The signature (including argument and result types) is not
     -- stored in the closure and contributes no capture obligations.
-    fn closure_marker(*self, query: Query, depth: u32) -> Choice {
+    fn closure_marker(
+        *self,
+        subject: TypeRef,
+        trait_decl: DeclId,
+        phase: StagePhase,
+        depth: u32,
+    ) -> Choice {
         let unit = self.unit.*;
         return Choice
-            .failure(.no_matching_impl) while not (unit.pool.tag_of(query.subject.core)
-            matches .contextual_closure
-                or .closure_qualified);
-        let repr = fields
-            .closure_fields(
-                unit,
-                query.subject,
-                .local = self.local.*,
-                .require_captures = true,
-            )! {
+            .failure(
+                .no_matching_impl,
+            ) while not (unit.pool.tag_of(subject.core) matches .contextual_closure or .closure_qualified);
+        let repr = fields.closure_fields(unit, subject, .local = self.local.*, .require_captures = true)! {
             .BudgetExceeded => return Choice.failure(.budget_exceeded),
             _ => return Choice.failure(.no_matching_impl),
         }
         self.fuel.* -= 1u32;
         for i in 0usize..repr.owned.len() {
             let capture = repr.owned.get(i).unwrap();
-            let prop = ptc.PtcProp.trait_sat {
+            let prop = ptc
+                .PtcProp
+                .trait_sat {
                 subject: capture,
-                trait_decl: query.trait_decl,
+                trait_decl: trait_decl,
                 args: ExtraSlice.EMPTY,
-                phase: query.phase,
+                phase: phase,
             }
             self.prove(prop).outcome match {
                 .proved(_) => continue,
                 .refuted(_) => return Choice.failure(.no_matching_impl),
-                .blocked { wait_key, observed_gen } =>
+                .blocked {
+                    wait_key,
+                    observed_gen,
+                } =>
                     return Choice
                         .failure(
                             .blocked {
                                 wait_key: wait_key,
                                 observed_gen: observed_gen,
                                 higher_precision_pending: true,
-                            }
+                            },
                         ),
                 .unknown(.budget_exhausted) => return Choice.failure(.budget_exceeded),
                 .unknown(.allocation_failed) => return Choice.failure(.allocation_failed),
@@ -422,26 +432,37 @@ where
             }
             let nested = Query {
                 subject: capture,
-                trait_decl: query.trait_decl,
-                args: query.args,
-                phase: query.phase,
+                trait_decl: trait_decl,
+                args: Slice<TypeRef>.empty(),
+                phase: phase,
             }
             let result = self.choose(nested, depth + 1u32);
             return Choice.failure(result.outcome) while not (result.outcome matches .selected(_));
         }
         let record = BodyWitnessRecord {
             kind: .builtin_canonical(CLOSURE_MARKER),
-            trait_decl: query.trait_decl,
-            phase: query.phase,
-            subject: query.subject,
+            trait_decl: trait_decl,
+            phase: phase,
+            subject: subject,
             impl_subst: ExtraSlice.EMPTY,
             env_deliveries: ExtraSlice.EMPTY,
         }
         Choice { outcome: .selected(record), inputs: Vec<TypeRef>.new() }
     }
 
-    fn choose(*self, query: Query, depth: u32, .classifying: bool = false) -> Choice {
+    fn choose(*self, input: Query, depth: u32, .classifying: bool = false) -> Choice {
         return Choice.failure(.budget_exceeded) while depth >= 64u32 or self.fuel.* == 0u32;
+
+        -- Each candidate rolls inference and proof state back. Preserve
+        -- the caller's argument vector across all speculative attempts.
+        var args = Vec<TypeRef>.new();
+        args.extend_from_slice(input.args);
+        let query = Query {
+            subject: input.subject,
+            trait_decl: input.trait_decl,
+            args: args.as_slice(),
+            phase: input.phase,
+        }
         var head = query.subject.core;
         if abstract_head(self.unit.*.pool.tag_of(head)) and not self.ptc.*.assumptions.is_empty() {
             -- Once the caller proves a constructor, use its precise FCU
@@ -464,6 +485,7 @@ where
 
             head = resolved.unwrap_or(head);
         }
+
         -- After constructor lookup, a rigid head without a representative
         -- cannot match a concrete constructor. A suspended equality may
         -- still expose one, so retain the full pending-candidate protocol.
@@ -471,15 +493,25 @@ where
 
         var rank = Ranking { inputs: Vec<TypeRef>.new() }
         var choices = Candidates {}
-        let marker = self.world.*.lookup(.resource(.send)) == query.trait_decl
-            or self.world.*.lookup(.resource(.sync)) == query.trait_decl;
+        let marker =
+            self.world.*.lookup(.resource(.send)) == query.trait_decl
+                or self.world.*.lookup(.resource(.sync)) == query.trait_decl;
         let parallel = self.world.*.lookup(.comptime_trait(query.trait_decl));
         var layer = 0u8;
         while layer < 4u8 {
             choices.clear();
-            self.world.*.append_layer(
-                self.unit.*, query.trait_decl, parallel, head, layer, choices.ref, .include_negative = marker,
-            )! {
+            self
+                .world
+                .*
+                .append_layer(
+                    self.unit.*,
+                    query.trait_decl,
+                    parallel,
+                    head,
+                    layer,
+                    choices.ref,
+                    .include_negative = marker,
+                )! {
                 e => return Choice.failure(.invalid_image(e)),
             }
             for i in 0usize..choices.len() {
@@ -509,10 +541,12 @@ where
         -- Once witness. During classification the enclosing field walk
         -- already computes exactly this distinction.
         if not classifying and query.phase == .runtime_phase and query.args.is_empty() {
-            let affine = self.world.*.lookup(.resource(.once)) == query.trait_decl
-                and chosen.is_blanket(self.unit.*);
-            let transfer = self.world.*.lookup(.resource(.linear)) == query.trait_decl
-                and (chosen.outcome matches .no_matching_impl);
+            let affine =
+                self.world.*.lookup(.resource(.once)) == query.trait_decl
+                    and chosen.is_blanket(self.unit.*);
+            let transfer =
+                self.world.*.lookup(.resource(.linear)) == query.trait_decl
+                    and (chosen.outcome matches .no_matching_impl);
             if affine or transfer {
                 let owner = TypeRef.with_env(head, query.subject.env);
                 let linear = resources.requires_consumption(self, owner, depth + 1u32)! {
@@ -531,6 +565,7 @@ where
                 return Choice { outcome: .selected(record), inputs: Vec<TypeRef>.new() }
             }
         }
+
         -- Only rooted, methodless protocols receive structural evidence.
         -- Explicit candidates, pending facts and missing phases keep the
         -- ordinary ranking result.
@@ -541,7 +576,7 @@ where
             or self.world.*.standalone.*;
         if marker {
             return Choice.failure(.budget_exceeded) while self.fuel.* == 0u32;
-            return self.closure_marker(query, depth);
+            return self.closure_marker(query.subject, query.trait_decl, query.phase, depth);
         }
         let canonical_marker =
             self.world.*.lookup(.resource(.copy)) == query.trait_decl

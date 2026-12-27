@@ -179,6 +179,7 @@ where
         outcomes realloc_effect(self, self.state_view(), alloc) and read(args),
     {
         let range = ExtraSlice.new(self.arguments.len().as(u32), args.len().as(u32)).unwrap();
+
         -- Consume the borrowed arguments before growing either table
         -- again. An unpublished row must not leave a tail of arguments.
         self.arguments.try_extend_from_slice(args)!;
@@ -192,7 +193,7 @@ where
 
     pub fn register(*self, key: Protocol, decl: DeclId) -> !DecideAllocErr(alloc) void
     where
-        outcomes realloc_effect(self, self.state_view(), alloc),
+        outcomes realloc_effect(self, self.bindings.storage_view(), alloc),
     {
         let slot = key.bucket();
         let index = self.bindings.len();
@@ -340,7 +341,15 @@ where
                     add_range(output, fcu, source, id, null, exact, .include_negative = include_negative)!;
 
                     let blanket = fcu.impl_bucket(source, id, BLANKET)!;
-                    add_range(output, fcu, source, id, null, blanket, .include_negative = include_negative)!;
+                    add_range(
+                        output,
+                        fcu,
+                        source,
+                        id,
+                        null,
+                        blanket,
+                        .include_negative = include_negative,
+                    )!;
                     continue;
                 }
             }
@@ -561,6 +570,7 @@ test failed_assumption_publication_discards_arguments {
         subject: subject,
         phase: .runtime_phase,
     }
+
     -- Make the argument write succeed but leave no room for its header.
     world.arguments.try_reserve(1usize).unwrap();
     let mark = world.checkpoint();

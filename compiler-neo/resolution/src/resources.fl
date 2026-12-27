@@ -16,6 +16,12 @@ use std.collections.HashMap;
 use std.mem.Allocator;
 use std.prelude.*;
 
+-- Resource protocols have no type arguments. Keep just the two
+-- identities across proof checkpoints and construct the query at use.
+fn resource_query(subject: TypeRef, iface: DeclId) -> Query {
+    Query { subject: subject, trait_decl: iface, args: Slice<TypeRef>.empty(), phase: .runtime_phase }
+}
+
 pub enum CopyConflict {
     destructor,
     field_destructor,
@@ -89,9 +95,8 @@ fn has_reach_bound(pool: *SemanticPool, t: TermId) -> bool =
 -- supplies operations for this particular width. Never infer a method
 -- implementation or grant copying to a nominal wrapper here.
 fn copyable_scalar(pool: *SemanticPool, t: TermId) -> bool =
-    pool.primitive_family(t).is_some()
-    -- A callback predicate constrains calls but leaves a bare function
-    -- address copyable. A closure still has an environment.
+    pool.primitive_family(t).is_some() -- A callback predicate constrains calls but leaves a bare function
+         -- address copyable. A closure still has an environment.
         or pool.function_core(pool.callback_base(t)).is_some();
 
 struct CachedWalk {
@@ -123,6 +128,7 @@ where
     declared_linear: bool = false,
     representation: ?TypeRef = null,
     include_sync_markers: bool = true,
+
     -- During default Once selection inspect only ownership and Linear
     -- evidence. Nested constraints share the original search budget.
     transfer_depth: ?u32 = null,
@@ -149,7 +155,12 @@ where
     N: Type,
     requires N :- TermNormalizer,
 {
-    fn evidence(*self, subject: TypeRef, key: ResourceKind, .structural: bool = false) -> !ResourceErr bool {
+    fn evidence(
+        *self,
+        subject: TypeRef,
+        key: ResourceKind,
+        .structural: bool = false,
+    ) -> !ResourceErr bool {
         let (present, _) = self.evidence_at(subject, key, 0u32, .structural = structural)!;
         present
     }
@@ -239,11 +250,16 @@ where
     -- A universal capability can be used only if it is selected for
     -- every arm of the immutable local. No conditional witness escapes
     -- this trial, and a failed branch keeps the original diagnostic.
-    fn frame_evidence(*self, query: Query, key: ResourceKind, structural: bool) -> !ResourceErr bool {
+    fn frame_evidence(
+        *self,
+        subject: TypeRef,
+        iface: DeclId,
+        key: ResourceKind,
+        structural: bool,
+    ) -> !ResourceErr bool {
         let frame? = self.frame.* else { return false; }
         let ptc = self.search.ptc.*;
-        let (domains, left) = frame
-            .domains(self.search.unit.*.pool, query.subject.core, self.search.fuel.*);
+        let (domains, left) = frame.domains(self.search.unit.*.pool, subject.core, self.search.fuel.*);
         self.search.fuel.* = left;
         return error ResourceErr.BudgetExceeded while left == 0u32;
         for j in 0usize..domains.len() {
@@ -260,12 +276,14 @@ where
                 }
                 let previous = self.search.bitwise_clone_ok.*;
                 self.search.bitwise_clone_ok.* = key matches .clone;
-                let trial = self.search.choose(query, 0u32);
+                let trial = self.search.choose(resource_query(subject, iface), 0u32);
                 self.search.bitwise_clone_ok.* = previous;
                 self.search.open_qualifier.* = null;
                 ptc.rollback(mark);
                 return error ResourceErr.BudgetExceeded while trial.outcome matches .budget_exceeded;
-                continue while structural and (trial.outcome matches .no_matching_impl) and trial.entry.is_none();
+                continue while structural
+                    and (trial.outcome matches .no_matching_impl)
+                    and trial.entry.is_none();
                 if not (trial.outcome matches .selected(_)) {
                     all = false;
                     break;
@@ -285,11 +303,14 @@ where
     ) -> !ResourceErr Tuple<bool, bool> {
         let id? = self.search.world.*.lookup(.resource(key)) else {
             return (structural, false) while key matches .send or .sync;
+
             -- In standalone mode the builtin package is absent. Supply only
             -- its primitive descriptor contracts. No aggregate derives Copy
             -- from its fields or Once, and a registered trait always wins.
-            return (false, false) while not self.search.world.*.standalone.*
-                or not (key matches .copy or .clone);
+            return (
+                false,
+                false,
+            ) while not self.search.world.*.standalone.* or not (key matches .copy or .clone);
 
             let pool = self.search.unit.*.pool;
             let t = subject.core;
@@ -308,14 +329,7 @@ where
             return (present, false);
         }
 
-        let empty = Vec<TypeRef>.new();
-        let query = Query {
-            subject: subject,
-            trait_decl: id,
-            args: empty.as_slice(),
-            phase: .runtime_phase,
-        }
-
+        let query = resource_query(subject, id);
         self.search.open_qualifier.* = null;
         let saved_bitwise_clone = self.search.bitwise_clone_ok.*;
         self.search.bitwise_clone_ok.* = key matches .clone;
@@ -329,7 +343,8 @@ where
             .missing_phase { ... } if key matches .clone or .copy => (false, false),
             -- A negative marker suppresses field-derived evidence even for
             -- an empty aggregate. Apply the fallback per constraint branch.
-            .no_matching_impl if key matches .send or .sync => (structural and result.entry.is_none(), false),
+            .no_matching_impl
+                if key matches .send or .sync => (structural and result.entry.is_none(), false),
             -- Copy is selected by the ordinary search. A bitwise clone
             -- requires no method for classification, but this evidence
             -- cannot dispatch a Clone method.
@@ -348,13 +363,15 @@ where
             .unresolved_requirement(.unprovable) if key matches .copy or .clone or .send or .sync => {
                 let reason = ResourceErr.Unresolved(subject, key, result.outcome);
                 let gate? = self.search.open_qualifier.* else {
-                    return (true, false) while self.frame_evidence(query, key, structural)!;
+                    return (true, false) while self.frame_evidence(subject, id, key, structural)!;
                     return error reason;
                 }
                 let opposite? = opposite_split_gate(gate) else { return error reason; }
                 return error ResourceErr.BudgetExceeded while depth >= 32u32;
                 let yes = self.evidence_under_guard(subject, key, depth + 1u32, gate, reason, structural)!;
-                let no = self.evidence_under_guard(subject, key, depth + 1u32, opposite, reason, structural)!;
+                let no =
+                    self.evidence_under_guard(subject, key, depth + 1u32, opposite, reason, structural)!;
+
                 -- If equality fixes an abstract type head, disagreement
                 -- between the two branches leaves an unresolved witness.
                 -- An owner assumption may still resolve the equation. For
@@ -579,17 +596,19 @@ where
         -- of the enclosing type. Resolve it before inspecting either the
         -- field layout or its ownership evidence. Rigid slots keep their
         -- own identity and must still prove each capability explicitly.
-        while has_reach_bound(self.search.unit.*.pool, subject.core)
-            or (self.search.unit.*.pool.tag_of(subject.core)
-                matches .associated_type
-                or .associated_type_call) {
+        while
+            has_reach_bound(self.search.unit.*.pool, subject.core)
+                or (self.search.unit.*.pool.tag_of(subject.core)
+                    matches .associated_type or .associated_type_call)
+        {
             return error ResourceErr.BudgetExceeded while self.search.fuel.* == 0u32;
             self.search.fuel.* -= 1u32;
             if has_reach_bound(self.search.unit.*.pool, subject.core) {
                 subject = self.child(subject, 0usize)!;
                 continue;
             }
-            let projected = self.search.normalize_projection(subject, self.transfer_depth.*.unwrap_or(0u32));
+            let projected =
+                self.search.normalize_projection(subject, self.transfer_depth.*.unwrap_or(0u32));
 
             -- A projection contributes no physical field step. Keep the full
             -- substituted type used by the witness, including its own env.
@@ -665,7 +684,10 @@ where
                 is_send: false,
                 is_sync: false,
             }
-            let _ = self.cache.insert(subject, CachedWalk { traits: traits, drop_start: 0usize, drop_len: 0usize });
+            let _ =
+                self
+                    .cache
+                    .insert(subject, CachedWalk { traits: traits, drop_start: 0usize, drop_len: 0usize });
             return traits;
         }
         let custom = self.evidence(subject, .drop)!;
@@ -700,10 +722,12 @@ where
             return error ResourceErr.InvalidCopy(subject, .field_destructor) while fields.drop_fields;
             return error ResourceErr.InvalidCopy(subject, .missing_clone) while not clone;
         }
-        let send = self.include_sync_markers.*
-            and self.evidence(subject, .send, .structural = fields.owns and fields.send)!;
-        let sync = self.include_sync_markers.*
-            and self.evidence(subject, .sync, .structural = fields.owns and fields.sync)!;
+        let send =
+            self.include_sync_markers.*
+                and self.evidence(subject, .send, .structural = fields.owns and fields.send)!;
+        let sync =
+            self.include_sync_markers.*
+                and self.evidence(subject, .sync, .structural = fields.owns and fields.sync)!;
         let result = ResourceTraits {
             is_copy: copy,
             is_clone: clone,
@@ -778,8 +802,10 @@ fn transfer_failure(reason: ResourceErr) -> SelectOutcome {
     reason match {
         .Unresolved(_, _, why) => why,
         .UnresolvedProjection(_, .selection_failed(why)) => why,
-        .UnresolvedProjection(_, .blocked { wait_key, observed_gen }) =>
-            .blocked { wait_key: wait_key, observed_gen: observed_gen, higher_precision_pending: true },
+        .UnresolvedProjection(
+            _,
+            .blocked { wait_key, observed_gen },
+        ) => .blocked { wait_key: wait_key, observed_gen: observed_gen, higher_precision_pending: true },
         .UnresolvedProjection(_, .budget_exceeded) or .BudgetExceeded => .budget_exceeded,
         _ => .unresolved_requirement(.unprovable),
     }
@@ -813,14 +839,13 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
-    var parent = Search<OA, oa, IA, ia, PA, pa> {
-        unit: fcu,
-        world: overlay,
-        inf: inf,
-        ptc: ptc,
-        fuel: fuel,
-        local: pt.pool_local,
-    }
+    var parent = Search<
+        OA,
+        oa,
+        IA,
+        ia,
+        PA,
+        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel, local: pt.pool_local }
     requires_consumption(parent.ref, ty, 0u32)!
 }
 
@@ -1250,12 +1275,7 @@ test function_address_copy_does_not_extend_to_capture_environments {
         std.panic.assert(traits.is_copy and traits.is_clone and not traits.needs_drop);
     }
     let wrapped =
-        pool
-            .intern(
-                RawTermTag.refinement,
-                0u32,
-                [closure.core.raw_u32(), axis.raw_u32()].as_slice(),
-            );
+        pool.intern(RawTermTag.refinement, 0u32, [closure.core.raw_u32(), axis.raw_u32()].as_slice());
     std.panic.assert(not copyable_scalar(pool, wrapped));
     let owned = classify_resource_traits(pt.ref, closure, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not owned.is_copy and not owned.is_clone);
@@ -1899,7 +1919,8 @@ test optional_and_error_product_copy_and_clone_agree_without_exposing_clone_disp
                 [
                     ImplRequirement.satisfies(bound_e, copy_trait),
                     ImplRequirement.satisfies(bound_t, copy_trait),
-                ].as_slice(),
+                ]
+                    .as_slice(),
             );
     let req_et_clone =
         builder
@@ -1908,7 +1929,8 @@ test optional_and_error_product_copy_and_clone_agree_without_exposing_clone_disp
                 [
                     ImplRequirement.satisfies(bound_e, clone_trait),
                     ImplRequirement.satisfies(bound_t, clone_trait),
-                ].as_slice(),
+                ]
+                    .as_slice(),
             );
     std
         .panic
@@ -2271,7 +2293,8 @@ test open_type_equality_guard_splits_clone_evidence_without_relaxing_drop {
                 [
                     ImplRequirement.satisfies(b0, clone_trait),
                     ImplRequirement.unequal(id_of_b1, id_of_default),
-                ].as_slice(),
+                ]
+                    .as_slice(),
             );
     std
         .panic
@@ -2467,11 +2490,14 @@ test negative_markers_override_structural_fields_independently {
         protocol_tests.bind(world.ref, .resource(.send), send, TypeRef.pure_core(base));
         protocol_tests.bind(world.ref, .resource(.sync), sync, TypeRef.pure_core(base));
     }
-    let first = classify_resource_traits(pt.ref, TypeRef.pure_core(denied), world.ref, inf.ref, ptc.ref).unwrap();
+    let first =
+        classify_resource_traits(pt.ref, TypeRef.pure_core(denied), world.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not first.is_send and first.is_sync);
-    let sibling = classify_resource_traits(pt.ref, TypeRef.pure_core(allowed), world.ref, inf.ref, ptc.ref).unwrap();
+    let sibling =
+        classify_resource_traits(pt.ref, TypeRef.pure_core(allowed), world.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(sibling.is_send and sibling.is_sync);
-    let last = classify_resource_traits(pt.ref, TypeRef.pure_core(outer), world.ref, inf.ref, ptc.ref).unwrap();
+    let last =
+        classify_resource_traits(pt.ref, TypeRef.pure_core(outer), world.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(not last.is_send and not last.is_sync);
 }
 
