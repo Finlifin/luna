@@ -403,6 +403,8 @@ struct Session {
 
 fn copy_diagnostic(d: *CompilerDiag) -> CompilerDiag {
     var item = CompilerDiag.new(d.code.*, d.severity.*, d.primary.*, d.message.as_str());
+    item.pending_decl = d.pending_decl.*;
+    item.pending_at = d.pending_at.*;
 
     for j in 0usize..d.labels.len() {
         let l = d.labels[j];

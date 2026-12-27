@@ -110,7 +110,7 @@ fn compile_all(
                 return error codegen.failure(fc, id, "LLVM code generation", fault'tag_name);
             }
             let message = std.fmt.format("LLVM code generation failed for module {} ({})", i, fault'tag_name);
-            let span = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
+            let span = DiagSpan.unlocated();
             fc.report(CompilerDiag.new(diag_codes.E8200, .error_sev, span, message.as_str()));
             return error DriverErr.CompilationFailed;
         }

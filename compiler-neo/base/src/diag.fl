@@ -103,6 +103,10 @@ where
     pub code: DiagCode,
     pub severity: Severity,
     pub primary: DiagSpan,
+    -- Consumed by the driver before presentation. Mounted owners do not
+    -- carry the current session's file identities in their image.
+    pub pending_decl: ?ids.DeclId = null,
+    pub pending_at: span.ItemRelSpan = span.ItemRelSpan.SYNTHETIC,
     pub message: String<.A = A, .allocator = allocator>,
     pub labels: Vec<DiagLabel<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     pub notes: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
@@ -537,4 +541,23 @@ test tied_diagnostics_follow_related_locations_and_content {
                 );
         }
     }
+}
+
+test unavailable_codegen_location_does_not_label_the_first_source {
+    use diag_codes;
+    var map = SourceMap.new();
+    let first = map.add("unrelated.fl", "pub fn other() {}");
+    let missing = DiagSpan.unlocated();
+    let diag = CompilerDiag.new(diag_codes.E8200, .error_sev, missing, "lowering failed");
+    var output = String.new();
+    render_diag_to_writer(diag.ref, map.ref, output.ref, .color = .never)! {
+        _ => std.panic.panic("render"),
+    }
+    std.panic.assert(output.as_str().contains("[E8200] Error: lowering failed"));
+    std.panic.assert(not output.as_str().contains("unrelated.fl"));
+
+    let owner = DiagSpan.new(first, 4u32, 13u32);
+    std.panic.assert_eq(owner.resolve_item(4u32, span.ItemRelSpan.SYNTHETIC), owner);
+    let point = span.ItemRelSpan.direct(3u32, 0u32).unwrap();
+    std.panic.assert_eq(owner.resolve_item(4u32, point), DiagSpan.new(first, 7u32, 0u32));
 }

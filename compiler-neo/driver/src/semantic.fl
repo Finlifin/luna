@@ -2340,6 +2340,7 @@ fn process(
     }
 
     var batch = fc.take_diagnostics().sorted(sources.ref);
+    pipeline_session.restore_mounted_sites(bindings.ref.pipeline, batch.ref, sources.ref, input_files);
     diags.append(batch.ref);
     if
         code != 0i32
@@ -2761,6 +2762,31 @@ test upstream_cache_publishes_mounts_and_skips_upstream_elaboration {
     std.panic.assert_eq(fc.ref.mounted_image_count(), 1usize);
     std.panic.assert(fc.ref.decls.first_local() > 0u32);
     std.panic.assert(diags.is_empty());
+
+    -- Exercise the same paths as a backend failure without depending on
+    -- a particular backend operation remaining unsupported.
+    var helper: ?DeclId = null;
+    for i in 0u32..fc.ref.decls.first_local() {
+        let id = DeclId.new(i).unwrap();
+        let meta = fc.ref.metadata(id).unwrap();
+        if fc.ref.strings.get(meta.name).unwrap_or("") == "helper" {
+            helper = id;
+            break;
+        }
+    }
+    let mounted = helper.unwrap();
+    std.panic.assert(fc.ref.decls.source(mounted).is_none());
+    luna_fcu.report_codegen_failure(fc.ref, mounted, "lowering", "invalid instance");
+    var batch = fc.ref.take_diagnostics().sorted(sources.ref);
+    std.panic.assert_eq(batch.len(), 1usize);
+    std.panic.assert(sources.name(batch[0usize].primary.file.*).is_none());
+    pipeline_session.restore_mounted_sites(bindings.ref.pipeline, batch.ref, sources.ref, proj.original_files);
+    let site = batch[0usize].primary.*;
+    std.panic.assert(site.file.index() < proj.original_files);
+    std.panic.assert(sources.name(site.file).unwrap().ends_with("/dep/src/lib.fl"));
+    let snippet = sources.slice_bytes(site.file, site.start.as(usize), site.end().as(usize)).unwrap();
+    std.panic.assert(snippet.contains("fn helper("));
+    std.panic.assert(batch[0usize].pending_decl.*.is_none());
 
     let warm = process(.dump_cmd(.iir), req, opts).unwrap();
     assert_ok_response(warm.ref, "warm");

@@ -27,17 +27,7 @@ where
 
         std.fmt.format_into(message.ref, " ({})", reason);
         let declaration = source.declaration.unwrap_or(DiagSpan.new(source.file, source.byte_origin, 0u32));
-        var span = declaration;
-
-        if at.is_expansion() {
-            span = DiagSpan.new(source.file, source.byte_origin, 0u32, .expansion = at.expansion_id());
-        } else if at != ItemRelSpan.SYNTHETIC {
-            if at.to_file_range(source.byte_origin) is range? do {
-                let (start, len) = range;
-                span = DiagSpan.new(source.file, start, len);
-            }
-        }
-
+        let span = declaration.resolve_item(source.byte_origin, at);
         var d = CompilerDiag.new(code, .error_sev, span, message.as_str());
         if span != declaration {
             d.try_add_label(declaration, "in this declaration").unwrap();
@@ -58,8 +48,11 @@ where
             error _ => {},
         }
         std.fmt.format_into(message.ref, " ({})", reason);
-        let span = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
-        var d = CompilerDiag.new(code, .error_sev, span, message.as_str());
+        var d = CompilerDiag.new(code, .error_sev, DiagSpan.unlocated(), message.as_str());
+        if fc.upstream(id).is_some() {
+            d.pending_decl = id;
+            d.pending_at = at;
+        }
         d.try_add_note("code generation stopped before emitting this instance").unwrap();
         d.try_add_help(help).unwrap();
         fc.report(d);

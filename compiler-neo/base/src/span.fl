@@ -177,6 +177,18 @@ impl DiagSpan {
     }
 
     pub pure fn end(self) -> u32 = self.start.saturating_add(self.len);
+
+    -- A valid source snapshot is at most MAX_SPAN_LEN bytes long.
+    -- Never use file zero at byte zero as a missing location.
+    pub fn unlocated() -> Self = Self.new(FileId.from_raw(u32.MAX - 1u32).unwrap(), u32.MAX, 0u32);
+
+    pub pure fn resolve_item(self, origin: u32, at: ItemRelSpan) -> Self {
+        if at.is_expansion() {
+            return Self.new(self.file, origin, 0u32, .expansion = at.expansion_id());
+        }
+        let (start, len)? = at.to_file_range(origin) else { return self; }
+        Self.new(self.file, start, len)
+    }
 }
 
 -- `FileId` encapsulates its private `raw: u32` niche (`u32.MAX`), so delegating

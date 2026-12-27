@@ -1003,6 +1003,25 @@ impl Sources {
         }
     }
 
+    -- Diagnostic lookup must not trigger elaboration or a new read from
+    -- disk. Decode at most the failing owner's existing template.
+    fn mounted_site(*self, id: DeclId) -> ?Tuple<luna_base.DiagSpan, u32> {
+        if self.input(id) is unit? do {
+            return owner_site(unit, id);
+        }
+        if find_upstream_file(self.upstream_files.as_slice(), id) is i? do {
+            let entry = self.upstream_files[i];
+            let range = entry.range.*;
+            let hir = cached_template(self.hydration, range, entry.file.*, entry.pkg.*, entry.module.*)?;
+            return owner_site(luna_elab.UnitInput.new(hir.ref, range)?, id);
+        }
+        let i = find_upstream_derived(self.upstream_derived.as_slice(), id)?;
+        let entry = self.upstream_derived[i];
+        let range = entry.range.*;
+        let hir = cached_template(self.hydration, range, entry.source_file.*, entry.pkg.*, entry.module.*)?;
+        owner_site(luna_elab.UnitInput.new(hir.ref, range)?, id)
+    }
+
     fn pkg_for_decl(*self, id: DeclId) -> ?luna_base.PackageId {
         if find_upstream_file(self.upstream_files.as_slice(), id) is idx? do {
             return self.upstream_files[idx].pkg.*;
@@ -1103,6 +1122,49 @@ impl Sources {
         source.builtin_root = self.builtin_root.*;
         source.sysroot_count = self.sysroot_count.*;
         source.for_decl(d)
+    }
+}
+
+fn owner_site(unit: luna_elab.UnitInput, id: DeclId) -> ?Tuple<luna_base.DiagSpan, u32> {
+    let node = unit.owner(id)?.node;
+    let declaration = unit.hir.diag_span(node)?;
+    let at = unit.hir.node(node)?.span;
+    let origin = if at.is_expansion() {
+        declaration.start
+    } else {
+        declaration.start.checked_sub(at.rel_start())?
+    };
+    (declaration, origin)
+}
+
+fn restore_mounted_sites(
+    plan: *Plan,
+    diagnostics: *Vec<luna_base.CompilerDiag>,
+    map: *source_map.SourceMap,
+    original_files: usize,
+) {
+    for i in 0usize..diagnostics.len() {
+        let d = diagnostics[i];
+        let id? = d.pending_decl.* else { continue; }
+        let at = d.pending_at.*;
+        d.pending_decl.* = null;
+        d.pending_at.* = luna_base.ItemRelSpan.SYNTHETIC;
+        let sources? = plan.sources else { continue; }
+        let (span, origin)? = sources.mounted_site(id) else { continue; }
+
+        -- The resolver registered empty path placeholders when loading
+        -- .flres. Use the matching source snapshot read for this request.
+        let path? = map.name(span.file) else { continue; }
+        let file? = map.first_nonempty(path, original_files) else { continue; }
+        let text? = map.text(file) else { continue; }
+        continue while span.end().as(usize) > text.len();
+        let declaration = luna_base.DiagSpan.new(file, span.start, span.len, .expansion = span.expansion);
+        let site = declaration.resolve_item(origin, at);
+        d.primary.* = declaration;
+        if site != declaration and site.end().as(usize) <= text.len() {
+            d.primary.* = site;
+            d.try_add_label(declaration, "in this declaration").unwrap();
+        }
     }
 }
 
