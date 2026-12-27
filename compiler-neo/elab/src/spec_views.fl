@@ -777,7 +777,8 @@ pub fn view_decision(
         or .projection
         or .deref);
     let sig = sigs.function_core(fc, sigs.published_sig(fc, decl)?)?;
-    return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
+    let result = TermId.from_raw(fc.pool.extra_word(sig, 0usize)?)?;
+    return null while result != TermId.ty_memory_view and fc.pool.tag_of(result) != RawTermTag.pointer;
 
     sigs.bind_parameters<fc>(input, unit)! {
         _ => return null,
@@ -795,8 +796,17 @@ pub fn view_decision(
     state.checking_contract = true;
     state.spec_depth = 1u32;
     state.freezing_view = true;
-    let checked = state.ref.check(root, ty(TermId.ty_memory_view))! {
+    -- First verify the declared result. Adapt that value exactly once
+    -- through ordinary target-guided AsCell resolution in spec context.
+    let value = state.ref.check(root, ty(result))! {
         _ => return null,
+    }
+    let checked = if result == TermId.ty_memory_view {
+        value
+    } else {
+        state.ref.adapt_memory_view(state.ref.node(root), value, ty(result))! {
+            _ => return null,
+        }
     }
     return null while not state.issues.is_empty();
     checked
@@ -2881,6 +2891,13 @@ fn copy_variant_domains(
     domains
 }
 
+-- A spec pointer can be the receiver of a projection before the
+-- enclosing expression requests a MemoryView. Retain the actual pointer
+-- type here. Only a view boundary may apply AsCell.
+fn projects_referent(pool: *luna_pool.SemanticPool, result: TermId) -> bool {
+    result == TermId.ty_memory_view or pool.tag_of(result) == RawTermTag.pointer
+}
+
 fn expand_replayed_call(
     state: *Expressions<fc, OwnerPhase>,
     emitted: ExprId,
@@ -2890,7 +2907,7 @@ fn expand_replayed_call(
     if out_ty == TermId.ty_memory_effect {
         return effect_result(state, emitted);
     }
-    if out_ty == TermId.ty_memory_view {
+    if projects_referent(fc.pool, out_ty) {
         return referent(state, state.node(state.site.*), emitted);
     }
     if is_predicate and out_ty == TermId.ty_bool {
@@ -3369,9 +3386,11 @@ fn expand_body(
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     var owned_impl_args = Vec<TypeRef>.new();
     owned_impl_args.extend_from_slice(impl_args);
-    let kind = state.value_type(original).core;
+    let output = state.value_type(original);
+    let kind = output.core;
     let scalar = scalar_observation(fc.pool, kind);
-    return original while not scalar and kind != TermId.ty_memory_view and kind != TermId.ty_memory_effect;
+    let pointer = fc.pool.tag_of(kind) == RawTermTag.pointer;
+    return original while not scalar and not pointer and kind != TermId.ty_memory_view and kind != TermId.ty_memory_effect;
     let h = file.hir;
     var id = root;
     for _ in 0usize..128usize {
@@ -3401,6 +3420,7 @@ fn expand_body(
             break;
         }
         break while scalar and (tag matches .deref or .call or .if_expr or .block_expr);
+        break while pointer and (tag matches .projection or .deref);
         if kind == TermId.ty_memory_effect {
             return original while not (tag
                 matches .call
@@ -3469,6 +3489,8 @@ fn expand_body(
         infra_contracts.predicate_view(state, id, 0u32)
     } else if kind == TermId.ty_memory_effect {
         infra_contracts.effect_word(state, id, 0u32)
+    } else if pointer {
+        state.check(id, output)
     } else {
         state.check(id, ty(kind))
     }
@@ -3566,6 +3588,8 @@ fn referent(
     }
     var path = Path { steps: Vec<Step>.new() }
     let slot? = trace(fc, file.ref, owner, root, path.ref) else {
+        -- Opaque pointer results are values, not transparent projections.
+        return value while fc.pool.tag_of(state.value_type(value).core) == RawTermTag.pointer;
         return expand_selected(state, file, call, root, value, bound_to_instance);
     }
     var result = projected_argument(state, call, slot, n)!;
@@ -3616,9 +3640,21 @@ fn referent(
             },
 
             .address => {
-                -- A cast changes the pointee type, never its storage root.
-                if output.core == TermId.ty_memory_view {
-                    let .cell? = path.steps.pop() else { return error ElabErr.Unsupported; }
+                -- Only a final address conversion has the declared result
+                -- type. A later field must be resolved on the intermediate
+                -- pointee in the declaring scope, with its actual binders.
+                let cell = output.core == TermId.ty_memory_view;
+                let terminal = if cell {
+                    path.steps.len() == 1usize and (path.steps.get(0usize) matches .cell?)
+                } else {
+                    path.steps.is_empty()
+                }
+                if not terminal {
+                    state.unit.*.body.rollback(mark);
+                    return expand_selected(state, file, call, root, value, bound_to_instance);
+                }
+                if cell {
+                    let _ = path.steps.pop();
                 } else {
                     let carrier = state.value_operand(output).ok_or(ElabErr.InvalidType)!;
                     return error ElabErr.InvalidType while state.pointee(carrier).is_none();
@@ -3700,6 +3736,39 @@ test spec_views_follow_bound_addresses_and_fields {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_spec_unary));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.ptr_field));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.read_ptr));
+}
+
+test nested_spec_pointer_keeps_its_intermediate_pointee_and_fields {
+    var code = 0u16;
+    let source =
+        "pub const convert = .mem_addr_ptr'builtin; "
+        "pub spec fn from_bits(x:usize) -> *T where T { convert(x) } "
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
+        "pub spec fn write(...views:MemoryView) -> MemoryEffect; "
+        "pub struct Payload { head:u32, tail:u32, } "
+        "pub struct Storage { generation:usize, data:Payload, } "
+        "pub struct Handle { addr:usize, } "
+        "impl Handle { pub spec fn payload(*self) -> *Payload { from_bits<Storage>(self.addr.*).data } } "
+        "fn drain(h:*Handle) where outcomes write(h.payload().tail) {}";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("source {} {}", code, err'tag_name),
+    }
+    var found = false;
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let view = BodyExprView<.body = body.ref> { id: id }
+        let .spec_op(.cell { target, ... }) = view else { continue; }
+        let tail = BodyExprView<.body = body.ref> { id: target }
+        let .memory(.field { op: .ptr_field, pointer, index: 1u32 }) = tail else { continue; }
+        let data = BodyExprView<.body = body.ref> { id: pointer }
+        let .memory(.field { op: .ptr_field, pointer: address, index: 1u32 }) = data else { continue; }
+        let cast = BodyExprView<.body = body.ref> { id: address }
+        let .spec_op(.unary { kind: 1u8, operand }) = cast else { continue; }
+        std.panic.assert_eq(body.op_of(operand), RawOp.read_ptr);
+        found = true;
+    }
+    std.panic.assert(found);
 }
 
 test transparent_spec_results_apply_the_declared_view_conversion {
