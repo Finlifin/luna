@@ -123,6 +123,9 @@ where
     declared_linear: bool = false,
     representation: ?TypeRef = null,
     include_sync_markers: bool = true,
+    -- During default Once selection inspect only ownership and Linear
+    -- evidence. Nested constraints share the original search budget.
+    transfer_depth: ?u32 = null,
     frame: ?frame_choices.FrameChoices = null,
 }
 
@@ -316,7 +319,7 @@ where
         self.search.open_qualifier.* = null;
         let saved_bitwise_clone = self.search.bitwise_clone_ok.*;
         self.search.bitwise_clone_ok.* = key matches .clone;
-        let result = self.search.choose(query, 0u32);
+        let result = self.search.choose(query, self.transfer_depth.*.unwrap_or(0u32), .classifying = true);
         self.search.bitwise_clone_ok.* = saved_bitwise_clone;
         result.outcome match {
             .selected(w) => (true, w.kind matches .caller_assumption(_)),
@@ -586,7 +589,7 @@ where
                 subject = self.child(subject, 0usize)!;
                 continue;
             }
-            let projected = self.search.normalize_projection(subject, 0u32);
+            let projected = self.search.normalize_projection(subject, self.transfer_depth.*.unwrap_or(0u32));
 
             -- A projection contributes no physical field step. Keep the full
             -- substituted type used by the witness, including its own env.
@@ -640,10 +643,31 @@ where
         -- also supplies Once can discharge that obligation by cleanup.
         -- A blanket Once impl cannot relax an explicit linear resource.
         let (transfer, linear_bound) = self.evidence_at(subject, .linear, 0u32)!;
-        let (once, once_bound) = self.evidence_at(subject, .once, 0u32)!;
+        let (once, once_bound) = if self.transfer_depth.*.is_none() or linear_bound {
+            self.evidence_at(subject, .once, 0u32)!
+        } else {
+            (false, false)
+        }
         self.declared_linear.* = transfer and not (linear_bound and once_bound);
 
         let linear = self.declared_linear.* or fields.must_consume;
+        if self.transfer_depth.*.is_some() {
+            -- A transfer-only query must not recursively ask for Copy,
+            -- Clone, Drop or thread-safety witnesses. Only is_linear is
+            -- consumed by its parent. The cache belongs to this walk.
+            let traits = ResourceTraits {
+                is_copy: false,
+                is_clone: false,
+                is_linear: linear,
+                is_once: false,
+                needs_drop: false,
+                has_custom_drop: false,
+                is_send: false,
+                is_sync: false,
+            }
+            let _ = self.cache.insert(subject, CachedWalk { traits: traits, drop_start: 0usize, drop_len: 0usize });
+            return traits;
+        }
         let custom = self.evidence(subject, .drop)!;
         let dependent = self.open_destructor(subject, custom)!;
         self.has_open_destructor.* = self.has_open_destructor.* or dependent;
@@ -707,6 +731,57 @@ where
                 .cache
                 .insert(subject, CachedWalk { traits: result, drop_start: drop_start, drop_len: drop_len });
         result
+    }
+}
+
+-- Reuse the resource walk so that representation, substitutions, shared
+-- storage, projections and non-owning pointers agree with verification.
+fn requires_consumption(
+    parent: *Search<OA, oa, IA, ia, PA, pa, .N = N>,
+    subject: TypeRef,
+    depth: u32,
+) -> !ResourceErr bool
+where
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+    N: Type,
+    requires N :- TermNormalizer,
+{
+    let search = Search<OA, oa, IA, ia, PA, pa, .N = N> {
+        unit: parent.unit.*,
+        world: parent.world.*,
+        inf: parent.inf.*,
+        ptc: parent.ptc.*,
+        local: parent.local.*,
+        normalizer: parent.normalizer.*,
+        fuel: parent.fuel.*,
+    }
+    var classifier = Classifier<OA, oa, IA, ia, PA, pa, .N = N> {
+        search: search,
+        path: Vec<TypeRef>.new(),
+        custom_drops: Vec<TypeRef>.new(),
+        cache: HashMap<TypeRef, CachedWalk>.new(),
+        cached_drops: Vec<TypeRef>.new(),
+        transfer_depth: depth,
+    }
+    let result = classifier.universal(subject, 0u32);
+    parent.fuel.* = classifier.search.fuel;
+    let traits = result!;
+    traits.is_linear
+}
+
+fn transfer_failure(reason: ResourceErr) -> SelectOutcome {
+    reason match {
+        .Unresolved(_, _, why) => why,
+        .UnresolvedProjection(_, .selection_failed(why)) => why,
+        .UnresolvedProjection(_, .blocked { wait_key, observed_gen }) =>
+            .blocked { wait_key: wait_key, observed_gen: observed_gen, higher_precision_pending: true },
+        .UnresolvedProjection(_, .budget_exceeded) or .BudgetExceeded => .budget_exceeded,
+        _ => .unresolved_requirement(.unprovable),
     }
 }
 

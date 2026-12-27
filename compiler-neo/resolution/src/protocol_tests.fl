@@ -1201,3 +1201,96 @@ test closure_markers_require_each_capture_under_current_premises {
         select_trait_impl(pt.ref, subject, send, args, .runtime_phase, overlay.ref, inf.ref, ptc.ref);
     std.panic.assert(rejected matches .no_matching_impl);
 }
+
+test blanket_once_excludes_linear_owners_but_keeps_pointer_and_stronger_bounds {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let table = unit.ref.decls;
+    let once = table.add();
+    let linear = table.add();
+    let token_decl = table.add();
+    let wrapper_decl = table.add();
+    let token = pool.alloc_term(RawTermTag.nominal_nullary, token_decl.raw_u32());
+    let wrapper = pool.alloc_term(RawTermTag.nominal_nullary, wrapper_decl.raw_u32());
+    let optional = pool.alloc_term(RawTermTag.optional, token.raw_u32());
+    let pointer = pool.alloc_term(RawTermTag.pointer, token.raw_u32());
+    std.panic.assert(table.set_fields(token_decl, Slice<TermId>.empty()));
+    std.panic.assert(table.set_fields(wrapper_decl, [optional].as_slice()));
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let rigid = pool.try_bound(0u32, 1u32, 0u32).unwrap();
+    let affine = ImplEntry {
+        impl_decl: table.add(),
+        trait_decl: once,
+        subject: t,
+        phase: .runtime,
+        params: 1u32,
+    }
+    let discard = table.add();
+    let transfer = ImplEntry {
+        impl_decl: table.add(),
+        trait_decl: linear,
+        subject: token,
+        phase: .runtime,
+    }
+    var index = ImplIndexBuilder.new();
+    let gate = index.requirements([ImplRequirement.satisfies(t, once)].as_slice());
+    let requires_once = ImplEntry {
+        impl_decl: table.add(),
+        trait_decl: discard,
+        subject: t,
+        phase: .runtime,
+        params: 1u32,
+        constraints: gate,
+    }
+    std.panic.assert(index.add_for(pool, requires_once));
+    std.panic.assert(index.add_for(pool, affine));
+    std.panic.assert(index.add_for(pool, transfer));
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u16);
+    var world = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    world.register(.resource(.once), once);
+    world.register(.resource(.linear), linear);
+    let args = Slice<TypeRef>.empty();
+    let phase = luna_base.StagePhase.runtime_phase;
+    for core in [TermId.ty_u32, pointer, rigid] {
+        let hit = select_trait_impl(pt.ref, ty(core), once, args, phase, world.ref, inf.ref, ptc.ref);
+        std.panic.assert_eq(witness(hit), affine.impl_decl);
+        let ok = select_trait_impl(pt.ref, ty(core), discard, args, phase, world.ref, inf.ref, ptc.ref);
+        std.panic.assert_eq(witness(ok), requires_once.impl_decl);
+    }
+    let mark = world.checkpoint();
+    world.push_assumption(
+        overlay.CallerAssumption {
+            assumption_id: 0u32,
+            trait_decl: linear,
+            subject: ty(rigid),
+            phase: phase,
+        },
+    );
+    for core in [token, optional, wrapper, rigid] {
+        let miss = select_trait_impl(pt.ref, ty(core), once, args, phase, world.ref, inf.ref, ptc.ref);
+        std.panic.assert_eq(miss, SelectOutcome.no_matching_impl);
+        let deny = select_trait_impl(pt.ref, ty(core), discard, args, phase, world.ref, inf.ref, ptc.ref);
+        std.panic.assert_eq(deny, SelectOutcome.no_matching_impl);
+        let move = select_trait_impl(pt.ref, ty(core), linear, args, phase, world.ref, inf.ref, ptc.ref);
+        std.panic.assert(move matches .selected(_));
+        let traits = classify_resource_traits(pt.ref, ty(core), world.ref, inf.ref, ptc.ref).unwrap();
+        std.panic.assert(traits.is_linear and not traits.is_once);
+    }
+    world.push_assumption(
+        overlay.CallerAssumption {
+            assumption_id: 1u32,
+            trait_decl: once,
+            subject: ty(rigid),
+            phase: phase,
+        },
+    );
+    let hit = select_trait_impl(pt.ref, ty(rigid), once, args, phase, world.ref, inf.ref, ptc.ref);
+    let .selected(record) = hit else { std.panic.panic("missing explicit caller evidence"); }
+    std.panic.assert(record.kind matches .caller_assumption(_));
+    world.rollback(mark);
+    let again = select_trait_impl(pt.ref, ty(rigid), once, args, phase, world.ref, inf.ref, ptc.ref);
+    std.panic.assert_eq(witness(again), affine.impl_decl);
+}

@@ -18,6 +18,7 @@ use two_phase.{available, complementary}
 -- The canonical marker has no implementation body or dispatch target.
 const REPRESENTATION_COPY: u16 = 1u16;
 const CLOSURE_MARKER: u16 = 2u16;
+const LINEAR_OWNER: u16 = 3u16;
 
 struct Query {
     subject: TypeRef,
@@ -86,6 +87,13 @@ struct Choice {
 
 impl Choice {
     fn failure(outcome: SelectOutcome) -> Self = Self { outcome: outcome, inputs: Vec<TypeRef>.new() }
+
+    fn is_blanket(*self, unit: *Fcu) -> bool {
+        let .selected(witness) = self.outcome.* else { return false; }
+        return false while witness.kind matches .caller_assumption(_);
+        let header? = self.entry.* else { return false; }
+        unit.pool.tag_of(header.subject) matches .bound or .bound_large
+    }
 
     fn install(
         *self,
@@ -432,7 +440,7 @@ where
         Choice { outcome: .selected(record), inputs: Vec<TypeRef>.new() }
     }
 
-    fn choose(*self, query: Query, depth: u32) -> Choice {
+    fn choose(*self, query: Query, depth: u32, .classifying: bool = false) -> Choice {
         return Choice.failure(.budget_exceeded) while depth >= 64u32 or self.fuel.* == 0u32;
         var head = query.subject.core;
         if abstract_head(self.unit.*.pool.tag_of(head)) and not self.ptc.*.assumptions.is_empty() {
@@ -496,6 +504,33 @@ where
         }
         let chosen = rank.finish(query);
 
+        -- A composite that owns a Linear value inherits its transfer
+        -- obligation. It satisfies Linear but cannot take the blanket
+        -- Once witness. During classification the enclosing field walk
+        -- already computes exactly this distinction.
+        if not classifying and query.phase == .runtime_phase and query.args.is_empty() {
+            let affine = self.world.*.lookup(.resource(.once)) == query.trait_decl
+                and chosen.is_blanket(self.unit.*);
+            let transfer = self.world.*.lookup(.resource(.linear)) == query.trait_decl
+                and (chosen.outcome matches .no_matching_impl);
+            if affine or transfer {
+                let owner = TypeRef.with_env(head, query.subject.env);
+                let linear = resources.requires_consumption(self, owner, depth + 1u32)! {
+                    failure => return Choice.failure(resources.transfer_failure(failure)),
+                }
+                return chosen while not linear;
+                return Choice.failure(.no_matching_impl) while affine;
+                let record = BodyWitnessRecord {
+                    kind: .builtin_canonical(LINEAR_OWNER),
+                    trait_decl: query.trait_decl,
+                    phase: query.phase,
+                    subject: query.subject,
+                    impl_subst: ExtraSlice.EMPTY,
+                    env_deliveries: ExtraSlice.EMPTY,
+                }
+                return Choice { outcome: .selected(record), inputs: Vec<TypeRef>.new() }
+            }
+        }
         -- Only rooted, methodless protocols receive structural evidence.
         -- Explicit candidates, pending facts and missing phases keep the
         -- ordinary ranking result.
