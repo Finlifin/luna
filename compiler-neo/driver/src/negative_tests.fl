@@ -3139,3 +3139,25 @@ test replace_connects_the_new_pointer_and_returns_the_old_view {
         .sysroot = "library",
     );
 }
+
+test verification_reports_independent_failures_before_rechecking {
+    let req = requests.SemanticRequest { path: "/tmp/luna-verification-wave.fl", sysroot: "library" }
+    var engine = DriverEngine.new(SessionOptions.default_options());
+    let invalid =
+        "pub fn first(p:*u32,q:*u32) -> u32 where outcomes read(q) { p.* } "
+        "pub fn second(q:*u32,p:*u32) -> u32 where outcomes read(p) { q.* }";
+    let valid =
+        "pub fn first(p:*u32,q:*u32) -> u32 where outcomes read(p) { p.* } "
+        "pub fn second(q:*u32,p:*u32) -> u32 where outcomes read(q) { q.* }";
+    engine.set_overlay(req.path, invalid).unwrap();
+    let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(rejected.exit_code, 1i32);
+    std.panic.assert_eq(rejected.diagnostics.len(), 2usize);
+    std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, 7301u16);
+    std.panic.assert_eq(rejected.diagnostics[1usize].code.*.number, 7301u16);
+    std.panic.assert(rejected.diagnostics[0usize].primary.*.start < rejected.diagnostics[1usize].primary.*.start);
+    engine.set_overlay(req.path, valid).unwrap();
+    let repaired = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(repaired.exit_code, 0i32);
+    std.panic.assert(repaired.diagnostics.is_empty());
+}

@@ -398,17 +398,27 @@ where
         return error VerifyErr.CfgMalformed while files.len() != bodies.len();
     }
     return Vec<VerifyOutput>.new() while bodies.is_empty();
-    var slots = Vec<Member>.new();
-    for i in 0usize..bodies.len() {
-        let scope = if assumptions is scopes? do { scopes[i] } else { null }
-        let lookup = volatile_attrs.HirLookup.from_slice(body_hir(hir, hirs, i), hirs);
-        let source = inline if T == *BodyIr { Input.borrowed(bodies[i].*) } else { Input.stored(bodies[i]) }
-        slots.push(Member { source: source, facts: scope, hir: lookup });
+    -- Accumulate deferred obligations separately while sources are
+    -- borrowed. Publish them only after the batch has succeeded.
+    var pending = callbacks.CallbackChecks.new();
+    let sink = if checks.is_some() { pending.ref } else { null }
+    let outputs = do {
+        var slots = Vec<Member>.new();
+        for i in 0usize..bodies.len() {
+            let scope = if assumptions is scopes? do { scopes[i] } else { null }
+            let lookup = volatile_attrs.HirLookup.from_slice(body_hir(hir, hirs, i), hirs);
+            let source = inline if T == *BodyIr { Input.borrowed(bodies[i].*) } else { Input.stored(bodies[i]) }
+            slots.push(Member { source: source, facts: scope, hir: lookup });
+        }
+        verify_members(fc, overlay, slots.as_slice(), hir, hirs, sink)#!;
+        var outputs = Vec<VerifyOutput>.new();
+        while slots.pop() is slot? do {
+            outputs.push(slot.output.ok_or(VerifyErr.CfgMalformed)!);
+        }
+        outputs
     }
-    verify_members(fc, overlay, slots.as_slice(), hir, hirs, checks)#!;
-    var outputs = Vec<VerifyOutput>.new();
-    while slots.pop() is slot? do {
-        outputs.push(slot.output.ok_or(VerifyErr.CfgMalformed)!);
+    if checks is target? do {
+        target.append(pending.ref);
     }
     outputs.as_slice().reverse();
     outputs
@@ -433,11 +443,20 @@ fn verify_members(
         }
         preparation.all(.prepare_body)#!;
     }
+    var failure: ?VerifyErr = null;
+    -- Preparation and sealing dispatch the entire wave before reporting
+    -- diagnostics. Keep the same source order for any worker count.
     for i in 0usize..slots.len() {
         if slots[i].failure.* is err? do {
             let lease = slots[i].source.*.open();
-            return error lease.report(fc, err, body_hir(hir, hirs, i))#;
+            let rejected = lease.report(fc, err, body_hir(hir, hirs, i))#;
+            if failure.is_none() {
+                failure = rejected;
+            }
         }
+    }
+    if failure is err? do {
+        return error err;
     }
     let groups = scc.private_group(fc, slots)! {
         e => {
@@ -459,9 +478,8 @@ fn verify_members(
     }
     wave.stabilize(groups.order.ref, groups.calls.ref, plan.ref)#!;
 
-    -- Emit the first failure of each independent component in the original
-    -- Tarjan order, irrespective of completion order or worker count.
-    var failure: ?VerifyErr = null;
+    -- Only scheduled members can fail. A blocked component never
+    -- observes a failed predecessor's incomplete draft.
     for i in 0usize..groups.order.len() {
         let component = groups.order[i];
         for j in 0usize..component.members.len() {
@@ -473,7 +491,6 @@ fn verify_members(
             if failure.is_none() {
                 failure = rejected;
             }
-            break;
         }
     }
     if failure is err? do {
@@ -486,8 +503,14 @@ fn verify_members(
         if slots[i].failure.* is err? do {
             let proof? = slots[i].proof else { return error VerifyErr.CfgMalformed; }
             let lease = slots[i].source.*.open();
-            return error lease.report(fc, err, body_hir(hir, hirs, i), .sig = proof.sig)#;
+            let rejected = lease.report(fc, err, body_hir(hir, hirs, i), .sig = proof.sig)#;
+            if failure.is_none() {
+                failure = rejected;
+            }
         }
+    }
+    if failure is err? do {
+        return error err;
     }
     if checks is sink? do {
         for i in 0usize..slots.len() {
