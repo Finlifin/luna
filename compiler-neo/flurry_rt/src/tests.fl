@@ -534,6 +534,8 @@ test osdc_unwind_barriers_evidence_and_lifecycle {
                 0x20usize,
                 0b010u32,
             );
+    let first = d2.prev;
+    let stop = d1.prev;
     var log_sum: usize = 0usize;
     let count =
         unsafe {
@@ -541,7 +543,9 @@ test osdc_unwind_barriers_evidence_and_lifecycle {
                 ctx.ref,
                 NonNull<DropNode>.from_addr(builtin.mem.ptr_addr(d2.ref)),
                 null,
-                |thunk, frame, mask, _ctx| {
+                |thunk, frame, mask, current| {
+                    let expected = if log_sum == 0usize { first } else { stop }
+                    std.panic.assert_eq(current.cleanup_head.*, expected);
                     log_sum += thunk + frame + mask.as(usize);
                 },
             )
@@ -551,6 +555,23 @@ test osdc_unwind_barriers_evidence_and_lifecycle {
     std.panic.assert_eq(d1.live_mask, 0u32);
     std.panic.assert_eq(d2.live_mask, 0u32);
     std.panic.assert_eq(log_sum, 0xAAusize + 0x10usize + 5usize + 0xBBusize + 0x20usize + 2usize);
+
+    std.panic.assert_eq(ctx.cleanup_head, stop);
+    -- Already-cleared entries also retire without touching the stop node.
+    let skipped =
+        unsafe {
+            flurry_osdc_unwind_with(
+                ctx.ref,
+                NonNull<DropNode>.from_addr(builtin.mem.ptr_addr(d2.ref)),
+                first,
+                |_a, _b, _c, _d| {
+                    std.panic.assert(false);
+                }
+            )
+        }.unwrap();
+    std.panic.assert_eq(skipped, 0usize);
+    std.panic.assert_eq(ctx.cleanup_head, first);
+    ctx.cleanup_head = null;
 
     -- C-barrier push/pop & unwind rejection
     var barrier = DropNode.zeroed();
@@ -612,6 +633,47 @@ test osdc_unwind_barriers_evidence_and_lifecycle {
     std.panic.assert_eq(flurry_cont_args(k), 0x5555usize);
     std.panic.assert_eq(flurry_cont_operation(k), 99u64);
     std.panic.assert_eq(k.load_state(), ContState.suspended);
+
+    -- Failed cancellation must leave both the claim and all links intact.
+    var blocker = DropNode.new_barrier(null);
+    let blocked = NonNull<DropNode>.from_addr(unsafe { builtin.mem.ptr_addr(blocker.ref) });
+    k.inner.cleanup_head.* = blocked;
+    let failed = unsafe {
+        flurry_cont_abort(
+            k,
+            ctx.ref,
+            tid,
+            |_a, _b, _c, _d| {
+                std.panic.assert(false);
+            },
+            |_k| {
+                std.panic.assert(false);
+            }
+        )
+    }
+    std.panic.assert(failed matches error RtErr.UnwindCrossedCBarrier);
+    std.panic.assert_eq(k.load_state(), ContState.suspended);
+    std.panic.assert_eq(k.inner.cleanup_head.*, blocked);
+    k.inner.cleanup_head.* = null;
+    let back_edge = NonNull<ContFrame>.from_addr(unsafe { builtin.mem.ptr_addr(k) });
+    k.child.* = back_edge;
+    let cyclic = unsafe {
+        flurry_cont_abort(
+            k,
+            ctx.ref,
+            tid,
+            |_a, _b, _c, _d| {
+                std.panic.assert(false);
+            },
+            |_k| {
+                std.panic.assert(false);
+            }
+        )
+    }
+    std.panic.assert(cyclic matches error RtErr.InvalidContinuationState);
+    std.panic.assert_eq(k.child.*, back_edge);
+    std.panic.assert_eq(k.load_state(), ContState.suspended);
+    k.child.* = null;
 
     -- Wrong thread must be rejected
     std.panic.assert(flurry_cont_check_owner(k, tid + 1u64) matches error RtErr.WrongOriginThread);

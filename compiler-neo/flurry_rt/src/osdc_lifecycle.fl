@@ -38,7 +38,7 @@ use osdc_switch.{
     flurry_ctx_seed_frame_aarch64,
     switch_frame_bytes_for_arch,
 }
-use osdc_unwind.flurry_osdc_unwind_next;
+use osdc_unwind.{flurry_osdc_unwind_next, validate_cancel_chain}
 use std.prelude.*;
 use std.sync.AtomicOrdering;
 
@@ -383,6 +383,23 @@ where
     requires nonescaping_args(invoke_thunk),
     requires repeatable(retire_fn),
 {
+    validate_cancel_chain(k)!;
+    cancel_validated_chain(k, ctx, invoke_thunk, retire_fn)
+}
+
+unsafe fn cancel_validated_chain(
+    k: *ContFrame,
+    ctx: *TaskContext,
+    invoke_thunk: %c fn(usize, usize, u32, *TaskContext),
+    retire_fn: %r fn(*ContFrame),
+) -> !RtErr usize
+where
+    c: Type.vars.Closure,
+    r: Type.vars.Closure,
+    requires repeatable(invoke_thunk),
+    requires nonescaping_args(invoke_thunk),
+    requires repeatable(retire_fn),
+{
     -- Reverse the singly-linked `child` chain in-place so we unwind deepest child -> parent
     -- iteratively with O(1) stack depth and zero closure-move recursion.
     var prev_frame: ?NonNull<ContFrame> = null;
@@ -401,12 +418,9 @@ where
         let frame_ptr = frame_nn.as_ptr();
         let parent_frame = frame_ptr.child.*;
         frame_ptr.child.* = null;
-        var cur_node = frame_ptr.inner.cleanup_head.*;
-        frame_ptr.inner.cleanup_head.* = null;
-        while flurry_osdc_unwind_next(cur_node, null)! is step? do {
+        while flurry_osdc_unwind_next(frame_ptr.inner, null)! is step? do {
             invoke_thunk(step.thunk, step.frame, step.live_mask, ctx);
             unwound += 1usize;
-            cur_node = step.next_node;
         }
         retire_fn(frame_ptr);
         walk = parent_frame;
@@ -441,7 +455,15 @@ where
         }
         return error e;
     }
-    let unwind_res = flurry_cont_cancel_chain(k, ctx, invoke_thunk, retire_fn);
+    let checked = validate_cancel_chain(k);
+    if checked is error e do {
+        k.state.store(STATE_SUSPENDED, AtomicOrdering.release);
+        if not already_cancelling {
+            let _ = ctx.state_flags.fetch_and(KEEP_NON_CANCEL, AtomicOrdering.release);
+        }
+        return error e;
+    }
+    let unwind_res = cancel_validated_chain(k, ctx, invoke_thunk, retire_fn);
     if not already_cancelling {
         let _ = ctx.state_flags.fetch_and(KEEP_NON_CANCEL, AtomicOrdering.release);
     }

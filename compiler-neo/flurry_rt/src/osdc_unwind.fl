@@ -63,23 +63,24 @@ pub struct UnwindStep {
 derive Clone, Copy, Eq, Debug for UnwindStep;
 
 {-
-    Advance one step along the intrusive `DropNode` chain starting at `cur_node` until
+    Advance one step along the intrusive `DropNode` chain starting at `ctx.cleanup_head` until
     reaching `stop_node` or `CLEANUP_BOUNDARY`. Clears `live_mask` before returning so
     double-drop is impossible; returns `RtErr.UnwindCrossedCBarrier` on a C barrier.
 -}
 pub unsafe fn flurry_osdc_unwind_next(
-    cur_node: ?NonNull<DropNode>,
+    ctx: *TaskContext,
     stop_node: ?NonNull<DropNode>,
 ) -> !RtErr ?UnwindStep {
-    var cur = cur_node;
-    while cur != stop_node {
-        let node? = cur else { return error RtErr.MissingCleanupNode; }
+    while ctx.cleanup_head.* != stop_node {
+        let node? = ctx.cleanup_head.* else { return error RtErr.MissingCleanupNode; }
         let node_ptr = builtin.mem.raw_ptr(DropNode, node.addr());
         let prev = node_ptr.prev.*;
         let kind = node_ptr.kind.*;
         when {
             kind == CLEANUP_DROP => {
                 let mask = node_ptr.live_mask.*;
+                -- Never expose an already popped frame to a reentrant thunk.
+                ctx.cleanup_head.* = prev;
                 node_ptr.live_mask.* = 0u32;
                 if mask != 0u32 {
                     return UnwindStep {
@@ -89,7 +90,6 @@ pub unsafe fn flurry_osdc_unwind_next(
                         next_node: prev,
                     }
                 }
-                cur = prev;
             },
             kind == CLEANUP_BOUNDARY => return null,
             kind == CLEANUP_BARRIER => return error RtErr.UnwindCrossedCBarrier,
@@ -116,36 +116,49 @@ where
     requires repeatable(invoke_thunk),
     requires nonescaping_args(invoke_thunk),
 {
-    var cur = head;
+    ctx.cleanup_head.* = head;
     var executed: usize = 0usize;
-    while flurry_osdc_unwind_next(cur, stop)! is step? do {
+    while flurry_osdc_unwind_next(ctx, stop)! is step? do {
         invoke_thunk(step.thunk, step.frame, step.live_mask, ctx);
         executed += 1usize;
-        cur = step.next_node;
     }
     executed
 }
 
 {-
-    Scan `k` and its nested child continuation frames to determine whether suspending
-    or moving `k` would cross an active C FFI barrier (`CLEANUP_BARRIER`).
+    Inspect the chain without changing any links. Both cursors run at half
+    speed to detect cycles without allocating on the cancellation path.
+    The caller owns the chain until the last retirement.
 -}
-pub unsafe fn flurry_cont_crosses_c_frame(k: *ContFrame) -> bool {
-    var frame_opt = NonNull<ContFrame>.from_addr(builtin.mem.ptr_addr(k));
-    while frame_opt is frame_nn? do {
-        let frame_ptr = frame_nn.as_ptr();
-        var node_opt = frame_ptr.inner.cleanup_head.*;
-        while node_opt is node_nn? do {
-            let node_ptr = node_nn.as_ptr();
-            let kind = node_ptr.kind.*;
-            let prev = node_ptr.prev.*;
-            when {
-                kind == CLEANUP_DROP => node_opt = prev,
-                kind == CLEANUP_BOUNDARY => break,
-                else => return true,
+pub unsafe fn validate_cancel_chain(k: *ContFrame) -> !RtErr void {
+    var frame = NonNull<ContFrame>.from_addr(builtin.mem.ptr_addr(k));
+    var slow_frame = frame;
+    var advance_frame = false;
+    while frame is current? do {
+        let ptr = current.as_ptr();
+        var node = ptr.inner.cleanup_head.*;
+        var slow_node = node;
+        var advance_node = false;
+        while node is item? do {
+            let entry = item.as_ptr();
+            break while entry.kind.* == CLEANUP_BOUNDARY;
+            return error RtErr.UnwindCrossedCBarrier while entry.kind.* != CLEANUP_DROP;
+            node = entry.prev.*;
+            if advance_node {
+                slow_node = slow_node.unwrap().as_ptr().prev.*;
             }
+            advance_node = not advance_node;
+            return error RtErr.InvalidContinuationState while node.is_some() and node == slow_node;
         }
-        frame_opt = frame_ptr.child.*;
+        frame = ptr.child.*;
+        if advance_frame {
+            slow_frame = slow_frame.unwrap().as_ptr().child.*;
+        }
+        advance_frame = not advance_frame;
+        return error RtErr.InvalidContinuationState while frame.is_some() and frame == slow_frame;
     }
-    false
+}
+
+pub unsafe fn flurry_cont_crosses_c_frame(k: *ContFrame) -> bool {
+    validate_cancel_chain(k).is_err()
 }
