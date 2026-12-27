@@ -192,6 +192,7 @@ fn runtime(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
             api.cap_start,
             fn_stack_acquire,
             g_switch_frame_bytes,
+            amd,
             fn_stack_release,
             fill_bytes,
             fn_ctx_seed,
