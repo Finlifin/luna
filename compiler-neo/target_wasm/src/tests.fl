@@ -2777,7 +2777,9 @@ test wasm_start_signature_and_funcref_element_table_validation {
     m.add_import("env", "init_ok", WasmImportDesc.func(t_void)).unwrap();
     m.add_import("env", "init_bad", WasmImportDesc.func(t_arg)).unwrap();
 
-    let def_ret = m.add_func(t_ret, WasmFuncBody.new(0u32)).unwrap();
+    var returns_i64 = WasmFuncBody.new(0u32);
+    returns_i64.i64_const(0i64);
+    let def_ret = m.add_func(t_ret, returns_i64).unwrap();
     let def_void = m.add_func(t_void, WasmFuncBody.new(0u32)).unwrap();
     let def_ext_tbl = m.add_table(RefType.externref, Limits.unbounded(1u32)).unwrap();
 
@@ -3627,4 +3629,58 @@ test wasm_cleanup_record_and_hidden_witness_have_distinct_storage_and_call_abis 
         _ => false,
     }
     std.panic.assert(invalid);
+}
+
+-- One [] -> [i32] body. Include the local run count and terminal end
+-- in each case so that the wire fixtures are independent of the emitter.
+fn validate_i32_body(body: Slice<u8>) -> !WasmErr void {
+    let prefix = [
+        0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x05u8, 0x01u8, 0x60u8, 0x00u8, 0x01u8, 0x7Fu8,
+        0x03u8, 0x02u8, 0x01u8, 0x00u8,
+        0x0Au8, (body.len() + 2usize).as(u8), 0x01u8, body.len().as(u8),
+    ];
+    var bytes = Vec<u8>.new();
+    bytes.extend_from_slice(prefix.as_slice());
+    bytes.extend_from_slice(body);
+    validate_wasm_binary(bytes.as_slice())
+}
+
+test wire_validator_checks_stack_arity_and_operand_types_across_unreachable {
+    validate_i32_body([0u8, 0x41u8, 1u8, 0x0Bu8].as_slice()).unwrap();
+    validate_i32_body([0u8, 0u8, 0x6Au8, 0x0Bu8].as_slice()).unwrap();
+    let underflow = [0u8, 0x41u8, 0u8, 0x6Au8, 0x0Bu8];
+    let extra = [0u8, 0x41u8, 0u8, 0x41u8, 1u8, 0x0Bu8];
+    let wrong_return = [0u8, 0u8, 0x42u8, 0u8, 0x0Bu8];
+    let wrong_add = [0u8, 0x41u8, 0u8, 0x42u8, 0u8, 0x6Au8, 0x0Bu8];
+    std.panic.assert(validate_i32_body(underflow.as_slice()) matches error WasmErr.SignatureMismatch);
+    std.panic.assert(validate_i32_body(extra.as_slice()) matches error WasmErr.SignatureMismatch);
+    std.panic.assert(validate_i32_body(wrong_return.as_slice()) matches error WasmErr.SignatureMismatch);
+    std.panic.assert(validate_i32_body(wrong_add.as_slice()) matches error WasmErr.SignatureMismatch);
+}
+
+test wire_validator_checks_labels_and_branch_join_types {
+    let good = [0u8, 0x02u8, 0x7Fu8, 0x41u8, 1u8, 0x0Cu8, 0u8, 0x0Bu8, 0x0Bu8];
+    validate_i32_body(good.as_slice()).unwrap();
+    let depth = [0u8, 0x41u8, 1u8, 0x0Cu8, 1u8, 0x0Bu8];
+    let typed = [0u8, 0x02u8, 0x7Fu8, 0x42u8, 1u8, 0x0Cu8, 0u8, 0x0Bu8, 0x0Bu8];
+    let missing_else = [0u8, 0x41u8, 1u8, 0x04u8, 0x7Fu8, 0x41u8, 2u8, 0x0Bu8, 0x0Bu8];
+    let trailing = [0u8, 0x41u8, 1u8, 0x0Bu8, 0x0Bu8];
+    std.panic.assert(validate_i32_body(depth.as_slice()) matches error WasmErr.InvalidBranchDepth);
+    std.panic.assert(validate_i32_body(typed.as_slice()) matches error WasmErr.SignatureMismatch);
+    std.panic.assert(validate_i32_body(missing_else.as_slice()) matches error WasmErr.SignatureMismatch);
+    std.panic.assert(validate_i32_body(trailing.as_slice()) matches error WasmErr.InvalidControlNesting);
+}
+
+test wire_validator_checks_operand_indices_and_compressed_local_runs {
+    let big = [1u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8, 0x7Fu8, 0x20u8, 0u8, 0x0Bu8];
+    validate_i32_body(big.as_slice()).unwrap();
+    let out = [1u8, 1u8, 0x7Fu8, 0x20u8, 1u8, 0x0Bu8];
+    let call = [0u8, 0x10u8, 1u8, 0x0Bu8];
+    let memory = [0u8, 0x3Fu8, 0u8, 0x0Bu8];
+    let global = [0u8, 0x23u8, 0u8, 0x0Bu8];
+    std.panic.assert(validate_i32_body(out.as_slice()) matches error WasmErr.InvalidLocalIndex);
+    std.panic.assert(validate_i32_body(call.as_slice()) matches error WasmErr.InvalidFuncIndex);
+    std.panic.assert(validate_i32_body(memory.as_slice()) matches error WasmErr.InvalidMemoryIndex);
+    std.panic.assert(validate_i32_body(global.as_slice()) matches error WasmErr.InvalidGlobalIndex);
 }

@@ -57,6 +57,7 @@ pub use module.{
     WasmImportDesc,
     WasmModule,
     WasmTableDesc,
+    try_validate_wasm_binary,
     validate_wasm_binary,
     verify_wasm_binary_header,
 }

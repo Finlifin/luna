@@ -30,7 +30,7 @@ use luna_pipeline.{
     ProductPayloadKind,
     SymbolVisibility,
 }
-use module.{WasmExportTarget, WasmGlobalInit, WasmModule}
+use module.{WasmExportTarget, WasmGlobalInit, WasmModule, try_validate_wasm_binary}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use types.{WasmFuncId, Limits, RefType, Align8, WasmMemOp, MemoryLimits, ValType, WasmGlobalId, WasmLocalId, WasmNullaryOp}
@@ -806,6 +806,7 @@ where
     }
 
     let wasm_bytes = module.try_emit_binary()!;
+    try_validate_wasm_binary<.A = A, .alloc = alloc>(wasm_bytes.as_slice())!;
     let wasm_len = wasm_bytes.len();
     let wasm_len_u32 = try_checked_u32_len(wasm_len)!;
 
