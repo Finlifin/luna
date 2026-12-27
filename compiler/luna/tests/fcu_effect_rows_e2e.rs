@@ -835,3 +835,123 @@ fn main() -> i32 {
         assert_eq!(build_and_run_exit_code("direct_ctx", src, opt), 42);
     }
 }
+
+#[test]
+fn continuation_reach_distinguishes_siblings_from_enclosing_frames() {
+    let prelude = r#"
+effect pause(catch k: builtin.Continuation);
+effect amount() -> u32;
+
+fn emit() -> #[pause, amount] ?builtin.Continuation {
+    pause()#;
+    let _ = amount()#;
+    null
+}
+
+fn nested() -> #amount ?builtin.Continuation {
+    emit()# { pause(k) => k, }
+}
+
+pub fn main() -> i32 { let _ = escape(); 0i32 }
+"#;
+    for (label, computation, should_escape) in [
+        (
+            "sibling_inline",
+            "do { pause()#; let _ = amount()#; null }# { pause(k) => k, amount() => 42u32, }",
+            true,
+        ),
+        (
+            "sibling_call",
+            "emit()# { pause(k) => k, amount() => 42u32, }",
+            true,
+        ),
+        (
+            "outer_inline",
+            "(emit()# { pause(k) => k, })# { amount() => 42u32, }",
+            false,
+        ),
+        ("outer_call", "nested()# { amount() => 42u32, }", false),
+    ] {
+        let src = format!("{prelude}fn escape() -> ?builtin.Continuation {{ {computation} }}");
+        let report = check_source(label, &src);
+        let diagnostics = report.diagnostics.join("\n");
+        if should_escape {
+            assert_eq!(report.error_count, 0, "{label}\n{diagnostics}");
+        } else {
+            assert!(diagnostics.contains("E7306"), "{label}\n{diagnostics}");
+        }
+    }
+}
+
+#[test]
+fn continuation_reach_retains_the_installed_stack_pool() {
+    let prelude = r#"
+use std.prelude.*;
+use std.runtime.BoundedStackPool;
+
+effect pause(catch k: builtin.Continuation);
+
+fn save() -> ?builtin.Continuation {
+    do { pause()#; null }# { pause(k) => k, }
+}
+
+fn relay() -> ?builtin.Continuation { save() }
+fn pass(k: ?builtin.Continuation) -> ?builtin.Continuation { k }
+fn save_in(pool: *BoundedStackPool<65536usize>) -> ?builtin.Continuation {
+    save().use(pool)
+}
+
+pub fn main() -> i32 { let _ = escape(); 0i32 }
+"#;
+    let pool = "unsafe { BoundedStackPool<65536usize>.new(4usize) }! { _ => abort() }";
+    for (label, computation, should_escape) in [
+        (
+            "pool_inline",
+            "(do { pause()#; null }# { pause(k) => k, }).use(local.ref)",
+            false,
+        ),
+        ("pool_call", "relay().use(local.ref)", false),
+        ("pool_by_value", "save().use(local)", false),
+        ("pool_parameter", "save_in(local.ref)", false),
+        (
+            "pool_indirect",
+            "do { let call = save; call().use(local.ref) }",
+            false,
+        ),
+        (
+            "pool_forwarded",
+            "do { let k = save(); pass(k).use(local.ref) }",
+            true,
+        ),
+        (
+            "pool_shadowed",
+            "(relay().use(local.ref)).use(outer.ref)",
+            false,
+        ),
+        (
+            "pool_shadowing",
+            "(relay().use(outer.ref)).use(local.ref)",
+            true,
+        ),
+    ] {
+        let src = format!(
+            r#"{prelude}
+fn escape() -> ?builtin.Continuation {{
+    var outer = {pool};
+    let saved = do {{
+        var local = {pool};
+        {computation}
+    }};
+    let _ = saved;
+    null
+}}"#
+        );
+        let report = check_source(label, &src);
+        let diagnostics = report.diagnostics.join("\n");
+        if should_escape {
+            assert_eq!(report.error_count, 0, "{label}\n{diagnostics}");
+        } else {
+            assert!(diagnostics.contains("E7302"), "{label}\n{diagnostics}");
+        }
+    }
+}

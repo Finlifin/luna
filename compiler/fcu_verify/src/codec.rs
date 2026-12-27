@@ -597,6 +597,10 @@ pub enum ReachSourceKind {
     Constant = 2,
     Global = 3,
     Heap = 4,
+    /// A suspended stack owned by the caller's currently installed pool.
+    StackPool = 5,
+    /// Handler frames enclosing a capture boundary created in this function.
+    HandlerFrames = 6,
 }
 
 impl ReachSourceKind {
@@ -608,6 +612,8 @@ impl ReachSourceKind {
             2 => Some(Self::Constant),
             3 => Some(Self::Global),
             4 => Some(Self::Heap),
+            5 => Some(Self::StackPool),
+            6 => Some(Self::HandlerFrames),
             _ => None,
         }
     }
@@ -619,6 +625,8 @@ impl ReachSourceKind {
             Self::Constant => "constant",
             Self::Global => "global",
             Self::Heap => "heap",
+            Self::StackPool => "stack-pool",
+            Self::HandlerFrames => "handler-frames",
         }
     }
 }
@@ -1812,13 +1820,7 @@ impl fmt::Display for DepStrength {
 
 impl fmt::Display for ReachSourceKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Param => "param",
-            Self::EnvParam => "env-param",
-            Self::Constant => "constant",
-            Self::Global => "global",
-            Self::Heap => "heap",
-        })
+        f.write_str(self.sexpr_name())
     }
 }
 

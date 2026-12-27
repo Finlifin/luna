@@ -1157,6 +1157,10 @@ struct TwoGraphState {
     /// Fixed root region nodes (`MemoryRootKind`).
     root_region_nodes: [ResourceNodeId; 7],
     constant_node: ResourceNodeId,
+    /// Symbolic external roots. These become caller-relative summary edges
+    /// only when the corresponding capture actually reaches a return.
+    caller_stack_pool: ResourceNodeId,
+    caller_handler_frames: ResourceNodeId,
     /// Path-sensitive boolean facts established by dominating `if` conditions (and surviving
     /// early-return guards), invalidated on reassignment of the tracked local.
     path_facts: SmallVec<[(PathFact, bool); 4]>,
@@ -1197,6 +1201,9 @@ impl TwoGraphState {
         };
 
         let constant_node = alloc_node(&mut nodes, ResourceOrigin::Constant, false);
+        let external = ResourceOrigin::RootRegion(MemoryRootKind::External);
+        let caller_stack_pool = alloc_node(&mut nodes, external, false);
+        let caller_handler_frames = alloc_node(&mut nodes, external, false);
         let root_region_nodes = [
             alloc_node(
                 &mut nodes,
@@ -1354,6 +1361,8 @@ impl TwoGraphState {
             stmt_temps: Vec::new(),
             root_region_nodes,
             constant_node,
+            caller_stack_pool,
+            caller_handler_frames,
             path_facts: SmallVec::new(),
             consumed_locals: smallvec::smallvec![false; body.locals.len()],
             leaf_branches: Vec::new(),
@@ -2643,6 +2652,57 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
         out
+    }
+
+    /// Capture the pool installed for this stack, including across a call.
+    /// A lexical guard shadows its parent even when its context has no loans.
+    fn add_stack_pool_deps(&self, state: &TwoGraphState, expr: ExprId, dst: &mut DepSet) {
+        let guard = state
+            .scopes
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev())
+            .find(|loc| {
+                self.body.locals[loc.index()]
+                    .flags
+                    .contains(body_ir::LocalFlags::STACK_POOL_GUARD)
+            });
+        if let Some(loc) = guard {
+            union_deps(dst, &state.local_deps[loc.index()]);
+        } else {
+            union_deps(
+                dst,
+                &Self::address_dependency(state, expr, state.caller_stack_pool),
+            );
+        }
+    }
+
+    fn add_enclosing_frame_deps(&self, state: &TwoGraphState, expr: ExprId, dst: &mut DepSet) {
+        for &nid in &self.active_handler_frames {
+            union_deps(dst, &Self::address_dependency(state, expr, nid));
+        }
+        union_deps(
+            dst,
+            &Self::address_dependency(state, expr, state.caller_handler_frames),
+        );
+    }
+
+    /// A callable without a body summary can return a newly captured stack,
+    /// including in a nominal payload. Such stacks still require the caller's
+    /// dynamic context even if the callee handles all its own operations.
+    fn add_opaque_capture_deps(
+        &self,
+        state: &TwoGraphState,
+        expr: ExprId,
+        ty: TermId,
+        dst: &mut DepSet,
+    ) {
+        if type_may_contain_continuation(self.pt.fcu, ty, 0)
+            || type_contains_continuation(self.pt.fcu, ty, 0)
+        {
+            self.add_stack_pool_deps(state, expr, dst);
+            self.add_enclosing_frame_deps(state, expr, dst);
+        }
     }
 
     fn record_comp_deps(&mut self, deps: &[ViewDep]) {
@@ -6421,6 +6481,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         self.output.reachability.push(edge);
                     }
                 }
+                ResourceOrigin::RootRegion(MemoryRootKind::External) => {
+                    let source_kind = if dep.node == state.caller_stack_pool {
+                        ReachSourceKind::StackPool
+                    } else if dep.node == state.caller_handler_frames {
+                        ReachSourceKind::HandlerFrames
+                    } else {
+                        continue;
+                    };
+                    let edge = ReachabilityEdge {
+                        source_kind,
+                        strength: DepStrength::Alive,
+                        param_slot: 0,
+                        field_index: FootprintEntry::WHOLE_SLOT,
+                    };
+                    if !self.output.reachability.contains(&edge) {
+                        self.output.reachability.push(edge);
+                    }
+                }
                 ResourceOrigin::RootRegion(_) => {}
             }
         }
@@ -9272,7 +9350,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     mark_inputs_captured(&mut self.param_captured);
                     self.output.memory_effect = MemoryEffect::Unknown;
                 }
-                DepSet::new()
+                // The lowering stores this token in STACK_POOL_GUARD. Keep the
+                // installed pool context's provenance there for the scope of
+                // the installation. The two function pointers are constants.
+                if family == DeclId(0x4249_4C54)
+                    && binding.is_none()
+                    && canon_name == "stack_pool_enter"
+                {
+                    all_inp_deps
+                } else {
+                    DepSet::new()
+                }
             }
 
             ExprView::EffectRequest {
@@ -10063,54 +10151,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                         insert_dep(&mut comp_deps, dep.clone());
                     }
-                    for &enclosing_nid in &self.active_handler_frames {
-                        insert_dep(
-                            &mut comp_deps,
-                            ViewDep {
-                                node: enclosing_nid,
-                                generation: 0,
-                                interior_generation: None,
-                                nested: false,
-                                rebind_generation: None,
-                                layout_epoch: 0,
-                                field: FootprintEntry::WHOLE_SLOT,
-                                strength: DepStrength::Alive,
-                                origin_expr: expr,
-                                indirect_deref: false,
-                                from_connect: false,
-                                loaded_ptr: false,
-                                field_aliased: false,
-                                buffer_depth: 0,
-                                abstract_view: None,
-                                explicit_handle: false,
-                                env_witness: false,
-                            },
-                        );
-                    }
-                    if handlers.len() > 1 {
-                        insert_dep(
-                            &mut comp_deps,
-                            ViewDep {
-                                node: frame_nid,
-                                generation: 0,
-                                interior_generation: None,
-                                nested: false,
-                                rebind_generation: None,
-                                layout_epoch: 0,
-                                field: FootprintEntry::WHOLE_SLOT,
-                                strength: DepStrength::Alive,
-                                origin_expr: expr,
-                                indirect_deref: false,
-                                from_connect: false,
-                                loaded_ptr: false,
-                                field_aliased: false,
-                                buffer_depth: 0,
-                                abstract_view: None,
-                                explicit_handle: false,
-                                env_witness: false,
-                            },
-                        );
-                    }
+                    // Same-layer sibling handlers are rebound at resume. Only
+                    // enclosing frames, the original stack pool and actual
+                    // captured storage must survive this handler's exit.
+                    self.add_enclosing_frame_deps(&pre_comp_state, expr, &mut comp_deps);
+                    self.add_stack_pool_deps(&pre_comp_state, expr, &mut comp_deps);
                     let arm_base_state = if comp_diverged {
                         let mut s = pre_comp_state;
                         s.join_from(state);
@@ -11762,6 +11807,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     dep.loaded_ptr = true;
                     dep.field_aliased = true;
                 }
+                self.add_opaque_capture_deps(state, call_expr, call_ret_ty, &mut ret_deps);
                 return ret_deps;
             }
             return DepSet::new();
@@ -14040,6 +14086,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             contract.reachability.as_slice()
         } {
             match edge.source_kind {
+                ReachSourceKind::StackPool => {
+                    self.add_stack_pool_deps(state, call_expr, &mut ret_deps)
+                }
+                ReachSourceKind::HandlerFrames => {
+                    self.add_enclosing_frame_deps(state, call_expr, &mut ret_deps)
+                }
                 ReachSourceKind::Param => {
                     let is_parametric = edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD
                         || edge.field_index == PARAMETRIC_VALUE_PROVENANCE_FIELD;
@@ -14886,37 +14938,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             }
         }
-        // Issue 0095: if an effectful callee called inside enclosing `EffectHandle` frames returns
-        // a `builtin.Continuation`, that continuation may invoke effects handled by those enclosing
-        // frames and must not outlive them!
-        if !self.active_handler_frames.is_empty()
-            && contract.effect_row != TermId::EMPTY_ROW
-            && type_may_contain_continuation(self.pt.fcu, call_ret_ty, 0)
+        // A private callee reports actual capture sources through its
+        // reachability edges. Requesting an effect does not by itself make
+        // every normal return value borrow the caller's handler.
+        if contract.from_interface_only
+            || contract.flags.contains(VerifyFlags::CONSERVATIVE_FALLBACK)
         {
-            for &enclosing_nid in &self.active_handler_frames {
-                insert_dep(
-                    &mut ret_deps,
-                    ViewDep {
-                        node: enclosing_nid,
-                        generation: 0,
-                        interior_generation: None,
-                        nested: false,
-                        rebind_generation: None,
-                        layout_epoch: 0,
-                        field: FootprintEntry::WHOLE_SLOT,
-                        strength: DepStrength::Alive,
-                        origin_expr: call_expr,
-                        indirect_deref: false,
-                        from_connect: false,
-                        loaded_ptr: false,
-                        field_aliased: false,
-                        buffer_depth: 0,
-                        abstract_view: None,
-                        explicit_handle: false,
-                        env_witness: false,
-                    },
-                );
-            }
+            self.add_opaque_capture_deps(state, call_expr, call_ret_ty, &mut ret_deps);
         }
         ret_deps
     }
