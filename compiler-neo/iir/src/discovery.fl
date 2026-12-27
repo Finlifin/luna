@@ -40,6 +40,8 @@ derive Clone, Copy for ResolvedCall;
 pub struct Discovered {
     pub keys: Vec<PhysicalCodegenKey>,
     indices: Vec<u32>,
+    cleanup_slots: Vec<ExtraSlice> = Vec<ExtraSlice>.new(),
+    cleanup_origins: Vec<RuntimeAtom> = Vec<RuntimeAtom>.new(),
     refs: Vec<Tuple<ExprId, unit.IirInstId>> = Vec<Tuple<ExprId, unit.IirInstId>>.new(),
     resolved_calls: Vec<ResolvedCall> = Vec<ResolvedCall>.new(),
     resolved_types: Vec<TypeRef> = Vec<TypeRef>.new(),
@@ -79,6 +81,43 @@ impl Discovered {
         }
         null
     }
+}
+
+-- Compare the emitted packet with the exact slot order chosen by the
+-- monomorphizer. Checking only the local table bounds cannot detect a
+-- missing argument or two pointer arguments passed in reverse order.
+fn valid_packet(
+    deliveries: Slice<luna_body_ir.RuntimeDelivery>,
+    origins: Slice<RuntimeAtom>,
+) -> bool {
+    return false while deliveries.len() != origins.len();
+    for i in 0usize..origins.len() {
+        let atom = origins[i].*;
+        let source? = atom.delivery_source() else { return false; }
+        return false while atom.is_global()
+            or deliveries[i].target_hole.*.as(usize) != i
+            or deliveries[i].source.* != source;
+    }
+    true
+}
+
+fn valid_drop(
+    ir: *unit.IirUnit,
+    instruction: unit.IirInstId,
+    target: DeclId,
+    origins: Slice<RuntimeAtom>,
+) -> bool {
+    let site = views.IirInstView<.unit = ir> { id: instruction }
+    let (witness, range) = site match {
+        .drop_call(drop) => (drop.witness, drop.deliveries),
+        .drop_call_ptr(drop) => (drop.witness, drop.deliveries),
+        _ => return false,
+    }
+    return false while witness != target;
+    let args? = ir.deliveries.as_slice().slice(range.start_usize(), range.end_usize()) else {
+        return false;
+    }
+    valid_packet(args, origins)
 }
 
 struct Target {
@@ -355,7 +394,8 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
         parent: Instance,
         body: *BodyIr,
         t: *Target,
-    ) -> !MonoErr ?PhysicalCodegenKey {
+        .origins: ?*Vec<RuntimeAtom> = null,
+    ) -> !MonoErr ?Instance {
         let types = self.arguments(parent.key).ok_or(MonoErr.InvalidArgument)!;
         var args = Vec<TypeRef>.new();
         if not t.args.is_empty() {
@@ -405,8 +445,9 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                     .caller = body,
                     .parent = parent,
                     .receiver = receiver,
+                    .origins = origins,
                 )!;
-        next.physical
+        next
     }
 
     -- Resolve emitted sites after lowering releases its borrows of the
@@ -499,8 +540,8 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                 _ => return error MonoErr.InvalidArgument,
             }
             let t = candidate.ok_or(MonoErr.InvalidArgument)!;
-            if self.resolve_call(parent, body, t.ref)! is key? do {
-                ir.bind_callee(site, key);
+            if self.resolve_call(parent, body, t.ref)! is instance? do {
+                ir.bind_callee(site, instance.physical);
             }
         }
         let n_tag_calls = ir.switch_tag_calls.len();
@@ -570,8 +611,15 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             -- Specialized subjects can carry hidden type arguments before
             -- the declared quotes. Resolve their physical slots in the
             -- enclosing instance, not in the unspecialized body.
-            let instance = self.enqueue(child, types, env, .caller = body, .parent = parent)!;
-            unit.bind_callee(edge.instruction.ok_or(MonoErr.InvalidWitness)!, instance.physical);
+            var origins = Vec<RuntimeAtom>.new();
+            let instance =
+                self.enqueue(child, types, env, .caller = body, .parent = parent, .origins = origins.ref)!;
+            let site = edge.instruction.ok_or(MonoErr.InvalidWitness)!;
+            -- A reused codegen unit has no local slot range. Its type
+            -- carrier count remains authoritative for a Drop method.
+            return error MonoErr.DanglingEnvironment while instance.type_carriers.as(usize) != origins.len()
+                or not valid_drop(unit, site, instance.physical.decl, origins.as_slice());
+            unit.bind_callee(site, instance.physical);
         }
     }
 
@@ -600,11 +648,70 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             }
 
             let t = from_witness(body, d, w)!;
-            if self.resolve_call(parent, body, t.ref)! is key? do {
+            let start = out.cleanup_origins.len();
+            if self.resolve_call(parent, body, t.ref, .origins = out.cleanup_origins.ref)! is instance? do {
+                let slots =
+                    ExtraSlice
+                        .new(start.as(u32), instance.type_carriers)
+                        .ok_or(MonoErr.DanglingEnvironment)!;
+                return error MonoErr.DanglingEnvironment while slots.end_usize() != out.cleanup_origins.len();
                 out.indices.set(i, out.keys.len().as(u32));
-                out.keys.push(key);
+                out.keys.push(instance.physical);
+                out.cleanup_slots.push(slots);
             }
         }
         out
     }
+}
+
+test cleanup_packets_require_every_physical_origin_in_order {
+    let a = RuntimeAtom.local_slot(3u32);
+    let b = RuntimeAtom.local_slot(9u32);
+    let inputs = [a, b];
+    let x = luna_body_ir.RuntimeDelivery { target_hole: 0u16, source: a.delivery_source().unwrap() }
+    let y = luna_body_ir.RuntimeDelivery { target_hole: 1u16, source: b.delivery_source().unwrap() }
+    std.panic.assert(valid_packet([x, y].as_slice(), inputs.as_slice()));
+    std.panic.assert(not valid_packet([x].as_slice(), inputs.as_slice()));
+    std.panic.assert(not valid_packet([x, y].as_slice(), [b, a].as_slice()));
+    var duplicate = y;
+    duplicate.target_hole = 0u16;
+    std.panic.assert(not valid_packet([x, duplicate].as_slice(), inputs.as_slice()));
+}
+
+test cached_instances_report_each_callers_actual_carriers {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let body = BodyIr.new(fc.decls.add());
+    let first = RuntimeAtom.local_slot(3u32);
+    let second = RuntimeAtom.local_slot(9u32);
+    let hole = fc.pool.runtime_hole(0u16);
+    let a = TypeRef.with_env(hole, fc.pool.intern_env([first].as_slice()));
+    let b = TypeRef.with_env(hole, fc.pool.intern_env([second].as_slice()));
+    let pointer = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let carriers = [pointer, pointer];
+    var cold = MonoQueue<fc.ref>.new();
+    let instance =
+        cold.enqueue(body.ref, [a, b].as_slice(), RuntimeEnvId.empty, .carriers = carriers.as_slice()).unwrap();
+    var cached = MonoQueue<fc.ref>.new();
+    cached.add_skip_physical(instance.physical);
+    var origins = Vec<RuntimeAtom>.new();
+    for inputs in [[a, b], [b, a]] {
+        let next =
+            cached
+                .enqueue(
+                    body.ref,
+                    inputs.as_slice(),
+                    RuntimeEnvId.empty,
+                    .carriers = carriers.as_slice(),
+                    .origins = origins.ref,
+                )
+                .unwrap();
+        std.panic.assert_eq(next.physical, instance.physical);
+        std.panic.assert_eq(next.type_carriers, 2u32);
+    }
+    std.panic.assert_eq(cached.skipped_count(), 1usize);
+    std.panic.assert_eq(origins.len(), 4usize);
+    std.panic.assert_eq(origins.get(0usize).unwrap(), first);
+    std.panic.assert_eq(origins.get(1usize).unwrap(), second);
+    std.panic.assert_eq(origins.get(2usize).unwrap(), second);
+    std.panic.assert_eq(origins.get(3usize).unwrap(), first);
 }

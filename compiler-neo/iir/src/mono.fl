@@ -595,6 +595,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         .parent: ?Instance = null,
         .receiver: ?MethodReceiver = null,
         .carriers: ?Slice<TypeRef> = null,
+        .origins: ?*Vec<RuntimeAtom> = null,
     ) -> !MonoErr Instance {
         let decl = body.owner.*;
 
@@ -831,6 +832,11 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             return error MonoErr.InvalidArgument while carrier.core == TermId.ty_any;
             carrier = shape.normalize_type<fc>(carrier, .existing = true)!;
             shape.add_carrier<fc>(carrier)!;
+        }
+        -- Keep the actual caller origins on the edge, including cache hits.
+        -- An instance shared by two callers retains only the normalized ABI.
+        if origins is slots? do {
+            slots.extend_from_slice(shape.atoms.as_slice());
         }
         let key = MonoKey {
             decl: decl,

@@ -8,7 +8,7 @@ use lower.Lower;
 use luna_base.{DeclId, ExtraSlice}
 use luna_body_ir.{BodyIrBuilder, InstanceArgs, RuntimeDelivery}
 use luna_fcu.{Fcu, PerThread}
-use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
+use luna_pool.{InferenceArena, RawTermTag, RuntimeAtom, TermId, TypeRef}
 use luna_resolution.{ImplOverlay, PtcSolver, select_trait_impl}
 use luna_verify.{CleanupSite, drop_method}
 use pipeline.IirVerifyErr;
@@ -64,6 +64,28 @@ fn drop_member(fc: *Fcu, owner: TypeRef, index: u32) -> ?TypeRef {
 }
 
 impl:drops Lower {
+    -- A frozen witness describes logical holes on the open subject. Drop
+    -- has no method quote parameters. Its physical inputs follow the impl
+    -- arguments in discovery order, including newly instantiated origins.
+    fn drop_packet(*self, atoms: Slice<RuntimeAtom>) -> !IirVerifyErr ExtraSlice {
+        return ExtraSlice.EMPTY while atoms.is_empty();
+        return error IirVerifyErr.DanglingRuntimeEnv while atoms.len() > u16.MAX.as(usize);
+        let unit = self.out.*;
+        let packet =
+            ExtraSlice
+                .new(unit.deliveries.len().as(u32), atoms.len().as(u32))
+                .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+        for i in 0usize..atoms.len() {
+            let atom = atoms[i].*;
+            return error IirVerifyErr.DanglingRuntimeEnv while atom.kind == .rigid_param
+                and (atom.payload_a != self.body.*.owner.*.raw_u32()
+                    or atom.payload_b.as(usize) >= unit.env_params.len());
+            let source = atom.delivery_source().ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+            unit.deliveries.push(RuntimeDelivery { target_hole: i.as(u16), source: source });
+        }
+        packet
+    }
+
     fn concrete_drop(*self, site: CleanupSite) -> !IirVerifyErr Batch {
         let body = self.body.*;
         if site.witness is idx? do {
@@ -74,7 +96,11 @@ impl:drops Lower {
 
             return error IirVerifyErr.DanglingRuntimeEnv while w.env_deliveries.end_usize()
                 > self.out.*.deliveries.len();
-            return Batch.single(Evidence { method: resolved, deliveries: w.env_deliveries });
+            return Batch.single(Evidence {}) while resolved.is_none();
+            let args = InstanceArgs { types: w.impl_subst, runtime: w.subject.env }
+            let atoms = self.carried_atoms(args)!;
+            let packet = self.drop_packet(atoms.as_slice())!;
+            return Batch.single(Evidence { method: resolved, deliveries: packet });
         }
 
         let t = site.kind match {
@@ -171,6 +197,7 @@ impl:drops Lower {
 
         let args = InstanceArgs { types: record.impl_subst, runtime: actual.env }
         let unit = self.out.*;
+        var atoms = Vec<RuntimeAtom>.new();
         var edge: ?usize = null;
         if method is target? do {
             let range =
@@ -178,19 +205,15 @@ impl:drops Lower {
                     .new(unit.drop_types.len().as(u32), args.len().as(u32))
                     .ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
             for i in 0usize..args.len() {
-                unit
-                    .drop_types
-                    .push(args.get(witness.body.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!);
+                let arg = args.get(witness.body.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                self.append_origins(arg, atoms.ref)!;
+                unit.drop_types.push(arg);
             }
 
             edge = unit.instance_drops.len();
             unit.instance_drops.push(InstanceDrop { method: target, subject: actual, type_args: range });
         }
-        let packet =
-            ExtraSlice
-                .new(unit.deliveries.len().as(u32), delivery.len().as(u32))
-                .ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-        unit.deliveries.extend_from_slice(delivery.as_slice());
+        let packet = self.drop_packet(atoms.as_slice())!;
         Evidence { method: method, deliveries: packet, edge: edge }
     }
 }

@@ -49,19 +49,24 @@ where
 impl:carriers Lower {
     fn carried_atoms(*self, arguments: InstanceArgs) -> !IirVerifyErr Vec<RuntimeAtom> {
         let body = self.body.*;
-        let pool = self.fc.*.pool;
         var atoms = Vec<RuntimeAtom>.new();
         for i in 0usize..arguments.len() {
             let arg = arguments.get(body.extra_slice(), i).ok_or(IirVerifyErr.MalformedTypeRef)!;
             let t = self.specialize(arg)!;
-            for j in 0usize..pool.env_len(t.env) {
-                let a = pool.env_atom(t.env, j).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-                if not a.is_global() and not atoms.as_slice().contains(a.ref) {
-                    atoms.push(a);
-                }
-            }
+            self.append_origins(t, atoms.ref)!;
         }
         atoms
+    }
+
+    fn append_origins(*self, t: TypeRef, atoms: *Vec<RuntimeAtom>) -> !IirVerifyErr void {
+        let pool = self.fc.*.pool;
+        return error IirVerifyErr.DanglingRuntimeEnv while not pool.has_env(t.env);
+        for j in 0usize..pool.env_len(t.env) {
+            let a = pool.env_atom(t.env, j).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+            if not a.is_global() and not atoms.as_slice().contains(a.ref) {
+                atoms.push(a);
+            }
+        }
     }
 
     fn carry(*self, frame: Frame, atom: RuntimeAtom) -> !IirVerifyErr IirInstId {

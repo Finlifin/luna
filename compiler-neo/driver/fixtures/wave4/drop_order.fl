@@ -1,0 +1,31 @@
+struct Pair where quote first: lift *i32, quote second: lift *i32 { amount: i32, }
+
+impl Drop for Pair<second, first>
+where quote first: lift *i32, quote second: lift *i32
+{
+    fn drop(*self) {
+        first.* += self.amount.*;
+        second.* += 1i32;
+    }
+}
+
+fn retire(value: T)
+where T
+{
+    let item = value;
+}
+
+pub fn main() -> i32 {
+    var first = 0i32;
+    var second = 0i32;
+    do {
+        let token = Pair<first.ref, second.ref> { amount: 19i32 }
+    }
+    return 1i32 while first != 1i32 or second != 19i32;
+    retire(Pair<first.ref, second.ref> { amount: 21i32 });
+    return 2i32 while first != 2i32 or second != 40i32;
+    do {
+        let token = Pair<second.ref, second.ref> { amount: 1i32 }
+    }
+    second
+}
