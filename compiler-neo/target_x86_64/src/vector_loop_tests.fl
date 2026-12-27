@@ -1,0 +1,486 @@
+-- Lower real vectorized Flow graphs through TPDE and max-opt, then
+-- compare the generated SysV machine code against scalar oracles.
+-- Inputs are a 64-byte source and a control block containing n/seed.
+use isa.IsaFeatureMask;
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use luna_flow_ir.{
+    FlowCmpKind,
+    FlowGraph,
+    FlowIntBinOp,
+    FlowNodeColdRow,
+    FlowNodeFlags,
+    FlowNodeHotRow,
+    FlowNodeId,
+    FlowOpKind,
+    FlowRegionId,
+    FlowRegionRow,
+    FlowValId,
+    OverflowMode,
+    RegionKind,
+    StateChainId,
+    StateChainKind,
+    VectorizeConfig,
+    vectorize_loop,
+    verify_flow_graph,
+}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use simd_swizzle_sse2_tests.{
+    compile_max_opt_code,
+    compile_tpde_code,
+    make_test_key,
+    push_le64,
+    run_x86_64_fn_3ptrs,
+}
+use std.prelude.*;
+
+fn cold() -> FlowNodeColdRow {
+    FlowNodeColdRow { span: ItemRelSpan.SYNTHETIC, origin_inst: null, dialect_op: null, proof_tag: 0u32 }
+}
+
+fn expect(res: ![std.mem.AllocErr, luna_flow_ir.FlowErr] void) {
+    res match {
+        _! => {},
+        error _ => std.panic.panic("bad region update"),
+    }
+}
+
+fn region(g: *FlowGraph, kind: RegionKind, parent: ?FlowRegionId, args: Slice<u32>) -> FlowRegionId {
+    let fields = g.push_extra_words(args);
+    g
+        .append_region(
+            FlowRegionRow {
+                kind: kind,
+                purity_bound: .p5,
+                parent: parent,
+                owner_node: null,
+                args: fields,
+                state_in: ExtraSlice.EMPTY,
+                state_out: ExtraSlice.EMPTY,
+                nodes: ExtraSlice.EMPTY,
+                results: ExtraSlice.EMPTY,
+            },
+        )
+}
+
+fn node(
+    g: *FlowGraph,
+    r: FlowRegionId,
+    op: FlowOpKind,
+    ty: TypeId,
+    inputs: Slice<FlowValId>,
+    aux: Slice<u32>,
+) -> FlowNodeId {
+    let empty = Slice<StateChainId>.empty();
+    let data = g.encode_packet(inputs, empty, [ty].as_slice(), empty, aux);
+    g
+        .append_node(
+            FlowNodeHotRow {
+                op: op,
+                flags: FlowNodeFlags.PURE_PACKET,
+                region: r,
+                result_ty: ty,
+                data: data,
+            },
+            cold(),
+            RuntimeEnvId.empty,
+        )
+}
+
+fn value(id: FlowNodeId) -> FlowValId = FlowValId.out_at(id.raw_u32()).unwrap();
+
+fn inline_node(g: *FlowGraph, r: FlowRegionId, op: FlowOpKind, ty: TypeId, data: u64) -> FlowNodeId {
+    g
+        .append_node(
+            FlowNodeHotRow {
+                op: op,
+                flags: FlowNodeFlags.PURE_INLINE,
+                region: r,
+                result_ty: ty,
+                data: data,
+            },
+            cold(),
+            RuntimeEnvId.empty,
+        )
+}
+
+fn stateful_node(
+    g: *FlowGraph,
+    r: FlowRegionId,
+    op: FlowOpKind,
+    ty: TypeId,
+    inputs: Slice<FlowValId>,
+    state_in: Slice<StateChainId>,
+    out_tys: Slice<TypeId>,
+    state_out: Slice<StateChainId>,
+    aux: Slice<u32>,
+) -> FlowNodeId {
+    let data = g.encode_packet(inputs, state_in, out_tys, state_out, aux);
+    g
+        .append_node(
+            FlowNodeHotRow {
+                op: op,
+                flags: FlowNodeFlags.STATEFUL_PACKET,
+                region: r,
+                result_ty: ty,
+                data: data,
+            },
+            cold(),
+            RuntimeEnvId.empty,
+        )
+}
+
+fn set_region_states(
+    g: *FlowGraph,
+    rid: FlowRegionId,
+    owner: ?FlowNodeId,
+    state_in: Slice<u32>,
+    state_out: Slice<u32>,
+    nodes: Slice<u32>,
+    results: Slice<u32>,
+) {
+    var row = g.region_row(rid).unwrap();
+    row.owner_node = owner;
+    row.state_in = g.push_extra_words(state_in);
+    row.state_out = g.push_extra_words(state_out);
+    row.nodes = g.push_extra_words(nodes);
+    row.results = g.push_extra_words(results);
+    expect(g.try_update_region_row(rid, row));
+}
+
+fn make_loop(op: FlowIntBinOp, amount: u64, width: u32, .canonical: bool = false) -> FlowGraph {
+    var pool = SemanticPool.new();
+    let sum = op == .int_add;
+    let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let amount_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let kind = if sum {
+        TermId.ty_u32
+    } else if op == .bit_sar {
+        TermId.ty_i16
+    } else {
+        TermId.ty_u8
+    }
+    let elem = TypeId.from_term(pool.ref, kind).unwrap();
+    let bytes = if sum {
+        4u32
+    } else if op == .bit_sar {
+        2u32
+    } else {
+        1u32
+    }
+    let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    var g = FlowGraph.new(make_test_key(9224u32).physical, SymId.new(993u32).unwrap());
+    let a = g.alloc_region_arg_val().unwrap();
+    let b = g.alloc_region_arg_val().unwrap();
+    let dst = g.alloc_region_arg_val().unwrap();
+    let cb = g.push_state_chain(StateChainKind.mem_disjoint(1u32));
+    let root = region(g.ref, .fn_region, null, [a.raw_u32(), b.raw_u32(), dst.raw_u32()].as_slice());
+    g.root_region = root;
+    let iv = g.alloc_region_arg_val().unwrap();
+    let acc = g.alloc_region_arg_val().unwrap();
+    let args = [iv.raw_u32(), acc.raw_u32()];
+    let ivs = [iv.raw_u32()];
+    let body = region(g.ref, .theta, root, if sum { args.as_slice() } else { ivs.as_slice() });
+    let start = inline_node(g.ref, root, .const_int, word, 0u64);
+    let c = inline_node(g.ref, root, .const_int, amount_ty, amount);
+    let n = node(g.ref, root, .mem_load, word, [b].as_slice(), [0u32, 8u32].as_slice());
+    let seed = node(g.ref, root, .mem_load, elem, [b].as_slice(), [8u32, bytes].as_slice());
+    let one = inline_node(g.ref, root, .const_int, word, 1u64);
+    let src = node(g.ref, body, .ptr_elem, word, [a, iv].as_slice(), [bytes, 0u32].as_slice());
+    let ld = node(g.ref, body, .mem_load, elem, [value(src)].as_slice(), [0u32, bytes].as_slice());
+    var work = Vec<u32>.new();
+    work.push(src.raw_u32());
+    work.push(ld.raw_u32());
+    var lhs = value(ld);
+    if canonical {
+        -- Match native_lower_state.emit_canonicalize_int for i16.
+        let signed = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+        let k = inline_node(g.ref, body, .const_int, word, 48u64);
+        let up =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                word,
+                [value(ld), value(k)].as_slice(),
+                [FlowIntBinOp.bit_shl.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        let down =
+            node(
+                g.ref,
+                body,
+                .int_binary,
+                signed,
+                [value(up), value(k)].as_slice(),
+                [FlowIntBinOp.bit_sar.code(), OverflowMode.wrapping.code()].as_slice(),
+            );
+        work.push(k.raw_u32());
+        work.push(up.raw_u32());
+        work.push(down.raw_u32());
+        lhs = value(down);
+    }
+    let rhs = if sum { acc } else { value(c) }
+    let add =
+        node(
+            g.ref,
+            body,
+            .int_binary,
+            elem,
+            [lhs, rhs].as_slice(),
+            [op.code(), OverflowMode.wrapping.code()].as_slice(),
+        );
+    work.push(add.raw_u32());
+    if not sum {
+        let dest = node(g.ref, body, .ptr_elem, word, [dst, iv].as_slice(), [bytes, 0u32].as_slice());
+        let st =
+            stateful_node(
+                g.ref,
+                body,
+                .mem_store,
+                elem,
+                [value(dest), value(add)].as_slice(),
+                [cb].as_slice(),
+                Slice<TypeId>.empty(),
+                [cb].as_slice(),
+                [0u32, bytes].as_slice(),
+            );
+        work.push(dest.raw_u32());
+        work.push(st.raw_u32());
+    }
+    let next =
+        node(
+            g.ref,
+            body,
+            .int_binary,
+            word,
+            [iv, value(one)].as_slice(),
+            [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+        );
+    let cmp =
+        node(
+            g.ref,
+            body,
+            .scalar_cmp,
+            boolean,
+            [value(next), value(n)].as_slice(),
+            [FlowCmpKind.ult.code()].as_slice(),
+        );
+    work.push(next.raw_u32());
+    work.push(cmp.raw_u32());
+    let theta = if sum {
+        stateful_node(
+            g.ref,
+            root,
+            .theta_loop,
+            word,
+            [value(start), value(seed)].as_slice(),
+            [cb].as_slice(),
+            [word, elem].as_slice(),
+            [cb].as_slice(),
+            [body.raw_u32(), 2u32].as_slice(),
+        )
+    } else {
+        stateful_node(
+            g.ref,
+            root,
+            .theta_loop,
+            word,
+            [value(start)].as_slice(),
+            [cb].as_slice(),
+            [word].as_slice(),
+            [cb].as_slice(),
+            [body.raw_u32(), 1u32].as_slice(),
+        )
+    }
+    let state = [cb.raw_u32()];
+    let back = [value(cmp).raw_u32(), value(next).raw_u32(), value(add).raw_u32()];
+    let common = [value(cmp).raw_u32(), value(next).raw_u32()];
+    set_region_states(
+        g.ref,
+        body,
+        theta,
+        state.as_slice(),
+        state.as_slice(),
+        work.as_slice(),
+        if sum { back.as_slice() } else { common.as_slice() },
+    );
+    var roots = Vec<u32>.new();
+    for x in [start, c, n, seed, one, theta] {
+        roots.push(x.raw_u32());
+    }
+    var ret = theta;
+    if sum {
+        ret = node(g.ref, root, .region_out, elem, [value(theta)].as_slice(), [1u32].as_slice());
+        roots.push(ret.raw_u32());
+    }
+    let exit =
+        node(
+            g.ref,
+            root,
+            .early_exit,
+            if sum { elem } else { word },
+            [value(ret)].as_slice(),
+            [luna_flow_ir.FLOW_RET_ABI_SCALAR].as_slice(),
+        );
+    roots.push(exit.raw_u32());
+    set_region_states(
+        g.ref,
+        root,
+        null,
+        state.as_slice(),
+        state.as_slice(),
+        roots.as_slice(),
+        [value(ret).raw_u32()].as_slice(),
+    );
+    verify_flow_graph(g.ref).unwrap();
+    let report = vectorize_loop(g.ref, theta, width, .config = VectorizeConfig.AVX2).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    if not sum and amount >= (bytes * 8u32).as(u64) {
+        std.panic.assert_eq(report.loops_vectorized, 0u32);
+    } else if not canonical {
+        std.panic.assert_eq(report.loops_vectorized, 1u32);
+        std.panic.assert_eq(report.reductions_vectorized, if sum { 1u32 } else { 0u32 });
+    }
+    g
+}
+
+-- Always run lowering, register allocation and emission. Execute the
+-- generated ELF only on a compatible native host.
+fn can_execute_avx2() -> bool {
+    return false while not simd_swizzle_sse2_tests.host_is_x86_64_linux();
+    let cpu = std.fs.read_to_string("/proc/cpuinfo")! {
+        _ => return false,
+    }
+    cpu.contains(" avx2 ")
+}
+
+fn execute_sum(opt: bool, bytes: u32) {
+    var g = make_loop(.int_add, 0u64, bytes);
+    let avx = IsaFeatureMask.x86_64_v3();
+    let code = if opt { compile_max_opt_code(g.ref, avx) } else { compile_tpde_code(g.ref, avx) }
+    return while not can_execute_avx2();
+    var src = Vec<u8>.new();
+    for i in 1u8..17u8 {
+        src.push(i);
+        src.push(0u8);
+        src.push(0u8);
+        src.push(0u8);
+    }
+    for n in [1u64, 7u64, 8u64, 9u64, 15u64, 16u64] {
+        var control = Vec<u8>.new();
+        push_le64(control.ref, n);
+        push_le64(control.ref, 37u64);
+        let (_, result) =
+            run_x86_64_fn_3ptrs("sum", code.as_slice(), src.as_slice(), control.as_slice(), 0usize);
+        std.panic.assert_eq(result, 37u64 + n * (n + 1u64) / 2u64);
+    }
+}
+
+test vector_loop_sum_tpde {
+    execute_sum(false, 16u32);
+    execute_sum(false, 32u32);
+}
+
+test vector_loop_sum_opt {
+    execute_sum(true, 16u32);
+    execute_sum(true, 32u32);
+}
+
+fn execute_shift(opt: bool, op: FlowIntBinOp, amount: u64, width: u32, .canonical: bool = false) {
+    var g = make_loop(op, amount, width, .canonical = canonical);
+    let avx = IsaFeatureMask.x86_64_v3();
+    let code = if opt { compile_max_opt_code(g.ref, avx) } else { compile_tpde_code(g.ref, avx) }
+    return while not can_execute_avx2();
+    var src = Vec<u8>.new();
+    var oracle = Vec<u8>.new();
+    let k = amount.as(u32);
+    if op == .bit_sar {
+        for _ in 0usize..4usize {
+            for
+                pair in [
+                    0x8001u16,
+                    0x0FF0u16,
+                    0x007Fu16,
+                    0xCC99u16,
+                    0xFE10u16,
+                    0x1200u16,
+                    0x8000u16,
+                    0x7FFFu16,
+                ]
+            {
+                simd_swizzle_sse2_tests.push_le16(src.ref, pair);
+                simd_swizzle_sse2_tests
+                    .push_le16(oracle.ref, pair'bitvec.as(i16).wrapping_shr(k)'bitvec.as(u16));
+            }
+        }
+    } else {
+        for _ in 0usize..8usize {
+            for x in [0xF1u8, 0x6Bu8, 0xFFu8, 0x00u8, 0x7Fu8, 0x80u8, 0x01u8, 0xAAu8] {
+                src.push(x);
+                oracle.push(if op == .bit_shr { x.wrapping_shr(k) } else { x.wrapping_shl(k) });
+            }
+        }
+    }
+    for count in [1u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 63u64, 64u64] {
+        let length = if op == .bit_sar { count * 2u64 } else { count }
+        continue while length > 64u64;
+
+        -- A raw i16 mem_load is zero-extended on the scalar path.
+        -- Validate its packed body alone here and test scalar tails
+        -- separately using the sign extension emitted by native_lower.
+        continue while op == .bit_sar and not canonical and (length % (2u64 * width.as(u64))) != 0u64;
+        var control = Vec<u8>.new();
+        push_le64(control.ref, count);
+        push_le64(control.ref, 37u64);
+        let (written, returned) =
+            run_x86_64_fn_3ptrs("shift", code.as_slice(), src.as_slice(), control.as_slice(), 64usize);
+        std.panic.assert_eq(returned, count);
+
+        -- Check the full destination, including untouched suffix bytes.
+        for i in 0usize..64usize {
+            let expected = if i < length.as(usize) { oracle.get(i).unwrap() } else { 0u8 }
+            std.panic.assert_eq(written.get(i).unwrap(), expected);
+        }
+    }
+}
+
+test vector_loop_shift_shr_tpde {
+    execute_shift(false, .bit_shr, 3u64, 16u32);
+    execute_shift(false, .bit_shr, 1u64, 32u32);
+}
+
+test vector_loop_shift_shr_opt {
+    execute_shift(true, .bit_shr, 3u64, 16u32);
+    execute_shift(true, .bit_shr, 1u64, 32u32);
+}
+
+test vector_loop_shift_shl_tpde {
+    execute_shift(false, .bit_shl, 5u64, 16u32);
+}
+
+test vector_loop_shift_shl_opt {
+    execute_shift(true, .bit_shl, 5u64, 16u32);
+}
+
+test vector_loop_shift_sar_tpde {
+    execute_shift(false, .bit_sar, 5u64, 16u32);
+}
+
+test vector_loop_shift_sar_opt {
+    execute_shift(true, .bit_sar, 5u64, 16u32);
+}
+
+test vector_loop_declines_overshift {
+    let _ = make_loop(.bit_shr, 8u64, 16u32);
+    let _ = make_loop(.bit_shl, 9u64, 16u32);
+    let _ = make_loop(.bit_sar, 16u64, 32u32);
+}
+
+-- Verify native_lower's explicit sign extension. This remains valid
+-- whether or not a future pass vectorizes the widening pair.
+test vector_loop_shift_sar_canonical_tail_tpde {
+    execute_shift(false, .bit_sar, 5u64, 16u32, .canonical = true);
+}
+
+test vector_loop_shift_sar_canonical_tail_opt {
+    execute_shift(true, .bit_sar, 5u64, 16u32, .canonical = true);
+}
