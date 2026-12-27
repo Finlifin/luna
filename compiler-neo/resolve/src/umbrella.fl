@@ -223,9 +223,9 @@ impl:workspace_graph Graph {
                 if not doc.is_package or doc.field(doc.root, "members").is_some() {
                     let decoder = Decoder<
                         DefaultAllocator,
-                        DefaultAllocator.default> { doc: doc.ref, root: dir.as_str(), inputs: self.inputs.* }
+                        DefaultAllocator.default> { doc: doc.ref, root: dir.as_str(), inputs: self.inputs.*, vfs: vfs }
                     let ws =
-                        deliver_domain_alloc<DefaultAllocator.default>(ManifestErr, decoder.umbrella(.vfs = vfs))!;
+                        deliver_domain_alloc<DefaultAllocator.default>(ManifestErr, decoder.umbrella())!;
                     self.umbrella_file.* = self.intern(path.as_str())!;
 
                     let root = self.intern(dir.as_str())!;

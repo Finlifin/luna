@@ -94,6 +94,7 @@ struct Decoder where A :- Allocator, quote alloc: lift *A {
     doc: *Document,
     root: str,
     inputs: ?*GraphInputs = null,
+    vfs: ?*vfs_kit.Vfs = null,
 }
 
 impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
@@ -233,7 +234,7 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
     }
 
-    fn package(*self, .vfs: ?*vfs_kit.Vfs = null) -> ![AllocErr, ManifestErr] PackageManifest<.A = A, .allocator = alloc> {
+    fn package(*self) -> ![AllocErr, ManifestErr] PackageManifest<.A = A, .allocator = alloc> {
         let doc = self.doc.*;
         let obj = doc.root.*;
         return error ManifestErr.ParseFailed while not doc.is_package.*;
@@ -251,44 +252,52 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
         }
 
-        let bin = doc.optional_string(obj, "bin")!;
-        if bin is rel? do {
-            check_relative(self.root.*, rel, .inputs = self.inputs.*)!;
+        let owned_name = String<.A = A, .allocator = alloc>.try_from_str(name)!;
+        let owned_version = Self.copy(version)!;
+        let owned_bin = Self.copy(doc.optional_string(obj, "bin")!)!;
+        let owned_entry = do {
+            let bin = if owned_bin.ref is path? do { path.as_str() } else { null }
+            if bin is rel? do {
+                check_relative(self.root.*, rel, .inputs = self.inputs.*)!;
+            }
+            let entry =
+                self.doc.*.optional_string(obj, "entry")!.unwrap_or(
+                    default_entry(self.root.*, bin, .vfs = self.vfs.*, .inputs = self.inputs.*),
+                );
+            String<.A = A, .allocator = alloc>.try_from_str(entry)!
         }
-
-        let entry = doc.optional_string(obj, "entry")!.unwrap_or(default_entry(self.root.*, bin, .vfs = vfs, .inputs = self.inputs.*));
-        check_relative(self.root.*, entry, .inputs = self.inputs.*)!;
+        check_relative(self.root.*, owned_entry.as_str(), .inputs = self.inputs.*)!;
         PackageManifest<.A = A, .allocator = alloc> {
-            name: String<.A = A, .allocator = alloc>.try_from_str(name)!,
-            namespace: Self.copy(doc.optional_string(obj, "namespace")!)!,
-            version: Self.copy(version)!,
-            description: Self.copy(doc.optional_string(obj, "description")!)!,
-            license: Self.copy(doc.optional_string(obj, "license")!)!,
+            name: owned_name,
+            namespace: Self.copy(self.doc.*.optional_string(obj, "namespace")!)!,
+            version: owned_version,
+            description: Self.copy(self.doc.*.optional_string(obj, "description")!)!,
+            license: Self.copy(self.doc.*.optional_string(obj, "license")!)!,
             authors: self.strings(obj, "authors")!,
             default_features: self.strings(obj, "default_features")!,
-            explicit_prelude: doc.field(obj, "implicit_prelude").is_some(),
-            entry: String<.A = A, .allocator = alloc>.try_from_str(entry)!,
-            bin: Self.copy(bin)!,
+            explicit_prelude: self.doc.*.field(obj, "implicit_prelude").is_some(),
+            entry: owned_entry,
+            bin: owned_bin,
             bins: self.targets("bins")!,
             examples: self.targets("examples")!,
             dependencies: self.dependencies("dependencies")!,
             dev_dependencies: self.dependencies("dev_dependencies")!,
-            implicit_prelude: doc.optional_bool(obj, "implicit_prelude", true)!,
-            build_mode: mode(doc.optional_string(obj, "build_mode", .symbol_allowed = true)!)!,
+            implicit_prelude: self.doc.*.optional_bool(obj, "implicit_prelude", true)!,
+            build_mode: mode(self.doc.*.optional_string(obj, "build_mode", .symbol_allowed = true)!)!,
             opt_level: self.optimization()!,
         }
     }
 
-    fn umbrella(*self, .vfs: ?*vfs_kit.Vfs = null) -> ![AllocErr, ManifestErr] UmbrellaManifest<.A = A, .allocator = alloc> {
+    fn umbrella(*self) -> ![AllocErr, ManifestErr] UmbrellaManifest<.A = A, .allocator = alloc> {
         let doc = self.doc.*;
         let obj = doc.root.*;
         if doc.is_package.* {
             return error ManifestErr.MissingMember while doc.field(obj, "members").is_none();
-            let _ = self.package(.vfs = vfs)!;
+            let _ = self.package()!;
         } else {
             self.validate(obj, Schema.umbrella)!;
         }
-        let name = doc.optional_string(obj, "name")!.unwrap_or("");
+        let name = self.doc.*.optional_string(obj, "name")!.unwrap_or("");
         UmbrellaManifest<.A = A, .allocator = alloc> {
             name: String<.A = A, .allocator = alloc>.try_from_str(name)!,
             members: self.strings(obj, "members")!,

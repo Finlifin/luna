@@ -210,8 +210,10 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
         -- Lexical lookup records misses in the dependency index. Keep
         -- the rest of a qualified path independent of that storage.
         return self.lexical(caller, head) while names.len() == 1usize;
-        var tail = Vec<SymId, .A = A, .allocator = alloc>.new();
-        tail.try_extend_from_slice(names.slice(1usize, names.len()).unwrap())!;
+        var tail = Vec<SymId, .A = A, .allocator = alloc>.try_with_capacity(names.len() - 1usize)!;
+        for i in 1usize..names.len() {
+            tail.try_push(names[i].*)!;
+        }
         let first = self.lexical(caller, head)!;
         self.walk_members(caller, first, tail.as_slice(), 0usize)
     }

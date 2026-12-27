@@ -1295,6 +1295,34 @@ test includes_read_overlay_bytes_and_revalidate_the_same_view {
     }
 }
 
+test failed_expansion_keeps_include_dependencies_in_discovery_order {
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
+    var fs = Vfs.new();
+    let root = paths.canonical("compiler-neo/resolve").unwrap();
+    let caller = std.path.join_paths(root.as_str(), "tracked.fl");
+    let known = std.path.join_paths(root.as_str(), "virtual/known.txt");
+    let missing = std.path.join_paths(root.as_str(), "virtual/missing.txt");
+    fs.set_text(known.as_str(), "seen").unwrap();
+    fs.hide(missing.as_str()).unwrap();
+    let code = "const a = @builtin.include_str(\"virtual/known.txt\"); "
+        "const b = @builtin.include_bytes(\"virtual/missing.txt\");";
+    let file = sources.add(caller.as_str(), code);
+    let packages = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "tracked"), file)];
+    var observed = Vec<String>.new();
+    observed.push(String.from_str("previous"));
+    let attempt = build_package_set_base_with_asts(
+        packages.as_slice(), sources.ref, strings.ref, .vfs = fs.ref, .inputs = observed.ref,
+    )# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(attempt matches error ResolveErr.MacroFailed(.IncludeFileMissing));
+    std.panic.assert_eq(observed.len(), 3usize);
+    std.panic.assert_eq(observed[0usize].as_str(), "previous");
+    std.panic.assert_eq(observed[1usize].as_str(), known.as_str());
+    std.panic.assert_eq(observed[2usize].as_str(), missing.as_str());
+}
+
 test template_splices_preserve_prefix_operators_and_following_items {
     var map = SourceMap.new();
     var pool = StringPool.new();
