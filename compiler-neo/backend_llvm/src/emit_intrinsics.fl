@@ -88,6 +88,13 @@ impl IntrinsicCall {
                 null
             },
 
+            .x86_syscall0
+            or .x86_syscall1
+            or .x86_syscall2
+            or .x86_syscall3
+            or .x86_syscall4
+            or .x86_syscall5
+            or .x86_syscall6 => self.x86_system_call(),
             .str_byte_length or .str_byte or .str_slice => self.string_operation(),
             .atomic_load
             or .atomic_store
@@ -191,6 +198,30 @@ impl IntrinsicCall {
             or .scalar_remquo_quo => self.libm(),
             _ => self.native_intrinsic(first),
         }
+    }
+
+    fn x86_system_call(*self) -> !LlvmBackendErr Operand {
+        let w = self.writer.*;
+        let target = w.frame.module.*.cfg.*.target.*;
+        return error LlvmBackendErr.UnsupportedIirOp while target.arch != .x86_64;
+        let args = self.arguments.*;
+        let constraints? = syscall_constraints(args.len()) else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        let word = LlvmTypeKind.integer(64u32);
+        return error LlvmBackendErr.VerificationFailed while self.ty.* != word;
+        var values = Vec<Operand>.with_capacity(args.len());
+        for i in 0usize..args.len() {
+            let value = args[i].*;
+            return error LlvmBackendErr.VerificationFailed while not (kind_of(value) matches .integer(_) or .pointer);
+            values.push(w.ir.cast(value, word, false, false)!);
+        }
+        let inputs = w.operands(values.as_slice());
+        let instruction = llvm_kit.InlineAsm { source: "syscall", constraints: constraints }
+        let result = unsafe { w.ir.builder.inline_asm(instruction, inputs.as_slice(), w.ir.ty(word)) }! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+        w.ir.keep(word, result)
     }
 
     fn native_intrinsic(*self, first: Operand) -> !LlvmBackendErr Operand {
@@ -336,4 +367,68 @@ test control_panic_traps_after_evaluating_the_message {
     let data = u.encode(args.as_slice(), aux.as_slice());
     u.root = u.append(RawIirOp.intrinsic_op, data, never, RuntimeEnvId.empty, span);
     emit_data.execute(pool.ref, u, 132i32, .info = info.ref);
+}
+
+-- The number and return value share RAX. The fourth argument uses R10,
+-- since the instruction clobbers RCX and R11. Model arbitrary memory
+-- access so surrounding reads and writes cannot move across the call.
+fn syscall_constraints(count: usize) -> ?str {
+    count match {
+        1usize => "={rax},{rax},~{rcx},~{r11},~{memory}",
+        2usize => "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}",
+        3usize => "={rax},{rax},{rdi},{rsi},~{rcx},~{r11},~{memory}",
+        4usize => "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}",
+        5usize => "={rax},{rax},{rdi},{rsi},{rdx},{r10},~{rcx},~{r11},~{memory}",
+        6usize => "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},~{rcx},~{r11},~{memory}",
+        7usize => "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}",
+        _ => null,
+    }
+}
+
+test x86_system_calls_preserve_argument_order_and_memory_clobbers {
+    let ops = [
+        IntrinsicOperation.x86_syscall0, IntrinsicOperation.x86_syscall1, IntrinsicOperation.x86_syscall2,
+        IntrinsicOperation.x86_syscall3, IntrinsicOperation.x86_syscall4, IntrinsicOperation.x86_syscall5,
+        IntrinsicOperation.x86_syscall6,
+    ];
+    var strings = StringPool.new();
+    let compiler = backend.LlvmBackend.open().unwrap();
+    for i in 0usize..ops.len() {
+        var info = CodegenInfo {
+            strings: strings.ref,
+            declarations: Vec<CodegenDecl>.new(),
+            fields: Vec<TermId>.new(),
+            digest: Digest256.ZERO,
+        }
+        let family = DeclId.new(1u32).unwrap();
+        let op = ops[i].*;
+        info.intrinsics.push(CodegenIntrinsic { family: family, variant: i.as(u32), operation: op });
+        var pool = SemanticPool.new();
+        var u = emit_data.test_unit(pool.ref);
+        u.return_ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+        u.unsafe_function = true;
+        let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
+        var inputs = Vec<IirInstId>.new();
+        for k in 0usize..op.arity() {
+            inputs.push(u.append(RawIirOp.lit_i64, k.as(u64), u.return_ty, RuntimeEnvId.empty, origin));
+        }
+        let aux = [family.raw_u32(), i.as(u32), op.code(), 0u32];
+        let data = u.encode(inputs.as_slice(), aux.as_slice());
+        u.root = u.append(RawIirOp.intrinsic_op, data, u.return_ty, RuntimeEnvId.empty, origin);
+        var cfg = tests.config(0u8, .llvm_ir_text);
+        cfg.target = luna_base.TargetSpec.host_x86_64_linux();
+        cfg.info = info.ref;
+        var units = Vec<luna_iir.IirUnit>.new();
+        units.push(u);
+        let plan = luna_iir.CguPlan.build(units, cfg, pool.ref);
+        let group = plan.groups[0usize];
+        let ir = String.from_utf8_vec(compiler.compile_cgu(group, pool.ref, cfg.ref).unwrap()).unwrap();
+        std.panic.assert(ir.as_str().contains("asm sideeffect") and ir.as_str().contains("~{memory}"));
+        std.panic.assert_eq(ir.as_str().contains("{r10}"), i >= 4usize);
+        std.panic.assert_eq(ir.as_str().contains("{r9}"), i >= 6usize);
+        cfg.artifact = .native_object;
+        std.panic.assert(not compiler.compile_cgu(group, pool.ref, cfg.ref).unwrap().is_empty());
+        cfg.target = luna_base.TargetSpec.aarch64_linux_gnu();
+        std.panic.assert(compiler.compile_cgu(group, pool.ref, cfg.ref) matches error LlvmBackendErr.UnsupportedIirOp);
+    }
 }
