@@ -1305,3 +1305,31 @@ fn main() -> i32 = 0i32;
         &["NoSuch"],
     );
 }
+
+#[test]
+fn tuple_queries_respect_the_registered_normal_form_head() {
+    let source = r#"
+pure comptime fn Other<...Items: meta.List<Type>> -> Type { i32 }
+typealias Pair = Tuple<u32, ?i16>;
+
+pure comptime fn inspect() -> i32 {
+    if builtin.compiler.tuple_len(Tuple<>).unwrap_or(99usize) != 0usize { return 1i32; }
+    if builtin.compiler.tuple_len(Pair).unwrap_or(99usize) != 2usize { return 2i32; }
+    let first? = builtin.compiler.tuple_elem(Pair, 0usize) else { return 3i32; }
+    let second? = builtin.compiler.tuple_elem(Pair, 1usize) else { return 4i32; }
+    if first != u32 or second != ?i16 { return 5i32; }
+    if builtin.compiler.tuple_elem(Pair, 2usize) matches _? { return 6i32; }
+    if builtin.compiler.tuple_elem(Pair, usize.MAX) matches _? { return 7i32; }
+    if builtin.compiler.tuple_len(Other<u32, ?i16>) matches _? { return 8i32; }
+    if builtin.compiler.tuple_elem(Other<u32, ?i16>, 0usize) matches _? { return 9i32; }
+    if builtin.compiler.tuple_len(bool) matches _? { return 10i32; }
+    42i32
+}
+
+pub fn main() -> i32 { inspect() }
+"#;
+    assert_eq!(
+        build_and_run_opt("tuple_queries", source, OptimizationLevel::O0),
+        42
+    );
+}

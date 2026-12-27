@@ -34346,7 +34346,12 @@ fn unify_expected_inner(
                     });
                 }
 
-                let mismatch = if [exp_core, fnd_core]
+                // A Type input requires a type value. The nominal or
+                // normal-form identity of a supplied value's carrier
+                // cannot turn that value into a type.
+                let mismatch = if exp_core == TermId::TYPE {
+                    2202
+                } else if [exp_core, fnd_core]
                     .into_iter()
                     .any(|ty| matches!(elab.pool().view(ty), TermData::NormalForm { .. }))
                 {
