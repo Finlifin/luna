@@ -830,10 +830,10 @@ impl:reflection Vm {
     fn structure_packet(*self, value: ComptimeVal) -> !ComptimeErr ComptimeVal {
         let row = self.arena.row(value)!;
         return error ComptimeErr.InvalidValue while row.count != 5usize;
-        var args = Vec<ComptimeVal>.new();
+        var args = Array<ComptimeVal, 5usize>.from_repeat(ComptimeVal.UNIT);
         for i in 0usize..row.count {
             let arg = self.arena.field(value, i)!;
-            args.push(if i == 1usize or i == 2usize { self.object(arg)! } else { arg });
+            args[i].* = if i == 1usize or i == 2usize { self.object(arg)! } else { arg }
         }
         self.arena.aggregate(ArenaObjKind.TUPLE, row.ty, u32.MAX, args.as_slice())
     }
@@ -888,7 +888,7 @@ impl:reflection Vm {
 
         let mut_value = if local {
             let captures = self.arguments(f, tail.as_slice())!;
-            self.arena.aggregate(ArenaObjKind.LIST, i.ty, u32.MAX, captures.as_slice())!
+            self.arena.aggregate_owned(ArenaObjKind.LIST, i.ty, u32.MAX, captures)!
         } else {
             self.get(f, i.y)!
         }

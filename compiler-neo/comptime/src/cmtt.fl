@@ -331,21 +331,20 @@ impl:code Vm {
         let branch = i.op == luna_body_ir.RawOp.code_branch.code();
         return error ComptimeErr.InvalidBody while i.ty != TermId.ty_any
             or tail.len() != branch.select(2usize, 0usize);
-        var args = Vec<ComptimeVal>.new();
-        args.push(self.get(f, i.x)!);
-        args.push(self.get(f, i.y)!);
+        var operands = [self.get(f, i.x)!, self.get(f, i.y)!, ComptimeVal.UNIT];
         if branch {
             return error ComptimeErr.InvalidBody while tail[0usize].* != i.y;
-            args.push(self.get(f, tail[1usize].*)!);
+            operands[2usize].* = self.get(f, tail[1usize].*)!;
         }
+        let args = operands.as_slice().slice(0usize, branch.select(3usize, 2usize)).unwrap();
 
         var children = Vec<CodeWitness>.new();
         var remaining = self.budget.max_arena_bytes.*;
         for j in 0usize..args.len() {
-            children.push(self.read_witness(args.get(j).unwrap(), 1usize, remaining.ref)!);
+            children.push(self.read_witness(args[j].*, 1usize, remaining.ref)!);
         }
         let checked = composition(self.pool.*, children)!;
-        let sealed = self.arena.aggregate(ArenaObjKind.COMPOSITION, checked.ty, 0u32, args.as_slice())!;
+        let sealed = self.arena.aggregate(ArenaObjKind.COMPOSITION, checked.ty, 0u32, args)!;
         ComptimeVal.from_code(sealed.arena_index().unwrap())
     }
 
