@@ -115,7 +115,9 @@ where
     }
 
     pub spec fn meta_view(*self) -> MemoryView {
-        union_view(self.entries.buffer(), self.buckets.storage_view(), self.generated.buffer())
+        -- A keyed pool can also grow the directory of symbol digests.
+        -- No byte view into published source or generated text is retired.
+        union_view(self.entries.buffer(), self.buckets.storage_view(), self.generated.buffer(), self.shared)
     }
 
     pub spec fn intern_view(*self) -> MemoryView {

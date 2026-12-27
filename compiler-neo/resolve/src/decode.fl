@@ -136,12 +136,14 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let item = self.doc.*.entries[i].*;
             let rel = self.doc.*.string(item.value)!;
             check_relative(self.root.*, rel, .inputs = self.inputs.*)!;
+            -- Validation may record a new file dependency.
+            let checked = self.doc.*.string(item.value)!;
             let name = self.doc.*.text(item.key.unwrap());
             result
                 .try_push(
                     NamedTarget<.A = A, .allocator = alloc> {
                         name: String<.A = A, .allocator = alloc>.try_from_str(name)!,
-                        rel_path: String<.A = A, .allocator = alloc>.try_from_str(rel)!,
+                        rel_path: String<.A = A, .allocator = alloc>.try_from_str(checked)!,
                     },
                 )!;
         }

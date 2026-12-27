@@ -203,12 +203,22 @@ impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator
     ) -> ![AllocErr, ResolveErr] ?Slot {
         let head? = names.get(0usize) else { return error ResolveErr.InvalidPath; }
         let start = self.anchor_scope(caller, anchor)!;
-        var cursor = if anchor == PathAnchor.local_anchor {
-            self.lexical(caller, head)!
-        } else {
-            self.member(caller, start, head)!
+        if anchor != PathAnchor.local_anchor {
+            let first = self.member(caller, start, head)!;
+            return self.walk_members(caller, first, names, 1usize);
         }
-        for i in 1usize..names.len() {
+        -- Lexical lookup records misses in the dependency index. Keep
+        -- the rest of a qualified path independent of that storage.
+        return self.lexical(caller, head) while names.len() == 1usize;
+        var tail = Vec<SymId, .A = A, .allocator = alloc>.new();
+        tail.try_extend_from_slice(names.slice(1usize, names.len()).unwrap())!;
+        let first = self.lexical(caller, head)!;
+        self.walk_members(caller, first, tail.as_slice(), 0usize)
+    }
+
+    fn walk_members(*self, caller: ModuleId, first: ?Slot, names: Slice<SymId>, start: usize) -> !ResolveErr ?Slot {
+        var cursor = first;
+        for i in start..names.len() {
             let at? = cursor else { return null; }
             let scope = self.as_module(at.entry.target)!;
             cursor = self.member(caller, scope, names[i].*)!;

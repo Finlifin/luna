@@ -79,11 +79,10 @@ impl ParsedAstCache {
     {
         let idx = module.index();
         let row? = self.slots.get_ref(idx) else { return null; }
+        -- Check the identity while the cached tree is still in place.
+        let present? = row.tree else { return null; }
+        return null while not present.as_ptr().belongs_to<map, file>();
         let boxed? = row.tree.take() else { return null; }
-        if not boxed.as_ptr().belongs_to<map, file>() {
-            row.tree.* = boxed;
-            return null;
-        }
         self.retained.* -= 1usize;
         boxed.into_inner().restore<map, file>()
     }

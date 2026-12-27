@@ -65,6 +65,7 @@ fn original(
     .trace: ?*Vec<ExpansionRecord> = null,
 ) -> DiagSpan {
     var current = span;
+    var collected = Vec<ExpansionRecord>.new();
     var last = records.len();
     while last > 0usize {
         let file = records[last - 1usize].output.file.*;
@@ -91,8 +92,8 @@ fn original(
                 end = row.call.end();
             }
 
-            if trace is chain? do {
-                chain.push(row);
+            if trace.is_some() {
+                collected.push(row);
             }
         }
 
@@ -104,6 +105,13 @@ fn original(
                     end.saturating_sub(start),
                     .expansion = current.expansion,
                 );
+    }
+    if trace is chain? do {
+        if chain.is_empty() {
+            chain.* = collected;
+        } else {
+            chain.append(collected.ref);
+        }
     }
     current
 }
