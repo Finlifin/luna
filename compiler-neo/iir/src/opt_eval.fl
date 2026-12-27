@@ -94,33 +94,46 @@ pub fn evaluate(
     id: IirInstId,
     .fuel: usize = 256usize,
 ) -> ?KnownBits where A :- Allocator, quote alloc: lift *A {
-    return null while fuel == 0usize;
+    var remaining = fuel;
+    evaluate_node(unit, pool, id, remaining.ref)
+}
+
+-- Charge one visit against a shared budget. Splitting in half loses
+-- long unary paths. Giving each child a fresh copy permits exponential
+-- work when a binary expression repeatedly shares both operands.
+fn evaluate_node(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    id: IirInstId,
+    fuel: *usize,
+) -> ?KnownBits where A :- Allocator, quote alloc: lift *A {
+    return null while fuel.* == 0usize;
+    fuel.* -= 1usize;
     let ty = unit.ty_of(id)?.term();
     let width = logical_width(pool, ty)?;
     return null while width > 64u32;
 
     let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
-    let next = fuel / 2usize;
     let bits = view match {
         .lit_bool(b) => b.select(1u64, 0u64),
         .lit_u64(v) => v,
         .lit_i64(v) => v'bitvec.as(u64),
         .bit_slice(s) => {
-            let source = evaluate(unit, pool, s.source, .fuel = next)?;
-            return null while s.end > source.width or s.end - s.start != width;
+            let source = evaluate_node(unit, pool, s.source, fuel)?;
+            return null while s.end > source.width or s.end < s.start or s.end - s.start != width;
             source.value.wrapping_shr(s.start)
         },
 
         .bit_concat(b) => {
-            let l = evaluate(unit, pool, b.left, .fuel = next)?;
-            let r = evaluate(unit, pool, b.right, .fuel = next)?;
+            let l = evaluate_node(unit, pool, b.left, fuel)?;
+            let r = evaluate_node(unit, pool, b.right, fuel)?;
             return null while l.width + r.width != width;
             l.value.wrapping_shl(r.width) + r.value
         },
 
         .and_op(b) or .or_op(b) => {
-            let l = evaluate(unit, pool, b.left, .fuel = next)?;
-            let r = evaluate(unit, pool, b.right, .fuel = next)?;
+            let l = evaluate_node(unit, pool, b.left, fuel)?;
+            let r = evaluate_node(unit, pool, b.right, fuel)?;
             return null while l.width != width or r.width != width;
 
             if view matches .and_op(_) {
@@ -134,12 +147,12 @@ pub fn evaluate(
             let arm = only_handler(unit, h)?;
             return null while unit.ty_of(arm) != unit.ty_of(id) or unit.env_of(id) != unit.env_of(arm);
 
-            return evaluate(unit, pool, arm, .fuel = next);
+            return evaluate_node(unit, pool, arm, fuel);
         },
         .block(seq) if seq.has_result and seq.statements.len() == 1usize => {
             let arm = unit.input(seq.statements, 0usize)?;
 
-            return evaluate(unit, pool, arm, .fuel = next);
+            return evaluate_node(unit, pool, arm, fuel);
         },
         _ => return null,
     }

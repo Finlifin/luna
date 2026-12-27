@@ -175,57 +175,64 @@ where
     TypeRef.with_env(tr.core, pool.intern_env(out.as_slice()))
 }
 
--- Bounded check that an expression subtree contains no `effect_resume` (and no
--- nested handler/capture op that would depend on an enclosing handler boundary).
+-- The same walk serves continuation elimination and handler elimination.
+-- The latter also needs proof that requests cannot leave the computation.
+fn safe_subtree(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    root: IirInstId,
+    fuel: *usize,
+    no_requests: bool,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    return false while fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let op? = unit.op_of(root) else { return false; }
+    return true while not op.is_packet();
+    return false while op matches .effect_resume or .effect_handle or .effect_run or .effect_using;
+    return false while not no_requests and op == .effect_computation;
+    return false while no_requests and (op matches .effect_request
+        or .call_direct or .call_indirect or .dyn_call
+        or .drop_call or .drop_call_ptr or .drop_trait_object or .intrinsic_op);
+
+    if op == .match_op {
+        -- A tag projection is an actual call. Its carried expressions
+        -- and dispatch live outside packet.inputs.
+        for i in 0usize..unit.switch_tag_calls.len() {
+            let tag = unit.switch_tag_calls.get(i).unwrap();
+            return false while tag.switch_inst.is_none() or tag.switch_inst == root;
+        }
+    }
+    if op == .let_pattern {
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: root }
+        let .let_pattern(bind) = view else { return false; }
+        var side = verify_edges.SideInputs {}
+        verify_edges.pattern_inputs(unit, root, bind.pat, side.ref)! { _ => return false, }
+        for i in 0usize..side.links.len() {
+            let child = IirInstId.new(side.links.get(i).unwrap().child.as(u32)).unwrap();
+            return false while not safe_subtree(unit, child, fuel, no_requests);
+        }
+    }
+    let packet? = unit.operands(root) else { return false; }
+    for i in 0usize..packet.inputs.len() {
+        let child? = unit.input(packet.inputs, i) else { return false; }
+        return false while not safe_subtree(unit, child, fuel, no_requests);
+    }
+    true
+}
+
 fn expr_has_no_resume(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     root: IirInstId,
     fuel: *usize,
 ) -> bool where A :- Allocator, quote alloc: lift *A {
-    return false while fuel.* == 0usize;
-    fuel.* -= 1usize;
-    let op? = unit.op_of(root) else { return false; }
-    return true while not op.is_packet();
-    return false while op
-        matches .effect_resume or .effect_handle or .effect_run or .effect_computation or .effect_using;
-    let packet? = unit.operands(root) else { return false; }
-    for i in 0usize..packet.inputs.len() {
-        let child? = unit.input(packet.inputs, i) else { return false; }
-        return false while not expr_has_no_resume(unit, child, fuel);
-    }
-    true
+    safe_subtree(unit, root, fuel, false)
 }
 
--- Bounded check that a handler's computation cannot perform any effect request
--- (no requests, no calls/indirect/dyn calls, no drops, no nested handlers).
 fn expr_is_effect_free(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     root: IirInstId,
     fuel: *usize,
 ) -> bool where A :- Allocator, quote alloc: lift *A {
-    return false while fuel.* == 0usize;
-    fuel.* -= 1usize;
-    let op? = unit.op_of(root) else { return false; }
-    return true while not op.is_packet();
-    return false while op
-        matches .effect_request
-        or .effect_handle
-        or .effect_run
-        or .effect_resume
-        or .effect_using
-        or .call_direct
-        or .call_indirect
-        or .dyn_call
-        or .drop_call
-        or .drop_call_ptr
-        or .drop_trait_object
-        or .intrinsic_op;
-    let packet? = unit.operands(root) else { return false; }
-    for i in 0usize..packet.inputs.len() {
-        let child? = unit.input(packet.inputs, i) else { return false; }
-        return false while not expr_is_effect_free(unit, child, fuel);
-    }
-    true
+    safe_subtree(unit, root, fuel, true)
 }
 
 fn unwrap_effect_computation(
@@ -305,6 +312,34 @@ fn match_block_direct_request(
         }
     }
     null
+}
+
+-- Frozen local aliases are resolved before argument binding. For any
+-- reference that still reaches this pass we can only remove indirection
+-- when the invocation already has the selected physical ABI. Dropping
+-- operands here would also discard their effects.
+fn compatible_direct_call(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    call: payloads.Indirect,
+    target: keys.PhysicalCodegenKey,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    let invocation? = unit.indirect_call(call) else { return false; }
+    let empty = target.env_abi_kind == .empty_env;
+    return false while empty != invocation.environments.is_empty();
+    let signature? = unit.ty_of(call.callee) else { return false; }
+    var core = signature.term();
+    for _ in 0usize..128usize {
+        let tag = pool.tag_of(core);
+        if tag == .function {
+            return not pool.is_comptime_only_head(core)
+                and pool.extra_word(core, 1usize) == invocation.arguments.len().as(u32);
+        }
+        return false while not (tag matches .pure_function or .unsafe_function);
+        let child? = TermId.from_raw(pool.data_of(core)) else { return false; }
+        core = child;
+    }
+    false
 }
 
 pub fn inline_effects(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool) -> usize
@@ -393,6 +428,8 @@ where
             .call_indirect(call) => {
                 let callee = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: call.callee }
                 let .fn_ref(decl) = callee else { continue; }
+                let target? = unit.callee_for(call.callee) else { continue; }
+                continue while target.decl != decl or not compatible_direct_call(unit, pool, call, target);
                 var args = Vec<IirInstId>.new();
                 var aux = Vec<u32>.new();
 
@@ -409,10 +446,8 @@ where
                     _ => continue,
                 }
 
-                if unit.callee_for(call.callee) is target? do {
-                    unit.try_bind_callee(id, target)! {
-                        _ => continue,
-                    }
+                unit.try_bind_callee(id, target)! {
+                    _ => continue,
                 }
 
                 unit.rewrite(id, RawIirOp.call_direct, packet);
@@ -545,4 +580,29 @@ test inline_non_leaf_only_handler_and_effect_free_handle {
     std.panic.assert_eq(ir.op_of(h3), RawIirOp.effect_handle);
     std.panic.assert_eq(ir.op_of(h4), RawIirOp.block);
     verify_iir.verify_iir_unit(ir.ref, pool.ref).unwrap();
+}
+
+test effect_scans_follow_guards_and_switch_tag_calls {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    var ir = tests.empty(ty);
+    let env = RuntimeEnvId.empty;
+    let value = ir.append(.lit_bool, 1u64, ty, env, tests.origin());
+    let data = ir.encode([value].as_slice(), Slice<u32>.empty());
+    let continuation = ir.append(.effect_resume, data, ty, env, tests.origin());
+    let _ = ir.append_pattern(.wild, 0u64, tests.origin());
+    let guard = ir.append_pattern(.guard, luna_body_ir.pack2(0u32, continuation.raw_u32()), tests.origin());
+    let packet = ir.encode([value].as_slice(), [guard.raw_u32()].as_slice());
+    let bind = ir.append(.let_pattern, packet, ty, env, tests.origin());
+    var fuel = 64usize;
+    std.panic.assert(not expr_has_no_resume(ir.ref, bind, fuel.ref));
+    std.panic.assert(not expr_is_effect_free(ir.ref, bind, fuel.ref));
+    let switch = ir.append(.match_op, packet, ty, env, tests.origin());
+    std.panic.assert(expr_is_effect_free(ir.ref, switch, fuel.ref));
+    ir.switch_tag_calls.push(unit.SwitchTagViewCall {
+        switch_inst: switch, decision_idx: 0u32,
+        method: DeclId.new(6u32).unwrap(), iface: DeclId.new(7u32).unwrap(),
+        subject: TypeRef.pure_core(TermId.ty_bool), type_args: luna_base.ExtraSlice.EMPTY, tag_term: TermId.ty_bool,
+    });
+    std.panic.assert(not expr_is_effect_free(ir.ref, switch, fuel.ref));
 }

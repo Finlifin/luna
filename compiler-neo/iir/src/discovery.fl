@@ -352,13 +352,12 @@ fn rename_origins(
 }
 
 impl:expansion MonoQueue<fc> where quote fc: *Fcu {
-    fn add_call(
+    fn resolve_call(
         *self,
         parent: Instance,
         body: *BodyIr,
         t: *Target,
-        out: *Vec<PhysicalCodegenKey>,
-    ) -> !MonoErr void {
+    ) -> !MonoErr ?PhysicalCodegenKey {
         let types = self.arguments(parent.key).ok_or(MonoErr.InvalidArgument)!;
         var args = Vec<TypeRef>.new();
         if not t.args.is_empty() {
@@ -389,13 +388,13 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
         }
         let guard? = loaded else {
             if fc.decls.source(t.decl.*) is row? do {
-                return while row.owner.body.is_none();
+                return null while row.owner.body.is_none();
                 return error MonoErr.MissingBody;
             }
             let meta = fc.metadata(t.decl.*)! {
                 _ => return error MonoErr.MissingBody,
             }
-            return while meta.abi.is_some();
+            return null while meta.abi.is_some();
             return error MonoErr.MissingBody;
         }
         let child = guard.view();
@@ -409,7 +408,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                     .parent = parent,
                     .receiver = receiver,
                 )!;
-        out.push(next.physical);
+        next.physical
     }
 
     -- Resolve emitted sites after lowering releases its borrows of the
@@ -493,8 +492,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                             .parent = parent,
                             .receiver = resolved.receiver,
                         )!;
-                ir.callees.push(next.physical);
-                ir.callee_sites.push(site);
+                ir.bind_callee(site, next.physical);
                 continue;
             }
             let candidate = ir.op_of(site).ok_or(MonoErr.InvalidArgument)! match {
@@ -503,10 +501,8 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                 _ => return error MonoErr.InvalidArgument,
             }
             let t = candidate.ok_or(MonoErr.InvalidArgument)!;
-            let before = ir.callees.len();
-            self.add_call(parent, body, t.ref, ir.callees)!;
-            if ir.callees.len() != before {
-                ir.callee_sites.push(site);
+            if self.resolve_call(parent, body, t.ref)! is key? do {
+                ir.bind_callee(site, key);
             }
         }
         let n_tag_calls = ir.switch_tag_calls.len();
@@ -606,11 +602,9 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             }
 
             let t = from_witness(body, d, w)!;
-            let before = out.keys.len();
-            self.add_call(parent, body, t.ref, out.ref.keys)!;
-
-            if out.keys.len() > before {
-                out.indices.set(i, before.as(u32));
+            if self.resolve_call(parent, body, t.ref)! is key? do {
+                out.indices.set(i, out.keys.len().as(u32));
+                out.keys.push(key);
             }
         }
         out

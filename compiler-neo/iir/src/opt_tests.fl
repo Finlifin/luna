@@ -138,10 +138,21 @@ test scan_hint_preserves_checked_scalar_loop {
     let result = [sum];
     let slot = [1u32];
     let step = emit(ir.ref, RawIirOp.assign_local, result.as_slice(), slot.as_slice(), void_ty);
-    let cycle = [check, step];
+    let loop_fields = [0u32, 0u32];
+    -- A sentinel alone provides no bound. A guard after the access is
+    -- also insufficient, even if its comparison uses the correct index.
+    let count = literal(ir.ref, RawIirOp.lit_u64, 31u64, idx);
+    let ge = [RawOp.int_ge.code().as(u32), 0u32];
+    let outside = emit(ir.ref, .scalar_cmp, [pos, count].as_slice(), ge.as_slice(), boolean);
+    let guard = emit(ir.ref, .if_op, [outside, leave].as_slice(), Slice<u32>.empty(), void_ty);
+    let raw = emit(ir.ref, .block, [check, step].as_slice(), label.as_slice(), void_ty);
+    let late = emit(ir.ref, .block, [check, guard, step].as_slice(), label.as_slice(), void_ty);
+    let _ = emit(ir.ref, .loop_op, [raw].as_slice(), loop_fields.as_slice(), void_ty);
+    let _ = emit(ir.ref, .loop_op, [late].as_slice(), loop_fields.as_slice(), void_ty);
+    std.panic.assert_eq(mark_byte_scans(ir.ref, pool.ref), 0usize);
+    let cycle = [guard, check, step];
     let body = emit(ir.ref, RawIirOp.block, cycle.as_slice(), label.as_slice(), void_ty);
     let child = [body];
-    let loop_fields = [0u32, 0u32];
     let root = emit(ir.ref, RawIirOp.loop_op, child.as_slice(), loop_fields.as_slice(), void_ty);
     ir.root = root;
     verify_iir_unit(ir.ref, pool.ref).unwrap();
@@ -180,7 +191,7 @@ test scan_hint_preserves_checked_scalar_loop {
         let pred = emit(ir.ref, RawIirOp.bit_eq, compare.as_slice(), bit_eq.as_slice(), boolean);
         let inputs = [pred, leave];
         let branch = emit(ir.ref, RawIirOp.if_op, inputs.as_slice(), Slice<u32>.empty(), void_ty);
-        let sequence = [branch, step];
+        let sequence = [guard, branch, step];
         let repeated = emit(ir.ref, RawIirOp.block, sequence.as_slice(), label.as_slice(), void_ty);
         let nodes = [repeated];
         ir.root = emit(ir.ref, RawIirOp.loop_op, nodes.as_slice(), loop_fields.as_slice(), void_ty);
@@ -223,6 +234,12 @@ test devirtualization_preserves_evaluation_order_and_quote_slots {
     std.panic.assert_eq(first.parameter, 1u32);
     std.panic.assert(first.defaulted);
     std.panic.assert_eq(first.value, left);
+    -- A zero-slot selection cannot consume the hidden operand. Keep
+    -- the full original invocation until physical evidence agrees.
+    std.panic.assert_eq(inline_effects(ir.ref, pool.ref), 0usize);
+    std.panic.assert_eq(ir.op_of(id), RawIirOp.call_indirect);
+    key.env_abi_kind = .value_slots;
+    ir.callees.set(0usize, key);
     std.panic.assert_eq(inline_effects(ir.ref, pool.ref), 1usize);
     let direct = IirInstView<.unit = ir.ref> { id: id }
     let .call_direct(chosen) = direct else {
@@ -588,4 +605,19 @@ test partial_handler_cannot_supply_its_own_fallback {
     std
         .panic
         .assert(verify_iir_unit(ir.ref, pool.ref) matches error pipeline.IirVerifyErr.UnverifiedEffect);
+}
+
+test evaluation_charges_each_visit_and_handles_deep_unary_paths {
+    var pool = SemanticPool.new();
+    let boolean = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    var ir = empty(boolean);
+    var item = literal(ir.ref, RawIirOp.lit_bool, 1u64, boolean);
+    for _ in 0usize..48usize {
+        item = emit(ir.ref, .block, [item].as_slice(), [1u32].as_slice(), boolean);
+    }
+    std.panic.assert(evaluate(ir.ref, pool.ref, item, .fuel = 48usize).is_none());
+    std.panic.assert_eq(evaluate(ir.ref, pool.ref, item, .fuel = 49usize).unwrap().value, 1u64);
+    let pair = emit(ir.ref, .and_op, [item, item].as_slice(), [0u32, 0u32].as_slice(), boolean);
+    std.panic.assert(evaluate(ir.ref, pool.ref, pair, .fuel = 98usize).is_none());
+    std.panic.assert_eq(evaluate(ir.ref, pool.ref, pair, .fuel = 99usize).unwrap().value, 1u64);
 }

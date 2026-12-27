@@ -1,7 +1,8 @@
 {-
     The work queue owns logical arguments. Expanding an instance can grow
     both argument slabs, so borrow its actuals only after discovering edges.
-    Both gates run for every logical instance before physical sharing.
+    Shared pointer transports are certified against instantiated slots.
+    Other instances keep independent keys through drop and call discovery.
 -}
 use luna_base.diag_codes;
 use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan, PackageId}
@@ -10,7 +11,7 @@ use luna_iir.{CguPlan, CodegenConfig, IirUnit, Instance, MonoQueue}
 use luna_resolution.ImplOverlay;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use requests.{DriverErr, SessionOptions}
-use std.collections.HashMap;
+use std.collections.{HashMap, HashSet}
 use std.prelude.*;
 use std.sync.Send;
 
@@ -635,21 +636,36 @@ fn instances(
     return error DriverErr.InvalidRequest while queue.len() == 0usize and queue.skipped_count() == 0usize;
     var units = Vec<IirUnit>.new();
 
-    -- Dumps and projection callbacks observe the current unit immediately.
-    -- Otherwise all levels can finalize fingerprints after discovery.
+    -- Logical observers still see each instance. Normal compilation only
+    -- needs one lowering per certified transport, even on a cold build.
     let batch_hash = dump.is_none() and bindings.pipeline.jobs.is_empty();
+    var before = Vec<String>.new();
+    var resolved = HashMap<luna_iir.PhysicalCodegenKey, luna_iir.PhysicalCodegenKey>.new();
+    var emitted_physical = HashSet<luna_iir.PhysicalCodegenKey>.new();
+    var sealed_hits = 0usize;
     var options = option_cases.Discovery {}
     var dispatch = dynamic_methods.Discovery {}
     var proofs = DeclarationProofs {}
     while queue.next() is item? do {
+        continue while batch_hash and item.transport and emitted_physical.contains(item.physical);
         var unit = expand(queue.ref, item, bindings, proofs.ref, batch_hash)!;
         verify_callees(fc, unit.ref, "IIR verification")!;
-
-        if dump is text? do {
+        let key = unit.resolved_physical_key(fc.pool, item.transport).ok_or(DriverErr.CompilationFailed)!;
+        if key != item.physical {
+            let _ = resolved.insert(item.physical, key);
+            unit.physical_key = key;
+        }
+        if batch_hash and queue.cached_physical(key) {
+            sealed_hits += 1usize;
+            continue;
+        }
+        if batch_hash {
+            continue while emitted_physical.contains(key);
+            let _ = emitted_physical.insert(key);
+        }
+        if dump.is_some() {
             unit.refresh_hash(fc.pool);
-            text.push_str("\n (before ");
-            text.push_str(luna_iir.dump_iir(unit.ref, fc.pool).as_str());
-            text.push_str(")");
+            before.push(luna_iir.dump_iir(unit.ref, fc.pool));
         }
 
         if opts.opt_level > 0u8 {
@@ -659,7 +675,7 @@ fn instances(
                         unit.ref,
                         fc.pool,
                         opts.opt_level,
-                        .pending_discovery = batch_hash,
+                        .pending_discovery = true,
                     );
             if changed > 0usize {
                 gate(fc, unit.ref, "optimized IIR verification")!;
@@ -683,26 +699,45 @@ fn instances(
             }
         }
 
-        -- Immediate observers need the final fingerprint before dispatch.
-        if not batch_hash {
-            if opts.opt_level == 0u8 and dump.is_none() {
-                unit.refresh_hash(fc.pool);
-            }
-            bindings.pipeline.dispatch<fc, unit.ref>()!;
-        }
-        if dump is text? do {
-            text.push_str("\n (after ");
-            text.push_str(luna_iir.dump_iir(unit.ref, fc.pool).as_str());
-            text.push_str(")");
-        }
-
         units.push(unit);
     }
     if skipped_out is slot? do {
-        slot.* = queue.skipped_count();
+        slot.* = queue.skipped_count() + sealed_hits;
     }
-    if batch_hash {
-        hash_instances(units.as_slice(), fc.pool, opts.jobs)!;
+
+    -- Backedges, references to later queue entries, and table targets
+    -- must all name the sealed key before publishing any fingerprint.
+    if not resolved.is_empty() {
+        for i in 0usize..units.len() {
+            units[i].resolve_physical_references(resolved.ref);
+        }
+        for i in 0usize..dispatch.entries.len() {
+            let method = dispatch.entries[i];
+            if resolved.get(method.target.*) is target? do { method.target.* = target; }
+        }
+        for i in 0usize..options.entries.len() {
+            let row = options.entries[i];
+            if resolved.get(row.is_some.*) is target? do { row.is_some.* = target; }
+            if resolved.get(row.make_null.*) is target? do { row.make_null.* = target; }
+        }
+    }
+    hash_instances(units.as_slice(), fc.pool, opts.jobs)!;
+    if not batch_hash {
+        for i in 0usize..units.len() {
+            -- Projection callbacks borrow the sealed unit exclusively.
+            -- Take ownership for the call, then restore discovery order.
+            let unit = units.swap_remove(i).unwrap();
+            bindings.pipeline.dispatch<fc, unit.ref>()!;
+            if dump is text? do {
+                text.push_str("\n (before ");
+                text.push_str(before[i].as_str());
+                text.push_str(")\n (after ");
+                text.push_str(luna_iir.dump_iir(unit.ref, fc.pool).as_str());
+                text.push_str(")");
+            }
+            units.push(unit);
+            let _ = units.swap(i, units.len() - 1usize);
+        }
     }
     if methods is entries? do {
         for i in 0usize..dispatch.entries.len() {

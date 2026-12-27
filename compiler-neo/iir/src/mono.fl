@@ -79,6 +79,9 @@ pub fn term_nesting_depth(pool: *SemanticPool, root: TermId, max_depth: usize) -
 pub struct Instance {
     pub key: MonoKey,
     pub physical: PhysicalCodegenKey,
+    -- Only a checked transport instance has a shareable key before IR
+    -- expansion. Other instances retain full identity until sealing.
+    pub transport: bool = false,
     pub runtime: RuntimeEnvId,
     pub carried: ExtraSlice,
 
@@ -199,27 +202,93 @@ fn abi_term(hash: *FastHasher128, pool: *SemanticPool, t: TermId, erase: bool) {
     }
 }
 
-fn erases_pointers(body: *BodyIr) -> bool {
-    return false while not body.witnesses_slice().is_empty();
-    for i in 0usize..body.expr_count() {
-        let id = ExprId.new(i.as(u32)).unwrap();
-        let view = BodyExprView<.body = body> { id: id }
-        view match {
-            -- The physical null image, niche test, and borrowed pattern
-            -- matching depend on the concrete pointee/OptionCase layout.
-            .constant(.present(_))
-            or .constant(.absent)
-            or .control_flow(.select_arm { scrutinee: _, plan: _, arms: _ })
-            or .local_write(.pattern { pattern: _, value: _, guard: _, otherwise: _ }) => return false,
-            .local_read(_) or .local_write(_) or .control_flow(_) or .constant(_) or .unit_val => {},
-            _ => return false,
-        }
+-- Check every material slot *after* binder substitution. An open shape,
+-- a type projection or a product can hide layout or destructor evidence.
+-- None is eligible for early code sharing. A thin pointer has exactly
+-- the target address ABI. Never follow or identify its pointee here.
+fn transport_slot(pool: *SemanticPool, layout: *FastHasher128, value: TypeRef) -> bool {
+    return false while value.has_runtime_env() or not pool.contains(value.core);
+    let t = value.core;
+    if pool.is_thin_pointer(t) {
+        return false while not luna_pool.all_closed(pool, [t].as_slice());
+        let child? = TermId.from_raw(pool.data_of(t)) else { return false; }
+        return false while pool.tag_of(child) matches .associated_type or .associated_type_call
+            or .field_type or .variant_field_type or .comptime_call;
+        layout.write_str("address");
+        return true;
     }
+    let scalar = pool.tag_of(t) matches .primitive or .primitive_bitvec;
+    return false while not scalar or (t != TermId.ty_unit and pool.is_comptime_only_head(t));
+    layout.write_str("scalar");
+    layout.write_u64(term_content_hash(pool, t));
     true
 }
 
+fn transport_layout(
+    fc: *Fcu,
+    body: *BodyIr,
+    args: Slice<TypeRef>,
+    carriers: Slice<TypeRef>,
+) -> ?Digest128 {
+    let pool = fc.pool;
+    let flags = body.flags.*;
+    return null while not body.witnesses_slice().is_empty() or flags.has_inline_control
+        or flags.has_residual_comptime or flags.has_async_effect or flags.has_capturing_effect;
+    var pointer = false;
+    for i in 0usize..args.len() {
+        return null while args[i].*.has_runtime_env() or not luna_pool.all_closed(pool, [args[i].core.*].as_slice());
+        pointer = pointer or pool.is_thin_pointer(args[i].core.*);
+    }
+    var layout = FastHasher128.new();
+    layout.write_u32(fc.target.pointer_bits.*.as(u32));
+    layout.write_u64(carriers.len().as(u64));
+    for i in 0usize..carriers.len() {
+        return null while not transport_slot(pool, layout.ref, carriers[i].*);
+        pointer = pointer or pool.is_thin_pointer(carriers[i].core.*);
+    }
+    return null while not pointer;
+
+    -- The declared result can differ from the type of a diverging root.
+    -- Inspect its formal core separately, without introducing a binder
+    -- by substituting the complete function as a nested signature.
+    let declared = fc.signature(body.owner.*)! { _ => return null, }
+    layout.write_u32(declared.is_some().select(1u32, 0u32));
+    if declared is signature? do {
+        let function = pool.function_core(signature.term())?;
+        let result = TermId.from_raw(pool.extra_word(function, 0usize)?)?;
+        let concrete = body.instance_type(pool, TypeRef.pure_core(result), args)?;
+        return null while not transport_slot(pool, layout.ref, concrete);
+    }
+    let local_count = body.locals_slice().len();
+    layout.write_u64(local_count.as(u64));
+    for i in 0usize..local_count {
+        let local = body.locals_slice()[i].*;
+        return null while local.is_comptime;
+        let concrete = body.instance_type(pool, local.ty, args)?;
+        return null while not transport_slot(pool, layout.ref, concrete);
+        layout.write_u32(local.is_param.select(1u32, 0u32));
+        layout.write_u32(local.is_env_param.select(1u32, 0u32));
+    }
+    layout.write_u64(body.expr_count().as(u64));
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32))?;
+        let view = BodyExprView<.body = body> { id: id }
+        view match {
+            .local_read(_) or .unit_val => {},
+            .local_write(.bind { local: _, value: _ } or .assign { local: _, value: _ }) => {},
+            .control_flow(.select_arm { scrutinee: _, plan: _, arms: _ }) => return null,
+            .control_flow(_) => {},
+            .constant(.boolean(_) or .character(_) or .signed(_) or .unsigned(_)
+                or .float_bits { op: _, bits: _ }) => {},
+            _ => return null,
+        }
+        let concrete = body.instance_type(pool, body.ty_of(id)?, args)?;
+        return null while not transport_slot(pool, layout.ref, concrete);
+    }
+    layout.finish_128()
+}
+
 struct DeclMonoFacts {
-    erases_pointers: bool,
     witness_dispatch: Digest128,
 }
 
@@ -245,7 +314,7 @@ fn compute_witness_dispatch(pool: *SemanticPool, body: *BodyIr, hash: *FastHashe
 fn compute_decl_mono_facts(pool: *SemanticPool, body: *BodyIr) -> DeclMonoFacts {
     var dispatch = FastHasher128.new();
     compute_witness_dispatch(pool, body, dispatch.ref);
-    DeclMonoFacts { erases_pointers: erases_pointers(body), witness_dispatch: dispatch.finish_128() }
+    DeclMonoFacts { witness_dispatch: dispatch.finish_128() }
 }
 
 fn physical_monomorphic(fc: *Fcu, body: *BodyIr, facts: DeclMonoFacts) -> PhysicalCodegenKey {
@@ -271,10 +340,22 @@ fn physical_with_facts(
     runtime: RuntimeEnvId,
     receiver: ?MethodReceiver,
     facts: DeclMonoFacts,
-) -> PhysicalCodegenKey {
-    let erase = facts.erases_pointers;
+) -> Tuple<PhysicalCodegenKey, bool> {
+    let layout = if receiver.is_none() {
+        transport_layout(fc, body, args, shape.physical.as_slice())
+    } else {
+        null
+    }
+    let erase = layout.is_some();
     var abi = FastHasher128.new();
-    abi.write_str("mono.abi.v1");
+    abi.write_str("mono.instance.v2");
+    if layout is digest? do {
+        abi.write_str("transport");
+        let bytes = digest.bytes;
+        abi.write_bytes(bytes.as_slice());
+    } else {
+        abi.write_str("exact");
+    }
     abi.write_u32(fc.target.pointer_bits.*.as(u32));
     abi.write_u64(args.len().as(u64));
 
@@ -285,7 +366,9 @@ fn physical_with_facts(
 
     abi.write_u64(shape.atoms.len().as(u64));
     for i in 0usize..shape.physical.len() {
-        abi_term(abi.ref, fc.pool, shape.physical.get(i).unwrap().core, true);
+        let carrier = shape.physical.get(i).unwrap();
+        abi_term(abi.ref, fc.pool, carrier.core, erase);
+        env_hash(abi.ref, fc.pool, carrier.env);
     }
 
     env_hash(abi.ref, fc.pool, runtime);
@@ -306,12 +389,13 @@ fn physical_with_facts(
         else => .pointer_slots,
     }
 
-    PhysicalCodegenKey {
+    let key = PhysicalCodegenKey {
         decl: body.owner.*,
         erased_abi_args: abi.finish_128(),
         env_abi_kind: kind,
         dispatch_hash: dispatch_hash,
     }
+    return (key, erase);
 }
 
 pub struct MonoQueue where quote fc: *Fcu {
@@ -359,6 +443,10 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         self.skip_physical.try_reserve(cap)! {
             _ => {},
         }
+    }
+
+    pub fn cached_physical(*self, key: PhysicalCodegenKey) -> bool {
+        self.skip_physical.contains_key(key)
     }
 
     pub fn skipped_count(*self) -> usize = self.skipped.len();
@@ -617,7 +705,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 (compute_decl_mono_facts(fc.pool, body), true)
             }
             var empty_shape = Shape { decl: decl }
-            let phys =
+            let (phys, transport) =
                 physical_with_facts(fc, body, empty_shape.ref, inputs, RuntimeEnvId.empty, receiver, facts);
             if store_facts {
                 let _ = self.body_facts.insert(decl, facts);
@@ -627,6 +715,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 type_carriers: 0u32,
                 key: key,
                 physical: phys,
+                transport: transport,
                 runtime: RuntimeEnvId.empty,
             }
             if not self.skip_physical.is_empty() and self.skip_physical.contains_key(phys) {
@@ -759,7 +848,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         } else {
             (compute_decl_mono_facts(fc.pool, body), true)
         }
-        let phys = physical_with_facts(fc, body, shape.ref, args.as_slice(), runtime, normalized, facts);
+        let (phys, transport) = physical_with_facts(fc, body, shape.ref, args.as_slice(), runtime, normalized, facts);
         if store_facts {
             let _ = self.body_facts.insert(decl, facts);
         }
@@ -769,6 +858,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 type_carriers: type_carriers,
                 key: key,
                 physical: phys,
+                transport: transport,
                 runtime: runtime,
             }
             let _ = self.seen_skipped.insert(key, self.skipped.len());
@@ -790,6 +880,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             type_carriers: type_carriers,
             key: key,
             physical: phys,
+            transport: transport,
             runtime: runtime,
         }
 
@@ -1078,4 +1169,61 @@ test mono_folds_globals_without_reordering_dynamic_carriers {
     std.panic.assert_eq(x.type_carriers, 2u32);
     std.panic.assert_eq(q.carriers(x).unwrap()[1usize].*, carriers[1usize].*);
     std.panic.assert_eq(q.arguments(x.key).unwrap()[0usize].core.*, after);
+}
+
+test instantiated_storage_controls_pointer_erasure {
+    var f = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = f.ref.pool;
+    let guard = f.ref.decls.add();
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let product = pool.application(.nominal, guard, [t].as_slice());
+    let maybe = pool.alloc_term(.optional, product.raw_u32());
+    let ptr = pool.alloc_term(.pointer, TermId.ty_u64.raw_u32());
+    let small = [TypeRef.pure_core(TermId.ty_ptr_u8)];
+    let large = [TypeRef.pure_core(ptr)];
+    let cases = [t, product, maybe];
+    var queue = MonoQueue<f.ref>.new();
+    for i in 0usize..cases.len() {
+        let id = f.ref.decls.add();
+        var builder = luna_body_ir.BodyIrBuilder.new(id);
+        let slot = builder.push_local(luna_body_ir.LocalMeta {
+            name: luna_base.SymId.empty, ty: TypeRef.pure_core(cases[i].*),
+            is_mutable: false, is_env_param: false, is_comptime: false, is_param: true,
+        }).unwrap();
+        let read = builder.local_read(slot).unwrap();
+        let body = builder.finish(read).unwrap();
+        let x = queue.enqueue(body.ref, small.as_slice(), RuntimeEnvId.empty).unwrap();
+        let y = queue.enqueue(body.ref, large.as_slice(), RuntimeEnvId.empty).unwrap();
+        std.panic.assert(x.key != y.key);
+        -- All three bodies contain only local_read, with no generic
+        -- witness. Only the first becomes a direct pointer transfer.
+        std.panic.assert_eq(x.transport, i == 0usize);
+        std.panic.assert_eq(x.physical == y.physical, i == 0usize);
+    }
+}
+
+test physical_dispatch_includes_instantiated_destructors_and_repairs_backedges {
+    var pool = SemanticPool.new();
+    let ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var ir = tests.empty(ty);
+    ir.key.type_args = ExtraSlice.new(0u32, 1u32).unwrap();
+    let provisional = ir.physical_key;
+    let body = ir.append(.fn_ref, 0u64, ty, RuntimeEnvId.empty, tests.origin());
+    ir.bind_callee(body, provisional);
+    let subject = TypeRef.pure_core(TermId.ty_u32);
+    var task = lower_drop.InstanceDrop {
+        method: DeclId.new(2u32).unwrap(), subject: subject, type_args: ExtraSlice.EMPTY,
+    }
+    ir.instance_drops.push(task);
+    let key = ir.resolved_physical_key(pool.ref, false).unwrap();
+    std.panic.assert(ir.resolved_physical_key(pool.ref, true).is_none());
+    task.method = DeclId.new(3u32).unwrap();
+    ir.instance_drops.set(0usize, task);
+    let alternate = ir.resolved_physical_key(pool.ref, false).unwrap();
+    std.panic.assert_eq(key.erased_abi_args, alternate.erased_abi_args);
+    std.panic.assert(key.dispatch_hash != alternate.dispatch_hash);
+    var resolved = HashMap<PhysicalCodegenKey, PhysicalCodegenKey>.new();
+    let _ = resolved.insert(provisional, alternate);
+    ir.resolve_physical_references(resolved.ref);
+    std.panic.assert_eq(ir.callee_for(body), alternate);
 }

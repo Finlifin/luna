@@ -151,3 +151,16 @@ test static_actuals_are_not_evaluated_in_an_open_inline_trial {
     let body = program(source, code.ref).unwrap();
     std.panic.assert(contains(body.ref, RawOp.inline_control));
 }
+
+test frozen_function_references_bind_static_operands_before_runtime_lowering {
+    var code = 0u16;
+    let source =
+        "fn add(comptime n:i32, x:i32) -> i32 { x + n } "
+        "fn run() -> i32 { const f = add; f(7i32, 35i32) }";
+    let body = program(source, code.ref).unwrap();
+    std.panic.assert(contains(body.ref, RawOp.function_instance));
+    let invalid =
+        "fn add(comptime n:i32, x:i32) -> i32 { x + n } "
+        "fn run(n:i32) -> i32 { const f = add; f(n, 35i32) }";
+    std.panic.assert(program(invalid, code.ref).is_err());
+}

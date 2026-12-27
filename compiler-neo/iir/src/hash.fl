@@ -3,7 +3,7 @@
     capacity. Digest the physical ABI separately from executable content.
 -}
 use keys.PhysicalCodegenKey;
-use luna_base.{Digest128, Digest256, ExtraSlice, FastHasher128, StableHasher}
+use luna_base.{Digest128, Digest256, ExtraSlice, Blake3Hasher, StableHasher}
 use luna_body_ir.RawPatOp;
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId}
 use std.mem.Allocator;
@@ -17,23 +17,7 @@ fn term_content_hash(pool: *SemanticPool, id: TermId) -> u64 {
 }
 
 ^attrs.compilation.inline_always
-fn finish_fast_256(h: *FastHasher128) -> Digest256
-where
-    outcomes modify(h) and read(.heap, .external) and write(.heap) and system(),
-{
-    let lo = h.finish_128().bytes;
-    h.write_u8(0xA5u8);
-    let hi = h.finish_128().bytes;
-    var out = Array<u8, 32usize>.from_repeat(0u8);
-    for i in 0usize..16usize {
-        out[i].* = lo[i].*;
-        out[16usize + i].* = hi[i].*;
-    }
-    Digest256 { bytes: out }
-}
-
-^attrs.compilation.inline_always
-fn dependency(hash: *FastHasher128, key: PhysicalCodegenKey) {
+fn dependency(hash: *Blake3Hasher, key: PhysicalCodegenKey) {
     hash.write_u32(key.decl.raw_u32());
     let abi = key.erased_abi_args.bytes;
     hash.write_bytes(abi.as_slice());
@@ -43,7 +27,7 @@ fn dependency(hash: *FastHasher128, key: PhysicalCodegenKey) {
 }
 
 ^attrs.compilation.inline_always
-fn ty(hash: *FastHasher128, pool: *SemanticPool, core: TermId, env: RuntimeEnvId) {
+fn ty(hash: *Blake3Hasher, pool: *SemanticPool, core: TermId, env: RuntimeEnvId) {
     hash.write_u64(term_content_hash(pool, core));
     if env.is_empty() {
         hash.write_u64(0u64);
@@ -181,7 +165,7 @@ fn hash_env_word(pool: *SemanticPool, raw: u32) -> u64 {
     environment_hash(pool, id)
 }
 
-fn hash_call_aux(h: *FastHasher128, pool: *SemanticPool, op: RawIirOp, words: Slice<u32>) {
+fn hash_call_aux(h: *Blake3Hasher, pool: *SemanticPool, op: RawIirOp, words: Slice<u32>) {
     let n = words.len();
     let base = (op == RawIirOp.call_direct).select(1usize, 0usize);
     if n < base + 3usize {
@@ -237,8 +221,8 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
     }
 
     fn compute_abi_hash(*self, pool: *SemanticPool) -> Digest128 {
-        var hash = FastHasher128.new();
-        hash.write_str("luna.iir.abi.v2");
+        var hash = Blake3Hasher.new();
+        hash.write_str("luna.iir.abi.v3");
         dependency(hash.ref, self.physical_key.*);
 
         let link = self.link_attrs.*;
@@ -270,8 +254,8 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
 
     fn compute_content_hash(*self, pool: *SemanticPool, abi_hash: Digest128) -> Digest256 {
         let link = self.link_attrs.*;
-        var h = FastHasher128.new();
-        h.write_str("luna.iir.unit.v2");
+        var h = Blake3Hasher.new();
+        h.write_str("luna.iir.unit.v3");
         let abi = abi_hash.bytes;
         h.write_bytes(abi.as_slice());
 
@@ -297,19 +281,64 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             ty(h.ref, pool, local.core, local.env);
         }
 
+        -- Copy evidence and match consumption determine which values survive
+        -- to cleanup. Their side tables are not instruction operands.
+        h.write_u64(self.local_is_copy.len().as(u64));
+        for i in 0usize..self.local_is_copy.len() {
+            h.write_u32(self.local_is_copy.get(i).unwrap().select(1u32, 0u32));
+        }
+        h.write_u64(self.match_leaf_words.len().as(u64));
+        for i in 0usize..self.match_leaf_words.len() {
+            h.write_u32(self.match_leaf_words.get(i).unwrap());
+        }
+        h.write_u64(self.match_leaf_drops.len().as(u64));
+        for i in 0usize..self.match_leaf_drops.len() {
+            let leaf = self.match_leaf_drops.get(i).unwrap();
+            h.write_u32(leaf.leaf_body.raw_u32());
+            h.write_u32(leaf.scrutinee.raw_u32());
+            h.write_u32(leaf.consumes_whole.select(1u32, 0u32));
+            h.write_u32(leaf.consumed_fields.start_usize().as(u32));
+            h.write_u32(leaf.consumed_fields.len());
+            h.write_u32(leaf.bound_locals.start_usize().as(u32));
+            h.write_u32(leaf.bound_locals.len());
+        }
+
+        -- The type-argument arena is shared by destructors and view calls.
+        -- Encode term contents and both ends of each reference into it.
+        h.write_u64(self.drop_types.len().as(u64));
+        for i in 0usize..self.drop_types.len() {
+            let arg = self.drop_types.get(i).unwrap();
+            ty(h.ref, pool, arg.core, arg.env);
+        }
         let drops = self.instance_drops.as_slice();
-        let drop_types = self.drop_types.as_slice();
         h.write_u64(drops.len().as(u64));
         for i in 0usize..drops.len() {
             let task = drops[i].*;
             h.write_u32(task.method.raw_u32());
             ty(h.ref, pool, task.subject.core, task.subject.env);
+            h.write_u32(task.type_args.start_usize().as(u32));
             h.write_u32(task.type_args.len());
-
-            for j in task.type_args.start_usize()..task.type_args.end_usize() {
-                let arg = drop_types[j].*;
-                ty(h.ref, pool, arg.core, arg.env);
-            }
+        }
+        h.write_u64(self.switch_tag_env_insts.len().as(u64));
+        for i in 0usize..self.switch_tag_env_insts.len() {
+            h.write_u32(self.switch_tag_env_insts.get(i).unwrap().raw_u32());
+        }
+        h.write_u64(self.switch_tag_calls.len().as(u64));
+        for i in 0usize..self.switch_tag_calls.len() {
+            let edge = self.switch_tag_calls.get(i).unwrap();
+            h.write_u32(if edge.switch_inst is site? do { site.raw_u32() } else { u32.MAX });
+            h.write_u32(edge.decision_idx);
+            h.write_u32(edge.method.raw_u32());
+            h.write_u32(edge.iface.raw_u32());
+            h.write_u32(edge.is_default.select(1u32, 0u32));
+            ty(h.ref, pool, edge.subject.core, edge.subject.env);
+            h.write_u32(edge.type_args.start_usize().as(u32));
+            h.write_u32(edge.type_args.len());
+            h.write_u32(edge.carried_insts.start_usize().as(u32));
+            h.write_u32(edge.carried_insts.len());
+            h.write_u64(term_content_hash(pool, edge.tag_term));
+            h.write_u32(edge.callee.is_some().select(1u32, 0u32));
+            if edge.callee is target? do { dependency(h.ref, target); }
         }
 
         let barriers = self.c_barriers.as_slice();
@@ -431,7 +460,81 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             h.write_u32(sites[i].*.raw_u32());
             dependency(h.ref, callees[i].*);
         }
-        finish_fast_256(h.ref)
+        h.finish_256()
+    }
+
+    -- Physical identity is sealed after discovery. Use the instantiated
+    -- parameter and result types, closed rows, selected implementations and
+    -- drop subjects. Callee references are the stable discovery keys here,
+    -- so recursive and mutually recursive groups need no hash fixed point.
+    pub fn resolved_physical_key(
+        *self,
+        pool: *SemanticPool,
+        transport: bool,
+    ) -> ?PhysicalCodegenKey {
+        var key = self.physical_key.*;
+        if transport {
+            -- A class proven to carry only plain values cannot acquire
+            -- any hidden dispatch or cleanup while being lowered.
+            return null while not self.callees.is_empty() or not self.instance_drops.is_empty()
+                or not self.switch_tag_calls.is_empty() or not self.match_leaf_drops.is_empty()
+                or self.error_row.*.term() != TermId.val_empty_error_row
+                or self.effect_row.*.term() != TermId.val_empty_effect_row;
+            return key;
+        }
+        return key while self.key.type_args.*.is_empty() and self.key.receiver.*.is_none()
+            and self.key.env_shape.* == .empty;
+        key.erased_abi_args = self.compute_abi_hash(pool);
+        var h = Blake3Hasher.new();
+        h.write_str("luna.iir.dispatch.v1");
+        let prior = key.dispatch_hash.bytes;
+        h.write_bytes(prior.as_slice());
+        h.write_u64(self.callees.len().as(u64));
+        for i in 0usize..self.callees.len() {
+            dependency(h.ref, self.callees.get(i).unwrap());
+        }
+        h.write_u64(self.instance_drops.len().as(u64));
+        for i in 0usize..self.instance_drops.len() {
+            let site = self.instance_drops.get(i).unwrap();
+            h.write_u32(site.method.raw_u32());
+            ty(h.ref, pool, site.subject.core, site.subject.env);
+            h.write_u32(site.type_args.len());
+            for j in site.type_args.start_usize()..site.type_args.end_usize() {
+                let arg = self.drop_types.get(j)?;
+                ty(h.ref, pool, arg.core, arg.env);
+            }
+        }
+        h.write_u64(self.switch_tag_calls.len().as(u64));
+        for i in 0usize..self.switch_tag_calls.len() {
+            let site = self.switch_tag_calls.get(i).unwrap();
+            h.write_u32(site.method.raw_u32());
+            ty(h.ref, pool, site.subject.core, site.subject.env);
+            dependency(h.ref, site.callee?);
+        }
+        key.dispatch_hash = h.finish_128();
+        key
+    }
+
+    -- Redirect both ordinary and side-table references, never changing
+    -- the ordinal used by callee_for or the argument order of a call.
+    pub fn resolve_physical_references(
+        *self,
+        targets: *std.collections.HashMap<PhysicalCodegenKey, PhysicalCodegenKey>,
+    ) {
+        for i in 0usize..self.callees.len() {
+            let key = self.callees.get(i).unwrap();
+            if targets.get(key) is selected? do {
+                self.callees[i].* = selected;
+            }
+        }
+        for i in 0usize..self.switch_tag_calls.len() {
+            var edge = self.switch_tag_calls.get(i).unwrap();
+            let target? = edge.callee else { continue; }
+            if targets.get(target) is selected? do {
+                edge.callee = selected;
+                self.switch_tag_calls[i].* = edge;
+            }
+        }
     }
 
     pub fn refresh_hash(*self, pool: *SemanticPool) {

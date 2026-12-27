@@ -2,6 +2,9 @@
     Recognize a contiguous byte traversal with a unit-stride induction
     variable and a conditional exit. The hint leaves the loop and all
     bounds, overflow and cleanup checks available as a scalar fallback.
+    The suggested width is not a readable-byte count. A vector consumer
+    must still prove its load lies in the remaining range and keep a
+    scalar tail, even when the range is less than one vector wide.
 -}
 use luna_body_ir.{LocalIdx, RawOp}
 use luna_pool.{SemanticPool, TermId}
@@ -27,11 +30,54 @@ fn induction(
     let add = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: store.value }
     let .int_binary(sum) = add else { return null; }
     return null while sum.code != RawOp.int_add.code().as(u32);
-    let stride = evaluate(unit, pool, sum.right)?.value;
+    let stride = if unit.ty_of(sum.right)?.term() == TermId.ty_usize {
+        let value = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: sum.right }
+        let .lit_u64(k) = value else { return null; }
+        k
+    } else {
+        evaluate(unit, pool, sum.right)?.value
+    }
     let previous = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: sum.left }
     let .local(old) = previous else { return null; }
     return null while old != store.target;
     Induction { local: old, stride: stride }
+}
+
+-- A stop test must dominate the load and exit this very loop. Accept
+-- both "break while i >= n" and the negated condition of "while i < n".
+fn scan_limit(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    cycle: Loop,
+    statement: IirInstId,
+    index: LocalIdx,
+) -> ?IirInstId where A :- Allocator, quote alloc: lift *A {
+    let branch = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: statement }
+    let .if_op(check) = branch else { return null; }
+    return null while check.no.is_some();
+    let exit = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: check.yes }
+    let .break_op(stop) = exit else { return null; }
+    return null while stop.label != cycle.label or stop.result.is_some();
+    let bound_test = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: check.condition }
+    let negated = bound_test matches .logical_not(_);
+    let id = if bound_test is .logical_not(inner) do { inner } else { check.condition }
+    let comparison = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+    let .scalar_cmp(cmp) = comparison else { return null; }
+    let relation = if negated { RawOp.int_lt } else { RawOp.int_ge }
+    return null while cmp.code != relation.code().as(u32) or unit.ty_of(cmp.left) != unit.ty_of(cmp.right);
+    let ty = unit.ty_of(cmp.left)?.term();
+    if ty != TermId.ty_usize {
+        return null while pool.integer_shape(ty)?.signed;
+    }
+    let value = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cmp.left }
+    let .local(actual) = value else { return null; }
+    return null while actual != index;
+    let limit = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cmp.right }
+    limit match {
+        .local(local) if local != index => cmp.right,
+        .lit_u64(_) => cmp.right,
+        _ => null,
+    }
 }
 
 fn recognizes(
@@ -41,15 +87,27 @@ fn recognizes(
 ) -> bool where A :- Allocator, quote alloc: lift *A {
     let body = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cycle.body }
     let .block(seq) = body else { return false; }
-    return false while seq.statements.len() != 2usize;
+    let count = seq.statements.len();
+    return false while count < 3usize or seq.has_result;
 
-    let step? = induction(unit, pool, unit.input(seq.statements, 1usize).unwrap()) else { return false; }
+    let update? = unit.input(seq.statements, count - 1usize) else { return false; }
+    let step? = induction(unit, pool, update) else { return false; }
     let idx = step.local;
     let stride = step.stride;
+    var maximum = u64.MAX;
+    for i in 0usize..count - 2usize {
+        let guard? = unit.input(seq.statements, i) else { return false; }
+        let limit? = scan_limit(unit, pool, cycle, guard, idx) else { return false; }
+        let bound = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: limit }
+        if bound is .lit_u64(n) do {
+            if n < maximum { maximum = n; }
+        }
+    }
+    let probe? = unit.input(seq.statements, count - 2usize) else { return false; }
     let branch = IirInstView<
         .unit = unit,
         .A = A,
-        .allocator = alloc> { id: unit.input(seq.statements, 0usize).unwrap() }
+        .allocator = alloc> { id: probe }
     let .if_op(cond) = branch else { return false; }
     return false while cond.no.is_some();
 
@@ -63,6 +121,8 @@ fn recognizes(
         _ => return false,
     }
 
+    return false while cmp.code != RawOp.int_eq.code().as(u32)
+        and cmp.code != RawOp.bit_eq.code().as(u32);
     let rhs? = evaluate(unit, pool, cmp.right) else { return false; }
     return false while rhs.width != 8u32;
     let element = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: cmp.left }
@@ -73,6 +133,11 @@ fn recognizes(
         },
 
         .bit_window(part) => {
+            let ty? = unit.ty_of(part.source) else { return false; }
+            return false while pool.tag_of(ty.term()) != .primitive_bitvec;
+            let width = pool.data_of(ty.term()).as(u64);
+            let capacity = if stride == 8u64 { width } else { width / 8u64 }
+            return false while maximum > capacity;
             -- A window advances one byte either by stepping the bit
             -- position by eight or by scaling a byte index by eight.
             let end = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: part.end }

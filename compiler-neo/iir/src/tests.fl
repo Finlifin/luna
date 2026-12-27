@@ -894,3 +894,88 @@ test nominal_constructors_check_instantiated_payloads_and_head_identity {
     ir.root = ir.append(.variant_unit, mismatch, variant, env, origin());
     must_reject(ir.ref, pool.ref, .MalformedTypeRef);
 }
+
+test semantic_side_tables_change_code_not_the_parameter_abi {
+    var pool = SemanticPool.new();
+    let scalar = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var ir = empty(scalar);
+    let left = ir.append(.lit_u64, 0u64, scalar, RuntimeEnvId.empty, origin());
+    let right = ir.append(.lit_u64, 1u64, scalar, RuntimeEnvId.empty, origin());
+    ir.root = right;
+    ir.locals.push(luna_pool.TypeRef.pure_core(TermId.ty_u32));
+    ir.local_is_copy.push(false);
+    ir.match_leaf_words.push(0u32);
+    let span = ExtraSlice.new(0u32, 1u32).unwrap();
+    var leaf = unit.MatchLeafDrop {
+        leaf_body: right, scrutinee: left, consumes_whole: false,
+        consumed_fields: span, bound_locals: ExtraSlice.EMPTY,
+    }
+    ir.match_leaf_drops.push(leaf);
+    ir.switch_tag_env_insts.push(left);
+    var edge = unit.SwitchTagViewCall {
+        switch_inst: right, decision_idx: 0u32, method: DeclId.new(8u32).unwrap(),
+        iface: DeclId.new(7u32).unwrap(), subject: luna_pool.TypeRef.pure_core(TermId.ty_u32),
+        type_args: ExtraSlice.EMPTY, tag_term: TermId.ty_u32, carried_insts: span,
+    }
+    ir.switch_tag_calls.push(edge);
+    ir.refresh_hash(pool.ref);
+    let baseline = ir.content_hash;
+    let abi = ir.abi_sig_hash;
+    ir.local_is_copy.set(0usize, true);
+    ir.refresh_hash(pool.ref);
+    std.panic.assert(baseline != ir.content_hash);
+    ir.local_is_copy.set(0usize, false);
+    ir.match_leaf_words.set(0usize, 1u32);
+    ir.refresh_hash(pool.ref);
+    std.panic.assert(baseline != ir.content_hash);
+    ir.match_leaf_words.set(0usize, 0u32);
+    leaf.consumes_whole = true;
+    ir.match_leaf_drops.set(0usize, leaf);
+    ir.refresh_hash(pool.ref);
+    std.panic.assert(baseline != ir.content_hash);
+    leaf.consumes_whole = false;
+    ir.match_leaf_drops.set(0usize, leaf);
+    ir.switch_tag_env_insts.set(0usize, right);
+    ir.refresh_hash(pool.ref);
+    std.panic.assert(baseline != ir.content_hash);
+    ir.switch_tag_env_insts.set(0usize, left);
+    edge.method = DeclId.new(9u32).unwrap();
+    ir.switch_tag_calls.set(0usize, edge);
+    ir.refresh_hash(pool.ref);
+    std.panic.assert(baseline != ir.content_hash);
+    edge.method = DeclId.new(8u32).unwrap();
+    edge.callee = ir.physical_key;
+    ir.switch_tag_calls.set(0usize, edge);
+    ir.refresh_hash(pool.ref);
+    std.panic.assert(baseline != ir.content_hash);
+    edge.callee = null;
+    ir.switch_tag_calls.set(0usize, edge);
+    ir.refresh_hash(pool.ref);
+    std.panic.assert_eq(ir.content_hash, baseline);
+    std.panic.assert_eq(ir.abi_sig_hash, abi);
+}
+
+test sparse_callee_index_tracks_out_of_order_bindings {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    var ir = empty(ty);
+    for i in 0u32..128u32 {
+        let _ = ir.append(.fn_ref, i.as(u64), ty, RuntimeEnvId.empty, origin());
+    }
+    for j in 0u32..64u32 {
+        let i = 126u32 - 2u32 * j;
+        let site = IirInstId.new(i).unwrap();
+        var key = ir.physical_key;
+        key.decl = DeclId.new(i).unwrap();
+        ir.bind_callee(site, key);
+        std.panic.assert_eq(ir.callee_for(site), key);
+    }
+    for i in 0u32..128u32 {
+        let callee = ir.callee_for(IirInstId.new(i).unwrap());
+        if i % 2u32 == 0u32 {
+            std.panic.assert_eq(callee.unwrap().decl.raw_u32(), i);
+        } else {
+            std.panic.assert(callee.is_none());
+        }
+    }
+}

@@ -72,6 +72,28 @@ impl SourceOrder {
     }
 }
 
+-- A frozen function binding has no runtime read or storage slot. Recover
+-- its declaration before binding arguments so defaults, static operands,
+-- feature checks and quote environments use the same path as a direct call.
+fn frozen_callee(body: *BodyIr, id: ExprId) -> ExprId {
+    var current = id;
+    while true {
+        let view = BodyExprView<.body = body> { id: current }
+        view match {
+            .constant(.function(_)) or .call(.function { decl: _, arguments: _ }) => return current,
+            .local_read(slot) => {
+                let meta? = body.locals_slice().get(slot.index()) else { return id; }
+                return id while not meta.is_comptime or meta.is_mutable or meta.is_param;
+                let (_, init)? = expr_stage.local_binding(body, slot, current.index()) else { return id; }
+                return id while init.index() >= current.index();
+                current = init;
+            },
+            _ => return id,
+        }
+    }
+    id
+}
+
 fn static_target(body: *BodyIr, id: ExprId, witness: bool) -> !ElabErr ?DeclId {
     let view = BodyExprView<.body = body> { id: id }
     view match {
@@ -2064,13 +2086,16 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         self.direct_callee.* = prev_callee;
-        let invoke = invoke_res!;
+        var invoke = invoke_res!;
 
         if invoke.dynamic {
             return error ElabErr.InvalidCall while explicit or trailing.is_some();
             return self.dynamic_call(n, self.node(target), invoke.callee);
         }
 
+        if invoke.witness.is_none() {
+            invoke.callee = frozen_callee(self.unit.*.body.body, invoke.callee);
+        }
         let callee = invoke.callee;
 
         -- Borrow paths describe where the callable came from. Inspect

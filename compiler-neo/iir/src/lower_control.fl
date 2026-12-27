@@ -120,199 +120,101 @@ fn iir_pat_child(body: *BodyIr, pat: PatId, raw: u32) -> ?PatId {
     PatId.new(raw)
 }
 
-fn iir_pat_moves_scrutinee(
+-- A pattern is a postordered DAG. A projected Copy binding does not
+-- consume the whole value. The expression after "then" has a separate
+-- owner, but its non-Copy bindings still belong to this leaf.
+fn pattern_consumption(
     body: *BodyIr,
-    pat: PatId,
+    root: PatId,
     copy_locals: Slice<bool>,
     projected: bool,
-    depth: usize,
-) -> bool {
-    return true while depth >= 256usize;
-    let op? = body.pat_op(pat) else { return true; }
-    let data = body.pat_data(pat).unwrap_or(0u64);
-    let lo = data'bitvec[0..32].as(u32);
-    let hi = data'bitvec[32..64].as(usize);
-    op match {
-        .observe => {
-            if iir_pat_child(body, pat, hi.as(u32)) is inner? do {
-                return iir_pat_moves_scrutinee(body, inner, copy_locals, projected, depth + 1usize);
-            }
-            false
-        },
-        .code_evidence => true,
-        .binding => {
-            let is_copy = copy_locals.get(lo.as(usize)).unwrap_or(false);
-            return true while not projected or not is_copy;
-            if iir_pat_child(body, pat, hi.as(u32)) is inner? do {
-                return iir_pat_moves_scrutinee(body, inner, copy_locals, projected, depth + 1usize);
-            }
-            false
-        },
-        .optional_present or .error_result => {
-            if iir_pat_child(body, pat, lo) is inner? do {
-                return iir_pat_moves_scrutinee(body, inner, copy_locals, true, depth + 1usize);
-            }
-            false
-        },
-        .guard or .remap => {
-            if iir_pat_child(body, pat, lo) is inner? do {
-                return iir_pat_moves_scrutinee(body, inner, copy_locals, projected, depth + 1usize);
-            }
-            false
-        },
-        .then_op => {
-            if iir_pat_child(body, pat, lo) is first? do {
-                return iir_pat_moves_scrutinee(body, first, copy_locals, projected, depth + 1usize);
-            }
-            false
-        },
-        .or_op => {
-            let extra = body.pat_extra_slice();
-            for i in 0usize..lo.as(usize) {
-                let raw? = extra.get(hi + i) else { return true; }
-                let child? = iir_pat_child(body, pat, raw) else { return true; }
-                return true while iir_pat_moves_scrutinee(
-                    body,
-                    child,
-                    copy_locals,
-                    projected,
-                    depth + 1usize,
-                );
-            }
-            false
-        },
-        .variant_op => {
-            let extra = body.pat_extra_slice();
-            let count = extra.get(hi + 1usize).unwrap_or(0u32).as(usize);
-            for i in 0usize..count {
-                let raw? = extra.get(hi + 2usize + i) else { return true; }
-                let child? = iir_pat_child(body, pat, raw) else { return true; }
-                return true while iir_pat_moves_scrutinee(body, child, copy_locals, true, depth + 1usize);
-            }
-            false
-        },
-        .record or .nominal_type or .normal_form => {
-            let extra = body.pat_extra_slice();
-            let count = extra.get(hi).unwrap_or(0u32).as(usize);
-            for i in 0usize..count {
-                let raw? = extra.get(hi + 1usize + i) else { return true; }
-                let child? = iir_pat_child(body, pat, raw) else { return true; }
-                return true while iir_pat_moves_scrutinee(body, child, copy_locals, true, depth + 1usize);
-            }
-            false
-        },
-        .tuple or .type_tuple => {
-            let extra = body.pat_extra_slice();
-            for i in 0usize..lo.as(usize) {
-                let raw? = extra.get(hi + i) else { return true; }
-                let child? = iir_pat_child(body, pat, raw) else { return true; }
-                return true while iir_pat_moves_scrutinee(body, child, copy_locals, true, depth + 1usize);
-            }
-            false
-        },
-        .anon_record => {
-            let extra = body.pat_extra_slice();
-            for i in 0usize..lo.as(usize) {
-                let raw? = extra.get(hi + i * 2usize + 1usize) else { return true; }
-                let child? = iir_pat_child(body, pat, raw) else { return true; }
-                return true while iir_pat_moves_scrutinee(body, child, copy_locals, true, depth + 1usize);
-            }
-            false
-        },
-        _ => false,
+    bound: ?*Vec<u32>,
+) -> !IirVerifyErr bool {
+    var work = Vec<Tuple<PatId, bool, bool>>.new();
+    var visited = std.collections.HashSet<u64>.new();
+    var recorded = std.collections.HashSet<u32>.new();
+    work.push((root, projected, true));
+    var moves = false;
+    let words = body.pat_extra_slice();
+    while work.pop() is task? do {
+        let (pat, part, source) = task;
+        let key = 4u64 * pat.raw_u32().as(u64) + part.select(2u64, 0u64) + source.select(1u64, 0u64);
+        continue while visited.contains(key);
+        let _ = visited.insert(key);
+        let op = body.pat_op(pat).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        let data = body.pat_data(pat).ok_or(IirVerifyErr.InvalidTableIndex)!;
+        let lo = data'bitvec[0..32].as(u32);
+        let hi = data'bitvec[32..64].as(u32);
+        var start = hi.as(usize);
+        var count = 0usize;
+        var stride = 1usize;
+        var field = true;
+        op match {
+            .code_evidence => { moves = moves or source; },
+            .binding or .observe => {
+                if op == .binding {
+                    let copy = copy_locals.get(lo.as(usize)).unwrap_or(false);
+                    moves = moves or (source and (not part or not copy));
+                    if bound is out? do {
+                        if not copy and not recorded.contains(lo) {
+                            let _ = recorded.insert(lo);
+                            out.push(lo);
+                        }
+                    }
+                }
+                let child = iir_pat_child(body, pat, hi).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                work.push((child, part, source));
+            },
+            .optional_present or .error_result or .guard or .remap or .then_op => {
+                if op == .then_op and bound.is_some() {
+                    let raw = words.get(start + 1usize).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                    let next = iir_pat_child(body, pat, raw).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                    work.push((next, false, false));
+                }
+                let child = iir_pat_child(body, pat, lo).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                work.push((child, part or (op matches .optional_present or .error_result), source));
+            },
+            .or_op or .tuple or .type_tuple => {
+                count = lo.as(usize);
+                field = part or op != .or_op;
+            },
+            .variant_op or .record or .nominal_type or .normal_form => {
+                if op == .variant_op { start += 1usize; }
+                count = words.get(start).ok_or(IirVerifyErr.InvalidTableIndex)!.as(usize);
+                start += 1usize;
+            },
+            .anon_record => {
+                count = lo.as(usize);
+                stride = 2usize;
+                start += 1usize;
+            },
+            _ => {},
+        }
+        return true while moves and bound.is_none();
+        -- Reverse pushes preserve the original left-to-right binding order.
+        while count != 0usize {
+            count -= 1usize;
+            let raw = words.get(start + count * stride).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            let child = iir_pat_child(body, pat, raw).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            work.push((child, field, source));
+        }
     }
+    moves
 }
 
-fn iir_collect_bound_locals(
-    body: *BodyIr,
-    pat: PatId,
-    copy_locals: Slice<bool>,
-    out: *Vec<u32>,
-    depth: usize,
-) {
-    return while depth >= 256usize;
-    let op? = body.pat_op(pat) else { return; }
-    let data = body.pat_data(pat).unwrap_or(0u64);
-    let lo = data'bitvec[0..32].as(u32);
-    let hi = data'bitvec[32..64].as(usize);
-    op match {
-        .binding => {
-            if not copy_locals.get(lo.as(usize)).unwrap_or(false) {
-                var seen = false;
-                for i in 0usize..out.len() {
-                    if out.get(i) == lo {
-                        seen = true;
-                        break;
-                    }
-                }
-                if not seen {
-                    out.push(lo);
-                }
-            }
-            if iir_pat_child(body, pat, hi.as(u32)) is inner? do {
-                iir_collect_bound_locals(body, inner, copy_locals, out, depth + 1usize);
-            }
-        },
-        .observe => {
-            if iir_pat_child(body, pat, hi.as(u32)) is inner? do {
-                iir_collect_bound_locals(body, inner, copy_locals, out, depth + 1usize);
-            }
-        },
-        .optional_present or .error_result or .guard or .remap => {
-            if iir_pat_child(body, pat, lo) is inner? do {
-                iir_collect_bound_locals(body, inner, copy_locals, out, depth + 1usize);
-            }
-        },
-        .then_op => {
-            if iir_pat_child(body, pat, lo) is first? do {
-                iir_collect_bound_locals(body, first, copy_locals, out, depth + 1usize);
-            }
-            if body.pat_extra_slice().get(hi + 1usize) is raw? do {
-                if iir_pat_child(body, pat, raw) is next? do {
-                    iir_collect_bound_locals(body, next, copy_locals, out, depth + 1usize);
-                }
-            }
-        },
-        .or_op or .tuple or .type_tuple => {
-            for i in 0usize..lo.as(usize) {
-                if body.pat_extra_slice().get(hi + i) is raw? do {
-                    if iir_pat_child(body, pat, raw) is child? do {
-                        iir_collect_bound_locals(body, child, copy_locals, out, depth + 1usize);
-                    }
-                }
-            }
-        },
-        .variant_op => {
-            let count = body.pat_extra_slice().get(hi + 1usize).unwrap_or(0u32).as(usize);
-            for i in 0usize..count {
-                if body.pat_extra_slice().get(hi + 2usize + i) is raw? do {
-                    if iir_pat_child(body, pat, raw) is child? do {
-                        iir_collect_bound_locals(body, child, copy_locals, out, depth + 1usize);
-                    }
-                }
-            }
-        },
-        .record or .nominal_type or .normal_form => {
-            let count = body.pat_extra_slice().get(hi).unwrap_or(0u32).as(usize);
-            for i in 0usize..count {
-                if body.pat_extra_slice().get(hi + 1usize + i) is raw? do {
-                    if iir_pat_child(body, pat, raw) is child? do {
-                        iir_collect_bound_locals(body, child, copy_locals, out, depth + 1usize);
-                    }
-                }
-            }
-        },
-        .anon_record => {
-            for i in 0usize..lo.as(usize) {
-                if body.pat_extra_slice().get(hi + i * 2usize + 1usize) is raw? do {
-                    if iir_pat_child(body, pat, raw) is child? do {
-                        iir_collect_bound_locals(body, child, copy_locals, out, depth + 1usize);
-                    }
-                }
-            }
-        },
-        _ => {},
+test match_consumption_reaches_bindings_in_deep_patterns {
+    var builder = luna_body_ir.BodyIrBuilder.new(DeclId.new(0u32).unwrap());
+    let inner = builder.push_pattern(.wild, 0u64);
+    var pat = builder.push_pattern(.binding, luna_body_ir.pack2(0u32, inner.raw_u32()));
+    for _ in 0usize..600usize {
+        pat = builder.push_pattern(.optional_present, pat.raw_u32().as(u64));
     }
+    var bound = Vec<u32>.new();
+    let body = builder.body.ref;
+    std.panic.assert(pattern_consumption(body, pat, [false].as_slice(), false, bound.ref).unwrap());
+    std.panic.assert_eq(bound.len(), 1usize);
+    std.panic.assert_eq(bound.get(0usize), 0u32);
+    std.panic.assert(not pattern_consumption(body, pat, [true].as_slice(), false, null).unwrap());
 }
 
 impl:control Lower {
@@ -541,7 +443,7 @@ impl:control Lower {
         var field_tmp = Vec<u32>.new();
         var bound_tmp = Vec<u32>.new();
         let copy_locals = out.local_is_copy.as_slice();
-        if iir_pat_moves_scrutinee(body, pat, copy_locals, false, 0usize) {
+        if (pattern_consumption(body, pat, copy_locals, false, bound_tmp.ref)!) {
             consumes_whole = true;
             if body.pat_op(pat) is root_op? do {
                 if root_op matches .record or .tuple or .anon_record {
@@ -568,7 +470,7 @@ impl:control Lower {
                         }
                         if raw_opt is raw? do {
                             if iir_pat_child(body, pat, raw) is child? do {
-                                if iir_pat_moves_scrutinee(body, child, copy_locals, true, 1usize) {
+                                if (pattern_consumption(body, child, copy_locals, true, null)!) {
                                     field_tmp.push(fidx);
                                 } else {
                                     all_move = false;
@@ -584,7 +486,6 @@ impl:control Lower {
                 }
             }
         }
-        iir_collect_bound_locals(body, pat, copy_locals, bound_tmp.ref, 0usize);
 
         let field_start = out.match_leaf_words.len();
         for fi in 0usize..field_tmp.len() {

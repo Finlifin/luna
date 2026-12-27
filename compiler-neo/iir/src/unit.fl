@@ -1,5 +1,5 @@
 {-
-    `luna_iir.unit` — 具体、非 SSA 扁平 SoA `IirUnit`（84 `IirOp`）、ABI 属性与 `StableVariantPatternView`。
+    `luna_iir.unit` — 具体、非 SSA 扁平 SoA `IirUnit`（83 `IirOp`）、ABI 属性与 `StableVariantPatternView`。
 
     核心不变量（对齐 `docs/compilation/iir-and-codegen.md` 与 `AGENTS.md` §5）：
     - `IirUnit` 不预设 SSA，保留结构化循环、闭包、模式匹配计划与效应处理；
@@ -17,6 +17,7 @@ use luna_body_ir.{RuntimeDelivery, RuntimeEnvParam, pack2}
 use luna_pool.{EffectRowId, ErrorRowId, RuntimeEnvId, TermId, TypeId, TypeRef}
 use payloads.{InstList, Operands}
 use soa_kit.{SoaRecord, SoaVec}
+use std.collections.HashMap;
 use std.hash.{Hash, Hasher}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
@@ -603,6 +604,9 @@ where
     patterns: PatternStore<.A = A, .allocator = allocator>,
     spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
     callee_sites: Vec<IirInstId, .A = A, .allocator = allocator>,
+    -- The append-only columns remain authoritative and deterministic.
+    -- Index larger tables once, independent of emission or rewrite order.
+    callee_index: HashMap<IirInstId, usize, .A = A, .allocator = allocator>,
     pub callees: Vec<PhysicalCodegenKey, .A = A, .allocator = allocator>,
     pub nominals: Vec<TermId, .A = A, .allocator = allocator>,
     pub statics: Vec<DeclId, .A = A, .allocator = allocator>,
@@ -724,6 +728,7 @@ where
             patterns: PatternStore<.A = A, .allocator = alloc>.new(),
             spans: Vec<ItemRelSpan, .A = A, .allocator = alloc>.new(),
             callee_sites: Vec<IirInstId, .A = A, .allocator = alloc>.new(),
+            callee_index: HashMap<IirInstId, usize, .A = A, .allocator = alloc>.new(),
             callees: Vec<PhysicalCodegenKey, .A = A, .allocator = alloc>.new(),
             nominals: Vec<TermId, .A = A, .allocator = alloc>.new(),
             statics: Vec<DeclId, .A = A, .allocator = alloc>.new(),
@@ -739,7 +744,7 @@ where
     }
 
     pub spec fn callees_view(*self) -> MemoryView =
-        union_view(self.callees.buffer(), self.callee_sites.buffer());
+        union_view(self.callees.buffer(), self.callee_sites.buffer(), self.callee_index.buffer());
 
     pub spec fn inst_view(*self) -> MemoryView =
         union_view(self.hot.buffer(), self.envs.buffer(), self.spans.buffer());
@@ -760,6 +765,19 @@ where
     {
         self.callees.try_reserve(1usize)!;
         self.callee_sites.try_reserve(1usize)!;
+        let position = self.callee_sites.len();
+        if position >= 8usize {
+            -- Reserve before updating the index so allocation failure
+            -- cannot leave a lookup pointing past the two columns.
+            if position == 8usize {
+                self.callee_index.try_reserve(position + 1usize)!;
+                for i in 0usize..position {
+                    let previous = self.callee_sites.get(i).unwrap();
+                    let _ = self.callee_index.try_insert(previous, i)!;
+                }
+            }
+            let _ = self.callee_index.try_insert(id, position)!;
+        }
         self.callees.try_push(key)!;
         self.callee_sites.try_push(id)!;
     }
@@ -772,6 +790,9 @@ where
     }
 
     pub fn callee_for(*self, id: IirInstId) -> ?PhysicalCodegenKey {
+        if self.callee_sites.len() > 8usize {
+            return self.callees.get(self.callee_index.get(id)?);
+        }
         for i in 0usize..self.callee_sites.len() {
             return self.callees.get(i) while self.callee_sites.get(i) == id;
         }

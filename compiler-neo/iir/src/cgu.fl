@@ -5,8 +5,8 @@
       256-decl LLVM bucketing (which now lives exclusively inside `luna_backend_llvm`).
     - Pop in ascending order so moving owning units requires no cloning.
 -}
-use hash.{dependency, finish_fast_256, term_content_hash}
-use luna_base.{Digest128, Digest256, FastHasher128}
+use hash.{dependency, term_content_hash}
+use luna_base.{Digest128, Digest256, Blake3Hasher}
 use pipeline.{CguKind, CguUnit, CodegenConfig}
 use std.prelude.*;
 use unit.IirUnit;
@@ -59,7 +59,7 @@ pub fn compute_cgu_digest(
 where
     outcomes read(group, pool, .heap, .external) and write(.heap, .external) and system(),
 {
-    var hash = FastHasher128.new();
+    var hash = Blake3Hasher.new();
     hash.write_str("luna.cgu.v5");
     let abi = backend.bytes;
     hash.write_bytes(abi.as_slice());
@@ -170,7 +170,7 @@ where
         hash.write_bytes(signature.as_slice());
         hash.write_bytes(proof.as_slice());
     }
-    finish_fast_256(hash.ref)
+    hash.finish_256()
 }
 
 fn empty(key: CguKind) -> CguUnit {
