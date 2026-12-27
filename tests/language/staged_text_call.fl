@@ -1,0 +1,10 @@
+use std.prelude.*;
+
+fn name(comptime input: str) -> str {
+    const param = meta.str_concat(":", input);
+    param
+}
+
+test a_staged_initializer_can_use_a_text_generator {
+    std.panic.assert_eq(name("item"), ":item");
+}

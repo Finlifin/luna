@@ -509,11 +509,39 @@ pub fn safe_intrinsic_binding(code: ?u32, variant: u32, inputs: usize) -> bool {
 
 -- A compiler-supplied meta operation has no runtime ABI. Never authorize
 -- it via safe_intrinsic_binding, which is also used by the IIR verifier.
-fn staged_binding(sig: *Signature, code: ?u32, variant: u32, inputs: usize) -> bool {
-    return false while not sig.comptime_phase.* or variant != 0u32;
+fn staged_binding(
+    sig: *Signature,
+    body: *BodyIr,
+    graph: *Cfg,
+    site: ExprId,
+    code: ?u32,
+    variant: u32,
+    inputs: usize,
+) -> bool {
+    return false while variant != 0u32;
     let raw? = code else { return false; }
     let op? = luna_body_ir.IntrinsicOperation.from_code(raw) else { return false; }
-    op.permits_meta_call(inputs, sig.pure_call.*)
+    return false while not op.permits_meta_call(inputs, sig.pure_call.*);
+    return true while sig.comptime_phase.*;
+
+    -- A runtime declaration can carry a checked, open comptime
+    -- initializer. Its meta operations run during specialization.
+    -- A closure inside the initializer has its own lexical phase.
+    var child = site;
+    for _ in 0usize..body.expr_count() {
+        let parent? = graph.parent(child) else { return false; }
+        let view = BodyExprView<.body = body> { id: parent }
+        return false while body.op_of(parent) == RawOp.closure;
+        if view is .residual(value) do {
+            return value == child;
+        }
+        if view is .local_write(.bind { local, value }) do {
+            let slot? = body.locals_slice().get(local.index()) else { return false; }
+            return true while value == child and slot.is_comptime and not slot.is_mutable;
+        }
+        child = parent;
+    }
+    false
 }
 
 -- Raw intrinsic calls and unsafe callees require lexical authorization.
@@ -532,7 +560,7 @@ fn safety(fc: *Fcu, body: *BodyIr, graph: *Cfg, sig: *Signature) -> !VerifyErr v
                 .intrinsic { variant, checked_op, inputs, ... },
             ) =>
                 not safe_intrinsic_binding(checked_op, variant, inputs.len_usize())
-                    and not staged_binding(sig, checked_op, variant, inputs.len_usize()),
+                    and not staged_binding(sig, body, graph, id, checked_op, variant, inputs.len_usize()),
             .call(.simple { callee, ... }) or .call(.general { callee, ... }) => {
                 let t = body.ty_of(callee).ok_or(VerifyErr.CfgMalformed)!;
                 let call = Signature.decode(fc.pool, t.core)!;
