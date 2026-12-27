@@ -12,27 +12,6 @@ use solver.TermNormalizer;
 use std.mem.Allocator;
 use std.prelude.*;
 
-fn contains_runtime_val(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) -> bool {
-    return false while depth >= 32u32 or not pool.contains(term);
-    return true while pool.sort(term) == .runtime_val;
-    let tag = pool.tag_of(term);
-    if luna_pool.data_is_term(tag) {
-        if TermId.from_raw(pool.data_of(term)) is child? do {
-            return true while contains_runtime_val(pool, child, depth + 1u32);
-        }
-    }
-    let count = pool.extra_slice(term).len_usize();
-    for i in 0usize..count {
-        continue while not pool.extra_is_term(term, i);
-        if pool.extra_word(term, i) is raw? do {
-            if TermId.from_raw(raw) is child? do {
-                return true while contains_runtime_val(pool, child, depth + 1u32);
-            }
-        }
-    }
-    false
-}
-
 fn contains_rigid_type(pool: *luna_pool.SemanticPool, term: TermId, depth: u32) -> bool {
     return true while depth >= 64u32;
     let tag = pool.tag_of(term);
@@ -998,11 +977,16 @@ where
 
                 self.discharge(check)! {
                     .Failed(.unresolved_requirement(.unprovable)) => {
+                        -- Split a well-scoped type equality, regardless of
+                        -- whether its arguments contain runtime values.
+                        -- A free skolem in the requirement itself is not an
+                        -- instance parameter. Skolems introduced through
+                        -- substitution are ordinary caller inputs.
                         if
                             self.unit.*.pool.sort(x.core) == .ty
                                 and self.unit.*.pool.sort(y.core) == .ty
-                                and (contains_runtime_val(self.unit.*.pool, x.core, 0u32)
-                                    or contains_runtime_val(self.unit.*.pool, y.core, 0u32))
+                                and not contains_rigid_type(self.unit.*.pool, a, 0u32)
+                                and not contains_rigid_type(self.unit.*.pool, b, 0u32)
                         {
                             self.open_qualifier.* = ImplRequirement.equal(x.core, y.core);
                         }

@@ -312,6 +312,18 @@ where
                 return error ResourceErr.BudgetExceeded while depth >= 32u32;
                 let yes = self.evidence_under_guard(subject, key, depth + 1u32, gate, reason)!;
                 let no = self.evidence_under_guard(subject, key, depth + 1u32, opposite, reason)!;
+                -- If equality fixes an abstract type head, disagreement
+                -- between the two branches leaves an unresolved witness.
+                -- An owner assumption may still resolve the equation. For
+                -- a fixed constructor a conditional capability contributes
+                -- only its universally available permissions.
+                if gate is .equal(a, b) do {
+                    let pool = self.search.unit.*.pool;
+                    if yes != no and (overlay.abstract_head(pool.tag_of(a)) or overlay.abstract_head(pool.tag_of(b))) {
+                        self.search.open_qualifier.* = null;
+                        return error reason;
+                    }
+                }
                 (yes and no, false)
             },
             _ => error ResourceErr.Unresolved(subject, key, result.outcome),
@@ -2140,5 +2152,55 @@ test open_type_equality_guard_splits_clone_evidence_without_relaxing_drop {
         var pt = PerThread<unit.ref>.new(0u16);
         let cond_drop = classify_resource_traits(pt.ref, open_subject, world.ref, inf.ref, ptc.ref);
         std.panic.assert(cond_drop matches error ResourceErr.Unresolved(_, .drop, _));
+    }
+}
+
+test ordinary_type_equality_covers_both_clone_guards_without_leaking_facts {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let family = unit.ref.decls.add();
+    let clone_trait = unit.ref.decls.add();
+    let positive = unit.ref.decls.add();
+    let negative = unit.ref.decls.add();
+    let a = unit.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let b = unit.ref.pool.try_bound(0u32, 1u32, 0u32).unwrap();
+    let pat = unit.ref.pool.application(RawTermTag.nominal, family, [a, b].as_slice());
+    let x = unit.ref.pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    let y = unit.ref.pool.try_bound(1u32, 1u32, 0u32).unwrap();
+    let subject = TypeRef.pure_core(unit.ref.pool.application(RawTermTag.nominal, family, [x, y].as_slice()));
+    var world = ImplOverlay.new();
+    world.ref.register(.resource(.clone), clone_trait);
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+
+    for count in 1usize..3usize {
+        var builder = luna_fcu.ImplIndexBuilder.new();
+        for i in 0usize..count {
+            let gate = if i == 0usize { ImplRequirement.equal(a, b) } else { ImplRequirement.unequal(a, b) }
+            let constraints = builder.ref.requirements([gate].as_slice());
+            let entry = luna_fcu.ImplEntry {
+                trait_decl: clone_trait,
+                impl_decl: if i == 0usize { positive } else { negative },
+                subject: pat,
+                phase: .runtime,
+                params: 2u32,
+                constraints: constraints,
+            }
+            std.panic.assert(builder.ref.add_for(unit.ref.pool, entry));
+        }
+        unit.ref.impl_index.* = builder.freeze();
+        var pt = PerThread<unit.ref>.new(0u16);
+        let traits = classify_resource_traits(pt.ref, subject, world.ref, inf.ref, ptc.ref);
+        if count == 1usize {
+            std.panic.assert(traits matches error ResourceErr.Unresolved(_, .clone, _));
+            let mark = ptc.ref.checkpoint();
+            ptc.ref.assume(.ty_eq(x, y));
+            let selected = classify_resource_traits(pt.ref, subject, world.ref, inf.ref, ptc.ref).unwrap();
+            std.panic.assert(selected.is_clone);
+            ptc.ref.rollback(mark);
+        } else {
+            std.panic.assert(traits.unwrap().is_clone);
+        }
+        std.panic.assert(ptc.ref.prove(.ty_eq(x, y), .pool = unit.ref.pool) matches .unknown(_));
+        std.panic.assert(ptc.ref.prove(.ty_neq(x, y), .pool = unit.ref.pool) matches .unknown(_));
     }
 }
