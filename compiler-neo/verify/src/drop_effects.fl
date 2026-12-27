@@ -719,3 +719,64 @@ test drop_projection_preserves_all_witnesses_at_the_same_call {
     std.panic.assert(dynamic[0usize].witness.*.is_none());
     std.panic.assert(store.ref.lookup(next, second).is_none());
 }
+
+-- The destructor invalidates its captured input. A following access on
+-- the same exit must see the kill; an unrelated successor must not.
+fn cleanup_path_kill(unwind: bool, next_drop: bool) -> !VerifyErr bool {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let owner = fc.decls.add();
+    let iface = fc.decls.add();
+    let requirement = fc.decls.add(.exported = true);
+    let implementation = fc.decls.add();
+    let destructor = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_associated(iface, [requirement].as_slice()));
+    std.panic.assert(fc.decls.set_associated(implementation, [destructor].as_slice()));
+    let kill = Fact { action: .kill, place: Place { root: .env_param, ordinal: 0u32 } }
+    var words = Vec<u32>.new();
+    kill.encode(words.ref);
+    std.panic.assert(fc.decls.set_contract(destructor, words.as_slice()));
+    var b = BodyIrBuilder.new(owner);
+    let ptr = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let payload = TypeRef.pure_core(TermId.ty_u8);
+    let x = b.push_local(memory_tests.param(ptr)).unwrap();
+    let err = fc.pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
+    let packet = TypeRef.pure_core(fc.pool.error_result(payload.core, [err].as_slice()));
+    let p = b.push_local(memory_tests.param(packet)).unwrap();
+    let input = b.local_read(p).unwrap();
+    let site = b.push_expr(.error_propagate, input.raw_u32().as(u64), payload);
+    let read = b.local_read(x).unwrap();
+    let access = b.push_expr(.read_ptr, read.raw_u32().as(u64), payload);
+    let root = b.block([site].as_slice(), access, payload).unwrap();
+    let witness = BodyWitnessRecord {
+        kind: .frozen_impl(implementation),
+        trait_decl: iface,
+        phase: .runtime_phase,
+        subject: payload,
+        impl_subst: ExtraSlice.EMPTY,
+        env_deliveries: ExtraSlice.EMPTY,
+    }
+    let delivery = [RuntimeDelivery { target_hole: 0u16, source: .from_local_value(x.raw_u32()) }];
+    let wi = b.install_witness(witness, Slice<TypeRef>.empty(), delivery.as_slice()).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    var sites = Vec<CleanupSite>.new();
+    sites.push(CleanupSite {
+        site_expr: site, kind: .drop_temporary(site), witness: wi, runs_on_unwind: unwind,
+    });
+    if next_drop {
+        sites.push(CleanupSite { site_expr: site, kind: .drop_local(x), runs_on_unwind: true });
+    }
+    let effects = verify_memory_effects(fc, body.ref, graph.ref, sites.as_slice())!;
+    for i in 0usize..effects.fact_count() {
+        let fact = effects.resources.facts.get(i).unwrap();
+        return true while fact.action == .kill and fact.place == Place { root: .param, ordinal: 0u32 };
+    }
+    false
+}
+
+test exceptional_cleanup_records_effects_without_invalidating_success {
+    std.panic.assert(cleanup_path_kill(true, false).unwrap());
+    std.panic.assert(cleanup_path_kill(false, false) matches error VerifyErr.UseAfterKill(_));
+    std.panic.assert(cleanup_path_kill(true, true) matches error VerifyErr.UseAfterKill(_));
+}

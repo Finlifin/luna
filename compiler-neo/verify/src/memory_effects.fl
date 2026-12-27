@@ -3027,6 +3027,68 @@ impl FlowTable {
     }
 }
 
+fn cleanup_chain(
+    ctx: *Analysis,
+    table: *FlowTable,
+    state: *DependencyGraph,
+    id: ExprId,
+    first: ?usize,
+    unwind: bool,
+    sites: Slice<CleanupSite>,
+    paths: Slice<u32>,
+    projected_drops: Slice<Fact>,
+) -> !VerifyErr void {
+    var cleanup = first;
+    while cleanup is j? do {
+        let site = sites[j].*;
+        cleanup = table.next.get(j).unwrap();
+        continue while site.runs_on_unwind != unwind;
+        state.entry_preserved.* = false;
+
+        var projected = false;
+        if projected_drops.get(j) is permission? do {
+            if permission.action == .drop_outcomes {
+                projected = true;
+                ctx.output.resources.record(permission, id, .verified_drop = true)!;
+            }
+        }
+        site.kind match {
+            .drop_local(x) or .drop_trait_object(x) => {
+                let _ = state.origins(.local(x), id)!;
+            },
+            .drop_temporary(tmp) => {
+                let _ = state.origins(.register(tmp), id)!;
+            },
+            .drop_field { ... } => {},
+        }
+        let wi? = site.witness else {
+            drop_effects
+                .opaque_drop(
+                    ctx.output.resources,
+                    ctx.output.calls,
+                    id,
+                    true,
+                    .projected = projected,
+                )!;
+            continue;
+        }
+
+        implicit_drop(
+            ctx.fc.*,
+            ctx.body.*,
+            ctx.oracle.*,
+            ctx.output.resources,
+            state,
+            ctx.output.calls,
+            site,
+            wi,
+            paths,
+            .projected = projected,
+            .empty_views = ctx.empty_views.*,
+        )!;
+    }
+}
+
 fn run_region(
     ctx: *Analysis,
     cfg: *Cfg,
@@ -3081,53 +3143,21 @@ fn run_region(
             ctx.step(state.ref, id, cfg)!;
 
             if has_sites {
-                var cleanup = table.first.get(cur).unwrap();
-                while cleanup is j? do {
-                    state.entry_preserved = false;
-                    let site = sites[j].*;
-                    cleanup = table.next.get(j).unwrap();
-
-                    var projected = false;
-                    if projected_drops.get(j) is permission? do {
-                        if permission.action == .drop_outcomes {
-                            projected = true;
-                            ctx.output.resources.record(permission, id, .verified_drop = true)!;
+                let first = table.first.get(cur).unwrap();
+                if first.is_some() {
+                    -- A failed propagation or abandoned effect leaves this
+                    -- region. Its cleanups share one ordered state with
+                    -- each other, never with the successful continuation.
+                    var scan = first;
+                    while scan is j? do {
+                        if sites[j].runs_on_unwind.* {
+                            var exiting = state.copy();
+                            cleanup_chain(ctx, table, exiting.ref, id, scan, true, sites, paths, projected_drops)!;
+                            break;
                         }
+                        scan = table.next.get(j).unwrap();
                     }
-                    site.kind match {
-                        .drop_local(x) or .drop_trait_object(x) => {
-                            let _ = state.origins(.local(x), id)!;
-                        },
-                        .drop_temporary(tmp) => {
-                            let _ = state.origins(.register(tmp), id)!;
-                        },
-                        .drop_field { ... } => {},
-                    }
-                    let wi? = site.witness else {
-                        drop_effects
-                            .opaque_drop(
-                                ctx.output.resources,
-                                ctx.output.calls,
-                                id,
-                                true,
-                                .projected = projected,
-                            )!;
-                        continue;
-                    }
-
-                    implicit_drop(
-                        ctx.fc.*,
-                        ctx.body.*,
-                        ctx.oracle.*,
-                        ctx.output.resources,
-                        state.ref,
-                        ctx.output.calls,
-                        site,
-                        wi,
-                        paths,
-                        .projected = projected,
-                        .empty_views = ctx.empty_views.*,
-                    )!;
+                    cleanup_chain(ctx, table, state.ref, id, first, false, sites, paths, projected_drops)!;
                 }
             }
             if ctx.root.* != id {
