@@ -478,6 +478,51 @@ pub struct EdgeCopy {
 
 derive Clone, Copy, Eq, Debug for EdgeCopy;
 
+-- Source and destination can be columns of the same function, even
+-- in opposite order (preds from succs, or edge arguments from params).
+-- Freeze those short lists before any column grows. The instruction
+-- stream stays on Vec's direct, overlap-aware bulk append path.
+struct BlockIds
+where
+    T :- Copy,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    first: Array<?T, 4usize>,
+    tail: Vec<T, .A = A, .allocator = alloc>,
+}
+
+impl BlockIds<T, A, alloc>
+where
+    T :- Copy,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new() -> Self {
+        Self {
+            first: Array<?T, 4usize>.from_fn(|_i| null),
+            tail: Vec<T, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    fn capture(*self, source: Slice<T>) -> !AllocErr void {
+        for i in 0usize..source.len().min(4usize) {
+            self.first[i].* = source[i].*;
+        }
+        if source.len() > 4usize {
+            self.tail.try_extend_from_slice(source.slice(4usize, source.len()).unwrap())!;
+        }
+    }
+
+    fn append_to(*self, dst: *Vec<T, .A = A, .allocator = alloc>) -> !AllocErr void {
+        for i in 0usize..4usize {
+            let id? = self.first[i].* else { return; }
+            dst.try_push(id)!;
+        }
+        dst.try_extend_from_slice(self.tail.as_slice())
+    }
+}
+
 -- Owning DOD MachIR function container (does NOT implement AsCell; uses named spec fn views).
 pub struct MachFunc
 where
@@ -732,12 +777,11 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         let slice? = ExtraSlice.new(op_start.as(u32), ops.len().as(u32)) else {
             return error MachErr.MalformedOperandSlice;
         }
-        self.operands.try_reserve(ops.len())!;
         self.hot.try_reserve(1usize)!;
         self.debug_spans.try_reserve(1usize)!;
-        for i in 0usize..ops.len() {
-            let op = ops[i].*;
-            self.operands.try_push(op)!;
+        self.operands.try_extend_from_slice(ops)!;
+        for i in op_start..self.operands.len() {
+            let op = self.operands.get(i).unwrap();
             if op.is_def() {
                 if op.as_vreg() is v? do {
                     if v.index() < self.vreg_def_inst.len() {
@@ -833,6 +877,16 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         )
     }
 
+    fn reserve_block_edges(*self, params: usize, succs: usize, preds: usize, args: usize) -> !AllocErr void
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        self.block_params.try_reserve(params)!;
+        self.block_succs.try_reserve(succs)!;
+        self.block_preds.try_reserve(preds)!;
+        self.edge_args.try_reserve(args)
+    }
+
     pub fn try_set_block_contents(
         *self,
         block: MachBlockId,
@@ -868,27 +922,31 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
             return error MachErr.MalformedOperandSlice;
         }
 
-        self.block_insts.try_reserve(insts.len())!;
-        self.block_params.try_reserve(params.len())!;
-        self.block_succs.try_reserve(succs.len())!;
-        self.block_preds.try_reserve(preds.len())!;
-        self.edge_args.try_reserve(edge_args.len())!;
-
-        for i in 0usize..insts.len() {
-            self.block_insts.try_push(insts[i].*)!;
+        var block_params = BlockIds<VReg, A, alloc>.new();
+        block_params.capture(params)!;
+        var block_succs = BlockIds<MachBlockId, A, alloc>.new();
+        block_succs.capture(succs)!;
+        var block_preds = BlockIds<MachBlockId, A, alloc>.new();
+        block_preds.capture(preds)!;
+        var arguments = BlockIds<VReg, A, alloc>.new();
+        arguments.capture(edge_args)!;
+        self.block_insts.try_extend_from_slice(insts)!;
+        self.reserve_block_edges(
+            p_slice.len_usize(),
+            s_slice.len_usize(),
+            pr_slice.len_usize(),
+            ea_slice.len_usize(),
+        )! {
+            err => {
+                self.block_insts.truncate(i_start);
+                return error err;
+            },
         }
-        for i in 0usize..params.len() {
-            self.block_params.try_push(params[i].*)!;
-        }
-        for i in 0usize..succs.len() {
-            self.block_succs.try_push(succs[i].*)!;
-        }
-        for i in 0usize..preds.len() {
-            self.block_preds.try_push(preds[i].*)!;
-        }
-        for i in 0usize..edge_args.len() {
-            self.edge_args.try_push(edge_args[i].*)!;
-        }
+        -- With the four ranges reserved, appending cannot reallocate.
+        block_params.append_to(self.block_params)!;
+        block_succs.append_to(self.block_succs)!;
+        block_preds.append_to(self.block_preds)!;
+        arguments.append_to(self.edge_args)!;
 
         let b = self.blocks.get_ref(block.index()).unwrap();
         b.insts.* = i_slice;
@@ -998,5 +1056,37 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         outcomes self.mutate_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.try_record_edge_copy(copy_op))
+    }
+}
+
+test rewriting_a_block_can_exchange_its_own_edge_columns {
+    var f = MachFunc.new(SymId.empty);
+    let center = f.add_block().unwrap();
+    var before = Vec<MachBlockId>.new();
+    var after = Vec<MachBlockId>.new();
+    for _ in 0usize..6usize {
+        before.push(f.add_block().unwrap());
+        after.push(f.add_block().unwrap());
+    }
+    let inst = f.push_inst(1u16, Slice<MachOperand>.empty()).unwrap();
+    let empty = Slice<VReg>.empty();
+    f.set_block_contents(center, [inst].as_slice(), empty, after.as_slice(), before.as_slice(), empty).unwrap();
+
+    -- Each write can grow both backing columns. Read both source ranges
+    -- from the function, including the portion beyond the inline prefix.
+    for _ in 0usize..3usize {
+        f.set_block_contents(
+            center,
+            f.block_inst_slice(center),
+            empty,
+            f.block_pred_slice(center),
+            f.block_succ_slice(center),
+            empty,
+        ).unwrap();
+    }
+    std.panic.assert_eq(f.block_inst_slice(center)[0usize].*, inst);
+    for i in 0usize..6usize {
+        std.panic.assert_eq(f.block_succ_slice(center)[i].*, before.get(i).unwrap());
+        std.panic.assert_eq(f.block_pred_slice(center)[i].*, after.get(i).unwrap());
     }
 }

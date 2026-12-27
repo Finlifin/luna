@@ -59,7 +59,10 @@ where
     index
 }
 
-pub fn edit_range(index: Slice<usize>, block: usize, pos: usize) -> Tuple<usize, usize> {
+pub fn edit_range(index: Slice<usize>, block: usize, pos: usize) -> Tuple<usize, usize>
+where
+    outcomes read(index) and system(),
+{
     return (0usize, 0usize) while index.is_empty();
     let key = index[block].* + pos;
     (index[key].*, index[key + 1usize].*)

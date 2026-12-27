@@ -550,17 +550,17 @@ where
 impl CopyPropScratch<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     spec fn all_views(*self) -> MemoryView {
         union_view(
-            self.def_count.buffer(),
-            self.def_block.buffer(),
-            self.def_pos.buffer(),
-            self.is_param.buffer(),
-            self.constrained.buffer(),
-            self.copy_subst.buffer(),
-            self.root_extended.buffer(),
-            self.dead_copy_blocks.buffer(),
-            self.dead_copy_slots.buffer(),
-            self.dead_copy_dsts.buffer(),
-            self.keep_insts.buffer(),
+            self.def_count.live_view(),
+            self.def_block.live_view(),
+            self.def_pos.live_view(),
+            self.is_param.live_view(),
+            self.constrained.live_view(),
+            self.copy_subst.live_view(),
+            self.root_extended.live_view(),
+            self.dead_copy_blocks.storage_view(),
+            self.dead_copy_slots.storage_view(),
+            self.dead_copy_dsts.storage_view(),
+            self.keep_insts.storage_view(),
         )
     }
 }

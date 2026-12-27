@@ -329,7 +329,10 @@ impl TpdeBankCache {
         false
     }
 
-    pub fn unpin_hw(*self, hw: u8) {
+    pub fn unpin_hw(*self, hw: u8)
+    where
+        outcomes modify(self),
+    {
         self.fixed.* = self.fixed.* and not Self.bit_mask(hw);
     }
 
@@ -515,7 +518,7 @@ impl TpdeLoopPinSet {
     where
         A :- Allocator,
         quote alloc: lift *A,
-        outcomes modify(self, regs, slots, .heap) and kill(slots.buffer(), .heap) and system(),
+        outcomes read(self) and modify(regs, slots),
     {
         for i in 0usize..self.count.* {
             if self.entries[i].* is pin? do {
@@ -524,10 +527,10 @@ impl TpdeLoopPinSet {
                 } else {
                     regs.gpr.unpin_hw(pin.hw_reg);
                 }
-                if pin.slot_idx < slots.len() {
-                    var sl = slots.get(pin.slot_idx).unwrap();
-                    sl.part0.fixed = false;
-                    slots.set(pin.slot_idx, sl);
+                if slots.get_ref(pin.slot_idx) is slot? do {
+                    var part = slot.part0.*;
+                    part.fixed = false;
+                    slot.part0.* = part;
                 }
             }
         }

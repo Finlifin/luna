@@ -493,8 +493,14 @@ test tpde_core_arm64_32reg_cache_loop_pins_frame_and_plan {
         std.panic.assert(pins.record_pin(r.hw_index(), TPDE_BANK_GPR, i));
     }
     std.panic.assert(not pins.can_pin());
+    let pinned = vals.slots.as_slice();
+    std.panic.assert(pinned[0usize].part0.*.fixed);
     pins.unpin_all(regs2.ref, vals.slots.ref);
     std.panic.assert_eq(regs2.gpr.fixed.as(u32), 0u32);
+    for i in 0usize..8usize {
+        let part = pinned[i].part0.*;
+        std.panic.assert(not part.fixed and part.reg_valid and part.modified);
+    }
 
     -- ARM64 positive frame allocator + 8B d8..d15 finalize_frame.
     let off0 = frame.alloc_slot(8u32, 8u32);
