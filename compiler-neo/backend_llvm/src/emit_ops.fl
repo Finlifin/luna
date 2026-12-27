@@ -157,14 +157,174 @@ impl:ops Writer {
         self.emit_cond_trap(self.ir.math(.bit_or, safe_left, safe_right));
     }
 
+    -- Compare logical components. Padding and inactive union payloads
+    -- are outside the value and can be uninitialized.
+    fn same_component(
+        *self,
+        left: Operand,
+        right: Operand,
+        ty: luna_pool.TermId,
+    ) -> !LlvmBackendErr Operand {
+        return self.ir.number(.integer(1u32), 1u64) while kind_of(left) == .unit_type;
+        let m = self.frame.module.*;
+        let core = m.representation(ty)!;
+        if kind_of(left) is .vector(shape) do {
+            var all = self.ir.number(.integer(1u32), 1u64);
+            let lane = m.child(core, 2usize)!;
+            for i in 0u32..shape.lanes {
+                let at = emit_simd.lane_index(self.ir, i);
+                let a = emit_simd.extract(self.ir, left, at, shape);
+                let b = emit_simd.extract(self.ir, right, at, shape);
+                let eq = self.same_component(a, b, lane)!;
+                all = self.ir.math(.bit_and, all, eq);
+            }
+            return all;
+        }
+        self.compare_values(left, right, RawOp.int_eq.code().as(u32), false, core)
+    }
+
+    fn same_array(*self, left: Operand, right: Operand, core: luna_pool.TermId) -> !LlvmBackendErr Operand {
+        let m = self.frame.module.*;
+        let element = m.child(core, 2usize)!;
+        let step = m.layout(element)!.size;
+        let size = m.layout(core)!.size;
+        let bit = LlvmTypeKind.integer(1u32);
+        return self.ir.number(bit, 1u64) while size == 0u64;
+        return error LlvmBackendErr.VerificationFailed while step == 0u64 or size % step != 0u64;
+        let k = m.kind(element)!;
+        let word = LlvmTypeKind.integer(m.bits());
+        let index = self.ir.alloc_slot(word);
+        self.ir.store_slot(index, self.ir.number(word, 0u64));
+        let again = self.fresh();
+        let stop = self.fresh();
+        self.jump(again);
+        self.mark(again);
+        let offset = self.ir.load_slot(index);
+        let x = self.ir.load(k, addr_of(self.ir.gep(self.ir.byte_ptr(left), offset)));
+        let y = self.ir.load(k, addr_of(self.ir.gep(self.ir.byte_ptr(right), offset)));
+        let eq = self.same_component(x, y, element)!;
+        let next = self.ir.math(.add, offset, self.ir.number(word, step));
+        self.ir.store_slot(index, next);
+        let more = self.ir.cmp(.ult, next, self.ir.number(word, size));
+        self.branch(self.ir.math(.bit_and, more, eq), again, stop);
+        self.mark(stop);
+        eq
+    }
+
+    fn same_tagged(
+        *self,
+        left: Operand,
+        right: Operand,
+        core: luna_pool.TermId,
+        count: u32,
+    ) -> !LlvmBackendErr Operand {
+        let m = self.frame.module.*;
+        let tag = m.pool.*.tag_of(core);
+        let x = self.tag_value(left, core, count)!;
+        let y = self.tag_value(right, core, count)!;
+        let bit = LlvmTypeKind.integer(1u32);
+        let result = self.ir.alloc_slot(bit);
+        self.ir.store_slot(result, self.ir.number(bit, 0u64));
+        let inspect = self.fresh();
+        let done = self.fresh();
+        self.branch(self.ir.cmp(.eq, x, y), inspect, done);
+        self.mark(inspect);
+        for i in 0u32..count {
+            let active = self.fresh();
+            let next = self.fresh();
+            self.branch(self.ir.cmp(.eq, x, self.ir.number(kind_of(x), i.as(u64))), active, next);
+            self.mark(active);
+            let eq = if tag == .optional {
+                if i == 0u32 {
+                    self.ir.number(bit, 1u64)
+                } else {
+                    let (a, ty) = self.optional_payload(left, core)!;
+                    let (b, _) = self.optional_payload(right, core)!;
+                    self.same_component(a, b, ty)!
+                }
+            } else if tag == .error_qualified {
+                let at = if i == 0u32 { 0usize } else { i.as(usize) + 1usize }
+                let ty = m.child(core, at)!;
+                let a = self.unpack_error(left, core, ty)!;
+                let b = self.unpack_error(right, core, ty)!;
+                self.same_component(a, b, ty)!
+            } else {
+                let ty = m.member(core, i.as(usize))!;
+                let a = self.variant_payload(left, core, i, ty)!;
+                let b = self.variant_payload(right, core, i, ty)!;
+                self.same_component(a, b, ty)!
+            }
+            self.ir.store_slot(result, eq);
+            self.jump(done);
+            self.mark(next);
+        }
+        self.jump(done);
+        self.mark(done);
+        self.ir.load_slot(result)
+    }
+
+    fn same_aggregate(
+        *self,
+        left: Operand,
+        right: Operand,
+        core: luna_pool.TermId,
+    ) -> !LlvmBackendErr Operand {
+        let m = self.frame.module.*;
+        let tag = m.pool.*.tag_of(core);
+        if tag == .optional {
+            return self.same_tagged(left, right, core, 2u32);
+        }
+        if tag == .error_qualified {
+            let size = m.pool.*.extra_slice(core).len();
+            return error LlvmBackendErr.VerificationFailed while size < 2u32;
+            return self.same_tagged(left, right, core, size - 1u32);
+        }
+        if tag == .pointer {
+            let word = LlvmTypeKind.integer(m.bits());
+            let width = m.bits();
+            let a = self.ir.take(left, 0u32, .pointer)!;
+            let b = self.ir.take(right, 0u32, .pointer)!;
+            let x = self.ir.take(left, width, word)!;
+            let y = self.ir.take(right, width, word)!;
+            return self.ir.math(.bit_and, self.ir.cmp(.eq, a, b), self.ir.cmp(.eq, x, y));
+        }
+        if m.nominal(core) is desc? do {
+            if desc.kind == .array {
+                return self.same_array(left, right, core);
+            }
+            if desc.kind == .enumeration {
+                return self.same_tagged(left, right, core, desc.fields.len());
+            }
+
+            -- A union needs source-level evidence of its active member.
+            return error LlvmBackendErr.UnsupportedIirOp while desc.kind == .shared_storage;
+        } else {
+            return error LlvmBackendErr.UnsupportedIirOp while tag != .record;
+        }
+        let fields = m.layout(core)!.fields.len_usize();
+        var equal = self.ir.number(.integer(1u32), 1u64);
+        for i in 0usize..fields {
+            let member = m.member(core, i)!;
+            let k = m.kind(member)!;
+            continue while k == .unit_type;
+            let offset = self.frame.field_byte_offset(core, i)!.ok_or(LlvmBackendErr.VerificationFailed)!;
+            let a = self.ir.take_at_byte(left, offset, k)!;
+            let b = self.ir.take_at_byte(right, offset, k)!;
+            let eq = self.same_component(a, b, member)!;
+            equal = self.ir.math(.bit_and, equal, eq);
+        }
+        equal
+    }
+
     fn compare_values(
         *self,
         a: Operand,
         b: Operand,
         code: u32,
         signed: bool,
-        core: luna_pool.TermId,
+        source: luna_pool.TermId,
     ) -> !LlvmBackendErr Operand {
+        let core = self.frame.module.*.representation(source)!;
         let equal =
             code == RawOp.int_eq.code().as(u32)
                 or code == RawOp.scalar_eq.code().as(u32)
@@ -229,19 +389,70 @@ impl:ops Writer {
         }
         if kind_of(a).is_bytes() {
             return error LlvmBackendErr.VerificationFailed while not (pred matches .eq or .ne);
-            let width = self.frame.module.*.bits();
-            let bytes = kind_of(a).byte_size(width);
-            if bytes == 1u64 or bytes == 2u64 or bytes == 4u64 or bytes == 8u64 {
-                let word_k = LlvmTypeKind.integer(bytes.as(u32) * 8u32);
-                let x = self.ir.load(word_k, self.ir.byte_ptr(a));
-                let y = self.ir.load(word_k, self.ir.byte_ptr(b));
-                return self.ir.cmp(pred, x, y);
+            let eq = self.same_aggregate(a, b, core)!;
+            return if different {
+                self.ir.math(.bit_xor, eq, self.ir.number(kind_of(eq), 1u64))
+            } else {
+                eq
             }
-            let len = self.ir.number(.integer(width), bytes);
-            let args = [emit_fn.pointer(self.ir.byte_ptr(a)), emit_fn.pointer(self.ir.byte_ptr(b)), len];
-            let order = self.simple(.integer(32u32), "memcmp", args.as_slice(), .c)!;
-            return self.ir.cmp(pred, order, self.ir.number(.integer(32u32), 0u64));
         }
         self.ir.cmp(pred, a, b)
     }
+}
+
+test aggregate_equality_ignores_padding_and_inactive_values_and_compares_real_fields {
+    let owner = backend.LlvmBackend.open().unwrap();
+    let api = owner.api().unwrap();
+    for level in [0u8, 2u8] {
+        let context = llvm_kit.Context.new(api.ref);
+        let module = context.module("logical_equality").unwrap();
+        let cfg = tests.config(level, .native_object);
+        emit_logical_equality(context.ref, module.ref, cfg);
+        let image = session.compile(api.ref, module, cfg.ref).unwrap();
+        std.panic.assert_eq(tests.run(image.as_slice()), 42i32);
+    }
+}
+
+fn emit_logical_equality(
+    context: *llvm_kit.Context,
+    module: *llvm_kit.Module,
+    cfg: luna_iir.CodegenConfig,
+) {
+    var pool = luna_pool.SemanticPool.new();
+    let fields = [2u32, 0u32, luna_pool.TermId.ty_u8.raw_u32(), 1u32, luna_pool.TermId.ty_f32.raw_u32()];
+    let record = pool.intern(luna_pool.RawTermTag.record, 0u32, fields.as_slice());
+    let optional = pool.alloc_term(luna_pool.RawTermTag.optional, luna_pool.TermId.ty_u32.raw_u32());
+    let plan = tests.plan(pool.ref, cfg);
+    var world = luna_pool.PoolLayoutWorld.new(pool.ref);
+    let group = plan.groups[0usize];
+    let program = emit.Program {
+        ctx: context,
+        ir: module,
+        cgu: group,
+        pool: pool.ref,
+        cfg: cfg.ref,
+        world: world.ref,
+    }
+    let word = LlvmTypeKind.integer(32u32);
+    let f = program.declare("main", word, Slice<LlvmTypeKind>.empty(), .c).unwrap();
+    var w = Writer.new(group.units[0usize], program.ref, f, word);
+    let ir = w.ir.ref;
+    let raw = LlvmTypeKind.integer(64u32);
+    let row = program.kind(record).unwrap();
+    let first = ir.reinterpret(ir.number(raw, 3u64), row).unwrap();
+    let neg = ir.reinterpret(ir.number(raw, 0x80000000ffffff03u64), row).unwrap();
+    let other = ir.reinterpret(ir.number(raw, 4u64), row).unwrap();
+    let nan = ir.reinterpret(ir.number(raw, 0x7fc0000000000003u64), row).unwrap();
+    let eq = RawOp.int_eq.code().as(u32);
+    let ne = RawOp.int_ne.code().as(u32);
+    var ok = w.compare_values(first, neg, eq, false, record).unwrap();
+    ok = ir.math(.bit_and, ok, w.compare_values(first, other, ne, false, record).unwrap());
+    ok = ir.math(.bit_and, ok, w.compare_values(nan, nan, ne, false, record).unwrap());
+    let option = program.kind(optional).unwrap();
+    let none = ir.reinterpret(ir.number(raw, 0u64), option).unwrap();
+    let dirty = ir.reinterpret(ir.number(raw, 0xdeadbeef00000000u64), option).unwrap();
+    let some = ir.reinterpret(ir.number(raw, 1u64), option).unwrap();
+    ok = ir.math(.bit_and, ok, w.compare_values(none, dirty, eq, false, optional).unwrap());
+    ok = ir.math(.bit_and, ok, w.compare_values(none, some, ne, false, optional).unwrap());
+    w.finish(ir.choose(ok, ir.number(word, 42u64), ir.number(word, 0u64)));
 }
