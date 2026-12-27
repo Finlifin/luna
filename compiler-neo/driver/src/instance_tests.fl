@@ -63,6 +63,51 @@ test closed_instance_rows_follow_source_decisions {
     assert_instance_exit(source, "rows");
 }
 
+-- Projection must preserve the discriminant and the ignored byte.
+-- Check writes through the projected addresses against the owner word.
+test llvm_discrete_field_borrows_update_the_original_storage {
+    let source =
+        "use std.prelude.*;\n"
+        "use meta.enums;\n"
+        "\n"
+        "^attrs.layout.base_type(u32)\n"
+        "^attrs.layout.width(32)\n"
+        "^attrs.layout.discrete_tag\n"
+        "pub enum Packet {\n"
+        "    data: 0xAB (upper: BitVec<8>) (_: BitVec<8>) (lower: BitVec<8>),\n"
+        "    empty = 0,\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    var a = Packet.try_from(0xAB170213u32).unwrap();\n"
+        "    let upper = enums.enum_variant_field_ptr(Packet, a.ref, 0usize, 0usize).unwrap();\n"
+        "    let lower = enums.enum_variant_field_ptr(Packet, a.ref, 0usize, 1usize).unwrap();\n"
+        "    let empty = Packet.empty;\n"
+        "    if enums.enum_variant_field_ptr(Packet, empty.ref, 0usize, 0usize).is_some() {\n"
+        "        return 7i32;\n"
+        "    }\n"
+        "    upper.* = 21u8'bitvec;\n"
+        "    lower.* = 21u8'bitvec;\n"
+        "    return 3i32 while a'bitvec.as(u32) != 0xAB150215u32;\n"
+        "    42i32\n"
+        "}\n";
+    let path = std.fmt.format("/tmp/luna-llvm-projection-{}.fl", std.process.id());
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let request = SemanticRequest {
+        path: path.as_str(),
+        sysroot: "library",
+        cache_dir: scratch.path.as_str(),
+    }
+    var options = SessionOptions.default_options();
+    options.backend = .llvm;
+    var engine = DriverEngine.new(options);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let result = engine.execute_semantic(.run_cmd, request).unwrap();
+    std.panic.assert(result.diagnostics.is_empty());
+    std.panic.assert_eq(result.exit_code, 42i32);
+}
+
 -- These programs share both iterator specializations. Creating a
 -- different payload type shifts session-local term IDs in the writer.
 -- A cached iterator must find the handler installed by either caller.
