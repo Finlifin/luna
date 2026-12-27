@@ -55,7 +55,11 @@ fn validate_effect_keys(units: Slice<luna_iir.IirUnit>, pool: *SemanticPool) -> 
                 let decl = req.operation.raw_u32();
                 record_key(seen.ref, key(pool, decl, args)!, decl, args)!;
             } else if view is .effect_handle(handler) do {
-                let count = u.extra_slice().get(handler.slots.start_usize()).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let count =
+                    u
+                        .extra_slice()
+                        .get(handler.slots.start_usize())
+                        .ok_or(LlvmBackendErr.VerificationFailed)!;
                 for k in 0usize..count.as(usize) {
                     let slot = u.handler_slot(handler, k).ok_or(LlvmBackendErr.VerificationFailed)!;
                     let args = slot.operation_arguments;
@@ -93,7 +97,9 @@ test effect_tags_share_structural_identity_between_cold_and_warm_objects {
     var seen = HashMap<u64, u64>.new();
     record_key(seen.ref, tag, 7u32, b).unwrap();
     record_key(seen.ref, tag, 7u32, b).unwrap();
-    std.panic.assert(record_key(seen.ref, tag, 7u32, other) matches error LlvmBackendErr.VerificationFailed);
+    std
+        .panic
+        .assert(record_key(seen.ref, tag, 7u32, other) matches error LlvmBackendErr.VerificationFailed);
 }
 
 impl:effects Writer {
@@ -191,7 +197,7 @@ impl:effects Writer {
         error LlvmBackendErr.VerificationFailed
     }
 
-    fn check_transfer(*self, ctx: PtrRef) -> !LlvmBackendErr void {
+    fn check_transfer(*self, ctx: PtrRef, .suspended: ?PtrRef = null) -> !LlvmBackendErr void {
         let field = self.transfer_field(ctx);
         let pending = self.ir.load(.pointer, field);
         let empty = self.ir.number(.pointer, 0u64);
@@ -202,6 +208,18 @@ impl:effects Writer {
         -- A destructor can itself use effects. Keep the transport clear
         -- until the next frame is ready to receive the pending transfer.
         self.ir.store(field, empty);
+        -- A lexical exit bypasses the dispatcher's normal abandon path.
+        -- Cancel an owned suspension before unwinding its enclosing frame.
+        if suspended is token? do {
+            let owned = self.ir.at_offset(token, 8u32);
+            let cancel = self.fresh();
+            let done = self.fresh();
+            self.branch(self.ir.load(.integer(1u32), owned), cancel, done);
+            self.mark(cancel);
+            self.abort_owned(ctx, self.ir.load(.pointer, token), owned)!;
+            self.jump(done);
+            self.mark(done);
+        }
         for i in self.rt.inherited.*..self.rt.destinations.len() {
             let row = self.rt.destinations.get(i).unwrap();
             continue while not row.used;
@@ -330,6 +348,7 @@ impl:effects Writer {
         args: Slice<Operand>,
         ctx: PtrRef,
         prev: Operand,
+        .suspended: ?PtrRef = null,
     ) -> !LlvmBackendErr Operand {
         let head = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).evidence_head().unwrap());
         let saved = self.ir.load(.pointer, head);
@@ -345,13 +364,13 @@ impl:effects Writer {
             let _ = self.call_ptr(.unit_type, entry, full.as_slice(), .c)!;
             self.ir.store(head, saved);
             self.ir.store(caller, prior);
-            self.check_transfer(ctx)!;
+            self.check_transfer(ctx, .suspended = suspended)!;
             return self.ir.slot_value(out);
         }
         let v = self.call_ptr(result, entry, args, .c)!;
         self.ir.store(head, saved);
         self.ir.store(caller, prior);
-        self.check_transfer(ctx)!;
+        self.check_transfer(ctx, .suspended = suspended)!;
         v
     }
 
@@ -370,13 +389,13 @@ impl:effects Writer {
         return error LlvmBackendErr.VerificationFailed while u.pattern_op(p) != RawPatOp.tuple;
         var ordinary = 0u32;
         for i in 0usize..count {
-            let field = u.pattern_word(start + i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let field = self.frame.unit.*.pattern_word(start + i).ok_or(LlvmBackendErr.VerificationFailed)!;
             let arg = PatId.new(field).ok_or(LlvmBackendErr.VerificationFailed)!;
             let term = self.frame.module.*.child(slot.signature.core, 2usize + i)!;
             if term == TermId.ty_continuation and self.rt.continuation.*.is_some() {
                 let token = self.rt.continuation.*.unwrap();
                 let k_val = self.ir.load(.pointer, token);
-                if u.continuation_local(arg) is binding? do {
+                if self.frame.unit.*.continuation_local(arg) is binding? do {
                     self.continuation_binding(binding, self.ir.at_offset(token, 8u32))!;
                 }
                 self.pattern(arg, k_val, term, failed, 0u32, null)!;
@@ -420,16 +439,16 @@ impl:effects Writer {
         }
 
         arm.recover_frame(addr_of(frame), self);
-        if not slot.abi.captures_continuation() {
-            arm.frame.error_return = self.frame.error_return.*;
-            let start = self.frame.locals.len() + 2usize * self.drops.cells.len();
-            arm.rt.inherited = self.rt.destinations.len();
-            for i in 0usize..arm.rt.inherited {
-                var row = self.rt.destinations.get(i).unwrap();
-                let offset = (start + i).as(u32) * 8u32;
-                row.slot.ptr = addr_of(arm.ir.load(.pointer, arm.ir.at_offset(addr_of(frame), offset)));
-                arm.rt.destinations.push(row);
-            }
+        -- Both kinds of arm retain the same lexical owner. A resumed
+        -- answer uses its own channel and never enters these destinations.
+        arm.frame.error_return = self.frame.error_return.*;
+        let start = self.frame.locals.len() + 2usize * self.drops.cells.len();
+        arm.rt.inherited = self.rt.destinations.len();
+        for i in 0usize..arm.rt.inherited {
+            var row = self.rt.destinations.get(i).unwrap();
+            let offset = (start + i).as(u32) * 8u32;
+            row.slot.ptr = addr_of(arm.ir.load(.pointer, arm.ir.at_offset(addr_of(frame), offset)));
+            arm.rt.destinations.push(row);
         }
         for j in 0usize..slot.arms.len_usize() / 3usize {
             let row = self.frame.unit.*.handler_arm(h, slot, j).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -592,7 +611,7 @@ impl:effects Writer {
         let args = self.simple(.pointer, "flurry_cont_args", single.as_slice(), .c)!;
         self.ir.store(owned, self.ir.number(.integer(1u32), 1u64));
         let request = [env, pointer(ctx), args, pointer(token)];
-        let val = self.call_arm(result, entry, request.as_slice(), ctx, prev)!;
+        let val = self.call_arm(result, entry, request.as_slice(), ctx, prev, .suspended = token)!;
         let retained = self.ir.load(.pointer, token);
         let resumed = self.ir.cmp(.eq, retained, self.ir.number(.pointer, 0u64));
         self.branch(resumed, again, abandon);
@@ -607,13 +626,17 @@ impl:effects Writer {
         let unconsumed = self.fresh();
         self.branch(self.ir.load(.integer(1u32), owned), unconsumed, complete);
         self.mark(unconsumed);
-        self.ir.store(owned, self.ir.number(.integer(1u32), 0u64));
-        let cancel = [k, pointer(ctx)];
-        let _ = self.simple(.unit_type, "flurry_cont_abort", cancel.as_slice(), .c)!;
+        self.abort_owned(ctx, k, owned)!;
         self.jump(complete);
         self.mark(complete);
         self.check_transfer(ctx)!;
         self.ir.load(result, slot)
+    }
+
+    fn abort_owned(*self, ctx: PtrRef, k: Operand, owned: PtrRef) -> !LlvmBackendErr void {
+        self.ir.store(owned, self.ir.number(.integer(1u32), 0u64));
+        let cancel = [k, pointer(ctx)];
+        let _ = self.simple(.unit_type, "flurry_cont_abort", cancel.as_slice(), .c)!;
     }
 
     fn root_context(*self) -> PtrRef {
