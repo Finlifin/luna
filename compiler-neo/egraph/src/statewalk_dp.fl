@@ -564,6 +564,11 @@ pub pure fn default_microarch_cost(row: ENodeRow) -> MicroArchCost {
 }
 
 -- 多根联合检测提取集合是否构成状态-数据依赖环或线性状态令牌分叉（Soundness Gate）
+pure fn consumes_state(user: ENodeRow, producer: ENodeRow) -> bool {
+    (user.is_effectful or user.is_barrier)
+        and (producer.state_mask != 0u32 or producer.is_barrier or producer.is_effectful)
+}
+
 pub fn verify_effectful_extraction_multi(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     chosen: Slice<?ENodeId>,
@@ -612,36 +617,22 @@ where
         let chosen_nid? = chosen.get(idx).unwrap_or(null) else { return error EGraphErr.InvalidNodeId; }
         let nrow? = eg.node_row(chosen_nid) else { return error EGraphErr.InvalidNodeId; }
 
-        -- 2. 线性状态令牌唯一消费检查：带写副作用/屏障节点绝不允许分叉消费同一前驱状态类！
-        if nrow.lhs_class is lc? do {
-            let l_root = eg.find(lc);
-            let l_row = eg.class_row(l_root).ok_or(EGraphErr.InvalidClassId)!;
-            if nrow.is_effectful and l_row.state_footprint != 0u32 {
-                let prev_uses = state_consumers.get(l_root.index()).unwrap_or(0u32);
-                return error EGraphErr.InvalidStateInterleaving while prev_uses >= 1u32;
-                state_consumers.set(l_root.index(), prev_uses + 1u32);
+        return error EGraphErr.InvalidNodeId while eg.find(nrow.parent_class) != rc;
+
+        -- Barriers consume protected state just like writes, even when
+        -- the effect or predecessor is represented without a state bit.
+        let children = [nrow.lhs_class, nrow.rhs_class, nrow.extra_class];
+        for ci in 0usize..3usize {
+            let child? = children[ci].* else { continue; }
+            let producer = eg.find(child);
+            let origin = eg.class_row(producer).ok_or(EGraphErr.InvalidClassId)!;
+            let ref_row = eg.node_row(origin.ref_node).ok_or(EGraphErr.InvalidNodeId)!;
+            if consumes_state(nrow, ref_row) {
+                let prior = state_consumers.get(producer.index()).unwrap_or(0u32);
+                return error EGraphErr.InvalidStateInterleaving while prior != 0u32;
+                state_consumers.set(producer.index(), 1u32);
             }
-            stack.try_push((l_root, false))!;
-        }
-        if nrow.rhs_class is rchild? do {
-            let r_root = eg.find(rchild);
-            let r_row = eg.class_row(r_root).ok_or(EGraphErr.InvalidClassId)!;
-            if nrow.is_effectful and r_row.state_footprint != 0u32 {
-                let prev_uses = state_consumers.get(r_root.index()).unwrap_or(0u32);
-                return error EGraphErr.InvalidStateInterleaving while prev_uses >= 1u32;
-                state_consumers.set(r_root.index(), prev_uses + 1u32);
-            }
-            stack.try_push((r_root, false))!;
-        }
-        if nrow.extra_class is xchild? do {
-            let x_root = eg.find(xchild);
-            let x_row = eg.class_row(x_root).ok_or(EGraphErr.InvalidClassId)!;
-            if nrow.is_effectful and x_row.state_footprint != 0u32 {
-                let prev_uses = state_consumers.get(x_root.index()).unwrap_or(0u32);
-                return error EGraphErr.InvalidStateInterleaving while prev_uses >= 1u32;
-                state_consumers.set(x_root.index(), prev_uses + 1u32);
-            }
-            stack.try_push((x_root, false))!;
+            stack.try_push((producer, false))!;
         }
     }
 }

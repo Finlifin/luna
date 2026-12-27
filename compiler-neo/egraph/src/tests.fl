@@ -7015,3 +7015,43 @@ test pattern_domains_have_consistent_enum_identities_across_a_union {
     }
     std.panic.assert(refused);
 }
+
+test barrier_occurrences_are_unique_and_consume_state_even_without_an_effect_flag {
+    var pool = SemanticPool.new();
+    let ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let z = Digest128.ZERO;
+    let origin = ok_eg(eg.try_add_node(.seq_node, .none, ty, null, null, null, 0u64, 0u32, .p1, false, true, z));
+    let a = ok_eg(eg.try_add_node(.seq_node, .none, ty, null, origin, null, 1u64, 0u32, .p1, false, true, z));
+    let b = ok_eg(eg.try_add_node(.seq_node, .none, ty, null, origin, null, 1u64, 0u32, .p1, false, true, z));
+    std.panic.assert(a.class_id != b.class_id);
+    let invalid_union = eg.try_union_applied(a, b) match {
+        error EGraphErr.InvalidStateInterleaving => true,
+        _ => false,
+    }
+    std.panic.assert(invalid_union);
+    let zero = ok_eg(eg.try_add_const(ty, 0u64));
+    let discarded = slot_binary(eg.ref, ty, .int_mul, a, zero);
+    let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+    std.panic.assert(eg.find(discarded.class_id) != eg.find(zero.class_id));
+    std.panic.assert(eg.find(a.class_id) != eg.find(b.class_id));
+
+    var chosen = Vec<?ENodeId>.new();
+    for i in 0usize..eg.class_count() {
+        chosen.push(eg.class_row(EClassId.from_index(i).unwrap()).unwrap().ref_node);
+    }
+    ok_eg(verify_effectful_extraction(eg.ref, chosen.as_slice(), a.class_id));
+    let fork = [a.class_id, b.class_id];
+    let invalid_fork = verify_effectful_extraction_multi(eg.ref, chosen.as_slice(), fork.as_slice()) match {
+        error EGraphErr.InvalidStateInterleaving => true,
+        _ => false,
+    }
+    std.panic.assert(invalid_fork);
+    chosen.set(a.class_id.index(), chosen.get(b.class_id.index()).unwrap());
+    let substitution = verify_effectful_extraction(eg.ref, chosen.as_slice(), a.class_id) match {
+        error EGraphErr.InvalidNodeId => true,
+        _ => false,
+    }
+    std.panic.assert(substitution);
+}

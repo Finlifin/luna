@@ -65,10 +65,11 @@ pub fn write_slotted_egraph_sexpr(
             std
                 .fmt
                 .format(
-                    "\n  (eclass e{} (purity {}) (state-mask {}) (sym {}) (ref n{}) ",
+                    "\n  (eclass e{} (purity {}) (state-mask {}) (state-dependent {}) (sym {}) (ref n{}) ",
                     c,
                     purity_name(crow.min_purity),
                     crow.state_footprint,
+                    crow.state_dependent,
                     crow.sym_swap_mask,
                     crow.ref_node.index(),
                 );

@@ -143,6 +143,7 @@ unsafe impl Sync for ENodeRow {}
 pub struct EClassRow {
     pub canonical_slots: SmallSlotMap,
     pub state_footprint: u32,
+    pub state_dependent: bool,
     pub min_purity: PurityTier,
     pub sym_swap_mask: u8,
     pub node_head: ?ENodeId,
@@ -812,6 +813,7 @@ where
         EClassRow {
             canonical_slots: self.classes.col_get(.canonical_slots, idx)?,
             state_footprint: self.classes.col_get(.state_footprint, idx)?,
+            state_dependent: self.classes.col_get(.state_dependent, idx)?,
             min_purity: self.classes.col_get(.min_purity, idx)?,
             sym_swap_mask: self.classes.col_get(.sym_swap_mask, idx)?,
             node_head: self.classes.col_get(.node_head, idx)?,
@@ -922,6 +924,8 @@ where
         is_effectful: bool,
         is_barrier: bool,
     ) -> ?AppliedId {
+        -- Effects and barriers denote occurrences, never reusable expressions.
+        return null while is_effectful or is_barrier;
         let cap = self.hashcons_buckets.len();
         return null while cap == 0usize;
         let ty_raw = ty.term().raw_u32();
@@ -1019,10 +1023,12 @@ where
         var rc = if rhs is r? do { self.find(r.class_id) } else { null }
         let xc = if extra is ex? do { self.find(ex.class_id) } else { null }
         var eff_imm = imm;
+        let dependent = is_effectful or is_barrier or state_mask != 0u32
+            or self.state_child(lc).is_some() or self.state_child(rc).is_some() or self.state_child(xc).is_some();
 
         -- 闭合纯可交换整数/位运算与整数比较规范化（仅在 0 自由槽位下执行，100% 保持 Slotted α-等价对称性！）
         if
-            not is_effectful
+            not dependent
                 and bound_slot.is_none()
                 and xc.is_none()
                 and norm_l.is_empty()
@@ -1126,6 +1132,7 @@ where
                 EClassRow {
                     canonical_slots: canon_slots,
                     state_footprint: state_mask,
+                    state_dependent: dependent,
                     min_purity: purity,
                     sym_swap_mask: 0u8,
                     node_head: nid,
@@ -1424,6 +1431,34 @@ where
         root
     }
 
+    fn state_child(*self, child: ?EClassId) -> ?EClassId {
+        let c? = child else { return null; }
+        let root = self.find(c);
+        return null while not self.classes.col_get(.state_dependent, root.index()).unwrap_or(false);
+        root
+    }
+
+    -- A value rewrite may change pure work around a state producer, but
+    -- it must retain each protected predecessor in order. Reordering or
+    -- dropping those edges requires a dedicated state equivalence proof.
+    fn preserves_state(*self, a: EClassId, b: EClassId) -> bool {
+        let left = self.class_row(a).unwrap();
+        let right = self.class_row(b).unwrap();
+        return true while not left.state_dependent and not right.state_dependent;
+        return false while left.state_dependent != right.state_dependent;
+        let l = self.node_row(left.ref_node).unwrap();
+        let r = self.node_row(right.ref_node).unwrap();
+        return false while l.is_effectful or l.is_barrier or r.is_effectful or r.is_barrier;
+        return false while l.state_mask != r.state_mask;
+        -- A protected operand may itself be an open expression. Until
+        -- state equivalence includes a slot proof, only closed protected
+        -- values can be interchanged.
+        return false while not left.canonical_slots.is_empty() or not right.canonical_slots.is_empty();
+        self.state_child(l.lhs_class) == self.state_child(r.lhs_class)
+            and self.state_child(l.rhs_class) == self.state_child(r.rhs_class)
+            and self.state_child(l.extra_class) == self.state_child(r.extra_class)
+    }
+
     pub fn try_union_applied(*self, a: AppliedId, b: AppliedId) -> ![AllocErr, EGraphErr] EClassId
     where
         outcomes self.mutate_outcomes(alloc),
@@ -1438,6 +1473,8 @@ where
         let right_ty = self.node_row(row_b.ref_node).unwrap().ty;
         return error EGraphErr.InvalidClassId while left_ty != right_ty;
         return error EGraphErr.InvalidSlotId while not self.injective(lhs.slots) or not self.injective(rhs.slots);
+        return ra while ra == rb and self.slot_maps_eq(lhs.slots, rhs.slots);
+        return error EGraphErr.InvalidStateInterleaving while not self.preserves_state(ra, rb);
         if ra == rb { return self.try_identify_instances(lhs, rhs)!; }
         let (keep, projection) = self.try_overlap(lhs.slots, rhs.slots)!;
         let root = self.try_prune(ra, keep)!;
@@ -1453,6 +1490,11 @@ where
             self.try_log_node(tail.index(), self.node_row(tail).unwrap())!;
         }
         self.try_link(rb.index(), root, projection)!;
+        -- Edges of the oldest occurrence always lead to earlier
+        -- occurrences. The reference graph thus stays acyclic under UF.
+        if row_b.ref_node.index() < row_a.ref_node.index() {
+            std.panic.assert(self.classes.col_set(.ref_node, root.index(), row_b.ref_node));
+        }
         let state = bit_or(row_a.state_footprint, row_b.state_footprint);
         let purity = purity_min(row_a.min_purity, row_b.min_purity);
         std.panic.assert(self.classes.col_set(.state_footprint, root.index(), state));
@@ -1512,7 +1554,7 @@ where
                 var new_imm = row.imm;
 
                 if
-                    not row.is_effectful
+                    not self.classes.col_get(.state_dependent, new_p.index()).unwrap()
                         and row.bound_slot.is_none()
                         and new_x.is_none()
                         and norm_l.is_empty()
@@ -1582,7 +1624,7 @@ where
                     );
                 let b = bit_and(h, mask).as(usize);
                 var cur = self.hashcons_buckets.get(b).unwrap_or(0u32);
-                while cur != 0u32 {
+                while cur != 0u32 and not row.is_effectful and not row.is_barrier {
                     let j = (cur - 1u32).as(usize);
                     cur = self.hashcons_next.get(j).unwrap_or(0u32);
                     let nj = self.node_row(ENodeId.from_index(j).unwrap()).unwrap();
@@ -1618,6 +1660,7 @@ where
             for mi in 0usize..to_merge.len() {
                 let (a_app, b_app) = to_merge[mi].*;
                 continue while self.find(a_app.class_id) == self.find(b_app.class_id);
+                continue while not self.preserves_state(a_app.class_id, b_app.class_id);
                 let _ = self.try_union_applied(a_app, b_app)!;
                 merged += 1u32;
             }

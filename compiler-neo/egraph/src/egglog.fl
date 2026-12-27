@@ -815,6 +815,7 @@ where
 {
     return 0u32 while eg.find(target.class_id) == eg.find(pc);
     return 0u32 while class_type_of(eg, pc) != class_type_of(eg, target.class_id);
+    return 0u32 while not eg.preserves_state(pc, target.class_id);
     let _ = eg.try_union_applied(p_app, target)!;
     1u32
 }
