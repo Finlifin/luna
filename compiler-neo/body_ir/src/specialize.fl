@@ -27,6 +27,11 @@ use matrix.{BitColumnState, IntColumnState, Matrix, Observation, Probe, Row}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
+fn row_tail(rows: ExtraSlice, skip: usize) -> !BodyErr ExtraSlice {
+    return error BodyErr.InvalidPlan while skip > rows.len_usize();
+    room(rows.start_usize() + skip, rows.len_usize() - skip)
+}
+
 impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn publish_path(*self, path: ExtraSlice) -> ![AllocErr, BodyErr] ExtraSlice {
         return ExtraSlice.EMPTY while path.is_empty();
@@ -244,16 +249,26 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         false
     }
 
+    -- Recursive specialization may grow the work table. Callers keep
+    -- ranges, never borrowed rows. Reclaim each child's suffix on both
+    -- success and error while retaining capacity for its siblings.
+    fn compile_staged(*self, mark: usize, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
+        let input = room(mark, self.work_rows.len() - mark)!;
+        let result = self.compile(input, depth);
+        self.work_rows.truncate(mark);
+        result
+    }
+
     fn branch(
         *self,
-        rows: Slice<Row>,
+        rows: ExtraSlice,
         column: Probe,
         key: ?u64,
         depth: usize,
     ) -> ![AllocErr, BodyErr] DecisionIdx {
-        var selected = Vec<Row, .A = A, .allocator = alloc>.new();
-        for i in 0usize..rows.len() {
-            var row = rows[i].*;
+        let selected = self.work_rows.len();
+        for i in 0usize..rows.len_usize() {
+            var row = self.work_rows.get(rows.start_usize() + i).unwrap();
             if row.head is index? do {
                 let probe = self.probes.get(index).unwrap();
                 if i == 0usize or self.same_column(column, probe) {
@@ -263,13 +278,13 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     row.head = probe.next;
                 }
             }
-            selected.try_push(row)!;
+            self.work_rows.try_push(row)!;
         }
         if not column.stable {
-            return self.compile(selected.as_slice(), depth + 1usize);
+            return self.compile_staged(selected, depth + 1usize);
         }
         self.known.try_push(Observation { column: column, key: key })!;
-        let child = self.compile(selected.as_slice(), depth + 1usize)!;
+        let child = self.compile_staged(selected, depth + 1usize)!;
         let _ = self.known.pop();
         child
     }
@@ -287,7 +302,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
     -- once, pruning siblings eliminated by earlier observations.
     fn live_cases(
         *self,
-        rows: Slice<Row>,
+        rows: ExtraSlice,
         column: Probe,
         depth: usize,
     ) -> ![AllocErr, BodyErr] Vec<Probe, .A = A, .allocator = alloc> {
@@ -300,8 +315,8 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         -- while exploring the frontier, so the remaining fuel is unique.
         let stamp = self.fuel.*;
 
-        for i in 0usize..rows.len() {
-            let head? = rows[i].head.* else { break; }
+        for i in 0usize..rows.len_usize() {
+            let head? = self.work_rows.get(rows.start_usize() + i).unwrap().head else { break; }
             pending.try_push(head)!;
 
             while not pending.is_empty() {
@@ -351,28 +366,28 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     fn dispatch_bitvec_literal(
         *self,
-        rows: Slice<Row>,
+        rows: ExtraSlice,
         probe: Probe,
         cube: BitCube,
         depth: usize,
     ) -> ![AllocErr, BodyErr] DecisionIdx {
-        let first = rows[0usize].*;
+        let first = self.work_rows.get(rows.start_usize()).unwrap();
         let rem = self.current_bit_remaining(probe.domain_path, probe.domain_scope, probe.bit_width)!;
 
         if not rem.intersects_cube(cube) {
-            return self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize);
+            return self.compile(row_tail(rows, 1usize)!, depth + 1usize);
         }
 
-        var next = Vec<Row, .A = A, .allocator = alloc>.new();
-        next.try_push(Row { arm: first.arm, head: probe.next })!;
-        for i in 1usize..rows.len() {
-            next.try_push(rows[i].*)!;
+        let next = self.work_rows.len();
+        self.work_rows.try_push(Row { arm: first.arm, head: probe.next })!;
+        for i in 1usize..rows.len_usize() {
+            self.work_rows.try_push(self.work_rows.get(rows.start_usize() + i).unwrap())!;
         }
 
         -- Tautology on the remaining uncovered bit-cube set: no runtime test or
         -- unreachable `.fail` fallback is needed.
         if rem.is_covered_by(cube) {
-            return self.compile(next.as_slice(), depth + 1usize);
+            return self.compile_staged(next, depth + 1usize);
         }
 
         let yes_rem = rem.try_intersect_cube(cube)!;
@@ -388,7 +403,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     remaining: yes_rem,
                 },
             )!;
-        let yes_res = self.compile(next.as_slice(), depth + 1usize);
+        let yes_res = self.compile_staged(next, depth + 1usize);
         let _ = self.bit_states.pop();
         let yes = yes_res!;
 
@@ -406,11 +421,11 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                         remaining: no_rem,
                     },
                 )!;
-            let no_res = self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize);
+            let no_res = self.compile(row_tail(rows, 1usize)!, depth + 1usize);
             let _ = self.bit_states.pop();
             no_res!
         } else {
-            self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize)!
+            self.compile(row_tail(rows, 1usize)!, depth + 1usize)!
         }
 
         self
@@ -426,7 +441,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             )
     }
 
-    fn dispatch(*self, rows: Slice<Row>, column: Probe, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
+    fn dispatch(*self, rows: ExtraSlice, column: Probe, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
         if column.kind == DecisionKind.test_literal and column.bit_width > 0u32 {
             if self.probe_bit_cube(column) is cube? do {
                 return self.dispatch_bitvec_literal(rows, column, cube, depth);
@@ -507,7 +522,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     fn dispatch_int_literals(
         *self,
-        rows: Slice<Row>,
+        rows: ExtraSlice,
         column: Probe,
         dom: IntDomain,
         depth: usize,
@@ -600,14 +615,14 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         fallback.unwrap()
     }
 
-    fn compile(*self, rows: Slice<Row>, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
+    fn compile(*self, rows: ExtraSlice, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
         self.burn(depth)!;
         if rows.is_empty() {
             self.exhaustive.* = false;
 
             return self.emit(DecisionNode { kind: .fail });
         }
-        let first = rows[0usize].*;
+        let first = self.work_rows.get(rows.start_usize()).unwrap();
         let index? = first.head else {
             let arm = self.body.*.arms.get_ref(first.arm.as(usize)).unwrap();
             arm.reachable.* = true;
@@ -616,30 +631,30 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
 
         -- Expand alternatives only when they reach the head of a row.
-        for i in 0usize..rows.len() {
-            let cell? = rows[i].head.* else { break; }
+        for i in 0usize..rows.len_usize() {
+            let cell? = self.work_rows.get(rows.start_usize() + i).unwrap().head else { break; }
             let p = self.probes.get(cell).unwrap();
 
             if p.choice {
-                var expanded = Vec<Row, .A = A, .allocator = alloc>.new();
-                for j in 0usize..rows.len() {
-                    let row = rows[j].*;
+                let expanded = self.work_rows.len();
+                for j in 0usize..rows.len_usize() {
+                    let row = self.work_rows.get(rows.start_usize() + j).unwrap();
 
                     if j == i {
-                        expanded.try_push(Row { arm: row.arm, head: p.next })!;
-                        expanded.try_push(Row { arm: row.arm, head: p.alternative })!;
+                        self.work_rows.try_push(Row { arm: row.arm, head: p.next })!;
+                        self.work_rows.try_push(Row { arm: row.arm, head: p.alternative })!;
                     } else {
-                        expanded.try_push(row)!;
+                        self.work_rows.try_push(row)!;
                     }
                 }
 
-                return self.compile(expanded.as_slice(), depth + 1usize);
+                return self.compile_staged(expanded, depth + 1usize);
             }
         }
 
         let dead_row = self.row_is_contradicted(first.head)!;
         if dead_row {
-            return self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize);
+            return self.compile(row_tail(rows, 1usize)!, depth + 1usize);
         }
 
         let probe = self.probes.get(index).unwrap();
@@ -647,10 +662,10 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             return self.dispatch(rows, probe, depth);
         }
 
-        var next = Vec<Row, .A = A, .allocator = alloc>.new();
-        next.try_push(Row { arm: first.arm, head: probe.next })!;
-        for i in 1usize..rows.len() {
-            next.try_push(rows[i].*)!;
+        let next = self.work_rows.len();
+        self.work_rows.try_push(Row { arm: first.arm, head: probe.next })!;
+        for i in 1usize..rows.len_usize() {
+            self.work_rows.try_push(self.work_rows.get(rows.start_usize() + i).unwrap())!;
         }
 
         if probe.kind == DecisionKind.guard and probe.pattern.is_some() {
@@ -670,10 +685,10 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                             let rem =
                                 self.current_int_remaining(probe.domain_path, probe.domain_scope, dom)!;
                             if not rem.intersects_set(gset.ref) {
-                                return self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize);
+                                return self.compile(row_tail(rows, 1usize)!, depth + 1usize);
                             }
                             if rem.is_subset_of(gset.ref) {
-                                return self.compile(next.as_slice(), depth + 1usize);
+                                return self.compile_staged(next, depth + 1usize);
                             }
                             let yes_rem = rem.try_intersect_set(gset.ref)!;
                             let no_rem = rem.try_subtract_set(gset.ref)!;
@@ -689,7 +704,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                                         remaining: yes_rem,
                                     },
                                 )!;
-                            let yes_res = self.compile(next.as_slice(), depth + 1usize);
+                            let yes_res = self.compile_staged(next, depth + 1usize);
                             let _ = self.int_states.pop();
                             let yes = yes_res!;
 
@@ -705,7 +720,7 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                                         remaining: no_rem,
                                     },
                                 )!;
-                            let no_res = self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize);
+                            let no_res = self.compile(row_tail(rows, 1usize)!, depth + 1usize);
                             let _ = self.int_states.pop();
                             let no = no_res!;
                             return self
@@ -725,19 +740,19 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
         }
 
-        let yes = self.compile(next.as_slice(), depth + 1usize)!;
+        let yes = self.compile_staged(next, depth + 1usize)!;
         var no: ?DecisionIdx = null;
         if probe.kind == DecisionKind.guard {
             var start = 1usize;
 
             -- Arm guards run after the alternative has committed.
             if probe.pattern.is_none() {
-                while start < rows.len() and rows[start].arm.* == first.arm {
+                while start < rows.len_usize() and self.work_rows.get(rows.start_usize() + start).unwrap().arm == first.arm {
                     start += 1usize;
                 }
             }
 
-            no = self.compile(rows.subslice_from(start).unwrap(), depth + 1usize)!;
+            no = self.compile(row_tail(rows, start)!, depth + 1usize)!;
         }
         self
             .emit(

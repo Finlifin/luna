@@ -131,6 +131,33 @@ test first_open_type_and_backpressure {
     std.panic.assert_eq(budget.peak_bytes(), budget.capacity());
 }
 
+test witness_and_match_replay_can_read_their_own_growing_tables {
+    var b = BodyIrBuilder.new(owner());
+    let init = RuntimeDelivery { target_hole: 7u16, source: .omitted_default_global }
+    let _ = b.push_delivery(init).unwrap();
+    let value = b.push_expr(RawOp.lit_i64, 9u64, num());
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let arms = [MatchArm { pattern: wild, body: value }];
+    let _ = b.compile_match(num(), arms.as_slice()).unwrap();
+    for i in 0usize..64usize {
+        let old = b.body.deliveries_slice().slice(i, i + 1usize).unwrap();
+        let id = b.install_witness(implementation(), Slice<TypeRef>.empty(), old).unwrap();
+        let span = b.body.witness_of(id).unwrap().env_deliveries;
+        std.panic.assert_eq(span.start_usize(), i + 1usize);
+        let saved = b.body.deliveries.get(i + 1usize).unwrap();
+        std.panic.assert_eq(saved.target_hole, init.target_hole);
+        std.panic.assert_eq(saved.source, init.source);
+
+        let prior = b.body.arms_slice().slice(i, i + 1usize).unwrap();
+        let plan = b.compile_match(num(), prior).unwrap();
+        let record = b.body.plan_of(plan).unwrap();
+        std.panic.assert(record.is_exhaustive and b.body.validate_plan(record));
+        std.panic.assert_eq(record.arms.start_usize(), i + 1usize);
+        let latest = b.body.arms.get(i + 1usize).unwrap();
+        std.panic.assert(latest.reachable and latest.pattern == wild and latest.body == value);
+    }
+}
+
 test matrix_guard_and_stable_tag {
     var b = BodyIrBuilder.new(owner());
     let one = b.push_expr(RawOp.lit_i64, 1u64, num());
@@ -329,6 +356,21 @@ test refused_second_reservation_keeps_all_lengths {
     }
     std.panic.assert(refused);
     std.panic.assert(b.body.patterns.spans.capacity() > 0usize);
+    std.panic.assert(before == b.checkpoint());
+
+    -- The cold payload fits in the allocator, the hot row still does not.
+    let tail = [BodyOperand.absent];
+    let expression = b.packet_expr(RawOp.block, .word(0u32), tail.as_slice(), num());
+    std.panic.assert(expression matches error AllocErr.InvalidLayout);
+    std.panic.assert(b.body.extra.capacity() > 0usize and before == b.checkpoint());
+
+    let empty = [BodyOperand.word(0u32)];
+    let pattern = b.packet_pattern(RawPatOp.record, .decl(owner()), empty.as_slice());
+    std.panic.assert(pattern matches error AllocErr.InvalidLayout);
+    std.panic.assert(b.body.patterns.extra.capacity() > 0usize and before == b.checkpoint());
+
+    let witness = b.install_witness(implementation(), [num()].as_slice(), Slice<RuntimeDelivery>.empty());
+    std.panic.assert(witness matches error AllocErr.InvalidLayout);
     std.panic.assert(before == b.checkpoint());
 }
 

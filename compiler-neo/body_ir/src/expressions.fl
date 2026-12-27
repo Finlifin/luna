@@ -113,12 +113,11 @@ impl:expr_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator
             return error BodyErr.InvalidExpression while args[i].*.index() >= self.body.expr_count();
         }
         self.body.extra.reserve(range.len_usize())!;
-        let id = self.body.push_expr(op, pack2(key, range.start()), ty, span)!;
         self.body.extra.push(args.len().as(u32))!;
         for i in 0usize..args.len() {
             self.body.extra.push(args[i].*.raw_u32())!;
         }
-        id
+        self.publish_expr(op, key, range, ty, span)
     }
 
     pub fn block(

@@ -94,6 +94,7 @@ struct Matrix where A :- Allocator, quote alloc: lift *A {
     subject: TypeRef,
     paths: Vec<u32, .A = A, .allocator = alloc>,
     probes: Vec<Probe, .A = A, .allocator = alloc>,
+    work_rows: Vec<Row, .A = A, .allocator = alloc>,
     domains: Slice<VariantDomain>,
     errors: Slice<TermId>,
     error_domains: ErrorPatternDomains,
@@ -578,6 +579,7 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
             subject: subject,
             paths: Vec<u32, .A = A, .allocator = alloc>.new(),
             probes: Vec<Probe, .A = A, .allocator = alloc>.new(),
+            work_rows: Vec<Row, .A = A, .allocator = alloc>.new(),
             domains: domains,
             errors: errors,
             error_domains: error_domains,
@@ -606,7 +608,6 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
                 and ids[i - 1usize].*.index() >= id.index();
         }
 
-        var rows = Vec<Row, .A = A, .allocator = alloc>.new();
         for i in 0usize..domains.len() {
             let domain = domains[i].*;
 
@@ -619,8 +620,12 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
             }
         }
 
-        for i in 0usize..arms.len() {
-            var arm = arms[i].*;
+        -- A replay can refer to a previous arm range of this body.
+        -- Transfer it once before lowering, then read the stable indices.
+        self.body.arms.try_extend_from_slice(arms)!;
+        for i in 0usize..range.len_usize() {
+            let index = range.start_usize() + i;
+            var arm = self.body.arms.get(index).unwrap();
             arm.reachable = false;
             return error BodyErr.InvalidExpression while arm.body.index() >= self.body.expr_count();
 
@@ -636,11 +641,11 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
 
             let head =
                 matrix.lower(arm.pattern.raw_u32(), self.body.pat_count(), ExtraSlice.EMPTY, tail, 0usize)!;
-            rows.try_push(Row { arm: range.start() + i.as(u32), head: head })!;
-            self.body.arms.try_push(arm)!;
+            matrix.work_rows.try_push(Row { arm: range.start() + i.as(u32), head: head })!;
+            self.body.arms.set(index, arm);
         }
 
-        let root = matrix.compile(rows.as_slice(), 0usize)!;
+        let root = matrix.compile_staged(0usize, 0usize)!;
         let plan = CompactMatchPlan {
             scrutinee_ty: subject,
             root_decision: root.index().as(u32),

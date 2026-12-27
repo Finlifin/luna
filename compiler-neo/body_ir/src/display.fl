@@ -539,13 +539,19 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn words(
         *self,
         name: str,
-        data: Slice<u32>,
+        patterns: bool,
         tags: Slice<Word>,
         offset: usize,
     ) -> !DecideAllocErr(alloc) void {
         self.begin(name)!;
-        for i in 0usize..data.len() {
-            let word = self.number(data[i].*, tags[offset + i].*)!;
+        let count = if patterns { self.body.*.patterns.extra.len() } else { self.body.*.extra.len() }
+        for i in 0usize..count {
+            let raw = if patterns {
+                self.body.*.patterns.extra.get(i).unwrap()
+            } else {
+                self.body.*.extra.get(i).unwrap()
+            }
+            let word = self.number(raw, tags[offset + i].*)!;
             format_into(self.line, "{}", word)!;
             self.items.push(self.docs.text(self.line.as_str())!)!;
             self.line.clear();
@@ -579,8 +585,8 @@ where
     printer.expressions(pool)!;
     printer.patterns()!;
     let tags = luna_base.deliver_domain_alloc<alloc>(BodyErr, body.extra_tags())!;
-    printer.words("extra", body.extra_slice(), tags.as_slice(), 0usize)!;
-    printer.words("pat-extra", body.pat_extra_slice(), tags.as_slice(), body.extra_slice().len())!;
+    printer.words("extra", false, tags.as_slice(), 0usize)!;
+    printer.words("pat-extra", true, tags.as_slice(), body.extra_slice().len())!;
     let all = printer.docs.sexpr(printer.sections.as_slice())!;
     let result = printer.docs.render(all, width)!;
     BodyIrDisplay<.A = A, .allocator = alloc> { text: result }

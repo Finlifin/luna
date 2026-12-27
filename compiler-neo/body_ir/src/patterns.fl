@@ -152,7 +152,6 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
         }
 
         words.reserve(count)!;
-        let id = self.push_pattern(op, pack2(head, range.start()), .span = span)!;
         if tag is index? do {
             words.push(index)!;
         }
@@ -168,6 +167,6 @@ impl:pat_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator,
 
             words.push(fields[i].*.raw_u32())!;
         }
-        id
+        self.publish_pattern(op, head, range, span)
     }
 }

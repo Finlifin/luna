@@ -1,6 +1,6 @@
 {-
     Typed append operations validate body-local references before publishing
-    rows. All writes involving multiple cold columns reserve storage first.
+    rows. Staged payloads roll back if their hot row cannot be published.
     A builder owns exactly one body. No parallel graph or solver cache.
 -}
 use body.{
@@ -230,6 +230,31 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         slot
     }
 
+    -- Payloads can borrow a row which publication might relocate. Write
+    -- their validated words into the independent extra slab first and
+    -- discard that suffix if publication cannot reserve its hot columns.
+    fn publish_expr(
+        *self, op: RawOp, key: u32, payload: ExtraSlice, ty: TypeRef, span: ItemRelSpan,
+    ) -> !DecideAllocErr(alloc) ExprId {
+        let pending = self.body.try_push_expr(op, pack2(key, payload.start()), ty, span);
+        if pending matches error _ { self.body.extra.truncate(payload.start_usize()); }
+        deliver_alloc<alloc>(pending)
+    }
+
+    fn publish_pattern(
+        *self, op: RawPatOp, key: u32, payload: ExtraSlice, span: ItemRelSpan,
+    ) -> !DecideAllocErr(alloc) PatId {
+        let pending = self.try_push_pattern(op, pack2(key, payload.start()), span);
+        if pending matches error _ { self.body.patterns.extra.truncate(payload.start_usize()); }
+        deliver_alloc<alloc>(pending)
+    }
+
+    fn append_deliveries(*self, deliveries: Slice<RuntimeDelivery>) -> !AllocErr void {
+        self.body.witnesses.try_reserve(1usize)!;
+        -- The incoming range may be part of the delivery table itself.
+        self.body.deliveries.try_extend_from_slice(deliveries)
+    }
+
     -- Rebase the winning candidate's substitution and delivery slices
     -- into this body before allocating its sole witness identity.
     pub fn install_witness(
@@ -261,20 +286,16 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
             }
         }
 
-        self.body.witnesses.reserve(1usize)!;
-        self.body.deliveries.reserve(deliveries.len())!;
         self.body.extra.reserve(words)!;
-
         for i in 0usize..inputs.len() {
             let ty = inputs[i].*;
             self.body.extra.push(ty.core.raw_u32())!;
             self.body.extra.push(ty.env.raw_u32())!;
         }
 
-        for i in 0usize..deliveries.len() {
-            self.body.deliveries.push(deliveries[i].*)!;
-        }
-
+        let pending = self.append_deliveries(deliveries);
+        if pending matches error _ { self.body.extra.truncate(copy.impl_subst.start_usize()); }
+        deliver_alloc<alloc>(pending)!;
         self.body.witnesses.push(copy)!;
         slot
     }
