@@ -96,7 +96,7 @@ impl:control Writer {
         for i in 0usize..(s.root.as(usize) + 1usize) {
             let d = unit.decision(s, DecisionIdx.new(i).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
             self.mark(base.offset(i));
-            let (input, core) = self.projected(source, ty, d.path, s, subjects.as_slice())!;
+            let (input, core) = self.projected(source, ty, d.path, s, subjects.ref)!;
             d.action match {
                 .fail =>
                     if fail is other? do {

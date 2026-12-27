@@ -273,7 +273,10 @@ pub unsafe fn encode_utf8_raw(dst: *u8, cp: u32) -> usize {
     Returns `(code_point, byte_len)` or `null` if truncated, overlong, surrogate, or > U+10FFFF.
 -}
 ^inline_always
-pub unsafe fn decode_utf8_step(ptr: *u8, rem: usize) -> ?Tuple<u32, usize> {
+pub unsafe fn decode_utf8_step(ptr: *u8, rem: usize) -> ?Tuple<u32, usize>
+where
+    outcomes read(ptr),
+{
     return null while rem == 0usize;
     let width = lead_byte_width(ptr.*);
     return null while width == 0usize or rem < width;

@@ -82,6 +82,12 @@ impl:tagged Writer {
         let inner = m.layout(child)!;
         let niche = inner.niche;
         if payload is value? do {
+            -- A boolean is i1 in SSA. Its optional occupies a complete byte
+            -- with 2 reserved for absence. Zero-extend before storing it.
+            if niche == .bool_niche {
+                let byte = self.ir.cast(value, .integer(8u32), false, false)!;
+                return self.ir.reinterpret(byte, k);
+            }
             return self.ir.cast(value, k, false, false) while niche != .none;
             return self.ir.put(self.ir.number(k, 1u64), value, inner.align * 8u32, false);
         }
@@ -172,6 +178,9 @@ impl:tagged Writer {
             or decl.fields.len() == 0u32
             or kind_of(address) != .pointer;
         if decl.encoding is repr? do {
+            if repr.is_dst(self.frame.module.*.pool.*) {
+                return self.dst_tag(repr, address, decl.fields.len());
+            }
             let bits = self.ir.load(.integer(repr.width), addr_of(address));
             return self.encoded_tag(repr, bits, decl.fields.len());
         }
@@ -255,7 +264,7 @@ impl:tagged Writer {
         core: TermId,
         path: ExtraSlice,
         dispatch: luna_iir.Switch,
-        subjects: Slice<emit_control.Subject>,
+        subjects: *Vec<emit_control.Subject>,
     ) -> !LlvmBackendErr Tuple<Operand, TermId> {
         let m = self.frame.module.*;
 
@@ -285,7 +294,7 @@ impl:tagged Writer {
                             .ok_or(LlvmBackendErr.VerificationFailed)!;
                     let slot =
                         emit_control
-                            .subject_slot(subjects, source)
+                            .subject_slot(subjects.as_slice(), source)
                             .ok_or(LlvmBackendErr.VerificationFailed)!;
                     v = self.ir.load_slot(slot);
                     t = self.frame.core(source)!;
@@ -309,9 +318,21 @@ impl:tagged Writer {
                         let enum_ty =
                             TermId.from_raw(m.pool.*.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)!;
                         let decl = m.nominal(enum_ty).ok_or(LlvmBackendErr.VerificationFailed)!;
-                        return error LlvmBackendErr.VerificationFailed while decl.kind != .enumeration
-                            or decl.encoding.is_some();
+                        return error LlvmBackendErr.VerificationFailed while decl.kind != .enumeration;
                         let member = self.frame.member(enum_ty, tag.as(usize))!;
+                        if decl.encoding is repr? do {
+                            let raw = self.encoded_at(v, repr, tag)!;
+                            v = self.variant_payload(raw, enum_ty, tag, member)!;
+                            t = member;
+                            if m.pool.*.tag_of(t) == RawTermTag.record {
+                                let child = self.frame.member(t, field)!;
+                                v = self.ir.take(v, self.frame.field_offset(t, field)!, m.kind(child)!)!;
+                                t = child;
+                            } else {
+                                return error LlvmBackendErr.VerificationFailed while field != 0usize;
+                            }
+                            continue;
+                        }
                         var offset = m.layout(enum_ty)!.align;
                         if m.pool.*.tag_of(member) == RawTermTag.record {
                             let child = self.frame.member(member, field)!;

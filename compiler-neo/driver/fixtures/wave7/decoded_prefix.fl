@@ -1,0 +1,19 @@
+use std.text.decode_utf8_step;
+
+fn decoded(s: str, expected: u32, width: usize) -> bool
+where
+    outcomes read(s) and system(),
+{
+    return false while width.as(u64) > s.byte_length();
+    let (cp, used)? = unsafe { decode_utf8_step(s.ptr(), width) } else { return false; }
+    cp == expected and used == width
+}
+
+pub fn main() -> i32 {
+    return 1i32 while not decoded("A", 65u32, 1usize);
+    return 2i32 while not decoded("¢", 0xA2u32, 2usize);
+    return 3i32 while not decoded("€", 0x20ACu32, 3usize);
+    return 4i32 while not decoded("𐍈", 0x10348u32, 4usize);
+    let short = unsafe { decode_utf8_step("€".ptr(), 2usize) }
+    if short is _? do { 5i32 } else { 42i32 }
+}

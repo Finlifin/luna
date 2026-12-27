@@ -5,7 +5,7 @@
 -}
 use backend.LlvmBackendErr;
 use emit_fn.Writer;
-use ir_helpers.{Operand, kind_of}
+use ir_helpers.{Operand, addr_of, kind_of}
 use luna_iir.Construct;
 use luna_pool.{EnumRepr, RawTermTag, TermId}
 use std.prelude.*;
@@ -81,6 +81,71 @@ impl:discrete Writer {
         }
         return error LlvmBackendErr.VerificationFailed while not remaining.empty();
         result
+    }
+
+    fn dst_unit_bits(*self, repr: EnumRepr) -> !LlvmBackendErr u32 {
+        let .integer(bits) = self.frame.module.*.kind(repr.base)! else {
+            return error LlvmBackendErr.VerificationFailed;
+        }
+        return error LlvmBackendErr.VerificationFailed while not (bits matches 8u32 or 16u32 or 32u32 or 64u32);
+        bits
+    }
+
+    -- A shorter code may end at the last accessible unit. Emit a control
+    -- dependency for each tested prefix before accessing the next unit.
+    fn dst_tag(*self, repr: EnumRepr, address: Operand, count: u32) -> !LlvmBackendErr Operand {
+        let pool = self.frame.module.*.pool.*;
+        let bits = self.dst_unit_bits(repr)!;
+        let unit = LlvmTypeKind.integer(bits);
+        let domain = LlvmTypeKind.integer(32u32);
+        let result = self.ir.alloc_slot(domain);
+        let done = self.fresh();
+        for i in 0usize..count.as(usize) {
+            let leaf = repr.leaf(pool, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            return error LlvmBackendErr.VerificationFailed while leaf.is_range or leaf.var_width == 0u32
+                or leaf.var_width > 128u32 or leaf.var_width % bits != 0u32;
+            let next = self.fresh();
+            for j in 0u32..leaf.var_width / bits {
+                let shift = leaf.var_width - (j + 1u32) * bits;
+                let mask = leaf.mask.wrapping_shr(shift)'bitvec[0..64].as(u64);
+                let expected = leaf.value.wrapping_shr(shift)'bitvec[0..64].as(u64);
+                continue while mask.wrapping_shl(64u32 - bits) == 0u64;
+                let input = self.ir.load(unit, self.ir.at_offset(addr_of(address), j * (bits / 8u32)));
+                let masked = self.ir.math(.bit_and, input, self.ir.number(unit, mask));
+                let matched = self.ir.cmp(.eq, masked, self.ir.number(unit, expected));
+                let more = self.fresh();
+                self.branch(matched, more, next);
+                self.mark(more);
+            }
+            self.ir.store_slot(result, self.ir.number(domain, i.as(u64)));
+            self.jump(done);
+            self.mark(next);
+        }
+        self.ir.store_slot(result, self.ir.number(domain, u32.MAX.as(u64)));
+        self.jump(done);
+        self.join(done);
+        self.ir.load_slot(result)
+    }
+
+    -- After selection the matched leaf fixes the accessible width. Assemble
+    -- units in pattern order independently of target endianness.
+    fn encoded_at(*self, address: Operand, repr: EnumRepr, tag: u32) -> !LlvmBackendErr Operand {
+        let pool = self.frame.module.*.pool.*;
+        if not repr.is_dst(pool) {
+            return self.ir.load(.integer(repr.width), addr_of(address));
+        }
+        let bits = self.dst_unit_bits(repr)!;
+        let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        let width = leaf.var_width;
+        return error LlvmBackendErr.VerificationFailed while width == 0u32
+            or width > 128u32 or width % bits != 0u32;
+        var raw = self.ir.number(.integer(width), 0u64);
+        for i in 0u32..width / bits {
+            let ptr = self.ir.at_offset(addr_of(address), i * (bits / 8u32));
+            let input = self.ir.load(.integer(bits), ptr);
+            raw = self.ir.put(raw, input, width - (i + 1u32) * bits, false)!;
+        }
+        raw
     }
 
     fn encoded_tag(*self, repr: EnumRepr, input: Operand, count: u32) -> !LlvmBackendErr Operand {

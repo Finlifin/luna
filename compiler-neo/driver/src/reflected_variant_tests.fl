@@ -44,3 +44,11 @@ test native_optional_record_layout_selects_the_concrete_witness {
 test native_variadic_defaults_keep_their_lexical_declaration {
     expect_example("compiler-neo/driver/fixtures/wave7/default_collectors", 42i32);
 }
+
+test native_discrete_captures_respect_the_selected_prefix_width {
+    expect_example("compiler-neo/driver/fixtures/wave7/decoded_prefix.fl", 42i32);
+}
+
+test native_optional_booleans_keep_both_payloads_distinct_from_absence {
+    expect_example("compiler-neo/driver/fixtures/wave7/optional_bool.fl", 42i32);
+}
