@@ -69,6 +69,16 @@ where
     SA: Type,
     requires SA :- Allocator,
     quote salloc: lift *SA,
+    outcomes
+        modify(
+            strings,
+            A.as(Allocator).alloc_state_view(allocator),
+            SA.as(Allocator).alloc_state_view(salloc),
+        )
+            and read(tokens, map.buffer(), .external)
+            and write(.external)
+            and kill(strings.insertion_view(), .heap)
+            and system(),
 {
     var cursor = Cursor<map, file, A, allocator>.new(config);
     deliver_alloc<allocator>(cursor.load(tokens))!;
@@ -102,6 +112,16 @@ where
     quote salloc: lift *SA,
     quote old_map: *SourceMap,
     quote old_file: FileId,
+    outcomes
+        modify(
+            strings,
+            A.as(Allocator).alloc_state_view(alloc),
+            SA.as(Allocator).alloc_state_view(salloc),
+        )
+            and read(prev, new_tokens, old_map.buffer(), map.buffer(), .external)
+            and write(.external)
+            and kill(strings.insertion_view(), .heap)
+            and system(),
 {
     var cursor = Cursor<map, file, A, alloc>.new(ParseConfig.default_config());
     deliver_alloc<alloc>(cursor.load(new_tokens))!;

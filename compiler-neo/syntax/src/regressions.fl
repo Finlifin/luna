@@ -16,14 +16,17 @@ use tests.{issues, parse, scan}
 fn collect(
     tokens: *TokenStream<map, file>,
     strings: *StringPool,
-    count: *usize,
     config: ParseConfig,
-) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
-    parse_file(tokens, strings, .config = config)# {
+) -> Tuple<AstTree<map, file>, usize>
+where quote map: *SourceMap, quote file: FileId,
+{
+    var count = 0usize;
+    let tree: AstTree<map, file> = parse_file<map, file>(tokens, strings, .config = config)# {
         emit_diag(_) => {
-            count.* += 1usize;
+            count += 1usize;
         },
     }
+    return (tree, count);
 }
 
 fn check_file(path: str) {
@@ -35,8 +38,7 @@ fn check_file(path: str) {
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("scan"),
     }
-    var count = 0usize;
-    let tree = collect(tokens.ref, strings.ref, count.ref, ParseConfig.default_config());
+    let (tree, count) = collect(tokens.ref, strings.ref, ParseConfig.default_config());
     if count != 0usize {
         std.fmt.eprintln("{} diagnostics in {}", count, path);
     }
@@ -228,8 +230,7 @@ fn check_tags(text: str, expected: Slice<AstTag>) {
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
-    var count = 0usize;
-    let tree = collect(tokens.ref, strings.ref, count.ref, ParseConfig.default_config());
+    let (tree, count) = collect(tokens.ref, strings.ref, ParseConfig.default_config());
     std.panic.assert_eq(count, 0usize);
     for i in 0usize..expected.len() {
         std.panic.assert(count_tag(tree.ref, expected[i].*) > 0usize);
@@ -480,8 +481,7 @@ test missing_delimiters_preserve_following_declarations {
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
-    var count = 0usize;
-    let tree = collect(tokens.ref, strings.ref, count.ref, ParseConfig.default_config());
+    let (tree, count) = collect(tokens.ref, strings.ref, ParseConfig.default_config());
     std.panic.assert(count >= 2usize);
     std.panic.assert_eq(tree.top_levels().len(), 3usize);
     let tail = tree.top_levels()[2usize].*;
@@ -501,12 +501,10 @@ test recovery_and_budgets {
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
-    var count = 0usize;
-    let tree =
+    let (tree, count) =
         collect(
             tokens.ref,
             strings.ref,
-            count.ref,
             ParseConfig { max_depth: 4usize, max_attr_chain: 2usize },
         );
     std.panic.assert(count >= 4usize);
@@ -874,8 +872,7 @@ test if_statement_followed_by_do_block_splits_statements {
     var tokens1 = scan<map1.ref, file1>(strings1.ref)! {
         _ => std.panic.panic("lex"),
     }
-    var err1 = 0usize;
-    let tree1 = collect(tokens1.ref, strings1.ref, err1.ref, ParseConfig.default_config());
+    let (tree1, err1) = collect(tokens1.ref, strings1.ref, ParseConfig.default_config());
     std.panic.assert_eq(err1, 0usize);
     std.panic.assert_eq(count_tag(tree1.ref, AstTag.expr_post_lambda), 0usize);
 
@@ -888,8 +885,7 @@ test if_statement_followed_by_do_block_splits_statements {
     var tokens2 = scan<map2.ref, file2>(strings2.ref)! {
         _ => std.panic.panic("lex"),
     }
-    var err2 = 0usize;
-    let tree2 = collect(tokens2.ref, strings2.ref, err2.ref, ParseConfig.default_config());
+    let (tree2, err2) = collect(tokens2.ref, strings2.ref, ParseConfig.default_config());
     std.panic.assert_eq(err2, 0usize);
     std.panic.assert_eq(count_tag(tree2.ref, AstTag.expr_post_lambda), 1usize);
 }
@@ -913,8 +909,7 @@ test trailing_do_in_calls_method_chains_and_postfixes {
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
-    var errs = 0usize;
-    let tree = collect(tokens.ref, strings.ref, errs.ref, ParseConfig.default_config());
+    let (tree, errs) = collect(tokens.ref, strings.ref, ParseConfig.default_config());
     std.panic.assert_eq(errs, 0usize);
     std.panic.assert_eq(count_tag(tree.ref, AstTag.expr_post_lambda), 8usize);
 
@@ -982,8 +977,7 @@ test missing_expression_at_second_item_does_not_consume_its_delimiter {
     let file = map.add("missing.fl", text);
     var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref).unwrap();
-    var count = 0usize;
-    let tree = collect(tokens.ref, strings.ref, count.ref, ParseConfig.default_config());
+    let (tree, count) = collect(tokens.ref, strings.ref, ParseConfig.default_config());
     std.panic.assert(count > 0usize);
     let base = tree.top_levels()[1usize].byte_start.*;
     var seen = false;
