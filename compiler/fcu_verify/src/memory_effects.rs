@@ -7340,8 +7340,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::Let { binding, value } => {
-                let val_deps = self.eval_product(state, value);
+                let mut val_deps = self.eval_product(state, value);
                 if !state.diverged {
+                    // A reflected initializer can still be open in a template, even
+                    // when the destination has a concrete scalar type. Validate the
+                    // load above, then track only the dependencies the stored value
+                    // can actually carry. Keep explicit handles and quote witnesses.
+                    if !val_deps.is_empty() {
+                        let ty = self.body.locals[binding.index()].ty.core;
+                        if matches!(
+                            self.pt.fcu.pool.view(ty),
+                            semantic_pool::TermData::Primitive(_)
+                        ) && !type_may_carry_view(self.pt.fcu, ty, &self.view_protocol_traits)
+                        {
+                            val_deps.retain(|d| d.explicit_handle || d.env_witness);
+                        }
+                    }
                     state.declare_at(
                         binding,
                         expr,

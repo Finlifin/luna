@@ -922,6 +922,54 @@ where
 }
 
 #[test]
+fn reflected_scalar_copy_drops_the_source_borrow_only_after_reading() {
+    let dir = fresh_temp_dir("reflected-scalar-copy");
+    let source = r#"use std.prelude.*;
+struct Delta { amount: i64, }
+struct Writer { text: String, }
+impl Writer {
+    fn write(*self, piece: str) { self.text.push_str(piece); }
+    fn param(*self, v: *V)
+    where V, outcomes read(v)
+    {}
+}
+fn assignments(w: *Writer, values: *P) where P {
+    const fields = meta.reflection.record_field_names(P);
+    inline for i in 0..fields.len() {
+        const sym: Symbol = fields[i];
+        let v = meta.structs.field_ptr(values, sym);
+        inline if meta.structs.FieldType(P, sym) == Delta {
+            let amount: i64 = v.amount.*;
+            w.write("n");
+            w.param(amount.ref);
+        }
+    }
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "copied", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "pointer",
+            source.replace("let amount: i64 = v.amount.*;", "let amount = v.amount;"),
+        ),
+        (
+            "stale",
+            source.replace(
+                "let amount: i64 = v.amount.*;",
+                r#"w.write("m"); let amount: i64 = v.amount.*;"#,
+            ),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7302"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn projected_range_requires_an_independent_inline_owner() {
     let dir = fresh_temp_dir("projected-range-separation");
     let base = r#"use std.prelude.*;
