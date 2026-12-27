@@ -2247,6 +2247,35 @@ test inline_type_equality_narrows_inherent_methods_fields_and_optional_patterns 
     std.panic.assert_eq(code, luna_base.diag_codes.E2201.number);
 }
 
+test direct_type_applications_refine_only_matching_inline_branches {
+    let head =
+        "struct Delta { amount: i32, } "
+        "pure comptime fn Project(T: Type) -> Type { T } "
+        "fn read(p: *Project(T)) -> i32 where T { ";
+    let direct = std.fmt.format(
+        "{}inline if Project(T) == Delta {{ p.amount.* }} else {{ 0i32 }} }}",
+        head,
+    );
+    let reverse = std.fmt.format(
+        "{}inline if Delta != Project(T) {{ 0i32 }} else {{ p.amount.* }} }}",
+        head,
+    );
+    var code = 0u16;
+    let _ = expr_tests.program(direct.as_str(), code.ref)! {
+        err => std.panic.panic("direct type application failed {} {}", code, err'tag_name),
+    }
+    let _ = expr_tests.program(reverse.as_str(), code.ref)! {
+        err => std.panic.panic("reverse type application failed {} {}", code, err'tag_name),
+    }
+    let leak = std.fmt.format(
+        "{}inline if Project(T) == Delta {{ let _ = p.amount.*; }} p.amount.* }}",
+        head,
+    );
+    code = 0u16;
+    std.panic.assert(expr_tests.program(leak.as_str(), code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+}
+
 test inline_type_equality_narrows_trait_methods_and_open_trait_test_defers {
     var code = 0u16;
     let trait_narrow =

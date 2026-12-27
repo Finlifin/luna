@@ -399,6 +399,42 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         u.const_cases.push(unit_elab.ConstCase { slot_term: slot_term, values: leaves });
     }
 
+    fn pure_type_callee(*self, value: ExprId) -> ?luna_base.DeclId {
+        let body = self.unit.*.body.body;
+        let call = luna_body_ir.BodyExprView<.body = body> { id: value }
+        -- A method on a generic receiver carries its substitution on
+        -- the function reference. Argument labels can also select the
+        -- general call encoding. Neither changes the callee's identity.
+        let callee = call match {
+            .call(.simple { callee, ... }) => callee,
+            .call(.general { callee, environments, bindings, ... })
+                if environments.is_empty() and bindings.is_empty() => callee,
+            _ => return null,
+        }
+        let fn_ref = luna_body_ir.BodyExprView<.body = body> { id: callee }
+        let d = fn_ref match {
+            .constant(.function(decl)) => decl,
+            .call(.function { decl, ... }) => decl,
+            _ => return null,
+        }
+        return null while not sigs.is_pure_comptime_decl(fc, d);
+        d
+    }
+
+    -- A checked pure type application in an open comparison carries
+    -- the same identity as an immutable binding of that application.
+    -- Keep the full origin map and limit the observation to the trial.
+    fn type_comparison_operand(*self, id: HirNodeId, value: ExprId) -> ExprId {
+        return value while self.kind(id) != .call;
+        let d? = self.pure_type_callee(value) else { return value; }
+        let actual? = self.local_type(id).ok() else { return value; }
+        return value while fc.pool.tag_of(actual.core) != RawTermTag.comptime_call
+            or fc.pool.extra_word(actual.core, 0usize) != d.raw_u32()
+            or fc.pool.extra_word(actual.core, 1usize) != TermId.ty_type.raw_u32();
+        let bits = pack2(actual.core.raw_u32(), actual.env.raw_u32());
+        self.emit(self.node(id), RawOp.type_value, bits, ty(TermId.ty_type))
+    }
+
     -- A Type-valued constant keeps its physical slot for evaluation.
     -- An equation with its pure initializer is valid only in this block.
     fn local_equation(*self, id: HirNodeId, e: ExprId) {
@@ -410,23 +446,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let slot = body.locals_slice()[local.index()].*;
         return while slot.is_mutable or slot.ty != ty(TermId.ty_type);
 
-        let call = luna_body_ir.BodyExprView<.body = body> { id: value }
-        -- A method on a generic receiver carries its substitution on
-        -- the function reference. Argument labels can also select the
-        -- general call encoding. Neither changes the callee's identity.
-        let callee = call match {
-            .call(.simple { callee, ... }) => callee,
-            .call(.general { callee, environments, bindings, ... })
-                if environments.is_empty() and bindings.is_empty() => callee,
-            _ => return,
-        }
-        let fn_ref = luna_body_ir.BodyExprView<.body = body> { id: callee }
-        let d = fn_ref match {
-            .constant(.function(decl)) => decl,
-            .call(.function { decl, ... }) => decl,
-            _ => return,
-        }
-        return while not sigs.is_pure_comptime_decl(fc, d);
+        let d? = self.pure_type_callee(value) else { return; }
 
         let node = self.node(id);
         let init = self.child(node, node.children.len_usize() - 1usize).unwrap();

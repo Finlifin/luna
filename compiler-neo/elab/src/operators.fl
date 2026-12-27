@@ -444,7 +444,14 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             _ => t,
         }
 
-        let e = self.emit(n, op, pack2(a.raw_u32(), b.raw_u32()), out);
+        let args = if op == RawOp.type_equal and self.checking_inline.* and operands.is_some() {
+            let left = self.type_comparison_operand(self.child(n, 0usize)!, a);
+            let right_id = self.type_comparison_operand(self.child(n, 1usize)!, b);
+            pack2(left.raw_u32(), right_id.raw_u32())
+        } else {
+            pack2(a.raw_u32(), b.raw_u32())
+        }
+        let e = self.emit(n, op, args, out);
         let result = if symbol == "!=" and op != RawOp.int_ne {
             self.emit(n, RawOp.not_op, e.raw_u32().as(u64), out)
         } else {
