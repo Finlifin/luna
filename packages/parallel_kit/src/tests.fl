@@ -44,6 +44,18 @@ test run_range {
     check(pool.workers() == 3usize);
 }
 
+test explicit_worker_stack_size_runs_tasks {
+    let total = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    let output = total.ref;
+    var pool = ThreadPool<Add>.new(2usize, .stack_size = 8388608usize)! {
+        _ => std.process.abort(),
+    }
+    let stats = pool.parallel_for(0usize, 8usize, |i| Add { target: replicate(output), value: i }).unwrap();
+    check(stats.completed() == 8usize);
+    check(unsafe { total.as_ptr() }.load(AtomicOrdering.acquire) == 28usize);
+    check(total.strong_count() == 1usize);
+}
+
 test close_and_empty {
     check(ThreadPool<Add>.new(0usize) matches error PoolErr.NoWorkers);
     let counter = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));

@@ -11,6 +11,11 @@ use requests.DriverErr;
 use std.prelude.*;
 use std.sync.{Arc, Mutex, Send}
 
+-- Unoptimized elaboration can use over 2 MiB before the 256-level
+-- expression budget is reached. Reserve the usual main-thread capacity
+-- for analysis, including late body queries after incremental reuse.
+const ANALYSIS_STACK_BYTES: usize = 8usize * 1024usize * 1024usize;
+
 -- A failed job must not cancel siblings that can report independent
 -- errors. Track the package and owner of every failed registration.
 -- Successful workers do not touch the shared list.
@@ -623,7 +628,7 @@ fn analyze(
         cancellation.checkpoint(cancel)!;
         return result;
     }
-    var threads = ThreadPool<Job>.new(workers)! {
+    var threads = ThreadPool<Job>.new(workers, .stack_size = ANALYSIS_STACK_BYTES)! {
         _ => return error DriverErr.CompilationFailed,
     }
     let result = analyze_inputs(fc, inputs, workers, threads.ref, cancel, fuel, discard, revision, inc_ctx);
@@ -673,7 +678,7 @@ fn elaborate_skipped_bodies(
     let ok = if workers <= 1usize {
         dispatch(null, group, count)
     } else {
-        var threads = ThreadPool<Job>.new(workers)! {
+        var threads = ThreadPool<Job>.new(workers, .stack_size = ANALYSIS_STACK_BYTES)! {
             _ => return error DriverErr.CompilationFailed,
         }
         dispatch(threads.ref, group, count)

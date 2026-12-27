@@ -51,7 +51,7 @@ where
 
     -- Hosted workers use the platform C runtime's thread setup, including
     -- independent TLS for the dynamic loader and C/C++ libraries.
-    pub fn try_new(workers: usize, comptime .hosted: bool = false) -> ![AllocErr, IoErr, PoolErr] Self {
+    pub fn try_new(workers: usize, comptime .hosted: bool = false, .stack_size: ?usize = null) -> ![AllocErr, IoErr, PoolErr] Self {
         return error PoolErr.NoWorkers while workers == 0usize;
         inline if not (build.target.is_linux() or build.target.is_unix()) {
             return error PoolErr.Unsupported;
@@ -75,10 +75,15 @@ where
 
             -- SAFETY: `channel` points into `Box<Shared<T>>` at a stable heap address and
             -- `ThreadPool.drop` joins every started worker before releasing `shared`.
+            let builder = ThreadBuilder<.A = A, .allocator = alloc>.new();
+            let configured = if stack_size is bytes? do {
+                builder.stack_size(bytes)
+            } else {
+                builder
+            }
             let handle =
                 unsafe {
-                    ThreadBuilder<.A = A, .allocator = alloc>
-                        .new()
+                    configured
                         .spawn_unchecked(
                             || {
                                 channel.serve(worker);
@@ -91,13 +96,13 @@ where
         pool
     }
 
-    pub fn new(workers: usize, comptime .hosted: bool = false) -> !DecideAllocErr(alloc) ![IoErr, PoolErr] Self {
+    pub fn new(workers: usize, comptime .hosted: bool = false, .stack_size: ?usize = null) -> !DecideAllocErr(alloc) ![IoErr, PoolErr] Self {
         inline if is_default_allocator(alloc) {
-            Self.try_new(workers, .hosted = hosted)! {
+            Self.try_new(workers, .hosted = hosted, .stack_size = stack_size)! {
                 AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
             }
         } else {
-            Self.try_new(workers, .hosted = hosted)
+            Self.try_new(workers, .hosted = hosted, .stack_size = stack_size)
         }
     }
 
