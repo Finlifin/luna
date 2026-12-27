@@ -928,18 +928,34 @@ test empty_enum_and_nested_product_concatenation_layout {
 use slice_table.SliceTable;
 use std.mem.DefaultAllocator;
 
+fn intern_collision(
+    table: *SliceTable<RuntimeAtom, DefaultAllocator, DefaultAllocator.default>,
+    input: Slice<RuntimeAtom>,
+) -> u32 {
+    if table.candidates(0u64).find(input) is existing? do {
+        return existing;
+    }
+    let pending = table.prepare(0u64, input.len()).unwrap();
+    table.values.try_extend_from_slice(input).unwrap();
+    table.publish(pending).unwrap()
+}
+
 test environment_index_compares_the_full_payload_on_hash_collisions {
     var table = SliceTable<RuntimeAtom, DefaultAllocator, DefaultAllocator.default>.new();
     let first = [RuntimeAtom.local_slot(8u32)];
     let second = [RuntimeAtom.local_slot(9u32)];
     let pair = [first[0usize].*, second[0usize].*];
-    let a = table.intern(0u64, first.as_slice()).unwrap();
-    let b = table.intern(0u64, second.as_slice()).unwrap();
-    let c = table.intern(0u64, pair.as_slice()).unwrap();
+    let a = intern_collision(table.ref, first.as_slice());
+    std.panic.assert(table.prepare(0u64, second.len(), .last_id = 1u32) matches error _);
+    std.panic.assert_eq(table.values.len(), 1usize);
+    std.panic.assert_eq(table.candidates(0u64).find(first.as_slice()), a);
+    std.panic.assert(table.candidates(0u64).find(second.as_slice()).is_none());
+    let b = intern_collision(table.ref, second.as_slice());
+    let c = intern_collision(table.ref, pair.as_slice());
     std.panic.assert(a != b and a != c and b != c);
-    std.panic.assert_eq(table.intern(0u64, first.as_slice()).unwrap(), a);
-    std.panic.assert_eq(table.intern(0u64, second.as_slice()).unwrap(), b);
-    std.panic.assert_eq(table.intern(0u64, pair.as_slice()).unwrap(), c);
+    std.panic.assert_eq(intern_collision(table.ref, first.as_slice()), a);
+    std.panic.assert_eq(intern_collision(table.ref, second.as_slice()), b);
+    std.panic.assert_eq(intern_collision(table.ref, pair.as_slice()), c);
 }
 
 test sized_integers_keep_sign_and_bitvector_identity {
