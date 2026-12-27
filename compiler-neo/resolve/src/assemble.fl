@@ -346,6 +346,16 @@ impl Builder {
             -- Only module items enter the queue. Inspect direct children of
             -- nominal declarations here without adding their members to it.
             let tag = tree.tag(node);
+            if not self.tree.expansions.is_empty() {
+                let view = AstNodeView<map, file, .tree = tree> { id: node }
+                if not (view matches .item(_)) {
+                    let trace = self.tree.expansions.as_slice();
+                    if origins.original(span, trace).expansion.is_some() {
+                        let error_kind = macro_diagnostics.failure(.InvalidItemExpansion, span, null, trace)#;
+                        return error ResolveErr.MacroFailed(error_kind);
+                    }
+                }
+            }
             if remaining != 0usize and (tag matches .item_impl_use? or .item_struct? or .item_enum?) {
                 let direct = tag == AstTag.item_impl_use;
                 let parent = if direct {
@@ -495,6 +505,16 @@ impl Builder {
                 },
             }
 
+            if not failed {
+                let batch = template_stream.expand_templates(
+                    tokens.ref, self.tree.expansions.as_slice(), depth, budget,
+                )#! {
+                    err => return error ResolveErr.MacroFailed(err),
+                }
+                if batch is changes? do {
+                    return changes;
+                }
+            }
             parse_file(tokens.ref, strings)# {
                 emit_diag(d) => {
                     diagnosed = true;

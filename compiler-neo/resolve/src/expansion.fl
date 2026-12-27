@@ -1,6 +1,6 @@
 {-
-    File expansion follows the syntax tree, never a search through source
-    text. A batch creates a fresh immutable source snapshot. Each replacement
+    Construction macros follow syntax after lexical template substitution.
+    A batch creates a fresh immutable source snapshot. Each replacement
     stores its call range, resulting range, and observed external input.
 -}
 use construction.MacroRegistry;
@@ -11,7 +11,6 @@ use macro_diagnostics.failure;
 use macro_scope.{MacroScope, Target}
 use macros.MacroBudget;
 use macros.{MacroCallKind, MacroCallSite, MacroErr, MacroExpander, MacroExpansion, expand_macro}
-use ordered_map.OrderedMap;
 use scopes.{ModuleTree, ResolveErr}
 use source_map.{FileId, SourceMap}
 use sources.PackageSources;
@@ -82,6 +81,16 @@ impl Changes {
     }
 }
 
+-- Each record owns both separators so later byte offsets translate by
+-- precisely the difference between the generated and original spans.
+fn append_output(output: *String, file: FileId, id: ExpansionId, text: str, rest: str) -> DiagSpan {
+    let mark = output.len().as(u32);
+    templates.append_fragment(output, text);
+    let tail = luna_lex.splice_separator(output.as_str(), rest);
+    output.push_str(tail);
+    DiagSpan.new(file, mark, output.len().as(u32) - mark, .expansion = id)
+}
+
 fn offset(id: TokenId, delta: u32) -> TokenId = TokenId.new(id.raw_u32() + delta).unwrap();
 
 fn expand_file(
@@ -99,8 +108,6 @@ fn expand_file(
 ) -> #emit_diag !MacroErr ?Changes where quote map: *SourceMap, quote file: FileId {
     let source? = map.text(file) else { return error MacroErr.InvalidMacroArgument; }
     let path? = map.name(file) else { return error MacroErr.InvalidMacroArgument; }
-    var context = String.new();
-    var definitions = OrderedMap<SymId, DiagSpan>.new();
     var expander = MacroExpander { next: trace.len().as(u32) + 1u32 }
     var scope = MacroScope.new(strings, registry, package, caller);
     var replacements = Vec<Replacement>.new();
@@ -110,8 +117,7 @@ fn expand_file(
     for i in 0usize..ast.len() {
         let node = AstId.new(i.as(u32)).unwrap();
         let tag = ast.tag(node).unwrap();
-        continue while tag != .item_macro_define
-            and tag != .item_macro_call
+        continue while tag != .item_macro_call
             and tag != .expr_macro_call
             and tag != .item_macro_use;
         let first = ast.first_token(node).unwrap();
@@ -138,128 +144,72 @@ fn expand_file(
             return error failure(.InvalidMacroArgument, span, null, trace)#;
         }
 
-        if tag == AstTag.item_macro_define {
-            let _ = definitions.insert(name, span);
-            context.push_str(source.slice(start, end).unwrap());
-            context.push_char('\n');
-            templates.validate_definition(source.slice(start, end).unwrap(), context.as_str())! {
-                err => return error failure(err, span, null, trace)#,
-            }
-            continue;
-        }
-
         -- Skip enclosing calls until the next pass if an inner call changed.
         continue while start < cursor;
         var included_argument: ?DiagSpan = null;
-        var definition = "";
         var declaration: ?DiagSpan = null;
         var provider_index: ?usize = null;
         var input = source.slice(start, end).unwrap();
-        var kind = MacroCallKind.template_define;
+        var kind = MacroCallKind.construct_macro;
 
         if ast.token_kind(first) == TokenKind.punct_dollar {
-            let declared? = definitions.get(name) else {
-                return error failure(.UnknownMacro, span, null, trace)#;
-            }
+            return error failure(.UnknownMacro, span, null, trace)#;
+        }
+        let qualified = ast.token_kind(offset(first, 2u32)) == TokenKind.punct_dot;
+        var target = offset(first, 1u32);
+        var resolved: ?Target = null;
+        var suggestion: ?Tuple<DiagSpan, str> = null;
 
-            if declared.end() > span.start {
-                return error failure(.UnknownMacro, span, null, trace)#;
-            }
+        if not qualified {
+            resolved = scope.unqualified(name, span, trace)#!;
+        } else if scope.root(name) is path? do {
+            var prefix = path;
 
-            declaration = declared;
-            definition = source.slice(declared.start.as(u64), declared.end().as(u64)).unwrap();
-        } else {
-            let qualified = ast.token_kind(offset(first, 2u32)) == TokenKind.punct_dot;
-            var target = offset(first, 1u32);
-            var resolved: ?Target = null;
-            var suggestion: ?Tuple<DiagSpan, str> = null;
+            while ast.token_kind(offset(target, 1u32)) == TokenKind.punct_dot {
+                target = offset(target, 2u32);
+                let text = ast.token_text(target).unwrap_or("");
+                let member? = strings.lookup(text) else { break; }
+                resolved = scope.lookup(prefix, member);
 
-            if not qualified {
-                resolved = scope.unqualified(name, span, trace)#!;
-            } else if scope.root(name) is path? do {
-                var prefix = path;
-
-                while ast.token_kind(offset(target, 1u32)) == TokenKind.punct_dot {
-                    target = offset(target, 2u32);
-                    let text = ast.token_text(target).unwrap_or("");
-                    let member? = strings.lookup(text) else { break; }
-                    resolved = scope.lookup(prefix, member);
-
-                    if resolved.is_none() and scope.builtin_root == prefix.root {
-                        let names = if prefix.strings {
-                            ["raw", "raw_aligned"]
-                        } else {
-                            ["include_str", "include_bytes"]
-                        }
-
-                        if best_did_you_mean(text, names.as_slice()) is index? do {
-                            suggestion = (ast.token_span(target).unwrap(), names[index].*);
-                        }
-                    }
-
-                    break while ast.token_kind(offset(target, 1u32)) != TokenKind.punct_dot;
-                    let .namespace(next)? = resolved else {
-                        resolved = null;
-                        break;
-                    }
-
-                    prefix = next;
-                }
-            }
-
-            let selected? = resolved else {
-                return error failure(.UnknownMacro, span, null, trace, .suggestion = suggestion)#;
-            }
-
-            scope.check_access(selected, span, trace)#!;
-            selected match {
-                .namespace(_) => return error failure(.UnknownMacro, span, null, trace)#,
-                .builtin(selected_kind) => {
-                    kind = selected_kind;
-
-                    if kind matches .builtin_raw or .builtin_raw_aligned {
-                        let open = offset(target, 1u32);
-                        if
-                            ast.token_kind(open) != TokenKind.punct_lbrace
-                                or ast.token_kind(last) != TokenKind.punct_rbrace
-                        {
-                            return error failure(.InvalidAstInput, span, null, trace)#;
-                        }
-
-                        input =
-                            source
-                                .slice(
-                                    ast.token_span(open).unwrap().end().as(u64),
-                                    ast.token_span(last).unwrap().start.as(u64),
-                                )
-                                .unwrap();
+                if resolved.is_none() and scope.builtin_root == prefix.root {
+                    let names = if prefix.strings {
+                        ["raw", "raw_aligned"]
                     } else {
-                        if
-                            last.index() != target.index() + 3usize
-                                or ast.token_kind(offset(target, 1u32)) != TokenKind.punct_lparen
-                                or ast.token_kind(offset(target, 2u32)) != TokenKind.lit_str_plain
-                                or ast.token_kind(last) != TokenKind.punct_rparen
-                        {
-                            return error failure(.InvalidAstInput, span, null, trace)#;
-                        }
-
-                        included_argument = ast.token_span(offset(target, 2u32));
-                        input = ast.token_text(offset(target, 2u32)).unwrap();
+                        ["include_str", "include_bytes"]
                     }
-                },
 
-                .construction(index) => {
-                    provider_index = index;
-                    kind = .construct_macro;
-                    declaration = registry.entries[index].provider.definition.*;
+                    if best_did_you_mean(text, names.as_slice()) is index? do {
+                        suggestion = (ast.token_span(target).unwrap(), names[index].*);
+                    }
+                }
 
+                break while ast.token_kind(offset(target, 1u32)) != TokenKind.punct_dot;
+                let .namespace(next)? = resolved else {
+                    resolved = null;
+                    break;
+                }
+
+                prefix = next;
+            }
+        }
+
+        let selected? = resolved else {
+            return error failure(.UnknownMacro, span, null, trace, .suggestion = suggestion)#;
+        }
+
+        scope.check_access(selected, span, trace)#!;
+        selected match {
+            .namespace(_) => return error failure(.UnknownMacro, span, null, trace)#,
+            .builtin(selected_kind) => {
+                kind = selected_kind;
+
+                if kind matches .builtin_raw or .builtin_raw_aligned {
                     let open = offset(target, 1u32);
-                    let ast_arguments = registry.entries[index].provider.input matches .ast_arguments;
-                    let left = ast_arguments.select(TokenKind.punct_lparen, TokenKind.punct_lbrace);
-                    let right = ast_arguments.select(TokenKind.punct_rparen, TokenKind.punct_rbrace);
-
-                    if ast.token_kind(open) != left or ast.token_kind(last) != right {
-                        return error failure(.InvalidAstInput, span, declaration, trace)#;
+                    if
+                        ast.token_kind(open) != TokenKind.punct_lbrace
+                            or ast.token_kind(last) != TokenKind.punct_rbrace
+                    {
+                        return error failure(.InvalidAstInput, span, null, trace)#;
                     }
 
                     input =
@@ -269,8 +219,43 @@ fn expand_file(
                                 ast.token_span(last).unwrap().start.as(u64),
                             )
                             .unwrap();
-                },
-            }
+                } else {
+                    if
+                        last.index() != target.index() + 3usize
+                            or ast.token_kind(offset(target, 1u32)) != TokenKind.punct_lparen
+                            or ast.token_kind(offset(target, 2u32)) != TokenKind.lit_str_plain
+                            or ast.token_kind(last) != TokenKind.punct_rparen
+                    {
+                        return error failure(.InvalidAstInput, span, null, trace)#;
+                    }
+
+                    included_argument = ast.token_span(offset(target, 2u32));
+                    input = ast.token_text(offset(target, 2u32)).unwrap();
+                }
+            },
+
+            .construction(index) => {
+                provider_index = index;
+                kind = .construct_macro;
+                declaration = registry.entries[index].provider.definition.*;
+
+                let open = offset(target, 1u32);
+                let ast_arguments = registry.entries[index].provider.input matches .ast_arguments;
+                let left = ast_arguments.select(TokenKind.punct_lparen, TokenKind.punct_lbrace);
+                let right = ast_arguments.select(TokenKind.punct_rparen, TokenKind.punct_rbrace);
+
+                if ast.token_kind(open) != left or ast.token_kind(last) != right {
+                    return error failure(.InvalidAstInput, span, declaration, trace)#;
+                }
+
+                input =
+                    source
+                        .slice(
+                            ast.token_span(open).unwrap().end().as(u64),
+                            ast.token_span(last).unwrap().start.as(u64),
+                        )
+                        .unwrap();
+            },
         }
 
         let call = MacroCallSite {
@@ -288,8 +273,6 @@ fn expand_file(
                     .expand(
                         request,
                         input,
-                        .definition = definition,
-                        .context = context.as_str(),
                         .caller_path = path,
                         .vfs = vfs,
                         .depth = depth,
@@ -321,21 +304,10 @@ fn expand_file(
         }
 
         output.push_str(source.slice(cursor, start).unwrap());
-        -- The record owns both separators. Positions after the splice must
-        -- translate by exactly output.len minus call.len, even for an empty body.
-        let target_start = output.len().as(u32);
-        templates.append_fragment(output.ref, replacement.ref.expanded_source.as_str());
-        let rest = source.slice(consumed, source.len().as(u64)).unwrap();
-        let tail = luna_lex.splice_separator(output.as_str(), rest);
-        output.push_str(tail);
-        let target =
-            DiagSpan
-                .new(
-                    file,
-                    target_start,
-                    output.len().as(u32) - target_start,
-                    .expansion = replacement.expansion_id,
-                );
+        let target = append_output(
+            output.ref, file, replacement.expansion_id, replacement.ref.expanded_source.as_str(),
+            source.slice(consumed, source.len().as(u64)).unwrap(),
+        );
         replacements
             .push(
                 Replacement {

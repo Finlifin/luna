@@ -284,7 +284,7 @@ impl Pattern {
 
 -- Validate even unused declarations, while the preceding definitions are
 -- still available and before their metavariables can enter a caller.
-fn validate_definition(definition: str, context: str) -> !MacroErr void {
+fn validate_definition(definition: str, context: str) -> !MacroErr Pattern {
     let def = pieces(definition, false)!;
     let pattern = Pattern.parse_header(definition, def.as_slice())! {
         .InvalidMacroArgument => return error MacroErr.InvalidTemplateDefinition,
@@ -292,6 +292,7 @@ fn validate_definition(definition: str, context: str) -> !MacroErr void {
     let _ = pattern.references(definition, def.as_slice(), context)! {
         .InvalidMacroArgument => return error MacroErr.InvalidTemplateBody,
     }
+    pattern
 }
 
 -- Keep each captured fragment intact, including trivia inside the argument.

@@ -1,0 +1,191 @@
+{-
+    Expand template tokens before grammatical parsing. Captures are opaque
+    until substituted. The next snapshot is scanned again, so nested calls
+    use the same budgets and provenance chain as construction macros.
+-}
+use expansion.{Changes, ExpansionRecord, Replacement}
+use luna_base.{DiagSpan, SymId, emit_diag}
+use luna_lex.{TokenId, TokenKind, TokenStream}
+use macro_diagnostics.failure;
+use macros.{MacroBudget, MacroCallSite, MacroErr, MacroExpander}
+use source_map.{FileId, SourceMap}
+use std.collections.HashMap;
+use std.prelude.*;
+
+struct Definition {
+    site: DiagSpan,
+    named: bool,
+    count: usize,
+    repeated: bool,
+}
+
+derive Clone, Copy for Definition;
+
+struct Binding {
+    depth: usize,
+    name: SymId,
+    prior: ?Definition,
+    offset: usize,
+}
+
+fn at(kinds: Slice<TokenKind>, i: usize) -> TokenKind = kinds.get(i).unwrap_or(TokenKind.eof);
+
+-- Return the first index past a balanced group without interpreting its
+-- contents. Leave missing or mismatched delimiters to syntax diagnostics.
+fn group_end(kinds: Slice<TokenKind>, start: usize) -> ?usize {
+    var stack = Vec<TokenKind>.new();
+    for i in start..kinds.len() {
+        templates.delimiter(stack.ref, kinds[i].*)! {
+            _ => return null,
+        }
+        return i + 1usize while stack.is_empty();
+    }
+    null
+}
+
+fn token(i: usize) -> TokenId = TokenId.new(i.as(u32)).unwrap();
+
+fn expand_templates(
+    stream: *TokenStream<map, file>,
+    trace: Slice<ExpansionRecord>,
+    depth: usize,
+    budget: *MacroBudget,
+) -> #emit_diag !MacroErr ?Changes where quote map: *SourceMap, quote file: FileId {
+    let kinds = stream.kinds_slice();
+    let keyword = TokenKind.kw_define;
+    return null while not kinds.contains(keyword.ref);
+    let source = map.text(file).unwrap();
+    var definitions = HashMap<SymId, Definition>.new();
+    var history = Vec<Binding>.new();
+    var context = String.new();
+    var level = 0usize;
+    var expander = MacroExpander { next: trace.len().as(u32) + 1u32 }
+    var replacements = Vec<Replacement>.new();
+    var output = String.new();
+    var cursor = 0u64;
+    var i = 0usize;
+    while i < kinds.len() {
+        let first = i;
+        let kind = kinds[i].*;
+        i += 1usize;
+        if kind == TokenKind.punct_lbrace {
+            level += 1usize;
+            continue;
+        }
+        if kind == TokenKind.punct_rbrace {
+            return null while level == 0usize;
+            level -= 1usize;
+            while not history.is_empty() and history[history.len() - 1usize].depth.* > level {
+                let entry = history.pop().unwrap();
+                let _ = context.truncate(entry.offset);
+                if entry.prior is old? do {
+                    let _ = definitions.insert(entry.name, old);
+                } else {
+                    let _ = definitions.remove(entry.name);
+                }
+            }
+            continue;
+        }
+        -- A construction macro owns its brace buffer, including any dollar
+        -- tokens that its grammar treats as data.
+        if kind == TokenKind.punct_at and at(kinds, i) == TokenKind.ident {
+            var after = i + 1usize;
+            while at(kinds, after) == TokenKind.punct_dot and at(kinds, after + 1usize) == TokenKind.ident {
+                after += 2usize;
+            }
+            if at(kinds, after) == TokenKind.punct_lbrace {
+                i = group_end(kinds, after).unwrap_or(kinds.len());
+            }
+            continue;
+        }
+        continue while kind != TokenKind.kw_define and kind != TokenKind.punct_dollar;
+        continue while at(kinds, i) != TokenKind.ident;
+        let name = stream.sym(token(i)).unwrap();
+        i += 1usize;
+        let start = stream.span(token(first)).unwrap().start_offset();
+        if kind == TokenKind.kw_define {
+            if at(kinds, i) == TokenKind.punct_lparen {
+                let after? = group_end(kinds, i) else { return null; }
+                i = after;
+            } else {
+                return null while at(kinds, i) != TokenKind.lit_int_dec;
+                i += 1usize;
+                while at(kinds, i) == TokenKind.punct_dot {
+                    i += 1usize;
+                }
+            }
+            return null while at(kinds, i) != TokenKind.punct_lbrace;
+            let after? = group_end(kinds, i) else { return null; }
+            i = after;
+            let end = stream.span(token(i - 1usize)).unwrap().end_offset();
+            let text = source.slice(start, end).unwrap();
+            let site = DiagSpan.new(file, start.as(u32), (end - start).as(u32));
+            let prefix = context.len();
+            context.push_str(text);
+            context.push_char('\n');
+            let shape = templates.validate_definition(text, context.as_str())! {
+                err => return error failure(err, site, null, trace)#,
+            }
+            let previous = definitions.insert(name, Definition {
+                site: site, named: shape.named, count: shape.count, repeated: shape.repeated,
+            });
+            history.push(Binding { depth: level, name: name, prior: previous, offset: prefix });
+            continue;
+        }
+
+        let def? = definitions.get(name) else { continue; }
+        if def.named {
+            return null while at(kinds, i) != TokenKind.punct_lparen;
+            let after? = group_end(kinds, i) else { return null; }
+            i = after;
+        } else if def.repeated {
+            while i < kinds.len() and at(kinds, i) != TokenKind.punct_dollar {
+                i += 1usize;
+            }
+            return null while i == kinds.len();
+            i += 1usize;
+        } else {
+            return null while def.count >= kinds.len() - i;
+            i += def.count;
+        }
+        let end = stream.span(token(i - 1usize)).unwrap().end_offset();
+        let site = DiagSpan.new(file, start.as(u32), (end - start).as(u32));
+        let call = MacroCallSite {
+            kind: .template_define, name: name, span: site, in_item_position: false,
+        }
+        let text = source.slice(def.site.start.as(u64), def.site.end().as(u64)).unwrap();
+        let result = expander.expand(
+            call, source.slice(start, end).unwrap(),
+            .definition = text, .context = context.as_str(), .depth = depth, .budget = budget,
+        )! {
+            err => return error failure(err, site, def.site, trace)#,
+        }
+        let generated = result.ref.expanded_source.as_str();
+        var consumed = end;
+        if at(kinds, i) == TokenKind.punct_semi {
+            -- A template may already supply the statement terminator.
+            -- Inspect the final token, ignoring comments after it.
+            let body = templates.pieces(generated, false)!;
+            if not body.is_empty() and body[body.len() - 1usize].kind.* == TokenKind.punct_semi {
+                consumed = stream.span(token(i)).unwrap().end_offset();
+                i += 1usize;
+            }
+        }
+        output.push_str(source.slice(cursor, start).unwrap());
+        let target = expansion.append_output(
+            output.ref, file, result.expansion_id, generated,
+            source.slice(consumed, source.len().as(u64)).unwrap(),
+        );
+        replacements.push(Replacement {
+            record: ExpansionRecord {
+                id: result.expansion_id, call: DiagSpan.new(file, start.as(u32), (consumed - start).as(u32)),
+                output: target, included_path: null, definition: def.site,
+            },
+            path: null,
+        });
+        cursor = consumed;
+    }
+    return null while replacements.is_empty();
+    output.push_str(source.slice(cursor, source.len().as(u64)).unwrap());
+    Changes { path: String.from_str(map.name(file).unwrap()), source: output, replacements: replacements }
+}

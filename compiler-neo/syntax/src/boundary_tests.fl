@@ -173,3 +173,12 @@ test lexical_and_checked_receivers_are_distinct {
     std.panic.assert(tree.contains("(expr_self_cap "));
     std.panic.assert(not tests.issues("const Itself = 0;").is_empty());
 }
+
+test template_shapes_follow_member_scope {
+    let text =
+        "define id 1 { \$0 } mod inner { define id(x) { (\$x) } const a = \$id(1); "
+        "define id 2 { \$0 + \$1 } const b = \$id 2 3; } const c = \$id 4;";
+    std.panic.assert(tests.issues(text).is_empty());
+    let gone = tests.issues("mod inner { define hidden(x) { \$x } } const c = \$hidden(4);");
+    std.panic.assert(not gone.is_empty());
+}

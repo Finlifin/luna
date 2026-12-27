@@ -35,6 +35,8 @@ where
         let key = self.name()!;
         let capture = self.capture_spec()!;
         if key is sym? do {
+            let old = self.templates.get(sym);
+            self.template_history.try_push((sym, old))!;
             self.templates.try_insert(sym, (capture, focus.index()))!;
         }
         if self.peek() == TokenKind.punct_lbrace {
@@ -43,6 +45,20 @@ where
             self.complain("expected a template body in braces", .code = diag_codes.E3002)!;
         }
         self.finish(cp, .item_macro_define, .name = key, .focus = focus, .header = header)
+    }
+
+    -- Standalone parsing (including format and reparse) retains invocations.
+    -- On leaving a member list, restore the previous capture shape even when
+    -- several local definitions shadowed the same outer name.
+    fn restore_templates(*self, checkpoint: usize) -> !AllocErr void {
+        while self.template_history.len() > checkpoint {
+            let (name, old) = self.template_history.pop().unwrap();
+            if old is entry? do {
+                let _ = self.templates.try_insert(name, entry)!;
+            } else {
+                let _ = self.templates.remove(name);
+            }
+        }
     }
 
     fn capture_spec(*self) -> !AllocErr Capture {

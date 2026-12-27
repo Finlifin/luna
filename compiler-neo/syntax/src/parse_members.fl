@@ -29,12 +29,14 @@ where
             return self.require(.punct_lbrace);
         }
         self.bump();
+        let templates = self.template_history.len();
         while self.peek() != TokenKind.punct_rbrace and self.peek() != TokenKind.eof {
             let before = self.pos.*;
             self.element(scope)!;
             self.progress(before)!;
         }
         self.require(.punct_rbrace)!;
+        self.restore_templates(templates)!;
         self.leave();
     }
 

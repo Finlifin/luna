@@ -1290,3 +1290,21 @@ test template_splices_preserve_prefix_operators_and_following_items {
     std.panic.assert_eq(map.slice_bytes(mapped.file, mapped.start.as(usize), mapped.end().as(usize)).unwrap(), "after");
     std.panic.assert_eq(origins.original(mapped, base.tree.expansions.as_slice()), original);
 }
+
+test template_tokens_expand_before_statement_and_pattern_parsing {
+    let text =
+        "define step(e) { let _ = \$e; } define lit(v) { \$v } "
+        "fn f(a: u32) { \$step(1 + 2) \$step(3 + 4) "
+        "a match { \$lit(1) => 1, _ => 0, } }";
+    std.panic.assert(diagnostics_for(text).is_empty());
+    let missing = "define stmt(x) { log(\$x) } fn f() { \$stmt(1) \$stmt(2) }";
+    std.panic.assert(not diagnostics_for(missing).is_empty());
+}
+
+test template_capture_shapes_restore_after_nested_scopes {
+    let source =
+        "define ident 1 { \$0 } mod inner { define ident(x) { (\$x) } const a = \$ident(1); } "
+        "const b = \$ident 2;";
+    std.panic.assert(diagnostics_for(source).is_empty());
+    std.panic.assert(not diagnostics_for("mod a { define id(x) { \$x } } const b = \$id(2);").is_empty());
+}
