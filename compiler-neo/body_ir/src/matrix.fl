@@ -665,25 +665,6 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
         slot
     }
 
-    fn try_compile_checked(
-        *self,
-        subject: TypeRef,
-        arms: Slice<MatchArm>,
-        domains: Slice<VariantDomain>,
-        errors: Slice<TermId>,
-        error_domains: ErrorPatternDomains,
-        domain_evidence: DomainEvidence,
-        fuel: usize,
-    ) -> ![AllocErr, BodyErr] MatchPlanIdx {
-        let mark = self.checkpoint();
-        let result = self.try_compile(subject, arms, domains, errors, error_domains, domain_evidence, fuel);
-        result match {
-            _! => {},
-            error _ => self.rollback(mark),
-        }
-        result
-    }
-
     pub fn compile_match(
         *self,
         subject: TypeRef,
@@ -702,10 +683,12 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
                 and write(domains'cell, .heap)
                 and system(),
     {
-        deliver_domain_alloc<
-            alloc>(
-            BodyErr,
-            self.try_compile_checked(subject, arms, domains, errors, error_domains, domain_evidence, fuel),
-        )
+        let mark = self.checkpoint();
+        let result = self.try_compile(subject, arms, domains, errors, error_domains, domain_evidence, fuel);
+        result match {
+            _! => {},
+            error _ => self.rollback(mark),
+        }
+        deliver_domain_alloc<alloc>(BodyErr, result)
     }
 }

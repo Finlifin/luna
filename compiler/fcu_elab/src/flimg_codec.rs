@@ -43,9 +43,9 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Typed declaration requirements occupy BodyIr nodes even when erased
-/// at runtime. Earlier images can carry stale cleanup sites and summaries.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B34; // "FCU_FLK4"
+/// Nested allocation depth is attached to individual result paths. Earlier
+/// images lack these facts and may replay stale invalidation summaries.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B36; // "FCU_FLK6"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

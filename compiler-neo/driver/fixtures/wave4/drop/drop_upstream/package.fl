@@ -1,0 +1,10 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "drop_upstream",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    dependencies: {
+        drop_service: { namespace: "lang.flurry.compiler", version: "^0.1.0", path: "../drop_service" },
+        std: { namespace: "lang.flurry" },
+    },
+}

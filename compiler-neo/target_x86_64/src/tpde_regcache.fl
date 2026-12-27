@@ -493,7 +493,7 @@ where
                 or .eff_resume
                 or .eff_stack_pool
                 or .intrinsic_call => self.try_emit_apply_direct(graph, nid, hot, out_slot)!,
-                .apply_indirect or .apply_dyn => self.try_emit_apply_indirect(graph, nid, out_slot)!,
+                .apply_indirect or .apply_dyn => self.try_emit_apply_indirect(graph, nid, hot, out_slot)!,
                 .err_wrap => self.try_emit_err_wrap(graph, nid, out_slot)!,
                 .seq_node or .handle_scope => self.try_emit_seq_node(graph, nid)!,
                 .byte_scan_vec => self.try_emit_byte_scan_vec(graph, nid, out_slot)!,

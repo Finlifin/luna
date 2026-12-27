@@ -38,7 +38,11 @@ pub mod target {
     }
 }
 
-pub unsafe fn atomic_load(ptr: *T, order: u8) -> T where T {
+pub unsafe fn atomic_load(ptr: *T, order: u8) -> T
+where
+    T,
+    outcomes read(ptr) and system(),
+{
     target.Atomic.load'intrinsic(ptr, order).as(T)
 }
 
@@ -289,7 +293,10 @@ where
         self.inner
     }
 
-    pub fn load(*self, order: AtomicOrdering) -> T {
+    pub fn load(*self, order: AtomicOrdering) -> T
+    where
+        outcomes read(self) and system(),
+    {
         validate_load_order(order);
         unsafe { atomic_load(self.inner, ordering_llvm_tag(order)) }
     }

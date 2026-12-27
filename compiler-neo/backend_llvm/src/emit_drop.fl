@@ -145,8 +145,8 @@ impl:drops Writer {
     }
 
     fn prepare_drops(*self, .unit_params: bool = true) -> !LlvmBackendErr void {
-        let u = self.frame.unit.*;
-        for i in 0usize..u.inst_count() {
+        for i in 0usize..self.frame.unit.*.inst_count() {
+            let u = self.frame.unit.*;
             let id = IirInstId.new(i.as(u32)).unwrap();
             let op = u.op_of(id).unwrap();
             continue while op != RawIirOp.drop_call
@@ -311,6 +311,10 @@ impl:drops Writer {
                 .field(p) or .anon_field(p) => {
                     path.push(p.index);
                     current = p.base;
+                },
+                .block(b) if b.has_result and b.statements.len() > 0usize => {
+                    let tail? = unit.input(b.statements, b.statements.len() - 1usize) else { return; }
+                    current = tail;
                 },
                 .cleanup_scope(c) => current = c.value,
                 .optional_present(x) => current = x,
@@ -707,7 +711,7 @@ impl:drops Writer {
 use backend.LlvmBackend;
 use luna_base.{Digest128, ItemRelSpan}
 use luna_body_ir.RuntimeDelivery;
-use luna_iir.{CguPlan, IirUnit, PhysicalCodegenKey}
+use luna_iir.{IirUnit, PhysicalCodegenKey}
 use luna_pool.{RuntimeEnvId, SemanticPool, TypeId, TypeRef}
 
 -- Link an independent destructor against the physical key selected by
@@ -762,12 +766,10 @@ fn exercise_cleanup(
     method: PhysicalCodegenKey,
     .info: ?*luna_iir.CodegenInfo = null,
 ) {
-    var units = Vec<IirUnit>.new();
-    units.push(u);
     let backend = LlvmBackend.open().unwrap();
     var cfg = tests.config(0u8, .native_object);
     cfg.info = info;
-    let plan = CguPlan.build(units, cfg, pool);
+    let plan = tests.single_unit_plan(u, cfg, pool);
     for j in 0u8..2u8 {
         cfg.opt_level = j * 2u8;
         let api = backend.api().unwrap();

@@ -137,7 +137,7 @@ where
         let b = value.core;
         let tag = pool.tag_of(a);
 
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let (level, index, _) = pool.bound_parts(a);
             return error TrialErr.Rejected while pool.sort(a) != pool.sort(b);
             if level == binders {
@@ -257,15 +257,20 @@ where
 
             return Vec<TypeRef>.new();
         }
+        -- A query may borrow frozen TypeRefs from the inference slab.
+        -- Visiting the subject can reallocate that slab before its arguments.
+        let phase = q.phase;
+        var arguments = Vec<TypeRef>.new();
+        arguments.extend_from_slice(q.args);
         var slots = Vec<?MetaId>.new();
         self.visit(slots.ref, TypeRef.with_env(e.subject, cand.env), q.subject, 0u32, 0u32)!;
 
-        for i in 0usize..q.args.len() {
+        for i in 0usize..arguments.len() {
             let a = self.unit.*.impl_term(e.lane, e.args.start_usize() + i)! {
                 err => return error TrialErr.InvalidImage(err),
             }
 
-            self.visit(slots.ref, TypeRef.with_env(a, cand.env), q.args[i].*, 0u32, 0u32)!;
+            self.visit(slots.ref, TypeRef.with_env(a, cand.env), arguments.get(i).unwrap(), 0u32, 0u32)!;
         }
         var inputs = Vec<TypeRef>.new();
 
@@ -283,12 +288,12 @@ where
         -- An inherent block can contain members of either phase.
         -- Its header does not fix a method's invocation phase.
         let evidence: luna_base.StagePhase = if e.inherent {
-            q.phase
+            phase
         } else {
             e.phase match {
                 .runtime => .runtime_phase,
                 .compile_time => .comptime_phase,
-                .two_phase => q.phase,
+                .two_phase => phase,
             }
         }
 

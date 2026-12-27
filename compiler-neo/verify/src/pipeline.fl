@@ -50,7 +50,7 @@ fn prepare(
 ) -> !VerifyErr LocalEvidence where quote fc: *Fcu {
     var sig = Signature.read(fc, body.owner.*)!;
     specialize_return_views(pt, body, overlay, sig.ref)!;
-    let graph = build_cfg(body)!;
+    let graph = build_cfg(body, .pool = fc.pool)!;
     purity_stack.safety(fc, body, graph.ref, sig.ref)!;
     let is_verified = if fc.decls.source(body.owner.*) is src? do {
         src.owner.modifiers.is_verified
@@ -147,9 +147,12 @@ fn solve(
 
 fn append_words(words: *Vec<u32>, data: Slice<u32>) -> !VerifyErr ExtraSlice {
     let start = words.len();
-    return error VerifyErr.CfgMalformed while start + data.len() > u32.MAX.as(usize);
+    let count = data.len();
+    return error VerifyErr.CfgMalformed while start > u32.MAX.as(usize)
+        or count > u32.MAX.as(usize) - start;
+    let span = ExtraSlice.new(start.as(u32), count.as(u32)).ok_or(VerifyErr.CfgMalformed)!;
     words.extend_from_slice(data);
-    ExtraSlice.new(start.as(u32), data.len().as(u32)).ok_or(VerifyErr.CfgMalformed)
+    span
 }
 
 fn encoded_facts(
@@ -431,6 +434,7 @@ pub fn verify_fn_unit(
     body: *BodyIr,
     overlay: *ImplOverlay,
     .hir: ?*FileHir = null,
+    .owner: ?luna_hir.HirOwnerRecord = null,
     .assumptions: ?*BodyAssumptions = null,
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
     .actuals: Slice<luna_pool.TypeRef> = Slice<luna_pool.TypeRef>.empty(),
@@ -444,7 +448,7 @@ where
 {
     return error VerifyErr.CfgMalformed while body.owner.* != decl;
     let proof = prepare(pt, body, overlay, .assumptions = assumptions)! {
-        e => return error diagnostic(fc, body, e, hir)#,
+        e => return error diagnostic(fc, body, e, hir, .owner = owner)#,
     }
     var oracle = Oracle {}
     let ptc: ?*luna_resolution.PtcSolver = if assumptions is scope? do { scope.ptc } else { null }
@@ -460,10 +464,10 @@ where
             .actuals = actuals,
             .hir = volatile_attrs.HirLookup.single(hir),
         )! {
-            e => return error diagnostic(fc, body, e, hir, .sig = proof.ref.sig)#,
+            e => return error diagnostic(fc, body, e, hir, .owner = owner, .sig = proof.ref.sig)#,
         }
     publish(fc, body, proof.ref, solved.ref)! {
-        e => return error diagnostic(fc, body, e, hir)#,
+        e => return error diagnostic(fc, body, e, hir, .owner = owner)#,
     }
 }
 
@@ -1456,9 +1460,10 @@ fn refresh_empty_views(
         let callee? = callee_opt else { continue; }
         let idx? = oracle.lookup(callee) else { continue; }
         continue while not boundary(fc, callee) and (call_projections.declared(fc, callee)!);
-        let draft = oracle.source().table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
-        for j in 0usize..draft.facts.len() {
-            let fact = draft.facts.get(j).unwrap();
+        let count = oracle.source().table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!.facts.len();
+        for j in 0usize..count {
+            let draft = oracle.source().table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
+            let fact = draft.facts.get(j).ok_or(VerifyErr.CfgMalformed)!;
             let member? = fact.place.projection else { continue; }
             let iface? = owning_trait(fc, member) else { continue; }
             check_empty_view_fact(pt, body, overlay, id, site, fact, member, iface, out)!;

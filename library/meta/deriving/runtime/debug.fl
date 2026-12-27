@@ -1,6 +1,6 @@
 use List;
 use builtin.fmt.{ByteWriter, Debug}
-use builtin.{Integer, Symbol, Type, bool, str, void}
+use builtin.{Integer, Symbol, Type, bool, str, usize, void}
 use compilation;
 use enums as enums;
 use reflection.structure.{VariantKind, short_name_from_type_name, type_name}
@@ -64,7 +64,12 @@ where
                     }
                     const prefix: str = struct_field_prefix(short_type_name, i, f.name());
                     output.write_str(prefix)!;
-                    (f.with_ref(self) do |fp| fp.as(Debug).write_debug(output))!;
+                    const F = f.Type();
+                    inline if Self.is_byte_packed() and Type.align_of(F) > 1usize {
+                        (f.with_ref(self) do |fp| fp.as(Debug).write_debug(output))!;
+                    } else {
+                        f.ptr(self).as(Debug).write_debug(output)!;
+                    }
                 }
                 output.write_str(" }")
             }

@@ -63,9 +63,14 @@ pure fn is_side_effect_free_row(row: MachInstHotRow) -> bool {
 -- Compute whole-function exact RFLAGS live-out bit per basic block via backward CFG fixpoint.
 pub fn compute_rflags_live_out(
     func: *MachFunc<.A = A, .allocator = alloc>,
-) -> Vec<bool> where A :- Allocator, quote alloc: lift *A {
+) -> Vec<bool>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes read(func, alloc) and heap_effect(),
+{
     let n_blocks = func.block_count();
-    if n_blocks == 1usize and func.block_succ_slice(MachBlockId.from_index(0usize).unwrap()).is_empty() {
+    if n_blocks == 1usize and func.block_succ_slice(MachBlockId.from_index(0usize).unwrap()).len() == 0usize {
         var single = Vec<bool>.with_capacity(1usize);
         single.push(false);
         return single;
@@ -140,7 +145,12 @@ pub fn rflags_live_before(row: MachInstHotRow, ops: Slice<MachOperand>, after: b
 -- Count uses of every VReg across all live block instructions and CFG edge arguments.
 pub fn count_vreg_uses(
     func: *MachFunc<.A = A, .allocator = alloc>,
-) -> Vec<u32> where A :- Allocator, quote alloc: lift *A {
+) -> Vec<u32>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes read(func) and heap_effect(),
+{
     let vc = func.vreg_count();
     var uses = Vec<u32>.new();
     for _ in 0usize..vc {

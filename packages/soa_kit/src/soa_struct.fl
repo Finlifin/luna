@@ -2,7 +2,7 @@ use layout.{col_base_ptr as layout_col_base_ptr, col_ptr_at, col_replace_at, col
 use meta;
 use record.SoaRecord;
 use std.collections.Slice;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, NonNull, RawBlock, alloc_effect, deliver_alloc, drop as retire_value}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, NonNull, RawBlock, alloc_effect, deliver_alloc, realloc_effect, drop as retire_value}
 use std.prelude.*;
 
 {-
@@ -27,7 +27,10 @@ where
 }
 
 ^attrs.compilation.inline_always
-fn non_null_to_opt_ptr(data: ?NonNull<u8>) -> ?*u8 {
+fn non_null_to_opt_ptr(data: ?NonNull<u8>) -> &data'reach ?*u8
+where
+    outcomes empty_effect(),
+{
     data match {
         nn? => unsafe { nn.as_ptr() },
         null => null,
@@ -118,10 +121,20 @@ where
     }
 
     ^attrs.compilation.inline_always
-    pub fn len(*self) -> usize = self.raw_len.*;
+    pub fn len(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.raw_len.*
+    }
 
     ^attrs.compilation.inline_always
-    pub fn is_empty(*self) -> bool = self.raw_len.* == 0usize;
+    pub fn is_empty(*self) -> bool
+    where
+        outcomes read(self),
+    {
+        self.raw_len.* == 0usize
+    }
 
     ^attrs.compilation.inline_always
     pub fn capacity(*self) -> usize {
@@ -141,7 +154,10 @@ where
     }
 
     ^attrs.compilation.inline_always
-    fn data_ptr(*self) -> ?*u8 {
+    fn data_ptr(*self) -> ?*u8
+    where
+        outcomes read(self),
+    {
         non_null_to_opt_ptr(self.data.*)
     }
 
@@ -197,7 +213,10 @@ where
         deliver_alloc<alloc>(self.try_shrink_to_fit())
     }
 
-    pub fn push_raw(*self, value: T) -> !AllocErr void {
+    pub fn push_raw(*self, value: T) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.buffer(), alloc) and connect(value'reach, self.buffer()),
+    {
         let len = self.raw_len.*;
         if T.soa_is_all_zst() {
             return error AllocErr.InvalidLayout while len == usize.MAX;
@@ -208,9 +227,17 @@ where
         self.raw_len.* = len + 1usize;
     }
 
-    pub fn try_push(*self, value: T) -> !AllocErr void = self.push_raw(value);
+    pub fn try_push(*self, value: T) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.buffer(), alloc) and connect(value'reach, self.buffer()),
+    {
+        self.push_raw(value)
+    }
 
-    pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void {
+    pub fn push(*self, value: T) -> !DecideAllocErr(alloc) void
+    where
+        outcomes realloc_effect(self, self.buffer(), alloc) and connect(value'reach, self.buffer()),
+    {
         deliver_alloc<alloc>(self.push_raw(value))
     }
 
@@ -222,7 +249,11 @@ where
         T.soa_gather_row(self.data_ptr(), self.raw_cap.*, last)
     }
 
-    pub fn set(*self, index: usize, value: T) -> bool {
+    pub fn set(*self, index: usize, value: T) -> bool
+    where
+        outcomes modify(self, self.buffer()) and connect(value'reach, self.buffer())
+            and heap_effect(),
+    {
         if index >= self.raw_len.* {
             retire_value(value);
             return false;
@@ -270,7 +301,10 @@ where
     pub fn clear(*self) = self.truncate(0usize);
 
     ^attrs.compilation.inline_always
-    fn col_offset_for(*self, comptime field: Symbol) -> usize {
+    fn col_offset_for(*self, comptime field: Symbol) -> usize
+    where
+        outcomes read(self),
+    {
         T.soa_col_offset(self.raw_cap.*, field)
     }
 
@@ -296,6 +330,7 @@ where
     pub fn col_ptr(*self, comptime field: Symbol, index: usize) -> &self.buffer() ?*meta.structs.FieldType(T, field)
     where
         requires Type.predicates.has_field(T, field),
+        outcomes read(self),
     {
         return null while index >= self.raw_len.*;
         let off = self.col_offset_for(field);
@@ -321,6 +356,7 @@ where
     where
         requires Type.predicates.has_field(T, field),
         requires meta.structs.FieldType(T, field) :- Copy,
+        outcomes read(self, self.buffer()),
     {
         let ptr = self.col_ptr(field, index)?;
         ptr.*
@@ -350,7 +386,10 @@ where
     }
 
     ^attrs.compilation.inline_always
-    pub fn get(*self, index: usize) -> ?T {
+    pub fn get(*self, index: usize) -> ?T
+    where
+        outcomes read(self, self.buffer()) and system(),
+    {
         return null while index >= self.raw_len.*;
         T.soa_gather_row(non_null_to_opt_ptr(self.data.*), self.raw_cap.*, index)
     }

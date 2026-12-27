@@ -90,6 +90,17 @@ fn check_binary(
     return error IirVerifyErr.MalformedTypeRef while not valid;
 }
 
+-- Payloads have already discharged callback and reachability proofs.
+-- Project just those outer qualifiers, as Lower.resolve_type does, and
+-- keep the concrete callable, capture image and runtime origins intact.
+fn payload_type(pool: *SemanticPool, ty: TypeRef) -> !IirVerifyErr TypeRef {
+    let core = lower_rows.value_core(pool, ty.core)!;
+    return ty while core == ty.core;
+    pool.try_instantiate(TypeRef.with_env(core, ty.env), Slice<TypeRef>.empty())! {
+        _ => return error IirVerifyErr.MalformedTypeRef,
+    }
+}
+
 fn aggregate_inputs(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     pool: *SemanticPool,
@@ -113,7 +124,8 @@ fn aggregate_inputs(
                 return error IirVerifyErr.InvalidTableIndex while position >= n or seen.contains(key);
                 let _ = seen.insert(key);
             }
-            let expected = lower_rows.row_component(pool, target, 2usize * position + 2usize)!;
+            let field = lower_rows.row_component(pool, target, 2usize * position + 2usize)!;
+            let expected = payload_type(pool, field)!;
             return error IirVerifyErr.MalformedTypeRef while not fits(operand(unit, start + j), expected);
         }
         return;
@@ -124,7 +136,7 @@ fn aggregate_inputs(
         let length = lower_rows.row_component(pool, target, 3usize)!.core;
         return error IirVerifyErr.MalformedTypeRef while pool.tag_of(length) != .val_int
             or pool.data_of(length).as(usize) != n;
-        let expected = lower_rows.row_component(pool, target, 2usize)!;
+        let expected = payload_type(pool, lower_rows.row_component(pool, target, 2usize)!)!;
         for j in 0usize..n {
             return error IirVerifyErr.MalformedTypeRef while not fits(operand(unit, start + j), expected);
         }
@@ -138,7 +150,7 @@ fn aggregate_inputs(
             _ => return error IirVerifyErr.MalformedTypeRef,
         }
         for j in 0usize..fields.len() {
-            let field = lower_rows.component_ref(pool, arg, fields.get(j).unwrap());
+            let field = payload_type(pool, lower_rows.component_ref(pool, arg, fields.get(j).unwrap()))!;
             return error IirVerifyErr.MalformedTypeRef while k >= n or not fits(operand(unit, start + k), field);
             k += 1usize;
         }
@@ -200,9 +212,11 @@ fn field_type(
     return error IirVerifyErr.InvalidTableIndex while position >= row.fields.len_usize();
     let field = info.fields.get(row.fields.start_usize() + position).ok_or(IirVerifyErr.InvalidTableIndex)!;
     return error IirVerifyErr.MalformedTypeRef while not pool.contains(field);
-    pool.try_instantiate(TypeRef.pure_core(field), args)! {
+    let core = lower_rows.value_core(pool, field)!;
+    let actual = pool.try_instantiate(TypeRef.pure_core(core), args)! {
         _ => return error IirVerifyErr.MalformedTypeRef,
     }
+    payload_type(pool, actual)
 }
 
 -- A declaration reference identifies the constructor. Validate it even

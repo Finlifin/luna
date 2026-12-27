@@ -1023,7 +1023,7 @@ impl Program {
         body: *BodyIr,
         graph: *Cfg,
         region: Region,
-        copy_locals: Slice<bool>,
+        copy_locals: *Vec<bool>,
     ) -> !VerifyErr void {
         let arms = body.arms_slice();
         return while arms.is_empty();
@@ -1049,7 +1049,7 @@ impl Program {
                 let arm = arms[index].*;
                 let life = Lifetime { scope: arm.body, arm: index.as(u32), guard: arm.guard }
                 self.bindings(body, arm.pattern.raw_u32(), body.pat_count(), life, 0usize)!;
-                self.record_arm_consumption(body, graph, index, arm, copy_locals)!;
+                self.record_arm_consumption(body, graph, index, arm, copy_locals.as_slice())!;
             }
         }
     }
@@ -1103,7 +1103,7 @@ impl Program {
         body: *BodyIr,
         graph: *Cfg,
         rid: usize,
-        copy_locals: Slice<bool>,
+        copy_locals: *Vec<bool>,
     ) -> !VerifyErr void {
         let region = graph.regions[rid].*;
         let root = region.root;
@@ -1165,7 +1165,7 @@ impl Program {
         for pos in 0usize..self.members[rid].len() {
             let i = self.members[rid][pos].*;
             let id = ExprId.new(i.as(u32)).unwrap();
-            let ev = self.event(fc, body, graph, id, copy_locals)!;
+            let ev = self.event(fc, body, graph, id, copy_locals.as_slice())!;
             if ev.local is slot? do {
                 return error VerifyErr.CfgMalformed while slot.index() >= table.len();
                 self.activate(slot.index());

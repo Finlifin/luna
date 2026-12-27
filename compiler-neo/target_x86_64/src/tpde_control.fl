@@ -108,6 +108,7 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
+        let call_regs = self.abi.for_call(hot.flags.call_abi());
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let callee_sym = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         if hot.op == .eff_stack_pool and callee_sym == u32.MAX {
@@ -129,7 +130,7 @@ where
             graph.packet_aux(pkt, 1usize).unwrap_or(FLOW_RET_ABI_SCALAR)
         } else { FLOW_RET_ABI_SCALAR }
         let total_args = pkt.val_in.len_usize();
-        let gp_cap = self.abi.gp_arg_count.*.as(usize);
+        let gp_cap = call_regs.gp_arg_count.as(usize);
         let reg_args = total_args.min(gp_cap);
         var stack_bytes: u32 = 0u32;
         if total_args > gp_cap {
@@ -146,7 +147,7 @@ where
         var arg_lock_mask: BitVec<16> = 0;
         for ai in 0usize..reg_args {
             if graph.packet_val_in(pkt, ai) is arg_v? do {
-                let arg_reg = self.abi.gp_args[ai].*;
+                let arg_reg = call_regs.gp_args[ai].*;
                 self.try_materialize_slot_into(self.val_slot_of(arg_v), arg_reg)!;
                 arg_lock_mask = arg_lock_mask or arg_reg.bit_mask();
                 self.regs.lock_mask16(arg_reg.bit_mask());
@@ -160,13 +161,13 @@ where
         self.regs.unlock_mask16(arg_lock_mask);
         if ret_abi == FLOW_RET_ABI_PAIR16 or ret_abi == FLOW_RET_ABI_GPRS {
             let n = if ret_abi == FLOW_RET_ABI_PAIR16 { 2usize } else {
-                self.abi.private_result_words(graph.packet_aux(pkt, 2usize).unwrap_or(0u32))
+                call_regs.private_result_words(graph.packet_aux(pkt, 2usize).unwrap_or(0u32))
                     .ok_or(X86CodegenErr.MalformedFlowGraph)!
             }
             let start = self.alloc_frame_slot(n.as(u32) * 8u32, 8u32);
             for i in 0usize..n {
                 let addr = MemAddr.disp(Gpr64.rbp, start + (i * 8usize).as(i32));
-                let reg = if n == 2usize and i == 1usize { Gpr64.rdx } else { self.abi.gp_rets[i].* }
+                let reg = if n == 2usize and i == 1usize { Gpr64.rdx } else { call_regs.gp_rets[i].* }
                 self.code.try_mov_mr64(addr, reg)!;
             }
             self.code.try_lea(Gpr64.rax, MemAddr.disp(Gpr64.rbp, start))!;
@@ -179,6 +180,7 @@ where
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
         nid: FlowNodeId,
+        hot: FlowNodeHotRow,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void
     where
@@ -186,6 +188,7 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
+        let call_regs = self.abi.for_call(hot.flags.call_abi());
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let fn_v? = graph.packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         let ret_abi = graph.packet_aux(pkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR);
@@ -195,7 +198,7 @@ where
         } else {
             0usize
         }
-        let gp_cap = self.abi.gp_arg_count.*.as(usize);
+        let gp_cap = call_regs.gp_arg_count.as(usize);
         let reg_args = total_args.min(gp_cap);
         var stack_bytes: u32 = 0u32;
         if total_args > gp_cap {
@@ -215,7 +218,7 @@ where
         var arg_lock_mask: BitVec<16> = 0;
         for ai in 0usize..reg_args {
             if graph.packet_val_in(pkt, ai + 1usize) is arg_v? do {
-                let arg_reg = self.abi.gp_args[ai].*;
+                let arg_reg = call_regs.gp_args[ai].*;
                 self.try_materialize_slot_into(self.val_slot_of(arg_v), arg_reg)!;
                 arg_lock_mask = arg_lock_mask or arg_reg.bit_mask();
                 self.regs.lock_mask16(arg_reg.bit_mask());

@@ -272,11 +272,26 @@ where
         body
     }
 
-    pub fn node_count(*self) -> usize = self.hot.len();
+    pub fn node_count(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.hot.len()
+    }
 
-    pub fn region_count(*self) -> usize = self.regions.len();
+    pub fn region_count(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.regions.len()
+    }
 
-    pub fn state_chain_count(*self) -> usize = self.state_chains.len();
+    pub fn state_chain_count(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.state_chains.len()
+    }
 
     pub fn extra_len(*self) -> usize = self.extra.len();
 
@@ -442,9 +457,19 @@ where
         false
     }
 
-    pub fn op_of(*self, id: FlowNodeId) -> ?FlowOpKind = self.hot.col_get(.op, id.index());
+    pub fn op_of(*self, id: FlowNodeId) -> ?FlowOpKind
+    where
+        outcomes read(self, self.hot_view()),
+    {
+        self.hot.col_get(.op, id.index())
+    }
 
-    pub fn flags_of(*self, id: FlowNodeId) -> ?FlowNodeFlags = self.hot.col_get(.flags, id.index());
+    pub fn flags_of(*self, id: FlowNodeId) -> ?FlowNodeFlags
+    where
+        outcomes read(self, self.hot_view()),
+    {
+        self.hot.col_get(.flags, id.index())
+    }
 
     pub fn region_of(*self, id: FlowNodeId) -> ?FlowRegionId = self.hot.col_get(.region, id.index());
 
@@ -463,9 +488,17 @@ where
         SwitchTagDomain.for_term(TermId.ty_u64)
     }
 
-    pub fn raw_data_of(*self, id: FlowNodeId) -> ?u64 = self.hot.col_get(.data, id.index());
+    pub fn raw_data_of(*self, id: FlowNodeId) -> ?u64
+    where
+        outcomes read(self, self.hot_view()),
+    {
+        self.hot.col_get(.data, id.index())
+    }
 
-    pub fn hot_row(*self, id: FlowNodeId) -> ?FlowNodeHotRow {
+    pub fn hot_row(*self, id: FlowNodeId) -> ?FlowNodeHotRow
+    where
+        outcomes read(self, self.hot_view()),
+    {
         let idx = id.index();
         return null while idx >= self.hot.len();
         FlowNodeHotRow {
@@ -493,7 +526,10 @@ where
         self.envs.get(id.index()).unwrap_or(RuntimeEnvId.empty)
     }
 
-    pub fn region_row(*self, id: FlowRegionId) -> ?FlowRegionRow {
+    pub fn region_row(*self, id: FlowRegionId) -> ?FlowRegionRow
+    where
+        outcomes read(self, self.region_view()),
+    {
         let idx = id.index();
         return null while idx >= self.regions.len();
         FlowRegionRow {
@@ -509,11 +545,19 @@ where
         }
     }
 
-    pub fn state_chain_kind(*self, id: StateChainId) -> ?StateChainKind {
+    pub fn state_chain_kind(*self, id: StateChainId) -> ?StateChainKind
+    where
+        outcomes read(self, self.state_view()),
+    {
         self.state_chains.get(id.index())
     }
 
-    pub fn extra_word(*self, idx: usize) -> ?u32 = self.extra.get(idx);
+    pub fn extra_word(*self, idx: usize) -> ?u32
+    where
+        outcomes read(self, self.extra_view()),
+    {
+        self.extra.get(idx)
+    }
 
     pub fn try_push_state_chain(*self, kind: StateChainKind) -> !AllocErr StateChainId
     where
@@ -623,7 +667,10 @@ where
         deliver_alloc<alloc>(self.try_encode_packet(val_in, state_in, val_out_tys, state_out, aux))
     }
 
-    pub fn decode_packet(*self, id: FlowNodeId) -> ?FlowPacket {
+    pub fn decode_packet(*self, id: FlowNodeId) -> ?FlowPacket
+    where
+        outcomes read(self, self.hot_view(), self.extra_view()),
+    {
         let flags = self.flags_of(id)?;
         return null while not flags.is_packet;
         let data = self.raw_data_of(id)?;
@@ -692,19 +739,28 @@ where
         self.try_update_hot_row(id, row)!;
     }
 
-    pub fn packet_val_in(*self, pkt: FlowPacket, i: usize) -> ?FlowValId {
+    pub fn packet_val_in(*self, pkt: FlowPacket, i: usize) -> ?FlowValId
+    where
+        outcomes read(self, self.extra_view()),
+    {
         return null while i >= pkt.val_in.len_usize();
         FlowValId.new(self.extra.get(pkt.val_in.start_usize() + i)?)
     }
 
-    pub fn packet_state_in(*self, pkt: FlowPacket, i: usize) -> ?StateChainId {
+    pub fn packet_state_in(*self, pkt: FlowPacket, i: usize) -> ?StateChainId
+    where
+        outcomes read(self, self.extra_view()),
+    {
         return null while i >= pkt.state_in.len_usize();
         let id = StateChainId.new(self.extra.get(pkt.state_in.start_usize() + i)?)?;
         return null while id.index() >= self.state_chains.len();
         id
     }
 
-    pub fn packet_state_out(*self, pkt: FlowPacket, i: usize) -> ?StateChainId {
+    pub fn packet_state_out(*self, pkt: FlowPacket, i: usize) -> ?StateChainId
+    where
+        outcomes read(self, self.extra_view()),
+    {
         return null while i >= pkt.state_out.len_usize();
         let id = StateChainId.new(self.extra.get(pkt.state_out.start_usize() + i)?)?;
         return null while id.index() >= self.state_chains.len();
@@ -730,7 +786,10 @@ where
         8u32 + width
     }
 
-    pub fn packet_aux(*self, pkt: FlowPacket, i: usize) -> ?u32 {
+    pub fn packet_aux(*self, pkt: FlowPacket, i: usize) -> ?u32
+    where
+        outcomes read(self, self.extra_view()),
+    {
         return null while i >= pkt.aux.len_usize();
         self.extra.get(pkt.aux.start_usize() + i)
     }

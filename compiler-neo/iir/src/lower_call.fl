@@ -87,19 +87,23 @@ impl:calls Lower {
     fn select_witness_impl(
         *self,
         w: BodyWitnessRecord,
-        trait_args: Slice<TypeRef>,
+        .trait_args: ?*Vec<TypeRef> = null,
     ) -> !IirVerifyErr SelectedWitness {
+        -- Specialization may append declarations. Bind the solver's
+        -- runtime identity only after the subject has been specialized.
+        let actual = self.specialize(w.subject)!;
         let fc = self.fc.*;
-        self.select_witness_impl_in<fc>(w, trait_args)
+        let args = if trait_args is bound? do { bound.as_slice() } else { Slice<TypeRef>.empty() }
+        self.select_witness_impl_in<fc>(w, args, actual)
     }
 
     fn select_witness_impl_in(
         *self,
         w: BodyWitnessRecord,
         trait_args: Slice<TypeRef>,
+        actual: TypeRef,
     ) -> !IirVerifyErr SelectedWitness where quote fc: *Fcu {
         let world = self.overlay.*.ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
-        let actual = self.specialize(w.subject)!;
         var witness = BodyIrBuilder.new(self.body.*.owner.*);
         var delivery = Vec<RuntimeDelivery>.new();
         let (_, canonical_env) =
@@ -406,23 +410,27 @@ impl:calls Lower {
 
             if meta.abi is sym? do {
                 let abi = self.fc.*.strings.get(sym).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
-                if abi != "cold" {
+                if abi == "cold" {
+                    self.out.*.cold_calls.push(call);
+                } else {
                     self.out.*.c_barriers.push(call);
                 }
             }
         } else {
             let pool = self.fc.*.pool;
-            var sig = self.body.*.ty_of(callee).ok_or(IirVerifyErr.MalformedTypeRef)!.core;
-            while
-                pool.tag_of(sig) == RawTermTag.pure_function
-                    or pool.tag_of(sig) == RawTermTag.unsafe_function
-            {
-                sig = TermId.from_raw(pool.data_of(sig)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+            let declared = self.body.*.ty_of(callee).ok_or(IirVerifyErr.MalformedTypeRef)!.core;
+            -- Recover the function ABI even when a borrowed binding
+            -- returns a callable with an outer reachability clause.
+            var sig = lower_rows.value_core(pool, declared)!;
+            while pool.tag_of(sig) matches .pure_function or .unsafe_function {
+                let inner = TermId.from_raw(pool.data_of(sig)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                sig = lower_rows.value_core(pool, inner)!;
             }
-
             if pool.function_abi(sig) is sym? do {
                 let abi = self.fc.*.strings.get(sym).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
-                if abi != "cold" {
+                if abi == "cold" {
+                    self.out.*.cold_calls.push(call);
+                } else {
                     self.out.*.c_barriers.push(call);
                 }
             }
@@ -465,7 +473,7 @@ impl:calls Lower {
                 var selected_decl = DeclId.new(0u32).unwrap();
                 var dyn_subst = Vec<TypeRef>.new();
                 if w.kind matches .caller_assumption(_) or .dependent_member(_) {
-                    let resolved = self.select_witness_impl(w, Slice<TypeRef>.empty())!;
+                    let resolved = self.select_witness_impl(w)!;
                     selected_decl = resolved.impl_decl;
                     dyn_subst = resolved.impl_subst;
                 } else {
@@ -546,7 +554,7 @@ impl:calls Lower {
             for i in 0usize..interface_arguments.len_usize() / 2usize {
                 trait_args.push(self.type_at(interface_arguments.start_usize() + i * 2usize)!);
             }
-            let selected = self.select_witness_impl(w, trait_args.as_slice())!;
+            let selected = self.select_witness_impl(w, .trait_args = trait_args.ref)!;
             let (target_decl, inherited) =
                 resolve_impl_member(self.fc.*, selected.impl_decl, iface, member)!;
 

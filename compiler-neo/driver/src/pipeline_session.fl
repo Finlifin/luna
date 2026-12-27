@@ -1160,10 +1160,26 @@ fn restore_mounted_sites(
         continue while span.end().as(usize) > text.len();
         let declaration = luna_base.DiagSpan.new(file, span.start, span.len, .expansion = span.expansion);
         let site = declaration.resolve_item(origin, at);
+        -- A verifier can already have secondary sites in the mounted HIR.
+        -- Only translate ranges belonging to this same source snapshot.
+        for j in 0usize..d.labels.len() {
+            let label = d.labels[j].span;
+            if label.file.* == span.file and label.*.end().as(usize) <= text.len() {
+                label.file.* = file;
+            }
+        }
+        for j in 0usize..d.suggestions.len() {
+            let suggestion = d.suggestions[j].span;
+            if suggestion.file.* == span.file and suggestion.*.end().as(usize) <= text.len() {
+                suggestion.file.* = file;
+            }
+        }
         d.primary.* = declaration;
         if site != declaration and site.end().as(usize) <= text.len() {
             d.primary.* = site;
-            d.try_add_label(declaration, "in this declaration").unwrap();
+            if d.labels.is_empty() {
+                d.try_add_label(declaration, "in this declaration").unwrap();
+            }
         }
     }
 }

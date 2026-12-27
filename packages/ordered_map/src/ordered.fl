@@ -67,6 +67,9 @@ where
         slot.*
     }
 
+    -- Reserve can move both allocations before the inputs are installed.
+    pub spec fn insert_storage(*self) -> MemoryView = union_view(self.buffer(), self.positions_view());
+
     spec fn insert_effect(
         *self,
         key_cell: MemoryView,
@@ -89,6 +92,7 @@ where
 
     pub fn try_insert(*self, key: K, value: V) -> !AllocErr ?V
     where
+        requires separated(self.insert_storage(), union_view(key'reach, value'reach)),
         outcomes self.insert_effect(key'cell, key'reach, value'cell, value'reach, alloc),
     {
         if self.index_of(key) is i? do {
@@ -109,6 +113,7 @@ where
 
     pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
     where
+        requires separated(self.insert_storage(), union_view(key'reach, value'reach)),
         outcomes self.insert_effect(key'cell, key'reach, value'cell, value'reach, alloc),
     {
         deliver_alloc<alloc>(self.try_insert(key, value))
@@ -187,6 +192,7 @@ where
 
     pub fn try_insert(*self, key: K) -> !AllocErr bool
     where
+        requires separated(self.entries.insert_storage(), key'reach),
         outcomes self.insert_effect(key'cell, key'reach, alloc),
     {
         let old = self.entries.try_insert(key, true)!;
@@ -195,6 +201,7 @@ where
 
     pub fn insert(*self, key: K) -> !DecideAllocErr(alloc) bool
     where
+        requires separated(self.entries.insert_storage(), key'reach),
         outcomes self.insert_effect(key'cell, key'reach, alloc),
     {
         deliver_alloc<alloc>(self.try_insert(key))

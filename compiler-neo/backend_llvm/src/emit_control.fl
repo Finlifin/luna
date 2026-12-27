@@ -61,11 +61,10 @@ impl:control Writer {
     }
 
     fn decision_slots(*self, s: Switch) -> !LlvmBackendErr Vec<Subject> {
-        let unit = self.frame.unit.*;
         var subjects = Vec<Subject>.new();
         for i in 0u32..s.root + 1u32 {
             let d =
-                unit
+                self.frame.unit.*
                     .decision(s, DecisionIdx.new(i.as(usize)).unwrap())
                     .ok_or(LlvmBackendErr.VerificationFailed)!;
             if d.action is .new_subject { value, next: _ } do {
@@ -96,7 +95,7 @@ impl:control Writer {
         for i in 0usize..(s.root.as(usize) + 1usize) {
             let d = unit.decision(s, DecisionIdx.new(i).unwrap()).ok_or(LlvmBackendErr.VerificationFailed)!;
             self.mark(base.offset(i));
-            let (input, core) = self.projected(source, ty, d.path, s, subjects.as_slice())!;
+            let (input, core) = self.projected(source, ty, d.path, s, subjects.ref)!;
             d.action match {
                 .fail =>
                     if fail is other? do {
@@ -130,10 +129,7 @@ impl:control Writer {
                             }
                         }
                     }
-                    let v = self.visit(target)!;
-                    if slot.ty != .unit_type {
-                        self.ir.store_slot(slot, v);
-                    }
+                    self.emit_join_input(target, slot)!;
                     self.jump(end);
                 },
                 .guard {

@@ -54,12 +54,14 @@ where
     }
 }
 
-pub fn read_uleb128(buf: Slice<u8>, start: usize) -> !HydrateErr Tuple<u32, usize> {
+pub fn read_uleb128(buf: Slice<u8>, start: usize) -> !HydrateErr Tuple<u32, usize>
+where outcomes read(buf) and system()
+{
     var result: u32 = 0u32;
     var shift: u32 = 0u32;
     var pos = start;
-    while pos < buf.len() and shift < 35u32 {
-        let byte = buf[pos].*;
+    while shift < 35u32 {
+        let byte? = buf.get(pos) else { return error HydrateErr.CorruptProductFormat; }
         pos += 1usize;
         let low = builtin.math.bit_and(byte, 0x7Fu8).as(u32);
         result = builtin.math.bit_or(result, builtin.math.wrapping_shl(low, shift));
@@ -237,12 +239,12 @@ fn copy_slice_to_vec(src: Slice<u8>) -> !AllocErr Vec<u8> {
     out
 }
 
-fn write_name(out: *Vec<u8>, name: Slice<u8>) -> !AllocErr void
+fn write_name(out: *Vec<u8>, name: *Vec<u8>) -> !AllocErr void
 where
-    outcomes modify(out) and kill(out.buffer()) and heap_effect(),
+    outcomes modify(out) and kill(out.buffer()) and heap_effect() and read(name, name'reach),
 {
     write_uleb128(out, name.len().as(u32))!;
-    out.try_extend_from_slice(name)
+    out.try_extend_from_slice(name.as_slice())
 }
 
 struct MergedImport {
@@ -343,8 +345,12 @@ fn copy_memarg(buf: Slice<u8>, pos: usize, end: usize, out: *Vec<u8>) -> ![Alloc
 where
     outcomes modify(out) and kill(out.buffer()) and heap_effect() and read(buf),
 {
-    let p1 = copy_uleb32(buf, pos, end, out)!;
-    copy_uleb32(buf, p1, end, out)
+    -- Decode both alignment and offset before extending a possibly overlapping buffer.
+    let body? = buf.slice(0usize, end) else { return error HydrateErr.CorruptProductFormat; }
+    let (_, align_end) = read_uleb128(body, pos)!;
+    let (_, next) = read_uleb128(body, align_end)!;
+    out.try_extend_from_slice(body.slice(pos, next).unwrap())!;
+    next
 }
 
 fn remap_uleb32(
@@ -377,6 +383,7 @@ fn rewrite_wasm_expr(
     out: *Vec<u8>,
 ) -> ![AllocErr, HydrateErr] Tuple<usize, bool>
 where
+    requires separated(out.buffer(), buf),
     outcomes modify(out) and kill(out.buffer()) and heap_effect() and read(buf, maps),
 {
     var pos = start;
@@ -572,17 +579,17 @@ where
     (pos, uses_data_count)
 }
 
-fn emit_vec_section(
+fn emit_prefixed_section(
     out: *Vec<u8>,
     sec_id: u8,
-    count: u32,
+    prefix: u32,
     body: Slice<u8>,
 ) -> !AllocErr void
 where
     outcomes modify(out) and kill(out.buffer()) and heap_effect() and read(body),
 {
     var payload = Vec<u8>.try_with_capacity(5usize + body.len())!;
-    write_uleb128(payload.ref, count)!;
+    write_uleb128(payload.ref, prefix)!;
     payload.try_extend_from_slice(body)!;
     out.try_push(sec_id)!;
     write_uleb128(out, payload.len().as(u32))!;
@@ -591,6 +598,7 @@ where
 
 fn emit_raw_section(out: *Vec<u8>, sec_id: u8, payload: Slice<u8>) -> !AllocErr void
 where
+    requires separated(out.buffer(), payload),
     outcomes modify(out) and kill(out.buffer()) and heap_effect() and read(payload),
 {
     out.try_push(sec_id)!;
@@ -1155,15 +1163,15 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
         for i in 0usize..merged_types.len() {
             body.try_extend_from_slice(merged_types.get_ref(i).unwrap().as_slice())!;
         }
-        emit_vec_section(out.ref, WASM_SEC_TYPE, merged_types.len().as(u32), body.as_slice())!;
+        emit_prefixed_section(out.ref, WASM_SEC_TYPE, merged_types.len().as(u32), body.as_slice())!;
     }
 
     if not merged_imports.is_empty() {
         var body = Vec<u8>.new();
         for i in 0usize..merged_imports.len() {
             let imp = merged_imports.get_ref(i).unwrap();
-            write_name(body.ref, imp.mod_name.as_slice())!;
-            write_name(body.ref, imp.field_name.as_slice())!;
+            write_name(body.ref, imp.mod_name)!;
+            write_name(body.ref, imp.field_name)!;
             body.try_push(imp.kind.*)!;
             if imp.kind.* == EXTERN_MEMORY {
                 write_limits(body.ref, imp.mem_limits.*)!;
@@ -1171,7 +1179,7 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
                 body.try_extend_from_slice(imp.desc_bytes.as_slice())!;
             }
         }
-        emit_vec_section(out.ref, WASM_SEC_IMPORT, merged_imports.len().as(u32), body.as_slice())!;
+        emit_prefixed_section(out.ref, WASM_SEC_IMPORT, merged_imports.len().as(u32), body.as_slice())!;
     }
 
     if not merged_func_types.is_empty() {
@@ -1179,58 +1187,54 @@ pub fn merge_wasm32_modules(modules: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr
         for i in 0usize..merged_func_types.len() {
             write_uleb128(body.ref, merged_func_types.get(i).unwrap())!;
         }
-        emit_vec_section(out.ref, WASM_SEC_FUNCTION, merged_func_types.len().as(u32), body.as_slice())!;
+        emit_prefixed_section(out.ref, WASM_SEC_FUNCTION, merged_func_types.len().as(u32), body.as_slice())!;
     }
 
     if merged_table_count > 0u32 {
-        emit_vec_section(out.ref, WASM_SEC_TABLE, merged_table_count, merged_tables_body.as_slice())!;
+        emit_prefixed_section(out.ref, WASM_SEC_TABLE, merged_table_count, merged_tables_body.as_slice())!;
     }
 
     if imp_mem_import_idx.is_none() {
         if merged_def_memory is mem_lim? do {
             var body = Vec<u8>.new();
             write_limits(body.ref, mem_lim)!;
-            emit_vec_section(out.ref, WASM_SEC_MEMORY, 1u32, body.as_slice())!;
+            emit_prefixed_section(out.ref, WASM_SEC_MEMORY, 1u32, body.as_slice())!;
         }
     }
 
     if merged_global_count > 0u32 {
-        emit_vec_section(out.ref, WASM_SEC_GLOBAL, merged_global_count, merged_globals_body.as_slice())!;
+        emit_prefixed_section(out.ref, WASM_SEC_GLOBAL, merged_global_count, merged_globals_body.as_slice())!;
     }
 
     if not merged_exports.is_empty() {
         var body = Vec<u8>.new();
         for i in 0usize..merged_exports.len() {
             let exp = merged_exports.get_ref(i).unwrap();
-            write_name(body.ref, exp.name.as_slice())!;
+            write_name(body.ref, exp.name)!;
             body.try_push(exp.kind.*)!;
             write_uleb128(body.ref, exp.idx.*)!;
         }
-        emit_vec_section(out.ref, WASM_SEC_EXPORT, merged_exports.len().as(u32), body.as_slice())!;
+        emit_prefixed_section(out.ref, WASM_SEC_EXPORT, merged_exports.len().as(u32), body.as_slice())!;
     }
 
     if merged_start_func is start_fn? do {
-        var payload = Vec<u8>.new();
-        write_uleb128(payload.ref, start_fn)!;
-        emit_raw_section(out.ref, WASM_SEC_START, payload.as_slice())!;
+        emit_prefixed_section(out.ref, WASM_SEC_START, start_fn, Slice<u8>.empty())!;
     }
 
     if merged_elem_count > 0u32 {
-        emit_vec_section(out.ref, WASM_SEC_ELEMENT, merged_elem_count, merged_elems_body.as_slice())!;
+        emit_prefixed_section(out.ref, WASM_SEC_ELEMENT, merged_elem_count, merged_elems_body.as_slice())!;
     }
 
     if has_data_count_sec {
-        var payload = Vec<u8>.new();
-        write_uleb128(payload.ref, merged_data_count)!;
-        emit_raw_section(out.ref, WASM_SEC_DATA_COUNT, payload.as_slice())!;
+        emit_prefixed_section(out.ref, WASM_SEC_DATA_COUNT, merged_data_count, Slice<u8>.empty())!;
     }
 
     if merged_code_count > 0u32 {
-        emit_vec_section(out.ref, WASM_SEC_CODE, merged_code_count, merged_codes_body.as_slice())!;
+        emit_prefixed_section(out.ref, WASM_SEC_CODE, merged_code_count, merged_codes_body.as_slice())!;
     }
 
     if merged_data_count > 0u32 {
-        emit_vec_section(out.ref, WASM_SEC_DATA, merged_data_count, merged_data_body.as_slice())!;
+        emit_prefixed_section(out.ref, WASM_SEC_DATA, merged_data_count, merged_data_body.as_slice())!;
     }
 
     -- Append custom sections (id == 0) in deterministic module order

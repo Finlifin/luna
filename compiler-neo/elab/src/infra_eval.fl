@@ -329,9 +329,36 @@ fn builtin_value(fc: *Fcu, input: UnitInput, decl: DeclId, node: luna_hir.HirNod
 
 -- Address constants refer to a single validated storage declaration.
 -- Do not feed pointer operations into the comptime interpreter.
-fn relocation(fc: *Fcu, input: UnitInput, decl: DeclId, node: luna_hir.HirNodeId) -> !ElabErr TermId {
+fn relocation_source(
+    input: UnitInput,
+    root: luna_hir.HirNodeId,
+) -> ?Tuple<luna_hir.HirNodeId, bool> {
+    var cursor = root;
+    var guarded = false;
+    while true {
+        let node = input.hir.node(cursor)?;
+        let .expr(e) = node.element else { return null; }
+        let tag = input.hir.expr_tag(e)?;
+        if tag == .refer { return (cursor, guarded); }
+        -- Only a single tail expression is transparent. Never skip
+        -- statements, a trailing semicolon, or a different stage.
+        return null while not (tag matches .unsafe_block or .block_expr)
+            or node.flags != 0u16 or node.children.len_usize() != 1usize;
+        guarded = guarded or tag == .unsafe_block;
+        cursor = input.hir.child(cursor, 0usize)?;
+    }
+    null
+}
+
+fn relocation(
+    fc: *Fcu,
+    input: UnitInput,
+    decl: DeclId,
+    node: luna_hir.HirNodeId,
+    guarded: bool,
+) -> !ElabErr TermId {
     var binder = sigs.Binder.open(fc, input, decl)!;
-    let address = binder.address(binder.child(node, 0usize)!)!;
+    let address = binder.address(binder.child(node, 0usize)!, .declaration_guard = guarded)!;
     let target = DeclId.new(fc.pool.data_of(address)).ok_or(ElabErr.InvalidDeclaration)!;
     let raw = sigs.published_sig(fc, target).ok_or(ElabErr.InvalidDeclaration)!;
     let sig = sigs.published_sig(fc, decl).ok_or(ElabErr.InvalidDeclaration)!;
@@ -361,8 +388,9 @@ where
             return builtin_value(fc, input, decl, root) while v.kind == .builtin_sym;
         }
 
-        if node.element is .expr(e) do {
-            return relocation(fc, input, decl, root) while input.hir.expr_tag(e) == .refer;
+        if relocation_source(input, root) is source? do {
+            let (reference, guarded) = source;
+            return relocation(fc, input, decl, reference, guarded);
         }
     }
 

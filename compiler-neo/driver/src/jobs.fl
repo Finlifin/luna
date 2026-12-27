@@ -79,13 +79,23 @@ impl Failures {
     }
 }
 
+-- During the verification wave the replay descriptor is immutable
+-- except for its locked list of local call edges. Workers join before
+-- the owner reads that list or moves any pipeline inputs.
+struct Publication {
+    discard: bool,
+    replay: ?*codegen.CleanupReplay,
+}
+
+derive Clone, Copy for Publication;
+
 enum Stage {
     signatures,
     spec_views,
     contracts,
     bodies,
-    verify_public(bool),
-    body_and_verify_public(bool),
+    verify_public(Publication),
+    body_and_verify_public(Publication),
 }
 
 derive Clone, Copy for Stage;
@@ -320,19 +330,19 @@ impl UnitJob {
                 return Control.proceed;
             },
             .bodies => ensure_fn_body(pt.ref, self.source, self.decl),
-            .verify_public(discard) => {
+            .verify_public(publication) => {
                 let inputs = [self.source];
                 let batch =
                     [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
                 verify_units.publish(
-                    pt.ref, inputs.as_slice(), batch.as_slice(), false, discard,
+                    pt.ref, inputs.as_slice(), batch.as_slice(), false, publication.discard, .replay = publication.replay,
                     .cancel = self.cancel,
                 )! {
                     _ => self.failed.report(),
                 }
                 return Control.proceed;
             },
-            .body_and_verify_public(discard) => {
+            .body_and_verify_public(publication) => {
                 let _ = ensure_fn_body(pt.ref, self.source, self.decl)! {
                     _ => {
                         self.failed.report();
@@ -347,7 +357,7 @@ impl UnitJob {
                 let batch =
                     [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
                 verify_units.publish(
-                    pt.ref, inputs.as_slice(), batch.as_slice(), false, discard,
+                    pt.ref, inputs.as_slice(), batch.as_slice(), false, publication.discard, .replay = publication.replay,
                     .cancel = self.cancel,
                 )! {
                     _ => self.failed.report(),
@@ -613,6 +623,7 @@ fn analyze(
     jobs: u16,
     fuel: u64,
     discard: bool,
+    .cleanup: ?*codegen.CleanupReplay = null,
     .revision: ?*revisions.Revision = null,
     .analysis: ?*requests.AnalysisProgress = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
@@ -624,7 +635,7 @@ fn analyze(
     fc.strings.seal_source();
     let workers = requests.effective_workers(jobs)!;
     if workers == 1usize {
-        let result = analyze_inputs(fc, inputs, workers, null, cancel, fuel, discard, revision, inc_ctx, analysis);
+        let result = analyze_inputs(fc, inputs, workers, null, cancel, fuel, discard, revision, inc_ctx, analysis, cleanup);
         timings.analysis_boundary("returned");
         cancellation.checkpoint(cancel)!;
         return result;
@@ -632,7 +643,7 @@ fn analyze(
     var threads = ThreadPool<Job>.new(workers, .stack_size = ANALYSIS_STACK_BYTES)! {
         _ => return error DriverErr.CompilationFailed,
     }
-    let result = analyze_inputs(fc, inputs, workers, threads.ref, cancel, fuel, discard, revision, inc_ctx, analysis);
+    let result = analyze_inputs(fc, inputs, workers, threads.ref, cancel, fuel, discard, revision, inc_ctx, analysis, cleanup);
     timings.analysis_boundary("returned");
     -- A cancelled wave deliberately leaves some job slots empty. Translate
     -- it only after all active workers have joined, before any diagnostics
@@ -811,6 +822,7 @@ fn analyze_inputs(
     revision: ?*revisions.Revision,
     inc_ctx: ?*codegen_cache.IncrementalContext,
     analysis: ?*requests.AnalysisProgress,
+    cleanup: ?*codegen.CleanupReplay,
 ) -> !DriverErr void {
     -- A signature may invoke a comptime method. Freeze the index after
     -- demanding its implementation heads and before submitting consumers.
@@ -990,6 +1002,17 @@ fn analyze_inputs(
         }
         return error DriverErr.CompilationFailed;
     }
+    var publication = Publication { discard: discard, replay: null }
+    if cleanup is replay_plan? do {
+        if not inputs.is_empty() {
+            replay_plan.prepare(fc, inputs.get(0usize).unwrap())!;
+            if discard and replay_plan.active() {
+                replay_plan.bindings.restore_discarded.* = true;
+                replay_plan.bindings.has_skipped_bodies.* = true;
+                publication.replay = replay_plan;
+            }
+        }
+    }
     progress.ref.start("exits", exits.len(), .barrier = .exits);
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
     if analysis is status? do { status.blocked_at.* = null; }
@@ -1094,7 +1117,8 @@ fn analyze_inputs(
             var messages = Vec<luna_base.CompilerDiag>.new();
             let record = if revision is edit? do { edit.syntax_budget.* != 0usize } else { false }
             verify_units.publish(
-                pt.ref, inputs, batch, true, discard, .checks = checks.ref, .pool = pool, .cancel = cancel,
+                pt.ref, inputs, batch, true, discard, .replay = publication.replay,
+                .checks = checks.ref, .pool = pool, .cancel = cancel,
                 .capture = if record { messages.ref } else { null },
             )! {
                 .CompilationFailed => complete = false,
@@ -1214,7 +1238,7 @@ fn analyze_inputs(
     progress.ref.start("public", public_jobs.len());
     let failed = Failures.new();
     if unavailable.is_empty() {
-        run_units(fc, inputs, pool, cancel, public_jobs, .body_and_verify_public(discard), failed.share())!;
+        run_units(fc, inputs, pool, cancel, public_jobs, .body_and_verify_public(publication), failed.share())!;
     } else {
         start = 0usize;
         let batch_width = workers * 8usize;
@@ -1240,7 +1264,7 @@ fn analyze_inputs(
             }
 
             -- Join before elaborating more bodies to bound live IR storage.
-            run_units(fc, inputs, pool, cancel, ready.as_slice(), .verify_public(discard), failed.share())!;
+            run_units(fc, inputs, pool, cancel, ready.as_slice(), .verify_public(publication), failed.share())!;
             start = end;
         }
     }

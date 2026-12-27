@@ -1546,6 +1546,37 @@ fn make_bit_slice_pat(b: *BodyIrBuilder, bv_ty: TypeRef, segs: Slice<Tuple<u32, 
     cur
 }
 
+test bit_slice_observations_follow_conversions_and_stop_on_cycles {
+    var b = BodyIrBuilder.new(owner());
+    let local = b.push_expr(RawOp.local, 7u64, num());
+    let bounds = 3u32 + 11u32.wrapping_shl(16u32);
+    var current = b.push_expr(RawOp.bit_slice, pack2(local.raw_u32(), bounds), num());
+    for _ in 0usize..256usize {
+        current = b.push_expr(RawOp.unary_conv, pack2(0u32, current.raw_u32()), num());
+    }
+    let (raw, lo, hi) = domain_prove.extract_bit_slice_expr(b.body.ref, current).unwrap();
+    std.panic.assert_eq(raw, 7u32);
+    std.panic.assert_eq(lo, 3u32);
+    std.panic.assert_eq(hi, 11u32);
+    std.panic.assert(domain_prove.extract_bit_slice_expr(b.body.ref, local).is_none());
+
+    let next = b.body.expr_count().as(u32);
+    let cycle = b.push_expr(RawOp.unary_conv, pack2(0u32, next), num());
+    std.panic.assert(domain_prove.extract_bit_slice_expr(b.body.ref, cycle).is_none());
+}
+
+test bit_cube_crosses_a_word_boundary_and_zero_extends_short_inputs {
+    let cube = BitCube.from_slice_u64(80u32, 63u32, 66u32, 5u64).unwrap();
+    std.panic.assert_eq(cube.mask[0usize].*, 1u64.wrapping_shl(63u32));
+    std.panic.assert_eq(cube.mask[1usize].*, 3u64);
+    std.panic.assert_eq(cube.value[0usize].*, 1u64.wrapping_shl(63u32));
+    std.panic.assert_eq(cube.value[1usize].*, 2u64);
+    let short = BitCube.from_slice_words(65u32, 0u32, 65u32, [1u32].as_slice()).unwrap();
+    std.panic.assert_eq(short.value[0usize].*, 1u64);
+    std.panic.assert_eq(short.value[1usize].*, 0u64);
+    std.panic.assert_eq(short.mask[1usize].*, 1u64);
+}
+
 test matrix_domains_use_target_width_and_instantiated_nested_literals {
     var pool = SemanticPool.new();
     let bit = pool.integer_type(1u16, false).unwrap();

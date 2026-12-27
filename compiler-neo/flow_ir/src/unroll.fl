@@ -166,7 +166,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes modify(graph, .heap) and system(),
+    outcomes read(graph, graph.hot_view()),
 {
     return null while val.is_region_arg();
     let nid? = FlowNodeId.from_index(val.slot_index()) else { return null; }

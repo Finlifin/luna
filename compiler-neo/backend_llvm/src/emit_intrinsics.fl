@@ -258,8 +258,7 @@ impl IntrinsicCall {
             let source = if op == .aarch64_cntvct_el0 { "mrs $0, cntvct_el0" } else { "mrs $0, ctr_el0" }
             llvm_kit.InlineAsm { source: source, constraints: "=r" }
         }
-        let inputs = w.operands(self.arguments.*);
-        let result = unsafe { w.ir.builder.inline_asm(instruction, inputs.as_slice(), w.ir.ty(word)) }! {
+        let result = unsafe { w.ir.builder.inline_asm(instruction, Slice<llvm_kit.Value>.empty(), w.ir.ty(word)) }! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
         w.ir.keep(word, result)
@@ -281,10 +280,12 @@ impl IntrinsicCall {
             return error LlvmBackendErr.VerificationFailed while not (kind_of(value) matches .integer(_) or .pointer);
             values.push(w.ir.cast(value, word, false, false)!);
         }
-        let inputs = w.operands(values.as_slice());
-        let instruction = llvm_kit.InlineAsm { source: "syscall", constraints: constraints }
-        let result = unsafe { w.ir.builder.inline_asm(instruction, inputs.as_slice(), w.ir.ty(word)) }! {
-            _ => return error LlvmBackendErr.VerificationFailed,
+        let result = do {
+            let inputs = w.operands(values.as_slice());
+            let instruction = llvm_kit.InlineAsm { source: "syscall", constraints: constraints }
+            unsafe { w.ir.builder.inline_asm(instruction, inputs.as_slice(), w.ir.ty(word)) }! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
         }
         w.ir.keep(word, result)
     }
@@ -340,14 +341,16 @@ impl IntrinsicCall {
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }
         let op = self.op.*;
-        var inputs = w.operands(self.arguments.*);
-        if op == .leading_zeros or op == .trailing_zeros or op == .scalar_abs {
-            -- ctlz / cttz must define zero, and abs must define INT_MIN.
-            inputs.push(w.ir.f.*.boolean(false));
-        }
+        let result = do {
+            var inputs = w.operands(self.arguments.*);
+            if op == .leading_zeros or op == .trailing_zeros or op == .scalar_abs {
+                -- ctlz / cttz must define zero, and abs must define INT_MIN.
+                inputs.push(w.ir.f.*.boolean(false));
+            }
 
-        let result = w.ir.builder.call(target, inputs.as_slice())! {
-            _ => return error LlvmBackendErr.VerificationFailed,
+            w.ir.builder.call(target, inputs.as_slice())! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
         }
         w.ir.keep(kind_of(first), result)
     }

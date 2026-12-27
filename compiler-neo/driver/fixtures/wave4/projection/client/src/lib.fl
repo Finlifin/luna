@@ -1,0 +1,5 @@
+use vault.reveal;
+
+pub fn main() -> i32 {
+    reveal()
+}

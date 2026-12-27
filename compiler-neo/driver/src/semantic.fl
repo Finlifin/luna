@@ -903,6 +903,8 @@ where
     let attrs_root = metadata.attrs_root;
     var memo = luna_comptime.ComptimeMemo.new();
 
+    var cleanup = codegen.CleanupReplay {}
+    let delayed: ?*codegen.CleanupReplay = if bindings.is_none() { cleanup.ref } else { null }
     let projections = do {
         var user_inputs = Vec<UnitInput>.new();
         for i in user_start..all_files.len() {
@@ -927,7 +929,7 @@ where
         project.analysis.* = requests.AnalysisProgress { entry: project.packages[project.primary.*.index()].entry.* }
         analyze(
             fc, user_inputs.as_slice(), jobs, fuel, discard,
-            .analysis = project.analysis, .inc_ctx = inc_ctx, .cancel = cancel,
+            .cleanup = delayed, .analysis = project.analysis, .inc_ctx = inc_ctx, .cancel = cancel,
         )! {
             err => {
                 timings.add_elab_us(prof, t_elab);
@@ -949,8 +951,9 @@ where
         projections
     }
 
-    if bindings is output? do {
-        if keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
+    let destination: ?*codegen.Bindings = if cleanup.active() { cleanup.ref.bindings } else { bindings }
+    if destination is output? do {
+        if cleanup.active() or keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
             output.pipeline.jobs.* = projections;
             output.pipeline.sources.* =
                 pipeline_session
@@ -977,6 +980,7 @@ where
         }
     }
 
+    if cleanup.active() { cleanup.ref.check<fc>(primary)!; }
     timings.add_elab_us(prof, t_elab);
     MountAttempt.compiled(selected)
 }
@@ -1425,6 +1429,8 @@ where
 
     -- Worker views must expire before their owners can move into
     -- the deferred pipeline session, including on early returns.
+    var cleanup = codegen.CleanupReplay {}
+    let delayed: ?*codegen.CleanupReplay = if bindings.is_none() { cleanup.ref } else { null }
     let projections = do {
         var inputs = Vec<UnitInput>.new();
         for i in 0usize..files.len() {
@@ -1455,7 +1461,7 @@ where
 
         let analysis = analyze(
             fc, inputs.as_slice(), jobs, fuel, discard, .analysis = progress,
-            .revision = revision, .inc_ctx = inc_ctx, .cancel = cancel,
+            .cleanup = delayed, .revision = revision, .inc_ctx = inc_ctx, .cancel = cancel,
         );
         if revision is edit? do {
             edit.trace(fc, inputs.as_slice(), cancel, .discard = discard)!;
@@ -1483,8 +1489,9 @@ where
         projections
     }
 
-    if bindings is output? do {
-        if keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
+    let destination: ?*codegen.Bindings = if cleanup.active() { cleanup.ref.bindings } else { bindings }
+    if destination is output? do {
+        if cleanup.active() or keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
             output.pipeline.jobs.* = projections;
             output.pipeline.sources.* =
                 pipeline_session
@@ -1506,6 +1513,17 @@ where
         }
     } else if revision is edit? do {
         edit.retain_hirs(files, source_count);
+    }
+    if cleanup.active() {
+        let checked = cleanup.ref.check<fc>(primary);
+        if revision is edit? do {
+            if cleanup.ref.bindings.pipeline.sources is kept? do {
+                var restored = Vec<luna_hir.FileHir>.new();
+                restored.append(kept.files);
+                edit.retain_hirs(restored, source_count);
+            }
+        }
+        checked!;
     }
     selected
 }
@@ -1815,6 +1833,8 @@ fn process(
         p13_dump
             or (cmd matches .build_cmd(_) or .run_cmd or .test_cmd or .dump_cmd(.llvm) or .dump_cmd(.asm));
     let use_p13_stack = p13_dump or (native and opts.backend != .llvm);
+    -- Automatic roots need the original binders for omitted arguments.
+    let keep_codegen_sources = use_p13_stack or (entry.is_empty() and native_build.emits_module(cmd, req));
     var bindings = codegen.Bindings {}
     var expansions = Vec<luna_resolve.ExpansionRecord>.new();
 
@@ -1925,7 +1945,7 @@ fn process(
                     mount_dir.as_str(),
                     opts.target,
                     .read_only = mount_ro,
-                    .keep_sources = use_p13_stack,
+                    .keep_sources = keep_codegen_sources,
                     .cancel = cancel,
                     .prof = prof.ref,
                     .inc_ctx = maybe_inc_ctx,
@@ -2018,7 +2038,7 @@ fn process(
                                 published_dir.as_str(),
                                 opts.target,
                                 .read_only = published_ro,
-                                .keep_sources = use_p13_stack,
+                                .keep_sources = keep_codegen_sources,
                                 .cancel = cancel,
                                 .prof = prof.ref,
                                 .inc_ctx = maybe_inc_ctx,
@@ -2068,7 +2088,7 @@ fn process(
             .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
             .navigation = if editor { navigation.ref } else { null },
             .inputs = if cmd == .check_cmd and state.is_some() { external_paths.ref } else { null },
-            .keep_sources = use_p13_stack,
+            .keep_sources = keep_codegen_sources,
             .cancel = cancel,
             .prof = prof.ref,
             .inc_ctx = maybe_inc_ctx,
@@ -2135,7 +2155,7 @@ fn process(
                         active_mount_dir.as_str(),
                         opts.target,
                         .read_only = active_mount_ro,
-                        .keep_sources = use_p13_stack,
+                        .keep_sources = keep_codegen_sources,
                         .cancel = cancel,
                         .prof = prof.ref,
                         .inc_ctx = maybe_inc_ctx,
@@ -2170,7 +2190,7 @@ fn process(
                     } else {
                         null
                     },
-                    .keep_sources = use_p13_stack,
+                    .keep_sources = keep_codegen_sources,
                     .cancel = cancel,
                     .prof = prof.ref,
                     .inc_ctx = maybe_inc_ctx,
@@ -2249,7 +2269,7 @@ fn process(
             maybe_bindings,
             expansions.ref,
             .vfs = vfs,
-            .keep_sources = use_p13_stack,
+            .keep_sources = keep_codegen_sources,
             .cancel = cancel,
             .prof = prof.ref,
         )! {

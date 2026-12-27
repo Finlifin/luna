@@ -238,11 +238,11 @@ fn nominal_decl_of_ty(fc: *Fcu, raw_ty: TermId) -> ?DeclId {
     var ty = raw_ty;
     for _ in 0usize..8usize {
         let tag = pool.tag_of(ty);
-        if (tag matches .pointer or .lift_op or .optional) {
+        if tag matches .pointer or .lift_op or .optional {
             ty = TermId.from_raw(pool.data_of(ty))?;
             continue;
         }
-        if (tag matches .error_qualified or .effect_qualified or .refinement) {
+        if tag matches .error_qualified or .effect_qualified or .refinement {
             ty = TermId.from_raw(pool.extra_word(ty, 0usize)?)?;
             continue;
         }
@@ -333,7 +333,7 @@ fn type_is_volatile_whole(fc: *Fcu, lookup: HirLookup, raw_ty: TermId) -> bool {
     var ty = raw_ty;
     for _ in 0usize..8usize {
         let tag = pool.tag_of(ty);
-        if (tag matches .pointer or .lift_op) {
+        if tag matches .pointer or .lift_op {
             let inner? = TermId.from_raw(pool.data_of(ty)) else { return false; }
             ty = inner;
             continue;

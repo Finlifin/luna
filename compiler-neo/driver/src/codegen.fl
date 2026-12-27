@@ -5,7 +5,7 @@
     Other instances keep independent keys through drop and call discovery.
 -}
 use luna_base.diag_codes;
-use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan, PackageId}
+use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan, PackageId, emit_diag}
 use luna_fcu.Fcu;
 use luna_iir.{CguPlan, CodegenConfig, IirUnit, Instance, MonoQueue}
 use luna_resolution.ImplOverlay;
@@ -20,6 +20,8 @@ struct Bindings {
     memo: luna_comptime.ComptimeMemo = luna_comptime.ComptimeMemo.new(),
     pipeline: pipeline_session.Plan = pipeline_session.Plan {},
     has_skipped_bodies: bool = false,
+    restore_discarded: bool = false,
+    needs_field_replay: bool = false,
 }
 
 fn has_pipeline_sources(bindings: *Bindings) -> bool {
@@ -33,7 +35,8 @@ fn ensure_local_body_for_codegen(fc: *Fcu, id: DeclId, bindings: *Bindings) -> !
     return while id.raw_u32() < fc.decls.first_local() or fc.decls.has_cached_body(id);
     return while fc.decls.summary(id).is_none();
     let src_info? = fc.decls.source(id) else { return; }
-    return while src_info.owner.item_tag != .fn_def
+    return while (src_info.owner.item_tag != .fn_def
+        and not (bindings.restore_discarded.* and src_info.owner.item_tag == .test_def))
         or src_info.owner.body.is_none()
         or src_info.owner.modifiers.is_comptime
         or src_info.owner.modifiers.is_spec;
@@ -42,8 +45,28 @@ fn ensure_local_body_for_codegen(fc: *Fcu, id: DeclId, bindings: *Bindings) -> !
     var src = input;
     src.synth_decls = fc.decls;
     var pt = luna_fcu.PerThread<fc>.new(0u16);
+    -- A successful streaming check keeps its query result and certificate,
+    -- but has already released the opaque body. Rebuild only those bodies
+    -- that the concrete cleanup graph actually requests.
+    if bindings.restore_discarded.* {
+        restore_for_cleanup<fc>(pt.ref, src, id)!;
+        return;
+    }
     let _ = providers.ensure_fn_body(pt.ref, src, id)! {
         _ => return error DriverErr.CompilationFailed,
+    }
+}
+
+fn restore_for_cleanup(
+    pt: *luna_fcu.PerThread<fc>,
+    src: luna_elab.UnitInput,
+    id: DeclId,
+) -> !DriverErr void where quote fc: *Fcu {
+    let materialized = luna_elab.elaborate_and_publish_body(pt, src, id)# {
+        emit_diag(d) => fc.report(d),
+    }
+    materialized! {
+        err => return error failure(fc, id, "cleanup replay", err'tag_name),
     }
 }
 
@@ -90,9 +113,8 @@ fn ensure_body_callees_for_codegen(
         }
     }
     return while called_method_names.is_empty();
-    let witnesses = body.witnesses_slice();
-    for wi in 0usize..witnesses.len() {
-        witnesses[wi].kind.* match {
+    for wi in 0usize..body.witnesses_slice().len() {
+        body.witnesses_slice()[wi].kind.* match {
             .frozen_impl(impl_decl) => {
                 if impl_decl.raw_u32() >= first {
                     let imeta = fc.metadata(impl_decl)! {
@@ -140,8 +162,12 @@ fn failure(
     DriverErr.CompilationFailed
 }
 
-fn root(queue: *MonoQueue<fc>, id: DeclId) -> !DriverErr void where quote fc: *Fcu {
-    let _ = queue.root(id)! {
+fn root(
+    queue: *MonoQueue<fc>,
+    id: DeclId,
+    .arguments: ?Slice<luna_pool.TypeRef> = null,
+) -> !DriverErr void where quote fc: *Fcu {
+    let _ = queue.root(id, .arguments = arguments)! {
         .MissingBody =>
             return error failure(
                 fc,
@@ -163,7 +189,362 @@ enum Prepared {
 
 derive Clone, Copy for Prepared;
 
+struct PendingFieldAccess {
+    target: luna_iir.MonoKey,
+    access: luna_elab.FieldAccess,
+}
+
+derive Clone, Copy for PendingFieldAccess;
+
+-- The callee is shared, the lexical authority is not. Walk incoming
+-- logical calls before sealing physical keys, including cached calls and
+-- destructor edges. A relay has to bind exactly the same supplied type.
+-- An absent caller (root or dynamic dispatch) cannot grant permission.
+fn validate_field_access(
+    queue: *MonoQueue<fc>,
+    bindings: *Bindings,
+    pending: PendingFieldAccess,
+) -> !DriverErr void where quote fc: *Fcu {
+    let access = pending.access;
+    var work = Vec<luna_iir.MonoKey>.new();
+    var seen = HashSet<luna_iir.MonoKey>.new();
+    work.push(pending.target);
+    var permitted = false;
+    var failed: ?DeclId = null;
+    while work.pop() is target? do {
+        continue while seen.contains(target);
+        let _ = seen.insert(target);
+        let calls = queue.incoming(target);
+        if calls.is_empty() {
+            failed = target.decl;
+            break;
+        }
+        for i in 0usize..calls.len() {
+            let caller? = calls.get(i).unwrap() else {
+                failed = target.decl;
+                break;
+            }
+            let files? = bindings.pipeline.sources else {
+                failed = caller.decl;
+                break;
+            }
+            let origin? = files.input(caller.decl) else {
+                failed = caller.decl;
+                break;
+            }
+            if access.permits(origin, caller.decl) {
+                permitted = true;
+                continue;
+            }
+            let args? = queue.arguments(caller) else {
+                failed = caller.decl;
+                break;
+            }
+            var forwarded = false;
+            for k in 0usize..args.len() {
+                if args[k].core.* == access.subject {
+                    forwarded = true;
+                    break;
+                }
+            }
+            if not forwarded {
+                failed = caller.decl;
+                break;
+            }
+            work.push(caller);
+        }
+        break while failed.is_some();
+    }
+    if failed.is_some() or not permitted {
+        let name = fc.strings.get(access.name).unwrap_or("_");
+        let reason = std.fmt.format("field `{}` is outside its visibility scope", name);
+        return error failure(
+            fc, failed.unwrap_or(pending.target.decl), "reflection", reason.as_str(),
+            .code = diag_codes.E2271, .help = "use a public accessor or instantiate in the field's defining scope",
+        );
+    }
+}
+
+-- Keep the streamed summary small. A null target records an occurrence
+-- of a type with an effectful destructor. Other rows are local call edges.
+struct CleanupUse {
+    owner: DeclId,
+    target: ?DeclId,
+}
+
+derive Clone, Copy, Send for CleanupUse;
+
+struct CleanupReplay {
+    uses: std.sync.Mutex<Vec<CleanupUse>> = std.sync.Mutex<Vec<CleanupUse>>.new(Vec<CleanupUse>.new()),
+    subjects: HashSet<DeclId> = HashSet<DeclId>.new(),
+    bindings: Bindings = Bindings {},
+}
+
+impl CleanupReplay {
+    fn active(*self) -> bool = not self.subjects.is_empty();
+
+    fn prepare(*self, fc: *Fcu, input: luna_elab.UnitInput) -> !DriverErr void {
+        self.bindings.world.* = luna_elab.protocol_overlay<fc>(input);
+        let iface? = self.bindings.world.lookup(.resource(.drop)) else { return; }
+        var subjects = HashSet<DeclId>.new();
+        -- Each mounted image owns a separate impl lane. Resolve the actual
+        -- contract there too, even if its defining package is already warm.
+        let total_lanes = 1usize + fc.mounted_image_count();
+        for source in 0usize..total_lanes {
+            let lane = luna_fcu.impl_source_lane(source);
+            let count = fc.impl_count(lane)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            for i in 0usize..count {
+                let entry = fc.impl_entry(lane, i)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+                continue while entry.inherent or entry.negative or entry.trait_decl != iface;
+                let subject? = pipeline_session.subject_head_decl(fc.pool, entry.subject) else { continue; }
+                let witness = luna_body_ir.BodyWitnessRecord {
+                    kind: .frozen_impl(entry.impl_decl),
+                    trait_decl: iface,
+                    phase: .runtime_phase,
+                    subject: luna_pool.TypeRef.pure_core(entry.subject),
+                    impl_subst: luna_base.ExtraSlice.EMPTY,
+                    env_deliveries: luna_base.ExtraSlice.EMPTY,
+                }
+                let method? = luna_verify.drop_method(fc, witness)! {
+                    _ => return error DriverErr.CompilationFailed,
+                } else { continue; }
+                let ops = luna_verify.LateDropEffect.selected(fc, method)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+                if not ops.is_empty() {
+                    let _ = subjects.insert(subject);
+                }
+            }
+        }
+        self.subjects.* = subjects;
+    }
+
+    fn mentions(*self, fc: *Fcu, body: *luna_body_ir.BodyIr) -> bool {
+        var seen = HashSet<luna_pool.TermId>.new();
+        var work = Vec<luna_pool.TermId>.new();
+        let slots = body.locals_slice();
+        for i in 0usize..slots.len() {
+            work.push(slots[i].ty.core.*);
+        }
+        for i in 0usize..body.expr_count() {
+            let node = luna_body_ir.ExprId.new(i.as(u32)).unwrap();
+            if body.ty_of(node) is t? do { work.push(t.core); }
+        }
+        -- Type-changing recursive pointers can generate infinitely many
+        -- distinct substitutions. Fall back to a full instance check if
+        -- the layout walk grows beyond the frozen input pool.
+        let budget = fc.pool.total_local_term_count();
+        while work.pop() is core? do {
+            return true while seen.len() > budget;
+            continue while core.is_preinterned() or seen.contains(core);
+            let _ = seen.insert(core);
+            if pipeline_session.subject_head_decl(fc.pool, core) is head? do {
+                return true while self.subjects.contains(head);
+                if luna_resolution.resource_fields(fc, luna_pool.TypeRef.pure_core(core), .all_layouts = true) is fields! do {
+                    for i in 0usize..fields.len() {
+                        work.push(fields.get(i).unwrap().core);
+                    }
+                }
+            }
+            let tag = fc.pool.tag_of(core);
+            if tag matches .pointer or .optional or .lift_op {
+                if luna_pool.TermId.from_raw(fc.pool.data_of(core)) is t? do { work.push(t); }
+            }
+            for i in 0usize..fc.pool.extra_slice(core).len_usize() {
+                continue while not fc.pool.extra_is_term(core, i);
+                if luna_pool.TermId.from_raw(fc.pool.extra_word(core, i).unwrap()) is t? do {
+                    if fc.pool.sort(t) == .ty { work.push(t); }
+                }
+            }
+        }
+        false
+    }
+
+    -- Called before releasing a verified body. Only appending the compact
+    -- edge list requires a lock. No view into the body survives publication.
+    fn observe(*self, fc: *Fcu, owner: DeclId) {
+        var uses = Vec<CleanupUse>.new();
+        do {
+            let guard? = fc.decls.body(owner) else { return; }
+            let ir = guard.view();
+            let base = fc.decls.first_local();
+            let ops = ir.ops_slice();
+            for k in 0usize..ops.len() {
+                continue while not (ops[k].* matches .function or .function_instance or .trait_method
+                    or .associated_value or .dyn_call or .planned_fn_instance);
+                let expr = luna_body_ir.ExprId.new(k.as(u32)).unwrap();
+                let target? = revisions.FileReads.target(ir, expr) else { continue; }
+                if target.raw_u32() >= base {
+                    uses.push(CleanupUse { owner: owner, target: target });
+                }
+            }
+            if self.mentions(fc, ir) {
+                uses.push(CleanupUse { owner: owner, target: null });
+            }
+        }
+        if not uses.is_empty() {
+            let locked = self.uses.lock();
+            locked.as_ptr().extend_from_slice(uses.as_slice());
+        }
+    }
+
+    -- A caller can hide the responsible type behind a zero-argument
+    -- private helper. Include its transitive callers while keeping the
+    -- final decision on the concrete instance graph.
+    fn affected(*self) -> HashSet<DeclId> where quote fc: *Fcu {
+        let base = fc.decls.first_local();
+        let count = fc.decls.len();
+        for i in 0usize..count {
+            let id = DeclId.new(base + i.as(u32)).unwrap();
+            if fc.decls.has_cached_body(id) { self.observe(fc, id); }
+        }
+        var incoming = Vec<Vec<DeclId>>.with_capacity(count);
+        for _ in 0usize..count { incoming.push(Vec<DeclId>.new()); }
+        var work = Vec<DeclId>.new();
+        let locked = self.uses.lock();
+        let uses = locked.as_ptr();
+        for i in 0usize..uses.len() {
+            let item = uses.get(i).unwrap();
+            if item.target is target? do {
+                let index = (target.raw_u32() - base).as(usize);
+                if index < count { incoming[index].push(item.owner); }
+            } else {
+                work.push(item.owner);
+            }
+        }
+        var seen = HashSet<DeclId>.new();
+        while work.pop() is owner? do {
+            continue while seen.contains(owner);
+            let _ = seen.insert(owner);
+            let index = (owner.raw_u32() - base).as(usize);
+            work.extend_from_slice(incoming[index].as_slice());
+        }
+        seen
+    }
+
+    fn check(*self, pkg: PackageId) -> !DriverErr void where quote fc: *Fcu {
+        let result = self.replay<fc>(pkg);
+        if self.bindings.restore_discarded.* {
+            -- Match the normal streaming publication boundary. Transparent
+            -- bodies are still needed to instantiate imported definitions.
+            for i in 0usize..fc.decls.len() {
+                let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+                continue while not fc.decls.has_cached_body(id) or fc.decls.metadata(id).unwrap().transparent;
+                continue while fc.decls.summary(id).is_none();
+                return error DriverErr.CompilationFailed while not fc.decls.discard_body(id);
+            }
+        }
+        result!;
+    }
+
+    fn replay(*self, pkg: PackageId) -> !DriverErr void where quote fc: *Fcu {
+        var queue = MonoQueue<fc>.new();
+        let reachable = self.affected<fc>();
+        for i in 0usize..fc.decls.len() {
+            let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+            let src? = fc.decls.source(id) else { continue; }
+            continue while src.pkg != pkg or not reachable.contains(id)
+                or src.owner.modifiers.is_comptime
+                or src.owner.modifiers.is_spec or self.bindings.pipeline.needs_arguments(id);
+            if src.owner.item_tag == .test_def {
+                ensure_local_body_for_codegen(fc, id, self.bindings)!;
+                root(queue.ref, id)!;
+                continue;
+            }
+            continue while src.owner.item_tag != .fn_def;
+            let sources? = self.bindings.pipeline.sources else { return error DriverErr.CompilationFailed; }
+            let input? = sources.input(id) else { continue; }
+            -- A method on a concrete impl can have a closed frame without
+            -- any caller. An impl that needs its own substitutions cannot.
+            if src.owner.lexical_parent is local? do {
+                let parent? = input.relocate(local) else { continue; }
+                let enclosing? = input.owner(parent) else { continue; }
+                continue while not (enclosing.item_tag matches .impl_def or .impl_trait_def or .mod_def);
+                continue while codegen_cache.hir_owner_has_generic_params(input.hir, enclosing);
+            }
+            let args = luna_elab.standalone_arguments(fc, input, id)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            let actuals? = args else { continue; }
+            ensure_local_body_for_codegen(fc, id, self.bindings)!;
+            root(queue.ref, id, .arguments = actuals.as_slice())!;
+        }
+        var proofs = DeclarationProofs {}
+        var pending = Vec<LateDropCheck>.new();
+        while queue.next() is item? do {
+            let unit = expand(queue.ref, item, self.bindings, proofs.ref, false)!;
+            collect_late_drops(fc, unit.ref, pending.ref)!;
+        }
+        for i in 0usize..pending.len() {
+            validate_late_drops(queue.ref, pending[i])!;
+        }
+    }
+}
+
+-- One reverse traversal per distinct storage operation covers all shared
+-- instances, including recursive callers and implicit destructor edges.
+struct LateDropCheck {
+    operation: luna_verify.LateDropEffect,
+    roots: Vec<luna_iir.MonoKey> = Vec<luna_iir.MonoKey>.new(),
+}
+
+fn collect_late_drops(fc: *Fcu, unit: *IirUnit, pending: *Vec<LateDropCheck>) -> !DriverErr void {
+    for i in 0usize..unit.instance_drops.len() {
+        let edge = unit.instance_drops.get(i).unwrap();
+        continue while edge.projected;
+        let effects = luna_verify.LateDropEffect.selected(fc, edge.method)! {
+            _ => return error failure(fc, edge.method, "drop discovery", "invalid destructor contract"),
+        }
+        for j in 0usize..effects.len() {
+            let operation = effects.get(j).unwrap();
+            var k = 0usize;
+            while k < pending.len() and pending[k].operation.* != operation {
+                k += 1usize;
+            }
+            if k == pending.len() {
+                pending.push(LateDropCheck { operation: operation });
+            }
+            pending[k].roots.push(unit.key.*);
+        }
+    }
+}
+
+fn validate_late_drops(queue: *MonoQueue<fc>, pending: *LateDropCheck) -> !DriverErr void
+where quote fc: *Fcu
+{
+    let operation = pending.operation.*;
+    var seen = HashSet<luna_iir.MonoKey>.new();
+    while pending.roots.pop() is key? do {
+        continue while seen.contains(key);
+        let _ = seen.insert(key);
+        let result = operation.check(fc, key.decl)! {
+            _ => return error failure(fc, key.decl, "drop discovery", "invalid caller contract"),
+        }
+        if result is allowed? do {
+            if not allowed {
+                let reason = operation.description();
+                return error failure(
+                    fc, key.decl, "cleanup", reason.as_str(), .code = diag_codes.E7301,
+                    .help = "check the effects of the destructor selected for this type argument",
+                );
+            }
+            continue;
+        }
+        let calls = queue.incoming(key);
+        for i in 0usize..calls.len() {
+            if calls.get(i).unwrap() is caller? do {
+                pending.roots.push(caller);
+            }
+        }
+    }
+}
+
 struct DeclarationProofs {
+    fields: Vec<PendingFieldAccess> = Vec<PendingFieldAccess>.new(),
     slots: HashMap<DeclId, Prepared> = HashMap<DeclId, Prepared>.new(),
     sealed: Vec<luna_fcu.Certificate> = Vec<luna_fcu.Certificate>.new(),
     hydrated_decls: HashMap<DeclId, u8> = HashMap<DeclId, u8>.new(),
@@ -319,7 +700,7 @@ fn specialize(
         return error failure(fc, id, "specialization", "the declaration source is unavailable");
     }
     let expanded = luna_elab
-        .elaborate_instance_with_result(
+        .elaborate_instance_with_access(
             pt.ref,
             input,
             id,
@@ -330,7 +711,7 @@ fn specialize(
         )# {
         luna_base.emit_diag(diag) => fc.report(diag),
     }
-    let (body, declared_result) = expanded! {
+    let (body, declared_result, access) = expanded! {
         err => {
             let reason = std.fmt.format("could not instantiate the inline body ({})", err'tag_name);
             return error failure(fc, id, "specialization", reason.as_str());
@@ -353,6 +734,7 @@ fn specialize(
             body.ref,
             bindings.world,
             .hir = input.hir,
+            .owner = input.owner(id),
             .assumptions = scope.ref,
             .runtime = bound.runtime,
             .actuals = actuals,
@@ -373,7 +755,11 @@ fn specialize(
         },
     }
     let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
-    return lower_verified(queue, bound, bindings, body.ref, local.ref, .declared_result = declared_result);
+    let lowered = lower_verified(queue, bound, bindings, body.ref, local.ref, .declared_result = declared_result)!;
+    for i in 0usize..access.len() {
+        proofs.fields.push(PendingFieldAccess { target: item.key, access: access.get(i).unwrap() });
+    }
+    lowered
 }
 
 -- Certificates are cheap to keep for repeated specializations. Obtain a
@@ -615,6 +1001,18 @@ fn instances(
             continue while not is_test
                 and not meta.exported
                 and fc.strings.get(meta.name).unwrap_or("") != "main";
+            if not is_test and meta.exported {
+                if bindings.pipeline.sources is sources? do {
+                    if sources.input(id) is input? do {
+                        let resolved = luna_elab.standalone_arguments(fc, input, id)! {
+                            err => return error failure(fc, id, "default argument binding", err'tag_name),
+                        }
+                        let actuals? = resolved else { continue; }
+                        root(queue.ref, id, .arguments = actuals.as_slice())!;
+                        continue;
+                    }
+                }
+            }
             root(queue.ref, id)!;
         }
     }
@@ -647,10 +1045,12 @@ fn instances(
     var options = option_cases.Discovery {}
     var dispatch = dynamic_methods.Discovery {}
     var proofs = DeclarationProofs {}
+    var late_drops = Vec<LateDropCheck>.new();
     while queue.next() is item? do {
         continue while batch_hash and item.transport and emitted_physical.contains(item.physical);
         var unit = expand(queue.ref, item, bindings, proofs.ref, batch_hash)!;
         verify_callees(fc, unit.ref, "IIR verification")!;
+        collect_late_drops(fc, unit.ref, late_drops.ref)!;
         let key = unit.resolved_physical_key(fc.pool, item.transport).ok_or(DriverErr.CompilationFailed)!;
         if key != item.physical {
             let _ = resolved.insert(item.physical, key);
@@ -705,6 +1105,20 @@ fn instances(
             gate(fc, unit.ref, "optional environment verification")!;
         }
         units.push(unit);
+    }
+    if not late_drops.is_empty() {
+        -- Reuse the instance replay barrier. A physical cache hit alone
+        -- cannot prove that new callers permit a selected destructor.
+        bindings.needs_field_replay.* = true;
+        for i in 0usize..late_drops.len() {
+            validate_late_drops(queue.ref, late_drops[i])!;
+        }
+    }
+    if not proofs.fields.is_empty() {
+        bindings.needs_field_replay.* = true;
+        for i in 0usize..proofs.fields.len() {
+            validate_field_access(queue.ref, bindings, proofs.fields.get(i).unwrap())!;
+        }
     }
     if skipped_out is slot? do {
         slot.* = queue.skipped_count() + sealed_hits;
@@ -801,4 +1215,36 @@ test external_declaration_cannot_supply_a_codegen_root {
     let fixed = engine.execute_semantic(.dump_cmd(.iir), req).unwrap();
     std.panic.assert_eq(fixed.exit_code, 0i32);
     std.panic.assert(not fixed.payload.is_empty());
+}
+
+
+test automatic_roots_bind_defaults_and_wait_for_concrete_generic_calls {
+    use engine.DriverEngine;
+    let path = std.fmt.format("/tmp/luna-codegen-roots-{}.fl", std.process.id());
+    var engine = DriverEngine.new(SessionOptions.default_options());
+    let req = requests.SemanticRequest { path: path.as_str() }
+    let src =
+        "pub fn open(value: T) -> T where T { value } "
+        "pub fn fallback(value: U) -> U where .T: Type = u32, .U: Type = T { value } "
+        "pub fn concrete() -> u32 { open(42u32) } "
+        "pub fn ordinary(x: u64) -> u64 { x } "
+        "pub fn symbolic(comptime n: u32) -> u32 { n } "
+        "pub fn constant(comptime .n: u32 = 7u32) -> u32 { n }";
+    engine.set_overlay(req.path, src).unwrap();
+    let dump = engine.execute_semantic(.dump_cmd(.llvm), req).unwrap();
+    std.panic.assert_eq(dump.exit_code, 0i32);
+    let ir = dump.payload.as_str();
+    std.panic.assert(ir.contains("define fastcc i32 @_FL3FZN8_fallback"));
+    std.panic.assert(ir.contains("define fastcc i64 @_FL3FZN8_ordinary"));
+    std.panic.assert(ir.contains("define fastcc i32 @_FL3FZN8_constant"));
+    std.panic.assert(ir.contains("define fastcc i32 @_FL3FZN8_concrete"));
+    std.panic.assert(not ir.contains("@_FL3FZN8_symbolic"));
+    var instances = 0usize;
+    for line in ir.split("\n") {
+        if line.starts_with("define fastcc i32 @_FL3FZN4_open") {
+            std.panic.assert(line.contains("(i32 "));
+            instances += 1usize;
+        }
+    }
+    std.panic.assert_eq(instances, 1usize);
 }

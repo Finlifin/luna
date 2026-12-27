@@ -250,6 +250,7 @@ pub fn hydrate_link_streaming(
     cfg: StreamingLinkConfig,
 ) -> ![AllocErr, HydrateErr] LinkedImageOutput
 where
+    requires separated(strings.meta_view(), flprod_sources'reach),
     outcomes strings.intern_io_outcomes() and read(flprod_sources, flprod_sources'reach, cfg'reach),
 {
     cfg.link.os match {
@@ -289,6 +290,7 @@ pub fn link_path_streaming(
     cfg: StreamingLinkConfig,
 ) -> ![AllocErr, HydrateErr] StreamingLinkOutput
 where
+    requires separated(strings.meta_view(), flprod_sources'reach),
     outcomes strings.intern_outcomes() and read(flprod_sources, flprod_sources'reach, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
@@ -613,6 +615,7 @@ pub fn link_path_streaming_to_file(
     .native_icf: bool = false,
 ) -> ![AllocErr, HydrateErr] StreamingLinkFileOutput
 where
+    requires separated(strings.meta_view(), flprod_sources'reach),
     outcomes
         strings.intern_outcomes()
             and read(flprod_sources, flprod_sources'reach, products, products'reach, out_path, cfg'reach),
@@ -682,7 +685,7 @@ where
         extra_libs: libs_views.as_slice(),
     }
     let plan = if direct {
-        plan_direct_products(products, order.as_slice(), strings, owned_link, native_icf)!
+        plan_direct_products(products, order.ref, strings, owned_link, native_icf)!
     } else {
         var headers = Vec<*CguProductHeader>.try_with_capacity(n)!;
         for i in 0usize..n {

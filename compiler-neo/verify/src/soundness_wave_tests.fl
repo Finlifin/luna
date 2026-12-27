@@ -5081,6 +5081,17 @@ test wave21a_rc3_indirect_return_galois_dual_global_quote_and_slice_unwrap {
     std.panic.assert(not element_origins.dependency_free(fc, vec_u8_global, .transported = false));
     std.panic.assert(not element_origins.dependency_free(fc, vec_u8_rg, .transported = false));
 
+    -- An allocation can be distinct from a global address. Loading a
+    -- pointer from a global does not give that proof.
+    let value_env =
+        pool.intern_env([RuntimeAtom { kind: .global_val, payload_a: alloc_decl.raw_u32(), payload_b: 0u32 }].as_slice());
+    let vec_global_value = TypeRef.with_env(vec_u8_global.core, value_env);
+    std.panic.assert(element_origins.dependency_free(fc, vec_u8_global, .transported = true, .addresses = true));
+    std.panic.assert(element_origins.dependency_free(fc, vec_u8_rg, .transported = true, .addresses = true));
+    std.panic.assert(not element_origins.dependency_free(fc, vec_global_value, .transported = true, .addresses = true));
+    std.panic.assert(not element_origins.dependency_free(fc, vec_u8_local, .transported = true, .addresses = true));
+    std.panic.assert(not element_origins.dependency_free(fc, vec_ptr_global, .transported = true, .addresses = true));
+
     -- Adversarial B: local-slot allocator handle MUST return `false` even when `transported == true`.
     std.panic.assert(not element_origins.dependency_free(fc, vec_u8_local, .transported = true));
 
@@ -12073,7 +12084,7 @@ test wave36a_pointer_slot_descendant_kill_and_transported_owning_container {
         pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, node_ty.raw_u32()].as_slice());
 
     std.panic.assert(fc.decls.set_fields(app_decl, [TermId.ty_u64].as_slice()));
-    std.panic.assert(fc.decls.set_fields(ctx_decl, [ptr_app, TermId.ty_str].as_slice()));
+    std.panic.assert(fc.decls.set_fields(ctx_decl, [ptr_app, TermId.ty_str, ptr_app].as_slice()));
     std.panic.assert(fc.decls.set_fields(vec_decl, [TermId.ty_usize, TermId.ty_usize].as_slice()));
     std.panic.assert(fc.decls.set_fields(slice_decl, [TermId.ty_usize, TermId.ty_usize].as_slice()));
     std.panic.assert(fc.decls.set_fields(ir_decl, [vec_ty, ptr_app, slice_ty].as_slice()));
@@ -12120,6 +12131,14 @@ test wave36a_pointer_slot_descendant_kill_and_transported_owning_container {
     let self_app_deref = self_app.pointee(site).unwrap();
     let self_app_deref_backend = self_app_deref.project(0u32, site).unwrap();
     let self_root = Place { root: .param, ordinal: 0u32 }
+
+    let other = self_root.project(2u32, site).unwrap().pointee(site).unwrap();
+    let other_field = other.project(0u32, site).unwrap();
+    let app_link = graphs.Link { slot: .local(loc_app), place: self_app_deref, structural: false }
+    let field_link = graphs.Link { slot: .local(loc_elem), place: self_app_deref_backend, structural: false }
+    std.panic.assert(not alias_domain.kill_may_invalidate_view(fc, body.ref, other_field, app_link));
+    std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, other, app_link));
+    std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, other_field, field_link));
 
     var dg = graphs.DependencyGraph {}
     dg.ref.depend(.local(loc_app), self_app);
@@ -14889,8 +14908,14 @@ test gc_lyndon_distinct_stack_owning_buffers_accepts_owned_and_rejects_same_or_p
     fc.impl_index.* = idx.freeze();
 
     let owner = fc.decls.add();
-    set_fn_sig(fc, owner, Slice<TermId>.empty(), TermId.ty_void);
+    let pair = fc.decls.add();
+    let pair_ty = make_nominal(fc, pair, Slice<TermId>.empty());
+    std.panic.assert(fc.decls.set_fields(pair, [vec_ty, vec_ty].as_slice()));
+    let receiver = ptr_of(fc, pair_ty);
+    set_fn_sig(fc, owner, [receiver.core, receiver.core].as_slice(), TermId.ty_void);
     var b = BodyIrBuilder.new(owner);
+    let _ = b.push_local(param_meta(receiver)).unwrap();
+    let _ = b.push_local(param_meta(receiver)).unwrap();
     let counter = b.push_local(local_meta(ty(TermId.ty_usize), .mutable = true)).unwrap();
     let la = b.push_local(local_meta(ty(vec_ty), .mutable = true)).unwrap();
     let lb = b.push_local(local_meta(ty(vec_ty), .mutable = true)).unwrap();
@@ -14920,7 +14945,30 @@ test gc_lyndon_distinct_stack_owning_buffers_accepts_owned_and_rejects_same_or_p
     std.panic.assert(not alias_domain.typed_buffer_disjoint_from_direct_local(
         fc, body.ref, pa, direct, .drop_trait = drop_tr,
     ));
+    let first = Place { root: .param, ordinal: 0u32 }
+    let second = Place { root: .param, ordinal: 1u32 }
+    let left = first.project(0u32, ret).unwrap().project(0u32, ret).unwrap().pointee(ret).unwrap();
+    let right = first.project(1u32, ret).unwrap().project(0u32, ret).unwrap().pointee(ret).unwrap();
+    let alias = second.project(0u32, ret).unwrap().project(0u32, ret).unwrap().pointee(ret).unwrap();
+    let length = first.project(1u32, ret).unwrap().project(1u32, ret).unwrap().pointee(ret).unwrap();
+    std.panic.assert(not alias_domain.distinct_stack_owning_buffers(
+        fc, body.ref, left, right, .drop_trait = drop_tr,
+    ));
     std.panic.assert(fc.decls.set_contract(member, words.as_slice()));
+    -- Only a direct owner with an allocation contract qualifies. Two
+    -- receiver parameters can be aliases, even at identical field paths.
+    std.panic.assert(alias_domain.distinct_stack_owning_buffers(
+        fc, body.ref, left, right, .drop_trait = drop_tr,
+    ));
+    std.panic.assert(alias_domain.distinct_stack_owning_buffers(
+        fc, body.ref, left, pb, .drop_trait = drop_tr,
+    ));
+    let uncertain = [left, alias, length, pp];
+    for i in 0usize..uncertain.len() {
+        std.panic.assert(not alias_domain.distinct_stack_owning_buffers(
+            fc, body.ref, left, uncertain[i].*, .drop_trait = drop_tr,
+        ));
+    }
     std.panic.assert(alias_domain.typed_buffer_disjoint_from_direct_local(
         fc, body.ref, pa, direct, .drop_trait = drop_tr,
     ));
@@ -15235,6 +15283,7 @@ test transport_checks_view_contract_before_excluding_independent_storage {
 
 test replayed_layout_guards_match_callee_slots_after_substitution {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let indices = [0u32, 1u32, 2u32, 3u32];
     let fc = unit.ref;
     let pool = fc.pool;
     let owner = fc.decls.add();
@@ -15246,7 +15295,7 @@ test replayed_layout_guards_match_callee_slots_after_substitution {
         b
             .install_witness(
                 witness_rec(u, iface),
-                [v, u].as_slice(),
+                [v, u, u].as_slice(),
                 Slice<luna_body_ir.RuntimeDelivery>.empty(),
             )
             .unwrap();
@@ -15259,11 +15308,23 @@ test replayed_layout_guards_match_callee_slots_after_substitution {
     let second = ty(pool.try_bound(0u32, 1u32, 0u32).unwrap());
     let outer = ty(pool.try_bound(1u32, 0u32, 0u32).unwrap());
     let missing = ty(pool.try_bound(0u32, 2u32, 0u32).unwrap());
-    std.panic.assert(enc.layout_parameter(body.ref, first) == 1u32);
-    std.panic.assert(enc.layout_parameter(body.ref, second) == 0u32);
-    std.panic.assert(enc.layout_parameter(body.ref, outer).is_none());
-    std.panic.assert(enc.layout_parameter(body.ref, missing).is_none());
-    std.panic.assert(enc.layout_parameter(body.ref, ty(TermId.ty_bool)).is_none());
+    std.panic.assert(enc.layout_parameter(body.ref, first, 0usize) == 1u32);
+    std.panic.assert(enc.layout_parameter(body.ref, second, 0usize) == 0u32);
+    std.panic.assert(enc.layout_parameter(body.ref, outer, 0usize).is_none());
+    std.panic.assert(enc.layout_parameter(body.ref, missing, 0usize).is_none());
+    std.panic.assert(enc.layout_parameter(body.ref, ty(TermId.ty_bool), 0usize).is_none());
+    let replay = outcome_cases.Encoding {
+        pool: pool,
+        actuals: actuals.as_slice(),
+        call: site,
+        expected: indices.as_slice(),
+    }
+    std.panic.assert(replay.layout_parameter(body.ref, first, 0usize).is_none());
+    std.panic.assert(replay.layout_parameter(body.ref, first, 1usize) == 1u32);
+    std.panic.assert(replay.layout_parameter(body.ref, first, 2usize) == 2u32);
+    std.panic.assert(replay.layout_parameter(body.ref, first, 3usize).is_none());
+    std.panic.assert(replay.layout_parameter(body.ref, first, 4usize).is_none());
+    std.panic.assert(replay.layout_parameter(body.ref, second, 2usize).is_none());
 }
 
 test replayed_impl_origins_require_the_current_owner_and_exact_slot {

@@ -576,7 +576,11 @@ test stack_origins_opaque_aggregate {
     std.panic.assert(branch_escape(4u32) matches error VerifyErr.StackEscape(_));
 }
 
-fn pointer_access(op: luna_body_ir.IntrinsicOperation, output: TermId) -> !VerifyErr u8 {
+fn pointer_access(
+    op: luna_body_ir.IntrinsicOperation,
+    output: TermId,
+    .operand: TermId = TermId.ty_usize,
+) -> !VerifyErr u8 {
     let fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.ref.decls.add();
     var b = BodyIrBuilder.new(owner);
@@ -589,7 +593,7 @@ fn pointer_access(op: luna_body_ir.IntrinsicOperation, output: TermId) -> !Verif
     packet.push(.word(op.arity().as(u32)));
     packet.push(.expr(base));
     for i in 1usize..op.arity() {
-        let offset = b.push_expr(RawOp.lit_u64, i.as(u64), TypeRef.pure_core(TermId.ty_usize));
+        let offset = b.push_expr(RawOp.lit_u64, i.as(u64), TypeRef.pure_core(operand));
         packet.push(.expr(offset));
     }
     let value =
@@ -601,12 +605,31 @@ fn pointer_access(op: luna_body_ir.IntrinsicOperation, output: TermId) -> !Verif
     let facts = verify_memory_effects(fc.ref, body.ref, graph.ref, Slice<CleanupSite>.empty())!;
     let formal = Place { root: .param, ordinal: 0u32 }
     var returned = false;
+    var loaded = false;
+    var synchronized = false;
     for i in 0usize..facts.ref.fact_count() {
         let fact = facts.ref.resources.facts.get(i).unwrap();
         returned = returned or (fact.action == .returned and fact.place == formal);
+        if op == .atomic_load {
+            std.panic.assert(fact.action != .write);
+            loaded = loaded or (fact.action == .read and fact.place == formal);
+            synchronized = synchronized or fact.action == .system_event;
+        }
+    }
+    if op == .atomic_load {
+        std.panic.assert(loaded and synchronized);
     }
     std.panic.assert(returned == (op == .mem_borrow_str));
     facts.ref.memory_kind()
+}
+
+test atomic_load_reads_and_synchronizes_without_invalidating_the_pointee {
+    std.panic.assert_eq(pointer_access(.atomic_load, TermId.ty_u32, .operand = TermId.ty_u8).unwrap(), 4u8);
+    std.panic.assert(pointer_access(.atomic_load, TermId.ty_u32) matches error VerifyErr.CfgMalformed);
+    std.panic.assert(
+        pointer_access(.atomic_load, TermId.ty_u8, .operand = TermId.ty_u8)
+            matches error VerifyErr.CfgMalformed,
+    );
 }
 
 test pointer_observations_distinguish_address_load_and_owner_borrow {

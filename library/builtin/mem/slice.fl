@@ -391,7 +391,7 @@ impl Slice<T> where T {
         modify(self) and kill(self.*) and io_effect()
     }
 
-    pub pure fn empty() -> Self {
+    pub pure fn empty() -> &empty_view() Self {
         Slice<T> { raw_addr: 0, raw_len: 0 }
     }
 
@@ -410,12 +410,18 @@ impl Slice<T> where T {
         raw_ptr(T, self.as_addr())
     }
 
-    pub fn is_empty(*self) -> bool {
+    pub fn is_empty(*self) -> bool
+    where
+        outcomes read(self),
+    {
         self.raw_len.* == 0
     }
 
     ^attrs.compilation.inline_always
-    pub fn as_addr(*self) -> usize {
+    pub fn as_addr(*self) -> usize
+    where
+        outcomes read(self),
+    {
         if Type.size_of(T) == 0 or self.raw_len.* == 0 {
             return Type.align_of(T);
         }
@@ -423,7 +429,10 @@ impl Slice<T> where T {
     }
 
     ^attrs.compilation.inline_always
-    pub fn get_ref(*self, index: usize) -> &self.* ?*T {
+    pub fn get_ref(*self, index: usize) -> &self.* ?*T
+    where
+        outcomes read(self),
+    {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;
         if index >= len {
@@ -432,7 +441,10 @@ impl Slice<T> where T {
         unsafe { raw_ptr(T, slot_address(T, base, index)) }
     }
 
-    pub fn slice(*self, start: usize, end: usize) -> &self.* ?Slice<T> {
+    pub fn slice(*self, start: usize, end: usize) -> &self.* ?Slice<T>
+    where
+        outcomes read(self),
+    {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;
         if start > end {
@@ -472,7 +484,10 @@ impl Slice<T> where T {
         (left, right)
     }
 
-    pub unsafe fn as_ptr(*self) -> &self.* *T {
+    pub unsafe fn as_ptr(*self) -> &self.* *T
+    where
+        outcomes read(self),
+    {
         raw_ptr(T, self.as_addr())
     }
 
@@ -1232,7 +1247,10 @@ impl RawMemoryView for Slice<T> where T {
 }
 
 impl Slice<T> where T :- Copy {
-    pub fn get(*self, index: usize) -> ?T {
+    pub fn get(*self, index: usize) -> ?T
+    where
+        outcomes read(self) and system(),
+    {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;
         if index >= len {

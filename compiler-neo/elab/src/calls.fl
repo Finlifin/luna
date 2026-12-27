@@ -278,7 +278,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     ) -> !ElabErr TermId {
         self.unit.*.budgets.spend(1u64)!;
         let tag = fc.pool.tag_of(t);
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let (level, index, sort) = fc.pool.bound_parts(t);
             return t while level < depth;
 
@@ -365,7 +365,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn value_positions(*self, t: TermId, first: usize, depth: u32, used: *Vec<bool>) -> !ElabErr void {
         self.unit.*.budgets.spend(1u64)!;
         let tag = fc.pool.tag_of(t);
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let (level, index, sort) = fc.pool.bound_parts(t);
             return while sort != 1u32 or level != depth or index.as(usize) < first;
             let at = index.as(usize) - first;
@@ -1352,8 +1352,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         metas: Slice<InferTermId>,
         env: RuntimeEnvId,
     ) -> !ElabErr void {
+        var owned_metas = Vec<InferTermId>.new();
+        owned_metas.extend_from_slice(metas);
         let inf = self.unit.*.inf;
-        let a = inf.try_instantiate(t, env, metas).unwrap();
+        let a = inf.try_instantiate(t, env, owned_metas.as_slice()).unwrap();
         let b = inf.try_intern_term(.frozen(actual)).unwrap();
         let matched = inf.unify_in(fc.pool, a, b)! {
             _ => return error ElabErr.TypeMismatch,
@@ -1364,7 +1366,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- determined application may still be equal under a scoped type
         -- equation. Never use that proof to solve a meta or rewrite the
         -- runtime identities of either operand.
-        let formal? = self.apply_type(t, metas, env) else { return error ElabErr.TypeMismatch; }
+        let formal? = self.apply_type(t, owned_metas.as_slice(), env) else { return error ElabErr.TypeMismatch; }
         let reduced_formal = self.reduce_type_call(formal)!;
         let reduced_actual = self.reduce_type_call(actual)!;
         return while reduced_formal == reduced_actual;
@@ -1561,7 +1563,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         n: HirNode,
         count: usize,
         input: UnitInput,
-        params: Slice<HirNodeId>,
+        params: *Vec<HirNodeId>,
         args: *Vec<Argument>,
         items: *Vec<HirNodeId>,
         .signature: ?TermId = null,
@@ -1578,8 +1580,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         var reserved = Vec<bool>.new();
         for i in 0usize..count {
-            if self.collects_at(signature, input, params, i) {
-                reserved = self.reserved_parameters(n, count, input, params, args.as_slice(), issue)!;
+            if self.collects_at(signature, input, params.as_slice(), i) {
+                reserved = self.reserved_parameters(n, count, input, params.as_slice(), args.as_slice(), issue)!;
                 break;
             }
         }
@@ -1591,7 +1593,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         var has_positional_collector = false;
         for i in 0usize..count {
-            if ext_variadic != i and reserved.get(i) != true and self.collects_at(signature, input, params, i) {
+            if ext_variadic != i and reserved.get(i) != true and self.collects_at(signature, input, params.as_slice(), i) {
                 has_positional_collector = true;
             }
         }
@@ -1599,7 +1601,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if has_positional_collector {
             if signature is sig? do {
                 remaining = self.partition_collectors(
-                    n, sig, count, input, params, reserved.as_slice(), ext_variadic, metas, env, c_variadic,
+                    n, sig, count, input, params.as_slice(), reserved.as_slice(), ext_variadic, metas, env, c_variadic,
                 )!;
             }
         }
@@ -1654,7 +1656,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if arg.element matches .clause(.named_argument) {
                 index = count;
                 for j in 0usize..params.len() {
-                    if input.hir.node(params[j].*).unwrap().name == arg.name {
+                    if input.hir.node(params.as_slice()[j].*).unwrap().name == arg.name {
                         index = j;
                         break;
                     }
@@ -1664,12 +1666,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             } else {
                 while index < count {
                     if ext_variadic == index or reserved.get(index) == true or (index < params.len()
-                        and has(input.hir.node(params[index].*).unwrap().flags, 4u16))
+                        and has(input.hir.node(params.as_slice()[index].*).unwrap().flags, 4u16))
                     {
                         index += 1usize;
                         continue;
                     }
-                    if self.collects_at(signature, input, params, index) {
+                    if self.collects_at(signature, input, params.as_slice(), index) {
                         -- A named whole value bypasses collection. A C
                         -- ellipsis, if present, follows every fixed input.
                         if remaining.get(index) == 0usize {
@@ -1690,7 +1692,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     continue;
                 }
 
-                if index < count and self.collects_at(signature, input, params, index) {
+                if index < count and self.collects_at(signature, input, params.as_slice(), index) {
                     if remaining.get(index) is available? do {
                         remaining.set(index, available - 1usize);
                     }
@@ -1733,17 +1735,17 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         for i in 0usize..count {
             continue while parameter_at(args.as_slice(), i);
-            if self.collects_at(signature, input, params, i) {
-                let source = if i < params.len() { params[i].* } else { self.child(n, 0usize)! }
+            if self.collects_at(signature, input, params.as_slice(), i) {
+                let source = if i < params.len() { params.as_slice()[i].* } else { self.child(n, 0usize)! }
                 args.push(Argument {
                     source: source, index: i, via_protocol: true, extended: ext_variadic == i,
                 });
                 continue;
             }
             return error ElabErr.InvalidCall while i >= params.len();
-            let param = input.hir.node(params[i].*).unwrap();
+            let param = input.hir.node(params.as_slice()[i].*).unwrap();
             if has(param.flags, 4u16) {
-                args.push(Argument { source: params[i].*, index: i, via_protocol: true });
+                args.push(Argument { source: params.as_slice()[i].*, index: i, via_protocol: true });
                 continue;
             }
 
@@ -1751,7 +1753,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             args
                 .push(
                     Argument {
-                        source: input.hir.child(params[i].*, 1usize).unwrap(),
+                        source: input.hir.child(params.as_slice()[i].*, 1usize).unwrap(),
                         index: i,
                         defaulted: true,
                     },
@@ -2255,7 +2257,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 n,
                 count,
                 clauses.input,
-                params,
+                clauses.params.ref,
                 args.ref,
                 items.ref,
                 .signature = sig,
@@ -2428,7 +2430,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let uninit_mark = self.unit.*.uninitialized.len();
         let issues_mark = self.issues.len();
 
-        let gathered = self.gather(sig, metas, env, clauses.input, target_decl, args.ref, delayed);
+        let gathered = self.gather(sig, clauses.metas.ref, env, clauses.input, target_decl, args.ref, delayed);
         gathered match {
             error err => {
                 var unsolved_ext = Vec<usize>.new();
@@ -2474,7 +2476,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
 
                 let retry_region = self.unit.*.scheduler.checkpoint();
-                self.gather(sig, metas, env, clauses.input, target_decl, args.ref, delayed)! {
+                self.gather(sig, clauses.metas.ref, env, clauses.input, target_decl, args.ref, delayed)! {
                     retry_err => {
                         self.unit.*.scheduler.rollback(retry_region);
 

@@ -138,7 +138,7 @@ impl TypePrinter {
         let pool = self.fc.pool;
         let tag = pool.tag_of(term);
 
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let owner = self.owner?;
             let (level, slot, sort) = pool.bound_parts(term);
             return null while level != 0u32 or sort != 2u32;
@@ -201,7 +201,7 @@ impl TypePrinter {
 
         let tag = pool.tag_of(term);
         let data = pool.data_of(term);
-        if (tag matches .primitive or .domain_marker) {
+        if tag matches .primitive or .domain_marker {
             return self.primitive(out, term);
         }
 

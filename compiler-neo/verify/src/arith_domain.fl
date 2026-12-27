@@ -823,7 +823,14 @@ impl ArithEnv {
             }
         }
 
-        -- General assignment: havoc `dst`, then install interval + relational bounds!
+        -- The input can point into the equations invalidated by havoc.
+        -- Keep the one copy used to install the new equation.
+        var saved: ?LinExpr = null;
+        if lin is l? do {
+            if not l.mentions(dst) {
+                saved = l.copy();
+            }
+        }
         self.havoc_var(dst);
         let dom = self.type_domains.get(dst).unwrap_or(Interval.TOP);
         let next_iv = interval.intersect(dom);
@@ -840,13 +847,11 @@ impl ArithEnv {
         if length is len? do {
             let _ = self.lengths.insert(dst, len);
         }
-        if lin is l? do {
-            if not l.mentions(dst) {
-                if l.as_var_plus_const() is (src, offset)? do {
-                    self.add_eq_offset(dst, src, offset);
-                }
-                self.set_lin_eq(dst, l.copy());
+        if saved is equation? do {
+            if equation.as_var_plus_const() is (src, offset)? do {
+                self.add_eq_offset(dst, src, offset);
             }
+            self.set_lin_eq(dst, equation);
         }
     }
 

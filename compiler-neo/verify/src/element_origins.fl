@@ -62,17 +62,22 @@ fn scalar(pool: *SemanticPool, result: TermId) -> bool {
     false
 }
 
-fn env_all_global_singletons(pool: *SemanticPool, env: RuntimeEnvId) -> bool {
+fn env_all_global_singletons(pool: *SemanticPool, env: RuntimeEnvId, .addresses: bool = false) -> bool {
     return true while env.is_empty();
     let n = pool.env_len(env);
     for i in 0usize..n {
         let atom? = pool.env_atom(env, i) else { return false; }
-        return false while not atom.is_global();
+        return false while not atom.is_global() or (addresses and atom.kind != .global_addr);
     }
     true
 }
 
-fn quote_runtime_args_all_global(pool: *SemanticPool, core: TermId, env: RuntimeEnvId) -> bool {
+fn quote_runtime_args_all_global(
+    pool: *SemanticPool,
+    core: TermId,
+    env: RuntimeEnvId,
+    .addresses: bool = false,
+) -> bool {
     return false while pool.tag_of(core) != RawTermTag.nominal;
     let n = pool.extra_slice(core).len_usize();
     for i in 2usize..n.max(2usize) {
@@ -81,12 +86,12 @@ fn quote_runtime_args_all_global(pool: *SemanticPool, core: TermId, env: Runtime
         }
         continue while pool.sort(item) != .runtime_val;
         let itag = pool.tag_of(item);
-        continue while itag.is_runtime_global();
+        continue while itag.is_runtime_global() and (not addresses or itag == .runtime_global_addr);
         return false while itag != RawTermTag.hole or env.is_empty();
         let data = pool.data_of(item);
         return false while data / 65_536u32 != 2u32;
         let atom? = pool.env_atom(env, (data % 65_536u32).as(usize)) else { return false; }
-        return false while not atom.is_global();
+        return false while not atom.is_global() or (addresses and atom.kind != .global_addr);
     }
     true
 }
@@ -94,9 +99,14 @@ fn quote_runtime_args_all_global(pool: *SemanticPool, core: TermId, env: Runtime
 -- Prove emptiness from the closed representation. Never infer it from
 -- missing graph edges or an unresolved normal form. Visit each kind of
 -- array element once and bound the work for recursive or shared layouts.
-fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
+fn dependency_free(
+    fc: *Fcu,
+    ty: TypeRef,
+    .transported: bool = false,
+    .addresses: bool = false,
+) -> bool {
     return false while not ty.env.is_empty()
-        and not (transported and env_all_global_singletons(fc.pool, ty.env));
+        and not (transported and env_all_global_singletons(fc.pool, ty.env, .addresses = addresses));
     return true while scalar(fc.pool, ty.core);
 
     var pending = Vec<TypeRef>.new();
@@ -105,7 +115,7 @@ fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
     while pending.pop() is member? do {
         return false while remaining == 0usize;
         return false while not member.env.is_empty()
-            and not (transported and env_all_global_singletons(fc.pool, member.env));
+            and not (transported and env_all_global_singletons(fc.pool, member.env, .addresses = addresses));
         remaining -= 1usize;
         let core = fc.pool.callback_base(member.core);
         continue while scalar(fc.pool, core);
@@ -157,8 +167,8 @@ fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
             }
             if meta.has_quote_params {
                 return false while not transported
-                    or not env_all_global_singletons(fc.pool, member.env)
-                    or not quote_runtime_args_all_global(fc.pool, core, member.env);
+                    or not env_all_global_singletons(fc.pool, member.env, .addresses = addresses)
+                    or not quote_runtime_args_all_global(fc.pool, core, member.env, .addresses = addresses);
             }
         }
 
@@ -244,6 +254,7 @@ fn parameters(
     result: TermId,
     .proof: ?*PtcSolver = null,
     .include_rigid: bool = false,
+    .include_storage: bool = false,
 ) -> !VerifyErr Vec<TermId> {
     var out = Vec<TermId>.new();
     var pending = Vec<TermId>.new();
@@ -290,6 +301,24 @@ fn parameters(
             out.push(item);
             continue;
         }
+        -- An element may itself be a descriptor. Only descend through
+        -- its type arguments if a published view proves real storage.
+        -- Keep phantom parameters, raw pointers and quote handles out.
+        if include_storage and fc.pool.tag_of(item) == RawTermTag.nominal {
+            let spans = alias_domain.declared_allocations(fc, item)!;
+            if not spans.is_empty() {
+                var args = Vec<TermId>.new();
+                var elems = Vec<TermId>.new();
+                if
+                    alias_domain.resolve_nominal_args(fc.pool, item, Slice<TermId>.empty(), args.ref)
+                        and alias_domain.collect_buffer_elems(
+                            fc, null, item, args.as_slice(), RuntimeEnvId.empty, elems.ref,
+                        )
+                {
+                    pending.extend_from_slice(elems.as_slice());
+                }
+            }
+        }
         pending.extend_from_slice(owned.as_slice());
     }
     out
@@ -303,13 +332,13 @@ struct Input {
 
 derive Clone, Copy for Input;
 
-fn key_matches_under_fn_binder(pool: *SemanticPool, candidate: TermId, keys: Slice<TermId>) -> bool {
-    return true while keys.contains(candidate.ref);
+fn key_matches_under_fn_binder(pool: *SemanticPool, candidate: TermId, keys: *Vec<TermId>) -> bool {
+    return true while keys.as_slice().contains(candidate.ref);
     if pool.tag_of(candidate) matches .bound or .bound_large {
         let (level, index, sort) = pool.bound_parts(candidate);
         if level > 0u32 {
             if pool.try_bound(level - 1u32, index, sort) is shifted! do {
-                return true while keys.contains(shifted.ref);
+                return true while keys.as_slice().contains(shifted.ref);
             }
         }
     }
@@ -339,9 +368,9 @@ fn is_generic_return(pool: *SemanticPool, term: TermId) -> bool {
 
 -- An input descriptor can carry elements in indirect storage that
 -- does not appear among its layout fields. An element can itself be
--- a record containing the returned parameter. Follow only actual value
--- fields inside that element, never pointers or phantom type arguments.
-fn carries_element(fc: *Fcu, input: TermId, keys: Slice<TermId>, proof: ?*PtcSolver) -> !VerifyErr bool {
+-- a record containing the returned parameter. Follow actual value fields
+-- and declared storage, never pointers or phantom type arguments.
+fn carries_element(fc: *Fcu, input: TermId, keys: *Vec<TermId>, proof: ?*PtcSolver) -> !VerifyErr bool {
     let pool = fc.pool;
     var fn_candidate = input;
     if pool.tag_of(fn_candidate) == RawTermTag.contextual_closure {
@@ -362,12 +391,14 @@ fn carries_element(fc: *Fcu, input: TermId, keys: Slice<TermId>, proof: ?*PtcSol
     let n = pool.extra_slice(input).len_usize();
     for i in 2usize..n {
         let arg = term(pool, input, i)!;
-        return true while keys.contains(arg.ref);
+        return true while keys.as_slice().contains(arg.ref);
         continue while pool.sort(arg) != .ty;
-        let nested = parameters(fc, arg, .proof = proof, .include_rigid = true)!;
+        let nested = parameters(
+            fc, arg, .proof = proof, .include_rigid = true, .include_storage = true,
+        )!;
         for j in 0usize..nested.len() {
             let key = nested.get(j).unwrap();
-            return true while keys.contains(key.ref);
+            return true while keys.as_slice().contains(key.ref);
         }
     }
     false
@@ -417,7 +448,7 @@ fn transport(
                     }
                 }
             }
-            if exact or (carries_element(fc, t, keys.as_slice(), proof)!) {
+            if exact or (carries_element(fc, t, keys.ref, proof)!) {
                 let origin = if current.indirect { current.path.pointee(site)! } else { current.path }
                 if not roots.as_slice().contains(origin.ref) {
                     roots.push(origin);

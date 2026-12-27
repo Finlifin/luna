@@ -4712,6 +4712,47 @@ fn main() -> i32 {
 }
 
 #[test]
+fn repeated_runtime_quotes_share_the_origin_across_specialization() {
+    build_and_run_ok(
+        "repeated_runtime_quotes",
+        r#"
+use std.mem.Id;
+
+const origin: i32 = 2i32;
+
+fn combine() -> i32
+where quote first: lift *i32, quote second: lift *i32
+{
+    first.* * 10i32 + second.*
+}
+
+fn replay() -> i32
+where quote first: lift *i32, quote second: lift *i32
+{
+    inline if Id<first> == Id<second> {
+        combine<first, second>() + 1i32
+    } else {
+        combine<first, second>()
+    }
+}
+
+pub fn main() -> i32 {
+    var a = 4i32;
+    var b = 3i32;
+    var c = 4i32;
+    return 5i32 while replay<a.ref, c.ref>() != 44i32;
+    return 1i32 while replay<origin.ref, a.ref>() != 24i32;
+    return 2i32 while replay<a.ref, a.ref>() != 45i32;
+    return 3i32 while replay<a.ref, b.ref>() != 43i32;
+    return 4i32 while replay<origin.ref, origin.ref>() != 23i32;
+    return 6i32 while replay<a.ref, origin.ref>() != 42i32;
+    0i32
+}
+"#,
+    );
+}
+
+#[test]
 fn runtime_env_for_nested_elements_and_value_quotes() {
     build_and_run_ok(
         "runtime_env_carriers",

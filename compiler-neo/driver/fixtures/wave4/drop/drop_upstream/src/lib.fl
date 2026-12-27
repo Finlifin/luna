@@ -1,0 +1,9 @@
+use std.prelude.*;
+use drop_service.{Ticket, issue}
+
+fn clear(x: T) where T {}
+pub fn quiet(value: Ticket) where outcomes heap_effect() { clear(value); }
+pub fn main() -> i32 {
+    quiet(issue());
+    42
+}

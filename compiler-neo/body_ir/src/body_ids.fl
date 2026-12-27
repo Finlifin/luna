@@ -343,7 +343,14 @@ impl Clone for RawOp {
 impl Copy for RawOp {}
 
 impl Eq for RawOp {
-    fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self, other);
+
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self, other),
+    {
+        self.*.code() == other.*.code()
+    }
 }
 
 impl Ord for RawOp {

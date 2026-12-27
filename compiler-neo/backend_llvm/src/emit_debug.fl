@@ -101,6 +101,7 @@ impl:source_debug FnCtx {
         session: *llvm_kit.DebugInfo,
         local: usize,
         ty: TermId,
+        kind: types.LlvmTypeKind,
         storage: llvm_kit.StackSlot,
     ) -> !LlvmBackendErr void {
         let range? = self.source_range.* else { return; }
@@ -117,7 +118,6 @@ impl:source_debug FnCtx {
 
         let name = info.strings.*.get(row.name).unwrap_or("");
         return while name.is_empty();
-        let kind = m.kind(ty)!;
         let signed = if kind is .vector(v) do {
             v.signed
         } else if m.pool.*.integer_shape(ty) is shape? do {

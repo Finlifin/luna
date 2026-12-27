@@ -128,7 +128,7 @@ struct Interface {
     scope: *Binder,
     subject: TermId,
     args: Slice<TypeRef>,
-    slots: Slice<TermId>,
+    slots: Vec<TermId>,
     delayed: bool = false,
     evidence: ?*UnitElab = null,
 }
@@ -148,7 +148,7 @@ impl Interface {
         }
         let item = DeclId.new(pool.extra_word(term, 1usize)?)?;
         let index = member_index(scope, scope.decl.*, item)?;
-        let value = self.slots.*.get(index)?;
+        let value = self.slots.get(index)?;
         pool.try_lift_under_binders(value, frames).unwrap()
     }
 
@@ -157,7 +157,7 @@ impl Interface {
         let pool = self.scope.*.fc.*.pool;
         let tag = pool.tag_of(term);
 
-        if (tag matches .associated_type or .associated_value) {
+        if tag matches .associated_type or .associated_value {
             if self.evidence.* is facts? do {
                 let value = resolve_projection(self.scope.*, facts, term)!;
                 return term while value == term;
@@ -297,6 +297,8 @@ where
             and kill(fcu_elab_view(b.fc.*), b.fc.*.pool.bindings_view())
             and io_effect(),
 {
+    var owned_slots = Vec<TermId>.new();
+    owned_slots.extend_from_slice(slots);
     let fc = b.fc.*;
     var declared = b.nested(pair.contract)!;
     var provided = b.nested(pair.implementation)!;
@@ -327,7 +329,7 @@ where
     return error ElabErr.TypeMismatch while fc.pool.extra_word(given, 1usize).unwrap().as(usize) != count
         or fc.pool.extra_slice(given).len_usize() != width;
     var scope = b.nested(iface)!;
-    var instance = Interface { scope: scope.ref, subject: subject, args: args, slots: slots }
+    var instance = Interface { scope: scope.ref, subject: subject, args: args, slots: owned_slots }
 
     for i in 0usize..width {
         let left = fc.pool.extra_word(expected, i).unwrap();
@@ -561,7 +563,7 @@ fn discharge(fc: *Fcu, file: UnitInput, obligation: ProjectionObligation) -> !El
         scope: scope.ref,
         subject: TermId.ty_type,
         args: Slice<TypeRef>.empty(),
-        slots: Slice<TermId>.empty(),
+        slots: Vec<TermId>.new(),
         evidence: unit.ref,
     }
     let expected = instance.ref.normalized(obligation.expected, 0u32, 0u32)!;

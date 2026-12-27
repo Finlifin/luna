@@ -504,6 +504,9 @@ where
         .link_args = req.link_args,
     )!;
     timings.add_hydrate_us(prof, t_hyd);
+    -- A product cache hit is safe after lexical replay. A session
+    -- snapshot cannot reconstruct all incoming specialization edges.
+    return 0i32 while bindings.needs_field_replay.*;
     if proj is p? do {
         if inc_ctx is ctx? do {
             codegen_cache.persist_full_session_bundle(fc, p, session.ref, products.ref, entry_sym, ctx);

@@ -53,6 +53,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         .constructing: bool = false,
         .scope: ?DeclId = null,
         .access: ?HirNodeId = null,
+        .reflected: bool = false,
     ) -> !ElabErr Field {
         if fc.pool.tag_of(t.core) == RawTermTag.record {
             let count = fc.pool.extra_word(t.core, 0usize).unwrap().as(usize);
@@ -71,7 +72,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let decl? = self.nominal(t.core) else {
             if self.proven_concrete_type(t) is concrete? do {
                 return self
-                    .field(concrete, name, .constructing = constructing, .scope = scope, .access = access);
+                    .field(concrete, name, .constructing = constructing, .scope = scope, .access = access, .reflected = reflected);
             }
             return error ElabErr.InvalidType;
         }
@@ -99,16 +100,28 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if entry.name == name {
                 let owner_id = scope.unwrap_or(self.source_owner());
                 let origin = self.input.*.for_decl(owner_id).ok_or(ElabErr.InvalidDeclaration)!;
-                let here = origin.owner(owner_id).ok_or(ElabErr.InvalidDeclaration)!;
-                -- Check package and module as a pair. The implementation
-                -- belongs to the application, but strategy-authored bodies
-                -- also retain their original lexical access to helper fields.
-                let local = input.hir.pkg.* == origin.hir.pkg.*
-                    and (entry.flags != 2u16 or owner.module == here.module);
-                let in_strategy = here.template_module.is_some()
-                    and origin.hir.strategy_pkg.* == input.hir.pkg.*
-                    and (entry.flags != 2u16 or here.template_module == owner.module);
-                if entry.flags != 1u16 and not local and not in_strategy {
+                let permission = unit_elab.FieldAccess {
+                    subject: t.core,
+                    name: name,
+                    package_id: input.hir.pkg.*,
+                    module_id: if entry.flags == 2u16 { owner.module } else { null },
+                }
+                var visible = entry.flags == 1u16 or permission.permits(origin, owner_id);
+                -- A parameterized operation can ask its instantiation
+                -- site to project the supplied type. The type argument
+                -- alone never grants access. Every incoming edge must be
+                -- discharged before a body can be published or cached.
+                if not visible and reflected and self.unit.*.collect_field_access.* {
+                    for k in 0usize..self.unit.*.subst.len() {
+                        continue while self.unit.*.subst.get(k).unwrap().core != t.core;
+                        if not self.unit.*.field_access.as_slice().contains(permission.ref) {
+                            self.unit.*.field_access.push(permission);
+                        }
+                        visible = true;
+                        break;
+                    }
+                }
+                if not visible {
                     let msg =
                         std
                             .fmt
@@ -1331,7 +1344,7 @@ test record_initializers_follow_the_declaration_and_cover_only_missing_fields {
     var calls = 0usize;
     for i in 0usize..omitted.expr_count() {
         let op = omitted.ops_slice()[i].*;
-        if (op matches .call_simple or .call) {
+        if op matches .call_simple or .call {
             calls += 1usize;
         }
     }

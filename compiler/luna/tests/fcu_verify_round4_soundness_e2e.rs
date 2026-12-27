@@ -55,6 +55,49 @@ fn build_and_run_case(dir: &PathBuf, name: &str, src: &str, opt_level: Optimizat
 }
 
 #[test]
+fn trait_default_associated_calls_keep_the_member_contract() {
+    let dir = fresh_temp_dir("trait-default-associated-call");
+    let source = r#"use std.prelude.*;
+
+pub trait Lookup {
+    fn by_name(name: str) -> usize
+    where
+        outcomes read(name);
+
+    fn by_tag(comptime field: Symbol) -> usize
+    where
+        outcomes empty_effect(),
+    {
+        Self.by_name(field'tag_name)
+    }
+
+    fn forward(input: str) -> usize
+    where
+        outcomes read(input),
+    {
+        Self.by_name(input)
+    }
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "observe", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+
+    let system = source.replace("read(name)", "system()");
+    let (errors, diagnostics) = check_case(&dir, "system", &system);
+    assert!(
+        errors > 0 && diagnostics.contains("E7301") && diagnostics.contains("system()"),
+        "{diagnostics}"
+    );
+
+    let omitted = source.replace("read(input)", "empty_effect()");
+    let (errors, diagnostics) = check_case(&dir, "missing_read", &omitted);
+    assert!(
+        errors > 0 && diagnostics.contains("E7301") && diagnostics.contains("read(input)"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
 fn typed_range_params_track_the_killed_buffer_projection() {
     let dir = fresh_temp_dir("typed-range-params");
     let pair = "use std.prelude.*;\nstruct Pair { left: Vec<u32>, right: Vec<u32> }\n";
@@ -434,6 +477,151 @@ where requires separated(src, dst.right.buffer())
         ),
     ] {
         let (errors, diagnostics) = check_case(&dir, name, &format!("{base}{invalid}"));
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn explicit_empty_result_discharges_only_carried_separation() {
+    let dir = fresh_temp_dir("empty-carried-call");
+    let source = r#"use std.prelude.*;
+fn deliver(rows: Slice<Slice<u8>>, out: *Vec<u8>)
+where requires separated(rows'reach, out.buffer())
+{}
+fn absent() -> &empty_view() Slice<Slice<u8>> {
+    Slice<Slice<u8>>.empty()
+}
+fn caller(out: *Vec<u8>) {
+    deliver(absent(), out);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "empty", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let direct = source.replace("rows'reach", "rows");
+    let (errors, diagnostics) = check_case(&dir, "descriptor", &direct);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+
+    let opaque = source.replace("&empty_view() ", "");
+    let (errors, diagnostics) = check_case(&dir, "unspecified", &opaque);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+
+    let invalid = r#"use std.prelude.*;
+fn retain(rows: Slice<Slice<u8>>) -> &empty_view() Slice<Slice<u8>> {
+    rows
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "invalid_bound", invalid);
+    assert!(errors > 0 && diagnostics.contains("E7304"), "{diagnostics}");
+}
+
+#[test]
+fn nested_owned_batches_require_every_connected_origin() {
+    let dir = fresh_temp_dir("nested-owned-batches");
+    let source = r#"use std.prelude.*;
+fn accept(rows: Slice<Slice<u32>>, dst: *Vec<u32>) -> void
+where requires separated(rows'reach, dst.buffer())
+{}
+fn batch() {
+    var dst = Vec<u32>.new();
+    var inputs = Vec<Vec<u32>>.new();
+    inputs.push(Vec<u32>.new());
+    var views = Vec<Slice<u32>>.new();
+    for i in 0usize..inputs.len() {
+        views.push(inputs.get_ref(i).unwrap().as_slice());
+    }
+    accept(views.as_slice(), dst.ref);
+    let fixed = [Vec<u32>.new(), Vec<u32>.new()];
+    let items = [fixed[0usize].as_slice(), fixed[1usize].as_slice()];
+    accept(items.as_slice(), dst.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "independent", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "connected",
+            source.replace(
+                "    accept(views",
+                "    views.push(dst.as_slice());\n    accept(views",
+            ),
+        ),
+        (
+            "fixed",
+            source.replace("fixed[1usize].as_slice()", "dst.as_slice()"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
+        assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+    }
+}
+
+#[test]
+fn nested_range_separation_checks_each_element_owner() {
+    let dir = fresh_temp_dir("nested-range-owner");
+    let source = r#"use std.prelude.*;
+fn accept(rows: Slice<Slice<u32>>, dst: *Vec<u32>) -> void
+where requires separated(rows'reach, dst.buffer())
+{}
+fn independent() -> void {
+    var src = Vec<u32>.new();
+    var dst = Vec<u32>.new();
+    accept([src.as_slice(), src.as_slice()].as_slice(), dst.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "independent", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let named = source.replace(
+        "accept([src.as_slice(), src.as_slice()].as_slice(), dst.ref);",
+        "let batch = [src.as_slice(), src.as_slice()]; accept(batch.as_slice(), dst.ref);",
+    );
+    let (errors, diagnostics) = check_case(&dir, "named", &named);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, input) in [("inline_alias", source), ("named_alias", named.as_str())] {
+        let alias = input.replace("src.as_slice()]", "dst.as_slice()]");
+        let (errors, diagnostics) = check_case(&dir, name, &alias);
+        assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+    }
+}
+
+#[test]
+fn forwarded_range_needs_the_reach_of_nested_elements() {
+    let dir = fresh_temp_dir("nested-range-forwarding");
+    let source = r#"use std.prelude.*;
+struct Pair { left: Vec<u32>, right: Vec<u32> }
+fn insert(dst: *Vec<u32>, src: Slice<u32>) -> u32
+where requires separated(src, dst.buffer())
+{
+    dst.reserve(1usize);
+    src[0usize].*
+}
+fn relay(dst: *Pair, rows: Slice<Slice<u32>>) -> u32
+where requires separated(rows'reach, dst.left.buffer())
+{
+    insert(dst.left, rows[0usize].*)
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "carried", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        ("outer_only", source.replace("rows'reach", "rows")),
+        (
+            "sibling",
+            source.replace("dst.left.buffer()", "dst.right.buffer()"),
+        ),
+        (
+            "wrong_source",
+            source
+                .replace(
+                    "rows: Slice<Slice<u32>>",
+                    "other: Slice<Slice<u32>>, rows: Slice<Slice<u32>>",
+                )
+                .replace("rows'reach", "other'reach"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &invalid);
         assert!(
             errors > 0 && diagnostics.contains("E7307"),
             "{name}: {diagnostics}"

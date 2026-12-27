@@ -246,7 +246,7 @@ fn verify_marker_type(
 fn subst_core_type(
     pool: *SemanticPool,
     id: TermId,
-    args: Slice<TermId>,
+    args: *Vec<TermId>,
     depth: u32,
     .path: bool = false,
 ) -> TermId {
@@ -346,7 +346,7 @@ fn verify_structural_marker(
     var fields = Vec<TermId>.new();
     for i in 0usize..meta.fields.len_usize() {
         let field = fc.field_type(subj_decl, i).ok_or(ElabErr.InvalidType)!;
-        fields.push(subst_core_type(pool, field, inputs.as_slice(), 0u32));
+        fields.push(subst_core_type(pool, field, inputs.ref, 0u32));
     }
     var tq = TraitQuery<
         fc> { construction: active, pt: pt, u: unit, input: file, caller: owner, site: node }

@@ -100,6 +100,13 @@ fn plan(pool: *SemanticPool, cfg: CodegenConfig) -> CguPlan {
             );
     unit.root = id;
     unit.refresh_hash(pool);
+    single_unit_plan(unit, cfg, pool)
+}
+
+fn single_unit_plan(unit: IirUnit, cfg: CodegenConfig, pool: *SemanticPool) -> &unit CguPlan
+where
+    outcomes read(pool) and io_effect(),
+{
     var units = Vec<IirUnit>.new();
     units.push(unit);
     CguPlan.build(units, cfg, pool)

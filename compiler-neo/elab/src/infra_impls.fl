@@ -744,6 +744,8 @@ fn associated_slots(
     pending: ?*Vec<infra_methods.SignatureObligation>,
     .publish: bool = false,
 ) -> !ElabErr usize {
+    var owned_args = Vec<TermId>.new();
+    owned_args.extend_from_slice(args);
     let fc = b.fc.*;
     var filled = 0usize;
     var skipped = Vec<DeclId>.new();
@@ -768,7 +770,7 @@ fn associated_slots(
             }
 
             for j in 0usize..skipped.len() {
-                out.push(projection(b, iface, skipped.get(j).unwrap(), subject, args));
+                out.push(projection(b, iface, skipped.get(j).unwrap(), subject, owned_args.as_slice()));
             }
 
             skipped.clear();
@@ -785,8 +787,8 @@ fn associated_slots(
     scope.trait_subject = subject;
 
     var actuals = Vec<TypeRef>.new();
-    for i in 0usize..args.len() {
-        let term = args[i].*;
+    for i in 0usize..owned_args.len() {
+        let term = owned_args.as_slice()[i].*;
         continue while fc.pool.sort(term) == .runtime_val;
         actuals.push(TypeRef.pure_core(term));
     }
@@ -827,7 +829,7 @@ fn associated_slots(
         }
 
         for j in 0usize..skipped.len() {
-            out.push(projection(b, iface, skipped.get(j).unwrap(), subject, args));
+            out.push(projection(b, iface, skipped.get(j).unwrap(), subject, owned_args.as_slice()));
         }
 
         skipped.clear();

@@ -1089,7 +1089,7 @@ impl:exprs FlowLowerer {
             .match_op(sw) => self.lower_match_expr(rid, sw, ty, span, inst)!,
             .loop_op(cycle) => self.lower_loop_expr(rid, cycle, ty, span, inst)!,
             .break_op(lv) => self.lower_break_expr(rid, lv, ty, span, inst)!,
-            .continue_op(label) => self.lower_continue_expr(rid, label, ty, span, inst),
+            .continue_op(label) => self.lower_continue_expr(rid, label, ty, span, inst)!,
             .return_op(maybe_val) => self.lower_return_expr(rid, maybe_val, span, inst)!,
             .call_direct(c) => self.lower_call_direct(rid, c, ty, span, inst)!,
             .call_indirect(ind) => self.lower_call_indirect(rid, ind, ty, span, inst)!,

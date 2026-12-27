@@ -554,6 +554,12 @@ fn complete_build(log: *i64) -> ?Triple {
     builder.finish()
 }
 
+struct Mixed {
+    pub first: Tracked,
+    pub label: ?str,
+    pub last: Tracked,
+}
+
 fn main() -> i32 {
     -- Test A: early `!` drops initialized fields in reverse declaration order (3 then 1),
     -- and NEVER drops uninitialized `second`!
@@ -580,6 +586,26 @@ fn main() -> i32 {
     }
     if log_b != 321i64 {
         return 6i32;
+    }
+    -- Replacing a live field drops its old value immediately. Overwriting
+    -- Copy fields still sets their mask bits without running any cleanup.
+    var trace = 0i64;
+    do {
+        var builder = meta.StructInit<Mixed>.new();
+        const first = Mixed.field(.first).unwrap();
+        const label = Mixed.field(.label).unwrap();
+        const last = Mixed.field(.last).unwrap();
+        builder.put(first, Tracked { id: 1i64, log: trace.ref });
+        builder.put(label, "before");
+        builder.put(last, Tracked { id: 2i64, log: trace.ref });
+        builder.put(first, Tracked { id: 3i64, log: trace.ref });
+        builder.put(label, "after");
+        if trace != 1i64 or not builder.is_complete() {
+            return 7i32;
+        }
+    }
+    if trace != 123i64 {
+        return 8i32;
     }
     0i32
 }

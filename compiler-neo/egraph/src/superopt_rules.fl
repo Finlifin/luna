@@ -18,7 +18,7 @@ use luna_base.{Blake3Hasher, Digest256, SymId, deliver_domain_alloc}
 use luna_pipeline.{IsaFeatureMask, PluginTrustTier, RulePkgId, SandboxLimits}
 use proof_cert.{ProofCert, verify_bv8_predicate_rule}
 use rule_loader.{DeclarativeRule, RulePackageDescriptor, RulePool, features_supported}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, realloc_effect}
 use std.prelude.*;
 
 pub const PHASE1_RULE_JSON_STOP_LUT: u32 = 1001u32;
@@ -143,6 +143,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .alloc: lift *A = DefaultAllocator.default,
+    outcomes alloc_effect(alloc),
 {
     var pool =
         RulePool<.A = A, .allocator = alloc>

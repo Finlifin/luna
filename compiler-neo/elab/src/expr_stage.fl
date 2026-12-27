@@ -1065,7 +1065,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.BudgetExhausted while depth >= 128u32;
         let pool = fc.pool;
         let tag = pool.tag_of(term);
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let (level, index, sort) = pool.bound_parts(term);
             return term while level != frames or sort > 1u32;
             let owner = proof.owner.*;

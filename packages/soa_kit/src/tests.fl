@@ -104,6 +104,25 @@ test soa_vec_struct_layout_and_columns {
     expect(soa.capacity() == 1usize);
 }
 
+struct LinkedRow {
+    target: *usize,
+}
+
+derive Clone, Copy, SoaRecord for LinkedRow;
+
+test soa_gathered_rows_keep_their_external_targets {
+    var first = 3usize;
+    var second = 7usize;
+    var rows = SoaVec<LinkedRow>.new();
+    rows.push(LinkedRow { target: first.ref });
+    let saved = rows.get(0usize).unwrap();
+    expect(rows.set(0usize, LinkedRow { target: second.ref }));
+    let replacement = rows.pop().unwrap();
+    saved.target.* += 10usize;
+    replacement.target.* += 20usize;
+    expect(first == 13usize and second == 27usize);
+}
+
 test soa_vec_non_copy_strings_zst_and_drop_safety {
     var dropped: usize = 0usize;
 
@@ -190,6 +209,34 @@ test soa_vec_non_copy_strings_zst_and_drop_safety {
     }
     expect(zsts.len() == 2usize);
     expect(arena.total_allocated() == 0usize);
+}
+
+-- Reading a column touches the descriptor and its storage, never the
+-- allocator used to create the column.
+fn particle_id(rows: *SoaVec<Particle, .A = A, .allocator = alloc>, index: usize) -> ?u64
+where
+    A :- std.mem.Allocator,
+    quote alloc: lift *A,
+    outcomes read(rows, rows.buffer()),
+{
+    rows.col_get(.id, index)
+}
+
+test column_reads_preserve_the_allocator_state {
+    var plain = SoaVec<Particle>.new();
+    plain.push(Particle { x: 1.0f32, y: 2.0f32, z: 3.0f32, id: 11u64 });
+    expect(particle_id(plain.ref, 0usize) matches 11u64?);
+    expect(particle_id(plain.ref, 1usize).is_none());
+
+    var arena = ArenaAllocator.new();
+    var rows = SoaVec<Particle, .A = ArenaAllocator, .allocator = arena.ref>.new();
+    rows.push(Particle { x: 4.0f32, y: 5.0f32, z: 6.0f32, id: 22u64 })! {
+        _ => fail(),
+    }
+    let before = arena.total_allocated();
+    expect(particle_id(rows.ref, 0usize) matches 22u64?);
+    expect(particle_id(rows.ref, 1usize).is_none());
+    expect(arena.total_allocated() == before);
 }
 
 test soa_vec_arena_allocator_and_fixed_buffer_oom {

@@ -174,13 +174,24 @@ impl IrEmit {
 impl IrEmit {
     fn keep(*self, ty: LlvmTypeKind, v: llvm_kit.Value) -> Operand = self.retain(ty, v, 1u32);
 
-    -- Both outputs are projections of one LLVM value. Finish extracting
-    -- them before growing the handle table and publish adjacent indices.
-    fn keep_flagged(*self, ty: LlvmTypeKind, pair: llvm_kit.Value) -> Tuple<Operand, Operand> {
+    -- Reserve before resolving the operands of a checked operation. Both
+    -- extracted handles must be published without moving the value table.
+    fn reserve_flagged(*self) {
+        self.values.reserve(2usize);
+    }
+
+    fn keep_flagged(*self, ty: LlvmTypeKind, pair: llvm_kit.Value) -> !LlvmBackendErr Tuple<Operand, Operand> {
+        return error LlvmBackendErr.VerificationFailed while self.values.spare_capacity_len() < 2usize;
         let value = self.builder.extract(pair, 0u32).unwrap();
         let flag = self.builder.extract(pair, 1u32).unwrap();
-        let result = self.keep(ty, value);
-        let status = self.keep(.integer(1u32), flag);
+        let at = self.values.len();
+        let result: Operand = ValRef.new(ty, ValIdx.from_index(at));
+        let status: Operand = ValRef.new(.integer(1u32), ValIdx.from_index(at + 1usize));
+        return error LlvmBackendErr.VerificationFailed while self.values.push_within_capacity(value).is_some();
+        if self.values.push_within_capacity(flag).is_some() {
+            let _ = self.values.pop();
+            return error LlvmBackendErr.VerificationFailed;
+        }
         (result, status)
     }
 

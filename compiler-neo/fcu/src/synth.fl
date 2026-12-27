@@ -737,69 +737,50 @@ fn find_sorted_site(entries: Slice<SynthDefinition>, owner: u32, site_seq: u32) 
     null
 }
 
--- Only the final sort merges this private suffix into the visible order.
--- Keep the old prefix intact until every fallible write has succeeded.
-fn stage_definitions(cols: *DeclColumns, owner: ?DeclId, keys: Slice<SynthDefinition>) -> bool
+-- Validate against the published prefix and against every earlier row
+-- in this batch. A replay may borrow the published table itself. Do
+-- not change it or move its buffer until the owner has been installed.
+fn stage_definitions(
+    cols: *DeclColumns,
+    owner: ?DeclId,
+    keys: Slice<SynthDefinition>,
+) -> ?Vec<SynthDefinition>
 where
-    outcomes cols.mutate_io(cols.synth.buffer()) and read(keys),
+    outcomes read(cols, cols.synth.buffer(), keys) and heap_effect(),
 {
-    let mark = cols.synth.len();
-    -- The source may be a view into this same table. Rebase once, then
-    -- compact the accepted entries into the front of the private suffix.
-    cols.synth.extend_from_slice(keys);
-    var end = mark;
-    for i in mark..cols.synth.len() {
-        let entry = cols.synth.get(i).unwrap();
+    var pending = Vec<SynthDefinition>.new();
+    for i in 0usize..keys.len() {
+        let entry = keys[i].*;
         let key = entry.key;
-        let id = DeclId.new(key.owner_unit_id);
+        let id? = DeclId.new(key.owner_unit_id) else { return null; }
+        return null while (owner.is_some() and id != owner) or cols.local_index(id).is_none();
 
-        if id.is_none() or (owner.is_some() and id != owner) or cols.local_index(id.unwrap()).is_none() {
-            cols.synth.truncate(mark);
-            return false;
+        if find_sorted_site(cols.synth.as_slice(), key.owner_unit_id, key.site_seq) is at? do {
+            return null while entry != cols.synth.get(at).unwrap();
+            continue;
         }
 
         var replay = false;
-        if mark > 0usize {
-            let all_synth = cols.synth.as_slice();
-            let prefix = all_synth.slice(0usize, mark).unwrap();
-            if find_sorted_site(prefix, key.owner_unit_id, key.site_seq) is at? do {
-                let prior = cols.synth[at].*;
-                if entry != prior {
-                    cols.synth.truncate(mark);
-                    return false;
-                }
-                replay = true;
-            }
+        for j in 0usize..pending.len() {
+            let prior = pending.get(j).unwrap();
+            continue while not key.same_site(prior.key);
+            return null while entry != prior;
+            replay = true;
+            break;
         }
         if not replay {
-            for j in mark..end {
-                let prior = cols.synth[j].*;
-                continue while not key.same_site(prior.key);
-
-                if entry != prior {
-                    cols.synth.truncate(mark);
-                    return false;
-                }
-
-                replay = true;
-                break;
-            }
-        }
-
-        if not replay {
-            std.panic.assert(cols.synth.set(end, entry));
-            end += 1usize;
+            pending.push(entry);
         }
     }
-    cols.synth.truncate(end);
-    true
+    pending
 }
 
-fn commit_definitions(cols: *DeclColumns, mark: usize)
+fn commit_definitions(cols: *DeclColumns, pending: Vec<SynthDefinition>)
 where
     outcomes cols.mutate_io(cols.synth.buffer()),
 {
-    if mark != cols.synth.len() {
+    if not pending.is_empty() {
+        cols.synth.extend_from_slice(pending.as_slice());
         cols
             .synth
             .as_slice()
@@ -821,9 +802,8 @@ fn publish(cols: *DeclColumns, owner: ?DeclId, keys: Slice<SynthDefinition>) -> 
 where
     outcomes cols.mutate_io(cols.synth.buffer()) and read(keys),
 {
-    let mark = cols.synth.len();
-    return false while not stage_definitions(cols, owner, keys);
-    commit_definitions(cols, mark);
+    let pending? = stage_definitions(cols, owner, keys) else { return false; }
+    commit_definitions(cols, pending);
     true
 }
 
@@ -851,30 +831,15 @@ where
             and read(keys)
             and connect(body'cell, cols),
 {
-    let mark = cols.synth.len();
-    let owner = body.owner;
-    return error BodyPublicationErr.SynthConflict while not stage_definitions(cols, id, keys);
-    -- Check under the same write guard as installation. No error branch
-    -- may leave synthetic definitions without their owning body.
-    if owner != id or cols.local_index(id).is_none() {
-        cols.synth.truncate(mark);
-        return error BodyPublicationErr.InvalidOwner;
-    }
-    if cols.cached_body_slot(id).is_some() {
-        cols.synth.truncate(mark);
-        return error BodyPublicationErr.AlreadyPublished;
-    }
+    let pending? = stage_definitions(cols, id, keys) else { return error BodyPublicationErr.SynthConflict; }
+    -- The write guard covers both installation and publication.
+    return error BodyPublicationErr.InvalidOwner while body.owner != id or cols.local_index(id).is_none();
+    return error BodyPublicationErr.AlreadyPublished while cols.cached_body_slot(id).is_some();
     let stored = cols.set_body(id, body, .transparent = transparent)! {
-        _ => {
-            cols.synth.truncate(mark);
-            return error BodyPublicationErr.OutOfMemory;
-        },
+        _ => return error BodyPublicationErr.OutOfMemory,
     }
-    if not stored {
-        cols.synth.truncate(mark);
-        return error BodyPublicationErr.ArchiveFailed;
-    }
-    commit_definitions(cols, mark);
+    return error BodyPublicationErr.ArchiveFailed while not stored;
+    commit_definitions(cols, pending);
 }
 
 fn materialize(

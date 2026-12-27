@@ -354,11 +354,11 @@ pure fn word_mask_for_width(width: u32, word_idx: usize) -> u64 {
 }
 
 impl BitCube {
-    pub fn wild(width: u32) -> Self {
+    pub pure fn wild(width: u32) -> Self {
         Self {
             width: width,
-            mask: Array<u64, 4usize>.from_repeat(0u64),
-            value: Array<u64, 4usize>.from_repeat(0u64),
+            mask: [0u64, 0u64, 0u64, 0u64],
+            value: [0u64, 0u64, 0u64, 0u64],
         }
     }
 
@@ -389,15 +389,18 @@ impl BitCube {
     }
 
     -- Build a cube over `total_width` constraining bits `[lo..hi)` to `val_words` (LSB-first u32 limbs).
-    pub fn from_slice_words(total_width: u32, lo: u32, hi: u32, val_words: Slice<u32>) -> ?Self {
+    pub fn from_slice_words(total_width: u32, lo: u32, hi: u32, val_words: Slice<u32>) -> ?Self
+    where
+        outcomes read(val_words),
+    {
         return null while total_width > MAX_BITVEC_INLINE_WIDTH or lo > hi or hi > total_width;
         var out = Self.wild(total_width);
         let seg_w = hi - lo;
         for bit in 0u32..seg_w {
             let src_word = (bit / 32u32).as(usize);
             let src_bit = bit % 32u32;
-            let bit_on = if src_word < val_words.len() {
-                bit_and(val_words[src_word].*.wrapping_shr(src_bit), 1u32) != 0u32
+            let bit_on = if val_words.get_ref(src_word) is word? do {
+                bit_and(word.*.wrapping_shr(src_bit), 1u32) != 0u32
             } else {
                 false
             }
@@ -413,7 +416,10 @@ impl BitCube {
         out
     }
 
-    pub fn from_slice_u64(total_width: u32, lo: u32, hi: u32, val: u64) -> ?Self {
+    pub fn from_slice_u64(total_width: u32, lo: u32, hi: u32, val: u64) -> ?Self
+    where
+        outcomes empty_effect(),
+    {
         let words = [val'bitvec[0..32].as(u32), val'bitvec[32..64].as(u32)];
         Self.from_slice_words(total_width, lo, hi, words.as_slice())
     }
@@ -904,7 +910,8 @@ fn lookup_int_term(terms: Slice<IntTermValue>, term: TermId, domain: IntDomain) 
         _ => {},
     }
     for i in 0usize..terms.len() {
-        let item = terms[i].*;
+        let ptr = terms.get_ref(i)?;
+        let item = ptr.*;
         continue while item.term != term;
         if domain.signed {
             if item.signed {
@@ -920,9 +927,13 @@ fn lookup_int_term(terms: Slice<IntTermValue>, term: TermId, domain: IntDomain) 
     null
 }
 
-pub fn lookup_bit_term(terms: Slice<BitTermValue>, term: TermId) -> ?BitTermValue {
+pub fn lookup_bit_term(terms: Slice<BitTermValue>, term: TermId) -> ?BitTermValue
+where
+    outcomes read(terms),
+{
     for i in 0usize..terms.len() {
-        let item = terms[i].*;
+        let ptr = terms.get_ref(i)?;
+        let item = ptr.*;
         return item while item.term == term;
     }
     null
@@ -938,6 +949,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(body, int_terms),
 {
     let op = body.op_of(expr)?;
     let data = body.raw_data_of(expr)?;
@@ -1038,6 +1050,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(body, int_terms) and std.mem.alloc_effect(alloc),
 {
     let meta? = body.locals.get(obs_local.as(usize)) else { return null; }
     return null while meta.is_mutable or meta.is_param or meta.is_env_param;
@@ -1122,6 +1135,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(body, int_terms),
 {
     let op = body.pat_op(pat)?;
     let data = body.pat_data(pat)?;
@@ -1157,34 +1171,34 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(body),
 {
-    let op = body.op_of(expr)?;
-    let data = body.raw_data_of(expr)?;
-    op match {
-        .bit_slice => {
-            let src = ExprId.new(data'bitvec[0..32].as(u32))?;
-            return null while body.op_of(src) != RawOp.local;
-            let local_raw = body.raw_data_of(src)?'bitvec[0..32].as(u32);
+    -- Follow conversions without growing the call stack. Visiting more
+    -- nodes than the body contains would revisit a conversion in a cycle.
+    var current = expr;
+    for _ in 0usize..body.expr_count() {
+        let op = body.op_of(current)?;
+        let data = body.raw_data_of(current)?;
+        if op matches .unary_conv {
+            current = ExprId.new(data'bitvec[32..64].as(u32))?;
+            continue;
+        }
+        return null while not (op matches .bit_slice or .bit_slice_wide);
+        let src = ExprId.new(data'bitvec[0..32].as(u32))?;
+        return null while body.op_of(src)? != RawOp.local;
+        let local_raw = body.raw_data_of(src)?'bitvec[0..32].as(u32);
+        if op matches .bit_slice {
             let bounds = data'bitvec[32..64].as(u32);
             let lo = bounds'bitvec[0..16].as(u32);
             let hi = bounds'bitvec[16..32].as(u32);
-            (local_raw, lo, hi)
-        },
-        .bit_slice_wide => {
-            let src = ExprId.new(data'bitvec[0..32].as(u32))?;
-            return null while body.op_of(src) != RawOp.local;
-            let local_raw = body.raw_data_of(src)?'bitvec[0..32].as(u32);
-            let start = data'bitvec[32..64].as(usize);
-            let lo = body.extra.get(start)?;
-            let hi = body.extra.get(start + 1usize)?;
-            (local_raw, lo, hi)
-        },
-        .unary_conv => {
-            let inner = ExprId.new(data'bitvec[32..64].as(u32))?;
-            extract_bit_slice_expr(body, inner)
-        },
-        _ => null,
+            return (local_raw, lo, hi);
+        }
+        let start = data'bitvec[32..64].as(usize);
+        let lo = body.extra.get(start)?;
+        let hi = body.extra.get(start + 1usize)?;
+        return (local_raw, lo, hi);
     }
+    null
 }
 
 -- Decode a literal pattern against a bit slice `[lo..hi)` of `total_width` bits.
@@ -1200,6 +1214,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(body, bit_terms),
 {
     let op = body.pat_op(pat)?;
     let data = body.pat_data(pat)?;
@@ -1231,6 +1246,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(body, bit_terms),
 {
     extract_slice_bit_cube(body, total_width, 0u32, total_width, pat, bit_terms)
 }

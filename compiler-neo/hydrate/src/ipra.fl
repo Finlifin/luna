@@ -272,7 +272,10 @@ fn apply_ipra_patch_points(
     patch_points: Slice<PatchPointEntry>,
     patch_fn_owners: Slice<u32>,
     arch: ElfArch,
-) -> ![AllocErr, HydrateErr] Tuple<u64, Vec<AppliedIpraPatch>> {
+) -> ![AllocErr, HydrateErr] Tuple<u64, Vec<AppliedIpraPatch>>
+where
+    requires separated(out.buffer(), patch_fn_owners),
+{
     let (cons_gpr, cons_vec, _) = conservative_caller_saved_masks(arch);
     let n = out.len();
     var saved_total: u64 = 0u64;
@@ -325,7 +328,7 @@ fn apply_ipra_patch_points(
                     cur.actual_frame_bytes -= shrink;
                     saved_total += shrink.as(u64);
                     return error HydrateErr.CertifiedBoundExceeded while not cur.satisfies_bound();
-                    out.set(f, cur);
+                    out[f].actual_frame_bytes.* = cur.actual_frame_bytes;
                 }
             }
             if pp.byte_len > 0u16 {

@@ -145,11 +145,11 @@ impl Chain {
         let pool = self.fc.*.pool;
         let tag = pool.tag_of(core);
 
-        if (tag matches .optional or .lift_op) {
+        if tag matches .optional or .lift_op {
             return self.visit(TermId.from_raw(pool.data_of(core)).unwrap(), depth + 1usize);
         }
 
-        if (tag matches .record or .error_qualified or .refinement or .effect_qualified) {
+        if tag matches .record or .error_qualified or .refinement or .effect_qualified {
             for i in 0usize..pool.extra_slice(core).len_usize() {
                 break while i > 0usize and ((tag matches .refinement or .effect_qualified));
                 continue while not pool.extra_is_term(core, i);

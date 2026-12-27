@@ -18,6 +18,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(func, fa) and modify(A.as(Allocator).alloc_state_view(alloc)) and heap_effect(),
 {
     var index = Vec<usize, .A = A, .allocator = alloc>.new();
     return index while func.edits.is_empty();
@@ -69,7 +70,10 @@ where
 }
 
 pub fn index_edits(func: *MachFunc<.A = FA, .allocator = fa>) -> Vec<usize>
-where FA :- Allocator, quote fa: lift *FA,
+where
+    FA :- Allocator,
+    quote fa: lift *FA,
+    outcomes read(func, fa) and heap_effect(),
 {
     deliver_alloc<DefaultAllocator.default>(
         try_index_edits<.FA = FA, .fa = fa, .A = DefaultAllocator, .alloc = DefaultAllocator.default>(func),

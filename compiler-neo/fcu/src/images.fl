@@ -4,6 +4,7 @@
     and reserves all fallible resources, then publishes a read-only lane.
     Local declaration allocation cannot race upstream prefix changes.
 -}
+use body_store.StoredBody;
 use decl_columns.DeclColumns;
 use fcu.Fcu;
 use flimg.FlimgErr;
@@ -166,22 +167,23 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         var out = BodySection.new(plan, table.len());
         for i in 0usize..table.len() {
             let row = table.meta.get(i).unwrap();
-            let id = DeclId.new(table.first_local() + i.as(u32)).unwrap();
-            if include_all_bodies {
-                if table.body(id) is body? do {
-                    out.append(unsafe { body.as_ptr() }, pool)!;
-                } else if row.transparent {
-                    return error FlimgErr.InvalidRecord;
-                } else {
-                    out.absent();
-                }
-            } else {
-                if not row.transparent {
-                    out.absent();
-                    continue;
-                }
-                let body? = table.body(id) else { return error FlimgErr.InvalidRecord; }
-                out.append(unsafe { body.as_ptr() }, pool)!;
+            if not row.transparent and not include_all_bodies {
+                out.absent();
+                continue;
+            }
+            let stored? = table.local_body_at(i) else {
+                return error FlimgErr.InvalidRecord while row.transparent;
+                out.absent();
+                continue;
+            }
+            -- Export holds the table read guard throughout both passes.
+            -- Borrow resident payloads and materialize archived rows locally.
+            stored match {
+                .resident(body) => out.append(unsafe { body.as_ptr() }, pool)!,
+                .archived { owner, image, ... } => {
+                    let body = StoredBody.decode_archive(owner.*, image);
+                    out.append(body.ref, pool)!;
+                },
             }
         }
         out.finish()

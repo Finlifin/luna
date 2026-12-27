@@ -65,6 +65,7 @@ use wasm_merge.{
     WASM_SEC_MEMORY,
     WASM_SEC_TABLE,
     WASM_SEC_TYPE,
+    copy_memarg,
     is_valid_wasm_header,
     merge_wasm32_modules,
     parse_wasm_sections,
@@ -104,7 +105,10 @@ fn push_wasm_vec_sec(out: *Vec<u8>, sec_id: u8, count: u32, items: Slice<u8>) {
     }
 }
 
-fn push_wasm_code_body(out: *Vec<u8>, body_bytes: Slice<u8>) {
+fn push_wasm_code_body(out: *Vec<u8>, body_bytes: Slice<u8>)
+where
+    requires separated(out.buffer(), body_bytes),
+{
     write_uleb128(out, body_bytes.len().as(u32)).unwrap();
     for i in 0usize..body_bytes.len() {
         out.push(body_bytes[i].*);
@@ -285,7 +289,10 @@ fn make_cgu_flprod(
     code: Slice<u8>,
     imports: Slice<Tuple<str, bool>>,
     relocs: Slice<CompactReloc>,
-) -> Vec<u8> {
+) -> Vec<u8>
+where
+    requires separated(strings.insertion_view(), code),
+{
     var hdr =
         CguProductHeader
             .new(make_atom_key(key_id), HydrateGroupId.primary, ProductPayloadKind.native_sections);
@@ -353,6 +360,29 @@ fn make_cgu_flprod(
         },
     }
     encode_flprod(prod.ref, strings).unwrap()
+}
+
+test wasm_memarg_requires_both_immediates_within_the_body {
+    let bytes = [0x28u8, 2u8, 0x80u8, 1u8, 0x0Bu8];
+    var out = Vec<u8>.new();
+    out.push(0x28u8);
+    let truncated = copy_memarg(bytes.as_slice(), 1usize, 3usize, out.ref);
+    var rejected = false;
+    truncated match {
+        _! => {},
+        error HydrateErr.CorruptProductFormat => rejected = true,
+        error _ => {},
+    }
+    std.panic.assert(rejected);
+    std.panic.assert_eq(out.len(), 1usize);
+    let next = copy_memarg(bytes.as_slice(), 1usize, bytes.len(), out.ref)! {
+        _ => std.panic.panic("valid memarg rejected"),
+    }
+    std.panic.assert_eq(next, 4usize);
+    std.panic.assert_eq(out.len(), next);
+    for i in 0usize..next {
+        std.panic.assert_eq(out.get(i).unwrap(), bytes[i].*);
+    }
 }
 
 test wasm_merge_full_wasm2_remapping_and_single_memory {

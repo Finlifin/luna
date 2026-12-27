@@ -1,4 +1,4 @@
-use builtin.{Hash, Hasher, Type, void}
+use builtin.{Hash, Hasher, Type, usize, void}
 use compilation;
 use enums as enums;
 
@@ -19,9 +19,14 @@ where
                     x? => x,
                     null => compilation.err("field index out of bounds"),
                 }
-                f.with_ref(self) do |fp| {
-                    fp.as(Hash).hash(state);
-                };
+                const F = f.Type();
+                inline if Self.is_byte_packed() and Type.align_of(F) > 1usize {
+                    f.with_ref(self) do |fp| {
+                        fp.as(Hash).hash(state);
+                    };
+                } else {
+                    f.ptr(self).as(Hash).hash(state);
+                }
             }
         } else {
             const variants = Self.variants();

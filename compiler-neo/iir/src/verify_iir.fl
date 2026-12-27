@@ -366,6 +366,14 @@ pub fn verify_iir_unit(
             and op != RawIirOp.call_indirect;
     }
 
+    for i in 0usize..unit.cold_calls.len() {
+        let call = unit.cold_calls.get(i).unwrap();
+        let op = unit.op_of(call);
+        return error IirVerifyErr.InvalidTableIndex while op != RawIirOp.call_direct
+            and op != RawIirOp.call_indirect;
+        return error IirVerifyErr.ErrorEffectAbiMismatch while unit.c_barriers.as_slice().contains(call.ref);
+    }
+
     var side = SideInputs {}
     let flags = check_instructions(unit, types, site, info, side.ref)!;
     if flags.needs_label_check {
@@ -405,8 +413,7 @@ where A :- Allocator, quote alloc: lift *A, requires separated(unit, side)
     let spans = unit.spans.as_slice();
     let envs = unit.envs.as_slice();
     let has_envs = not envs.is_empty();
-    let extra = unit.extra.as_slice();
-    let extra_len = extra.len();
+    let extra_len = unit.extra.len();
     let locals = unit.locals.as_slice();
     let locals_len = locals.len();
     for i in 0usize..n {
@@ -421,6 +428,9 @@ where A :- Allocator, quote alloc: lift *A, requires separated(unit, side)
         let env = if has_envs { envs[i].* } else { RuntimeEnvId.empty }
         types.check(TypeRef.with_env(ty, env))!;
 
+        -- Type checking may intern a new term. Borrow the packet data
+        -- for this instruction only, after resolving its type.
+        let extra = unit.extra.as_slice();
         let data = datas[i].*;
         if not op.is_packet() {
             op match {
@@ -605,6 +615,9 @@ where A :- Allocator, quote alloc: lift *A, requires separated(unit, side)
         }
 
         if not handled {
+            -- Aggregate checking can extend the type cache. Obtain the
+            -- packet view after the first dispatch has completed.
+            let extra = unit.extra.as_slice();
             let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
             view match {
                 .invalid => return error IirVerifyErr.MalformedInstruction,
@@ -1244,7 +1257,7 @@ impl Permissions {
                 }
 
                 return error IirVerifyErr.InvalidTableIndex while at != end;
-            } else if (tag matches .pure_function or .unsafe_function) {
+            } else if tag matches .pure_function or .unsafe_function {
                 current = TermId.from_raw(pool.data_of(current)).ok_or(IirVerifyErr.MalformedTypeRef)!;
                 continue;
             } else if tag == RawTermTag.contextual_closure {

@@ -3,7 +3,8 @@ use diagnostic.{Code, Config, Kind, Label, Location, Report}
 use index_vec.{Idx, IndexVec}
 use intern_kit.StringInterner;
 use source_map.{GlobalSpan, SourceMap, SourceSpan}
-use std.collections.VecDeque;
+use std.collections.{Vec, VecDeque}
+use std.string.String;
 use std.prelude.*;
 
 struct Binding {}
@@ -106,4 +107,84 @@ test deque_reserved_append_and_cloned_wrapped_view {
         let value = copy.get(i).unwrap();
         asserts value == i + 1usize;
     }
+}
+
+test reserved_vector_returns_unwritten_value {
+    var values = Vec<usize>.new();
+    let unused = values.push_within_capacity(9usize).unwrap();
+    asserts unused == 9usize;
+    values.reserve(3usize);
+    let cap = values.capacity();
+    for i in 0usize..cap {
+        let stored = values.push_within_capacity(i).is_none();
+        asserts stored;
+    }
+    let full = values.push_within_capacity(42usize).unwrap();
+    let stable = values.len() == cap and values.capacity() == cap;
+    asserts full == 42usize and stable;
+    for i in 0usize..cap {
+        let value = values.get(i).unwrap();
+        asserts value == i;
+    }
+}
+
+test reserved_utf8_append_preserves_prefix_and_rejects_partial_suffix {
+    var text = String<>.with_capacity(6usize);
+    let initial = text.push_str_within_capacity("月");
+    let prefix = text.as_str();
+    let doubled = text.push_str_within_capacity(prefix);
+    let stable = initial and doubled and prefix == "月" and text.as_str() == "月月";
+    asserts stable;
+    let cap = text.capacity();
+    for i in 6usize..cap {
+        let added = text.push_str_within_capacity("x");
+        asserts added;
+    }
+    let rejected = not text.push_str_within_capacity("月");
+    let empty = text.push_str_within_capacity("");
+    let full = text.len() == cap and text.capacity() == cap;
+    asserts rejected and empty and full;
+}
+
+fn bounded(buf: Slice<u8>, start: usize, end: usize) -> &buf ?Slice<u8>
+where
+    outcomes read(buf),
+{
+    buf.slice(start, end)
+}
+
+fn position(buf: Slice<u8>, index: usize) -> &buf ?*u8
+where
+    outcomes read(buf),
+{
+    buf.get_ref(index)
+}
+
+fn copy_bytes(out: *Vec<u8>, buf: Slice<u8>, end: usize)
+where
+    outcomes modify(out) and kill(out.buffer()) and heap_effect() and read(buf),
+{
+    out.extend_from_slice(buf.slice(0usize, end).unwrap());
+}
+
+fn row_len(rows: *Vec<Vec<u8>>, index: usize) -> usize
+where
+    outcomes read(rows, rows'reach) and system(),
+{
+    rows.get_ref(index).unwrap().len()
+}
+
+test read_only_slice_views {
+    let bytes = [4u8, 9u8, 1u8];
+    let data = bytes.as_slice();
+    std.panic.assert(bounded(data, 2usize, 1usize).is_none());
+    std.panic.assert(bounded(data, 0usize, 4usize).is_none());
+    std.panic.assert(bounded(data, 3usize, 3usize).unwrap().is_empty());
+    std.panic.assert_eq(position(data, 1usize).unwrap().*, 9u8);
+    std.panic.assert(position(data, 3usize).is_none());
+    var row = Vec<u8>.new();
+    copy_bytes(row.ref, data, 2usize);
+    var rows = Vec<Vec<u8>>.new();
+    rows.push(row);
+    std.panic.assert_eq(row_len(rows.ref, 0usize), 2usize);
 }

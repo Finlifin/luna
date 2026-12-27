@@ -276,7 +276,7 @@ fn lower_call(inst: Inst, op: RawOp, c: luna_body_ir.CallExpr) -> !ComptimeErr S
 
         .method { member, iface, subject, interface_arguments, method_arguments } => {
             i.x = member.raw_u32();
-            if (op matches .associated_value or .trait_method) {
+            if op matches .associated_value or .trait_method {
                 return error ComptimeErr.PhaseMismatch while subject.has_runtime_env();
                 i.y = iface.raw_u32();
                 args = interface_arguments;

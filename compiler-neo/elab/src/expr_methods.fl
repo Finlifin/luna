@@ -654,6 +654,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         arguments: Slice<TypeRef>,
         .consume_positional: bool = false,
     ) -> !ElabErr Invocation {
+        var owned_arguments = Vec<TypeRef>.new();
+        owned_arguments.extend_from_slice(arguments);
         let member = self.method_id(iface, name).ok_or(ElabErr.UnknownName)!;
         let member_comptime = if self.input.*.for_decl(member) is file? do {
             file.owner(member).ok_or(ElabErr.InvalidDeclaration)!.modifiers.is_comptime
@@ -662,7 +664,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         return error ElabErr.InvalidCall while member_comptime != (self.phase() == .comptime_phase);
 
-        var sig = self.instance_signature(self.signature(member)!, iface, t, arguments, member)!;
+        var sig = self.instance_signature(self.signature(member)!, iface, t, owned_arguments.as_slice(), member)!;
         if consume_positional {
             sig = self.lower_operator_signature(sig, member)!;
         }
@@ -679,7 +681,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             _ => return error ElabErr.InvalidCall,
         }
 
-        self.method_packet(n, pending, slot, member, sig, receiver, member, arguments)
+        self.method_packet(n, pending, slot, member, sig, receiver, member, owned_arguments.as_slice())
     }
 
     -- An immutable comptime local can have a different value on every
@@ -690,7 +692,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let pool = fc.pool;
         let tag = pool.tag_of(term);
 
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let (level, index, sort) = pool.bound_parts(term);
             return false while level != 0u32 or sort > 1u32;
 
@@ -1515,6 +1517,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         arguments: Slice<TypeRef>,
         .skip_blanket: bool = false,
     ) -> !ElabErr ?Invocation {
+        var owned_arguments = Vec<TypeRef>.new();
+        owned_arguments.extend_from_slice(arguments);
         if qualified is iface? do {
             -- Inline observation and deferred open inline control check a body
             -- before the generator runs. Only those non-concrete paths may use
@@ -1526,7 +1530,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     and not t.has_runtime_env()
                     and (self.frame_dependent(t.core, 0u32)!)
             {
-                return self.dependent_trait_invocation(n, iface, t, name, receiver, arguments)!;
+                return self.dependent_trait_invocation(n, iface, t, name, receiver, owned_arguments.as_slice())!;
             }
             return error self
                 .missing_member(
@@ -1537,12 +1541,12 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     .iface = iface,
                 ) while self.method_id(iface, name).is_none();
             let phase = self.method_phase(iface, self.method_id(iface, name).unwrap())!;
-            if self.trial_method(t, iface, arguments, false, .requested = phase)!.is_some() {
-                return self.commit_method(n, t, name, receiver, iface, arguments)!;
+            if self.trial_method(t, iface, owned_arguments.as_slice(), false, .requested = phase)!.is_some() {
+                return self.commit_method(n, t, name, receiver, iface, owned_arguments.as_slice())!;
             }
             if self.proven_concrete_type(t) is concrete? do {
-                if self.trial_method(concrete, iface, arguments, false, .requested = phase)!.is_some() {
-                    var inv = self.commit_method(n, concrete, name, receiver, iface, arguments)!;
+                if self.trial_method(concrete, iface, owned_arguments.as_slice(), false, .requested = phase)!.is_some() {
+                    var inv = self.commit_method(n, concrete, name, receiver, iface, owned_arguments.as_slice())!;
                     inv.narrowed_receiver = concrete;
                     return inv;
                 }

@@ -206,7 +206,8 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn take_bits(*self, n: HirNode) -> !ElabErr ExprId {
-        let source = self.check(self.child(n, 0usize)!, null)!;
+        let checked = self.check(self.child(n, 0usize)!, null)!;
+        let source = self.value_expression(n, checked)!;
         let t = self.value_type(source);
         return source while self.bit_vector(t);
         let width = self.bit_width(t)!;

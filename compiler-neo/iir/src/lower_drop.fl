@@ -19,6 +19,7 @@ pub struct InstanceDrop {
     pub method: DeclId,
     pub subject: TypeRef,
     pub type_args: ExtraSlice,
+    pub projected: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for InstanceDrop;
@@ -127,13 +128,26 @@ impl:drops Lower {
         }
 
         return Batch.single(Evidence {}) while not changed;
-        if self.overlay.* is registered? do {
-            return self.classify<fc>(actual, registered);
+        let first = self.out.*.instance_drops.len();
+        let batch = if self.overlay.* is registered? do {
+            self.classify<fc>(actual, registered)!
+        } else {
+            var world = ImplOverlay.new();
+            world.use_standalone_primitives();
+            self.classify<fc>(actual, world.ref)!
         }
-
-        var world = ImplOverlay.new();
-        world.use_standalone_primitives();
-        self.classify<fc>(actual, world.ref)
+        let last = self.out.*.instance_drops.len();
+        if first != last {
+            let projected = luna_verify.projected_cleanup(fc, self.body.*, site, self.words.*)! {
+                _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
+            }
+            if projected {
+                for i in first..last {
+                    self.out.*.instance_drops[i].projected.* = true;
+                }
+            }
+        }
+        batch
     }
 
     fn classify(*self, actual: TypeRef, world: *ImplOverlay) -> !IirVerifyErr Batch where quote fc: *Fcu {

@@ -561,6 +561,7 @@ fn publish(
     batch: Slice<Pending>,
     private_group: bool,
     discard: bool,
+    .replay: ?*codegen.CleanupReplay = null,
     .checks: ?*luna_verify.CallbackChecks = null,
     .pool: ?*ThreadPool<jobs.Job> = null,
     .cancel: ?*cancellation.Token = null,
@@ -593,6 +594,7 @@ fn publish(
         for i in 0usize..batch.len() {
             let id = batch[i].decl.*;
             continue while fc.decls.metadata(id).unwrap().transparent;
+            if replay is plan? do { plan.observe(fc, id); }
             return error DriverErr.CompilationFailed while not fc.decls.discard_body(id);
         }
     }
@@ -724,6 +726,19 @@ test opaque_calls_relocate_only_the_declared_return_paths {
         );
 }
 
+test only_scalar_instances_discharge_generic_return_origins {
+    negative_tests
+        .repair(
+            7306u16,
+            "struct View { raw:*u32, } "
+            "pub fn borrow(scope:*u32, value:T) -> &scope &value T where T { value } "
+            "pub fn keep() -> View { var scope = 1u32; borrow(scope.ref, View { raw:scope.ref }) }",
+            "struct Index where Tag { raw:u32, } "
+            "pub fn borrow(scope:*u32, value:T) -> &scope &value T where T { value } "
+            "pub fn keep() -> Index<u32> { var scope = 1u32; borrow(scope.ref, Index<u32> { raw:42u32 }) }",
+        );
+}
+
 test dereferencing_local_call_arguments_tracks_stored_origins {
     negative_tests
         .repair(
@@ -776,8 +791,14 @@ test a_refined_scalar_does_not_borrow_the_generic_parameter {
 test global_address_constness_follows_the_storage_declaration {
     negative_tests
         .repair(
+            2202u16,
+            "static var SLOT:u8=42u8; const PTR:*u8=SLOT.ref; fn get()->*u8 { unsafe { PTR } }",
+            "static var SLOT:u8=42u8; const PTR:*u8=unsafe { SLOT.ref }; fn get()->*u8 { PTR }",
+        );
+    negative_tests
+        .repair(
             7301u16,
-            "static var SLOT:u8=42u8; const PTR:*u8=SLOT.ref; "
+            "static var SLOT:u8=42u8; const PTR:*u8=unsafe { SLOT.ref }; "
             "fn read_slot(p:*u8)->u8 { p.* } pub fn get()->u8 { read_slot(PTR) }",
             "const SLOT:u8=42u8; const PTR:*u8=SLOT.ref; "
             "fn read_slot(p:*u8)->u8 { p.* } pub fn get()->u8 { read_slot(PTR) }",
@@ -787,7 +808,7 @@ test global_address_constness_follows_the_storage_declaration {
             7301u16,
             "const SLOT:u8=42u8; const PTR:*u8=SLOT.ref; "
             "fn put(p:*u8) { p.* = 1u8; } fn store() { put(PTR); }",
-            "static var SLOT:u8=42u8; const PTR:*u8=SLOT.ref; "
+            "static var SLOT:u8=42u8; const PTR:*u8=unsafe { SLOT.ref }; "
             "fn put(p:*u8) { p.* = 1u8; } fn store() { put(PTR); }",
         );
 }

@@ -76,7 +76,11 @@ where
             self.chunks.try_push(fresh)!;
         } else {
             let existing = self.chunks.get_ref(row).expect("missing arena chunk");
-            existing.try_push(value)!;
+            -- A published chunk must never move. The next index lies
+            -- inside its initial allocation, including for zero-sized T.
+            if existing.push_within_capacity(value) is _? do {
+                return error AllocErr.InvalidLayout;
+            }
         }
         self.count.* = next;
         index
@@ -124,7 +128,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn drop(*self) {
+    fn drop(*self)
+    where
+        outcomes realloc_effect(self, union_view(self.directory(), self.buffer()), alloc),
+    {
         self.truncate(0usize);
     }
 }

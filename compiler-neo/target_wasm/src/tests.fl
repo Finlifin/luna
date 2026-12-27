@@ -317,6 +317,18 @@ test wasm_mvp_bulk_simd_encoding {
     );
 }
 
+test wasm_import_field_can_borrow_an_earlier_import_name {
+    var m = WasmModule.new();
+    let t = m.add_type(Slice<ValType>.empty(), Slice<ValType>.empty()).unwrap();
+    m.add_import("m", "borrowed", WasmImportDesc.func(t)).unwrap();
+    let part = m.str_bytes_slice().slice(1usize, 9usize).unwrap();
+    let field = std.text.from_utf8(part.ref).unwrap();
+    m.add_import("a second module name that grows the original slab", field, WasmImportDesc.func(t)).unwrap();
+    let span = m.import_at(1usize).unwrap().field_name;
+    let bytes = m.str_bytes_slice().slice(span.start_usize(), span.end_usize()).unwrap();
+    std.panic.assert_eq(std.text.from_utf8(bytes.ref).unwrap(), "borrowed");
+}
+
 test wasm_module_binary_and_display {
     var m = WasmModule.new();
     let tid = m.add_type([ValType.i64].as_slice(), [ValType.i64].as_slice()).unwrap();
@@ -2410,6 +2422,25 @@ test wasm_module_table_global_export_and_bounds_invariants {
     std.panic.assert(verify_wasm_binary_header(bin.as_slice()));
     let text = dump_wasm_module(m.ref);
     assert_balanced_parens(text.as_str());
+}
+
+test wasm_type_results_and_custom_payload_survive_name_growth {
+    var m = WasmModule.new();
+    let one = m.add_type([ValType.i32].as_slice(), [ValType.i64].as_slice()).unwrap();
+    let _ = m.add_type([ValType.i64].as_slice(), [ValType.i32, ValType.i64].as_slice()).unwrap();
+    std.panic.assert_eq(m.val_type_at(1usize).unwrap(), ValType.i64);
+    std.panic.assert_eq(m.val_type_at(3usize).unwrap(), ValType.i32);
+    std.panic.assert_eq(m.val_type_at(4usize).unwrap(), ValType.i64);
+
+    m.add_import("env", "f", WasmImportDesc.func(one)).unwrap();
+    let borrowed = m.str_bytes_slice();
+    m.add_custom_section("a new custom section with a long name", borrowed).unwrap();
+    let binary = m.emit_binary().unwrap();
+    let start = binary.len() - 4usize;
+    std.panic.assert_eq(binary.get(start).unwrap(), 0x65u8);
+    std.panic.assert_eq(binary.get(start + 1usize).unwrap(), 0x6Eu8);
+    std.panic.assert_eq(binary.get(start + 2usize).unwrap(), 0x76u8);
+    std.panic.assert_eq(binary.get(start + 3usize).unwrap(), 0x66u8);
 }
 
 test wasm_import_freeze_order_and_signature_consistency {

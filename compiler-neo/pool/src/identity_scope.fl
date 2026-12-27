@@ -22,7 +22,7 @@ impl ArgumentScope {
         return false while depth >= 128u32;
         let row? = pool.row_info(id) else { return false; }
         let tag = row.tag;
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let (level, _, _) = pool.bound_parts(id);
             return level < frames;
         }

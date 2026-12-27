@@ -198,7 +198,7 @@ impl:scopes Binder {
         self.member(head, name).ok_or(ElabErr.UnknownName)
     }
 
-    fn address(*self, node: HirNodeId) -> !ElabErr TermId {
+    fn address(*self, node: HirNodeId, .declaration_guard: ?bool = null) -> !ElabErr TermId {
         let file = self.input.*;
         let fc = self.fc.*;
         let sym? = file.hir.node(node).unwrap().name else { return error ElabErr.InvalidType; }
@@ -216,7 +216,11 @@ impl:scopes Binder {
             source = reference(fc, file, node, sym);
         }
         let id? = source else { return error ElabErr.UnknownName; }
-        let guarded = if self.runtime_scope.* is scope? do { scope.unsafe_access.* } else { false }
+        -- A constant must obtain authority at its initializer, never from
+        -- the scope of a subsequent use of the constant.
+        let guarded = declaration_guard.unwrap_or(
+            if self.runtime_scope.* is scope? do { scope.unsafe_access.* } else { false },
+        );
         if fc.decls.source(id) is item? do {
             return error ElabErr.InvalidType while not (item.owner.item_tag
                 matches .const_def or .static_def);

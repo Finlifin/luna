@@ -1,6 +1,6 @@
 static var other: u32 = 42u32;
 static var storage: u32 = 17u32;
-const default: *u32 = storage.ref;
+const default: *u32 = unsafe { storage.ref }
 
 fn value() -> u32 where quote .allocator: lift *u32 = default {
     allocator.*

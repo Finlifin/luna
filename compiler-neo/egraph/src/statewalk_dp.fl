@@ -704,8 +704,8 @@ where
 -- 精确计算多根提取 DAG 的去重真实总代价、总帧字节与访问节点数（复用 scratch，零每候选堆分配）
 fn eval_multi_root_dag_cost(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
-    chosen: Slice<?ENodeId>,
-    roots: Slice<EClassId>,
+    chosen: *Vec<?ENodeId, .A = A, .allocator = alloc>,
+    roots: *Vec<EClassId, .A = A, .allocator = alloc>,
     arch: TargetArch,
     prefer_code_size: bool,
     scratch: *DagEvalScratch<.A = A, .allocator = alloc>,
@@ -720,7 +720,7 @@ where
     outcomes
         modify(eg, scratch, use_counts_out, reachable_order_out)
             and alloc_effect(alloc)
-            and read(chosen, roots)
+            and read(chosen, chosen.buffer(), roots, roots.buffer())
             and kill(
                 scratch.all_views(),
                 use_counts_out.storage_view(),
@@ -743,7 +743,7 @@ where
     var visited_nodes: u32 = 0u32;
 
     for ri in 0usize..roots.len() {
-        let rc = eg.find(roots[ri].*);
+        let rc = roots.get(ri).unwrap();
         return null while rc.index() >= n;
         if populate_counts {
             let prev = use_counts_out.get(rc.index()).unwrap_or(0u32);
@@ -999,6 +999,12 @@ where
     }
 
     -- 4. Stage 2：有界多根 DAG 共享代价精炼（复用 DagEvalScratch 零堆分配 + use_counts 共享过滤 + 按真实 DAG 访问量计费，杜绝 O(N^2)！）
+    -- Refinement only changes the chosen nodes. Canonical root IDs
+    -- remain stable and need to be resolved only once for all trials.
+    var canonical = Vec<EClassId, .A = A, .allocator = alloc>.try_with_capacity(roots.len())!;
+    for i in 0usize..roots.len() {
+        canonical.try_push(eg.find(roots[i].*))!;
+    }
     var scratch = DagEvalScratch<.A = A, .allocator = alloc>.try_with_classes(n)!;
     var use_counts = Vec<u32, .A = A, .allocator = alloc>.new();
     var reach_order = Vec<EClassId, .A = A, .allocator = alloc>.new();
@@ -1007,8 +1013,8 @@ where
     if
         eval_multi_root_dag_cost(
             eg,
-            chosen.as_slice(),
-            roots,
+            chosen.ref,
+            canonical.ref,
             cfg.arch,
             cfg.prefer_code_size,
             scratch.ref,
@@ -1110,8 +1116,8 @@ where
                     let eval_opt =
                         eval_multi_root_dag_cost(
                             eg,
-                            chosen.as_slice(),
-                            roots,
+                            chosen.ref,
+                            canonical.ref,
                             cfg.arch,
                             cfg.prefer_code_size,
                             scratch.ref,
@@ -1168,8 +1174,8 @@ where
             if
                 eval_multi_root_dag_cost(
                     eg,
-                    chosen.as_slice(),
-                    roots,
+                    chosen.ref,
+                    canonical.ref,
                     cfg.arch,
                     cfg.prefer_code_size,
                     scratch.ref,

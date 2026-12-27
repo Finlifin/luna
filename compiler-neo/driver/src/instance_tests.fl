@@ -99,6 +99,46 @@ test implicit_cleanup_uses_the_specialized_impl_quote_slot {
     assert_instance_exit(source.as_str(), "inherited");
 }
 
+test branch_joins_move_only_the_selected_value_before_cleanup {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/selected_result.fl").unwrap();
+    let source = String.from_utf8(bytes.as_slice()).unwrap();
+    assert_instance_exit(source.as_str(), "selected");
+}
+
+test replayed_quote_arguments_preserve_logical_slot_identity {
+    let source =
+        "use std.mem.Id;\n"
+        "\n"
+        "const origin: i32 = 2i32;\n"
+        "\n"
+        "fn combine() -> i32\n"
+        "where quote first: lift *i32, quote second: lift *i32\n"
+        "{\n"
+        "    first.* * 10i32 + second.*\n"
+        "}\n"
+        "\n"
+        "fn replay() -> i32\n"
+        "where quote first: lift *i32, quote second: lift *i32\n"
+        "{\n"
+        "    inline if Id<first> == Id<second> {\n"
+        "        combine<first, second>() + 1i32\n"
+        "    } else {\n"
+        "        combine<first, second>()\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    var a = 4i32;\n"
+        "    var b = 3i32;\n"
+        "    return 1i32 while replay<origin.ref, a.ref>() != 24i32;\n"
+        "    return 2i32 while replay<a.ref, a.ref>() != 45i32;\n"
+        "    return 3i32 while replay<a.ref, b.ref>() != 43i32;\n"
+        "    return 4i32 while replay<origin.ref, origin.ref>() != 23i32;\n"
+        "    replay<a.ref, origin.ref>()\n"
+        "}\n";
+    assert_instance_exit(source, "logical-quotes");
+}
+
 test cleanup_uses_impl_order_and_coalesces_aliases {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/drop_order.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();
@@ -123,5 +163,152 @@ fn assert_instance_exit(source: str, label: str) {
             std.panic.panic("instance {} diagnostic {}", label, result.diagnostics[0usize].message.as_str());
         }
         std.panic.assert_eq(result.exit_code, 42i32);
+    }
+}
+
+-- The same generic cleanup can be selected by unrelated callers.
+-- Run through the actual instance queue, including the mounted sysroot.
+test late_cleanup_checks_each_caller_and_the_projected_operand {
+    let header =
+        "use std.prelude.*; "
+        "struct Ticket { n: i32, } "
+        "impl Drop for Ticket { "
+        "fn drop(*self) where outcomes read(self) and io_effect() { "
+        "std.fmt.eprintln(\"ticket {}\", self.n.*); } } ";
+    let scenarios = [
+        "fn clear(x: T) where T, outcomes x'drop_outcomes {} "
+        "pub fn ok(x: Ticket) where outcomes io_effect() { clear(x); } "
+        "pub fn main() -> i32 { ok(Ticket { n: 1 }); 42 }",
+        "fn clear(x: T) where T {} "
+        "pub fn loud(x: Ticket) where outcomes io_effect() { clear(x); } "
+        "pub fn quiet(x: i32) where outcomes heap_effect() { clear(x); } "
+        "pub fn main() -> i32 { loud(Ticket { n: 1 }); quiet(2); 42 }",
+        "fn clear(x: T) where T {} "
+        "fn relay(x: T) where T { clear(x); } "
+        "pub fn loud(x: Ticket) where outcomes io_effect() { clear(x); } "
+        "pub fn quiet(x: Ticket) where outcomes heap_effect() { relay(x); } "
+        "pub fn main() -> i32 { loud(Ticket { n: 1 }); quiet(Ticket { n: 2 }); 42 }",
+        "fn clear(x: T, y: U) where T, U, outcomes x'drop_outcomes and system() {} "
+        "pub fn main() -> i32 { clear(1i32, Ticket { n: 2 }); 42 }",
+        "struct Record { t: Ticket, second: Ticket, } "
+        "pub fn quiet(x: meta.StructInit<Record>) where outcomes heap_effect() {} "
+        "pub fn main() -> i32 { var b = meta.StructInit<Record>.new(); "
+        "const t = Record.fields(.include_private = true).get(0).unwrap(); "
+        "b.put(t, Ticket { n: 1 }); quiet(b); 42 }",
+        "fn clear(x: T) where T {} "
+        "fn side() { clear(Ticket { n: 1 }); } "
+        "pub fn quiet() where outcomes heap_effect() { side(); } "
+        "pub fn main() -> i32 { quiet(); 42 }",
+    ];
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    for i in 0usize..scenarios.len() {
+        let source = std.fmt.format("{}{}", header, scenarios[i].*);
+        let name = std.fmt.format("/tmp/luna-drop-{}-{}.fl", std.process.id(), i);
+        let request = SemanticRequest { path: name.as_str(), sysroot: "library", cache_dir: scratch.path.as_str() }
+        var options = SessionOptions.default_options();
+        options.backend = .tpde;
+        var engine = DriverEngine.new(options);
+        engine.set_overlay(name.as_str(), source.as_str()).unwrap();
+        for _ in 0usize..2usize {
+            let checked = engine.execute_semantic(.check_cmd, request).unwrap();
+            if i < 2usize {
+                std.panic.assert(checked.diagnostics.is_empty());
+                std.panic.assert_eq(checked.exit_code, 0i32);
+            } else {
+                std.panic.assert_eq(checked.exit_code, 1i32);
+                std.panic.assert(not checked.diagnostics.is_empty());
+                std.panic.assert_eq(checked.diagnostics[0usize].code.*, luna_base.diag_codes.E7301);
+            }
+        }
+        let result = engine.execute_semantic(.run_cmd, request).unwrap();
+        if i < 2usize {
+            std.panic.assert(result.diagnostics.is_empty());
+            std.panic.assert_eq(result.exit_code, 42i32);
+        } else {
+            std.panic.assert_eq(result.exit_code, 1i32);
+            std.panic.assert(not result.diagnostics.is_empty());
+            std.panic.assert_eq(result.diagnostics[0usize].code.*, luna_base.diag_codes.E7301);
+        }
+    }
+}
+
+-- A concrete method has a closed receiver even when no main function
+-- happens to call it. The check entry point must validate its contract.
+test closed_cleanup_method_without_a_caller_is_still_checked {
+    let source =
+        "use std.prelude.*; "
+        "struct Ticket { n: i32, } "
+        "impl Drop for Ticket { "
+        "fn drop(*self) where outcomes read(self) and io_effect() { "
+        "std.fmt.eprintln(\"ticket {}\", self.n.*); } } "
+        "fn clear(x: T) where T {} "
+        "struct Wrapper { t: Ticket, } "
+        "impl Wrapper { pub fn quiet(self) where outcomes heap_effect() { clear(self); } } "
+        "pub fn main() -> i32 { 42 }";
+    let name = std.fmt.format("/tmp/luna-drop-method-{}.fl", std.process.id());
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let request = SemanticRequest { path: name.as_str(), sysroot: "library", cache_dir: scratch.path.as_str() }
+    var engine = DriverEngine.new(SessionOptions.default_options());
+    engine.set_overlay(name.as_str(), source).unwrap();
+    let checked = engine.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(checked.exit_code, 1i32);
+    std.panic.assert(not checked.diagnostics.is_empty());
+    std.panic.assert_eq(checked.diagnostics[0usize].code.*, luna_base.diag_codes.E7301);
+}
+
+test mounted_field_projection_checks_every_caller_of_a_shared_instance {
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let clients = ["client", "direct", "mixed", "client"];
+    for i in 0usize..clients.len() {
+        let path = std.fmt.format("compiler-neo/driver/fixtures/wave4/projection/{}", clients[i].*);
+        let request = SemanticRequest {
+            path: path.as_str(),
+            sysroot: "library",
+            cache_dir: scratch.path.as_str(),
+        }
+        var options = SessionOptions.default_options();
+        options.backend = .tpde;
+        var engine = DriverEngine.new(options);
+        let result = engine.execute_semantic(.run_cmd, request).unwrap();
+        if i == 0usize or i == 3usize {
+            std.panic.assert(result.diagnostics.is_empty());
+            std.panic.assert_eq(result.exit_code, 42i32);
+        } else {
+            std.panic.assert_eq(result.exit_code, 1i32);
+            std.panic.assert_eq(result.diagnostics[0usize].code.*, luna_base.diag_codes.E2271);
+        }
+    }
+}
+
+test mounted_cleanup_checks_follow_the_selected_implementation {
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let clients = ["drop_upstream_ok", "drop_upstream", "drop_upstream_ok"];
+    for i in 0usize..clients.len() {
+        let path = std.fmt.format("compiler-neo/driver/fixtures/wave4/drop/{}", clients[i].*);
+        let request = SemanticRequest {
+            path: path.as_str(),
+            sysroot: "library",
+            cache_dir: scratch.path.as_str(),
+        }
+        var options = SessionOptions.default_options();
+        options.backend = .tpde;
+        var engine = DriverEngine.new(options);
+        let checked = engine.execute_semantic(.check_cmd, request).unwrap();
+        let result = engine.execute_semantic(.run_cmd, request).unwrap();
+        if i == 1usize {
+            std.panic.assert_eq(checked.exit_code, 1i32);
+            std.panic.assert_eq(checked.diagnostics[0usize].code.*, luna_base.diag_codes.E7301);
+            std.panic.assert_eq(result.exit_code, 1i32);
+            std.panic.assert_eq(result.diagnostics[0usize].code.*, luna_base.diag_codes.E7301);
+        } else {
+            std.panic.assert(checked.diagnostics.is_empty());
+            std.panic.assert_eq(checked.exit_code, 0i32);
+            std.panic.assert(result.diagnostics.is_empty());
+            std.panic.assert_eq(result.exit_code, 42i32);
+        }
     }
 }

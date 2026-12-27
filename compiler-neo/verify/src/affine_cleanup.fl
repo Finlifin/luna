@@ -1166,7 +1166,7 @@ fn check_locals(
     for position in 0usize..sequence.len() {
         let rid = sequence.get(position).unwrap();
         let region = graph.regions[rid].*;
-        program.prepare(fc, body, graph, rid, copy_locals.as_slice())!;
+        program.prepare(fc, body, graph, rid, copy_locals.ref)!;
 
         -- Spec bodies observe values without acquiring runtime ownership.
         -- Still check initialization on every path. Calls, memory effects

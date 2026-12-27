@@ -82,6 +82,12 @@ pub fn dump_iir(unit: *IirUnit, pool: *SemanticPool) -> String {
                 i,
                 pool.content_hash(unit.ty_of(id).unwrap().term()),
             );
+        if unit.c_barriers.as_slice().contains(id.ref) {
+            out.push_str(" (call-abi c)");
+        } else if unit.cold_calls.as_slice().contains(id.ref) {
+            out.push_str(" (call-abi cold)");
+        }
+
         let env = unit.env_of(id).unwrap();
 
         if pool.env_len(env) > 0usize {

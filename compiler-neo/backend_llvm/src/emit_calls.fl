@@ -139,12 +139,14 @@ impl:calls Writer {
         values: Slice<Operand>,
         cc: llvm_kit.CallingConvention,
     ) -> !LlvmBackendErr Operand {
-        let args = self.operands(values);
-        let result: ?llvm_kit.Type = if k == .unit_type { null } else { self.ir.ty(k) }
-        let call = unsafe {
-            self.ir.builder.indirect_site(self.ir.resolve_value(code), args.as_slice(), result, cc)
-        }! {
-            _ => return error LlvmBackendErr.VerificationFailed,
+        let call = do {
+            let args = self.operands(values);
+            let result: ?llvm_kit.Type = if k == .unit_type { null } else { self.ir.ty(k) }
+            unsafe {
+                self.ir.builder.indirect_site(self.ir.resolve_value(code), args.as_slice(), result, cc)
+            }! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
         }
         self.deliver(k, call)
     }
@@ -164,9 +166,11 @@ impl:calls Writer {
             sig.push(kind_of(values[i].*));
         }
         let callee = self.frame.module.*.declare(name, k, sig.as_slice(), cc)!;
-        let args = self.operands(values);
-        let call = self.ir.builder.call_site(callee, args.as_slice())! {
-            _ => return error LlvmBackendErr.VerificationFailed,
+        let call = do {
+            let args = self.operands(values);
+            self.ir.builder.call_site(callee, args.as_slice())! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
         }
         self.deliver(k, call)
     }
@@ -194,14 +198,14 @@ impl:calls Writer {
         let indirect = output.class == .indirect_sret;
         let wire = if indirect { LlvmTypeKind.unit_type } else { output.wire_ty }
         var sig = Vec<LlvmTypeKind>.new();
-        var args = Vec<llvm_kit.Value>.new();
+        var lowered = Vec<Operand>.with_capacity(values.len() + indirect.select(1usize, 0usize));
 
         var plans = Vec<backend.CAbiParamPlan>.new();
         var storage: ?SlotRef = null;
         if indirect {
             storage = self.ir.alloc_slot(k);
             sig.push(.pointer);
-            args.push(self.ir.get(storage.unwrap().ptr));
+            lowered.push(emit_fn.pointer(storage.unwrap().ptr));
             plans.push(output);
         }
 
@@ -238,28 +242,37 @@ impl:calls Writer {
             if i < fixed_limit {
                 sig.push(plan.wire_ty);
             }
-            args.push(self.ir.resolve_value(value));
+            lowered.push(value);
             plans.push(plan);
         }
 
         let barrier = if site is id? do { self.push_barrier(id) } else { null }
+        -- Materializing a byval argument or installing a barrier may
+        -- grow the value table. Resolve stable operand indices only
+        -- after all preparatory instructions have been emitted.
         var def: ?llvm_kit.Function = null;
-        let call = if code is addr? do {
-            let result: ?llvm_kit.Type = if wire == .unit_type { null } else { self.ir.ty(wire) }
-            let n: ?u32 = if fixed.is_some() { sig.len().as(u32) } else { null }
-            unsafe {
-                self
-                    .ir
-                    .builder
-                    .indirect_site(self.ir.resolve_value(addr), args.as_slice(), result, cc, .fixed = n)
-            }! {
-                _ => return error LlvmBackendErr.VerificationFailed,
+        let call = do {
+            var args = Vec<llvm_kit.Value>.with_capacity(lowered.len());
+            for i in 0usize..lowered.len() {
+                args.push(self.ir.resolve_value(lowered.get(i).unwrap()));
             }
-        } else {
-            let callee = m.declare(name, wire, sig.as_slice(), cc, .variadic = fixed.is_some())!;
-            def = callee;
-            self.ir.builder.call_site(callee, args.as_slice())! {
-                _ => return error LlvmBackendErr.VerificationFailed,
+            if code is addr? do {
+                let result: ?llvm_kit.Type = if wire == .unit_type { null } else { self.ir.ty(wire) }
+                let n: ?u32 = if fixed.is_some() { sig.len().as(u32) } else { null }
+                unsafe {
+                    self
+                        .ir
+                        .builder
+                        .indirect_site(self.ir.resolve_value(addr), args.as_slice(), result, cc, .fixed = n)
+                }! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+            } else {
+                let callee = m.declare(name, wire, sig.as_slice(), cc, .variadic = fixed.is_some())!;
+                def = callee;
+                self.ir.builder.call_site(callee, args.as_slice())! {
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
             }
         }
 
@@ -280,6 +293,9 @@ impl:calls Writer {
                 )!;
         }
 
+        -- Retain the result as a stable index before unlinking the barrier
+        -- or checking for transfers. Both can grow the LLVM value table.
+        let saved = self.deliver(wire, call);
         self.pop_barrier(barrier);
         if m.pool.*.tag_of(core) == RawTermTag.effect_qualified {
             let ctx = self.rt.active.*.ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -288,7 +304,7 @@ impl:calls Writer {
         if indirect {
             self.ir.load_slot(storage.unwrap())
         } else {
-            self.ir.transfer(self.deliver(wire, call), k)
+            self.ir.transfer(saved, k)
         }
     }
 }

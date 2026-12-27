@@ -185,8 +185,8 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     var doc = evaluate(source, manifest_path, .issue = issue)!;
-    let decoder = Decoder<A, allocator> { doc: doc.ref, root: parent(manifest_path), inputs: inputs }
-    deliver_domain_alloc<allocator>(ManifestErr, decoder.package(.vfs = vfs))
+    let decoder = Decoder<A, allocator> { doc: doc.ref, root: parent(manifest_path), inputs: inputs, vfs: vfs }
+    deliver_domain_alloc<allocator>(ManifestErr, decoder.package())
 }
 
 pub fn parse_umbrella_manifest(

@@ -3739,9 +3739,12 @@ fn capture_stores(tag: str, source: str) -> usize {
 }
 
 test native_opt_capture_ignores_unreferenced_bindings {
+    -- Keep a real effect boundary at -O3. If ask is inlined, the optimizer
+    -- can fold the entire handler and no capture storage remains to compare.
     -- Keep unrelated bindings live across the call. Only base is shared.
     let simple =
         "effect pick(x: i32) -> i32;\n"
+        "^attrs.compilation.inline_never\n"
         "fn ask() -> #pick i32 { pick(2i32)# }\n"
         "pub fn main() -> i32 {\n"
         "    let base = 40i32;\n"
@@ -3750,6 +3753,7 @@ test native_opt_capture_ignores_unreferenced_bindings {
         "}\n";
     let scoped =
         "effect pick(x: i32) -> i32;\n"
+        "^attrs.compilation.inline_never\n"
         "fn ask() -> #pick i32 { pick(2i32)# }\n"
         "pub fn main() -> i32 {\n"
         "    let base = 40i32;\n"

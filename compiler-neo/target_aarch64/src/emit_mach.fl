@@ -2853,13 +2853,13 @@ where
 
 fn try_emit_block_body(
     func: *MachFunc<.A = FA, .allocator = fa>,
-    edit_idx: Slice<usize>,
+    edit_idx: *Vec<usize, .A = A, .allocator = alloc>,
     bi: usize,
     cur_sec: u16,
     next_bid: ?MachBlockId,
     falls_to_epilogue: bool,
-    block_sec: Slice<u16>,
-    block_labels: Slice<LabelId>,
+    block_sec: *Vec<u16, .A = A, .allocator = alloc>,
+    block_labels: *Vec<LabelId, .A = A, .allocator = alloc>,
     epilogue_label: LabelId,
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     features: IsaFeatureMask,
@@ -2883,29 +2883,29 @@ where
     var ii = 0usize;
     while ii < insts.len() {
         let iid = insts[ii].*;
-        let (eb, ee) = edit_range(edit_idx, bi, ii);
-        try_emit_edits_phase(func, code, edit_idx, eb, ee, true, reloads.ref, ext.ref, scratch_moves)!;
+        let (eb, ee) = edit_range(edit_idx.as_slice(), bi, ii);
+        try_emit_edits_phase(func, code, edit_idx.as_slice(), eb, ee, true, reloads.ref, ext.ref, scratch_moves)!;
 
         -- Try adjacent in-block `LDP`/`STP` folding when there are no intervening edits!
         var has_after_0 = false;
         for ei in eb..ee {
-            if not func.edits.get(edit_idx[ei].*).unwrap().before_inst {
+            if not func.edits.get(edit_idx.get(ei).unwrap()).unwrap().before_inst {
                 has_after_0 = true;
                 break;
             }
         }
         if not has_after_0 and ii + 1usize < insts.len() {
-            let (eb1, ee1) = edit_range(edit_idx, bi, ii + 1usize);
+            let (eb1, ee1) = edit_range(edit_idx.as_slice(), bi, ii + 1usize);
             var has_before_1 = false;
             for ei in eb1..ee1 {
-                if func.edits.get(edit_idx[ei].*).unwrap().before_inst {
+                if func.edits.get(edit_idx.get(ei).unwrap()).unwrap().before_inst {
                     has_before_1 = true;
                     break;
                 }
             }
             if not has_before_1 {
                 if (try_emit_paired_mem_insts(func, code, iid, insts[ii + 1usize].*, reloads.ref, ext.ref)!) {
-                    try_emit_edits_phase(func, code, edit_idx, eb1, ee1, false, reloads.ref, ext.ref, scratch_moves)!;
+                    try_emit_edits_phase(func, code, edit_idx.as_slice(), eb1, ee1, false, reloads.ref, ext.ref, scratch_moves)!;
                     ii += 2usize;
                     continue;
                 }
@@ -2921,8 +2921,8 @@ where
             cur_sec,
             next_bid,
             falls_to_epilogue and is_last_inst,
-            block_sec,
-            block_labels,
+            block_sec.as_slice(),
+            block_labels.as_slice(),
             epilogue_label,
             cross_fixups,
             features,
@@ -2933,7 +2933,7 @@ where
             scratch_moves,
         )!;
         reloads.after_inst(func, iid);
-        try_emit_edits_phase(func, code, edit_idx, eb, ee, false, reloads.ref, ext.ref, scratch_moves)!;
+        try_emit_edits_phase(func, code, edit_idx.as_slice(), eb, ee, false, reloads.ref, ext.ref, scratch_moves)!;
         ii += 1usize;
     }
 }
@@ -2956,7 +2956,7 @@ where
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
             and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
-            and system(),
+            and read(fa) and system(),
 {
     let layout = compute_frame_layout(func, config.target, .arch = FrameArch.aarch64_aapcs64) match {
         l! => l,
@@ -3100,13 +3100,13 @@ where
         let falls_to_epi = total > 0u32 and cursor >= n_blocks;
         try_emit_block_body(
             func,
-            edit_idx.as_slice(),
+            edit_idx.ref,
             bi,
             0u16,
             next_bid,
             falls_to_epi,
-            block_sec.as_slice(),
-            block_labels.as_slice(),
+            block_sec.ref,
+            block_labels.ref,
             epilogue_label,
             cross_fixups.ref,
             config.features,
@@ -3159,13 +3159,13 @@ where
                 map_enc_only(cold_code.bind_label(block_labels.get(bi).unwrap()))!;
                 try_emit_block_body(
                     func,
-                    edit_idx.as_slice(),
+                    edit_idx.ref,
                     bi,
                     1u16,
                     next_bid,
                     false,
-                    block_sec.as_slice(),
-                    block_labels.as_slice(),
+                    block_sec.ref,
+                    block_labels.ref,
                     epilogue_label,
                     cross_fixups.ref,
                     config.features,
@@ -3191,13 +3191,13 @@ where
                 map_enc_only(code.bind_label(block_labels.get(bi).unwrap()))!;
                 try_emit_block_body(
                     func,
-                    edit_idx.as_slice(),
+                    edit_idx.ref,
                     bi,
                     0u16,
                     next_bid,
                     false,
-                    block_sec.as_slice(),
-                    block_labels.as_slice(),
+                    block_sec.ref,
+                    block_labels.ref,
                     epilogue_label,
                     cross_fixups.ref,
                     config.features,
@@ -3383,7 +3383,7 @@ where
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
             and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap)
-            and system(),
+            and read(fa) and system(),
 {
     deliver_domain_alloc<
         alloc>(

@@ -31,7 +31,7 @@ impl Shape {
         fuel.* -= 1u32;
         let tag = pool.tag_of(id);
 
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let (d, i, _) = pool.bound_parts(id);
             if d == binders {
                 self.variable.* = level.min(self.variable.*.unwrap_or(level));

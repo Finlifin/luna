@@ -224,8 +224,10 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     fn index(*self, n: HirNode) -> !ElabErr ExprId {
         return error ElabErr.InvalidCall while n.children.len() != 2u32;
         let base = self.check_place(self.child(n, 0usize)!)!;
-        if self.bit_vector(self.value_type(base)) {
-            return self.bit_access(n, base);
+        let operand = self.value_operand(self.value_type(base)).ok_or(ElabErr.InvalidType)!;
+        if self.bit_vector(operand) {
+            let projected = self.value_expression(n, base)!;
+            return self.bit_access(n, projected);
         }
         if self.list_element(self.value_type(base)) is domain? do {
             let index = self.check(self.child(n, 1usize)!, ty(TermId.ty_integer))!;

@@ -100,10 +100,11 @@ impl:vectors IntrinsicCall {
             .simd_splat => splat(w.ir, shape, first),
             .simd_extract or .simd_insert => {
                 let index = args[1usize].*;
+                let replacement: Operand = if op == .simd_insert { args[2usize].* } else { null }
                 let end = w.ir.number(kind_of(index), shape.lanes.as(u64));
                 w.emit_cond_trap(w.ir.cmp(.ult, index, end));
                 return extract(w.ir, first, index, shape) while op == .simd_extract;
-                insert(w.ir, first, index, args[2usize].*)
+                insert(w.ir, first, index, replacement)
             },
             .simd_bitcast => w.ir.reinterpret(first, output),
             .simd_cast => simd_cast.convert(w.ir, first, shape, output),

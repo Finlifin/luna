@@ -1,0 +1,18 @@
+use std.prelude.*;
+
+pub fn read_number(data: *T) -> i32
+where T
+{
+    const fields = T.fields(.include_private = true);
+    inline for i in 0..fields.len() {
+        const f = fields.get(i) match {
+            x? => x,
+            null => meta.compilation.err("missing field"),
+        }
+        inline if f.Type() == i32 {
+            let _ = f.ptr(data);
+            return 42i32;
+        }
+    }
+    0i32
+}

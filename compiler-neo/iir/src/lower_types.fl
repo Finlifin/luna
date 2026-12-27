@@ -214,7 +214,10 @@ impl:types Lower {
             EffectRowId.from_term(fc.pool, effects.core).ok_or(IirVerifyErr.ErrorEffectAbiMismatch)!;
     }
 
-    fn parameters(*self, contracts: Slice<u32>) -> !IirVerifyErr void {
+    fn parameters(*self, summary: FnVerificationSummary) -> !IirVerifyErr void {
+        -- Validate even an empty parameter list. Specialization may grow
+        -- tables before the next attribute lookup.
+        let _ = summary.words(self.words.*, 2usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
         let pool = self.fc.*.pool;
         let body = self.body.*;
         let count = body.env_params_slice().len();
@@ -225,6 +228,9 @@ impl:types Lower {
 
         if self.carried.* is carriers? do {
             return error IirVerifyErr.DanglingRuntimeEnv while carriers.len() + count > u16.MAX.as(usize);
+            -- Publish the complete prefix before mapping incoming atoms.
+            -- No partial table escapes if a carrier is ill-typed.
+            var prefix = Vec<RuntimeEnvParam>.with_capacity(carriers.len() + count);
             for i in 0usize..carriers.len() {
                 let t = carriers[i].core.*;
                 let local =
@@ -240,10 +246,7 @@ impl:types Lower {
                             payload_b: i.as(u32),
                         },
                     );
-                self
-                    .out
-                    .*
-                    .env_params
+                prefix
                     .push(
                         RuntimeEnvParam {
                             local: local,
@@ -253,6 +256,7 @@ impl:types Lower {
                         },
                     );
             }
+            self.out.*.env_params.* = prefix;
         }
 
         for i in 0usize..count {
@@ -326,6 +330,7 @@ impl:types Lower {
             self.out.*.locals.push(storage);
             continue while not local.is_param or local.is_env_param;
 
+            let contracts = summary.words(self.words.*, 2usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
             let attrs = ptr_attrs(pool.is_thin_pointer(ty.core), contracts.get(at));
             at += 1usize;
             continue while local.is_comptime;
@@ -347,9 +352,7 @@ impl:types Lower {
         }
 
         if self.carried.* is carriers? do {
-            for i in 0usize..carriers.len() {
-                self.out.*.locals.push(carriers[i].*);
-            }
+            self.out.*.locals.extend_from_slice(carriers);
         }
 
         let deliveries = body.deliveries_slice();

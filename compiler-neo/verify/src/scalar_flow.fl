@@ -1014,9 +1014,9 @@ impl Prover {
         let saved_probe = self.in_probe.*;
         self.in_probe.* = true;
         var saved_loops = Vec<LoopFrame>.new();
-        while self.loop_stack.pop() is f? do {
-            saved_loops.push(f);
-        }
+        -- Move complete frames as a block. The probe cannot see enclosing
+        -- loop targets and restoration preserves their original order.
+        saved_loops.append(self.loop_stack);
         self.loop_stack.push(LoopFrame { label: label });
 
         var env = start_env;
@@ -1038,9 +1038,7 @@ impl Prover {
             back_edges.push(env);
         }
 
-        while saved_loops.pop() is f? do {
-            self.loop_stack.push(f);
-        }
+        self.loop_stack.append(saved_loops.ref);
         self.in_probe.* = saved_probe;
         back_edges
     }

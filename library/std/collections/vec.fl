@@ -392,6 +392,17 @@ where
         self.push_reserved(len, value);
     }
 
+    -- Never reallocate. A full vector returns the input to its caller.
+    pub fn push_within_capacity(*self, value: T) -> ?T
+    where
+        outcomes modify(self) and write(self.at_view(self.length())),
+    {
+        let len = self.raw_len.*;
+        return value while len >= self.capacity();
+        self.push_reserved(len, value);
+        null
+    }
+
     -- The caller has established capacity and a representable next length.
     fn push_reserved(*self, len: usize, value: T)
     where

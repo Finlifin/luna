@@ -29,7 +29,7 @@ impl Members {
         -- A callback guarantee adds no capture or storage projection.
         let t = TypeRef.with_env(p.callback_base(value.core), value.env);
         let tag = p.tag_of(t.core);
-        if (tag matches .optional or .lift_op) {
+        if tag matches .optional or .lift_op {
             let item = TermId.from_raw(p.data_of(t.core)).ok_or(VerifyErr.MissingWitness)!;
             var fields = Vec<TypeRef>.new();
             fields.push(
@@ -38,7 +38,7 @@ impl Members {
 
             return Self { fields: fields }
         }
-        if (tag matches .error_qualified or .effect_qualified or .refinement) {
+        if tag matches .error_qualified or .effect_qualified or .refinement {
             -- Error result index zero is the success payload. Effect
             -- and refinement wrappers keep only the underlying value.
             let count = if tag == RawTermTag.error_qualified {
@@ -95,7 +95,7 @@ impl Members {
             _ => return error VerifyErr.MissingWitness,
         }
 
-        if (tag matches .nominal or .nominal_nullary or .normal_form_type) {
+        if tag matches .nominal or .nominal_nullary or .normal_form_type {
             let d = if tag == RawTermTag.nominal_nullary {
                 p.data_of(t.core)
             } else {

@@ -1181,6 +1181,7 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
+        let call_regs = self.abi.for_call(hot.flags.call_abi());
         return false while not is_flow_tail_call_flagged(hot);
         return false while self.handle_scope_depth.* != 0u32 or self.has_escaped_local_stack.*;
         let exp_ret_abi? = tail_ret_abi else { return false; }
@@ -1190,7 +1191,7 @@ where
         let val_len = pkt.val_in.len_usize();
         return false while val_len < first_arg_idx;
         let total_args = val_len - first_arg_idx;
-        let gp_cap = self.abi.gp_arg_count.*.as(usize);
+        let gp_cap = call_regs.gp_arg_count.as(usize);
         return false while total_args > gp_cap or total_args > 6usize;
 
         if first_arg_idx == 1usize {
@@ -1265,6 +1266,7 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
+        let call_regs = self.abi.for_call(hot.flags.call_abi());
         -- `#212` §2: ALL call-bearing OSDC & `intrinsic_call` ops carry valid `import_syms` `MachSymId` in `aux[0]`.
         let insts = bb.insts;
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
@@ -1302,7 +1304,7 @@ where
                 if graph.packet_val_in(pkt, ai) is av? do {
                     let a_r = self.try_get_val_vreg(av, RegClass.gpr64)!;
                     let a_copy = self.try_copy_gpr(insts, a_r)!;
-                    let p = PReg.gp(self.abi.gp_args[ai].*.raw_u8()).unwrap();
+                    let p = PReg.gp(call_regs.gp_args[ai].*.raw_u8()).unwrap();
                     jmp_ops.try_push(MachOperand.fixed_use_reg(a_copy, RegClass.gpr64, p))!;
                 }
             }
@@ -1319,7 +1321,7 @@ where
             return;
         }
 
-        let gp_cap = self.abi.gp_arg_count.*.as(usize);
+        let gp_cap = call_regs.gp_arg_count.as(usize);
         let reg_args = total_args.min(gp_cap);
         var stack_bytes: u32 = 0u32;
         if total_args > gp_cap {
@@ -1371,13 +1373,12 @@ where
             if graph.packet_val_in(pkt, ai) is av? do {
                 let a_r = self.try_get_val_as_gpr64_or_vec_slot(insts, av)!;
                 let a_copy = self.try_copy_gpr(insts, a_r)!;
-                let p = PReg.gp(self.abi.gp_args[ai].*.raw_u8()).unwrap();
+                let p = PReg.gp(call_regs.gp_args[ai].*.raw_u8()).unwrap();
                 call_ops.try_push(MachOperand.fixed_use_reg(a_copy, RegClass.gpr64, p))!;
             }
         }
         let word_count = if ret_abi == FLOW_RET_ABI_GPRS {
-            self
-                .abi
+            call_regs
                 .private_result_words(graph.packet_aux(pkt, 2usize).unwrap_or(0u32))
                 .ok_or(X86CodegenErr.MalformedFlowGraph)!
         } else if ret_abi == FLOW_RET_ABI_PAIR16 {
@@ -1390,7 +1391,7 @@ where
             let word = self.func.try_new_vreg(RegClass.gpr64)! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
-            let reg = if word_count == 2usize { 2u8 } else { self.abi.gp_rets[i].*.raw_u8() }
+            let reg = if word_count == 2usize { 2u8 } else { call_regs.gp_rets[i].*.raw_u8() }
             let preg = PReg.gp(reg).unwrap();
             call_ops.try_push(MachOperand.fixed_def_reg(word, RegClass.gpr64, preg))!;
             returned[i].* = word;
@@ -1507,6 +1508,7 @@ where
         requires FA :- Allocator,
         quote fa: lift *FA,
     {
+        let call_regs = self.abi.for_call(hot.flags.call_abi());
         let insts = bb.insts;
         let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
         let fn_v? = graph.packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
@@ -1528,7 +1530,7 @@ where
                 if graph.packet_val_in(pkt, ai + 1usize) is av? do {
                     let a_r = self.try_get_val_vreg(av, RegClass.gpr64)!;
                     let a_copy = self.try_copy_gpr(insts, a_r)!;
-                    let p = PReg.gp(self.abi.gp_args[ai].*.raw_u8()).unwrap();
+                    let p = PReg.gp(call_regs.gp_args[ai].*.raw_u8()).unwrap();
                     jmp_ops.try_push(MachOperand.fixed_use_reg(a_copy, RegClass.gpr64, p))!;
                 }
             }
@@ -1547,7 +1549,7 @@ where
         }
 
         let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
-        let gp_cap = self.abi.gp_arg_count.*.as(usize);
+        let gp_cap = call_regs.gp_arg_count.as(usize);
         let reg_args = total_args.min(gp_cap);
         var stack_bytes: u32 = 0u32;
         if total_args > gp_cap {
@@ -1599,7 +1601,7 @@ where
             if graph.packet_val_in(pkt, ai + 1usize) is av? do {
                 let a_r = self.try_get_val_as_gpr64_or_vec_slot(insts, av)!;
                 let a_copy = self.try_copy_gpr(insts, a_r)!;
-                let p = PReg.gp(self.abi.gp_args[ai].*.raw_u8()).unwrap();
+                let p = PReg.gp(call_regs.gp_args[ai].*.raw_u8()).unwrap();
                 call_ops.try_push(MachOperand.fixed_use_reg(a_copy, RegClass.gpr64, p))!;
             }
         }

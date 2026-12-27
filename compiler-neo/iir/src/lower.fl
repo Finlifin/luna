@@ -361,7 +361,7 @@ impl Lower {
             _pad: 0u1,
         }
 
-        self.parameters(summary.words(self.words.*, 2usize).ok_or(IirVerifyErr.MalformedTypeRef)!)!;
+        self.parameters(summary)!;
         self.result(summary, declared_result)!;
         let pat_count = body.pat_count();
         if pat_count > 0usize {

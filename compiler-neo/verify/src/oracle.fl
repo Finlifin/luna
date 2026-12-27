@@ -122,6 +122,8 @@ impl Draft {
         .views: ?*Vec<u32> = null,
     ) -> !VerifyErr void {
         return error VerifyErr.CfgMalformed while words.len() % Fact.WIDTH != 0usize;
+        var decoded = Vec<Fact>.with_capacity(words.len() / Fact.WIDTH);
+        var required = Vec<callbacks.Requirement>.new();
         var at = 0usize;
         for i in 0usize..words.len() / Fact.WIDTH {
             var fact = Fact.decode(words, i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
@@ -148,12 +150,7 @@ impl Draft {
                     .returns_only => callbacks.Kind.returns_only,
                     _ => callbacks.Kind.nonescaping_args,
                 }
-                let _ =
-                    callbacks
-                        .add(
-                            self.required_callbacks,
-                            callbacks.Requirement { ordinal: fact.place.ordinal, kind: kind },
-                        );
+                required.push(callbacks.Requirement { ordinal: fact.place.ordinal, kind: kind });
                 continue;
             }
             if fact.action == .element_source {
@@ -161,11 +158,16 @@ impl Draft {
                 continue;
             }
             continue while spec_projection and fact.action == .returned;
-            self.facts.push(fact);
+            decoded.push(fact);
         }
         if views is list? do {
             return error VerifyErr.CfgMalformed while at != list.len();
         }
+        -- Publish only after validating every input and projection.
+        for i in 0usize..required.len() {
+            let _ = callbacks.add(self.required_callbacks, required.get(i).unwrap());
+        }
+        self.facts.extend_from_slice(decoded.as_slice());
     }
 
     -- Summary words retain physical paths without local declaration
@@ -540,6 +542,26 @@ impl Draft {
         self.renewed_results.extend_from_slice(replaced.as_slice());
     }
 
+    -- An inferred helper can carry an opaque element through an optional
+    -- or error result. Only restore that evidence when every inferred
+    -- return is an actual element source of its unqualified signature.
+    fn restore_private_elements(*self, fc: *Fcu, sig: *Signature) -> !VerifyErr void {
+        return while sig.declares_reach.*;
+        let callable? = sig.function.* else { return; }
+        let result = signatures.term(fc.pool, callable, 0usize)!;
+        return while not element_origins.is_generic_return(fc.pool, result);
+        var sources = Vec<Place>.new();
+        for i in 0usize..self.facts.len() {
+            let fact = self.facts.get(i).unwrap();
+            continue while fact.action != .returned;
+            if sources.is_empty() {
+                sources = element_origins.transport(fc, result, callable)!;
+            }
+            return while not sources.as_slice().contains(fact.place.ref);
+        }
+        self.transports_elements.* = not sources.is_empty();
+    }
+
     -- A verified private helper that mutates and replaces a formal's
     -- storage before returning a view into that formal renews the
     -- returned view against its own kill.
@@ -655,6 +677,7 @@ impl Oracle {
             let item = self.source().table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
             var d = Draft { behavior: item.behavior.*, effects: item.effects.* }
             d.facts.extend_from_slice(item.facts.as_slice());
+            d.restore_private_elements(fc, ct_sig.ref)!;
             d.collect_private_renewals();
             return d;
         }
@@ -757,4 +780,22 @@ test spec_projection_is_distinct_from_a_runtime_return {
     view.decode(words.as_slice(), .spec_projection = true).unwrap();
     std.panic.assert_eq(view.facts.len(), 1usize);
     std.panic.assert_eq(view.facts.get(0usize).unwrap(), read);
+}
+
+test malformed_projection_does_not_publish_callback_requirements {
+    var words = Vec<u32>.new();
+    let p = Place { root: .param, ordinal: 0u32 }
+    let callback = Fact { action: .repeatable, place: p }
+    callback.encode(words.ref);
+    callback.encode(words.ref);
+    var draft = Draft.seed();
+    var views = Vec<u32>.new();
+    views.push(2u32);
+    std.panic.assert(
+        draft.decode(words.as_slice(), .spec_projection = true, .views = views.ref)
+            matches error VerifyErr.CfgMalformed,
+    );
+    std.panic.assert(draft.required_callbacks.is_empty());
+    draft.decode(words.as_slice(), .spec_projection = true).unwrap();
+    std.panic.assert_eq(draft.required_callbacks.len(), 1usize);
 }

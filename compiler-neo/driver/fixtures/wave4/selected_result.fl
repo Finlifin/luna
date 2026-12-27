@@ -1,0 +1,59 @@
+use std.prelude.*;
+
+struct Ticket {
+    log: *usize,
+    digit: usize,
+}
+
+impl Drop for Ticket {
+    fn drop(*self) {
+        self.log.*.* = self.log.*.* * 10usize + self.digit.*;
+    }
+}
+
+struct Pair {
+    left: Ticket,
+    right: Ticket,
+}
+
+fn choose(pair: Pair, first: bool) -> &pair Ticket {
+    if first { pair.left } else { pair.right }
+}
+
+fn check_branch(first: bool, during: usize, after: usize) -> bool {
+    var log = 0usize;
+    do {
+        let choice =
+            choose(
+                Pair {
+                    left: Ticket { log: log.ref, digit: 1usize },
+                    right: Ticket { log: log.ref, digit: 2usize },
+                },
+                first,
+            );
+        return false while log != during or choice.digit == during;
+    }
+    log == after
+}
+
+fn pick(opt: ?Ticket, fallback: Ticket) -> &opt &fallback Ticket {
+    opt.unwrap_or(fallback)
+}
+
+pub fn main() -> i32 {
+    var log = 0usize;
+    do {
+        let opt: ?Ticket = Ticket { log: log.ref, digit: 2usize }
+        let winner = pick(opt, Ticket { log: log.ref, digit: 1usize });
+        return 1i32 while log != 1usize or winner.digit != 2usize;
+    }
+    return 2i32 while log != 12usize;
+    do {
+        let winner = pick(null, Ticket { log: log.ref, digit: 3usize });
+        return 3i32 while log != 12usize or winner.digit != 3usize;
+    }
+    return 4i32 while log != 123usize;
+    return 5i32 while not check_branch(true, 2usize, 21usize);
+    return 6i32 while not check_branch(false, 1usize, 12usize);
+    42i32
+}

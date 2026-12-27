@@ -160,13 +160,13 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.emit(n, RawOp.inline_control, body.raw_u32().as(u64), self.value_type(body))
     }
 
-    fn nominal_attr_scalar(*self, id: ExprId) -> bool {
+    fn nominal_attr_scalar(*self, id: ExprId, .projection: bool = false) -> bool {
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: id }
         view match {
-            .residual(inner) => self.nominal_attr_scalar(inner),
-            .constant(.unsigned(_) or .signed(_) or .boolean(_) or .symbol(_)) => true,
-            .constant(.comptime_value(v)) if not v.has_runtime_env() =>
+            .residual(inner) => self.nominal_attr_scalar(inner, .projection = projection),
+            .constant(.unsigned(_) or .signed(_) or .boolean(_) or .symbol(_)) => not projection,
+            .constant(.comptime_value(v)) if not projection and not v.has_runtime_env() =>
                 luna_pool.all_closed(fc.pool, [v.core].as_slice()),
             .reflection(.query { op: .reflect_unary, selector, operand })
                 if selector == luna_comptime.SEL_STRUCT_IS_BIT_PACKED
@@ -175,7 +175,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                     or selector == luna_comptime.SEL_UNION_IS_C_ABI => {
                 let arg = luna_body_ir.BodyExprView<.body = body> { id: operand }
                 let .constant(.type_value(t)) = arg else { return false; }
-                fc.pool.tag_of(t.core) == .nominal
+                self.nominal(t.core).is_some()
+                    and (not projection or expr_stage.fixed_nominal_attrs(fc, self.input.*, t.core))
             },
             .call(.simple { callee, arguments }) if arguments.len() == 1u32 => {
                 let target = luna_body_ir.BodyExprView<.body = body> { id: callee }
@@ -185,7 +186,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 }
                 let arg = luna_body_ir.BodyExprView<.body = body> { id: arg_id }
                 let .constant(.type_value(t)) = arg else { return false; }
-                fc.pool.tag_of(t.core) == .nominal
+                self.nominal(t.core).is_some()
                     and expr_stage.body_nominal_attr_query(fc, d, 0u32)
                     and expr_stage.fixed_nominal_attrs(fc, self.input.*, t.core)
             },
@@ -197,12 +198,53 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 }
                 let arg = luna_body_ir.BodyExprView<.body = body> { id: arg_id }
                 let .constant(.type_value(t)) = arg else { return false; }
-                fc.pool.tag_of(t.core) == .nominal
+                self.nominal(t.core).is_some()
                     and expr_stage.body_nominal_attr_query(fc, d, 0u32)
                     and expr_stage.fixed_nominal_attrs(fc, self.input.*, t.core)
             },
             _ => false,
         }
+    }
+
+    -- A generated method can refine the hypothetical receiver, but the
+    -- representation of its nominal declaration is already fixed. Only
+    -- project attributes independent of substitution. Ordinary predicates,
+    -- including Self equality, still require a proof for each arm.
+    fn fixed_representation_bool(*self, id: ExprId, depth: u32) -> ?bool {
+        return null while depth >= 32u32;
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: id }
+        view match {
+            .residual(inner) => return self.fixed_representation_bool(inner, depth + 1u32),
+            .arithmetic(.unary { op: .not_op, value }) =>
+                return not self.fixed_representation_bool(value, depth + 1u32)?,
+            .arithmetic(.binary { op: .int_eq or .int_ne, left, right }) => {
+                return null while not self.nominal_attr_scalar(left, .projection = true)
+                    and not self.nominal_attr_scalar(right, .projection = true);
+            },
+            .control_flow(.block { statements, result: inner?, ... }) => {
+                if statements.is_empty() {
+                    return self.fixed_representation_bool(inner, depth + 1u32);
+                }
+                -- The evaluator also recognizes a value receiver lowered
+                -- through a temporary bound to a nominal type literal.
+                return null while statements.len() != 1u32;
+            },
+            .call(_) => {
+                return null while not self.nominal_attr_scalar(id, .projection = true);
+            },
+            .reflection(.query { op: .reflect_unary, ... }) => {
+                return null while not self.nominal_attr_scalar(id, .projection = true);
+                let folded = self.fold_term(id)! {
+                    _ => return null,
+                }
+                return true while folded == TermId.val_true;
+                return false while folded == TermId.val_false;
+                return null;
+            },
+            _ => return null,
+        }
+        self.known_instance_bool(id, 0u32, false)
     }
 
     fn known_instance_bool(*self, id: ExprId, depth: u32, allow_rigid_env: bool) -> ?bool {
@@ -298,7 +340,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                                     }
                                     if
                                         matches_slot
-                                            and fc.pool.tag_of(t.core) == .nominal
+                                            and self.nominal(t.core).is_some()
                                             and expr_stage.body_nominal_attr_query(fc, d, 0u32)
                                             and expr_stage.fixed_nominal_attrs(fc, self.input.*, t.core)
                                     {
@@ -351,7 +393,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                     }
                     if type_opt is t? do {
                         if
-                            fc.pool.tag_of(t.core) == .nominal
+                            self.nominal(t.core).is_some()
                                 and expr_stage.body_nominal_attr_query(fc, d, 0u32)
                                 and expr_stage.fixed_nominal_attrs(fc, self.input.*, t.core)
                         {
@@ -380,7 +422,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                     }
                     if type_opt is t? do {
                         if
-                            fc.pool.tag_of(t.core) == .nominal
+                            self.nominal(t.core).is_some()
                                 and expr_stage.body_nominal_attr_query(fc, d, 0u32)
                                 and expr_stage.fixed_nominal_attrs(fc, self.input.*, t.core)
                         {
@@ -415,7 +457,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             let .constant(.type_value(t)) = arg else { return null; }
             -- Runtime quotes participate in identity, but never change a
             -- nominal declaration's kind. No runtime operand enters the VM.
-            return null while fc.pool.tag_of(t.core) != .nominal;
+            return null while self.nominal(t.core).is_none();
             let value = luna_resolution.type_kind(fc, t.core, selector.as(u32))?;
             return value.select(TermId.val_true, TermId.val_false);
         }
@@ -433,7 +475,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let .reflection(.binary { op: .type_has_field, left, right }) = view else { return null; }
         let subject = luna_body_ir.BodyExprView<.body = body> { id: left }
         let .constant(.type_value(t)) = subject else { return null; }
-        return null while not (fc.pool.tag_of(t.core) matches .nominal or .record);
+        return null while not (self.nominal(t.core).is_some() or fc.pool.tag_of(t.core) == .record);
         let _ = self.known_symbol(right, mark.expr_len)?;
         return id while not t.has_runtime_env();
         -- Membership depends on the field labels, never on field identities.
@@ -450,7 +492,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let body = self.unit.*.body.body;
         let subject = luna_body_ir.BodyExprView<.body = body> { id: left }
         let .constant(.type_value(t)) = subject else { return null; }
-        return null while t.has_runtime_env() or not (fc.pool.tag_of(t.core) matches .nominal or .record);
+        return null while t.has_runtime_env() or not (self.nominal(t.core).is_some() or fc.pool.tag_of(t.core) == .record);
         (t.core, self.known_symbol(right, mark.expr_len)?)
     }
 
@@ -699,7 +741,8 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
             return self.emit(n, RawOp.lit_str, name.raw_u32().as(u64), text);
         }
-        let source = self.check(id, null)!;
+        let checked = self.check(id, null)!;
+        let source = self.value_expression(n, checked)!;
         let t = self.value_type(source);
         return source while t.core == TermId.ty_noreturn;
 
@@ -1012,59 +1055,67 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return self.expand_iteration(iteration);
         }
 
-        if self.checking_inline.* {
-            -- Generic observation is the only proof of both arms, including
-            -- a statically untaken arm. Prune only in the deferred pass.
-            -- Inside a deferred `inline for` body, a plain boolean `inline if`
-            -- whose condition is already decided by `known_instance_bool` (such
-            -- as `Self.is_byte_packed() and Type.align_of(fty) > 1usize` on a
-            -- non-byte-packed generic struct) can still prune its dead branch
-            -- without evaluating open loop variables in the comptime VM.
-            if self.checking_inline_loop.* and not self.observing_inline.* and self.kind(id) == .if_expr {
-                let control = self.node(id);
-                let yes = self.child(control, 1usize)!;
-                if not (self.node(yes).element matches .pattern(_) or .clause(.match_arm)) {
-                    let mark = self.unit.*.body.checkpoint();
-                    let saved_issues = self.issues.len();
-                    let before_staging = self.staging.*;
-                    let before_open = self.open_selector.*;
-                    self.staging.* = true;
-                    self.open_selector.* = false;
-                    let cond_res = self.check(self.child(control, 0usize)!, ty(TermId.ty_bool));
-                    self.staging.* = before_staging;
-                    self.open_selector.* = before_open;
-                    let known: ?bool = if cond_res is cond_expr! do {
-                        self.known_instance_bool(cond_expr, 0u32, self.unit.*.normalized_instance.*)
-                    } else {
-                        null
-                    }
-                    self.unit.*.body.rollback(mark);
-                    self.issues.truncate(saved_issues);
-                    if known is flag? do {
-                        if flag {
-                            return self.check(yes, want);
-                        }
-                        if control.children.len() == 3u32 {
-                            return self.check(self.child(control, 2usize)!, want);
-                        }
-                        return self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
-                    }
-                }
-            }
-            return self.check(id, want);
-        }
-
-        -- The generic proof covers both branches with their respective
-        -- refinements. A concrete substitution (specialization, derivation
-        -- instantiation, or an unrolled `inline for` iteration) may
-        -- contradict one of them.
-        let derived_instance = if self.input.*.owner(self.source_owner()) is own? do {
+        let deferred_loop = self.checking_inline.* and self.checking_inline_loop.*
+            and not self.observing_inline.*;
+        let generated = if self.input.*.owner(self.source_owner()) is own? do {
             own.template_module.is_some()
         } else {
             false
         }
-        if not self.unit.*.normalized_instance.* and not derived_instance and self.indices.is_empty() {
-            let _ = self.observe_type(id, want)!;
+        let prove_strategy = generated and self.observing_inline.*
+            and self.probe_receiver.*.is_none();
+        if (deferred_loop or prove_strategy) and self.kind(id) == .if_expr {
+            let control = self.node(id);
+            let yes = self.child(control, 1usize)!;
+            if not (self.node(yes).element matches .pattern(_) or .clause(.match_arm)) {
+                let condition = self.child(control, 0usize)!;
+                let mark = self.unit.*.begin_trial();
+                let before_site = self.site.*;
+                let frames = self.frame_marks();
+                let saved_issues = self.issues.len();
+                let before_staging = self.staging.*;
+                let before_open = self.open_selector.*;
+                self.staging.* = true;
+                self.open_selector.* = false;
+                let cond_res = self.check(condition, ty(TermId.ty_bool));
+                self.staging.* = before_staging;
+                self.open_selector.* = before_open;
+                let known: ?bool = if cond_res is cond_expr! do {
+                    if deferred_loop {
+                        self.known_instance_bool(cond_expr, 0u32, self.unit.*.normalized_instance.*)
+                    } else {
+                        self.fixed_representation_bool(cond_expr, 0u32)
+                    }
+                } else {
+                    null
+                }
+                self.unit.*.rollback_trial(mark);
+                self.restore_frames(frames.as_slice());
+                self.site.* = before_site;
+                self.issues.truncate(saved_issues);
+                if known is flag? do {
+                    if flag {
+                        return self.check(yes, want);
+                    }
+                    if control.children.len() == 3u32 {
+                        return self.check(self.child(control, 2usize)!, want);
+                    }
+                    return self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
+                }
+            }
+        }
+        if self.checking_inline.* {
+            return self.check(id, want);
+        }
+
+        -- A strategy template has no receiver before instantiation. Its
+        -- generated method must establish the same generic proof as any
+        -- other definition, before specializing or unrolling the body.
+        if not self.unit.*.normalized_instance.* and self.indices.is_empty() {
+            -- Re-enter the inline node for a generated owner so its outer
+            -- selector gets the same provisional proof as nested selectors.
+            let root = if generated { self.site.* } else { id }
+            let _ = self.observe_type(root, want)!;
         }
         let control = self.node(id);
         self.kind(id) match {

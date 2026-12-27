@@ -120,7 +120,7 @@ fn is_synthetic_optional(
 fn projected(
     body: *BodyIr,
     plan: luna_body_ir.CompactMatchPlan,
-    base: Slice<Place>,
+    base: *Vec<Place>,
     id: ExprId,
     entries: *Vec<Binding>,
     .unwrap_outer_optional: bool = false,
@@ -921,7 +921,7 @@ fn select_views(
     projected(
         body,
         p,
-        base.as_slice(),
+        base.ref,
         id,
         scope.ref,
         .unwrap_outer_optional = is_synthetic_optional(pool, body, scrutinee, bindings),
@@ -1788,7 +1788,12 @@ fn collect(
     var jobs = Vec<EffectJob>.new();
     var scopes = Vec<EffectScope>.new();
     var captures = Vec<Vec<Fact>>.new();
-    scopes.push(EffectScope.open(bindings, Slice<EffectBinding>.empty(), choices.is_some()));
+    -- A choice can refer to the place inside an output fact. Keep it
+    -- stable while intersections and disjunctions update the result.
+    var selected = Vec<Place>.new();
+    let use_choices = choices.is_some();
+    if choices is entries? do { selected.extend_from_slice(entries); }
+    scopes.push(EffectScope.open(bindings, Slice<EffectBinding>.empty(), use_choices));
     jobs.push(visit(id, depth));
     while jobs.pop() is job? do {
         let scope = scopes[scopes.len() - 1usize];
@@ -1803,7 +1808,7 @@ fn collect(
                     requirement,
                     scope.views.as_slice(),
                     scope.effects.as_slice(),
-                    if scope.use_choices.* { choices } else { null },
+                    if scope.use_choices.* { selected.as_slice() } else { null },
                     jobs.ref,
                     fc,
                 )!;
@@ -1886,7 +1891,7 @@ fn collect_one(
             projected(
                 body,
                 p,
-                base.as_slice(),
+                base.ref,
                 id,
                 scope.ref,
                 .unwrap_outer_optional = is_synthetic_optional(pool, body, scrutinee, bindings),

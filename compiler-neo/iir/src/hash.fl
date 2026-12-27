@@ -347,6 +347,12 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             h.write_u32(barriers[i].*.raw_u32());
         }
 
+        let cold = self.cold_calls.as_slice();
+        h.write_u64(cold.len().as(u64));
+        for i in 0usize..cold.len() {
+            h.write_u32(cold[i].*.raw_u32());
+        }
+
         let deliveries = self.deliveries.as_slice();
         h.write_u64(deliveries.len().as(u64));
         for i in 0usize..deliveries.len() {

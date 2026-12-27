@@ -311,7 +311,7 @@ impl:data Writer {
 
 use backend.LlvmBackend;
 use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan}
-use luna_iir.{CguPlan, IirUnit, MonoKey, PhysicalCodegenKey, RawIirOp, RuntimeEnvShapeId}
+use luna_iir.{IirUnit, MonoKey, PhysicalCodegenKey, RawIirOp, RuntimeEnvShapeId}
 use luna_pool.{RuntimeEnvId, SemanticPool, TypeId}
 
 fn test_unit(pool: *SemanticPool) -> IirUnit {
@@ -334,9 +334,7 @@ fn execute(pool: *SemanticPool, unit: IirUnit, expected: i32, .info: ?*luna_iir.
     var cfg = tests.config(0u8, .native_object);
     cfg.info = info;
     cfg.include_runtime = unit.behavior.has_capturing_effect;
-    var units = Vec<IirUnit>.new();
-    units.push(unit);
-    let plan = CguPlan.build(units, cfg, pool);
+    let plan = tests.single_unit_plan(unit, cfg, pool);
     for i in 0u8..2u8 {
         cfg.opt_level = 2u8 * i;
         let obj = backend.compile_cgu(plan.groups[0usize], pool, cfg.ref).unwrap();

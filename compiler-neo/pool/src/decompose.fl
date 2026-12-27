@@ -52,7 +52,7 @@ fn project(
     return value while not open and amount == 0u32;
     let row = pool.lookup(value).unwrap();
     let tag = row.tag;
-    if (tag matches .bound or .bound_large) {
+    if tag matches .bound or .bound_large {
         let (level, index, sort) = pool.bound_parts(value);
         return value while level < depth or (path and sort == 2u32);
         return null while level - depth < amount;
@@ -330,7 +330,7 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
                 continue;
             }
 
-            if (tag matches .bound or .bound_large) {
+            if tag matches .bound or .bound_large {
                 let rhs = pool.tag_of(b);
                 return false while rhs != RawTermTag.bound and rhs != RawTermTag.bound_large;
 

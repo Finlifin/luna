@@ -342,6 +342,26 @@ impl Builder {
         self.register_ast(tree, module, .standalone = standalone)#
     }
 
+    -- Registration borrows a finished tree. The cache takes ownership
+    -- only after all names have been installed successfully.
+    fn publish_file(
+        *self,
+        tree: AstTree<map, file>,
+        module: ModuleId,
+        .cacheable: bool = false,
+        .reused: bool = false,
+    ) -> #emit_diag !ResolveErr void
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+        requires separated(self, map),
+    {
+        self.register_file_ast(tree.ref, module)#!;
+        if self.retain_asts.* {
+            self.asts.insert<map, file>(module, tree, .cacheable = cacheable, .reused = reused);
+        }
+    }
+
     fn register_ast(
         *self,
         tree: *AstTree<map, file>,
@@ -615,13 +635,13 @@ impl Builder {
 
             -- Publish recovered bindings for navigation only. Never execute
             -- expansions from a damaged syntax tree.
-            self.register_file_ast(ast.ref, module)#!;
-            if self.retain_asts.* {
-                self.asts.insert<map, file>(module, ast);
-            }
+            self.publish_file<map, file>(ast, module)#!;
 
             return null;
         }
+        -- Expansion records include paths even on a missing file. Keep
+        -- those writes local until the cached tree is no longer needed.
+        var observed = Vec<String>.new();
         let changes = expand_file(
             ast.ref,
             self.tree,
@@ -632,25 +652,26 @@ impl Builder {
             self.registry,
             source,
             self.tree.files[self.tree.get(module).unwrap().files.start_usize()].*,
-            .inputs = inputs,
+            .inputs = if inputs.is_some() { observed.ref } else { null },
             .vfs = vfs,
         )#! {
-            err => return error ResolveErr.MacroFailed(err),
+            err => {
+                if inputs is sink? do { sink.append(observed.ref); }
+                return error ResolveErr.MacroFailed(err);
+            },
         }
 
         if changes is batch? do {
+            if inputs is sink? do { sink.append(observed.ref); }
             return batch;
         }
 
         self.forward_warnings(warnings.ref)#;
-        self.register_file_ast(ast.ref, module)#!;
-        if self.retain_asts.* {
-            self.asts.insert<map, file>(
-                module, ast,
-                .cacheable = cacheable and not diagnosed,
-                .reused = reused,
-            );
-        }
+        self.publish_file<map, file>(
+            ast, module,
+            .cacheable = cacheable and not diagnosed,
+            .reused = reused,
+        )#!;
         null
     }
 

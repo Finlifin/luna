@@ -4,6 +4,7 @@
     and Proposal 0004 zero-TLS OSDC 64-byte context-switch layout descriptors.
 -}
 use builtin.fmt.{ByteWriter, Debug, Display}
+use luna_flow_ir.FlowCallAbi;
 use regs.{Gpr64, XmmReg}
 use std.prelude.*;
 
@@ -60,6 +61,17 @@ pub pure fn gp_mask_6(a: Gpr64, b: Gpr64, c: Gpr64, d: Gpr64, e: Gpr64, f: Gpr64
 }
 
 impl AbiRegSpec {
+    -- A platform call uses the SysV argument registers even when the
+    -- enclosing function has two extra private argument registers.
+    fn for_call(*self, abi: FlowCallAbi) -> Self {
+        abi match {
+            .platform => Self.sysv64(),
+            .flurry_fast => Self.flurry_fast(),
+            .cold_cc => Self.cold_cc(),
+            .inherited => self.*,
+        }
+    }
+
     fn private_result_words(*self, size: u32) -> ?usize {
         return null while self.cc.* != .flurry_fast or size <= 16u32 or size > 32u32;
         ((size + 7u32) / 8u32).as(usize)

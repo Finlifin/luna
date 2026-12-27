@@ -73,7 +73,7 @@ where
         let pool = self.unit.*.pool;
         let tag = pool.tag_of(pattern);
 
-        if (tag matches .bound or .bound_large) {
+        if tag matches .bound or .bound_large {
             let (level, _, _) = pool.bound_parts(pattern);
             return .wildcard while level == binders;
         }

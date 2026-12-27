@@ -90,12 +90,17 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         let digest = hash.finish();
         do {
             let rguard = self.env_lock.read();
-            if self.environments.find(digest, atoms) is existing? do {
+            if self.environments.candidates(digest).find(atoms) is existing? do {
                 return RuntimeEnvId.new(existing).unwrap();
             }
         }
         let guard = self.env_lock.write();
-        RuntimeEnvId.new(self.environments.intern_bounded(digest, atoms, RuntimeEnvId.LAST_INDEX)!).unwrap()
+        if self.environments.candidates(digest).find(atoms) is existing? do {
+            return RuntimeEnvId.new(existing).unwrap();
+        }
+        let pending = self.environments.prepare(digest, atoms.len(), .last_id = RuntimeEnvId.LAST_INDEX)!;
+        self.environments.values.try_extend_from_slice(atoms)!;
+        RuntimeEnvId.new(self.environments.publish(pending)!).unwrap()
     }
 
     pub fn try_intern_env(*self, atoms: Slice<RuntimeAtom>) -> !AllocErr RuntimeEnvId
@@ -187,12 +192,17 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         let digest = hash.finish();
         do {
             let rguard = self.key_lock.read();
-            if self.keys.find(digest, words) is existing? do {
+            if self.keys.candidates(digest).find(words) is existing? do {
                 return self.keys.range(existing).unwrap();
             }
         }
         let guard = self.key_lock.write();
-        let id = self.keys.intern(digest, words)!;
+        if self.keys.candidates(digest).find(words) is existing? do {
+            return self.keys.range(existing).unwrap();
+        }
+        let pending = self.keys.prepare(digest, words.len())!;
+        self.keys.values.try_extend_from_slice(words)!;
+        let id = self.keys.publish(pending)!;
         self.keys.range(id).unwrap()
     }
 

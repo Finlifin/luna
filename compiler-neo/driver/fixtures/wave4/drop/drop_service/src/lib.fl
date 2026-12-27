@@ -1,0 +1,18 @@
+use std.prelude.*;
+
+pub struct Ticket {
+    n: i32,
+}
+
+impl Drop for Ticket {
+    fn drop(*self)
+    where
+        outcomes read(self) and io_effect(),
+    {
+        std.fmt.eprintln("ticket {}", self.n.*);
+    }
+}
+
+pub fn issue() -> Ticket {
+    Ticket { n: 1 }
+}

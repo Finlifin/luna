@@ -284,6 +284,24 @@ where
         self.bytes.clear();
     }
 
+    -- Append the entire UTF-8 text or leave this string untouched. No
+    -- reallocation can invalidate a source slice of the existing prefix.
+    pub fn push_str_within_capacity(*self, text: str) -> bool
+    where
+        outcomes modify(self) and read(text) and write(self.sub_view(self.length(), self.cap())) and system(),
+    {
+        let count? = builtin.compiler.try_u64_to_usize(text.byte_length()) else { return false; }
+        return true while count == 0usize;
+        return false while count > self.bytes.spare_capacity_len();
+        let start = self.bytes.len();
+        let dst = self.bytes.spare_capacity_addr();
+        unsafe {
+            builtin.mem.copy_bytes(dst, builtin.mem.ptr_addr(text.ptr()), count);
+            self.bytes.set_len(start + count);
+        }
+        true
+    }
+
     pub fn try_push_str(*self, text: str) -> !AllocErr void
     where
         outcomes self.grow_effect(a) and read(text),

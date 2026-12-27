@@ -91,6 +91,39 @@ fn view_call_args(body: BodyIrRef<'_>, expr: ExprId) -> Vec<(usize, ExprId)> {
     }
 }
 
+/// A footprint erases the distinction between moving an allocation and
+/// retiring its elements. Recover it for this exact formal and field path.
+/// An unqualified kill, an ancestor, or a descendant may touch the same
+/// storage. Sibling fields and other formals have their own footprints.
+fn allocation_only_kill(guarantees: &[u32], slot: u32, projection: &Projection) -> bool {
+    let path: &[u32] = match projection {
+        Projection::Interior => &[],
+        Projection::InteriorPath(fields) => fields,
+        _ => return false,
+    };
+    let mut allocation = false;
+    for guarantee in SignatureGuarantee::decode(guarantees) {
+        match guarantee {
+            SignatureGuarantee::KillAllocation(s) if s == slot && path.is_empty() => {
+                allocation = true;
+            }
+            SignatureGuarantee::KillAllocationPath(s, p) if s == slot && p == path => {
+                allocation = true;
+            }
+            SignatureGuarantee::Kill(s) | SignatureGuarantee::KillInterior(s) if s == slot => {
+                return false;
+            }
+            SignatureGuarantee::KillInteriorPath(s, p)
+                if s == slot && (path.starts_with(p) || p.starts_with(path)) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    allocation
+}
+
 fn footprint_subsumed(actual: &FootprintEntry, allowed: &[FootprintEntry]) -> bool {
     allowed.iter().any(|a| {
         a.kind == actual.kind
@@ -1877,6 +1910,9 @@ struct MemoryVerifier<'a, 'fcu> {
     assumed_buffer_separated: FxHashSet<SeparatedPair>,
     range_elements: FxHashMap<u32, TermId>,
     separate_ranges: FxHashSet<(RangeView, u32)>,
+    // A range's own storage and the dependencies of its elements have
+    // distinct proofs. Only an explicit reach precondition covers a load.
+    separate_carried_ranges: FxHashSet<(RangeView, u32)>,
     value_receiver: bool,
     param_read: Vec<bool>,
     param_written: Vec<bool>,
@@ -7897,7 +7933,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             ExprView::ReadPtr(pointer) => {
                 let ptr_deps = self.eval_expr(state, pointer);
-                if ptr_deps.is_empty() {
+                // Quote witnesses constrain the lifetime of the access.
+                // They are not additional addresses read by this load.
+                // Keep them in ptr_deps for provenance on a loaded view.
+                for dep in &ptr_deps {
+                    self.check_dep_valid(state, dep, expr);
+                }
+                if ptr_deps.iter().all(|dep| dep.env_witness) {
                     // Pointer provenance is unknown (e.g., extracted from a by-value aggregate
                     // or reconstructed from an address): conservatively record `ReadOnly` so
                     // LLVM never attributes `memory(none)` and DSEs caller writes.
@@ -7909,8 +7951,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         self.impure_call_site = Some((expr, None));
                     }
                 } else {
-                    for dep in &ptr_deps {
-                        self.check_dep_valid(state, dep, expr);
+                    for dep in ptr_deps.iter().filter(|dep| !dep.env_witness) {
                         self.record_access_for_dep(state, dep, FootprintKind::Read, expr);
                         if self.unsafe_depth == 0
                             && let Some(node) = state.nodes.get(dep.node.0 as usize)
@@ -13285,7 +13326,22 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             actuals,
                             arg_exprs.get(fp.slot as usize).copied(),
                         );
+                        // Only physical pointer origins are targets of
+                        // the callee's projected reads. Its quote accesses
+                        // are substituted independently via environment
+                        // slots. A witness must still be live at the call.
+                        let reads_pointer = fp.kind == FootprintKind::Read
+                            && arg_exprs.get(fp.slot as usize).is_some_and(|&arg| {
+                                arg.is_some()
+                                    && arg.index() < self.body.node_count()
+                                    && type_is_pointer(self.pt.fcu, self.body.ty(arg).core)
+                            })
+                            && targets.iter().any(|dep| !dep.env_witness);
                         for adep in &targets {
+                            if reads_pointer && adep.env_witness {
+                                self.check_dep_valid(state, adep, call_expr);
+                                continue;
+                            }
                             if self.value_receiver
                                 && fp.kind == FootprintKind::Read
                                 && !(receiver_callee && fp.slot == 0)
@@ -13306,6 +13362,40 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             let eff_field = match (&adep.field, &fp.field_or_target) {
                                 (Projection::DerefPath(path), Projection::Interior) => {
                                     Projection::InteriorPath(path.clone())
+                                }
+                                (Projection::DerefPath(path), Projection::InteriorPath(_))
+                                    if fp.kind == FootprintKind::Kill =>
+                                {
+                                    // A private wrapper may relay a projected kill through a
+                                    // loaded pointer. Keep its suffix only when the caller's
+                                    // type proves that the path really crosses a pointer and
+                                    // denotes the same storage as the actual argument. This
+                                    // informs type-based alias checks, never inline separation.
+                                    let projected =
+                                        Projection::fields(path).project(&fp.field_or_target);
+                                    if let Some(ResourceOrigin::Param(slot)) =
+                                        state.nodes.get(adep.node.0 as usize).map(|n| n.origin)
+                                        && let Some(local) = self.body.locals.get(slot as usize)
+                                        && let semantic_pool::TermData::Pointer(root) =
+                                            self.pt.fcu.pool.view(local.ty.core)
+                                        && let Projection::InteriorPath(full) = &projected
+                                        && inline_projection_type(self.pt, root, full).is_none()
+                                        && let Some(storage) =
+                                            projection_type(self.pt, root, full, true)
+                                        && let Some(&actual) = arg_exprs.get(fp.slot as usize)
+                                        && actual.is_some()
+                                        && actual.index() < self.body.node_count()
+                                        && let semantic_pool::TermData::Pointer(receiver) =
+                                            self.pt.fcu.pool.view(self.body.ty(actual).core)
+                                        && let Projection::InteriorPath(suffix) =
+                                            &fp.field_or_target
+                                        && projection_type(self.pt, receiver, suffix, true)
+                                            == Some(storage)
+                                    {
+                                        projected
+                                    } else {
+                                        Projection::Interior
+                                    }
                                 }
                                 _ => adep.field.project(&fp.field_or_target),
                             };
@@ -13364,21 +13454,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 // (`kill(self.sub_view(..))`, `KillInterior`) destroy the
                                 // element values and therefore extend to `[d..=u8::MAX]`.
                                 let is_alloc_only =
-                                    SignatureGuarantee::decode(guarantees).any(|g| {
-                                        matches!(
-                                            g,
-                                            SignatureGuarantee::KillAllocation(slot)
-                                                | SignatureGuarantee::KillAllocationPath(slot, _)
-                                                if slot == fp.slot
-                                        )
-                                    }) && !SignatureGuarantee::decode(guarantees).any(|g| {
-                                        matches!(
-                                            g,
-                                            SignatureGuarantee::KillInterior(_)
-                                                | SignatureGuarantee::KillInteriorPath(_, _)
-                                                | SignatureGuarantee::Kill(_)
-                                        )
-                                    });
+                                    allocation_only_kill(guarantees, fp.slot, &fp.field_or_target);
                                 if is_interior {
                                     let arg_pointee_is_owned = arg_exprs
                                         .get(fp.slot as usize)
@@ -14868,8 +14944,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             {
                                 if propagated.interior_generation.is_none() {
                                     propagated.nested =
-                                        SignatureGuarantee::decode(guarantees).any(|g| {
-                                            matches!(g, SignatureGuarantee::ReachNested(slot) if slot == edge.param_slot)
+                                        SignatureGuarantee::decode(guarantees).any(|g| match g {
+                                            SignatureGuarantee::ReachNested(slot) => {
+                                                slot == edge.param_slot
+                                            }
+                                            SignatureGuarantee::ReachNestedPath(slot, path) => {
+                                                slot == edge.param_slot
+                                                    && edge.field_index.indices() == Some(path)
+                                            }
+                                            _ => false,
                                         });
                                     propagated.buffer_depth = if propagated.nested { 2 } else { 1 };
                                     propagated.interior_generation =
@@ -14971,7 +15054,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && !adep.field_aliased
                                 && !adep.from_connect
                                 && (SignatureGuarantee::decode(guarantees).any(|g| {
-                                    matches!(g, SignatureGuarantee::ReachAllocation(slot, path)
+                                    matches!(g, SignatureGuarantee::ReachAllocation(slot, path) | SignatureGuarantee::ReachNestedPath(slot, path)
                                         if slot == edge.param_slot
                                             && !edge.field_index.is_deref_value()
                                             && edge.field_index.indices() == Some(path))
@@ -15950,10 +16033,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         {
             return None;
         }
-        if range.field != Projection::Whole
-            || range.loaded_ptr
-            || range.field_aliased
-            || range.indirect_deref
+        let loaded = range.loaded_ptr || range.field_aliased || range.indirect_deref;
+        if !matches!(range.field, Projection::Whole | Projection::DerefValue)
+            || (range.field == Projection::DerefValue && !loaded)
+            || range.abstract_view.is_some()
+            || range.env_witness
+            || range.rebind_generation.is_some()
             || range.from_connect
             || receiver.loaded_ptr
             || receiver.field_aliased
@@ -15999,7 +16084,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         path: receiver.field.project(&path.path),
                         target: path.target,
                     };
-                    if !self.separate_ranges.contains(&(target, source)) {
+                    let proofs = if loaded {
+                        &self.separate_carried_ranges
+                    } else {
+                        &self.separate_ranges
+                    };
+                    if !proofs.contains(&(target, source)) {
                         return Some(false);
                     }
                     found = true;
@@ -16019,13 +16109,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         other: &ViewDep,
         destination: Option<ResourceOrigin>,
         owner_arg: ExprId,
+        carried: bool,
+        origins: &[ViewDep],
     ) -> bool {
+        // A temporary array contributes an additional projection. A
+        // named array instead records each descriptor at its original
+        // depth. For a recorded descriptor, distinguish its indirect
+        // element storage from the array's own direct storage.
         if range.interior_generation.is_none()
-            || range.buffer_depth != 1
+            || !(range.buffer_depth == 1 || (carried && range.buffer_depth == 2))
             || range.nested
             || range.loaded_ptr
             || range.field_aliased
-            || range.from_connect
+            || (range.from_connect
+                && !(carried
+                    && range.indirect_deref
+                    && range.buffer_depth == 2
+                    && matches!(source, Some(ResourceOrigin::Local(_)))
+                    && matches!(destination, Some(ResourceOrigin::Local(_)))))
             || range.abstract_view.is_some()
             || range.env_witness
             || range.rebind_generation.is_some()
@@ -16090,13 +16191,81 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         else {
             return false;
         };
+        let Some(mut elem) = self.range_element(self.body.ty(range_arg).core) else {
+            return false;
+        };
+        if carried {
+            // The outer range stores descriptors. The carried proof must
+            // concern their element storage, not the descriptor array.
+            if range.buffer_depth == 1 {
+                if !range.indirect_deref {
+                    return false;
+                }
+                // A growable array of descriptors owns its slots, not
+                // their targets. Only discharge the local slot storage if
+                // carried origins are present and checked separately.
+                if container_owns_buffer_of_elem(self.pt.fcu, storage, elem, &[], 0) {
+                    return matches!(source, Some(ResourceOrigin::Local(_)))
+                        && has_owned_storage(self.pt.fcu, storage, 0)
+                        && origins
+                            .iter()
+                            .any(|dep| dep.from_connect && dep.node != range.node);
+                }
+            }
+            let Some(inner) = self.range_element(elem) else {
+                return false;
+            };
+            // Following a connected origin through two successive
+            // buffers requires ownership at both levels.
+            if range.from_connect {
+                let fcu = self.pt.fcu;
+                let semantic_pool::TermData::Nominal { decl, args } = fcu.pool.view(storage) else {
+                    return false;
+                };
+                let alloc = nominal_allocator_param_indices(fcu, decl);
+                return inner != TermId::ANY_TYPE
+                    && has_owned_storage(fcu, storage, 0)
+                    && args.iter().enumerate().any(|(i, &ty)| {
+                        !alloc.contains(&(i as u32))
+                            && has_owned_storage(fcu, ty, 0)
+                            && container_owns_buffer_of_elem(fcu, ty, inner, &[], 0)
+                    });
+            }
+            elem = inner;
+        }
         has_owned_storage(self.pt.fcu, storage, 0)
-            && self
-                .range_element(self.body.ty(range_arg).core)
-                .is_some_and(|elem| {
-                    elem != TermId::ANY_TYPE
-                        && container_owns_buffer_of_elem(self.pt.fcu, storage, elem, &[], 0)
-                })
+            && elem != TermId::ANY_TYPE
+            && container_owns_buffer_of_elem(self.pt.fcu, storage, elem, &[], 0)
+    }
+
+    // Absence of recorded origins alone is not evidence of an empty
+    // view. A direct call with an explicit, exclusively empty result
+    // contract can supply that evidence for its carried dependencies.
+    fn declares_empty_result_view(&mut self, mut value: ExprId) -> bool {
+        for _ in 0..16 {
+            if value.is_none() || value.index() >= self.body.node_count() {
+                return false;
+            }
+            match self.body.expr_view(value) {
+                ExprView::CallPrep { result, .. } | ExprView::UnsafeScope(result) => value = result,
+                ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                    let Some(decl) = extract_direct_callee_decl(self.body, callee) else {
+                        return false;
+                    };
+                    return self
+                        .provider
+                        .resolve_decl_sig(self.pt, decl)
+                        .is_some_and(|sig| {
+                            SignatureGuarantee::decode(
+                                self.pt.fcu.pool.extra_slice(sig.result_guarantees),
+                            )
+                            .any(|g| g == SignatureGuarantee::ReachEmpty)
+                        });
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn verify_separated(
@@ -16131,6 +16300,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let right_empty_carried = arg_pair.is_some_and(|(_, be)| {
             self.is_proven_empty_carried_operand(be, call_ctx.is_some_and(|c| c.carried_b))
         });
+        if let Some(c) = call_ctx
+            && ((c.carried_a && left.is_empty() && self.declares_empty_result_view(c.arg_a_expr))
+                || (c.carried_b
+                    && right.is_empty()
+                    && self.declares_empty_result_view(c.arg_b_expr)))
+        {
+            return;
+        }
         if left_empty_carried || right_empty_carried {
             return;
         }
@@ -16208,23 +16385,28 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let both_direct =
                     !ld.indirect_deref && !rd.indirect_deref && !ld.loaded_ptr && !rd.loaded_ptr;
                 if let Some(c) = call_ctx
-                    && !c.carried_a
-                    && !c.carried_b
-                    && (self.disjoint_owned_range(
-                        ld,
-                        l_orig,
-                        c.arg_a_expr,
-                        rd,
-                        r_orig,
-                        c.arg_b_expr,
-                    ) || self.disjoint_owned_range(
-                        rd,
-                        r_orig,
-                        c.arg_b_expr,
-                        ld,
-                        l_orig,
-                        c.arg_a_expr,
-                    ))
+                    && (!c.carried_b
+                        && self.disjoint_owned_range(
+                            ld,
+                            l_orig,
+                            c.arg_a_expr,
+                            rd,
+                            r_orig,
+                            c.arg_b_expr,
+                            c.carried_a,
+                            left,
+                        )
+                        || !c.carried_a
+                            && self.disjoint_owned_range(
+                                rd,
+                                r_orig,
+                                c.arg_b_expr,
+                                ld,
+                                l_orig,
+                                c.arg_a_expr,
+                                c.carried_b,
+                                right,
+                            ))
                 {
                     continue;
                 }
@@ -17076,6 +17258,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn record_range_separation(&mut self, allocation: ExprId, view: ExprId) {
+        let carried = self.carried_view_operand(view);
+        let view = carried.unwrap_or(view);
         let Some((q, Projection::Whole)) =
             Self::extract_direct_param_field_path(self.body, view, &FxHashMap::default())
         else {
@@ -17087,8 +17271,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let mut paths = Vec::new();
         // Each proved member of a separated union is independently usable.
         self.range_views(self.body, allocation, true, 0, &mut paths);
+        let proofs = if carried.is_some() {
+            &mut self.separate_carried_ranges
+        } else {
+            &mut self.separate_ranges
+        };
         for v in paths {
-            self.separate_ranges.insert((v, q));
+            proofs.insert((v, q));
         }
     }
 
@@ -21745,43 +21934,42 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
     // Issue #0413: detect `carried_view(x)` expressions and check whether an actual value has a
     // provably non-carrying scalar type (empty carried external dependencies).
-    fn is_carried_view_expr(&self, expr: ExprId) -> bool {
+    fn carried_view_operand(&self, expr: ExprId) -> Option<ExprId> {
         if expr.is_none() || expr.index() >= self.body.node_count() {
-            return false;
+            return None;
         }
         match self.body.expr_view(expr) {
             ExprView::MemSpecUnary {
                 op: MemSpecUnaryOp::ReachView,
-                ..
-            } => true,
-            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
-                extract_direct_callee_decl(self.body, callee) == self.pt.fcu.protocols.carried_view
+                operand,
+            } => Some(operand),
+            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }
+                if extract_direct_callee_decl(self.body, callee)
+                    .is_some_and(|d| Some(d) == self.pt.fcu.protocols.carried_view) =>
+            {
+                let args = view_call_args(self.body, expr);
+                let &[(_, arg)] = args.as_slice() else {
+                    return None;
+                };
+                Some(arg)
             }
-            _ => false,
+            _ => None,
         }
+    }
+
+    fn is_carried_view_expr(&self, expr: ExprId) -> bool {
+        self.carried_view_operand(expr).is_some()
     }
 
     fn is_proven_empty_carried_operand(&self, expr: ExprId, is_carried_formal: bool) -> bool {
         if expr.is_none() || expr.index() >= self.body.node_count() {
             return false;
         }
-        let mut target = match self.body.expr_view(expr) {
-            ExprView::MemSpecUnary {
-                op: MemSpecUnaryOp::ReachView,
-                operand,
-            } => operand,
-            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. }
-                if extract_direct_callee_decl(self.body, callee)
-                    == self.pt.fcu.protocols.carried_view =>
-            {
-                let args = view_call_args(self.body, expr);
-                let Some(&(_, arg)) = args.first() else {
-                    return false;
-                };
-                arg
-            }
-            _ if is_carried_formal => expr,
-            _ => return false,
+        let Some(mut target) = self
+            .carried_view_operand(expr)
+            .or_else(|| is_carried_formal.then_some(expr))
+        else {
+            return false;
         };
         for _ in 0..16 {
             if target.is_none() || target.index() >= self.body.node_count() {
@@ -23230,8 +23418,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 .provider
                 .resolve_decl_sig(self.pt, self.body.header.decl);
             let direct_allocation = signature.as_ref().is_some_and(|sig| {
-                SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees))
-                    .any(|g| matches!(g, SignatureGuarantee::ReachAllocation(..)))
+                SignatureGuarantee::decode(self.pt.fcu.pool.extra_slice(sig.result_guarantees)).any(
+                    |g| {
+                        matches!(
+                            g,
+                            SignatureGuarantee::ReachAllocation(..)
+                                | SignatureGuarantee::ReachNestedPath(..)
+                        )
+                    },
+                )
             });
             for entry in self.body.contracts.reachability_targets(self.body.extra) {
                 existing_reach_spans.push(entry.source);
@@ -23661,6 +23856,7 @@ pub fn verify_memory_effects(
         assumed_buffer_separated: FxHashSet::default(),
         range_elements: FxHashMap::default(),
         separate_ranges: FxHashSet::default(),
+        separate_carried_ranges: FxHashSet::default(),
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],
         drop_receivers: &affine.drop_receivers,
@@ -25694,6 +25890,10 @@ fn has_owned_storage(fcu: &fcu::Fcu, ty: TermId, depth: usize) -> bool {
                         .chunks_exact(2)
                         .any(|pair| has_owned_storage(fcu, TermId(pair[1]), depth + 1))
             })
+        }
+        TermData::NormalForm { head, args, .. } if fcu.protocols.array_nf_decl == Some(head) => {
+            semantic_pool::layout::extract_array_nf(&fcu.pool, &args)
+                .is_some_and(|(ty, n)| n != 0 && has_owned_storage(fcu, ty, depth + 1))
         }
         TermData::Optional(t) | TermData::TypeCore { body: t, .. } => {
             has_owned_storage(fcu, t, depth + 1)

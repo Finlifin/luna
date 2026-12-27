@@ -34691,6 +34691,35 @@ fn lexical_trait_member(
     let rigids: SmallVec<[TermId; 8]> = elab.clause_scope.iter().map(|c| c.2).collect();
     let mut members = SmallVec::<[(DeclId, SmallVec<[TermId; 4]>); 2]>::new();
     let mut sources = SmallVec::<[DeclId; 2]>::new();
+    // A default body has implicit evidence for its enclosing trait even
+    // without a written Self bound. Keep the declaration as the call target
+    // so that verification sees its contract and specialization can still
+    // select an override. Only the trait's own rigid Self has this evidence.
+    if let TermData::Rigid {
+        decl: interface,
+        sort: Sort::Type,
+    } = elab.pool().view(receiver)
+        && elab
+            .pt
+            .fcu
+            .decls
+            .meta(elab.lexical_owner_decl.unwrap_or(elab.owner_decl))
+            .and_then(|m| m.parent.get())
+            == Some(interface)
+        && let Some(header) = elab.pt.fcu.decls.traits.get(interface.0).copied()
+        && header.self_param == receiver
+    {
+        let count = decode_param_decls(elab.pool(), header.type_params).len();
+        for (source, member) in trait_member_sources(exec, elab.pt, interface, method_sym) {
+            let args = if source == interface {
+                rigids.iter().take(count).copied().collect()
+            } else {
+                SmallVec::new()
+            };
+            members.push((member, args));
+            sources.push(source);
+        }
+    }
     for cap in fcu_tyres::decode_clauses(elab.pool(), sig.capabilities) {
         let fcu_tyres::ClauseItem::TraitBound {
             subject,

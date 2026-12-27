@@ -34,11 +34,11 @@ fn describe(fc: *Fcu, core: TermId, out: *String, depth: usize) -> !DriverErr vo
         return describe(fc, TermId.from_raw(word).ok_or(DriverErr.CompilationFailed)!, out, depth + 1usize);
     }
 
-    if (tag matches .function or .error_qualified or .effect_qualified) {
+    if tag matches .function or .error_qualified or .effect_qualified {
         return describe_signature(fc, core, out, depth);
     }
 
-    if (tag matches .nominal or .nominal_nullary or .normal_form_type) {
+    if tag matches .nominal or .nominal_nullary or .normal_form_type {
         let raw = if tag == RawTermTag.nominal_nullary {
             word
         } else {

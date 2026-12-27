@@ -201,7 +201,14 @@ impl Clone for FlowOpKind {
 impl Copy for FlowOpKind {}
 
 impl Eq for FlowOpKind {
-    fn eq(*self, other: *Self) -> bool = self.*.code() == other.*.code();
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self) and read(other),
+    {
+        self.*.code() == other.*.code()
+    }
 }
 
 impl Ord for FlowOpKind {
@@ -371,6 +378,15 @@ pub pure fn purity_min(a: PurityTier, b: PurityTier) -> PurityTier {
     if purity_rank(a) <= purity_rank(b) { a } else { b }
 }
 
+pub enum FlowCallAbi {
+    inherited,
+    flurry_fast,
+    platform,
+    cold_cc,
+}
+
+derive Clone, Copy, Eq, Debug for FlowCallAbi;
+
 ^attrs.packed.bit
 pub struct FlowNodeFlags {
     pub purity_bits: u3,
@@ -488,6 +504,30 @@ impl FlowNodeFlags {
         var out = self;
         let bits = self._reserved.as(u8);
         let next = if v { builtin.math.bit_or(bits, 1u8) } else { builtin.math.bit_and(bits, 0xFEu8) }
+        out._reserved = next'bitvec[0..4].as(u4);
+        out
+    }
+
+    -- Keep the callee convention on the packet across graph rewrites.
+    -- The low bits still encode tail position and explicit sret.
+    pub pure fn call_abi(self) -> FlowCallAbi {
+        builtin.math.bit_and(self._reserved.as(u8), 12u8) match {
+            4u8 => .platform,
+            8u8 => .flurry_fast,
+            12u8 => .cold_cc,
+            _ => .inherited,
+        }
+    }
+
+    pub pure fn with_call_abi(self, abi: FlowCallAbi) -> Self {
+        var out = self;
+        let high = abi match {
+            .inherited => 0u8,
+            .platform => 4u8,
+            .flurry_fast => 8u8,
+            .cold_cc => 12u8,
+        }
+        let next = builtin.math.bit_or(builtin.math.bit_and(self._reserved.as(u8), 3u8), high);
         out._reserved = next'bitvec[0..4].as(u4);
         out
     }

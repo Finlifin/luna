@@ -565,7 +565,13 @@ pub fn layout_collected_link_graph(
     collected: CollectedLinkGraph,
     .veneer_after_sec: ?usize = null,
     .veneer_slot_count: usize = 0usize,
-) -> ![AllocErr, HydrateErr] GlobalLinkPlan {
+) -> ![AllocErr, HydrateErr] GlobalLinkPlan
+where
+    outcomes
+        strings.intern_outcomes()
+            and read(headers, headers'reach, config'reach, collected'reach)
+            and write(collected'reach),
+{
     let cgu_count = headers.len();
     var symtab = collected.symtab;
     let cgu_sec_base = collected.cgu_sec_base;

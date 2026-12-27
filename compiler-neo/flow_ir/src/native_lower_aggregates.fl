@@ -208,16 +208,16 @@ impl:aggregates FlowLowerer {
         origin: ?IirInstId,
         .field_idx: u32 = 0u32,
     ) -> FlowValId {
-        let pool = self.fc.*.pool;
-        let field_ty = TypeId.from_term(pool, field_term).unwrap_or(self.ty_u64.*);
-        let field_w = width_hint_for_term(pool, self.layouts.*, field_term);
+        let field_ty = TypeId.from_term(self.fc.*.pool, field_term).unwrap_or(self.ty_u64.*);
+        let field_w = width_hint_for_term(self.fc.*.pool, self.layouts.*, field_term);
         return self.emit_const_unit(rid, span) while field_w == 0u32;
         let zero_copy_vec =
             byte_off == 0i32
                 and field_w >= 16u32
                 and is_vector_or_wrapper_term(self.fc.*, self.info.*, src_term)
                 and is_vector_or_wrapper_term(self.fc.*, self.info.*, field_term);
-        let is_addr = not zero_copy_vec and flow_value_size_bytes(pool, self.layouts.*, src_term) > 8u32;
+        let is_addr = not zero_copy_vec and flow_value_size_bytes(self.fc.*.pool, self.layouts.*, src_term) > 8u32;
+        let pool = self.fc.*.pool;
         if pool.tag_of(unwrap_effect_term(pool, field_term)) == .error_qualified {
             let address = if is_addr {
                 src_v
@@ -478,9 +478,9 @@ impl:aggregates FlowLowerer {
         if inner.niche != .none {
             return v;
         }
-        let opt_sz = flow_value_size_bytes(pool, self.layouts.*, opt_core);
-        let child_sz = flow_value_size_bytes(pool, self.layouts.*, child);
-        let child_ty = TypeId.from_term(pool, child).unwrap_or(self.ty_u64.*);
+        let opt_sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, opt_core);
+        let child_sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, child);
+        let child_ty = TypeId.from_term(self.fc.*.pool, child).unwrap_or(self.ty_u64.*);
         let pay_off = inner.align.max(1u32);
         -- The first word consists only of the tag and padding. Define
         -- the entire word so a pair return can forward both scalar values.
@@ -2028,16 +2028,18 @@ impl:aggregates FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
         depth: u32,
-    ) {
+    )
+    where
+        requires separated(field_path, self),
+    {
         return while depth > 64u32 or self.drop_cells.is_empty();
-        let u = self.unit.*;
-        let op? = u.pattern_op(pat) else { return; }
-        let data = u.pattern_data(pat).unwrap_or(0u64);
+        let op? = self.unit.*.pattern_op(pat) else { return; }
+        let data = self.unit.*.pattern_data(pat).unwrap_or(0u64);
         let lo = data'bitvec[0..32].as(u32);
         let hi = data'bitvec[32..64].as(u32);
         when {
             op == RawPatOp.binding => {
-                let is_copy = u.is_local_copy(lo.as(usize));
+                let is_copy = self.unit.*.is_local_copy(lo.as(usize));
                 let is_whole = not in_sum and field_path.is_empty();
                 if source is owner? do {
                     if is_whole or not is_copy {
@@ -2117,8 +2119,8 @@ impl:aggregates FlowLowerer {
                             );
                     }
                 }
-                if u.pattern_word(hi.as(usize)) is expr_raw? do {
-                    if u.pattern_word(hi.as(usize) + 1usize) is second_raw? do {
+                if self.unit.*.pattern_word(hi.as(usize)) is expr_raw? do {
+                    if self.unit.*.pattern_word(hi.as(usize) + 1usize) is second_raw? do {
                         if IirInstId.new(expr_raw) is next_src? do {
                             if PatId.new(second_raw) is second? do {
                                 if second.index() < pat.index() {
@@ -2158,10 +2160,10 @@ impl:aggregates FlowLowerer {
                 }
             },
             op == RawPatOp.variant_op => {
-                let count = u.pattern_word(hi.as(usize) + 1usize).unwrap_or(0u32).as(usize);
+                let count = self.unit.*.pattern_word(hi.as(usize) + 1usize).unwrap_or(0u32).as(usize);
                 var cursor = hi.as(usize) + 2usize;
                 for _ in 0usize..count {
-                    let raw? = u.pattern_word(cursor) else { break; }
+                    let raw? = self.unit.*.pattern_word(cursor) else { break; }
                     cursor += 1usize;
                     if PatId.new(raw) is child? do {
                         if child.index() < pat.index() {
@@ -2182,7 +2184,7 @@ impl:aggregates FlowLowerer {
             },
             op == RawPatOp.or_op => {
                 for k in 0usize..lo.as(usize) {
-                    let raw? = u.pattern_word(hi.as(usize) + k) else { break; }
+                    let raw? = self.unit.*.pattern_word(hi.as(usize) + k) else { break; }
                     if PatId.new(raw) is child? do {
                         if child.index() < pat.index() {
                             self
@@ -2204,16 +2206,16 @@ impl:aggregates FlowLowerer {
                 var count = lo.as(usize);
                 var cursor = hi.as(usize);
                 if op == RawPatOp.record {
-                    count = u.pattern_word(cursor).unwrap_or(0u32).as(usize);
+                    count = self.unit.*.pattern_word(cursor).unwrap_or(0u32).as(usize);
                     cursor += 1usize;
                 }
                 for fi in 0usize..count {
                     var fidx = fi.as(u32);
                     if op == RawPatOp.anon_record {
-                        fidx = u.pattern_word(cursor).unwrap_or(fidx);
+                        fidx = self.unit.*.pattern_word(cursor).unwrap_or(fidx);
                         cursor += 1usize;
                     }
-                    let raw? = u.pattern_word(cursor) else { break; }
+                    let raw? = self.unit.*.pattern_word(cursor) else { break; }
                     cursor += 1usize;
                     if PatId.new(raw) is child? do {
                         if child.index() < pat.index() {

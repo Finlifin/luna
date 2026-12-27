@@ -159,7 +159,13 @@ fn populate_aarch64_veneers(
     plan: *GlobalLinkPlan,
     products: Slice<*CguProduct>,
     order: Slice<usize>,
-) -> ![AllocErr, HydrateErr] void {
+) -> ![AllocErr, HydrateErr] void
+where
+    requires separated(plan.veneer_sites.buffer(), products'reach),
+    requires separated(plan.veneers.buffer(), products'reach),
+    requires separated(plan.veneer_sites.buffer(), order),
+    requires separated(plan.veneers.buffer(), order),
+{
     var next_off: u64 = 0u64;
     for sorted_i in 0usize..order.len() {
         let prod = products[order[sorted_i].*].*;
@@ -217,7 +223,7 @@ fn populate_aarch64_veneers(
 -- the zero-payload planner.
 fn plan_direct_products(
     products: Slice<*CguProduct>,
-    order: Slice<usize>,
+    order: *Vec<usize>,
     strings: *StringPool,
     config: LinkConfig,
     native_icf: bool,
@@ -233,12 +239,12 @@ fn plan_direct_products(
         no_fold.enable_icf = false;
         var graph = collect_link_graph(headers.as_slice(), strings, no_fold)!;
         if not config.is_pie and not config.emit_got_for_globals {
-            fold_native_functions(graph.ref, products, order)!;
+            fold_native_functions(graph.ref, products, order.as_slice())!;
         }
         layout_collected_link_graph(headers.as_slice(), strings, config, graph)!
     }
     if config.arch == .aarch64 {
-        let (first_caller, needed) = find_out_of_range_aarch64_calls(plan.ref, products, order)!;
+        let (first_caller, needed) = find_out_of_range_aarch64_calls(plan.ref, products, order.as_slice())!;
         if needed > 0usize {
             let collected2 = collect_link_graph(headers.as_slice(), strings, config)!;
             plan =
@@ -250,7 +256,7 @@ fn plan_direct_products(
                     .veneer_after_sec = first_caller,
                     .veneer_slot_count = needed,
                 )!;
-            populate_aarch64_veneers(plan.ref, products, order)!;
+            populate_aarch64_veneers(plan.ref, products, order.as_slice())!;
         }
     }
     plan
@@ -362,6 +368,7 @@ pub fn hydrate_link_parallel(
     config: LinkConfig,
 ) -> ![AllocErr, HydrateErr] LinkedImageOutput
 where
+    requires separated(strings.meta_view(), flprod_buffers'reach),
     outcomes strings.intern_io_outcomes() and read(flprod_buffers, flprod_buffers'reach, config'reach),
 {
     config.os match {
@@ -460,7 +467,7 @@ where
     }
 
     let order = sort_indices_by_cgu_key(keys.as_slice())!;
-    let plan = plan_direct_products(products, order.as_slice(), strings, owned_cfg, native_icf)!;
+    let plan = plan_direct_products(products, order.ref, strings, owned_cfg, native_icf)!;
     let total_bytes = plan.elf_layout.total_file_bytes.as(usize);
     var image = alloc_zeroed_bytes(total_bytes)!;
 
@@ -505,7 +512,8 @@ pub fn link_path_parallel(
     config: LinkConfig,
 ) -> ![AllocErr, HydrateErr] LinkedElfOutput
 where
-    outcomes strings.intern_io_outcomes() and read(flprod_buffers, config'reach),
+    requires separated(strings.meta_view(), flprod_buffers'reach),
+    outcomes strings.intern_io_outcomes() and read(flprod_buffers, flprod_buffers'reach, config'reach),
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
     let ident_copy = String.try_from_str(config.codesig_ident)!;

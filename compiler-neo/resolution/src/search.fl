@@ -313,7 +313,9 @@ where
 
         let shape = if cand.assumed.is_some() { Shape {} } else { self.precision(entry)! }
         return error TrialErr.Budget while shape.slots > self.fuel.*;
-        let foreign_track = cand.track.is_some() and query.phase == .runtime_phase;
+        -- Rollback can revoke the borrowed arguments carried by query.
+        let phase = query.phase;
+        let foreign_track = cand.track.is_some() and phase == .runtime_phase;
         let saved_qualifier = self.open_qualifier.*;
         self.open_qualifier.* = null;
         let mark = self.inf.*.checkpoint();
@@ -336,7 +338,7 @@ where
             },
             e => return error e,
         }
-        Observation.ready(cand, shape.depth(), args, query.phase)
+        Observation.ready(cand, shape.depth(), args, phase)
     }
 
     fn publish(*self, rank: *Ranking, result: !TrialErr Observation) -> !TrialErr void {

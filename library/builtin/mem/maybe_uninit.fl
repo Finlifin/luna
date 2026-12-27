@@ -24,7 +24,10 @@ impl MaybeUninit<T> where T {
         MaybeUninit<T> { raw: zeroed_storage(T) }
     }
 
-    pub fn new(value: T) -> MaybeUninit<T> {
+    pub fn new(value: T) -> MaybeUninit<T>
+    where
+        outcomes system(),
+    {
         var slot = unsafe { MaybeUninit<T>.uninit() }
         unsafe { raw_write(slot.as_mut_ptr(), value) }
         slot

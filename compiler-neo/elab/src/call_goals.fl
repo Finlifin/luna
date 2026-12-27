@@ -107,7 +107,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
-    fn schedule_bounds(*self, source: UnitInput, decl: DeclId, metas: Slice<InferTermId>) -> !ElabErr void {
+    fn schedule_bounds(*self, source: UnitInput, decl: DeclId, metas: *Vec<InferTermId>) -> !ElabErr void {
         return while metas.is_empty();
         let owner? = source.owner(decl) else { return; }
         return while not requirements.constrained(source, owner.node);
@@ -121,7 +121,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 continue while not has(node.flags, 1024u16);
                 let subject =
                     b.ref.binding(node.name.ok_or(ElabErr.InvalidType)!)!.ok_or(ElabErr.InvalidType)!;
-                self.wait_for_bound(b.ref, metas, subject, b.child(edge, 0usize)!)!;
+                self.wait_for_bound(b.ref, metas.as_slice(), subject, b.child(edge, 0usize)!)!;
                 continue;
             }
             continue while not (node.element matches .clause(.requires_clause));
@@ -129,7 +129,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let id = b.child(edge, j)!;
                 continue while infra_contracts.op<fc>(source, id) != ":-";
                 let subject = b.resolve(b.child(id, 0usize)!)!;
-                self.wait_for_bound(b.ref, metas, subject, b.child(id, 1usize)!)!;
+                self.wait_for_bound(b.ref, metas.as_slice(), subject, b.child(id, 1usize)!)!;
             }
         }
     }
@@ -416,7 +416,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn gather(
         *self,
         sig: TermId,
-        metas: Slice<InferTermId>,
+        metas: *Vec<InferTermId>,
         env: RuntimeEnvId,
         source: UnitInput,
         target: ?DeclId,
@@ -445,7 +445,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             if cursor == args.len() and delayed.is_some() {
                 let context = delayed.unwrap().expected;
                 let result = delayed.unwrap().operand;
-                if self.apply_type(result.core, metas, result.env).is_none() {
+                if self.apply_type(result.core, metas.as_slice(), result.env).is_none() {
                     -- An unrelated numeric argument must not strip the
                     -- wrapper from a result-only type parameter.
                     var hint = context;
@@ -459,7 +459,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             break;
                         }
                     }
-                    self.infer_argument(result.core, hint, metas, result.env)!;
+                    self.infer_argument(result.core, hint, metas.as_slice(), result.env)!;
                 }
             }
             let last_number = args.len() + numbers.len();
@@ -502,7 +502,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             let formal = self.signature_term(sig, 2usize + a.index)!;
-            var expected = self.apply_type(formal, metas, env);
+            var expected = self.apply_type(formal, metas.as_slice(), env);
             if expected is domain? do {
                 expected = self.reduce_type_call(domain)!;
             }
@@ -516,7 +516,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 {
                     let optional =
                         self.literal_context(delayed.unwrap().expected).ok_or(ElabErr.InvalidType)!;
-                    self.infer_argument(formal, optional, metas, env)!;
+                    self.infer_argument(formal, optional, metas.as_slice(), env)!;
                     expected = optional;
                 }
                 if self.numeric_default(a.source) is fallback? do {
@@ -527,8 +527,8 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
                     let inner =
                         self.operand_type(TypeRef.with_env(formal, env)).ok_or(ElabErr.InvalidType)!;
-                    self.infer_argument(inner.core, TypeRef.pure_core(fallback), metas, inner.env)!;
-                    expected = self.apply_type(formal, metas, env);
+                    self.infer_argument(inner.core, TypeRef.pure_core(fallback), metas.as_slice(), inner.env)!;
+                    expected = self.apply_type(formal, metas.as_slice(), env);
                     if expected is domain? do {
                         expected = self.reduce_type_call(domain)!;
                     }
@@ -538,12 +538,12 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             if expected.is_none() and not a.defaulted and self.kind(a.source) == .closure {
                 var inputs = Vec<TypeRef>.new();
-                let target = self.closure_input(formal, metas, env, inputs.ref)! {
+                let target = self.closure_input(formal, metas.as_slice(), env, inputs.ref)! {
                     luna_pool.FreezeErr.UnresolvedMeta(_) => {
                         schedule
                             .submit(
                                 || -> #await_fact GoalStep {
-                                    self.resume_closure(a, i, formal, metas, env)#
+                                    self.resume_closure(a, i, formal, metas.as_slice(), env)#
                                 },
                             )! {
                             err => return error failed(err),
@@ -558,7 +558,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     open_results.push(i);
                     continue;
                 }
-                args[i].value.* = self.closure_argument(a, formal, metas, env, target, inputs.as_slice())!;
+                args[i].value.* = self.closure_argument(a, formal, metas.as_slice(), env, target, inputs.as_slice())!;
                 continue;
             }
 
@@ -572,7 +572,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let default_mark = self.default_params.len();
             if a.defaulted {
                 if target is d? do {
-                    self.bind_default_params(source, d, a.index, args.as_slice(), metas)! {
+                    self.bind_default_params(source, d, a.index, args.as_slice(), metas.as_slice())! {
                         err => {
                             self.default_params.truncate(default_mark);
                             self.staging.* = previous;
@@ -602,7 +602,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let error_formal =
                     fc.pool.tag_of(formal_inner.core) matches .error_qualified;
                 let inf_mark = self.unit.*.inf.checkpoint();
-                let inferred = self.infer_argument(formal, argument, metas, env);
+                let inferred = self.infer_argument(formal, argument, metas.as_slice(), env);
                 inferred! {
                     ElabErr.TypeMismatch => {
                         self.unit.*.inf.rollback(inf_mark);
@@ -614,10 +614,10 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             .infer_argument(
                                 formal_payload.core,
                                 actual_payload,
-                                metas,
+                                metas.as_slice(),
                                 formal_payload.env,
                             )!;
-                        let applied? = self.apply_type(formal, metas, env) else {
+                        let applied? = self.apply_type(formal, metas.as_slice(), env) else {
                             return error ElabErr.TypeMismatch;
                         }
                         let target_ty = self.reduce_type_call(applied)!;
@@ -638,7 +638,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             var published = false;
 
             for j in 0usize..metas.len() {
-                let .meta(m) = u.inf.term(metas[j].*).unwrap() else { continue; }
+                let .meta(m) = u.inf.term(metas.as_slice()[j].*).unwrap() else { continue; }
                 let key = WaitKey.meta_var(m);
 
                 if u.inf.solution(m).is_none() {

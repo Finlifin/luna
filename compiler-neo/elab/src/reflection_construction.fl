@@ -70,20 +70,22 @@ fn unpack(
     types: Slice<TypeRef>,
     output: *Vec<BodyOperand>,
 ) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    var owned_types = Vec<TypeRef>.new();
+    owned_types.extend_from_slice(types);
     let source =
         state
             .value_operand(dest.body.ty_of(fields).ok_or(ElabErr.InvalidExpression)!)
             .ok_or(ElabErr.InvalidType)!;
     if source.core == TermId.ty_unit or source.core == TermId.ty_void {
-        return error ElabErr.TypeMismatch while not types.is_empty();
+        return error ElabErr.TypeMismatch while not owned_types.is_empty();
         return fields;
     }
 
     let shape = state.shape(source)!;
-    return error ElabErr.TypeMismatch while shape.element.is_some() or shape.len != types.len();
+    return error ElabErr.TypeMismatch while shape.element.is_some() or shape.len != owned_types.len();
     var pieces = Vec<PatId>.new();
-    for i in 0usize..types.len() {
-        let t = types[i].*;
+    for i in 0usize..owned_types.len() {
+        let t = owned_types.as_slice()[i].*;
         return error ElabErr.TypeMismatch while shape.ref.at(i) != t;
         let meta = LocalMeta {
             name: SymId.empty,

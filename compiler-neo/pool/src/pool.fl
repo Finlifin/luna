@@ -89,7 +89,13 @@ impl SemanticPool {
     -- Safety: a joined resident epoch owns all slabs and interning shards.
     -- No outstanding reader, borrowed payload, or worker may span the switch.
     -- Mounted images can import local terms and must use a fresh world.
-    pub unsafe fn relink_declarations(*self, keys: canonical.DeclKeys) -> bool {
+    pub unsafe fn relink_declarations(*self, keys: canonical.DeclKeys) -> bool
+    where
+        outcomes
+            realloc_effect(self, union_view(self.intern_view(), self.decl_keys), DefaultAllocator.default)
+                and read(.external)
+                and write(.external),
+    {
         return false while self.mounted.len() != 0usize;
 
         -- IDs assigned by per-worker cursors are not a topological order.
@@ -215,7 +221,10 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
     pub fn allocated_chunk_count(*self) -> u32 = self.local.allocated_chunk_count();
 
-    pub fn collect_local_terms(*self, out: *Vec<TermId>) {
+    pub fn collect_local_terms(*self, out: *Vec<TermId>)
+    where
+        outcomes read(self, .external) and modify(out) and kill(out.buffer()) and heap_effect(),
+    {
         self.local.collect_local_terms(out);
     }
 
@@ -766,7 +775,10 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         data: u32,
         words: Slice<u32>,
         local: ?*PoolLocal,
-    ) -> ![AllocErr, PoolErr] TermId {
+    ) -> ![AllocErr, PoolErr] TermId
+    where
+        outcomes self.intern_local_outcomes(alloc, local) and read(words),
+    {
         -- A substitution or a solver rewrite can close an open width.
         -- Normalize at the common interning boundary, before hashing.
         if tag == RawTermTag.primitive_application {

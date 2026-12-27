@@ -1,3 +1,4 @@
+use verification.read;
 use bindings.{str_byte, str_byte_length, try_u32_to_char}
 use mem.raw;
 use mem.slice.Slice;
@@ -123,7 +124,10 @@ pub pure fn is_unicode_whitespace(ch: char) -> bool {
     }
 }
 
-pub fn validate_utf8(bytes: Slice<u8>) -> !Utf8Err void {
+pub fn validate_utf8(bytes: Slice<u8>) -> !Utf8Err void
+where
+    outcomes read(bytes'reach) and system(),
+{
     let len = bytes.len();
     var i: usize = 0;
     while i < len {

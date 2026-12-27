@@ -76,24 +76,35 @@ where
         slab.as_str().slice(range.start.as(u64), range.end.as(u64))
     }
 
-    fn append(*self, text: str) -> !AllocErr TextRange {
+    fn append(*self, text: str) -> !AllocErr StringKey {
         let bytes? = builtin.compiler.try_u64_to_usize(text.byte_length()) else { return error AllocErr.InvalidLayout; }
         let count = self.slab_count();
         if count > 0usize {
             let last = self.slabs.get_ref(count - 1usize).unwrap();
             let start = last.len();
 
-            -- Never grow a published slab, even when appending its own slice.
+            -- Reserve the range before modifying an existing slab. Neither
+            -- the source nor any earlier borrowed string can be invalidated.
             if bytes <= last.capacity() - start {
-                last.push_str(text)!;
-                return TextRange { slab: count - 1usize, start: start, end: start + bytes }
+                let span = TextRange { slab: count - 1usize, start: start, end: start + bytes }
+                let key = self.ranges.try_insert(span)!;
+                if not last.push_str_within_capacity(text) {
+                    builtin.control.runtime_abort();
+                }
+                return StringKey { key: key }
             }
         }
         let cap = if bytes > self.slab_bytes.* { bytes } else { self.slab_bytes.* }
         var fresh = String<.A = A, .allocator = alloc>.with_capacity(cap)!;
         fresh.push_str(text)!;
-        self.slabs.try_push(fresh)!;
-        TextRange { slab: count, start: 0usize, end: bytes }
+        -- Finish the fallible work before publishing the new slab.
+        self.slabs.try_reserve(1usize)!;
+        let span = TextRange { slab: count, start: 0usize, end: bytes }
+        let key = self.ranges.try_insert(span)!;
+        if self.slabs.push_within_capacity(fresh) is _? do {
+            builtin.control.runtime_abort();
+        }
+        StringKey { key: key }
     }
 
     -- Restore precisely the byte prefix described by the committed ranges.
@@ -115,14 +126,7 @@ where
     where
         outcomes self.insert_effect(alloc, text),
     {
-        let span = self.append(text)!;
-        let key = self.ranges.try_insert(span)! {
-            _ as err => {
-                self.trim_slabs();
-                return error err;
-            },
-        }
-        StringKey { key: key }
+        self.append(text)
     }
 
     pub fn insert(*self, text: str) -> !DecideAllocErr(alloc) StringKey

@@ -25,6 +25,15 @@ spec fn opt_map_outcomes(opt: ?T, f: %c fn(T) -> R) -> MemoryEffect where T, R, 
     }
 }
 
+-- The eager fallback is consumed on both paths. Its destructor runs only
+-- when a present payload is returned instead.
+spec fn opt_unwrap_or_outcomes(opt: ?T, fallback: T) -> MemoryEffect where T {
+    opt match {
+        _? => fallback'drop_outcomes,
+        null => empty_effect(),
+    }
+}
+
 spec fn opt_or_else_view(opt: ?T, fallback: %c fn() -> R) -> MemoryView where T, R, c: Type.vars.Closure {
     union_view(opt'reach, fallback()'call_view)
 }
@@ -113,7 +122,9 @@ pub trait OptionalOps where T {
     where
         requires T :- Eq;
 
-    fn unwrap_or(self, fallback: T) -> T;
+    fn unwrap_or(self, fallback: T) -> &self &fallback T
+    where
+        outcomes opt_unwrap_or_outcomes(self, fallback);
     fn unwrap_or_else(self, fallback: %c fn() -> T) -> &opt_or_else_view(self, fallback) T
     where
         c: Type.vars.Closure,
@@ -212,7 +223,7 @@ pub trait OptionalOps where T {
 }
 
 pub trait OptionalUnwrap :- OptionalOps<T> where T {
-    fn unwrap(self) -> T;
+    fn unwrap(self) -> T where outcomes system();
     fn expect(self, message: str) -> T;
     unsafe fn unwrap_unchecked(self) -> T;
 }
@@ -257,7 +268,9 @@ impl OptionalOps<T> for ?T where T {
             null => false,
         }
 
-    fn unwrap_or(self, fallback: T) -> T =
+    fn unwrap_or(self, fallback: T) -> &self &fallback T
+    where
+        outcomes opt_unwrap_or_outcomes(self, fallback) =
         self match {
             value? => value,
             null => fallback,
@@ -532,7 +545,9 @@ impl OptionalOps<T> for ?T where T {
 }
 
 impl OptionalUnwrap<T> for ?T where T {
-    fn unwrap(self) -> T =
+    fn unwrap(self) -> T
+    where
+        outcomes system() =
         self match {
             value? => value,
             null => runtime_panic("called unwrap() on an absent optional value"),

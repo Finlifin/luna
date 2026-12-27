@@ -192,41 +192,41 @@ test nested_effect_and_callable_carriers_use_frozen_declarations {
     let eff_default = resolver.resolve(TypeRef.with_env(eff_deferred, default_env)).unwrap();
     std.panic.assert(eff_default.row_emptied);
     std.panic.assert(eff_default.ty.env.is_empty());
-    std.panic.assert_eq(pool.tag_of(eff_default.ty.core), RawTermTag.effect_qualified);
-    std.panic.assert_eq(pool.extra_word(eff_default.ty.core, 0usize), TermId.ty_u32.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.tag_of(eff_default.ty.core), RawTermTag.effect_qualified);
+    std.panic.assert_eq(fc.ref.pool.extra_word(eff_default.ty.core, 0usize), TermId.ty_u32.raw_u32());
 
     let eff_custom = resolver.resolve(TypeRef.with_env(eff_deferred, custom_env)).unwrap();
     std.panic.assert(not eff_custom.row_emptied);
     std.panic.assert(eff_custom.ty.env.is_empty());
-    let eff_custom_inner = TermId.from_raw(pool.extra_word(eff_custom.ty.core, 0usize).unwrap()).unwrap();
-    std.panic.assert_eq(pool.tag_of(eff_custom_inner), RawTermTag.error_qualified);
-    std.panic.assert_eq(pool.extra_word(eff_custom_inner, 2usize), alloc_term.raw_u32());
+    let eff_custom_inner = TermId.from_raw(fc.ref.pool.extra_word(eff_custom.ty.core, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(fc.ref.pool.tag_of(eff_custom_inner), RawTermTag.error_qualified);
+    std.panic.assert_eq(fc.ref.pool.extra_word(eff_custom_inner, 2usize), alloc_term.raw_u32());
 
     -- Pure function & optional carriers resolve deferred return types without leaking holes.
-    let product = pool.application(RawTermTag.nominal, op_decl, [TermId.ty_u8, deferred].as_slice());
+    let product = fc.ref.pool.application(RawTermTag.nominal, op_decl, [TermId.ty_u8, deferred].as_slice());
     let fn_words = [deferred.raw_u32(), 1u32, product.raw_u32(), 0u32];
-    let fn_core = pool.intern(RawTermTag.function, 0u32, fn_words.as_slice());
-    let pure_fn = pool.alloc_term(RawTermTag.pure_function, fn_core.raw_u32());
+    let fn_core = fc.ref.pool.intern(RawTermTag.function, 0u32, fn_words.as_slice());
+    let pure_fn = fc.ref.pool.alloc_term(RawTermTag.pure_function, fn_core.raw_u32());
     let fn_default = resolver.resolve(TypeRef.with_env(pure_fn, default_env)).unwrap();
     std.panic.assert(not fn_default.row_emptied);
     std.panic.assert(fn_default.ty.env.is_empty());
-    std.panic.assert_eq(pool.tag_of(fn_default.ty.core), RawTermTag.pure_function);
-    let inner_fn = TermId.from_raw(pool.data_of(fn_default.ty.core)).unwrap();
-    std.panic.assert_eq(pool.extra_word(inner_fn, 0usize), TermId.ty_u32.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.tag_of(fn_default.ty.core), RawTermTag.pure_function);
+    let inner_fn = TermId.from_raw(fc.ref.pool.data_of(fn_default.ty.core)).unwrap();
+    std.panic.assert_eq(fc.ref.pool.extra_word(inner_fn, 0usize), TermId.ty_u32.raw_u32());
 
-    let parameter = item(pool, inner_fn, 2usize).unwrap();
-    std.panic.assert_eq(pool.extra_word(parameter, 3usize), TermId.ty_u32.raw_u32());
+    let parameter = item(fc.ref.pool, inner_fn, 2usize).unwrap();
+    std.panic.assert_eq(fc.ref.pool.extra_word(parameter, 3usize), TermId.ty_u32.raw_u32());
     let custom = resolver.resolve(TypeRef.with_env(pure_fn, custom_env)).unwrap();
-    let custom_fn = TermId.from_raw(pool.data_of(custom.ty.core)).unwrap();
-    let custom_param = item(pool, custom_fn, 2usize).unwrap();
-    let custom_nested = item(pool, custom_param, 3usize).unwrap();
+    let custom_fn = TermId.from_raw(fc.ref.pool.data_of(custom.ty.core)).unwrap();
+    let custom_param = item(fc.ref.pool, custom_fn, 2usize).unwrap();
+    let custom_nested = item(fc.ref.pool, custom_param, 3usize).unwrap();
     std.panic.assert_eq(custom_nested, eff_custom_inner);
 
-    let opt_deferred = pool.alloc_term(RawTermTag.optional, deferred.raw_u32());
+    let opt_deferred = fc.ref.pool.alloc_term(RawTermTag.optional, deferred.raw_u32());
     let opt_default = resolver.resolve(TypeRef.with_env(opt_deferred, default_env)).unwrap();
     std.panic.assert(opt_default.ty.env.is_empty());
-    std.panic.assert_eq(pool.tag_of(opt_default.ty.core), RawTermTag.optional);
-    std.panic.assert_eq(pool.data_of(opt_default.ty.core), TermId.ty_u32.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.tag_of(opt_default.ty.core), RawTermTag.optional);
+    std.panic.assert_eq(fc.ref.pool.data_of(opt_default.ty.core), TermId.ty_u32.raw_u32());
 
 }
 
@@ -270,27 +270,27 @@ test closed_identity_decisions_preserve_distinct_carriers {
     std.panic.assert_eq(row_def.ty, TypeRef.pure_core(TermId.val_empty_error_row));
 
     -- Case 2: distinct global singleton retains [err_ty].
-    let other_env = pool.intern_env([RuntimeAtom.global_addr(custom_global)].as_slice());
+    let other_env = fc.ref.pool.intern_env([RuntimeAtom.global_addr(custom_global)].as_slice());
     let res_other = resolver.resolve(TypeRef.with_env(deferred, other_env)).unwrap();
     std.panic.assert(not res_other.row_emptied);
-    std.panic.assert_eq(pool.tag_of(res_other.ty.core), RawTermTag.error_qualified);
-    std.panic.assert_eq(pool.extra_word(res_other.ty.core, 2usize), err_ty.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.tag_of(res_other.ty.core), RawTermTag.error_qualified);
+    std.panic.assert_eq(fc.ref.pool.extra_word(res_other.ty.core, 2usize), err_ty.raw_u32());
 
     -- Case 3: non-global runtime carrier (rigid_param) retains [err_ty].
     let runtime_env =
-        pool.intern_env([RuntimeAtom { kind: .rigid_param, payload_a: 99u32, payload_b: 0u32 }].as_slice());
+        fc.ref.pool.intern_env([RuntimeAtom { kind: .rigid_param, payload_a: 99u32, payload_b: 0u32 }].as_slice());
     let res_rt = resolver.resolve(TypeRef.with_env(deferred, runtime_env)).unwrap();
     std.panic.assert(not res_rt.row_emptied);
-    std.panic.assert_eq(pool.tag_of(res_rt.ty.core), RawTermTag.error_qualified);
-    std.panic.assert_eq(pool.extra_word(res_rt.ty.core, 2usize), err_ty.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.tag_of(res_rt.ty.core), RawTermTag.error_qualified);
+    std.panic.assert_eq(fc.ref.pool.extra_word(res_rt.ty.core, 2usize), err_ty.raw_u32());
     let row_rt = resolver.resolve(TypeRef.with_env(err_row, runtime_env)).unwrap();
-    std.panic.assert_eq(pool.tag_of(row_rt.ty.core), RawTermTag.error_row);
-    std.panic.assert_eq(pool.extra_word(row_rt.ty.core, 1usize), err_ty.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.tag_of(row_rt.ty.core), RawTermTag.error_row);
+    std.panic.assert_eq(fc.ref.pool.extra_word(row_rt.ty.core, 1usize), err_ty.raw_u32());
 
     -- Case 4: uninstantiated type argument fails closed with PendingComptimeType.
-    let open_e = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let open_e = fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let open_recipe =
-        pool
+        fc.ref.pool
             .intern(
                 RawTermTag.comptime_call,
                 0u32,
@@ -304,7 +304,7 @@ test closed_identity_decisions_preserve_distinct_carriers {
                 ]
                     .as_slice(),
             );
-    let open_def = pool.error_result(TermId.ty_void, [open_recipe].as_slice());
+    let open_def = fc.ref.pool.error_result(TermId.ty_void, [open_recipe].as_slice());
     std
         .panic
         .assert(
@@ -401,7 +401,7 @@ test closed_identity_decisions_preserve_distinct_carriers {
     std.panic.assert(fc.ref.decls.set_body(nom_decl, nb.finish(n_branch).unwrap()));
 
     let nom_recipe =
-        pool
+        fc.ref.pool
             .intern(
                 RawTermTag.comptime_call,
                 0u32,
@@ -415,14 +415,14 @@ test closed_identity_decisions_preserve_distinct_carriers {
                 ]
                     .as_slice(),
             );
-    let nom_deferred = pool.error_result(TermId.ty_void, [nom_recipe].as_slice());
+    let nom_deferred = fc.ref.pool.error_result(TermId.ty_void, [nom_recipe].as_slice());
     let n_res_def = resolver.resolve(TypeRef.with_env(nom_deferred, def_env)).unwrap();
     std.panic.assert_eq(n_res_def.ty, TypeRef.pure_core(TermId.ty_void));
     std.panic.assert(n_res_def.row_emptied);
     let n_res_rt = resolver.resolve(TypeRef.with_env(nom_deferred, runtime_env)).unwrap();
     std.panic.assert(not n_res_rt.row_emptied);
-    std.panic.assert_eq(pool.tag_of(n_res_rt.ty.core), RawTermTag.error_qualified);
-    std.panic.assert_eq(pool.extra_word(n_res_rt.ty.core, 2usize), err_ty.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.tag_of(n_res_rt.ty.core), RawTermTag.error_qualified);
+    std.panic.assert_eq(fc.ref.pool.extra_word(n_res_rt.ty.core, 2usize), err_ty.raw_u32());
 }
 
 test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
@@ -602,7 +602,7 @@ test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
 
     -- width = 16 -> 16 -> 8 -> 4 -> 2 -> [err_ty] via `next_width` helper + bitwise `and_op`
     let r16 =
-        pool
+        fc.ref.pool
             .intern(
                 RawTermTag.comptime_call,
                 0u32,
@@ -611,16 +611,16 @@ test instance_evaluates_recursive_comptime_arithmetic_width_div_two {
                     TermId.ty_error_row.raw_u32(),
                     0u32,
                     2u32,
-                    pool.alloc_term(RawTermTag.val_int, 16u32).raw_u32(),
+                    fc.ref.pool.alloc_term(RawTermTag.val_int, 16u32).raw_u32(),
                     err_ty.raw_u32(),
                 ]
                     .as_slice(),
             );
-    let d16 = pool.error_result(TermId.ty_void, [r16].as_slice());
+    let d16 = fc.ref.pool.error_result(TermId.ty_void, [r16].as_slice());
     let res16 = resolver.resolve(TypeRef.pure_core(d16)).unwrap();
     std.panic.assert(not res16.row_emptied);
-    std.panic.assert_eq(pool.tag_of(res16.ty.core), RawTermTag.error_qualified);
-    std.panic.assert_eq(pool.extra_word(res16.ty.core, 2usize), err_ty.raw_u32());
+    std.panic.assert_eq(fc.ref.pool.tag_of(res16.ty.core), RawTermTag.error_qualified);
+    std.panic.assert_eq(fc.ref.pool.extra_word(res16.ty.core, 2usize), err_ty.raw_u32());
 }
 
 fn contains_associated_type(pool: *SemanticPool, term: TermId, depth: usize) -> bool {

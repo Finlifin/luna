@@ -505,7 +505,10 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.append_into_cursor(state.chunk_id, state.cursor, state.limit, tag, data, words, hash, prev)
     }
 
-    fn collect_local_terms(*self, out: *Vec<TermId>) {
+    fn collect_local_terms(*self, out: *Vec<TermId>)
+    where
+        outcomes read(self, .external) and modify(out) and kill(out.buffer()) and heap_effect(),
+    {
         let limit = self.next_chunk.load(.acquire);
         let max_l1 = ((limit.as(usize) + DIR_L2_LEN - 1usize) / DIR_L2_LEN).min(DIR_L1_LEN);
         for l1 in 0usize..max_l1 {

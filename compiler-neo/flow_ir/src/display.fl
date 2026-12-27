@@ -304,6 +304,12 @@ fn write_node_sexpr(
                 } else if graph.packet_aux(pkt, pos) == FLOW_RET_ABI_SRET {
                     output.write_str(" (return-abi sret)")!;
                 }
+                hot.flags.call_abi() match {
+                    .inherited => {},
+                    .platform => output.write_str(" (call-abi c)")!,
+                    .flurry_fast => output.write_str(" (call-abi flurry_fast)")!,
+                    .cold_cc => output.write_str(" (call-abi cold)")!,
+                }
                 if hot.flags.has_explicit_sret() {
                     if graph.call_abi_attr(nid) is attr? do {
                         if attr.sret_arg is sv? do {

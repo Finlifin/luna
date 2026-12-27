@@ -505,7 +505,10 @@ where
         }
     }
 
-    fn capture(*self, source: Slice<T>) -> !AllocErr void {
+    fn capture(*self, source: Slice<T>) -> !AllocErr void
+    where
+        outcomes modify(self.first) and self.tail.grow_effect(alloc) and read(source) and connect(source, self),
+    {
         for i in 0usize..source.len().min(4usize) {
             self.first[i].* = source[i].*;
         }
@@ -514,9 +517,12 @@ where
         }
     }
 
-    fn append_to(*self, dst: *Vec<T, .A = A, .allocator = alloc>) -> !AllocErr void {
+    fn append_to(*self, dst: *Vec<T, .A = A, .allocator = alloc>) -> !AllocErr void
+    where
+        outcomes read(self) and dst.grow_effect(alloc),
+    {
         for i in 0usize..4usize {
-            let id? = self.first[i].* else { return; }
+            let id? = self.first.get(i).unwrap() else { return; }
             dst.try_push(id)!;
         }
         dst.try_extend_from_slice(self.tail.as_slice())
@@ -627,20 +633,36 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     }
 
     pub fn inst_count(*self) -> usize = self.hot.len();
-    pub fn block_count(*self) -> usize = self.blocks.len();
-    pub fn vreg_count(*self) -> usize = self.vreg_classes.len();
+    pub fn block_count(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.blocks.len()
+    }
+    pub fn vreg_count(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.vreg_classes.len()
+    }
     pub fn spill_slot_count(*self) -> usize = self.spill_slots.len();
     pub fn spl_node_count(*self) -> usize = self.spl_nodes.len();
 
     pub fn opcodes(*self) -> &self.hot_view() Slice<u16> = self.hot.col(.opcode);
 
-    pub fn inst_row(*self, id: MachInstId) -> ?MachInstHotRow {
+    pub fn inst_row(*self, id: MachInstId) -> ?MachInstHotRow
+    where
+        outcomes read(self) and system(),
+    {
         let i = id.index();
         return null while i >= self.hot.len();
         self.hot.get(i)
     }
 
-    pub fn inst_operands(*self, id: MachInstId) -> &self.operands_view() Slice<MachOperand> {
+    pub fn inst_operands(*self, id: MachInstId) -> &self.operands_view() Slice<MachOperand>
+    where
+        outcomes read(self) and system(),
+    {
         let row? = self.inst_row(id) else { return Slice<MachOperand>.empty(); }
         let s = row.operands.start_usize();
         let e = row.operands.end_usize();
@@ -652,19 +674,28 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         self.blocks.get_ref(id.index())
     }
 
-    pub fn block_inst_slice(*self, id: MachBlockId) -> &self.block_insts.buffer() Slice<MachInstId> {
+    pub fn block_inst_slice(*self, id: MachBlockId) -> &self.block_insts.buffer() Slice<MachInstId>
+    where
+        outcomes read(self) and system(),
+    {
         let b? = self.blocks.get(id.index()) else { return Slice<MachInstId>.empty(); }
         let all = self.block_insts.as_slice();
         all.slice(b.insts.start_usize(), b.insts.end_usize()).unwrap_or(Slice<MachInstId>.empty())
     }
 
-    pub fn block_param_slice(*self, id: MachBlockId) -> &self.block_params.buffer() Slice<VReg> {
+    pub fn block_param_slice(*self, id: MachBlockId) -> &self.block_params.buffer() Slice<VReg>
+    where
+        outcomes read(self) and system(),
+    {
         let b? = self.blocks.get(id.index()) else { return Slice<VReg>.empty(); }
         let all = self.block_params.as_slice();
         all.slice(b.params.start_usize(), b.params.end_usize()).unwrap_or(Slice<VReg>.empty())
     }
 
-    pub fn block_succ_slice(*self, id: MachBlockId) -> &self.block_succs.buffer() Slice<MachBlockId> {
+    pub fn block_succ_slice(*self, id: MachBlockId) -> &self.block_succs.buffer() Slice<MachBlockId>
+    where
+        outcomes read(self) and system(),
+    {
         let b? = self.blocks.get(id.index()) else { return Slice<MachBlockId>.empty(); }
         let all = self.block_succs.as_slice();
         all.slice(b.succs.start_usize(), b.succs.end_usize()).unwrap_or(Slice<MachBlockId>.empty())
@@ -680,7 +711,10 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         *self,
         from: MachBlockId,
         succ_pos: usize,
-    ) -> &self.edge_args.buffer() Slice<VReg> {
+    ) -> &self.edge_args.buffer() Slice<VReg>
+    where
+        outcomes read(self) and system(),
+    {
         let b? = self.blocks.get(from.index()) else { return Slice<VReg>.empty(); }
         let succs = self.block_succ_slice(from);
         return Slice<VReg>.empty() while succ_pos >= succs.len();

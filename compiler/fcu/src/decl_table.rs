@@ -626,12 +626,16 @@ pub enum SignatureGuarantee<'a> {
     Kill(u32),
     Reach(u32, &'a [u32]),
     Empty,
+    /// The entire result has an explicitly empty reachability bound.
+    ReachEmpty,
     KillInterior(u32),
     KillAllocation(u32),
     KillInteriorPath(u32, &'a [u32]),
     KillAllocationPath(u32, &'a [u32]),
     ReachNested(u32),
-    /// The sole result target is the allocation of an inline field.
+    /// A result target borrows storage owned by the elements of an inline field.
+    ReachNestedPath(u32, &'a [u32]),
+    /// A result target borrows the allocation of an inline field.
     ReachAllocation(u32, &'a [u32]),
     /// A sole explicit refcell target denotes an inline slot, not the
     /// independently managed allocation of its descriptor.
@@ -711,6 +715,7 @@ impl<'a> SignatureGuarantee<'a> {
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
             Self::Empty => out.push(5),
+            Self::ReachEmpty => out.push(45),
             Self::KillAllocation(slot) => out.extend([23, slot]),
             Self::ReachNested(slot) => out.extend([24, slot]),
             Self::KillInterior(slot) => out.extend([6, slot]),
@@ -718,12 +723,14 @@ impl<'a> SignatureGuarantee<'a> {
             Self::KillAllocationPath(slot, []) => out.extend([23, slot]),
             Self::KillInteriorPath(slot, path)
             | Self::KillAllocationPath(slot, path)
+            | Self::ReachNestedPath(slot, path)
             | Self::ReachAllocation(slot, path)
             | Self::ReachSlot(slot, path) => {
                 let tag = match self {
                     Self::KillInteriorPath(..) => 27,
                     Self::KillAllocationPath(..) => 28,
                     Self::ReachSlot(..) => 43,
+                    Self::ReachNestedPath(..) => 44,
                     _ => 29,
                 };
                 out.extend([tag, slot, path.len() as u32]);
@@ -763,6 +770,7 @@ impl<'a> SignatureGuarantee<'a> {
             Some(match tag {
                 2 => Self::System,
                 5 => Self::Empty,
+                45 => Self::ReachEmpty,
                 _ => {
                     let (&slot, rest) = words.split_first()?;
                     words = rest;
@@ -815,7 +823,7 @@ impl<'a> SignatureGuarantee<'a> {
                         17 => Self::GhostAlignment(slot, *words.split_off_first()?),
                         13 => Self::ReachStatic(slot),
                         14 => Self::ReachSubset(slot, *words.split_off_first()?),
-                        8..=11 | 27..=29 | 43 => {
+                        8..=11 | 27..=29 | 43 | 44 => {
                             let n = *words.split_off_first()? as usize;
                             let path = words.split_off(..n)?;
                             match tag {
@@ -826,6 +834,7 @@ impl<'a> SignatureGuarantee<'a> {
                                 27 => Self::KillInteriorPath(slot, path),
                                 28 => Self::KillAllocationPath(slot, path),
                                 43 => Self::ReachSlot(slot, path),
+                                44 => Self::ReachNestedPath(slot, path),
                                 _ => Self::ReachAllocation(slot, path),
                             }
                         }
@@ -1320,4 +1329,25 @@ fn projected_connections_preserve_destination_and_following_guarantees() {
             .next()
             .is_none()
     );
+}
+
+#[test]
+fn allocation_paths_preserve_independent_depths() {
+    use SignatureGuarantee::*;
+    let facts = [
+        ReachAllocation(0, &[3, 4]),
+        ReachNestedPath(0, &[3, 44]),
+        ReachNested(1),
+        ReachEmpty,
+        System,
+    ];
+    let mut words = Vec::new();
+    for fact in facts {
+        fact.encode(&mut words);
+    }
+    assert_eq!(
+        SignatureGuarantee::decode(&words).collect::<Vec<_>>(),
+        facts
+    );
+    assert!(SignatureGuarantee::decode(&[44, 0, 2, 3]).next().is_none());
 }

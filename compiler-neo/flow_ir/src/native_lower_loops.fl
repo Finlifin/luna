@@ -151,7 +151,9 @@ fn subtree_jumps_to_active_loop(
         or .effect_run(h)
         or .effect_handle(
             h,
-        ) => subtree_jumps_to_active_loop(unit, h.computation, target_label, outer_loops, next_d),
+        ) =>
+            subtree_jumps_to_active_loop(unit, h.computation, target_label, outer_loops, next_d)
+                or inst_list_jumps_to_active_loop(unit, h.handlers, 0usize, target_label, outer_loops, next_d),
         .error_elim(ec) => {
             return true while subtree_jumps_to_active_loop(
                 unit,
@@ -1089,7 +1091,7 @@ impl:loops FlowLowerer {
                         }
                     }
                 }
-                let val = self.lower_inst(rid, arm_body)!;
+                let val = self.lower_join_input(rid, arm_body, span, origin)!;
                 if merge_slot is slot? do {
                     let vty = self.unit.*.ty_of(arm_body).unwrap_or(self.ty_u64.*);
                     if not is_void_or_unit_term(vty.term()) {
@@ -1688,6 +1690,20 @@ impl:loops FlowLowerer {
         }
     }
 
+    -- The region that produced the value owns the transfer. At the join
+    -- only a FlowValId remains and the move source cannot be reconstructed.
+    fn lower_join_input(
+        *self,
+        rid: FlowRegionId,
+        source: IirInstId,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !LoweringErr FlowValId {
+        let value = self.lower_inst(rid, source)!;
+        self.clear_move_flag(rid, source, span, origin);
+        value
+    }
+
     fn lower_if_expr(
         *self,
         rid: FlowRegionId,
@@ -1704,10 +1720,10 @@ impl:loops FlowLowerer {
         -- Direct SSA `gamma_branch` merge when both arms produce a value (ZERO merge_slot).
         if produces_val {
             if br.no is no_id? do {
-                let yes_v = self.lower_inst(then_rid, br.yes)!;
+                let yes_v = self.lower_join_input(then_rid, br.yes, span, inst)!;
                 let res_yes = [yes_v];
                 self.set_region_results(then_rid, res_yes.as_slice())!;
-                let no_v = self.lower_inst(else_rid, no_id)!;
+                let no_v = self.lower_join_input(else_rid, no_id, span, inst)!;
                 let res_no = [no_v];
                 self.set_region_results(else_rid, res_no.as_slice())!;
                 let gamma_nid =
@@ -1834,6 +1850,31 @@ impl:loops FlowLowerer {
         self.emit_const_unit(rid, span)
     }
 
+    -- Both an in-frame exit and a transfer from a direct handler
+    -- invalidate this iteration and stop every loop inside the target.
+    fn land_loop_exit(
+        *self,
+        rid: FlowRegionId,
+        target_idx: usize,
+        again: FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) {
+        let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+        var i = self.loops.len();
+        while i > target_idx {
+            i -= 1usize;
+            let lp = self.loops.get(i).unwrap();
+            if lp.cont_slot is cs? do {
+                let next = if i == target_idx { again } else { zero }
+                self.emit_mem_store(rid, cs, next, self.ty_u64.*, 0i32, false, span, inst);
+            }
+            if lp.iter_active_slot is active? do {
+                self.emit_mem_store(rid, active, zero, self.ty_u64.*, 0i32, false, span, inst);
+            }
+        }
+    }
+
     fn finish_break_expr(
         *self,
         rid: FlowRegionId,
@@ -1842,7 +1883,7 @@ impl:loops FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> FlowValId {
+    ) -> !LoweringErr FlowValId {
         let u = self.unit.*;
         if self.find_active_loop_idx(lv.label) is target_idx? do {
             let target = self.loops.get(target_idx).unwrap();
@@ -1856,18 +1897,14 @@ impl:loops FlowLowerer {
                     self.emit_mem_store(rid, slot, val, rty, 0i32, false, span, inst);
                 }
             }
-            let zero = self.emit_const_int(rid, self.ty_bool.*, 0u64, span);
-            let count = self.loops.len() - target_idx;
-            for step in 0usize..count {
-                let idx = self.loops.len() - 1usize - step;
-                let lp = self.loops.get(idx).unwrap();
-                if lp.cont_slot is cs? do {
-                    self.emit_mem_store(rid, cs, zero, self.ty_u64.*, 0i32, false, span, inst);
-                }
-                if lp.iter_active_slot is ias? do {
-                    self.emit_mem_store(rid, ias, zero, self.ty_u64.*, 0i32, false, span, inst);
-                }
-            }
+            let again = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            self.land_loop_exit(rid, target_idx, again, span, inst);
+            return self.emit_const_unit(rid, span);
+        }
+        if self.lexical_return_channel() is dest? do {
+            return error LoweringErr.InvalidLowering while val_opt.is_some();
+            let code = (lv.label.index().as(u64) + 1u64) * 2u64;
+            self.finish_direct_return(rid, dest, span, inst, .code = code)!;
             return self.emit_const_unit(rid, span);
         }
         self.emit_early_exit(rid, .break_loop, val_opt, ty, span, inst);
@@ -1897,22 +1934,15 @@ impl:loops FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> FlowValId {
+    ) -> !LoweringErr FlowValId {
         if self.find_active_loop_idx(label) is target_idx? do {
-            let zero = self.emit_const_int(rid, self.ty_bool.*, 0u64, span);
-            let one = self.emit_const_int(rid, self.ty_bool.*, 1u64, span);
-            let count = self.loops.len() - target_idx;
-            for step in 0usize..count {
-                let idx = self.loops.len() - 1usize - step;
-                let lp = self.loops.get(idx).unwrap();
-                if lp.cont_slot is cs? do {
-                    let next_v = if idx > target_idx { zero } else { one }
-                    self.emit_mem_store(rid, cs, next_v, self.ty_u64.*, 0i32, false, span, inst);
-                }
-                if lp.iter_active_slot is ias? do {
-                    self.emit_mem_store(rid, ias, zero, self.ty_u64.*, 0i32, false, span, inst);
-                }
-            }
+            let again = self.emit_const_int(rid, self.ty_u64.*, 1u64, span);
+            self.land_loop_exit(rid, target_idx, again, span, inst);
+            return self.emit_const_unit(rid, span);
+        }
+        if self.lexical_return_channel() is dest? do {
+            let code = (label.index().as(u64) + 1u64) * 2u64 + 1u64;
+            self.finish_direct_return(rid, dest, span, inst, .code = code)!;
             return self.emit_const_unit(rid, span);
         }
         self.emit_early_exit(rid, .continue_loop, null, ty, span, inst);

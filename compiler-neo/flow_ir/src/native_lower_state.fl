@@ -17,7 +17,7 @@ use luna_base.{ExtraSlice, ItemRelSpan, SymId}
 use luna_body_ir.LocalIdx;
 use graph.{FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
-use ops.{EarlyExitKind, FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowIntBinOp, FlowNodeFlags, FlowOpKind, FlowScalarConvKind, OverflowMode, RegionKind}
+use ops.{EarlyExitKind, FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowIntBinOp, FlowCallAbi, FlowNodeFlags, FlowOpKind, FlowScalarConvKind, OverflowMode, RegionKind}
 use luna_iir.{IirInstId, IirInstView}
 use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeId}
 use native_lower.{
@@ -795,7 +795,9 @@ impl:state FlowLowerer {
         args: Slice<FlowValId>,
         span: ItemRelSpan,
         origin: ?IirInstId,
+        .abi: FlowCallAbi = .inherited,
     ) -> FlowValId {
+        let flags = FlowNodeFlags.STATEFUL_PACKET.with_call_abi(abi);
         let imp_idx = self.intern_import(callee_sym);
         let st = [self.state_plan.io_chain.*];
         let single_ty = [ty];
@@ -818,7 +820,7 @@ impl:state FlowLowerer {
                     .emit_packet(
                         rid,
                         .apply_direct,
-                        FlowNodeFlags.STATEFUL_PACKET.with_explicit_sret(true),
+                        flags.with_explicit_sret(true),
                         ty,
                         full_args.as_slice(),
                         st.as_slice(),
@@ -835,7 +837,7 @@ impl:state FlowLowerer {
                 .emit_packet(
                     rid,
                     .apply_direct,
-                    FlowNodeFlags.STATEFUL_PACKET,
+                    flags,
                     ty,
                     args,
                     st.as_slice(),

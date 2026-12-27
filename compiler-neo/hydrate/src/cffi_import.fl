@@ -53,11 +53,14 @@ pub struct ExternalObjUnit {
     pub has_c_tls: bool,
 }
 
-fn intern_bytes_name(raw: Slice<u8>, strings: *StringPool) -> ![AllocErr, CffiImportErr] SymId {
+fn intern_bytes_name(raw: Slice<u8>, strings: *StringPool) -> ![AllocErr, CffiImportErr] SymId
+where
+    outcomes modify(strings) and kill(strings.meta_view()) and heap_effect() and read(raw),
+{
     let text = std.text.from_utf8(raw.ref)! {
         _ => return error CffiImportErr.InvalidObject,
     }
-    strings.try_intern(text)! {
+    strings.try_generated(text)! {
         luna_base.BaseErr.SymbolTableOverflow => return error CffiImportErr.InvalidObject,
         luna_base.BaseErr.BufferOverflow => return error CffiImportErr.InvalidObject,
         luna_base.BaseErr.InvalidUtf8Slice => return error CffiImportErr.InvalidObject,
@@ -73,7 +76,8 @@ pub fn import_elf64_object(
     .expected_arch: ?ElfArch = null,
 ) -> ![AllocErr, CffiImportErr] ExternalObjUnit
 where
-    outcomes strings.intern_outcomes() and read(data),
+    requires separated(strings.meta_view(), data),
+    outcomes modify(strings) and kill(strings.meta_view()) and heap_effect() and read(data),
 {
     let obj = ObjectFile.parse(data)! {
         _ => return error CffiImportErr.InvalidObject,
@@ -164,7 +168,9 @@ pub fn import_static_archive(
     strings: *StringPool,
 ) -> ![AllocErr, CffiImportErr] Vec<ExternalObjUnit>
 where
-    outcomes strings.intern_outcomes() and read(archive_bytes, needed_symbols),
+    requires separated(strings.meta_view(), archive_bytes),
+    requires separated(strings.meta_view(), archive_bytes'reach),
+    outcomes modify(strings) and kill(strings.meta_view()) and heap_effect() and read(archive_bytes, needed_symbols),
 {
     let ar = Archive.parse(archive_bytes)! {
         _ => return error CffiImportErr.InvalidArchive,
@@ -255,7 +261,8 @@ pub fn extract_so_soname(
     strings: *StringPool,
 ) -> ![AllocErr, CffiImportErr] ?SymId
 where
-    outcomes strings.intern_outcomes() and read(so_bytes),
+    requires separated(strings.meta_view(), so_bytes),
+    outcomes modify(strings) and kill(strings.meta_view()) and heap_effect() and read(so_bytes),
 {
     return null while so_bytes.len() < 64usize;
     let shoff = rd64(so_bytes, 40usize)!.as(usize);
@@ -314,7 +321,8 @@ pub fn import_shared_library(
     .prefer_elf_soname: bool = false,
 ) -> ![AllocErr, CffiImportErr] SharedLibraryImport
 where
-    outcomes strings.intern_outcomes() and read(so_bytes, soname),
+    requires separated(strings.meta_view(), so_bytes),
+    outcomes modify(strings) and kill(strings.meta_view()) and heap_effect() and read(so_bytes, soname),
 {
     return error CffiImportErr.InvalidSharedLibrary while so_bytes.len() < 64usize;
     return error CffiImportErr.InvalidSharedLibrary while so_bytes[0usize].* != 0x7Fu8
@@ -340,7 +348,7 @@ where
     let soname_sym = if elf_soname is embedded? do {
         embedded
     } else {
-        strings.try_intern(soname)! {
+        strings.try_generated(soname)! {
             luna_base.BaseErr.SymbolTableOverflow => return error CffiImportErr.InvalidSharedLibrary,
             luna_base.BaseErr.BufferOverflow => return error CffiImportErr.InvalidSharedLibrary,
             luna_base.BaseErr.InvalidUtf8Slice => return error CffiImportErr.InvalidSharedLibrary,
@@ -719,7 +727,7 @@ pub fn resolve_external_shared_libs(
     strings: *StringPool,
 ) -> ![AllocErr, CffiImportErr] Vec<SharedLibraryImport>
 where
-    outcomes strings.intern_outcomes() and read(extra_libs, extra_search_dirs),
+    outcomes modify(strings) and kill(strings.meta_view()) and heap_effect() and read(extra_libs, extra_search_dirs),
 {
     var libs = Vec<SharedLibraryImport>.new();
     for i in 0usize..extra_libs.len() {

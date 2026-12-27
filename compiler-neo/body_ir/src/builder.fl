@@ -80,7 +80,7 @@ impl BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         self.body.rollback(mark)
     }
 
-    pub fn finish(self, root: ExprId) -> !BodyErr BodyIr<.A = A, .allocator = alloc> {
+    pub fn finish(self, root: ExprId) -> &self.body'reach !BodyErr BodyIr<.A = A, .allocator = alloc> {
         return error BodyErr.InvalidExpression while root.index() >= self.ref.body.expr_count();
         self.root_at(root);
         self.body

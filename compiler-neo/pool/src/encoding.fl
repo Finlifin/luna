@@ -320,7 +320,7 @@ fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
             }
 
             i == 2usize
-                or i >= (if (tag matches .associated_type or .associated_value) { 4usize } else { 5usize })
+                or i >= (if tag matches .associated_type or .associated_value { 4usize } else { 5usize })
         },
 
         .comptime_call => {

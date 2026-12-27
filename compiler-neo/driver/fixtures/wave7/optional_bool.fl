@@ -1,0 +1,16 @@
+fn maybe(value: bool, valid: bool) -> ?bool {
+    return null while not valid;
+    value
+}
+
+fn classify(value: ?bool) -> i32 {
+    let bit? = value else { return 2i32; }
+    if bit { 1i32 } else { 0i32 }
+}
+
+pub fn main() -> i32 {
+    return 1i32 while classify(maybe(false, true)) != 0i32;
+    return 2i32 while classify(maybe(true, true)) != 1i32;
+    return 3i32 while classify(maybe(true, false)) != 2i32;
+    42i32
+}

@@ -148,7 +148,14 @@ impl Clone for FlowValId {
 impl Copy for FlowValId {}
 
 impl Eq for FlowValId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self) and read(other),
+    {
+        self.*.raw_u32() == other.*.raw_u32()
+    }
 }
 
 impl Ord for FlowValId {

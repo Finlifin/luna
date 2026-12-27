@@ -533,7 +533,14 @@ impl:rows Binder {
             fc.pool.subst_term(raw_domain, method_subst.as_slice(), .local = self.pool_local.*).core
         }
 
-        return error ElabErr.InvalidType while is_view and domain != TermId.ty_memory_view;
+        -- A return qualifier asks for a view, even when its source is
+        -- a spec returning a pointer. Store the adapted result domain in
+        -- the recipe. The declaration retains its actual return type.
+        if is_view and domain != TermId.ty_memory_view {
+            return error ElabErr.InvalidType while fc.pool.tag_of(domain) != RawTermTag.pointer;
+            return error ElabErr.InvalidType while input.builtin_root.is_some()
+                and ingest.builtin_trait(fc, input, "AsCell").is_none();
+        }
         if invoke {
             requirements
                 .application(
@@ -561,7 +568,7 @@ impl:rows Binder {
         }
         var words = Vec<u32>.new();
         words.push(d.raw_u32());
-        words.push(domain.raw_u32());
+        words.push(if is_view { TermId.ty_memory_view.raw_u32() } else { domain.raw_u32() });
         words.push(types.len().as(u32));
         words.push(args.len().as(u32));
 

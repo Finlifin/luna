@@ -191,6 +191,8 @@ where
                     or pkt.state_in.len() != 1u32 or pkt.state_out.len() != 1u32
                     or graph.packet_state_in(pkt, 0usize) != graph.packet_state_out(pkt, 0usize);
             }
+            return error FlowErr.MalformedPacket while hot.flags.call_abi() != .inherited
+                and not (hot.op matches .apply_direct or .apply_indirect);
             if hot.flags.has_explicit_sret() {
                 if hot.op == .apply_direct {
                     return error FlowErr.MalformedPacket while pkt.val_in.len_usize() < 1usize

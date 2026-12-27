@@ -56,6 +56,154 @@ test possible_kill_across_a_join_invalidates_only_overlapping_views {
     );
 }
 
+test stored_record_effects_select_the_original_operand_and_preserve_its_address {
+    repair(
+        7302u16,
+        "use std.prelude.*; struct Store { left: u32, right: u32 } struct Update { target: "
+        "*Store, unrelated: *Store } derive Clone, Copy for Update; impl Update { pub fn "
+        "apply(self) where outcomes kill(self.target.left) { } } struct Read { value: *u32 } fn "
+        "stale(condition: bool) -> u32 { var store = Store { left: 1u32, right: 2u32 } var "
+        "other = Store { left: 3u32, right: 4u32 } let change = Update { target: store.ref, "
+        "unrelated: other.ref } let read = if condition { Read { value: store.ref.left } } else "
+        "{ Read { value: other.ref.left } } change.apply(); read.value.* }",
+        "use std.prelude.*; struct Store { left: u32, right: u32 } struct Update { target: "
+        "*Store, unrelated: *Store } derive Clone, Copy for Update; impl Update { pub fn "
+        "apply(self) where outcomes kill(self.target.left) { } } fn twice() -> u32 { var store "
+        "= Store { left: 1u32, right: 2u32 } var other = Store { left: 3u32, right: 4u32 } let "
+        "change = Update { target: store.ref, unrelated: other.ref } let right = "
+        "store.ref.right; let independent = other.ref.left; change.apply(); change.apply(); "
+        "right.* + independent.* }",
+        .sysroot = "library",
+    );
+}
+
+test an_empty_element_is_disjoint_only_if_it_cannot_implement_the_bound {
+    repair(
+        7302u16,
+        "use std.prelude.*; trait Check {} struct Empty {} struct Handle {} impl Check for "
+        "Handle {} fn touch(x: *T) -> usize where T :- Check { 1usize } fn overlapping(dst: "
+        "*Vec<Handle>) -> usize where A :- Check, quote t: lift *A { dst.reserve(1usize); "
+        "touch(t) }",
+        "use std.prelude.*; trait Check {} struct Empty {} struct Handle {} impl Check for "
+        "Handle {} fn touch(x: *T) -> usize where T :- Check { 1usize } fn separate(dst: "
+        "*Vec<Empty>) -> usize where A :- Check, quote t: lift *A { dst.reserve(1usize); "
+        "touch(t) }",
+        .sysroot = "library",
+    );
+}
+
+test copied_optionals_keep_exactly_the_dependencies_of_their_payload {
+    repair(
+        7304u16,
+        "use std.prelude.*; enum Slot { root, entry } derive Clone, Copy for Slot; struct Id "
+        "where Kind { raw: Slot } derive Clone, Copy for Id<Kind> where Kind; struct Domain {} "
+        "use std.mem.{AllocErr, Allocator} struct Table where A :- Allocator, quote alloc: lift "
+        "*A { rows: Vec<?*u32, .A = A, .allocator = alloc>, } impl Table<A, alloc> where A :- "
+        "Allocator, quote alloc: lift *A { pub fn snapshot(*self) -> !AllocErr Self { var dst = "
+        "Self { rows: Vec<?*u32, .A = A, .allocator = alloc>.new() } "
+        "dst.rows.try_extend_from_slice(self.rows.as_slice())!; dst } }",
+        "use std.prelude.*; enum Slot { root, entry } derive Clone, Copy for Slot; struct Id "
+        "where Kind { raw: Slot } derive Clone, Copy for Id<Kind> where Kind; struct Domain {} "
+        "use std.mem.{AllocErr, Allocator} struct Table where A :- Allocator, quote alloc: lift "
+        "*A { rows: Vec<?Id<Domain>, .A = A, .allocator = alloc>, } impl Table<A, alloc> where "
+        "A :- Allocator, quote alloc: lift *A { pub fn snapshot(*self) -> !AllocErr Self { var "
+        "dst = Self { rows: Vec<?Id<Domain>, .A = A, .allocator = alloc>.new() } "
+        "dst.rows.try_extend_from_slice(self.rows.as_slice())!; dst } }",
+        .sysroot = "library",
+    );
+}
+
+test a_merged_receiver_selects_a_field_on_the_original_pointee {
+    repair(
+        7302u16,
+        "use std.prelude.*; struct Store { left: u32, right: u32 } struct Update { target: "
+        "*Store } derive Clone, Copy for Update; impl Update { pub fn apply(self) where "
+        "outcomes kill(self.target.right) { } } fn maybe_stale(condition: bool) -> u32 { var "
+        "store = Store { left: 1u32, right: 2u32 } var other = Store { left: 3u32, right: 4u32 "
+        "} let change = if condition { Update { target: store.ref } } else { Update { target: "
+        "other.ref } } let read = store.ref.right; change.apply(); read.* }",
+        "use std.prelude.*; struct Store { left: u32, right: u32 } struct Update { target: "
+        "*Store } derive Clone, Copy for Update; impl Update { pub fn apply(self) where "
+        "outcomes kill(self.target.right) { } } fn maybe_stale(condition: bool) -> u32 { var "
+        "store = Store { left: 1u32, right: 2u32 } var other = Store { left: 3u32, right: 4u32 "
+        "} let change = if condition { Update { target: store.ref } } else { Update { target: "
+        "other.ref } } let read = store.ref.left; change.apply(); read.* }",
+        .sysroot = "library",
+    );
+}
+
+test a_match_result_preserves_which_receiver_field_was_invalidated {
+    repair(
+        7302u16,
+        "use std.prelude.*; struct Store { left: u32, right: u32 } struct Update { target: "
+        "*Store } derive Clone, Copy for Update; impl Update { pub fn apply(self) where "
+        "outcomes kill(self.target.right) { } } fn maybe_stale(condition: bool) -> u32 { var "
+        "store = Store { left: 1u32, right: 2u32 } var other = Store { left: 3u32, right: 4u32 "
+        "} let change = condition match { true => Update { target: store.ref }, false => Update "
+        "{ target: other.ref }, } let read = store.ref.right; change.apply(); read.* }",
+        "use std.prelude.*; struct Store { left: u32, right: u32 } struct Update { target: "
+        "*Store } derive Clone, Copy for Update; impl Update { pub fn apply(self) where "
+        "outcomes kill(self.target.right) { } } fn maybe_stale(condition: bool) -> u32 { var "
+        "store = Store { left: 1u32, right: 2u32 } var other = Store { left: 3u32, right: 4u32 "
+        "} let change = condition match { true => Update { target: store.ref }, false => Update "
+        "{ target: other.ref }, } let read = store.ref.left; change.apply(); read.* }",
+        .sysroot = "library",
+    );
+}
+
+test empty_records_still_alias_when_they_satisfy_the_bound {
+    repair(
+        7302u16,
+        "use std.prelude.*; trait Check {} struct Handle { n: u32 } impl Check for Empty {} "
+        "struct Empty {} impl Clone for Empty { spec fn clone_view(*self) -> MemoryView { "
+        "empty_view() } fn clone(*self) -> Self { Empty {} } } fn touch(x: *T) -> usize where T "
+        ":- Check { 1usize } fn test_empty(dst: *Vec<Empty>) -> usize where A :- Check, quote "
+        "t: lift *A { dst.reserve(1usize); touch(t) }",
+        "use std.prelude.*; trait Check {} struct Handle { n: u32 } impl Check for Handle {} "
+        "struct Empty {} impl Clone for Empty { spec fn clone_view(*self) -> MemoryView { "
+        "empty_view() } fn clone(*self) -> Self { Empty {} } } fn touch(x: *T) -> usize where T "
+        ":- Check { 1usize } fn test_empty(dst: *Vec<Empty>) -> usize where A :- Check, quote "
+        "t: lift *A { dst.reserve(1usize); touch(t) }",
+        .sysroot = "library",
+    );
+}
+
+test a_user_implemented_clone_view_must_be_proven_empty {
+    repair(
+        7302u16,
+        "use std.prelude.*; trait Check {} struct Handle { n: u32 } impl Check for Handle {} "
+        "struct Empty {} impl Clone for Empty { spec fn clone_view(*self) -> MemoryView { "
+        "self'cell } fn clone(*self) -> &self.* Self { Empty {} } } fn touch(x: *T) -> usize "
+        "where T :- Check { 1usize } fn test_empty(dst: *Vec<Empty>) -> usize where A :- Check, "
+        "quote t: lift *A { dst.reserve(1usize); touch(t) }",
+        "use std.prelude.*; trait Check {} struct Handle { n: u32 } impl Check for Handle {} "
+        "struct Empty {} impl Clone for Empty { spec fn clone_view(*self) -> MemoryView { "
+        "empty_view() } fn clone(*self) -> Self { Empty {} } } fn touch(x: *T) -> usize where T "
+        ":- Check { 1usize } fn test_empty(dst: *Vec<Empty>) -> usize where A :- Check, quote "
+        "t: lift *A { dst.reserve(1usize); touch(t) }",
+        .sysroot = "library",
+    );
+}
+
+test a_named_variant_connects_through_a_stored_pointer {
+    repair(
+        7301u16,
+        "use std.prelude.*; enum Entry { empty, value { count: u32, data: *u32 } } derive "
+        "Clone, Copy for Entry; use std.mem.{Allocator, AllocErr, realloc_effect} struct Dest "
+        "where A :- Allocator, quote alloc: lift *A { rows: Vec<Entry, .A = A, .allocator = "
+        "alloc>, } impl Dest<A, alloc> where A :- Allocator, quote alloc: lift *A { pub fn "
+        "save(*self, args: Slice<Entry>) -> !AllocErr void where outcomes realloc_effect(self, "
+        "self.rows.buffer(), alloc) and read(args) { self.rows.try_extend_from_slice(args)! } }",
+        "use std.prelude.*; enum Entry { empty, value { count: u32, data: u32 } } derive Clone, "
+        "Copy for Entry; use std.mem.{Allocator, AllocErr, realloc_effect} struct Dest where A "
+        ":- Allocator, quote alloc: lift *A { rows: Vec<Entry, .A = A, .allocator = alloc>, } "
+        "impl Dest<A, alloc> where A :- Allocator, quote alloc: lift *A { pub fn save(*self, "
+        "args: Slice<Entry>) -> !AllocErr void where outcomes realloc_effect(self, "
+        "self.rows.buffer(), alloc) and read(args) { self.rows.try_extend_from_slice(args)! } }",
+        .sysroot = "library",
+    );
+}
+
 test an_inferred_field_retains_the_original_borrow {
     repair(
         7302u16,
@@ -1134,6 +1282,52 @@ test descriptor_elements_follow_nested_value_fields_only {
     );
 }
 
+test nested_allocations_transport_elements_but_not_phantom_arguments {
+    let prelude = "use std.collections.Vec; ";
+    let invalid =
+        "struct Phantom where T { tag:usize, } "
+        "impl Phantom<T> where T { pub fn read(*self) -> &self.* T; } "
+        "struct Holder where T { storage:Vec<Phantom<T>>, } "
+        "impl Holder<T> where T :- Copy { pub fn get(*self) -> ?T { "
+        "let row? = self.storage.get_ref(0usize) else { return null; } row.read() } }";
+    let valid =
+        "struct Holder where T { storage:Vec<Vec<T>>, } "
+        "impl Holder<T> where T :- Copy { pub fn get(*self) -> ?T { "
+        "let row? = self.storage.get_ref(0usize) else { return null; } "
+        "let item? = row.get_ref(0usize) else { return null; } item.* } }";
+    repair(
+        7304u16,
+        std.fmt.format("{}{}", prelude, invalid).as_str(),
+        std.fmt.format("{}{}", prelude, valid).as_str(),
+        .sysroot = "library",
+    );
+}
+
+test explicit_concrete_return_contracts_survive_scalar_instantiation {
+    let concrete =
+        "struct Ticket { ordinal:u32, } pub fn make(scope:*u32) -> &scope Ticket { "
+        "Ticket { ordinal:scope.* } } pub fn keep() -> Ticket { var scope=1u32; make(scope.ref) }";
+    let generic =
+        "enum ReadErr { Empty, } struct Ticket where Tag { ordinal:u32, } "
+        "pub fn take(scope:*u32, value:T) -> &scope &value T where T { value } "
+        "pub fn keep() -> !ReadErr Ticket<Tag> where Tag { var scope=1u32; "
+        "let v: !ReadErr Ticket<Tag> = Ticket<Tag> { ordinal:42u32 } take(scope.ref, v) }";
+    repair(7306u16, concrete, generic);
+}
+
+test stored_elements_can_cross_a_guard_without_borrowing_the_guard {
+    let prelude =
+        "use std.sync.{Mutex, Send} struct Store where T { item:T, } "
+        "unsafe impl Send for Store<T> where T :- Send {} "
+        "impl Store<T> where T :- Copy { pub fn get(*self) -> T { self.item.* } } "
+        "struct Outer where T :- Send { table:Mutex<Store<T>>, } "
+        "impl Outer<T> where T :- Copy + Send { ";
+    let body = "{ let guard = self.table.lock(); guard.as_ptr().get() } }";
+    let invalid = std.fmt.format("{}pub fn read(*self, other:*T) -> &other T {}", prelude, body);
+    let valid = std.fmt.format("{}pub fn read(*self) -> T {}", prelude, body);
+    repair(7304u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test error_results_preserve_actual_borrows_across_formal_renaming {
     repair(
         luna_base.diag_codes.E7304.number,
@@ -1948,6 +2142,32 @@ test projected_outcomes_do_not_authorize_a_wrapper_write {
         "pub fn apply(p:*u32,f:fn(*u32)) where outcomes f(p)'call_outcomes { p.* = 1u32; f(p); }",
         "pub fn apply(p:*u32,f:fn(*u32)) where outcomes f(p)'call_outcomes { f(p); }",
     );
+}
+
+test callback_transport_identifies_the_declared_element_storage {
+    let head =
+        "use std.prelude.*; "
+        "struct Buffer where T { base: usize, alt: usize, } "
+        "impl Buffer<T> where T { "
+        "pub spec fn buffer(*self) -> MemoryView { ptr_from_addr<T>(self.base.*)'refcell } ";
+    let tail =
+        "pub fn pop(*self) -> ?T where outcomes modify(self) and kill(self.buffer()) and heap_effect(); "
+        "} struct Log where T { other: Buffer<T>, entries: Buffer<T>, } "
+        "impl Log<T> where T { fn next(*self) -> ?T { self.entries.pop() } "
+        "pub fn replay(*self, undo: %c fn(T)) where c: Type.vars.Closure, "
+        "requires repeatable(undo), requires separated(undo'reach, self.entries.buffer()), "
+        "outcomes modify(self) and read(.external) and write(.external) "
+        "and undo(self.entries.elements().*)'call_outcomes "
+        "and kill(self.entries.buffer(), .external) and system(), "
+        "{ while self.next() is v? do { undo(v); } } }";
+    let element = "pub spec fn elements(*self) -> *T { ptr_from_addr<T>(self.base.*) } ";
+    let other = "pub spec fn elements(*self) -> *T { ptr_from_addr<T>(self.alt.*) } ";
+    let extra = "pub spec fn second(*self) -> MemoryView { ptr_from_addr<T>(self.alt.*)'refcell } ";
+    let good = assemble(head, element, tail);
+    let bad = assemble(head, other, tail);
+    let ambiguous = std.fmt.format("{}{}{}{}", head, element, extra, tail);
+    repair(7301u16, bad.as_str(), good.as_str(), .sysroot = "library");
+    repair(7301u16, ambiguous.as_str(), good.as_str(), .sysroot = "library");
 }
 
 test projected_outcomes_keep_argument_order {
@@ -2838,6 +3058,21 @@ test array_literal_storage_is_separate_from_a_grown_local_buffer {
     let bad = std.fmt.format("{}append(out.ref, out.as_slice()); }}", setup);
     let good = std.fmt.format("{}append(out.ref, [42u32].as_slice()); }}", setup);
     repair(7307u16, bad.as_str(), good.as_str(), .sysroot = "library");
+}
+
+test carried_array_elements_remain_visible_after_borrowing_the_descriptor_table {
+    let head =
+        "use std.prelude.*; "
+        "fn check(dst:*Vec<u32>, inputs:Slice<Slice<u32>>) "
+        "where requires separated(dst.buffer(), inputs'reach) {} "
+        "pub fn run() { var out = Vec<u32>.new(); out.push(1u32); "
+        "var other = Vec<u32>.new(); other.push(2u32); ";
+    let named_bad = assemble(head, "let a = [other.as_slice(), out.as_slice()]; ", "check(out.ref, a.as_slice()); }");
+    let named_ok = assemble(head, "let a = [other.as_slice(), other.as_slice()]; ", "check(out.ref, a.as_slice()); }");
+    let direct_bad = assemble(head, "check(out.ref, [other.as_slice(), out.as_slice()]", ".as_slice()); }");
+    let direct_ok = assemble(head, "check(out.ref, [other.as_slice(), other.as_slice()]", ".as_slice()); }");
+    repair(7307u16, named_bad.as_str(), named_ok.as_str(), .sysroot = "library");
+    repair(7307u16, direct_bad.as_str(), direct_ok.as_str(), .sysroot = "library");
 }
 
 test loop_forks_reset_arm_results_but_preserve_escaped_copies {

@@ -750,6 +750,295 @@ pub fn main() -> i32 { sized(3usize, 8usize) }
 }
 
 #[test]
+fn reading_a_descriptor_field_does_not_read_its_allocator_witness() {
+    let source = r#"
+use std.prelude.*;
+use std.mem.{Allocator, DefaultAllocator}
+
+struct Descriptor
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    first: usize,
+    count: usize,
+    capacity: usize,
+}
+
+impl Descriptor<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn limit(*self, comptime field: Symbol) -> usize
+    where
+        outcomes read(self),
+    {
+        self.capacity.*
+    }
+}
+
+fn demo(ptr: *Descriptor) -> usize {
+    ptr.limit(.capacity)
+}
+
+fn open_query(ptr: *Descriptor<.A = A, .allocator = alloc>) -> usize
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes read(ptr),
+{
+    ptr.limit(.capacity)
+}
+"#;
+    let read = check_source("quoted_descriptor_read", source);
+    assert_eq!(read.error_count, 0, "{:?}", read.diagnostics);
+    let caller = source.replace("outcomes read(ptr)", "outcomes empty_effect()");
+    let forwarded = check_source("quoted_descriptor_call", &caller);
+    assert_has_error_code(&forwarded, 7301, "the caller must allow the actual field read");
+    let denied = source.replace("outcomes read(self)", "outcomes empty_effect()");
+    let empty = check_source("quoted_descriptor_empty", &denied);
+    assert_has_error_code(&empty, 7301, "the actual field read still needs permission");
+}
+
+#[test]
+fn atomic_load_has_a_read_only_memory_contract() {
+    let source = r#"
+use std.sync.atomics.{AtomicUsize, AtomicOrdering}
+use std.prelude.*;
+
+pub fn inspect(counter: *AtomicUsize) -> usize
+where
+    outcomes read(counter) and system(),
+{
+    counter.load(AtomicOrdering.acquire)
+}
+"#;
+    let read = check_source("atomic_load_read", source);
+    assert_eq!(read.error_count, 0, "{:?}", read.diagnostics);
+
+    let store = source.replace(
+        "counter.load(AtomicOrdering.acquire)",
+        "counter.store(9usize, AtomicOrdering.release);\n    counter.load(AtomicOrdering.acquire)",
+    );
+    let write = check_source("atomic_load_write", &store);
+    assert_has_error_code(&write, 7301, "a store cannot satisfy a read-only contract");
+}
+
+#[test]
+fn loaded_pointer_relays_projected_kills_without_proving_separation() {
+    let source = r#"
+use std.prelude.*;
+
+struct Store { values: Vec<u32> }
+impl Store {
+    pub fn append(*self)
+    where outcomes modify(self) and kill(self.values.buffer()) and io_effect(),
+    {
+        self.values.push(42u32);
+    }
+}
+
+struct Cursor where T {
+    store: *Store,
+    spare: ?*T,
+}
+
+impl Cursor<T> where T {
+    fn relay(*self) {
+        self.store.*.append();
+    }
+
+    fn check_bytes(*self, input: Slice<u8>) -> u8 {
+        self.relay();
+        input[0usize].*
+    }
+}
+"#;
+    let good = check_source("loaded_disjoint", source);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+    let alias = source.replace("Slice<u8>) -> u8", "Slice<u32>) -> u32");
+    let bad = check_source("loaded_alias", &alias);
+    assert_has_error_code(
+        &bad,
+        7302,
+        "a loaded storage path can alias the same element type",
+    );
+}
+
+#[test]
+fn allocation_depth_tracks_each_directory_field() {
+    let source = r#"
+use std.prelude.*;
+
+struct Directory { tags: Vec<u32>, rows: Vec<Vec<u8>> }
+impl Directory {
+    pub fn append(*self)
+    where
+        outcomes modify(self) and kill(self.tags.storage_view(), self.rows.buffer()) and io_effect(),
+    {
+        self.tags.clear();
+        self.rows.push(Vec<u8>.new());
+    }
+}
+
+fn observe(dst: *Directory, src: Slice<u8>) -> u8 {
+    dst.append();
+    src[0usize].*
+}
+"#;
+    let good = check_source("sibling_storage", source);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+
+    let retired = source
+        .replace("self.rows.buffer()", "self.rows.storage_view()")
+        .replace("self.rows.push(Vec<u8>.new());", "self.rows.clear();");
+    let bad = check_source("retired_rows", &retired);
+    assert_has_error_code(&bad, 7302, "clearing rows destroys their inner allocations");
+
+    let outer = source.replace("src: Slice<u8>) -> u8", "src: Slice<u32>) -> u32");
+    let bad = check_source("retired_tags", &outer);
+    assert_has_error_code(&bad, 7302, "the sibling tags themselves are retired");
+}
+
+#[test]
+fn wrapped_kills_preserve_fields_and_all_match_arms() {
+    let source = r#"
+use std.prelude.*;
+
+struct Directory { tags: Vec<u32>, rows: Vec<Vec<u8>>, keys: ?Vec<u64> }
+impl Directory {
+    spec fn published(*self) -> MemoryView {
+        self.keys match {
+            keys? => keys.buffer(),
+            null => empty_view(),
+        }
+    }
+
+    spec fn mutations(*self) -> MemoryView {
+        union_view(self.rows.buffer(), self.tags.storage_view(), self.published())
+    }
+
+    pub fn append(*self)
+    where outcomes modify(self) and kill(self.mutations()) and io_effect(),
+    {
+        self.tags.clear();
+        self.rows.push(Vec<u8>.new());
+    }
+}
+
+fn observe(dst: *Directory, src: Slice<u8>) -> u8 {
+    dst.append();
+    src[0usize].*
+}
+"#;
+    let good = check_source("wrapped_kill", source);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+    let retired = source
+        .replace("self.rows.buffer()", "self.rows.storage_view()")
+        .replace("self.rows.push(Vec<u8>.new());", "self.rows.clear();");
+    let bad = check_source("wrapped_retire", &retired);
+    assert_has_error_code(&bad, 7302, "wrapped storage_view retires elements");
+    let other_arm = source.replace("null => empty_view()", "null => self.rows.storage_view()");
+    let bad = check_source("wrapped_match", &other_arm);
+    assert_has_error_code(&bad, 7302, "the null arm can retire the nested rows");
+}
+
+#[test]
+fn allocation_union_preserves_distinct_owner_depths() {
+    let source = r#"
+use std.prelude.*;
+
+struct Directory { prefix: String<>, entries: Vec<String<>> }
+impl Directory {
+    spec fn storage(*self) -> MemoryView {
+        union_view(self.prefix.buffer(), self.entries.elements().buffer())
+    }
+
+    pub fn first(*self, choose_prefix: bool) -> &self.storage() str {
+        if choose_prefix { self.prefix.as_str() } else { self.entries[0usize].as_str() }
+    }
+
+    pub fn grow(*self)
+    where outcomes modify(self) and read(.heap) and write(.heap)
+        and kill(self.entries.buffer()) and kill(.heap) and system()
+    {
+        self.entries.push(String<>.new());
+    }
+}
+
+pub fn main() -> i32 {
+    var d = Directory { prefix: String<>.from_str("held"), entries: Vec<String<>>.new() }
+    d.entries.push(String<>.from_str("held"));
+    let text = d.first(false);
+    d.grow();
+    if text == "held" { 0 } else { 1 }
+}
+"#;
+    let good = check_source("mixed_grow", source);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+    let clear = source
+        .replace("self.entries.buffer()", "self.entries.storage_view()")
+        .replace(
+            "self.entries.push(String<>.new());",
+            "self.entries.clear();",
+        );
+    let bad = check_source("mixed_clear", &clear);
+    assert_has_error_code(&bad, 7302, "the nested strings were dropped");
+    let direct = source
+        .replace("d.first(false)", "d.first(true)")
+        .replace("self.entries.buffer()", "self.prefix.buffer()")
+        .replace(
+            "self.entries.push(String<>.new());",
+            "self.prefix.push_str(\"more\");",
+        );
+    let bad = check_source("mixed_prefix", &direct);
+    assert_has_error_code(&bad, 7302, "the prefix is a direct allocation");
+
+    for (grow_tag, retire_tag, qualifier) in [
+        (
+            "chain_grow",
+            "chain_retire",
+            "&self.entries.elements().buffer() &self.prefix.buffer()",
+        ),
+        (
+            "group_grow",
+            "group_retire",
+            "&(self.prefix.buffer(), self.entries.elements().buffer())",
+        ),
+    ] {
+        let good = check_source(grow_tag, &source.replace("&self.storage()", qualifier));
+        assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+        let bad = check_source(retire_tag, &direct.replace("&self.storage()", qualifier));
+        assert_has_error_code(&bad, 7302, "a nested arm cannot protect the direct arm");
+    }
+
+    // A spec method forwarding an inline pointer does not cross an
+    // allocation boundary, even though its result is a typed pointer.
+    let inline = direct
+        .replace(
+            "spec fn storage",
+            "spec fn header(*self) -> *String<> = self.prefix;\n    spec fn storage",
+        )
+        .replace(
+            "union_view(self.prefix.buffer(), self.entries.elements().buffer())",
+            "self.header().buffer()",
+        )
+        .replace(
+            "if choose_prefix { self.prefix.as_str() } else { self.entries[0usize].as_str() }",
+            "self.prefix.as_str()",
+        );
+    let bad = check_source("inline_owner", &inline);
+    assert_has_error_code(
+        &bad,
+        7302,
+        "an inline pointer cannot grant nested provenance",
+    );
+}
+
+#[test]
 fn nested_allocations_survive_directory_growth_but_not_clear() {
     let source = r#"
 use std.prelude.*;
@@ -785,6 +1074,42 @@ pub fn main() -> i32 {
     if text == "held" { 0 } else { 1 }
 }
 "#;
+    let unindexed = source.replace(
+        "self.entries[0usize].buffer()",
+        "self.entries.elements().buffer()",
+    );
+    let good = check_source("nested_unindexed_grow", &unindexed);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+    let bad = check_source(
+        "nested_unindexed_clear",
+        &unindexed.replace("d.grow();", "d.clear();"),
+    );
+    assert_has_error_code(&bad, 7302, "unindexed elements are retired by clear");
+    let sibling = source
+        .replace(
+            "entries: Vec<String<>> }",
+            "entries: Vec<String<>>, tags: Vec<u32> = Vec<u32>.new() }",
+        )
+        .replace(
+            "kill(self.entries.buffer())",
+            "kill(self.entries.buffer(), self.tags.storage_view())",
+        )
+        .replace(
+            "self.entries.push(String<>.new());",
+            "self.tags.clear(); self.entries.push(String<>.new());",
+        );
+    let good = check_source("nested_sibling", &sibling);
+    assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
+    let bad = check_source(
+        "nested_sibling_retire",
+        &sibling.replace("d.grow();", "d.clear();"),
+    );
+    assert_has_error_code(
+        &bad,
+        7302,
+        "the nested allocation is still invalidated by clear",
+    );
+
     let good = check_source("nested_grow", source);
     assert_eq!(good.error_count, 0, "{:?}", good.diagnostics);
     let bad = check_source("nested_clear", &source.replace("d.grow();", "d.clear();"));

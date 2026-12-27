@@ -1601,9 +1601,10 @@ impl:types Binder {
                             return target.resolve(value);
                         }
 
-                        if scope.hir.expr_tag(e) == .refer {
+                        if infra_eval.relocation_source(scope, value) is source? do {
+                            let (reference, guarded) = source;
                             var target = self.nested(id)!;
-                            return target.address(target.child(value, 0usize)!)!;
+                            return target.address(target.child(reference, 0usize)!, .declaration_guard = guarded)!;
                         }
                     }
 
