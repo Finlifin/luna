@@ -88,7 +88,8 @@ impl IntrinsicCall {
                 null
             },
 
-            .x86_pause or .x86_lfence or .x86_sfence or .x86_mfence or .aarch64_yield_hint => self.cpu_hint(),
+            .x86_pause or .x86_lfence or .x86_sfence or .x86_mfence or .aarch64_yield_hint
+            or .x86_prefetch_t0 or .aarch64_prefetch => self.cpu_hint(),
             .x86_syscall0
             or .x86_syscall1
             or .x86_syscall2
@@ -205,22 +206,33 @@ impl IntrinsicCall {
         let w = self.writer.*;
         let arch = w.frame.module.*.cfg.*.target.arch.*;
         let op = self.op.*;
-        if op == .aarch64_yield_hint {
+        if op matches .aarch64_yield_hint or .aarch64_prefetch {
             return error LlvmBackendErr.UnsupportedIirOp while arch != .aarch64;
         } else {
             return error LlvmBackendErr.UnsupportedIirOp while arch != .x86_64;
         }
-        return error LlvmBackendErr.VerificationFailed while self.ty.* != .unit_type or not self.arguments.is_empty();
+        return error LlvmBackendErr.VerificationFailed while self.ty.* != .unit_type or self.arguments.len() != op.arity();
+        var address = Vec<Operand>.new();
+        if op matches .x86_prefetch_t0 or .aarch64_prefetch {
+            let word = LlvmTypeKind.integer(64u32);
+            let value = self.arguments.*[0usize].*;
+            return error LlvmBackendErr.VerificationFailed while kind_of(value) != word;
+            address.push(value);
+        }
         let source = op match {
             .x86_pause => "pause",
             .x86_lfence => "lfence",
             .x86_sfence => "sfence",
             .x86_mfence => "mfence",
             .aarch64_yield_hint => "yield",
+            .x86_prefetch_t0 => "prefetcht0 ($0)",
+            .aarch64_prefetch => "prfm pldl1keep, [$0]",
             _ => return error LlvmBackendErr.UnsupportedIirOp,
         }
-        let instruction = llvm_kit.InlineAsm { source: source, constraints: "~{memory}" }
-        unsafe { w.ir.builder.inline_asm_void(instruction, Slice<llvm_kit.Value>.empty()) }! {
+        let inputs = w.operands(address.as_slice());
+        let constraints = if address.is_empty() { "~{memory}" } else { "r,~{memory}" }
+        let instruction = llvm_kit.InlineAsm { source: source, constraints: constraints }
+        unsafe { w.ir.builder.inline_asm_void(instruction, inputs.as_slice()) }! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
         null
@@ -462,8 +474,9 @@ test x86_system_calls_preserve_argument_order_and_memory_clobbers {
 test processor_hints_preserve_side_effects_and_architecture {
     let ops = [
         IntrinsicOperation.x86_pause, .x86_lfence, .x86_sfence, .x86_mfence, .aarch64_yield_hint,
+        .x86_prefetch_t0, .aarch64_prefetch,
     ];
-    let names = ["pause", "lfence", "sfence", "mfence", "yield"];
+    let names = ["pause", "lfence", "sfence", "mfence", "yield", "prefetcht0", "prfm"];
     var strings = StringPool.new();
     let compiler = backend.LlvmBackend.open().unwrap();
     for i in 0usize..ops.len() {
@@ -482,12 +495,17 @@ test processor_hints_preserve_side_effects_and_architecture {
         u.unsafe_function = true;
         let origin = ItemRelSpan.direct(1u32, 1u32).unwrap();
         let aux = [family.raw_u32(), i.as(u32), op.code(), 0u32];
-        let data = u.encode(Slice<IirInstId>.empty(), aux.as_slice());
+        var args = Vec<IirInstId>.new();
+        if op matches .x86_prefetch_t0 or .aarch64_prefetch {
+            let ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_usize).unwrap();
+            args.push(u.append(RawIirOp.lit_i64, 128u64, ty, RuntimeEnvId.empty, origin));
+        }
+        let data = u.encode(args.as_slice(), aux.as_slice());
         u.root = u.append(RawIirOp.intrinsic_op, data, u.return_ty, RuntimeEnvId.empty, origin);
         var cfg = tests.config(0u8, .llvm_ir_text);
         let x86 = luna_base.TargetSpec.host_x86_64_linux();
         let arm = luna_base.TargetSpec.aarch64_linux_gnu();
-        cfg.target = if op == .aarch64_yield_hint { arm } else { x86 }
+        cfg.target = if op matches .aarch64_yield_hint or .aarch64_prefetch { arm } else { x86 }
         cfg.info = info.ref;
         var units = Vec<luna_iir.IirUnit>.new();
         units.push(u);
@@ -498,7 +516,7 @@ test processor_hints_preserve_side_effects_and_architecture {
         std.panic.assert(ir.as_str().contains(names[i].*));
         cfg.artifact = .native_object;
         std.panic.assert(not compiler.compile_cgu(group, pool.ref, cfg.ref).unwrap().is_empty());
-        cfg.target = if op == .aarch64_yield_hint { x86 } else { arm }
+        cfg.target = if op matches .aarch64_yield_hint or .aarch64_prefetch { x86 } else { arm }
         std.panic.assert(compiler.compile_cgu(group, pool.ref, cfg.ref) matches error LlvmBackendErr.UnsupportedIirOp);
     }
 }
