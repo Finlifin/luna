@@ -146,7 +146,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let low = self.child(range, 0usize)!;
         let high = self.child(range, 1usize)!;
         let typed = if self.kind(low) == .lit { high } else { low }
-        let t = self.observe_type(typed, null)!;
+        let t = self.value_operand(self.observe_type(typed, null)!).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.TypeMismatch while literals.int_info(fc, t.core).is_none();
         IndexRange {
             low: low,
@@ -684,7 +684,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let mark = self.unit.*.slots.len();
         var setup = Vec<ExprId>.new();
         let bounds = self.iteration_bounds(n, setup.ref)!;
-        let t = self.value_type(bounds.low);
+        let t = self.value_operand(self.value_type(bounds.low)).ok_or(ElabErr.InvalidType)!;
         let void = ty(TermId.ty_void);
         let start = self.materialize(n, bounds.low, .mutable = true, .is_comptime = true)!;
         let end = self.materialize(n, bounds.high, .is_comptime = true)!;
@@ -1236,4 +1236,13 @@ test inline_for_unrolls_fixed_size_const_array {
         }
     }
     std.panic.assert_eq(indices, 3usize);
+}
+
+test comptime_index_uses_the_value_type_of_an_annotated_bound {
+    var code = 0u16;
+    let source =
+        "comptime fn get(i:usize) -> &i usize { i } "
+        "comptime fn run(n:usize) -> usize { var acc=0usize; "
+        "for i in get(n)..n { acc += i; } for i in 0..get(n) { acc += i; } acc }";
+    let _ = expr_tests.program(source, code.ref).unwrap();
 }

@@ -248,8 +248,8 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         -- the user's indexing protocol. Reuse the checked index exactly once.
         if self.phase() == .runtime_phase {
             if ingest.builtin_trait(fc, self.input.*, "Index") is iface? do {
-                let arguments = [self.value_type(index)];
-                if self.trial_method(self.value_type(base), iface, arguments.as_slice(), false)!.is_some() {
+                let arguments = [self.operator_operand(index)!];
+                if self.trial_method(self.operator_operand(base)!, iface, arguments.as_slice(), false)!.is_some() {
                     let op = expr_overloads.Operation { protocol: "Index", member: "index", rhs: true }
                     return self.invoke_operator(n, iface, op, base, index, arguments.as_slice());
                 }
