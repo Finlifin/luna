@@ -153,12 +153,33 @@ CLI 与 MCP/RPC 查询输入使用从 1 开始的行列号，列按 UTF-16 代�
 文件以换行符结束时，结构化位置把 EOF 记作下一行第 1 列。终端源码片段遵循 Stage 0 的 Ariadne 0.5.1 渲染规则。
 LSP 的 `range` 和跨文件 `relatedInformation` 使用从 0 开始的 UTF-16 位置。
 
-诊断默认保留产生顺序。`--errors-first` 将错误排在警告之前，同组内保持原顺序。
+终端的 `text` 和 `concise` 默认采用 `--diagnostic-order target`，先显示目标包的错误，
+再显示其他错误，最后显示警告和提示。同组内保持规范源码顺序。多根工作区不猜测首选包。
+JSON 和 JSONL 默认采用 `--diagnostic-order source`，保留规范顺序和原有截断前缀。
+两种顺序可在四种格式中显式选择。`--errors-first` 在源码顺序下把错误提前，保留各组内部顺序。
+
+已知正在编辑的文件时，加 `--diagnostic-focus PATH` 优先显示该文件的错误。
+可再加 `--diagnostic-line N` 优先显示主位置覆盖该行的错误，行号从 1 开始。
+如果删去分支后错误标在上方的 `match`，指定行没有错误时会优先显示距离该行最近的错误。
+距离相同的错误保持源码顺序。文件按当前工作目录解析，未匹配的文件回退至目标包。
+聚焦启用目标优先顺序，不能与显式 `--diagnostic-order source` 同用。
+例如只看此次调用位置的首条错误时可运行以下命令。
+
+```sh
+luna check app --diagnostic-focus app/src/main.fl --diagnostic-line 15 --max-diagnostics 1
+```
+
+前端只合并级别、错误码、主位置、消息、标签、注记、帮助与修复建议全部一致的报告。
+不同调用点或关联声明仍各自保留。聚焦不会删除其他文件的诊断，也不会修改驻留缓存。
 四种输出格式都先排序再应用 `--max-diagnostics`。限额为 0 仍报告总数及省略数，退出状态按完整结果确定。
 当驱动确认前置步骤阻止函数体检查时，文本会提示 `Check incomplete`，
 JSON 报告和 JSONL 摘要附带 `incomplete`，其中 `blocked_at` 说明中止阶段，
-`body_pass_started` 为 `false`，有入口路径时附带 `entry`。
-缺少该字段不能证明每个函数都已检查。
+`body_pass_started` 为 `false`，有入口路径时附带 `entry`。缺少该字段不能证明每个函数都已检查。
+
+常量或生成器初始化失败后，若签名和布局已完成，驱动会尝试对单一目标包内的独立运行时函数和测试收集诊断。
+已知依赖失败初始化项的函数会跳过。发生恢复时，`incomplete.recovery_attempted` 记录尝试检查的函数体数，
+`recovery_blocked` 记录因初始化依赖被跳过的函数体数。这一轮只收集 elaboration 诊断，
+不发布函数体，不推进正常的契约与资源验证，不允许构建成功。修正前置问题后仍然需要完整重查。
 
 ```sh
 src=compiler-neo/driver/fixtures/wave6_query

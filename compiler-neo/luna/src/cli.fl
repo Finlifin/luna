@@ -94,6 +94,9 @@ fn shared(tree: *Tree, node: usize) -> !AllocErr void {
     tree.options(node, CommonFlags)!;
     tree.options(node, Diagnostics)!;
     tree.option(node, "format", "MODE", "Diagnostics in text, concise, json or jsonl")!;
+    tree.option(node, "diagnostic-order", "ORDER", "target (terminal default) or source (JSON default)")!;
+    tree.option(node, "diagnostic-focus", "FILE", "Show errors in this file first, without filtering other files")!;
+    tree.option(node, "diagnostic-line", "N", "Prefer errors starting on line N of --diagnostic-focus (1-based)")!;
     tree.option(node, "overlay", "FILE=SOURCE", "Replace a source file in memory", .many = true)!;
     tree.option(node, "overlay-json", "PATH", "Read overlays as JSON", .key = "overlay", .many = true)
 }

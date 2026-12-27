@@ -926,7 +926,7 @@ where
             user_inputs.push(input);
         }
 
-        project.analysis.* = requests.AnalysisProgress { entry: project.packages[project.primary.*.index()].entry.* }
+        project.analysis.reset();
         analyze(
             fc, user_inputs.as_slice(), jobs, fuel, discard,
             .cleanup = delayed, .analysis = project.analysis, .inc_ctx = inc_ctx, .cancel = cancel,
@@ -1211,7 +1211,7 @@ where
     let t_elab = timings.mark_opt(prof);
     -- The driver owns this record independently of FCU storage that
     -- can be retired by a resident refresh.
-    project.analysis.* = requests.AnalysisProgress { entry: project.packages[project.primary.*.index()].entry.* }
+    project.analysis.reset();
     let sel =
         compile_resolved(
             fc,

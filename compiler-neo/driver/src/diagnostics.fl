@@ -242,6 +242,12 @@ fn summary(
             out.push_str(",\"incomplete\":{\"blocked_at\":");
             json_quote(out, barrier.description());
             out.push_str(",\"body_pass_started\":false");
+            if reply.analysis.recovery_attempted.* != 0usize or reply.analysis.recovery_blocked.* != 0usize {
+                std.fmt.format_into(
+                    out, ",\"recovery_attempted\":{},\"recovery_blocked\":{}",
+                    reply.analysis.recovery_attempted.*, reply.analysis.recovery_blocked.*,
+                );
+            }
             if reply.analysis.entry.* is entry? do {
                 if reply.sources.name(entry).is_some() {
                     out.push_str(",\"entry\":");
@@ -265,7 +271,9 @@ fn summary(
             }
         }
         std.fmt.format_into(out, ": {} failed.\n", barrier.description());
-        out.push_str("  The function body pass did not run. Fix the prerequisite errors and check again.\n");
+        out.push_str("  The normal function body pass did not run.");
+        reply.analysis.recovery_summary(out);
+        out.push_str(" Fix the prerequisite errors and check again.\n");
     }
 
     if values.omitted != 0usize {
@@ -303,25 +311,73 @@ fn summary(
     }
 }
 
+-- Deleted tokens often leave the diagnostic on an enclosing expression.
+-- Measure the distance to the reported lines, treating the end as exclusive.
+fn line_distance(map: *SourceMap, span: DiagSpan, line: u64) -> usize {
+    let first = map.byte_line_index(span.file, span.start.as(usize)).unwrap_or(usize.MAX);
+    let row = line.saturating_sub(1u64).as(usize);
+    return first - row while row <= first;
+    let last_byte = span.start.saturating_add(span.len.saturating_sub(1u32));
+    let last = map.byte_line_index(span.file, last_byte.as(usize)).unwrap_or(first);
+    row.saturating_sub(last)
+}
+
 -- Select once for all presentation formats. The canonical order remains
--- available to resident queries. No index allocation for the default view.
+-- available to resident queries. Source order needs no index allocation.
 pub struct DiagnosticView {
     pub shown: usize,
     order: Vec<usize>,
 }
 
 impl DiagnosticView {
-    pub fn select(reply: *DriverResponse, limit: usize, .errors_first: bool = false) -> Self {
+    pub fn select(
+        reply: *DriverResponse,
+        limit: usize,
+        .errors_first: bool = false,
+        .target_first: bool = false,
+        .focus: ?str = null,
+        .focus_line: ?u64 = null,
+    ) -> Self {
         let count = limit.min(reply.diagnostics.len());
         var order = Vec<usize>.new();
-        if errors_first and count != 0usize {
-            for errors in [true, false] {
+        let target = target_first or focus.is_some();
+        if (errors_first or target) and count != 0usize {
+            let file = if focus is path? do { query.file_id(reply.sources, path) } else { null }
+            -- Stable partitions over the canonical list. A preference never
+            -- filters diagnostics or changes the resident snapshot. Keep
+            -- errors ahead of warnings even when only a warning has focus.
+            let start = reply.analysis.target_start.*;
+            let end = reply.analysis.target_end.*;
+            var nearest = usize.MAX;
+            if focus_line is line? do {
+                for i in 0usize..reply.diagnostics.len() {
+                    let diag = reply.diagnostics[i];
+                    continue while diag.severity.* != .error_sev or file != diag.primary.file.*;
+                    nearest = nearest.min(line_distance(reply.sources, diag.primary.*, line));
+                    break while nearest == 0usize;
+                }
+            }
+            for bucket in 0usize..5usize {
+                continue while bucket == 0usize and focus_line.is_none();
+                continue while bucket < 2usize and file.is_none();
+                continue while bucket == 2usize and (not target or start == end);
                 for i in 0usize..reply.diagnostics.len() {
                     break while order.len() == count;
-                    if (reply.diagnostics[i].severity.* == .error_sev) == errors {
-                        order.push(i);
+                    let diag = reply.diagnostics[i];
+                    let id = diag.primary.file.*;
+                    let rank = when {
+                        diag.severity.* != .error_sev => 4usize,
+                        file == id => {
+                            if focus_line is line? do {
+                                if line_distance(reply.sources, diag.primary.*, line) == nearest { 0usize } else { 1usize }
+                            } else { 1usize }
+                        },
+                        target and id.index() >= start and id.index() < end => 2usize,
+                        else => 3usize,
                     }
+                    if rank == bucket { order.push(i); }
                 }
+                break while order.len() == count;
             }
         }
         Self { shown: count, order: order }

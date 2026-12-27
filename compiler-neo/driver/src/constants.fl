@@ -3,7 +3,7 @@
     recursion only needs the signatures at elaboration time. A cycle
     through an initializer has no such boundary and must be diagnosed.
 -}
-use luna_base.{CompilerDiag, DeclId, DiagSpan, diag_codes}
+use luna_base.{CompilerDiag, DeclId, DiagSpan, diag_codes, emit_diag}
 use luna_elab.{UnitInput, initializer_dependencies}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.HirNodeId;
@@ -57,11 +57,72 @@ fn cycle(fc: *Fcu, stack: *Vec<Work>, id: DeclId, at: DiagSpan) {
     fc.report(diag);
 }
 
+-- A failed initializer prevents contract registration and verification.
+-- Signatures and layouts are already complete. Inspect independent target
+-- bodies for source errors without entering a body query or publishing IR.
+-- Only explicit diagnostics survive. An unavailable intermediate result
+-- cannot justify a second, generic error at the enclosing declaration.
+fn recover_bodies(
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    state: Slice<InitState>,
+    status: *requests.AnalysisProgress,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void {
+    let base = fc.decls.first_local().as(usize);
+    var pt = PerThread<fc>.new(0u16);
+    var messages = Vec<CompilerDiag>.new();
+    for i in 0usize..inputs.len() {
+        let input = inputs[i].*;
+        let file = input.hir.file.*.index();
+        continue while file < status.target_start.* or file >= status.target_end.*;
+        for j in 0usize..input.range.len_usize() {
+            cancellation.checkpoint(cancel)!;
+            let row = input.hir.owners_slice()[j].*;
+            continue while not (row.item_tag matches .fn_def or .test_def or .case_def)
+                or row.modifiers.is_spec or row.modifiers.is_comptime;
+            let root? = row.body else { continue; }
+            continue while derivations.template_member(input, row)!;
+            let id = input.decl(j).unwrap();
+            let index = id.index() - base;
+            -- A body visited by the initializer DFS already has its own
+            -- diagnostics. Failed includes its transitive consumers.
+            continue while state[index].* == .ready;
+            var blocked = state[index].* == .failed;
+            if not blocked {
+                let deps = initializer_dependencies(pt.ref, input, root, .owner = id);
+                for k in 0usize..deps.len() {
+                    let target = deps.get(k).unwrap().index();
+                    continue while target < base or target - base >= state.len();
+                    if state[target - base].* == .failed {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            if blocked {
+                status.recovery_blocked.* += 1usize;
+                continue;
+            }
+            status.recovery_attempted.* += 1usize;
+            let attempted = luna_elab.elaborate_fn_body(pt.ref, input, id)# {
+                emit_diag(d) => frontend.record(messages.ref, d),
+            }
+            -- End the elaborator's borrow before transferring the reports.
+            while messages.pop() is diag? do {
+                fc.report(diag);
+            }
+            let _ = attempted! { _ => continue, }
+        }
+    }
+}
+
 fn initializers(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     fuel: u64,
     .dirty: ?Slice<bool> = null,
+    .analysis: ?*requests.AnalysisProgress = null,
     .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr void {
     let started = timings.analysis_start();
@@ -243,7 +304,12 @@ fn initializers(
             _ => {},
         }
     }
-    return error DriverErr.CompilationFailed while failed;
+    if failed {
+        if analysis is status? do {
+            recover_bodies(fc, inputs, state.as_slice(), status, cancel)!;
+        }
+        return error DriverErr.CompilationFailed;
+    }
 }
 
 test lexical_storage_relocations_follow_siblings_and_respect_scope {

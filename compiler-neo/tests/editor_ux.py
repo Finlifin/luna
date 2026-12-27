@@ -200,11 +200,20 @@ def blocked_cases(binary, doc, *, cache_dir=None):
     assert replies["blocked"]["result"] == replies["revisit"]["result"]
     original, remaining, done = [replies[key]["result"]["items"]
                                  for key in ("blocked", "body", "fixed")]
-    assert [item["code"] for item in original] == ["E9001", "E9001"], original
+    assert [item["code"] for item in original] == ["E9001", "E9001", "E2202"], original
     assert "constant and generator initialization" in original[0]["message"]
     assert "body pass did not run" in original[0]["message"]
+    assert "Partial diagnostics" in original[0]["message"]
     assert "Check incomplete" not in original[1]["message"]
     assert [item["code"] for item in remaining] == ["E2202"], remaining
+    # The edit lengthens earlier lines. LSP ranges stay put, but the raw
+    # primary and secondary offsets must point into the new document.
+    for item, source in ((original[2], blocked), (remaining[0], body)):
+        assert item["data"]["start"] == source.encode().index(b"42u32")
+        label, = item["data"]["labels"]
+        assert label["start"] == source.encode().index(b"bool")
+    assert {k: v for k, v in original[2].items() if k != "data"} == {
+        k: v for k, v in remaining[0].items() if k != "data"}
     assert "Check incomplete" not in remaining[0]["message"] and not done
     assert [(item["version"], item["diagnostics"]) for item in pushes] == [
         (1, original), (2, remaining), (3, done)]

@@ -355,9 +355,10 @@ fn diagnostics(
             if incomplete {
                 std.fmt.format_into(
                     message.ref,
-                    "\nCheck incomplete: {} failed. The function body pass did not run.",
+                    "\nCheck incomplete: {} failed. The normal function body pass did not run.",
                     barrier.take().unwrap().description(),
                 );
+                reply.analysis.recovery_summary(message.ref);
             }
             json_quote(out.ref, message.as_str());
         } else {

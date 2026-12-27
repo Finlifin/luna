@@ -256,6 +256,17 @@ fn options(args: *Arguments) -> ?SessionOptions {
     if args.value("format") is name? do {
         opts.format = output_format(name)?;
     }
+    if args.value("diagnostic-order") is order? do {
+        return null while order != "source" and order != "target";
+        return null while order == "source" and args.has("diagnostic-focus");
+    }
+    if args.value("diagnostic-focus") is path? do {
+        return null while path.is_empty();
+    }
+    if args.has("diagnostic-line") {
+        let line = args.number("diagnostic-line")?;
+        return null while not args.has("diagnostic-focus") or line == 0u64 or line > usize.MAX.as(u64);
+    }
     let flags = args.decode(cli.CommonFlags)! { _ => return null, }
     let diagnostics = args.decode(cli.Diagnostics)! { _ => return null, }
     let session = args.decode(cli.SessionFlags)! { _ => return null, }
@@ -319,6 +330,9 @@ fn show(
     command: str,
     start: std.time.Instant,
     .payload_envelope: bool = false,
+    .target_first: bool = false,
+    .focus: ?str = null,
+    .focus_line: ?u64 = null,
 ) -> i32 {
     if opts.quiet and result.exit_code == 0i32 and result.diagnostics.is_empty() and command == "check" {
         return result.exit_code;
@@ -356,7 +370,10 @@ fn show(
     }
 
     let micros = start.elapsed().as_micros().as(u64);
-    let view = DiagnosticView.select(result.ref, opts.max_diagnostics, .errors_first = opts.errors_first);
+    let view = DiagnosticView.select(
+        result.ref, opts.max_diagnostics, .errors_first = opts.errors_first,
+        .target_first = target_first, .focus = focus, .focus_line = focus_line,
+    );
     let report = selected_report(result.ref, command, opts.format, view.ref, micros);
     if opts.format matches .json or .jsonl {
         try_print("{}", report.as_str())! {

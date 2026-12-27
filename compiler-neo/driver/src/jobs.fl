@@ -864,7 +864,9 @@ fn analyze_inputs(
     -- them before submitting their consumers, reusing clean FCU slots.
     cancellation.checkpoint(cancel)!;
     progress.ref.start("initializers", inputs.len(), .barrier = .initializers);
-    constants.initializers(fc, inputs, fuel, .dirty = dirty, .cancel = cancel)!;
+    constants.initializers(
+        fc, inputs, fuel, .dirty = dirty, .cancel = cancel, .analysis = analysis,
+    )!;
     cancellation.checkpoint(cancel)!;
 
     progress.ref.start("plan", inputs.len());
