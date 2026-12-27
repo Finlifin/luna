@@ -5,7 +5,7 @@
       256-decl LLVM bucketing (which now lives exclusively inside `luna_backend_llvm`).
     - Pop in ascending order so moving owning units requires no cloning.
 -}
-use hash.{dependency, term_content_hash}
+use cgu_inputs.Index;
 use luna_base.{Blake3Hasher, Digest128, Digest256}
 use pipeline.{CguKind, CguUnit, CodegenConfig}
 use std.prelude.*;
@@ -59,8 +59,22 @@ pub fn compute_cgu_digest(
 where
     outcomes read(group, pool, .heap, .external) and write(.heap, .external) and system(),
 {
+    let index = Index.build(cfg.info);
+    indexed_digest(group, cfg, pool, backend, index.ref)
+}
+
+fn indexed_digest(
+    group: *CguUnit,
+    cfg: CodegenConfig,
+    pool: *luna_pool.SemanticPool,
+    backend: Digest128,
+    index: *Index,
+) -> Digest256
+where
+    outcomes read(group, pool, index, .heap, .external) and write(.heap, .external) and system(),
+{
     var hash = Blake3Hasher.new();
-    hash.write_str("luna.cgu.v5");
+    hash.write_str("luna.cgu.v6");
     let abi = backend.bytes;
     hash.write_bytes(abi.as_slice());
 
@@ -80,53 +94,7 @@ where
     hash.write_u64(cfg.build_mode.len().as(u64));
     hash.write_str(cfg.build_mode);
 
-    if cfg.info is data? do {
-        let stamp = data.digest.*.bytes;
-        hash.write_bytes(stamp.as_slice());
-        hash.write_u64(data.option_cases.len().as(u64));
-
-        for i in 0usize..data.option_cases.len() {
-            let entry = data.option_cases.get(i).unwrap();
-            hash.write_u64(term_content_hash(pool, entry.subject));
-            dependency(hash.ref, entry.is_some);
-            dependency(hash.ref, entry.make_null);
-            hash.write_u32(entry.env_count.as(u32));
-            if entry.null_image is img? do {
-                hash.write_u32(1u32);
-                hash.write_u64(term_content_hash(pool, img));
-            } else {
-                hash.write_u32(0u32);
-            }
-        }
-
-        hash.write_u64(data.methods.len().as(u64));
-        for i in 0usize..data.methods.len() {
-            let row = data.methods.get(i).unwrap();
-            hash.write_u32(row.iface.raw_u32());
-            hash.write_u32(row.impl_decl.raw_u32());
-            hash.write_u64(term_content_hash(pool, row.interface_type));
-            hash.write_u32(if row.member is member? do { member.raw_u32() } else { u32.MAX });
-            hash.write_u32(row.slot);
-            hash.write_u64(term_content_hash(pool, row.subject));
-            hash.write_u64(term_content_hash(pool, row.signature));
-            hash.write_u32(row.target.decl.raw_u32());
-            hash.write_str(row.target.env_abi_kind'tag_name);
-
-            let args = row.target.erased_abi_args.bytes;
-            let dispatch = row.target.dispatch_hash.bytes;
-            hash.write_bytes(args.as_slice());
-            hash.write_bytes(dispatch.as_slice());
-        }
-
-        hash.write_u64(data.intrinsics.len().as(u64));
-        for i in 0usize..data.intrinsics.len() {
-            let row = data.intrinsics.get(i).unwrap();
-            hash.write_u32(row.family.raw_u32());
-            hash.write_u32(row.variant);
-            hash.write_str(row.operation'tag_name);
-        }
-    }
-
+    hash.write_u32(cfg.info.is_some().select(1u32, 0u32));
     hash.write_str(cfg.lto'tag_name);
     hash.write_str(cfg.debug'tag_name);
     hash.write_str(cfg.artifact'tag_name);
@@ -169,6 +137,9 @@ where
         hash.write_bytes(body.as_slice());
         hash.write_bytes(signature.as_slice());
         hash.write_bytes(proof.as_slice());
+        if cfg.info is data? do {
+            index.digest(hash.ref, pool, data, unit, cfg.debug);
+        }
     }
     hash.finish_256()
 }
@@ -243,10 +214,19 @@ impl CguPlan {
             groups.push(empty(.continuation_runtime));
         }
 
-        for i in 0usize..groups.len() {
-            let value = compute_cgu_digest(groups[i], cfg, pool, backend);
-            groups[i].cache_key.* = value;
+        var plan = Self { groups: groups }
+        plan.refresh_keys(cfg, pool, backend);
+        plan
+    }
+
+    pub fn refresh_keys(*self, cfg: CodegenConfig, pool: *luna_pool.SemanticPool, backend: Digest128)
+    where
+        outcomes modify(self) and read(pool) and io_effect(),
+    {
+        let index = Index.build(cfg.info);
+        for i in 0usize..self.groups.len() {
+            let value = indexed_digest(self.groups[i], cfg, pool, backend, index.ref);
+            self.groups[i].cache_key.* = value;
         }
-        Self { groups: groups }
     }
 }

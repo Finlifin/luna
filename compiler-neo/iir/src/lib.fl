@@ -24,6 +24,7 @@ pub use pipeline.{
     run_iir_opt_passes_tracked,
     verify_iir_callees,
 }
+pub use reach.CodegenReach;
 pub use unit.{
     BehaviorAttributes,
     CallConv,

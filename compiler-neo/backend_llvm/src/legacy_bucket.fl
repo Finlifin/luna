@@ -8,7 +8,7 @@
     to amortize LLVM-C context/PassManager setup overhead until LLVM retirement.
 -}
 use luna_base.{DeclId, Digest128, Digest256, ModuleId, TargetSpec}
-use luna_iir.{CguKind, CguPlan, CguUnit, CodegenConfig, IirUnit, compare_units, compute_cgu_digest}
+use luna_iir.{CguKind, CguPlan, CguUnit, CodegenConfig, IirUnit, compare_units}
 use luna_pool.{SemanticPool, TermId, TypeId}
 use std.prelude.*;
 
@@ -47,8 +47,10 @@ fn pack_sorted_units(
         let key = legacy_bucket_kind(sorted[sorted.len() - 1usize]);
         var group = empty_bucket(key);
 
-        while not sorted.is_empty()
-            and (single_module or legacy_bucket_kind(sorted[sorted.len() - 1usize]) == key) {
+        while
+            not sorted.is_empty()
+                and (single_module or legacy_bucket_kind(sorted[sorted.len() - 1usize]) == key)
+        {
             let unit = sorted.pop().unwrap();
             let n = group.units.len();
             continue while n > 0usize and group.units[n - 1usize].physical_key.* == unit.physical_key;
@@ -66,11 +68,9 @@ fn pack_sorted_units(
         groups.push(empty_bucket(.continuation_runtime));
     }
 
-    for i in 0usize..groups.len() {
-        let value = compute_cgu_digest(groups[i], cfg, pool, backend);
-        groups[i].cache_key.* = value;
-    }
-    CguPlan { groups: groups }
+    var plan = CguPlan { groups: groups }
+    plan.refresh_keys(cfg, pool, backend);
+    plan
 }
 
 {-
