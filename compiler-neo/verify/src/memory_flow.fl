@@ -374,7 +374,9 @@ impl:origins Analysis {
             let arm = self.body.*.arms_slice().get(i).ok_or(VerifyErr.CfgMalformed)!;
             continue while not arm.reachable;
             if target is id? do {
-                graph.transfer(.register(arm.body), .register(id), id)!;
+                -- The result is the selected arm value. Preserve its
+                -- record selectors just as at a conditional join.
+                graph.transfer(.register(arm.body), .register(id), id, .forward_record = true)!;
             } else {
                 graph.reset(.register(arm.body));
                 self.bind(graph, arm.pattern, source, 0usize)!;
