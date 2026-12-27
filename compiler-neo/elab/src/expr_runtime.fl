@@ -772,21 +772,24 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let meta = self.unit.*.inf.fresh_meta(sort, node.span);
             let t = self.unit.*.inf.try_intern_term(.meta(meta)).unwrap();
             if value is src? do {
-                let resolved = if defaulted {
-                    ty(sigs.resolve_type(fc, input, d, src)!)
+                let actual = if defaulted {
+                    -- Defaults refer to the callee's preceding slots. Use
+                    -- their live metas so that argument inference may still
+                    -- solve them, and preserve prior quote identities.
+                    let term = sigs.resolve_type(fc, input, d, src)!;
+                    if luna_pool.closed_identity(fc.pool, term) {
+                        self.unit.*.inf.try_intern_term(.frozen(ty(term))).unwrap()
+                    } else {
+                        let env = fc.pool.intern_env(atoms.as_slice());
+                        self.unit.*.inf.try_instantiate(term, env, clauses.metas.as_slice()).unwrap()
+                    }
                 } else {
-                    self.local_type(src)!
+                    -- An explicit operand belongs to the caller. Reduce
+                    -- available type computations before fixing the meta.
+                    let resolved = self.local_type(src)!;
+                    let argument = if sort == .ty { self.reduce_type_call(resolved)! } else { resolved }
+                    self.unit.*.inf.try_intern_term(.frozen(argument)).unwrap()
                 }
-
-                -- An explicit type belongs to the caller. Evaluate its
-                -- available comptime applications before it fixes a meta
-                -- that argument and result inference must agree with.
-                let argument = if sort == .ty and not defaulted {
-                    self.reduce_type_call(resolved)!
-                } else {
-                    resolved
-                }
-                let actual = self.unit.*.inf.try_intern_term(.frozen(argument)).unwrap();
                 let ok = self.unit.*.inf.unify_in(fc.pool, t, actual)! {
                     _ => return error ElabErr.InvalidType,
                 }
@@ -797,6 +800,28 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         clauses.env.* = fc.pool.intern_env(atoms.as_slice());
     }
+}
+
+test omitted_clause_arguments_share_the_preceding_binding {
+    var code = 0u16;
+    let body = expr_tests.program(
+        "fn fallback(value: U) -> U where .T: Type = u32, .U: Type = T { value } "
+        "fn infer(x: T, y: U) -> U where T, .U: Type = T { y } "
+        "fn run() -> u32 { "
+        "let _ = fallback<.T = bool>(true); "
+        "let _ = fallback<.T = u32, .U = bool>(false); "
+        "let _ = infer(1u64, 2u64); "
+        "fallback(42u32) }",
+        code.ref,
+    ).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.function_instance));
+    let bad = expr_tests.program(
+        "fn infer(x: T, y: U) -> U where T, .U: Type = T { y } "
+        "fn run() -> bool { infer(1u64, false) }",
+        code.ref,
+    );
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
 }
 
 test quote_arguments_accept_address_and_field_delivery {
