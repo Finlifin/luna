@@ -132,7 +132,11 @@ fn project(program: str) {
     frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
     let messages = run(program, "lsp", stream.ref);
     std.panic.assert_eq(messages.len(), 6usize);
-    std.panic.assert(messages[1usize].contains("\"value\":\"fn(u32) -> u32\""));
+    std.panic.assert(
+        messages[1usize].contains(
+            "\"contents\":{\"kind\":\"markdown\",\"value\":\"```flurry\\npub fn load(x: u32) -> u32\\n```\"}",
+        ),
+    );
     std
         .panic
         .assert(
