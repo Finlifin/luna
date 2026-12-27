@@ -84,7 +84,7 @@ fn sample_physical(decl_raw: u32) -> PhysicalCodegenKey {
     PhysicalCodegenKey {
         decl: DeclId.new(decl_raw).unwrap(),
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     }
 }

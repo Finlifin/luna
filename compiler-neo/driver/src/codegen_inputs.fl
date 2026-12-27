@@ -413,7 +413,7 @@ test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
     let physical = luna_iir.PhysicalCodegenKey {
         decl: id,
         erased_abi_args: luna_base.Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: luna_base.Digest128.ZERO,
     }
     let ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
@@ -594,7 +594,7 @@ test native_snapshot_preserves_sparse_ids_and_static_references {
     let physical = luna_iir.PhysicalCodegenKey {
         decl: id,
         erased_abi_args: luna_base.Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: luna_base.Digest128.ZERO,
     }
     let ty = luna_pool.TypeId.from_term(fc.ref.pool, TermId.ty_u32).unwrap();

@@ -225,7 +225,7 @@ request   = subject, target, semantics, context, expected root, rule version
 
 [TargetSpec](../../compiler-neo/base/src/effects.fl) 当前含架构、操作系统、环境、对象格式、字节序和指针位宽。完整目标还须另计有效 ABI、布局及 `target_feature`。[InstanceDrop](../../compiler-neo/iir/src/lower_drop.fl) 中的指令、方法、接收类型和实参须按实例规范化，不能持久化局部池编号。保留 `quote` 依赖身份、相等关系和替换，允许无语义变化的绑定改名。
 
-[PhysicalCodegenKey](../../compiler-neo/iir/src/keys.fl) 已通过 [EnvAbiKind](../../compiler-neo/iir/src/keys.fl) 的[分类逻辑](../../compiler-neo/iir/src/mono.fl) 区分默认分配器的 `zero_default_alloc` 与自定义指针环境的 `pointer_slots`。行为差异见 [std.mem](../../library/std/mem/allocator.fl)。检验缓存隔离时应固定同一声明、擦除 ABI、环境类别和分派摘要，改变两个 `pointer_slots` 实例中对契约有意义的自定义分配器身份或依赖关系。即使物理键相同，逻辑任务也要区分。对允许共享物理实现但类型不变量不同的实例同理。不能只凭同为 `pointer_slots` 断言物理键相同。
+[PhysicalCodegenKey](../../compiler-neo/iir/src/keys.fl) 已通过 [EnvAbiKind](../../compiler-neo/iir/src/keys.fl) 的[分类逻辑](../../compiler-neo/iir/src/mono.fl) 区分无需交付环境的 `empty_env` 与需要指针槽的 `pointer_slots`。默认分配器和静态自定义分配器都可以没有物理环境槽，二者的逻辑身份与错误行仍须分别检查。行为差异见 [std.mem](../../library/std/mem/allocator.fl)。检验缓存隔离时应固定同一声明、擦除 ABI、环境类别和分派摘要，改变两个 `pointer_slots` 实例中对契约有意义的自定义分配器身份或依赖关系。即使物理键相同，逻辑任务也要区分。对允许共享物理实现但类型不变量不同的实例同理。不能只凭同为 `pointer_slots` 断言物理键相同。
 
 缓存保存可重放的候选证书。消费者重新构造当前任务，摘要只用于查找，最终核对规范结构及依赖。改变目标特征、清理计划、调用契约或前提须重建任务。策略实现变化只影响构造缓存，仍可在相同任务上重放原有证书。旧成功标记永远不能单独解除义务。
 

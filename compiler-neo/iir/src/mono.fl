@@ -258,7 +258,7 @@ fn physical_monomorphic(fc: *Fcu, body: *BodyIr, facts: DeclMonoFacts) -> Physic
     PhysicalCodegenKey {
         decl: body.owner.*,
         erased_abi_args: abi.finish_128(),
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: facts.witness_dispatch,
     }
 }
@@ -301,7 +301,7 @@ fn physical_with_facts(
         facts.witness_dispatch
     }
     let kind: EnvAbiKind = when {
-        shape.atoms.is_empty() => .zero_default_alloc,
+        shape.atoms.is_empty() => .empty_env,
         shape.has_value.* => .value_slots,
         else => .pointer_slots,
     }
@@ -892,7 +892,7 @@ test canonical_slots_preserve_aliases_and_do_not_charge_singletons {
     let g = q.enqueue(body.ref, empty.as_slice(), fc.ref.pool.intern_env(singleton.as_slice())).unwrap();
     std.panic.assert_eq(x, y);
     std.panic.assert(x.key != z.key and x.physical != z.physical);
-    std.panic.assert_eq(g.physical.env_abi_kind, EnvAbiKind.zero_default_alloc);
+    std.panic.assert_eq(g.physical.env_abi_kind, EnvAbiKind.empty_env);
     std.panic.assert_eq(x.physical.env_abi_kind, EnvAbiKind.pointer_slots);
 }
 

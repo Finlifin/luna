@@ -179,7 +179,7 @@ test debug_full_handles_simd_local_without_crashing {
     let key = PhysicalCodegenKey {
         decl: owner,
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     }
     var u =
@@ -297,7 +297,7 @@ test layer2_safety_scan_and_target_string_attributes {
                     PhysicalCodegenKey {
                         decl: decl,
                         erased_abi_args: Digest128.ZERO,
-                        env_abi_kind: .zero_default_alloc,
+                        env_abi_kind: .empty_env,
                         dispatch_hash: Digest128.ZERO,
                     },
                     ret,
@@ -550,7 +550,7 @@ test custom_option_case_global_folds_intracgu_and_emits_ctor_crosscgu {
         let make_null_key = PhysicalCodegenKey {
             decl: DeclId.new(3u32).unwrap(),
             erased_abi_args: Digest128.ZERO,
-            env_abi_kind: .zero_default_alloc,
+            env_abi_kind: .empty_env,
             dispatch_hash: Digest128.ZERO,
         }
         var make_null_link = FunctionLinkAttrs.default_internal();
@@ -758,7 +758,7 @@ test dyn_trait_captures_runtime_env_and_supports_sret_return {
     let target = PhysicalCodegenKey {
         decl: DeclId.new(4u32).unwrap(),
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     }
     let iface_ty = pool.alloc_term(RawTermTag.trait_object_nullary, iface.raw_u32());
@@ -1508,7 +1508,7 @@ test aapcs64_sret_thunks_and_darwin_small_int_extensions {
     let target_key = PhysicalCodegenKey {
         decl: DeclId.new(3u32).unwrap(),
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     }
     let iface_ty = dpool.alloc_term(RawTermTag.trait_object_nullary, iface.raw_u32());

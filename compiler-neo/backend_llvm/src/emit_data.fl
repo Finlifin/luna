@@ -312,7 +312,7 @@ fn test_unit(pool: *SemanticPool) -> IirUnit {
             PhysicalCodegenKey {
                 decl: id,
                 erased_abi_args: Digest128.ZERO,
-                env_abi_kind: .zero_default_alloc,
+                env_abi_kind: .empty_env,
                 dispatch_hash: Digest128.ZERO,
             },
             TypeId.from_term(pool, TermId.ty_u32).unwrap(),

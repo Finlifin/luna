@@ -1376,7 +1376,7 @@ test only_verified_iir_can_supply_a_comptime_pipeline_snapshot {
                 PhysicalCodegenKey {
                     decl: decl,
                     erased_abi_args: Digest128.ZERO,
-                    env_abi_kind: .zero_default_alloc,
+                    env_abi_kind: .empty_env,
                     dispatch_hash: Digest128.ZERO,
                 },
                 t,

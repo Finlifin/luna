@@ -690,7 +690,7 @@ fn digest128_lo64(d: luna_base.Digest128) -> u64 {
 
 fn hash_phys_key(key: PhysicalCodegenKey) -> usize {
     let env_tag: u64 = key.env_abi_kind match {
-        .zero_default_alloc => 1u64,
+        .empty_env => 1u64,
         .pointer_slots => 2u64,
         .value_slots => 3u64,
     }
@@ -1542,7 +1542,7 @@ impl FlowLowerer {
         let pkey = PhysicalCodegenKey {
             decl: self.unit.*.key.decl.*,
             erased_abi_args: Digest128.ZERO,
-            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            env_abi_kind: EnvAbiKind.empty_env,
             dispatch_hash: Digest128.hash_str(thunk_name),
         }
         var graph = FlowGraph.new(pkey, thunk_sym);
@@ -2268,7 +2268,7 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
     let phys = PhysicalCodegenKey {
         decl: owner,
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     }
     var ir = IirUnit.new(key, phys, ty_u64);
@@ -2408,7 +2408,7 @@ test native_symbols_preserve_bodyless_imports_across_private_name_collisions {
     let phys = PhysicalCodegenKey {
         decl: owner,
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     }
     var ir = IirUnit.new(key, phys, TypeId.from_term(pool, TermId.ty_i32).unwrap());

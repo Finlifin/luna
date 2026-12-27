@@ -565,7 +565,7 @@ pure fn decode_hp_atom_kind(v: u8) -> ?AtomKind {
 
 pure fn encode_hp_env_abi(k: EnvAbiKind) -> u8 {
     k match {
-        .zero_default_alloc => 0u8,
+        .empty_env => 0u8,
         .pointer_slots => 1u8,
         .value_slots => 2u8,
     }
@@ -573,7 +573,7 @@ pure fn encode_hp_env_abi(k: EnvAbiKind) -> u8 {
 
 pure fn decode_hp_env_abi(v: u8) -> ?EnvAbiKind {
     when {
-        v == 0u8 => EnvAbiKind.zero_default_alloc,
+        v == 0u8 => EnvAbiKind.empty_env,
         v == 1u8 => EnvAbiKind.pointer_slots,
         v == 2u8 => EnvAbiKind.value_slots,
         else => null,

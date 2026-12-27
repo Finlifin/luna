@@ -377,7 +377,7 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
     let target = PhysicalCodegenKey {
         decl: DeclId.new(3u32).unwrap(),
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     }
 

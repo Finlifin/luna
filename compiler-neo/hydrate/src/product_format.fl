@@ -275,7 +275,7 @@ pure fn decode_atom_kind(code: u8) -> !ProductErr AtomKind {
 
 pure fn encode_env_abi_kind(kind: EnvAbiKind) -> u8 {
     kind match {
-        .zero_default_alloc => 0u8,
+        .empty_env => 0u8,
         .pointer_slots => 1u8,
         .value_slots => 2u8,
     }
@@ -283,7 +283,7 @@ pure fn encode_env_abi_kind(kind: EnvAbiKind) -> u8 {
 
 pure fn decode_env_abi_kind(code: u8) -> !ProductErr EnvAbiKind {
     code match {
-        0u8 => .zero_default_alloc,
+        0u8 => .empty_env,
         1u8 => .pointer_slots,
         2u8 => .value_slots,
         _ => error ProductErr.InvalidEnumTag,

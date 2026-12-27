@@ -133,7 +133,7 @@ fn test_atom_key(id: u32) -> CguAtomKey {
         physical: PhysicalCodegenKey {
             decl: DeclId.new(id).unwrap(),
             erased_abi_args: Digest128.ZERO,
-            env_abi_kind: .zero_default_alloc,
+            env_abi_kind: .empty_env,
             dispatch_hash: Digest128.ZERO,
         },
     }
@@ -145,7 +145,7 @@ fn new_test_graph(sym_id: u32) -> Tuple<FlowGraph, TypeId> {
     let pkey = PhysicalCodegenKey {
         decl: DeclId.new(sym_id).unwrap(),
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     };
     (FlowGraph.new(pkey, SymId.new(sym_id).unwrap()), u64_ty)
@@ -1366,7 +1366,7 @@ fn new_test_graph_typed(sym_id: u32) -> Tuple<FlowGraph, TypeId, TypeId, TypeId>
     let pkey = PhysicalCodegenKey {
         decl: DeclId.new(sym_id).unwrap(),
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     };
     (FlowGraph.new(pkey, SymId.new(sym_id).unwrap()), u64_ty, f32_ty, f64_ty)
@@ -1977,7 +1977,7 @@ fn run_cold_split_and_tbz_test() -> ![AllocErr, Aarch64CodegenErr, MachErr, RegA
     let pkey = PhysicalCodegenKey {
         decl: DeclId.new(500u32).unwrap(),
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     }
     var g = FlowGraph.new(pkey, SymId.new(500u32).unwrap());

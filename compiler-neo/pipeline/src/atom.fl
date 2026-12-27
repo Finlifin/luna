@@ -382,7 +382,7 @@ test atomic_cgu_set_hash_index_rehash_and_canonicalize {
             physical: PhysicalCodegenKey {
                 decl: DeclId.new(raw_decl).unwrap(),
                 erased_abi_args: Digest128.ZERO,
-                env_abi_kind: EnvAbiKind.zero_default_alloc,
+                env_abi_kind: EnvAbiKind.empty_env,
                 dispatch_hash: Digest128.ZERO,
             },
         }

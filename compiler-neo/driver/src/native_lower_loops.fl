@@ -696,7 +696,7 @@ impl:loops FlowLowerer {
             }
             var args = Vec<FlowValId>.with_capacity(1usize + tag_call.carried_insts.len_usize());
             args.push(recv_ptr);
-            if callee.env_abi_kind != .zero_default_alloc {
+            if callee.env_abi_kind != .empty_env {
                 for ci in tag_call.carried_insts.start_usize()..tag_call.carried_insts.end_usize() {
                     let env_inst =
                         self.unit.*.switch_tag_env_insts.get(ci).ok_or(DriverErr.CompilationFailed)!;

@@ -1079,9 +1079,10 @@ derive Clone, Copy, Eq, Debug for FrameLayout;
    - $65 \le W \le 256$ 采用 GPR 寄存器对（`shld`/`shrd` 跨字移位）或 XMM/YMM 寄存器（`vpalignr`）；
    - `f32`/`f64` 与 `BitVec<32>`/`BitVec<64>` 间的 `'bitvec` 视图直降为 `vmovd`/`vmovq`（零内存往返、零浮点舍入）。
 
-6. **运行时依赖 `quote` 参数与 `DefaultAllocator` 零槽不变量**：
-   - `PhysicalCodegenKey.env_abi_kind == .zero_default_alloc`（即 `DefaultAllocator.default`）：**0 物理寄存器槽、0 结构体本体字节、返回类型无 `AllocErr` 判别字**，OOM 慢路径外提至 `.text.cold` 并跳转 `flurry_runtime_abort`；
-   - `.pointer_slots` / `.value_slots`（自定义 allocator 或其他运行时依赖值）：在函数签名显式追加环境参数槽位（优先占 `FlurryFast` 参数寄存器），且不同指向类型共享同一擦除指针载体以抑制单态膨胀。
+6. **运行时依赖 `quote` 参数的物理环境**
+   - `PhysicalCodegenKey.env_abi_kind == .empty_env` 表示调用无需交付任何物理环境槽。无运行时依赖的函数和只依赖静态全局身份的实例都可使用此 ABI。不同全局对象仍具有各自的逻辑身份。
+   - `.pointer_slots` 与 `.value_slots` 在函数签名中显式追加环境参数槽位，优先占用 `FlurryFast` 参数寄存器。只有不观察指向类型的代码才允许共享擦除后的指针载体。
+   - 分配器错误行取决于 [std.mem 的身份判断](../../../library/std/mem/allocator.fl)。只有默认分配器消去 `AllocErr`，分配失败时中止。自定义静态分配器即便不占环境槽仍保留 `AllocErr`。
 
 ---
 

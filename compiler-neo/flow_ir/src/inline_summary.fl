@@ -865,7 +865,7 @@ test tiny_hot_accessor_classification_and_gates {
     let key = PhysicalCodegenKey {
         decl: luna_base.DeclId.new(401u32).unwrap(),
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: luna_iir.EnvAbiKind.zero_default_alloc,
+        env_abi_kind: luna_iir.EnvAbiKind.empty_env,
         dispatch_hash: Digest128.ZERO,
     }
 

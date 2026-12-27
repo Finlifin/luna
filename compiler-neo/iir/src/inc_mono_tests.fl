@@ -105,19 +105,19 @@ test verify_iir_callees_accepts_valid_and_rejects_mismatched_or_duplicate_sites 
     let pkey = PhysicalCodegenKey {
         decl: d_owner,
         erased_abi_args: luna_base.Digest128.ZERO,
-        env_abi_kind: EnvAbiKind.zero_default_alloc,
+        env_abi_kind: EnvAbiKind.empty_env,
         dispatch_hash: luna_base.Digest128.ZERO,
     }
     let callee_pkey = PhysicalCodegenKey {
         decl: d_callee,
         erased_abi_args: luna_base.Digest128.ZERO,
-        env_abi_kind: EnvAbiKind.zero_default_alloc,
+        env_abi_kind: EnvAbiKind.empty_env,
         dispatch_hash: luna_base.Digest128.ZERO,
     }
     let wrong_pkey = PhysicalCodegenKey {
         decl: d_wrong,
         erased_abi_args: luna_base.Digest128.ZERO,
-        env_abi_kind: EnvAbiKind.zero_default_alloc,
+        env_abi_kind: EnvAbiKind.empty_env,
         dispatch_hash: luna_base.Digest128.ZERO,
     }
     let ty_unit = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();

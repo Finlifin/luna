@@ -714,7 +714,7 @@ test cleanup_calls_selected_method_once_with_runtime_dependency {
     let method = PhysicalCodegenKey {
         decl: decl,
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     }
     var statements = Vec<IirInstId>.new();
@@ -831,7 +831,7 @@ test only_the_active_variant_drops_each_nested_array_element_once {
     let method = PhysicalCodegenKey {
         decl: decl,
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     }
     var u = emit_data.test_unit(pool.ref);
@@ -879,7 +879,7 @@ test wave26d_move_source_peels_optional_and_unsafe_wrappers {
     let method = PhysicalCodegenKey {
         decl: decl,
         erased_abi_args: Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: Digest128.ZERO,
     }
     u.locals.push(TypeRef.pure_core(TermId.ty_u32));

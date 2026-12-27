@@ -433,7 +433,7 @@ fn build_rt_code_cgu(
         physical: PhysicalCodegenKey {
             decl: rt_decl,
             erased_abi_args: Digest128.ZERO,
-            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            env_abi_kind: EnvAbiKind.empty_env,
             dispatch_hash: Digest128.hash_str(sym_name),
         },
     }

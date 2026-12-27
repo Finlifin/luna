@@ -184,7 +184,7 @@ fn make_macho_cgu_product(
         physical: PhysicalCodegenKey {
             decl: DeclId.new(decl_raw).unwrap(),
             erased_abi_args: Digest128.ZERO,
-            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            env_abi_kind: EnvAbiKind.empty_env,
             dispatch_hash: Digest128.hash_str(export_name),
         },
     }

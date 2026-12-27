@@ -209,7 +209,7 @@ test quote_storage_uses_exactly_the_non_global_parameters {
     var engine = DriverEngine.new(SessionOptions.default_options());
     var req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/quote.fl" }
     let dump = engine.execute_semantic(.dump_cmd(.iir), req).unwrap();
-    std.panic.assert(dump.payload.as_str().contains("(env-abi zero_default_alloc) (env-slots 0)"));
+    std.panic.assert(dump.payload.as_str().contains("(env-abi empty_env) (env-slots 0)"));
     std.panic.assert(dump.payload.as_str().contains("(env-abi pointer_slots) (env-slots 1)"));
     std.panic.assert(dump.payload.as_str().contains("(env-args 0)"));
     std.panic.assert(dump.payload.as_str().contains("(env-args 1)"));

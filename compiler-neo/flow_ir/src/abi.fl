@@ -937,7 +937,7 @@ test flow_graph_explicit_sret_port_and_lospre_vec_target_configs {
     let key = luna_iir.PhysicalCodegenKey {
         decl: luna_base.DeclId.new(7u32).unwrap(),
         erased_abi_args: luna_base.Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: luna_base.Digest128.ZERO,
     }
     var g = graph.FlowGraph.new(key, fn_sym);

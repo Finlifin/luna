@@ -170,7 +170,7 @@ fn make_arm64_cgu(
         physical: PhysicalCodegenKey {
             decl: DeclId.new(decl_raw).unwrap(),
             erased_abi_args: Digest128.ZERO,
-            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            env_abi_kind: EnvAbiKind.empty_env,
             dispatch_hash: Digest128.hash_str(export_name),
         },
     }
@@ -558,7 +558,7 @@ test aarch64_hotpatch_brk0_trampoline_roundtrip_and_icache_hook {
         physical: PhysicalCodegenKey {
             decl: DeclId.new(9300u32).unwrap(),
             erased_abi_args: Digest128.ZERO,
-            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            env_abi_kind: EnvAbiKind.empty_env,
             dispatch_hash: Digest128.hash_str("arm64_hp0"),
         },
     }

@@ -326,7 +326,7 @@ fn inc_read_str(cur: *Cursor) -> ?String {
 
 fn encode_env_abi(kind: EnvAbiKind) -> u8 {
     kind match {
-        .zero_default_alloc => 0u8,
+        .empty_env => 0u8,
         .pointer_slots => 1u8,
         .value_slots => 2u8,
     }
@@ -334,7 +334,7 @@ fn encode_env_abi(kind: EnvAbiKind) -> u8 {
 
 fn decode_env_abi(raw: u8) -> ?EnvAbiKind {
     raw match {
-        0u8 => .zero_default_alloc,
+        0u8 => .empty_env,
         1u8 => .pointer_slots,
         2u8 => .value_slots,
         _ => null,

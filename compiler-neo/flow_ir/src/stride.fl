@@ -620,7 +620,7 @@ test stride_scale_legality_and_arm64_vs_x86_lsr {
     let key = luna_iir.PhysicalCodegenKey {
         decl: luna_base.DeclId.new(41u32).unwrap(),
         erased_abi_args: luna_base.Digest128.ZERO,
-        env_abi_kind: .zero_default_alloc,
+        env_abi_kind: .empty_env,
         dispatch_hash: luna_base.Digest128.ZERO,
     }
     let span = luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap();

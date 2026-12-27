@@ -3,7 +3,7 @@
 
     核心不变量（对齐 `04-downstream-no-package.md`）：
     - 物理 ABI 相同的不同指针类型或自定义分配器实例合并为同一 `PhysicalCodegenKey`，抑制单态化膨胀；
-    - `DefaultAllocator.default` 保持独立 `EnvAbiKind.zero_default_alloc`，维持零环境槽与零 `AllocErr` 范式。
+    - `EnvAbiKind.empty_env` 表示无需传递物理环境槽。静态全局身份仍参与逻辑键和特化，错误行由源码决定。
 -}
 use builtin.fmt.{ByteWriter, Debug}
 use luna_base.{DeclId, Digest128, ExtraSlice}
@@ -70,7 +70,7 @@ unsafe impl Send for RuntimeEnvShapeId {}
 unsafe impl Sync for RuntimeEnvShapeId {}
 
 pub enum EnvAbiKind {
-    zero_default_alloc,
+    empty_env,
     pointer_slots,
     value_slots,
 }

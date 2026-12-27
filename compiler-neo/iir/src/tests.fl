@@ -25,7 +25,7 @@ fn empty(ty: TypeId) -> IirUnit {
             PhysicalCodegenKey {
                 decl: owner,
                 erased_abi_args: Digest128.ZERO,
-                env_abi_kind: .zero_default_alloc,
+                env_abi_kind: .empty_env,
                 dispatch_hash: Digest128.ZERO,
             },
             ty,
