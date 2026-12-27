@@ -451,6 +451,20 @@ where
             key,
             variant,
         } => infra_reflect.query(pt, op, selector, subject, key, variant, input),
+        .member_schema(t) => {
+            return failed() while not fc.pool.contains(t);
+            let id? = infra_reflect.head(fc, t) else { return failed(); }
+            let _? = pt.ensure_decl_sig(id) else { return failed(); }
+            let count = fc.field_count(id);
+            var names = Vec<String>.with_capacity(count);
+            for i in 0usize..count {
+                let symbol? = fc.field_name(id, i) else { return failed(); }
+                let text? = fc.strings.get(symbol) else { return failed(); }
+                return failed() while text.is_empty();
+                names.push(String.from_str(text));
+            }
+            .member_names(names)
+        },
         .reflect_type(t) => {
             return failed() while not fc.pool.contains(t);
             .ready(ComptimeVal.from_term_id(t))

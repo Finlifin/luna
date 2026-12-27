@@ -124,9 +124,20 @@ pub struct SynthMethodSpec {
     pub param_types: Vec<TermId>,
     pub type_binding_names: Vec<SymId>,
     pub type_binding_values: Vec<TermId>,
+    pub clauses: TermId,
+    pub effect_row: ?TermId,
+    pub return_reach_params: Vec<SymId>,
+    pub attributes: TermId,
+    pub link_name: ?SymId,
+    pub param_optional: Vec<bool>,
+    pub param_defaults: Vec<?SymId>,
 }
 
 impl SynthMethodSpec {
+    pub fn decode(pool: *SemanticPool, packet: TermId) -> ?Self {
+        decode_method(pool, packet, true)
+    }
+
     pub fn is_public(*self) -> bool = self.flags.* % 2u32 != 0u32;
 
     pub fn is_comptime(*self) -> bool = self.flags.* / 2u32 % 2u32 != 0u32;
@@ -284,9 +295,10 @@ fn decode_method(
     mterm: TermId,
     require_unsafe_when_bodyless: bool,
 ) -> ?SynthMethodSpec {
-    return null while count(pool, mterm) != 10usize;
+    return null while count(pool, mterm) != 17usize;
     let name = symbol(pool, entry(pool, mterm, 0usize)?)?;
     let flags = uint32(pool, entry(pool, mterm, 1usize)?)?;
+    return null while flags >= 128u32;
     let abi_term = entry(pool, mterm, 2usize)?;
     let abi: ?SymId = if abi_term == TermId.val_unit { null } else { symbol(pool, abi_term)? }
 
@@ -336,12 +348,52 @@ fn decode_method(
         let bname = symbol(pool, entry(pool, tbn_list, b)?)?;
         let bty = entry(pool, tbv_list, b)?;
         return null while pool.sort(bty) != .ty;
+        return null while tb_names.as_slice().contains(bname.ref);
         tb_names.push(bname);
         tb_vals.push(bty);
     }
 
+    let clauses = entry(pool, mterm, 10usize)?;
+    let attrs = entry(pool, mterm, 13usize)?;
+    let _ = count(pool, clauses)?;
+    let _ = count(pool, attrs)?;
+    let eff = entry(pool, mterm, 11usize)?;
+    let effect_row: ?TermId = if eff == TermId.val_unit {
+        null
+    } else {
+        return null while pool.sort(eff) != .ty;
+        eff
+    }
+    let link = entry(pool, mterm, 14usize)?;
+    let link_name: ?SymId = if link == TermId.val_unit { null } else { string_sym(pool, link)? }
+    let reach = entry(pool, mterm, 12usize)?;
+    let n = count(pool, reach)?;
+    var reach_params = Vec<SymId>.with_capacity(n);
+    for i in 0usize..n {
+        let key = symbol(pool, entry(pool, reach, i)?)?;
+        return null while not seen_params.contains(key) or reach_params.as_slice().contains(key.ref);
+        reach_params.push(key);
+    }
+    let optional = entry(pool, mterm, 15usize)?;
+    let defaults = entry(pool, mterm, 16usize)?;
+    return null while count(pool, optional) != pcount or count(pool, defaults) != pcount;
+    var param_optional = Vec<bool>.with_capacity(pcount);
+    var param_defaults = Vec<?SymId>.with_capacity(pcount);
+    for i in 0usize..pcount {
+        param_optional.push(boolean(entry(pool, optional, i)?)?);
+        let raw = entry(pool, defaults, i)?;
+        let value: ?SymId = if raw == TermId.val_unit { null } else { string_sym(pool, raw)? }
+        param_defaults.push(value);
+    }
     SynthMethodSpec {
         name: name,
+        clauses: clauses,
+        effect_row: effect_row,
+        return_reach_params: reach_params,
+        attributes: attrs,
+        link_name: link_name,
+        param_optional: param_optional,
+        param_defaults: param_defaults,
         flags: flags,
         abi: abi,
         return_type: ret_ty,
@@ -1516,6 +1568,12 @@ fn test_method_term(
         null => TermId.val_unit,
     }
     let empty = test_pack_list(pool, Slice<TermId>.empty());
+    var optional = Vec<TermId>.new();
+    var defaults = Vec<TermId>.new();
+    for _ in 0usize..param_names.len() {
+        optional.push(TermId.val_false);
+        defaults.push(TermId.val_unit);
+    }
     let fields = [
         test_sym_term(pool, name),
         test_int_term(pool, flags),
@@ -1527,6 +1585,13 @@ fn test_method_term(
         type_list,
         empty,
         empty,
+        empty,
+        TermId.val_unit,
+        empty,
+        empty,
+        TermId.val_unit,
+        test_pack_list(pool, optional.as_slice()),
+        test_pack_list(pool, defaults.as_slice()),
     ];
     test_pack_list(pool, fields.as_slice())
 }

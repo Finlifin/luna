@@ -82,6 +82,48 @@ fn eval_with_text(
     }
 }
 
+fn builder_schema(pool: *SemanticPool, req: HostObserveReq) -> !ComptimeErr HostObserveReply {
+    let .member_schema(t) = req else { return error ComptimeErr.HostFailed; }
+    var names = Vec<String>.new();
+    if pool.data_of(t) == 200u32 {
+        names.push(String.from_str("public"));
+    } else if pool.data_of(t) == 201u32 {
+        names.push(String.from_str("runtime_fn"));
+    } else if pool.data_of(t) == 203u32 {
+        for key in ["default_source", "is_named_optional", "name", "param_type"] {
+            names.push(String.from_str(key));
+        }
+    } else {
+        return error ComptimeErr.HostFailed while pool.data_of(t) != 202u32;
+        -- Deliberately swap name and visibility relative to the library.
+        for key in [
+            "visibility",
+            "name",
+            "stage",
+            "is_inline",
+            "is_unsafe",
+            "abi",
+            "clauses",
+            "params",
+            "return_type",
+            "return_reach_params",
+            "error_row",
+            "effect_row",
+            "body_source",
+            "attributes",
+            "is_variadic",
+            "is_weak",
+            "link_name",
+            "type_binding_names",
+            "type_binding_values",
+            "pending_error",
+        ] {
+            names.push(String.from_str(key));
+        }
+    }
+    HostObserveReply.member_names(names)
+}
+
 fn eval_with_synth(
     pool: *SemanticPool,
     body: *BodyIr,
@@ -94,7 +136,10 @@ fn eval_with_synth(
     if bytecode {
         let code = compile_body_to_bc(body)!;
         return eval_bytecode(pool, code.ref, args, budget.ref, .generated = generated)# {
-            comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+            comptime_host_observe(req, _k) => {
+                let reply = builder_schema(pool, req)!;
+                resume reply;
+            },
             comptime_side_effect(op) => {
                 let id = table.stage(op, budget.max_synth_defs)!;
                 ComptimeVal.from_abstract_param(id)
@@ -102,7 +147,10 @@ fn eval_with_synth(
         };
     }
     eval_tier0(pool, body, args, budget.ref, .generated = generated)# {
-        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_host_observe(req, _k) => {
+            let reply = builder_schema(pool, req)!;
+            resume reply;
+        },
         comptime_side_effect(op) => {
             let id = table.stage(op, budget.max_synth_defs)!;
             ComptimeVal.from_abstract_param(id)
@@ -361,6 +409,8 @@ fn push_fn_builder_struct(
     name: u32,
     is_unsafe: bool,
     body_str_sym: ?u32,
+    .metadata: bool = false,
+    .unbalanced: bool = false,
 ) -> ExprId {
     let opt_sym = pool.alloc_term(RawTermTag.optional, TermId.ty_symbol.raw_u32());
     let opt_ty = pool.alloc_term(RawTermTag.optional, TermId.ty_type.raw_u32());
@@ -405,26 +455,60 @@ fn push_fn_builder_struct(
     }
     let f_none_err = b.push_expr(RawOp.optional_absent, 0u64, ty(opt_sym));
 
+    let named = b.push_expr(RawOp.lit_bool, 1u64, ty(TermId.ty_bool));
+    let param_name = b.push_expr(RawOp.lit_sym, 101u64, ty(TermId.ty_symbol));
+    let words = [
+        BodyOperand.word(4u32),
+        BodyOperand.expr(f_body),
+        BodyOperand.expr(named),
+        BodyOperand.expr(param_name),
+        BodyOperand.expr(f_ret),
+    ];
+    let pid = DeclId.new(203u32).unwrap();
+    let pty = pool.alloc_term(RawTermTag.nominal_nullary, pid.raw_u32());
+    let parameter = b.packet_expr(RawOp.record, .decl(pid), words.as_slice(), ty(pty)).unwrap();
+    let params = if metadata {
+        push_list_expr(b, [parameter].as_slice(), TermId.ty_any)
+    } else {
+        empty_list
+    }
+    let reaches = if metadata {
+        push_list_expr(b, [param_name].as_slice(), TermId.ty_any)
+    } else {
+        empty_list
+    }
+    let extra = if metadata { push_list_expr(b, [f_name].as_slice(), TermId.ty_any) } else { empty_list }
+    let row = if metadata {
+        b.push_expr(RawOp.optional_present, f_ret.raw_u32().as(u64), ty(opt_ty))
+    } else {
+        f_none_ty
+    }
+    let link = if metadata { f_body } else { f_none_str }
+    let bindings = if unbalanced {
+        push_list_expr(b, [param_name].as_slice(), TermId.ty_any)
+    } else {
+        empty_list
+    }
     let fields = [
         BodyOperand.word(20u32),      -- field count
-        BodyOperand.expr(f_name),     -- 0: name
-        BodyOperand.expr(f_vis),      -- 1: visibility (public)
+        BodyOperand.expr(f_vis),      -- 0: visibility (public)
+        BodyOperand.expr(f_name),     -- 1: name
         BodyOperand.expr(f_stage),    -- 2: stage (runtime_fn)
         BodyOperand.expr(f_false),    -- 3: is_inline
         BodyOperand.expr(f_unsafe),   -- 4: is_unsafe
         BodyOperand.expr(f_none_sym), -- 5: abi
-        BodyOperand.expr(empty_list), -- 6: clauses
-        BodyOperand.expr(empty_list), -- 7: params
-        BodyOperand.expr(f_ret),      -- 8: return_type
-        BodyOperand.expr(empty_list), -- 9: return_reach_params
-        BodyOperand.expr(f_none_ty),  -- 10: error_row
-        BodyOperand.expr(f_none_ty),  -- 11: effect_row
-        BodyOperand.expr(f_body),     -- 12: body_source
-        BodyOperand.expr(empty_list), -- 13: attributes
-        BodyOperand.expr(f_false),    -- 14: is_variadic
-        BodyOperand.expr(f_false),    -- 15: is_weak
-        BodyOperand.expr(f_none_str), -- 16: link_name
-        BodyOperand.expr(empty_list), -- 17: type_binding_names
+        BodyOperand.expr(extra),     -- 6: clauses
+        BodyOperand.expr(params),    -- 7: params
+        BodyOperand.expr(f_ret),     -- 8: return_type
+        BodyOperand.expr(reaches),   -- 9: return_reach_params
+        BodyOperand.expr(f_none_ty), -- 10: error_row
+        BodyOperand.expr(row),       -- 11: effect_row
+        BodyOperand.expr(f_body),    -- 12: body_source
+        BodyOperand.expr(extra),     -- 13: attributes
+        BodyOperand.expr(f_false), -- 14: is_variadic
+        BodyOperand.expr(f_false), -- 15: is_weak
+        BodyOperand.expr(link),     -- 16: link_name
+        BodyOperand.expr(bindings), -- 17: type_binding_names
         BodyOperand.expr(empty_list), -- 18: type_binding_values
         BodyOperand.expr(f_none_err), -- 19: pending_error (20-field FunctionBuilder!)
     ];
@@ -628,4 +712,40 @@ test cmp2_all_seven_builders_stage_and_decode_in_both_tiers {
     let bad_res = eval_with_synth(pool.ref, body_bad_fn.ref, t_bad.ref, false).unwrap();
     std.panic.assert_eq(pool.tag_of(bad_res), RawTermTag.val_opt_none);
     std.panic.assert(t_bad.is_empty());
+}
+
+test method_schema_preserves_metadata_and_rejects_unpaired_bindings {
+    var pool = SemanticPool.new();
+    let opt = pool.alloc_term(RawTermTag.optional, TermId.ty_any.raw_u32());
+    for invalid in [false, true] {
+        var b = builder();
+        let draft =
+            push_fn_builder_struct(
+                b.ref,
+                pool.ref,
+                37u32,
+                false,
+                47u32,
+                .metadata = true,
+                .unbalanced = invalid,
+            );
+        let root = b.push_expr(RawOp.reflect_unary, pack_sub(SEL_BUILD_FUNCTION, draft.raw_u32()), ty(opt));
+        let body = b.finish(root).unwrap();
+        for tier in [false, true] {
+            var table = synth.StagedSynthDefs.new();
+            let _ = eval_with_synth(pool.ref, body.ref, table.ref, tier).unwrap();
+            if invalid {
+                std.panic.assert(table.definition(0usize).is_none());
+                continue;
+            }
+            let method = table.definition(0usize).unwrap().function_def(pool.ref).unwrap();
+            std.panic.assert_eq(method.return_reach_params.get(0usize).unwrap().raw_u32(), 101u32);
+            std.panic.assert_eq(method.effect_row, TermId.ty_u32);
+            std.panic.assert_eq(method.link_name.unwrap().raw_u32(), 47u32);
+            std.panic.assert(method.param_optional.get(0usize).unwrap());
+            std.panic.assert_eq(method.param_defaults.get(0usize).unwrap().unwrap().raw_u32(), 47u32);
+            std.panic.assert_eq(pool.extra_word(method.attributes, 2usize), 1u32);
+            std.panic.assert_eq(pool.extra_word(method.clauses, 2usize), 1u32);
+        }
+    }
 }

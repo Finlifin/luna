@@ -210,6 +210,15 @@ fn members(fc: *Fcu, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Comptime
     let d = head(fc, t)?;
     let count = fc.field_count(d);
     if names {
+        if fc.upstream(d).is_some() {
+            for i in 0usize..count {
+                let symbol = fc.field_name(d, i)?;
+                return null while symbol == SymId.empty;
+                let term = pool.alloc_term(RawTermTag.val_symbol, symbol.raw_u32());
+                fields.push(ComptimeVal.from_term_id(term));
+            }
+            return fields;
+        }
         if fc.decls.generated_names(d) is values? do {
             return null while pool.extra_word(values, 2usize) != count.as(u32);
 
@@ -1317,6 +1326,9 @@ fn make_synthetic_span(fc: *Fcu, span_ty: TermId) -> ?TermId {
 }
 
 fn field_visibility_code(fc: *Fcu, input: ?UnitInput, owner: DeclId, index: usize) -> u8 {
+    if fc.upstream(owner).is_some() {
+        return fc.field_is_public(owner, index).select(1u8, 0u8);
+    }
     if input is scope? do {
         if member_nodes(scope, owner, false) is nodes? do {
             if nodes.get(index) is node? do {
@@ -1348,6 +1360,10 @@ fn struct_field_is_visible(fc: *Fcu, input: ?UnitInput, packed: TermId) -> HostO
     }
     let fidx = pool.data_of(idx_term).as(usize);
     let owner? = head(fc, subj) else { return .ready(ComptimeVal.TRUE); }
+    return failed() while fidx >= fc.field_count(owner);
+    if fc.upstream(owner).is_some() {
+        return .ready(ComptimeVal.from_bool(fc.field_is_public(owner, fidx)));
+    }
     let code = field_visibility_code(fc, input, owner, fidx);
     return .ready(ComptimeVal.TRUE) while code == 1u8;
     let scope? = input else { return .ready(ComptimeVal.TRUE); }
