@@ -2827,3 +2827,15 @@ test vector_spare_views_expire_on_reservation {
     let fresh = std.fmt.format("{}{}{}{}", setup, grow, acquire, finish);
     repair(7302u16, stale.as_str(), fresh.as_str(), .sysroot = "library");
 }
+
+test array_literal_storage_is_separate_from_a_grown_local_buffer {
+    let setup =
+        "use std.prelude.*; "
+        "fn append(dst:*Vec<u32>, input:Slice<u32>) "
+        "where requires separated(dst.buffer(), input) "
+        "{ dst.reserve(input.len()); for i in 0usize..input.len() { dst.push(input[i].*); } } "
+        "pub fn run() { var out = Vec<u32>.new(); out.push(1u32); ";
+    let bad = std.fmt.format("{}append(out.ref, out.as_slice()); }}", setup);
+    let good = std.fmt.format("{}append(out.ref, [42u32].as_slice()); }}", setup);
+    repair(7307u16, bad.as_str(), good.as_str(), .sysroot = "library");
+}

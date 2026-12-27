@@ -2888,9 +2888,16 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
     .scope: ?graphs.ClosureScope = null,
     .whole_stack: bool = false,
 ) -> bool {
+    -- The register for an array literal owns its inline storage. The
+    -- links for its elements are checked separately. In particular,
+    -- neither a call returning a view nor a pointer load is a new array.
+    let literal = local_place.root == .temporary and local_place.depth == 0u32
+        and not whole_stack
+        and body.ops_slice().get(local_place.ordinal.as(usize)) == luna_body_ir.RawOp.array;
     let direct_ok =
         local_place.indirect == 0u32
-            and (local_place.root == .stack or (local_place.root == .param and buf_place.root == .stack));
+            and (local_place.root == .stack or (local_place.root == .param and buf_place.root == .stack)
+                or literal);
     return false while not direct_ok;
     var sp = PlaceStorage {}
     return false while not resolve_place_storage(fc, body, buf_place, sp.ref, .allow_stack = true, .scope = scope);
@@ -2900,15 +2907,20 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
     -- and can already be referenced by one. Neither places its storage
     -- inside an independently owned allocation. Require a direct local
     -- owner and the exact allocation view for the final address field.
-    if buf_place.root == .stack and local_place.root == .stack and buf_place.ordinal != local_place.ordinal
+    if buf_place.root == .stack
+        and (literal or (local_place.root == .stack and buf_place.ordinal != local_place.ordinal))
         and buf_place.indirect == 1u32 and buf_place.depth >= 2u32 and buf_place.field_from_end(0u32) == 0u32
         and local_place.depth == 0u32
         and buf_place.projection.is_none() and local_place.projection.is_none() and not sp.traversed_non_owning
     {
-        let local? = body.locals_slice().get(local_place.ordinal.as(usize)) else { return false; }
+        let inline_storage = if literal {
+            true
+        } else {
+            let local? = body.locals_slice().get(local_place.ordinal.as(usize)) else { return false; }
+            not local.is_param and not local.is_env_param and element_origins.scalar(fc.pool, local.ty.core)
+        }
         let base? = body.locals_slice().get(buf_place.ordinal.as(usize)) else { return false; }
-        if not local.is_param and not local.is_env_param and not base.is_param and not base.is_env_param
-            and element_origins.scalar(fc.pool, local.ty.core)
+        if inline_storage and not base.is_param and not base.is_env_param
             and fc.pool.tag_of(peel_type(fc.pool, base.ty.core, .unwrap_optional = true)) != RawTermTag.pointer
         {
             let paths = owned_allocations(fc, drop_trait, p_owner)! { _ => return false, }
