@@ -24,11 +24,24 @@ use simd_swizzle_sse2_tests.{
 use std.prelude.*;
 use vector_loop_tests.{can_execute_avx2, inline_node, node, region, set_region_states, stateful_node, value}
 
+enum Form {
+    simple,
+    nested,
+    retest,
+    short_or,
+    short_and,
+    guarded_load,
+    guarded_add,
+}
+
+derive Clone, Copy, Eq for Form;
+
 fn make_scan(
     bytes: u32,
     cc: FlowCmpKind,
     policy: TargetVecPolicy,
     .mode: OverflowMode = OverflowMode.wrapping,
+    .form: Form = Form.simple,
 ) -> FlowGraph {
     var pool = SemanticPool.new();
     let word = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
@@ -56,17 +69,100 @@ fn make_scan(
     let seed = node(g.ref, root, .mem_load, word, [b].as_slice(), [8u32, 8u32].as_slice());
     let addr = node(g.ref, body, .ptr_elem, word, [src, iv].as_slice(), [bytes, 0u32].as_slice());
     let ld = node(g.ref, body, .mem_load, elem, [value(addr)].as_slice(), [0u32, bytes].as_slice());
-    let test_val =
-        node(g.ref, body, .scalar_cmp, boolean, [value(ld), value(c)].as_slice(), [cc.code()].as_slice());
-    let sh =
-        node(
-            g.ref,
-            body,
-            .int_binary,
-            word,
-            [value(test_val), iv].as_slice(),
-            [FlowIntBinOp.bit_shl.code(), mode.code()].as_slice(),
-        );
+    let test_val = node(g.ref, body, .scalar_cmp, boolean, [value(ld), value(c)].as_slice(), [cc.code()].as_slice());
+    var work = Vec<u32>.new();
+    for id in [addr, ld, test_val] {
+        work.push(id.raw_u32());
+    }
+    var pred = test_val;
+    if form == .retest {
+        -- A scalar comparison against bool true must see exactly 0 or 1.
+        -- Feeding a full-lane vector mask into it is unsound.
+        let neg = node(g.ref, body, .bool_logic, boolean, [value(test_val)].as_slice(), [0u32].as_slice());
+        let truth = inline_node(g.ref, body, .const_int, boolean, 1u64);
+        pred = node(g.ref, body, .scalar_cmp, boolean, [value(neg), value(truth)].as_slice(), [FlowCmpKind.eq.code()].as_slice());
+        for id in [neg, truth, pred] {
+            work.push(id.raw_u32());
+        }
+    } else if form == .nested {
+        -- (x < 128 or x == 130) and not (x == 126)
+        let hi = inline_node(g.ref, body, .const_int, elem, 130u64);
+        let lo = inline_node(g.ref, body, .const_int, elem, 126u64);
+        let a = node(g.ref, body, .scalar_cmp, boolean, [value(ld), value(hi)].as_slice(), [FlowCmpKind.eq.code()].as_slice());
+        let b_eq = node(g.ref, body, .scalar_cmp, boolean, [value(ld), value(lo)].as_slice(), [FlowCmpKind.eq.code()].as_slice());
+        let either = node(g.ref, body, .bool_logic, boolean, [value(test_val), value(a)].as_slice(), [2u32].as_slice());
+        let neg = node(g.ref, body, .bool_logic, boolean, [value(b_eq)].as_slice(), [0u32].as_slice());
+        pred = node(g.ref, body, .bool_logic, boolean, [value(either), value(neg)].as_slice(), [1u32].as_slice());
+        for id in [hi, lo, a, b_eq, either, neg, pred] {
+            work.push(id.raw_u32());
+        }
+    } else if form != .simple {
+        -- Conversion of a short-circuit RHS is allowed only for
+        -- a pure, nontrapping computation with no memory dependency.
+        let empty = Slice<u32>.empty();
+        let constant_arm = region(g.ref, .gamma, body, empty);
+        let rhs_arm = region(g.ref, .gamma, body, empty);
+        let conjunction = form == .short_and;
+        let truth = inline_node(g.ref, constant_arm, .const_int, boolean, if conjunction { 0u64 } else { 1u64 });
+        let hi = inline_node(g.ref, rhs_arm, .const_int, elem, if conjunction { 126u64 } else { 130u64 });
+        var rhs = Vec<u32>.new();
+        rhs.push(hi.raw_u32());
+        var x = ld;
+        if form == .guarded_load {
+            x =
+                stateful_node(
+                    g.ref,
+                    rhs_arm,
+                    .mem_load,
+                    elem,
+                    [value(addr)].as_slice(),
+                    [cb].as_slice(),
+                    [elem].as_slice(),
+                    [cb].as_slice(),
+                    [0u32, bytes].as_slice(),
+                );
+            rhs.push(x.raw_u32());
+        } else if form == .guarded_add {
+            x =
+                node(
+                    g.ref,
+                    rhs_arm,
+                    .int_binary,
+                    elem,
+                    [value(ld), value(c)].as_slice(),
+                    [FlowIntBinOp.int_add.code(), OverflowMode.checked_trap.code()].as_slice(),
+                );
+            rhs.push(x.raw_u32());
+        }
+        let result = node(g.ref, rhs_arm, .scalar_cmp, boolean, [value(x), value(hi)].as_slice(), [FlowCmpKind.eq.code()].as_slice());
+        rhs.push(result.raw_u32());
+        let arms = if conjunction {
+            [rhs_arm.raw_u32(), constant_arm.raw_u32()]
+        } else {
+            [constant_arm.raw_u32(), rhs_arm.raw_u32()]
+        }
+        let chain = [cb.raw_u32()];
+        let ports = if form == .guarded_load { chain.as_slice() } else { empty }
+        pred = if form == .guarded_load {
+            stateful_node(
+                g.ref,
+                body,
+                .gamma_branch,
+                boolean,
+                [value(test_val)].as_slice(),
+                [cb].as_slice(),
+                [boolean].as_slice(),
+                [cb].as_slice(),
+                arms.as_slice(),
+            )
+        } else {
+            node(g.ref, body, .gamma_branch, boolean, [value(test_val)].as_slice(), arms.as_slice())
+        }
+        set_region_states(g.ref, constant_arm, pred, ports, ports, [truth.raw_u32()].as_slice(), [value(truth).raw_u32()].as_slice());
+        set_region_states(g.ref, rhs_arm, pred, ports, ports, rhs.as_slice(), [value(result).raw_u32()].as_slice());
+        work.push(pred.raw_u32());
+    }
+    let sh = node(g.ref, body, .int_binary, word, [value(pred), iv].as_slice(), [FlowIntBinOp.bit_shl.code(), mode.code()].as_slice());
     let add =
         node(
             g.ref,
@@ -107,16 +203,9 @@ fn make_scan(
             [body.raw_u32(), 2u32].as_slice(),
         );
     let state = [cb.raw_u32()];
-    let work =
-        [
-            addr.raw_u32(),
-            ld.raw_u32(),
-            test_val.raw_u32(),
-            sh.raw_u32(),
-            add.raw_u32(),
-            next.raw_u32(),
-            cmp.raw_u32(),
-        ];
+    for id in [sh, add, next, cmp] {
+        work.push(id.raw_u32());
+    }
     set_region_states(
         g.ref,
         body,
@@ -156,9 +245,15 @@ fn make_scan(
         [value(ret).raw_u32()].as_slice(),
     );
     verify_flow_graph(g.ref).unwrap();
+    let unsafe_arm = form matches .guarded_load or .guarded_add;
+    if unsafe_arm or form == .short_or or form == .short_and {
+        let converted = luna_flow_ir.if_convert_pure_gammas(g.ref, .fold_identity = true).unwrap();
+        std.panic.assert_eq(converted.gammas_converted, if unsafe_arm { 0u32 } else { 1u32 });
+        std.panic.assert_eq(g.op_of(pred), if unsafe_arm { luna_flow_ir.FlowOpKind.gamma_branch } else { luna_flow_ir.FlowOpKind.int_binary });
+    }
     let report = auto_vectorize_loops(g.ref, .config = VectorizeConfig.for_policy(policy)).unwrap();
     verify_flow_graph(g.ref).unwrap();
-    let expected = if mode == .checked_trap or policy.arch == .wasm32 { 0u32 } else { 1u32 }
+    let expected = if mode == .checked_trap or policy.arch == .wasm32 or unsafe_arm or form == .retest { 0u32 } else { 1u32 }
     std.panic.assert_eq(report.loops_vectorized, expected);
     std.panic.assert_eq(report.scan_loops_lifted, expected);
     std.panic.assert_eq(report.reductions_vectorized, expected);
@@ -181,8 +276,8 @@ fn datum(i: u32) -> u8 {
     ((i * 5u32 + i / 3u32) % 7u32 + 125u32).as(u8)
 }
 
-fn execute(opt: bool, bytes: u32, cc: FlowCmpKind, policy: TargetVecPolicy) {
-    var g = make_scan(bytes, cc, policy);
+fn execute(opt: bool, bytes: u32, cc: FlowCmpKind, policy: TargetVecPolicy, .form: Form = Form.simple) {
+    var g = make_scan(bytes, cc, policy, .form = form);
     let avx = IsaFeatureMask.x86_64_v3();
     let code = if opt { compile_max_opt_code(g.ref, avx) } else { compile_tpde_code(g.ref, avx) }
     return while not can_execute_avx2();
@@ -203,12 +298,20 @@ fn execute(opt: bool, bytes: u32, cc: FlowCmpKind, policy: TargetVecPolicy) {
         var want = seed;
         for i in 1u32..n {
             let x = datum(i);
-            let yes = cc match {
-                .eq => x == 128u8,
-                .ne => x != 128u8,
-                .ult => x < 128u8,
-                .uge => x >= 128u8,
-                _ => std.panic.panic("unknown comparison"),
+            let yes = if form == .nested {
+                (x < 128u8 or x == 130u8) and x != 126u8
+            } else if form == .short_or {
+                x < 128u8 or x == 130u8
+            } else if form == .short_and {
+                x < 128u8 and x == 126u8
+            } else {
+                cc match {
+                    .eq => x == 128u8,
+                    .ne => x != 128u8,
+                    .ult => x < 128u8,
+                    .uge => x >= 128u8,
+                    _ => std.panic.panic("unknown comparison"),
+                }
             }
             if yes {
                 want = builtin.math.bit_or(want, 1u64.wrapping_shl(i));
@@ -249,4 +352,29 @@ test bitmask_opt {
         execute(true, 4u32, .ult, p);
         execute(true, 8u32, .uge, p);
     }
+}
+
+test bitmask_compound_predicates {
+    for opt in [false, true] {
+        execute(opt, 1u32, .ult, TargetVecPolicy.X86_64_AVX2, .form = .nested);
+        execute(opt, 2u32, .ult, TargetVecPolicy.X86_64_SSE2, .form = .nested);
+    }
+}
+
+test bitmask_conditional_predicates {
+    for opt in [false, true] {
+        execute(opt, 1u32, .ult, TargetVecPolicy.X86_64_SSE2, .form = .short_or);
+        execute(opt, 4u32, .ult, TargetVecPolicy.X86_64_AVX2, .form = .short_or);
+        execute(opt, 2u32, .ult, TargetVecPolicy.X86_64_AVX2, .form = .short_and);
+    }
+}
+
+test bitmask_preserves_short_circuit_memory_and_trap_guards {
+    for form in [Form.guarded_load, Form.guarded_add] {
+        let _ = make_scan(1u32, .ult, TargetVecPolicy.X86_64_AVX2, .form = form);
+    }
+}
+
+test bitmask_rejects_mask_as_scalar_data {
+    let _ = make_scan(1u32, .ult, TargetVecPolicy.X86_64_AVX2, .form = .retest);
 }

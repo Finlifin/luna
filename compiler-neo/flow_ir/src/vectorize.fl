@@ -571,13 +571,14 @@ pure fn scalar_cmp_supports_simd_mask(cc: FlowCmpKind, lane_bits: u32) -> bool {
         and (cc matches .eq or .ne or .slt or .sgt or .sle or .sge or .ult or .ugt or .ule or .uge)
 }
 
--- Only mask consumers may observe the all-bits representation of a comparison.
-fn cmp_only_used_as_mask(
+-- Only mask consumers may observe the all-bits representation of a predicate.
+fn only_mask_uses(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     body_nodes: Slice<FlowNodeId>,
     body_row: FlowRegionRow,
     cmp_nid: FlowNodeId,
     reductions: Slice<ReductionInfo>,
+    mask_nodes: Slice<FlowNodeId>,
 ) -> bool
 where
     A: Type,
@@ -589,7 +590,7 @@ where
     for ri in 0usize..body_row.results.len_usize() {
         return false while graph.extra_word(body_row.results.start_usize() + ri) == target;
     }
-    var select_cond_uses: u32 = 0u32;
+    var mask_uses: u32 = 0u32;
     for k in 0usize..body_nodes.len() {
         let nid = body_nodes[k].*;
         continue while nid.raw_u32() == cmp_nid.raw_u32();
@@ -599,21 +600,23 @@ where
         let is_cmov =
             hot.op.code() == FlowOpKind.int_binary.code()
                 and graph.packet_aux(pkt, 0usize) == FlowIntBinOp.cmov_select.code();
-        let is_pure_select_gamma =
-            hot.op == .gamma_branch and match_pure_select_gamma(graph, nid).is_some();
+        var is_pure_select_gamma = false;
+        if hot.op == .gamma_branch {
+            let (_, yes, no)? = match_pure_select_gamma(graph, nid) else { return false; }
+            return false while yes == cmp_val or no == cmp_val;
+            is_pure_select_gamma = true;
+        }
         for vi in 0usize..pkt.val_in.len_usize() {
             if graph.packet_val_in(pkt, vi) is fv? do {
                 if fv.raw_u32() == target {
-                    return false while (not is_cmov
-                        and not is_pure_select_gamma
-                        and not bitmask.is_shift(reductions, nid))
-                        or vi != 0usize;
-                    select_cond_uses += 1u32;
+                    return false while not slice_contains_nid(mask_nodes, nid)
+                        and (vi != 0usize or (not is_cmov and not is_pure_select_gamma and not bitmask.is_shift(reductions, nid)));
+                    mask_uses += 1u32;
                 }
             }
         }
     }
-    select_cond_uses > 0u32
+    mask_uses > 0u32
 }
 
 -- 识别纯无状态、空臂（0 活跃节点）、单输出的 `gamma_branch` 标量选择：`if cond { then_v } else { else_v }`
@@ -2195,6 +2198,15 @@ where
         slot_tys.try_push(carried_slot_ty(graph, body_row, i, theta_hot.result_ty))!;
     }
 
+    -- Propagate the full-lane representation along the body's ordered
+    -- def-use chain. Never infer masks from an arbitrary scalar bool.
+    var mask_nodes = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+    for id in body_nodes.as_slice() {
+        if predicate_masks.can_combine(graph, info, id.*, mask_nodes.as_slice()) {
+            mask_nodes.try_push(id.*)!;
+        }
+    }
+
     var mask_bits: ?u32 = null;
     var reductions = Vec<ReductionInfo, .A = A, .allocator = alloc>.new();
     for s in 0usize..n_carried {
@@ -2330,6 +2342,7 @@ where
                             info,
                             body_row,
                             body_nodes.as_slice(),
+                            mask_nodes.as_slice(),
                             upd_nid,
                             acc_arg,
                             slot_tys[s].*,
@@ -2441,6 +2454,24 @@ where
             )!;
     }
 
+    -- A bool-valued select may also be a data producer (e.g. storing
+    -- 0 or 1). Work backwards so those selects retain ordinary lowering.
+    -- Recheck the remaining def-use paths before assigning any mask slots.
+    var end = mask_nodes.len();
+    while end > 0usize {
+        end -= 1usize;
+        let id = mask_nodes[end].*;
+        if not only_mask_uses(graph, body_nodes.as_slice(), body_row, id, reductions.as_slice(), mask_nodes.as_slice()) {
+            let _ = mask_nodes.remove(end);
+        }
+    }
+    for r in reductions.as_slice() {
+        if r.*.kind == .bitmask and not predicate_masks.is_mask(graph, info, r.*.lane_val, mask_nodes.as_slice()) {
+            report.skipped_unsupported_op.* += 1u32;
+            return false;
+        }
+    }
+
     -- A contiguous copy is the memory-only case of the same loop
     -- transform. Keep the scan-only compatibility entry point narrow.
     var copy = reductions.is_empty();
@@ -2486,7 +2517,7 @@ where
 
     -- 预扫描 `cmov_select` 与纯空臂选择 `gamma_branch`：
     -- 按拓扑无关顺序预先收集被整数 min/max 吸收的 `scalar_cmp` (`vec_cmp_for_cmov`)，
-    -- 并校验每个通用选择（整数或浮点 `fcmp`）的条件端必须是循环体内可向量化为 SIMD 掩码的 `scalar_cmp`！
+    -- 并校验每个通用选择（整数或浮点 `fcmp`）的条件端来自可向量化的比较或复合谓词。
     var vec_cmp_for_cmov = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
     for k in 0usize..body_nodes.len() {
         let nid = body_nodes[k].*;
@@ -2494,6 +2525,7 @@ where
         continue while hot.flags.is_dead
             or not hot.flags.is_packet
             or find_reduction_by_update(reductions.as_slice(), nid).is_some();
+        continue while slice_contains_nid(mask_nodes.as_slice(), nid);
         let sel_opt: ?Tuple<FlowValId, FlowValId, FlowValId> = if hot.op == .int_binary {
             if graph.decode_packet(nid) is pkt? do {
                 if graph.packet_aux(pkt, 0usize) == FlowIntBinOp.cmov_select.code() {
@@ -2540,7 +2572,7 @@ where
             -- 浮点 `fcmp` + `cmov_select`/`gamma_branch`（含 `min`/`max`/`clamp`）经 IEEE-754 精确 SIMD 掩码向量化！
             continue;
         } else {
-            -- 通用 `cmov_select` -> `SimdSubOp.select` (`vpblendvb`) 严格要求条件端来自循环体内向量 `scalar_cmp`
+            -- 通用 `cmov_select` -> `SimdSubOp.select` (`vpblendvb`) 要求条件端来自循环体内的掩码
             -- （拒绝标量 `0/1` bool 广播，防止 `vpblendvb` 检查 bit 7 全 0 恒选 `false_v`！）
             if cv.is_region_arg() {
                 report.skipped_unsupported_op.* += 1u32;
@@ -2550,6 +2582,7 @@ where
                 report.skipped_unsupported_op.* += 1u32;
                 return false;
             }
+            continue while slice_contains_nid(mask_nodes.as_slice(), cn);
             let chot? = graph.hot_row(cn) else {
                 report.skipped_unsupported_op.* += 1u32;
                 return false;
@@ -2609,6 +2642,14 @@ where
         let pkt? = graph.decode_packet(nid) else {
             report.skipped_unsupported_op.* += 1u32;
             return false;
+        }
+
+        if slice_contains_nid(mask_nodes.as_slice(), nid) {
+            if not predicate_masks.can_combine(graph, info, nid, mask_nodes.as_slice()) {
+                report.skipped_unsupported_op.* += 1u32;
+                return false;
+            }
+            continue;
         }
 
         hot.op match {
@@ -2700,16 +2741,7 @@ where
                 }
             },
             .scalar_cmp => {
-                -- Comparisons must feed only vector predicates.
-                if
-                    not cmp_only_used_as_mask(
-                        graph,
-                        body_nodes.as_slice(),
-                        body_row,
-                        nid,
-                        reductions.as_slice(),
-                    )
-                {
+                if not only_mask_uses(graph, body_nodes.as_slice(), body_row, nid, reductions.as_slice(), mask_nodes.as_slice()) {
                     report.skipped_unsupported_op.* += 1u32;
                     return false;
                 }
@@ -3167,6 +3199,15 @@ where
 
         let old_out = FlowValId.out_at(nid.raw_u32()).ok_or(FlowErr.InvalidValId)!;
         let pkt = graph.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
+
+        if slice_contains_nid(mask_nodes.as_slice(), nid) {
+            let result =
+                predicate_masks
+                    .emit(graph, vec_body_rid, vec_ty, lane_bits, lanes, pkt, vec_keys.as_slice(), vec_vals.as_slice(), vec_body_nodes.ref)!;
+            vec_keys.try_push(old_out.raw_u32())!;
+            vec_vals.try_push(result)!;
+            continue;
+        }
 
         hot.op match {
             .mem_load => {

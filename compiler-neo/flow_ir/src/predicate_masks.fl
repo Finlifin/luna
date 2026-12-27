@@ -1,0 +1,137 @@
+-- Build masks only from canonical, pure boolean values already present
+-- in the loop body. Short-circuit branches must first pass if-conversion:
+-- this module never moves a load, a checked operation or an effect out
+-- of an arm. A comparison represents false/true as zero/all lane bits.
+use errors.FlowErr;
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowValId}
+use luna_pool.{TermId, TypeId}
+use ops.{FlowIntBinOp, FlowPacket, OverflowMode, SimdSubOp, purity_rank}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use unroll.{CountedThetaInfo, lookup_val_remap, try_emit_const_int}
+use vectorize.{slice_contains_nid, try_emit_simd_op}
+
+fn literal(graph: *FlowGraph<.A = A, .allocator = alloc>, val: FlowValId) -> ?bool where A :- Allocator, quote alloc: lift *A {
+    return null while val.is_region_arg();
+    let row = graph.hot_row(FlowNodeId.from_index(val.slot_index())?)?;
+    return null while row.op != .const_int
+        or row.result_ty.term() != TermId.ty_bool
+        or row.data > 1u64
+        or row.flags.is_dead
+        or row.flags.is_packet
+        or row.flags.is_volatile
+        or row.flags.has_dialect_ext
+        or row.flags.has_state_edge
+        or not row.flags.no_trap
+        or not row.flags.terminates
+        or purity_rank(row.flags.purity()) < 4u8;
+    row.data == 1u64
+}
+
+fn is_mask(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    info: CountedThetaInfo,
+    val: FlowValId,
+    mask_nodes: Slice<FlowNodeId>,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    return false while val.is_region_arg();
+    let id? = FlowNodeId.from_index(val.slot_index()) else { return false; }
+    return true while slice_contains_nid(mask_nodes, id);
+    let row? = graph.hot_row(id) else { return false; }
+    return false while id == info.cmp_nid
+        or row.region != info.body_rid
+        or row.op != .scalar_cmp
+        or row.flags.is_dead
+        or not row.flags.is_packet
+        or row.flags.is_volatile
+        or row.flags.has_dialect_ext
+        or row.flags.has_state_edge
+        or not row.flags.no_trap
+        or not row.flags.terminates
+        or purity_rank(row.flags.purity()) < 4u8;
+    let p? = graph.decode_packet(id) else { return false; }
+    p.val_in.len() == 2u32 and p.val_out_tys.len() == 1u32 and p.state_in.is_empty() and p.state_out.is_empty()
+}
+
+fn operation(graph: *FlowGraph<.A = A, .allocator = alloc>, p: FlowPacket) -> ?SimdSubOp where A :- Allocator, quote alloc: lift *A {
+    let code = graph.packet_aux(p, 0usize)?;
+    let n = p.val_in.len();
+    if n == 3u32 and code == FlowIntBinOp.cmov_select.code() {
+        return null while p.aux.len() != 2u32 or graph.packet_aux(p, 1usize)? != OverflowMode.wrapping.code();
+        return SimdSubOp.select;
+    }
+    return null while p.aux.len() != 1u32;
+    return SimdSubOp.bit_not while n == 1u32 and code == 0u32;
+    return SimdSubOp.bit_and while n == 2u32 and code == 1u32;
+    return SimdSubOp.bit_or while n == 2u32 and code == 2u32;
+    null
+}
+
+fn can_combine(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    info: CountedThetaInfo,
+    id: FlowNodeId,
+    mask_nodes: Slice<FlowNodeId>,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    let row? = graph.hot_row(id) else { return false; }
+    return false while not (row.op matches .bool_logic or .int_binary)
+        or row.result_ty.term() != TermId.ty_bool
+        or row.region != info.body_rid
+        or row.flags.is_dead
+        or not row.flags.is_packet
+        or row.flags.is_volatile
+        or row.flags.has_dialect_ext
+        or row.flags.has_state_edge
+        or not row.flags.no_trap
+        or not row.flags.terminates
+        or purity_rank(row.flags.purity()) < 4u8;
+    let p? = graph.decode_packet(id) else { return false; }
+    return false while p.val_out_tys.len() != 1u32 or not p.state_in.is_empty() or not p.state_out.is_empty();
+    let op? = operation(graph, p) else { return false; }
+    return false while op == .select != (row.op == .int_binary);
+    for i in 0usize..p.val_in.len_usize() {
+        let v? = graph.packet_val_in(p, i) else { return false; }
+        return false while not is_mask(graph, info, v, mask_nodes) and literal(graph, v).is_none();
+    }
+    true
+}
+
+fn emit(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: ids.FlowRegionId,
+    vec_ty: TypeId,
+    bits: u32,
+    lanes: u32,
+    p: FlowPacket,
+    keys: Slice<u32>,
+    vals: Slice<FlowValId>,
+    out: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out, graph.node_views()),
+{
+    let op = operation(graph, p).ok_or(FlowErr.MalformedPacket)!;
+    let v0 = graph.packet_val_in(p, 0usize).ok_or(FlowErr.MalformedPacket)!;
+    var args = [v0, v0, v0];
+    for i in 0usize..p.val_in.len_usize() {
+        let v = graph.packet_val_in(p, i).ok_or(FlowErr.MalformedPacket)!;
+        let mapped = lookup_val_remap(keys, vals, v);
+        if mapped == v {
+            let truth = literal(graph, v).ok_or(FlowErr.MalformedPacket)!;
+            -- Build true at the vector width, independent of the IV type.
+            let c = try_emit_const_int(graph, region, vec_ty, 0u64, out)!;
+            let zero = try_emit_simd_op(graph, region, vec_ty, SimdSubOp.splat.code(), bits, lanes, 0u32, [c].as_slice(), out)!;
+            args[i].* = if truth {
+                try_emit_simd_op(graph, region, vec_ty, SimdSubOp.bit_not.code(), bits, lanes, 0u32, [zero].as_slice(), out)!
+            } else {
+                zero
+            }
+        } else {
+            args[i].* = mapped;
+        }
+    }
+    try_emit_simd_op(graph, region, vec_ty, op.code(), bits, lanes, 0u32, args.as_slice().slice(0usize, p.val_in.len_usize()).unwrap(), out)
+}

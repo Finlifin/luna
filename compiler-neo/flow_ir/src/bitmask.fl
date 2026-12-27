@@ -46,6 +46,7 @@ fn recognize(
     info: CountedThetaInfo,
     row: FlowRegionRow,
     nodes: Slice<FlowNodeId>,
+    mask_nodes: Slice<FlowNodeId>,
     update: FlowNodeId,
     acc: FlowValId,
     ty: TypeId,
@@ -64,20 +65,7 @@ fn recognize(
     let sh = FlowNodeId.from_index(shifted.slot_index())?;
     let (test_val, position) = operands(graph, info.body_rid, ty, sh, .bit_shl)?;
     return null while position != info.iv_arg or test_val.is_region_arg();
-    let cond = FlowNodeId.from_index(test_val.slot_index())?;
-    let cmp = graph.hot_row(cond)?;
-    return null while cmp.op != .scalar_cmp
-        or cmp.region != info.body_rid
-        or cmp.flags.is_dead
-        or cmp.flags.has_state_edge
-        or not cmp.flags.no_trap
-        or cmp.flags.is_volatile
-        or cmp.flags.has_dialect_ext
-        or cond == info.cmp_nid;
-    let pkt = graph.decode_packet(cond)?;
-    return null while pkt.val_in.len() != 2u32
-        or not pkt.state_in.is_empty()
-        or not pkt.state_out.is_empty();
+    return null while not predicate_masks.is_mask(graph, info, test_val, mask_nodes);
 
     -- Absorbing a shift is legal only when no other computation or
     -- result consumes it. The update itself cannot be read mid-loop.
