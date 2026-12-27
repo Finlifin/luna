@@ -61,10 +61,11 @@ pub enum TokenKind {
     kw_union,
     kw_use,
 
-    -- Keywords: Bindings & parameters (9)
+    -- Keywords: Bindings & parameters (10)
     kw_catch,
     kw_implicit,
     kw_itself,
+    kw_itself_cap,
     kw_lambda,
     kw_let,
     kw_quote,
@@ -255,6 +256,7 @@ pub pure fn lookup_keyword(text: str) -> ?TokenKind {
         "catch" => TokenKind.kw_catch,
         "implicit" => TokenKind.kw_implicit,
         "itself" => TokenKind.kw_itself,
+        "Itself" => TokenKind.kw_itself_cap,
         "lambda" => TokenKind.kw_lambda,
         "let" => TokenKind.kw_let,
         "quote" => TokenKind.kw_quote,
@@ -434,6 +436,8 @@ pub fn token_symbol_name(kind: TokenKind) -> str {
 -- prefixed by "kw_".
 pub fn token_named(name: str) -> ?TokenKind {
     return TokenKind.kw_self_cap while name == "kw_self_cap";
+    return TokenKind.kw_itself_cap while name == "kw_itself_cap";
+    return TokenKind.kw_fn_cap while name == "kw_fn_cap";
     if name.starts_with("kw_") {
         let kind? = lookup_keyword(name.slice(3u64, name.len().as(u64)).unwrap()) else { return null; }
         return kind while token_symbol_name(kind) == name;

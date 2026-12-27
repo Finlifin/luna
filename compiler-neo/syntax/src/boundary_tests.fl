@@ -154,3 +154,11 @@ test radix_patterns_keep_literal_suffixes_and_structured_segments_distinct {
     let bits = render("fn f(v: T) { v match { 0b10(x: BitVec<2>) => x, } }");
     std.panic.assert(bits.contains("(pat_bitvec"));
 }
+
+test lexical_and_checked_receivers_are_distinct {
+    let tree = render("trait T { fn f(*itself) -> Itself; fn g(self) -> Self; } fn h() { itself }");
+    std.panic.assert(tree.contains("(expr_itself_cap "));
+    std.panic.assert(tree.contains("(expr_itself "));
+    std.panic.assert(tree.contains("(expr_self_cap "));
+    std.panic.assert(not tests.issues("const Itself = 0;").is_empty());
+}

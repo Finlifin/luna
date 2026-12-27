@@ -97,6 +97,7 @@ pure fn expression_kind(tag: AstTag) -> HirExprTag {
         .expr_macro_call => .macro_call,
         .expr_matches => .matches_expr,
         .expr_itself => .itself_expr,
+        .expr_itself_cap => .ty_itself,
         .expr_exists => .ty_exists,
         .clause_decreases => .decreases_stmt,
         .clause_invariant => .invariant_stmt,

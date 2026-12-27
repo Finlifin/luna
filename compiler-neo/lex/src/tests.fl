@@ -13,6 +13,10 @@ test token_id_niche_and_keyword_lookup {
     std.panic.assert(TokenId.new(u32.MAX) matches null);
 
     std.panic.assert_eq(lookup_keyword("fn"), TokenKind.kw_fn);
+    std.panic.assert_eq(lookup_keyword("Itself"), TokenKind.kw_itself_cap);
+    for kind in [TokenKind.kw_self_cap, TokenKind.kw_self_lower, TokenKind.kw_itself, TokenKind.kw_itself_cap, TokenKind.kw_fn_cap] {
+        std.panic.assert_eq(token.token_named(token.token_symbol_name(kind)), kind);
+    }
     std.panic.assert_eq(lookup_keyword("comptime"), TokenKind.kw_comptime);
     std.panic.assert_eq(lookup_keyword("outcomes"), TokenKind.kw_outcomes);
     std.panic.assert_eq(lookup_keyword("_"), TokenKind.wildcard);

@@ -232,6 +232,7 @@ where
             .kw_self_cap => self.leaf(.expr_self_cap),
             .kw_self_lower => self.leaf(.expr_self_lower),
             .kw_itself => self.leaf(.expr_itself),
+            .kw_itself_cap => self.leaf(.expr_itself_cap),
             .kw_null => self.leaf(.expr_null),
             .kw_undefined => self.leaf(.expr_undef),
 

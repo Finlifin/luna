@@ -122,6 +122,7 @@ impl Cursor {
             or .kw_self_lower
             or .kw_self_cap
             or .kw_itself
+            or .kw_itself_cap
             or .punct_rparen
             or .punct_rbracket
             or .punct_rbrace => true,

@@ -226,6 +226,7 @@ where
             or .expr_self_lower
             or .expr_self_cap
             or .expr_itself
+            or .expr_itself_cap
             or .expr_null
             or .expr_undef
             or .expr_unit => .expr,
