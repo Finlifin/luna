@@ -885,7 +885,11 @@ test direct_void_arm_breaks_lexical_loop_with_value {
     tuple_handler(false, .exit_kind = .break_outer);
 }
 
-fn tuple_handler(forward: bool, .exit_kind: ArmResult = .deliver) {
+test direct_void_arm_abandons_cross_function_producer_tail {
+    tuple_handler(false, .exit_kind = .return_to_caller, .producer = true);
+}
+
+fn tuple_handler(forward: bool, .exit_kind: ArmResult = .deliver, .producer: bool = false) {
     var pool = SemanticPool.new();
     var strings = StringPool.new();
     var info = CodegenInfo {
@@ -954,18 +958,48 @@ fn tuple_handler(forward: bool, .exit_kind: ArmResult = .deliver) {
     let outer_start = u.append_pattern_words(outer_words.as_slice());
     let outer_tuple = push_pat(u.ref, RawPatOp.tuple, pack_u32_pair(1u32, outer_start), s);
 
-    -- Computation: request op((19u32, 23u32))
-    let x19 = u.append(RawIirOp.lit_u64, 19u64, u32_ty, e, s);
-    let y23 = u.append(RawIirOp.lit_u64, 23u64, u32_ty, e, s);
-    let tup_in = [x19, y23];
-    let tup_pkt = u.encode(tup_in.as_slice(), [1u32].as_slice());
-    let pair_val = u.append(RawIirOp.record, tup_pkt, pair_ty, e, s);
-    let req_in = [pair_val];
-
-    -- effect_request aux: [op_decl, abi(0 = direct), allowed_index(0), op_args(0), sig_core, sig_env(0)]
-    let req_aux = [op_decl.raw_u32(), 0u32, 0u32, 0u32, op_sig.raw_u32(), 0u32];
-    let req_pkt = u.encode(req_in.as_slice(), req_aux.as_slice());
-    let req = u.append(RawIirOp.effect_request, req_pkt, op_ty, e, s);
+    -- Computation: request op((19u32, 23u32)), locally or from a
+    -- distinct function receiving the trailing effect context.
+    let make_request = |body: *IirUnit| -> IirInstId {
+        let x = body.append(.lit_u64, 19u64, u32_ty, e, s);
+        let y = body.append(.lit_u64, 23u64, u32_ty, e, s);
+        let tuple = body.encode([x, y].as_slice(), [1u32].as_slice());
+        let value = body.append(.record, tuple, pair_ty, e, s);
+        let aux = [op_decl.raw_u32(), 0u32, 0u32, 0u32, op_sig.raw_u32(), 0u32];
+        let packet = body.encode([value].as_slice(), aux.as_slice());
+        body.append(.effect_request, packet, op_ty, e, s)
+    }
+    var units = Vec<IirUnit>.new();
+    let req = if producer {
+        let decl = DeclId.new(3u32).unwrap();
+        var body = emit_data.test_unit(pool.ref);
+        body.key.decl = decl;
+        body.physical_key.decl = decl;
+        body.return_ty = op_ty;
+        let op = pool.intern(.nominal, 0u32, [op_decl.raw_u32(), 0u32].as_slice());
+        let row = pool.intern(.effect_row, 0u32, [1u32, op.raw_u32()].as_slice());
+        body.effect_row = luna_pool.EffectRowId.from_term(pool.ref, row).unwrap();
+        let site = make_request(body.ref);
+        -- Trap if codegen continues the producer after the direct exit.
+        let flag = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+        let bad = body.append(.lit_bool, 0u64, flag, e, s);
+        let check = body.encode([bad].as_slice(), [0u32].as_slice());
+        let trap = body.append(.runtime_check, check, op_ty, e, s);
+        let result = body.encode([site, trap].as_slice(), [1u32].as_slice());
+        body.root = body.append(.block, result, op_ty, e, s);
+        body.refresh_hash(pool.ref);
+        luna_iir.verify_iir_unit(body.ref, pool.ref, .info = info.ref).unwrap();
+        let qualified = pool.effect_result(output, op_decl, Slice<TermId>.empty());
+        let call_ty = TypeId.from_term(pool.ref, qualified).unwrap();
+        let aux = [decl.raw_u32(), 0u32, 0u32, 0u32, 0u32, 0u32];
+        let packet = u.encode(Slice<IirInstId>.empty(), aux.as_slice());
+        let call = u.append(.call_direct, packet, call_ty, e, s);
+        u.bind_callee(call, body.physical_key);
+        units.push(body);
+        call
+    } else {
+        make_request(u.ref)
+    }
 
     -- Arm body: local 0 + local 1 (= 19 + 23 = 42)
     let loc_a = u.append(RawIirOp.local, 0u64, u32_ty, e, s);
@@ -1067,9 +1101,8 @@ fn tuple_handler(forward: bool, .exit_kind: ArmResult = .deliver) {
     let backend = LlvmBackend.open().unwrap();
     var cfg = tests.config(0u8, .native_object);
     cfg.info = info.ref;
-    var units = Vec<IirUnit>.new();
     units.push(u);
-    let planned = CguPlan.build(units, cfg, pool.ref);
+    let planned = CguPlan.build(units, cfg, pool.ref, .single_module = producer);
     let cgu = planned.groups[0usize];
     for mode in 0u8..2u8 {
         cfg.opt_level = 2u8 * mode;
