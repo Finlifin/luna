@@ -399,12 +399,10 @@ fn private_carried_disjoint(
 ) -> bool {
     return false while direct.root != .stack
         or direct.depth != 0u32
-        or direct.ordinal >= 64u32
         or other.root != .stack
         or other.ordinal == direct.ordinal
         or other.indirect == 0u32;
-    let flag = 1u64.wrapping_shl(direct.ordinal);
-    return false while builtin.math.bit_and(graph.unescaped_addr_mask.*, flag) == 0u64;
+    return false while graph.escaped.has(direct.ordinal);
     let local? = body.locals_slice().get(direct.ordinal.as(usize)) else { return false; }
     return false while local.is_param
         or local.is_env_param

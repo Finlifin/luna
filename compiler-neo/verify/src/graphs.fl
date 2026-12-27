@@ -1014,21 +1014,93 @@ struct SlotChain {
     last: usize = usize.MAX,
 }
 
+-- Local facts use one inline word for small functions. Both sets have
+-- zero-filled tails: we store escaped addresses (may) rather than
+-- unescaped addresses (must) so a missing word needs no allocation.
+struct LocalBits {
+    first: u64 = 0u64,
+    tail: Vec<u64> = Vec<u64>.new(),
+}
+
+impl LocalBits {
+    fn copy(*self) -> Self {
+        var bits = Self { first: self.first.* }
+        bits.tail.extend_from_slice(self.tail.as_slice());
+        bits
+    }
+
+    ^attrs.compilation.inline_always
+    fn word(*self, index: usize) -> u64 {
+        return self.first.* while index == 0usize;
+        self.tail.get(index - 1usize).unwrap_or(0u64)
+    }
+
+    ^attrs.compilation.inline_always
+    fn has(*self, ordinal: u32) -> bool {
+        let mask = 1u64.wrapping_shl(ordinal % 64u32);
+        builtin.math.bit_and(self.word((ordinal / 64u32).as(usize)), mask) != 0u64
+    }
+
+    fn set(*self, ordinal: u32, value: bool) {
+        let index = (ordinal / 64u32).as(usize);
+        let prior = self.word(index);
+        let mask = 1u64.wrapping_shl(ordinal % 64u32);
+        let next = if value {
+            builtin.math.bit_or(prior, mask)
+        } else {
+            builtin.math.bit_and(prior, u64.MAX - mask)
+        }
+        return while next == prior;
+        self.store(index, next);
+    }
+
+    fn store(*self, index: usize, value: u64) {
+        if index == 0usize {
+            self.first.* = value;
+        } else {
+            while self.tail.len() < index {
+                self.tail.push(0u64);
+            }
+            self.tail.set(index - 1usize, value);
+        }
+    }
+
+    fn intersect(*self, incoming: *Self) -> bool {
+        var changed = false;
+        for i in 0usize..(self.tail.len() + 1usize) {
+            let prior = self.word(i);
+            let next = builtin.math.bit_and(prior, incoming.word(i));
+            continue while next == prior;
+            self.store(i, next);
+            changed = true;
+        }
+        changed
+    }
+
+    fn include(*self, incoming: *Self) -> bool {
+        var changed = false;
+        for i in 0usize..(incoming.tail.len() + 1usize) {
+            let prior = self.word(i);
+            let next = builtin.math.bit_or(prior, incoming.word(i));
+            continue while next == prior;
+            self.store(i, next);
+            changed = true;
+        }
+        changed
+    }
+}
+
 struct DependencyGraph {
     -- True only when every incoming path preserves the entry memory
     -- snapshot used by conditional outcomes. Joins can only lose it.
     entry_preserved: bool = false,
 
-    -- Bitmask of local slots (< 64) known to hold freshly initialized
-    -- isolated values with zero external origins (e.g. `Vec.new()`).
-    -- Cleared on any mutation or connect, and intersected at joins.
-    isolated_mask: u64 = 0u64,
+    -- Isolation must hold on every path. Mutation or connection revokes it.
+    isolated: LocalBits = LocalBits {},
 
-    -- Bitmask of local slots (< 64) whose stack-slot address (`&local`) has
-    -- never escaped via connect, pointer-write, capture, copy, ptr-to-int, or
-    -- opaque call. Unlike `isolated_mask`, mutating a local's value without
-    -- connecting its address preserves `unescaped_addr_mask`.
-    unescaped_addr_mask: u64 = u64.MAX,
+    -- A stack address can escape via a connect, pointer write, capture,
+    -- copy, ptr-to-int, or opaque call. Mutation alone does not escape it.
+    escaped: LocalBits = LocalBits {},
     edges: Vec<Link> = Vec<Link>.new(),
     -- Links are ordered by row, even after swap removal. Place projection
     -- and invalidation never change a slot. Copies build this lazily.
@@ -1048,66 +1120,43 @@ impl DependencyGraph {
         Self {
             edges: edges,
             entry_preserved: self.entry_preserved.*,
-            isolated_mask: self.isolated_mask.*,
-            unescaped_addr_mask: self.unescaped_addr_mask.*,
+            isolated: self.isolated.copy(),
+            escaped: self.escaped.copy(),
         }
     }
 
     ^attrs.compilation.inline_always
     fn set_isolated(*self, local: LocalIdx, isolated: bool) {
-        let ord = local.raw_u32();
-        return while ord >= 64u32;
-        let bit = 1u64.wrapping_shl(ord);
-        if isolated {
-            self.isolated_mask.* = builtin.math.bit_or(self.isolated_mask.*, bit);
-        } else {
-            self.isolated_mask.* = builtin.math.bit_and(self.isolated_mask.*, u64.MAX - bit);
-        }
+        self.isolated.set(local.raw_u32(), isolated);
     }
 
     ^attrs.compilation.inline_always
     fn clear_isolated_place(*self, p: Place) {
-        return while p.root != .stack or p.ordinal >= 64u32;
-        let bit = 1u64.wrapping_shl(p.ordinal);
-        self.isolated_mask.* = builtin.math.bit_and(self.isolated_mask.*, u64.MAX - bit);
+        if p.root == .stack { self.isolated.set(p.ordinal, false); }
     }
 
     ^attrs.compilation.inline_always
     fn set_unescaped_addr(*self, local: LocalIdx, unescaped: bool) {
-        let ord = local.raw_u32();
-        return while ord >= 64u32;
-        let bit = 1u64.wrapping_shl(ord);
-        if unescaped {
-            self.unescaped_addr_mask.* = builtin.math.bit_or(self.unescaped_addr_mask.*, bit);
-        } else {
-            self.unescaped_addr_mask.* = builtin.math.bit_and(self.unescaped_addr_mask.*, u64.MAX - bit);
-        }
+        self.escaped.set(local.raw_u32(), not unescaped);
     }
 
     ^attrs.compilation.inline_always
     fn clear_unescaped_addr(*self, p: Place) {
-        return while p.root != .stack or p.ordinal >= 64u32;
-        let bit = 1u64.wrapping_shl(p.ordinal);
-        self.unescaped_addr_mask.* = builtin.math.bit_and(self.unescaped_addr_mask.*, u64.MAX - bit);
+        if p.root == .stack { self.escaped.set(p.ordinal, true); }
     }
 
     ^attrs.compilation.inline_always
     fn is_isolated_local(*self, local: LocalIdx) -> bool {
-        let ord = local.raw_u32();
-        return false while ord >= 64u32;
-        builtin.math.bit_and(self.isolated_mask.*, 1u64.wrapping_shl(ord)) != 0u64
+        self.isolated.has(local.raw_u32())
     }
 
     ^attrs.compilation.inline_always
     fn is_isolated_indirect(*self, p: Place) -> bool {
-        return false while p.root != .stack or p.indirect == 0u32 or p.ordinal >= 64u32;
-        builtin.math.bit_and(self.isolated_mask.*, 1u64.wrapping_shl(p.ordinal)) != 0u64
+        p.root == .stack and p.indirect != 0u32 and self.isolated.has(p.ordinal)
     }
 
     fn is_isolated_direct(*self, p: Place) -> bool {
-        return false while p.root != .stack or p.indirect != 0u32 or p.ordinal >= 64u32;
-        return false while builtin.math.bit_and(self.unescaped_addr_mask.*, 1u64.wrapping_shl(p.ordinal))
-            == 0u64;
+        return false while p.root != .stack or p.indirect != 0u32 or self.escaped.has(p.ordinal);
         for i in 0usize..self.edges.len() {
             let link = self.edges[i].*;
             continue while link.place.root != .stack or link.place.ordinal != p.ordinal;
@@ -1308,16 +1357,10 @@ impl DependencyGraph {
     }
 
     fn join(*self, incoming: *Self, .scratch: ?*JoinScratch = null) -> bool {
-        let next_isolated = builtin.math.bit_and(self.isolated_mask.*, incoming.isolated_mask.*);
-        let next_unescaped =
-            builtin.math.bit_and(self.unescaped_addr_mask.*, incoming.unescaped_addr_mask.*);
-        var changed =
-            (self.entry_preserved.* and not incoming.entry_preserved.*)
-                or next_isolated != self.isolated_mask.*
-                or next_unescaped != self.unescaped_addr_mask.*;
+        var changed = self.entry_preserved.* and not incoming.entry_preserved.*;
         self.entry_preserved.* = self.entry_preserved.* and incoming.entry_preserved.*;
-        self.isolated_mask.* = next_isolated;
-        self.unescaped_addr_mask.* = next_unescaped;
+        changed = self.isolated.intersect(incoming.isolated) or changed;
+        changed = self.escaped.include(incoming.escaped) or changed;
         let n = incoming.edges.len();
         if n < 12usize {
             for i in 0usize..n {
@@ -2345,4 +2388,39 @@ test record_selectors_survive_merges_without_inventing_field_indices {
     std.panic.assert(first.join(second.ref));
     std.panic.assert(not first.join(second.ref));
     std.panic.assert(first.record_selector(result, source) == u32.MAX);
+}
+
+test local_bits_intersect_isolation_and_preserve_address_escape_across_words {
+    var graph = DependencyGraph {}
+    let low = LocalIdx.new(0u32).unwrap();
+    let boundary = LocalIdx.new(64u32).unwrap();
+    let high = LocalIdx.new(191u32).unwrap();
+    graph.set_isolated(low, true);
+    graph.set_isolated(boundary, true);
+    graph.set_isolated(high, true);
+    let ptr = Place { root: .stack, ordinal: 191u32, depth: 1u32, indirect: 1u32 }
+    let slot = Place { root: .stack, ordinal: 64u32 }
+    std.panic.assert(graph.is_isolated_indirect(ptr));
+    std.panic.assert(graph.is_isolated_direct(slot));
+
+    var path = graph.copy();
+    path.clear_isolated_place(ptr);
+    path.clear_unescaped_addr(slot);
+    std.panic.assert(graph.is_isolated_indirect(ptr));
+    std.panic.assert(graph.is_isolated_direct(slot));
+    std.panic.assert(graph.join(path.ref));
+    std.panic.assert(not graph.join(path.ref));
+    std.panic.assert(not graph.is_isolated_local(high));
+    std.panic.assert(graph.is_isolated_local(boundary));
+    std.panic.assert(not graph.is_isolated_direct(slot));
+    std.panic.assert(graph.is_isolated_local(low));
+
+    var short_path = DependencyGraph {}
+    short_path.set_isolated(low, true);
+    std.panic.assert(graph.join(short_path.ref));
+    std.panic.assert(not graph.is_isolated_local(boundary));
+    std.panic.assert(not graph.is_isolated_direct(slot));
+    std.panic.assert(graph.is_isolated_local(low));
+    graph.set_unescaped_addr(boundary, true);
+    std.panic.assert(graph.is_isolated_direct(slot));
 }
