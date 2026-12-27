@@ -903,6 +903,8 @@ where
     let attrs_root = metadata.attrs_root;
     var memo = luna_comptime.ComptimeMemo.new();
 
+    var cleanup = codegen.CleanupReplay {}
+    let delayed: ?*codegen.CleanupReplay = if bindings.is_none() { cleanup.ref } else { null }
     let projections = do {
         var user_inputs = Vec<UnitInput>.new();
         for i in user_start..all_files.len() {
@@ -924,7 +926,7 @@ where
             user_inputs.push(input);
         }
 
-        analyze(fc, user_inputs.as_slice(), jobs, fuel, discard, .inc_ctx = inc_ctx, .cancel = cancel)! {
+        analyze(fc, user_inputs.as_slice(), jobs, fuel, discard, .cleanup = delayed, .inc_ctx = inc_ctx, .cancel = cancel)! {
             err => {
                 timings.add_elab_us(prof, t_elab);
                 return error err;
@@ -945,8 +947,9 @@ where
         projections
     }
 
-    if bindings is output? do {
-        if keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
+    let destination: ?*codegen.Bindings = if cleanup.active() { cleanup.ref.bindings } else { bindings }
+    if destination is output? do {
+        if cleanup.active() or keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
             output.pipeline.jobs.* = projections;
             output.pipeline.sources.* =
                 pipeline_session
@@ -973,6 +976,7 @@ where
         }
     }
 
+    if cleanup.active() { cleanup.ref.check<fc>(primary)!; }
     timings.add_elab_us(prof, t_elab);
     MountAttempt.compiled(selected)
 }
@@ -1412,6 +1416,8 @@ fn compile_resolved(
 
     -- Worker views must expire before their owners can move into
     -- the deferred pipeline session, including on early returns.
+    var cleanup = codegen.CleanupReplay {}
+    let delayed: ?*codegen.CleanupReplay = if bindings.is_none() { cleanup.ref } else { null }
     let projections = do {
         var inputs = Vec<UnitInput>.new();
         for i in 0usize..files.len() {
@@ -1442,7 +1448,7 @@ fn compile_resolved(
 
         let analysis = analyze(
             fc, inputs.as_slice(), jobs, fuel, discard,
-            .revision = revision, .inc_ctx = inc_ctx, .cancel = cancel,
+            .cleanup = delayed, .revision = revision, .inc_ctx = inc_ctx, .cancel = cancel,
         );
         if revision is edit? do {
             edit.trace(fc, inputs.as_slice(), cancel, .discard = discard)!;
@@ -1470,8 +1476,9 @@ fn compile_resolved(
         projections
     }
 
-    if bindings is output? do {
-        if keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
+    let destination: ?*codegen.Bindings = if cleanup.active() { cleanup.ref.bindings } else { bindings }
+    if destination is output? do {
+        if cleanup.active() or keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
             output.pipeline.jobs.* = projections;
             output.pipeline.sources.* =
                 pipeline_session
@@ -1493,6 +1500,17 @@ fn compile_resolved(
         }
     } else if revision is edit? do {
         edit.retain_hirs(files, source_count);
+    }
+    if cleanup.active() {
+        let checked = cleanup.ref.check<fc>(primary);
+        if revision is edit? do {
+            if cleanup.ref.bindings.pipeline.sources is kept? do {
+                var restored = Vec<luna_hir.FileHir>.new();
+                restored.append(kept.files);
+                edit.retain_hirs(restored, source_count);
+            }
+        }
+        checked!;
     }
     selected
 }

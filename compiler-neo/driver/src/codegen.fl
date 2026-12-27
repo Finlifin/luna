@@ -244,6 +244,118 @@ fn validate_field_access(
     }
 }
 
+-- Check mode normally discards each body as soon as its summary is
+-- published. A selected destructor may introduce a storage effect absent
+-- from the generic certificate. Retain the inputs until its concrete
+-- callers have been checked, without invoking a native backend.
+struct CleanupReplay {
+    subjects: HashSet<DeclId> = HashSet<DeclId>.new(),
+    bindings: Bindings = Bindings {},
+}
+
+impl CleanupReplay {
+    fn active(*self) -> bool = not self.subjects.is_empty();
+
+    fn prepare(*self, fc: *Fcu, input: luna_elab.UnitInput) -> !DriverErr void {
+        self.bindings.world.* = luna_elab.protocol_overlay<fc>(input);
+        let iface? = self.bindings.world.lookup(.resource(.drop)) else { return; }
+        var subjects = HashSet<DeclId>.new();
+        for i in 0usize..fc.impl_index.len() {
+            let entry = fc.impl_entry(0u32, i)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            continue while entry.inherent or entry.negative or entry.trait_decl != iface;
+            let subject? = pipeline_session.subject_head_decl(fc.pool, entry.subject) else { continue; }
+            let witness = luna_body_ir.BodyWitnessRecord {
+                kind: .frozen_impl(entry.impl_decl),
+                trait_decl: iface,
+                phase: .runtime_phase,
+                subject: luna_pool.TypeRef.pure_core(entry.subject),
+                impl_subst: luna_base.ExtraSlice.EMPTY,
+                env_deliveries: luna_base.ExtraSlice.EMPTY,
+            }
+            let method? = luna_verify.drop_method(fc, witness)! {
+                _ => return error DriverErr.CompilationFailed,
+            } else { continue; }
+            let ops = luna_verify.LateDropEffect.selected(fc, method)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            if not ops.is_empty() {
+                let _ = subjects.insert(subject);
+            }
+        }
+        self.subjects.* = subjects;
+    }
+
+    fn mentions(*self, fc: *Fcu, body: *luna_body_ir.BodyIr) -> bool {
+        var seen = HashSet<luna_pool.TermId>.new();
+        var work = Vec<luna_pool.TermId>.new();
+        let slots = body.locals_slice();
+        for i in 0usize..slots.len() {
+            work.push(slots[i].ty.core.*);
+        }
+        for i in 0usize..body.expr_count() {
+            let node = luna_body_ir.ExprId.new(i.as(u32)).unwrap();
+            if body.ty_of(node) is t? do { work.push(t.core); }
+        }
+        while work.pop() is core? do {
+            continue while core.is_preinterned() or seen.contains(core);
+            let _ = seen.insert(core);
+            if pipeline_session.subject_head_decl(fc.pool, core) is head? do {
+                return true while self.subjects.contains(head);
+                if luna_resolution.resource_fields(fc, luna_pool.TypeRef.pure_core(core), .all_layouts = true) is fields! do {
+                    for i in 0usize..fields.len() {
+                        work.push(fields.get(i).unwrap().core);
+                    }
+                }
+            }
+            let tag = fc.pool.tag_of(core);
+            if tag matches .pointer or .optional or .lift_op {
+                if luna_pool.TermId.from_raw(fc.pool.data_of(core)) is t? do { work.push(t); }
+            }
+            for i in 0usize..fc.pool.extra_slice(core).len_usize() {
+                continue while not fc.pool.extra_is_term(core, i);
+                if luna_pool.TermId.from_raw(fc.pool.extra_word(core, i).unwrap()) is t? do {
+                    if fc.pool.sort(t) == .ty { work.push(t); }
+                }
+            }
+        }
+        false
+    }
+
+    fn check(*self, pkg: PackageId) -> !DriverErr void where quote fc: *Fcu {
+        var queue = MonoQueue<fc>.new();
+        let sources? = self.bindings.pipeline.sources else { return error DriverErr.CompilationFailed; }
+        for i in 0usize..fc.decls.len() {
+            let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+            let src? = fc.decls.source(id) else { continue; }
+            continue while src.pkg != pkg or src.owner.item_tag != .fn_def
+                or src.owner.lexical_parent.is_some() or src.owner.modifiers.is_comptime
+                or src.owner.modifiers.is_spec;
+            let affected = do {
+                let guard? = fc.decls.body(id) else { continue; }
+                self.mentions(fc, guard.view())
+            }
+            continue while not affected;
+            let input? = sources.input(id) else { continue; }
+            let args = luna_elab.standalone_arguments(fc, input, id)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            let actuals? = args else { continue; }
+            root(queue.ref, id, .arguments = actuals.as_slice())!;
+        }
+        var proofs = DeclarationProofs {}
+        var pending = Vec<LateDropCheck>.new();
+        while queue.next() is item? do {
+            let unit = expand(queue.ref, item, self.bindings, proofs.ref, false)!;
+            collect_late_drops(fc, unit.ref, pending.ref)!;
+        }
+        for i in 0usize..pending.len() {
+            validate_late_drops(queue.ref, pending[i])!;
+        }
+    }
+}
+
 -- One reverse traversal per distinct storage operation covers all shared
 -- instances, including recursive callers and implicit destructor edges.
 struct LateDropCheck {

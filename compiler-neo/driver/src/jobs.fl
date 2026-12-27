@@ -613,6 +613,7 @@ fn analyze(
     jobs: u16,
     fuel: u64,
     discard: bool,
+    .cleanup: ?*codegen.CleanupReplay = null,
     .revision: ?*revisions.Revision = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
     .cancel: ?*cancellation.Token = null,
@@ -623,7 +624,7 @@ fn analyze(
     fc.strings.seal_source();
     let workers = requests.effective_workers(jobs)!;
     if workers == 1usize {
-        let result = analyze_inputs(fc, inputs, workers, null, cancel, fuel, discard, revision, inc_ctx);
+        let result = analyze_inputs(fc, inputs, workers, null, cancel, fuel, discard, revision, inc_ctx, cleanup);
         timings.analysis_boundary("returned");
         cancellation.checkpoint(cancel)!;
         return result;
@@ -631,7 +632,7 @@ fn analyze(
     var threads = ThreadPool<Job>.new(workers, .stack_size = ANALYSIS_STACK_BYTES)! {
         _ => return error DriverErr.CompilationFailed,
     }
-    let result = analyze_inputs(fc, inputs, workers, threads.ref, cancel, fuel, discard, revision, inc_ctx);
+    let result = analyze_inputs(fc, inputs, workers, threads.ref, cancel, fuel, discard, revision, inc_ctx, cleanup);
     timings.analysis_boundary("returned");
     -- A cancelled wave deliberately leaves some job slots empty. Translate
     -- it only after all active workers have joined, before any diagnostics
@@ -802,9 +803,10 @@ fn analyze_inputs(
     pool: ?*ThreadPool<Job>,
     cancel: ?*cancellation.Token,
     fuel: u64,
-    discard: bool,
+    discard_requested: bool,
     revision: ?*revisions.Revision,
     inc_ctx: ?*codegen_cache.IncrementalContext,
+    cleanup: ?*codegen.CleanupReplay,
 ) -> !DriverErr void {
     -- A signature may invoke a comptime method. Freeze the index after
     -- demanding its implementation heads and before submitting consumers.
@@ -982,6 +984,13 @@ fn analyze_inputs(
             }
         }
         return error DriverErr.CompilationFailed;
+    }
+    var discard = discard_requested;
+    if cleanup is replay_plan? do {
+        if not inputs.is_empty() {
+            replay_plan.prepare(fc, inputs.get(0usize).unwrap())!;
+            if replay_plan.active() { discard = false; }
+        }
     }
     progress.ref.start("exits", exits.len());
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;

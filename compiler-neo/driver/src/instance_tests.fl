@@ -206,6 +206,17 @@ test late_cleanup_checks_each_caller_and_the_projected_operand {
         options.backend = .tpde;
         var engine = DriverEngine.new(options);
         engine.set_overlay(name.as_str(), source.as_str()).unwrap();
+        for _ in 0usize..2usize {
+            let checked = engine.execute_semantic(.check_cmd, request).unwrap();
+            if i < 2usize {
+                std.panic.assert(checked.diagnostics.is_empty());
+                std.panic.assert_eq(checked.exit_code, 0i32);
+            } else {
+                std.panic.assert_eq(checked.exit_code, 1i32);
+                std.panic.assert(not checked.diagnostics.is_empty());
+                std.panic.assert_eq(checked.diagnostics[0usize].code.*, luna_base.diag_codes.E7301);
+            }
+        }
         let result = engine.execute_semantic(.run_cmd, request).unwrap();
         if i < 2usize {
             std.panic.assert(result.diagnostics.is_empty());
