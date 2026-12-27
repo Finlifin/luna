@@ -762,3 +762,7 @@ test optional_discriminators_receive_their_own_runtime_environment {
         .sysroot = "library",
     );
 }
+
+test thread_creation_can_name_its_shared_id_effect {
+    native("thread_effect.fl", 42i32, .sysroot = "library", .fixtures = "compiler-neo/driver/fixtures/wave7");
+}

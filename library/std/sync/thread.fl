@@ -1273,13 +1273,19 @@ where
 
 static next_thread_id_seq: AtomicU64 = static_atomic_u64(2u64);
 
+-- Spawning a thread reserves an ID even if a later startup step fails.
+-- Callers can describe this shared effect without accessing the counter.
+pub spec fn thread_id_effect() -> MemoryEffect {
+    modify(next_thread_id_seq'cell)
+}
+
 spec fn spawn_body_effect(target: MemoryView, body: F, alloc: *A) -> MemoryEffect
 where
     F,
     A: Type,
     requires A :- Allocator,
 {
-    modify(target, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc), body'reach) and io_effect() and connect(body'cell, .external)
+    thread_id_effect() and modify(target, A.as(Allocator).alloc_state_view(alloc), body'reach) and io_effect() and connect(body'cell, .external)
 }
 
 spec fn spawn_arg_effect(target: MemoryView, arg: Arg, alloc: *A) -> MemoryEffect
@@ -1288,7 +1294,7 @@ where
     A: Type,
     requires A :- Allocator,
 {
-    modify(target, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc)) and io_effect() and connect(arg'cell, .external)
+    thread_id_effect() and modify(target, A.as(Allocator).alloc_state_view(alloc)) and io_effect() and connect(arg'cell, .external)
 }
 
 fn allocate_thread_id() -> ThreadId {
@@ -1563,7 +1569,7 @@ where
     -- `ConnectTarget` `self`, causing `nonescaping_args(f)` on `thread.scope` to reject
     -- every call to `s.spawn*`).
     spec fn scoped_spawn_effect(*self, allocator: *A) -> MemoryEffect {
-        modify(self, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(allocator)) and kill(self.children.buffer()) and io_effect()
+        thread_id_effect() and modify(self, A.as(Allocator).alloc_state_view(allocator)) and kill(self.children.buffer()) and io_effect()
     }
 
     pub fn try_spawn(*self, body: %c fn() -> T) -> ![IoErr, AllocErr] ScopedJoinHandle<T, .A = A, .allocator = alloc>
