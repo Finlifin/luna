@@ -83,24 +83,86 @@ struct Trace {
     out: TextFlow = TextFlow {},
 }
 
-fn text_type(pool: *SemanticPool, core: TermId) -> bool {
-    var t = core;
-    for _ in 0usize..128usize {
-        return true while t == TermId.ty_str;
-        let tag = pool.tag_of(t);
+-- The pool owns wrapper edges. For nominal fields use the same generic
+-- substitution and product expansion as memory verification. A missing
+-- definition or exhausted traversal budget must not suppress tracing.
+fn carries_text(
+    pool: *SemanticPool,
+    core: TermId,
+    env: Slice<TermId>,
+    fc: ?*Fcu,
+    depth: usize,
+    fuel: *usize,
+) -> bool {
+    return true while depth >= 128usize or fuel.* == 0usize or not pool.contains(core);
+    fuel.* -= 1usize;
+    let rt = alias_domain.resolve_in_env(pool, core, env, .peel = false);
+    let t = rt.core;
+    return true while t == TermId.ty_str;
+    rt.tag match {
+        .contextual_closure or .closure_qualified => true,
+        .optional or .lift_op => {
+            let inner? = TermId.from_raw(pool.data_of(t)) else { return true; }
+            carries_text(pool, inner, rt.env, fc, depth + 1usize, fuel)
+        },
+        .error_qualified or .effect_qualified or .refinement or .deferred_error_result => {
+            let word? = pool.extra_word(t, 0usize) else { return true; }
+            let inner? = TermId.from_raw(word) else { return true; }
+            carries_text(pool, inner, rt.env, fc, depth + 1usize, fuel)
+        },
+        .record => {
+            let n? = pool.extra_word(t, 0usize) else { return true; }
+            for i in 0usize..n.as(usize) {
+                let raw? = pool.extra_word(t, i * 2usize + 2usize) else { return true; }
+                let child? = TermId.from_raw(raw) else { return true; }
+                return true while carries_text(pool, child, rt.env, fc, depth + 1usize, fuel);
+            }
+            false
+        },
+        .nominal or .nominal_nullary or .normal_form_type => {
+            let unit? = fc else { return true; }
+            var step = alias_domain.SubobjectStep {}
+            return true while not alias_domain.expand_subobjects(unit, rt, step.ref);
+            let child_env = step.env_kind match {
+                .inherit => rt.env,
+                .empty => Slice<TermId>.empty(),
+                .nominal_args => step.nominal_args.as_slice(),
+            }
+            for i in 0usize..step.items.len() {
+                let child = step.items.get(i).unwrap();
+                return true while carries_text(pool, child, child_env, fc, depth + 1usize, fuel);
+            }
+            false
+        },
+        _ => false,
+    }
+}
 
-        -- A returned environment can carry a text view. The expression
-        -- walk selects its actual captured slots, excluding the signature.
-        return true while (tag matches .contextual_closure or .closure_qualified);
-        if (tag matches .optional or .lift_op) {
-            t = TermId.from_raw(pool.data_of(t)).unwrap();
-            continue;
+fn text_type(pool: *SemanticPool, core: TermId, fc: ?*Fcu) -> bool {
+    var fuel = 4096usize;
+    carries_text(pool, core, Slice<TermId>.empty(), fc, 0usize, fuel.ref)
+}
+
+-- mentions_str records syntactically visible strings. Its absence cannot
+-- rule out an opaque TypeRef carrying text, including in a mounted body.
+fn needs_text_flow(pool: *SemanticPool, body: *BodyIr, graph: *Cfg, fc: ?*Fcu) -> bool {
+    return true while body.flags.mentions_str.*;
+    for i in 0usize..graph.regions.len() {
+        let id = graph.regions[i].root.*;
+        return true while text_type(pool, body.ty_of(id).unwrap().core, fc);
+    }
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while not graph.reachable_including_closures(id);
+        let v = BodyExprView<.body = body> { id: id }
+        v match {
+            .constant(.text(_)) => return true,
+            .control_flow(.ret(value?))
+            or .capture(
+                .store { value, ... },
+            ) => return true while text_type(pool, body.ty_of(value).unwrap().core, fc),
+            _ => {},
         }
-        if (tag matches .error_qualified or .effect_qualified or .refinement) {
-            t = TermId.from_raw(pool.extra_word(t, 0usize).unwrap()).unwrap();
-            continue;
-        }
-        return false;
     }
     false
 }
@@ -234,8 +296,7 @@ impl Trace {
     ) -> !VerifyErr void {
         let v = BodyExprView<.body = body> { id: id }
         v match {
-            .constant(.text(_))
-            or .memory(.constant { ... }) => self.out.record(.literal, 0u32, true),
+            .constant(.text(_)) or .memory(.constant { ... }) => self.out.record(.literal, 0u32, true),
             .memory(.address(decl)) => {
                 if immutable_static_storage(fc, decl) {
                     self.out.record(.literal, 0u32, true);
@@ -252,7 +313,7 @@ impl Trace {
                     let slot = LocalIdx.new(words[pos].*).ok_or(VerifyErr.CfgMalformed)!;
                     let ty = body.locals_slice()[slot.index()].ty.*;
 
-                    if text_type(pool, ty.core) {
+                    if text_type(pool, ty.core, fc) {
                         if ExprId.new(words[pos + 3usize].*) is value? do {
                             self.schedule(value, derived);
                         } else {
@@ -319,9 +380,22 @@ impl Trace {
             },
             .call(.simple { callee, ... })
             or .call(.general { callee, ... }) => self.invoke(pool, body, id, callee)!,
-            .aggregate(.sequence { ... }) if derived => return error VerifyErr.InvalidTextRegion(id),
-            .aggregate(.record { ... }) or .aggregate(.object { ... })
-                if derived => return error VerifyErr.InvalidTextRegion(id),
+            .aggregate(.sequence { items: fields, ... })
+            or .aggregate(.record { fields, ... })
+            or .aggregate(.variant { fields, ... })
+            or .aggregate(.object { fields }) => {
+                return error VerifyErr.InvalidTextRegion(id) while derived;
+                let named = body.op_of(id) == RawOp.object;
+                let words = body.extra_slice();
+                for pos in fields.start_usize()..fields.end_usize() {
+                    continue while named and (pos - fields.start_usize()) % 2usize == 0usize;
+                    let child = ExprId.new(words[pos].*).ok_or(VerifyErr.CfgMalformed)!;
+                    let ty = body.ty_of(child).ok_or(VerifyErr.CfgMalformed)!;
+                    if text_type(pool, ty.core, fc) {
+                        self.schedule(child, false);
+                    }
+                }
+            },
             _ => {},
         }
     }
@@ -336,8 +410,7 @@ pub fn verify_text_regions(
 where
     outcomes modify(pool, .external) and read(body, graph) and kill(pool.intern_view()) and heap_effect(),
 {
-    let flags = body.flags.*;
-    return TextFlow {} while not flags.mentions_str;
+    return TextFlow {} while not needs_text_flow(pool, body, graph, fc);
     let n = body.expr_count();
     var state = Trace { pending: Worklist.new(2usize * n), slots: Worklist.new(n) }
 
@@ -375,7 +448,7 @@ where
             v match {
                 .constant(.text(_)) => state.out.record(.literal, 0u32, false),
                 .control_flow(.ret(value?)) or .capture(.store { value, ... }) => {
-                    if text_type(pool, body.ty_of(value).unwrap().core) {
+                    if text_type(pool, body.ty_of(value).unwrap().core, fc) {
                         state.schedule(value, false);
                     }
                 },
@@ -388,7 +461,9 @@ where
             continue while main != (i == 0usize);
             let id = graph.regions[i].root.*;
 
-            if graph.reachable_including_closures(id) and text_type(pool, body.ty_of(id).unwrap().core) {
+            if
+                graph.reachable_including_closures(id) and text_type(pool, body.ty_of(id).unwrap().core, fc)
+            {
                 state.schedule(id, false);
             }
         }
@@ -579,4 +654,70 @@ test snd05_mutable_static_str_is_not_classified_as_literal {
     let out_no_fc = verify_text_regions(fc.pool, body_mut.ref, cfg_mut.ref).unwrap();
     std.panic.assert(not out_no_fc.has_provenance);
     std.panic.assert(out_no_fc.regions.is_empty());
+}
+
+test wrapped_and_aggregate_text_forwarded_without_a_bare_str_node {
+    var unit = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let opt = pool.alloc_term(RawTermTag.optional, TermId.ty_str.raw_u32());
+    let err = pool.alloc_term(RawTermTag.nominal_nullary, fc.decls.add().raw_u32());
+    let result =
+        pool.intern(RawTermTag.error_qualified, 0u32, [opt.raw_u32(), 1u32, err.raw_u32()].as_slice());
+    let row = [result.raw_u32(), 1u32, fc.decls.add().raw_u32(), 0u32];
+    let effect_ty = pool.intern(RawTermTag.effect_qualified, 0u32, row.as_slice());
+    let field = pool.intern(RawTermTag.record, 0u32, [1u32, 0u32, opt.raw_u32()].as_slice());
+    let holder = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(holder, [field].as_slice()));
+    let nominal = pool.alloc_term(RawTermTag.nominal_nullary, holder.raw_u32());
+    let tuple = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(tuple, Slice<TermId>.empty(), .kind = .product));
+    let packed = pool.application(.normal_form_type, tuple, [TermId.ty_u8, nominal].as_slice());
+    let array = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(array, Slice<TermId>.empty(), .kind = .array));
+    let many = pool.application(.normal_form_type, array, [packed, TermId.val_int_1].as_slice());
+    let plain = pool.application(.normal_form_type, array, [TermId.ty_u8, TermId.val_int_1].as_slice());
+    for core in [opt, result, effect_ty, field, nominal, packed, many, plain] {
+        var b = BodyIrBuilder.new(fc.decls.add());
+        let local =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: TypeRef.pure_core(core),
+                        is_mutable: false,
+                        is_comptime: false,
+                        is_param: true,
+                        is_env_param: false,
+                    },
+                )
+                .unwrap();
+        let read = b.local_read(local).unwrap();
+        let body = b.finish(read).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let out = verify_text_regions(pool, body.ref, graph.ref, .fc = fc).unwrap();
+        std.panic.assert_eq(out.has_provenance, core != plain);
+        if core != plain {
+            std.panic.assert_eq(out.regions.len(), 3usize);
+            std.panic.assert_eq(out.regions.get(0usize), 1u32);
+            std.panic.assert_eq(out.regions.get(1usize), 0u32);
+            std.panic.assert_eq(out.regions.get(2usize), 1u32);
+        }
+    }
+}
+
+test wrapped_return_cannot_borrow_local_storage {
+    let pool = SemanticPool.new();
+    let opt = TypeRef.pure_core(pool.alloc_term(RawTermTag.optional, TermId.ty_str.raw_u32()));
+    var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
+    let local = b.push_expr(RawOp.lit_u64, 42u64, TypeRef.pure_core(TermId.ty_u8));
+    let ptr = b.push_expr(RawOp.address_of, local.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_ptr_u8));
+    let value = b.push_expr(RawOp.take_view, ptr.raw_u32().as(u64), opt);
+    let body = b.finish(value).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    std
+        .panic
+        .assert(
+            verify_text_regions(pool.ref, body.ref, graph.ref) matches error VerifyErr.InvalidTextRegion(_),
+        );
 }
