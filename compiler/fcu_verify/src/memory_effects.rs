@@ -18721,16 +18721,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 return complete;
             }
             ExprView::MemoryViewRoot(_) | ExprView::LitSym(_) => return true,
-            ExprView::Local(local)
-                if local.index() < body.header.param_count as usize
-                    && matches!(
-                        self.pt.fcu.pool.view(body.ty(expr).core),
-                        semantic_pool::TermData::Pointer(_)
-                    ) =>
+            ExprView::Local(_) | ExprView::PtrField { .. } | ExprView::PtrAnonField { .. }
+                if type_is_pointer(self.pt.fcu, body.ty(expr).core) =>
             {
+                // Retain the complete inline projection. A fact about one
+                // field never implies separation of a sibling, and a load
+                // through a pointer field is not an inline projection.
+                let Some((slot, path)) =
+                    Self::extract_direct_param_field_path(body, expr, &FxHashMap::default())
+                else {
+                    return false;
+                };
                 out.push(RangeView {
-                    slot: local.0,
-                    path: Projection::Whole,
+                    slot,
+                    path,
                     target: RangeTarget::Direct,
                 });
                 return true;
@@ -18771,6 +18775,38 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         else {
             return false;
         };
+        if let ExprView::TraitMethod {
+            member,
+            interface_arguments,
+            method_arguments,
+            subject,
+            ..
+        } = body.expr_view(callee)
+        {
+            // The single receiver determines the dispatch subject. Preserve
+            // the trait projection itself, not the default body's roots:
+            // a downstream implementation can override that body.
+            let fcu = self.pt.fcu;
+            if !interface_arguments.is_empty()
+                || !method_arguments.is_empty()
+                || subject.env != body.ty(recv).env
+                || body.ty(expr).core != TermId::MEMORY_VIEW
+                || !matches!(fcu.pool.view(body.ty(recv).core),
+                    semantic_pool::TermData::Pointer(inner) if inner == subject.core)
+                || !fcu
+                    .decls
+                    .meta(member)
+                    .is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC))
+            {
+                return false;
+            }
+            out.push(RangeView {
+                slot,
+                path,
+                target: RangeTarget::Accessor(member),
+            });
+            return true;
+        }
         let Some((_, arc)) = self.load_spec_callee_body(body, callee, &[]) else {
             return false;
         };

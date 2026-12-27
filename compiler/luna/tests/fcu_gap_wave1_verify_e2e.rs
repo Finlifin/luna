@@ -1259,3 +1259,63 @@ pub fn collect(comptime T: Type, input: str) -> &empty_view() Vec<T> {
     );
     assert_has_error_code(&retained, 7304, "a real input dependency must remain visible");
 }
+
+#[test]
+fn range_separation_keeps_forwarded_fields_and_witness_members_distinct() {
+    let source = r#"pub struct Buffer { first: u8, second: u8 }
+fn emit(data: Slice<u8>, out: *u8) -> usize
+where requires separated(data, out)
+{
+    data.len()
+}
+pub fn forward(payload: Slice<u8>, out: *Buffer) -> usize
+where requires separated(payload, out.first)
+{
+    emit(payload, out.first)
+}
+"#;
+    let valid = check_source("forwarded_fields", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    let invalid = check_source(
+        "different_fields",
+        &source.replace("emit(payload, out.first)", "emit(payload, out.second)"),
+    );
+    assert_has_error_code(
+        &invalid,
+        7307,
+        "separation must retain the selected projection",
+    );
+    let source = r#"pub trait Windows {
+    spec fn left(*self) -> MemoryView;
+    spec fn right(*self) -> MemoryView;
+}
+fn emit(data: Slice<u8>, out: *W) -> usize
+where
+    W :- Windows,
+    requires separated(data, W.as(Windows).left(out)),
+{
+    data.len()
+}
+pub fn forward(payload: Slice<u8>, out: *W) -> usize
+where
+    W :- Windows,
+    requires separated(payload, W.as(Windows).left(out)),
+{
+    emit(payload, out)
+}
+"#;
+    let valid = check_source("forwarded_views", source);
+    assert_eq!(valid.error_count, 0, "{:?}", valid.diagnostics);
+    let invalid = check_source(
+        "different_views",
+        &source.replace(
+            "separated(payload, W.as(Windows).left(out))",
+            "separated(payload, W.as(Windows).right(out))",
+        ),
+    );
+    assert_has_error_code(
+        &invalid,
+        7307,
+        "separation must retain the selected projection",
+    );
+}
