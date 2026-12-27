@@ -442,6 +442,26 @@ where requires separated(src, dst.right.buffer())
 }
 
 #[test]
+fn nested_range_separation_checks_each_element_owner() {
+    let dir = fresh_temp_dir("nested-range-owner");
+    let source = r#"use std.prelude.*;
+fn accept(rows: Slice<Slice<u32>>, dst: *Vec<u32>) -> void
+where requires separated(rows'reach, dst.buffer())
+{}
+fn independent() -> void {
+    var src = Vec<u32>.new();
+    var dst = Vec<u32>.new();
+    accept([src.as_slice(), src.as_slice()].as_slice(), dst.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "independent", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let alias = source.replace("src.as_slice()]", "dst.as_slice()]");
+    let (errors, diagnostics) = check_case(&dir, "one_alias", &alias);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+}
+
+#[test]
 fn forwarded_range_needs_the_reach_of_nested_elements() {
     let dir = fresh_temp_dir("nested-range-forwarding");
     let source = r#"use std.prelude.*;

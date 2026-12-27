@@ -16089,9 +16089,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         other: &ViewDep,
         destination: Option<ResourceOrigin>,
         owner_arg: ExprId,
+        carried: bool,
     ) -> bool {
+        // A range inside a descriptor array adds one buffer step to
+        // each constituent's origin. A direct view proves only its own
+        // storage. Do not use either proof at the other depth.
+        let depth = if carried { 2 } else { 1 };
         if range.interior_generation.is_none()
-            || range.buffer_depth != 1
+            || range.buffer_depth != depth
             || range.nested
             || range.loaded_ptr
             || range.field_aliased
@@ -16160,13 +16165,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         else {
             return false;
         };
+        let Some(mut elem) = self.range_element(self.body.ty(range_arg).core) else {
+            return false;
+        };
+        if carried {
+            // The outer range stores descriptors. The carried proof must
+            // concern their element storage, not the descriptor array.
+            let Some(inner) = self.range_element(elem) else {
+                return false;
+            };
+            elem = inner;
+        }
         has_owned_storage(self.pt.fcu, storage, 0)
-            && self
-                .range_element(self.body.ty(range_arg).core)
-                .is_some_and(|elem| {
-                    elem != TermId::ANY_TYPE
-                        && container_owns_buffer_of_elem(self.pt.fcu, storage, elem, &[], 0)
-                })
+            && elem != TermId::ANY_TYPE
+            && container_owns_buffer_of_elem(self.pt.fcu, storage, elem, &[], 0)
     }
 
     fn verify_separated(
@@ -16278,23 +16290,26 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let both_direct =
                     !ld.indirect_deref && !rd.indirect_deref && !ld.loaded_ptr && !rd.loaded_ptr;
                 if let Some(c) = call_ctx
-                    && !c.carried_a
-                    && !c.carried_b
-                    && (self.disjoint_owned_range(
-                        ld,
-                        l_orig,
-                        c.arg_a_expr,
-                        rd,
-                        r_orig,
-                        c.arg_b_expr,
-                    ) || self.disjoint_owned_range(
-                        rd,
-                        r_orig,
-                        c.arg_b_expr,
-                        ld,
-                        l_orig,
-                        c.arg_a_expr,
-                    ))
+                    && (!c.carried_b
+                        && self.disjoint_owned_range(
+                            ld,
+                            l_orig,
+                            c.arg_a_expr,
+                            rd,
+                            r_orig,
+                            c.arg_b_expr,
+                            c.carried_a,
+                        )
+                        || !c.carried_a
+                            && self.disjoint_owned_range(
+                                rd,
+                                r_orig,
+                                c.arg_b_expr,
+                                ld,
+                                l_orig,
+                                c.arg_a_expr,
+                                c.carried_b,
+                            ))
                 {
                     continue;
                 }
