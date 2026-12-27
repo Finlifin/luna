@@ -31,7 +31,9 @@ pub use domain_prove.{
     IntInterval,
     IntTermValue,
     IntervalSet,
+    LiteralDomain,
     OwnedDomainEvidence,
+    ScalarDomain,
     try_extract_domain_evidence,
 }
 pub use match_plan.{DecisionIdx, DecisionKind, DecisionNode, ErrorPatternDomains, MatchArm, VariantDomain}

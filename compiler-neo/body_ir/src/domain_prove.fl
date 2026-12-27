@@ -1,5 +1,5 @@
 {-
-    Exact integer interval (`u8..u128`, `i8..i128`, `char`) and `BitVec<N>`
+    Exact integer interval (1 through 128 bits and `char`) and `BitVec<N>`
     bit-cube exhaustiveness & usefulness algebra for `body_ir` pattern matrices.
 
     Design:
@@ -685,8 +685,54 @@ impl IntTermValue {
         Self { term: term, signed: true, bits: value'bitvec.as(u128) }
 }
 
+-- These columns are temporary. The elaborator supplies instantiated scalar
+-- types, never a reference to the live FCU in the persistent decision plan.
+pub struct ScalarDomain {
+    pub integer: ?IntDomain = null,
+    pub bit_width: ?u32 = null,
+}
+
+derive Clone, Copy for ScalarDomain;
+
+impl ScalarDomain {
+    fn from_type(
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        ty: TermId,
+        pointer_bits: ?u32,
+    ) -> Self where A :- Allocator, quote alloc: lift *A {
+        return Self {} while not pool.contains(ty);
+        if pool.tag_of(ty) == RawTermTag.primitive_bitvec {
+            let width = pool.data_of(ty);
+            return Self {} while width == 0u32 or width > MAX_BITVEC_INLINE_WIDTH;
+            return Self { bit_width: width }
+        }
+        if ty == TermId.ty_isize or ty == TermId.ty_usize {
+            let width? = pointer_bits else { return Self {} }
+            return Self {} while width == 0u32 or width > 128u32;
+            return Self { integer: IntDomain { bits: width, signed: ty == TermId.ty_isize } }
+        }
+        if pool.integer_shape(ty) is shape? do {
+            return Self {} while shape.width == 0u16 or shape.width > 128u16;
+            return Self { integer: IntDomain { bits: shape.width.as(u32), signed: shape.signed } }
+        }
+        Self { integer: IntDomain.from_term(ty) }
+    }
+
+    fn builtin(ty: TermId) -> Self =
+        Self { integer: IntDomain.from_term(ty), bit_width: bitvec_width_from_term(ty) }
+}
+
+pub struct LiteralDomain {
+    pub pat: PatId,
+    pub shape: ScalarDomain,
+}
+
+derive Clone, Copy for LiteralDomain;
+
 pub struct DomainEvidence {
-    pub bitvec_width: ?u32 = null,
+    pub root: ?ScalarDomain = null,
+    pub locals: Slice<ScalarDomain> = Slice<ScalarDomain>.empty(),
+    pub literals: Slice<LiteralDomain> = Slice<LiteralDomain>.empty(),
     pub bit_terms: Slice<BitTermValue> = Slice<BitTermValue>.empty(),
     pub int_terms: Slice<IntTermValue> = Slice<IntTermValue>.empty(),
 }
@@ -699,7 +745,9 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    pub bitvec_width: ?u32,
+    pub root: ScalarDomain,
+    pub locals: Vec<ScalarDomain, .A = A, .allocator = allocator>,
+    pub literals: Vec<LiteralDomain, .A = A, .allocator = allocator>,
     pub bit_terms: Vec<BitTermValue, .A = A, .allocator = allocator>,
     pub int_terms: Vec<IntTermValue, .A = A, .allocator = allocator>,
 }
@@ -712,7 +760,9 @@ where
 {
     pub fn as_evidence(*self) -> &self DomainEvidence =
         DomainEvidence {
-            bitvec_width: self.bitvec_width.*,
+            root: self.root.*,
+            locals: self.locals.as_slice(),
+            literals: self.literals.as_slice(),
             bit_terms: self.bit_terms.as_slice(),
             int_terms: self.int_terms.as_slice(),
         }
@@ -724,6 +774,8 @@ pub fn try_extract_domain_evidence(
     body: *BodyIr<.A = BA, .allocator = balloc>,
     pool: *SemanticPool<.A = PA, .allocator = palloc>,
     subject: TermId,
+    .pointer_bits: ?u32 = null,
+    .literal_types: Slice<Tuple<PatId, TermId>> = Slice<Tuple<PatId, TermId>>.empty(),
 ) -> !AllocErr OwnedDomainEvidence<.A = BA, .allocator = balloc>
 where
     BA: Type,
@@ -733,10 +785,17 @@ where
     requires PA :- Allocator,
     quote palloc: lift *PA,
 {
-    let bv_width = if pool.contains(subject) and pool.tag_of(subject) == RawTermTag.primitive_bitvec {
-        pool.data_of(subject)
-    } else {
-        bitvec_width_from_term(subject)
+    let root = ScalarDomain.from_type(pool, subject, pointer_bits);
+    let slots = body.locals_slice();
+    var locals = Vec<ScalarDomain, .A = BA, .allocator = balloc>.try_with_capacity(slots.len())!;
+    for i in 0usize..slots.len() {
+        locals.try_push(ScalarDomain.from_type(pool, slots[i].ty.core.*, pointer_bits))!;
+    }
+    var literals = Vec<LiteralDomain, .A = BA, .allocator = balloc>.try_with_capacity(literal_types.len())!;
+    for i in 0usize..literal_types.len() {
+        let (pat, ty) = literal_types[i].*;
+        let shape = ScalarDomain.from_type(pool, ty, pointer_bits);
+        literals.try_push(LiteralDomain { pat: pat, shape: shape })!;
     }
     var bit_terms = Vec<BitTermValue, .A = BA, .allocator = balloc>.new();
     var int_terms = Vec<IntTermValue, .A = BA, .allocator = balloc>.new();
@@ -760,7 +819,13 @@ where
 
     OwnedDomainEvidence<
         .A = BA,
-        .allocator = balloc> { bitvec_width: bv_width, bit_terms: bit_terms, int_terms: int_terms }
+        .allocator = balloc> {
+        root: root,
+        locals: locals,
+        literals: literals,
+        bit_terms: bit_terms,
+        int_terms: int_terms,
+    }
 }
 
 fn try_record_pool_term(

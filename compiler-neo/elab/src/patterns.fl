@@ -28,6 +28,7 @@ use unit_elab.ElabErr;
 struct PatternDomains {
     variants: Vec<VariantDomain> = Vec<VariantDomain>.new(),
     errors: ErrorRows = ErrorRows {},
+    literal_types: Vec<Tuple<PatId, TermId>> = Vec<Tuple<PatId, TermId>>.new(),
     direct_view_tags: bool = false,
     mutable: bool = false,
 }
@@ -3386,6 +3387,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     boolean,
                     false,
                     .error_domains = domains.errors.view(),
+                    .literal_types = domains.literal_types.as_slice(),
                 )!;
         self
             .unit
@@ -3486,7 +3488,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             },
 
             .code_splice => self.splice_pattern(n, subject)!,
-            .const_pat => self.constant_pattern(n, subject)!,
+            .const_pat => {
+                let pat = self.constant_pattern(n, subject)!;
+                let ty = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
+                domains.literal_types.push((pat, ty.core));
+                pat
+            },
             .expr_as if subject.core == TermId.ty_type => {
                 return error ElabErr.InvalidPattern while self.phase() != .comptime_phase
                     and not self.checking_inline.*;
@@ -3750,6 +3757,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         warn: bool,
         .contract_shape: ?TypeRef = null,
         .error_domains: ErrorPatternDomains = ErrorPatternDomains {},
+        .literal_types: Slice<Tuple<PatId, TermId>> = Slice<Tuple<PatId, TermId>>.empty(),
         .arm_sources: Slice<usize> = Slice<usize>.empty(),
     ) -> !ElabErr ExprId {
         let actual = self.value_type(value);
@@ -3766,6 +3774,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             self.unit.*.body.body,
             fc.pool,
             t.core,
+            .pointer_bits = fc.target.pointer_bits.*.as(u32),
+            .literal_types = literal_types,
         )! {
             _ => return error ElabErr.InvalidPattern,
         }
@@ -3976,6 +3986,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         out,
                         false,
                         .error_domains = domains.errors.view(),
+                        .literal_types = domains.literal_types.as_slice(),
                     );
             }
             if not yes_null and no_null {
@@ -4025,6 +4036,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         out,
                         false,
                         .error_domains = domains.errors.view(),
+                        .literal_types = domains.literal_types.as_slice(),
                     );
             }
         }
@@ -4176,6 +4188,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 out,
                 false,
                 .error_domains = domains.errors.view(),
+                .literal_types = domains.literal_types.as_slice(),
             )
     }
 
@@ -4221,6 +4234,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         out,
                         false,
                         .error_domains = domains.errors.view(),
+                        .literal_types = domains.literal_types.as_slice(),
                     );
             } else if not yes_null and no_null {
                 let mark = self.unit.*.slots.len();
@@ -4249,6 +4263,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         out,
                         false,
                         .error_domains = domains.errors.view(),
+                        .literal_types = domains.literal_types.as_slice(),
                     );
             }
         }
@@ -4280,6 +4295,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     out,
                     false,
                     .error_domains = domains.errors.view(),
+                    .literal_types = domains.literal_types.as_slice(),
                 );
         }
 
@@ -4439,6 +4455,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 out,
                 false,
                 .error_domains = domains.errors.view(),
+                .literal_types = domains.literal_types.as_slice(),
             )
     }
 
@@ -4663,6 +4680,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     ty(TermId.ty_bool),
                     false,
                     .error_domains = domains.errors.view(),
+                    .literal_types = domains.literal_types.as_slice(),
                 );
         }
 
@@ -4839,6 +4857,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 true,
                 .contract_shape = contract_shape,
                 .error_domains = domains.errors.view(),
+                .literal_types = domains.literal_types.as_slice(),
                 .arm_sources = arm_sources.as_slice(),
             )
     }
@@ -6189,6 +6208,42 @@ test integer_range_and_bitvec_exhaustiveness_proves_complete_and_rejects_gaps {
         expr_tests.program(gap_bv, code.ref, .builtin_protocols = true) matches error ElabErr.NotExhaustive,
     );
     std.panic.assert_eq(code, luna_base.diag_codes.E2301.number);
+}
+
+test pattern_columns_follow_instantiated_width_and_projection {
+    var code = 0u16;
+    let literals =
+        "typealias Flag = .u1'builtin; struct Flags where T { a: T, b: T, } "
+        "fn run(x: Flags<Flag>) -> u8 { x match { "
+        "Flags { a: 0u1, .. } => 1u8, Flags { a: 1u1, .. } => 2u8, } }";
+    let _ = expr_tests.program(literals, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("instantiated literals rejected {} {}", code, err'tag_name),
+    }
+
+    let gap =
+        "typealias Flag = .u1'builtin; struct Flags where T { a: T, b: T, } "
+        "fn run(x: Flags<Flag>) -> u8 { x match { "
+        "Flags { a: 0u1, .. } => 1u8, Flags { b: 1u1, .. } => 2u8, } }";
+    std.panic.assert(
+        expr_tests.program(gap, code.ref, .builtin_protocols = true) matches error ElabErr.NotExhaustive,
+    );
+    std.panic.assert_eq(code, luna_base.diag_codes.E2301.number);
+
+    code = 0u16;
+    let ranges =
+        "typealias Small = .i7'builtin; "
+        "fn run(x: Small) -> u32 { x match { -64i7..=-1i7 => 1u32, 0i7..=63i7 => 2u32, } }";
+    let _ = expr_tests.program(ranges, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("signed ranges rejected {} {}", code, err'tag_name),
+    }
+
+    let bits =
+        "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
+        "struct Flags { tag: BitVec<7>, } fn run(x: Flags) -> u8 { x match { "
+        "Flags { tag: 0b0xxxxxx } => 1u8, Flags { tag: 0b1xxxxxx } => 2u8, } }";
+    let _ = expr_tests.program(bits, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("projected masks rejected {} {}", code, err'tag_name),
+    }
 }
 
 test struct_map_range_concat_pattern_views_elaborate_and_reject_noreturn_fields {

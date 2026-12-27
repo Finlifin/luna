@@ -7,14 +7,7 @@
 use body.{BodyIr, CompactMatchPlan}
 use body_ids.{ExprId, MatchPlanIdx, PatId, RawPatOp, WitnessIdx}
 use builder.{BodyErr, BodyIrBuilder, pack2, room}
-use domain_prove.{
-    BitCubeSet,
-    DomainEvidence,
-    IntDomain,
-    IntervalSet,
-    bitvec_width_from_term,
-    extract_bit_slice_expr,
-}
+use domain_prove.{BitCubeSet, DomainEvidence, IntDomain, IntervalSet, ScalarDomain, extract_bit_slice_expr}
 use luna_base.{DeclId, ExtraSlice, deliver_domain_alloc}
 use luna_pool.{TermId, TypeRef}
 use match_plan.{DecisionIdx, DecisionKind, DecisionNode, ErrorPatternDomains, MatchArm, VariantDomain}
@@ -41,15 +34,6 @@ struct ActiveBitSlice {
 }
 
 derive Clone, Copy for ActiveBitSlice;
-
-struct ObservedLocal {
-    local: u32,
-    path: ExtraSlice,
-    scope: usize,
-    bit_width: ?u32,
-}
-
-derive Clone, Copy for ObservedLocal;
 
 struct IntColumnState where A :- Allocator, quote alloc: lift *A {
     path: ExtraSlice,
@@ -114,7 +98,6 @@ struct Matrix where A :- Allocator, quote alloc: lift *A {
     error_domains: ErrorPatternDomains,
     domain_evidence: DomainEvidence,
     known: Vec<Observation, .A = A, .allocator = alloc>,
-    obs_locals: Vec<ObservedLocal, .A = A, .allocator = alloc>,
     int_states: Vec<IntColumnState<A, alloc>, .A = A, .allocator = alloc>,
     bit_states: Vec<BitColumnState<A, alloc>, .A = A, .allocator = alloc>,
     active_bit_slice: ?ActiveBitSlice = null,
@@ -138,14 +121,27 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         index
     }
 
-    fn lookup_observed_local(*self, local: u32) -> ?ObservedLocal {
-        var i = self.obs_locals.len();
-        while i > 0usize {
-            i -= 1usize;
-            let row = self.obs_locals.get(i).unwrap();
-            return row while row.local == local;
+    fn local_domain(*self, index: usize, ty: TermId) -> ScalarDomain {
+        let locals = self.domain_evidence.locals.*;
+        if index < locals.len() { locals[index].* } else { ScalarDomain.builtin(ty) }
+    }
+
+    fn literal_domain(*self, pat: PatId, path: ExtraSlice) -> ScalarDomain {
+        let entries = self.domain_evidence.literals.*;
+        var lo = 0usize;
+        var hi = entries.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let entry = entries[mid].*;
+            return entry.shape while entry.pat == pat;
+            if entry.pat.index() < pat.index() {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
         }
-        null
+        return ScalarDomain {} while not path.is_empty();
+        self.domain_evidence.root.*.unwrap_or(ScalarDomain.builtin(self.subject.core.*))
     }
 
     -- Only a direct, immutable binding to this occurrence proves that a
@@ -162,22 +158,25 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let local = data'bitvec[0..32].as(u32);
         let meta = self.body.*.locals.get(local.as(usize))?;
         return null while meta.is_mutable or meta.is_param or meta.is_env_param;
-        (local, IntDomain.from_term(meta.ty.core)?)
+        (local, self.local_domain(local.as(usize), meta.ty.core).integer?)
     }
 
-    fn local_bit_width(*self, local: u32, path: ExtraSlice) -> ?u32 {
-        if local.as(usize) < self.body.*.locals.len() {
-            let ty = self.body.*.locals.get(local.as(usize)).unwrap().ty;
-            if bitvec_width_from_term(ty.core) is bw? do {
-                return bw;
+    -- Slice tests share a domain only when this occurrence's own prefix
+    -- observes their source. Never borrow a binding from a previous arm.
+    fn slice_source(*self, prefix: u32, local: u32) -> ?u32 {
+        let meta = self.body.*.locals.get(local.as(usize))?;
+        return null while meta.is_mutable or self.scope.* != 0usize;
+        var pat = PatId.new(prefix)?;
+        for _ in 0usize..256usize {
+            let op = self.body.*.pat_op(pat)?;
+            let data = self.body.*.pat_data(pat)?;
+            let first = data'bitvec[0..32].as(u32);
+            if op == RawPatOp.observe {
+                return null while first != local;
+                return self.local_domain(local.as(usize), meta.ty.core).bit_width;
             }
-        }
-        if path.is_empty() {
-            let subj = self.subject.*;
-            if bitvec_width_from_term(subj.core) is bw? do {
-                return bw;
-            }
-            return self.domain_evidence.bitvec_width.*;
+            return null while op != RawPatOp.then_op or first.as(usize) >= pat.index();
+            pat = PatId.new(first)?;
         }
         null
     }
@@ -251,10 +250,6 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
             .binding or .observe => {
                 return error BodyErr.InvalidLocal while lo.as(usize) >= self.body.*.locals.len();
-                let bw = self.local_bit_width(lo, path);
-                self
-                    .obs_locals
-                    .try_push(ObservedLocal { local: lo, path: path, scope: self.scope.*, bit_width: bw })!;
                 probe.kind = .bind_and_jump;
                 probe.value = lo.as(u64);
 
@@ -266,12 +261,13 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             .optional_absent
             or .optional_present
             or .error_result => return self.lower_presence(probe, op, lo, hi, idx, path, tail, depth),
-            .lit_inline => {
-                probe.domain = .inline_literal(lo);
-
-                if lo == 0u32 {
-                    return error BodyErr.InvalidPattern while hi > 1u32;
-                    probe.count = 2u32;
+            .lit_inline or .lit_term or .lit_pending => {
+                if op == RawPatOp.lit_inline {
+                    probe.domain = .inline_literal(lo);
+                    if lo == 0u32 {
+                        return error BodyErr.InvalidPattern while hi > 1u32;
+                        probe.count = 2u32;
+                    }
                 }
                 if self.active_bit_slice.* is slice? do {
                     probe.bit_width = slice.total_width;
@@ -280,35 +276,10 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     probe.bit_is_slice = true;
                     probe.domain_path = slice.origin_path;
                     probe.domain_scope = slice.origin_scope;
-                } else if path.is_empty() {
-                    let subj = self.subject.*;
-                    if IntDomain.from_term(subj.core) is dom? do {
-                        probe.int_domain = dom;
-                    } else if bitvec_width_from_term(subj.core) is bw? do {
-                        probe.bit_width = bw;
-                    } else if self.domain_evidence.bitvec_width.* is bw? do {
-                        probe.bit_width = bw;
-                    }
-                }
-            },
-
-            .lit_term or .lit_pending => {
-                if self.active_bit_slice.* is slice? do {
-                    probe.bit_width = slice.total_width;
-                    probe.bit_slice_lo = slice.lo;
-                    probe.bit_slice_hi = slice.hi;
-                    probe.bit_is_slice = true;
-                    probe.domain_path = slice.origin_path;
-                    probe.domain_scope = slice.origin_scope;
-                } else if path.is_empty() {
-                    let subj = self.subject.*;
-                    if IntDomain.from_term(subj.core) is dom? do {
-                        probe.int_domain = dom;
-                    } else if bitvec_width_from_term(subj.core) is bw? do {
-                        probe.bit_width = bw;
-                    } else if self.domain_evidence.bitvec_width.* is bw? do {
-                        probe.bit_width = bw;
-                    }
+                } else if self.scope.* == 0usize {
+                    let shape = self.literal_domain(pat, path);
+                    probe.int_domain = shape.integer;
+                    probe.bit_width = shape.bit_width.unwrap_or(0u32);
                 }
             },
 
@@ -324,17 +295,7 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 var next_slice: ?ActiveBitSlice = null;
                 if ExprId.new(value) is ve? do {
                     if extract_bit_slice_expr(self.body.*, ve) is (obs_local, s_lo, s_hi)? do {
-                        if self.lookup_observed_local(obs_local) is info? do {
-                            if info.bit_width is tw? do {
-                                next_slice = ActiveBitSlice {
-                                    origin_path: info.path,
-                                    origin_scope: info.scope,
-                                    total_width: tw,
-                                    lo: s_lo,
-                                    hi: s_hi,
-                                }
-                            }
-                        } else if self.local_bit_width(obs_local, path) is tw? do {
+                        if self.slice_source(lo, obs_local) is tw? do {
                             next_slice = ActiveBitSlice {
                                 origin_path: path,
                                 origin_scope: self.scope.*,
@@ -615,7 +576,6 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
             error_domains: error_domains,
             domain_evidence: domain_evidence,
             known: Vec<Observation, .A = A, .allocator = alloc>.new(),
-            obs_locals: Vec<ObservedLocal, .A = A, .allocator = alloc>.new(),
             int_states: Vec<IntColumnState<A, alloc>, .A = A, .allocator = alloc>.new(),
             bit_states: Vec<BitColumnState<A, alloc>, .A = A, .allocator = alloc>.new(),
             base: base,
@@ -623,6 +583,12 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
             exhaustive: true,
         }
 
+        let columns = domain_evidence.literals;
+        for i in 0usize..columns.len() {
+            let pat = columns[i].pat.*;
+            return error BodyErr.InvalidPattern while pat.index() >= self.body.pat_count()
+                or (i > 0usize and columns[i - 1usize].pat.*.index() >= pat.index());
+        }
         let ids = error_domains.patterns;
         return error BodyErr.InvalidPattern while ids.len() != error_domains.tag_counts.len();
         for i in 0usize..ids.len() {
