@@ -789,6 +789,7 @@ fn encode_projection(path: Place, encoding: *Encoding, out: *Vec<u32>) -> bool {
 -- comparing declarations, name each layout query by the callee's
 -- formal type parameter after checking the actual type substitution.
 struct Encoding {
+    expected: Slice<u32> = Slice<u32>.empty(),
     actuals: Slice<TypeRef> = Slice<TypeRef>.empty(),
     choices: bool = true,
     methods: Slice<luna_base.DeclId> = Slice<luna_base.DeclId>.empty(),
@@ -800,7 +801,21 @@ struct Encoding {
 }
 
 impl Encoding {
-    fn layout_parameter(*self, body: *BodyIr, ty: TypeRef) -> ?u32 {
+    fn comparing(*self, expected: Slice<u32>) -> Encoding {
+        Encoding {
+            expected: expected,
+            actuals: self.actuals.*,
+            choices: self.choices.*,
+            methods: self.methods.*,
+            external: self.external.*,
+            pool: self.pool.*,
+            inputs: self.inputs.*,
+            call: self.call.*,
+            facts: self.facts.*,
+        }
+    }
+
+    fn layout_parameter(*self, body: *BodyIr, ty: TypeRef, position: usize) -> ?u32 {
         if self.call.* is site? do {
             let args = site.instance_args(body)! {
                 _ => return null,
@@ -815,6 +830,15 @@ impl Encoding {
                 return null while depth != 0u32 or sort != 0u32 or ty.has_runtime_env();
                 subject = self.actuals.get(index.as(usize))?;
                 return null while pool.sort(subject.core) != .ty;
+            }
+            -- Several formals may specialize to the same type. During
+            -- comparison validate the formal named by this operand, not
+            -- the first equal argument. The entire recipe must still match.
+            if not self.expected.is_empty() {
+                let index = self.expected.get(position)?;
+                return null while index.as(usize) >= args.len()
+                    or args.get(body.extra_slice(), index.as(usize)) != subject;
+                return index;
             }
             for i in 0usize..args.len() {
                 return i.as(u32) while args.get(body.extra_slice(), i) == subject;
@@ -867,14 +891,14 @@ fn encode_operand(body: *BodyIr, value: Operand, encoding: *Encoding, out: *Vec<
             true
         },
         .layout(selector, t) => {
-            let index? = encoding.layout_parameter(body, t) else { return false; }
+            let index? = encoding.layout_parameter(body, t, out.len() + 2usize) else { return false; }
             out.push(4u32);
             out.push(selector.as(u32));
             out.push(index);
             true
         },
         .type_call(decl, t) => {
-            let index? = encoding.layout_parameter(body, t) else { return false; }
+            let index? = encoding.layout_parameter(body, t, out.len() + 2usize) else { return false; }
             out.push(10u32);
             out.push(decl.raw_u32());
             out.push(index);
@@ -971,6 +995,7 @@ fn encode_limit(body: *BodyIr, id: ExprId, outer: *Encoding, out: *Vec<u32>) -> 
     actuals.extend_from_slice(outer.actuals.*);
     let context = Encoding {
         choices: false,
+        expected: outer.expected.*,
         methods: outer.methods.*,
         pool: outer.pool.*,
         inputs: outer.inputs.*,
@@ -1154,7 +1179,8 @@ impl Recipe {
     fn same(*self, body: *BodyIr, id: ExprId, encoding: *Encoding) -> bool {
         var out = Vec<u32>.new();
         let expected = self.words.*;
-        return false while not encode_condition(body, id, out.ref, 0u32, encoding)
+        let comparison = encoding.comparing(expected);
+        return false while not encode_condition(body, id, out.ref, 0u32, comparison.ref)
             or out.len() != expected.len();
         for i in 0usize..expected.len() {
             return false while out.get(i).unwrap() != expected[i].*;
@@ -1203,32 +1229,33 @@ impl Recipe {
         let ty? = body.ty_of(lhs) else { return false; }
         return false while ty.core != TermId.ty_usize;
         var out = Vec<u32>.new();
+        let comparison = encoding.comparing(self.words.*);
         if bound.exception is guard? do {
             out.push(9u32);
             if extra.is_none() {
                 out.push(8u32);
             }
-            return false while not encode_condition(body, guard, out.ref, 0u32, encoding);
+            return false while not encode_condition(body, guard, out.ref, 0u32, comparison.ref);
             if extra.is_none() {
                 let bits = self.bits.*.as(u32);
                 return false while bits == 0u32 or bits > 64u32;
                 let limit = 1i128.wrapping_shl(bits) - 1i128;
                 out.push(1u32);
-                return false while not encode_operand(body, item, encoding, out.ref)
-                    or not encode_operand(body, .literal(limit), encoding, out.ref);
+                return false while not encode_operand(body, item, comparison.ref, out.ref)
+                    or not encode_operand(body, .literal(limit), comparison.ref, out.ref);
             }
         }
         if extra.is_some() {
             out.push(8u32);
         }
         out.push(extra.is_some().select(3u32, 1u32));
-        return false while not encode_operand(body, item, encoding, out.ref)
-            or not encode_operand(body, .field(bound.source), encoding, out.ref);
+        return false while not encode_operand(body, item, comparison.ref, out.ref)
+            or not encode_operand(body, .field(bound.source), comparison.ref, out.ref);
         if extra is n? do {
             let count? = operand(body, n, null, 0u32, encoding) else { return false; }
             out.push(3u32);
-            return false while not encode_operand(body, count, encoding, out.ref)
-                or not encode_operand(body, .difference(bound.source, origin), encoding, out.ref);
+            return false while not encode_operand(body, count, comparison.ref, out.ref)
+                or not encode_operand(body, .difference(bound.source, origin), comparison.ref, out.ref);
         }
         let expected = self.words.*;
         return false while expected.len() != out.len();

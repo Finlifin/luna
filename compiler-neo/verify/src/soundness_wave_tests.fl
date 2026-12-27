@@ -15264,6 +15264,7 @@ test transport_checks_view_contract_before_excluding_independent_storage {
 
 test replayed_layout_guards_match_callee_slots_after_substitution {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let indices = [0u32, 1u32, 2u32, 3u32];
     let fc = unit.ref;
     let pool = fc.pool;
     let owner = fc.decls.add();
@@ -15275,7 +15276,7 @@ test replayed_layout_guards_match_callee_slots_after_substitution {
         b
             .install_witness(
                 witness_rec(u, iface),
-                [v, u].as_slice(),
+                [v, u, u].as_slice(),
                 Slice<luna_body_ir.RuntimeDelivery>.empty(),
             )
             .unwrap();
@@ -15288,11 +15289,23 @@ test replayed_layout_guards_match_callee_slots_after_substitution {
     let second = ty(pool.try_bound(0u32, 1u32, 0u32).unwrap());
     let outer = ty(pool.try_bound(1u32, 0u32, 0u32).unwrap());
     let missing = ty(pool.try_bound(0u32, 2u32, 0u32).unwrap());
-    std.panic.assert(enc.layout_parameter(body.ref, first) == 1u32);
-    std.panic.assert(enc.layout_parameter(body.ref, second) == 0u32);
-    std.panic.assert(enc.layout_parameter(body.ref, outer).is_none());
-    std.panic.assert(enc.layout_parameter(body.ref, missing).is_none());
-    std.panic.assert(enc.layout_parameter(body.ref, ty(TermId.ty_bool)).is_none());
+    std.panic.assert(enc.layout_parameter(body.ref, first, 0usize) == 1u32);
+    std.panic.assert(enc.layout_parameter(body.ref, second, 0usize) == 0u32);
+    std.panic.assert(enc.layout_parameter(body.ref, outer, 0usize).is_none());
+    std.panic.assert(enc.layout_parameter(body.ref, missing, 0usize).is_none());
+    std.panic.assert(enc.layout_parameter(body.ref, ty(TermId.ty_bool), 0usize).is_none());
+    let replay = outcome_cases.Encoding {
+        pool: pool,
+        actuals: actuals.as_slice(),
+        call: site,
+        expected: indices.as_slice(),
+    }
+    std.panic.assert(replay.layout_parameter(body.ref, first, 0usize).is_none());
+    std.panic.assert(replay.layout_parameter(body.ref, first, 1usize) == 1u32);
+    std.panic.assert(replay.layout_parameter(body.ref, first, 2usize) == 2u32);
+    std.panic.assert(replay.layout_parameter(body.ref, first, 3usize).is_none());
+    std.panic.assert(replay.layout_parameter(body.ref, first, 4usize).is_none());
+    std.panic.assert(replay.layout_parameter(body.ref, second, 2usize).is_none());
 }
 
 test replayed_impl_origins_require_the_current_owner_and_exact_slot {
