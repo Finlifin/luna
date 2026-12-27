@@ -134,6 +134,11 @@ test method_rows_ignore_the_enclosing_type_carrier_prefix {
     assert_instance_exit(source, "row-prefix");
 }
 
+test numeric_conversions_and_comparisons_consume_comptime_inputs {
+    let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/numeric_boundary.fl").unwrap();
+    assert_instance_exit(bytes.as_str(), "numeric_boundary");
+}
+
 test sparse_enum_casts_preserve_declared_codes_and_pattern_identity {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/enum_codes.fl").unwrap();
     assert_instance_exit(bytes.as_str(), "sparse-codes");

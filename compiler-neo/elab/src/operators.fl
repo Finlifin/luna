@@ -335,7 +335,32 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
     }
 
-    fn apply_binary(*self, n: HirNode, raw_a: ExprId, raw_right: ExprId) -> !ElabErr ExprId {
+    -- Integer and Float have no runtime representation. Once a primitive
+    -- comparison or scalar conversion produces a runtime result, evaluate
+    -- the entire expression in the ordinary comptime frame. Do not narrow
+    -- intermediate values or discard operands from an open expression.
+    fn numeric_result(
+        *self,
+        n: HirNode,
+        mark: luna_body_ir.BodyMark,
+        source: TermId,
+        result: ExprId,
+    ) -> !ElabErr ExprId {
+        return result while (source != TermId.ty_integer and source != TermId.ty_float)
+            or self.phase() != .runtime_phase
+            or self.checking_contract.*;
+        let target = self.value_type(result);
+        return result while target.core == TermId.ty_integer or target.core == TermId.ty_float;
+        self.fold_call(n, result, mark)
+    }
+
+    fn apply_binary(
+        *self,
+        n: HirNode,
+        raw_a: ExprId,
+        raw_right: ExprId,
+        .operands: ?luna_body_ir.BodyMark = null,
+    ) -> !ElabErr ExprId {
         let a = self.value_expression(n, raw_a)!;
         let right = self.value_expression(n, raw_right)!;
         let t = self.value_type(a);
@@ -420,10 +445,13 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         let e = self.emit(n, op, pack2(a.raw_u32(), b.raw_u32()), out);
-        if symbol == "!=" and op != RawOp.int_ne {
-            return self.emit(n, RawOp.not_op, e.raw_u32().as(u64), out);
+        let result = if symbol == "!=" and op != RawOp.int_ne {
+            self.emit(n, RawOp.not_op, e.raw_u32().as(u64), out)
+        } else {
+            e
         }
-        e
+        let mark? = operands else { return result; }
+        self.numeric_result(n, mark, t.core, result)
     }
 
     fn encoded_base(*self, term: TermId) -> ?TermId {
@@ -628,6 +656,10 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 _ => self.operand_type(want),
             }
 
+            let operands: ?luna_body_ir.BodyMark = sign match {
+                ">" or "<" or "<=" or ">=" or "==" or "!=" => self.unit.*.body.checkpoint(),
+                _ => null,
+            }
             let equality = sign matches "==" or "!=";
             let shorthand_left = equality and self.contextual_shorthand(a);
             let shorthand_right = equality and self.contextual_shorthand(b);
@@ -639,7 +671,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 let numeric = int_info(fc, t.core).is_some() or is_float(t.core) or self.bit_vector(t);
                 let left = self.check(a, if shorthand_left or numeric { t } else { null })!;
 
-                return self.apply_binary(n, left, right);
+                return self.apply_binary(n, left, right, .operands = operands);
             }
             let list_context = if sign == "++" and self.kind(a) == .list_expr {
                 if self.operand_type(want) is expected? do {
@@ -674,10 +706,11 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             let right_res = self.check(b, hint);
             self.occurrence_facts.truncate(occ_mark);
             let right = right_res!;
-            return self.apply_binary(n, left, right);
+            return self.apply_binary(n, left, right, .operands = operands);
         }
 
         if tag == .cast_expr {
+            let mark = self.unit.*.body.checkpoint();
             let value = self.check_place(a)!;
             -- A cast targets the caller's type expression, including its
             -- runtime origins. A shared core does not make two pointer
@@ -763,7 +796,8 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), target);
             }
 
-            return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), target);
+            let converted = self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), target);
+            return self.numeric_result(n, mark, src, converted);
         }
         if tag == .refer or tag == .deref {
             return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
@@ -1812,6 +1846,27 @@ test reachability_qualified_optional_compares_with_payload {
     let _ = expr_tests.program(src, code.ref, .builtin_protocols = true)! {
         err => std.panic.panic("reachability optional == payload failed {} {}", code, err'tag_name),
     }
+}
+
+test comptime_numeric_operands_are_consumed_before_runtime_lowering {
+    var code = 0u16;
+    let defs = "pure comptime fn count() -> Integer { 7 } ";
+    for body in [
+        "fn run() -> bool { count() + 1 == 8 }",
+        "fn run() -> bool { 8 != count() }",
+        "fn run() -> u32 { const n = count(); n.as(u32) }",
+    ] {
+        let text = std.fmt.format("{}{}", defs, body);
+        let ir = expr_tests.program(text.as_str(), code.ref).unwrap();
+        std.panic.assert(expr_tests.contains(ir.ref, RawOp.comptime_value));
+        std.panic.assert(not expr_tests.contains(ir.ref, RawOp.int_eq));
+        std.panic.assert(not expr_tests.contains(ir.ref, RawOp.int_ne));
+        std.panic.assert(not expr_tests.contains(ir.ref, RawOp.unary_conv));
+    }
+    let live = expr_tests.program("fn run(x: i32) -> u32 { x.as(u32) }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(live.ref, RawOp.unary_conv));
+    let bad = std.fmt.format("{}fn run() -> Integer {{ count() }}", defs);
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref).is_err());
 }
 
 test base_type_unit_enum_casts_to_base_and_scalars {

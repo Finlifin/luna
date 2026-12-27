@@ -1,0 +1,25 @@
+use std.prelude.*;
+
+pure comptime fn count() -> Integer { 7 }
+
+pure comptime fn scale() -> Float { 1.5 }
+
+fn offset(comptime i: Integer) -> u32 {
+    i.as(u32)
+}
+
+fn accepted(comptime i: Integer) -> bool {
+    i >= count()
+}
+
+pub fn main() -> i32 {
+    const n = count();
+    return 1i32 while n + 1 != 8 or 7 != count();
+    return 2i32 while scale().as(f64) != 1.5f64;
+    return 3i32 while not accepted(7) or accepted(6);
+    var sum = offset(27);
+    inline for i in 0..4 {
+        sum += 1u32.wrapping_shl(i.as(u32));
+    }
+    sum.as(i32)
+}
