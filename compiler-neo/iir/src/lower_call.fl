@@ -87,13 +87,14 @@ impl:calls Lower {
     fn select_witness_impl(
         *self,
         w: BodyWitnessRecord,
-        trait_args: Slice<TypeRef>,
+        .trait_args: ?*Vec<TypeRef> = null,
     ) -> !IirVerifyErr SelectedWitness {
         -- Specialization may append declarations. Bind the solver's
         -- runtime identity only after the subject has been specialized.
         let actual = self.specialize(w.subject)!;
         let fc = self.fc.*;
-        self.select_witness_impl_in<fc>(w, trait_args, actual)
+        let args = if trait_args is bound? do { bound.as_slice() } else { Slice<TypeRef>.empty() }
+        self.select_witness_impl_in<fc>(w, args, actual)
     }
 
     fn select_witness_impl_in(
@@ -472,7 +473,7 @@ impl:calls Lower {
                 var selected_decl = DeclId.new(0u32).unwrap();
                 var dyn_subst = Vec<TypeRef>.new();
                 if w.kind matches .caller_assumption(_) or .dependent_member(_) {
-                    let resolved = self.select_witness_impl(w, Slice<TypeRef>.empty())!;
+                    let resolved = self.select_witness_impl(w)!;
                     selected_decl = resolved.impl_decl;
                     dyn_subst = resolved.impl_subst;
                 } else {
@@ -553,7 +554,7 @@ impl:calls Lower {
             for i in 0usize..interface_arguments.len_usize() / 2usize {
                 trait_args.push(self.type_at(interface_arguments.start_usize() + i * 2usize)!);
             }
-            let selected = self.select_witness_impl(w, trait_args.as_slice())!;
+            let selected = self.select_witness_impl(w, .trait_args = trait_args.ref)!;
             let (target_decl, inherited) =
                 resolve_impl_member(self.fc.*, selected.impl_decl, iface, member)!;
 

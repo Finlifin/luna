@@ -352,9 +352,7 @@ impl:types Lower {
         }
 
         if self.carried.* is carriers? do {
-            for i in 0usize..carriers.len() {
-                self.out.*.locals.push(carriers[i].*);
-            }
+            self.out.*.locals.extend_from_slice(carriers);
         }
 
         let deliveries = body.deliveries_slice();

@@ -615,6 +615,9 @@ where A :- Allocator, quote alloc: lift *A, requires separated(unit, side)
         }
 
         if not handled {
+            -- Aggregate checking can extend the type cache. Obtain the
+            -- packet view after the first dispatch has completed.
+            let extra = unit.extra.as_slice();
             let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
             view match {
                 .invalid => return error IirVerifyErr.MalformedInstruction,
