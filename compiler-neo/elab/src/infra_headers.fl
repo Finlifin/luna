@@ -723,6 +723,10 @@ where
             }
 
             var unit = UnitElab.new(decl);
+            -- Inferred storage is elaborated before it has a signature.
+            -- Use the same enclosing frame, protocols and contracts as
+            -- the subsequent evaluation of the initializer.
+            sigs.bind_parameters<fc>(input, unit.ref, .local = pt.pool_local)!;
             let root = exprs.elaborate_body(pt, input, unit.ref)#!;
             let ty = unit.ref.body.body.ty_of(root).ok_or(ElabErr.InvalidType)!;
             return error ElabErr.FreezeFailed while ty.has_runtime_env();
