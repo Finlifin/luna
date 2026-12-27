@@ -53,6 +53,15 @@ fn resume_bound(
     }
     var query = requirements.TraitQuery<fc> { pt: pt, u: u, input: input, caller: caller, site: site }
     query.check_trait(subject, goal.iface, Slice<TypeRef>.empty(), goal.phase)! {
+        .TypeMismatch if goal.phase == .runtime_phase and u.overlay.lookup(.resource(.once)) == goal.iface => {
+            -- Simple bounds may resume before the call checker has frozen
+            -- all inputs. Use the same transfer diagnostic on that path.
+            let linear = luna_resolution.requires_exact_use(pt, subject, u.overlay, u.inf, u.ptc)! {
+                .BudgetExceeded => return .rejected(.BudgetExhausted),
+                _ => return .rejected(.UnresolvedMandatoryObligation),
+            }
+            return .rejected(if linear { ElabErr.LinearTransfer } else { ElabErr.TypeMismatch });
+        },
         e => return .rejected(e),
     }
     return GoalStep.completed;

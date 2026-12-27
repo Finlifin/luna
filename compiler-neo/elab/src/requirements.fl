@@ -1627,3 +1627,36 @@ test const_if_branch_cases_prove_comptime_predicate_requirements {
             );
     std.panic.assert(expr_tests.program(bad.as_str(), code.ref).is_err());
 }
+
+test affine_parameter_rejects_a_linear_transfer_bound_at_the_call_site {
+    let prelude =
+        "pub typealias Any = .Any'builtin; fn erase(x: Any) {} "
+        "pub trait Linear {} pub trait Once :- Linear {} impl Once for T where T {} "
+        "struct Token { id: u32, } impl Linear for Token {} "
+        "struct Holder { value: ?Token, } "
+        "fn default_affine(x: T) where T {} fn observe(x: *T) where T {} "
+        "fn discard(x: T) where T :- Once {} "
+        "fn transfer(x: T) -> T where T :- Linear { x } ";
+    let cases = [
+        "fn run(x: Token) { discard(x) }",
+        "fn run(x: Holder) { discard(x) }",
+        "fn run(x: U) where U :- Linear { discard(x) }",
+        "fn run(x: Token) { default_affine(x) }",
+        "fn run(x: U) where U :- Linear { default_affine(x) }",
+        "fn run(x: Token) { erase(x) }",
+        "fn run(x: *Token) { observe(x) }",
+        "fn run(x: Token) -> Token { transfer(x) }",
+        "fn run(x: Holder) -> Holder { transfer(x) }",
+        "fn run(x: *Token) { discard(x) }",
+        "fn run(x: U) where U :- Once { discard(x) }",
+        "fn run(x: u32) -> u32 { transfer(x) }",
+    ];
+    for i in 0usize..cases.len() {
+        var code = 0u16;
+        let text = std.fmt.format("{}{}", prelude, cases[i].*);
+        let checked = expr_tests.program(text.as_str(), code.ref, .builtin_protocols = true);
+        if checked.is_err() != (i < 6usize) or (i < 6usize and code != luna_base.diag_codes.E2237.number) {
+            std.panic.panic("transfer requirement {} code {}", cases[i].*, code);
+        }
+    }
+}

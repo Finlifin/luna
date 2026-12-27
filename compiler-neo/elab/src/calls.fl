@@ -1344,6 +1344,96 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         value
     }
 
+    -- Follow the callee's formal parameter domain, retaining the binder
+    -- depth of nested callbacks. A pointer transfers only its own value.
+    fn owns_input(*self, term: TermId, slot: usize, frames: u32, depth: u32) -> !ElabErr bool {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        self.unit.*.budgets.spend(1u64)!;
+        let tag = fc.pool.tag_of(term);
+        return false while tag == RawTermTag.pointer;
+        if tag matches .bound or .bound_large {
+            let (scope, index, sort) = fc.pool.bound_parts(term);
+            return scope == frames and sort == 0u32 and index.as(usize) == slot;
+        }
+        let inner = frames + tag.opens_binder().select(1u32, 0u32);
+        if data_is_term(tag) {
+            let child = TermId.from_raw(fc.pool.data_of(term)).ok_or(ElabErr.InvalidType)!;
+            return self.owns_input(child, slot, inner, depth + 1u32);
+        }
+        for i in 0usize..fc.pool.extra_slice(term).len_usize() {
+            continue while not fc.pool.extra_is_term(term, i);
+            let child = self.signature_term(term, i)!;
+            return true while self.owns_input(child, slot, inner, depth + 1u32)!;
+        }
+        false
+    }
+
+    fn needs_transfer(*self, actual: TypeRef) -> !ElabErr bool {
+        let caller = self.unit.*;
+        return false while caller.overlay.lookup(.resource(.linear)).is_none();
+        luna_resolution.requires_exact_use(self.pt.*, actual, caller.overlay, caller.inf, caller.ptc)! {
+            .BudgetExceeded => return error ElabErr.BudgetExhausted,
+            _ => return error ElabErr.UnresolvedMandatoryObligation,
+        }
+    }
+
+    -- Unconstrained runtime generics assume Once. A Linear input is
+    -- admissible only when the callee's own lexical evidence imposes
+    -- exact use, including inherited trait bounds. Never use a fact
+    -- about the actual type as a promise made by the callee.
+    fn check_linear_inputs(
+        *self,
+        file: UnitInput,
+        decl: DeclId,
+        sig: TermId,
+        count: usize,
+        metas: Slice<InferTermId>,
+    ) -> !ElabErr void {
+        return while metas.is_empty() or self.unit.*.overlay.lookup(.resource(.linear)).is_none();
+        let owner = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return while owner.modifiers.is_comptime;
+        for slot in 0usize..metas.len() {
+            let actual = self.unit.*.inf.freeze_to_type_ref(
+                fc.pool,
+                metas[slot].*,
+                self.unit.*.body.body.locals_slice().len().as(u32),
+                .local = self.pt.*.pool_local,
+            )! {
+                _ => return error ElabErr.UnresolvedMandatoryObligation,
+            }
+            continue while fc.pool.sort(actual.core) != .ty or not self.needs_transfer(actual)!;
+            var taken = false;
+            for i in 0usize..count {
+                let formal = self.signature_term(sig, i + 2usize)!;
+                if (self.owns_input(formal, slot, 0u32, 0u32)!) {
+                    taken = true;
+                    break;
+                }
+            }
+            continue while not taken;
+            var callee = unit_elab.UnitElab.new(decl);
+            ingest.register_protocols<fc>(file, callee.ref);
+            infra_contracts.bind<fc>(callee.ref, file, decl)!;
+            let abstract_input = fc.pool.try_bound(0u32, slot.as(u32), 0u32)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            let declared = luna_resolution.requires_exact_use(
+                self.pt.*, ty(abstract_input), callee.ref.overlay, callee.ref.inf, callee.ref.ptc,
+            )! {
+                .BudgetExceeded => return error ElabErr.BudgetExhausted,
+                _ => return error ElabErr.UnresolvedMandatoryObligation,
+            }
+            if not declared {
+                return error self.reject(
+                    .InvalidCall,
+                    luna_base.diag_codes.E2237,
+                    "cannot pass a Linear value to an affine generic parameter requiring Once",
+                    .hint = "require Linear on the callee's type parameter and consume the value exactly once",
+                );
+            }
+        }
+    }
+
     fn apply_type(*self, formal: TermId, metas: Slice<InferTermId>, env: RuntimeEnvId) -> ?TypeRef {
         return ty(formal) while metas.is_empty() and env == RuntimeEnvId.empty;
         let head = fc.pool.tag_of(formal);
@@ -2574,6 +2664,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         if target_decl is d? do {
+            self.check_linear_inputs(clauses.input, invoke.contract.unwrap_or(d), sig, count, metas)! {
+                .UnresolvedMandatoryObligation if self.allow_open_defer.* => {},
+                err => return error err,
+            }
             let req_res =
                 requirements
                     .call(

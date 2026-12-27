@@ -1047,7 +1047,6 @@ fn entry_for(
     b: *Binder,
     builder: *ImplIndexBuilder,
     .pending: ?*Vec<infra_methods.SignatureObligation> = null,
-    .args_out: ?*Vec<TermId> = null,
     .publish: bool = false,
 ) -> !ElabErr ImplEntry {
     let row = b.owner.*;
@@ -1162,9 +1161,6 @@ fn entry_for(
     let depth =
         structural_precision(b.fc.*.pool, subject, .arguments = arguments.as_slice())
             .ok_or(ElabErr.InvalidType)!;
-    if args_out is out? do {
-        out.extend_from_slice(arguments.as_slice());
-    }
     ImplEntry {
         impl_decl: b.decl.*,
         trait_decl: trait_id,
@@ -1181,9 +1177,10 @@ fn entry_for(
     }
 }
 
-struct CoherenceHead {
-    entry: ImplEntry,
-    args: Vec<TermId>,
+-- No inverse evaluator is available for open values or projections.
+-- Their distinct syntax is not proof that they can never coincide.
+fn may_reduce(tag: RawTermTag) -> bool {
+    tag matches .associated_type or .associated_type_call or .associated_value or .comptime_call or .val_list_concat
 }
 
 struct SidedTerm {
@@ -1208,6 +1205,7 @@ struct HeadUnifier {
     subst_a: Vec<?SidedTerm>,
     subst_b: Vec<?SidedTerm>,
     frozen: bool = false,
+    exhausted: bool = false,
 }
 
 impl HeadUnifier {
@@ -1221,6 +1219,20 @@ impl HeadUnifier {
             sb.push(null);
         }
         Self { pool: pool, params_a: params_a, params_b: params_b, subst_a: sa, subst_b: sb }
+    }
+
+    fn fork(*self) -> Self {
+        var a = Vec<?SidedTerm>.new();
+        var b = Vec<?SidedTerm>.new();
+        a.extend_from_slice(self.subst_a.as_slice());
+        b.extend_from_slice(self.subst_b.as_slice());
+        Self {
+            pool: self.pool.*,
+            params_a: self.params_a.*,
+            params_b: self.params_b.*,
+            subst_a: a,
+            subst_b: b,
+        }
     }
 
     fn var_of(*self, st: SidedTerm) -> ?usize {
@@ -1253,16 +1265,22 @@ impl HeadUnifier {
 
     fn deref(*self, start: SidedTerm) -> SidedTerm {
         var cur = start;
-        for _ in 0usize..64usize {
+        -- Acyclic substitution chains are bounded by the number of
+        -- variables, not an arbitrary constant.
+        for _ in 0usize..self.subst_a.len() + self.subst_b.len() + 1usize {
             let idx? = self.var_of(cur) else { return cur; }
             let next? = self.lookup(cur.side, idx) else { return cur; }
             cur = next;
         }
+        self.exhausted.* = true;
         cur
     }
 
     fn occurs(*self, side: u8, idx: usize, target: SidedTerm, depth: u32) -> bool {
-        return true while depth >= 64u32;
+        if depth >= 64u32 {
+            self.exhausted.* = true;
+            return true;
+        }
         let cur = self.deref(target);
         if self.var_of(cur) is cur_idx? do {
             return cur.side == side and cur_idx == idx;
@@ -1298,10 +1316,15 @@ impl HeadUnifier {
     }
 
     fn unify(*self, lhs: SidedTerm, rhs: SidedTerm, depth: u32) -> bool {
-        return false while depth >= 64u32;
+        if depth >= 64u32 {
+            self.exhausted.* = true;
+            return false;
+        }
         let a = self.deref(lhs);
         let b = self.deref(rhs);
         return false while self.pool.*.sort(a.term) != self.pool.*.sort(b.term);
+        return true while not self.frozen.*
+            and (may_reduce(self.pool.*.tag_of(a.term)) or may_reduce(self.pool.*.tag_of(b.term)));
         if self.var_of(a) is ia? do {
             if self.var_of(b) is ib? do {
                 return true while a.side == b.side and ia == ib;
@@ -1353,6 +1376,133 @@ impl HeadUnifier {
     }
 }
 
+-- Local headers use the builder's unfinished slabs. Mounted headers
+-- carry their relocated source lane and must never index those slabs.
+fn coherence_term(fc: *Fcu, builder: *ImplIndexBuilder, e: ImplEntry, index: usize) -> !ElabErr TermId {
+    if e.lane == 0u32 {
+        return builder.term(index).ok_or(ElabErr.InvalidDeclaration);
+    }
+    fc.impl_term(e.lane, index)! {
+        _ => return error ElabErr.InvalidDeclaration,
+    }
+}
+
+struct Guard {
+    clause: ImplRequirement,
+    side: u8,
+}
+
+derive Clone, Copy for Guard;
+
+fn push_guards(
+    fc: *Fcu,
+    builder: *ImplIndexBuilder,
+    e: ImplEntry,
+    side: u8,
+    guards: *Vec<Guard>,
+) -> !ElabErr void {
+    for i in e.constraints.start_usize()..e.constraints.end_usize() {
+        let clause = if e.lane == 0u32 {
+            builder.requirement(i).ok_or(ElabErr.InvalidDeclaration)!
+        } else {
+            fc.impl_requirement(e.lane, i)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+        }
+        guards.push(Guard { clause: clause, side: side });
+    }
+}
+
+-- Intersect a conjunction in two passes. First solve all identities in
+-- the same two binder spaces as the heads. Then freeze the substitution
+-- and disprove inequalities and type tests without adding new bindings.
+-- In particular T != u32 is compatible with an unconstrained variable,
+-- whereas T == u32, T != u32 is impossible in either clause order.
+fn contradictory(fc: *Fcu, u: *HeadUnifier, guards: *Vec<Guard>) -> bool {
+    for i in 0usize..guards.len() {
+        let guard = guards.get(i).unwrap();
+        let .equal(a, b) = guard.clause else { continue; }
+        return true while not u.unify(
+            SidedTerm { term: a, side: guard.side },
+            SidedTerm { term: b, side: guard.side },
+            0u32,
+        );
+    }
+    u.frozen.* = true;
+    for i in 0usize..guards.len() {
+        let guard = guards.get(i).unwrap();
+        if guard.clause is .unequal(a, b) do {
+            return true while u.unify(
+                SidedTerm { term: a, side: guard.side },
+                SidedTerm { term: b, side: guard.side },
+                0u32,
+            );
+            continue;
+        }
+        -- Open-world trait requirements may acquire witnesses upstream
+        -- or downstream. Absence of a witness is not a disjointness proof.
+        let .test_type(t, code) = guard.clause else { continue; }
+        let st = u.deref(SidedTerm { term: t, side: guard.side });
+        if luna_resolution.type_test(fc, st.term, code) is yes? do {
+            return true while not yes;
+            continue;
+        }
+        for j in 0usize..i {
+            let previous = guards.get(j).unwrap();
+            let .test_type(other, previous_code) = previous.clause else { continue; }
+            continue while not luna_resolution.type_tests_disjoint(code, previous_code);
+            return true while u.unify(st, SidedTerm { term: other, side: previous.side }, 0u32);
+        }
+    }
+    false
+}
+
+-- Expand one disjunction at a time and share the header equations. The
+-- left branch receives its own substitution. A failed branch cannot make
+-- its sibling appear disjoint or affect a sealed associated type.
+fn conflicting_branch(
+    fc: *Fcu,
+    builder: *ImplIndexBuilder,
+    u: *HeadUnifier,
+    pe: ImplEntry,
+    e: ImplEntry,
+    guards: *Vec<Guard>,
+    depth: u32,
+    fuel: *u32,
+) -> !ElabErr bool {
+    return error ElabErr.BudgetExhausted while depth >= 64u32 or fuel.* == 0u32;
+    fuel.* -= 1u32;
+    for i in 0usize..guards.len() {
+        let .either(left, right) = guards.get(i).unwrap().clause else { continue; }
+        let begin = i + 1usize;
+        return error ElabErr.InvalidDeclaration while left == 0u32 or left.as(usize) > guards.len() - begin;
+        let mid = begin + left.as(usize);
+        return error ElabErr.InvalidDeclaration while right == 0u32 or right.as(usize) > guards.len() - mid;
+        let end = mid + right.as(usize);
+        let mut_head = u.fork();
+        var arm = Vec<Guard>.new();
+        arm.extend_from_slice(guards.as_slice().slice(0usize, i).unwrap());
+        arm.extend_from_slice(guards.as_slice().slice(begin, mid).unwrap());
+        arm.extend_from_slice(guards.as_slice().slice(end, guards.len()).unwrap());
+        return true while conflicting_branch(fc, builder, mut_head.ref, pe, e, arm.ref, depth + 1u32, fuel)!;
+        arm.clear();
+        arm.extend_from_slice(guards.as_slice().slice(0usize, i).unwrap());
+        arm.extend_from_slice(guards.as_slice().slice(mid, end).unwrap());
+        arm.extend_from_slice(guards.as_slice().slice(end, guards.len()).unwrap());
+        return conflicting_branch(fc, builder, u, pe, e, arm.ref, depth + 1u32, fuel);
+    }
+    let empty = contradictory(fc, u, guards);
+    return error ElabErr.BudgetExhausted while u.exhausted.*;
+    return false while empty;
+    return true while pe.negative != e.negative;
+    return true while pe.precision == e.precision and pe.priority == e.priority;
+    if pe.precision < e.precision or (pe.precision == e.precision and pe.priority < e.priority) {
+        overrides_final(fc, builder, u, pe, e, 0u8)!
+    } else {
+        overrides_final(fc, builder, u, e, pe, 1u8)!
+    }
+}
+
 -- A specialization can supply other methods and slots but cannot
 -- change a sealed member. Compare both RHSs in the intersection of
 -- their headers. Never add equations while checking the consequences
@@ -1364,7 +1514,7 @@ fn overrides_final(
     lower: ImplEntry,
     higher: ImplEntry,
     lower_side: u8,
-) -> bool {
+) -> !ElabErr bool {
     let sealed = fc.final_impl(lower)! {
         _ => return true,
     }
@@ -1376,8 +1526,8 @@ fn overrides_final(
         }
         continue while not fixed;
         return true while i >= higher.assoc_types.len_usize();
-        let base? = builder.term(lower.assoc_types.start_usize() + i) else { return true; }
-        let value? = builder.term(higher.assoc_types.start_usize() + i) else { return true; }
+        let base = coherence_term(fc, builder, lower, lower.assoc_types.start_usize() + i)!;
+        let value = coherence_term(fc, builder, higher, higher.assoc_types.start_usize() + i)!;
         return true while not overlap
             .unify(
                 SidedTerm { term: base, side: lower_side },
@@ -1388,73 +1538,76 @@ fn overrides_final(
     false
 }
 
-fn overlapping_impl(
+fn conflicting_heads(
     fc: *Fcu,
     builder: *ImplIndexBuilder,
-    groups: *std.collections.HashMap<DeclId, Vec<CoherenceHead>>,
+    pe: ImplEntry,
     e: ImplEntry,
-    args: Slice<TermId>,
-) -> ?DeclId {
-    return null while e.inherent or e.name.is_some();
+) -> !ElabErr bool {
+    return false while pe.impl_decl == e.impl_decl or pe.trait_decl != e.trait_decl
+        or pe.args.len() != e.args.len() or pe.inherent or pe.name.is_some();
+    return false while pe.phase != e.phase and pe.phase != .two_phase and e.phase != .two_phase;
     let pool = fc.pool;
-    let accepted? = groups.get_ptr(e.trait_decl.ref) else { return null; }
     let tag = pool.dispatch_tag(e.subject);
-    let rigid = free_impl_var(pool, e.subject, e.params).is_none();
-    let count = accepted.len();
-    for i in 0usize..count {
-        let group = groups.get_ptr(e.trait_decl.ref).unwrap();
-        let prior = group.get_ref(i).unwrap();
-        let pe = prior.entry.*;
-        continue while pe.trait_decl != e.trait_decl or prior.args.len() != args.len();
-        continue while pe.phase != e.phase and pe.phase != .two_phase and e.phase != .two_phase;
+    if free_impl_var(pool, e.subject, e.params).is_none()
+        and free_impl_var(pool, pe.subject, pe.params).is_none()
+        and not may_reduce(pool.tag_of(e.subject)) and not may_reduce(pool.tag_of(pe.subject))
+    {
+        return false while tag != pool.dispatch_tag(pe.subject);
+        return false while not data_is_term(tag)
+            and pool.extra_slice(e.subject).is_empty()
+            and pool.extra_slice(pe.subject).is_empty()
+            and pool.data_of(pe.subject) != pool.data_of(e.subject);
+    }
+    var u = HeadUnifier.new(pool, pe.params, e.params);
+    let matched = u.unify(
+        SidedTerm { term: pe.subject, side: 0u8 },
+        SidedTerm { term: e.subject, side: 1u8 },
+        0u32,
+    );
+    return error ElabErr.BudgetExhausted while u.exhausted;
+    return false while not matched;
+    for j in 0usize..e.args.len_usize() {
+        let a = coherence_term(fc, builder, pe, pe.args.start_usize() + j)!;
+        let b = coherence_term(fc, builder, e, e.args.start_usize() + j)!;
+        let matches_args = u.unify(
+            SidedTerm { term: a, side: 0u8 },
+            SidedTerm { term: b, side: 1u8 },
+            0u32,
+        );
+        return error ElabErr.BudgetExhausted while u.exhausted;
+        return false while not matches_args;
+    }
+    var conditions = Vec<Guard>.new();
+    push_guards(fc, builder, pe, 0u8, conditions.ref)!;
+    push_guards(fc, builder, e, 1u8, conditions.ref)!;
+    var fuel = 4096u32;
+    conflicting_branch(fc, builder, u.ref, pe, e, conditions.ref, 0u32, fuel.ref)!
+}
 
-        -- Reject only heads that unify() itself would reject before
-        -- descending. A free variable on either side remains a candidate.
-        if rigid and free_impl_var(pool, pe.subject, pe.params).is_none() {
-            continue while tag != pool.dispatch_tag(pe.subject);
-            continue while not data_is_term(tag)
-                and pool.extra_slice(e.subject).is_empty()
-                and pool.extra_slice(pe.subject).is_empty()
-                and pool.data_of(pe.subject) != pool.data_of(e.subject);
+fn overlapping_impl(fc: *Fcu, builder: *ImplIndexBuilder, e: ImplEntry) -> !ElabErr ?DeclId {
+    return null while e.inherent or e.name.is_some();
+    var ordinal = 0usize;
+    while builder.anonymous_entry(e.trait_decl, ordinal) is prior? do {
+        return prior.impl_decl while conflicting_heads(fc, builder, prior, e)!;
+        ordinal += 1usize;
+    }
+    for lane_idx in 0usize..fc.mounted_image_count() {
+        let lane = luna_fcu.impl_source_lane(lane_idx + 1usize);
+        let count = fc.impl_count(lane)! {
+            _ => return error ElabErr.InvalidDeclaration,
         }
-        var u = HeadUnifier.new(pool, pe.params, e.params);
-        var unified =
-            u
-                .ref
-                .unify(
-                    SidedTerm { term: pe.subject, side: 0u8 },
-                    SidedTerm { term: e.subject, side: 1u8 },
-                    0u32,
-                );
-        if unified {
-            for j in 0usize..args.len() {
-                unified =
-                    unified
-                        and u
-                            .ref
-                            .unify(
-                                SidedTerm { term: prior.args.get(j).unwrap(), side: 0u8 },
-                                SidedTerm { term: args[j].*, side: 1u8 },
-                                0u32,
-                            );
-                break while not unified;
+        let index = fc.mapped_candidates(lane)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        var pos = index.first_anonymous(e.trait_decl);
+        while pos < count {
+            let prior = fc.impl_entry(lane, pos)! {
+                _ => return error ElabErr.InvalidDeclaration,
             }
+            return prior.impl_decl while conflicting_heads(fc, builder, prior, e)!;
+            pos = index.after_anonymous(pos);
         }
-        continue while not unified;
-        return pe.impl_decl while pe.negative != e.negative;
-        continue while pe.priority != e.priority;
-        continue while pe.constraints.len() != 0u32 or e.constraints.len() != 0u32;
-
-        -- Search orders complete heads by uniform precision. A
-        -- stricter subset at the same frontier still ties on every
-        -- member of that subset.
-        return pe.impl_decl while pe.precision == e.precision;
-        let invalid = if pe.precision < e.precision {
-            overrides_final(fc, builder, u.ref, pe, e, 0u8)
-        } else {
-            overrides_final(fc, builder, u.ref, e, pe, 1u8)
-        }
-        return pe.impl_decl while invalid;
     }
     null
 }
@@ -1473,7 +1626,6 @@ where
             and kill(fc.pool.bindings_view()),
 {
     var first: ?ElabErr = null;
-    var accepted = std.collections.HashMap<DeclId, Vec<CoherenceHead>>.new();
     for i in 0usize..input.range.len_usize() {
         let owner = input.hir.owners_slice()[i].*;
         continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
@@ -1493,12 +1645,10 @@ where
 
         infra_headers.members(fc, input, binder.decl)!;
 
-        var candidate_args = Vec<TermId>.new();
         let candidate = entry_for(
             binder.ref,
             builder,
             .pending = pending,
-            .args_out = candidate_args.ref,
             .publish = true,
         )! {
             err => {
@@ -1546,7 +1696,17 @@ where
 
         var conflict = builder.duplicate_header(candidate);
         if conflict.is_none() {
-            conflict = overlapping_impl(fc, builder, accepted.ref, candidate, candidate_args.as_slice());
+            conflict = overlapping_impl(fc, builder, candidate)! {
+                err => {
+                    diagnostic(
+                        input,
+                        owner.node,
+                        luna_base.diag_codes.E2902,
+                        "could not establish implementation coherence",
+                    )#;
+                    return error err;
+                },
+            }
         }
         if conflict is earlier? do {
             let printer = type_display.TypePrinter { fc: fc, input: input, owner: candidate.impl_decl }
@@ -1595,15 +1755,6 @@ where
 
             if first.is_none() {
                 first = ElabErr.InvalidDeclaration;
-            }
-        } else if not candidate.inherent and candidate.name.is_none() {
-            let head = CoherenceHead { entry: candidate, args: candidate_args }
-            if accepted.get_mut(candidate.trait_decl.ref) is rows? do {
-                rows.push(head);
-            } else {
-                var rows = Vec<CoherenceHead>.new();
-                rows.push(head);
-                let _ = accepted.insert(candidate.trait_decl, rows);
             }
         }
     }
@@ -2068,4 +2219,84 @@ test one_shallow_interface_argument_caps_the_whole_head_precision {
     let result = expr_tests.program(src, code.ref);
     std.panic.assert(result matches error ElabErr.Ambiguous);
     std.panic.assert_eq(code, luna_base.diag_codes.E2601.number);
+}
+
+test constrained_coherence_compares_the_full_header_intersection {
+    var code = 0u16;
+    let ok =
+        "trait Tag {} "
+        "impl Tag for T where T, requires T == u32 or T == bool {} "
+        "impl Tag for T where T, requires T != bool and T != u32 {} "
+        "trait Kind {} "
+        "impl Kind for T where T, requires Type.predicates.is_signed(T) {} "
+        "impl Kind for T where T, requires Type.predicates.is_unsigned(T) {} "
+        "trait Project {} "
+        "impl not Project for T where T, requires T != u32 {} "
+        "impl Project for T where T, requires T == u32 {} "
+        "fn run() {}";
+    let _ = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("disjoint implementations rejected {} {}", code, err'tag_name),
+    }
+    let cases = [
+        "trait Tag {} impl Tag for T where T, requires T == u32 or T == bool {} impl Tag for U where U, requires U != u32 {} fn run() {}",
+        "trait Tag {} impl Tag for T where T, requires T != u16 {} impl Tag for U where U, requires U != u32 {} fn run() {}",
+        "trait Tag {} impl Tag for T where T, requires Type.predicates.is_signed(T) {} impl Tag for U where U, requires Type.predicates.is_integer(U) {} fn run() {}",
+        "trait Tag {} trait A {} trait B {} impl Tag for T where T :- A {} impl Tag for U where U :- B {} fn run() {}",
+        "trait Tag {} impl not Tag for T where T, requires T != u32 {} impl Tag for u16 {} fn run() {}",
+    ];
+    for text in cases {
+        code = 0u16;
+        let result = expr_tests.program(text, code.ref);
+        if not result.is_err() or code != luna_base.diag_codes.E2601.number {
+            std.panic.panic("missed overlap {} code {}", text, code);
+        }
+    }
+}
+
+fn mounted_overlap(path: str, key: luna_base.Digest256, text: str, conflict: bool) {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(path, key).unwrap();
+    let hir = expr_tests.frontend(text, fc.ref.strings);
+    let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+        infra_tests.register(input, pt.ref);
+    }
+    var code = 0u16;
+    var builder = ImplIndexBuilder.new();
+    let result = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => code = d.code.number,
+    }
+    if result.is_err() != conflict or (conflict and code != luna_base.diag_codes.E2601.number) {
+        std.panic.panic("mounted coherence {} expected conflict {} got code {}", text, conflict, code);
+    }
+}
+
+test constrained_mounted_implementations_cannot_be_shadowed_in_either_polarity {
+    let path = std.fmt.format("/tmp/luna-mounted-coherence-{}.flimg", std.process.id());
+    let key = do {
+        var up = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let text =
+            "pub trait Block {} impl not Block for *T where T, requires T != u32 {} "
+            "pub trait Expose {} impl Expose for *T where T, requires T != bool {} "
+            "pub trait OnlyInt {} impl not OnlyInt for *T where T, requires T == u32 {}";
+        let hir = expr_tests.frontend(text, up.ref.strings);
+        let input = UnitInput.new(hir.ref, ingest.ingest_file(up.ref, hir.ref)).unwrap();
+        do {
+            var pt = luna_fcu.PerThread<up.ref>.new(0u16);
+            infra_tests.register(input, pt.ref);
+        }
+        var builder = ImplIndexBuilder.new();
+        let collected = collect_impls(up.ref, input, builder.ref)# {
+            emit_diag(d) => std.panic.panic("provider failed {} {}", d.code.number, d.message.as_str()),
+        }
+        collected.unwrap();
+        up.ref.impl_index.* = builder.freeze();
+        up.export_flimg(hir.pkg, path.as_str()).unwrap()
+    }
+    mounted_overlap(path.as_str(), key, "struct Local {} impl Block for *Local {}", true);
+    mounted_overlap(path.as_str(), key, "struct Local {} impl not Expose for *Local {}", true);
+    mounted_overlap(path.as_str(), key, "struct Local {} impl OnlyInt for *Local {}", false);
+    mounted_overlap(path.as_str(), key, "struct Local {} impl Expose for *Local {}", false);
+    std.fs.remove_file(path.as_str()).unwrap();
 }

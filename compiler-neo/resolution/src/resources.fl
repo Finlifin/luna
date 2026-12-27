@@ -794,6 +794,36 @@ pub struct ResourceReport {
     pub custom_drops: Vec<TypeRef>,
 }
 
+-- Call transfer checks must not depend on a destructor, Clone or
+-- thread-safety witness unrelated to the ownership obligation.
+pub fn requires_exact_use(
+    pt: *PerThread<fcu>,
+    ty: TypeRef,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    .fuel: u32 = 65536u32,
+) -> !ResourceErr bool
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    var parent = Search<OA, oa, IA, ia, PA, pa> {
+        unit: fcu,
+        world: overlay,
+        inf: inf,
+        ptc: ptc,
+        fuel: fuel,
+        local: pt.pool_local,
+    }
+    requires_consumption(parent.ref, ty, 0u32)!
+}
+
 pub fn classify_resource_traits(
     pt: *PerThread<fcu>,
     ty: TypeRef,

@@ -417,19 +417,21 @@ fn condition(
 
 test structural_marker_guard_verifies_send_sync_recursively_and_rejects_raw_pointers {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    -- Separate heads keep both structural guard checks independent of coherence.
     let src =
         "pub unsafe trait Send {} "
         "pub unsafe trait Spoof {} "
         "pub struct Good { a: u32, b: ?bool, } "
         "pub struct Bad { ptr: *u8, } "
         "pub struct Wrap where T { val: T, } "
+        "pub struct Bare where T { val: T, } "
         "pub struct Holder where T { item: T, } "
         "pub newtype GoodNew = u32; "
         "pub newtype BadNew = *u8; "
         "unsafe impl Send for Good {} "
         "unsafe impl Send for Bad {} "
         "unsafe impl Send for Wrap<T> where T :- Send {} "
-        "unsafe impl Send for Wrap<T> where T {} "
+        "unsafe impl Send for Bare<T> where T {} "
         "unsafe impl Send for GoodNew {} "
         "unsafe impl Send for BadNew {} "
         "unsafe impl Send for Holder<u32> {} "

@@ -587,6 +587,13 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 return error self.reject(ElabErr.TypeMismatch, luna_base.diag_codes.E2202, msg.as_str());
             }
         }
+        if self.phase() == .runtime_phase and target == ty(TermId.ty_any) and (self.needs_transfer(actual)!) {
+            return error self.reject(
+                .InvalidType,
+                luna_base.diag_codes.E2237,
+                "cannot erase a Linear value into Any",
+            );
+        }
         if
             self.phase() == .comptime_phase
                 and actual == ty(TermId.ty_any)

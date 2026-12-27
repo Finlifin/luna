@@ -971,14 +971,10 @@ where
                     }
                     return error TrialErr.Failed(.unresolved_requirement(.unprovable));
                 }
-                let verdict = if axis < 16u32 {
-                    type_predicates.type_qualifier(tag, axis)
-                } else {
-                    type_predicates.type_kind(self.unit.*, raw, axis - 16u32)
-                }
-
-                let yes = verdict.ok_or(TrialErr.Failed(.unresolved_requirement(.unsupported_fragment)))!;
-                return error TrialErr.Rejected while yes == (code >= 0x80000000u32);
+                let yes = type_predicates
+                    .type_test(self.unit.*, raw, code)
+                    .ok_or(TrialErr.Failed(.unresolved_requirement(.unsupported_fragment)))!;
+                return error TrialErr.Rejected while not yes;
                 return;
             },
 

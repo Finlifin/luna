@@ -27,6 +27,7 @@ pub enum ElabErr {
     InvalidCall,
     InvalidPattern,
     TypeMismatch,
+    LinearTransfer,
     UnknownName,
     Unsupported,
     NotExhaustive,
@@ -43,6 +44,7 @@ impl ElabErr {
     pub fn diagnostic(self, span: luna_base.DiagSpan) -> luna_base.CompilerDiag {
         let (code, message) = self match {
             .UnknownName => (luna_base.diag_codes.E2201, "unresolved declaration or pattern target"),
+            .LinearTransfer => (luna_base.diag_codes.E2237, "cannot pass a Linear value to an affine parameter requiring Once"),
             .TypeMismatch => (luna_base.diag_codes.E2202, "expression does not satisfy the required type"),
             .InvalidCall => (luna_base.diag_codes.E2901, "arguments do not match the callable signature"),
             .InvalidPattern => (luna_base.diag_codes.E2202, "pattern does not match the scrutinee type"),
