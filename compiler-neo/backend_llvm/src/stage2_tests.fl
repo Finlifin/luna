@@ -687,6 +687,8 @@ test custom_option_case_global_folds_intracgu_and_emits_ctor_crosscgu {
             let ir = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
             std.panic.assert(ir.as_str().contains("llvm.global_ctors"));
             std.panic.assert(ir.as_str().contains("appending"));
+            std.panic.assert(ir.as_str().contains(".init.0 = linkonce_odr global i8 0"));
+            std.panic.assert(ir.as_str().contains("atomicrmw xchg"));
 
             let text = ir.as_str();
             var ctor = false;
