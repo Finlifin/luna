@@ -3151,7 +3151,8 @@ test defer_self_type_in_ptr_reduces_on_comptime_receiver {
         "    pub pure comptime fn Type(self) -> Type = self.raw_field_type; "
         "    pub pure fn ptr(comptime self, base: *S) -> &base *defer self.Type() { unsafe { base.as(*defer self.Type()) } } "
         "}";
-    let path = "/tmp/luna_test_defer_self_type_mounted.flimg";
+    let unique = std.fmt.format("/tmp/luna-defer-{}.flimg", std.process.id());
+    let path = unique.as_str();
     let (key, field_decl, type_decl) = do {
         var up = Fcu.new(target);
         let hir = expr_tests.frontend(up_src, up.ref.strings);
@@ -3222,7 +3223,9 @@ test defer_self_type_in_ptr_reduces_on_comptime_receiver {
         site: local_in.owner(dummy_decl).unwrap().node,
         frames: Vec<exprs.Frame>.new(),
     }
-    let reduced = state.ref.invoke_type(call_term).unwrap();
+    let reduced = state.ref.invoke_type(call_term)! {
+        err => std.panic.panic("mounted type invocation failed {}", err'tag_name),
+    }
     std.panic.assert_eq(reduced, TermId.ty_u64);
     let ptr_call = mounted.ref.pool.alloc_term(RawTermTag.pointer, call_term.raw_u32());
     let ref_words = [ptr_call.raw_u32(), TermId.ty_reachability.raw_u32(), mounted.ref.pool.try_bound(0u32, 0u32, 2u32).unwrap().raw_u32()];
@@ -3440,7 +3443,9 @@ test mounted_tuple_element_type_and_is_byte_packed_diag {
         site: local_in.owner(dummy_decl).unwrap().node,
         frames: Vec<exprs.Frame>.new(),
     }
-    let reduced = state.ref.invoke_type(call_term).unwrap();
+    let reduced = state.ref.invoke_type(call_term)! {
+        err => std.panic.panic("mounted type invocation failed {}", err'tag_name),
+    }
     if reduced != want_term {
         let p = state.ref.printer();
         std.panic.panic(
