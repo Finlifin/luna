@@ -49,11 +49,16 @@ where
         self.entries.buffer()
     }
 
+    -- Growth may move both buffers. Replacement may retire a live entry.
+    pub spec fn insert_storage(*self) -> MemoryView {
+        union_view(self.entries.storage_view(), self.sparse.buffer())
+    }
+
     spec fn insert_effect(*self, val_cell: MemoryView, val_reach: MemoryView, allocator: *A) -> MemoryEffect {
         modify(self, val_cell, val_reach)
             and alloc_effect(allocator)
             and connect(val_cell, self)
-            and kill(self.entries.storage_view(), self.sparse.buffer())
+            and kill(self.insert_storage())
     }
 
     spec fn replace_effect(*self, val_cell: MemoryView, val_reach: MemoryView, allocator: *A) -> MemoryEffect {
@@ -126,6 +131,7 @@ where
 
     pub fn try_insert(*self, key: SlotKey, value: V) -> !AllocErr ?V
     where
+        requires separated(self.insert_storage(), value'reach),
         outcomes self.insert_effect(value'cell, value'reach, alloc),
     {
         return null while not key.is_valid_parity();
@@ -153,6 +159,7 @@ where
 
     pub fn insert(*self, key: SlotKey, value: V) -> !DecideAllocErr(alloc) ?V
     where
+        requires separated(self.insert_storage(), value'reach),
         outcomes self.insert_effect(value'cell, value'reach, alloc),
     {
         deliver_alloc<alloc>(self.try_insert(key, value))

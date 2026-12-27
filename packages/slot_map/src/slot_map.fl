@@ -83,8 +83,11 @@ where
         self.slots.buffer()
     }
 
+    -- Reserve may relocate both allocations before a new key is linked.
+    pub spec fn insert_storage(*self) -> MemoryView = union_view(self.buffer(), self.slots_buffer());
+
     spec fn reserve_effect(*self, allocator: *A) -> MemoryEffect {
-        modify(self) and alloc_effect(allocator) and kill(self.buffer(), self.slots.buffer())
+        modify(self) and alloc_effect(allocator) and kill(self.insert_storage())
     }
 
     spec fn insert_effect(*self, val_cell: MemoryView, val_reach: MemoryView, allocator: *A) -> MemoryEffect {
@@ -195,6 +198,7 @@ where
 
     pub fn try_insert(*self, value: V) -> !AllocErr SlotKey
     where
+        requires separated(self.insert_storage(), value'reach),
         outcomes self.insert_effect(value'cell, value'reach, alloc),
     {
         let dense_idx = usize_to_u32_checked(self.len()).ok_or(AllocErr.InvalidLayout)!;
@@ -222,6 +226,7 @@ where
 
     pub fn insert(*self, value: V) -> !DecideAllocErr(alloc) SlotKey
     where
+        requires separated(self.insert_storage(), value'reach),
         outcomes self.insert_effect(value'cell, value'reach, alloc),
     {
         deliver_alloc<alloc>(self.try_insert(value))
