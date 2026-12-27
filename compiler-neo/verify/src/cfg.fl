@@ -95,6 +95,21 @@ pub struct ComptimeBoolBinding {
 
 derive Clone, Copy, Eq, Debug for ComptimeBoolBinding;
 
+-- Compare only closed scalar values. A pool handle is required even for
+-- syntactic literals so structural CFG users retain both source branches.
+fn closed_integer(pool: *SemanticPool, body: *BodyIr, id: ExprId) -> ?i128 {
+    let node = BodyExprView<.body = body> { id: id }
+    let .constant(c) = node else { return null; }
+    c match {
+        .signed(n) => n.as(i128),
+        .unsigned(n) => n.as(i128),
+        .comptime_value(t) or .staged_value(t) if t.env.is_empty() =>
+            scalar_flow.decode_comptime_scalar(pool, t.core),
+        .term(t) => scalar_flow.decode_comptime_scalar(pool, t),
+        _ => null,
+    }
+}
+
 fn eval_comptime_bool(
     pool: ?*SemanticPool,
     body: *BodyIr,
@@ -102,7 +117,7 @@ fn eval_comptime_bool(
     bindings: Slice<ComptimeBoolBinding>,
     depth: u32,
 ) -> ?bool {
-    return null while depth >= 16u32 or bindings.is_empty();
+    return null while depth >= 16u32 or (bindings.is_empty() and pool.is_none());
     let view = BodyExprView<.body = body> { id: id }
     view match {
         .constant(.boolean(b)) => b,
@@ -125,6 +140,22 @@ fn eval_comptime_bool(
         .arithmetic(.unary { op: .not_op, value }) => {
             let inner = eval_comptime_bool(pool, body, value, bindings, depth + 1u32)?;
             not inner
+        },
+        .arithmetic(.binary { op, left, right }) if
+            op matches .int_eq or .int_ne or .int_lt or .int_le or .int_gt or .int_ge =>
+        {
+            let store = pool?;
+            let a = closed_integer(store, body, left)?;
+            let b = closed_integer(store, body, right)?;
+            op match {
+                .int_eq => a == b,
+                .int_ne => a != b,
+                .int_lt => a < b,
+                .int_le => a <= b,
+                .int_gt => a > b,
+                .int_ge => a >= b,
+                _ => null,
+            }
         },
         .arithmetic(.binary { op: .and_op, left, right }) => {
             let l = eval_comptime_bool(pool, body, left, bindings, depth + 1u32);
@@ -1402,6 +1433,34 @@ pub fn build_cfg(
 
     result.visit(body, first.ref)!;
     result
+}
+
+test cfg_prunes_only_proven_integer_comparisons_after_specialization {
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = fc.ref.pool;
+    for n in 0u32..2u32 {
+        var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
+        let word = TypeRef.pure_core(TermId.ty_usize);
+        let folded = pool.alloc_term(RawTermTag.val_int, n);
+        let size = b.push_expr(.comptime_value, luna_body_ir.pack2(folded.raw_u32(), 0u32), word);
+        let zero = b.push_expr(.lit_u64, 0u64, word);
+        let cond = b.push_expr(
+            .int_eq,
+            luna_body_ir.pack2(size.raw_u32(), zero.raw_u32()),
+            TypeRef.pure_core(TermId.ty_bool),
+        );
+        let yes = b.push_expr(.lit_u64, 1u64, word);
+        let no = b.push_expr(.lit_u64, 2u64, word);
+        let arms = [BodyOperand.expr(yes), BodyOperand.expr(no)];
+        let root = b.packet_expr(.if_op, .expr(cond), arms.as_slice(), word).unwrap();
+        let body = b.finish(root).unwrap();
+        let raw = build_cfg(body.ref).unwrap();
+        std.panic.assert(raw.reachable(yes) and raw.reachable(no));
+        let graph = build_cfg(body.ref, .pool = pool).unwrap();
+        std.panic.assert(graph.reachable(size) and graph.reachable(cond));
+        std.panic.assert_eq(graph.reachable(yes), n == 0u32);
+        std.panic.assert_eq(graph.reachable(no), n != 0u32);
+    }
 }
 
 test cfg_if_return_and_unreachable_suffix {

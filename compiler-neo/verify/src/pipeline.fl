@@ -50,7 +50,7 @@ fn prepare(
 ) -> !VerifyErr LocalEvidence where quote fc: *Fcu {
     var sig = Signature.read(fc, body.owner.*)!;
     specialize_return_views(pt, body, overlay, sig.ref)!;
-    let graph = build_cfg(body)!;
+    let graph = build_cfg(body, .pool = fc.pool)!;
     purity_stack.safety(fc, body, graph.ref, sig.ref)!;
     let is_verified = if fc.decls.source(body.owner.*) is src? do {
         src.owner.modifiers.is_verified
