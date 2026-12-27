@@ -20,6 +20,14 @@ use crate::codec::{
 };
 use crate::provider::{CalleeOracle, VerifyBodyProvider, type_is_pointer};
 
+/// Keep the cleanup responsible for a lost guarantee. A single Drop
+/// implementation can be shared by several different enclosing values.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DropEffectOrigin {
+    pub ty: TermId,
+    pub site: Option<(LocalIdx, ExprId)>,
+}
+
 /// `EnvParam` footprint from an implicit `Drop.drop(*self)` that must be relocated
 /// through `component_ty`'s runtime-environment bindings in `verify_memory_effects`.
 #[derive(Clone, Debug)]
@@ -52,8 +60,8 @@ pub struct AffineCleanupOutput {
     pub drop_purity_tier: PurityTier,
     /// Aggregated flags contributed by implicit `DropGlue` (e.g. clearing `NO_FREE`, `NO_SYNC`,
     /// `NO_TRAP_OR_UNWIND`, setting `MAY_ABORT_OOM`, `HAS_TEXT_PROVENANCE`).
-    pub drop_clears_no_free: bool,
-    pub drop_clears_no_sync: bool,
+    pub(crate) free_drop: Option<DropEffectOrigin>,
+    pub(crate) sync_drop: Option<DropEffectOrigin>,
     pub drop_clears_no_trap: bool,
     pub drop_clears_terminates: bool,
     pub drop_may_abort_oom: bool,
@@ -87,8 +95,8 @@ impl Default for AffineCleanupOutput {
             param_contracts: Vec::new(),
             drop_memory_effect: MemoryEffect::None,
             drop_purity_tier: PurityTier::P5,
-            drop_clears_no_free: false,
-            drop_clears_no_sync: false,
+            free_drop: None,
+            sync_drop: None,
             drop_clears_no_trap: false,
             drop_clears_terminates: false,
             drop_may_abort_oom: false,
@@ -7576,10 +7584,16 @@ pub fn verify_affine_and_cleanup(
                         out.impure_drop_site = Some((ty, drop_site));
                     }
                     if !drop_summary.flags.contains(VerifyFlags::NO_FREE) {
-                        out.drop_clears_no_free = true;
+                        out.free_drop.get_or_insert(DropEffectOrigin {
+                            ty,
+                            site: drop_site,
+                        });
                     }
                     if !drop_summary.flags.contains(VerifyFlags::NO_SYNC) {
-                        out.drop_clears_no_sync = true;
+                        out.sync_drop.get_or_insert(DropEffectOrigin {
+                            ty,
+                            site: drop_site,
+                        });
                     }
                     if !drop_summary.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND) {
                         out.drop_clears_no_trap = true;

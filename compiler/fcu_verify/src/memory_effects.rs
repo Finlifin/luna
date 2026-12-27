@@ -1911,6 +1911,9 @@ struct MemoryVerifier<'a, 'fcu> {
     /// Span-start deduplication key `(code, span.start, target_key)` preventing cascading
     /// duplicate `E7302`/`E7303` diagnostics on nested subexpressions (`b.get()` + `b.get().len()`).
     reported_diag_spans: FxHashSet<(u32, u32, u32)>,
+    /// An explicit use already diagnosed for this exact creation and invalidation.
+    /// During implicit cleanup, avoid a second report on the enclosing block.
+    invalid_views: FxHashSet<(u32, u32, ExprId, ExprId)>,
     /// Active enclosing `EffectHandle` arm kills/layout invalidations keyed by handled effect op.
     active_handler_kills: FxHashMap<DeclId, SmallVec<[(ResourceNodeId, ArmInvalidationKind); 4]>>,
     /// Active enclosing loop frames for `Break`/`Continue` state propagation (Issue 0265).
@@ -3028,7 +3031,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             if let Some(deps) = state.local_deps.get(idx) {
                 for dep in deps {
                     if Some(dep.node) != own_node {
-                        self.check_dep_valid(state, dep, site_expr);
+                        self.check_dep_at(state, dep, site_expr, true);
                     }
                 }
             }
@@ -3037,7 +3040,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.collect_runtime_env_deps(state, env_id, site_expr, &mut env_deps);
                 for dep in &env_deps {
                     if Some(dep.node) != own_node {
-                        self.check_dep_valid(state, dep, site_expr);
+                        self.check_dep_at(state, dep, site_expr, true);
                     }
                 }
             }
@@ -6084,15 +6087,38 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     }
 
     fn check_dep_valid(&mut self, state: &TwoGraphState, dep: &ViewDep, use_expr: ExprId) {
+        self.check_dep_at(state, dep, use_expr, false);
+    }
+
+    fn check_dep_at(
+        &mut self,
+        state: &TwoGraphState,
+        dep: &ViewDep,
+        use_expr: ExprId,
+        cleanup: bool,
+    ) {
         let Some(node) = state.nodes.get(dep.node.0 as usize) else {
             return;
         };
         let target_desc = self.describe_resource(node.origin);
         let short_ident = self.resource_short_ident(node.origin);
         let use_span = self.expr_span(use_expr);
+        let mark = |this: &mut Self, code, cause| {
+            let key = (code, dep.node.0, dep.origin_expr, cause);
+            if cleanup && this.invalid_views.contains(&key) {
+                return false;
+            }
+            if !this.try_mark_reported(code, use_expr, dep.node.0) {
+                return false;
+            }
+            if !this.suppress_loop_diags {
+                this.invalid_views.insert(key);
+            }
+            true
+        };
 
         if let AliveState::Dead { kill_expr, reason } = node.alive {
-            if !self.try_mark_reported(diag_code::USE_AFTER_KILL, use_expr, dep.node.0) {
+            if !mark(self, diag_code::USE_AFTER_KILL, kill_expr) {
                 return;
             }
             let msg = match reason {
@@ -6163,7 +6189,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return;
         }
         if dep.generation != node.generation {
-            if !self.try_mark_reported(diag_code::USE_AFTER_KILL, use_expr, dep.node.0) {
+            if !mark(self, diag_code::USE_AFTER_KILL, node.gen_bump_expr) {
                 return;
             }
             let cause_expr = node.gen_bump_expr;
@@ -6201,7 +6227,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if self.unsafe_depth == 0
             && let Some(cause_expr) = node.interior_invalidation(dep)
         {
-            if !self.try_mark_reported(diag_code::USE_AFTER_KILL, use_expr, dep.node.0) {
+            if !mark(self, diag_code::USE_AFTER_KILL, cause_expr) {
                 return;
             }
             let msg = format!(
@@ -6241,7 +6267,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             && let Some(rg) = dep.rebind_generation
         {
             if rg != node.rebind_generation {
-                if !self.try_mark_reported(diag_code::USE_AFTER_KILL, use_expr, dep.node.0) {
+                if !mark(self, diag_code::USE_AFTER_KILL, node.rebind_bump_expr) {
                     return;
                 }
                 let cause_expr = node.rebind_bump_expr;
@@ -6272,7 +6298,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
         if let Some(cause_expr) = node.layout_invalidation(dep) {
-            if !self.try_mark_reported(diag_code::LAYOUT_INVALIDATED, use_expr, dep.node.0) {
+            if !mark(self, diag_code::LAYOUT_INVALIDATED, cause_expr) {
                 return;
             }
             let msg = format!(
@@ -22825,6 +22851,7 @@ pub fn verify_memory_effects(
         impure_drop_site: affine.impure_drop_site,
         reported_diags: FxHashSet::default(),
         reported_diag_spans: FxHashSet::default(),
+        invalid_views: FxHashSet::default(),
         active_handler_kills: FxHashMap::default(),
         loop_stack: Vec::new(),
         guard_protected_nodes: Vec::new(),
@@ -22869,8 +22896,8 @@ pub fn verify_memory_effects(
         join_memory_effect(verifier.output.memory_effect, affine.drop_memory_effect);
     verifier.output.purity_tier =
         join_purity_tier(verifier.output.purity_tier, affine.drop_purity_tier);
-    verifier.output.clears_no_free |= affine.drop_clears_no_free;
-    verifier.output.clears_no_sync |= affine.drop_clears_no_sync;
+    verifier.output.clears_no_free |= affine.free_drop.is_some();
+    verifier.output.clears_no_sync |= affine.sync_drop.is_some();
     verifier.output.clears_no_trap |= affine.drop_clears_no_trap;
     verifier.output.clears_terminates |= affine.drop_clears_terminates;
     verifier.output.may_abort_oom |= affine.drop_may_abort_oom;
@@ -26442,7 +26469,7 @@ pub(crate) fn is_pure_callable_type(fcu: &fcu::Fcu, mut ty: TermId) -> bool {
 
 /// Format a `TermId` as human-readable Flurry surface syntax for verifier diagnostics
 /// (never leaking raw `TermId`/`DeclId`/`Primitive(...)` internal Debug strings).
-fn format_type_short_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> String {
+pub(crate) fn format_type_short_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> String {
     use semantic_pool::{Primitive, TermData};
     if depth > 6 {
         return "...".to_string();

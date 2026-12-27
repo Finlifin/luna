@@ -1611,6 +1611,29 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         self.flow_elisions.union_with(&closure.flow_elisions);
     }
 
+    fn emit_drop_effect_error(
+        &mut self,
+        code: u32,
+        origin: crate::affine_cleanup::DropEffectOrigin,
+        effect: &str,
+    ) {
+        let ty = crate::memory_effects::format_type_short_inner(self.pt.fcu, origin.ty, 0);
+        let target = origin
+            .site
+            .and_then(|(idx, _)| self.body.locals.get(idx.index()))
+            .and_then(|meta| meta.name.get())
+            .map(|sym| self.pt.fcu.pool.sym_str(sym))
+            .filter(|name| !name.is_empty() && !name.starts_with("__"))
+            .map(|name| format!("local `{name}`"))
+            .unwrap_or_else(|| "a value".to_string());
+        let expr = origin.site.map_or(self.body.root, |(_, expr)| expr);
+        self.emit_error(
+            expr,
+            code,
+            format!("implicit `Drop` of {target} of type `{ty}` {effect}"),
+        );
+    }
+
     fn emit_error_with_notes(
         &mut self,
         expr: ExprId,
@@ -4816,9 +4839,8 @@ pub fn verify_flow_and_certify_summary(
         && !mem.clears_no_trap
         && !mem.may_abort_oom
         && !affine.drop_clears_no_trap;
-    let no_free = !mem.clears_no_free && !affine.drop_clears_no_free;
-    let no_sync =
-        !mem.clears_no_sync && !affine.drop_clears_no_sync && !checker.has_volatile_access;
+    let no_free = !mem.clears_no_free && affine.free_drop.is_none();
+    let no_sync = !mem.clears_no_sync && affine.sync_drop.is_none() && !checker.has_volatile_access;
 
     let mut purity_tier = mem.purity_tier;
     let mut memory_effect = mem.memory_effect;
@@ -4926,7 +4948,7 @@ pub fn verify_flow_and_certify_summary(
     let forbids_free =
         (sig_certifies_readonly_or_empty && !declared_allows_free) || mem.trait_effect_forbids_free;
     if ((forbids_volatile && checker.has_volatile_access)
-        || (forbids_sync && (mem.non_delegated_clears_no_sync || affine.drop_clears_no_sync)))
+        || (forbids_sync && (mem.non_delegated_clears_no_sync || affine.sync_drop.is_some())))
         && mem.first_error.is_none()
         && checker.first_error.is_none()
     {
@@ -4937,14 +4959,18 @@ pub fn verify_flow_and_certify_summary(
         } else {
             diag_code::OUTCOME_FOOTPRINT_EXCEEDED
         };
-        checker.emit_error(
-            body.root,
-            code,
-            "volatile or synchronization memory access requires `system()` in declared `outcomes`",
-        );
+        if let Some(origin) = affine.sync_drop {
+            checker.emit_drop_effect_error(
+                code,
+                origin,
+                "requires `system()` in declared `outcomes`",
+            );
+        } else {
+            checker.emit_error(body.root, code, "volatile or synchronization memory access requires `system()` in declared `outcomes`");
+        }
     }
     if forbids_free
-        && (mem.non_delegated_clears_no_free || affine.drop_clears_no_free)
+        && (mem.non_delegated_clears_no_free || affine.free_drop.is_some())
         && mem.first_error.is_none()
         && checker.first_error.is_none()
     {
@@ -4955,11 +4981,19 @@ pub fn verify_flow_and_certify_summary(
         } else {
             diag_code::OUTCOME_FOOTPRINT_EXCEEDED
         };
-        checker.emit_error(
-            body.root,
-            code,
-            "memory deallocation exceeds declared read-only/empty `outcomes`",
-        );
+        if let Some(origin) = affine.free_drop {
+            checker.emit_drop_effect_error(
+                code,
+                origin,
+                "may free memory outside the declared `outcomes`",
+            );
+        } else {
+            checker.emit_error(
+                body.root,
+                code,
+                "memory deallocation exceeds declared read-only/empty `outcomes`",
+            );
+        }
     }
 
     // 5b. Enforce declared `^attrs.purity.p0..p5` attribute tier (`docs/resource-management/runtime-purity.md`).
