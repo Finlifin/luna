@@ -14941,3 +14941,97 @@ test witnessed_pointer_uses_the_declared_formal_not_evaluation_order {
         }
     }
 }
+
+test generic_store_keeps_inferred_dependencies_and_declared_connections {
+    -- A private helper stores a T in a T slot. Its inferred connection
+    -- belongs to the enclosing generic write. An explicitly declared
+    -- connection or an unrelated source still needs a matching contract.
+    for mode in 0usize..3usize {
+        var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+        let fc = unit.ref;
+        let pool = fc.pool;
+        let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+        let ptr_t = ptr_of(fc, t);
+        let src = if mode == 2usize { ptr_of(fc, TermId.ty_i32) } else { ty(t) }
+        let signature = make_fn_sig_exact(fc, [ptr_t.core, src.core].as_slice(), TermId.ty_void);
+        let caller = fc.decls.add(.exported = true);
+        let helper = fc.decls.add();
+        std.panic.assert(fc.decls.set_signature(caller, TypeId.from_term(pool, signature).unwrap()));
+        std.panic.assert(fc.decls.set_signature(helper, TypeId.from_term(pool, signature).unwrap()));
+        let dst = Place { root: .param, ordinal: 0u32 }
+        let connection = Fact {
+            action: .connect,
+            place: Place { root: .param, ordinal: 1u32 },
+            target: dst,
+        }
+        var draft = oracle.Draft.seed();
+        draft.facts.push(Fact { action: .write, place: dst });
+        draft.facts.push(connection);
+        if mode == 1usize {
+            var words = Vec<u32>.new();
+            connection.encode(words.ref);
+            std.panic.assert(fc.decls.set_contract(helper, words.as_slice()));
+        }
+        var calls = oracle.Oracle {}
+        let _ = calls.indices.insert(helper, 0usize);
+        calls.table.push(draft);
+        var b = BodyIrBuilder.new(caller);
+        let out = b.push_local(param_meta(ptr_t)).unwrap();
+        let value = b.push_local(param_meta(src)).unwrap();
+        let dest = b.local_read(out).unwrap();
+        let input = b.local_read(value).unwrap();
+        let callee = b.push_expr(RawOp.function, helper.raw_u32().as(u64), ty(signature));
+        let call = b.call(callee, [dest, input].as_slice(), ty(TermId.ty_void)).unwrap();
+        let body = b.finish(call).unwrap();
+        let cfg = build_cfg(body.ref).unwrap();
+        let sig = signatures.Signature.read(fc, caller).unwrap();
+        let checked = memory_effects.analyze(
+            fc,
+            body.ref,
+            cfg.ref,
+            calls.ref,
+            Slice<CleanupSite>.empty(),
+            Slice<u32>.empty(),
+            sig.ref,
+        );
+        if mode == 0usize {
+            std.panic.assert(checked.is_ok());
+        } else {
+            std.panic.assert(checked matches error VerifyErr.FootprintExceeded(_));
+        }
+    }
+}
+
+test shared_element_slot_classifies_the_instantiated_payload {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let pool = fc.pool;
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let owner = fc.decls.add();
+    let view = fc.decls.add();
+    let record = fc.decls.add();
+    let words = [TermId.ty_usize, TermId.ty_usize];
+    std.panic.assert(fc.decls.set_fields(owner, words.as_slice(), .has_quote_params = true));
+    std.panic.assert(fc.decls.set_fields(view, words.as_slice()));
+    std.panic.assert(fc.decls.set_fields(record, words.as_slice()));
+    let elem = pool.alloc_term(RawTermTag.nominal_nullary, record.raw_u32());
+    let borrowed = ptr_of(fc, TermId.ty_usize).core;
+    let dst_t = pool.intern(.nominal, 0u32, [owner.raw_u32(), 1u32, t.raw_u32()].as_slice());
+    let src_t = pool.intern(.nominal, 0u32, [view.raw_u32(), 1u32, t.raw_u32()].as_slice());
+    let signature = make_fn_sig_exact(fc, [ptr_of(fc, dst_t).core, src_t].as_slice(), TermId.ty_void);
+    for mode in 0usize..4usize {
+        let dst_arg = if mode == 1usize { borrowed } else { elem }
+        let src_arg = if mode == 0usize { elem } else { borrowed }
+        let dst = pool.intern(.nominal, 0u32, [owner.raw_u32(), 1u32, dst_arg.raw_u32()].as_slice());
+        let src = pool.intern(.nominal, 0u32, [view.raw_u32(), 1u32, src_arg.raw_u32()].as_slice());
+        let connected = memory_effects.params_share_type_var(
+            fc,
+            signature,
+            0usize,
+            1usize,
+            .actual_dst = dst,
+            .actual_src = if mode == 3usize { dst } else { src },
+        ).unwrap();
+        std.panic.assert(connected == (mode != 0usize));
+    }
+}

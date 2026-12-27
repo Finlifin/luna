@@ -17,6 +17,35 @@ fn open_parameter(pool: *SemanticPool, item: TermId) -> bool {
     pool.sort(item) == .ty
 }
 
+-- A shared value slot is relevant at a call only through its actual
+-- element type. Require the same nominal head and a direct, unambiguous
+-- argument. Leave nested and unresolved substitutions conservative.
+fn direct_element_argument(
+    pool: *SemanticPool,
+    formal: TermId,
+    actual: TermId,
+    key: TermId,
+) -> !VerifyErr ?TermId {
+    return actual while formal == key;
+    let tag = pool.tag_of(formal);
+    return null while not (tag matches .nominal or .normal_form_type)
+        or tag != pool.tag_of(actual)
+        or pool.extra_word(formal, 0usize) != pool.extra_word(actual, 0usize);
+    let n = pool.extra_slice(formal).len_usize();
+    return null while n != pool.extra_slice(actual).len_usize();
+    var result: ?TermId = null;
+    for i in 2usize..n.max(2usize) {
+        continue while (term(pool, formal, i)!) != key;
+        let value = term(pool, actual, i)!;
+        return null while pool.sort(value) != .ty;
+        if result is previous? do {
+            return null while previous != value;
+        }
+        result = value;
+    }
+    result
+}
+
 fn scalar(pool: *SemanticPool, result: TermId) -> bool {
     var item = result;
     for _ in 0usize..128usize {

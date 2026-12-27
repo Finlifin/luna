@@ -483,6 +483,8 @@ fn params_share_type_var(
     .other_deref: bool = false,
     .allow_value_dst: bool = false,
     .allow_type_reflection: bool = false,
+    .actual_dst: ?TermId = null,
+    .actual_src: ?TermId = null,
 ) -> !VerifyErr bool {
     let pool = fc.pool;
     return false while pool.tag_of(fn_sig) != RawTermTag.function;
@@ -523,7 +525,32 @@ fn params_share_type_var(
     )!;
     for i in 0usize..other_vars.len() {
         let v = other_vars.get(i).unwrap();
-        return true while dst_vars.as_slice().contains(v.ref);
+        continue while not dst_vars.as_slice().contains(v.ref);
+        -- A call can copy an element of a view into independently owned
+        -- storage without copying the view itself. Check the shared slot,
+        -- not unrelated allocator handles on the enclosing container.
+        return true while v.ptr_depth != 0u32;
+        let dst? = actual_dst else { return true; }
+        let src? = actual_src else { return true; }
+        return true while src == dst;
+        -- A wrapper can also store the source descriptor by value. In
+        -- that case its fields, not just the common element, carry views.
+        let owner? = luna_resolution.nominal_head(fc, dst) else { return true; }
+        let meta = fc.metadata(owner)! {
+            _ => return true,
+        }
+        return true while meta.kind != .structure or meta.fields.is_empty();
+        for field in 0usize..meta.fields.len_usize() {
+            let ty? = fc.field_type(owner, field) else { return true; }
+            return true while not element_origins.scalar(pool, ty);
+        }
+        let stored? = element_origins.direct_element_argument(pool, dst_pointee, dst, v.var_term)! else {
+            return true;
+        }
+        let supplied? = element_origins.direct_element_argument(pool, other_ty, src, v.var_term)! else {
+            return true;
+        }
+        return true while stored != supplied or not alias_domain.closed_scalar_storage(fc, stored);
     }
     false
 }
@@ -1784,6 +1811,7 @@ impl Analysis {
         .elements: bool = false,
         .result_view: bool = false,
         .callee_no_sync: bool = true,
+        .inferred_connection: bool = false,
     ) -> !VerifyErr void {
         return while f.action == .empty;
         if self.empty_views.* is evidence? do {
@@ -1928,10 +1956,25 @@ impl Analysis {
                     self.check_mutation(id, p)!;
                 }
 
-                self
-                    .output
-                    .resources
-                    .record(relocated, id, .receiver_read = direct, .fc = self.fc.*, .body = self.body.*)!;
+                -- Reclassify an inferred private write at its enclosing
+                -- interface, exactly as for a direct parametric store. Its
+                -- dependency still enters the graph below. A declared
+                -- connection remains an independent obligation.
+                if
+                    not inferred_connection
+                        or not (enclosing_parametric_write(
+                            self.fc.*,
+                            self.body.*,
+                            self.output.resources,
+                            p,
+                            t,
+                        )!)
+                {
+                    self
+                        .output
+                        .resources
+                        .record(relocated, id, .receiver_read = direct, .fc = self.fc.*, .body = self.body.*)!;
+                }
                 if relocated.action matches .write or .move or .kill or .connect {
                     pending.push(relocated);
                 }
@@ -2441,6 +2484,13 @@ impl Analysis {
                     continue;
                 }
             }
+            var inferred_connection = false;
+            if fact.action == .connect and not d.declared_bound and not had_projected_outcomes {
+                if site.callee is target? do {
+                    let contract = Draft.from_declaration(fc, target)!;
+                    inferred_connection = contract.default_bound;
+                }
+            }
             self
                 .relocate(
                     graph,
@@ -2448,6 +2498,7 @@ impl Analysis {
                     id,
                     fact,
                     pending.ref,
+                    .inferred_connection = inferred_connection,
                     .elements = d.transports_elements,
                     .result_view = result_view,
                     .callee_no_sync = behavior.flags.no_sync,
@@ -2593,8 +2644,17 @@ impl Analysis {
 
             for other_idx in 0usize..count {
                 continue while other_idx == dst_slot;
-                continue while not (params_share_type_var(fc, fn_sig, dst_slot, other_idx)!);
                 let other_actual = site.argument(body, other_idx)!;
+                let other_ty = body.ty_of(other_actual).ok_or(VerifyErr.CfgMalformed)!;
+                let other_core = memory_flow.argument_carrier(fc.pool, other_ty.core)!;
+                continue while not (params_share_type_var(
+                    fc,
+                    fn_sig,
+                    dst_slot,
+                    other_idx,
+                    .actual_dst = pointee_core,
+                    .actual_src = other_core,
+                )!);
                 var other_origins = graph.origins(.register(other_actual), id)!;
                 if other_origins.is_empty() {
                     let av = BodyExprView<.body = body> { id: other_actual }
