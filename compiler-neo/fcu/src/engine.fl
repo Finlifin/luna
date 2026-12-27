@@ -402,7 +402,7 @@ fn hash_symbol(
     h.write_str(text);
 }
 
-fn contract_words(h: *Blake3Hasher, data: ?Slice<u32>) {
+fn contract_words(h: *Blake3Hasher, data: ?*Vec<u32>) {
     let words? = data else {
         h.write_u64(u64.MAX);
         return;
@@ -413,13 +413,13 @@ fn contract_words(h: *Blake3Hasher, data: ?Slice<u32>) {
     }
 }
 
-fn optional_words(data: *?Vec<u32>) -> &data ?Slice<u32> {
+fn optional_words(data: *?Vec<u32>) -> &data ?*Vec<u32> {
     let value? = data else { return null; }
-    value.as_slice()
+    value
 }
 
 impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
-    fn hash_facts(*self, h: *Blake3Hasher, data: ?Slice<u32>) -> !flimg.FlimgErr void {
+    fn hash_facts(*self, h: *Blake3Hasher, data: ?*Vec<u32>) -> !flimg.FlimgErr void {
         let words? = data else {
             h.write_u64(u64.MAX);
             return;
@@ -436,7 +436,7 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
         }
     }
 
-    fn hash_views(*self, h: *Blake3Hasher, data: ?Slice<u32>) -> !flimg.FlimgErr void {
+    fn hash_views(*self, h: *Blake3Hasher, data: ?*Vec<u32>) -> !flimg.FlimgErr void {
         let words? = data else {
             h.write_u64(u64.MAX);
             return;
@@ -468,9 +468,9 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
         }
     }
 
-    fn hash_conditions(*self, h: *Blake3Hasher, source: ?Slice<u32>) -> !flimg.FlimgErr void {
+    fn hash_conditions(*self, h: *Blake3Hasher, source: ?*Vec<u32>) -> !flimg.FlimgErr void {
         let recipe = if source is words? do {
-            case_recipe.portable(words)!
+            case_recipe.portable(words.as_slice())!
         } else {
             Vec<u32>.new()
         }
@@ -502,7 +502,7 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
 
     fn hash_contract(*self, h: *Blake3Hasher, c: *headers.PublishedContract) -> !flimg.FlimgErr void {
         h.write_u32(1u32);
-        self.hash_facts(h, c.words.as_slice())!;
+        self.hash_facts(h, c.words)!;
         self.hash_facts(h, optional_words(c.trait_bound))!;
         self.hash_views(h, optional_words(c.effect_views))!;
         self.hash_views(h, optional_words(c.trait_bound_views))!;
@@ -617,7 +617,7 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
             let applied = self.effect_views(id, .trait_bound = true)!;
             let forwarding = self.forwarded_views(id)!;
             h.write_u32(1u32);
-            self.hash_facts(h.ref, data.as_slice())!;
+            self.hash_facts(h.ref, data.ref)!;
             self.hash_facts(h.ref, optional_words(bound.ref))!;
             self.hash_views(h.ref, optional_words(views.ref))!;
             self.hash_views(h.ref, optional_words(applied.ref))!;

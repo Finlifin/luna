@@ -852,10 +852,11 @@ where
             and connect(body'cell, cols),
 {
     let mark = cols.synth.len();
+    let owner = body.owner;
     return error BodyPublicationErr.SynthConflict while not stage_definitions(cols, id, keys);
     -- Check under the same write guard as installation. No error branch
     -- may leave synthetic definitions without their owning body.
-    if body.owner != id or cols.local_index(id).is_none() {
+    if owner != id or cols.local_index(id).is_none() {
         cols.synth.truncate(mark);
         return error BodyPublicationErr.InvalidOwner;
     }
@@ -877,7 +878,7 @@ where
 }
 
 fn materialize(
-    guard: std.sync.RwLockWriteGuard<DeclColumns>,
+    cols: *DeclColumns,
     published: *headers.Headers,
     pool: *SemanticPool,
     keys: Slice<SynthDefinition>,
@@ -885,9 +886,8 @@ fn materialize(
     key: SynthDeclKey,
     descriptor: Structure,
     layout: ?luna_pool.TypeLayout,
-    offsets: Slice<u64>,
+    offsets: *Vec<u64>,
 ) -> ?TermId {
-    let cols = guard.as_ptr();
     let module = cols.metadata(owner)?.module;
     for i in 0usize..cols.generated.len() {
         let g = cols.generated.get(i).unwrap();
@@ -906,7 +906,7 @@ fn materialize(
     }
     std.panic.assert_eq(id, next);
     if layout is info? do {
-        std.panic.assert(cols.set_layout(id, info, offsets));
+        std.panic.assert(cols.set_layout(id, info, offsets.as_slice()));
     }
     let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
     std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
@@ -989,10 +989,10 @@ impl:synth_products DenseDeclTable {
         keys: Slice<SynthDefinition>,
         index: usize,
         .layout: ?luna_pool.TypeLayout = null,
-        .offsets: Slice<u64> = Slice<u64>.empty(),
+        .offsets: Vec<u64> = Vec<u64>.new(),
     ) -> ?TermId
     where
-        outcomes self.mutate_outcomes() and modify(pool) and read(keys, offsets),
+        outcomes self.mutate_outcomes() and modify(pool) and read(keys, offsets.buffer()),
     {
         return null while index >= keys.len();
         let def = keys[index].*;
@@ -1008,7 +1008,7 @@ impl:synth_products DenseDeclTable {
         let key = def.key;
         let owner = DeclId.new(key.owner_unit_id)?;
         let guard = self.storage.write();
-        materialize(guard, self.published, pool, keys, owner, key, descriptor, layout, offsets)
+        materialize(guard.as_ptr(), self.published, pool, keys, owner, key, descriptor, layout, offsets.ref)
     }
 
     pub fn publish_newtype(

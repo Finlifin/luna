@@ -549,7 +549,10 @@ struct MountedEviction {
 unsafe impl Send for MountedEviction {}
 
 impl Task for MountedEviction {
-    fn run(self, worker: usize) -> Control {
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes modify(self'cell, self'reach) and kill(self.fc.decls.storage, self.fc.pool) and io_effect(),
+    {
         if worker == 0usize {
             let reader = self.fc.body_or_load(self.id).unwrap().unwrap();
             let _ = self.gate.wait();

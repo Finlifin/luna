@@ -165,7 +165,7 @@ fn publish_result(
                     single.as_slice(),
                     0usize,
                     .layout = layout,
-                    .offsets = offsets.as_slice(),
+                    .offsets = offsets,
                 )
                 .ok_or(ElabErr.FreezeFailed)!;
         local_map.push((i.as(u32), materialized));

@@ -588,13 +588,15 @@ test parked_worker_resumes_without_leaking_observations {
                     luna_pool.TypeId.from_term(fc.ref.pool, luna_pool.TermId.ty_u32).unwrap(),
                 ),
         );
-    var threads = ThreadPool<Rendezvous>.new(2usize)! {
-        _ => std.panic.panic("worker startup"),
+    do {
+        var threads = ThreadPool<Rendezvous>.new(2usize)! {
+            _ => std.panic.panic("worker startup"),
+        }
+        var jobs = TaskGroup<Rendezvous>.new();
+        jobs.push(Rendezvous { target: fc.ref, gate: gate.ref, holder: true });
+        jobs.push(Rendezvous { target: fc.ref, gate: gate.ref, holder: false });
+        std.panic.assert_eq(threads.run(jobs).unwrap().completed(), 2usize);
     }
-    var jobs = TaskGroup<Rendezvous>.new();
-    jobs.push(Rendezvous { target: fc.ref, gate: gate.ref, holder: true });
-    jobs.push(Rendezvous { target: fc.ref, gate: gate.ref, holder: false });
-    std.panic.assert_eq(threads.run(jobs).unwrap().completed(), 2usize);
     let outer = fc.ref.deps.dependencies(key(9u32));
     std.panic.assert_eq(outer.len(), 1usize);
     std.panic.assert_eq(outer.get(0usize).unwrap().dependee, Dependee.of(AnalUnit.of(.decl_sig, 1u32)));
@@ -813,7 +815,10 @@ struct PoolLocalStressJob {
 unsafe impl Send for PoolLocalStressJob {}
 
 impl Task for PoolLocalStressJob {
-    fn run(self, _worker: usize) -> Control {
+    fn run(self, _worker: usize) -> Control
+    where
+        outcomes modify(self'cell, self'reach) and kill(self.target.pool.intern_view(), self.target.decls.storage, self.shared_out.buffer()) and io_effect(),
+    {
         let fc = self.target;
         var pt = PerThread<fc>.new(self.worker_id);
         let _ = self.gate.wait();
@@ -1111,7 +1116,10 @@ struct BodyReadContentionJob {
 unsafe impl Send for BodyReadContentionJob {}
 
 impl Task for BodyReadContentionJob {
-    fn run(self, worker: usize) -> Control {
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes modify(self'cell, self'reach) and kill(self.fc.decls.storage) and io_effect(),
+    {
         let fc = self.fc;
         let _ = self.gate.wait();
         let n = self.decl_count.as(usize);
@@ -1262,7 +1270,10 @@ struct SymbolWriter {
 unsafe impl Send for SymbolWriter {}
 
 impl Task for SymbolWriter {
-    fn run(self, _worker: usize) -> Control {
+    fn run(self, _worker: usize) -> Control
+    where
+        outcomes modify(self'cell, self'reach) and kill(self.fc.strings.insertion_view()) and io_effect(),
+    {
         let pool = self.fc.strings;
         let _ = self.gate.wait();
         for i in 0usize..128usize {
@@ -1594,7 +1605,10 @@ struct SignatureJob {
 unsafe impl Send for SignatureJob {}
 
 impl Task for SignatureJob {
-    fn run(self, worker: usize) -> Control {
+    fn run(self, worker: usize) -> Control
+    where
+        outcomes modify(self'cell, self'reach) and kill(self.target.pool.intern_view(), self.target.decls.storage) and io_effect(),
+    {
         let fc = self.target;
         var pt = PerThread<fc>.new(worker.as(u16));
         let root = luna_base.DeclId.new(0u32).unwrap();
