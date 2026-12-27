@@ -223,7 +223,7 @@ where
 fn try_emit_section(
     out: *Vec<u8, .A = A, .allocator = alloc>,
     sec_id: SectionId,
-    payload: Slice<u8>,
+    payload: *Vec<u8, .A = A, .allocator = alloc>,
 ) -> ![AllocErr, WasmErr] void
 where
     A: Type,
@@ -233,29 +233,9 @@ where
     let payload_len = try_checked_u32_len(payload.len())!;
     out.try_push(sec_id.code())!;
     try_encode_uleb32<.A = A, .alloc = alloc>(out, payload_len)!;
-    out.try_reserve(payload.len())!;
-    for i in 0usize..payload.len() {
-        out.try_push(payload[i].*)!;
-    }
-}
-
-fn try_emit_name_bytes(
-    out: *Vec<u8, .A = A, .allocator = alloc>,
-    slab: Slice<u8>,
-    slice: ExtraSlice,
-) -> !AllocErr void
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    try_encode_uleb32<.A = A, .alloc = alloc>(out, slice.len())!;
-    let start = slice.start_usize();
-    let end = slice.end_usize();
-    out.try_reserve(end - start)!;
-    for i in start..end {
-        out.try_push(slab[i].*)!;
-    }
+    -- Resolve the original range after the prefix, which can grow out.
+    let bytes = payload.as_slice().slice(0usize, payload_len.as(usize)).unwrap();
+    out.try_extend_from_slice(bytes)!;
 }
 
 fn slice_eq_extra(slab: Slice<u8>, slice: ExtraSlice, rhs: Slice<u8>) -> bool {
@@ -390,10 +370,7 @@ where
         let len = bytes.len();
         let total? = start.checked_add(len) else { return error WasmErr.ModuleTooLarge; }
         return error WasmErr.ModuleTooLarge while total > u32.MAX.as(usize);
-        self.str_bytes.try_reserve(len)!;
-        for i in 0usize..len {
-            self.str_bytes.try_push(bytes[i].*)!;
-        }
+        self.str_bytes.try_extend_from_slice(bytes)!;
         let slice? = ExtraSlice.new(start.as(u32), len.as(u32)) else {
             return error WasmErr.ModuleTooLarge;
         }
@@ -405,10 +382,7 @@ where
         let len = bytes.len();
         let total? = start.checked_add(len) else { return error WasmErr.ModuleTooLarge; }
         return error WasmErr.ModuleTooLarge while total > u32.MAX.as(usize);
-        self.data_bytes.try_reserve(len)!;
-        for i in 0usize..len {
-            self.data_bytes.try_push(bytes[i].*)!;
-        }
+        self.data_bytes.try_extend_from_slice(bytes)!;
         let slice? = ExtraSlice.new(start.as(u32), len.as(u32)) else {
             return error WasmErr.ModuleTooLarge;
         }
@@ -420,10 +394,7 @@ where
         let len = tys.len();
         let total? = start.checked_add(len) else { return error WasmErr.ModuleTooLarge; }
         return error WasmErr.ModuleTooLarge while total > u32.MAX.as(usize);
-        self.val_types.try_reserve(len)!;
-        for i in 0usize..len {
-            self.val_types.try_push(tys[i].*)!;
-        }
+        self.val_types.try_extend_from_slice(tys)!;
         let slice? = ExtraSlice.new(start.as(u32), len.as(u32)) else {
             return error WasmErr.ModuleTooLarge;
         }
@@ -542,7 +513,9 @@ where
         body: WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> ![AllocErr, WasmErr] WasmFuncId
     where
-        outcomes self.build_outcomes(alloc, union_view(self.func_type_indices.buffer(), self.codes_view())),
+        outcomes
+            self.build_outcomes(alloc, union_view(self.func_type_indices.buffer(), self.codes_view()))
+                and connect(body'cell, self.codes),
     {
         let ft? = self.types.get(type_id.index()) else { return error WasmErr.InvalidTypeIndex; }
         return error WasmErr.SignatureMismatch while body.param_count != ft.params.len();
@@ -562,7 +535,9 @@ where
         body: WasmFuncBody<.A = A, .allocator = alloc>,
     ) -> !DecideAllocErr(alloc) !WasmErr WasmFuncId
     where
-        outcomes self.build_outcomes(alloc, union_view(self.func_type_indices.buffer(), self.codes_view())),
+        outcomes
+            self.build_outcomes(alloc, union_view(self.func_type_indices.buffer(), self.codes_view()))
+                and connect(body'cell, self.codes),
     {
         deliver_domain_alloc<alloc>(WasmErr, self.try_add_func(type_id, body))
     }
@@ -817,7 +792,10 @@ where
         *self,
         out: *Vec<u8, .A = A, .allocator = alloc>,
         payload: *Vec<u8, .A = A, .allocator = alloc>,
-    ) -> ![AllocErr, WasmErr] void {
+    ) -> ![AllocErr, WasmErr] void
+    where
+        requires separated(out.buffer(), payload.buffer()),
+    {
         return while self.types.is_empty();
         payload.clear();
         let count = try_checked_u32_len(self.types.len())!;
@@ -834,26 +812,35 @@ where
                 payload.try_push(self.val_types.get(j).unwrap().code())!;
             }
         }
-        try_emit_section<.A = A, .alloc = alloc>(out, SectionId.type_sec, payload.as_slice())
+        try_emit_section<.A = A, .alloc = alloc>(out, SectionId.type_sec, payload)
+    }
+
+    fn try_emit_name(
+        *self,
+        payload: *Vec<u8, .A = A, .allocator = alloc>,
+        name: ExtraSlice,
+    ) -> !AllocErr void {
+        try_encode_uleb32<.A = A, .alloc = alloc>(payload, name.len())!;
+        let bytes = self.str_bytes.as_slice().slice(name.start_usize(), name.end_usize()).unwrap();
+        payload.try_extend_from_slice(bytes)!;
     }
 
     fn try_emit_import_section(
         *self,
         out: *Vec<u8, .A = A, .allocator = alloc>,
         payload: *Vec<u8, .A = A, .allocator = alloc>,
-    ) -> ![AllocErr, WasmErr] void {
+    ) -> ![AllocErr, WasmErr] void
+    where
+        requires separated(out.buffer(), payload.buffer()),
+    {
         return while self.imports.is_empty();
         payload.clear();
         let count = try_checked_u32_len(self.imports.len())!;
         try_encode_uleb32<.A = A, .alloc = alloc>(payload, count)!;
         for i in 0usize..self.imports.len() {
             let imp = self.imports.get(i).unwrap();
-            try_emit_name_bytes<
-                .A = A,
-                .alloc = alloc>(payload, self.str_bytes.as_slice(), imp.module_name)!;
-            try_emit_name_bytes<
-                .A = A,
-                .alloc = alloc>(payload, self.str_bytes.as_slice(), imp.field_name)!;
+            self.try_emit_name(payload, imp.module_name)!;
+            self.try_emit_name(payload, imp.field_name)!;
             imp.desc match {
                 .func(tid) => {
                     payload.try_push(ExternKind.func.code())!;
@@ -875,14 +862,17 @@ where
                 },
             }
         }
-        try_emit_section<.A = A, .alloc = alloc>(out, SectionId.import_sec, payload.as_slice())
+        try_emit_section<.A = A, .alloc = alloc>(out, SectionId.import_sec, payload)
     }
 
     fn try_emit_func_table_mem_sections(
         *self,
         out: *Vec<u8, .A = A, .allocator = alloc>,
         payload: *Vec<u8, .A = A, .allocator = alloc>,
-    ) -> ![AllocErr, WasmErr] void {
+    ) -> ![AllocErr, WasmErr] void
+    where
+        requires separated(out.buffer(), payload.buffer()),
+    {
         if not self.func_type_indices.is_empty() {
             payload.clear();
             let count = try_checked_u32_len(self.func_type_indices.len())!;
@@ -892,7 +882,7 @@ where
                     .A = A,
                     .alloc = alloc>(payload, self.func_type_indices.get(i).unwrap().raw_u32())!;
             }
-            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.function_sec, payload.as_slice())!;
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.function_sec, payload)!;
         }
         if not self.tables.is_empty() {
             payload.clear();
@@ -903,7 +893,7 @@ where
                 payload.try_push(tbl.elem_ty.code())!;
                 try_emit_limits<.A = A, .alloc = alloc>(payload, tbl.limits)!;
             }
-            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.table_sec, payload.as_slice())!;
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.table_sec, payload)!;
         }
         if not self.memories.is_empty() {
             payload.clear();
@@ -914,7 +904,7 @@ where
                     .A = A,
                     .alloc = alloc>(payload, self.memories.get(i).unwrap().to_limits())!;
             }
-            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.memory_sec, payload.as_slice())!;
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.memory_sec, payload)!;
         }
     }
 
@@ -922,7 +912,10 @@ where
         *self,
         out: *Vec<u8, .A = A, .allocator = alloc>,
         payload: *Vec<u8, .A = A, .allocator = alloc>,
-    ) -> ![AllocErr, WasmErr] void {
+    ) -> ![AllocErr, WasmErr] void
+    where
+        requires separated(out.buffer(), payload.buffer()),
+    {
         return while self.globals.is_empty();
         payload.clear();
         let count = try_checked_u32_len(self.globals.len())!;
@@ -967,30 +960,33 @@ where
             }
             payload.try_push(OP_END)!;
         }
-        try_emit_section<.A = A, .alloc = alloc>(out, SectionId.global_sec, payload.as_slice())!
+        try_emit_section<.A = A, .alloc = alloc>(out, SectionId.global_sec, payload)!
     }
 
     fn try_emit_export_start_elem_sections(
         *self,
         out: *Vec<u8, .A = A, .allocator = alloc>,
         payload: *Vec<u8, .A = A, .allocator = alloc>,
-    ) -> ![AllocErr, WasmErr] void {
+    ) -> ![AllocErr, WasmErr] void
+    where
+        requires separated(out.buffer(), payload.buffer()),
+    {
         if not self.exports.is_empty() {
             payload.clear();
             let count = try_checked_u32_len(self.exports.len())!;
             try_encode_uleb32<.A = A, .alloc = alloc>(payload, count)!;
             for i in 0usize..self.exports.len() {
                 let exp = self.exports.get(i).unwrap();
-                try_emit_name_bytes<.A = A, .alloc = alloc>(payload, self.str_bytes.as_slice(), exp.name)!;
+                self.try_emit_name(payload, exp.name)!;
                 payload.try_push(exp.target.kind().code())!;
                 try_encode_uleb32<.A = A, .alloc = alloc>(payload, exp.target.raw_index())!;
             }
-            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.export_sec, payload.as_slice())!;
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.export_sec, payload)!;
         }
         if self.start_func.* is sf? do {
             payload.clear();
             try_encode_uleb32<.A = A, .alloc = alloc>(payload, sf.raw_u32())!;
-            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.start_sec, payload.as_slice())!;
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.start_sec, payload)!;
         }
         if not self.elements.is_empty() {
             payload.clear();
@@ -1016,7 +1012,7 @@ where
                     try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.elem_funcs.get(j).unwrap())!;
                 }
             }
-            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.element_sec, payload.as_slice())!;
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.element_sec, payload)!;
         }
     }
 
@@ -1024,7 +1020,10 @@ where
         *self,
         out: *Vec<u8, .A = A, .allocator = alloc>,
         payload: *Vec<u8, .A = A, .allocator = alloc>,
-    ) -> ![AllocErr, WasmErr] void {
+    ) -> ![AllocErr, WasmErr] void
+    where
+        requires separated(out.buffer(), payload.buffer()),
+    {
         if not self.codes.is_empty() {
             payload.clear();
             let count = try_checked_u32_len(self.codes.len())!;
@@ -1032,7 +1031,7 @@ where
             for i in 0usize..self.codes.len() {
                 self.codes.get_ref(i).unwrap().try_encode_code_entry<.OA = A, .oa = alloc>(payload)!;
             }
-            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.code_sec, payload.as_slice())!;
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.code_sec, payload)!;
         }
         if not self.data_segments.is_empty() {
             payload.clear();
@@ -1057,22 +1056,20 @@ where
                     payload.try_push(self.data_bytes.get(j).unwrap())!;
                 }
             }
-            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.data_sec, payload.as_slice())!;
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.data_sec, payload)!;
         }
         if not self.custom_sections.is_empty() {
             for i in 0usize..self.custom_sections.len() {
                 let custom = self.custom_sections.get(i).unwrap();
                 payload.clear();
-                try_emit_name_bytes<
-                    .A = A,
-                    .alloc = alloc>(payload, self.str_bytes.as_slice(), custom.name)!;
+                self.try_emit_name(payload, custom.name)!;
                 let s = custom.payload.start_usize();
                 let e = custom.payload.end_usize();
                 payload.try_reserve(e - s)!;
                 for j in s..e {
                     payload.try_push(self.data_bytes.get(j).unwrap())!;
                 }
-                try_emit_section<.A = A, .alloc = alloc>(out, SectionId.custom, payload.as_slice())!;
+                try_emit_section<.A = A, .alloc = alloc>(out, SectionId.custom, payload)!;
             }
         }
     }
