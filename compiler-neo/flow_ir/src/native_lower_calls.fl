@@ -1,5 +1,5 @@
 {-
-    `luna_driver.native_lower_calls` — Monomorphized direct/indirect/dynamic call
+    `luna_flow_ir.native_lower_calls` — Monomorphized direct/indirect/dynamic call
     lowering (with `arg.parameter` reordering, by-reference passing, and `quote`
     environment delivery), unified `SCALAR`/`PAIR16`/`SRET` return ABI, full
     error-row (`err_wrap` / `err_elim` / `catch_arms`) lowering, OSDC algebraic
@@ -14,23 +14,10 @@
 -}
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
 use luna_body_ir.{DecisionIdx, PatId, RawPatOp}
-use luna_flow_ir.{
-    FLOW_RET_ABI_PAIR16,
-    FLOW_RET_ABI_SCALAR,
-    FLOW_RET_ABI_SRET,
-    FlowAtomicOp,
-    FlowAtomicOrdering,
-    FlowCmpKind,
-    FlowGraph,
-    FlowIntBinOp,
-    FlowNodeFlags,
-    FlowNodeId,
-    FlowRegionId,
-    FlowValId,
-    OverflowMode,
-    StateChainId,
-    verify_flow_graph,
-}
+use graph.{FlowGraph}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use lower_iir.{verify_flow_graph}
+use ops.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowAtomicOp, FlowAtomicOrdering, FlowCmpKind, FlowIntBinOp, FlowNodeFlags, OverflowMode}
 use luna_iir.{
     Call,
     Catch,
@@ -77,7 +64,7 @@ use native_lower.{
     unwrap_effect_term,
     width_hint_for_term,
 }
-use requests.DriverErr;
+use errors.LoweringErr;
 use std.prelude.*;
 
 const OSDC_CTX_BYTES: u32 = 64u32;
@@ -318,11 +305,11 @@ pure fn is_closed_rt_primitive_name(name: str) -> bool {
 -- Check the complete thunk, including nested regions and cleanups.
 -- A leaf that cannot observe its hidden context cannot inspect outer
 -- evidence or publish a lexical return. Opaque calls remain barriers.
-fn context_free_arm(
+pub fn context_free_arm(
     graph: *FlowGraph,
     ctx: FlowValId,
     .imports: Slice<SymId> = Slice<SymId>.empty(),
-    .closed: ?*native_rt.SymSet = null,
+    .closed: ?*native_symbols.SymSet = null,
 ) -> bool {
     for i in 0usize..graph.node_count() {
         let nid = FlowNodeId.from_index(i).unwrap();
@@ -385,14 +372,14 @@ impl CaptureLayout {
         Self { offsets: Vec<i32>.new(), locals: Vec<usize>.new(), header_words: 0usize }
     }
 
-    fn new(count: usize, cells: Slice<FlowDropCell>) -> !DriverErr Self {
+    fn new(count: usize, cells: Slice<FlowDropCell>) -> !LoweringErr Self {
         var header = 1usize + cells.len();
         for i in 0usize..cells.len() {
             if cells[i].temporary.* {
                 header += 1usize;
             }
         }
-        return error DriverErr.CompilationFailed while header + count > i32.MAX.as(usize) / 8usize;
+        return error LoweringErr.InvalidLowering while header + count > i32.MAX.as(usize) / 8usize;
         var offsets = Vec<i32>.with_capacity(count);
         for _ in 0usize..count {
             offsets.push(0i32);
@@ -442,7 +429,7 @@ impl:calls FlowLowerer {
         inv: Invocation,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr Vec<FlowValId> {
+    ) -> !LoweringErr Vec<FlowValId> {
         let u = self.unit.*;
         let n_ord = inv.arguments.len();
         let n_env = inv.environments.len();
@@ -452,7 +439,7 @@ impl:calls FlowLowerer {
             values.push(unit_v);
         }
         for i in 0usize..n_ord {
-            let arg = u.argument(inv, i).ok_or(DriverErr.CompilationFailed)!;
+            let arg = u.argument(inv, i).ok_or(LoweringErr.InvalidLowering)!;
             let val = if arg.passing == .value {
                 let v = self.lower_inst(rid, arg.value)!;
                 self.clear_move_flag(rid, arg.value, span, inst);
@@ -461,11 +448,11 @@ impl:calls FlowLowerer {
                 self.lower_address_of(rid, arg.value, span, inst)!
             }
             let pidx = arg.parameter.as(usize);
-            return error DriverErr.CompilationFailed while pidx >= n_ord;
+            return error LoweringErr.InvalidLowering while pidx >= n_ord;
             values.set(pidx, val);
         }
         for i in 0usize..n_env {
-            let env_inst = u.input(inv.environments, i).ok_or(DriverErr.CompilationFailed)!;
+            let env_inst = u.input(inv.environments, i).ok_or(LoweringErr.InvalidLowering)!;
             values.push(self.lower_inst(rid, env_inst)!);
         }
         values
@@ -473,7 +460,7 @@ impl:calls FlowLowerer {
 
     -- Only the innermost installed binding is necessarily the head. A
     -- request for any other operation must keep normal dynamic lookup.
-    fn specialize_direct_call(*self, symbol: SymId) -> !DriverErr SymId {
+    fn specialize_direct_call(*self, symbol: SymId) -> !LoweringErr SymId {
         return symbol while self.bindings_in_scope.is_empty() or self.bound_call.*.is_some();
         let binding = self.bindings_in_scope.get(self.bindings_in_scope.len() - 1usize).unwrap();
         return symbol while self.active_ctx.* != binding.ctx;
@@ -555,7 +542,7 @@ impl:calls FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let u = self.unit.*;
         let pool = self.fc.*.pool;
         var args = if u.direct_call(c) is inv? do {
@@ -563,7 +550,7 @@ impl:calls FlowLowerer {
         } else {
             var flat = Vec<FlowValId>.with_capacity(c.arguments.len());
             for k in 0usize..c.arguments.len() {
-                let child = u.input(c.arguments, k).ok_or(DriverErr.CompilationFailed)!;
+                let child = u.input(c.arguments, k).ok_or(LoweringErr.InvalidLowering)!;
                 flat.push(self.lower_inst(rid, child)!);
                 self.clear_move_flag(rid, child, span, inst);
             }
@@ -576,7 +563,7 @@ impl:calls FlowLowerer {
             args.push(binding.frame);
         }
         if pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
-            let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+            let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
             args.push(ctx);
         } else if self.unit_syms.*.callee_takes_ctx(u.callee_for(inst), c.target) {
             let ctx = if self.active_ctx.* is cur? do {
@@ -597,7 +584,7 @@ impl:calls FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         self.call_facts.has_indirect_call.* = true;
         let u = self.unit.*;
         let pool = self.fc.*.pool;
@@ -638,7 +625,7 @@ impl:calls FlowLowerer {
         } else {
             var flat = Vec<FlowValId>.with_capacity(ind.arguments.len());
             for k in 0usize..ind.arguments.len() {
-                let child = u.input(ind.arguments, k).ok_or(DriverErr.CompilationFailed)!;
+                let child = u.input(ind.arguments, k).ok_or(LoweringErr.InvalidLowering)!;
                 flat.push(self.lower_inst(rid, child)!);
                 self.clear_move_flag(rid, child, span, inst);
             }
@@ -661,7 +648,7 @@ impl:calls FlowLowerer {
             vin.push(call_args.get(i).unwrap());
         }
         if is_eff {
-            let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+            let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
             vin.push(ctx);
         }
         let st = [self.state_plan.io_chain.*];
@@ -698,20 +685,20 @@ impl:calls FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         self.call_facts.has_dyn_call.* = true;
         let u = self.unit.*;
         let pool = self.fc.*.pool;
         var vin = Vec<FlowValId>.with_capacity(dc.arguments.len() + 1usize);
         for k in 0usize..dc.arguments.len() {
-            let child = u.input(dc.arguments, k).ok_or(DriverErr.CompilationFailed)!;
+            let child = u.input(dc.arguments, k).ok_or(LoweringErr.InvalidLowering)!;
             vin.push(self.lower_inst(rid, child)!);
             if k > 0usize or dc.by_value {
                 self.clear_move_flag(rid, child, span, inst);
             }
         }
         if pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
-            let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+            let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
             vin.push(ctx);
         }
         let val_term = unwrap_effect_term(pool, ty.term());
@@ -745,11 +732,11 @@ impl:calls FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let u = self.unit.*;
         var vin = Vec<FlowValId>.with_capacity(dc.arguments.len());
         for k in 0usize..dc.arguments.len() {
-            let child = u.input(dc.arguments, k).ok_or(DriverErr.CompilationFailed)!;
+            let child = u.input(dc.arguments, k).ok_or(LoweringErr.InvalidLowering)!;
             vin.push(self.lower_inst(rid, child)!);
             if not dc.by_pointer {
                 self.clear_move_flag(rid, child, span, inst);
@@ -825,7 +812,7 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         origin: ?IirInstId,
         .destination: ?FlowValId = null,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
         let out_slot = if destination is slot? do {
             slot
@@ -904,7 +891,7 @@ impl:calls FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         -- `err_wrap`: 16B+ `{[+0]=u64 tag (0=Ok, >=1=Err), [+8]=payload}`, `aux = [tag_u32, payload_w, slot_bytes]`.
         let pool = self.fc.*.pool;
         let src = self.lower_inst(rid, ew.source)!;
@@ -954,7 +941,7 @@ impl:calls FlowLowerer {
         src_row: TermId,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         let pool = self.fc.*.pool;
         let target_row = self.error_return_term();
         if self.lexical_return_channel() is dest? do {
@@ -1042,7 +1029,7 @@ impl:calls FlowLowerer {
         unwind_drops: ?InstList,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         let u = self.unit.*;
         let pool = self.fc.*.pool;
         let produces_val = not is_void_or_unit_term(ty.term());
@@ -1072,7 +1059,7 @@ impl:calls FlowLowerer {
             self.bind_catch_error_pat(crid, after, err_slot, src_row, span, inst);
             if not ec.handlers.is_empty() {
                 let last_inst =
-                    u.input(ec.handlers, ec.handlers.len() - 1usize).ok_or(DriverErr.CompilationFailed)!;
+                    u.input(ec.handlers, ec.handlers.len() - 1usize).ok_or(LoweringErr.InvalidLowering)!;
                 let av = self.lower_inst(crid, last_inst)!;
                 if produces_val {
                     let av_arr = [av];
@@ -1133,14 +1120,14 @@ impl:calls FlowLowerer {
                     let payload_ty = TypeId.from_term(pool, payload_term).unwrap_or(self.ty_u64.*);
                     let inner = self.emit_mem_load(arm_rid, err_slot, 8i32, payload_ty, false, span, inst);
                     let range = ExtraSlice.new(cursor.as(u32), dlen).unwrap();
-                    let ops = u.operands(inst).ok_or(DriverErr.CompilationFailed)!;
+                    let ops = u.operands(inst).ok_or(LoweringErr.InvalidLowering)!;
                     let tree = Switch {
                         scrutinee: ec.source,
                         root: self.unit.*.extra_slice().get(cursor).unwrap_or(0u32),
                         decisions: range,
                         branches: ops.inputs,
                     }
-                    let root_dec = DecisionIdx.new(tree.root.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+                    let root_dec = DecisionIdx.new(tree.root.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
                     self
                         .lower_decision(
                             arm_rid,
@@ -1190,7 +1177,7 @@ impl:calls FlowLowerer {
             self.bind_catch_error_pat(fallback_rid, after, err_slot, src_row, span, inst);
             if not ec.handlers.is_empty() {
                 let last_inst =
-                    u.input(ec.handlers, ec.handlers.len() - 1usize).ok_or(DriverErr.CompilationFailed)!;
+                    u.input(ec.handlers, ec.handlers.len() - 1usize).ok_or(LoweringErr.InvalidLowering)!;
                 let av = self.lower_inst(fallback_rid, last_inst)!;
                 if merge_slot is slot? do {
                     self.emit_mem_store(fallback_rid, slot, av, ty, 0i32, false, span, last_inst);
@@ -1220,7 +1207,7 @@ impl:calls FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         self.lower_error_elim_with_unwind(rid, ec, ty, null, span, inst)
     }
 
@@ -1232,7 +1219,7 @@ impl:calls FlowLowerer {
         unwind_drops: ?InstList,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         -- `err_elim`: `val_in = [err_slot_ptr, sret_ptr?]`, `aux = [propagates, catch_rid_or_0, ok_w, ret_abi, err_max]`.
         let pool = self.fc.*.pool;
         let src = self.lower_inst(rid, ec.source)!;
@@ -1306,7 +1293,7 @@ impl:calls FlowLowerer {
             -- Propagate via `catch_rid(err_slot_ptr)` so tag remapping, `void`-ok + `AllocErr`
             -- payload, `PAIR16` -> `SRET` propagation, and unwind cleanup drops all execute in order.
             let crid = self.alloc_child_region(rid, .gamma);
-            let err_arg = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            let err_arg = self.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
             self.set_region_args(crid, [err_arg].as_slice())!;
             if unwind_drops is udrops? do {
                 self.emit_unwind_cleanup_drops(crid, udrops)!;
@@ -1334,7 +1321,7 @@ impl:calls FlowLowerer {
         }
 
         let crid = self.alloc_child_region(rid, .gamma);
-        let err_arg = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+        let err_arg = self.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
         self.set_region_args(crid, [err_arg].as_slice())!;
         self.lower_catch_region(crid, err_arg, src_row, ec, ty, unwind_drops, span, inst)!;
 
@@ -1417,7 +1404,7 @@ impl:calls FlowLowerer {
         val_ty: TypeId,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         let pool = self.fc.*.pool;
         let sz = flow_value_size_bytes(pool, self.layouts.*, val_ty.term());
         return while sz == 0u32;
@@ -1479,7 +1466,7 @@ impl:calls FlowLowerer {
         layout: *CaptureLayout,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let words = layout.header_words.* + layout.locals.len();
         let frame = self.alloc_root_stack_slot((words * 8usize).as(u32), span);
         let pool = self.fc.*.pool;
@@ -1500,7 +1487,7 @@ impl:calls FlowLowerer {
             self.emit_mem_store(rid, frame, cell.flag_slot, self.ty_u64.*, offset, false, span, origin);
             offset += 8i32;
             if cell.temporary {
-                let saved = cell.temp_slot.ok_or(DriverErr.CompilationFailed)!;
+                let saved = cell.temp_slot.ok_or(LoweringErr.InvalidLowering)!;
                 self.emit_mem_store(rid, frame, saved, self.ty_u64.*, offset, false, span, origin);
                 offset += 8i32;
             }
@@ -1565,12 +1552,12 @@ impl:calls FlowLowerer {
         er: EffectRequest,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let u = self.unit.*;
         let n_args = er.arguments.len();
         let arr_slot = self.alloc_root_stack_slot((n_args.max(1usize) * 8usize).as(u32), span);
         for i in 0usize..n_args {
-            let child = u.input(er.arguments, i).ok_or(DriverErr.CompilationFailed)!;
+            let child = u.input(er.arguments, i).ok_or(LoweringErr.InvalidLowering)!;
             let val = self.lower_inst(rid, child)!;
             let cty = u.ty_of(child).unwrap_or(self.ty_u64.*);
             let cell_ptr = self.effect_argument_cell(rid, val, cty, span, origin);
@@ -1685,29 +1672,29 @@ impl:calls FlowLowerer {
         argument: TermId,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr SymId {
-        let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+    ) -> !LoweringErr SymId {
+        let synth? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
         let name = std.fmt.format("flurry_evidence_{}", synth.next_serial()!);
         let symbol = self.runtime_symbol(name.as_str())!;
         var adapter = self.new_child_thunk(name.as_str(), symbol, 0usize, self.ty_unit.*, 0u32)!;
         let root = adapter.root_rid;
         var args = Vec<FlowValId>.with_capacity(5usize);
         for _ in 0usize..5usize {
-            args.push(adapter.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!);
+            args.push(adapter.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!);
         }
         adapter.ref.set_region_args(root, args.as_slice())!;
         let cell =
             adapter
                 .ref
                 .emit_mem_load(root, args.get(2usize).unwrap(), 0i32, adapter.ty_u64, false, span, origin);
-        let ty = TypeId.from_term(self.fc.*.pool, argument).ok_or(DriverErr.CompilationFailed)!;
+        let ty = TypeId.from_term(self.fc.*.pool, argument).ok_or(LoweringErr.InvalidLowering)!;
         let value = adapter.ref.emit_load_from_out_ptr(root, cell, ty, span, origin);
         args.set(2usize, value);
         let _ = adapter.ref.emit_apply_direct(root, target, adapter.ty_unit, args.as_slice(), span, origin);
         adapter.ref.emit_early_exit(root, .ret_val, null, adapter.ty_unit, span, origin);
         adapter.ref.flush_all_regions()!;
         verify_flow_graph(adapter.graph.ref)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error LoweringErr.InvalidLowering,
         }
         synth
             .synth_units
@@ -1736,7 +1723,7 @@ impl:calls FlowLowerer {
         output: FlowValId,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         let key = effect_op_key(self.fc.*, slot.operation, slot.operation_arguments);
         let word = self.ty_u64.*;
         let tag = self.emit_const_int(rid, word, key, span);
@@ -1752,7 +1739,7 @@ impl:calls FlowLowerer {
                 -- A specialized thunk receives one scalar or an indirect
                 -- aggregate address. Published evidence always expects
                 -- an array of cell addresses, even for a single pointer.
-                let ty = TypeId.from_term(self.fc.*.pool, term).ok_or(DriverErr.CompilationFailed)!;
+                let ty = TypeId.from_term(self.fc.*.pool, term).ok_or(LoweringErr.InvalidLowering)!;
                 let cell = self.effect_argument_cell(rid, arguments, ty, span, origin);
                 let array = self.alloc_root_stack_slot(8u32, span);
                 self.emit_mem_store(rid, array, cell, word, 0i32, false, span, origin);
@@ -1787,9 +1774,9 @@ impl:calls FlowLowerer {
         layout: CaptureLayout,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr Tuple<SymId, bool, CaptureLayout> {
+    ) -> !LoweringErr Tuple<SymId, bool, CaptureLayout> {
         let serial = do {
-            let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+            let synth? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
             synth.next_serial()!
         }
         let name_str = std.fmt.format("flurry_arm_{}", serial);
@@ -1809,11 +1796,11 @@ impl:calls FlowLowerer {
                     .direct_handler = not is_cap,
                 )!;
         let crid = child.root_rid;
-        let frame_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
-        let ctx_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
-        let args_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
-        let cont_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
-        let out_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+        let frame_arg = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
+        let ctx_arg = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
+        let args_arg = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
+        let cont_arg = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
+        let out_arg = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
         let rargs = [frame_arg, ctx_arg, args_arg, cont_arg, out_arg];
         child.ref.set_region_args(crid, rargs.as_slice())!;
         let _ = child.ref.emit_const_unit(crid, span);
@@ -1847,13 +1834,13 @@ impl:calls FlowLowerer {
 
         for j in 0usize..n_arms {
             let u = self.unit.*;
-            let row = u.handler_arm(h, slot, j).ok_or(DriverErr.CompilationFailed)!;
+            let row = u.handler_arm(h, slot, j).ok_or(LoweringErr.InvalidLowering)!;
             let one = child.ref.emit_const_int(crid, child.ty_bool, 1u64, span);
             child.ref.emit_mem_store(crid, arm_ok_slot, one, child.ty_u64, 0i32, false, span, origin);
 
-            let pat_raw = u.pattern_data(row.pattern).ok_or(DriverErr.CompilationFailed)!;
-            let pat_op = u.pattern_op(row.pattern).ok_or(DriverErr.CompilationFailed)!;
-            return error DriverErr.CompilationFailed while pat_op != RawPatOp.tuple;
+            let pat_raw = u.pattern_data(row.pattern).ok_or(LoweringErr.InvalidLowering)!;
+            let pat_op = u.pattern_op(row.pattern).ok_or(LoweringErr.InvalidLowering)!;
+            return error LoweringErr.InvalidLowering while pat_op != RawPatOp.tuple;
             let p_count = pat_raw'bitvec[0..32].as(usize);
             let p_start = pat_raw'bitvec[32..64].as(usize);
             var ordinary = 0u32;
@@ -1861,8 +1848,8 @@ impl:calls FlowLowerer {
             var straight = not is_cap and n_arms == 1usize and row.guard.is_none();
 
             for pi in 0usize..p_count {
-                let fraw = self.unit.*.pattern_word(p_start + pi).ok_or(DriverErr.CompilationFailed)!;
-                let arg_pat = PatId.new(fraw).ok_or(DriverErr.CompilationFailed)!;
+                let fraw = self.unit.*.pattern_word(p_start + pi).ok_or(LoweringErr.InvalidLowering)!;
+                let arg_pat = PatId.new(fraw).ok_or(LoweringErr.InvalidLowering)!;
                 straight = straight and unconditional_argument(u, arg_pat);
                 let term_raw =
                     self
@@ -1870,8 +1857,8 @@ impl:calls FlowLowerer {
                         .*
                         .pool
                         .extra_word(slot.signature.core, 2usize + pi)
-                        .ok_or(DriverErr.CompilationFailed)!;
-                let term = TermId.from_raw(term_raw).ok_or(DriverErr.CompilationFailed)!;
+                        .ok_or(LoweringErr.InvalidLowering)!;
+                let term = TermId.from_raw(term_raw).ok_or(LoweringErr.InvalidLowering)!;
                 if term == TermId.ty_continuation and is_cap {
                     let k_val =
                         child.ref.emit_mem_load(crid, cont_arg, 0i32, child.ty_u64, false, span, origin);
@@ -1894,7 +1881,7 @@ impl:calls FlowLowerer {
                 }
                 let elem_ty = TypeId.from_term(self.fc.*.pool, term).unwrap_or(child.ty_u64);
                 let arg_val = if word_argument {
-                    return error DriverErr.CompilationFailed while ordinary != 0u32;
+                    return error LoweringErr.InvalidLowering while ordinary != 0u32;
                     args_arg
                 } else {
                     let cell =
@@ -2003,9 +1990,9 @@ impl:calls FlowLowerer {
         }
         child.ref.flush_all_regions()!;
         verify_flow_graph(child.graph.ref)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error LoweringErr.InvalidLowering,
         }
-        let synth_out? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+        let synth_out? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
         if not synth_out.frozen.* {
             for ii in 0usize..child.import_syms.len() {
                 let imp_sym = child.import_syms.get(ii).unwrap();
@@ -2048,9 +2035,9 @@ impl:calls FlowLowerer {
         layout: CaptureLayout,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr Tuple<SymId, CaptureLayout> {
+    ) -> !LoweringErr Tuple<SymId, CaptureLayout> {
         let serial = do {
-            let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+            let synth? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
             synth.next_serial()!
         }
         let name_str = std.fmt.format("flurry_body_{}", serial);
@@ -2061,9 +2048,9 @@ impl:calls FlowLowerer {
         var child =
             self.new_child_thunk(name_str.as_str(), thunk_sym, layout.offsets.len(), out_ty, out_bytes)!;
         let crid = child.root_rid;
-        let frame_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
-        let out_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
-        let ctx_arg = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+        let frame_arg = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
+        let out_arg = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
+        let ctx_arg = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
         let rargs = [frame_arg, out_arg, ctx_arg];
         child.ref.set_region_args(crid, rargs.as_slice())!;
         let _ = child.ref.emit_const_unit(crid, span);
@@ -2080,9 +2067,9 @@ impl:calls FlowLowerer {
         }
         child.ref.flush_all_regions()!;
         verify_flow_graph(child.graph.ref)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error LoweringErr.InvalidLowering,
         }
-        let synth_out? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+        let synth_out? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
         synth_out
             .synth_units
             .push(
@@ -2109,7 +2096,7 @@ impl:calls FlowLowerer {
         frame: FlowValId,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
         let out_bytes = flow_value_size_bytes(pool, self.layouts.*, out_ty.term());
         let body_imp = self.intern_import(body_sym);
@@ -2368,7 +2355,7 @@ impl:calls FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool_scope? = h.stack_pool else { return self.lower_inst(rid, h.computation); }
         self.mark_uses_effect_rt(true);
 
@@ -2507,7 +2494,7 @@ impl:calls FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         if h.stack_pool.is_some() {
             return self.lower_effect_run(rid, h, ty, span, inst);
         }
@@ -2517,7 +2504,7 @@ impl:calls FlowLowerer {
                 .*
                 .extra_slice()
                 .get(h.slots.start_usize())
-                .ok_or(DriverErr.CompilationFailed)!
+                .ok_or(LoweringErr.InvalidLowering)!
                 .as(usize);
 
         let saved_ctx = self.active_ctx.*;
@@ -2529,7 +2516,7 @@ impl:calls FlowLowerer {
         var any_capturing = false;
 
         for i in 0usize..slot_count {
-            let slot = self.unit.*.handler_slot(h, i).ok_or(DriverErr.CompilationFailed)!;
+            let slot = self.unit.*.handler_slot(h, i).ok_or(LoweringErr.InvalidLowering)!;
             let is_cap = slot.abi == .capturing or slot.abi == .async_request;
             if is_cap {
                 any_capturing = true;
@@ -2543,8 +2530,8 @@ impl:calls FlowLowerer {
                         .*
                         .pool
                         .extra_word(slot.signature.core, 0usize)
-                        .ok_or(DriverErr.CompilationFailed)!;
-                let r_term = TermId.from_raw(r_raw).ok_or(DriverErr.CompilationFailed)!;
+                        .ok_or(LoweringErr.InvalidLowering)!;
+                let r_term = TermId.from_raw(r_raw).ok_or(LoweringErr.InvalidLowering)!;
                 TypeId
                     .from_term(self.fc.*.pool, unwrap_effect_term(self.fc.*.pool, r_term))
                     .unwrap_or(self.ty_u64.*)
@@ -2825,9 +2812,9 @@ impl:calls FlowLowerer {
         value: ?FlowValId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         let term = effective_return_term(self.fc.*.pool, self.unit.*);
-        let ty = TypeId.from_term(self.fc.*.pool, term).ok_or(DriverErr.CompilationFailed)!;
+        let ty = TypeId.from_term(self.fc.*.pool, term).ok_or(LoweringErr.InvalidLowering)!;
         if value is v? do {
             self.emit_mem_store(rid, dest, v, ty, 8i32, false, span, inst);
         } else if self.fc.*.pool.tag_of(term) == RawTermTag.error_qualified {
@@ -2843,8 +2830,8 @@ impl:calls FlowLowerer {
         dest: FlowValId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr void {
-        let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+    ) -> !LoweringErr void {
+        let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
         let word = self.ty_u64.*;
         let marker = self.emit_const_int(rid, word, 1u64, span);
         self.emit_mem_store(rid, dest, marker, word, 0i32, false, span, inst);
@@ -2860,7 +2847,7 @@ impl:calls FlowLowerer {
         ctx: FlowValId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         let word = self.ty_u64.*;
         let flags = self.emit_ptr_offset(rid, ctx, OSDC_CTX_STATE_FLAGS_OFF, word, span, inst);
         let state =
@@ -2947,7 +2934,7 @@ impl:calls FlowLowerer {
         key: FlowValId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let head =
             self.emit_mem_load(rid, ctx, OSDC_CTX_EVIDENCE_HEAD_OFF, self.ty_u64.*, false, span, inst);
         let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
@@ -2976,15 +2963,15 @@ impl:calls FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let is_cap = er.abi == .capturing or er.abi == .async_request;
         self.mark_uses_effect_rt(is_cap);
-        let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+        let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
         let op_k = effect_op_key(self.fc.*, er.operation, er.operation_arguments);
         let lexical = self.local_binding(ctx, op_k);
         let args_ptr = if er.abi == .direct and lexical.is_some() and lexical.unwrap().word_argument {
-            return error DriverErr.CompilationFailed while er.arguments.len() != 1usize;
-            let input = self.unit.*.input(er.arguments, 0usize).ok_or(DriverErr.CompilationFailed)!;
+            return error LoweringErr.InvalidLowering while er.arguments.len() != 1usize;
+            let input = self.unit.*.input(er.arguments, 0usize).ok_or(LoweringErr.InvalidLowering)!;
             self.lower_inst(rid, input)!
         } else {
             self.emit_pack_effect_args(rid, er, span, inst)!
@@ -3076,7 +3063,7 @@ impl:calls FlowLowerer {
         _ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let y_val = self.lower_inst(rid, arg)!;
         let pool = self.fc.*.pool;
         let y_raw_ty = self.unit.*.ty_of(arg).unwrap_or(self.ty_u64.*);
@@ -3104,7 +3091,7 @@ impl:calls FlowLowerer {
             return self.emit_const_unit(rid, span);
         }
 
-        let out_ptr = self.arm_out_ptr.*.ok_or(DriverErr.CompilationFailed)!;
+        let out_ptr = self.arm_out_ptr.*.ok_or(LoweringErr.InvalidLowering)!;
         self.emit_store_to_out_ptr(rid, out_ptr, y_val, y_ty, span, inst)!;
         self.emit_early_exit(rid, .ret_val, null, self.ty_unit.*, span, inst);
         self.emit_const_unit(rid, span)
@@ -3155,7 +3142,7 @@ impl:calls FlowLowerer {
         false
     }
 
-    fn prepare_drop_cells(*self, root_rid: FlowRegionId, .unit_params: bool = true) -> !DriverErr void {
+    fn prepare_drop_cells(*self, root_rid: FlowRegionId, .unit_params: bool = true) -> !LoweringErr void {
         let u = self.unit.*;
         let span = ItemRelSpan.SYNTHETIC;
         for i in 0usize..u.inst_count() {
@@ -3185,7 +3172,7 @@ impl:calls FlowLowerer {
                 if existing_temp is saved? do {
                     temp_slot = saved;
                 } else {
-                    let subj_id = IirInstId.new(subject).ok_or(DriverErr.CompilationFailed)!;
+                    let subj_id = IirInstId.new(subject).ok_or(LoweringErr.InvalidLowering)!;
                     let t_term = u.ty_of(subj_id).map(|t| t.term()).unwrap_or(TermId.ty_u64);
                     let t_sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, t_term).max(8u32);
                     temp_slot = self.alloc_root_stack_slot(t_sz, span);
@@ -3494,18 +3481,18 @@ impl:calls FlowLowerer {
         false
     }
 
-    fn emit_cleanup_drops(*self, rid: FlowRegionId, drops: InstList) -> !DriverErr void {
+    fn emit_cleanup_drops(*self, rid: FlowRegionId, drops: InstList) -> !LoweringErr void {
         let u = self.unit.*;
         for k in 0usize..drops.len() {
-            let drop_id = u.input(drops, k).ok_or(DriverErr.CompilationFailed)!;
+            let drop_id = u.input(drops, k).ok_or(LoweringErr.InvalidLowering)!;
             let _ = self.lower_inst(rid, drop_id)!;
         }
     }
 
-    fn emit_unwind_cleanup_drops(*self, rid: FlowRegionId, drops: InstList) -> !DriverErr void {
+    fn emit_unwind_cleanup_drops(*self, rid: FlowRegionId, drops: InstList) -> !LoweringErr void {
         let u = self.unit.*;
         for k in 0usize..drops.len() {
-            let drop_id = u.input(drops, k).ok_or(DriverErr.CompilationFailed)!;
+            let drop_id = u.input(drops, k).ok_or(LoweringErr.InvalidLowering)!;
             let span = u.span_of(drop_id).unwrap_or(ItemRelSpan.SYNTHETIC);
             let view = IirInstView<.unit = u> { id: drop_id }
             view match {
@@ -3526,7 +3513,7 @@ impl:calls FlowLowerer {
         cl: Cleanup,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         if not cl.unwind.is_empty() {
             self.call_facts.local_frame_est_bytes.* =
                 self.call_facts.local_frame_est_bytes.*.saturating_add(32u32);
@@ -3595,19 +3582,19 @@ impl:calls FlowLowerer {
         args: *Vec<FlowValId>,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         let u = self.unit.*;
         for i in 0usize..deliveries.len_usize() {
             let item? = u.deliveries.get(deliveries.start_usize() + i) else { continue; }
             item.source match {
                 .omitted_default_global => {},
                 .from_global_static(gref) or .from_global_val(gref) => {
-                    let decl = DeclId.new(gref.raw_u32()).ok_or(DriverErr.CompilationFailed)!;
+                    let decl = DeclId.new(gref.raw_u32()).ok_or(LoweringErr.InvalidLowering)!;
                     let addr = self.lower_static_addr(rid, decl, self.ty_u64.*, span, inst);
                     if item.source matches .from_global_val(_) {
-                        let row = self.info.*.declaration(decl).ok_or(DriverErr.CompilationFailed)!;
-                        let core = row.signature.ok_or(DriverErr.CompilationFailed)!;
-                        let ty = TypeId.from_term(self.fc.*.pool, core).ok_or(DriverErr.CompilationFailed)!;
+                        let row = self.info.*.declaration(decl).ok_or(LoweringErr.InvalidLowering)!;
+                        let core = row.signature.ok_or(LoweringErr.InvalidLowering)!;
+                        let ty = TypeId.from_term(self.fc.*.pool, core).ok_or(LoweringErr.InvalidLowering)!;
                         args.push(self.emit_mem_load(rid, addr, 0i32, ty, false, span, inst));
                     } else {
                         args.push(addr);
@@ -3643,7 +3630,7 @@ impl:calls FlowLowerer {
         deliveries: ExtraSlice,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         self.call_facts.osdc_drop_count.* += 1u32;
         let drop_sym = if witness is w? do {
             self.lookup_inst_callee_symbol(inst, w)
@@ -3685,7 +3672,7 @@ impl:calls FlowLowerer {
         deliveries: ExtraSlice,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         if step_idx >= steps.len() {
             let _ = self.emit_osdc_drop_call(rid, cur_ptr, witness, deliveries, span, inst)!;
             return;
@@ -3892,7 +3879,7 @@ impl:calls FlowLowerer {
         deliveries: ExtraSlice,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         var steps = Vec<u32>.with_capacity(if not path.is_empty() { path.len_usize() } else { 1usize });
         if not path.is_empty() {
             for si in 0usize..path.len_usize() {
@@ -3922,7 +3909,7 @@ impl:calls FlowLowerer {
         ds: DropSite,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         self.lower_drop_call_with_mode(rid, ds, span, inst, false)
     }
 
@@ -3933,7 +3920,7 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
         allow_unwind: bool,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         return self.emit_const_unit(rid, span) while ds.unwind != allow_unwind;
         let lidx = ds.local.index();
         let local_core = self.unit.*.locals.get(lidx).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
@@ -3982,7 +3969,7 @@ impl:calls FlowLowerer {
         td: TemporaryDrop,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         self.lower_drop_call_ptr_with_mode(rid, td, span, inst, false)
     }
 
@@ -3993,7 +3980,7 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
         allow_unwind: bool,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         return self.emit_const_unit(rid, span) while td.unwind != allow_unwind;
         if self.find_drop_cell(td.value.raw_u32(), u32.MAX, true, td.path) is cell? do {
             if cell.temp_slot is tslot? do {
@@ -4047,7 +4034,7 @@ impl:calls FlowLowerer {
         chk: Check,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let cond_v = self.lower_inst(rid, chk.condition)!;
         let ok_rid = self.alloc_child_region(rid, .gamma);
         let trap_rid = self.alloc_child_region(rid, .gamma);
@@ -4062,147 +4049,11 @@ impl:calls FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let sym = self.runtime_symbol("flurry_runtime_abort")!;
         self.emit_apply_direct(rid, sym, ty, Slice<FlowValId>.empty(), span, inst)
     }
 }
-
-test native_nested_effect_direct_lowering_and_u32_range {
-    std.panic.assert(is_closed_rt_primitive_name("flurry_runtime_abort"));
-    std.panic.assert(is_closed_rt_primitive_name("flurry_f32_pow"));
-    std.panic.assert(not is_closed_rt_primitive_name("user_effectful_fn"));
-
-    let source =
-        "use std.prelude.*;\n"
-        "^attrs.compilation.inline_never\n"
-        "fn scan_u32_grid(w: u32, h: u32, limit: u32) -> u32 {\n"
-        "    var acc: u32 = 0u32;\n"
-        "    for y in 0u32..h {\n"
-        "        for x in 0u32..w {\n"
-        "            acc += x + y;\n"
-        "            return acc while acc >= limit;\n"
-        "        }\n"
-        "    }\n"
-        "    acc\n"
-        "}\n"
-        "pub fn main() -> i32 {\n"
-        "    let a = scan_u32_grid(4u32, 4u32, 1000u32);\n"
-        "    let b = scan_u32_grid(10u32, 10u32, 20u32);\n"
-        "    return 1i32 while a != 48u32;\n"
-        "    return 2i32 while b != 21u32;\n"
-        "    42i32\n"
-        "}\n";
-    native_pipeline_tests
-        .assert_native_tpde_and_max_opt_exit("nested-u32-effects", source, 42i32, .sysroot = "library");
-}
-
-test native_partial_handler_word_once {
-    let source =
-        "effect visit(x: i64) -> i64;\n"
-        "fn source() -> #visit i64 {\n"
-        "    var sequence = 0i64;\n"
-        "    let a = visit(do { sequence += 1i64; sequence })#;\n"
-        "    let b = visit(do { sequence += 1i64; sequence })#;\n"
-        "    let c = visit(do { sequence += 1i64; sequence })#;\n"
-        "    if sequence == 3i64 { a + b + c } else { 0i64 }\n"
-        "}\n"
-        "fn partial() -> #visit i64 {\n"
-        "    source()# { visit(x) if x == 2i64 => 20i64, }\n"
-        "}\n"
-        "pub fn main() -> i32 {\n"
-        "    var calls = 0i64;\n"
-        "    let total = partial()# { visit(x) => { calls += 1i64; x + 8i64 }, };\n"
-        "    (total + calls).as(i32)\n"
-        "}\n";
-    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-word_once", source, 42i32);
-}
-
-test native_partial_handler_indirect {
-    let source =
-        "struct Pair { x: i64, y: i64, }\n"
-        "effect visit(p: Pair) -> i64;\n"
-        "fn source() -> #visit i64 { visit(Pair { x: 17i64, y: 25i64 })# }\n"
-        "fn partial() -> #visit i64 {\n"
-        "    source()# { visit(p) if p.x == 0i64 => p.y, }\n"
-        "}\n"
-        "pub fn main() -> i32 {\n"
-        "    let total = partial()# { visit(p) => p.x + p.y, };\n"
-        "    total.as(i32)\n"
-        "}\n";
-    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-indirect", source, 42i32);
-}
-
-test native_partial_handler_keys {
-    let source =
-        "effect visit(x: T, bias: i32) -> i32 where T;\n"
-        "fn source() -> #visit<i32> i32 { visit<i32>(23i32, 19i32)# }\n"
-        "fn partial() -> #[visit<i32>, visit<bool>] i32 {\n"
-        "    let total = source()# { visit<i32>(x, bias) if x == 0i32 => bias, };\n"
-        "    total + visit<bool>(true, 0i32)#\n"
-        "}\n"
-        "pub fn main() -> i32 {\n"
-        "    partial()# {\n"
-        "        visit<i32>(x, bias) => x + bias,\n"
-        "        visit<bool>(_, bias) => bias,\n"
-        "    }\n"
-        "}\n";
-    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-keys", source, 42i32);
-}
-
-test native_partial_handler_installed {
-    let source =
-        "^attrs.effects.direct_passing\n"
-        "effect setting() -> i32;\n"
-        "fn twice() -> #setting i32 { setting()# + setting()# }\n"
-        "fn choose(enabled: bool) -> #setting i32 {\n"
-        "    twice()# { setting() if enabled => 3i32, }\n"
-        "}\n"
-        "fn source() -> #setting i32 {\n"
-        "    choose(false)# + choose(true)# + setting()#\n"
-        "}\n"
-        "pub fn main() -> i32 {\n"
-        "    var installed = 0i32;\n"
-        "    let total = source()# { setting() => { installed += 1i32; 12i32 }, };\n"
-        "    if installed == 1i32 { total } else { 0i32 }\n"
-        "}\n";
-    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-installed", source, 42i32);
-}
-
-test native_partial_handler_capture_resume {
-    let source =
-        "effect step(x: i32, catch k: Continuation) -> i32;\n"
-        "fn source() -> #step i32 {\n"
-        "    let first = step(1i32)#;\n"
-        "    let second = step(first)#;\n"
-        "    step(second)# + 1i32\n"
-        "}\n"
-        "fn partial() -> #step i32 {\n"
-        "    source()# { step(x, k) if x == 11i32 => { resume (x + 20i32); }, }\n"
-        "}\n"
-        "pub fn main() -> i32 {\n"
-        "    partial()# { step(x, k) => { resume (x + 10i32); }, }\n"
-        "}\n";
-    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-capRes", source, 42i32);
-}
-
-test native_partial_handler_capture_abandon {
-    let source =
-        "effect step(x: i32, catch k: Continuation) -> i32;\n"
-        "fn source() -> #step i32 {\n"
-        "    step(20i32)# + 100i32\n"
-        "}\n"
-        "fn partial() -> #step i32 {\n"
-        "    source()# { step(x, k) if x < 10i32 => { resume (x + 7i32); }, }\n"
-        "}\n"
-        "pub fn main() -> i32 {\n"
-        "    partial()# { step(x, _) => x + 22i32, }\n"
-        "}\n";
-    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-capNo", source, 42i32);
-}
-
--- Audit the suspended-operation ABI on either side of the handler boundary.
--- The async frontend's AsyncHandle<T> delivery is a separate contract.
 test native_partial_handler_async_forwarding_edge {
     var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let symbol = fc.strings.intern("async_handler_probe").unwrap();
@@ -4258,7 +4109,7 @@ test native_partial_handler_async_forwarding_edge {
     var synth = native_lower.EffectSynthContext.new();
     let _ =
         native_lower
-            .lower_unit_structured(
+            .lower_codegen_unit(
                 fc.ref,
                 u.ref,
                 syms.ref,
@@ -4288,4 +4139,10 @@ test native_partial_handler_async_forwarding_edge {
     }
     std.panic.assert_eq(arms, 2usize);
     std.panic.assert_eq(forwards, 1usize);
+}
+
+test closed_runtime_primitives_distinguish_user_calls {
+    std.panic.assert(is_closed_rt_primitive_name("flurry_runtime_abort"));
+    std.panic.assert(is_closed_rt_primitive_name("flurry_f32_pow"));
+    std.panic.assert(not is_closed_rt_primitive_name("user_effectful_fn"));
 }

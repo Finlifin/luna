@@ -25,6 +25,7 @@ use luna_flow_ir.{
 }
 use regs.{CondCode, Gpr64, MemAddr}
 use luna_mach_ir.{TPDE_BANK_GPR, TpdeLoopPinSet}
+use std.collections.HashSet;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use tpde_regcache.{TpdeCtx, align_up_u32, map_tpde_enc, map_tpde_enc_err}
@@ -482,9 +483,9 @@ where
         let scrut_v? = graph.packet_val_in(pkt, 0usize) else {
             return error X86CodegenErr.MalformedFlowGraph;
         }
-        let num_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+        let raw_num_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
         let def_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
-        if pkt.aux.len_usize() < 2usize + 2usize * num_cases {
+        if pkt.aux.len_usize() < 2usize + 2usize * raw_num_cases {
             return error X86CodegenErr.MalformedFlowGraph;
         }
         let merge_off = self.ensure_scalar_home_off(out_slot)!;
@@ -493,17 +494,36 @@ where
         self.try_materialize_slot_into(self.val_slot_of(scrut_v), Gpr64.r11)!;
         self.try_spill_all_non_fixed()!;
 
-        var tags = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(num_cases)!;
-        var arm_rids = Vec<FlowRegionId, .A = A, .allocator = alloc>.try_with_capacity(num_cases)!;
-        var arm_lbls = Vec<LabelId, .A = A, .allocator = alloc>.try_with_capacity(num_cases)!;
-        for ci in 0usize..num_cases {
-            let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32);
+        let domain = graph.switch_tag_domain(scrut_v);
+        if domain.width == 1u32 {
+            self.code.try_and_ri32(Gpr64.r11, 1i32)!;
+        } else if domain.width <= 32u32 {
+            if domain.signed and domain.width < 32u32 {
+                let count = (64u32 - domain.width).as(u6);
+                self.code.try_shl_ri8(Gpr64.r11, count)!;
+                self.code.try_sar_ri8(Gpr64.r11, count)!;
+            }
+            when {
+                domain.signed or domain.width == 32u32 => self.code.try_mov_rr32(Gpr64.r11, Gpr64.r11)!,
+                domain.width == 8u32 => self.code.try_movzx_r64_r8(Gpr64.r11, Gpr64.r11)!,
+                else => self.code.try_movzx_r64_r16(Gpr64.r11, Gpr64.r11)!,
+            }
+        }
+
+        var seen = HashSet<u32, .A = A, .allocator = alloc>.try_with_capacity(raw_num_cases)!;
+        var tags = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(raw_num_cases)!;
+        var arm_rids = Vec<FlowRegionId, .A = A, .allocator = alloc>.try_with_capacity(raw_num_cases)!;
+        var arm_lbls = Vec<LabelId, .A = A, .allocator = alloc>.try_with_capacity(raw_num_cases)!;
+        for ci in 0usize..raw_num_cases {
+            let tag_i = domain.case_word(graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32));
             let arm_raw = graph.packet_aux(pkt, 3usize + 2usize * ci).unwrap_or(0u32);
             let arm_rid? = FlowRegionId.new(arm_raw) else { return error X86CodegenErr.MalformedFlowGraph; }
+            continue while not seen.try_insert(tag_i)!;
             tags.try_push(tag_i)!;
             arm_rids.try_push(arm_rid)!;
             arm_lbls.try_push(map_tpde_enc(self.code.try_alloc_label())!)!;
         }
+        let num_cases = tags.len();
         let def_lbl = map_tpde_enc(self.code.try_alloc_label())!;
         let join_lbl = map_tpde_enc(self.code.try_alloc_label())!;
 

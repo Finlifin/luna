@@ -1561,3 +1561,6 @@ derive Clone, Copy, Eq, Debug for FlowPacket;
 unsafe impl Send for FlowPacket {}
 
 unsafe impl Sync for FlowPacket {}
+
+-- Discriminator for target-specific AArch64 intrinsic packets.
+pub const FLOW_INTRINSIC_AARCH64_MAGIC: u32 = 0xAA64_0000u32;

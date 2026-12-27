@@ -5316,3 +5316,65 @@ test unknown_memory_does_not_prove_a_private_access_is_disjoint {
     std.panic.assert(not mem_accesses_separated(g.ref, ld, st));
     std.panic.assert(not mem_accesses_separated(g.ref, st, ld));
 }
+
+test inlining_binds_memory_to_actual_roots_and_falls_back_on_aliases {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let access = [0u32, 8u32];
+    var callee = FlowGraph.new(tests.test_phys_key(1443u32), SymId.empty);
+    let p = callee.alloc_region_arg_val().unwrap();
+    let q = callee.alloc_region_arg_val().unwrap();
+    let cr = region(callee.ref, .fn_region, null, [p.raw_u32(), q.raw_u32()].as_slice());
+    callee.root_region = cr;
+    let _shared = callee.push_state_chain(StateChainKind.mem_disjoint(0u32));
+    let p_chain = callee.push_state_chain(StateChainKind.mem_disjoint(1u32));
+    let load = stateful_node(
+        callee.ref, cr, .mem_load, ty, [p].as_slice(), [p_chain].as_slice(), [ty].as_slice(),
+        [p_chain].as_slice(), access.as_slice(),
+    );
+    set_region(callee.ref, cr, null, [load.raw_u32()].as_slice(), [value(load).raw_u32()].as_slice());
+    var summary = inline_summary.build_inline_summary(
+        callee.ref, .normal, inline_summary.IsaFeatureMask.BASELINE, 0u32, false, 16u32,
+    );
+    let config = inline_summary.InlineGateConfig {
+        caller_features: inline_summary.IsaFeatureMask.BASELINE,
+        caller_budget: inline_summary.FrameBudget { current_est_bytes: 0u32, certified_max_bytes: null },
+        caller_is_cold: false, current_depth: 0u32, cost_budget: 32u32,
+    }
+    for mode in 0usize..3usize {
+        var g = FlowGraph.new(tests.test_phys_key(1444u32 + mode.as(u32)), SymId.empty);
+        let x = g.alloc_region_arg_val().unwrap();
+        let y = g.alloc_region_arg_val().unwrap();
+        let r = region(g.ref, .fn_region, null, [x.raw_u32(), y.raw_u32()].as_slice());
+        g.root_region = r;
+        let shared = g.push_state_chain(StateChainKind.mem_disjoint(0u32));
+        let expected = if mode == 2usize {
+            shared
+        } else {
+            let _other = g.push_state_chain(StateChainKind.mem_disjoint(1u32));
+            let actual = g.push_state_chain(StateChainKind.mem_disjoint(2u32));
+            let _prior = stateful_node(
+                g.ref, r, .mem_store, ty, [y, x].as_slice(), [actual].as_slice(),
+                Slice<TypeId>.empty(), [actual].as_slice(), access.as_slice(),
+            );
+            if mode == 0usize { actual } else { shared }
+        }
+        let second = if mode == 1usize { y } else { x }
+        let call = stateful_node(
+            g.ref, r, .apply_direct, ty, [y, second].as_slice(), [shared].as_slice(), [ty].as_slice(),
+            [shared].as_slice(), [0u32].as_slice(),
+        );
+        var nodes = Vec<u32>.new();
+        if mode != 2usize { nodes.push(0u32); }
+        nodes.push(call.raw_u32());
+        set_region(g.ref, r, null, nodes.as_slice(), [value(call).raw_u32()].as_slice());
+        let result = inline_summary.try_splice_lambda_into_call(g.ref, call, summary.ref, config, false) match {
+            ok! => ok,
+            error _ => std.panic.panic("state remapping failed"),
+        }
+        let packet = g.decode_packet(result.result_node.unwrap()).unwrap();
+        std.panic.assert_eq(g.packet_val_in(packet, 0usize), y);
+        std.panic.assert_eq(g.packet_state_in(packet, 0usize), expected);
+        std.panic.assert_eq(g.packet_state_out(packet, 0usize), expected);
+    }
+}

@@ -110,7 +110,7 @@ pub use tpde.{
     compute_canonical_section_digest,
     try_compile_flow_tpde_aarch64,
 }
-pub use tpde_control.FLOW_INTRINSIC_AARCH64_MAGIC;
+pub use luna_flow_ir.FLOW_INTRINSIC_AARCH64_MAGIC;
 
 use enum_ordinal_tests;
 use tests;

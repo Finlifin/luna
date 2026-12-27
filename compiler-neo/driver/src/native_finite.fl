@@ -13,7 +13,7 @@ use luna_flow_ir.{
 }
 use luna_iir.IirUnit;
 use luna_pool.{TermId, RuntimeEnvId, TypeId}
-use native_rodata.RodataTable;
+use luna_flow_ir.native_rodata.RodataTable;
 use std.prelude.*;
 
 struct Cell {
@@ -662,12 +662,12 @@ fn fold_byte_selections(
             for i in copied..k { nodes.push(g.extra_word(start + i).unwrap()); }
             if byte_dispatch(g, rid, k + 1usize, src, id, bytes.as_slice(), imports.as_slice(), data) is pair? do {
                 let (plan, routes) = pair;
-                let map = data.intern_byte_map(fc, routes)!;
+                let map = data.intern_byte_map(fc, routes)! { _ => return error DriverErr.CompilationFailed, }
                 let slot = imports.len().as(u32);
                 imports.push(map);
                 emit_dispatch(fc, g, nodes.ref, src, plan, slot)!;
             }
-            let sym = data.intern_byte_map(fc, bytes)!;
+            let sym = data.intern_byte_map(fc, bytes)! { _ => return error DriverErr.CompilationFailed, }
             let index = imports.len().as(u32);
             imports.push(sym);
             let _ = emit_lookup(fc, g, rid, nodes.ref, src, id, index)!;

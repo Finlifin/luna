@@ -4,7 +4,7 @@
     核心不变量（对齐 Design Spec 02 §5）：
     - 强制通过 5 条硬门禁：① DR-0017 ISA 特性超集门禁；② `CertifiedBound` 单调帧上界守卫；
       ③ 显式 `never`/`cold`/递归深度上限；④ 内容哈希 `summary_hash` 缓存依赖登记；
-      ⑤ `FlowTx` 事务内直接拼接 `Lambda` 子图（零 CFG 拆分、零 Phi 修复）并合并 OSDC `DropNode`。
+      ⑤ `FlowTx` 事务内直接拼接 `Lambda` 子图（零 CFG 拆分、零 Phi 修复）并保留各自的 OSDC `DropNode`。
 -}
 use builtin.math.bit_and;
 use errors.FlowErr;
@@ -109,6 +109,7 @@ unsafe impl Sync for FrameBudget {}
 
 pub struct FrozenFlowNode {
     pub orig_node_raw: u32,
+    pub env: luna_pool.RuntimeEnvId,
     pub op: FlowOpKind,
     pub flags: FlowNodeFlags,
     pub result_ty: TypeId,
@@ -133,6 +134,7 @@ where
     pub node_count: u32,
     pub region_count: u32,
     pub state_chain_count: u32,
+    origins: Vec<inline_chains.Origin, .A = A, .allocator = allocator>,
     pub arg_vals: Vec<u32, .A = A, .allocator = allocator>,
     pub nodes: Vec<FrozenFlowNode, .A = A, .allocator = allocator>,
     pub extra: Vec<u32, .A = A, .allocator = allocator>,
@@ -444,6 +446,7 @@ where
                     .try_push(
                         FrozenFlowNode {
                             orig_node_raw: nid.raw_u32(),
+                            env: graph.env_of(nid).unwrap(),
                             op: hot.op,
                             flags: hot.flags,
                             result_ty: hot.result_ty,
@@ -461,6 +464,11 @@ where
         node_count: if has_slice { live_count } else { 0u32 },
         region_count: if has_slice { graph.region_count().as(u32) } else { 0u32 },
         state_chain_count: if has_slice { graph.state_chain_count().as(u32) } else { 0u32 },
+        origins: if has_slice {
+            inline_chains.origins(graph)!
+        } else {
+            Vec<inline_chains.Origin, .A = A, .allocator = alloc>.new()
+        },
         arg_vals: frozen_args,
         nodes: frozen,
         extra: frozen_extra,
@@ -610,7 +618,6 @@ fn try_splice_lambda_body(
     apply_node: FlowNodeId,
     apply_hot: FlowNodeHotRow,
     callee: *InlineSummary<.A = A, .allocator = alloc>,
-    caller_has_drop_node: bool,
 ) -> ![AllocErr, FlowErr] SpliceReport
 where
     A: Type,
@@ -619,9 +626,11 @@ where
 {
     let target_region = apply_hot.region;
     let slice_ref = callee.body_slice;
+    return error FlowErr.InlineRejected while slice_ref.region_count.* > 1u32;
 
     -- β-归约值替换表：先将 callee 根区域形参映射到 apply_direct 实参，再增量登记拼接节点的输出值！
     var val_remap = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
+    var actuals = Vec<FlowValId, .A = A, .allocator = alloc>.new();
     if caller.decode_packet(apply_node) is apply_pkt? do {
         let n_bind = if slice_ref.arg_vals.len() < apply_pkt.val_in.len_usize() {
             slice_ref.arg_vals.len()
@@ -631,24 +640,25 @@ where
         for k in 0usize..n_bind {
             let formal_raw = slice_ref.arg_vals[k].*;
             if caller.packet_val_in(apply_pkt, k) is actual_v? do {
+                actuals.try_push(actual_v)!;
                 val_remap.try_push((formal_raw, actual_v.raw_u32()))!;
             }
         }
     }
 
+    return error FlowErr.InvalidSummary while actuals.len() != slice_ref.arg_vals.len();
+    let chains = inline_chains.map_call(caller, target_region, slice_ref.origins.as_slice(), actuals.as_slice())!;
     var spliced: u32 = 0u32;
-    var merged_drops: u32 = 0u32;
+    -- The presence of a caller drop alone cannot prove equivalence.
+    let merged_drops = 0u32;
     var last_node: ?FlowNodeId = null;
     var spliced_ids = Vec<u32, .A = A, .allocator = alloc>.new();
 
     for i in 0usize..slice_ref.nodes.len() {
         let fnode = slice_ref.nodes[i].*;
 
-        -- Proposal 0004 §3.3: 双侧均含 OSDC DropNode 时合并进调用方单个 DropNode（零额外入出链！）
-        if fnode.is_drop_node and caller_has_drop_node {
-            merged_drops += 1u32;
-            continue;
-        }
+        -- A cleanup belongs to a particular captured frame. A caller
+        -- having another drop site is insufficient evidence to remove it.
         var mapped_data = fnode.data;
         var mapped_is_packet = false;
         if fnode.flags.is_packet and fnode.packet_extra.len() > 0u32 {
@@ -672,6 +682,18 @@ where
                         pkt_words.set(vi, new_v);
                     }
                 }
+            }
+            return error FlowErr.InvalidSummary while pkt_words.len() < 4usize;
+            let sin = 4usize + pkt_words[0usize].*.as(usize);
+            let nsi = pkt_words[1usize].*.as(usize);
+            let sout = sin + nsi + pkt_words[2usize].*.as(usize);
+            let nso = pkt_words[3usize].*.as(usize);
+            return error FlowErr.InvalidSummary while sout + nso > pkt_words.len();
+            for j in 0usize..(nsi + nso) {
+                let offset = if j < nsi { sin + j } else { sout + j - nsi }
+                let old = pkt_words.get(offset).unwrap().as(usize);
+                let dest = chains.get(old).ok_or(FlowErr.InvalidSummary)!;
+                pkt_words.set(offset, dest.raw_u32());
             }
             let es = caller.try_push_extra_words(pkt_words.as_slice())!;
             mapped_data = pack2(es.start(), es.len());
@@ -706,7 +728,7 @@ where
                         dialect_op: null,
                         proof_tag: 0u32,
                     },
-                    luna_pool.RuntimeEnvId.empty,
+                    fnode.env,
                 )!;
         if FlowValId.out_at(fnode.orig_node_raw) is old_out? do {
             if FlowValId.out_at(pushed.raw_u32()) is new_out? do {
@@ -714,7 +736,7 @@ where
             }
         }
         spliced_ids.try_push(pushed.raw_u32())!;
-        last_node = pushed;
+        if not fnode.is_drop_node { last_node = pushed; }
         spliced += 1u32;
     }
 
@@ -847,8 +869,11 @@ where
     let is_apply = apply_hot.op.code() == FlowOpKind.apply_direct.code();
     return error FlowErr.InlineRejected while not is_apply;
 
+    -- Keep the legacy hint for clients that supplied it before cleanup roots
+    -- became distinct. It cannot authorize removing a callee cleanup.
+    let _ = caller_has_drop_node;
     let tx = caller.begin_tx();
-    let res = try_splice_lambda_body(caller, apply_node, apply_hot, callee, caller_has_drop_node);
+    let res = try_splice_lambda_body(caller, apply_node, apply_hot, callee);
     res match {
         report! => {
             tx.commit(caller);

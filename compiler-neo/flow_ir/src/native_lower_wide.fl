@@ -4,11 +4,12 @@
     Calls return a pair of registers that the backend spills into a slot.
 -}
 use luna_base.ItemRelSpan;
-use luna_flow_ir.{FlowCmpKind, FlowIntBinOp, FlowRegionId, FlowValId}
+use ids.{FlowRegionId, FlowValId}
+use ops.{FlowCmpKind, FlowIntBinOp}
 use luna_iir.IirInstId;
 use luna_pool.{TermId, TypeId}
 use native_lower.FlowLowerer;
-use requests.DriverErr;
+use errors.LoweringErr;
 use std.prelude.*;
 
 fn wide_integer(t: TermId) -> bool = t == TermId.ty_u128 or t == TermId.ty_i128;
@@ -67,7 +68,7 @@ impl:wide FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let word = self.ty_u64.*;
         let low = self.emit_mem_load(rid, input, 0i32, word, false, span, inst);
         let high = self.emit_mem_load(rid, input, 8i32, word, false, span, inst);
@@ -76,7 +77,7 @@ impl:wide FlowLowerer {
         let count = if op == .bit_popcnt {
             self.emit_int_binop(rid, .int_add, .wrapping, word, a, b, span, inst)
         } else {
-            return error DriverErr.CompilationFailed while op != .bit_lzcnt and op != .bit_tzcnt;
+            return error LoweringErr.InvalidLowering while op != .bit_lzcnt and op != .bit_tzcnt;
             let leading = op == .bit_lzcnt;
             let first = if leading { b } else { a }
             let other = if leading { a } else { b }
@@ -102,7 +103,7 @@ impl:wide FlowLowerer {
         amount: FlowValId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let word = self.ty_u64.*;
         let ah = self.emit_mem_load(rid, a, 8i32, word, false, span, inst);
         let al = self.emit_mem_load(rid, a, 0i32, word, false, span, inst);
@@ -185,7 +186,7 @@ impl:wide FlowLowerer {
         checked: bool,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         if op == .int_add or op == .int_sub {
             let (low, high, overflow) = self.wide_add_sub(
                 rid, op, lhs, rhs, ty.term() == TermId.ty_i128, checked, span, inst,
@@ -212,7 +213,7 @@ impl:wide FlowLowerer {
             .int_mul => 2u64,
             .int_udiv or .int_sdiv => 3u64,
             .int_urem or .int_srem => 4u64,
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error LoweringErr.InvalidLowering,
         }
         let mode = code + (ty.term() == TermId.ty_i128).select(8u64, 0u64) + checked.select(16u64, 0u64);
         let flags = self.emit_const_int(rid, self.ty_u64.*, mode, span);
@@ -228,7 +229,7 @@ impl:wide FlowLowerer {
         rhs: FlowValId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let word = self.ty_u64.*;
         let flag = self.ty_bool.*;
         let ah = self.emit_mem_load(rid, lhs, 8i32, word, false, span, inst);

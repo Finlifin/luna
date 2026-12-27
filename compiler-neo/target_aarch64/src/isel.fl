@@ -76,7 +76,7 @@ use luna_mach_ir.{
 use regs.{CondCode, ShiftType}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
-use tpde_control.FLOW_INTRINSIC_AARCH64_MAGIC;
+use luna_flow_ir.FLOW_INTRINSIC_AARCH64_MAGIC;
 
 {- Canonical AArch64 `MachIR` instruction opcodes (`u16` wire codes). -}
 ^attrs.layout.base_type(u16)

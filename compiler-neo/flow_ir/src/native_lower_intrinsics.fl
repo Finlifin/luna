@@ -1,5 +1,5 @@
 {-
-    `luna_driver.native_lower_intrinsics` — Categorized `IntrinsicOperation` and
+    `luna_flow_ir.native_lower_intrinsics` — Categorized `IntrinsicOperation` and
     `X86` architectural lowering (`impl:intrinsics`):
     - Narrow-width-exact wrapping arithmetic, shift-count masking, and `8/16/32/64`-bit
       `popcnt`/`tzcnt`/`lzcnt`/`bswap` bitops;
@@ -14,24 +14,11 @@
 -}
 use luna_base.ItemRelSpan;
 use luna_body_ir.IntrinsicOperation;
-use luna_flow_ir.{
-    FlowAtomicOp,
-    FlowAtomicOrdering,
-    FlowCmpKind,
-    FlowCpuHint,
-    FlowFloatBinOp,
-    FlowFloatUnOp,
-    FlowIntBinOp,
-    FlowNodeFlags,
-    FlowNodeId,
-    FlowRegionId,
-    FlowValId,
-    SimdSubOp,
-    StateChainId,
-}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use ops.{FlowAtomicOp, FlowAtomicOrdering, FlowCmpKind, FlowCpuHint, FlowFloatBinOp, FlowFloatUnOp, FlowIntBinOp, FlowNodeFlags, SimdSubOp}
 use luna_iir.{Call, IirInstId}
 use luna_pool.{RawTermTag, TermId, TypeId}
-use luna_target_aarch64.FLOW_INTRINSIC_AARCH64_MAGIC;
+use ops.FLOW_INTRINSIC_AARCH64_MAGIC;
 use native_lower.{
     FlowLowerer,
     float_bit_width,
@@ -46,7 +33,7 @@ use native_lower.{
     unsigned_narrow_mask,
 }
 use native_lower_wide.wide_integer;
-use requests.DriverErr;
+use errors.LoweringErr;
 use std.prelude.*;
 
 -- `#682` extended `SimdSubOp` codes (`31..=50`) kept as named constants for cross-crate sync.
@@ -264,7 +251,7 @@ impl:intrinsics FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let exp_slot = self.alloc_root_stack_slot(8u32, span);
         let init_v =
             self
@@ -383,7 +370,7 @@ impl:intrinsics FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr ?FlowValId {
+    ) -> !LoweringErr ?FlowValId {
         let ord_at = |idx: usize| -> u32 {
             self
                 .unit
@@ -549,7 +536,7 @@ impl:intrinsics FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr ?FlowValId {
+    ) -> !LoweringErr ?FlowValId {
         if intrinsic_wrapping_binop(op) is bop? do {
             return null while args.len() < 2usize;
             if wide_integer(ty.term()) {
@@ -798,7 +785,7 @@ impl:intrinsics FlowLowerer {
         }
         if op == .integer_representation {
             let source = self.intrinsic_arg_term(call, 0usize);
-            return error DriverErr.CompilationFailed while args.len() != 1usize
+            return error LoweringErr.InvalidLowering while args.len() != 1usize
                 or ty.term() != TermId.ty_u128
                 or (source != TermId.ty_usize and source != TermId.ty_isize);
 
@@ -828,7 +815,7 @@ impl:intrinsics FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let one_bits = if fb == 32u32 { 0x3F80_0000u64 } else { 0x3FF0_0000_0000_0000u64 }
         let one_f = self.emit_inline(rid, .const_float, ty, one_bits, span, null);
         let zero_i = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
@@ -947,7 +934,7 @@ impl:intrinsics FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr ?FlowValId {
+    ) -> !LoweringErr ?FlowValId {
         let fb? = float_bit_width(ty.term()) else { return null; }
         let uop: ?FlowFloatUnOp = op match {
             .float_sqrt => FlowFloatUnOp.sqrt,
@@ -1107,7 +1094,7 @@ impl:intrinsics FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr ?FlowValId {
+    ) -> !LoweringErr ?FlowValId {
         return null while not exp_v.is_node_out();
         let eid? = FlowNodeId.from_index(exp_v.slot_index()) else { return null; }
         let ehot? = self.graph.hot_row(eid) else { return null; }
@@ -1320,7 +1307,7 @@ impl:intrinsics FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let t_rid = self.alloc_child_region(rid, .gamma);
         let f_rid = self.alloc_child_region(rid, .gamma);
         self.set_region_results(t_rid, [yes_v].as_slice())!;
@@ -1425,7 +1412,7 @@ impl:intrinsics FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let w = int_bit_width(ty.term()).unwrap_or(64u32);
         let is_s = is_signed_int_term(ty.term());
         if not is_s {
@@ -1661,7 +1648,7 @@ impl:intrinsics FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let w = int_bit_width(ty.term()).unwrap_or(64u32);
         let mask_sh = self.emit_const_int(rid, self.ty_u64.*, (w - 1u32).as(u64), span);
         let sh =
@@ -1761,10 +1748,10 @@ impl:intrinsics FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr ?FlowValId {
+    ) -> !LoweringErr ?FlowValId {
         let pool = self.fc.*.pool;
         return null while pool.tag_of(ty.term()) != RawTermTag.optional;
-        let dst_term = TermId.from_raw(pool.data_of(ty.term())).ok_or(DriverErr.CompilationFailed)!;
+        let dst_term = TermId.from_raw(pool.data_of(ty.term())).ok_or(LoweringErr.InvalidLowering)!;
         let src_term = self.intrinsic_arg_term(call, 0usize);
         let dst_ty = TypeId.from_term(pool, dst_term).unwrap_or(self.ty_u64.*);
 
@@ -2979,7 +2966,7 @@ impl:intrinsics FlowLowerer {
         len: FlowValId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let word = self.ty_u64.*;
         let flag = self.ty_bool.*;
         let inside = self.emit_scalar_cmp(rid, .ult, flag, pos, len, span, inst);
@@ -3017,7 +3004,7 @@ impl:intrinsics FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr ?FlowValId {
+    ) -> !LoweringErr ?FlowValId {
         if intrinsic_rt_mem_symbol(op) is rt_name? do {
             let sym = self.runtime_symbol(rt_name)!;
             return self.emit_apply_direct(rid, sym, ty, args, span, inst);
@@ -3027,7 +3014,7 @@ impl:intrinsics FlowLowerer {
                 if args.len()
                     >= 1usize => self.emit_mem_load(rid, args[0usize].*, 8i32, ty, false, span, inst),
             .str_byte or .str_slice => {
-                return error DriverErr.CompilationFailed while args.len() < 2usize
+                return error LoweringErr.InvalidLowering while args.len() < 2usize
                     or (op == .str_slice and args.len() < 3usize);
                 let word = self.ty_u64.*;
                 let flag = self.ty_bool.*;
@@ -3169,7 +3156,7 @@ impl:intrinsics FlowLowerer {
         rid: FlowRegionId,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         if self.active_ctx.* is ctx_arg? do {
             let ctx_slot = self.alloc_root_stack_slot(8u32, span);
             self.emit_mem_store(rid, ctx_slot, ctx_arg, self.ty_u64.*, 0i32, false, span, origin);
@@ -3193,7 +3180,7 @@ impl:intrinsics FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr ?FlowValId {
+    ) -> !LoweringErr ?FlowValId {
         op match {
             .cont_resume_raw if args.len() >= 3usize => {
                 self.mark_uses_effect_rt(true);
@@ -3726,10 +3713,10 @@ impl:intrinsics FlowLowerer {
         call: Call,
         ty: TypeId,
         span: ItemRelSpan,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         var args = Vec<FlowValId>.with_capacity(call.arguments.len());
         for i in 0usize..call.arguments.len() {
-            let child = self.unit.*.input(call.arguments, i).ok_or(DriverErr.CompilationFailed)!;
+            let child = self.unit.*.input(call.arguments, i).ok_or(LoweringErr.InvalidLowering)!;
             args.push(self.lower_inst(rid, child)!);
         }
         let extra = self.unit.*.extra_slice();
@@ -3778,14 +3765,14 @@ impl:intrinsics FlowLowerer {
             }
             if xop == .x86_rdtsc {
                 if not args.is_empty() or ty.term() != TermId.ty_u64 {
-                    return error codegen
-                        .failure(
+                    luna_fcu.report_codegen_failure(
                             self.fc.*,
                             self.unit.*.key.decl.*,
                             "native intrinsic",
                             "rdtsc requires no arguments and returns u64",
                             .at = span,
                         );
+                        return error LoweringErr.InvalidLowering;
                 }
                 let st = [self.state_plan.io_chain.*];
                 let (_, result) =
@@ -3926,26 +3913,26 @@ impl:intrinsics FlowLowerer {
 
         if target_decl_name == "X86" or (op_opt.is_some() and op_opt.unwrap().family() == "X86") {
             let detail = if op_opt is op? do { op.member() } else { "unknown X86 variant" }
-            return error codegen
-                .failure(
+            luna_fcu.report_codegen_failure(
                     self.fc.*,
                     self.unit.*.key.decl.*,
                     "native X86 intrinsic lowering",
                     detail,
                     .at = span,
                 );
+                return error LoweringErr.InvalidLowering;
         }
 
         if target_decl_name == "Scalar" or (op_opt.is_some() and op_opt.unwrap().family() == "Scalar") {
             let detail = if op_opt is op? do { op.member() } else { "unknown Scalar variant" }
-            return error codegen
-                .failure(
+            luna_fcu.report_codegen_failure(
                     self.fc.*,
                     self.unit.*.key.decl.*,
                     "native scalar intrinsic lowering",
                     detail,
                     .at = span,
                 );
+                return error LoweringErr.InvalidLowering;
         }
         let target_sym = self.lookup_decl_symbol(call.target);
         let imp_idx = self.intern_import(target_sym);
@@ -3974,138 +3961,4 @@ impl:intrinsics FlowLowerer {
                 );
         fv
     }
-}
-
-test native_simd_insert_preserves_all_other_lanes {
-    let source =
-        "use std.simd.Simd;\n"
-        "^attrs.compilation.inline_never\n"
-        "fn change(index: usize) -> bool {\n"
-        "    let narrow = Simd<u8, 4>.splat(231u8);\n"
-        "    let single = Simd<i16, 8>.splat(2177i16);\n"
-        "    let packet = Simd<u32, 8>.splat(7777777u32);\n"
-        "    let wide = Simd<u64, 16>.splat(0x100000005u64);\n"
-        "    let fp = Simd<f32, 8>.splat(2.5f32);\n"
-        "    let pair = Simd<f64, 2>.splat(12.25f64);\n"
-        "    if index >= 16usize {\n"
-        "        return wide.with(index, 3u64).is_none() and wide.get(index).is_none();\n"
-        "    }\n"
-        "    let a = narrow.with(index % 4usize, 5u8).unwrap();\n"
-        "    let b = single.with(index % 8usize, -11i16).unwrap();\n"
-        "    let c = packet.with(index % 8usize, 42u32).unwrap();\n"
-        "    let d = wide.with(index, 0x20000000Au64).unwrap();\n"
-        "    let e = fp.with(index % 8usize, -5.25f32).unwrap();\n"
-        "    let f = pair.with(index % 2usize, -3.5f64).unwrap();\n"
-        "    for k in 0usize..16usize {\n"
-        "        return false while wide.get(k).unwrap() != 0x100000005u64;\n"
-        "        return false while d.get(k).unwrap() != (if index == k { 0x20000000Au64 } else { 0x100000005u64 });\n"
-        "    }\n"
-        "    a.get(index % 4usize).unwrap() == 5u8 and b.get(index % 8usize).unwrap() == -11i16\n"
-        "        and c.get(index % 8usize).unwrap() == 42u32 and e.get(index % 8usize).unwrap() == -5.25f32\n"
-        "        and f.get(index % 2usize).unwrap() == -3.5f64\n"
-        "}\n"
-        "pub fn main() -> i32 {\n"
-        "    for k in 0usize..17usize { return 1i32 while not change(k); }\n"
-        "    return 2i32 while not change(usize.MAX);\n"
-        "    42i32\n"
-        "}\n";
-    native_pipeline_tests
-        .assert_native_tpde_and_max_opt_exit("simd-insert", source, 42i32, .sysroot = "library");
-}
-
-test native_select_uses_one_bit_for_each_lane {
-    let source =
-        "use std.simd.{Mask, Simd}\n"
-        "^attrs.compilation.inline_never\n"
-        "fn agrees(bits: u64) -> bool {\n"
-        "    let bytes = Simd<u8, 32>.splat(73u8);\n"
-        "    let words = Simd<u16, 16>.splat(0x8A7Du16);\n"
-        "    let ints = Simd<u32, 8>.splat(0x15263748u32);\n"
-        "    let longs = Simd<u64, 4>.splat(0x89ABCDEF01234567u64);\n"
-        "    let half = Simd<f32, 4>.splat(-3.25f32);\n"
-        "    let a = Mask<32>.from_bitmask(bits).select(bytes, Simd<u8, 32>.splat(199u8));\n"
-        "    let b = Mask<16>.from_bitmask(bits).select(words, Simd<u16, 16>.splat(0x2312u16));\n"
-        "    let c = Mask<8>.from_bitmask(bits).select(ints, Simd<u32, 8>.splat(0x87654321u32));\n"
-        "    let d = Mask<4>.from_bitmask(bits).select(longs, Simd<u64, 4>.splat(0x12345678ABCDEF00u64));\n"
-        "    let e = Mask<4>.from_bitmask(bits).select(half, Simd<f32, 4>.splat(2.5f32));\n"
-        "    for i in 0usize..32usize {\n"
-        "        let set = builtin.math.bit_and(bits.wrapping_shr(i.as(u32)), 1u64) != 0u64;\n"
-        "        return false while a.get(i).unwrap() != set.select(73u8, 199u8);\n"
-        "        if i < 16usize {\n"
-        "            return false while b.get(i).unwrap() != set.select(0x8A7Du16, 0x2312u16);\n"
-        "        }\n"
-        "        if i < 8usize {\n"
-        "            return false while c.get(i).unwrap() != set.select(0x15263748u32, 0x87654321u32);\n"
-        "        }\n"
-        "        if i < 4usize {\n"
-        "            return false while d.get(i).unwrap() != set.select(0x89ABCDEF01234567u64, 0x12345678ABCDEF00u64);\n"
-        "            return false while e.get(i).unwrap() != set.select(-3.25f32, 2.5f32);\n"
-        "        }\n"
-        "    }\n"
-        "    true\n"
-        "}\n"
-        "pub fn main() -> i32 {\n"
-        "    for i in 0u32..32u32 { return 1i32 while not agrees(1u64.wrapping_shl(i)); }\n"
-        "    return 2i32 while not agrees(0u64) or not agrees(u64.MAX);\n"
-        "    return 3i32 while not agrees(0xAA553CC3u64);\n"
-        "    42i32\n"
-        "}\n";
-    native_pipeline_tests
-        .assert_native_tpde_and_max_opt_exit("simd-select", source, 42i32, .sysroot = "library");
-}
-
-test native_const_float_pow_specialization_and_ieee_edges {
-    let source =
-        "^attrs.compilation.inline_never\n"
-        "fn check_f32(x: f32) -> bool {\n"
-        "    let p0 = builtin.math.pow(x, 0.0f32);\n"
-        "    let pm0 = builtin.math.pow(x, -0.0f32);\n"
-        "    let p1 = builtin.math.pow(x, 1.0f32);\n"
-        "    let pm1 = builtin.math.pow(x, -1.0f32);\n"
-        "    let p2 = builtin.math.pow(x, 2.0f32);\n"
-        "    let pm2 = builtin.math.pow(x, -2.0f32);\n"
-        "    let p3 = builtin.math.pow(x, 3.0f32);\n"
-        "    let pm3 = builtin.math.pow(x, -3.0f32);\n"
-        "    let p4 = builtin.math.pow(x, 4.0f32);\n"
-        "    let p5 = builtin.math.pow(x, 5.0f32);\n"
-        "    let p6 = builtin.math.pow(x, 6.0f32);\n"
-        "    let p7 = builtin.math.pow(x, 7.0f32);\n"
-        "    let p8 = builtin.math.pow(x, 8.0f32);\n"
-        "    let ph = builtin.math.pow(x, 0.5f32);\n"
-        "    let pmh = builtin.math.pow(x, -0.5f32);\n"
-        "    let pq = builtin.math.pow(x, 0.25f32);\n"
-        "    let p15 = builtin.math.pow(x, 1.5f32);\n"
-        "    p0 == 1.0f32 and pm0 == 1.0f32 and p1 == 4.0f32 and pm1 == 0.25f32\n"
-        "        and p2 == 16.0f32 and pm2 == 0.0625f32 and p3 == 64.0f32 and pm3 == 0.015625f32\n"
-        "        and p4 == 256.0f32 and p5 == 1024.0f32 and p6 == 4096.0f32\n"
-        "        and p7 == 16384.0f32 and p8 == 65536.0f32\n"
-        "        and ph == 2.0f32 and pmh == 0.5f32\n"
-        "        and (pq - 1.4142135f32) > -1.0e-5f32 and (pq - 1.4142135f32) < 1.0e-5f32\n"
-        "        and p15 == 8.0f32\n"
-        "}\n"
-        "^attrs.compilation.inline_never\n"
-        "fn check_edges(nz: f32, ninf: f32, qnan: f32) -> bool {\n"
-        "    let r_nz = builtin.math.pow(nz, 0.5f32)'bitvec.as(u32);\n"
-        "    let r_ninf_h = builtin.math.pow(ninf, 0.5f32)'bitvec.as(u32);\n"
-        "    let r_ninf_mh = builtin.math.pow(ninf, -0.5f32)'bitvec.as(u32);\n"
-        "    let r_nan_0 = builtin.math.pow(qnan, 0.0f32);\n"
-        "    let r_gamma = builtin.math.pow(0.5f32, 2.2f32);\n"
-        "    let r_back = builtin.math.pow(r_gamma, 1.0f32 / 2.2f32);\n"
-        "    let g_err = r_back - 0.5f32;\n"
-        "    let d4 = builtin.math.pow(2.0f64, 5.0f64);\n"
-        "    let dh = builtin.math.pow(9.0f64, 0.5f64);\n"
-        "    r_nz == 0x0000_0000u32 and r_ninf_h == 0x7F80_0000u32 and r_ninf_mh == 0x0000_0000u32\n"
-        "        and r_nan_0 == 1.0f32 and g_err > -1.0e-5f32 and g_err < 1.0e-5f32\n"
-        "        and d4 == 32.0f64 and dh == 3.0f64\n"
-        "}\n"
-        "pub fn main() -> i32 {\n"
-        "    return 1i32 while not check_f32(4.0f32);\n"
-        "    let nz = 0x8000_0000u32'bitvec.as(f32);\n"
-        "    let ninf = 0xFF80_0000u32'bitvec.as(f32);\n"
-        "    let qnan = 0x7FC0_0000u32'bitvec.as(f32);\n"
-        "    return 2i32 while not check_edges(nz, ninf, qnan);\n"
-        "    42i32\n"
-        "}\n";
-    native_pipeline_tests
-        .assert_native_tpde_and_max_opt_exit("const-float-pow", source, 42i32, .sysroot = "library");
 }

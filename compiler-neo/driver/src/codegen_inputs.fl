@@ -118,7 +118,7 @@ fn snapshot(
     .compute_digest: bool = true,
     .skip_option_target_check: bool = false,
     .remap_prefixes: ?Slice<str> = null,
-) -> &fc !DriverErr CodegenInfo {
+) -> &fc.strings'refcell !DriverErr CodegenInfo {
     let total_decls = fc.decls.first_local().as(usize) + fc.decls.len();
     var decls = Vec<CodegenDecl>.with_capacity(if compute_digest { total_decls } else { units.len() });
     var selected = Vec<DeclId>.new();

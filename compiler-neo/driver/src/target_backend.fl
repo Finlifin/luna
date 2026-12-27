@@ -43,7 +43,7 @@ use luna_target_aarch64.{
 }
 use luna_target_x86_64.{compute_canonical_section_digest, x86_opcode_mnemonic}
 use native_attrs.{aarch64_features_for, pipeline_features_for_target, x86_features_for}
-use native_lower.SyntheticFlowUnit;
+use luna_flow_ir.native_lower.SyntheticFlowUnit;
 use native_pipeline_codegen.{
     Emission,
     compile_aarch64_products,
@@ -58,9 +58,9 @@ use native_pipeline_codegen.{
     emit_user_x86,
 }
 use native_pipeline_lower.{LoweredFlowUnit, LoweredSession}
+use luna_flow_ir.native_symbols.SymSet;
 use native_rt.{
     PulledRtSummary,
-    SymSet,
     pull_required_rt_cgus_aarch64,
     pull_required_rt_cgus_x86_64,
 }

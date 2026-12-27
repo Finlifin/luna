@@ -1,0 +1,289 @@
+use engine.DriverEngine;
+use requests.{BackendKind, SemanticRequest, SessionOptions, TargetCpuProfile}
+use std.prelude.*;
+test wave23c_short_circuit_and_closure_capture_e2e {
+    let src_path = std.fmt.format("/tmp/luna-w23c-lang-{}.fl", std.process.id());
+    let source =
+        "fn mark(target: *bool) -> bool { target.* = true; true }\nstruct BoolPair { a: bool, b: bool }\npub fn main() -> i32 {\n    var touched = false;\n    let r1 = false and mark(touched.ref);\n    if r1 or touched { return 1i32; }\n    let r2 = true or mark(touched.ref);\n    if not r2 or touched { return 2i32; }\n    let r3 = true and mark(touched.ref);\n    if not r3 or not touched { return 3i32; }\n    let p = BoolPair { a: true, b: true }\n    let m1 = p match { { a, b: (x if a == x) } => x, _ => false }\n    if not m1 { return 4i32; }\n    let flag = true;\n    let c1 = || flag;\n    if not c1() { return 5i32; }\n    let x: i32 = 10i32;\n    let y: i32 = 30i32;\n    let c2 = |d: i32| x + y + d;\n    if c2(2i32) != 42i32 { return 6i32; }\n    let c0 = |v: i32| v + 1i32;\n    if c0(41i32) != 42i32 { return 7i32; }\n    let base: i32 = 100i32;\n    let outer = |k: i32| { let inner = |m: i32| base + k + m; inner(5i32) };\n    if outer(20i32) != 125i32 { return 8i32; }\n    42i32\n}\n";
+
+    var tpde_opts = SessionOptions.default_options();
+    tpde_opts.no_cache = true;
+    tpde_opts.no_sysroot = true;
+    tpde_opts.backend = BackendKind.tpde;
+    tpde_opts.opt_level = 0u8;
+    var tpde_engine = DriverEngine.new(tpde_opts);
+    tpde_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let tpde_run =
+        tpde_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(tpde_run.diagnostics.is_empty());
+    std.panic.assert_eq(tpde_run.exit_code, 42i32);
+
+    var opt_opts = SessionOptions.default_options();
+    opt_opts.no_cache = true;
+    opt_opts.no_sysroot = true;
+    opt_opts.backend = BackendKind.max_opt;
+    opt_opts.opt_level = 3u8;
+    opt_opts.target_cpu = TargetCpuProfile.x86_64_v3;
+    var opt_engine = DriverEngine.new(opt_opts);
+    opt_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let opt_run =
+        opt_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(opt_run.diagnostics.is_empty());
+    std.panic.assert_eq(opt_run.exit_code, 42i32);
+}
+
+test wave26d_native_drop_flags_cleanup_order_and_match_e2e {
+    let src_path = std.fmt.format("/tmp/luna-w26d-drop-{}.fl", std.process.id());
+    let sysroot = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let builtin_path = "compiler-neo/driver/fixtures/wave5/sysroot/builtin/lib.fl";
+    let base_builtin = std.fs.read_to_string(builtin_path)! {
+        _ => std.panic.panic("read wave5 sysroot builtin"),
+    }
+    var full_builtin = String.from_str(base_builtin.as_str());
+    full_builtin
+        .push_str(
+            "\npub trait Linear {}\n"
+            "pub trait Once :- Linear {}\n"
+            "impl Once for T where T {}\n"
+            "pub trait Clone :- Once {\n"
+            "    fn clone(*self) -> Self;\n"
+            "}\n"
+            "pub trait Copy :- Clone {}\n"
+            "impl Clone for bool { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for bool {}\n"
+            "impl Clone for i32 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for i32 {}\n"
+            "impl Clone for i64 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for i64 {}\n",
+        );
+    let source =
+        "use builtin.{Clone, Copy, Drop};\n"
+        "static var DROP_CNT: i64 = 0i64;\n"
+        "static var DROP_SEQ: i64 = 0i64;\n"
+        "fn emit_event(tag: i64) {\n"
+        "    unsafe {\n"
+        "        let old_c = DROP_CNT.ref.*;\n"
+        "        DROP_CNT.ref.* = old_c + 1i64;\n"
+        "        let old_s = DROP_SEQ.ref.*;\n"
+        "        DROP_SEQ.ref.* = old_s * 10i64 + tag;\n"
+        "    }\n"
+        "}\n"
+        "fn reset_log() {\n"
+        "    unsafe {\n"
+        "        DROP_CNT.ref.* = 0i64;\n"
+        "        DROP_SEQ.ref.* = 0i64;\n"
+        "    }\n"
+        "}\n"
+        "fn read_cnt() -> i64 {\n"
+        "    unsafe {\n"
+        "        DROP_CNT.ref.*\n"
+        "    }\n"
+        "}\n"
+        "fn read_seq() -> i64 {\n"
+        "    unsafe {\n"
+        "        DROP_SEQ.ref.*\n"
+        "    }\n"
+        "}\n"
+        "struct Probe {\n"
+        "    id: i64,\n"
+        "}\n"
+        "impl Drop for Probe {\n"
+        "    fn drop(*self) {\n"
+        "        emit_event(self.*.id);\n"
+        "    }\n"
+        "}\n"
+        "enum Holder {\n"
+        "    owned(Probe),\n"
+        "    pair(Probe, Probe),\n"
+        "    empty,\n"
+        "}\n"
+        "struct PairVal {\n"
+        "    a: Probe,\n"
+        "    b: i64,\n"
+        "}\n"
+        "struct Point {\n"
+        "    x: i64,\n"
+        "    y: i64,\n"
+        "}\n"
+        "impl Clone for Point {\n"
+        "    fn clone(*self) -> Self {\n"
+        "        self.*\n"
+        "    }\n"
+        "}\n"
+        "impl Copy for Point {}\n"
+        "struct Outer {\n"
+        "    p: Point,\n"
+        "    owned: Probe,\n"
+        "}\n"
+        "enum FailErr {\n"
+        "    Boom,\n"
+        "}\n"
+        "fn consume(p: Probe) -> i64 {\n"
+        "    p.id\n"
+        "}\n"
+        "fn check_cond_move(take: bool) -> i64 {\n"
+        "    let p = Probe { id: 1i64 };\n"
+        "    if take {\n"
+        "        return consume(p);\n"
+        "    }\n"
+        "    0i64\n"
+        "}\n"
+        "fn check_early_return_lifo() -> i64 {\n"
+        "    let a = Probe { id: 1i64 };\n"
+        "    let b = Probe { id: 2i64 };\n"
+        "    return 7i64;\n"
+        "}\n"
+        "fn check_loop_break_continue() -> i64 {\n"
+        "    var i: i64 = 0i64;\n"
+        "    while i < 3i64 {\n"
+        "        let p = Probe { id: i + 1i64 };\n"
+        "        i = i + 1i64;\n"
+        "        if i == 1i64 {\n"
+        "            continue;\n"
+        "        }\n"
+        "        if i == 2i64 {\n"
+        "            break;\n"
+        "        }\n"
+        "    }\n"
+        "    i\n"
+        "}\n"
+        "fn check_overwrite_order() -> i64 {\n"
+        "    var p = Probe { id: 1i64 };\n"
+        "    p = Probe { id: 2i64 };\n"
+        "    emit_event(9i64);\n"
+        "    p.id\n"
+        "}\n"
+        "fn return_opt_probe(flag: bool) -> ?Probe {\n"
+        "    let p = Probe { id: 3i64 };\n"
+        "    if flag {\n"
+        "        return p;\n"
+        "    }\n"
+        "    null\n"
+        "}\n"
+        "fn return_err_opt_probe(flag: bool) -> !FailErr ?Probe {\n"
+        "    let p = Probe { id: 4i64 };\n"
+        "    if flag {\n"
+        "        let opt: ?Probe = p;\n"
+        "        return opt;\n"
+        "    }\n"
+        "    error FailErr.Boom\n"
+        "}\n"
+        "fn may_fail(boom: bool) -> !FailErr i64 {\n"
+        "    if boom {\n"
+        "        return error FailErr.Boom;\n"
+        "    }\n"
+        "    1i64\n"
+        "}\n"
+        "fn check_match_opt_and_unwind(opt: ?Probe, boom: bool) -> !FailErr i64 {\n"
+        "    if opt is x? do {\n"
+        "        let v = may_fail(boom)!;\n"
+        "        return x.id + v;\n"
+        "    }\n"
+        "    0i64\n"
+        "}\n"
+        "fn check_enum_match_arms(h: Holder, take_guard: bool) -> i64 {\n"
+        "    h match {\n"
+        "        .owned(x) if take_guard => consume(x),\n"
+        "        _ => 9i64,\n"
+        "    }\n"
+        "}\n"
+        "fn check_pair_wildcard_guard(h: Holder, take: bool) -> i64 {\n"
+        "    h match {\n"
+        "        .pair(x, _) if take => consume(x),\n"
+        "        _ => 0i64,\n"
+        "    }\n"
+        "}\n"
+        "fn check_speculative_bind_lit_miss(p: PairVal) -> i64 {\n"
+        "    p match {\n"
+        "        PairVal { a: x, b: 1i64 } => consume(x),\n"
+        "        _ => 0i64,\n"
+        "    }\n"
+        "}\n"
+        "fn check_copy_agg_inside_opt(opt: ?Outer) -> i64 {\n"
+        "    opt match {\n"
+        "        Outer { p: pt, owned: _ }? => pt.x,\n"
+        "        null => 0i64,\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    reset_log();\n"
+        "    if check_cond_move(true) != 1i64 or read_cnt() != 1i64 or read_seq() != 1i64 { return 1i32; }\n"
+        "    reset_log();\n"
+        "    if check_cond_move(false) != 0i64 or read_cnt() != 1i64 or read_seq() != 1i64 { return 2i32; }\n"
+        "    reset_log();\n"
+        "    if check_early_return_lifo() != 7i64 or read_cnt() != 2i64 or read_seq() != 21i64 { return 3i32; }\n"
+        "    reset_log();\n"
+        "    if check_loop_break_continue() != 2i64 or read_cnt() != 2i64 or read_seq() != 12i64 { return 4i32; }\n"
+        "    reset_log();\n"
+        "    if check_overwrite_order() != 2i64 or read_cnt() != 3i64 or read_seq() != 192i64 { return 5i32; }\n"
+        "    reset_log();\n"
+        "    if true {\n"
+        "        let got = return_opt_probe(true);\n"
+        "        if read_cnt() != 0i64 { return 6i32; }\n"
+        "        let v = if got is p? do { p.id } else { 0i64 };\n"
+        "        if v != 3i64 { return 7i32; }\n"
+        "    }\n"
+        "    if read_cnt() != 1i64 or read_seq() != 3i64 { return 8i32; }\n"
+        "    reset_log();\n"
+        "    if true {\n"
+        "        let got: ?Probe = return_err_opt_probe(true)! { _ => null };\n"
+        "        if read_cnt() != 0i64 { return 9i32; }\n"
+        "        let v = if got is p? do { p.id } else { 0i64 };\n"
+        "        if v != 4i64 { return 10i32; }\n"
+        "    }\n"
+        "    if read_cnt() != 1i64 or read_seq() != 4i64 { return 11i32; }\n"
+        "    reset_log();\n"
+        "    let o1: ?Probe = Probe { id: 5i64 };\n"
+        "    if (check_match_opt_and_unwind(o1, true)! { _ => 99i64 }) != 99i64 or read_cnt() != 1i64 or read_seq() != 5i64 { return 12i32; }\n"
+        "    reset_log();\n"
+        "    let o2: ?Probe = Probe { id: 6i64 };\n"
+        "    if (check_match_opt_and_unwind(o2, false)! { _ => 99i64 }) != 7i64 or read_cnt() != 1i64 or read_seq() != 6i64 { return 13i32; }\n"
+        "    reset_log();\n"
+        "    if check_enum_match_arms(Holder.owned(Probe { id: 7i64 }), true) != 7i64 or read_cnt() != 1i64 or read_seq() != 7i64 { return 14i32; }\n"
+        "    reset_log();\n"
+        "    if check_enum_match_arms(Holder.owned(Probe { id: 8i64 }), false) != 9i64 or read_cnt() != 1i64 or read_seq() != 8i64 { return 15i32; }\n"
+        "    reset_log();\n"
+        "    if check_pair_wildcard_guard(Holder.pair(Probe { id: 1i64 }, Probe { id: 2i64 }), true) != 1i64 or read_cnt() != 2i64 { return 16i32; }\n"
+        "    reset_log();\n"
+        "    if check_pair_wildcard_guard(Holder.pair(Probe { id: 3i64 }, Probe { id: 4i64 }), false) != 0i64 or read_cnt() != 2i64 { return 17i32; }\n"
+        "    reset_log();\n"
+        "    if check_speculative_bind_lit_miss(PairVal { a: Probe { id: 5i64 }, b: 1i64 }) != 5i64 or read_cnt() != 1i64 or read_seq() != 5i64 { return 18i32; }\n"
+        "    reset_log();\n"
+        "    if check_speculative_bind_lit_miss(PairVal { a: Probe { id: 6i64 }, b: 2i64 }) != 0i64 or read_cnt() != 1i64 or read_seq() != 6i64 { return 19i32; }\n"
+        "    reset_log();\n"
+        "    let o3: ?Outer = Outer { p: Point { x: 77i64, y: 88i64 }, owned: Probe { id: 9i64 } };\n"
+        "    if check_copy_agg_inside_opt(o3) != 77i64 or read_cnt() != 1i64 or read_seq() != 9i64 { return 20i32; }\n"
+        "    reset_log();\n"
+        "    let o4: ?Outer = null;\n"
+        "    if check_copy_agg_inside_opt(o4) != 0i64 or read_cnt() != 0i64 { return 21i32; }\n"
+        "    42i32\n"
+        "}\n";
+
+    for mode in 0u8..2u8 {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.no_sysroot = false;
+        if mode == 0u8 {
+            opts.backend = BackendKind.tpde;
+            opts.opt_level = 0u8;
+        } else {
+            opts.backend = BackendKind.max_opt;
+            opts.opt_level = 3u8;
+            opts.target_cpu = TargetCpuProfile.x86_64_v3;
+        }
+        var engine = DriverEngine.new(opts);
+        engine.set_overlay(builtin_path, full_builtin.as_str()).unwrap();
+        engine.set_overlay(src_path.as_str(), source).unwrap();
+        let req = SemanticRequest { path: src_path.as_str(), sysroot: sysroot }
+        let reply = engine.execute_semantic(.run_cmd, req).unwrap();
+        if not reply.diagnostics.is_empty() {
+            let d = reply.diagnostics[0usize];
+            eprintln("mode={} [E{}] {}", mode, d.code.*.number, d.message.as_str());
+            std.panic.panic("wave26d diagnostics");
+        }
+        if reply.exit_code != 42i32 {
+            eprintln("mode={} exit_code={} payload={}", mode, reply.exit_code, reply.payload.as_str());
+            std.panic.panic("wave26d runtime mismatch");
+        }
+    }
+}

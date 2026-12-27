@@ -319,3 +319,5 @@ where
 }
 
 -- 校验 FlowGraph 四大核心结构不变量（区域归属、Packet 边界、状态链有效性、区域树无环）
+
+pub use native_lower.lower_codegen_unit;

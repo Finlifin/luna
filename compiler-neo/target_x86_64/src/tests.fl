@@ -120,7 +120,7 @@ use luna_pipeline.{
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use regs.{ActiveMaskReg, CondCode, Gpr64, IndexReg, KMaskReg, MemAddr, OpSize, Scale, XmmReg, YmmReg, ZmmReg}
 use relax.{LayoutEdit, try_record_branches}
-use simd_swizzle_sse2_tests.{push_le64, run_x86_64_fn_3ptrs}
+use simd_swizzle_sse2_tests.{compile_max_opt_code, compile_tpde_code, push_le64, run_x86_64_fn_3ptrs}
 use std.mem.ArenaAllocator;
 use std.prelude.*;
 use switch_phf.{SwitchDispatchKind, try_plan_gamma_switch, try_solve_switch_phf}
@@ -10831,7 +10831,9 @@ test switch_phf_solver_and_lea_rip_label_movsxd_sdm_encodings {
     std.panic.assert(p_bst matches SwitchDispatchKind.bst);
 }
 
-fn build_switch_test_graph(tags: Slice<u32>, pure_const_arms: bool, with_default: bool) -> FlowGraph {
+fn build_switch_test_graph(
+    tags: Slice<u32>, pure_const_arms: bool, with_default: bool, .selector: ?Tuple<TermId, u64> = null,
+) -> FlowGraph {
     var pool = SemanticPool.new();
     let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let key = make_test_cgu_key();
@@ -10996,6 +10998,18 @@ fn build_switch_test_graph(tags: Slice<u32>, pure_const_arms: bool, with_default
         sw_aux.push(arm_rid.raw_u32());
     }
 
+    var nodes = Vec<u32>.new();
+    let key_value = if selector is (term, bits)? do {
+        let id = g.append_node(
+            FlowNodeHotRow {
+                op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: root_rid,
+                result_ty: TypeId.from_term(pool.ref, term).unwrap(), data: bits,
+            },
+            cold, RuntimeEnvId.empty,
+        );
+        nodes.push(id.raw_u32());
+        FlowValId.out_at(id.raw_u32()).unwrap()
+    } else { p_tag }
     let n_sw =
         g
             .append_node(
@@ -11006,7 +11020,7 @@ fn build_switch_test_graph(tags: Slice<u32>, pure_const_arms: bool, with_default
                     result_ty: ty_u64,
                     data: g
                         .encode_packet(
-                            [p_tag].as_slice(),
+                            [key_value].as_slice(),
                             Slice<StateChainId>.empty(),
                             [ty_u64].as_slice(),
                             Slice<StateChainId>.empty(),
@@ -11038,11 +11052,65 @@ fn build_switch_test_graph(tags: Slice<u32>, pure_const_arms: bool, with_default
                 RuntimeEnvId.empty,
             );
     var rrow = g.region_row(root_rid).unwrap();
-    rrow.nodes = g.push_extra_words([n_sw.raw_u32(), n_ret.raw_u32()].as_slice());
+    nodes.push(n_sw.raw_u32());
+    nodes.push(n_ret.raw_u32());
+    rrow.nodes = g.push_extra_words(nodes.as_slice());
     g.try_update_region_row(root_rid, rrow)! {
         _ => std.panic.panic("update switch test root failed"),
     }
     g
+}
+
+-- Feed non-canonical register bits through both dispatch engines and
+-- then fold the same graph. The ELF runner supplies p_x as its second
+-- argument (0x402040), which nonconstant arms add to their result.
+fn check_switch_key(
+    term: TermId,
+    input: u64,
+    tags: Slice<u32>,
+    expected: u64,
+    .with_default: bool = true,
+) {
+    let features = IsaFeatureMask.baseline_x86_64();
+    for constant in [true, false] {
+        let want = expected + (if constant { 0u64 } else { 0x402040u64 });
+        var graph = build_switch_test_graph(tags, constant, with_default, .selector = (term, input));
+        for opt in [false, true] {
+            let code = if opt {
+                compile_max_opt_code(graph.ref, features)
+            } else {
+                compile_tpde_code(graph.ref, features)
+            }
+            let (_, result) = run_x86_64_fn_3ptrs(
+                "switch", code.as_slice(), Slice<u8>.empty(), Slice<u8>.empty(), 0usize,
+            );
+            std.panic.assert_eq(result, want);
+        }
+        let report = luna_flow_ir.run_flow_sccp_and_copy_prop(graph.ref, luna_flow_ir.SccpConfig.DEFAULT).unwrap();
+        std.panic.assert_eq(report.switches_folded, 1u32);
+        let folded = compile_tpde_code(graph.ref, features);
+        let (_, result) = run_x86_64_fn_3ptrs(
+            "folded", folded.as_slice(), Slice<u8>.empty(), Slice<u8>.empty(), 0usize,
+        );
+        std.panic.assert_eq(result, want);
+    }
+}
+
+test switch_keys_follow_selector_width_in_dispatch_and_constant_folding {
+    let short = [0u32, 0xFFFF_FFFFu32, 0xFFu32];
+    check_switch_key(TermId.ty_i8, 0x1234_56FFu64, short.as_slice(), 222u64);
+    check_switch_key(TermId.ty_u8, u64.MAX, short.as_slice(), 333u64);
+    let tree = [0u32, 37u32, 0xFFFF_8000u32, 200000u32, 0x8001u32];
+    check_switch_key(TermId.ty_i16, 0x8000u64, tree.as_slice(), 333u64);
+    check_switch_key(TermId.ty_u16, 0xFFFF_8001u64, tree.as_slice(), 555u64);
+    let dense = [0xFFFF_FFFAu32, 0xFFFF_FFFBu32, 0xFFFF_FFFCu32, 0xFFFF_FFFDu32, 0xFFFF_FFFEu32, u32.MAX];
+    check_switch_key(TermId.ty_i32, u64.MAX, dense.as_slice(), 666u64, .with_default = false);
+    check_switch_key(TermId.ty_u32, 0xFEDC_BA98_FFFF_FFFDu64, dense.as_slice(), 444u64);
+    check_switch_key(TermId.ty_u64, u64.MAX, dense.as_slice(), 999u64);
+    let sparse = [1u32, 779u32, 1024u32, 4099u32, 65537u32, 131072u32, 999999u32, u32.MAX];
+    check_switch_key(TermId.ty_i32, u64.MAX, sparse.as_slice(), 888u64);
+    check_switch_key(TermId.ty_i32, u64.MAX, sparse.as_slice(), 888u64, .with_default = false);
+    check_switch_key(TermId.ty_i64, u64.MAX, sparse.as_slice(), 999u64);
 }
 
 test wave10_switch_dense_jt_sparse_phf_and_branchless_lut_e2e {

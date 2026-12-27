@@ -28,7 +28,7 @@ use luna_pipeline.{
     PassDagDisplay,
 }
 use luna_target_wasm.WasmModuleDisplay;
-use native_lower.lookup_unit_symbol;
+use luna_flow_ir.native_lower.lookup_unit_symbol;
 use native_pipeline_codegen.{compile_wasm_products, merge_wasm_products}
 use native_pipeline_hydrate.{
     build_hydration_graph,

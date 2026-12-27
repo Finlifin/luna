@@ -72,11 +72,10 @@ use luna_target_x86_64.{
     try_sink_guarded_arithmetic,
 }
 use native_attrs.{aarch64_features_for, x86_features_for}
-use native_lower.SyntheticFlowUnit;
+use luna_flow_ir.native_lower.SyntheticFlowUnit;
 use native_pipeline_lower.{LoweredFlowUnit, LoweredSession}
+use luna_flow_ir.native_symbols.{SymSet, resolve_extern_c_imports}
 use native_rt.{
-    SymSet,
-    resolve_extern_c_imports,
     CompiledUserMeta,
     PulledRtSummary,
     certify_user_closure_bounds,
@@ -1145,7 +1144,7 @@ where
         products.push(sprod);
     }
 
-    var ro_vec = session.rodata.emit_products(fc, DomainId.HOST_NATIVE, .target = opts.target)!;
+    var ro_vec = native_rodata.emit_products(session.rodata, fc, DomainId.HOST_NATIVE, .target = opts.target)!;
     ro_vec.reverse();
     while ro_vec.pop() is rp? do {
         products.push(rp);
@@ -1275,7 +1274,7 @@ where
     }
 
     -- 2. Emit deduplicated `.rodata` `AtomKind.data_unit` CGUs for string literals & constants.
-    var ro_vec = session.rodata.emit_products(fc, DomainId.HOST_NATIVE, .target = opts.target)!;
+    var ro_vec = native_rodata.emit_products(session.rodata, fc, DomainId.HOST_NATIVE, .target = opts.target)!;
     ro_vec.reverse();
     while ro_vec.pop() is rp? do {
         products.push(rp);

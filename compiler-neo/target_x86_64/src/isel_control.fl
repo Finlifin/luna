@@ -52,6 +52,7 @@ use luna_mach_ir.{
 }
 use luna_pool.TermId;
 use regs.CondCode;
+use std.collections.HashSet;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use switch_phf.{
@@ -3050,7 +3051,36 @@ where
         let scrut_v? = graph.packet_val_in(pkt, 0usize) else {
             return error X86CodegenErr.MalformedFlowGraph;
         }
-        let scrut_r = self.try_get_val_vreg(scrut_v, RegClass.gpr64)!;
+        let domain = graph.switch_tag_domain(scrut_v);
+        let raw = self.try_get_val_vreg(scrut_v, RegClass.gpr64)!;
+        -- Extend exactly once before choosing a dispatch strategy.
+        -- The resulting key is shared by PHF, table and tree paths.
+        let scrut_r = if domain.width > 32u32 {
+            raw
+        } else if domain.width == 1u32 {
+            self.try_join_word_bits(bb.insts, .and_ri32, raw, MachOperand.imm_i32(1i32))!
+        } else if domain.width == 32u32 {
+            self.try_get_or_emit_ext32(bb.insts, scrut_v, raw, false)!
+        } else {
+            let extended = if domain.signed {
+                let shift = MachOperand.imm_i32((64u32 - domain.width).as(i32));
+                let hi = self.try_join_word_bits(bb.insts, .shl_ri8, raw, shift)!;
+                self.try_join_word_bits(bb.insts, .sar_ri8, hi, shift)!
+            } else {
+                raw
+            }
+            let op = when {
+                domain.signed => X86MachOp.mov_rr32,
+                domain.width == 8u32 => X86MachOp.movzx_r64_r8,
+                else => X86MachOp.movzx_r64_r16,
+            }
+            let key = self.func.try_new_vreg(.gpr64)! { _ => return error X86CodegenErr.MachIrFailure, }
+            let id = self.func.try_push_inst(op.code(), [
+                MachOperand.def_reg(key, .gpr64), MachOperand.use_reg(extended, .gpr64),
+            ].as_slice())! { _ => return error X86CodegenErr.MachIrFailure, }
+            bb.insts.try_push(id)!;
+            key
+        }
         let raw_num_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
         let def_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
         if pkt.aux.len_usize() < 2usize + 2usize * raw_num_cases {
@@ -3063,18 +3093,12 @@ where
         var case_const_vals = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(raw_num_cases)!;
         let sw_max_extra = self.max_region_out_of(out_slot);
         var all_cases_pure_const = sw_max_extra == 0usize;
+        var seen = HashSet<u32, .A = A, .allocator = alloc>.try_with_capacity(raw_num_cases)!;
         for ci in 0usize..raw_num_cases {
-            let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32);
+            let tag_i = domain.case_word(graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32));
             let arm_raw = graph.packet_aux(pkt, 3usize + 2usize * ci).unwrap_or(0u32);
             let arm_rid? = FlowRegionId.new(arm_raw) else { return error X86CodegenErr.MalformedFlowGraph; }
-            var dup = false;
-            for prev in 0usize..tags.len() {
-                if tags.get(prev).unwrap() == tag_i {
-                    dup = true;
-                    break;
-                }
-            }
-            continue while dup;
+            continue while not seen.try_insert(tag_i)!;
             tags.try_push(tag_i)!;
             arm_rids.try_push(arm_rid)!;
             if all_cases_pure_const {

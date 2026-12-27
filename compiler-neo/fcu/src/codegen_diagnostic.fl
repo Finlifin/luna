@@ -1,0 +1,67 @@
+-- Keep code generation diagnostics anchored to their defining declaration,
+-- including macro expansion provenance and declarations from mounted images.
+use luna_base.diag_codes;
+use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, ItemRelSpan}
+use fcu.Fcu;
+use std.prelude.*;
+
+pub fn report_codegen_failure(
+    fc: *Fcu,
+    id: DeclId,
+    stage: str,
+    reason: str,
+    .code: DiagCode = diag_codes.E8200,
+    .help: str = "include this declaration and the selected target when reporting the failure",
+    .at: ItemRelSpan = ItemRelSpan.SYNTHETIC,
+) -> void
+where
+    outcomes modify(fc) and kill(fc.diags.buffer()) and io_effect() and read(stage, reason, help),
+{
+    if fc.decls.source(id) is source? do {
+        let name = fc.strings.get(source.owner.name).unwrap_or("");
+        var message = std.fmt.format("{} failed", stage);
+
+        if not name.is_empty() {
+            std.fmt.format_into(message.ref, " for `{}`", name);
+        }
+
+        std.fmt.format_into(message.ref, " ({})", reason);
+        let declaration = source.declaration.unwrap_or(DiagSpan.new(source.file, source.byte_origin, 0u32));
+        var span = declaration;
+
+        if at.is_expansion() {
+            span = DiagSpan.new(source.file, source.byte_origin, 0u32, .expansion = at.expansion_id());
+        } else if at != ItemRelSpan.SYNTHETIC {
+            if at.to_file_range(source.byte_origin) is range? do {
+                let (start, len) = range;
+                span = DiagSpan.new(source.file, start, len);
+            }
+        }
+
+        var d = CompilerDiag.new(code, .error_sev, span, message.as_str());
+        if span != declaration {
+            d.try_add_label(declaration, "in this declaration").unwrap();
+        }
+
+        d.try_add_note("code generation stopped before emitting this instance").unwrap();
+        d.try_add_help(help).unwrap();
+        fc.report(d);
+    } else {
+        var message = std.fmt.format("{} failed", stage);
+        fc.metadata(id) match {
+            row! => {
+                let name = fc.strings.get(row.name).unwrap_or("");
+                if not name.is_empty() {
+                    std.fmt.format_into(message.ref, " for `{}`", name);
+                }
+            },
+            error _ => {},
+        }
+        std.fmt.format_into(message.ref, " ({})", reason);
+        let span = DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
+        var d = CompilerDiag.new(code, .error_sev, span, message.as_str());
+        d.try_add_note("code generation stopped before emitting this instance").unwrap();
+        d.try_add_help(help).unwrap();
+        fc.report(d);
+    }
+}

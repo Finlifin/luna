@@ -1,5 +1,5 @@
 {-
-    `luna_driver.native_lower_exprs` — Main `lower_inst` dispatcher (`impl:exprs`),
+    `luna_flow_ir.native_lower_exprs` — Main `lower_inst` dispatcher (`impl:exprs`),
     constant/literal/symbol lowering, locals, arithmetic, scalar conversions, and
     BitVec operations.
 
@@ -12,19 +12,8 @@
 -}
 use luna_base.{DeclId, ItemRelSpan, SymId}
 use luna_body_ir.LocalIdx;
-use luna_flow_ir.{
-    FLOW_AGG_PACK_MAGIC,
-    FlowCmpKind,
-    FlowFloatUnOp,
-    FlowIntBinOp,
-    FlowNodeFlags,
-    FlowRegionId,
-    FlowScalarConvKind,
-    FlowValId,
-    OverflowMode,
-    StateChainId,
-    pack_agg_field_desc,
-}
+use ids.{FlowRegionId, FlowValId, StateChainId}
+use ops.{FLOW_AGG_PACK_MAGIC, FlowCmpKind, FlowFloatUnOp, FlowIntBinOp, FlowNodeFlags, FlowScalarConvKind, OverflowMode, pack_agg_field_desc}
 use luna_iir.{
     Binary,
     BitSlice,
@@ -61,7 +50,7 @@ use native_lower.{
     width_hint_for_term,
 }
 use native_lower_wide.wide_integer;
-use requests.DriverErr;
+use errors.LoweringErr;
 use std.prelude.*;
 
 fn canonicalize_const_int(term: TermId, raw: u64) -> u64 {
@@ -85,8 +74,8 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
-        let ro_sym = self.rodata.*.lookup_str_sym(sym).ok_or(DriverErr.CompilationFailed)!;
+    ) -> !LoweringErr FlowValId {
+        let ro_sym = self.rodata.*.lookup_str_sym(sym).ok_or(LoweringErr.InvalidLowering)!;
         let imp_idx = self.intern_import(ro_sym);
         let byte_len = self.fc.*.strings.get(sym).unwrap_or("").byte_length().as(u32);
         let aux = [imp_idx, byte_len];
@@ -100,7 +89,7 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let p = self.fc.*.pool;
         let named = p.tag_of(term) == RawTermTag.val_record;
         let variant_idx = if named { u32.MAX } else { p.extra_word(term, 1usize).unwrap_or(u32.MAX) }
@@ -112,15 +101,15 @@ impl:exprs FlowLowerer {
         if not named and variant_idx != u32.MAX {
             if nominal_decl_for_term(self.fc.*, self.info.*, target_core) is decl? do {
                 if decl.encoding is repr? do {
-                    let leaf = repr.leaf(p, variant_idx.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+                    let leaf = repr.leaf(p, variant_idx.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
                     if count == 0usize {
                         let word =
                             (if leaf.is_range { leaf.range_lo } else { leaf.value })'bitvec[0..64].as(u64);
                         return self.emit_const_int(rid, ty, word, span);
                     }
                     if count == 1usize and (leaf.is_range or leaf.captures == 0u128) {
-                        let c_raw = p.extra_word(term, 3usize).ok_or(DriverErr.CompilationFailed)!;
-                        let c_term = TermId.from_raw(c_raw).ok_or(DriverErr.CompilationFailed)!;
+                        let c_raw = p.extra_word(term, 3usize).ok_or(LoweringErr.InvalidLowering)!;
+                        let c_term = TermId.from_raw(c_raw).ok_or(LoweringErr.InvalidLowering)!;
                         let fv = self.lower_lit_term(rid, c_term, ty, span, origin)!;
                         return self.emit_mask_bits(rid, fv, repr.width, ty, span, origin);
                     }
@@ -130,15 +119,15 @@ impl:exprs FlowLowerer {
                         layout_member_term(self.fc.*, self.info.*, target_core, variant_idx.as(usize));
                     let is_rec = p.tag_of(member) == RawTermTag.record;
                     for i in 0usize..count {
-                        let c_raw = p.extra_word(term, 3usize + i).ok_or(DriverErr.CompilationFailed)!;
-                        let c_term = TermId.from_raw(c_raw).ok_or(DriverErr.CompilationFailed)!;
+                        let c_raw = p.extra_word(term, 3usize + i).ok_or(LoweringErr.InvalidLowering)!;
+                        let c_term = TermId.from_raw(c_raw).ok_or(LoweringErr.InvalidLowering)!;
                         let fcore = if is_rec {
                             layout_member_term(self.fc.*, self.info.*, member, i)
                         } else {
                             member
                         }
-                        let w = bitvec_width_of_term(p, fcore).ok_or(DriverErr.CompilationFailed)!;
-                        let offset = remaining.ref.consume(w).ok_or(DriverErr.CompilationFailed)!;
+                        let w = bitvec_width_of_term(p, fcore).ok_or(LoweringErr.InvalidLowering)!;
+                        let offset = remaining.ref.consume(w).ok_or(LoweringErr.InvalidLowering)!;
                         let fty = TypeId.from_term(p, fcore).unwrap_or(self.ty_u64.*);
                         let fv = self.lower_lit_term(rid, c_term, fty, span, origin)!;
                         let vin = [result, fv];
@@ -171,8 +160,8 @@ impl:exprs FlowLowerer {
         var ftys = Vec<TypeId>.with_capacity(count);
         for i in 0usize..count {
             let word_idx = if named { i * 2usize + 2usize } else { i + 3usize }
-            let c_raw = p.extra_word(term, word_idx).ok_or(DriverErr.CompilationFailed)!;
-            let c_term = TermId.from_raw(c_raw).ok_or(DriverErr.CompilationFailed)!;
+            let c_raw = p.extra_word(term, word_idx).ok_or(LoweringErr.InvalidLowering)!;
+            let c_term = TermId.from_raw(c_raw).ok_or(LoweringErr.InvalidLowering)!;
             let fcore = if direct_payload {
                 payload_core
             } else if typed_record {
@@ -296,7 +285,7 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let p = self.fc.*.pool;
         if not p.contains(term) {
             return self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, origin);
@@ -347,10 +336,10 @@ impl:exprs FlowLowerer {
             },
             .val_opt_none => self.lower_optional_absent(rid, ty, span, origin)!,
             .val_opt_some => {
-                let inner_raw = p.extra_word(term, 1usize).ok_or(DriverErr.CompilationFailed)!;
-                let inner_term = TermId.from_raw(inner_raw).ok_or(DriverErr.CompilationFailed)!;
+                let inner_raw = p.extra_word(term, 1usize).ok_or(LoweringErr.InvalidLowering)!;
+                let inner_term = TermId.from_raw(inner_raw).ok_or(LoweringErr.InvalidLowering)!;
                 let opt_core = ty.term();
-                let child = TermId.from_raw(p.data_of(opt_core)).ok_or(DriverErr.CompilationFailed)!;
+                let child = TermId.from_raw(p.data_of(opt_core)).ok_or(LoweringErr.InvalidLowering)!;
                 let child_ty = TypeId.from_term(p, child).unwrap_or(self.ty_u64.*);
                 let v = self.lower_lit_term(rid, inner_term, child_ty, span, origin)!;
                 self.lower_optional_present_val(rid, v, ty, span, origin)!
@@ -375,7 +364,7 @@ impl:exprs FlowLowerer {
                 let p_opt: ?FlowValId = if payload_w == 0u32 {
                     null
                 } else if p.extra_word(term, payload_idx) is p_raw? do {
-                    let p_term = TermId.from_raw(p_raw).ok_or(DriverErr.CompilationFailed)!;
+                    let p_term = TermId.from_raw(p_raw).ok_or(LoweringErr.InvalidLowering)!;
                     let cty = TypeId.from_term(p, child_ty_term).unwrap_or(self.ty_u64.*);
                     self.lower_lit_term(rid, p_term, cty, span, origin)!
                 } else {
@@ -385,11 +374,11 @@ impl:exprs FlowLowerer {
             },
             .val_record or .val_nominal => self.lower_lit_compound(rid, term, ty, span, origin)!,
             .val_symbol or .val_str => {
-                let sym = SymId.new(data).ok_or(DriverErr.CompilationFailed)!;
+                let sym = SymId.new(data).ok_or(LoweringErr.InvalidLowering)!;
                 self.emit_const_str(rid, sym, ty, span, origin)!
             },
             .runtime_global_addr or .runtime_global_val => {
-                let decl = DeclId.new(data).ok_or(DriverErr.CompilationFailed)!;
+                let decl = DeclId.new(data).ok_or(LoweringErr.InvalidLowering)!;
                 let sym = self.rodata.*.lookup_static_sym(decl).unwrap_or(self.lookup_decl_symbol(decl));
                 let imp = self.intern_import(sym);
                 let load = p.tag_of(term) == RawTermTag.runtime_global_val;
@@ -435,7 +424,7 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let _ = self.lower_inst(rid, ca.value)!;
         let sym = self.rodata.*.lookup_static_sym(ca.decl).unwrap_or(self.lookup_decl_symbol(ca.decl));
         let imp_idx = self.intern_import(sym);
@@ -510,7 +499,7 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let rhs = self.lower_inst(rid, st.value)!;
         self.clear_move_flag(rid, st.value, span, inst);
         self.finish_local_write(rid, st, rhs, ty, span, inst)
@@ -523,11 +512,11 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let lhs = self.lower_inst(rid, b.left)!;
         let rhs = self.lower_inst(rid, b.right)!;
         let sub_op? = map_int_binary_subop(b.code, is_unsigned_int_term(ty.term())) else {
-            return error DriverErr.CompilationFailed;
+            return error LoweringErr.InvalidLowering;
         }
         if wide_integer(ty.term()) {
             return self.wide_binary(rid, sub_op, ty, lhs, rhs, not b.check_elided, span, inst);
@@ -544,10 +533,10 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let lhs = self.lower_inst(rid, b.left)!;
         let rhs = self.lower_inst(rid, b.right)!;
-        let fop? = map_float_binary_subop(b.code) else { return error DriverErr.CompilationFailed; }
+        let fop? = map_float_binary_subop(b.code) else { return error LoweringErr.InvalidLowering; }
         let fb = float_bit_width(ty.term()).unwrap_or(64u32);
         self.emit_float_binary(rid, fop, fb, ty, lhs, rhs, span, inst)
     }
@@ -559,22 +548,22 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let lhs = self.lower_inst(rid, b.left)!;
         let rhs = self.lower_inst(rid, b.right)!;
         let lhs_term = self.unit.*.ty_of(b.left).map(|t| t.term()).unwrap_or(TermId.ty_i64);
         if float_bit_width(lhs_term) is fb? do {
-            let cc? = map_scalar_cmp_cc(b.code, false) else { return error DriverErr.CompilationFailed; }
+            let cc? = map_scalar_cmp_cc(b.code, false) else { return error LoweringErr.InvalidLowering; }
             return self.emit_float_cmp(rid, cc, fb, ty, lhs, rhs, span, inst);
         }
         let cc? = map_scalar_cmp_cc(b.code, is_unsigned_int_term(lhs_term)) else {
-            return error DriverErr.CompilationFailed;
+            return error LoweringErr.InvalidLowering;
         }
         if lhs_term == TermId.ty_str or lhs_term == TermId.ty_symbol {
             let same = self.emit_str_eq(rid, lhs, rhs, span, inst)!;
             return same while cc == .eq;
             return self.emit_bool_not(rid, same, span, inst) while cc == .ne;
-            return error DriverErr.CompilationFailed;
+            return error LoweringErr.InvalidLowering;
         }
         if wide_integer(lhs_term) {
             return self.wide_compare(rid, cc, lhs, rhs, span, inst);
@@ -589,7 +578,7 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let lhs = self.lower_inst(rid, b.left)!;
         let rhs = self.lower_inst(rid, b.right)!;
         let vin = [lhs, rhs];
@@ -605,7 +594,7 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         if ty.term() == TermId.ty_bool {
             let lhs = self.lower_inst(rid, b.left)!;
             let then_rid = self.alloc_child_region(rid, .gamma);
@@ -633,8 +622,8 @@ impl:exprs FlowLowerer {
         let rhs = self.lower_inst(rid, b.right)!;
         -- Boolean identities (such as x or true) are unsound for bit
         -- vectors. Keep eager evaluation and operate on every stored bit.
-        let width = bitvec_width_of_term(self.fc.*.pool, ty.term()).ok_or(DriverErr.CompilationFailed)!;
-        return error DriverErr.CompilationFailed while width > 128u32;
+        let width = bitvec_width_of_term(self.fc.*.pool, ty.term()).ok_or(LoweringErr.InvalidLowering)!;
+        return error LoweringErr.InvalidLowering while width > 128u32;
         let op = if op_code == 1u32 { FlowIntBinOp.bit_and } else { FlowIntBinOp.bit_or }
         if width > 64u32 {
             return self.wide_binary(rid, op, ty, lhs, rhs, false, span, inst)!;
@@ -677,7 +666,7 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         var cur = self.lower_inst(rid, cv.source)!;
         let src_term = self.unit.*.ty_of(cv.source).map(|t| t.term()).unwrap_or(TermId.ty_u64);
         let dst_term = ty.term();
@@ -822,11 +811,11 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let src = self.lower_inst(rid, bs.source)!;
-        let source = self.unit.*.ty_of(bs.source).ok_or(DriverErr.CompilationFailed)!.term();
+        let source = self.unit.*.ty_of(bs.source).ok_or(LoweringErr.InvalidLowering)!.term();
         let size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, source);
-        return error DriverErr.CompilationFailed while bs.end < bs.start;
+        return error LoweringErr.InvalidLowering while bs.end < bs.start;
         let width = bs.end - bs.start;
         if size > 8u32 and width <= 64u32 {
             -- A multiword source is a slot address, not the low word.
@@ -844,14 +833,14 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let lhs = self.lower_inst(rid, b.left)!;
         let rhs = self.lower_inst(rid, b.right)!;
         let rhs_term = self.unit.*.ty_of(b.right).map(|t| t.term()).unwrap_or(TermId.ty_bv8);
         let lo_width = bitvec_width_of_term(self.fc.*.pool, rhs_term).unwrap_or(b.code);
         let width = bitvec_width_of_term(self.fc.*.pool, ty.term()).unwrap_or(0u32);
         if width > 64u32 {
-            return error DriverErr.CompilationFailed while width > 128u32 or lo_width > width;
+            return error LoweringErr.InvalidLowering while width > 128u32 or lo_width > width;
             let lhs_term = self.unit.*.ty_of(b.left).unwrap().term();
             let word = self.ty_u64.*;
             -- Split at the destination word boundary. Only one word can
@@ -888,7 +877,7 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let lhs = self.lower_inst(rid, b.left)!;
         if self.try_const_u32_of(b.right) is cidx? do {
             let vin = [lhs];
@@ -907,7 +896,7 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let src = self.lower_inst(rid, bw.source)!;
         if self.try_const_u32_of(bw.start) is clo? do {
             if self.try_const_u32_of(bw.end) is chi? do {
@@ -930,7 +919,7 @@ impl:exprs FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let u = self.unit.*;
         let val = self.lower_inst(rid, bs.source)!;
         let lidx = bs.local.index();
@@ -993,7 +982,7 @@ impl:exprs FlowLowerer {
         }
 
         if packed_base is storage? do {
-            let source = u.ty_of(bs.source).ok_or(DriverErr.CompilationFailed)!.term();
+            let source = u.ty_of(bs.source).ok_or(LoweringErr.InvalidLowering)!.term();
             self.packed_write(
                 rid, slot, storage_offset, storage, bit_start, bit_width, val, source, span, inst,
             )!;
@@ -1023,7 +1012,7 @@ impl:exprs FlowLowerer {
         bw: BitWrite,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let ptr_v = self.lower_inst(rid, bw.pointer)!;
         let val = self.lower_inst(rid, bw.source)!;
         let vin = [ptr_v, val];
@@ -1046,9 +1035,9 @@ impl:exprs FlowLowerer {
         self.emit_const_unit(rid, span)
     }
 
-    fn lower_inst(*self, rid: FlowRegionId, inst: IirInstId) -> !DriverErr FlowValId {
+    fn lower_inst(*self, rid: FlowRegionId, inst: IirInstId) -> !LoweringErr FlowValId {
         let u = self.unit.*;
-        let ty = u.ty_of(inst).ok_or(DriverErr.CompilationFailed)!;
+        let ty = u.ty_of(inst).ok_or(LoweringErr.InvalidLowering)!;
         let span = u.span_of(inst).unwrap_or(ItemRelSpan.SYNTHETIC);
         let view = IirInstView<.unit = u> { id: inst }
 
@@ -1145,8 +1134,8 @@ impl:exprs FlowLowerer {
                 }
                 -- BitVec complement flips every declared bit. Boolean not
                 -- lowers to XOR 1, which only inverts the least significant bit.
-                let bits = bitvec_width_of_term(self.fc.*.pool, ty.term()).ok_or(DriverErr.CompilationFailed)!;
-                return error DriverErr.CompilationFailed while bits > 128u32;
+                let bits = bitvec_width_of_term(self.fc.*.pool, ty.term()).ok_or(LoweringErr.InvalidLowering)!;
+                return error LoweringErr.InvalidLowering while bits > 128u32;
                 let top = if bits > 64u32 { bits - 64u32 } else { bits }
                 let mask = if top == 64u32 { u64.MAX } else { 1u64.wrapping_shl(top) - 1u64 }
                 if bits > 64u32 {
@@ -1227,11 +1216,11 @@ impl:exprs FlowLowerer {
             .drop_call_ptr(td) => self.lower_drop_call_ptr(rid, td, span, inst)!,
             .runtime_check(chk) => self.lower_runtime_check(rid, chk, span, inst)!,
             .abort_oom => self.lower_abort_oom(rid, ty, span, inst)!,
-            .invalid => return error DriverErr.CompilationFailed,
+            .invalid => return error LoweringErr.InvalidLowering,
         }
         if self.fc.*.pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
             if self.local_request_root.* != inst and (view matches .call_direct or .call_indirect or .dyn_call) {
-                let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+                let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
                 self.check_direct_return(rid, ctx, span, inst)!;
             }
         }

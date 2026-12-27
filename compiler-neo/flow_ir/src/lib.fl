@@ -40,8 +40,8 @@ pub use enum_ordinal.{
     try_emit_enum_variant_index_for_shape,
     try_emit_fallback_enum_tag_get,
 }
-pub use errors.{CursorErr, FlowErr, SplErr}
-pub use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow, FlowUndoEntry}
+pub use errors.{LoweringErr, CursorErr, FlowErr, SplErr}
+pub use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow, FlowUndoEntry, SwitchTagDomain}
 pub use ho_dosl.{
     MAX_DISJOINT_MEM_CHAINS,
     MemRootAccess,
@@ -103,6 +103,7 @@ pub use lospre.{
     try_solve_lospre_candidate,
 }
 pub use lower_iir.{
+    lower_codegen_unit,
     LowerResult,
     lower_iir_to_flow,
     lower_iir_to_flow_structured,
@@ -114,6 +115,7 @@ pub use lower_iir.{
 pub use mem2reg.{Mem2RegReport, promote_stack_slots_to_ssa, try_promote_stack_slots_to_ssa}
 pub use nesting.{NestNodeRow, NestingTree, NestingTreeDisplay, build_nesting_tree, try_build_nesting_tree}
 pub use ops.{
+    FLOW_INTRINSIC_AARCH64_MAGIC,
     EarlyExitKind,
     FLOW_AGG_PACK_MAGIC,
     FLOW_RET_ABI_GPRS,
@@ -244,3 +246,12 @@ pub use views.{
 
 use enum_ordinal_tests;
 use tests;
+
+
+pub mod native_lower;
+pub mod native_rodata;
+pub mod native_symbols;
+pub use native_lower_calls.context_free_arm;
+
+pub mod native_inline;
+pub mod native_return_abi;

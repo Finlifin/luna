@@ -1,0 +1,133 @@
+use std.prelude.*;
+
+test native_nested_effect_direct_lowering_and_u32_range {
+    let source =
+        "use std.prelude.*;\n"
+        "^attrs.compilation.inline_never\n"
+        "fn scan_u32_grid(w: u32, h: u32, limit: u32) -> u32 {\n"
+        "    var acc: u32 = 0u32;\n"
+        "    for y in 0u32..h {\n"
+        "        for x in 0u32..w {\n"
+        "            acc += x + y;\n"
+        "            return acc while acc >= limit;\n"
+        "        }\n"
+        "    }\n"
+        "    acc\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = scan_u32_grid(4u32, 4u32, 1000u32);\n"
+        "    let b = scan_u32_grid(10u32, 10u32, 20u32);\n"
+        "    return 1i32 while a != 48u32;\n"
+        "    return 2i32 while b != 21u32;\n"
+        "    42i32\n"
+        "}\n";
+    native_pipeline_tests
+        .assert_native_tpde_and_max_opt_exit("nested-u32-effects", source, 42i32, .sysroot = "library");
+}
+
+test native_partial_handler_word_once {
+    let source =
+        "effect visit(x: i64) -> i64;\n"
+        "fn source() -> #visit i64 {\n"
+        "    var sequence = 0i64;\n"
+        "    let a = visit(do { sequence += 1i64; sequence })#;\n"
+        "    let b = visit(do { sequence += 1i64; sequence })#;\n"
+        "    let c = visit(do { sequence += 1i64; sequence })#;\n"
+        "    if sequence == 3i64 { a + b + c } else { 0i64 }\n"
+        "}\n"
+        "fn partial() -> #visit i64 {\n"
+        "    source()# { visit(x) if x == 2i64 => 20i64, }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var calls = 0i64;\n"
+        "    let total = partial()# { visit(x) => { calls += 1i64; x + 8i64 }, };\n"
+        "    (total + calls).as(i32)\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-word_once", source, 42i32);
+}
+
+test native_partial_handler_indirect {
+    let source =
+        "struct Pair { x: i64, y: i64, }\n"
+        "effect visit(p: Pair) -> i64;\n"
+        "fn source() -> #visit i64 { visit(Pair { x: 17i64, y: 25i64 })# }\n"
+        "fn partial() -> #visit i64 {\n"
+        "    source()# { visit(p) if p.x == 0i64 => p.y, }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let total = partial()# { visit(p) => p.x + p.y, };\n"
+        "    total.as(i32)\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-indirect", source, 42i32);
+}
+
+test native_partial_handler_keys {
+    let source =
+        "effect visit(x: T, bias: i32) -> i32 where T;\n"
+        "fn source() -> #visit<i32> i32 { visit<i32>(23i32, 19i32)# }\n"
+        "fn partial() -> #[visit<i32>, visit<bool>] i32 {\n"
+        "    let total = source()# { visit<i32>(x, bias) if x == 0i32 => bias, };\n"
+        "    total + visit<bool>(true, 0i32)#\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    partial()# {\n"
+        "        visit<i32>(x, bias) => x + bias,\n"
+        "        visit<bool>(_, bias) => bias,\n"
+        "    }\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-keys", source, 42i32);
+}
+
+test native_partial_handler_installed {
+    let source =
+        "^attrs.effects.direct_passing\n"
+        "effect setting() -> i32;\n"
+        "fn twice() -> #setting i32 { setting()# + setting()# }\n"
+        "fn choose(enabled: bool) -> #setting i32 {\n"
+        "    twice()# { setting() if enabled => 3i32, }\n"
+        "}\n"
+        "fn source() -> #setting i32 {\n"
+        "    choose(false)# + choose(true)# + setting()#\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var installed = 0i32;\n"
+        "    let total = source()# { setting() => { installed += 1i32; 12i32 }, };\n"
+        "    if installed == 1i32 { total } else { 0i32 }\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-installed", source, 42i32);
+}
+
+test native_partial_handler_capture_resume {
+    let source =
+        "effect step(x: i32, catch k: Continuation) -> i32;\n"
+        "fn source() -> #step i32 {\n"
+        "    let first = step(1i32)#;\n"
+        "    let second = step(first)#;\n"
+        "    step(second)# + 1i32\n"
+        "}\n"
+        "fn partial() -> #step i32 {\n"
+        "    source()# { step(x, k) if x == 11i32 => { resume (x + 20i32); }, }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    partial()# { step(x, k) => { resume (x + 10i32); }, }\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-capRes", source, 42i32);
+}
+
+test native_partial_handler_capture_abandon {
+    let source =
+        "effect step(x: i32, catch k: Continuation) -> i32;\n"
+        "fn source() -> #step i32 {\n"
+        "    step(20i32)# + 100i32\n"
+        "}\n"
+        "fn partial() -> #step i32 {\n"
+        "    source()# { step(x, k) if x < 10i32 => { resume (x + 7i32); }, }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    partial()# { step(x, _) => x + 22i32, }\n"
+        "}\n";
+    native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-capNo", source, 42i32);
+}
+
+-- Audit the suspended-operation ABI on either side of the handler boundary.
+-- The async frontend's AsyncHandle<T> delivery is a separate contract.

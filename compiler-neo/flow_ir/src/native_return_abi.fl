@@ -7,18 +7,27 @@
 use luna_base.{ExtraSlice, SymId}
 use luna_body_ir.pack2;
 use luna_fcu.Fcu;
-use luna_flow_ir.{
-    FLOW_RET_ABI_GPRS, FLOW_RET_ABI_SRET, FlowGraph, FlowNodeId, FlowPacket,
-    FlowRegionId, FlowValId, verify_flow_graph,
-}
+use graph.{FlowGraph}
+use ids.{FlowNodeId, FlowRegionId, FlowValId}
+use lower_iir.{verify_flow_graph}
+use ops.{FLOW_RET_ABI_GPRS, FLOW_RET_ABI_SRET, FlowPacket}
 use luna_iir.IirUnit;
 use luna_pool.PoolLayoutWorld;
 use native_lower.{SyntheticFlowUnit, effective_return_term, ret_abi_for_term}
-use native_pipeline_lower.LoweredFlowUnit;
 use native_rodata.RodataTable;
-use requests.DriverErr;
+use errors.LoweringErr;
 use std.collections.HashMap;
 use std.prelude.*;
+
+-- The driver decides linkage and object-level eligibility. This pass only
+-- needs the corresponding graph, import list, and index in the IIR slice.
+pub struct ReturnAbiUnit {
+    pub unit_idx: usize,
+    pub sym: SymId,
+    pub flow: *FlowGraph,
+    pub imports: Slice<SymId>,
+    pub eligible: bool,
+}
 
 struct Candidate {
     bytes: u32,
@@ -29,18 +38,17 @@ struct Candidate {
 derive Clone, Copy for Candidate;
 
 fn definition(
-    fc: *Fcu, world: *PoolLayoutWorld, unit: *IirUnit, item: *LoweredFlowUnit,
+    fc: *Fcu, world: *PoolLayoutWorld, unit: *IirUnit, item: *ReturnAbiUnit,
 ) -> ?Candidate {
     let link = unit.link_attrs.*;
     return null while link.call_conv != .flurry_fast or link.is_variadic or link.is_weak
-        or link.export_c or link.no_mangle or link.is_test or not (item.atom_key.role.* matches .normal_fn)
-        or item.plan.is_naked.* or not item.plan.multiversion.is_empty();
+        or link.export_c or link.no_mangle or link.is_test or not item.eligible.*;
     let meta = fc.decls.metadata(unit.key.decl.*)?;
     return null while meta.exported or meta.public_member;
     let term = effective_return_term(fc.pool, unit);
     let (abi, bytes) = ret_abi_for_term(fc.pool, world, term);
     return null while abi != FLOW_RET_ABI_SRET or bytes <= 16u32 or bytes > 32u32;
-    let g = item.flow;
+    let g = item.flow.*;
     let root = g.region_row(g.root_region.*?)?;
     return null while root.args.is_empty();
     let hidden = FlowValId.new(g.extra_word(root.args.start_usize())?)?;
@@ -157,7 +165,7 @@ fn inspect(
 -- packet gains one size word and loses exactly one pointer operand.
 fn rewrite_packet(
     g: *FlowGraph, id: FlowNodeId, p: FlowPacket, skip: usize, abi: usize, bytes: u32,
-) -> !DriverErr void {
+) -> !LoweringErr void {
     let base = p.val_in.start_usize() - 4usize;
     var words = Vec<u32>.with_capacity(p.aux.end_usize() - base);
     words.push(p.val_in.len() - 1u32);
@@ -172,19 +180,19 @@ fn rewrite_packet(
     if hot.op == .apply_direct {
         hot.flags = hot.flags.with_explicit_sret(false);
     }
-    g.try_update_hot_row(id, hot)! { _ => return error DriverErr.CompilationFailed, }
+    g.try_update_hot_row(id, hot)! { _ => return error LoweringErr.InvalidLowering, }
 }
 
 fn rewrite(
     plan: *HashMap<SymId, Candidate>, g: *FlowGraph, imports: Slice<SymId>, own: ?Candidate,
-) -> !DriverErr void {
+) -> !LoweringErr void {
     var changed = false;
     if own is c? do {
         if c.called {
             let rid = g.root_region.*.unwrap();
             var row = g.region_row(rid).unwrap();
             row.args = ExtraSlice.new(row.args.start() + 1u32, row.args.len() - 1u32).unwrap();
-            g.try_update_region_row(rid, row)! { _ => return error DriverErr.CompilationFailed, }
+            g.try_update_region_row(rid, row)! { _ => return error LoweringErr.InvalidLowering, }
             g.set_sret_param(null);
             changed = true;
         }
@@ -204,7 +212,7 @@ fn rewrite(
             let slot = FlowNodeId.from_index(v.slot_index()).unwrap();
             var dead = g.hot_row(slot).unwrap();
             dead.flags.is_dead = true;
-            g.try_update_hot_row(slot, dead)! { _ => return error DriverErr.CompilationFailed, }
+            g.try_update_hot_row(slot, dead)! { _ => return error LoweringErr.InvalidLowering, }
             rewrite_packet(g, id, p, 0usize, 1usize, c.bytes)!;
             changed = true;
         } else if hot.op == .early_exit or hot.op == .err_elim {
@@ -217,14 +225,21 @@ fn rewrite(
         }
     }
     if changed {
-        verify_flow_graph(g)! { _ => return error DriverErr.CompilationFailed, }
+        verify_flow_graph(g)! { _ => return error LoweringErr.InvalidLowering, }
     }
 }
 
-fn specialize(
-    fc: *Fcu, world: *PoolLayoutWorld, units: Slice<IirUnit>, items: *Vec<LoweredFlowUnit>,
+pub fn specialize(
+    fc: *Fcu, world: *PoolLayoutWorld, units: Slice<IirUnit>, items: *Vec<ReturnAbiUnit>,
     helpers: *Vec<SyntheticFlowUnit>, data: *RodataTable,
-) -> !DriverErr void {
+) -> !LoweringErr void
+where
+    requires separated(union_view(fc, world), union_view(items, helpers)),
+    outcomes
+        fc.pool.intern_outcomes(DefaultAllocator.default) and world.layout_outcomes()
+            and read(fc, units, data) and modify(items'reach, helpers'reach)
+            and kill(items'reach) and kill(helpers'reach),
+{
     var plan = HashMap<SymId, Candidate>.new();
     var seen = HashMap<SymId, bool>.with_capacity(items.len());
     for i in 0usize..items.len() {
@@ -233,9 +248,10 @@ fn specialize(
             let _ = plan.remove(item.sym.*);
             continue;
         }
+        let item_sym = item.sym.*;
         let unit = units[item.unit_idx.*];
         if definition(fc, world, unit, item) is c? do {
-            let _ = plan.insert(item.sym.*, c);
+            let _ = plan.insert(item_sym, c);
         }
     }
     return while plan.is_empty();
@@ -251,13 +267,13 @@ fn specialize(
     for i in 0usize..items.len() {
         let item = items[i];
         let fast = units[item.unit_idx.*].link_attrs.call_conv.* == .flurry_fast;
-        inspect(plan.ref, item.flow, item.import_syms.as_slice(), fast);
+        inspect(plan.ref, item.flow.*, item.imports.*, fast);
     }
     return while plan.is_empty();
     for i in 0usize..items.len() {
         let item = items[i];
         let own = plan.get(item.sym.*);
-        rewrite(plan.ref, item.flow, item.import_syms.as_slice(), own)!;
+        rewrite(plan.ref, item.flow.*, item.imports.*, own)!;
     }
     for i in 0usize..helpers.len() {
         let h = helpers[i];

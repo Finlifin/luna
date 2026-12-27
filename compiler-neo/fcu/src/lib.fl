@@ -74,3 +74,5 @@ pub use synth.{
     TypeAliasSpec,
     UnionSpec,
 }
+
+pub use codegen_diagnostic.report_codegen_failure;

@@ -1,0 +1,125 @@
+-- Shared between symbol assignment and runtime import selection.
+use builtin.math.bit_and;
+use luna_base.{DeclId, SymId}
+use luna_fcu.Fcu;
+use std.prelude.*;
+
+pub fn next_pow2_min(n: usize, min_cap: usize) -> usize {
+    var cap = min_cap;
+    while cap < n {
+        cap = cap * 2usize;
+    }
+    cap
+}
+
+pub struct SymSet {
+    pub keys: Vec<?SymId>,
+    pub len: usize,
+}
+
+impl SymSet {
+    pub fn with_capacity(expected: usize) -> Self {
+        let cap = next_pow2_min(expected * 2usize + 1usize, 32usize);
+        var keys = Vec<?SymId>.with_capacity(cap);
+        for _ in 0usize..cap {
+            keys.push(null);
+        }
+        Self { keys: keys, len: 0usize }
+    }
+
+    fn grow(*self, new_cap: usize) {
+        var next = Vec<?SymId>.with_capacity(new_cap);
+        for _ in 0usize..new_cap {
+            next.push(null);
+        }
+        let mask = new_cap - 1usize;
+        for i in 0usize..self.keys.len() {
+            let sym? = self.keys.get(i).unwrap() else { continue; }
+            var slot = bit_and(sym.raw_u32().wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+            while next.get(slot).unwrap().is_some() {
+                slot = bit_and(slot + 1usize, mask);
+            }
+            next.set(slot, sym);
+        }
+        self.keys.* = next;
+    }
+
+    pub fn insert(*self, sym: SymId)
+    where
+        outcomes modify(self) and kill(self.keys.buffer()) and heap_effect(),
+    {
+        if (self.len.* + 1usize) * 2usize >= self.keys.len() {
+            self.grow(self.keys.len() * 2usize);
+        }
+        let mask = self.keys.len() - 1usize;
+        var slot = bit_and(sym.raw_u32().wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+        while true {
+            let cur? = self.keys.get(slot).unwrap() else {
+                self.keys.set(slot, sym);
+                self.len.* += 1usize;
+                return;
+            }
+            return while cur == sym;
+            slot = bit_and(slot + 1usize, mask);
+        }
+    }
+
+    pub fn contains(*self, sym: SymId) -> bool {
+        return false while self.keys.is_empty();
+        let mask = self.keys.len() - 1usize;
+        var slot = bit_and(sym.raw_u32().wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+        while true {
+            let cur? = self.keys.get(slot).unwrap() else { return false; }
+            return true while cur == sym;
+            slot = bit_and(slot + 1usize, mask);
+        }
+        false
+    }
+}
+
+fn decl_is_bodyless_extern_c_fn(fc: *Fcu, d: DeclId, abi_c: SymId) -> bool {
+    if fc.decls.source(d) is src? do {
+        return false while src.owner.item_tag != .fn_decl or src.owner.body.is_some();
+    } else {
+        return false while fc.decls.has_cached_body(d);
+        if fc.upstream(d) is img? do {
+            let has_body = img.body(d.raw_u32() - img.decl_base.*) match {
+                mapped! => mapped.is_some(),
+                error _ => false,
+            }
+            return false while has_body;
+        }
+    }
+    let meta = fc.metadata(d)! {
+        _ => return false,
+    }
+    return false while meta.abi != abi_c or meta.is_static or meta.is_module;
+    let sig = fc.signature(d)! {
+        _ => return false,
+    }
+    let ty? = sig else { return false; }
+    fc.pool.function_core(ty.term()).is_some()
+}
+
+-- Resolve only names referenced by this batch. The declaration set is
+-- frozen during emission, including all mounted images. Keep the index
+-- local to the batch so new sessions never reuse stale symbol identities.
+pub fn resolve_extern_c_imports(fc: *Fcu, names: *SymSet) -> SymSet {
+    var found = SymSet.with_capacity(8usize);
+    return found while names.len.* == 0usize;
+    let abi_c? = fc.strings.lookup("c") else { return found; }
+    let total = fc.decls.first_local().as(usize) + fc.decls.len();
+    for raw in 0usize..total {
+        let d? = DeclId.new(raw.as(u32)) else { continue; }
+        let meta = fc.metadata(d)! {
+            _ => continue,
+        }
+        continue while meta.abi != abi_c or meta.is_static or meta.is_module;
+        continue while not names.contains(meta.name) or found.contains(meta.name);
+        if decl_is_bodyless_extern_c_fn(fc, d, abi_c) {
+            found.insert(meta.name);
+            break while found.len == names.len.*;
+        }
+    }
+    found
+}

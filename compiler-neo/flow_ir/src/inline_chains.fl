@@ -1,0 +1,134 @@
+-- A state ID is local to its graph. Persist the formal root that actually
+-- supplies each partition, including hidden ABI arguments in the numbering.
+use errors.FlowErr;
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use ops.StateChainKind;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+struct Origin {
+    kind: StateChainKind,
+    formal: ?usize = null,
+    unknown: bool = false,
+}
+
+derive Clone, Copy for Origin;
+
+fn formal_index(g: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId) -> ?usize
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    return null while not v.is_region_arg();
+    let args = g.region_row(g.root_region.*?)?.args;
+    for i in 0usize..args.len_usize() {
+        return i while g.extra_word(args.start_usize() + i) == v.raw_u32();
+    }
+    null
+}
+
+fn origins(g: *FlowGraph<.A = A, .allocator = alloc>) -> !AllocErr Vec<Origin, .A = A, .allocator = alloc>
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    var table = Vec<Origin, .A = A, .allocator = alloc>.try_with_capacity(g.state_chain_count())!;
+    var has_private = false;
+    for i in 0usize..g.state_chain_count() {
+        let kind = g.state_chain_kind(StateChainId.from_index(i).unwrap()).unwrap();
+        if kind is .mem_disjoint(k) do {
+            if k != 0u32 { has_private = true; }
+        }
+        table.try_push(Origin { kind: kind })!;
+    }
+    return table while not has_private;
+    for i in 0usize..g.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = g.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead or not hot.flags.has_state_edge;
+        let pkt? = g.decode_packet(nid) else { continue; }
+        let mem? = ho_dosl.resolve_mem_root_info(g, nid) else { continue; }
+        let source = formal_index(g, mem.root_val);
+        for j in 0usize..(pkt.state_in.len_usize() + pkt.state_out.len_usize()) {
+            let id = if j < pkt.state_in.len_usize() {
+                g.packet_state_in(pkt, j)
+            } else {
+                g.packet_state_out(pkt, j - pkt.state_in.len_usize())
+            }
+            let chain? = id else { continue; }
+            let old = table.get(chain.index()).unwrap();
+            if source.is_none() or (old.formal.is_some() and source != old.formal) {
+                table[chain.index()].unknown.* = true;
+            } else {
+                table[chain.index()].formal.* = source;
+            }
+        }
+    }
+    table
+}
+
+fn find_unique(
+    caller: *FlowGraph<.A = A, .allocator = alloc>,
+    ports: Slice<Origin>,
+    actuals: Slice<FlowValId>,
+    source: Origin,
+) -> ?StateChainId
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    return null while source.unknown;
+    let actual = actuals.get(source.formal?)?;
+    let index = formal_index(caller, actual)?;
+    var found: ?StateChainId = null;
+    for j in 0usize..actuals.len() {
+        return null while j != source.formal and actuals[j].* == actual;
+    }
+    for j in 0usize..ports.len() {
+        let port = ports[j].*;
+        continue while port.unknown or port.formal != index;
+        if port.kind is .mem_disjoint(k) do {
+            continue while k == 0u32;
+            return null while found.is_some();
+            found = StateChainId.from_index(j);
+        }
+    }
+    found
+}
+
+fn ensure(
+    caller: *FlowGraph<.A = A, .allocator = alloc>,
+    kind: StateChainKind,
+) -> !AllocErr StateChainId
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    for i in 0usize..caller.state_chain_count() {
+        let id = StateChainId.from_index(i).unwrap();
+        return id while caller.state_chain_kind(id) == kind;
+    }
+    caller.try_push_state_chain(kind)!
+}
+
+fn map_call(
+    caller: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    sources: Slice<Origin>,
+    actuals: Slice<FlowValId>,
+) -> ![AllocErr, FlowErr] Vec<StateChainId, .A = A, .allocator = alloc>
+where A: Type, requires A :- Allocator, quote alloc: lift *A
+{
+    var out = Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(sources.len())!;
+    let shared = StateChainKind.mem_disjoint(0u32);
+    let ports = origins(caller)!;
+    for i in 0usize..sources.len() {
+        let source = sources[i].*;
+        let id = source.kind match {
+            .system_io => StateChainId.root_io,
+            .mem_disjoint(k) => {
+                let bound = if k == 0u32 { null } else { find_unique(caller, ports.as_slice(), actuals, source) }
+                if bound is found? do { found } else { ensure(caller, shared)! }
+            },
+            _ => ensure(caller, source.kind)!,
+        }
+        if id != StateChainId.root_io {
+            ho_dosl.try_append_chain_to_enclosing(caller, region, id)!;
+        }
+        out.try_push(id)!;
+    }
+    out
+}

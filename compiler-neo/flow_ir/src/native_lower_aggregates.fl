@@ -1,5 +1,5 @@
 {-
-    `luna_driver.native_lower_aggregates` — Aggregate, pointer, place-projection,
+    `luna_flow_ir.native_lower_aggregates` — Aggregate, pointer, place-projection,
     pattern-binding, optional/niche, `EnumRepr` bit-encoding, tag-dispatch helper,
     and closure lowering (`impl:aggregates`).
 
@@ -18,20 +18,9 @@
 -}
 use luna_base.{ItemRelSpan, str_as_bytes}
 use luna_body_ir.{LocalIdx, PatId, RawPatOp}
-use luna_flow_ir.{
-    FLOW_AGG_PACK_MAGIC,
-    FLOW_RET_ABI_SRET,
-    FlowCmpKind,
-    FlowIntBinOp,
-    FlowNodeFlags,
-    FlowOpKind,
-    FlowRegionId,
-    FlowValId,
-    OverflowMode,
-    StateChainId,
-    pack_agg_field_desc,
-    verify_flow_graph,
-}
+use ids.{FlowRegionId, FlowValId, StateChainId}
+use lower_iir.{verify_flow_graph}
+use ops.{FLOW_AGG_PACK_MAGIC, FLOW_RET_ABI_SRET, FlowCmpKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, pack_agg_field_desc}
 use luna_iir.{
     Binary,
     Closure,
@@ -71,7 +60,7 @@ use native_lower.{
     unwrap_effect_term,
     width_hint_for_term,
 }
-use requests.DriverErr;
+use errors.LoweringErr;
 use std.prelude.*;
 
 -- Compile-time 32-bit FNV-1a + length-mix tag for O(1) multi-arm `str` literal `match` pre-filtering.
@@ -167,10 +156,10 @@ impl:aggregates FlowLowerer {
         list: InstList,
         vin: *Vec<FlowValId>,
         vtys: *Vec<TypeId>,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         let u = self.unit.*;
         for k in 0usize..list.len() {
-            let child = u.input(list, k).ok_or(DriverErr.CompilationFailed)!;
+            let child = u.input(list, k).ok_or(LoweringErr.InvalidLowering)!;
             vin.push(self.lower_inst(rid, child)!);
             vtys.push(u.ty_of(child).unwrap_or(self.ty_u64.*));
         }
@@ -337,7 +326,7 @@ impl:aggregates FlowLowerer {
         observed: ?FlowValId,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
         let cases = self.info.*.option_cases;
         for i in 0usize..cases.len() {
@@ -364,7 +353,7 @@ impl:aggregates FlowLowerer {
             }
             return self.emit_apply_direct(rid, sym, ret_ty, args.as_slice(), span, origin);
         }
-        error DriverErr.CompilationFailed
+        error LoweringErr.InvalidLowering
     }
 
     fn lower_optional_absent(
@@ -373,15 +362,15 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
         let opt_core = ty.term();
         if pool.tag_of(opt_core) != RawTermTag.optional {
             return self.emit_inline(rid, .opt_none, ty, 0u64, span, origin);
         }
-        let child = TermId.from_raw(pool.data_of(opt_core)).ok_or(DriverErr.CompilationFailed)!;
+        let child = TermId.from_raw(pool.data_of(opt_core)).ok_or(LoweringErr.InvalidLowering)!;
         let inner = self.layouts.*.layout_of(child)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error LoweringErr.InvalidLowering,
         }
         let niche = inner.niche;
         if niche == .option_case_custom {
@@ -389,7 +378,7 @@ impl:aggregates FlowLowerer {
         }
         let opt_sz = flow_value_size_bytes(pool, self.layouts.*, opt_core);
         if niche == .discrete_sentinel {
-            let dn = self.layouts.*.discrete_niche(child).ok_or(DriverErr.CompilationFailed)!;
+            let dn = self.layouts.*.discrete_niche(child).ok_or(LoweringErr.InvalidLowering)!;
             let sent_lo = dn.sentinel'bitvec[0..64].as(u64);
             if opt_sz <= 8u32 {
                 let word = sent_lo.wrapping_shl(dn.bit_offset);
@@ -459,7 +448,7 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
         let opt_core = ty.term();
         if pool.tag_of(opt_core) != RawTermTag.optional {
@@ -467,9 +456,9 @@ impl:aggregates FlowLowerer {
             return self
                 .emit_pure_packet(rid, .opt_some, ty, vin.as_slice(), Slice<u32>.empty(), span, inst);
         }
-        let child = TermId.from_raw(pool.data_of(opt_core)).ok_or(DriverErr.CompilationFailed)!;
+        let child = TermId.from_raw(pool.data_of(opt_core)).ok_or(LoweringErr.InvalidLowering)!;
         let inner = self.layouts.*.layout_of(child)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error LoweringErr.InvalidLowering,
         }
         if inner.niche != .none {
             return v;
@@ -520,7 +509,7 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let v = self.lower_inst(rid, inner_inst)!;
         self.lower_optional_present_val(rid, v, ty, span, inst)
     }
@@ -601,15 +590,15 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
-        let leaf = repr.leaf(pool, tag.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+        let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
         if c.fields.len() == 0usize {
             let word = (if leaf.is_range { leaf.range_lo } else { leaf.value })'bitvec[0..64].as(u64);
             return self.emit_const_int(rid, ty, word, span);
         }
         if c.fields.len() == 1usize and (leaf.is_range or leaf.captures == 0u128) {
-            let child = self.unit.*.input(c.fields, 0usize).ok_or(DriverErr.CompilationFailed)!;
+            let child = self.unit.*.input(c.fields, 0usize).ok_or(LoweringErr.InvalidLowering)!;
             let raw0 = self.lower_inst(rid, child)!;
             let raw = self.emit_mask_bits(rid, raw0, repr.width, ty, span, inst);
             let max_val = if repr.width >= 64u32 { u64.MAX } else { 1u64.wrapping_shl(repr.width) - 1u64 }
@@ -630,17 +619,17 @@ impl:aggregates FlowLowerer {
         var result = self.emit_const_int(rid, ty, leaf.value'bitvec[0..64].as(u64), span);
         var remaining = CaptureFields.new(repr, leaf);
         for i in 0usize..c.fields.len() {
-            let child = self.unit.*.input(c.fields, i).ok_or(DriverErr.CompilationFailed)!;
+            let child = self.unit.*.input(c.fields, i).ok_or(LoweringErr.InvalidLowering)!;
             let child_term = self.unit.*.ty_of(child).map(|t| t.term()).unwrap_or(TermId.ty_bv8);
-            let w = bitvec_width_of_term(pool, child_term).ok_or(DriverErr.CompilationFailed)!;
-            let offset = remaining.ref.consume(w).ok_or(DriverErr.CompilationFailed)!;
+            let w = bitvec_width_of_term(pool, child_term).ok_or(LoweringErr.InvalidLowering)!;
+            let offset = remaining.ref.consume(w).ok_or(LoweringErr.InvalidLowering)!;
             let fv = self.lower_inst(rid, child)!;
             let vin = [result, fv];
             let aux = [offset, w];
             result =
                 self.emit_pure_packet(rid, .bit_update, ty, vin.as_slice(), aux.as_slice(), span, inst);
         }
-        return error DriverErr.CompilationFailed while not remaining.empty();
+        return error LoweringErr.InvalidLowering while not remaining.empty();
         result
     }
 
@@ -700,7 +689,7 @@ impl:aggregates FlowLowerer {
         count: u32,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
         if self.ordinal_field(repr, count) is (shift, width)? do {
             let limits = [shift, shift + width];
@@ -737,7 +726,7 @@ impl:aggregates FlowLowerer {
         }
         var tag_v = self.emit_const_int(rid, self.ty_u32.*, u32.MAX.as(u64), span);
         for i in 0usize..count.as(usize) {
-            let leaf = repr.leaf(pool, i).ok_or(DriverErr.CompilationFailed)!;
+            let leaf = repr.leaf(pool, i).ok_or(LoweringErr.InvalidLowering)!;
             let selected = self.emit_leaf_matches_cond(rid, repr, leaf, raw, span, origin);
             let yes_rid = self.alloc_child_region(rid, .gamma);
             let no_rid = self.alloc_child_region(rid, .gamma);
@@ -763,7 +752,7 @@ impl:aggregates FlowLowerer {
         tag_v
     }
 
-    fn dst_unit_info(*self, repr: EnumRepr) -> !DriverErr Tuple<u32, i32, TypeId> {
+    fn dst_unit_info(*self, repr: EnumRepr) -> !LoweringErr Tuple<u32, i32, TypeId> {
         let pool = self.fc.*.pool;
         let base = repr.base;
         let bits = if base == TermId.ty_usize {
@@ -773,14 +762,14 @@ impl:aggregates FlowLowerer {
         } else if pool.integer_shape(base) is shape? do {
             shape.width.as(u32)
         } else {
-            return error DriverErr.CompilationFailed;
+            return error LoweringErr.InvalidLowering;
         }
         bits match {
             8u32 => (8u32, 1i32, self.ty_u8.*),
             16u32 => (16u32, 2i32, TypeId.from_term(pool, TermId.ty_u16).unwrap_or(self.ty_u32.*)),
             32u32 => (32u32, 4i32, self.ty_u32.*),
             64u32 => (64u32, 8i32, self.ty_u64.*),
-            _ => error DriverErr.CompilationFailed,
+            _ => error LoweringErr.InvalidLowering,
         }
     }
 
@@ -796,7 +785,7 @@ impl:aggregates FlowLowerer {
         total_units: u32,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let shift = leaf.var_width - (unit_idx + 1u32) * unit_bits;
         let unit_mask = if unit_bits >= 64u32 { u64.MAX } else { 1u64.wrapping_shl(unit_bits) - 1u64 }
         let mask_u = builtin.math.bit_and(leaf.mask.wrapping_shr(shift)'bitvec[0..64].as(u64), unit_mask);
@@ -873,10 +862,10 @@ impl:aggregates FlowLowerer {
         count: usize,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         return self.emit_const_int(rid, self.ty_u32.*, u32.MAX.as(u64), span) while idx >= count;
-        let leaf = repr.leaf(self.fc.*.pool, idx).ok_or(DriverErr.CompilationFailed)!;
-        return error DriverErr.CompilationFailed while leaf.var_width == 0u32
+        let leaf = repr.leaf(self.fc.*.pool, idx).ok_or(LoweringErr.InvalidLowering)!;
+        return error LoweringErr.InvalidLowering while leaf.var_width == 0u32
             or leaf.var_width > 64u32
             or leaf.var_width % unit_bits != 0u32;
         let total_units = leaf.var_width / unit_bits;
@@ -938,7 +927,7 @@ impl:aggregates FlowLowerer {
         count: usize,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let (unit_bits, unit_bytes, unit_ty) = self.dst_unit_info(repr)!;
         self.emit_dst_tag_chain(rid, ptr, repr, unit_bits, unit_bytes, unit_ty, 0usize, count, span, origin)
     }
@@ -952,16 +941,16 @@ impl:aggregates FlowLowerer {
         member: TermId,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
         let is_ptr = pool.tag_of(owner) == RawTermTag.pointer;
         let enum_term = if is_ptr {
-            TermId.from_raw(pool.data_of(owner)).ok_or(DriverErr.CompilationFailed)!
+            TermId.from_raw(pool.data_of(owner)).ok_or(LoweringErr.InvalidLowering)!
         } else {
             owner
         }
         let decl =
-            nominal_decl_for_term(self.fc.*, self.info.*, enum_term).ok_or(DriverErr.CompilationFailed)!;
+            nominal_decl_for_term(self.fc.*, self.info.*, enum_term).ok_or(LoweringErr.InvalidLowering)!;
         let repr? = decl.encoding else {
             let pay_off = layout_type_align_bytes(self.layouts.*, enum_term).as(i32);
             if is_ptr {
@@ -976,13 +965,13 @@ impl:aggregates FlowLowerer {
             }
             return self.emit_extract_value(rid, input, enum_term, pay_off, member, span, origin);
         }
-        let leaf = repr.leaf(pool, tag.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+        let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
         var bits_val = input;
         var bits_owner = enum_term;
         if is_ptr {
             if repr.is_dst(pool) {
                 let (unit_bits, unit_bytes, unit_ty) = self.dst_unit_info(repr)!;
-                return error DriverErr.CompilationFailed while leaf.var_width == 0u32
+                return error LoweringErr.InvalidLowering while leaf.var_width == 0u32
                     or leaf.var_width > 64u32
                     or leaf.var_width % unit_bits != 0u32;
                 let total_units = leaf.var_width / unit_bits;
@@ -1038,27 +1027,27 @@ impl:aggregates FlowLowerer {
         }
         var remaining = CaptureFields.new(repr, leaf);
         if not is_rec {
-            let w = bitvec_width_of_term(pool, member).ok_or(DriverErr.CompilationFailed)!;
-            let offset = remaining.ref.consume(w).ok_or(DriverErr.CompilationFailed)!;
-            return error DriverErr.CompilationFailed while not remaining.empty();
+            let w = bitvec_width_of_term(pool, member).ok_or(LoweringErr.InvalidLowering)!;
+            let offset = remaining.ref.consume(w).ok_or(LoweringErr.InvalidLowering)!;
+            return error LoweringErr.InvalidLowering while not remaining.empty();
             let member_ty = TypeId.from_term(pool, member).unwrap_or(self.ty_u64.*);
             return self.emit_extract_bits(rid, bits_val, bits_owner, offset, w, member_ty, span, origin);
         }
         let m_layout = self.layouts.*.layout_of(member)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error LoweringErr.InvalidLowering,
         }
         let count = m_layout.fields.len_usize();
         var fvals = Vec<FlowValId>.with_capacity(count);
         var ftys = Vec<TypeId>.with_capacity(count);
         for i in 0usize..count {
             let child = layout_member_term(self.fc.*, self.info.*, member, i);
-            let w = bitvec_width_of_term(pool, child).ok_or(DriverErr.CompilationFailed)!;
-            let offset = remaining.ref.consume(w).ok_or(DriverErr.CompilationFailed)!;
+            let w = bitvec_width_of_term(pool, child).ok_or(LoweringErr.InvalidLowering)!;
+            let offset = remaining.ref.consume(w).ok_or(LoweringErr.InvalidLowering)!;
             let child_ty = TypeId.from_term(pool, child).unwrap_or(self.ty_u64.*);
             fvals.push(self.emit_extract_bits(rid, bits_val, bits_owner, offset, w, child_ty, span, origin));
             ftys.push(child_ty);
         }
-        return error DriverErr.CompilationFailed while not remaining.empty();
+        return error LoweringErr.InvalidLowering while not remaining.empty();
         let member_ty = TypeId.from_term(pool, member).unwrap_or(self.ty_u64.*);
         let member_sz = flow_value_size_bytes(pool, self.layouts.*, member);
         if member_sz > 8u32 {
@@ -1114,28 +1103,28 @@ impl:aggregates FlowLowerer {
             )
     }
 
-    fn pattern_row(*self, t: TermId) -> !DriverErr TermId {
+    fn pattern_row(*self, t: TermId) -> !LoweringErr TermId {
         let pool = self.fc.*.pool;
         return t while pool.tag_of(t) != RawTermTag.pointer;
-        TermId.from_raw(pool.data_of(t)).ok_or(DriverErr.CompilationFailed)
+        TermId.from_raw(pool.data_of(t)).ok_or(LoweringErr.InvalidLowering)
     }
 
-    fn pattern_error_payload(*self, row: TermId, raw: u32) -> !DriverErr TermId {
+    fn pattern_error_payload(*self, row: TermId, raw: u32) -> !LoweringErr TermId {
         let pool = self.fc.*.pool;
-        return error DriverErr.CompilationFailed while pool.tag_of(row) != RawTermTag.error_qualified;
+        return error LoweringErr.InvalidLowering while pool.tag_of(row) != RawTermTag.error_qualified;
         if raw == u32.MAX {
-            let ok_raw = pool.extra_word(row, 0usize).ok_or(DriverErr.CompilationFailed)!;
-            return TermId.from_raw(ok_raw).ok_or(DriverErr.CompilationFailed);
+            let ok_raw = pool.extra_word(row, 0usize).ok_or(LoweringErr.InvalidLowering)!;
+            return TermId.from_raw(ok_raw).ok_or(LoweringErr.InvalidLowering);
         }
-        let val = TermId.from_raw(raw).ok_or(DriverErr.CompilationFailed)!;
-        let _ = error_row_tag_for(pool, row, val).ok_or(DriverErr.CompilationFailed)!;
+        let val = TermId.from_raw(raw).ok_or(LoweringErr.InvalidLowering)!;
+        let _ = error_row_tag_for(pool, row, val).ok_or(LoweringErr.InvalidLowering)!;
         val
     }
 
-    fn pattern_error_tag(*self, row: TermId, raw: u32) -> !DriverErr u32 {
+    fn pattern_error_tag(*self, row: TermId, raw: u32) -> !LoweringErr u32 {
         return 0u32 while raw == u32.MAX;
-        let val = TermId.from_raw(raw).ok_or(DriverErr.CompilationFailed)!;
-        error_row_tag_for(self.fc.*.pool, row, val).ok_or(DriverErr.CompilationFailed)
+        let val = TermId.from_raw(raw).ok_or(LoweringErr.InvalidLowering)!;
+        error_row_tag_for(self.fc.*.pool, row, val).ok_or(LoweringErr.InvalidLowering)
     }
 
     fn emit_result_payload(
@@ -1146,7 +1135,7 @@ impl:aggregates FlowLowerer {
         label: u32,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr Tuple<FlowValId, TermId> {
+    ) -> !LoweringErr Tuple<FlowValId, TermId> {
         let pool = self.fc.*.pool;
         let row = self.pattern_row(t)!;
         let child = self.pattern_error_payload(row, label)!;
@@ -1168,18 +1157,18 @@ impl:aggregates FlowLowerer {
         t: TermId,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr Tuple<FlowValId, TermId> {
+    ) -> !LoweringErr Tuple<FlowValId, TermId> {
         let pool = self.fc.*.pool;
         let borrowed = pool.tag_of(t) == RawTermTag.pointer;
         let opt = if borrowed {
-            TermId.from_raw(pool.data_of(t)).ok_or(DriverErr.CompilationFailed)!
+            TermId.from_raw(pool.data_of(t)).ok_or(LoweringErr.InvalidLowering)!
         } else {
             t
         }
-        return error DriverErr.CompilationFailed while pool.tag_of(opt) != RawTermTag.optional;
-        let inner = TermId.from_raw(pool.data_of(opt)).ok_or(DriverErr.CompilationFailed)!;
+        return error LoweringErr.InvalidLowering while pool.tag_of(opt) != RawTermTag.optional;
+        let inner = TermId.from_raw(pool.data_of(opt)).ok_or(LoweringErr.InvalidLowering)!;
         let inner_layout = self.layouts.*.layout_of(inner)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error LoweringErr.InvalidLowering,
         }
         let offset = if inner_layout.niche == .none { inner_layout.align.max(1u32) } else { 0u32 }
         if borrowed {
@@ -1204,7 +1193,7 @@ impl:aggregates FlowLowerer {
         domain: u32,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
         let tag = pool.tag_of(core);
         if tag == RawTermTag.error_qualified {
@@ -1212,15 +1201,15 @@ impl:aggregates FlowLowerer {
         }
 
         if tag == RawTermTag.pointer {
-            let pointee = TermId.from_raw(pool.data_of(core)).ok_or(DriverErr.CompilationFailed)!;
+            let pointee = TermId.from_raw(pool.data_of(core)).ok_or(LoweringErr.InvalidLowering)!;
             let ptag = pool.tag_of(pointee);
             if ptag == RawTermTag.error_qualified {
                 return self.emit_mem_load(rid, input, 0i32, self.ty_u64.*, false, span, origin);
             }
             if ptag == RawTermTag.optional {
-                let child = TermId.from_raw(pool.data_of(pointee)).ok_or(DriverErr.CompilationFailed)!;
+                let child = TermId.from_raw(pool.data_of(pointee)).ok_or(LoweringErr.InvalidLowering)!;
                 let inner = self.layouts.*.layout_of(child)! {
-                    _ => return error DriverErr.CompilationFailed,
+                    _ => return error LoweringErr.InvalidLowering,
                 }
                 if inner.niche == .none {
                     return self.emit_mem_load(rid, input, 0i32, self.ty_u8.*, false, span, origin);
@@ -1265,20 +1254,20 @@ impl:aggregates FlowLowerer {
                     return self.emit_mem_load(rid, input, 0i32, tag_ty, false, span, origin);
                 }
             }
-            return error DriverErr.CompilationFailed;
+            return error LoweringErr.InvalidLowering;
         }
 
         if tag == RawTermTag.optional {
-            let child = TermId.from_raw(pool.data_of(core)).ok_or(DriverErr.CompilationFailed)!;
+            let child = TermId.from_raw(pool.data_of(core)).ok_or(LoweringErr.InvalidLowering)!;
             let inner = self.layouts.*.layout_of(child)! {
-                _ => return error DriverErr.CompilationFailed,
+                _ => return error LoweringErr.InvalidLowering,
             }
             let niche = inner.niche;
             if niche == .option_case_custom {
                 return self.emit_option_case_helper(rid, child, input, span, origin);
             }
             if niche == .discrete_sentinel {
-                let dn = self.layouts.*.discrete_niche(child).ok_or(DriverErr.CompilationFailed)!;
+                let dn = self.layouts.*.discrete_niche(child).ok_or(LoweringErr.InvalidLowering)!;
                 let leaf_v =
                     self
                         .emit_extract_bits(
@@ -1301,7 +1290,7 @@ impl:aggregates FlowLowerer {
                     .bool_niche => 2u64,
                     .u32_max => u32.MAX.as(u64),
                     .non_zero => 0u64,
-                    _ => return error DriverErr.CompilationFailed,
+                    _ => return error LoweringErr.InvalidLowering,
                 }
                 let sent_v = self.emit_const_int(rid, self.ty_u64.*, sentinel, span);
                 return self
@@ -1340,7 +1329,7 @@ impl:aggregates FlowLowerer {
         rhs_str: FlowValId,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let lhs_len = self.emit_mem_load(rid, lhs_str, 8i32, self.ty_u64.*, false, span, origin);
         let rhs_len = self.emit_mem_load(rid, rhs_str, 8i32, self.ty_u64.*, false, span, origin);
         let len_eq =
@@ -1412,7 +1401,7 @@ impl:aggregates FlowLowerer {
         str_val: FlowValId,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let ptr_v = self.emit_mem_load(rid, str_val, 0i32, self.ty_u64.*, false, span, origin);
         let len_v = self.emit_mem_load(rid, str_val, 8i32, self.ty_u64.*, false, span, origin);
 
@@ -1581,9 +1570,9 @@ impl:aggregates FlowLowerer {
         literal: u64,
         span: ItemRelSpan,
         origin: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
-        let op = self.unit.*.pattern_op(pat).ok_or(DriverErr.CompilationFailed)!;
+        let op = self.unit.*.pattern_op(pat).ok_or(LoweringErr.InvalidLowering)!;
         let core_ty = TypeId.from_term(pool, core).unwrap_or(self.ty_u64.*);
         if op == RawPatOp.lit_inline {
             let raw = literal'bitvec[32..64].as(u32).as(u64);
@@ -1593,7 +1582,7 @@ impl:aggregates FlowLowerer {
         }
         if op == RawPatOp.lit_term {
             let lit_term =
-                TermId.from_raw(literal'bitvec[0..32].as(u32)).ok_or(DriverErr.CompilationFailed)!;
+                TermId.from_raw(literal'bitvec[0..32].as(u32)).ok_or(LoweringErr.InvalidLowering)!;
             let lit_v = self.lower_lit_term(rid, lit_term, core_ty, span, origin)!;
             if pool.tag_of(lit_term) == RawTermTag.val_str {
                 return self.emit_str_eq(rid, input, lit_v, span, origin);
@@ -1606,12 +1595,12 @@ impl:aggregates FlowLowerer {
             let lit_c = self.emit_canonicalize_int(rid, lit_v, core_ty, span, origin);
             return self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, input, lit_c, span, origin);
         }
-        error DriverErr.CompilationFailed
+        error LoweringErr.InvalidLowering
     }
 
-    fn child_pattern_id(*self, raw: u32, parent: PatId) -> !DriverErr PatId {
-        let id = PatId.new(raw).ok_or(DriverErr.CompilationFailed)!;
-        return error DriverErr.CompilationFailed while id.index() >= parent.index();
+    fn child_pattern_id(*self, raw: u32, parent: PatId) -> !LoweringErr PatId {
+        let id = PatId.new(raw).ok_or(LoweringErr.InvalidLowering)!;
+        return error LoweringErr.InvalidLowering while id.index() >= parent.index();
         id
     }
 
@@ -1645,23 +1634,23 @@ impl:aggregates FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
         depth: u32,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         return while field_idx >= count;
         let u = self.unit.*;
         var cur = cursor;
         var field = field_idx;
         if op == RawPatOp.anon_record {
-            field = u.pattern_word(cur).ok_or(DriverErr.CompilationFailed)!.as(usize);
+            field = u.pattern_word(cur).ok_or(LoweringErr.InvalidLowering)!.as(usize);
             cur += 1usize;
         }
-        let raw = u.pattern_word(cur).ok_or(DriverErr.CompilationFailed)!;
+        let raw = u.pattern_word(cur).ok_or(LoweringErr.InvalidLowering)!;
         cur += 1usize;
         let child = self.child_pattern_id(raw, id)!;
         let elem = if direct { kind } else { layout_member_term(self.fc.*, self.info.*, kind, field) }
         let value = if direct {
             base
         } else if self.packed_record(kind) {
-            let ty = TypeId.from_term(self.fc.*.pool, elem).ok_or(DriverErr.CompilationFailed)!;
+            let ty = TypeId.from_term(self.fc.*.pool, elem).ok_or(LoweringErr.InvalidLowering)!;
             self.packed_read(rid, base, kind, field, ty, span, origin)!
         } else {
             let foff = layout_field_byte_offset(self.layouts.*, self.fc.*, kind, field.as(u32));
@@ -1726,9 +1715,9 @@ impl:aggregates FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
         depth: u32,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         return while idx >= total;
-        let raw = self.unit.*.pattern_word(hi + idx).ok_or(DriverErr.CompilationFailed)!;
+        let raw = self.unit.*.pattern_word(hi + idx).ok_or(LoweringErr.InvalidLowering)!;
         let child = self.child_pattern_id(raw, id)!;
         let one = self.emit_const_int(rid, self.ty_bool.*, 1u64, span);
         self.emit_mem_store(rid, try_slot, one, self.ty_u64.*, 0i32, false, span, origin);
@@ -1768,12 +1757,12 @@ impl:aggregates FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
         depth: u32,
-    ) -> !DriverErr void {
-        return error DriverErr.CompilationFailed while depth > 256u32;
+    ) -> !LoweringErr void {
+        return error LoweringErr.InvalidLowering while depth > 256u32;
         let u = self.unit.*;
         let pool = self.fc.*.pool;
-        let op = u.pattern_op(id).ok_or(DriverErr.CompilationFailed)!;
-        let data = u.pattern_data(id).ok_or(DriverErr.CompilationFailed)!;
+        let op = u.pattern_op(id).ok_or(LoweringErr.InvalidLowering)!;
+        let data = u.pattern_data(id).ok_or(LoweringErr.InvalidLowering)!;
         let lo = data'bitvec[0..32].as(u32);
         let hi = data'bitvec[32..64].as(u32);
         let v_ty = TypeId.from_term(pool, t).unwrap_or(self.ty_u64.*);
@@ -1857,7 +1846,7 @@ impl:aggregates FlowLowerer {
                 let _ = self.emit_gamma_branch(rid, ok_v, yes_rid, no_rid, true, span, origin)!;
             },
             op == RawPatOp.or_op => {
-                return error DriverErr.CompilationFailed while lo == 0u32;
+                return error LoweringErr.InvalidLowering while lo == 0u32;
                 let try_slot = self.alloc_root_stack_slot(8u32, span);
                 let alt_ok_slot = self.alloc_root_stack_slot(8u32, span);
                 let zero = self.emit_const_int(rid, self.ty_bool.*, 0u64, span);
@@ -1885,12 +1874,12 @@ impl:aggregates FlowLowerer {
             },
             op == RawPatOp.variant_unit or op == RawPatOp.variant_op => {
                 let decl =
-                    nominal_decl_for_term(self.fc.*, self.info.*, t).ok_or(DriverErr.CompilationFailed)!;
+                    nominal_decl_for_term(self.fc.*, self.info.*, t).ok_or(LoweringErr.InvalidLowering)!;
                 let tag_v = self.emit_tag_value(rid, v, t, decl.fields.len(), span, origin)!;
                 let target = if op == RawPatOp.variant_unit {
                     hi
                 } else {
-                    u.pattern_word(hi.as(usize)).ok_or(DriverErr.CompilationFailed)!
+                    u.pattern_word(hi.as(usize)).ok_or(LoweringErr.InvalidLowering)!
                 }
                 let exp_v = self.emit_const_int(rid, self.ty_u64.*, target.as(u64), span);
                 let ok_v =
@@ -1902,7 +1891,7 @@ impl:aggregates FlowLowerer {
                     let direct = pool.tag_of(member) != RawTermTag.record;
                     let payload = self.emit_variant_payload(yes_rid, v, t, target, member, span, origin)!;
                     let count =
-                        u.pattern_word(hi.as(usize) + 1usize).ok_or(DriverErr.CompilationFailed)!.as(usize);
+                        u.pattern_word(hi.as(usize) + 1usize).ok_or(LoweringErr.InvalidLowering)!.as(usize);
                     self
                         .match_aggregate_fields_rec(
                             yes_rid,
@@ -1927,7 +1916,7 @@ impl:aggregates FlowLowerer {
                 var count = lo.as(usize);
                 var cursor = hi.as(usize);
                 if op == RawPatOp.record {
-                    count = u.pattern_word(cursor).ok_or(DriverErr.CompilationFailed)!.as(usize);
+                    count = u.pattern_word(cursor).ok_or(LoweringErr.InvalidLowering)!.as(usize);
                     cursor += 1usize;
                 }
                 self
@@ -1949,10 +1938,10 @@ impl:aggregates FlowLowerer {
             },
             op == RawPatOp.then_op => {
                 let first_pat = self.child_pattern_id(lo, id)!;
-                let expr_raw = u.pattern_word(hi.as(usize)).ok_or(DriverErr.CompilationFailed)!;
-                let second_raw = u.pattern_word(hi.as(usize) + 1usize).ok_or(DriverErr.CompilationFailed)!;
+                let expr_raw = u.pattern_word(hi.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
+                let second_raw = u.pattern_word(hi.as(usize) + 1usize).ok_or(LoweringErr.InvalidLowering)!;
                 let second_pat = self.child_pattern_id(second_raw, id)!;
-                let expr_inst = IirInstId.new(expr_raw).ok_or(DriverErr.CompilationFailed)!;
+                let expr_inst = IirInstId.new(expr_raw).ok_or(LoweringErr.InvalidLowering)!;
                 self.match_pattern_rec(rid, first_pat, v, t, matched_slot, span, origin, depth + 1u32)!;
                 if matched_slot is ms? do {
                     let ok_v = self.emit_mem_load(rid, ms, 0i32, self.ty_u64.*, false, span, origin);
@@ -1990,7 +1979,7 @@ impl:aggregates FlowLowerer {
             },
             op == RawPatOp.guard => {
                 let inner_pat = self.child_pattern_id(lo, id)!;
-                let cond_inst = IirInstId.new(hi).ok_or(DriverErr.CompilationFailed)!;
+                let cond_inst = IirInstId.new(hi).ok_or(LoweringErr.InvalidLowering)!;
                 self.match_pattern_rec(rid, inner_pat, v, t, matched_slot, span, origin, depth + 1u32)!;
                 if matched_slot is ms? do {
                     let ok_v = self.emit_mem_load(rid, ms, 0i32, self.ty_u64.*, false, span, origin);
@@ -2007,7 +1996,7 @@ impl:aggregates FlowLowerer {
                     let _ = self.emit_gamma_branch(rid, cond_v, yes_rid, no_rid, true, span, origin)!;
                 }
             },
-            else => return error DriverErr.CompilationFailed,
+            else => return error LoweringErr.InvalidLowering,
         }
     }
 
@@ -2240,7 +2229,7 @@ impl:aggregates FlowLowerer {
         st: Store,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         self.lower_assign_place_with_drops(rid, st, null, span, inst)
     }
 
@@ -2251,7 +2240,7 @@ impl:aggregates FlowLowerer {
         drops_opt: ?InstList,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let u = self.unit.*;
         let i = st.target.index();
         let local_core = u.locals.get(i).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
@@ -2263,8 +2252,8 @@ impl:aggregates FlowLowerer {
 
         if st.path.len_usize() >= 2usize and extra.get(pos + 1usize).unwrap_or(0u32) == 1u32 {
             -- Indexed element store (`mode == 1`): `inputs = [index_expr, value_expr]`.
-            let parts = u.operands(inst).ok_or(DriverErr.CompilationFailed)!;
-            let idx_inst = u.input(parts.inputs, 0usize).ok_or(DriverErr.CompilationFailed)!;
+            let parts = u.operands(inst).ok_or(LoweringErr.InvalidLowering)!;
+            let idx_inst = u.input(parts.inputs, 0usize).ok_or(LoweringErr.InvalidLowering)!;
             let idx_v = self.lower_inst(rid, idx_inst)!;
             let rhs = self.lower_inst(rid, st.value)!;
             self.clear_move_flag(rid, st.value, span, inst);
@@ -2309,7 +2298,7 @@ impl:aggregates FlowLowerer {
                     if storage.is_none() { storage = cur_term; }
                     bit_off += self.packed_offset(cur_term, field_idx.as(usize))!;
                 } else {
-                    return error DriverErr.CompilationFailed while storage.is_some();
+                    return error LoweringErr.InvalidLowering while storage.is_some();
                     byte_off += layout_field_byte_offset(self.layouts.*, self.fc.*, cur_term, field_idx);
                 }
                 at += if mode == 0u32 { 2usize } else { 1usize }
@@ -2335,10 +2324,10 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let u = self.unit.*;
-        let source = u.input(pb.inputs, 0usize).ok_or(DriverErr.CompilationFailed)!;
-        let packet = u.operands(inst).ok_or(DriverErr.CompilationFailed)!;
+        let source = u.input(pb.inputs, 0usize).ok_or(LoweringErr.InvalidLowering)!;
+        let packet = u.operands(inst).ok_or(LoweringErr.InvalidLowering)!;
         let guarded = u.extra_slice().get(packet.aux.start_usize() + 1usize) == 1u32;
         let else_opt = u.input(pb.inputs, guarded.select(2usize, 1usize));
         let src_val = self.lower_inst(rid, source)!;
@@ -2357,7 +2346,7 @@ impl:aggregates FlowLowerer {
         self.match_pattern_rec(rid, pb.pat, src_val, src_term, matched_slot, span, inst, 0u32)!;
 
         if guarded {
-            let guard_inst = u.input(pb.inputs, 1usize).ok_or(DriverErr.CompilationFailed)!;
+            let guard_inst = u.input(pb.inputs, 1usize).ok_or(LoweringErr.InvalidLowering)!;
             let still_ok = self.emit_mem_load(rid, matched_slot, 0i32, self.ty_u64.*, false, span, inst);
             let g_rid = self.alloc_child_region(rid, .gamma);
             let skip_rid = self.alloc_child_region(rid, .gamma);
@@ -2386,7 +2375,7 @@ impl:aggregates FlowLowerer {
         target: IirInstId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let u = self.unit.*;
         let tview = IirInstView<.unit = u> { id: target }
         if tview is .local(lidx) do {
@@ -2397,16 +2386,16 @@ impl:aggregates FlowLowerer {
             return self.lower_inst(rid, pointer);
         }
         if tview is .field(p) or .anon_field(p) do {
-            let term = u.ty_of(p.base).ok_or(DriverErr.CompilationFailed)!.term();
+            let term = u.ty_of(p.base).ok_or(LoweringErr.InvalidLowering)!.term();
             let base = self.lower_address_of(rid, p.base, span, inst)!;
             let offset = layout_field_byte_offset(self.layouts.*, self.fc.*, term, p.index);
             return self.emit_ptr_offset(rid, base, offset, self.ty_u64.*, span, inst);
         }
         if tview is .ptr_elem(b) do {
-            let term = u.ty_of(b.left).ok_or(DriverErr.CompilationFailed)!.term();
+            let term = u.ty_of(b.left).ok_or(LoweringErr.InvalidLowering)!.term();
             if nominal_decl_for_term(self.fc.*, self.info.*, term) is desc? do {
                 if desc.kind == .product {
-                    let idx = self.try_const_u32_of(b.right).ok_or(DriverErr.CompilationFailed)!;
+                    let idx = self.try_const_u32_of(b.right).ok_or(LoweringErr.InvalidLowering)!;
                     let base = self.lower_address_of(rid, b.left, span, inst)!;
                     let off = layout_field_byte_offset(self.layouts.*, self.fc.*, term, idx);
                     return self.emit_ptr_offset(rid, base, off, self.ty_u64.*, span, inst);
@@ -2442,44 +2431,44 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let base_v = self.lower_inst(rid, proj.base)!;
         let base_term = self.unit.*.ty_of(proj.base).map(|t| t.term()).unwrap_or(TermId.ty_ptr_void);
         if proj.variant is variant? do {
             let pool = self.fc.*.pool;
-            return error DriverErr.CompilationFailed while pool.tag_of(base_term) != RawTermTag.pointer;
-            let owner = TermId.from_raw(pool.data_of(base_term)).ok_or(DriverErr.CompilationFailed)!;
-            let decl = nominal_decl_for_term(self.fc.*, self.info.*, owner).ok_or(DriverErr.CompilationFailed)!;
-            return error DriverErr.CompilationFailed while decl.kind != .enumeration or variant >= decl.fields.len();
-            let layout = self.layouts.*.layout_of(owner)! { _ => return error DriverErr.CompilationFailed, }
+            return error LoweringErr.InvalidLowering while pool.tag_of(base_term) != RawTermTag.pointer;
+            let owner = TermId.from_raw(pool.data_of(base_term)).ok_or(LoweringErr.InvalidLowering)!;
+            let decl = nominal_decl_for_term(self.fc.*, self.info.*, owner).ok_or(LoweringErr.InvalidLowering)!;
+            return error LoweringErr.InvalidLowering while decl.kind != .enumeration or variant >= decl.fields.len();
+            let layout = self.layouts.*.layout_of(owner)! { _ => return error LoweringErr.InvalidLowering, }
             let payload = layout_member_term(self.fc.*, self.info.*, owner, variant.as(usize));
             var offset = layout.align.as(u64);
             if decl.encoding is repr? do {
                 -- A range binding observes the representation itself. A
                 -- sub-byte capture cannot be addressed as a payload slot.
-                let leaf = repr.leaf(pool, variant.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+                let leaf = repr.leaf(pool, variant.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
                 let field = if pool.tag_of(payload) == RawTermTag.record {
-                    let record = self.layouts.*.layout_of(payload)! { _ => return error DriverErr.CompilationFailed, }
-                    return error DriverErr.CompilationFailed while record.fields.len() != 1u32;
+                    let record = self.layouts.*.layout_of(payload)! { _ => return error LoweringErr.InvalidLowering, }
+                    return error LoweringErr.InvalidLowering while record.fields.len() != 1u32;
                     layout_member_term(self.fc.*, self.info.*, payload, 0usize)
                 } else {
                     payload
                 }
-                let width = bitvec_width_of_term(pool, field).ok_or(DriverErr.CompilationFailed)!;
-                let storage = self.layouts.*.layout_of(field)! { _ => return error DriverErr.CompilationFailed, }
-                return error DriverErr.CompilationFailed while storage.align > layout.align
+                let width = bitvec_width_of_term(pool, field).ok_or(LoweringErr.InvalidLowering)!;
+                let storage = self.layouts.*.layout_of(field)! { _ => return error LoweringErr.InvalidLowering, }
+                return error LoweringErr.InvalidLowering while storage.align > layout.align
                     or storage.size != layout.size or proj.index != 0u32 or width != repr.width
                     or width > 64u32 or width.as(u64) != layout.size * 8u64
                     or (not leaf.is_range and leaf.captures != 0u128);
                 offset = 0u64;
             } else if pool.tag_of(payload) == RawTermTag.record {
-                let fields = self.layouts.*.layout_of(payload)! { _ => return error DriverErr.CompilationFailed, }
-                let inner = self.layouts.*.field_offset(fields, proj.index.as(usize)).ok_or(DriverErr.CompilationFailed)!;
-                offset = offset.checked_add(inner).ok_or(DriverErr.CompilationFailed)!;
+                let fields = self.layouts.*.layout_of(payload)! { _ => return error LoweringErr.InvalidLowering, }
+                let inner = self.layouts.*.field_offset(fields, proj.index.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
+                offset = offset.checked_add(inner).ok_or(LoweringErr.InvalidLowering)!;
             } else {
-                return error DriverErr.CompilationFailed while proj.index != 0u32;
+                return error LoweringErr.InvalidLowering while proj.index != 0u32;
             }
-            return error DriverErr.CompilationFailed while offset > layout.size or offset > i32.MAX.as(u64);
+            return error LoweringErr.InvalidLowering while offset > layout.size or offset > i32.MAX.as(u64);
             let tag = self.emit_tag_value(rid, base_v, base_term, decl.fields.len(), span, inst)!;
             let wanted = self.emit_const_int(rid, self.ty_u64.*, variant.as(u64), span);
             let active = self.emit_scalar_cmp(rid, FlowCmpKind.eq, self.ty_bool.*, tag, wanted, span, inst);
@@ -2502,13 +2491,13 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
-        let base_term = self.unit.*.ty_of(b.left).ok_or(DriverErr.CompilationFailed)!.term();
+    ) -> !LoweringErr FlowValId {
+        let base_term = self.unit.*.ty_of(b.left).ok_or(LoweringErr.InvalidLowering)!.term();
         -- BodyIR indexing denotes a value for physical aggregate shapes.
         -- Product elements can have different widths and alignments.
         if nominal_decl_for_term(self.fc.*, self.info.*, base_term) is desc? do {
             if desc.kind == .product {
-                let index = self.try_const_u32_of(b.right).ok_or(DriverErr.CompilationFailed)!;
+                let index = self.try_const_u32_of(b.right).ok_or(LoweringErr.InvalidLowering)!;
                 let proj = Project { base: b.left, index: index }
                 return self.lower_field_proj(rid, proj, ty, span, inst);
             }
@@ -2530,19 +2519,19 @@ impl:aggregates FlowLowerer {
         decl.kind == .packed_bit
     }
 
-    fn packed_width(*self, core: TermId) -> !DriverErr u32 {
+    fn packed_width(*self, core: TermId) -> !LoweringErr u32 {
         self.layouts.*.try_bit_width(core)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error LoweringErr.InvalidLowering,
         }
     }
 
     -- Layout offsets inside packed records count bits. Only the outer
     -- storage contributes padding, including for nested field paths.
-    fn packed_offset(*self, core: TermId, field: usize) -> !DriverErr u32 {
+    fn packed_offset(*self, core: TermId, field: usize) -> !LoweringErr u32 {
         let layout = self.layouts.*.layout_of(core)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error LoweringErr.InvalidLowering,
         }
-        self.layouts.*.field_offset(layout, field).ok_or(DriverErr.CompilationFailed)!.as(u32)
+        self.layouts.*.field_offset(layout, field).ok_or(LoweringErr.InvalidLowering)!.as(u32)
     }
 
     fn packed_read(
@@ -2554,7 +2543,7 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let start = self.packed_offset(core, field)!;
         let width = self.packed_width(ty.term())!;
         return self.emit_const_unit(rid, span) while width == 0u32;
@@ -2602,12 +2591,12 @@ impl:aggregates FlowLowerer {
         source: TermId,
         span: ItemRelSpan,
         inst: ?IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         return while width == 0u32;
         let size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, storage);
-        return error DriverErr.CompilationFailed while start.as(u64) + width.as(u64) > size.as(u64) * 8u64;
+        return error LoweringErr.InvalidLowering while start.as(u64) + width.as(u64) > size.as(u64) * 8u64;
         let word = if size <= 8u32 {
-            TypeId.from_term(self.fc.*.pool, storage).ok_or(DriverErr.CompilationFailed)!
+            TypeId.from_term(self.fc.*.pool, storage).ok_or(LoweringErr.InvalidLowering)!
         } else {
             self.ty_u64.*
         }
@@ -2639,7 +2628,7 @@ impl:aggregates FlowLowerer {
         types: Slice<TypeId>,
         span: ItemRelSpan,
         inst: ?IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let size = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term());
         return self.emit_const_unit(rid, span) while size == 0u32;
         if size <= 8u32 {
@@ -2651,7 +2640,7 @@ impl:aggregates FlowLowerer {
                 let width = self.packed_width(types[i].*.term())!;
                 continue while width == 0u32;
                 let start = self.packed_offset(ty.term(), i)!;
-                return error DriverErr.CompilationFailed while start + width > 64u32;
+                return error LoweringErr.InvalidLowering while start + width > 64u32;
                 values.push(fields[i].*);
                 desc.push(pack_agg_field_desc(start.as(u8), width.as(u8)));
             }
@@ -2680,7 +2669,7 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let base_v = self.lower_inst(rid, proj.base)!;
         let base_term = self.unit.*.ty_of(proj.base).map(|t| t.term()).unwrap_or(TermId.ty_u64);
         if self.packed_record(base_term) {
@@ -2710,7 +2699,7 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
         var vin = Vec<FlowValId>.with_capacity(items.len());
         var vtys = Vec<TypeId>.with_capacity(items.len());
@@ -2786,7 +2775,7 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let aux = [c.decl.raw_u32()];
         self.lower_flat_aggregate(rid, c.fields, .record_make, aux.as_slice(), false, ty, span, inst)
     }
@@ -2798,7 +2787,7 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let aux = [c.decl.raw_u32()];
         self.lower_flat_aggregate(rid, c.fields, .union_make, aux.as_slice(), false, ty, span, inst)
     }
@@ -2810,7 +2799,7 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         self.lower_flat_aggregate(rid, ops.inputs, .record_make, Slice<u32>.empty(), false, ty, span, inst)
     }
 
@@ -2821,7 +2810,7 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let pool = self.fc.*.pool;
         let variant_idx = if c.shape.len() >= 2u32 {
             self.unit.*.extra_slice()[c.shape.start_usize() + 1usize].*
@@ -2896,7 +2885,7 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let s = self.lower_inst(rid, src)!;
         let src_term = self.unit.*.ty_of(src).map(|t| t.term()).unwrap_or(TermId.ty_u64);
         self.emit_tag_value(rid, s, src_term, 0u32, span, inst)
@@ -2909,26 +2898,26 @@ impl:aggregates FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let u = self.unit.*;
         let pool = self.fc.*.pool;
         let words = cl.parameters;
-        return error DriverErr.CompilationFailed while words.end_usize() > u.extra_slice().len()
+        return error LoweringErr.InvalidLowering while words.end_usize() > u.extra_slice().len()
             or words.len() < 2u32;
         let base = words.start_usize();
         let n_params = u.extra_slice()[base].*.as(usize);
         let cap_count_pos = base + 1usize + n_params;
-        return error DriverErr.CompilationFailed while cap_count_pos >= words.end_usize();
+        return error LoweringErr.InvalidLowering while cap_count_pos >= words.end_usize();
         let n_captures = u.extra_slice()[cap_count_pos].*.as(usize);
 
         let core = unwrap_callable_term(pool, ty.term());
         let core_tag = pool.tag_of(core);
         let is_closure_struct =
             core_tag == RawTermTag.closure_qualified or core_tag == RawTermTag.contextual_closure;
-        return error DriverErr.CompilationFailed while n_captures > 0usize and not is_closure_struct;
+        return error LoweringErr.InvalidLowering while n_captures > 0usize and not is_closure_struct;
 
         let serial = do {
-            let synth? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+            let synth? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
             synth.next_serial()!
         }
         let name_str = std.fmt.format("flurry_lambda_{}", serial);
@@ -2956,24 +2945,24 @@ impl:aggregates FlowLowerer {
                 + (if needs_ctx { 1usize } else { 0usize });
         var child_args = Vec<FlowValId>.with_capacity(total_args);
         if has_sret {
-            let sv = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            let sv = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
             child.sret_arg = sv;
             child.graph.set_sret_param(sv, .bytes = ret_bytes);
             child_args.push(sv);
         }
         var env_arg_opt: ?FlowValId = null;
         if is_closure_struct {
-            let ev = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            let ev = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
             env_arg_opt = ev;
             child_args.push(ev);
         }
         let param_base = child_args.len();
         for _ in 0usize..n_params {
-            let av = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            let av = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
             child_args.push(av);
         }
         if needs_ctx {
-            let cv = child.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            let cv = child.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
             child.active_ctx = cv;
             child_args.push(cv);
         }
@@ -2987,9 +2976,9 @@ impl:aggregates FlowLowerer {
         -- Bind lifted parameter locals.
         for i in 0usize..n_params {
             let lraw = u.extra_slice()[base + 1usize + i].*;
-            let lidx = LocalIdx.new(lraw).ok_or(DriverErr.CompilationFailed)!;
+            let lidx = LocalIdx.new(lraw).ok_or(LoweringErr.InvalidLowering)!;
             let li = lidx.index();
-            let pterm = u.locals.get(li).ok_or(DriverErr.CompilationFailed)!.core;
+            let pterm = u.locals.get(li).ok_or(LoweringErr.InvalidLowering)!.core;
             let pty = TypeId.from_term(pool, pterm).unwrap_or(self.ty_u64.*);
             while child.local_slots.len() <= li {
                 child.needs_slot.push(true);
@@ -3013,7 +3002,7 @@ impl:aggregates FlowLowerer {
             let fn_off = closure_fn_offset(self.layouts.*, self.fc.*, core);
             self.emit_mem_store(rid, slot, code_ptr, self.ty_u64.*, fn_off, false, span, inst);
             for j in 0usize..n_captures {
-                let capture = u.capture_slot(cl, j).ok_or(DriverErr.CompilationFailed)!;
+                let capture = u.capture_slot(cl, j).ok_or(LoweringErr.InvalidLowering)!;
                 let cap_ty = TypeId.from_term(pool, capture.ty.core).unwrap_or(self.ty_u64.*);
                 let cap_val = if capture.initial is init? do {
                     self.lower_inst(rid, init)!
@@ -3023,7 +3012,7 @@ impl:aggregates FlowLowerer {
                 let cap_off = closure_capture_offset(self.layouts.*, self.fc.*, core, j);
                 self.emit_mem_store(rid, slot, cap_val, cap_ty, cap_off, false, span, inst);
 
-                let env_arg = env_arg_opt.ok_or(DriverErr.CompilationFailed)!;
+                let env_arg = env_arg_opt.ok_or(LoweringErr.InvalidLowering)!;
                 let cap_ptr = if cap_off == 0i32 {
                     env_arg
                 } else {
@@ -3055,7 +3044,7 @@ impl:aggregates FlowLowerer {
         } else {
             -- Bare function pointer or 0-non-ZST-capture closure struct (`<= 8B`).
             for j in 0usize..n_captures {
-                let capture = u.capture_slot(cl, j).ok_or(DriverErr.CompilationFailed)!;
+                let capture = u.capture_slot(cl, j).ok_or(LoweringErr.InvalidLowering)!;
                 if capture.initial is init? do {
                     let _ = self.lower_inst(rid, init)!;
                 }
@@ -3086,9 +3075,9 @@ impl:aggregates FlowLowerer {
         }
         child.ref.flush_all_regions()!;
         verify_flow_graph(child.graph.ref)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error LoweringErr.InvalidLowering,
         }
-        let synth_out? = self.effect_synth.* else { return error DriverErr.CompilationFailed; }
+        let synth_out? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
         synth_out
             .synth_units
             .push(

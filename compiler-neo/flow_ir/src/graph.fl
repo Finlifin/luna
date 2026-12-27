@@ -22,6 +22,58 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_allo
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
+-- A gamma_switch packet carries u32 case words. Narrow signed
+-- selectors are sign-extended into that word, unsigned selectors are
+-- zero-extended. Wider selectors compare in full so a matching low
+-- word alone cannot route a 64-bit value to an arm.
+pub struct SwitchTagDomain {
+    pub width: u32,
+    pub signed: bool,
+}
+
+derive Clone, Copy for SwitchTagDomain;
+
+impl SwitchTagDomain {
+    pub pure fn for_term(t: TermId) -> Self {
+        let raw = t.raw_u32();
+        let width = when {
+            raw == TermId.ty_bool.raw_u32() => 1u32,
+            raw == TermId.ty_i8.raw_u32() or raw == TermId.ty_u8.raw_u32() => 8u32,
+            raw == TermId.ty_i16.raw_u32() or raw == TermId.ty_u16.raw_u32() => 16u32,
+            raw == TermId.ty_i32.raw_u32() or raw == TermId.ty_u32.raw_u32() or raw == TermId.ty_char.raw_u32() => 32u32,
+            else => 64u32,
+        }
+        Self {
+            width: width,
+            signed: raw == TermId.ty_i8.raw_u32() or raw == TermId.ty_i16.raw_u32() or raw == TermId.ty_i32.raw_u32()
+                or raw == TermId.ty_i64.raw_u32() or raw == TermId.ty_isize.raw_u32(),
+        }
+    }
+
+    pub pure fn key(self, raw: u64) -> u64 {
+        when {
+            self.width == 1u32 => builtin.math.bit_and(raw, 1u64),
+            self.width == 8u32 and self.signed => raw'bitvec[0..8].as(i8).as(i32)'bitvec.as(u32).as(u64),
+            self.width == 16u32 and self.signed => raw'bitvec[0..16].as(i16).as(i32)'bitvec.as(u32).as(u64),
+            self.width == 8u32 => raw'bitvec[0..8].as(u64),
+            self.width == 16u32 => raw'bitvec[0..16].as(u64),
+            self.width == 32u32 => raw'bitvec[0..32].as(u64),
+            else => raw,
+        }
+    }
+
+    -- Accept a signed pattern's original bits and its sign-extended
+    -- word. Leave other out-of-domain labels distinct from valid keys.
+    pub pure fn case_word(self, tag: u32) -> u32 {
+        if self.signed and ((self.width == 8u32 and tag <= 255u32)
+            or (self.width == 16u32 and tag <= 65535u32)) {
+            self.key(tag.as(u64)).as(u32)
+        } else {
+            tag
+        }
+    }
+}
+
 pub struct FlowNodeHotRow {
     pub op: FlowOpKind,
     pub flags: FlowNodeFlags,
@@ -358,6 +410,19 @@ where
     pub fn region_of(*self, id: FlowNodeId) -> ?FlowRegionId = self.hot.col_get(.region, id.index());
 
     pub fn result_ty_of(*self, id: FlowNodeId) -> ?TypeId = self.hot.col_get(.result_ty, id.index());
+
+    pub fn switch_tag_domain(*self, value: FlowValId) -> SwitchTagDomain {
+        -- Region arguments have no type column. Lowering must materialize
+        -- their narrow input conversion before entering the switch.
+        if not value.is_region_arg() {
+            if FlowNodeId.from_index(value.slot_index()) is id? do {
+                if self.result_ty_of(id) is ty? do {
+                    return SwitchTagDomain.for_term(ty.term());
+                }
+            }
+        }
+        SwitchTagDomain.for_term(TermId.ty_u64)
+    }
 
     pub fn raw_data_of(*self, id: FlowNodeId) -> ?u64 = self.hot.col_get(.data, id.index());
 

@@ -1,5 +1,5 @@
 {-
-    `luna_driver.native_lower_loops` — Structured control-flow lowering (`impl:loops`):
+    `luna_flow_ir.native_lower_loops` — Structured control-flow lowering (`impl:loops`):
     `while` loop inversion (guarded `do-while` single-latch `theta_loop`), slotless
     `while` bodies, structured `cont_slot`/`iter_active_slot` loop guards, decision-tree
     `match` lowering, and `if`/`loop`/`break`/`continue`/`return` handlers.
@@ -11,10 +11,11 @@
     - Multi-level `break`/`continue` updates `cont_slot` and `iter_active_slot` from
       innermost loop up to the target label so interior jumps never fall through.
 -}
-use engine.DriverEngine;
+use graph.SwitchTagDomain;
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
 use luna_body_ir.{DecisionIdx, LocalIdx, Projection, RawPatOp}
-use luna_flow_ir.{FlowCmpKind, FlowNodeFlags, FlowRegionId, FlowValId}
+use ids.{FlowRegionId, FlowValId}
+use ops.{FlowCmpKind, FlowNodeFlags}
 use luna_iir.{Branch, IirInstId, IirInstView, IirUnit, InstList, Leave, Loop, Switch}
 use luna_pool.{RawTermTag, TermId, TypeId}
 use native_lower.{
@@ -29,7 +30,7 @@ use native_lower.{
     nominal_decl_for_term,
 }
 use native_lower_aggregates.compute_str_match_hash32;
-use requests.{BackendKind, DriverErr, SemanticRequest, SessionOptions, TargetCpuProfile}
+use errors.LoweringErr;
 use std.prelude.*;
 
 struct PrefixBranch {
@@ -251,7 +252,7 @@ impl:loops FlowLowerer {
         cycle: Loop,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         let pred_res = [pred_v];
         self.set_region_results(body_rid, pred_res.as_slice())!;
 
@@ -331,7 +332,7 @@ impl:loops FlowLowerer {
         res_ty: TypeId,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let u = self.unit.*;
         let total = stmts.len();
         return self.emit_const_unit(rid, span) while start_idx >= total;
@@ -339,7 +340,7 @@ impl:loops FlowLowerer {
         let active_slot? = self.find_active_loop_guard_slot(stmts, start_idx) else {
             var last = self.emit_const_unit(rid, span);
             for k in start_idx..total {
-                let stmt = u.input(stmts, k).ok_or(DriverErr.CompilationFailed)!;
+                let stmt = u.input(stmts, k).ok_or(LoweringErr.InvalidLowering)!;
                 last = self.lower_inst(rid, stmt)!;
             }
             return if has_result { last } else { self.emit_const_unit(rid, span) }
@@ -362,7 +363,7 @@ impl:loops FlowLowerer {
         var last = self.emit_const_unit(cur_rid, span);
 
         for k in start_idx..total {
-            let stmt = u.input(stmts, k).ok_or(DriverErr.CompilationFailed)!;
+            let stmt = u.input(stmts, k).ok_or(LoweringErr.InvalidLowering)!;
             last = self.lower_inst(cur_rid, stmt)!;
             continue while k + 1usize >= total;
             continue while not subtree_jumps_to_active_loop(
@@ -424,7 +425,7 @@ impl:loops FlowLowerer {
         null
     }
 
-    fn reserve_decision_subjects(*self, sw: Switch, span: ItemRelSpan) -> !DriverErr usize {
+    fn reserve_decision_subjects(*self, sw: Switch, span: ItemRelSpan) -> !LoweringErr usize {
         let base_len = self.decision_subjects.len();
         let u = self.unit.*;
         let pool = self.fc.*.pool;
@@ -455,7 +456,7 @@ impl:loops FlowLowerer {
         subj_base: usize,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr Tuple<FlowValId, TermId> {
+    ) -> !LoweringErr Tuple<FlowValId, TermId> {
         let u = self.unit.*;
         let pool = self.fc.*.pool;
         var at = path.start_usize();
@@ -466,21 +467,21 @@ impl:loops FlowLowerer {
             let n = self.unit.*.extra_slice().get(at).unwrap_or(0u32);
             var field = n.as(usize);
             if n == Projection.ESCAPE {
-                return error DriverErr.CompilationFailed while at + Projection.WIDTH > path.end_usize();
+                return error LoweringErr.InvalidLowering while at + Projection.WIDTH > path.end_usize();
                 let opcode = self.unit.*.extra_slice().get(at + 1usize).unwrap_or(0u32);
-                return error DriverErr.CompilationFailed while opcode > u8.MAX.as(u32);
-                let op = RawPatOp.try_from(opcode.as(u8)).ok_or(DriverErr.CompilationFailed)!;
+                return error LoweringErr.InvalidLowering while opcode > u8.MAX.as(u32);
+                let op = RawPatOp.try_from(opcode.as(u8)).ok_or(LoweringErr.InvalidLowering)!;
                 let link = self.unit.*.extra_slice().get(at + 2usize).unwrap_or(0u32).as(usize);
                 let tag = self.unit.*.extra_slice().get(at + 3usize).unwrap_or(0u32);
                 field = self.unit.*.extra_slice().get(at + 4usize).unwrap_or(0u32).as(usize);
                 at += Projection.WIDTH;
 
                 if op == RawPatOp.then_op {
-                    let source = u.input(sw.branches, link).ok_or(DriverErr.CompilationFailed)!;
+                    let source = u.input(sw.branches, link).ok_or(LoweringErr.InvalidLowering)!;
                     let sub =
                         self
                             .find_decision_subject_slot_since(subj_base, source)
-                            .ok_or(DriverErr.CompilationFailed)!;
+                            .ok_or(LoweringErr.InvalidLowering)!;
                     let sub_ty = TypeId.from_term(pool, sub.term).unwrap_or(self.ty_u64.*);
                     v = self.emit_mem_load(rid, sub.slot, 0i32, sub_ty, false, span, origin);
                     t = sub.term;
@@ -500,7 +501,7 @@ impl:loops FlowLowerer {
                 }
                 if op == RawPatOp.variant_op {
                     let owner_term = if pool.tag_of(t) == RawTermTag.pointer {
-                        TermId.from_raw(pool.data_of(t)).ok_or(DriverErr.CompilationFailed)!
+                        TermId.from_raw(pool.data_of(t)).ok_or(LoweringErr.InvalidLowering)!
                     } else {
                         t
                     }
@@ -508,11 +509,11 @@ impl:loops FlowLowerer {
                     v = self.emit_variant_payload(rid, v, t, tag, member, span, origin)!;
                     t = member;
                     if pool.tag_of(t) != RawTermTag.record {
-                        return error DriverErr.CompilationFailed while field != 0usize;
+                        return error LoweringErr.InvalidLowering while field != 0usize;
                         continue;
                     }
                 } else if op != RawPatOp.record and op != RawPatOp.anon_record {
-                    return error DriverErr.CompilationFailed;
+                    return error LoweringErr.InvalidLowering;
                 }
             } else {
                 at += 1usize;
@@ -535,16 +536,16 @@ impl:loops FlowLowerer {
         start: usize,
         first: u32,
         target: DecisionIdx,
-    ) -> !DriverErr usize {
+    ) -> !LoweringErr usize {
         let u = self.unit.*;
         let limit = targets.len_usize() / 2usize;
-        let head = u.decision(sw, target).ok_or(DriverErr.CompilationFailed)!;
+        let head = u.decision(sw, target).ok_or(LoweringErr.InvalidLowering)!;
         var end = start + 1usize;
         while end < limit {
-            let next = u.tag_target(targets, end).ok_or(DriverErr.CompilationFailed)!;
+            let next = u.tag_target(targets, end).ok_or(LoweringErr.InvalidLowering)!;
             break while next.tag < first or (next.tag - first).as(usize) != end - start;
             if next.target != target {
-                let other = u.decision(sw, next.target).ok_or(DriverErr.CompilationFailed)!;
+                let other = u.decision(sw, next.target).ok_or(LoweringErr.InvalidLowering)!;
                 break while not (head.action matches .leaf(_))
                     or head.action != other.action
                     or not decision_paths_equal(u, head.path, other.path);
@@ -562,7 +563,7 @@ impl:loops FlowLowerer {
         count: usize,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let ty = self.ty_u64.*;
         let lo = self.emit_const_int(rid, ty, first.as(u64), span);
         let delta = self.emit_int_binop(rid, .int_sub, .wrapping, ty, tag, lo, span, origin);
@@ -611,7 +612,7 @@ impl:loops FlowLowerer {
         subj_base: usize,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         let pool = self.fc.*.pool;
         if implementation.is_none() {
             if self.direct_prefix_switch(proj_term, targets) is (width, code)? do {
@@ -621,7 +622,7 @@ impl:loops FlowLowerer {
                 var path = Vec<PrefixBranch>.with_capacity(count - 1usize);
                 var parent = rid;
                 for i in 0usize..count {
-                    let edge = self.unit.*.tag_target(targets, i).ok_or(DriverErr.CompilationFailed)!;
+                    let edge = self.unit.*.tag_target(targets, i).ok_or(LoweringErr.InvalidLowering)!;
                     var arm = parent;
                     if i + 1usize < count {
                         -- Earlier tests established all higher bits. Split
@@ -674,14 +675,14 @@ impl:loops FlowLowerer {
                 return;
             }
         }
-        let tag_v = if implementation.is_some() {
+        let (tag_v, tag_term) = if implementation.is_some() {
             let tag_call =
                 self
                     .unit
                     .*
                     .find_switch_tag_call(origin, at.index().as(u32))
-                    .ok_or(DriverErr.CompilationFailed)!;
-            let callee = tag_call.callee.ok_or(DriverErr.CompilationFailed)!;
+                    .ok_or(LoweringErr.InvalidLowering)!;
+            let callee = tag_call.callee.ok_or(LoweringErr.InvalidLowering)!;
             let sym = self.lookup_key_symbol(callee);
             let recv_ptr = if pool.tag_of(proj_term) == RawTermTag.pointer {
                 proj_val
@@ -699,15 +700,15 @@ impl:loops FlowLowerer {
             if callee.env_abi_kind != .empty_env {
                 for ci in tag_call.carried_insts.start_usize()..tag_call.carried_insts.end_usize() {
                     let env_inst =
-                        self.unit.*.switch_tag_env_insts.get(ci).ok_or(DriverErr.CompilationFailed)!;
+                        self.unit.*.switch_tag_env_insts.get(ci).ok_or(LoweringErr.InvalidLowering)!;
                     args.push(self.lower_inst(rid, env_inst)!);
                 }
             }
             let ret_ty = TypeId.from_term(pool, tag_call.tag_term).unwrap_or(self.ty_u64.*);
             let tag_val = self.emit_apply_direct(rid, sym, ret_ty, args.as_slice(), span, origin);
-            self.emit_tag_value(rid, tag_val, tag_call.tag_term, domain, span, origin)!
+            (self.emit_tag_value(rid, tag_val, tag_call.tag_term, domain, span, origin)!, tag_call.tag_term)
         } else {
-            self.emit_tag_value(rid, proj_val, proj_term, domain, span, origin)!
+            (self.emit_tag_value(rid, proj_val, proj_term, domain, span, origin)!, proj_term)
         }
         let row_term = self.pattern_row(proj_term).unwrap_or(proj_term);
         let is_err_row_switch =
@@ -721,17 +722,28 @@ impl:loops FlowLowerer {
         aux.push(n_cases.as(u32));
         aux.push(0u32);
 
-        var selector = tag_v;
+        -- Materialize the u32 case-word conversion here, before tag-run
+        -- grouping or the loss of a region argument's source type.
+        let key = SwitchTagDomain.for_term(tag_term);
+        var selector = if key.width > 32u32 {
+            tag_v
+        } else if key.signed {
+            let ty = TypeId.from_term(pool, tag_term).ok_or(LoweringErr.InvalidLowering)!;
+            let wide = self.emit_canonicalize_int(rid, tag_v, ty, span, origin);
+            self.emit_mask_bits(rid, wide, 32u32, self.ty_u32.*, span, origin)
+        } else {
+            self.emit_mask_bits(rid, tag_v, key.width, self.ty_u32.*, span, origin)
+        }
         var k = 0usize;
         var groups = 0usize;
         while k < n_cases {
             let edge? = self.unit.*.tag_target(targets, k) else {
-                return error DriverErr.CompilationFailed;
+                return error LoweringErr.InvalidLowering;
             }
             let label = if is_err_row_switch {
                 self.pattern_error_tag(row_term, edge.tag)!
             } else {
-                edge.tag
+                key.case_word(edge.tag)
             }
 
             -- Error rows use a separate ABI label mapping. Bound the
@@ -739,7 +751,9 @@ impl:loops FlowLowerer {
             var next = k + 1usize;
             if not is_err_row_switch and groups < 4usize and n_cases - k >= 3usize {
                 let end = self.tag_run(sw, targets, k, edge.tag, edge.target)!;
-                if end - k >= 3usize {
+                -- Sign extension can split a contiguous run at its sign bit.
+                let last = self.unit.*.tag_target(targets, end - 1usize).unwrap().tag;
+                if end - k >= 3usize and key.case_word(last).as(u64) == label.as(u64) + (end - k - 1usize).as(u64) {
                     selector = self.fold_tag_run(rid, selector, label, end - k, span, origin)!;
                     next = end;
                     groups += 1usize;
@@ -822,7 +836,7 @@ impl:loops FlowLowerer {
         subj_base: usize,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         return while idx >= bucket.len();
         let entry = bucket[idx].*;
         let core_ty = TypeId.from_term(self.fc.*.pool, proj_term).unwrap_or(self.ty_u64.*);
@@ -887,7 +901,7 @@ impl:loops FlowLowerer {
         subj_base: usize,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr bool {
+    ) -> !LoweringErr bool {
         return false while proj_term != TermId.ty_str;
         let u = self.unit.*;
         let pool = self.fc.*.pool;
@@ -1027,8 +1041,8 @@ impl:loops FlowLowerer {
         subj_base: usize,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr void {
-        let dec? = self.unit.*.decision(sw, at) else { return error DriverErr.CompilationFailed; }
+    ) -> !LoweringErr void {
+        let dec? = self.unit.*.decision(sw, at) else { return error LoweringErr.InvalidLowering; }
         let (proj_v, proj_term) =
             self
                 .lower_decision_projection(
@@ -1115,7 +1129,7 @@ impl:loops FlowLowerer {
                 let sub =
                     self
                         .find_decision_subject_slot_since(subj_base, value)
-                        .ok_or(DriverErr.CompilationFailed)!;
+                        .ok_or(LoweringErr.InvalidLowering)!;
                 let sub_ty = TypeId.from_term(self.fc.*.pool, sub.term).unwrap_or(self.ty_u64.*);
                 self.emit_mem_store(rid, sub.slot, next_v, sub_ty, 0i32, false, span, value);
                 self
@@ -1183,7 +1197,7 @@ impl:loops FlowLowerer {
                             origin,
                         )!;
                 return while used_str_phf;
-                let pat = dec.pattern.ok_or(DriverErr.CompilationFailed)!;
+                let pat = dec.pattern.ok_or(LoweringErr.InvalidLowering)!;
                 let cond_v =
                     self.emit_literal_match_cond(rid, pat, proj_v, proj_term, literal, span, origin)!;
                 let yes_rid = self.alloc_child_region(rid, .gamma);
@@ -1251,7 +1265,7 @@ impl:loops FlowLowerer {
         handled_slot: ?FlowValId,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr void {
+    ) -> !LoweringErr void {
         let subj_base = self.reserve_decision_subjects(sw, span)!;
         let res =
             self
@@ -1283,7 +1297,7 @@ impl:loops FlowLowerer {
         branch_origin: IirInstId,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr bool {
+    ) -> !LoweringErr bool {
         let entry_keep = self.lower_inst(rid, head_cond)!;
         let enter_rid = self.alloc_child_region(rid, .gamma);
         let skip_rid = self.alloc_child_region(rid, .gamma);
@@ -1341,7 +1355,7 @@ impl:loops FlowLowerer {
         cycle: Loop,
         span: ItemRelSpan,
         origin: IirInstId,
-    ) -> !DriverErr bool {
+    ) -> !LoweringErr bool {
         let u = self.unit.*;
         let outer = self.loops.as_slice();
         let bview = IirInstView<.unit = u> { id: cycle.body }
@@ -1458,7 +1472,7 @@ impl:loops FlowLowerer {
         body_rid: FlowRegionId,
         cycle: Loop,
         span: ItemRelSpan,
-    ) -> !DriverErr ?FlowValId {
+    ) -> !LoweringErr ?FlowValId {
         let u = self.unit.*;
         let outer = self.loops.as_slice();
         let bview = IirInstView<.unit = u> { id: cycle.body }
@@ -1569,7 +1583,7 @@ impl:loops FlowLowerer {
         cont_slot: FlowValId,
         iter_active_slot: FlowValId,
         span: ItemRelSpan,
-    ) -> !DriverErr bool {
+    ) -> !LoweringErr bool {
         let u = self.unit.*;
         let bview = IirInstView<.unit = u> { id: cycle.body }
         bview match {
@@ -1682,7 +1696,7 @@ impl:loops FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let cond_v = self.lower_inst(rid, br.condition)!;
         let produces_val = not is_void_or_unit_term(ty.term());
         let then_rid = self.alloc_child_region(rid, .gamma);
@@ -1728,7 +1742,7 @@ impl:loops FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let subj_v = self.lower_inst(rid, sw.scrutinee)!;
         let subj_term = self.unit.*.ty_of(sw.scrutinee).map(|t| t.term()).unwrap_or(TermId.ty_u64);
         let produces_val = not is_void_or_unit_term(ty.term());
@@ -1741,7 +1755,7 @@ impl:loops FlowLowerer {
         } else {
             null
         }
-        let root_dec = DecisionIdx.new(sw.root.as(usize)).ok_or(DriverErr.CompilationFailed)!;
+        let root_dec = DecisionIdx.new(sw.root.as(usize)).ok_or(LoweringErr.InvalidLowering)!;
         self.lower_decision(rid, sw, root_dec, subj_v, subj_term, merge_slot, null, span, inst)!;
         if merge_slot is slot? do {
             return self.emit_mem_load(rid, slot, 0i32, ty, false, span, inst);
@@ -1756,7 +1770,7 @@ impl:loops FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         let produces_val = not is_void_or_unit_term(ty.term());
         if not produces_val {
             let inverted = self.try_lower_inverted_while(rid, cycle, span, inst)!;
@@ -1868,7 +1882,7 @@ impl:loops FlowLowerer {
         ty: TypeId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         var val_opt: ?FlowValId = null;
         if lv.result is rv? do {
             val_opt = self.lower_inst(rid, rv)!;
@@ -1912,7 +1926,7 @@ impl:loops FlowLowerer {
         val_opt_in: ?FlowValId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         if self.lexical_return_channel() is dest? do {
             self.publish_direct_return(rid, dest, val_opt_in, span, inst)!;
             return self.emit_const_unit(rid, span);
@@ -1932,266 +1946,12 @@ impl:loops FlowLowerer {
         maybe_val: ?IirInstId,
         span: ItemRelSpan,
         inst: IirInstId,
-    ) -> !DriverErr FlowValId {
+    ) -> !LoweringErr FlowValId {
         var val_opt: ?FlowValId = null;
         if maybe_val is rv? do {
             val_opt = self.lower_inst(rid, rv)!;
             self.clear_move_flag(rid, rv, span, inst);
         }
         self.finish_return_expr(rid, val_opt, span, inst)
-    }
-}
-
-test wave29e_variant_pattern_view_match_if_and_let_e2e {
-    let src_path = std.fmt.format("/tmp/luna-w29e-vpv-{}.fl", std.process.id());
-    let sysroot = "compiler-neo/driver/fixtures/wave5/sysroot";
-    let builtin_path = "compiler-neo/driver/fixtures/wave5/sysroot/builtin/lib.fl";
-    let base_builtin = std.fs.read_to_string(builtin_path)! {
-        _ => std.panic.panic("read wave5 sysroot builtin"),
-    }
-    var full_builtin = String.from_str(base_builtin.as_str());
-    full_builtin
-        .push_str(
-            "\npub trait Linear {}\n"
-            "pub trait Once :- Linear {}\n"
-            "impl Once for T where T {}\n"
-            "pub trait Clone :- Once {}\n"
-            "pub trait Copy :- Clone {}\n"
-            "impl Clone for void {}\n"
-            "impl Copy for void {}\n"
-            "impl Clone for bool {}\n"
-            "impl Copy for bool {}\n"
-            "impl Clone for u8 {}\n"
-            "impl Copy for u8 {}\n"
-            "impl Clone for u32 {}\n"
-            "impl Copy for u32 {}\n"
-            "impl Clone for i32 {}\n"
-            "impl Copy for i32 {}\n"
-            "impl Clone for i64 {}\n"
-            "impl Copy for i64 {}\n"
-            "impl Clone for *T where T {}\n"
-            "impl Copy for *T where T {}\n"
-            "pub trait VariantPatternView {\n"
-            "    assoc Tag: Type;\n"
-            "    assoc View: pure comptime fn(Symbol) -> Type;\n"
-            "    fn variant_pattern_view_tag(*self) -> Tag;\n"
-            "    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag);\n"
-            "}\n"
-            "pub unsafe trait StableVariantPatternView :- VariantPatternView {}\n",
-        );
-
-    let source =
-        "use builtin.{Clone, Copy, StableVariantPatternView, VariantPatternView};\n"
-        "enum ExprTag {\n"
-        "    lit,\n"
-        "    add,\n"
-        "    neg,\n"
-        "    empty,\n"
-        "}\n"
-        "struct AddPayload {\n"
-        "    lhs: i64,\n"
-        "    rhs: i64,\n"
-        "}\n"
-        "struct NodeArena {\n"
-        "    t0: u8,\n"
-        "    t1: u8,\n"
-        "    t2: u8,\n"
-        "    t3: u8,\n"
-        "    a0: i64,\n"
-        "    a1: i64,\n"
-        "    a2: i64,\n"
-        "    a3: i64,\n"
-        "    b0: i64,\n"
-        "    b1: i64,\n"
-        "    b2: i64,\n"
-        "    b3: i64,\n"
-        "}\n"
-        "fn arena_tag(arena: *NodeArena, idx: u32) -> u8 {\n"
-        "    when {\n"
-        "        idx == 0u32 => arena.t0.*,\n"
-        "        idx == 1u32 => arena.t1.*,\n"
-        "        idx == 2u32 => arena.t2.*,\n"
-        "        else => arena.t3.*,\n"
-        "    }\n"
-        "}\n"
-        "fn arena_a(arena: *NodeArena, idx: u32) -> i64 {\n"
-        "    when {\n"
-        "        idx == 0u32 => arena.a0.*,\n"
-        "        idx == 1u32 => arena.a1.*,\n"
-        "        idx == 2u32 => arena.a2.*,\n"
-        "        else => arena.a3.*,\n"
-        "    }\n"
-        "}\n"
-        "fn arena_b(arena: *NodeArena, idx: u32) -> i64 {\n"
-        "    when {\n"
-        "        idx == 0u32 => arena.b0.*,\n"
-        "        idx == 1u32 => arena.b1.*,\n"
-        "        idx == 2u32 => arena.b2.*,\n"
-        "        else => arena.b3.*,\n"
-        "    }\n"
-        "}\n"
-        "pure comptime fn node_payload_ty(tag: Symbol) -> Type {\n"
-        "    tag match {\n"
-        "        .lit => i64,\n"
-        "        .add => AddPayload,\n"
-        "        .neg => i64,\n"
-        "        _ => void,\n"
-        "    }\n"
-        "}\n"
-        "struct NodeView where quote arena: *NodeArena {\n"
-        "    idx: u32,\n"
-        "}\n"
-        "impl Clone for NodeView<.arena = arena> where quote arena: *NodeArena {}\n"
-        "impl Copy for NodeView<.arena = arena> where quote arena: *NodeArena {}\n"
-        "impl VariantPatternView for NodeView<.arena = arena> where quote arena: *NodeArena {\n"
-        "    assoc Tag: Type = ExprTag;\n"
-        "    assoc View: pure comptime fn(Symbol) -> Type = node_payload_ty;\n"
-        "    fn variant_pattern_view_tag(*self) -> ExprTag {\n"
-        "        let k = arena_tag(arena, self.idx.*);\n"
-        "        when {\n"
-        "            k == 0u8 => .lit,\n"
-        "            k == 1u8 => .add,\n"
-        "            k == 2u8 => .neg,\n"
-        "            else => .empty,\n"
-        "        }\n"
-        "    }\n"
-        "    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n"
-        "        let idx = self.idx.*;\n"
-        "        inline when {\n"
-        "            tag == .lit => arena_a(arena, idx),\n"
-        "            tag == .add => AddPayload { lhs: arena_a(arena, idx), rhs: arena_b(arena, idx) },\n"
-        "            tag == .neg => arena_a(arena, idx),\n"
-        "            else => (),\n"
-        "        }\n"
-        "    }\n"
-        "}\n"
-        "unsafe impl StableVariantPatternView for NodeView<.arena = arena> where quote arena: *NodeArena {}\n"
-        "enum SimpleTag {\n"
-        "    zero,\n"
-        "    nonzero,\n"
-        "}\n"
-        "pure comptime fn simple_payload_ty(tag: Symbol) -> Type {\n"
-        "    tag match {\n"
-        "        .nonzero => i64,\n"
-        "        _ => void,\n"
-        "    }\n"
-        "}\n"
-        "struct SimpleView {\n"
-        "    raw: i64,\n"
-        "}\n"
-        "impl VariantPatternView for SimpleView {\n"
-        "    assoc Tag: Type = SimpleTag;\n"
-        "    assoc View: pure comptime fn(Symbol) -> Type = simple_payload_ty;\n"
-        "    fn variant_pattern_view_tag(*self) -> SimpleTag {\n"
-        "        if self.raw.* == 0i64 { .zero } else { .nonzero }\n"
-        "    }\n"
-        "    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n"
-        "        inline when {\n"
-        "            tag == .nonzero => self.raw.*,\n"
-        "            else => (),\n"
-        "        }\n"
-        "    }\n"
-        "}\n"
-        "unsafe impl StableVariantPatternView for SimpleView {}\n"
-        "fn eval_node(v: NodeView<.arena = arena>) -> i64 where quote arena: *NodeArena {\n"
-        "    v match {\n"
-        "        .lit(x) => x,\n"
-        "        .add { lhs, rhs } => lhs + rhs,\n"
-        "        .neg(x) => 0i64 - x,\n"
-        "        .empty => 7i64,\n"
-        "    }\n"
-        "}\n"
-        "fn check_nested_match(a: NodeView<.arena = arena>, b: NodeView<.arena = arena>) -> i64\n"
-        "where\n"
-        "    quote arena: *NodeArena,\n"
-        "{\n"
-        "    a match {\n"
-        "        .add { lhs, rhs } => b match {\n"
-        "            .lit(x) => lhs + rhs + x,\n"
-        "            .neg(x) => lhs + rhs - x,\n"
-        "            _ => -1i64,\n"
-        "        },\n"
-        "        _ => -2i64,\n"
-        "    }\n"
-        "}\n"
-        "fn check_if_is(v: NodeView<.arena = arena>) -> i64 where quote arena: *NodeArena {\n"
-        "    if v is .add { lhs, rhs } do {\n"
-        "        return lhs * 10i64 + rhs;\n"
-        "    }\n"
-        "    -1i64\n"
-        "}\n"
-        "fn check_let_else(v: NodeView<.arena = arena>) -> i64 where quote arena: *NodeArena {\n"
-        "    let .add { lhs, rhs } = v else {\n"
-        "        return -5i64;\n"
-        "    }\n"
-        "    lhs * 100i64 + rhs\n"
-        "}\n"
-        "fn check_let_unit(v: NodeView<.arena = arena>) -> i64 where quote arena: *NodeArena {\n"
-        "    let .empty = v else {\n"
-        "        return 0i64;\n"
-        "    }\n"
-        "    1i64\n"
-        "}\n"
-        "pub fn main() -> i32 {\n"
-        "    let arena = NodeArena {\n"
-        "        t0: 0u8, t1: 1u8, t2: 2u8, t3: 3u8,\n"
-        "        a0: 11i64, a1: 20i64, a2: 9i64, a3: 0i64,\n"
-        "        b0: 0i64, b1: 5i64, b2: 0i64, b3: 0i64,\n"
-        "    };\n"
-        "    let v0 = NodeView<.arena = arena.ref> { idx: 0u32 };\n"
-        "    let v1 = NodeView<.arena = arena.ref> { idx: 1u32 };\n"
-        "    let v2 = NodeView<.arena = arena.ref> { idx: 2u32 };\n"
-        "    let v3 = NodeView<.arena = arena.ref> { idx: 3u32 };\n"
-        "    let direct = v1 match {\n"
-        "        .add { lhs, rhs } => lhs + rhs,\n"
-        "        _ => -99i64,\n"
-        "    };\n"
-        "    if direct != 25i64 { return 1i32; }\n"
-        "    if eval_node(v0) != 11i64 { return 2i32; }\n"
-        "    if eval_node(v1) != 25i64 { return 3i32; }\n"
-        "    if eval_node(v2) != -9i64 { return 4i32; }\n"
-        "    if eval_node(v3) != 7i64 { return 5i32; }\n"
-        "    if check_nested_match(v1, v0) != 36i64 { return 6i32; }\n"
-        "    if check_nested_match(v1, v2) != 16i64 { return 7i32; }\n"
-        "    if check_if_is(v1) != 205i64 { return 8i32; }\n"
-        "    if check_if_is(v0) != -1i64 { return 9i32; }\n"
-        "    if check_let_else(v1) != 2005i64 { return 10i32; }\n"
-        "    if check_let_else(v0) != -5i64 { return 11i32; }\n"
-        "    if check_let_unit(v3) != 1i64 { return 12i32; }\n"
-        "    if check_let_unit(v1) != 0i64 { return 13i32; }\n"
-        "    let s0 = SimpleView { raw: 0i64 };\n"
-        "    let s1 = SimpleView { raw: 17i64 };\n"
-        "    let sr0 = s0 match { .zero => 3i64, .nonzero(x) => x };\n"
-        "    let sr1 = s1 match { .zero => 3i64, .nonzero(x) => x };\n"
-        "    if sr0 != 3i64 or sr1 != 17i64 { return 14i32; }\n"
-        "    42i32\n"
-        "}\n";
-
-    for mode in 0u8..2u8 {
-        var opts = SessionOptions.default_options();
-        opts.no_cache = true;
-        opts.no_sysroot = false;
-        if mode == 0u8 {
-            opts.backend = BackendKind.tpde;
-            opts.opt_level = 0u8;
-        } else {
-            opts.backend = BackendKind.max_opt;
-            opts.opt_level = 3u8;
-            opts.target_cpu = TargetCpuProfile.x86_64_v3;
-        }
-        var eng = DriverEngine.new(opts);
-        eng.set_overlay(builtin_path, full_builtin.as_str()).unwrap();
-        eng.set_overlay(src_path.as_str(), source).unwrap();
-        let req = SemanticRequest { path: src_path.as_str(), sysroot: sysroot }
-        let reply = eng.execute_semantic(.run_cmd, req).unwrap();
-        if not reply.diagnostics.is_empty() {
-            let d = reply.diagnostics[0usize];
-            eprintln("mode={} [E{}] {}", mode, d.code.*.number, d.message.as_str());
-            std.panic.panic("wave29e diagnostics");
-        }
-        if reply.exit_code != 42i32 {
-            eprintln("mode={} exit_code={} payload={}", mode, reply.exit_code, reply.payload.as_str());
-            std.panic.panic("wave29e runtime mismatch");
-        }
     }
 }

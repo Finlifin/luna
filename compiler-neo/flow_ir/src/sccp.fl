@@ -1225,9 +1225,11 @@ where
                     .unknown => {},
                     .const_int { value: tag_u64, ty: _ } => {
                         var matched: ?FlowRegionId = null;
+                        let domain = graph.switch_tag_domain(scrut_v);
+                        let key = domain.key(tag_u64);
                         for ci in 0usize..num_cases {
-                            let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32).as(u64);
-                            if tag_i == tag_u64 {
+                            let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32);
+                            if domain.case_word(tag_i).as(u64) == key {
                                 matched =
                                     graph
                                         .packet_aux(pkt, 3usize + 2usize * ci)
@@ -3158,15 +3160,17 @@ where
                 continue while pkt.aux.len_usize() != 2usize + 2usize * num_cases;
                 var taken_opt: ?FlowRegionId = null;
                 var all_arms = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+                let domain = graph.switch_tag_domain(scrut_v);
+                let key = domain.key(tag_u64);
                 for ci in 0usize..num_cases {
-                    let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32).as(u64);
+                    let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32);
                     if
                         graph
                             .packet_aux(pkt, 3usize + 2usize * ci)
                             .and_then(|w: u32| FlowRegionId.new(w)) is arid? do
                     {
                         all_arms.try_push(arid)!;
-                        if tag_i == tag_u64 {
+                        if domain.case_word(tag_i).as(u64) == key {
                             if taken_opt is null do {
                                 taken_opt = arid;
                             }

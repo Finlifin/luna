@@ -36,7 +36,7 @@ use std.prelude.*;
 use tpde_ctx.{TpdeCtx, map_enc, map_enc_only, preg_to_gpr}
 
 -- Sentinel `aux[0]` tag identifying inline AArch64 hardware intrinsics (`aux[1]` = `IntrinsicOperation.code()`).
-pub const FLOW_INTRINSIC_AARCH64_MAGIC: u32 = 0xAA64_0000u32;
+use luna_flow_ir.FLOW_INTRINSIC_AARCH64_MAGIC;
 
 impl:control TpdeCtx<A, alloc>
 where

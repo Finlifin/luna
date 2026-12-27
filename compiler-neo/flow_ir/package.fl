@@ -17,6 +17,7 @@ pub const PACKAGE = {
         luna_pool: { path: "../pool" },
         luna_body_ir: { path: "../body_ir" },
         luna_fcu: { path: "../fcu" },
+        flurry_rt: { path: "../flurry_rt" },
         luna_iir: { path: "../iir" },
         soa_kit: { path: "../../packages/soa_kit" },
         index_vec: { path: "../../packages/index_vec" },

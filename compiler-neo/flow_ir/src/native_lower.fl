@@ -1,5 +1,5 @@
 {-
-    `luna_driver.native_lower` — Structured RVSDG `IirUnit -> FlowGraph` lowering
+    `luna_flow_ir.native_lower` — Structured RVSDG `IirUnit -> FlowGraph` lowering
     orchestrator, `FlowLowerer` state container, `UnitSymTable` (`PhysicalCodegenKey`
     O(1) monomorphized symbol map), layout/return-ABI/SIMD-geometry helpers, and
     canonical `FlowIntBinOp` / `FlowCmpKind` opcode mappers for Proposal 0013.
@@ -17,40 +17,28 @@
       conversions, and BitVec operations.
 -}
 use builtin.math.{bit_and, bit_xor}
-use engine.DriverEngine;
 use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ItemRelSpan, StringPool, SymId, TargetSpec}
 use luna_body_ir.{IntrinsicOperation, LocalIdx, PatId, RawOp, RawPatOp}
 use luna_fcu.{Fcu, FnVerificationSummary}
-use luna_flow_ir.{
-    FLOW_RET_ABI_PAIR16,
-    FLOW_RET_ABI_SCALAR,
-    FLOW_RET_ABI_SRET,
-    FlowCmpKind,
-    FlowFloatBinOp,
-    FlowGraph,
-    FlowIntBinOp,
-    FlowNodeId,
-    FlowRegionId,
-    FlowRegionRow,
-    FlowValId,
-    StateChainId,
-    StatePartitionPlan,
-    build_state_partition,
-    verify_flow_graph,
-}
+use graph.{FlowGraph, FlowRegionRow}
+use ho_dosl.{StatePartitionPlan, build_state_partition}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use lower_iir.{verify_flow_graph}
+use ops.{FLOW_RET_ABI_PAIR16, FLOW_RET_ABI_SCALAR, FLOW_RET_ABI_SRET, FlowCmpKind, FlowFloatBinOp, FlowIntBinOp}
 use luna_iir.{CodegenDecl, CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey}
 use luna_pool.{LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId, TypeId, TypeRef}
 use native_rodata.RodataTable;
-use requests.{BackendKind, DriverErr, SemanticRequest, SessionOptions, TargetCpuProfile}
+use errors.LoweringErr;
 use std.prelude.*;
 
 fn align_up_8_u32(n: u32) -> u32 {
     (n + 7u32) / 8u32 * 8u32
 }
 
-fn populate_layout_world(world: *PoolLayoutWorld, info: *CodegenInfo)
+pub fn populate_layout_world(world: *PoolLayoutWorld, info: *CodegenInfo)
 where
     requires separated(world, info),
+    outcomes world.layout_outcomes() and read(info, info'reach),
 {
     for i in 0usize..info.option_cases.len() {
         world.register_option_case(info.option_cases.get(i).unwrap().subject);
@@ -185,7 +173,10 @@ fn flow_value_size_bytes(pool: *SemanticPool, world: *PoolLayoutWorld, term: Ter
     layout_type_size_bytes(world, eff)
 }
 
-fn effective_return_term(pool: *SemanticPool, unit: *IirUnit) -> TermId {
+pub fn effective_return_term(pool: *SemanticPool, unit: *IirUnit) -> TermId
+where
+    outcomes pool.intern_outcomes(DefaultAllocator.default) and read(unit),
+{
     let base = unit.return_ty.*.term();
     let errors = unit.error_row.*.term();
     return base while errors == TermId.val_empty_error_row;
@@ -202,7 +193,10 @@ fn effective_return_term(pool: *SemanticPool, unit: *IirUnit) -> TermId {
     pool.error_result(base, labels.as_slice())
 }
 
-fn ret_abi_for_term(pool: *SemanticPool, world: *PoolLayoutWorld, term: TermId) -> Tuple<u32, u32> {
+pub fn ret_abi_for_term(pool: *SemanticPool, world: *PoolLayoutWorld, term: TermId) -> Tuple<u32, u32>
+where
+    outcomes world.layout_outcomes() and read(pool),
+{
     let eff = unwrap_effect_term(pool, term);
     return (FLOW_RET_ABI_SCALAR, 0u32) while is_void_or_unit_term(eff);
     if pool.tag_of(eff) == RawTermTag.error_qualified {
@@ -335,15 +329,15 @@ fn closure_capture_offset(world: *PoolLayoutWorld, fc: *Fcu, core: TermId, at: u
 
 -- Homogeneous storage has a stride, not a list of record field offsets.
 -- Use the element layout (including any tail padding) for every dimension.
-fn sequence_stride(world: *PoolLayoutWorld, fc: *Fcu, info: *CodegenInfo, term: TermId) -> !DriverErr ?u32 {
+fn sequence_stride(world: *PoolLayoutWorld, fc: *Fcu, info: *CodegenInfo, term: TermId) -> !LoweringErr ?u32 {
     let decl? = nominal_decl_for_term(fc, info, term) else { return null; }
     return null while decl.kind != .array and decl.kind != .vector;
-    let raw = fc.pool.extra_word(term, 2usize).ok_or(DriverErr.CompilationFailed)!;
-    let elem = TermId.from_raw(raw).ok_or(DriverErr.CompilationFailed)!;
+    let raw = fc.pool.extra_word(term, 2usize).ok_or(LoweringErr.InvalidLowering)!;
+    let elem = TermId.from_raw(raw).ok_or(LoweringErr.InvalidLowering)!;
     let layout = world.layout_of(elem)! {
-        _ => return error DriverErr.CompilationFailed,
+        _ => return error LoweringErr.InvalidLowering,
     }
-    return error DriverErr.CompilationFailed while layout.size > u32.MAX.as(u64);
+    return error LoweringErr.InvalidLowering while layout.size > u32.MAX.as(u64);
     layout.size.as(u32)
 }
 
@@ -368,56 +362,56 @@ fn layout_elem_stride_bytes(
     if sz == 0u32 { 1u32 } else { sz }
 }
 
-struct LoweredCallFacts {
-    has_indirect_call: bool,
-    has_dyn_call: bool,
-    osdc_suspend_count: u32,
-    osdc_drop_count: u32,
-    local_frame_est_bytes: u32,
+pub struct LoweredCallFacts {
+    pub has_indirect_call: bool,
+    pub has_dyn_call: bool,
+    pub osdc_suspend_count: u32,
+    pub osdc_drop_count: u32,
+    pub local_frame_est_bytes: u32,
 }
 
 derive Clone, Copy for LoweredCallFacts;
 
-struct StructuredLowerOutput {
-    graph: FlowGraph,
-    import_syms: Vec<SymId>,
-    call_facts: LoweredCallFacts,
+pub struct StructuredLowerOutput {
+    pub graph: FlowGraph,
+    pub import_syms: Vec<SymId>,
+    pub call_facts: LoweredCallFacts,
 }
 
-struct SyntheticFlowUnit {
-    bound_arm: ?SymId = null,
-    arm_ctx: ?FlowValId = null,
-    owner_decl: ?DeclId = null,
-    sym: SymId,
-    graph: FlowGraph,
-    import_syms: Vec<SymId>,
-    call_facts: LoweredCallFacts,
-    is_rt_helper: bool,
+pub struct SyntheticFlowUnit {
+    pub bound_arm: ?SymId = null,
+    pub arm_ctx: ?FlowValId = null,
+    pub owner_decl: ?DeclId = null,
+    pub sym: SymId,
+    pub graph: FlowGraph,
+    pub import_syms: Vec<SymId>,
+    pub call_facts: LoweredCallFacts,
+    pub is_rt_helper: bool,
 }
 
 -- Specializations stay private to this emission session. The original
 -- entry and its unknown-evidence ABI remain available to other callers.
-struct DirectCandidate {
-    local_requests_only: bool,
-    index: usize,
-    symbol: SymId,
-    key: u64,
+pub struct DirectCandidate {
+    pub local_requests_only: bool,
+    pub index: usize,
+    pub symbol: SymId,
+    pub key: u64,
 }
 
 derive Clone, Copy for DirectCandidate;
 
-struct BoundCall {
-    word_argument: bool = false,
-    source: DirectCandidate,
-    context_free: bool,
-    arm: SymId,
-    symbol: SymId,
-    dispatch: Digest128,
+pub struct BoundCall {
+    pub word_argument: bool = false,
+    pub source: DirectCandidate,
+    pub context_free: bool,
+    pub arm: SymId,
+    pub symbol: SymId,
+    pub dispatch: Digest128,
 }
 
 derive Clone, Copy for BoundCall;
 
-fn direct_operation(fc: *Fcu, u: *IirUnit) -> ?u64 {
+pub fn direct_operation(fc: *Fcu, u: *IirUnit) -> ?u64 {
     return null while u.effect_row.*.term() == TermId.val_empty_effect_row
         or u.behavior.has_capturing_effect.*
         or u.inst_count() > 256usize
@@ -442,7 +436,7 @@ fn direct_operation(fc: *Fcu, u: *IirUnit) -> ?u64 {
 -- direct_operation already excludes nested handlers, continuations
 -- and requests for other operations. An opaque dispatch or a forwarded
 -- context still requires a real evidence chain.
-fn local_requests_only(pool: *SemanticPool, u: *IirUnit, syms: *UnitSymTable) -> bool {
+pub fn local_requests_only(pool: *SemanticPool, u: *IirUnit, syms: *UnitSymTable) -> bool {
     for i in 0usize..u.inst_count() {
         let id? = IirInstId.from_index(i) else { return false; }
         let op? = u.op_of(id) else { return false; }
@@ -465,22 +459,22 @@ fn local_requests_only(pool: *SemanticPool, u: *IirUnit, syms: *UnitSymTable) ->
     true
 }
 
-struct EffectSynthContext {
+pub struct EffectSynthContext {
     -- Workers use only published symbols. New symbols and synthesized
     -- functions require deterministic numbering by the coordinator.
-    candidates: Vec<DirectCandidate> = Vec<DirectCandidate>.new(),
-    closed: native_rt.SymSet = native_rt.SymSet.with_capacity(0usize),
-    bound_calls: Vec<BoundCall> = Vec<BoundCall>.new(),
-    frozen: bool = false,
-    retry: bool = false,
-    synth_units: Vec<SyntheticFlowUnit>,
-    synth_serial: u32,
-    uses_effect_rt: bool,
-    uses_capturing_rt: bool,
+    pub candidates: Vec<DirectCandidate> = Vec<DirectCandidate>.new(),
+    pub closed: native_symbols.SymSet = native_symbols.SymSet.with_capacity(0usize),
+    pub bound_calls: Vec<BoundCall> = Vec<BoundCall>.new(),
+    pub frozen: bool = false,
+    pub retry: bool = false,
+    pub synth_units: Vec<SyntheticFlowUnit>,
+    pub synth_serial: u32,
+    pub uses_effect_rt: bool,
+    pub uses_capturing_rt: bool,
 }
 
 impl EffectSynthContext {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             synth_units: Vec<SyntheticFlowUnit>.new(),
             synth_serial: 0u32,
@@ -489,8 +483,8 @@ impl EffectSynthContext {
         }
     }
 
-    fn next_serial(*self) -> !DriverErr u32 {
-        return error DriverErr.CompilationFailed while self.frozen.*;
+    fn next_serial(*self) -> !LoweringErr u32 {
+        return error LoweringErr.InvalidLowering while self.frozen.*;
         let s = self.synth_serial.*;
         self.synth_serial.* = s + 1u32;
         s
@@ -688,7 +682,7 @@ fn digest128_lo64(d: luna_base.Digest128) -> u64 {
     acc
 }
 
-fn hash_phys_key(key: PhysicalCodegenKey) -> usize {
+pub fn hash_phys_key(key: PhysicalCodegenKey) -> usize {
     let env_tag: u64 = key.env_abi_kind match {
         .empty_env => 1u64,
         .pointer_slots => 2u64,
@@ -753,7 +747,7 @@ fn unit_uses_ctx_intrinsics(u: *IirUnit) -> bool {
 -- non-empty, any explicit parameter carries a `Continuation`, or its body invokes a
 -- context-dependent continuation/evidence intrinsic (`resume_raw`, `abort_raw`,
 -- `ev_capture_slice`, `ev_swap_ancestor`).
-fn unit_takes_exec_ctx(pool: *SemanticPool, u: *IirUnit) -> bool {
+pub fn unit_takes_exec_ctx(pool: *SemanticPool, u: *IirUnit) -> bool {
     return false while u.link_attrs.call_conv.* matches .c_abi or .sysv64;
     return true while u.effect_row.*.term() != TermId.val_empty_effect_row;
     for p in 0usize..u.params.len() {
@@ -766,20 +760,78 @@ fn unit_takes_exec_ctx(pool: *SemanticPool, u: *IirUnit) -> bool {
 -- Units whose short name is unique (or marked `no_mangle`/`export_c`) retain their clean
 -- symbol; colliding instantiations (monomorphized generics or same-named impl methods)
 -- receive deterministic `PhysicalCodegenKey`-mangled symbols so ELF exports never collide.
-struct UnitSymTable {
+pub struct UnitSymTable {
     keys: Vec<PhysicalCodegenKey>,
-    syms: Vec<SymId>,
-    takes_ctx: Vec<bool>,
+    pub syms: Vec<SymId>,
+    pub takes_ctx: Vec<bool>,
     key_slots: Vec<u32>,
     decl_syms: Vec<SymId>,
     decl_takes_ctx: Vec<bool>,
 }
 
 impl UnitSymTable {
-    fn from_units(fc: *Fcu, units: Slice<IirUnit>, .relocation_free_patch: bool = false) -> Self {
+    pub fn with_capacity(entries: usize, declarations: usize) -> Self {
+        var capacity = 16usize;
+        while capacity < entries * 2usize + 4usize {
+            capacity *= 2usize;
+        }
+        var slots = Vec<u32>.with_capacity(capacity);
+        for _ in 0usize..capacity { slots.push(0u32); }
+        var names = Vec<SymId>.with_capacity(declarations);
+        var contexts = Vec<bool>.with_capacity(declarations);
+        for _ in 0usize..declarations {
+            names.push(SymId.empty);
+            contexts.push(false);
+        }
+        Self {
+            keys: Vec<PhysicalCodegenKey>.with_capacity(entries),
+            syms: Vec<SymId>.with_capacity(entries),
+            takes_ctx: Vec<bool>.with_capacity(entries),
+            key_slots: slots,
+            decl_syms: names,
+            decl_takes_ctx: contexts,
+        }
+    }
+
+    -- Preserve the first mapping for unqualified calls. A physical key
+    -- must have exactly one ABI even when loaded from several cache rows.
+    pub fn register(*self, key: PhysicalCodegenKey, sym: SymId, context: bool) -> bool
+    where
+        outcomes
+            modify(self) and heap_effect() and kill(self.keys.buffer()) and kill(self.syms.buffer())
+                and kill(self.takes_ctx.buffer()) and kill(self.key_slots.buffer())
+                and kill(self.decl_syms.buffer()) and kill(self.decl_takes_ctx.buffer()),
+    {
+        let d = key.decl.index();
+        return false while d >= self.decl_syms.len() or self.key_slots.is_empty();
+        let mask = self.key_slots.len() - 1usize;
+        var slot = bit_and(hash_phys_key(key), mask);
+        while self.key_slots[slot].* != 0u32 {
+            let i = (self.key_slots[slot].* - 1u32).as(usize);
+            if self.keys[i].* == key {
+                return self.syms[i].* == sym and self.takes_ctx[i].* == context;
+            }
+            slot = bit_and(slot + 1usize, mask);
+        }
+        return false while self.keys.len() >= mask or self.keys.len() >= u32.MAX.as(usize);
+        if self.decl_syms[d].* == SymId.empty {
+            self.decl_syms.set(d, sym);
+            self.decl_takes_ctx.set(d, context);
+        }
+        self.keys.push(key);
+        self.syms.push(sym);
+        self.takes_ctx.push(context);
+        self.key_slots.set(slot, self.keys.len().as(u32));
+        true
+    }
+
+    pub fn from_units(fc: *Fcu, units: Slice<IirUnit>, .relocation_free_patch: bool = false) -> Self
+    where
+        outcomes modify(fc) and fc.strings.intern_io_outcomes() and read(units, units'reach),
+    {
         var max_decl = 0usize;
         var recs = Vec<UnitSymRecord>.with_capacity(units.len());
-        var candidates = native_rt.SymSet.with_capacity(units.len());
+        var candidates = native_symbols.SymSet.with_capacity(units.len());
         for i in 0usize..units.len() {
             let u = units[i];
             let decl = u.key.decl.*;
@@ -825,7 +877,7 @@ impl UnitSymTable {
         -- Bodyless declarations have no IIR unit. Reserve their external
         -- names as well so an unrelated local definition cannot capture a
         -- C relocation or acquire its import attributes.
-        let reserved = native_rt.resolve_extern_c_imports(fc, candidates.ref);
+        let reserved = native_symbols.resolve_extern_c_imports(fc, candidates.ref);
 
         -- Count occurrences of each raw symbol in O(n) to detect collisions.
         var name_keys = Vec<u32>.with_capacity(cap);
@@ -836,7 +888,7 @@ impl UnitSymTable {
             name_counts.push(0u32);
             name_next_ord.push(0u32);
         }
-        var used_syms = native_rt.SymSet.with_capacity(recs.len() * 2usize + 8usize);
+        var used_syms = native_symbols.SymSet.with_capacity(recs.len() * 2usize + 8usize);
         for i in 0usize..recs.len() {
             let rk = recs.get(i).unwrap().raw_sym.raw_u32();
             var slot = bit_and(rk.wrapping_mul(0x9E37_79B9u32).as(usize), mask);
@@ -952,7 +1004,7 @@ impl UnitSymTable {
         }
     }
 
-    fn lookup_key_index(*self, key: PhysicalCodegenKey) -> ?usize {
+    pub fn lookup_key_index(*self, key: PhysicalCodegenKey) -> ?usize {
         return null while self.key_slots.is_empty();
         let mask = self.key_slots.len() - 1usize;
         var slot = bit_and(hash_phys_key(key), mask);
@@ -966,7 +1018,7 @@ impl UnitSymTable {
         null
     }
 
-    fn lookup_key(*self, key: PhysicalCodegenKey) -> ?SymId {
+    pub fn lookup_key(*self, key: PhysicalCodegenKey) -> ?SymId {
         let idx = self.lookup_key_index(key)?;
         self.syms.get(idx)
     }
@@ -984,7 +1036,10 @@ impl UnitSymTable {
         false
     }
 
-    fn lookup_decl(*self, fc: *Fcu, decl: DeclId) -> SymId {
+    pub fn lookup_decl(*self, fc: *Fcu, decl: DeclId) -> SymId
+    where
+        outcomes read(self, self'reach, fc) and fc.strings.intern_io_outcomes(),
+    {
         lookup_unit_symbol_in(fc, self.decl_syms.as_slice(), decl)
     }
 
@@ -1020,7 +1075,10 @@ fn lookup_unit_symbol_in(fc: *Fcu, decl_syms: Slice<SymId>, decl: DeclId) -> Sym
     fc.strings.intern(std.fmt.format("fn_{}", decl.raw_u32()).as_str()).unwrap()
 }
 
-fn lookup_unit_symbol(fc: *Fcu, units: Slice<IirUnit>, decl: DeclId) -> SymId {
+pub fn lookup_unit_symbol(fc: *Fcu, units: Slice<IirUnit>, decl: DeclId) -> SymId
+where
+    outcomes read(units, units'reach, fc) and fc.strings.intern_io_outcomes(),
+{
     for i in 0usize..units.len() {
         let u = units[i];
         if u.key.decl.* == decl and u.symbol.* != SymId.empty {
@@ -1038,9 +1096,9 @@ fn lookup_unit_symbol(fc: *Fcu, units: Slice<IirUnit>, decl: DeclId) -> SymId {
     fc.strings.intern(std.fmt.format("fn_{}", decl.raw_u32()).as_str()).unwrap()
 }
 
-fn intern_driver_sym(fc: *Fcu, name: str) -> !DriverErr SymId {
+fn intern_driver_sym(fc: *Fcu, name: str) -> !LoweringErr SymId {
     fc.strings.intern(name)! {
-        _ => error DriverErr.CompilationFailed,
+        _ => error LoweringErr.InvalidLowering,
     }
 }
 
@@ -1170,10 +1228,10 @@ struct FlowLowerer {
 }
 
 impl FlowLowerer {
-    fn runtime_symbol(*self, name: str) -> !DriverErr SymId {
+    fn runtime_symbol(*self, name: str) -> !LoweringErr SymId {
         if self.effect_synth.* is ctx? do {
             if ctx.frozen.* {
-                return self.fc.*.strings.lookup(name).ok_or(DriverErr.CompilationFailed);
+                return self.fc.*.strings.lookup(name).ok_or(LoweringErr.InvalidLowering);
             }
         }
         intern_driver_sym(self.fc.*, name)
@@ -1423,6 +1481,17 @@ fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Tuple<Vec<bool>, Vec<Sl
         needs.push(false);
     }
 
+    -- Environment deliveries are not ordinary invocation arguments. A
+    -- destructor may be the first consumer of an address. The defining
+    -- write must already have placed the value in that slot by then.
+    for i in 0usize..unit.deliveries.len() {
+        if unit.deliveries[i].source.* is .from_local_addr(raw) do {
+            let index = raw.as(usize);
+            ensure_bool_len(needs.ref, index);
+            needs.set(index, true);
+        }
+    }
+
     var patterns = Vec<PatId>.new();
     var has_effect_handle = false;
     for i in 0usize..unit.inst_count() {
@@ -1538,7 +1607,7 @@ impl FlowLowerer {
         arm_ret_ty: TypeId,
         arm_ret_bytes: u32,
         .direct_handler: bool = false,
-    ) -> !DriverErr FlowLowerer {
+    ) -> !LoweringErr FlowLowerer {
         let pkey = PhysicalCodegenKey {
             decl: self.unit.*.key.decl.*,
             erased_abi_args: Digest128.ZERO,
@@ -1549,7 +1618,7 @@ impl FlowLowerer {
         let state_plan = build_state_partition(graph.ref, self.unit.*, null, Slice<u32>.empty());
         var state_words = Vec<u32>.with_capacity(graph.state_chain_count());
         for s in 0usize..graph.state_chain_count() {
-            let sid = StateChainId.from_index(s).ok_or(DriverErr.CompilationFailed)!;
+            let sid = StateChainId.from_index(s).ok_or(LoweringErr.InvalidLowering)!;
             state_words.push(sid.raw_u32());
         }
         let sin_slice = graph.push_extra_words(state_words.as_slice());
@@ -1647,7 +1716,7 @@ impl FlowLowerer {
         }
     }
 
-    fn lower_unit_body(*self) -> !DriverErr void {
+    fn lower_unit_body(*self) -> !LoweringErr void {
         let root_rid = self.root_rid.*;
         let fn_ret_term = effective_return_term(self.fc.*.pool, self.unit.*);
         let fn_ret_ty = TypeId.from_term(self.fc.*.pool, fn_ret_term).unwrap_or(self.unit.*.return_ty.*);
@@ -1671,19 +1740,19 @@ impl FlowLowerer {
                 + (if needs_ctx { 1usize } else { 0usize });
         var root_args = Vec<FlowValId>.with_capacity(total_args);
         if has_sret {
-            let sv = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            let sv = self.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
             self.sret_arg.* = sv;
             self.graph.set_sret_param(sv, .bytes = fn_ret_bytes);
             root_args.push(sv);
         }
         let param_base = root_args.len();
         for _ in 0usize..param_count {
-            let av = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            let av = self.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
             root_args.push(av);
         }
         let env_base = root_args.len();
         for _ in 0usize..env_count {
-            let ev = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            let ev = self.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
             root_args.push(ev);
         }
 
@@ -1691,14 +1760,14 @@ impl FlowLowerer {
         -- Keep the ordinary context last so nested dynamic calls use it
         -- without reconstructing an evidence record.
         let lexical_frame: ?FlowValId = if specialized {
-            let frame = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            let frame = self.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
             root_args.push(frame);
             frame
         } else {
             null
         }
         if needs_ctx {
-            let cv = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            let cv = self.graph.alloc_region_arg_val().ok_or(LoweringErr.InvalidLowering)!;
             self.active_ctx.* = cv;
             root_args.push(cv);
         }
@@ -1708,7 +1777,7 @@ impl FlowLowerer {
         let _ = self.emit_const_unit(root_rid, ItemRelSpan.SYNTHETIC);
 
         if self.bound_call.* is bound? do {
-            let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
+            let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
             self.bind_direct_head(root_rid, ctx, lexical_frame.unwrap(), bound);
         }
 
@@ -1757,12 +1826,12 @@ impl FlowLowerer {
 
         self.flush_all_regions()!;
         verify_flow_graph(self.graph)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error LoweringErr.InvalidLowering,
         }
     }
 }
 
-fn lower_unit_structured(
+pub fn lower_codegen_unit(
     fc: *Fcu,
     unit: *IirUnit,
     unit_syms: *UnitSymTable,
@@ -1775,7 +1844,7 @@ fn lower_unit_structured(
     is_entry_or_test: bool,
     .effect_synth: ?*EffectSynthContext = null,
     .bound_call: ?BoundCall = null,
-) -> !DriverErr StructuredLowerOutput {
+) -> !LoweringErr StructuredLowerOutput {
     var physical = unit.physical_key.*;
     if bound_call is bound? do {
         physical.dispatch_hash = bound.dispatch;
@@ -1785,7 +1854,7 @@ fn lower_unit_structured(
 
     var state_words = Vec<u32>.with_capacity(graph.state_chain_count());
     for s in 0usize..graph.state_chain_count() {
-        let sid = StateChainId.from_index(s).ok_or(DriverErr.CompilationFailed)!;
+        let sid = StateChainId.from_index(s).ok_or(LoweringErr.InvalidLowering)!;
         state_words.push(sid.raw_u32());
     }
     let sin_slice = graph.push_extra_words(state_words.as_slice());
@@ -1918,293 +1987,6 @@ test wave23c_layout_member_term_resolves_product_tuple_elements {
     std.panic.assert_eq(layout_member_term(fcu.ref, info.ref, tuple_ty, 0usize), TermId.ty_bool);
     std.panic.assert_eq(layout_member_term(fcu.ref, info.ref, tuple_ty, 1usize), TermId.ty_u16);
     std.panic.assert_eq(layout_member_term(fcu.ref, info.ref, tuple_ty, 2usize), TermId.ty_u64);
-}
-
-test wave23c_short_circuit_and_closure_capture_e2e {
-    let src_path = std.fmt.format("/tmp/luna-w23c-lang-{}.fl", std.process.id());
-    let source =
-        "fn mark(target: *bool) -> bool { target.* = true; true }\nstruct BoolPair { a: bool, b: bool }\npub fn main() -> i32 {\n    var touched = false;\n    let r1 = false and mark(touched.ref);\n    if r1 or touched { return 1i32; }\n    let r2 = true or mark(touched.ref);\n    if not r2 or touched { return 2i32; }\n    let r3 = true and mark(touched.ref);\n    if not r3 or not touched { return 3i32; }\n    let p = BoolPair { a: true, b: true }\n    let m1 = p match { { a, b: (x if a == x) } => x, _ => false }\n    if not m1 { return 4i32; }\n    let flag = true;\n    let c1 = || flag;\n    if not c1() { return 5i32; }\n    let x: i32 = 10i32;\n    let y: i32 = 30i32;\n    let c2 = |d: i32| x + y + d;\n    if c2(2i32) != 42i32 { return 6i32; }\n    let c0 = |v: i32| v + 1i32;\n    if c0(41i32) != 42i32 { return 7i32; }\n    let base: i32 = 100i32;\n    let outer = |k: i32| { let inner = |m: i32| base + k + m; inner(5i32) };\n    if outer(20i32) != 125i32 { return 8i32; }\n    42i32\n}\n";
-
-    var tpde_opts = SessionOptions.default_options();
-    tpde_opts.no_cache = true;
-    tpde_opts.no_sysroot = true;
-    tpde_opts.backend = BackendKind.tpde;
-    tpde_opts.opt_level = 0u8;
-    var tpde_engine = DriverEngine.new(tpde_opts);
-    tpde_engine.set_overlay(src_path.as_str(), source).unwrap();
-    let tpde_run =
-        tpde_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
-    std.panic.assert(tpde_run.diagnostics.is_empty());
-    std.panic.assert_eq(tpde_run.exit_code, 42i32);
-
-    var opt_opts = SessionOptions.default_options();
-    opt_opts.no_cache = true;
-    opt_opts.no_sysroot = true;
-    opt_opts.backend = BackendKind.max_opt;
-    opt_opts.opt_level = 3u8;
-    opt_opts.target_cpu = TargetCpuProfile.x86_64_v3;
-    var opt_engine = DriverEngine.new(opt_opts);
-    opt_engine.set_overlay(src_path.as_str(), source).unwrap();
-    let opt_run =
-        opt_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
-    std.panic.assert(opt_run.diagnostics.is_empty());
-    std.panic.assert_eq(opt_run.exit_code, 42i32);
-}
-
-test wave26d_native_drop_flags_cleanup_order_and_match_e2e {
-    let src_path = std.fmt.format("/tmp/luna-w26d-drop-{}.fl", std.process.id());
-    let sysroot = "compiler-neo/driver/fixtures/wave5/sysroot";
-    let builtin_path = "compiler-neo/driver/fixtures/wave5/sysroot/builtin/lib.fl";
-    let base_builtin = std.fs.read_to_string(builtin_path)! {
-        _ => std.panic.panic("read wave5 sysroot builtin"),
-    }
-    var full_builtin = String.from_str(base_builtin.as_str());
-    full_builtin
-        .push_str(
-            "\npub trait Linear {}\n"
-            "pub trait Once :- Linear {}\n"
-            "impl Once for T where T {}\n"
-            "pub trait Clone :- Once {\n"
-            "    fn clone(*self) -> Self;\n"
-            "}\n"
-            "pub trait Copy :- Clone {}\n"
-            "impl Clone for bool { fn clone(*self) -> Self { self.* } }\n"
-            "impl Copy for bool {}\n"
-            "impl Clone for i32 { fn clone(*self) -> Self { self.* } }\n"
-            "impl Copy for i32 {}\n"
-            "impl Clone for i64 { fn clone(*self) -> Self { self.* } }\n"
-            "impl Copy for i64 {}\n",
-        );
-    let source =
-        "use builtin.{Clone, Copy, Drop};\n"
-        "static var DROP_CNT: i64 = 0i64;\n"
-        "static var DROP_SEQ: i64 = 0i64;\n"
-        "fn emit_event(tag: i64) {\n"
-        "    unsafe {\n"
-        "        let old_c = DROP_CNT.ref.*;\n"
-        "        DROP_CNT.ref.* = old_c + 1i64;\n"
-        "        let old_s = DROP_SEQ.ref.*;\n"
-        "        DROP_SEQ.ref.* = old_s * 10i64 + tag;\n"
-        "    }\n"
-        "}\n"
-        "fn reset_log() {\n"
-        "    unsafe {\n"
-        "        DROP_CNT.ref.* = 0i64;\n"
-        "        DROP_SEQ.ref.* = 0i64;\n"
-        "    }\n"
-        "}\n"
-        "fn read_cnt() -> i64 {\n"
-        "    unsafe {\n"
-        "        DROP_CNT.ref.*\n"
-        "    }\n"
-        "}\n"
-        "fn read_seq() -> i64 {\n"
-        "    unsafe {\n"
-        "        DROP_SEQ.ref.*\n"
-        "    }\n"
-        "}\n"
-        "struct Probe {\n"
-        "    id: i64,\n"
-        "}\n"
-        "impl Drop for Probe {\n"
-        "    fn drop(*self) {\n"
-        "        emit_event(self.*.id);\n"
-        "    }\n"
-        "}\n"
-        "enum Holder {\n"
-        "    owned(Probe),\n"
-        "    pair(Probe, Probe),\n"
-        "    empty,\n"
-        "}\n"
-        "struct PairVal {\n"
-        "    a: Probe,\n"
-        "    b: i64,\n"
-        "}\n"
-        "struct Point {\n"
-        "    x: i64,\n"
-        "    y: i64,\n"
-        "}\n"
-        "impl Clone for Point {\n"
-        "    fn clone(*self) -> Self {\n"
-        "        self.*\n"
-        "    }\n"
-        "}\n"
-        "impl Copy for Point {}\n"
-        "struct Outer {\n"
-        "    p: Point,\n"
-        "    owned: Probe,\n"
-        "}\n"
-        "enum FailErr {\n"
-        "    Boom,\n"
-        "}\n"
-        "fn consume(p: Probe) -> i64 {\n"
-        "    p.id\n"
-        "}\n"
-        "fn check_cond_move(take: bool) -> i64 {\n"
-        "    let p = Probe { id: 1i64 };\n"
-        "    if take {\n"
-        "        return consume(p);\n"
-        "    }\n"
-        "    0i64\n"
-        "}\n"
-        "fn check_early_return_lifo() -> i64 {\n"
-        "    let a = Probe { id: 1i64 };\n"
-        "    let b = Probe { id: 2i64 };\n"
-        "    return 7i64;\n"
-        "}\n"
-        "fn check_loop_break_continue() -> i64 {\n"
-        "    var i: i64 = 0i64;\n"
-        "    while i < 3i64 {\n"
-        "        let p = Probe { id: i + 1i64 };\n"
-        "        i = i + 1i64;\n"
-        "        if i == 1i64 {\n"
-        "            continue;\n"
-        "        }\n"
-        "        if i == 2i64 {\n"
-        "            break;\n"
-        "        }\n"
-        "    }\n"
-        "    i\n"
-        "}\n"
-        "fn check_overwrite_order() -> i64 {\n"
-        "    var p = Probe { id: 1i64 };\n"
-        "    p = Probe { id: 2i64 };\n"
-        "    emit_event(9i64);\n"
-        "    p.id\n"
-        "}\n"
-        "fn return_opt_probe(flag: bool) -> ?Probe {\n"
-        "    let p = Probe { id: 3i64 };\n"
-        "    if flag {\n"
-        "        return p;\n"
-        "    }\n"
-        "    null\n"
-        "}\n"
-        "fn return_err_opt_probe(flag: bool) -> !FailErr ?Probe {\n"
-        "    let p = Probe { id: 4i64 };\n"
-        "    if flag {\n"
-        "        let opt: ?Probe = p;\n"
-        "        return opt;\n"
-        "    }\n"
-        "    error FailErr.Boom\n"
-        "}\n"
-        "fn may_fail(boom: bool) -> !FailErr i64 {\n"
-        "    if boom {\n"
-        "        return error FailErr.Boom;\n"
-        "    }\n"
-        "    1i64\n"
-        "}\n"
-        "fn check_match_opt_and_unwind(opt: ?Probe, boom: bool) -> !FailErr i64 {\n"
-        "    if opt is x? do {\n"
-        "        let v = may_fail(boom)!;\n"
-        "        return x.id + v;\n"
-        "    }\n"
-        "    0i64\n"
-        "}\n"
-        "fn check_enum_match_arms(h: Holder, take_guard: bool) -> i64 {\n"
-        "    h match {\n"
-        "        .owned(x) if take_guard => consume(x),\n"
-        "        _ => 9i64,\n"
-        "    }\n"
-        "}\n"
-        "fn check_pair_wildcard_guard(h: Holder, take: bool) -> i64 {\n"
-        "    h match {\n"
-        "        .pair(x, _) if take => consume(x),\n"
-        "        _ => 0i64,\n"
-        "    }\n"
-        "}\n"
-        "fn check_speculative_bind_lit_miss(p: PairVal) -> i64 {\n"
-        "    p match {\n"
-        "        PairVal { a: x, b: 1i64 } => consume(x),\n"
-        "        _ => 0i64,\n"
-        "    }\n"
-        "}\n"
-        "fn check_copy_agg_inside_opt(opt: ?Outer) -> i64 {\n"
-        "    opt match {\n"
-        "        Outer { p: pt, owned: _ }? => pt.x,\n"
-        "        null => 0i64,\n"
-        "    }\n"
-        "}\n"
-        "pub fn main() -> i32 {\n"
-        "    reset_log();\n"
-        "    if check_cond_move(true) != 1i64 or read_cnt() != 1i64 or read_seq() != 1i64 { return 1i32; }\n"
-        "    reset_log();\n"
-        "    if check_cond_move(false) != 0i64 or read_cnt() != 1i64 or read_seq() != 1i64 { return 2i32; }\n"
-        "    reset_log();\n"
-        "    if check_early_return_lifo() != 7i64 or read_cnt() != 2i64 or read_seq() != 21i64 { return 3i32; }\n"
-        "    reset_log();\n"
-        "    if check_loop_break_continue() != 2i64 or read_cnt() != 2i64 or read_seq() != 12i64 { return 4i32; }\n"
-        "    reset_log();\n"
-        "    if check_overwrite_order() != 2i64 or read_cnt() != 3i64 or read_seq() != 192i64 { return 5i32; }\n"
-        "    reset_log();\n"
-        "    if true {\n"
-        "        let got = return_opt_probe(true);\n"
-        "        if read_cnt() != 0i64 { return 6i32; }\n"
-        "        let v = if got is p? do { p.id } else { 0i64 };\n"
-        "        if v != 3i64 { return 7i32; }\n"
-        "    }\n"
-        "    if read_cnt() != 1i64 or read_seq() != 3i64 { return 8i32; }\n"
-        "    reset_log();\n"
-        "    if true {\n"
-        "        let got: ?Probe = return_err_opt_probe(true)! { _ => null };\n"
-        "        if read_cnt() != 0i64 { return 9i32; }\n"
-        "        let v = if got is p? do { p.id } else { 0i64 };\n"
-        "        if v != 4i64 { return 10i32; }\n"
-        "    }\n"
-        "    if read_cnt() != 1i64 or read_seq() != 4i64 { return 11i32; }\n"
-        "    reset_log();\n"
-        "    let o1: ?Probe = Probe { id: 5i64 };\n"
-        "    if (check_match_opt_and_unwind(o1, true)! { _ => 99i64 }) != 99i64 or read_cnt() != 1i64 or read_seq() != 5i64 { return 12i32; }\n"
-        "    reset_log();\n"
-        "    let o2: ?Probe = Probe { id: 6i64 };\n"
-        "    if (check_match_opt_and_unwind(o2, false)! { _ => 99i64 }) != 7i64 or read_cnt() != 1i64 or read_seq() != 6i64 { return 13i32; }\n"
-        "    reset_log();\n"
-        "    if check_enum_match_arms(Holder.owned(Probe { id: 7i64 }), true) != 7i64 or read_cnt() != 1i64 or read_seq() != 7i64 { return 14i32; }\n"
-        "    reset_log();\n"
-        "    if check_enum_match_arms(Holder.owned(Probe { id: 8i64 }), false) != 9i64 or read_cnt() != 1i64 or read_seq() != 8i64 { return 15i32; }\n"
-        "    reset_log();\n"
-        "    if check_pair_wildcard_guard(Holder.pair(Probe { id: 1i64 }, Probe { id: 2i64 }), true) != 1i64 or read_cnt() != 2i64 { return 16i32; }\n"
-        "    reset_log();\n"
-        "    if check_pair_wildcard_guard(Holder.pair(Probe { id: 3i64 }, Probe { id: 4i64 }), false) != 0i64 or read_cnt() != 2i64 { return 17i32; }\n"
-        "    reset_log();\n"
-        "    if check_speculative_bind_lit_miss(PairVal { a: Probe { id: 5i64 }, b: 1i64 }) != 5i64 or read_cnt() != 1i64 or read_seq() != 5i64 { return 18i32; }\n"
-        "    reset_log();\n"
-        "    if check_speculative_bind_lit_miss(PairVal { a: Probe { id: 6i64 }, b: 2i64 }) != 0i64 or read_cnt() != 1i64 or read_seq() != 6i64 { return 19i32; }\n"
-        "    reset_log();\n"
-        "    let o3: ?Outer = Outer { p: Point { x: 77i64, y: 88i64 }, owned: Probe { id: 9i64 } };\n"
-        "    if check_copy_agg_inside_opt(o3) != 77i64 or read_cnt() != 1i64 or read_seq() != 9i64 { return 20i32; }\n"
-        "    reset_log();\n"
-        "    let o4: ?Outer = null;\n"
-        "    if check_copy_agg_inside_opt(o4) != 0i64 or read_cnt() != 0i64 { return 21i32; }\n"
-        "    42i32\n"
-        "}\n";
-
-    for mode in 0u8..2u8 {
-        var opts = SessionOptions.default_options();
-        opts.no_cache = true;
-        opts.no_sysroot = false;
-        if mode == 0u8 {
-            opts.backend = BackendKind.tpde;
-            opts.opt_level = 0u8;
-        } else {
-            opts.backend = BackendKind.max_opt;
-            opts.opt_level = 3u8;
-            opts.target_cpu = TargetCpuProfile.x86_64_v3;
-        }
-        var engine = DriverEngine.new(opts);
-        engine.set_overlay(builtin_path, full_builtin.as_str()).unwrap();
-        engine.set_overlay(src_path.as_str(), source).unwrap();
-        let req = SemanticRequest { path: src_path.as_str(), sysroot: sysroot }
-        let reply = engine.execute_semantic(.run_cmd, req).unwrap();
-        if not reply.diagnostics.is_empty() {
-            let d = reply.diagnostics[0usize];
-            eprintln("mode={} [E{}] {}", mode, d.code.*.number, d.message.as_str());
-            std.panic.panic("wave26d diagnostics");
-        }
-        if reply.exit_code != 42i32 {
-            eprintln("mode={} exit_code={} payload={}", mode, reply.exit_code, reply.payload.as_str());
-            std.panic.panic("wave26d runtime mismatch");
-        }
-    }
 }
 
 test mounted_upstream_decl_metadata_resolves_symbol_names {
@@ -2367,7 +2149,7 @@ test scalar_bitrev_sat_overflow_funnel_and_try_convert_lower_without_imports {
     var layouts = PoolLayoutWorld.new(fc.ref.pool);
     var rodata = RodataTable.new();
     let out =
-        lower_unit_structured(
+        lower_codegen_unit(
             fc.ref,
             ir.ref,
             syms.ref,
@@ -2421,4 +2203,18 @@ test native_symbols_preserve_bodyless_imports_across_private_name_collisions {
     units[0usize].link_attrs.no_mangle.* = true;
     var explicit = UnitSymTable.from_units(fc.ref, units.as_slice());
     std.panic.assert(explicit.lookup_decl(fc.ref, owner) == name);
+}
+
+test address_deliveries_require_storage_before_the_first_cleanup {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var ir = IirUnit.new(tests.test_mono_key(1449u32), tests.test_phys_key(1449u32), ty);
+    for i in 0usize..21usize {
+        ir.locals.push(TypeRef.pure_core(TermId.ty_u64));
+    }
+    ir.deliveries.push(luna_body_ir.RuntimeDelivery { target_hole: 0u16, source: .from_local_value(2u32) });
+    ir.deliveries.push(luna_body_ir.RuntimeDelivery { target_hole: 1u16, source: .from_local_addr(20u32) });
+    let (needs, _) = classify_mutated_or_escaped_locals(ir.ref);
+    std.panic.assert(needs.get(20usize).unwrap());
+    std.panic.assert(not needs.get(2usize).unwrap());
 }

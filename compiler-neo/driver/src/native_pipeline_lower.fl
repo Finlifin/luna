@@ -54,25 +54,26 @@ use native_attrs.{
     profile_for_options,
     resolve_item_attrs,
 }
+use luna_flow_ir.native_inline.{MAX_INLINE_ROUNDS, build_unit_summary}
+use luna_flow_ir.native_return_abi.{ReturnAbiUnit, specialize}
 use native_inline.{
-    MAX_INLINE_ROUNDS,
-    build_unit_summary,
     optimize_flow_midend,
     pre_inline_clean_flow,
     prepare_phase1_rule_pool,
     run_cross_cgu_inlining_round,
 }
-use native_lower.{
+use luna_flow_ir.lower_codegen_unit;
+use luna_flow_ir.native_lower.{
     EffectSynthContext,
     LoweredCallFacts,
     SyntheticFlowUnit,
     UnitSymTable,
-    lower_unit_structured,
     populate_layout_world,
 }
 use native_pipeline_hydrate.is_text_section_kind;
-use native_rodata.RodataTable;
-use native_rt.{SymSet, finalize_user_product_pre_seal}
+use luna_flow_ir.native_rodata.RodataTable;
+use luna_flow_ir.native_symbols.{SymSet, resolve_extern_c_imports}
+use native_rt.finalize_user_product_pre_seal;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use requests.{BackendKind, DriverErr, SessionOptions}
 use std.prelude.*;
@@ -88,7 +89,7 @@ struct ReadyUnit {
 }
 
 struct LowerResult {
-    low: native_lower.StructuredLowerOutput,
+    low: luna_flow_ir.native_lower.StructuredLowerOutput,
     uses_effect_rt: bool,
     uses_capturing_rt: bool,
 }
@@ -131,7 +132,7 @@ fn lower_ready(
     world: *PoolLayoutWorld,
     rodata: *RodataTable,
     synth: *EffectSynthContext,
-) -> !DriverErr native_lower.StructuredLowerOutput {
+) -> !DriverErr luna_flow_ir.native_lower.StructuredLowerOutput {
     var summary: ?FnVerificationSummary = null;
     var words = Vec<u32>.new();
     if fc.certificate(u.key.decl.*) is saved! do {
@@ -140,7 +141,7 @@ fn lower_ready(
             words = cert.words;
         }
     }
-    lower_unit_structured(
+    lower_codegen_unit(
         fc,
         u,
         syms,
@@ -152,7 +153,7 @@ fn lower_ready(
         rodata,
         ready.entry.*,
         .effect_synth = synth,
-    )
+    )! { _ => return error DriverErr.CompilationFailed, }
 }
 
 impl Task for FlowJob {
@@ -496,7 +497,13 @@ fn fold_byte_predicate(
     imports: *Vec<SymId>,
     data: *RodataTable,
     features: PipelineIsaMask,
-) -> !DriverErr void {
+) -> !DriverErr void
+where
+    outcomes
+        read(unit, fc) and fc.pool.intern_outcomes(DefaultAllocator.default)
+            and fc.strings.intern_io_outcomes() and graph.mutate_outcomes(DefaultAllocator.default)
+            and modify(imports, data) and kill(imports.buffer()) and kill(data.entries.buffer()),
+{
     let (lo, hi, table)? = native_finite.byte_predicate(unit, graph, imports.as_slice(), data) else {
         return;
     }
@@ -525,7 +532,7 @@ fn fold_byte_predicate(
             }
         }
     } else if not contiguous {
-        let sym = data.intern_byte_map(fc, table)!;
+        let sym = data.intern_byte_map(fc, table)! { _ => return error DriverErr.CompilationFailed, }
         imports.push(sym);
     }
     let name = fc.strings.get(graph.symbol.*).ok_or(DriverErr.CompilationFailed)!;
@@ -683,7 +690,7 @@ fn run_inlining_rounds(
     unit_syms: Slice<SymId>,
     sites: Slice<Tuple<u32, SymId>>,
     summaries: *Vec<InlineSummary>,
-    early: *Vec<native_inline.EarlyBody>,
+    early: *Vec<luna_flow_ir.native_inline.EarlyBody>,
     features: PipelineIsaMask,
 ) -> !DriverErr Tuple<std.collections.HashMap<SymId, usize>, Vec<u32>>
 where
@@ -756,7 +763,9 @@ where
             let seed = if
                 changed_at.get(i).unwrap() == 0u32 and m.plan.profile.*.unwrap_or(.debug) == .max_opt
             {
-                native_inline.snapshot_wrapper(caller_flow.ref, summaries[i])
+                if luna_flow_ir.native_inline.should_snapshot_wrapper(caller_flow.ref, summaries[i]) {
+                    caller_flow.try_snapshot()! { _ => return error DriverErr.CompilationFailed, }
+                } else { null }
             } else {
                 null
             }
@@ -810,7 +819,7 @@ where
                 let previous = summaries.pop().unwrap();
                 if seed is body? do {
                     m.early_idx.* = early.len();
-                    early.push(native_inline.EarlyBody { graph: body, summary: previous });
+                    early.push(luna_flow_ir.native_inline.EarlyBody { graph: body, summary: previous });
                 }
             }
             flows.push(caller_flow);
@@ -880,7 +889,7 @@ where
                 info.ref,
                 layout_world.ref,
                 .tag_tables = backend == .max_opt,
-            )!;
+            )! { _ => return error DriverErr.CompilationFailed, }
     timings.add_iir_us(prof, t_iir);
     timings.set_units(prof, units.len());
 
@@ -996,15 +1005,15 @@ where
                 and effective_hint != .never
                 and effective_hint != .cold
         {
-            if native_lower.direct_operation(fc, u) is key? do {
+            if luna_flow_ir.native_lower.direct_operation(fc, u) is key? do {
                 effect_synth
                     .candidates
                     .push(
-                        native_lower.DirectCandidate {
+                        luna_flow_ir.native_lower.DirectCandidate {
                             index: physical,
                             symbol: sym,
                             key: key,
-                            local_requests_only: native_lower
+                            local_requests_only: luna_flow_ir.native_lower
                                 .local_requests_only(fc.pool, u, unit_syms_tbl.ref),
                         },
                     );
@@ -1107,7 +1116,7 @@ where
                         builtin.math.bit_and(flags, codegen_cache.INC_INST_TAKES_CTX) != 0u8;
                     continue while is_entry_role != cached_entry
                         or u.link_attrs.is_test.* != cached_test
-                        or native_lower.unit_takes_exec_ctx(fc.pool, u) != cached_tctx;
+                        or luna_flow_ir.native_lower.unit_takes_exec_ctx(fc.pool, u) != cached_tctx;
                     let cur_sym = fc.strings.get(ready.sym.*).unwrap_or("");
                     continue while inst.sym_name.as_str() != cur_sym;
                     let cdig = codegen_cache.compute_callee_sig_digest(fc, u, abi_by_key.ref, sym_by_key.ref);
@@ -1249,7 +1258,7 @@ where
             DeclId.new(0u32).unwrap()
         }
         let _admitted_rules = prepare_phase1_rule_pool(req_features, .fc = fc, .decl = rule_decl)!;
-        var early = Vec<native_inline.EarlyBody>.new();
+        var early = Vec<luna_flow_ir.native_inline.EarlyBody>.new();
         let (index, changed_at) =
             run_inlining_rounds(
                 fc,
@@ -1288,7 +1297,7 @@ where
                 bound.context_free = bound.context_free or independent.get(bound.arm).unwrap_or(false);
                 let u = units[bound.source.index];
                 let low =
-                    lower_unit_structured(
+                    lower_codegen_unit(
                         fc,
                         u,
                         unit_syms_tbl.ref,
@@ -1301,7 +1310,7 @@ where
                         false,
                         .effect_synth = effect_synth.ref,
                         .bound_call = bound,
-                    )!;
+                    )! { _ => return error DriverErr.CompilationFailed, }
                 let bound_owner: ?DeclId = if arm_positions.get(bound.arm) is ai? do {
                     effect_synth.synth_units[ai].owner_decl.*
                 } else {
@@ -1361,8 +1370,8 @@ where
                 var arm = effect_synth.synth_units.pop().unwrap();
                 let pre_arm_nodes = helper.graph.node_count();
                 let spliced_arm =
-                    native_inline
-                        .inline_private_effect(fc.pool, helper.ref, arm.ref, flow_features, ptr_bytes)!;
+                    luna_flow_ir.native_inline
+                        .inline_private_effect(fc.pool, helper.ref, arm.ref, flow_features, ptr_bytes)! { _ => return error DriverErr.CompilationFailed, }
                 pre_inline_clean_flow(helper.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
                 if spliced_arm.is_some() {
                     var post_extra = Vec<SymId>.new();
@@ -1399,7 +1408,7 @@ where
                     if not effect_synth.bound_calls.is_empty() {
                         pre_inline_clean_flow(helper.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
                         let free =
-                            native_lower_calls
+                            luna_flow_ir
                                 .context_free_arm(
                                     helper.graph.ref,
                                     ctx,
@@ -1466,7 +1475,7 @@ where
                 let _ = effect_synth.synth_units.swap(at, tail);
                 var producer = effect_synth.synth_units.pop().unwrap();
                 let merged =
-                    native_inline
+                    luna_flow_ir.native_inline
                         .inline_private_effect(
                             fc.pool,
                             host.ref,
@@ -1474,7 +1483,7 @@ where
                             flow_features,
                             ptr_bytes,
                             .loop_callee = true,
-                        )!;
+                        )! { _ => return error DriverErr.CompilationFailed, }
                 changed = changed or merged.is_some();
                 effect_synth.synth_units.push(producer);
                 let _ = effect_synth.synth_units.swap(at, tail);
@@ -1514,7 +1523,7 @@ where
         let f_val? = f_slot else { return error DriverErr.CompilationFailed; }
         let cached_idx_opt = cached_indices.pop().unwrap_or(null);
         let was_inlined = was_inlined_flags.pop().unwrap_or(false);
-        let takes_ctx = native_lower.unit_takes_exec_ctx(fc.pool, units[m.unit_idx]);
+        let takes_ctx = luna_flow_ir.native_lower.unit_takes_exec_ctx(fc.pool, units[m.unit_idx]);
         if cached_idx_opt is bidx? do {
             lowered
                 .push(
@@ -1574,7 +1583,7 @@ where
                     let _ = effect_synth.synth_units.swap(pos, last);
                     var producer = effect_synth.synth_units.pop().unwrap();
                     if
-                        native_inline
+                        luna_flow_ir.native_inline
                             .inline_private_effect(
                                 fc.pool,
                                 host.ref,
@@ -1583,7 +1592,7 @@ where
                                 ptr_bytes,
                                 .loop_callee = true,
                                 .ceiling = plan.max_frame_bytes,
-                            )! is digest? do
+                            )! { _ => return error DriverErr.CompilationFailed, } is digest? do
                     {
                         deps.push(digest);
                         pass_changed = true;
@@ -1671,15 +1680,26 @@ where
             }
             pre_arg_lens.push(len);
         }
-        native_return_abi
-            .specialize(
+        var candidates = Vec<ReturnAbiUnit>.with_capacity(lowered.len());
+        for li in 0usize..lowered.len() {
+            let item = lowered[li];
+            candidates.push(ReturnAbiUnit {
+                unit_idx: item.unit_idx.*,
+                sym: item.sym.*,
+                flow: item.flow,
+                imports: item.import_syms.as_slice(),
+                eligible: (item.atom_key.role.* matches .normal_fn)
+                    and not item.plan.is_naked.* and item.plan.multiversion.is_empty(),
+            });
+        }
+        specialize(
                 fc,
                 layout_world.ref,
                 units.as_slice(),
-                lowered.ref,
+                candidates.ref,
                 effect_synth.synth_units.ref,
                 rodata.ref,
-            )!;
+            )! { _ => return error DriverErr.CompilationFailed, }
         for li in 0usize..lowered.len() {
             let fg = lowered[li].flow;
             let after_len = if fg.root_region.* is root_rid? do {
@@ -1751,7 +1771,7 @@ where
     let ptr_bytes = 8u32;
     var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
     populate_layout_world(layout_world.ref, info.ref);
-    var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref, layout_world.ref)!;
+    var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref, layout_world.ref)! { _ => return error DriverErr.CompilationFailed, }
 
     let domain_sym = intern_str(fc, "host.native")!;
     let layout_spec =
@@ -1796,7 +1816,7 @@ where
     }
 
     var low =
-        lower_unit_structured(
+        lower_codegen_unit(
             fc,
             u,
             unit_syms_tbl.ref,
@@ -1807,7 +1827,7 @@ where
             layout_world.ref,
             rodata.ref,
             false,
-        )!;
+        )! { _ => return error DriverErr.CompilationFailed, }
     return null while not preserve_calls and not low.import_syms.is_empty();
 
     let profile = plan.profile.unwrap_or(.debug);
@@ -1920,26 +1940,7 @@ fn build_incremental_unit_sym_table(
     }
 
     let total_entries = bundle.instances.len() + dirty_units.len();
-    var cap = 16usize;
-    while cap < total_entries * 2usize + 4usize {
-        cap = cap * 2usize;
-    }
-    let mask = cap - 1usize;
-
-    var key_slots = Vec<u32>.with_capacity(cap);
-    for _ in 0usize..cap {
-        key_slots.push(0u32);
-    }
-    var decl_syms = Vec<SymId>.with_capacity(max_decl);
-    var decl_takes_ctx = Vec<bool>.with_capacity(max_decl);
-    for _ in 0usize..max_decl {
-        decl_syms.push(SymId.empty);
-        decl_takes_ctx.push(false);
-    }
-
-    var keys = Vec<PhysicalCodegenKey>.with_capacity(total_entries);
-    var syms = Vec<SymId>.with_capacity(total_entries);
-    var takes_ctx = Vec<bool>.with_capacity(total_entries);
+    var table = UnitSymTable.with_capacity(total_entries, max_decl);
     var used_syms = std.collections.HashSet<SymId>.with_capacity(total_entries);
 
     -- 1. Seed all cached instances with their exact exported symbol names & `takes_ctx` flags.
@@ -1949,26 +1950,7 @@ fn build_incremental_unit_sym_table(
         let sym = intern_str(fc, inst.sym_name.as_str())!;
         let tctx = builtin.math.bit_and(inst.flags.*, codegen_cache.INC_INST_TAKES_CTX) != 0u8;
         let _ = used_syms.insert(sym);
-        let didx = pk.decl.index();
-        if decl_syms.get(didx).unwrap() == SymId.empty {
-            decl_syms.set(didx, sym);
-            decl_takes_ctx.set(didx, tctx);
-        }
-        var slot = builtin.math.bit_and(native_lower.hash_phys_key(pk), mask);
-        while true {
-            let entry = key_slots.get(slot).unwrap();
-            if entry == 0u32 {
-                let pos = keys.len().as(u32);
-                keys.push(pk);
-                syms.push(sym);
-                takes_ctx.push(tctx);
-                key_slots.set(slot, pos + 1u32);
-                break;
-            }
-            let existing = (entry - 1u32).as(usize);
-            break while keys.get(existing).unwrap() == pk;
-            slot = builtin.math.bit_and(slot + 1usize, mask);
-        }
+        return error DriverErr.CacheCorrupted while not table.ref.register(pk, sym, tctx);
     }
 
     -- 2. Register any brand-new units (not previously present in `.flinc`) with collision-free symbols.
@@ -1981,26 +1963,14 @@ fn build_incremental_unit_sym_table(
             new_candidates.ref.insert(raw_sym);
         }
     }
-    let reserved = native_rt.resolve_extern_c_imports(fc, new_candidates.ref);
+    let reserved = resolve_extern_c_imports(fc, new_candidates.ref);
 
     for i in 0usize..dirty_units.len() {
         let u = dirty_units[i];
         let pk = u.physical_key.*;
-        let tctx = native_lower.unit_takes_exec_ctx(fc.pool, u);
+        let tctx = luna_flow_ir.native_lower.unit_takes_exec_ctx(fc.pool, u);
 
-        var slot = builtin.math.bit_and(native_lower.hash_phys_key(pk), mask);
-        var already_present = false;
-        while true {
-            let entry = key_slots.get(slot).unwrap();
-            break while entry == 0u32;
-            let existing = (entry - 1u32).as(usize);
-            if keys.get(existing).unwrap() == pk {
-                already_present = true;
-                break;
-            }
-            slot = builtin.math.bit_and(slot + 1usize, mask);
-        }
-        continue while already_present;
+        continue while table.ref.lookup_key_index(pk).is_some();
 
         let raw_sym = u.symbol.*;
         let keep_raw = u.link_attrs.no_mangle.* or u.link_attrs.export_c.*;
@@ -2021,26 +1991,9 @@ fn build_incremental_unit_sym_table(
             raw_sym
         }
         let _ = used_syms.insert(sym);
-        let didx = pk.decl.index();
-        if decl_syms.get(didx).unwrap() == SymId.empty {
-            decl_syms.set(didx, sym);
-            decl_takes_ctx.set(didx, tctx);
-        }
-        let pos = keys.len().as(u32);
-        keys.push(pk);
-        syms.push(sym);
-        takes_ctx.push(tctx);
-        key_slots.set(slot, pos + 1u32);
+        return error DriverErr.CompilationFailed while not table.ref.register(pk, sym, tctx);
     }
-
-    UnitSymTable {
-        keys: keys,
-        syms: syms,
-        takes_ctx: takes_ctx,
-        key_slots: key_slots,
-        decl_syms: decl_syms,
-        decl_takes_ctx: decl_takes_ctx,
-    }
+    table
 }
 
 {-
@@ -2193,7 +2146,7 @@ where
             return null while u.physical_key.* != cached.physical_key.*
                 or u.abi_sig_hash.* != cached.abi_sig_hash.*;
             let old_tctx = builtin.math.bit_and(cached.flags.*, codegen_cache.INC_INST_TAKES_CTX) != 0u8;
-            return null while native_lower.unit_takes_exec_ctx(fc.pool, u) != old_tctx;
+            return null while luna_flow_ir.native_lower.unit_takes_exec_ctx(fc.pool, u) != old_tctx;
             if not plan.pub_only.* {
                 return null while u.verified_hash.* != cached.verified_hash.*;
             }
@@ -2226,7 +2179,7 @@ where
                 info.ref,
                 layout_world.ref,
                 .tag_tables = backend == .max_opt,
-            )!;
+            )! { _ => return error DriverErr.CompilationFailed, }
     timings.add_iir_us(prof, t_iir);
     timings.set_units(prof, dedup_units.len());
 
@@ -2338,7 +2291,7 @@ where
             .fc = fc,
             .target = opts.target,
         )!;
-        let tctx = native_lower.unit_takes_exec_ctx(fc.pool, u);
+        let tctx = luna_flow_ir.native_lower.unit_takes_exec_ctx(fc.pool, u);
         dirty_syms.push(sym);
         dirty_aug_hashes.push(aug_hash);
         dirty_takes_ctx.push(tctx);
@@ -2406,7 +2359,7 @@ where
             names.ref.insert(syms[k].*);
         }
     }
-    let extern_c = native_rt.resolve_extern_c_imports(fc, names.ref);
+    let extern_c = resolve_extern_c_imports(fc, names.ref);
 
     var dirty_products = Vec<luna_pipeline.CguProduct>.with_capacity(lowered.len());
     for i in 0usize..lowered.len() {
@@ -2461,7 +2414,7 @@ where
         dirty_synth_products.push(sprod);
         dirty_synth_owners.push(su.owner_decl.*);
     }
-    let new_rodata = rodata.emit_products(fc, DomainId.HOST_NATIVE, .target = opts.target)!;
+    let new_rodata = native_rodata.emit_products(rodata.ref, fc, DomainId.HOST_NATIVE, .target = opts.target)!;
     timings.add_codegen_user_us(prof, t_cg);
 
     IncrementalCompileOutput {
@@ -2533,7 +2486,6 @@ const RT_ALIGN_DOWN_16: u64 = 0xFFFF_FFFF_FFFF_FFF0u64;
 const RT_MMAP_ERR_LO: u64 = 0xFFFF_FFFF_FFFF_F000u64;
 
 struct RtFlowBuilder {
-    fc: *Fcu,
     sym: SymId,
     graph: FlowGraph,
     root_rid: FlowRegionId,
@@ -2590,7 +2542,6 @@ impl RtFlowBuilder {
         var rnodes = Vec<Vec<u32>>.new();
         rnodes.push(Vec<u32>.new());
         let b = RtFlowBuilder {
-            fc: fc,
             sym: sym,
             graph: graph,
             root_rid: root_rid,
@@ -2967,20 +2918,21 @@ impl RtFlowBuilder {
         fv
     }
 
-    fn fn_addr(*self, rid: FlowRegionId, name: str) -> !DriverErr FlowValId {
-        let sym = intern_str(self.fc.*, name)!;
+    fn fn_addr(*self, fc: *Fcu, rid: FlowRegionId, name: str) -> !DriverErr FlowValId {
+        let sym = intern_str(fc, name)!;
         let idx = self.intern_import(sym);
         self.emit_inline(rid, .fn_addr, self.ty_u64.*, idx.as(u64))
     }
 
     fn call(
         *self,
+        fc: *Fcu,
         rid: FlowRegionId,
         name: str,
         args: Slice<FlowValId>,
         ret_ty: TypeId,
     ) -> !DriverErr FlowValId {
-        let sym = intern_str(self.fc.*, name)!;
+        let sym = intern_str(fc, name)!;
         let idx = self.intern_import(sym);
         let st = [StateChainId.root_io];
         let single_ty = [ret_ty];
@@ -3248,7 +3200,7 @@ fn synth_flurry_cont_check_owner(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let r = b.root_rid;
     let k = args.get(0usize).unwrap();
     let origin = b.ref.ld64(r, k, RT_CF_ORIGIN_THREAD);
-    let tid = b.ref.call(r, "flurry_sys_gettid", Slice<FlowValId>.empty(), b.ty_u64)!;
+    let tid = b.ref.call(fc, r, "flurry_sys_gettid", Slice<FlowValId>.empty(), b.ty_u64)!;
     let bad = b.ref.cmp(r, .ne, origin, tid);
     let bad_r = b.ref.alloc_region(r, .gamma);
     let ok_r = b.ref.alloc_region(r, .gamma);
@@ -3263,7 +3215,7 @@ fn synth_flurry_cont_claim(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     var b = b0;
     let r = b.root_rid;
     let k = args.get(0usize).unwrap();
-    let _ = b.ref.call(r, "flurry_cont_check_owner", [k].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, r, "flurry_cont_check_owner", [k].as_slice(), b.ty_unit)!;
     let exp_slot = b.ref.slot(8u32);
     let s_susp = b.ref.c32(r, RT_STATE_SUSPENDED);
     let s_run = b.ref.c32(r, RT_STATE_RUNNING);
@@ -3332,7 +3284,7 @@ fn synth_flurry_stack_acquire(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let map_flags = b.ref.c64(sys_r, 34u64);
     let neg_one = b.ref.c64(sys_r, u64.MAX);
     let mm_args = [z_sys, total, prot_none, map_flags, neg_one, z_sys];
-    let base = b.ref.call(sys_r, "flurry_sys_mmap", mm_args.as_slice(), b.ty_u64)!;
+    let base = b.ref.call(fc, sys_r, "flurry_sys_mmap", mm_args.as_slice(), b.ty_u64)!;
     let err_lo = b.ref.c64(sys_r, RT_MMAP_ERR_LO);
     let bad_zero = b.ref.cmp(sys_r, .eq, base, z_sys);
     let bad_err = b.ref.cmp(sys_r, .ugt, base, err_lo);
@@ -3347,11 +3299,11 @@ fn synth_flurry_stack_acquire(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let lo = b.ref.bin64(sys_r, .int_add, base, one_page);
     let prot_rw = b.ref.c64(sys_r, 3u64);
     let mp_args = [lo, size, prot_rw];
-    let rc = b.ref.call(sys_r, "flurry_sys_mprotect", mp_args.as_slice(), b.ty_u64)!;
+    let rc = b.ref.call(fc, sys_r, "flurry_sys_mprotect", mp_args.as_slice(), b.ty_u64)!;
     let mp_fail = b.ref.cmp(sys_r, .ne, rc, z_sys);
     let undo_r = b.ref.alloc_region(sys_r, .gamma);
     let ready_r = b.ref.alloc_region(sys_r, .gamma);
-    let _ = b.ref.call(undo_r, "flurry_sys_munmap", [base, total].as_slice(), b.ty_u64)!;
+    let _ = b.ref.call(fc, undo_r, "flurry_sys_munmap", [base, total].as_slice(), b.ty_u64)!;
     let z_undo = b.ref.c64(undo_r, 0u64);
     b.ref.ret(undo_r, z_undo);
     b.ref.emit_gamma(sys_r, mp_fail, undo_r, ready_r)!;
@@ -3384,7 +3336,7 @@ fn synth_flurry_stack_release(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let two_pages = b.ref.c64(sys_r, RT_PAGE_SIZE * 2u64);
     let base = b.ref.bin64(sys_r, .int_sub, stack, one_page);
     let total = b.ref.bin64(sys_r, .int_add, size, two_pages);
-    let _ = b.ref.call(sys_r, "flurry_sys_munmap", [base, total].as_slice(), b.ty_u64)!;
+    let _ = b.ref.call(fc, sys_r, "flurry_sys_munmap", [base, total].as_slice(), b.ty_u64)!;
 
     b.ref.emit_gamma(r, is_custom, cust_r, sys_r)!;
     b.ref.ret(r, null);
@@ -3423,7 +3375,7 @@ fn synth_flurry_cont_retire(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
 
     let pool_ptr = b.ref.ld64(r, pool_arg_slot, 0i32);
     let _ =
-        b.ref.call(r, "flurry_stack_release", [pool_ptr, s_base, s_bytes, snap_rec].as_slice(), b.ty_unit)!;
+        b.ref.call(fc, r, "flurry_stack_release", [pool_ptr, s_base, s_bytes, snap_rec].as_slice(), b.ty_unit)!;
     b.ref.ret(r, null);
     b.finish()
 }
@@ -3442,7 +3394,7 @@ fn synth_flurry_cont_entry(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let s_done = b.ref.c32(r, RT_STATE_COMPLETED);
     b.ref.atomic_st32(r, st_ptr, s_done);
     let parent_sp = b.ref.ld64(r, k, RT_CF_PARENT_SP);
-    let _ = b.ref.call(r, "flurry_ctx_switch", [k, parent_sp].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, r, "flurry_ctx_switch", [k, parent_sp].as_slice(), b.ty_unit)!;
     b.ref.trap(r);
     b.finish()
 }
@@ -3457,7 +3409,7 @@ fn synth_flurry_cont_drive(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
 
     let sp = b.ref.ld64(r, k, RT_CF_SAVED_SP);
     let rp = b.ref.ptr_off(r, k, RT_CF_PARENT_SP);
-    let _ = b.ref.call(r, "flurry_ctx_switch", [rp, sp].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, r, "flurry_ctx_switch", [rp, sp].as_slice(), b.ty_unit)!;
     let z0 = b.ref.c64(r, 0u64);
     b.ref.st64(r, k, z0, RT_CF_PARENT_SP);
 
@@ -3480,12 +3432,12 @@ fn synth_flurry_cont_drive(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let has_b = b.ref.cmp(done_r, .ne, b_len, z_done);
     let cp_r = b.ref.alloc_region(done_r, .gamma);
     let nocp_r = b.ref.alloc_region(done_r, .gamma);
-    let _ = b.ref.call(cp_r, "flurry_memcpy", [out, b_ptr, b_len].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, cp_r, "flurry_memcpy", [out, b_ptr, b_len].as_slice(), b.ty_unit)!;
     b.ref.emit_gamma(done_r, has_b, cp_r, nocp_r)!;
-    let _ = b.ref.call(done_r, "flurry_cont_retire", [k].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, done_r, "flurry_cont_retire", [k].as_slice(), b.ty_unit)!;
     b.ref.ret(done_r, z_done);
 
-    let _ = b.ref.call(err_r, "flurry_cont_cancel", [k, ctx].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, err_r, "flurry_cont_cancel", [k, ctx].as_slice(), b.ty_unit)!;
     b.ref.trap(err_r);
 
     b.ref.emit_gamma(not_susp_r, is_done, done_r, err_r)!;
@@ -3523,7 +3475,7 @@ fn synth_flurry_cap_start(
     b.ref.st64(r, rec_slot, zero, 16i32);
 
     let base =
-        b.ref.call(r, "flurry_stack_acquire", [pool, need, cap_slot, rec_slot].as_slice(), b.ty_u64)!;
+        b.ref.call(fc, r, "flurry_stack_acquire", [pool, need, cap_slot, rec_slot].as_slice(), b.ty_u64)!;
     let is_null = b.ref.cmp(r, .eq, base, zero);
     let oom_r = b.ref.alloc_region(r, .gamma);
     let chk_r = b.ref.alloc_region(r, .gamma);
@@ -3550,7 +3502,7 @@ fn synth_flurry_cap_start(
 
     let rel_r = b.ref.alloc_region(r, .gamma);
     let build_r = b.ref.alloc_region(r, .gamma);
-    let _ = b.ref.call(rel_r, "flurry_stack_release", [pool, base, len, rec_slot].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, rel_r, "flurry_stack_release", [pool, base, len, rec_slot].as_slice(), b.ty_unit)!;
     let one_rel = b.ref.c64(rel_r, 1u64);
     b.ref.ret(rel_r, one_rel);
     b.ref.emit_gamma(r, bad_all, rel_r, build_r)!;
@@ -3564,10 +3516,10 @@ fn synth_flurry_cap_start(
     let sw_bytes = b.ref.c64(r, switch_frame_bytes);
     let sp = b.ref.bin64(r, .int_sub, b_out, sw_bytes);
 
-    let _ = b.ref.call(r, "flurry_memset", [k, zero, fr_res].as_slice(), b.ty_unit)!;
-    let entry_addr = b.ref.fn_addr(r, "flurry_cont_entry")!;
-    let tramp_addr = b.ref.fn_addr(r, "flurry_ctx_trampoline")!;
-    let _ = b.ref.call(r, "flurry_ctx_seed", [sp, k, entry_addr, tramp_addr].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, r, "flurry_memset", [k, zero, fr_res].as_slice(), b.ty_unit)!;
+    let entry_addr = b.ref.fn_addr(fc, r, "flurry_cont_entry")!;
+    let tramp_addr = b.ref.fn_addr(fc, r, "flurry_ctx_trampoline")!;
+    let _ = b.ref.call(fc, r, "flurry_ctx_seed", [sp, k, entry_addr, tramp_addr].as_slice(), b.ty_unit)!;
 
     b.ref.st64(r, k, sp, RT_CF_SAVED_SP);
     b.ref.st64(r, k, entry_fn, RT_CF_ENTRY);
@@ -3577,7 +3529,7 @@ fn synth_flurry_cap_start(
     b.ref.st64(r, k, base, RT_CF_STACK_BASE);
     b.ref.st64(r, k, len, RT_CF_STACK_BYTES);
 
-    let tid = b.ref.call(r, "flurry_sys_gettid", Slice<FlowValId>.empty(), b.ty_u64)!;
+    let tid = b.ref.call(fc, r, "flurry_sys_gettid", Slice<FlowValId>.empty(), b.ty_u64)!;
     b.ref.st64(r, k, tid, RT_CF_ORIGIN_THREAD);
     b.ref.st64(r, k, k, RT_CF_INNER_ACTIVE);
     let p_tid = b.ref.ld64(r, ctx, RT_CTX_TASK_ID);
@@ -3598,7 +3550,7 @@ fn synth_flurry_cap_start(
     b.ref.st64(cp_pool_r, k, k_pool_ptr, RT_CF_INNER_POOL);
     b.ref.emit_gamma(r, is_custom, cp_pool_r, no_pool_r)!;
 
-    let res = b.ref.call(r, "flurry_cont_drive", [k, out, ctx].as_slice(), b.ty_u64)!;
+    let res = b.ref.call(fc, r, "flurry_cont_drive", [k, out, ctx].as_slice(), b.ty_u64)!;
     b.ref.ret(r, res);
     b.finish()
 }
@@ -3629,7 +3581,7 @@ fn synth_flurry_cont_yield(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let s_susp = b.ref.c32(r, RT_STATE_SUSPENDED);
     b.ref.atomic_st32(r, st_ptr, s_susp);
     let parent_sp = b.ref.ld64(r, k, RT_CF_PARENT_SP);
-    let _ = b.ref.call(r, "flurry_ctx_switch", [k, parent_sp].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, r, "flurry_ctx_switch", [k, parent_sp].as_slice(), b.ty_unit)!;
     b.ref.ret(r, null);
     b.finish()
 }
@@ -3642,7 +3594,7 @@ fn synth_flurry_cont_prepare(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let val_ptr = args.get(1usize).unwrap();
     let size = args.get(2usize).unwrap();
 
-    let _ = b.ref.call(r, "flurry_cont_claim", [k].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, r, "flurry_cont_claim", [k].as_slice(), b.ty_unit)!;
     let ans_ptr = b.ref.ld64(r, k, RT_CF_ANSWER);
     let ans_len = b.ref.ld64(r, k, RT_CF_ANSWER_BYTES);
     let mismatch = b.ref.cmp(r, .ne, ans_len, size);
@@ -3655,7 +3607,7 @@ fn synth_flurry_cont_prepare(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let has_bytes = b.ref.cmp(r, .ne, ans_len, z0);
     let cp_r = b.ref.alloc_region(r, .gamma);
     let nocp_r = b.ref.alloc_region(r, .gamma);
-    let _ = b.ref.call(cp_r, "flurry_memcpy", [ans_ptr, val_ptr, ans_len].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, cp_r, "flurry_memcpy", [ans_ptr, val_ptr, ans_len].as_slice(), b.ty_unit)!;
     b.ref.emit_gamma(r, has_bytes, cp_r, nocp_r)!;
 
     let st_ptr = b.ref.ptr_off(r, k, RT_CF_STATE);
@@ -3673,7 +3625,7 @@ fn synth_flurry_cont_continue(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let out = args.get(1usize).unwrap();
     let ctx = args.get(2usize).unwrap();
 
-    let _ = b.ref.call(r, "flurry_cont_check_owner", [k].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, r, "flurry_cont_check_owner", [k].as_slice(), b.ty_unit)!;
     let exp_slot = b.ref.slot(8u32);
     let s_prep = b.ref.c32(r, RT_STATE_PREPARED);
     let s_run = b.ref.c32(r, RT_STATE_RUNNING);
@@ -3685,7 +3637,7 @@ fn synth_flurry_cont_continue(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     b.ref.trap(bad_r);
     b.ref.emit_gamma(r, won, ok_r, bad_r)!;
 
-    let next = b.ref.call(r, "flurry_cont_drive", [k, out, ctx].as_slice(), b.ty_u64)!;
+    let next = b.ref.call(fc, r, "flurry_cont_drive", [k, out, ctx].as_slice(), b.ty_u64)!;
     b.ref.ret(r, next);
     b.finish()
 }
@@ -3705,13 +3657,13 @@ fn synth_flurry_cont_forward(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     b.ref.trap(bad_r);
     b.ref.emit_gamma(r, is_null, bad_r, ok_r)!;
 
-    let _ = b.ref.call(r, "flurry_cont_claim", [k].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, r, "flurry_cont_claim", [k].as_slice(), b.ty_unit)!;
     b.ref.st64(r, parent, k, RT_CF_CHILD);
     let y = b.ref.ld64(r, k, RT_CF_ANSWER);
     let yn = b.ref.ld64(r, k, RT_CF_ANSWER_BYTES);
     let a = b.ref.ld64(r, k, RT_CF_ARGS);
     let op = b.ref.ld64(r, k, RT_CF_OPERATION);
-    let _ = b.ref.call(r, "flurry_cont_yield", [ctx, a, y, yn, op].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, r, "flurry_cont_yield", [ctx, a, y, yn, op].as_slice(), b.ty_unit)!;
     b.ref.st64(r, parent, z0, RT_CF_CHILD);
     let st_ptr = b.ref.ptr_off(r, k, RT_CF_STATE);
     let s_prep = b.ref.c32(r, RT_STATE_PREPARED);
@@ -3734,12 +3686,12 @@ fn synth_flurry_cont_cancel(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let cur_r = b.ref.alloc_region(r, .gamma);
     let z_rec = b.ref.c64(rec_r, 0u64);
     b.ref.st64(rec_r, k, z_rec, RT_CF_CHILD);
-    let _ = b.ref.call(rec_r, "flurry_cont_cancel", [child, ctx].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, rec_r, "flurry_cont_cancel", [child, ctx].as_slice(), b.ty_unit)!;
     b.ref.emit_gamma(r, has_child, rec_r, cur_r)!;
 
     let inner = b.ref.ptr_off(r, k, RT_CF_INNER);
-    let _ = b.ref.call(r, "flurry_osdc_unwind", [inner, z0].as_slice(), b.ty_u64)!;
-    let _ = b.ref.call(r, "flurry_cont_retire", [k].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, r, "flurry_osdc_unwind", [inner, z0].as_slice(), b.ty_u64)!;
+    let _ = b.ref.call(fc, r, "flurry_cont_retire", [k].as_slice(), b.ty_unit)!;
     b.ref.ret(r, null);
     b.finish()
 }
@@ -3756,8 +3708,8 @@ fn synth_flurry_cont_abort(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
     let already = b.ref.bin32(r, .bit_and, old_flags, cmask);
     let z32 = b.ref.c32(r, 0u32);
     let was_busy = b.ref.cmp(r, .ne, already, z32);
-    let _ = b.ref.call(r, "flurry_cont_claim", [k].as_slice(), b.ty_unit)!;
-    let _ = b.ref.call(r, "flurry_cont_cancel", [k, ctx].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, r, "flurry_cont_claim", [k].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(fc, r, "flurry_cont_cancel", [k, ctx].as_slice(), b.ty_unit)!;
     let keep_r = b.ref.alloc_region(r, .gamma);
     let clear_r = b.ref.alloc_region(r, .gamma);
     let _ = b.ref.atomic_rmw_bits32(clear_r, flags_ptr, .bit_and, RT_KEEP_NON_CANCEL)!;
