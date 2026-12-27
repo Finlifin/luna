@@ -1003,9 +1003,15 @@ impl:calls Lower {
 
         let n = self.read(at + 6usize)!;
         p.word(n);
+        var seen = Vec<u32>.new();
         for i in 0usize..n.as(usize) {
             let arm = at + 7usize + 3usize * i;
-            p.word(self.read(arm)!);
+            let pat = PatId.new(self.read(arm)!).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            return error IirVerifyErr.InvalidControlTarget while pat.index() >= self.body.*.pat_count();
+            -- Guard and computed-subject references live in the pattern
+            -- table. They are not additional packet operand positions.
+            self.lower_pattern_exprs(pat, seen.ref, 0u32)!;
+            p.word(pat.raw_u32());
 
             for j in 1usize..3usize {
                 let raw = self.read(arm + j)!;
@@ -1018,4 +1024,79 @@ impl:calls Lower {
             }
         }
     }
+}
+
+test handler_arm_relocates_guards_and_computed_subjects_before_the_pattern_body {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let owner = fc.decls.add();
+    let op = fc.decls.add();
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    let flag = TypeRef.pure_core(TermId.ty_bool);
+    let fields = [num.core.raw_u32(), 1u32, flag.core.raw_u32()];
+    let signature = TypeRef.pure_core(fc.pool.intern(RawTermTag.function, 0u32, fields.as_slice()));
+    let row = TypeRef.pure_core(fc.pool.effect_result(num.core, op, Slice<TermId>.empty()));
+    var b = BodyIrBuilder.new(owner);
+
+    -- Deliberately put these first in BodyIr. Their indices cannot be
+    -- reused after lowering the computation and request arguments first.
+    let cond = b.push_expr(.lit_bool, 1u64, flag);
+    let value = b.push_expr(.lit_u64, 37u64, num);
+    let wild = b.push_pattern(.wild, 0u64);
+    let guarded = b.push_pattern(.guard, luna_body_ir.pack2(wild.raw_u32(), cond.raw_u32()));
+    let pair = b.then_pattern(guarded, value, wild).unwrap();
+    let params = b.tuple_pattern([pair].as_slice()).unwrap();
+    let arg = b.push_expr(.lit_bool, 0u64, flag);
+    let request = [luna_body_ir.BodyOperand.decl(op), .word(0u32), .ty(signature), .word(1u32), .expr(arg)];
+    let span = tests.origin();
+    let ask = b.packet_expr(.effect_request, .word(0u32), request.as_slice(), num, .span = span).unwrap();
+    let effects = [luna_body_ir.BodyOperand.word(1u32), .decl(op), .word(0u32)];
+    let comp = b.packet_expr(.effect_computation, .expr(ask), effects.as_slice(), row, .span = span).unwrap();
+    let answer = b.push_expr(.lit_u64, 14u64, num);
+    let slots =
+        [
+            luna_body_ir.BodyOperand.word(1u32),
+            .word(0u32),
+            .decl(op),
+            .word(0u32),
+            .word(0u32),
+            .absent,
+            .ty(signature),
+            .word(1u32),
+            .pat(params),
+            .absent,
+            .expr(answer),
+        ];
+    let root = b.packet_expr(.effect_handle, .expr(comp), slots.as_slice(), num, .span = span).unwrap();
+    let body = b.finish(root).unwrap();
+    let summary = lower_tests.certificate();
+    var ir =
+        lower
+            .lower_body(
+                fc.ref,
+                body.ref,
+                summary.ref,
+                Slice<u32>.empty(),
+                lower_tests.logical(owner),
+                lower_tests.physical(owner),
+                Slice<TypeRef>.empty(),
+            )! {
+                e => std.panic.panic("lowering failed {}", e'tag_name),
+            }
+    verify_iir.verify_iir_unit(ir.ref, fc.pool.ref)! {
+        e => std.panic.panic("handler failed verification {}", e'tag_name),
+    }
+    let g = ir.pattern_data(guarded).unwrap();
+    let guard = IirInstId.new(g'bitvec[32..64].as(u32)).unwrap();
+    let t = ir.pattern_data(pair).unwrap();
+    let at = t'bitvec[32..64].as(usize);
+    let subject = IirInstId.new(ir.pattern_word(at).unwrap()).unwrap();
+    std.panic.assert(ir.op_of(guard) == RawIirOp.lit_bool and ir.raw_data_of(guard) == 1u64);
+    std.panic.assert(ir.op_of(subject) == RawIirOp.lit_u64 and ir.raw_data_of(subject) == 37u64);
+    let site = views.IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
+    let .effect_handle(handler) = site else { std.panic.panic("missing handler"); }
+    let slot = ir.handler_slot(handler, 0usize).unwrap();
+    let arm = ir.handler_arm(handler, slot, 0usize).unwrap();
+    std.panic.assert_eq(arm.pattern, params);
+    std.panic.assert(guard.index() < subject.index() and subject.index() < arm.body.index());
+    std.panic.assert_eq(ir.raw_data_of(arm.body), 14u64);
 }
