@@ -2096,6 +2096,14 @@ fn elaborate_expr_guarded(
                     // binding distinguish distinct local allocators (`arena_a != arena_b`)!
                     let atom = RuntimeAtom::local(elab.owner_decl.0, local.0);
                     elab.set_local_runtime_atom(local, atom);
+                    if !decl.mutable
+                        && matches!(
+                            elab.body.expr_view(init_expr),
+                            body_ir::ExprView::Record { .. }
+                        )
+                    {
+                        elab.locals.extra_mut(local).record_init = Some(init_expr);
+                    }
 
                     let let_e = elab.body.emit_let(
                         local,
@@ -21293,7 +21301,12 @@ fn check_local_carriers(
             }
             for &input in inputs {
                 let (target, address) = quote_path(file, input);
-                let Some(loc) = lookup_local_from_expr(elab, file, target) else {
+                let Some((loc, address)) = lookup_local_from_expr(elab, file, target)
+                    .map(|loc| (loc, address))
+                    .or_else(|| {
+                        projected_quote_local(elab, file, input).map(|(_, loc, addr)| (loc, addr))
+                    })
+                else {
                     continue;
                 };
                 let atom = elab
@@ -35581,6 +35594,62 @@ fn quote_path(file: &OwnedFileHir, arg: OwnedExprId) -> (OwnedExprId, bool) {
     }
 }
 
+/// Prove that this field still holds the stable value supplied to its
+/// constructor. The explicit delivery remains the selected field expression.
+/// For type identity and subsequent forwarding, recover that expression's
+/// binding, including the difference between a local and its address.
+fn projected_quote_local(
+    elab: &UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    arg: OwnedExprId,
+) -> Option<(LocalIdx, LocalIdx, bool)> {
+    let (target, by_address) = quote_path(file, arg);
+    // An address of the field itself needs its own storage identity.
+    // At a loop header the linear write counter cannot rule out a back edge.
+    if by_address || elab.control.iter().any(|frame| frame.is_loop) {
+        return None;
+    }
+    let OwnedExprKind::Projection(base, field) = &file.expr(target).kind else {
+        return None;
+    };
+    let root = lookup_local_from_expr(elab, file, *base)?;
+    let stable = |slot: &crate::locals::LocalSlot| {
+        !slot.is_mutable()
+            && !slot.is_comptime()
+            && slot.write_version == 0
+            && !slot.flags.contains(LocalSlotFlags::ADDRESS_TAKEN)
+    };
+    if !stable(elab.locals.get(root)?) {
+        return None;
+    }
+    let init = elab.locals.extra(root)?.record_init?;
+    let body_ir::ExprView::Record {
+        declaration,
+        fields,
+    } = elab.body.expr_view(init)
+    else {
+        return None;
+    };
+    let hdr = elab.pt.fcu.decls.nominals.get(declaration.0)?;
+    let sym = elab.intern_sym(field);
+    let index = decode_nominal_fields(elab.pool(), hdr.fields)
+        .iter()
+        .position(|f| f.name == sym)?;
+    let value = fields.iter().nth(index)?;
+    let (place, address) = match elab.body.expr_view(value) {
+        body_ir::ExprView::AddressOf(place) => (place, true),
+        _ => (value, false),
+    };
+    let body_ir::ExprView::Local(local) = elab.body.expr_view(place) else {
+        return None;
+    };
+    let slot = elab.locals.get(local)?;
+    if !elab.locals.is_local_in_active_scope(local) || (!address && !stable(slot)) {
+        return None;
+    }
+    Some((root, local, address))
+}
+
 /// A quote names a fixed environment, not a future read of a reassignable
 /// slot. Taking a slot's address fixes its location without reading its value.
 /// Check at the point that still knows the source path: a RuntimeAtom alone
@@ -35606,6 +35675,10 @@ fn checked_quote_local(
         format!(
             "runtime `quote` requires a stable path, but `{name}` is a mutable binding. Bind `let snap = {name};` and pass `snap`"
         )
+    } else if let Some((root, local, _)) = projected_quote_local(elab, file, arg) {
+        elab.check_local_initialized(root, span)?;
+        elab.check_local_initialized(local, span)?;
+        return Ok(Some(local));
     } else {
         // Qualified global paths and forwarded clause parameters do not
         // necessarily have a local slot. A field read through a local, even

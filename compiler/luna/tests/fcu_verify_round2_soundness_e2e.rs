@@ -952,3 +952,55 @@ fn main() -> i32 {{
         assert_eq!(build_and_run_case(&dir, "snapshot", &src, opt), 43);
     }
 }
+
+#[test]
+fn quote_proves_stable_record_field_origins_before_delivery() {
+    let dir = fresh_temp_dir("record-quote");
+    let defs = r#"
+struct Sources { left: *i32, right: *i32 }
+fn read() -> i32 where quote src: *i32 { src.* }
+fn apply(f: %C fn() -> i32) -> i32 where C: Type.vars.Closure { f() }
+"#;
+    let src = format!(
+        r#"{defs}
+fn main() -> i32 {{
+    let a = 3i32;
+    var b = 10i32;
+    let pair = Sources {{ right: b.ref, left: a.ref }}
+    let left = read<pair.left>();
+    b = 13i32;
+    left + apply(|| read<pair.right>() * 3i32)
+}}
+"#
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_case(&dir, "projected", &src, opt), 42);
+    }
+    for (name, init) in [
+        (
+            "mutable",
+            "var pair = Sources { left: a.ref, right: b.ref }",
+        ),
+        (
+            "aliased",
+            "let pair = Sources { left: a.ref, right: b.ref } let alias = pair.ref;",
+        ),
+        (
+            "written",
+            "let pair = Sources { left: a.ref, right: b.ref } let old = read<pair.right>(); pair.ref.right.* = a.ref;",
+        ),
+    ] {
+        let src = format!(
+            r#"{defs}
+fn main() -> i32 {{
+    let a = 3i32;
+    let b = 7i32;
+    {init}
+    read<pair.right>()
+}}
+"#
+        );
+        let (errors, out) = check_case(&dir, name, &src);
+        assert!(errors > 0 && out.contains("stable path"), "{name}: {out}");
+    }
+}
