@@ -152,6 +152,23 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.fold_call(n, value, mark, .failure = luna_base.diag_codes.E2504)
     }
 
+    -- The provisional selector has the same phase as the expression
+    -- consumed by fold_selector_typed. Its runtime arms and any ordinary
+    -- control nested in them remain in their enclosing phase.
+    fn check_selector(
+        *self,
+        id: HirNodeId,
+        want: ?TypeRef,
+        staged: bool,
+        .deliver_value: bool = false,
+    ) -> !ElabErr ExprId {
+        let prior = self.staging.*;
+        self.staging.* = prior or staged;
+        let checked = self.check(id, want, .deliver_value = deliver_value);
+        self.staging.* = prior;
+        checked
+    }
+
     fn inline_condition(*self, id: HirNodeId) -> !ElabErr bool {
         (self.inline_selector(id)!).ok_or(ElabErr.UnresolvedMandatoryObligation)
     }
@@ -162,7 +179,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     fn defer_selector(*self, n: HirNode, id: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
         let prior = self.checking_inline.*;
         self.checking_inline.* = true;
-        let result = self.check(id, want);
+        let result = self.check(id, want, .stage_selector = true);
         self.checking_inline.* = prior;
         let body = result!;
         self.emit(n, RawOp.inline_control, body.raw_u32().as(u64), self.value_type(body))
@@ -736,7 +753,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 return self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
             }
         }
-        self.pattern_if(control, want)
+        self.pattern_if(control, want, .stage_selector = true)
     }
 
     fn inline_selector(*self, id: HirNodeId) -> !ElabErr ?bool {
@@ -1138,17 +1155,16 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             }
         }
         if self.checking_inline.* {
-            return self.check(id, want);
+            return self.check(id, want, .stage_selector = true);
         }
 
         -- A strategy template has no receiver before instantiation. Its
         -- generated method must establish the same generic proof as any
         -- other definition, before specializing or unrolling the body.
         if not self.unit.*.normalized_instance.* and self.indices.is_empty() {
-            -- Re-enter the inline node for a generated owner so its outer
-            -- selector gets the same provisional proof as nested selectors.
-            let root = if generated { self.site.* } else { id }
-            let _ = self.observe_type(root, want)!;
+            -- Re-enter the inline node so an outer selector receives
+            -- the same provisional proof as a nested selector.
+            let _ = self.observe_type(self.site.*, want)!;
         }
         let control = self.node(id);
         self.kind(id) match {

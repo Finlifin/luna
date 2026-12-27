@@ -833,16 +833,16 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         luna_resolution.type_kind(fc, t.core, selector.as(u32))
     }
 
-    fn conditional(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+    fn conditional(*self, n: HirNode, want: ?TypeRef, stage_selector: bool) -> !ElabErr ExprId {
         let condition_id = self.child(n, 0usize)!;
         let success = self.child(n, 1usize)!;
         self.node(success).element match {
-            .pattern(_) => return self.pattern_if(n, want)!,
-            .clause(.match_arm) => return self.match_node(n, .match_expr, want)!,
+            .pattern(_) => return self.pattern_if(n, want, .stage_selector = stage_selector)!,
+            .clause(.match_arm) => return self.match_node(n, .match_expr, want, .stage_selector = stage_selector)!,
             _ => {},
         }
 
-        let condition = self.check(condition_id, ty(TermId.ty_bool))!;
+        let condition = self.check_selector(condition_id, ty(TermId.ty_bool), stage_selector)!;
         let two = n.children.len_usize() == 3usize;
         let expected = if two { want } else { null }
 
@@ -1043,7 +1043,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.branch(n, condition, yes, no)
     }
 
-    fn when_node(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+    fn when_node(*self, n: HirNode, want: ?TypeRef, stage_selector: bool) -> !ElabErr ExprId {
         let routes = receiver_cases.routes(self, n).unwrap_or(Vec<receiver_cases.Route>.new());
         let equations = int_branches.equations(self, n, want)!.unwrap_or(Vec<TermId>.new());
         var result: ?ExprId = null;
@@ -1062,7 +1062,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 result = self.checked_when_arm(arm, null, want, equations.ref, routes.ref, i)!;
                 continue;
             }
-            let condition = self.check(self.child(arm, 0usize)!, ty(TermId.ty_bool))!;
+            let condition = self.check_selector(self.child(arm, 0usize)!, ty(TermId.ty_bool), stage_selector)!;
             let yes = self.checked_when_arm(arm, condition, want, equations.ref, routes.ref, i)!;
             result = self.branch(arm, condition, yes, result)!;
         }

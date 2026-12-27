@@ -852,7 +852,13 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         false
     }
 
-    fn check(*self, id: HirNodeId, expected: ?TypeRef, .deliver_value: bool = false) -> !ElabErr ExprId {
+    fn check(
+        *self,
+        id: HirNodeId,
+        expected: ?TypeRef,
+        .deliver_value: bool = false,
+        .stage_selector: bool = false,
+    ) -> !ElabErr ExprId {
         -- Any supplies no concrete context for a comptime literal or call.
         -- Keep the synthesized carrier and its evidence. A later use still
         -- has to satisfy its own expected type.
@@ -879,7 +885,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if self.observes_operand(id) {
             self.place_site.* = id;
         }
-        let result = self.synth(id, context);
+        let result = self.synth(id, context, .stage_selector = stage_selector);
         self.place_site.* = previous_place;
         self.depth.* -= 1usize;
 
@@ -981,7 +987,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         body
     }
 
-    fn synth(*self, id: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
+    fn synth(*self, id: HirNodeId, want: ?TypeRef, .stage_selector: bool = false) -> !ElabErr ExprId {
         let n = self.node(id);
         if n.element is .item(item) do {
             if self.input.hir.*.owner(item) is owner? do {
@@ -1027,8 +1033,8 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             or .invariant_stmt
             or .decreases_stmt => self.predicate_stmt(n, tag)!,
             .assign or .assign_op => self.assign(n, tag)!,
-            .if_expr => self.conditional(n, want)!,
-            .when_expr => self.when_node(n, want)!,
+            .if_expr => self.conditional(n, want, stage_selector)!,
+            .when_expr => self.when_node(n, want, stage_selector)!,
             .loop_expr => self.loop_node(n, want)!,
             .for_expr if self.phase() == .comptime_phase => self.checked_iteration(n)!,
             .for_expr => self.runtime_iteration(n)!,

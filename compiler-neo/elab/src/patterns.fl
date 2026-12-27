@@ -4607,8 +4607,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
     -- Pattern selection observes a delivered value. Route any
     -- computation once, before evaluating a candidate or its guard.
-    fn pattern_if(*self, n: HirNode, want: ?TypeRef, .exit: ?LocalIdx = null) -> !ElabErr ExprId {
-        let value = self.check(self.child(n, 0usize)!, null, .deliver_value = true)!;
+    fn pattern_if(
+        *self,
+        n: HirNode,
+        want: ?TypeRef,
+        .exit: ?LocalIdx = null,
+        .stage_selector: bool = false,
+    ) -> !ElabErr ExprId {
+        let value = self.check_selector(self.child(n, 0usize)!, null, stage_selector, .deliver_value = true)!;
         let pat_id = self.child(n, 1usize)!;
         let yes_id = self.child(n, 2usize)!;
         if self.multi_error_catch_all(pat_id, self.value_type(value)) is catch_all? do {
@@ -4952,7 +4958,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         ty(fc.pool.error_result(values[0usize].*, errors.as_slice()))
     }
 
-    fn match_node(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
+    fn match_node(
+        *self,
+        n: HirNode,
+        tag: HirExprTag,
+        want: ?TypeRef,
+        .stage_selector: bool = false,
+    ) -> !ElabErr ExprId {
         let source = self.child(n, 0usize)!;
 
         -- A specification producing a memory view observes a place. Its
@@ -4965,7 +4977,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let value = if observing {
             self.check_place(source)!
         } else {
-            self.check(source, null, .deliver_value = true)!
+            self.check_selector(source, null, stage_selector, .deliver_value = true)!
         }
         let mark = self.observed_slots.len();
         let result = self.match_arms(n, tag, want, value, observing);
