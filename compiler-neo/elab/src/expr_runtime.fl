@@ -361,7 +361,21 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         _ => return error ElabErr.InvalidCall,
                     }
 
-                    clauses.values.push(value);
+                    -- A repeated quote may have been interned together with
+                    -- an earlier parameter. Its source local and the frozen
+                    -- call identity must agree, including after replay.
+                    var delivered = value;
+                    if info.is_env_param and atom.kind == .rigid_param {
+                        let slot = self.unit.*.body.body.env_params_slice()
+                            .get(atom.payload_b.as(usize)).ok_or(ElabErr.InvalidCall)!.local;
+                        if slot != local {
+                            return error ElabErr.InvalidCall while (self.quote_local(slot, true)!) != atom;
+                            delivered = self.unit.*.body.local_read(slot, .span = owner.span)! {
+                                _ => return error ElabErr.InvalidCall,
+                            }
+                        }
+                    }
+                    clauses.values.push(delivered);
                     return atom;
                 }
             }

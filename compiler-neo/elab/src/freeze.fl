@@ -13,6 +13,7 @@ use luna_pool.{
     MetaId,
     PoolLocal,
     RawTermTag,
+    RuntimeAtom,
     RuntimeEnvId,
     SemanticPool,
     TermId,
@@ -233,6 +234,42 @@ fn freeze(
     Frozen { body: body, keys: keys }
 }
 
+-- Monomorphization numbers only physical carriers. BodyIr uses the full
+-- lexical list, which still has slots for global and repeated quotes.
+-- Rebase each identity onto its first lexical representative so that
+-- equality is preserved and lowering applies the physical map just once.
+fn lexical_quotes(
+    pool: *SemanticPool,
+    owner: DeclId,
+    declared: RuntimeEnvId,
+    delivery: RuntimeEnvId,
+) -> !ElabErr Tuple<RuntimeEnvId, RuntimeEnvId> {
+    return (declared, delivery) while declared.is_empty();
+    let n = pool.env_len(delivery);
+    let count = pool.env_len(declared);
+    return error ElabErr.InvalidCall while n < count;
+    let prefix = n - count;
+    var first = std.collections.HashMap<u32, u32>.new();
+    var slots = Vec<RuntimeAtom>.with_capacity(n);
+    for i in 0usize..n {
+        var atom = pool.env_atom(delivery, i).ok_or(ElabErr.InvalidCall)!;
+        return error ElabErr.InvalidCall while i >= prefix and pool.env_atom(declared, i - prefix) != atom;
+        if atom.kind == .rigid_param and atom.payload_a == owner.raw_u32() {
+            let key = atom.payload_b;
+            if first.get(key) is previous? do {
+                atom.payload_b = previous;
+            } else {
+                atom.payload_b = i.as(u32);
+                let _ = first.insert(key, atom.payload_b);
+            }
+        }
+        slots.push(atom);
+    }
+    let full = pool.intern_env(slots.as_slice());
+    let suffix = slots.as_slice().slice(prefix, n).ok_or(ElabErr.InvalidCall)!;
+    (pool.intern_env(suffix), full)
+}
+
 fn elaborate(
     pt: *PerThread<fc>,
     input: UnitInput,
@@ -251,8 +288,14 @@ fn elaborate(
     var unit = UnitElab.new(decl);
     unit.normalized_instance = normalized_instance;
     unit.collect_field_access = normalized_instance and field_access.is_some();
-    unit.declared_runtime = runtime;
-    unit.instance_runtime = delivery.unwrap_or(runtime);
+    let full = delivery.unwrap_or(runtime);
+    let (declared, lexical) = if normalized_instance {
+        lexical_quotes(fc.pool, decl, runtime, full)!
+    } else {
+        (runtime, full)
+    }
+    unit.declared_runtime = declared;
+    unit.instance_runtime = lexical;
     if carriers is hidden? do { unit.type_carriers = hidden.len(); }
     if actuals is args? do {
         unit.ref.subst.extend_from_slice(args);

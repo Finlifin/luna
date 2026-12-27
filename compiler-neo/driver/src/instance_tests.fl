@@ -105,6 +105,40 @@ test branch_joins_move_only_the_selected_value_before_cleanup {
     assert_instance_exit(source.as_str(), "selected");
 }
 
+test replayed_quote_arguments_preserve_logical_slot_identity {
+    let source =
+        "use std.mem.Id;\n"
+        "\n"
+        "const origin: i32 = 2i32;\n"
+        "\n"
+        "fn combine() -> i32\n"
+        "where quote first: lift *i32, quote second: lift *i32\n"
+        "{\n"
+        "    first.* * 10i32 + second.*\n"
+        "}\n"
+        "\n"
+        "fn replay() -> i32\n"
+        "where quote first: lift *i32, quote second: lift *i32\n"
+        "{\n"
+        "    inline if Id<first> == Id<second> {\n"
+        "        combine<first, second>() + 1i32\n"
+        "    } else {\n"
+        "        combine<first, second>()\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    var a = 4i32;\n"
+        "    var b = 3i32;\n"
+        "    return 1i32 while replay<origin.ref, a.ref>() != 24i32;\n"
+        "    return 2i32 while replay<a.ref, a.ref>() != 45i32;\n"
+        "    return 3i32 while replay<a.ref, b.ref>() != 43i32;\n"
+        "    return 4i32 while replay<origin.ref, origin.ref>() != 23i32;\n"
+        "    replay<a.ref, origin.ref>()\n"
+        "}\n";
+    assert_instance_exit(source, "logical-quotes");
+}
+
 test cleanup_uses_impl_order_and_coalesces_aliases {
     let bytes = std.fs.read_str("compiler-neo/driver/fixtures/wave4/drop_order.fl").unwrap();
     let source = String.from_utf8(bytes.as_slice()).unwrap();
