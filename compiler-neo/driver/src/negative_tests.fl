@@ -3117,3 +3117,15 @@ test carried_separation_requires_a_proven_empty_result {
         .sysroot = "library",
     );
 }
+
+test absent_optional_payloads_are_empty_for_carried_separation {
+    repair(
+        7307u16,
+        "fn use_pair(.x: ?*u32 = null, .y: ?*u32 = null) "
+        "where requires separated(x'reach, y'reach) {} "
+        "fn consume(p: *u32) { use_pair(.x = p, .y = p); }",
+        "fn use_pair(.x: ?*u32 = null, .y: ?*u32 = null) "
+        "where requires separated(x'reach, y'reach) {} "
+        "fn consume(p: *u32) { use_pair(); use_pair(.x = p); use_pair(.y = p); }",
+    );
+}

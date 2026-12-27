@@ -1917,6 +1917,9 @@ impl Analysis {
         return false while not path.carried or path.root != .param or path.depth != 0u32;
         let body = self.body.*;
         let actual = site.argument(body, path.ordinal.as(usize))!;
+        -- A missing optional value has no payload to carry. This is
+        -- independent of the open or pointer-bearing payload type.
+        return true while body.op_of(actual) == RawOp.optional_absent;
         let view = BodyExprView<.body = body> { id: actual }
         if view is .closure(c) do {
             let scope = graphs.ClosureScope { parameters: c.parameters, captures: c.captures }
