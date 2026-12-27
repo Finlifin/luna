@@ -12073,7 +12073,7 @@ test wave36a_pointer_slot_descendant_kill_and_transported_owning_container {
         pool.intern(RawTermTag.nominal, 0u32, [vec_decl.raw_u32(), 1u32, node_ty.raw_u32()].as_slice());
 
     std.panic.assert(fc.decls.set_fields(app_decl, [TermId.ty_u64].as_slice()));
-    std.panic.assert(fc.decls.set_fields(ctx_decl, [ptr_app, TermId.ty_str].as_slice()));
+    std.panic.assert(fc.decls.set_fields(ctx_decl, [ptr_app, TermId.ty_str, ptr_app].as_slice()));
     std.panic.assert(fc.decls.set_fields(vec_decl, [TermId.ty_usize, TermId.ty_usize].as_slice()));
     std.panic.assert(fc.decls.set_fields(slice_decl, [TermId.ty_usize, TermId.ty_usize].as_slice()));
     std.panic.assert(fc.decls.set_fields(ir_decl, [vec_ty, ptr_app, slice_ty].as_slice()));
@@ -12120,6 +12120,14 @@ test wave36a_pointer_slot_descendant_kill_and_transported_owning_container {
     let self_app_deref = self_app.pointee(site).unwrap();
     let self_app_deref_backend = self_app_deref.project(0u32, site).unwrap();
     let self_root = Place { root: .param, ordinal: 0u32 }
+
+    let other = self_root.project(2u32, site).unwrap().pointee(site).unwrap();
+    let other_field = other.project(0u32, site).unwrap();
+    let app_link = graphs.Link { slot: .local(loc_app), place: self_app_deref, structural: false }
+    let field_link = graphs.Link { slot: .local(loc_elem), place: self_app_deref_backend, structural: false }
+    std.panic.assert(not alias_domain.kill_may_invalidate_view(fc, body.ref, other_field, app_link));
+    std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, other, app_link));
+    std.panic.assert(alias_domain.kill_may_invalidate_view(fc, body.ref, other_field, field_link));
 
     var dg = graphs.DependencyGraph {}
     dg.ref.depend(.local(loc_app), self_app);

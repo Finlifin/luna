@@ -4185,6 +4185,32 @@ fn kill_may_invalidate_view(
                 }
             },
             .direct_slot { ty: p_slot_ty, owner_ty: p_owner_ty } => {
+                -- Two fields can load pointers to the same owner. Even in
+                -- that case, updating a strict inline field of the owner
+                -- does not end the lifetime of the pointer to the owner.
+                -- Keep whole-owner, recursive and opaque projections live
+                -- in the alias check.
+                if same_param and builtin.math.bit_and(p.indirect, 1u32) == 0u32 {
+                    let owner = resolve_in_env(fc.pool, p_owner_ty, sp.owner_env.as_slice());
+                    let field = resolve_in_env(fc.pool, p_slot_ty, sp.env.as_slice());
+                    let distinct = if field.env.is_empty() {
+                        field.core != owner.core and not is_type_var(fc.pool, field.core)
+                    } else if luna_resolution.nominal_head(fc, field.core) is field_head? do {
+                        let owner_head? = luna_resolution.nominal_head(fc, owner.core) else { return true; }
+                        field_head != owner_head
+                    } else {
+                        false
+                    }
+                    if
+                        owner.env.is_empty() and distinct
+                            and slot_is_direct_pointer_to_place(fc, body, link.slot, q, p, .scope = scope)
+                    {
+                        let slot? = slot_type(body, link.slot) else { return true; }
+                        let ptr = peel_type(fc.pool, slot);
+                        let target? = TermId.from_raw(fc.pool.data_of(ptr)) else { return true; }
+                        return false while peel_type(fc.pool, target) == owner.core;
+                    }
+                }
                 if not same_param and p_is_ptr and not q_is_opt_ptr and q.depth == 0u32 {
                     return direct_slot_may_invalidate_by_value_struct(
                         fc,
