@@ -1555,6 +1555,24 @@ pub trait VerifyBodyProvider: Sync {
         if !body.contracts.preconditions.is_empty() || !body.contracts.postconditions.is_empty() {
             return false;
         }
+        // Slot-pair and coarse interior summaries omit the exact regions.
+        // Preserve the checked declarations for callers after SCC eviction.
+        if let VerifyKey::Decl(decl) = key
+            && let Some(sig) = fcu.decls.sigs.get(decl.0)
+            && SignatureGuarantee::decode(fcu.pool.extra_slice(sig.result_guarantees))
+                .any(|g| match g {
+                    SignatureGuarantee::KillInterior(_)
+                    | SignatureGuarantee::KillAllocation(_)
+                    | SignatureGuarantee::KillInteriorPath(..)
+                    | SignatureGuarantee::KillAllocationPath(..) => body.contracts.outcomes.is_some(),
+                    SignatureGuarantee::Separated(..) => {
+                        body.header.flags.contains(BodyFlags::HAS_SPEC_OPS)
+                    }
+                    _ => false,
+                })
+        {
+            return false;
+        }
         if body.header.phase() != Some(body_ir::FunctionPhase::Runtime) {
             return false;
         }

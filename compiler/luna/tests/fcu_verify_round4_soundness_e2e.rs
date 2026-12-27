@@ -55,6 +55,393 @@ fn build_and_run_case(dir: &PathBuf, name: &str, src: &str, opt_level: Optimizat
 }
 
 #[test]
+fn typed_range_params_track_the_killed_buffer_projection() {
+    let dir = fresh_temp_dir("typed-range-params");
+    let pair = "use std.prelude.*;\nstruct Pair { left: Vec<u32>, right: Vec<u32> }\n";
+    let custom = r#"struct CellWindow where Tag, T {
+    element: *T,
+}
+impl builtin.mem.MemoryView for CellWindow<Tag, T>
+where Tag, T
+{
+    assoc Element: Type = T;
+    fn view_range(*self) -> Tuple<usize, usize> {
+        (unsafe { builtin.mem.ptr_addr(self.element.*) }, Type.size_of(T))
+    }
+}
+impl AsCell for CellWindow<Tag, T>
+where Tag, T
+{
+    spec fn as_cell(self) -> MemoryView { self.element'refcell }
+}
+"#;
+    let combined = r#"impl Pair {
+    spec fn both(*self) -> MemoryView = union_view(self.left.buffer(), self.right.buffer());
+    spec fn grow_outcomes(*self) -> MemoryEffect = modify(self) and kill(self.both()) and io_effect();
+    pub fn grow(*self)
+    where outcomes self.grow_outcomes()
+    {
+        self.left.reserve(1usize);
+    }
+}
+"#;
+    let forwarded = r#"
+spec fn grow_plan(receiver: *Pair, storage: MemoryView) -> MemoryEffect {
+    modify(receiver) and kill(storage) and io_effect()
+}
+impl Pair {
+    pub fn wrapped_grow(*self)
+    where outcomes grow_plan(self, self.both())
+    {
+        self.left.reserve(1usize);
+    }
+}
+"#;
+    let invalid = [
+        (
+            "range_other_cells",
+            r#"
+struct Store { data: Vec<u32>, marker: *u32 }
+impl Store {
+    spec fn region(*self) -> MemoryView = self.data.buffer();
+    spec fn other(*self) -> MemoryView = self.marker.*'refcell;
+    pub fn grow(*self)
+    where outcomes modify(self) and kill(self.region()) and io_effect()
+    {
+        self.data.reserve(1usize);
+    }
+}
+fn invalid(dst: *Store, src: Slice<u32>) -> u32
+where requires separated(src, dst.other())
+{
+    dst.grow();
+    src[0usize].*
+}
+"#,
+        ),
+        (
+            "range_clear_nested",
+            r#"
+fn observe(dst: *Vec<Vec<u32>>, src: Slice<u32>) -> u32 {
+    dst.clear();
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_clear_outer_only",
+            r#"
+fn observe(dst: *Vec<Vec<u32>>, src: Slice<u32>) -> u32
+where requires separated(src, dst.buffer())
+{
+    dst.clear();
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_pointer_variable",
+            r#"
+fn observe(dst: *Vec<*T>, src: Slice<*u64>) -> u64
+where T
+{
+    dst.reserve(1usize);
+    src[0usize].*.*
+}"#,
+        ),
+        (
+            "range_nested_payload",
+            r#"
+struct Data where K, V { key: K, value: V }
+struct Rows where T { table: Vec<Data<usize, T>> }
+fn observe(dst: *Rows<u32>, src: Slice<u32>) -> u32 {
+    dst.table.reserve(1usize);
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_view_argument_invalid",
+            r#"
+fn observe(dst: *Pair, src: Slice<u32>) -> u32
+where requires separated(dst.left.buffer(), src)
+{
+    dst.wrapped_grow();
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_partial_union",
+            r#"fn invalid(dst: *Pair, src: Slice<u32>) -> u32
+where requires separated(dst.left.buffer(), src)
+{
+    dst.grow();
+    src[0usize].*
+}
+"#,
+        ),
+        (
+            "range_own_slot",
+            r#"
+spec fn unrelated_view(dst: *Vec<u32>) -> MemoryView {
+    dst.ref'refcell
+}
+fn observe(dst: *Vec<u32>, src: Slice<u32>) -> u32
+where requires separated(unrelated_view(dst), src)
+{
+    dst.reserve(1usize);
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_type_variable",
+            r#"
+fn observe(dst: *Vec<T>, src: Slice<u32>) -> u32
+where T
+{
+    dst.reserve(1usize);
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_partial",
+            r#"
+fn observe(dst: *Vec<u32>, src: Slice<u32>) -> u32
+where requires separated(dst.sub_view(0usize, 1usize), src)
+{
+    dst.reserve(1usize);
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_pointer_cells",
+            r#"
+fn observe(dst: *Vec<*u32>, src: Slice<*u32>) -> u32 {
+    dst.reserve(1usize);
+    src[0usize].*.*
+}"#,
+        ),
+        (
+            "range_custom_overlap",
+            r#"
+fn observe(dst: *Vec<u32>, src: CellWindow<u64, u32>) -> u32 {
+    dst.reserve(1usize);
+    src.element.*
+}"#,
+        ),
+        (
+            "range_overlap",
+            r#"
+fn observe(dst: *Vec<u32>, src: Slice<u32>) -> u32 {
+    dst.reserve(1usize);
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_sibling",
+            r#"
+fn observe(dst: *Pair, src: Slice<u32>) -> u32
+where requires separated(dst.left.buffer(), src)
+{
+    dst.right.reserve(1usize);
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_second",
+            r#"
+fn observe(dst: *Vec<u32>, src: Slice<u32>, other: Slice<u32>) -> u32
+where requires separated(src, dst.buffer())
+{
+    dst.reserve(1usize);
+    other[0usize].*
+}"#,
+        ),
+        (
+            "range_generic",
+            r#"
+fn observe(dst: *Vec<T>, src: Slice<T>) -> T
+where T :- Copy
+{
+    dst.reserve(1usize);
+    src[0usize].*
+}"#,
+        ),
+    ];
+    let valid = [
+        (
+            "range_grow_nested",
+            r#"
+fn observe(dst: *Vec<Vec<u32>>, src: Slice<u32>) -> u32 {
+    dst.reserve(1usize);
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_nested_unit",
+            r#"
+struct Data where K, V { key: K, value: V }
+struct Rows where T { table: Vec<Data<usize, T>> }
+fn observe(dst: *Rows<void>, src: Slice<u32>) -> u32 {
+    dst.table.reserve(1usize);
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_view_argument_valid",
+            r#"
+fn observe(dst: *Pair, src: Slice<u32>) -> u32
+where requires separated(dst.both(), src)
+{
+    dst.wrapped_grow();
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_whole_union",
+            r#"fn valid(dst: *Pair, src: Slice<u32>) -> u32
+where requires separated(dst.both(), src)
+{
+    dst.grow();
+    src[0usize].*
+}
+fn direct(dst: *Pair, src: Slice<u32>) -> u32
+where requires separated(dst.both(), src)
+{
+    dst.left.reserve(1usize);
+    src[0usize].*
+}
+"#,
+        ),
+        (
+            "range_custom_distinct",
+            r#"
+fn observe(dst: *Vec<u32>, src: CellWindow<u32, u64>) -> u64 {
+    dst.reserve(1usize);
+    src.element.*
+}"#,
+        ),
+        (
+            "range_separated",
+            r#"
+fn observe(dst: *Vec<u32>, src: Slice<u32>) -> u32
+where requires separated(src, dst.buffer())
+{
+    dst.reserve(1usize);
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_matching",
+            r#"
+fn observe(dst: *Pair, src: Slice<u32>) -> u32
+where requires separated(dst.left.buffer(), src)
+{
+    dst.left.reserve(1usize);
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_distinct",
+            r#"
+fn observe(dst: *Vec<u32>, src: Slice<u64>) -> u64 {
+    dst.reserve(1usize);
+    src[0usize].*
+}"#,
+        ),
+        (
+            "range_finished",
+            r#"
+fn observe(dst: *Vec<u32>, src: Slice<u32>) -> u32 {
+    let item = src[0usize].*;
+    dst.reserve(1usize);
+    item
+}"#,
+        ),
+    ];
+    for (name, function) in invalid {
+        let (errors, diagnostics) = check_case(
+            &dir,
+            name,
+            &format!("{pair}{custom}{combined}{forwarded}{function}"),
+        );
+        assert!(
+            errors > 0 && diagnostics.contains("E7302"),
+            "{name}: {diagnostics}"
+        );
+    }
+    for (name, function) in valid {
+        let (errors, diagnostics) = check_case(
+            &dir,
+            name,
+            &format!("{pair}{custom}{combined}{forwarded}{function}"),
+        );
+        assert_eq!(errors, 0, "{name}: {diagnostics}");
+    }
+}
+
+#[test]
+fn typed_range_separation_follows_the_required_receiver_path() {
+    let dir = fresh_temp_dir("typed-range-forwarding");
+    let base = r#"use std.prelude.*;
+struct Pair { left: Vec<u32>, right: Vec<u32> }
+fn insert(dst: *Vec<u32>, src: Slice<u32>) -> u32
+where requires separated(src, dst.buffer())
+{
+    dst.reserve(1usize);
+    src[0usize].*
+}
+fn consume(dst: *Pair, src: Slice<u32>) -> u32
+where requires separated(src, dst.left.buffer())
+{
+    insert(dst.left, src)
+}
+"#;
+    let good = r#"
+fn local(dst: *Vec<u32>) -> u32 {
+    var data = Vec<u32>.new();
+    data.push(4u32);
+    insert(dst, data.as_slice())
+}
+fn sibling(dst: *Pair) -> u32 {
+    insert(dst.left, dst.right.as_slice())
+}
+fn nested() -> u32 {
+    var data = Pair { left: Vec<u32>.new(), right: Vec<u32>.new() };
+    data.right.push(5u32);
+    insert(data.left.ref, data.right.as_slice())
+}
+fn forward(dst: *Pair, src: Slice<u32>) -> u32
+where requires separated(src, dst.left.buffer())
+{
+    consume(dst, src)
+}"#;
+    let (errors, diagnostics) = check_case(&dir, "owning_fields", &format!("{base}{good}"));
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (name, invalid) in [
+        (
+            "overlap",
+            "fn alias(dst: *Pair) -> u32 { insert(dst.left, dst.left.as_slice()) }",
+        ),
+        (
+            "different_receiver",
+            r#"fn bad(dst: *Pair, src: Slice<u32>) -> u32
+where requires separated(src, dst.right.buffer())
+{
+    consume(dst, src)
+}"#,
+        ),
+        (
+            "unproved",
+            "fn bad(dst: *Pair, src: Slice<u32>) -> u32 { consume(dst, src) }",
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &format!("{base}{invalid}"));
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn interface_write_does_not_store_into_every_owner_of_a_view() {
     let dir = fresh_temp_dir("container-owner");
     let source = r#"struct Parent { p: *i32 }

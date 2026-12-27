@@ -4118,7 +4118,19 @@ impl FcuElabExecutor {
                     for atom in predicates {
                         match elaborate_predicate(self, elab, file, atom.expr) {
                             Ok(ir) if atom.runtime => pre_exprs.push(ir),
-                            Ok(_) => {}
+                            Ok(ir) => {
+                                // Keep the typed specification as a declaration
+                                // requirement, outside the executable precondition
+                                // list. Statement assumptions carry an explicit role.
+                                elab.body.header.flags |= BodyFlags::HAS_SPEC_OPS;
+                                elab.body.emit_predicate(
+                                    body_ir::PredicateKind::Require,
+                                    None,
+                                    ir,
+                                    TypeRef::from_closed(TermId::VOID),
+                                    UnitElab::to_range(c.span),
+                                );
+                            }
                             Err(err) => {
                                 first_error.get_or_insert(err);
                             }

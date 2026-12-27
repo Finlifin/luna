@@ -1849,6 +1849,19 @@ struct ReachFacts {
     subset: FxHashSet<(u32, u32)>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum RangeTarget {
+    Accessor(DeclId),
+    ViewArgument,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct RangeView {
+    slot: u32,
+    path: Projection,
+    target: RangeTarget,
+}
+
 struct MemoryVerifier<'a, 'fcu> {
     pt: &'a mut PerThread<'fcu>,
     unit: AnalUnit,
@@ -1862,6 +1875,8 @@ struct MemoryVerifier<'a, 'fcu> {
     reach_facts: ReachFacts,
     assumed_separated: FxHashSet<SeparatedPair>,
     assumed_buffer_separated: FxHashSet<SeparatedPair>,
+    range_elements: FxHashMap<u32, TermId>,
+    separate_ranges: FxHashSet<(RangeView, u32)>,
     value_receiver: bool,
     param_read: Vec<bool>,
     param_written: Vec<bool>,
@@ -12200,6 +12215,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let guarantees: &[u32] = &guarantees_owned;
         let refined_reach_allocations =
             self.refine_pub_contract_spec_views(callee_decl, guarantees, &mut contract);
+        let range_kills = if contract
+            .footprint
+            .iter()
+            .any(|f| f.kind == FootprintKind::Kill && f.field_or_target.is_interior())
+        {
+            self.named_range_kills(callee_decl)
+        } else {
+            Vec::new()
+        };
         let has_call_outcomes_param = SignatureGuarantee::decode(guarantees)
             .any(|g| matches!(g, SignatureGuarantee::CallOutcomesParam(..)));
         let has_drop_outcomes_param = SignatureGuarantee::decode(guarantees)
@@ -13332,31 +13356,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                             if fp.kind == FootprintKind::Kill {
                                 let is_interior = fp.field_or_target.is_interior();
+                                // `docs/resource-management/memory-effects.md` ("释放分配 vs
+                                // 清空元素"): a pure allocation kill (`KillAllocation`, e.g.
+                                // `kill(self.buffer())` on reallocation) terminates only the
+                                // allocation at depth `d`; elements are moved and their own
+                                // nested allocations survive. Element-value / interior kills
+                                // (`kill(self.sub_view(..))`, `KillInterior`) destroy the
+                                // element values and therefore extend to `[d..=u8::MAX]`.
+                                let is_alloc_only =
+                                    SignatureGuarantee::decode(guarantees).any(|g| {
+                                        matches!(
+                                            g,
+                                            SignatureGuarantee::KillAllocation(slot)
+                                                | SignatureGuarantee::KillAllocationPath(slot, _)
+                                                if slot == fp.slot
+                                        )
+                                    }) && !SignatureGuarantee::decode(guarantees).any(|g| {
+                                        matches!(
+                                            g,
+                                            SignatureGuarantee::KillInterior(_)
+                                                | SignatureGuarantee::KillInteriorPath(_, _)
+                                                | SignatureGuarantee::Kill(_)
+                                        )
+                                    });
                                 if is_interior {
-                                    // `docs/resource-management/memory-effects.md` ("释放分配 vs
-                                    // 清空元素"): a pure allocation kill (`KillAllocation`, e.g.
-                                    // `kill(self.buffer())` on reallocation) terminates only the
-                                    // allocation at depth `d`; elements are moved and their own
-                                    // nested allocations survive. Element-value / interior kills
-                                    // (`kill(self.sub_view(..))`, `KillInterior`) destroy the
-                                    // element values and therefore extend to `[d..=u8::MAX]`.
-                                    let is_alloc_only = SignatureGuarantee::decode(guarantees)
-                                        .any(|g| {
-                                            matches!(
-                                                g,
-                                                SignatureGuarantee::KillAllocation(slot)
-                                                    | SignatureGuarantee::KillAllocationPath(slot, _)
-                                                    if slot == fp.slot
-                                            )
-                                        })
-                                        && !SignatureGuarantee::decode(guarantees).any(|g| {
-                                            matches!(
-                                                g,
-                                                SignatureGuarantee::KillInterior(_)
-                                                    | SignatureGuarantee::KillInteriorPath(_, _)
-                                                    | SignatureGuarantee::Kill(_)
-                                            )
-                                        });
                                     let arg_pointee_is_owned = arg_exprs
                                         .get(fp.slot as usize)
                                         .copied()
@@ -13518,6 +13541,30 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             continue;
                                         };
                                         if q_slot == p_slot {
+                                            continue;
+                                        }
+                                        // The slot-pair summary loses the field and must not
+                                        // discharge a different buffer's invalidation.
+                                        if is_interior
+                                            && let Some(&element) = self.range_elements.get(&q_slot)
+                                        {
+                                            let q_nid = ResourceNodeId(ni as u32);
+                                            if !nodes_to_bump_gen.contains(&q_nid)
+                                                && self.kills_range(
+                                                    arg_exprs.get(fp.slot as usize).copied(),
+                                                    &range_kills,
+                                                    fp.slot,
+                                                    p_slot,
+                                                    p_ty,
+                                                    adep,
+                                                    &fp.field_or_target,
+                                                    q_slot,
+                                                    element,
+                                                    is_alloc_only,
+                                                )
+                                            {
+                                                nodes_to_bump_gen.push(q_nid);
+                                            }
                                             continue;
                                         }
                                         let is_sep =
@@ -15873,6 +15920,185 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         transported
     }
 
+    /// A slot pair in the signature admits a lookup, not a proof. When a
+    /// range parameter is forwarded, match each required region against
+    /// the caller's exact declarations, including its actual receiver path.
+    fn forwarded_range_separated(
+        &mut self,
+        c: SeparatedCallContext,
+        a: u32,
+        left: &ViewDep,
+        b: u32,
+        right: &ViewDep,
+    ) -> Option<bool> {
+        let (source, range, view_formal, owner, receiver, owner_formal) = match (
+            self.range_elements.contains_key(&a),
+            self.range_elements.contains_key(&b),
+        ) {
+            (true, false) => (a, left, c.param_a, b, right, c.param_b),
+            (false, true) => (b, right, c.param_b, a, left, c.param_a),
+            _ => return None,
+        };
+        if c.carried_a
+            || c.carried_b
+            || !self.body.locals.get(owner as usize).is_some_and(|p| {
+                matches!(
+                    self.pt.fcu.pool.view(p.ty.core),
+                    semantic_pool::TermData::Pointer(_)
+                )
+            })
+        {
+            return None;
+        }
+        if range.field != Projection::Whole
+            || range.loaded_ptr
+            || range.field_aliased
+            || range.indirect_deref
+            || range.from_connect
+            || receiver.loaded_ptr
+            || receiver.field_aliased
+            || receiver.indirect_deref
+            || receiver.from_connect
+            || receiver.interior_generation.is_some()
+        {
+            return Some(false);
+        }
+        let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(c.callee)) else {
+            return Some(false);
+        };
+        let callee = arc.as_ref().as_ref();
+        let mut found = false;
+        for (idx, &op) in callee.ops.iter().enumerate() {
+            if op != body_ir::RawOp::PREDICATE {
+                continue;
+            }
+            let ExprView::Predicate {
+                kind: body_ir::PredicateKind::Require,
+                role: None,
+                condition,
+            } = callee.expr_view(ExprId(idx as u32))
+            else {
+                continue;
+            };
+            let Some((l, r)) = self.range_condition(callee, condition) else {
+                continue;
+            };
+            for (view, region) in [(l, r), (r, l)] {
+                if Self::extract_direct_param_field_path(callee, view, &FxHashMap::default())
+                    != Some((view_formal as u32, Projection::Whole))
+                {
+                    continue;
+                }
+                let mut paths = Vec::new();
+                if !self.range_views(callee, region, false, 0, &mut paths) {
+                    return Some(false);
+                }
+                for path in paths.into_iter().filter(|p| p.slot == owner_formal as u32) {
+                    let target = RangeView {
+                        slot: owner,
+                        path: receiver.field.project(&path.path),
+                        target: path.target,
+                    };
+                    if !self.separate_ranges.contains(&(target, source)) {
+                        return Some(false);
+                    }
+                    found = true;
+                }
+            }
+        }
+        Some(found)
+    }
+
+    /// A direct view of owned storage may be paired with another independent
+    /// owner. Never use a pair of arbitrary loaded pointers for this proof.
+    fn disjoint_owned_range(
+        &mut self,
+        range: &ViewDep,
+        source: Option<ResourceOrigin>,
+        range_arg: ExprId,
+        other: &ViewDep,
+        destination: Option<ResourceOrigin>,
+        owner_arg: ExprId,
+    ) -> bool {
+        if range.interior_generation.is_none()
+            || range.buffer_depth != 1
+            || range.nested
+            || range.loaded_ptr
+            || range.field_aliased
+            || range.from_connect
+            || range.abstract_view.is_some()
+            || range.env_witness
+            || range.rebind_generation.is_some()
+            || other.indirect_deref
+            || other.loaded_ptr
+            || other.from_connect
+            || other.field_aliased
+            || other.interior_generation.is_some()
+            || other.abstract_view.is_some()
+            || other.rebind_generation.is_some()
+            || other.env_witness
+            || range_arg.is_none()
+            || owner_arg.is_none()
+            || range_arg.index() >= self.body.node_count()
+            || owner_arg.index() >= self.body.node_count()
+        {
+            return false;
+        }
+        let independent = match (source, destination) {
+            (Some(ResourceOrigin::Local(a)), Some(ResourceOrigin::Local(b))) => {
+                a != b || range.field.disjoint(&other.field)
+            }
+            (Some(ResourceOrigin::Local(_)), Some(ResourceOrigin::Param(_))) => true,
+            (Some(ResourceOrigin::Param(a)), Some(ResourceOrigin::Param(b))) => {
+                a == b && range.field.disjoint(&other.field)
+            }
+            _ => false,
+        };
+        if !independent {
+            return false;
+        }
+        let semantic_pool::TermData::Pointer(owner) =
+            self.pt.fcu.pool.view(self.body.ty(owner_arg).core)
+        else {
+            return false;
+        };
+        if !has_owned_storage(self.pt.fcu, owner, 0) {
+            return false;
+        }
+        let Some(local) = (match source {
+            Some(ResourceOrigin::Local(l)) => Some(l),
+            Some(ResourceOrigin::Param(slot)) => Some(LocalIdx(slot)),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Some(meta) = self.body.locals.get(local.index()) else {
+            return false;
+        };
+        let root = match self.pt.fcu.pool.view(meta.ty.core) {
+            semantic_pool::TermData::Pointer(t)
+                if matches!(source, Some(ResourceOrigin::Param(_))) =>
+            {
+                t
+            }
+            _ => meta.ty.core,
+        };
+        let Some(storage) = range
+            .field
+            .indices()
+            .and_then(|path| inline_projection_type(self.pt, root, path))
+        else {
+            return false;
+        };
+        has_owned_storage(self.pt.fcu, storage, 0)
+            && self
+                .range_element(self.body.ty(range_arg).core)
+                .is_some_and(|elem| {
+                    elem != TermId::ANY_TYPE
+                        && container_owns_buffer_of_elem(self.pt.fcu, storage, elem, &[], 0)
+                })
+    }
+
     fn verify_separated(
         &mut self,
         state: &TwoGraphState,
@@ -15981,6 +16207,27 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let r_orig = state.nodes.get(rd.node.0 as usize).map(|n| n.origin);
                 let both_direct =
                     !ld.indirect_deref && !rd.indirect_deref && !ld.loaded_ptr && !rd.loaded_ptr;
+                if let Some(c) = call_ctx
+                    && !c.carried_a
+                    && !c.carried_b
+                    && (self.disjoint_owned_range(
+                        ld,
+                        l_orig,
+                        c.arg_a_expr,
+                        rd,
+                        r_orig,
+                        c.arg_b_expr,
+                    ) || self.disjoint_owned_range(
+                        rd,
+                        r_orig,
+                        c.arg_b_expr,
+                        ld,
+                        l_orig,
+                        c.arg_a_expr,
+                    ))
+                {
+                    continue;
+                }
                 match (l_orig, r_orig) {
                     (Some(ResourceOrigin::Local(a)), Some(ResourceOrigin::Local(b)))
                         if a != b && both_direct =>
@@ -16145,11 +16392,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     && !rd.field_aliased
                                     && !ld.field.is_deref_value()
                                     && !rd.field.is_deref_value();
-                            if both_buffer_direct
-                                || (both_direct
-                                    && (self.assumed_separated.contains(&pair)
-                                        || self.view_rel.entails_separated(&lhs_term, &rhs_term)))
-                            {
+                            let exact = call_ctx
+                                .and_then(|c| self.forwarded_range_separated(c, a, ld, b, rd));
+                            if exact.unwrap_or_else(|| {
+                                both_buffer_direct
+                                    || (both_direct
+                                        && (self.assumed_separated.contains(&pair)
+                                            || self
+                                                .view_rel
+                                                .entails_separated(&lhs_term, &rhs_term)))
+                            }) {
                                 if !self.output.separated_pairs.contains(&pair) {
                                     self.output.separated_pairs.push(pair);
                                 }
@@ -16700,8 +16952,587 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         Some((*state.local_nodes.get(local.index())?, path))
     }
 
+    /// Resolve the element of the canonical typed memory-view protocol.
+    /// Neither the carrier's machine fields nor its first type argument
+    /// need describe the backing storage. An unresolved associated type
+    /// does not establish disjointness.
+    fn range_element(&mut self, ty: TermId) -> Option<TermId> {
+        use semantic_pool::TermData;
+        let fcu = self.pt.fcu;
+        let TermData::Nominal { decl, .. } = fcu.pool.view(ty) else {
+            return None;
+        };
+        let head = fcu::TypeHeadKey::nominal(decl);
+        let tr = self.view_protocol_traits.iter().copied().find(|&tr| {
+            fcu.decls
+                .meta(tr)
+                .is_some_and(|m| fcu.pool.sym_str(m.name) == "MemoryView")
+                && !fcu.impl_index.lookup_bucket(tr, head).is_empty()
+        })?;
+        let resolved = (|| {
+            let (imp, bindings) = fcu.find_matching_trait_impl_with_subst(tr, ty, &[], &[])?;
+            let args: Option<Vec<_>> = bindings.into_iter().collect();
+            let args = args?;
+            let hdr = fcu.decls.impls.get(imp.0)?;
+            for &id in fcu.pool.extra_slice(hdr.assoc_recipes) {
+                let Some(recipe) = fcu.decls.assoc_recipes.get(id) else {
+                    continue;
+                };
+                if fcu
+                    .decls
+                    .meta(recipe.member_decl)
+                    .is_some_and(|m| fcu.pool.sym_str(m.name) == "Element")
+                {
+                    let elem = recipe.equation_term.get()?;
+                    return Some(semantic_pool::subst_term(
+                        &fcu.pool,
+                        self.pt.tid,
+                        elem,
+                        0,
+                        &args,
+                    ));
+                }
+            }
+            None
+        })();
+        Some(
+            resolved
+                .or_else(|| self.direct_cell_element(ty))
+                .unwrap_or(TermId::ANY_TYPE),
+        )
+    }
+
+    // The associated recipe can still be lazy in a mounted package.
+    // A direct typed refcell provides the same evidence from the selected
+    // AsCell witness, without guessing which generic argument is Element.
+    fn direct_cell_element(&mut self, ty: TermId) -> Option<TermId> {
+        let fcu = self.pt.fcu;
+        let tr = fcu.protocols.as_cell_trait?;
+        let (imp, bindings) = fcu.find_matching_trait_impl_with_subst(tr, ty, &[], &[])?;
+        let args: Option<Vec<_>> = bindings.into_iter().collect();
+        let hdr = fcu.decls.impls.get(imp.0)?;
+        let &[method] = fcu.pool.extra_slice(hdr.methods) else {
+            return None;
+        };
+        let arc = self
+            .provider
+            .specialized_spec_body(self.pt, DeclId(method), &args?)?;
+        let body = arc.as_ref().as_ref();
+        let mut expr = body.root;
+        for _ in 0..16 {
+            match body.expr_view(expr) {
+                ExprView::Block { result, .. }
+                | ExprView::Return(result)
+                | ExprView::CallPrep { result, .. } => expr = result,
+                ExprView::MemRefCellView { target, .. } => {
+                    let semantic_pool::TermData::Pointer(element) =
+                        self.pt.fcu.pool.view(body.ty(target).core)
+                    else {
+                        return None;
+                    };
+                    return Some(element);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn range_condition(&self, body: BodyIrRef<'_>, condition: ExprId) -> Option<(ExprId, ExprId)> {
+        let (left, right) = match body.expr_view(condition) {
+            ExprView::MemSeparated(left, right) => (left, right),
+            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                let fcu = self.pt.fcu;
+                let Some(verification) =
+                    fcu.protocols.as_cell_trait.and_then(|d| fcu.decls.meta(d))
+                else {
+                    return None;
+                };
+                let Some(meta) =
+                    extract_direct_callee_decl(body, callee).and_then(|d| fcu.decls.meta(d))
+                else {
+                    return None;
+                };
+                if meta.pkg != verification.pkg || fcu.pool.sym_str(meta.name) != "separated" {
+                    return None;
+                }
+                let args = view_call_args(body, condition);
+                let &[(_, a), (_, b)] = args.as_slice() else {
+                    return None;
+                };
+                (a, b)
+            }
+            _ => return None,
+        };
+        Some((left, right))
+    }
+
+    fn collect_range_condition(&mut self, condition: ExprId) {
+        let Some((left, right)) = self.range_condition(self.body, condition) else {
+            return;
+        };
+        self.record_range_separation(left, right);
+        self.record_range_separation(right, left);
+    }
+
+    fn record_range_separation(&mut self, allocation: ExprId, view: ExprId) {
+        let Some((q, Projection::Whole)) =
+            Self::extract_direct_param_field_path(self.body, view, &FxHashMap::default())
+        else {
+            return;
+        };
+        if !self.range_elements.contains_key(&q) {
+            return;
+        }
+        let mut paths = Vec::new();
+        // Each proved member of a separated union is independently usable.
+        self.range_views(self.body, allocation, true, 0, &mut paths);
+        for v in paths {
+            self.separate_ranges.insert((v, q));
+        }
+    }
+
+    fn range_views(
+        &mut self,
+        body: BodyIrRef<'_>,
+        expr: ExprId,
+        learn: bool,
+        depth: u32,
+        out: &mut Vec<RangeView>,
+    ) -> bool {
+        if depth > 16 || expr.is_none() || expr.index() >= body.node_count() || out.len() >= 256 {
+            return false;
+        }
+        let callee = match body.expr_view(expr) {
+            ExprView::Block { result, .. }
+            | ExprView::Return(result)
+            | ExprView::CallPrep { result, .. } => {
+                return self.range_views(body, result, learn, depth + 1, out);
+            }
+            ExprView::MemViewUnion(items) | ExprView::Tuple(items) => {
+                let mut complete = true;
+                for item in items.iter() {
+                    complete &= self.range_views(body, item, learn, depth + 1, out);
+                }
+                return complete;
+            }
+            ExprView::MemoryViewRoot(_) | ExprView::LitSym(_) => return true,
+            // A named effect helper can take the affected region as a
+            // MemoryView value. Keep its formal until the call is rebased.
+            ExprView::Local(local)
+                if !learn
+                    && local.index() < body.header.param_count as usize
+                    && body.ty(expr).core == TermId::MEMORY_VIEW =>
+            {
+                out.push(RangeView {
+                    slot: local.0,
+                    path: Projection::Whole,
+                    target: RangeTarget::ViewArgument,
+                });
+                return true;
+            }
+            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => callee,
+            _ => return false,
+        };
+        let Some(decl) = extract_direct_callee_decl(body, callee) else {
+            return false;
+        };
+        let args = view_call_args(body, expr);
+        if self.pt.fcu.protocols.union_view == Some(decl) {
+            let mut complete = true;
+            for (_, arg) in args {
+                complete &= self.range_views(body, arg, learn, depth + 1, out);
+            }
+            return complete;
+        }
+        let &[(_, recv)] = args.as_slice() else {
+            return false;
+        };
+        let Some((slot, path)) =
+            Self::extract_direct_param_field_path(body, recv, &FxHashMap::default())
+        else {
+            return false;
+        };
+        let Some((_, arc)) = self.load_spec_callee_body(body, callee, &[]) else {
+            return false;
+        };
+        let spec = arc.as_ref().as_ref();
+        if spec.header.param_count != 1 || spec.locals.is_empty() {
+            return false;
+        }
+        // A receiver-only observation is identified by the selected declaration
+        // and actual inline receiver. Method-local generic arguments would
+        // require their own substitutions and cannot be erased.
+        let fcu = self.pt.fcu;
+        let parent = fcu
+            .decls
+            .meta(decl)
+            .and_then(|m| m.parent.get())
+            .and_then(|p| fcu.decls.impls.get(p.0));
+        let Some(sig) = fcu.decls.sigs.get(decl.0) else {
+            return false;
+        };
+        let inherited = parent.map_or(0, |imp| {
+            fcu_tyres::decode_param_decls(&fcu.pool, imp.type_params).len()
+        });
+        if fcu_tyres::decode_param_decls(&fcu.pool, sig.type_params).len() > inherited {
+            return false;
+        }
+        out.push(RangeView {
+            slot,
+            path: path.clone(),
+            target: RangeTarget::Accessor(decl),
+        });
+        if !learn {
+            return true;
+        }
+        // A different observation of the same receiver can name a
+        // different allocation. Only learn declared accessor identities,
+        // including members of a structural union.
+        let root = spec.root;
+        let start = out.len();
+        self.range_views(spec, root, true, depth + 1, out);
+        for item in &mut out[start..] {
+            item.slot = slot;
+            item.path = path.project(&item.path);
+        }
+        true
+    }
+
+    /// Reconstruct the set of named views behind a coarse Interior
+    /// footprint. Dropping an unresolved branch here would turn an
+    /// incomplete proof into permission to kill unrelated allocations.
+    fn range_kills(
+        &mut self,
+        body: BodyIrRef<'_>,
+        expr: ExprId,
+        depth: u32,
+        out: &mut Vec<RangeView>,
+    ) -> bool {
+        if depth > 16 || expr.is_none() || expr.index() >= body.node_count() || out.len() >= 256 {
+            return false;
+        }
+        match body.expr_view(expr) {
+            ExprView::Block { result, .. }
+            | ExprView::Return(result)
+            | ExprView::CallPrep { result, .. } => self.range_kills(body, result, depth + 1, out),
+            ExprView::MemEffectJoin(l, r) | ExprView::And(l, r) => {
+                self.range_kills(body, l, depth + 1, out)
+                    && self.range_kills(body, r, depth + 1, out)
+            }
+            ExprView::MemEffectAtomic { kind, view, .. } => {
+                kind != AtomicMemoryEffectKind::Kill
+                    || self.range_views(body, view, false, depth + 1, out)
+            }
+            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                let args = view_call_args(body, expr);
+                let Some(decl) = extract_direct_callee_decl(body, callee) else {
+                    return false;
+                };
+                let fcu = self.pt.fcu;
+                let Some(meta) = fcu.decls.meta(decl) else {
+                    return false;
+                };
+                if fcu
+                    .protocols
+                    .as_cell_trait
+                    .and_then(|d| fcu.decls.meta(d))
+                    .is_some_and(|m| m.pkg == meta.pkg)
+                {
+                    match fcu.pool.sym_str(meta.name) {
+                        "read" | "write" | "modify" | "system" | "empty_effect" => return true,
+                        "kill" => {
+                            return args
+                                .iter()
+                                .all(|&(_, v)| self.range_views(body, v, false, depth + 1, out));
+                        }
+                        _ => {}
+                    }
+                }
+                let Some((_, arc)) = self.load_spec_callee_body(body, callee, &[]) else {
+                    return false;
+                };
+                let spec = arc.as_ref().as_ref();
+                let start = out.len();
+                if !self.range_kills(spec, spec.root, depth + 1, out) {
+                    return false;
+                }
+                for mut item in out.split_off(start) {
+                    let Some(&(_, arg)) = args.iter().find(|&&(idx, _)| idx == item.slot as usize)
+                    else {
+                        return false;
+                    };
+                    if item.target == RangeTarget::ViewArgument {
+                        if !self.range_views(body, arg, false, depth + 1, out) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    let Some((slot, prefix)) =
+                        Self::extract_direct_param_field_path(body, arg, &FxHashMap::default())
+                    else {
+                        return false;
+                    };
+                    item.slot = slot;
+                    item.path = prefix.project(&item.path);
+                    out.push(item);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn named_range_kills(&mut self, callee: DeclId) -> Vec<RangeView> {
+        let mut out = Vec::new();
+        if self.separate_ranges.is_empty() || callee == self.body.header.decl {
+            return out;
+        }
+        let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(callee)) else {
+            return out;
+        };
+        let body = arc.as_ref().as_ref();
+        let ok = match body.contracts.outcomes {
+            Some(CompactOutcomesRef::Unconditional { effect, .. }) => {
+                self.range_kills(body, effect, 0, &mut out)
+            }
+            Some(CompactOutcomesRef::Conditional { cases, .. }) => cases
+                .iter()
+                .all(|c| self.range_kills(body, c.effect, 0, &mut out)),
+            None => false,
+        };
+        if !ok {
+            out.clear();
+        }
+        out
+    }
+
+    /// A by-value range carries an external Param edge with no interior
+    /// generation. Invalidate that edge, not its independent local slot.
+    fn kills_range(
+        &self,
+        actual: Option<ExprId>,
+        declared: &[RangeView],
+        formal: u32,
+        owner: u32,
+        root: TermId,
+        dep: &ViewDep,
+        effect: &Projection,
+        view: u32,
+        element: TermId,
+        allocation_only: bool,
+    ) -> bool {
+        let semantic_pool::TermData::Pointer(base) = self.pt.fcu.pool.view(root) else {
+            return false;
+        };
+        if dep.field_aliased
+            || dep.from_connect
+            || dep.loaded_ptr
+            || dep.indirect_deref
+            || dep.interior_generation.is_some()
+            || dep.abstract_view.is_some()
+            || !matches!(
+                dep.field,
+                Projection::Whole | Projection::Field(_) | Projection::Path(_)
+            )
+        {
+            // The origin of a loaded pointer cannot establish separation.
+            // Its *actual* receiver still fixes the type of an inline
+            // allocation. Check that storage, never the outer container.
+            let Some(actual) =
+                actual.filter(|id| id.is_some() && id.index() < self.body.node_count())
+            else {
+                return true;
+            };
+            let semantic_pool::TermData::Pointer(ty) =
+                self.pt.fcu.pool.view(self.body.ty(actual).core)
+            else {
+                return true;
+            };
+            let Some(storage) = effect
+                .interior_prefix()
+                .indices()
+                .and_then(|ix| projection_type(self.pt, ty, ix, true))
+            else {
+                return true;
+            };
+            return !has_owned_storage(self.pt.fcu, storage, 0)
+                || self.storage_may_back_range(storage, element, allocation_only);
+        }
+        let path = dep.field.project(&effect.interior_prefix());
+        let Some(storage) = path
+            .indices()
+            .and_then(|ix| inline_projection_type(self.pt, base, ix))
+        else {
+            let Some(storage) = path
+                .indices()
+                .and_then(|ix| projection_type(self.pt, base, ix, true))
+            else {
+                return true;
+            };
+            return !has_owned_storage(self.pt.fcu, storage, 0)
+                || self.storage_may_back_range(storage, element, allocation_only);
+        };
+        if !declared.is_empty() {
+            let mut matched = false;
+            for target in declared.iter().filter(|v| v.slot == formal) {
+                let rebased = RangeView {
+                    slot: owner,
+                    path: dep.field.project(&target.path),
+                    target: target.target,
+                };
+                matched = self.separate_ranges.contains(&(rebased, view));
+                if !matched {
+                    break;
+                }
+            }
+            if matched {
+                return false;
+            }
+        }
+        self.storage_may_back_range(storage, element, allocation_only)
+    }
+
+    fn storage_may_back_range(
+        &self,
+        storage: TermId,
+        element: TermId,
+        allocation_only: bool,
+    ) -> bool {
+        if element == TermId::ANY_TYPE
+            || !crate::provider::term_is_ground_for_trait_dispatch(self.pt.fcu, element, 0)
+        {
+            return true;
+        }
+        self.range_storage_contains(storage, element, false, !allocation_only, 0)
+    }
+
+    /// Distinguish an element stored by value from the owner descriptor.
+    /// Substitute complete field types (including nested applications) before
+    /// testing a payload for aliases. A by-value void is not a raw *void.
+    fn range_storage_contains(
+        &self,
+        ty: TermId,
+        element: TermId,
+        payload: bool,
+        drop_elements: bool,
+        depth: u32,
+    ) -> bool {
+        use semantic_pool::TermData;
+        let fcu = self.pt.fcu;
+        if depth > 16 || ty == TermId::ANY_TYPE {
+            return true;
+        }
+        if payload
+            && let (TermData::Pointer(_), TermData::Pointer(_)) =
+                (fcu.pool.view(ty), fcu.pool.view(element))
+            && !crate::provider::term_is_ground_for_trait_dispatch(fcu, ty, 0)
+        {
+            return true;
+        }
+        if payload && ty != TermId::VOID && types_directly_may_alias(fcu, ty, element, false) {
+            return true;
+        }
+        let sub = |t| self.range_storage_contains(t, element, payload, drop_elements, depth + 1);
+        match fcu.pool.view(ty) {
+            TermData::Bound {
+                sort: fcu::Sort::Type,
+                ..
+            }
+            | TermData::Rigid {
+                sort: fcu::Sort::Type,
+                ..
+            }
+            | TermData::Hole {
+                sort: fcu::Sort::Type,
+                ..
+            } => true,
+            TermData::Optional(t)
+            | TermData::TypeCore { body: t, .. }
+            | TermData::Computation { result: t, .. } => sub(t),
+            TermData::Tuple(ts) | TermData::ValTuple(ts) => ts.iter().copied().any(sub),
+            TermData::ValListConcat { parts, .. } => parts.iter().copied().any(sub),
+            TermData::Record(fs) | TermData::ValRecord(fs) => fs.iter().any(|&(_, t)| sub(t)),
+            TermData::NormalForm { args, .. } => args.iter().copied().any(sub),
+            TermData::ErrorResult { errors, result } => {
+                sub(result) || errors.iter().copied().any(sub)
+            }
+            TermData::DeferredErrorResult { errors, result } => sub(result) || sub(errors),
+            TermData::Nominal { decl, args } => {
+                let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
+                    return true;
+                };
+                if !args.is_empty()
+                    && (!payload
+                        || drop_elements && has_owned_storage(fcu, ty, 0)
+                        || hdr.fields.is_empty() && hdr.variants.is_empty())
+                {
+                    let allocators = nominal_allocator_param_indices(fcu, decl);
+                    let params = fcu_tyres::decode_param_decls(&fcu.pool, hdr.type_params);
+                    for (i, &arg) in args.iter().enumerate() {
+                        if allocators.contains(&(i as u32))
+                            || params.get(i).is_some_and(|p| p.sort != fcu::Sort::Type)
+                        {
+                            continue;
+                        }
+                        if self.range_storage_contains(arg, element, true, drop_elements, depth + 1)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                let field = |raw| {
+                    sub(if args.is_empty() {
+                        TermId(raw)
+                    } else {
+                        semantic_pool::subst_term(&fcu.pool, self.pt.tid, TermId(raw), 0, &args)
+                    })
+                };
+                if fcu
+                    .pool
+                    .extra_slice(hdr.fields)
+                    .chunks_exact(2)
+                    .any(|pair| field(pair[1]))
+                {
+                    return true;
+                }
+                let words = fcu.pool.extra_slice(hdr.variants);
+                let mut i = 1;
+                while i + 2 < words.len() {
+                    let n = words[i + 2] as usize;
+                    i += 3;
+                    for _ in 0..n {
+                        if i + 1 >= words.len() || field(words[i + 1]) {
+                            return true;
+                        }
+                        i += 2;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Extract precondition `separated(param_i, param_j)` assumptions before analyzing the body.
     fn collect_precondition_separations(&mut self, state: &TwoGraphState) {
+        if !self.range_elements.is_empty()
+            && self.body.header.flags.contains(BodyFlags::HAS_SPEC_OPS)
+        {
+            // Only declaration-level requirements can justify a body-wide
+            // fact. Never infer this from a free call or statement assumption.
+            for (idx, &op) in self.body.ops.iter().enumerate() {
+                if op == body_ir::RawOp::PREDICATE
+                    && let ExprView::Predicate {
+                        kind: body_ir::PredicateKind::Require,
+                        role: None,
+                        condition,
+                    } = self.body.expr_view(ExprId(idx as u32))
+                {
+                    self.collect_range_condition(condition);
+                }
+            }
+        }
         let preconds: Vec<ExprId> = self
             .body
             .contracts
@@ -22725,7 +23556,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && self.output.observed_effects.is_empty();
                 let separated_from_all_others = alias_capable_params.iter().all(|&other| {
                     other == i as u16
-                        || (other < param_count as u16
+                        // A by-value range may be separated from just one
+                        // receiver allocation. That does not certify LLVM
+                        // noalias for every access through the pointer.
+                        || (!self.range_elements.contains_key(&u32::from(other))
+                            && other < param_count as u16
                             && SeparatedPair::canonical(i as u16, other)
                                 .is_some_and(|pair| self.output.separated_pairs.contains(&pair)))
                 });
@@ -22824,6 +23659,8 @@ pub fn verify_memory_effects(
         reach_facts: ReachFacts::default(),
         assumed_separated: FxHashSet::default(),
         assumed_buffer_separated: FxHashSet::default(),
+        range_elements: FxHashMap::default(),
+        separate_ranges: FxHashSet::default(),
         param_read: vec![false; param_count],
         param_written: vec![false; param_count],
         drop_receivers: &affine.drop_receivers,
@@ -22889,6 +23726,11 @@ pub fn verify_memory_effects(
     verifier.init_declared_trait_effect();
 
     // 1. Register `separated(param_i, param_j)` preconditions before evaluating body.
+    for (i, meta) in body.locals.iter().take(param_count).enumerate() {
+        if let Some(elem) = verifier.range_element(meta.ty.core) {
+            verifier.range_elements.insert(i as u32, elem);
+        }
+    }
     verifier.collect_precondition_separations(&state);
 
     // 2. Fold implicit `DropGlue` side effects from Sub-Verifier 1 (`memory-effects.md`!).
@@ -24330,10 +25172,24 @@ fn pointer_params_may_alias(fcu: &fcu::Fcu, p_ty: TermId, q_ty: TermId) -> bool 
 /// Resolve fields contained inline in an aggregate, without following a
 /// loaded pointer to other storage. An opaque projection cannot prove
 /// sibling allocations disjoint.
-fn inline_projection_type(pt: &PerThread<'_>, mut ty: TermId, path: &[u32]) -> Option<TermId> {
+fn inline_projection_type(pt: &PerThread<'_>, ty: TermId, path: &[u32]) -> Option<TermId> {
+    projection_type(pt, ty, path, false)
+}
+
+/// An inferred kill can carry a field path through a pointer. The resulting
+/// type constrains the allocation's elements, never its inline identity.
+fn projection_type(
+    pt: &PerThread<'_>,
+    mut ty: TermId,
+    path: &[u32],
+    follow_pointer: bool,
+) -> Option<TermId> {
     use semantic_pool::TermData;
     let pool = &pt.fcu.pool;
     for &index in path {
+        if follow_pointer && let TermData::Pointer(inner) = pool.view(ty) {
+            ty = inner;
+        }
         ty = match pool.view(ty) {
             TermData::Nominal { decl, args } => {
                 let Some(header) = pt.fcu.decls.nominals.get(decl.0) else {
@@ -24498,28 +25354,17 @@ fn nominal_allocator_param_indices(fcu: &fcu::Fcu, decl: DeclId) -> SmallVec<[u3
     if sig.capabilities.is_empty() {
         return out;
     }
-    let words = fcu.pool.extra_slice(sig.capabilities);
-    let mut i = 0usize;
-    while i < words.len() {
-        match words[i] {
-            1 => i += 2,
-            2 | 6 if i + 3 < words.len() => {
-                let subj = TermId(words[i + 1]);
-                let trait_id = DeclId(words[i + 2]);
-                let arg_len = words[i + 3] as usize;
-                if words[i] == 2
-                    && fcu
-                        .decls
-                        .meta(trait_id)
-                        .is_some_and(|m| fcu.pool.sym_str(m.name) == "Allocator")
-                    && let semantic_pool::TermData::Bound { index, .. } = fcu.pool.view(subj)
-                {
-                    out.push(index);
-                }
-                i += 4 + arg_len;
-            }
-            3..=5 | 7 => i += 3,
-            _ => break,
+    for clause in fcu_tyres::decode_clauses(&fcu.pool, sig.capabilities) {
+        if let fcu_tyres::ClauseItem::TraitBound {
+            subject, trait_id, ..
+        } = clause
+            && fcu
+                .decls
+                .meta(trait_id)
+                .is_some_and(|m| fcu.pool.sym_str(m.name) == "Allocator")
+            && let semantic_pool::TermData::Bound { index, .. } = fcu.pool.view(subject)
+        {
+            out.push(index);
         }
     }
     out
@@ -24579,6 +25424,11 @@ fn container_owns_buffer_of_elem(
             for (idx, &a) in resolved_args.iter().enumerate() {
                 if alloc_indices.contains(&(idx as u32)) {
                     continue;
+                }
+                // A pointer can itself occupy an element slot. Its target
+                // is independent, but an alias of that slot is not.
+                if a == target && matches!(fcu.pool.view(a), TermData::Pointer(_)) {
+                    return true;
                 }
                 if matches!(
                     fcu.pool.view(a),

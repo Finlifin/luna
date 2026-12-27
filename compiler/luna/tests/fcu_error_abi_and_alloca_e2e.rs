@@ -613,36 +613,128 @@ pub fn main() -> i32 {
     );
     run("warm");
 
-    // FCU_FLJ8 can contain cleanup sites numbered before erased spec
-    // preconditions were elaborated. Model a valid image with that ABI at
-    // the lookup path without modifying its content-addressed hard link.
-    let mut header = *MappedFlimg::open_standalone(path).unwrap().header();
-    header.compiler_abi_hash = 0x4643_555F_464C_4A38;
-    header.header_checksum = header.compute_header_checksum();
-    let page = header.to_page_bytes();
-    let mut bytes = fs::read(path).unwrap();
-    bytes[..page.len()].copy_from_slice(&page);
-    let legacy = dir.join("legacy.flimg");
-    fs::write(&legacy, bytes).unwrap();
-    MappedFlimg::open_standalone(&legacy)
-        .unwrap()
-        .verify_all_chunks()
-        .unwrap();
-    fs::rename(legacy, path).unwrap();
+    // FCU_FLJ8 predates elaboration of erased preconditions. FCU_FLK3
+    // lacks their typed requirement nodes. Neither set of cleanup site
+    // indices can be replayed against the current BodyIr. Replace only the
+    // lookup path, preserving the original content-addressed hard link.
+    for (label, legacy_abi) in [
+        ("recovered_flj8", 0x4643_555F_464C_4A38),
+        ("recovered_flk3", 0x4643_555F_464C_4B33),
+    ] {
+        let mut header = *MappedFlimg::open_standalone(path).unwrap().header();
+        header.compiler_abi_hash = legacy_abi;
+        header.header_checksum = header.compute_header_checksum();
+        let page = header.to_page_bytes();
+        let mut bytes = fs::read(path).unwrap();
+        bytes[..page.len()].copy_from_slice(&page);
+        let legacy = dir.join("legacy.flimg");
+        fs::write(&legacy, bytes).unwrap();
+        MappedFlimg::open_standalone(&legacy)
+            .unwrap()
+            .verify_all_chunks()
+            .unwrap();
+        fs::rename(legacy, path).unwrap();
 
-    let recovered = check();
-    assert!(
-        recovered
-            .compiled_source_packages
-            .iter()
-            .any(|p| p == "upstream")
-    );
-    assert!(recovered.written_flimg_paths.contains(path));
-    assert!(
-        check()
-            .mounted_flimg_packages
-            .iter()
-            .any(|p| p == "upstream")
-    );
-    run("recovered");
+        let recovered = check();
+        assert!(
+            recovered
+                .compiled_source_packages
+                .iter()
+                .any(|p| p == "upstream")
+        );
+        assert!(recovered.written_flimg_paths.contains(path));
+        assert!(
+            check()
+                .mounted_flimg_packages
+                .iter()
+                .any(|p| p == "upstream")
+        );
+        run(label);
+    }
+}
+
+#[test]
+fn projected_spec_requirements_survive_cached_upstream_replay() {
+    use luna::fcu_driver::check_path_fcu;
+
+    let dir = temp_case_dir("projected_requirements");
+    let cache = dir.join("cache");
+    let app = dir.join("app");
+    let upstream = dir.join("upstream");
+    for (name, path, deps) in [
+        ("upstream", &upstream, ""),
+        (
+            "app",
+            &app,
+            r#"dependencies: { upstream: { path: "../upstream" } },"#,
+        ),
+    ] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(
+            path.join("package.fl"),
+            format!(
+                r#"pub const PACKAGE = {{
+    name: "{name}", namespace: "example", version: "0.1.0",
+    entry: "main.fl",
+    {deps}
+}}
+"#
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        upstream.join("main.fl"),
+        r#"use std.prelude.*;
+pub struct Pair { pub left: Vec<u32>, pub right: Vec<u32> }
+pub fn consume(dst: *Pair, src: Slice<u32>) -> u32
+where
+    requires separated(src, dst.left.buffer()),
+    outcomes modify(dst) and kill(dst.left.buffer()) and read(src) and io_effect(),
+{
+    dst.left.reserve(1usize);
+    src[0usize].*
+}
+"#,
+    )
+    .unwrap();
+    let check = |field| {
+        fs::write(
+            app.join("main.fl"),
+            format!(
+                r#"use std.prelude.*;
+use upstream.{{Pair, consume}}
+pub fn forward(dst: *Pair, src: Slice<u32>) -> u32
+where
+    requires separated(src, dst.{field}.buffer()),
+    outcomes modify(dst) and kill(dst.left.buffer()) and read(src) and io_effect(),
+{{
+    consume(dst, src)
+}}
+"#
+            ),
+        )
+        .unwrap();
+        check_path_fcu(&app, &sysroot_dir(), &cache, 2).unwrap()
+    };
+    let cold = check("left");
+    assert_eq!(cold.error_count, 0, "{:?}", cold.diagnostics);
+    for field in ["right", "left"] {
+        let report = check(field);
+        assert!(
+            report
+                .mounted_flimg_packages
+                .iter()
+                .any(|name| name == "upstream")
+        );
+        if field == "right" {
+            assert!(
+                report.error_count > 0 && report.diagnostics.join("\n").contains("E7307"),
+                "{:?}",
+                report.diagnostics
+            );
+        } else {
+            assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+        }
+    }
 }
