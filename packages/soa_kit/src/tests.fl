@@ -104,6 +104,25 @@ test soa_vec_struct_layout_and_columns {
     expect(soa.capacity() == 1usize);
 }
 
+struct LinkedRow {
+    target: *usize,
+}
+
+derive Clone, Copy, SoaRecord for LinkedRow;
+
+test soa_gathered_rows_keep_their_external_targets {
+    var first = 3usize;
+    var second = 7usize;
+    var rows = SoaVec<LinkedRow>.new();
+    rows.push(LinkedRow { target: first.ref });
+    let saved = rows.get(0usize).unwrap();
+    expect(rows.set(0usize, LinkedRow { target: second.ref }));
+    let replacement = rows.pop().unwrap();
+    saved.target.* += 10usize;
+    replacement.target.* += 20usize;
+    expect(first == 13usize and second == 27usize);
+}
+
 test soa_vec_non_copy_strings_zst_and_drop_safety {
     var dropped: usize = 0usize;
 

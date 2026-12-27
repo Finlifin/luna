@@ -33,8 +33,14 @@ pub trait SoaRecord {
     }
     fn soa_copy_columns(new_base: *u8, new_cap: usize, old_base: ?*u8, old_cap: usize, len: usize);
     fn soa_drop_columns(base: ?*u8, cap: usize, start: usize, end: usize);
-    fn soa_scatter_row(base: ?*u8, cap: usize, index: usize, value: Self);
-    fn soa_gather_row(base: ?*u8, cap: usize, index: usize) -> Self;
+    -- The erased column pointer cannot express the row's element type.
+    -- Store and recover dependencies carried by its fields explicitly.
+    fn soa_scatter_row(base: ?*u8, cap: usize, index: usize, value: Self)
+    where
+        outcomes modify(base'reach) and connect(value'reach, base'reach) and system();
+    fn soa_gather_row(base: ?*u8, cap: usize, index: usize) -> &base'reach Self
+    where
+        outcomes read(base'reach) and system();
     fn soa_move_row(base: ?*u8, cap: usize, dst_idx: usize, src_idx: usize);
     fn soa_swap_rows(base: ?*u8, cap: usize, a: usize, b: usize);
 }
@@ -127,7 +133,10 @@ where
     }
 
     ^attrs.compilation.inline_always
-    fn soa_scatter_row(base: ?*u8, cap: usize, index: usize, value: Self) {
+    fn soa_scatter_row(base: ?*u8, cap: usize, index: usize, value: Self)
+    where
+        outcomes modify(base'reach) and connect(value'reach, base'reach) and system(),
+    {
         var wrapped = MaybeUninit<Self>.new(value);
 
         -- MaybeUninit suppresses aggregate destruction while each field moves out.
@@ -155,7 +164,10 @@ where
     }
 
     ^attrs.compilation.inline_always
-    fn soa_gather_row(base: ?*u8, cap: usize, index: usize) -> Self {
+    fn soa_gather_row(base: ?*u8, cap: usize, index: usize) -> &base'reach Self
+    where
+        outcomes read(base'reach) and system(),
+    {
         -- The destination starts uninitialized. Each reflected field
         -- receives exactly one value from the same row.
         var out = unsafe { MaybeUninit<Self>.uninit() }

@@ -88,7 +88,11 @@ fn raw_base_or_dangling(base: ?*u8) -> *u8 {
 }
 
 ^attrs.compilation.inline_always
-fn col_read_aligned(raw_base: *u8, aligned_off: usize, index: usize) -> T where T {
+fn col_read_aligned(raw_base: *u8, aligned_off: usize, index: usize) -> T
+where
+    T,
+    outcomes read(raw_base) and system(),
+{
     if Type.size_of(T) == 0usize {
         return unsafe { builtin.mem.read(dangling_ptr(T)) }
     }

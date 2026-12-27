@@ -51,11 +51,17 @@ impl NonNull<T> where T {
         NonNull<T> { addr: if align == 0 { 1 } else { align } }
     }
 
-    pub unsafe fn as_ptr(self) -> &self *T {
+    pub unsafe fn as_ptr(self) -> &self *T
+    where
+        outcomes empty_effect(),
+    {
         raw_ptr(T, self.addr)
     }
 
-    pub unsafe fn as_ref(self) -> &self *T {
+    pub unsafe fn as_ref(self) -> &self *T
+    where
+        outcomes empty_effect(),
+    {
         raw_ptr(T, self.addr)
     }
 
