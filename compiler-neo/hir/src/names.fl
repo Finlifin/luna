@@ -88,7 +88,31 @@ where
     -- the block frame exits.
     fn bind_for_child(*self, frame: Frame) -> !AllocErr void {
         let index = frame.next;
-        if (frame.tag matches .expr_block or .expr_do_block) and index > 0usize {
+
+        -- Labels share lexical precedence with imports and variables, but
+        -- never consume a parameter or value slot. Enter once before any
+        -- successful condition or iteration pattern introduces its names.
+        if (frame.tag == .expr_while and index == 1usize) or (frame.tag == .expr_for and index == 2usize) {
+            if self.ast.*.symbol(frame.node) is label? do {
+                var depth = 0u32;
+                for i in 0usize..self.storage.len() {
+                    if self.storage[i].tag.* == HirExprTag.resolved_label {
+                        depth += 1u32;
+                    }
+                }
+                self
+                    .storage
+                    .try_push(
+                        Storage {
+                            name: label,
+                            tag: HirExprTag.resolved_label,
+                            raw: depth,
+                            local_start: self.locals.len(),
+                        },
+                    )!;
+            }
+        }
+        if lower.lexical_block(frame.tag) and index > 0usize {
             if self.ast.*.child(frame.node, index - 1usize) is prev? do {
                 self.bind_local_use(frame, prev)!;
             }
@@ -765,4 +789,60 @@ test block_local_use_binds_module_and_aliased_module_and_respects_block_exit {
         }
     }
     std.panic.assert_eq(unresolved_codes, 1usize);
+}
+
+test labels_shadow_values_without_consuming_slots_and_restore_the_outer_scope {
+    var strings = luna_base.StringPool.new();
+    let hir =
+        regression
+            .build(
+                "fn run(retry:bool) { while:retry true { break retry; let retry = 1; continue retry; } retry }",
+                strings.ref,
+            );
+    let name = strings.lookup("retry").unwrap();
+    let expected = [HirExprTag.resolved_label, HirExprTag.resolved_local, HirExprTag.resolved_param];
+    let slots = [0u64, 1u64, 0u64];
+    var seen = 0usize;
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        let .expr(expr) = node.element else { continue; }
+        continue while node.name != name or hir.expr_tag(expr) == HirExprTag.loop_expr;
+        std.panic.assert_eq(hir.expr_tag(expr), expected[seen].*);
+        std.panic.assert_eq(hir.expr_raw_data(expr), slots[seen].*);
+        seen += 1usize;
+    }
+    std.panic.assert_eq(seen, expected.len());
+}
+
+test prefixed_blocks_bind_imports_and_aliases_until_the_block_ends {
+    for prefix in ["unsafe", "comptime", "async", "atomic", "do"] {
+        var strings = luna_base.StringPool.new();
+        let source =
+            std
+                .fmt
+                .format(
+                    "mod api {{ pub struct Item {{}} }} fn run() {{ {} {{ use api.Item; typealias T = Item; "
+                    "let _ = T; }} let _ = T; }}",
+                    prefix,
+                );
+        let hir = regression.build(source.as_str(), strings.ref);
+        var resolved = 0usize;
+        var outside = 0usize;
+        for i in 0usize..hir.node_count() {
+            let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+            let .expr(expr) = node.element else { continue; }
+            let tag = hir.expr_tag(expr).unwrap();
+            if
+                tag == .resolved_def
+                    and (node.name == strings.lookup("Item") or node.name == strings.lookup("T"))
+            {
+                resolved += 1usize;
+            }
+            if node.name == strings.lookup("T") and tag == .path {
+                outside += 1usize;
+            }
+        }
+        std.panic.assert_eq(resolved, 2usize);
+        std.panic.assert_eq(outside, 1usize);
+    }
 }

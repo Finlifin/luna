@@ -128,6 +128,16 @@ where
     }
 }
 
+pure fn lexical_block(tag: AstTag) -> bool {
+    tag
+        matches .expr_block
+        or .expr_do_block
+        or .expr_unsafe_block
+        or .expr_comptime_block
+        or .expr_async_block
+        or .expr_atomic_block
+}
+
 struct Frame {
     node: AstId,
     tag: AstTag,
@@ -375,7 +385,7 @@ where
         -- let the enclosing block restore the previous binding.
         if frame.tag == AstTag.item_typealias and not self.stack.is_empty() {
             let parent = self.stack.get(self.stack.len() - 1usize).unwrap();
-            if parent.tag matches .expr_block or .expr_do_block {
+            if lexical_block(parent.tag) {
                 let name? = node.name else { return; }
                 let target? = frame.decl else { return; }
                 for i in parent.saved_storage..self.storage.len() {

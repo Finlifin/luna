@@ -126,7 +126,7 @@ where
 
         -- Lexical slot numbers are local to this declaration's binder
         -- stack. They remain stable under unrelated declaration relocation.
-        if tag matches .resolved_local or .resolved_param or .resolved_clause_param {
+        if tag matches .resolved_local or .resolved_param or .resolved_clause_param or .resolved_label {
             hash.write_u64(hir.expr_raw_data(expr).unwrap());
         }
         if tag == HirExprTag.resolved_module {

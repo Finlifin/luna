@@ -1006,6 +1006,22 @@ test guarded_resumptions_use_the_operations_result_type {
     std.panic.assert_eq(bare.ref.ops_slice()[u.index()].*, RawOp.unit);
 }
 
+test loop_transfers_use_the_nearest_lexical_binding {
+    var code = 0u16;
+    let _ =
+        program("fn valid(retry: bool) { while:retry true { break retry; } let _ = retry; }", code.ref)
+            .unwrap();
+    for
+        source in [
+            "fn bad() { while:retry true { let retry = 1u32; break retry; } }",
+            "fn bad() { while:retry true { let retry = true; continue retry; } }",
+        ]
+    {
+        std.panic.assert(program(source, code.ref) matches error ElabErr.InvalidControlFlow);
+    }
+    std.panic.assert(program("fn bad() { while:retry true { let x = retry; } }", code.ref).is_err());
+}
+
 test guarded_loop_transfers_resolve_targets_and_respect_binder_boundaries {
     var code = 0u16;
     let body =

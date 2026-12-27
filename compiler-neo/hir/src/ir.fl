@@ -290,6 +290,7 @@ pub enum HirExprTag {
     token_buffer = 95,
     macro_call = 96,
     ty_itself = 97,
+    resolved_label = 98,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirExprTag;

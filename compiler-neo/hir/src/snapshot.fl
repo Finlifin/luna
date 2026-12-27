@@ -354,6 +354,7 @@ fn carries_range(tag: HirExprTag) -> bool {
         or .resolved_module
         or .resolved_param
         or .resolved_clause_param
+        or .resolved_label
         or .resolved_local
         or .take_view)
 }

@@ -1197,12 +1197,10 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if operand is target? do {
             let node = self.node(target);
             return error ElabErr.InvalidControlFlow while not node.children.is_empty();
-            return error ElabErr.InvalidControlFlow while not (self.kind(target)
-                matches .path
-                or .resolved_local
-                or .resolved_param
-                or .resolved_def
-                or .resolved_clause_param);
+
+            -- A nearer value or import hides the loop even when its
+            -- spelling also names an active control target.
+            return error ElabErr.InvalidControlFlow while self.kind(target) != .resolved_label;
             name = node.name.ok_or(ElabErr.InvalidControlFlow)!;
         }
 
