@@ -46,7 +46,7 @@ struct Pending {
 derive Clone, Copy for Pending;
 
 struct SortRoot {
-    hash: u64,
+    hash: luna_base.Digest128,
     id: TermId,
 }
 
@@ -81,7 +81,7 @@ impl TermPlan {
         for i in 0usize..roots.len() {
             let id = roots.get(i).unwrap();
             return error FlimgErr.NonPersistentTerm while pool.tag_of(id) == RawTermTag.val_store_handle;
-            keyed.push(SortRoot { hash: pool.content_hash(id), id: id });
+            keyed.push(SortRoot { hash: pool.canonical_term_digest(id), id: id });
         }
 
         return error FlimgErr.ImageTooLarge while roots.len() > 0x8000_0000usize - 64usize;
@@ -101,7 +101,14 @@ impl TermPlan {
         }
 
         var sorted = keyed.as_slice();
-        sorted.sort_by(|a, b| a.hash.*.cmp(b.hash));
+        sorted
+            .sort_by(
+                |a, b|
+                    do {
+                        let primary = a.hash.*.cmp(b.hash);
+                        if primary == .equal { pool.canonical_term_order(a.id.*, b.id.*) } else { primary }
+                    },
+            );
         var stack = Vec<Pending>.new();
 
         for i in 0usize..sorted.len() {
@@ -342,6 +349,7 @@ impl TermPlan {
 
     fn encode(
         self,
+        decl_count: usize,
         pool: *SemanticPool<.A = A, .allocator = alloc>,
     ) -> !FlimgErr Tuple<Self, Section> where A :- Allocator, quote alloc: lift *A {
         var plan = self;
@@ -355,7 +363,8 @@ impl TermPlan {
         }
         let est_cap =
             (n + 3usize) / 4usize * 4usize
-                + 16usize * n
+                + 24usize * n
+                + 16usize * decl_count
                 + total_extra * 4usize
                 + 20usize
                 + term_capacity(n - 64usize) * 5usize;
@@ -399,7 +408,12 @@ impl TermPlan {
         }
 
         for i in 0usize..n {
-            result.wide(rows[i].hash.*);
+            result.digest(pool.canonical_term_digest(plan.order[i].*));
+        }
+        for i in 0usize..decl_count {
+            let index = plan.local_base.checked_add(i.as(u32)).ok_or(FlimgErr.ImageTooLarge)!;
+            let id = DeclId.new(index).ok_or(FlimgErr.InvalidHandle)!;
+            result.digest(pool.canonical_decl_key(id));
         }
 
         var inline_buf = Array<u32, 16usize>.from_repeat(0u32);
@@ -603,7 +617,9 @@ fn mapped_lane(
     let size = d.byte_len.as(usize);
     return error FlimgErr.InvalidTerm while n < 64usize or n > 0x8000_0000usize;
 
-    let extra = (n + 3usize) / 4usize * 4usize + 16usize * n;
+    let decl_count = image.section(.decl_table).entry_count;
+    return error FlimgErr.InvalidRecord while decl_count > 0x8000_0000u64;
+    let extra = (n + 3usize) / 4usize * 4usize + 24usize * n + 16usize * decl_count.as(usize);
     return error FlimgErr.InvalidTerm while size < extra or (size - extra) % 4usize != 0usize;
     let tail = 16usize + term_capacity(n - 64usize) * 5usize + 4usize;
     return error FlimgErr.InvalidTerm while size < extra + tail;
@@ -620,6 +636,7 @@ fn mapped_lane(
             n,
             (size - extra - tail) / 4usize,
             imports,
+            .wide_digests = true,
             .indexed_prefix = boundary,
             .decl_base = decl_base,
             .decl_count = image.section(.decl_table).entry_count.as(usize),
@@ -643,7 +660,7 @@ fn decode_term_in(
     }
 }
 
--- FLIM5 term-section tail. The first 16 control bytes are mirrored so
+-- FLIM7 term-section tail. The first 16 control bytes are mirrored so
 -- any group can be probed without an unaligned typed pointer or overrun.
 struct TermTable {
     ctrl: Vec<u8>,

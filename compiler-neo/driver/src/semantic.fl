@@ -237,6 +237,7 @@ fn publish_upstream_cache(
     var deferred_sources = Vec<luna_resolve.FlresDeferredSource>.new();
     var protocols = Vec<luna_resolve.FlresProtocolEntry>.new();
 
+    up_fc.ref.decls.bind_module_paths(paths.as_slice());
     for i in 0usize..up_files.len() {
         let range = ingest_file(up_fc.ref, up_files[i]);
         let input = UnitInput.new(up_files[i], range).unwrap();
@@ -739,6 +740,7 @@ where
     var seeds = Vec<DeclId>.new();
     var ref_names = std.collections.HashMap<SymId, bool>.new();
 
+    fc.decls.bind_module_paths(paths.as_slice());
     for i in pre_user_count..all_files.len() {
         let range = ingest_file(fc, all_files[i]);
         let input = UnitInput.new(all_files[i], range).unwrap();
@@ -1239,6 +1241,7 @@ fn compile_resolved(
     if revision is edit? do {
         edit.prepare(fc, files.ref);
     }
+    fc.decls.bind_module_paths(paths.as_slice());
 
     for i in 0usize..files.len() {
         let range = if revision is edit? do {

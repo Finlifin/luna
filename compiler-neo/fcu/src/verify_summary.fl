@@ -197,13 +197,15 @@ impl FnVerificationSummary {
         return error SummaryErr.InvalidRow while pool.tag_of(self.error_row.term()) != RawTermTag.error_row
             or pool.tag_of(self.effect_row.term()) != RawTermTag.effect_row;
         var hash = FastHasher128.new();
-        hash.write_str("FLIM4.fn-summary");
+        hash.write_str("FLIM7.fn-summary");
         hash.write_u32(self.flags.bits());
         hash.write_u32(self.attributes());
         hash.write_u32(self.stack_bytes);
         hash.write_u32(self.stack_bound_kind.as(u32));
-        hash.write_u64(pool.content_hash(self.error_row.term()));
-        hash.write_u64(pool.content_hash(self.effect_row.term()));
+        var errors = pool.canonical_term_digest(self.error_row.term()).bytes;
+        var effects = pool.canonical_term_digest(self.effect_row.term()).bytes;
+        hash.write_bytes(errors.as_slice());
+        hash.write_bytes(effects.as_slice());
         for i in 0usize..7usize {
             let data? = self.words(extra, i) else { return error SummaryErr.InvalidRange; }
             hash.write_u32(data.len().as(u32));

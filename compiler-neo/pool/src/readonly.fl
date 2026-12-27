@@ -5,7 +5,7 @@
     Raw lane providers retain eager validation of all rows and slots.
 -}
 use encoding.{Info, PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term, valid_shape}
-use luna_base.{DeclId, DiskHandle, ExtraSlice, SymId}
+use luna_base.{DeclId, Digest128, DiskHandle, ExtraSlice, SymId}
 use mapped_bytes.MappedBytes;
 use mmap_kit.Mapping;
 use probe.term_capacity;
@@ -22,6 +22,8 @@ pub struct ReadonlyLane {
     data: usize,
     len: usize,
     hashes: usize,
+    wide_digests: bool,
+    declaration_keys: Vec<Digest128>,
     extra: usize,
     extra_count: usize,
     imports: Vec<TermId>,
@@ -32,6 +34,7 @@ pub struct ReadonlyLane {
     decl_end: u32,
     decl_imports: Vec<DeclId>,
     import_slots: HashMap<u32, u32>,
+    term_slots: HashMap<u32, u32> = HashMap<u32, u32>.new(),
     symbol_remap: Vec<SymId>,
     symbol_slots: HashMap<u32, u32>,
     structural_end: u32,
@@ -49,6 +52,7 @@ impl ReadonlyLane {
         count: usize,
         extra_count: usize,
         imports: Vec<TermId>,
+        .wide_digests: bool = false,
         .indexed_prefix: ?u32 = null,
         .decl_base: u32 = 0u32,
         .decl_count: usize = 2_147_483_648usize,
@@ -62,6 +66,7 @@ impl ReadonlyLane {
                 count,
                 extra_count,
                 imports,
+                .wide_digests = wide_digests,
                 .indexed_prefix = indexed_prefix,
                 .decl_base = decl_base,
                 .decl_count = decl_count,
@@ -75,6 +80,7 @@ impl ReadonlyLane {
         count: usize,
         extra_count: usize,
         imports: Vec<TermId>,
+        .wide_digests: bool = false,
         .indexed_prefix: ?u32 = null,
         .decl_base: u32 = 0u32,
         .decl_count: usize = 2_147_483_648usize,
@@ -89,6 +95,7 @@ impl ReadonlyLane {
                 count,
                 extra_count,
                 imports,
+                .wide_digests = wide_digests,
                 .indexed_prefix = indexed_prefix,
                 .decl_base = decl_base,
                 .decl_count = decl_count,
@@ -103,6 +110,7 @@ impl ReadonlyLane {
         count: usize,
         extra_count: usize,
         imports: Vec<TermId>,
+        .wide_digests: bool = false,
         .indexed_prefix: ?u32 = null,
         .decl_base: u32 = 0u32,
         .decl_count: usize = 2_147_483_648usize,
@@ -115,7 +123,20 @@ impl ReadonlyLane {
         let data = (count + 3usize) / 4usize * 4usize;
         let len = data + count * 4usize;
         let hashes = len + count * 4usize;
-        let extra = hashes + count * 8usize;
+        let width = if wide_digests { 16usize } else { 8usize }
+        let terms_end = hashes + count * width;
+        let n = if wide_digests { decl_count } else { 0usize }
+        return error PoolErr.InvalidMapping while terms_end > bytes.len()
+            or n > (bytes.len() - terms_end) / 16usize;
+        let extra = terms_end + n * 16usize;
+        var declarations = Vec<Digest128>.with_capacity(n);
+        for i in 0usize..n {
+            let at = terms_end + i * 16usize;
+            let mut_bytes = bytes.checked(at, 16usize)!;
+            var key = Digest128.ZERO.bytes;
+            return error PoolErr.InvalidMapping while not mut_bytes.copy_to(0usize, key.as_slice());
+            declarations.push(Digest128 { bytes: key });
+        }
         return error PoolErr.InvalidMapping while extra > bytes.len()
             or extra_count > (bytes.len() - extra) / 4usize;
         let controls = extra + extra_count * 4usize;
@@ -173,6 +194,8 @@ impl ReadonlyLane {
             data: data,
             len: len,
             hashes: hashes,
+            wide_digests: wide_digests,
+            declaration_keys: declarations,
             extra: extra,
             extra_count: extra_count,
             imports: imports,
@@ -216,6 +239,30 @@ impl ReadonlyLane {
         lane
     }
 
+    -- Install aliases before publishing a lane. Natively addressed
+    -- children cost no map entry, even in a large structural prefix.
+    fn index_aliases(*self) -> !PoolErr void {
+        return while self.capacity.* == 0usize;
+        for i in 0usize..self.imports.len() {
+            let live = self.imports.get(i).unwrap().raw_u32();
+            let disk = DiskHandle.imported_at(i.as(u32)).ok_or(PoolErr.InvalidMapping)!.to_u32();
+            return error PoolErr.InvalidMapping while self.term_slots.insert(live, disk).is_some();
+        }
+        for i in 0usize..self.structural_remap.len() {
+            let live = self.structural_remap.get(i).unwrap().raw_u32();
+            continue while live == self.term_base.* + i.as(u32);
+            let disk = i.as(u32) + 64u32;
+            return error PoolErr.InvalidMapping while self.term_slots.insert(live, disk).is_some();
+        }
+    }
+
+    fn disk_term(*self, live: u32) -> ?u32 {
+        if live >= self.term_base.* and live < self.term_end.* {
+            return live - self.term_base.* + 64u32;
+        }
+        self.term_slots.get(live)
+    }
+
     fn row_anchored(*self, r: Info) -> bool {
         if data_is_decl(r.tag) {
             return r.data < 0x8000_0000u32;
@@ -253,8 +300,9 @@ impl ReadonlyLane {
     fn byte(*self, index: usize) -> !PoolErr u8 = self.bytes.checked(index, 1usize)!.get(0usize).unwrap();
 
     fn decode_row(*self, index: usize) -> !PoolErr Info {
-        let offset = self.hashes.* + index * 8usize;
-        let hash = self.bytes.checked(offset, 8usize)!.read_u64_le(0usize).unwrap();
+        let width = self.hash_width();
+        let offset = self.hashes.* + index * width;
+        let hash = self.bytes.checked(offset, width)!.read_u64_le(0usize).unwrap();
         Info {
             tag: RawTermTag.try_from(self.byte(index)!).ok_or(PoolErr.InvalidTerm)!,
             data: self.checked_word(self.data.* + index * 4usize)!,
@@ -373,8 +421,24 @@ impl ReadonlyLane {
         RawTermTag.try_from(self.bytes.verified_range(i, 1usize).get(0usize).unwrap()).unwrap()
     }
 
+    fn hash_width(*self) -> usize = if self.wide_digests.* { 16usize } else { 8usize }
+
     fn ready_hash(*self, i: usize) -> u64 {
-        self.bytes.verified_range(self.hashes.* + i * 8usize, 8usize).read_u64_le(0usize).unwrap()
+        self
+            .bytes
+            .verified_range(self.hashes.* + i * self.hash_width(), 8usize)
+            .read_u64_le(0usize)
+            .unwrap()
+    }
+
+    fn ready_digest(*self, i: usize) -> Digest128 {
+        let width = self.hash_width();
+        let row = self.bytes.verified_range(self.hashes.* + i * width, width);
+        var digest = Digest128.ZERO.bytes;
+        for j in 0usize..width {
+            digest[j].* = row.get(j).unwrap();
+        }
+        Digest128 { bytes: digest }
     }
 
     fn ready_range(*self, i: usize) -> ExtraSlice {

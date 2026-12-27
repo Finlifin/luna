@@ -91,6 +91,10 @@ impl BodySlotId {
 
 struct DeclColumns {
     base: u32,
+    decl_keys: ?luna_pool.DeclKeys = null,
+    symbols: ?luna_base.SymbolKeys = null,
+    module_paths: Vec<SymId> = Vec<SymId>.new(),
+    member_counts: Vec<usize> = Vec<usize>.new(),
     headers: Vec<Box<headers.Row>>,
     retired: Vec<Box<headers.Row>>,
     header_pages: Vec<Vec<AtomicUsize>>,
@@ -168,6 +172,7 @@ impl DeclColumns {
 
     spec fn columns(*self) -> MemoryView {
         union_view(
+            self.decl_keys,
             self.meta.buffer(),
             self.sources.storage_view(),
             self.signatures.buffer(),
@@ -215,6 +220,17 @@ impl DeclColumns {
         self.contracts.try_reserve(1usize)!;
         self.layouts.try_reserve(1usize)!;
         self.body_indices.try_reserve(1usize)!;
+        if self.decl_keys is keys? do {
+            let symbols? = self.symbols else { return error AllocErr.InvalidLayout; }
+            let path = self.module_paths.get(module.as(usize)).unwrap_or(SymId.empty);
+            let namespace = symbols.get(path).unwrap_or(luna_base.Digest128.ZERO);
+            let member = symbols.get(name).unwrap_or(luna_base.Digest128.ZERO);
+            let ordinal = self.member_counts.get(module.as(usize));
+            keys.publish(local_idx, namespace, member, .member_ordinal = ordinal)!;
+            if ordinal is n? do {
+                self.member_counts[module.as(usize)].* = n + 1usize;
+            }
+        }
         self
             .meta
             .push(

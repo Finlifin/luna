@@ -25,8 +25,8 @@ pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
     var h = Blake3Hasher.new();
     h
         .write_str(
-            "luna.flimg.v6/1-31/1-31/term73-int2-global2/decl84-sym31-const1-attrs8-contract15-owner1-vector2/"
-            "summary96-verified2-paths3/bir12/impl20/dual-csr1/synth1/optional2",
+            "luna.flimg.v7/probe2-term128-decl128/1-31/1-31/term73-int2-global2/decl84-sym31-const1-attrs8-contract15-owner1-vector2/"
+            "summary96-verified3-paths3/bir12/impl20/dual-csr1/synth1/optional2",
         );
     h
         .write_u32(
@@ -194,7 +194,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         let snapshot = self.decls.storage.read();
         let table = unsafe { snapshot.as_ptr() }
         let start = TermPlan.make(self.pool, table.first_local())!;
-        let (p1, terms) = start.encode(self.pool)!;
+        let (p1, terms) = start.encode(table.len(), self.pool)!;
         let (p2, decls) = declarations(table, p1, pkg)!;
         let (p3, impls) = encode_impls(self.impl_index, p2)!;
         let (p4, summaries) = self.summaries(table, p3)!;

@@ -307,10 +307,10 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
 
             let ty? = sig else { return error QueryErr.Failed; }
             let core = ty.term();
-            var h = Blake3Hasher.new();
-            h.write_u64(fcu.pool.content_hash(core));
-
-            return UnitResult { handle: core.raw_u32(), digest: h.finish_128() }
+            let digest = fcu.declaration_digest(decl, core)! {
+                _ => return error QueryErr.Failed,
+            }
+            return UnitResult { handle: core.raw_u32(), digest: digest }
         }
         let summary = fcu.summary(decl)! {
             _ => return error QueryErr.Failed,
@@ -343,4 +343,263 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
             _ => return null,
         }
     }
+}
+
+fn hash_key(h: *Blake3Hasher, key: luna_base.Digest128) {
+    var bytes = key.bytes;
+    h.write_bytes(bytes.as_slice());
+}
+
+fn hash_symbol(
+    h: *Blake3Hasher,
+    strings: *luna_base.StringPool,
+    symbol: ?luna_base.SymId,
+) -> !flimg.FlimgErr void {
+    let id? = symbol else {
+        h.write_u64(u64.MAX);
+        return;
+    }
+    let text? = strings.get(id) else { return error flimg.FlimgErr.InvalidHandle; }
+    h.write_u64(text.len().as(u64));
+    h.write_str(text);
+}
+
+fn contract_words(h: *Blake3Hasher, data: ?Slice<u32>) {
+    let words? = data else {
+        h.write_u64(u64.MAX);
+        return;
+    }
+    h.write_u64(words.len().as(u64));
+    for i in 0usize..words.len() {
+        h.write_u32(words[i].*);
+    }
+}
+
+fn optional_words(data: *?Vec<u32>) -> &data ?Slice<u32> {
+    let value? = data else { return null; }
+    value.as_slice()
+}
+
+impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    fn hash_views(*self, h: *Blake3Hasher, data: ?Slice<u32>) -> !flimg.FlimgErr void {
+        let words? = data else {
+            h.write_u64(u64.MAX);
+            return;
+        }
+        return error flimg.FlimgErr.InvalidRecord while words.len() % 3usize != 0usize;
+        h.write_u64(words.len().as(u64));
+        for i in 0usize..words.len() {
+            if i % 3usize == 0usize {
+                h.write_u32(words[i].*);
+            } else {
+                let view? = DeclId.new(words[i].*) else { return error flimg.FlimgErr.InvalidHandle; }
+                hash_key(h, self.pool.canonical_decl_key(view));
+            }
+        }
+    }
+
+    fn hash_recipes(*self, h: *Blake3Hasher, forwarding: *?Vec<TermId>, direct: ?TermId) {
+        if forwarding is roots? do {
+            h.write_u64(roots.len().as(u64));
+            for i in 0usize..roots.len() {
+                hash_key(h, self.pool.canonical_term_digest(roots.get(i).unwrap()));
+            }
+        } else {
+            h.write_u64(u64.MAX);
+        }
+        h.write_u32(direct.is_some().select(1u32, 0u32));
+        if direct is view? do {
+            hash_key(h, self.pool.canonical_term_digest(view));
+        }
+    }
+
+    fn hash_contract(*self, h: *Blake3Hasher, c: *headers.PublishedContract) -> !flimg.FlimgErr void {
+        h.write_u32(1u32);
+        contract_words(h, c.words.as_slice());
+        contract_words(h, optional_words(c.trait_bound));
+        self.hash_views(h, optional_words(c.effect_views))!;
+        self.hash_views(h, optional_words(c.trait_bound_views))!;
+        self.hash_recipes(h, c.forwarding, c.direct_view.*);
+        contract_words(h, optional_words(c.conditions));
+        contract_words(h, optional_words(c.proven_exit));
+        h.write_u32(c.raw.pending_spec.*.select(1u32, 0u32));
+    }
+
+    -- Hash logical contracts, never ExtraSlice offsets or numeric
+    -- handles. Local fields belong to a single immutable publication.
+    -- Mounted contracts reconstruct only the portable subset.
+    pub fn declaration_digest(*self, id: DeclId, core: TermId) -> !flimg.FlimgErr luna_base.Digest128 {
+        var h = Blake3Hasher.new();
+        h.write_str("luna.decl-signature.v7");
+        hash_key(h.ref, self.pool.canonical_decl_key(id));
+        hash_key(h.ref, self.pool.canonical_term_digest(core));
+        let published = self.decls.published.get(id);
+        let m = if published is r? do { r.meta.* } else { self.metadata(id)! }
+        hash_symbol(h.ref, self.strings, m.name)!;
+        hash_symbol(h.ref, self.strings, m.abi)!;
+        hash_symbol(h.ref, self.strings, m.builtin_callable)!;
+        let flags =
+            [
+                m.exported,
+                m.transparent,
+                m.public_member,
+                m.is_module,
+                m.is_struct,
+                m.is_static,
+                m.is_mutable_static,
+                m.is_uninit_static,
+                m.inherent_member,
+                m.c_variadic,
+                m.intrinsic_enum,
+                m.comptime_phase,
+                m.is_spec,
+                m.value_receiver,
+                m.has_quote_params,
+            ];
+        var mask = 0u32;
+        for flag in flags {
+            mask = mask * 2u32 + flag.select(1u32, 0u32);
+        }
+        h.write_u32(mask);
+        h.write_u32(if m.operation_abi is abi? do { abi.as(u32) } else { u32.MAX });
+        h
+            .write_u32(
+                m.kind match {
+                    .structure => 0u32,
+                    .enumeration => 1u32,
+                    .product => 2u32,
+                    .array => 3u32,
+                    .packed_byte => 4u32,
+                    .packed_bit => 5u32,
+                    .shared_storage => 6u32,
+                    .transparent => 7u32,
+                    .vector => 8u32,
+                },
+            );
+        h.write_u32(m.encoding.is_some().select(1u32, 0u32));
+        if m.encoding is code? do {
+            hash_key(h.ref, self.pool.canonical_term_digest(code.base));
+            hash_key(h.ref, self.pool.canonical_term_digest(code.bits));
+            h.write_u32(code.width);
+            h.write_u32(code.exhaustive.select(1u32, 0u32));
+        }
+        h.write_u32(m.fields.len());
+        for i in 0usize..m.fields.len_usize() {
+            if published is r? do {
+                let (name, ty) = r.fields.get(i).unwrap();
+                hash_symbol(h.ref, self.strings, name)!;
+                hash_key(h.ref, self.pool.canonical_term_digest(ty));
+            } else {
+                let ty = self.field_type(id, i).ok_or(flimg.FlimgErr.InvalidHandle)!;
+                hash_symbol(h.ref, self.strings, null)!;
+                hash_key(h.ref, self.pool.canonical_term_digest(ty));
+            }
+        }
+        h.write_u32(m.associated.len());
+        for i in 0usize..m.associated.len_usize() {
+            let member = if published is r? do {
+                r.associated.get(i).unwrap()
+            } else {
+                self.associated(id, i)!
+            }
+            hash_key(h.ref, self.pool.canonical_decl_key(member));
+        }
+
+        if published is r? do {
+            let c? = r.contract_ptr() else {
+                -- The initial header wave precedes contract elaboration.
+                -- Its source hash already includes clauses and attributes
+                -- but omits the opaque body. Do not cut off an outcomes-only
+                -- edit before the verified contract has been published.
+                if r.source.* is src? do {
+                    h.write_u32(2u32);
+                    hash_key(h.ref, src.owner.header_hash);
+                } else {
+                    h.write_u32(0u32);
+                }
+                return h.finish_128();
+            }
+            self.hash_contract(h.ref, c)!;
+        } else {
+            let data? = self.contract_words(id)! else {
+                h.write_u32(0u32);
+                return h.finish_128();
+            }
+            let bound = self.contract_words(id, .trait_bound = true)!;
+            let views = self.effect_views(id)!;
+            let applied = self.effect_views(id, .trait_bound = true)!;
+            let forwarding = self.forwarded_views(id)!;
+            h.write_u32(1u32);
+            contract_words(h.ref, data.as_slice());
+            contract_words(h.ref, optional_words(bound.ref));
+            self.hash_views(h.ref, optional_words(views.ref))!;
+            self.hash_views(h.ref, optional_words(applied.ref))!;
+            self.hash_recipes(h.ref, forwarding.ref, self.direct_view(id)!);
+            contract_words(h.ref, null);
+            contract_words(h.ref, null);
+            h.write_u32(0u32);
+        }
+        h.finish_128()
+    }
+}
+
+fn signature_fixture(
+    .padding: bool = false,
+    .abi: str = "C",
+    .phase: bool = false,
+    .operation: u8 = 1u8,
+    .outcome: u32 = 1u32,
+    .proved: bool = false,
+    .pending: bool = false,
+) -> luna_base.Digest128 {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    if padding {
+        let _ = fc.ref.strings.intern("unrelated").unwrap();
+    }
+    let id = fc.ref.decls.add(.name = fc.ref.strings.intern("hook").unwrap());
+    let term = TermId.ty_u32;
+    std
+        .panic
+        .assert(fc.ref.decls.set_signature(id, luna_pool.TypeId.from_term(fc.ref.pool, term).unwrap()));
+    let label = fc.ref.strings.intern(abi).unwrap();
+    std.panic.assert(fc.ref.decls.set_call_attributes(id, label, phase));
+    std.panic.assert(fc.ref.decls.set_effect_abi(id, operation));
+    std
+        .panic
+        .assert(
+            fc
+                .ref
+                .decls
+                .set_contract(id, [outcome].as_slice(), .proved_empty = proved, .pending_spec = pending),
+        );
+    var pt = PerThread<fc.ref>.new(0u16);
+    let key = AnalUnit.of(.decl_sig, id.raw_u32());
+    let product = pt.ensure_unit(key, |worker, unit| worker.provide(unit)).unwrap();
+    std.panic.assert_eq(product.digest, fc.declaration_digest(id, term).unwrap());
+    product.digest
+}
+
+test signature_digest_covers_calling_convention_and_verification_boundary {
+    let base = signature_fixture();
+    std.panic.assert_eq(base, signature_fixture(.padding = true));
+    std.panic.assert(base != signature_fixture(.abi = "system"));
+    std.panic.assert(base != signature_fixture(.phase = true));
+    std.panic.assert(base != signature_fixture(.operation = 0u8));
+    std.panic.assert(base != signature_fixture(.outcome = 2u32));
+    std.panic.assert(base != signature_fixture(.proved = true));
+    std.panic.assert(base != signature_fixture(.pending = true));
+}
+
+test provisional_signature_tracks_clauses_before_verification {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let id = fc.ref.decls.add();
+    var source = publication.source_fixture(id, .fn_def);
+    std.panic.assert(fc.ref.decls.set_source(id, source));
+    let original = fc.declaration_digest(id, TermId.ty_u32).unwrap();
+    source.owner.body_hash = luna_base.Digest128.hash_str("implementation");
+    std.panic.assert(fc.refresh_source(id, source));
+    std.panic.assert_eq(original, fc.declaration_digest(id, TermId.ty_u32).unwrap());
+    source.owner.header_hash = luna_base.Digest128.hash_str("changed contract");
+    std.panic.assert(fc.refresh_source(id, source));
+    std.panic.assert(original != fc.declaration_digest(id, TermId.ty_u32).unwrap());
 }

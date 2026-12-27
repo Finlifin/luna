@@ -1,6 +1,7 @@
 {-
     `luna_pool` — SemanticPool 与两层类型表示显式导出入口。
 -}
+pub use canonical.DeclKeys;
 pub use inference.{FreezeErr, InferMark, InferTerm, InferTermId, InferenceArena, MetaId, MetaSlot}
 pub use pool.{CODE_EXPR_UNSAFE_BIT, MountedHandle, SemanticPool}
 pub use runtime_env.{EnvDeliverySource, OpenInstanceKey, RuntimeAtom, RuntimeAtomKind}

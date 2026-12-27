@@ -136,11 +136,12 @@ impl Revision {
 
         -- All HIR symbols were interned against this world. Keep that
         -- interner, but drop products whose declaration namespace changed.
-        fc.decls.* = luna_fcu.DenseDeclTable.new();
+        let (writer, reader) = luna_pool.DeclKeys.pair();
+        fc.decls.* = luna_fcu.DenseDeclTable.with_keys(fc.strings.symbol_keys().unwrap(), writer);
         fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
         fc.units.* = luna_fcu.UnitTable.new();
         fc.deps.* = luna_fcu.DepGraph.new();
-        fc.pool.* = luna_pool.SemanticPool.new();
+        fc.pool.* = luna_pool.SemanticPool.with_keys(fc.strings.symbol_keys().unwrap(), reader);
     }
 
     fn refresh(*self, fc: *Fcu, file: *FileHir, i: usize, range: ExtraSlice) -> bool {

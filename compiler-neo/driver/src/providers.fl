@@ -2,7 +2,7 @@
     Each product is published before the slot completes. A hit therefore
     observes the same declaration table as the worker that won the slot.
 -}
-use luna_base.{DeclId, Digest128, emit_diag}
+use luna_base.{DeclId, emit_diag}
 use luna_elab.{ElabErr, UnitInput}
 use luna_fcu.{AnalUnit, AnalUnitKind, Fcu, ImplIndexBuilder, Observation, PerThread, QueryErr, UnitResult}
 use luna_hir.HirItemTag;
@@ -44,11 +44,6 @@ fn header(
     }
 }
 
-fn product(fc: *Fcu, term: TermId) -> UnitResult {
-    let digest = Digest128.hash_bytes(fc.pool.content_hash(term).to_le_bytes().as_slice());
-    UnitResult { handle: term.raw_u32(), digest: digest }
-}
-
 fn provide_header(
     pt: *PerThread<fc>,
     input: UnitInput,
@@ -84,7 +79,10 @@ fn provide_header(
 
     let signature? = luna_pool.TypeId.from_term(fc.pool, sig) else { return error QueryErr.Failed; }
     return error QueryErr.Failed while not fc.decls.set_signature(id, signature);
-    product(fc, sig)
+    let digest = fc.declaration_digest(id, sig)! {
+        _ => return error QueryErr.Failed,
+    }
+    UnitResult { handle: sig.raw_u32(), digest: digest }
 }
 
 fn ensure_decl_sig(
@@ -244,7 +242,7 @@ fn ensure_const_val(
                     }
 
                     return error QueryErr.Failed while not fc.decls.set_const_value(id, frozen);
-                    product(fc, value)
+                    UnitResult { handle: value.raw_u32(), digest: fc.pool.canonical_term_digest(value) }
                 },
         )
 }

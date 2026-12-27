@@ -1,9 +1,9 @@
 {-
-    Position-independent key for the static FLIM term table. A reference
-    to the structural prefix or an import may be redirected to a sibling
-    image at mount time. Use a common marker for such operands, then
-    compare every candidate with its fully relocated payload. Declaration
-    anchors and their transitive children retain the local disk ordinal.
+    Probe with the original disk operands. A relocated child of the
+    structural prefix can now live in a sibling lane or the local pool.
+    At mount time we invert the import and prefix remaps, so a live key
+    can recover its exact disk ordinals without flattening all children
+    into one hash bucket. A candidate still compares the full payload.
 -}
 use encoding.{Info, PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term}
 use luna_base.StableHasher;
@@ -20,21 +20,15 @@ pub struct TermProbe {
     state: StableHasher,
     fields: Roles,
     inline_data: bool,
-    structural_end: u32,
     index: usize = 0usize,
 }
 
 impl TermProbe {
-    pub fn new(tag: RawTermTag, len: u32, structural_end: u32) -> Self {
+    pub fn new(tag: RawTermTag, len: u32, _structural_end: u32) -> Self {
         var h = StableHasher.new();
         h.write_u8(tag.code());
         h.write_u32(len);
-        Self {
-            state: h,
-            fields: Roles { tag: tag },
-            inline_data: len == 0u32,
-            structural_end: structural_end,
-        }
+        Self { state: h, fields: Roles { tag: tag }, inline_data: len == 0u32 }
     }
 
     fn kind(*self, word: u32) -> Word {
@@ -52,35 +46,22 @@ impl TermProbe {
         self.fields.step(i, word)
     }
 
-    fn feed(*self, kind: Word, word: u32) {
-        let bits = kind match {
-            .term if word >= 64u32 and (word < self.structural_end.* or word >= 0x8000_0000u32) => 64u32,
-            .decl if word >= 0x8000_0000u32 => u32.MAX,
-            _ => word,
-        }
-        self.state.write_u32(bits);
-    }
-
     pub fn push_disk(*self, disk: u32) {
-        let k = self.kind(disk);
-        self.feed(k, disk);
+        self.state.write_u32(disk);
     }
 
-    fn push_live(*self, image: *ReadonlyLane, live: u32) {
+    fn push_live(*self, image: *ReadonlyLane, live: u32) -> bool {
         let k = self.kind(live);
-        let word = k match {
-            .term if live >= 64u32 => {
-                if live >= image.term_base.* and live < image.term_end.* {
-                    live - image.term_base.* + 64u32
-                } else {
-                    u32.MAX
-                }
-            },
-            .decl => image.disk_decl(live).unwrap_or(u32.MAX),
-            .symbol => image.disk_symbol(live).unwrap_or(u32.MAX),
+        let disk? = k match {
+            .term if live >= 64u32 => image.disk_term(live),
+            .decl => image.disk_decl(live),
+            .symbol => image.disk_symbol(live),
             _ => live,
+        } else {
+            return false;
         }
-        self.feed(k, word);
+        self.push_disk(disk);
+        true
     }
 
     pub fn finish(*self) -> u64 = self.state.finish();
@@ -183,11 +164,11 @@ impl:probe ReadonlyLane {
     fn probe(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr ?TermId {
         var key = TermProbe.new(tag, words.len().as(u32), self.structural_end.*);
         if words.is_empty() {
-            key.push_live(self, data);
+            return null while not key.push_live(self, data);
         }
 
         for i in 0usize..words.len() {
-            key.push_live(self, words[i].*);
+            return null while not key.push_live(self, words[i].*);
         }
 
         let hash = key.finish();
@@ -232,5 +213,15 @@ impl:probe ReadonlyLane {
             pos = (pos + 16usize) % cap;
         }
         error PoolErr.InvalidMapping
+    }
+}
+
+test term_probes_distinguish_structural_and_imported_operands {
+    for raw in [64u32, 0x8000_0000u32] {
+        var left = TermProbe.new(RawTermTag.optional, 0u32, 70u32);
+        var right = TermProbe.new(RawTermTag.optional, 0u32, 70u32);
+        left.push_disk(raw);
+        right.push_disk(raw + 1u32);
+        std.panic.assert(left.finish() != right.finish());
     }
 }

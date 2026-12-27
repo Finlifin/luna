@@ -61,6 +61,7 @@ where
     diags: Vec<CompilerDiag>,
 
     impl use engine.epoch_queries;
+    impl use engine.signature_queries;
     impl use images.image_access;
 }
 
@@ -74,14 +75,18 @@ where
         modify(self) and kill(self.decls.storage) and io_effect();
 
     pub fn new(target: TargetSpec) -> !DecideAllocErr(alloc) Self {
-        let pool = SemanticPool<.A = A, .allocator = alloc>.new()!;
+        var strings = StringPool.with_keys();
+        let (writer, reader) = luna_pool.DeclKeys.pair();
+        let decls = DenseDeclTable.with_keys(strings.symbol_keys().unwrap(), writer);
+        let pool =
+            SemanticPool<.A = A, .allocator = alloc>.with_keys(strings.symbol_keys().unwrap(), reader)!;
         Self {
             target: target,
             units: UnitTable.new(),
             deps: DepGraph.new(),
             wait_graph: WaitGraph.new(),
-            strings: StringPool.new(),
-            decls: DenseDeclTable.new(),
+            strings: strings,
+            decls: decls,
             impl_index: FrozenImplIndex.new(),
             pool: pool,
             mounted_images: Vec<MappedFlimg, .A = A, .allocator = alloc>.new(),
@@ -175,4 +180,24 @@ impl PerThread<fcu> where quote fcu: *Fcu {
             pool_local: PoolLocal.new(),
         }
     }
+}
+
+test declaration_keys_are_independent_of_module_numbers_and_earlier_packages {
+    let target = TargetSpec.host_x86_64_linux();
+    var a = Fcu.new(target);
+    var b = Fcu.new(target);
+    let path_a = [a.ref.strings.intern("app.model").unwrap()];
+    let path_b =
+        [b.ref.strings.intern("vendor.other").unwrap(), b.ref.strings.intern("app.model").unwrap()];
+    a.ref.decls.bind_module_paths(path_a.as_slice());
+    b.ref.decls.bind_module_paths(path_b.as_slice());
+    let name_a = a.ref.strings.intern("Failure").unwrap();
+    let name_b = b.ref.strings.intern("Failure").unwrap();
+    let x = a.ref.decls.add(.name = name_a);
+    let z = b.ref.decls.add(.name = name_b);
+    let y = b.ref.decls.add(.name = name_b, .module = 1u32);
+    std.panic.assert(x != y and name_a != name_b);
+    let first = a.ref.pool.canonical_decl_key(x);
+    std.panic.assert_eq(first, b.ref.pool.canonical_decl_key(y));
+    std.panic.assert(first != b.ref.pool.canonical_decl_key(z));
 }

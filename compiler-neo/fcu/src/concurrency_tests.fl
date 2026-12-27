@@ -1504,3 +1504,81 @@ test manual_guard_participates_in_wait_chain {
         std.panic.assert_eq(fc.ref.units.status(key(i.as(u32))), UnitState.failed);
     }
 }
+
+fn error_package(path: str, name: str) -> luna_base.Digest256 {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let module = [fc.ref.strings.intern(name).unwrap()];
+    fc.ref.decls.bind_module_paths(module.as_slice());
+    let decl = fc.ref.decls.add(.name = fc.ref.strings.intern("Failure").unwrap(), .exported = true);
+    let term = fc.ref.pool.intern(luna_pool.RawTermTag.nominal_nullary, decl.raw_u32(), Slice<u32>.empty());
+    std
+        .panic
+        .assert(fc.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.ref.pool, term).unwrap()));
+    fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path).unwrap()
+}
+
+fn projected_error_package(
+    path: str,
+    module_name: str,
+    a: str,
+    a_digest: luna_base.Digest256,
+    b: str,
+    b_digest: luna_base.Digest256,
+) -> luna_base.Digest256 {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(a, a_digest).unwrap();
+    fc.mount_upstream_flimg(b, b_digest).unwrap();
+    let x = fc.signature(luna_base.DeclId.new(0u32).unwrap()).unwrap().unwrap().term();
+    let y = fc.signature(luna_base.DeclId.new(1u32).unwrap()).unwrap().unwrap().term();
+    std.panic.assert(fc.ref.pool.canonical_term_digest(x) != fc.ref.pool.canonical_term_digest(y));
+    let labels = [x, y];
+    let result = fc.ref.pool.error_result(luna_pool.TermId.ty_u32, labels.as_slice());
+    let decl = fc.ref.decls.add(.name = fc.ref.strings.intern(module_name).unwrap(), .exported = true);
+    std
+        .panic
+        .assert(fc.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.ref.pool, result).unwrap()));
+    let words = [2u32, x.raw_u32(), y.raw_u32()];
+    let row = fc.ref.pool.intern(luna_pool.RawTermTag.error_row, 0u32, words.as_slice());
+    let cert =
+        verify_summary
+            .FnVerificationSummary
+            .new(luna_pool.ErrorRowId.from_term(fc.ref.pool, row).unwrap(), luna_pool.EffectRowId.EMPTY);
+    let summary = cert.seal(fc.ref.pool, Slice<u32>.empty()).unwrap();
+    let records =
+        [publication.VerificationRecord { decl: decl, summary: summary, words: Slice<u32>.empty() }];
+    std.panic.assert(fc.ref.decls.publish_verified(fc.ref.pool, records.as_slice()));
+    fc.export_flimg(luna_base.PackageId.new(1u16).unwrap(), path).unwrap()
+}
+
+test relocated_sibling_errors_share_a_canonical_row_and_certificate {
+    let a = std.fmt.format("/tmp/luna-row-a-{}.flimg", std.process.id());
+    let b = std.fmt.format("/tmp/luna-row-b-{}.flimg", std.process.id());
+    let c = std.fmt.format("/tmp/luna-row-c-{}.flimg", std.process.id());
+    let d = std.fmt.format("/tmp/luna-row-d-{}.flimg", std.process.id());
+    let ka = error_package(a.as_str(), "alpha");
+    let kb = error_package(b.as_str(), "beta");
+    std.panic.assert(ka != kb);
+    let kc = projected_error_package(c.as_str(), "clientA", a.as_str(), ka, b.as_str(), kb);
+    let kd = projected_error_package(d.as_str(), "clientB", b.as_str(), kb, a.as_str(), ka);
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(b.as_str(), kb).unwrap();
+    fc.mount_upstream_flimg(a.as_str(), ka).unwrap();
+    fc.mount_upstream_flimg(c.as_str(), kc).unwrap();
+    fc.mount_upstream_flimg(d.as_str(), kd).unwrap();
+    let x = fc.signature(luna_base.DeclId.new(0u32).unwrap()).unwrap().unwrap().term();
+    let y = fc.signature(luna_base.DeclId.new(1u32).unwrap()).unwrap().unwrap().term();
+    let labels = [x, y, x];
+    let fresh = fc.ref.pool.error_result(luna_pool.TermId.ty_u32, labels.as_slice());
+    let left = luna_base.DeclId.new(2u32).unwrap();
+    let right = luna_base.DeclId.new(3u32).unwrap();
+    std.panic.assert_eq(fresh, fc.signature(left).unwrap().unwrap().term());
+    std.panic.assert_eq(fresh, fc.signature(right).unwrap().unwrap().term());
+    let first = fc.certificate(left).unwrap().unwrap();
+    let second = fc.certificate(right).unwrap().unwrap();
+    std.panic.assert_eq(first.summary.error_row, second.summary.error_row);
+    std.panic.assert_eq(first.summary.summary_hash, second.summary.summary_hash);
+    std.fs.remove_file(a.as_str()).unwrap();
+    std.fs.remove_file(b.as_str()).unwrap();
+    std.fs.remove_file(c.as_str()).unwrap();
+    std.fs.remove_file(d.as_str()).unwrap();
+}

@@ -19,7 +19,7 @@ use encoding.{
     reserved_tag,
     role,
 }
-use luna_base.{DeclId, ExtraSlice, StableHasher, SymId}
+use luna_base.{DeclId, ExtraSlice, SymId}
 use readonly.ReadonlyLane;
 use runtime_env.{OpenInstanceKey, RuntimeAtom}
 use slice_table.SliceTable;
@@ -67,6 +67,8 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     session: u64,
+    symbols: ?luna_base.SymbolKeys = null,
+    decl_keys: ?canonical.DeclKeys = null,
     local: LocalSlab<A, allocator>,
     shards: Vec<Shard<A, allocator>, .A = A, .allocator = allocator>,
     mounted: MountedTable<A, allocator>,
@@ -75,6 +77,7 @@ where
     key_lock: RwLock<usize>,
     keys: SliceTable<u32, A, allocator>,
 
+    impl use canonical.digests;
     impl use constructors.constructors;
     impl use layout.products;
     impl use environments.environments;
@@ -207,6 +210,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
 
         var to_register = Vec<Tuple<u64, TermId>, .A = A, .allocator = alloc>.new();
         self.canonicalize_prefix(image.ref, to_register.ref)!;
+        image.index_aliases()!;
 
         let is_unindexed = image.capacity == 0usize;
         let has_anchored = not is_unindexed and image.structural_end.as(usize) < image.count;
@@ -630,43 +634,14 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         true
     }
 
-    fn content_hash_or_installing(*self, id: TermId, installing: ?*ReadonlyLane) -> u64 {
-        if installing is img? do {
-            if img.disk_index_of(id) is disk? do {
-                return img.ready_hash(disk);
-            }
-        }
-        self.content_hash(id)
-    }
-
     fn hash_key_installing(
         *self,
         tag: RawTermTag,
         data: u32,
         words: Slice<u32>,
         installing: ?*ReadonlyLane,
-    ) -> u64 {
-        var hash = StableHasher.new();
-        hash.write_u8(tag.code());
-        hash.write_u64(words.len().as(u64));
-        if words.is_empty() {
-            if data_is_term(tag) {
-                hash.write_u64(self.content_hash_or_installing(TermId.from_raw(data).unwrap(), installing));
-            } else {
-                hash.write_u32(data);
-            }
-        }
-        var fields = Roles { tag: tag }
-        for i in 0usize..words.len() {
-            let word = words[i].*;
-            if fields.step(i, word) == .term {
-                hash.write_u64(self.content_hash_or_installing(TermId.from_raw(word).unwrap(), installing));
-            } else {
-                hash.write_u32(word);
-            }
-        }
-        hash.finish()
-    }
+    ) -> u64 =
+        canonical.low(self.digest_key(tag, data, words, installing));
 
     fn hash_key(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> u64 =
         self.hash_key_installing(tag, data, words, null);
@@ -690,7 +665,38 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         }
     }
 
+    -- Row members form a set. Most callers already supply canonical
+    -- order, so only a duplicate or inversion needs a scratch buffer.
     fn insert_term(
+        *self,
+        tag: RawTermTag,
+        data: u32,
+        words: Slice<u32>,
+        local: ?*PoolLocal,
+    ) -> ![AllocErr, PoolErr] TermId {
+        if
+            (tag matches .error_row or .effect_row)
+                and words.len() >= 3usize
+                and words[0usize].*.as(usize) == words.len() - 1usize
+        {
+            for i in 2usize..words.len() {
+                let a = TermId.from_raw(words[i - 1usize].*).unwrap();
+                let b = TermId.from_raw(words[i].*).unwrap();
+                continue while self.canonical_term_order(a, b) == .less;
+                var row = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(words.len())!;
+                for j in 0usize..words.len() {
+                    row.try_push(words[j].*)!;
+                }
+                let end = self.order_members(row.as_slice(), 1usize);
+                row.truncate(end);
+                row.set(0usize, (end - 1usize).as(u32));
+                return self.insert_ordered(tag, data, row.as_slice(), local);
+            }
+        }
+        self.insert_ordered(tag, data, words, local)
+    }
+
+    fn insert_ordered(
         *self,
         tag: RawTermTag,
         data: u32,
@@ -702,7 +708,8 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                 return found;
             }
         }
-        let hash = self.hash_key(tag, data, words);
+        let digest = self.digest_key(tag, data, words, null);
+        let hash = canonical.low(digest);
         let shard = self.shards.get_ref(builtin.math.bit_and(hash, SHARD_MASK).as(usize)).unwrap();
 
         -- Fast read-only dedup probe avoids write-lock contention on both shard hits
@@ -738,8 +745,8 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         shard.reserve(1usize)!;
         let id = local match {
             cursor_local? =>
-                self.local.append_local(self.session.*, cursor_local, tag, data, words, hash, head)!,
-            null => self.local.append_shared(tag, data, words, hash, head)!,
+                self.local.append_local(self.session.*, cursor_local, tag, data, words, digest, head)!,
+            null => self.local.append_shared(tag, data, words, digest, head)!,
         }
         shard.install_local(hash, id)!;
         id

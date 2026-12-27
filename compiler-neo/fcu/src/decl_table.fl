@@ -157,7 +157,7 @@ unsafe impl Send for BodyRead {}
 unsafe impl Sync for BodyRead {}
 
 impl BodyRead {
-    pub fn view(*self) -> &self *BodyIr = unsafe { self.body.as_ptr() };
+    pub fn view(*self) -> &self *BodyIr = unsafe { self.body.as_ptr() }
 
     pub fn expr_count(*self) -> usize = self.view().expr_count();
 
@@ -177,6 +177,34 @@ impl DenseDeclTable {
             storage: RwLock<DeclColumns>.new(DeclColumns.new()),
             synth_hirs: RwLock<SynthHirStore>.new(SynthHirStore { entries: Vec<SynthHirEntry>.new() }),
         }
+
+    pub fn with_keys(symbols: luna_base.SymbolKeys, keys: luna_pool.DeclKeys) -> Self {
+        var columns = DeclColumns.new();
+        columns.symbols = symbols;
+        columns.decl_keys = keys;
+        Self {
+            published: headers.Headers.new(),
+            storage: RwLock<DeclColumns>.new(columns),
+            synth_hirs: RwLock<SynthHirStore>.new(SynthHirStore { entries: Vec<SynthHirEntry>.new() }),
+        }
+    }
+
+    -- Resolve the full package-qualified path before the first local
+    -- declaration is exposed. A reused table keeps its old namespace.
+    pub fn bind_module_paths(*self, paths: Slice<SymId>)
+    where
+        outcomes self.mutate_outcomes() and read(paths),
+    {
+        let guard = self.storage.write();
+        let columns = guard.as_ptr();
+        return while columns.len() != 0usize;
+        columns.module_paths.clear();
+        columns.module_paths.extend_from_slice(paths);
+        columns.member_counts.clear();
+        for _ in 0usize..paths.len() {
+            columns.member_counts.push(0usize);
+        }
+    }
 
     pub spec fn mutate_outcomes(*self) -> MemoryEffect =
         modify(self) and kill(self.storage) and io_effect();

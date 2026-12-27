@@ -23,7 +23,7 @@ fn save(pool: *SemanticPool, images: Slice<MappedFlimg>, root: TermId, path: str
     let arguments = [root];
     let head_term = pool.application(RawTermTag.nominal, DeclId.new(0u32).unwrap(), arguments.as_slice());
     let start = TermPlan.make(pool, 0u32)!;
-    let (plan, terms) = start.encode(pool)!;
+    let (plan, terms) = start.encode(2usize, pool)!;
     let disk = plan.term(root)!;
     var cert = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
     cert.flags = VerifyFlags.from_bits(0x4001u32);

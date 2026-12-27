@@ -6,7 +6,7 @@
     monotonic declaration-range binary search.
 -}
 use encoding.Info;
-use luna_base.ExtraSlice;
+use luna_base.{Digest128, ExtraSlice}
 use pages.Pages;
 use readonly.ReadonlyLane;
 use std.collections.HashMap;
@@ -46,10 +46,10 @@ const MOUNT_DIR_L2_LEN: usize = 1024usize;
 const MOUNT_DIR_L2_MASK: usize = 1023usize;
 const MOUNT_DIR_MAX_BLOCKS: usize = 32768usize;
 
--- Keep all 5 fields of a term row in a single 24-byte entry so every lookup
+-- Keep all 5 fields of a term row in a single 32-byte entry so every lookup
 -- touches one cache line instead of four separate arrays.
 struct RowEntry {
-    hash: u64,
+    hash: Digest128,
     data: u32,
     len: u32,
     chain: ?TermId,
@@ -59,7 +59,13 @@ struct RowEntry {
 derive Clone, Copy for RowEntry;
 
 impl RowEntry {
-    const EMPTY: Self = Self { hash: 0u64, data: 0u32, len: 0u32, chain: null, tag: RawTermTag.primitive }
+    const EMPTY: Self = Self {
+        hash: Digest128.ZERO,
+        data: 0u32,
+        len: 0u32,
+        chain: null,
+        tag: RawTermTag.primitive,
+    }
 }
 
 -- Single 16,384-term chunk with its own independent extra word buffer.
@@ -271,7 +277,7 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
     ^attrs.compilation.inline_always
     fn lookup(*self, id: TermId) -> ?Info {
         let e? = self.entry_at(id) else { return null; }
-        Info { tag: e.tag, data: e.data, len: e.len, hash: e.hash }
+        Info { tag: e.tag, data: e.data, len: e.len, hash: canonical.low(e.hash) }
     }
 
     ^attrs.compilation.inline_always
@@ -281,7 +287,7 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn data_of(*self, id: TermId) -> u32 = self.entry_at(id).unwrap().data;
 
     ^attrs.compilation.inline_always
-    fn content_hash(*self, id: TermId) -> u64 = self.entry_at(id).unwrap().hash;
+    fn content_hash(*self, id: TermId) -> u64 = canonical.low(self.entry_at(id).unwrap().hash);
 
     ^attrs.compilation.inline_always
     fn extra_slice(*self, id: TermId) -> ExtraSlice {
@@ -373,7 +379,7 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
         tag: RawTermTag,
         data: u32,
         words: Slice<u32>,
-        hash: u64,
+        hash: Digest128,
         prev: ?TermId,
     ) -> !AllocErr TermId {
         for _ in 0usize..2usize {
@@ -426,7 +432,7 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
         tag: RawTermTag,
         data: u32,
         words: Slice<u32>,
-        hash: u64,
+        hash: Digest128,
         prev: ?TermId,
     ) -> !AllocErr TermId {
         if local.pool_session.* == 0u64 {
@@ -445,7 +451,7 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
         tag: RawTermTag,
         data: u32,
         words: Slice<u32>,
-        hash: u64,
+        hash: Digest128,
         prev: ?TermId,
     ) -> !AllocErr TermId {
         let guard = self.shared_writer.lock();

@@ -428,7 +428,8 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                             .local = local,
                         );
                 }
-                var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(3usize + flat_slice.len())!;
+                var words =
+                    Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(3usize + flat_slice.len())!;
                 words.try_push(list_ty.raw_u32())!;
                 words.try_push(u32.MAX)!;
                 words.try_push(flat_slice.len().as(u32))!;
@@ -492,10 +493,10 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
                 return self.try_intern(RawTermTag.error_qualified, 0u32, single.as_slice(), .local = local);
             }
         }
+
         -- Fast stack path for small error rows (up to 14 flat error labels).
         if errors.len() <= 8usize {
             var w = Array<u32, 16usize>.from_repeat(0u32);
-            var h_arr = Array<u64, 16usize>.from_repeat(0u64);
             var count = 2usize;
             var core = result;
             var ok = true;
@@ -532,33 +533,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             }
             if ok {
                 w[0usize].* = core.raw_u32();
-                var end = 2usize;
-                for i in 2usize..count {
-                    let word = w[i].*;
-                    let h = self.content_hash(TermId.from_raw(word).unwrap());
-                    var j = end;
-                    var duplicate = false;
-                    while j > 2usize {
-                        let prev = w[j - 1usize].*;
-                        if prev == word {
-                            duplicate = true;
-                            break;
-                        }
-                        let ph = h_arr[j - 1usize].*;
-                        break while ph < h or (ph == h and prev < word);
-                        j -= 1usize;
-                    }
-                    continue while duplicate;
-                    var pos = end;
-                    while pos > j {
-                        w[pos].* = w[pos - 1usize].*;
-                        h_arr[pos].* = h_arr[pos - 1usize].*;
-                        pos -= 1usize;
-                    }
-                    w[j].* = word;
-                    h_arr[j].* = h;
-                    end += 1usize;
-                }
+                let end = self.order_members(w.as_slice().slice(0usize, count).unwrap(), 2usize);
                 return core while end == 2usize;
                 w[1usize].* = (end - 2usize).as(u32);
                 return self
@@ -588,43 +563,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             self.push_error_item(errors[i].*, words.ref, 0u32)!;
         }
 
-        -- Small sorted set, deterministic structural hashes across worker lanes.
-        var hashes = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(words.len())!;
-        hashes.try_push(0u64)!;
-        hashes.try_push(0u64)!;
-        var end = 2usize;
-        for i in 2usize..words.len() {
-            let word = words.get(i).unwrap();
-            let h = self.content_hash(TermId.from_raw(word).unwrap());
-            var j = end;
-            var duplicate = false;
-
-            while j > 2usize {
-                let prev = words.get(j - 1usize).unwrap();
-                if prev == word {
-                    duplicate = true;
-                    break;
-                }
-
-                let ph = hashes.get(j - 1usize).unwrap();
-                break while ph < h or (ph == h and prev < word);
-                j -= 1usize;
-            }
-
-            continue while duplicate;
-            hashes.try_push(0u64)!;
-            var pos = end;
-            while pos > j {
-                words.set(pos, words.get(pos - 1usize).unwrap());
-                hashes.set(pos, hashes.get(pos - 1usize).unwrap());
-                pos -= 1usize;
-            }
-
-            words.set(j, word);
-            hashes.set(j, h);
-            end += 1usize;
-        }
-
+        let end = self.order_members(words.as_slice(), 2usize);
         words.truncate(end);
         return core while end == 2usize;
         words.set(1usize, (end - 2usize).as(u32));
