@@ -462,21 +462,21 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         fc.pool.try_instantiate(TypeRef.with_env(repr, t.env), args.as_slice()).unwrap()
     }
 
-    -- Enforce DR-0021 representation visibility and `Linear`/`Drop` safety on
-    -- direct `newtype` wrap/unwrap (`Underlying <-> Newtype`):
-    -- - `newtype Name = Underlying` keeps representation private to its defining
-    --   module subtree unless declared `= pub Underlying` (`repr_visibility == .public`).
-    -- - `Linear` newtypes allow representation conversion ONLY inside their defining module subtree.
-    -- - `Drop` newtypes forbid unwrapping via `.as(Underlying)` in safe code.
-    fn check_newtype_repr_access(*self, nt_ty: TypeRef, is_unwrap: bool) -> !ElabErr void {
-        let nt_decl? = self.nominal(nt_ty.core) else { return; }
-        let def_file? = self.input.*.for_decl(nt_decl) else { return; }
-        let nt_owner? = def_file.owner(nt_decl) else { return; }
-        return while nt_owner.item_tag != .newtype_def;
-
+    -- An image contains no source scopes for the consumer. Its public
+    -- representation bit is the only exported conversion permission.
+    fn newtype_access(*self, nt_decl: luna_base.DeclId) -> !ElabErr Tuple<bool, bool, luna_base.SymId> {
+        let def_file? = self.input.*.for_decl(nt_decl) else {
+            let info = fc.metadata(nt_decl)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            return error ElabErr.InvalidDeclaration while info.kind != .transparent;
+            return (false, fc.field_is_public(nt_decl, 0usize), info.name);
+        }
+        let nt_owner = def_file.owner(nt_decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return error ElabErr.InvalidDeclaration while nt_owner.item_tag != .newtype_def;
         let caller_id = self.source_owner();
-        let caller_file? = self.input.*.for_decl(caller_id) else { return; }
-        let caller_owner? = caller_file.owner(caller_id) else { return; }
+        let caller_file = self.input.*.for_decl(caller_id).ok_or(ElabErr.InvalidDeclaration)!;
+        let caller_owner = caller_file.owner(caller_id).ok_or(ElabErr.InvalidDeclaration)!;
 
         let same_pkg = def_file.hir.pkg.* == caller_file.hir.pkg.*;
         var in_defining_mod = same_pkg and nt_owner.module == caller_owner.module;
@@ -504,25 +504,33 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             .private_vis => in_defining_mod or in_strategy,
         }
 
+        return (in_defining_mod, repr_visible, nt_owner.name);
+    }
+
+    -- Enforce DR-0021 representation visibility and `Linear`/`Drop` safety on
+    -- direct `newtype` wrap/unwrap (`Underlying <-> Newtype`):
+    -- - `newtype Name = Underlying` keeps representation private to its defining
+    --   module subtree unless declared `= pub Underlying` (`repr_visibility == .public`).
+    -- - `Linear` newtypes allow representation conversion ONLY inside their defining module subtree.
+    -- - `Drop` newtypes forbid unwrapping via `.as(Underlying)` in safe code.
+    fn check_newtype_repr_access(*self, nt_ty: TypeRef, is_unwrap: bool) -> !ElabErr void {
+        let nt_decl? = self.nominal(nt_ty.core) else { return; }
+        let (in_defining_mod, repr_visible, name) = self.newtype_access(nt_decl)!;
         let u = self.unit.*;
-        var is_linear = false;
-        var has_custom_drop = false;
-        if
-            luna_resolution
-                .classify_resource_traits(
-                    self.pt.*,
-                    nt_ty,
-                    u.overlay,
-                    u.inf,
-                    u.ptc,
-                    .include_sync_markers = false,
-                ) is traits! do
-        {
-            is_linear = traits.is_linear;
-            has_custom_drop = traits.has_custom_drop;
+        let traits = luna_resolution
+            .classify_resource_traits(
+                self.pt.*,
+                nt_ty,
+                u.overlay,
+                u.inf,
+                u.ptc,
+                .include_sync_markers = false,
+            )! {
+            .BudgetExceeded => return error ElabErr.BudgetExhausted,
+            _ => return error ElabErr.UnresolvedMandatoryObligation,
         }
-        let nt_name = fc.strings.get(nt_owner.name).unwrap_or("_");
-        if is_linear and not in_defining_mod {
+        let nt_name = fc.strings.get(name).unwrap_or("_");
+        if traits.is_linear and not in_defining_mod {
             let msg =
                 std
                     .fmt
@@ -542,7 +550,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     );
             return error self.reject(.InvalidExpression, luna_base.diag_codes.E2271, msg.as_str());
         }
-        if is_unwrap and has_custom_drop and not self.unsafe_access() {
+        if is_unwrap and traits.has_custom_drop and not self.unsafe_access() {
             let msg =
                 std
                     .fmt

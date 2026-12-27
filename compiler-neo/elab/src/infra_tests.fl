@@ -2613,3 +2613,70 @@ test returned_refcell_preserves_the_pointer_place_and_rejects_nonpointers {
     }
     std.panic.assert(invalid matches error .InvalidType);
 }
+
+fn check_mounted_expression(path: str, key: luna_base.Digest256, text: str, expected: u16) {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(path, key).unwrap();
+    let hir = frontend(text, fc.ref.strings);
+    let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u16);
+    register(input, pt.ref);
+    var unit = UnitElab.new(input.decl(0usize).unwrap());
+    sigs.bind_parameters<fc.ref>(input, unit.ref).unwrap();
+    unit.ref.overlay.register(.resource(.linear), find(fc.ref, input, "Linear"));
+    unit.ref.overlay.register(.resource(.drop), find(fc.ref, input, "Drop"));
+    var code = 0u16;
+    let expr = exprs.elaborate_body(pt.ref, input, unit.ref)# {
+        emit_diag(d) => code = d.code.number,
+    }
+    if code != expected or expr.is_err() != (expected != 0u16) {
+        std.panic.panic("mounted expression {} expected {} got {}", text, expected, code);
+    }
+}
+
+test mounted_fields_and_representations_enforce_access_without_source {
+    let path = std.fmt.format("/tmp/luna-mounted-access-{}.flimg", std.process.id());
+    let key = do {
+        let source =
+            "pub struct Pair where T { pub left: T, right: u32, } "
+            "pub union Bits { pub word: u32, raw: u64, } "
+            "pub newtype Secret = u32; pub newtype Visible = pub u32; "
+            "pub newtype Permit = pub u32; pub newtype Guard = pub u32; "
+            "pub trait Linear {} impl Linear for Permit {} "
+            "pub trait Drop {} impl Drop for Guard {}";
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+        let hir = frontend(source, fc.ref.strings);
+        let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
+        do {
+            var pt = PerThread<fc.ref>.new(0u16);
+            register(input, pt.ref);
+        }
+        var builder = ImplIndexBuilder.new();
+        let collected = collect_impls(fc.ref, input, builder.ref)# {
+            emit_diag(d) => std.panic.panic("mounted impl {} {}", d.code.number, d.message.as_str()),
+        }
+        collected.unwrap();
+        fc.ref.impl_index.* = builder.freeze();
+        fc.export_flimg(hir.pkg, path.as_str()).unwrap()
+    }
+    let hidden = luna_base.diag_codes.E2271.number;
+    let active = luna_base.diag_codes.E2272.number;
+    let drop = luna_base.diag_codes.E2269.number;
+    let p = path.as_str();
+    check_mounted_expression(p, key, "fn f(x: Pair<bool>) -> bool { x.left }", 0u16);
+    check_mounted_expression(p, key, "fn f(x: Pair<bool>) -> u32 { x.right }", hidden);
+    check_mounted_expression(p, key, "fn f(x: Bits) -> u32 { x.word }", active);
+    check_mounted_expression(p, key, "fn f(x: Bits) -> u32 { unsafe { x.word } }", 0u16);
+    check_mounted_expression(p, key, "fn f(x: Bits) -> u64 { unsafe { x.raw } }", hidden);
+    check_mounted_expression(p, key, "fn f() -> Bits { Bits { word: 1u32 } }", 0u16);
+    check_mounted_expression(p, key, "fn f(x: u32) -> Secret { x.as(Secret) }", hidden);
+    check_mounted_expression(p, key, "fn f(x: Secret) -> u32 { x.as(u32) }", hidden);
+    check_mounted_expression(p, key, "fn f(x: u32) -> Visible { x.as(Visible) }", 0u16);
+    check_mounted_expression(p, key, "fn f(x: Visible) -> u32 { x.as(u32) }", 0u16);
+    check_mounted_expression(p, key, "fn f(x: u32) -> Permit { x.as(Permit) }", hidden);
+    check_mounted_expression(p, key, "fn f(x: Permit) -> u32 { x.as(u32) }", hidden);
+    check_mounted_expression(p, key, "fn f(x: Guard) -> u32 { x.as(u32) }", drop);
+    check_mounted_expression(p, key, "fn f(x: Guard) -> u32 { unsafe { x.as(u32) } }", 0u16);
+    std.fs.remove_file(p).unwrap();
+}

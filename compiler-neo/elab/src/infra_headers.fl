@@ -370,10 +370,12 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
 
     var terms = Vec<TermId>.new();
     var names = Vec<luna_base.SymId>.new();
+    var public_fields = Vec<bool>.new();
     if kind == .transparent {
         let representation = binder.owner.body.*.ok_or(ElabErr.InvalidType)!;
         terms.push(binder.resolve(representation)!);
         names.push(luna_base.SymId.empty);
+        public_fields.push(binder.owner.repr_visibility.* == .public);
     }
 
     var has_quote = false;
@@ -389,6 +391,7 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
             .clause(.field) or .clause(.union_variant) => {
                 terms.push(binder.resolve(binder.child(edge, 0usize)!)!);
                 names.push(node.name.unwrap_or(luna_base.SymId.empty));
+                public_fields.push(node.flags == 1u16);
             },
             _ => {},
         }
@@ -422,6 +425,7 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
                 _ => return error ElabErr.BudgetExhausted,
             }
             names.push(sym);
+            public_fields.push(true);
         }
     }
 
@@ -435,6 +439,7 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
             decl,
             terms.as_slice(),
             .names = names.as_slice(),
+            .public_fields = public_fields.as_slice(),
             .kind = kind,
             .encoding = encoding,
             .has_quote_params = has_quote,

@@ -46,6 +46,38 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         args
     }
 
+    -- Generated records carry local comptime names. Published declarations
+    -- use the relocated field table and retain the exporting package's
+    -- visibility, independently of whether source is available here.
+    fn published_field_name(*self, decl: DeclId, index: usize, generated: ?TermId) -> !ElabErr SymId {
+        let names? = generated else {
+            return fc.field_name(decl, index).ok_or(ElabErr.InvalidDeclaration);
+        }
+        let raw = fc.pool.extra_word(names, index + 3usize).ok_or(ElabErr.InvalidType)!;
+        let sym = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
+        SymId.new(fc.pool.data_of(sym)).ok_or(ElabErr.InvalidType)!
+    }
+
+    fn check_union_field(*self, is_union: bool, constructing: bool) -> !ElabErr void {
+        if is_union and not constructing and not self.unsafe_access() {
+            return error self
+                .reject(
+                    .InvalidExpression,
+                    luna_base.diag_codes.E2272,
+                    "union field access requires an `unsafe` context",
+                    .hint = "verify which field is active before reading the union",
+                );
+        }
+    }
+
+    fn instantiate_field(*self, t: TypeRef, decl: DeclId, index: usize, field_type: TermId) -> !ElabErr Field {
+        let args = self.nominal_arguments(t)!;
+        let kind = fc.pool.try_instantiate(TypeRef.with_env(field_type, t.env), args.as_slice())! {
+            _ => return error ElabErr.InvalidType,
+        }
+        Field { index: index, decl: decl, t: kind }
+    }
+
     fn field(
         *self,
         t: TypeRef,
@@ -84,14 +116,24 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return error ElabErr.InvalidType;
         }
         let input? = self.input.*.for_decl(decl) else {
-            let names? = fc.decls.generated_names(decl) else { return error ElabErr.InvalidDeclaration; }
-            let count = fc.field_count(decl);
-            for i in 0usize..count {
-                let raw? = fc.pool.extra_word(names, i + 3usize) else { return error ElabErr.InvalidType; }
-                let sym_term? = TermId.from_raw(raw) else { return error ElabErr.InvalidType; }
-                continue while fc.pool.data_of(sym_term) != name.raw_u32();
-                let fty? = fc.field_type(decl, i) else { return error ElabErr.InvalidType; }
-                return Field { index: i, decl: decl, t: TypeRef.with_env(fty, t.env) }
+            let meta = fc.metadata(decl)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            let is_union = meta.kind == .shared_storage;
+            return error ElabErr.UnknownName while not is_union and not meta.is_struct;
+            let generated = fc.decls.generated_names(decl);
+            for i in 0usize..meta.fields.len_usize() {
+                continue while self.published_field_name(decl, i, generated)! != name;
+                if generated.is_none() and not fc.field_is_public(decl, i) {
+                    let msg = std.fmt.format(
+                        "field `{}` is outside its visibility scope",
+                        fc.strings.get(name).unwrap_or("_"),
+                    );
+                    return error self.reject(.InvalidExpression, luna_base.diag_codes.E2271, msg.as_str());
+                }
+                self.check_union_field(is_union, constructing)!;
+                let fty = fc.field_type(decl, i).ok_or(ElabErr.InvalidType)!;
+                return self.instantiate_field(t, decl, i, fty);
             }
             return error ElabErr.UnknownName;
         }
@@ -152,15 +194,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
                     return error ElabErr.InvalidExpression;
                 }
-                if owner.item_tag == .union_def and not constructing and not self.unsafe_access() {
-                    return error self
-                        .reject(
-                            .InvalidExpression,
-                            luna_base.diag_codes.E2272,
-                            "union field access requires an `unsafe` context",
-                            .hint = "verify which field is active before reading the union",
-                        );
-                }
+                self.check_union_field(owner.item_tag == .union_def, constructing)!;
 
                 -- A signature may invoke a constructor before its record header
                 -- is published. Resolve in the defining binder without exposing
@@ -172,10 +206,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     binder.resolve(binder.child(edge, 0usize)!)!
                 }
 
-                let args = self.nominal_arguments(t)!;
-                let kind =
-                    fc.pool.try_instantiate(TypeRef.with_env(field_type, t.env), args.as_slice()).unwrap();
-                return Field { index: index, decl: decl, t: kind }
+                return self.instantiate_field(t, decl, index, field_type);
             }
 
             index += 1usize;
@@ -542,12 +573,13 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let decl = self.nominal(t.core).ok_or(ElabErr.InvalidType)!;
         let input? = self.input.*.for_decl(decl) else {
-            let names? = fc.decls.generated_names(decl) else { return error ElabErr.InvalidDeclaration; }
-            let count = fc.field_count(decl);
-            for i in 0usize..count {
-                let raw? = fc.pool.extra_word(names, i + 3usize) else { return error ElabErr.InvalidType; }
-                let sym_term? = TermId.from_raw(raw) else { return error ElabErr.InvalidType; }
-                keys.push(SymId.new(fc.pool.data_of(sym_term)).ok_or(ElabErr.InvalidType)!);
+            let meta = fc.metadata(decl)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            return error ElabErr.InvalidType while not meta.is_struct or meta.kind == .shared_storage;
+            let generated = fc.decls.generated_names(decl);
+            for i in 0usize..meta.fields.len_usize() {
+                keys.push(self.published_field_name(decl, i, generated)!);
             }
             return keys;
         }
