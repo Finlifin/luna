@@ -811,6 +811,88 @@ test soft_arith_128_f16_bf16_and_wide_bitvec {
     std.panic.assert_eq(back[0usize].*, 0xFu64);
 }
 
+test certified_stack_reserves_aligned_output_and_executable_bytes {
+    let receipt = StackReceipt.zeroed();
+    for (arch, limit) in [(RtTargetArch.x86_64, 696usize), (RtTargetArch.aarch64, 704usize)] {
+        let exact =
+            compute_cont_stack_layout_for_arch(
+                arch,
+                0x1400usize,
+                1024usize,
+                limit,
+                64usize,
+                false,
+                receipt,
+                .is_certified = true,
+            )
+                .unwrap();
+        std.panic.assert_eq(exact.output_addr, 0x16C0usize);
+        for (need, output) in [
+            (limit + 1usize, 64usize),
+            (896usize, 64usize),
+            (limit, 65usize),
+            (usize.MAX, 0usize),
+            (0usize, usize.MAX),
+        ] {
+            let short =
+                compute_cont_stack_layout_for_arch(
+                    arch,
+                    0x1400usize,
+                    1024usize,
+                    need,
+                    output,
+                    false,
+                    receipt,
+                    .is_certified = true,
+                );
+            std.panic.assert(short matches error RtErr.StackTooSmall);
+        }
+        let unaligned =
+            compute_cont_stack_layout_for_arch(
+                arch,
+                0x1401usize,
+                1024usize,
+                limit,
+                64usize,
+                false,
+                receipt,
+                .is_certified = true,
+            );
+        std.panic.assert(unaligned matches error RtErr.StackTooSmall);
+        let wrapped =
+            compute_cont_stack_layout_for_arch(
+                arch,
+                usize.MAX,
+                1024usize,
+                0usize,
+                0usize,
+                false,
+                receipt,
+                .is_certified = true,
+            );
+        std.panic.assert(wrapped matches error RtErr.StackTooSmall);
+        let system =
+            compute_cont_stack_layout_for_arch(
+                arch,
+                0x1400usize,
+                1024usize,
+                limit,
+                64usize,
+                false,
+                receipt,
+            );
+        std.panic.assert(system matches error RtErr.StackTooSmall);
+    }
+    std.panic.assert_eq(min_certified_slot_bytes(usize.MAX), usize.MAX);
+    var pool = unsafe { CertifiedSlabPool.new(512usize, .slab_bytes = 65536usize) }.unwrap();
+    std.panic.assert(pool.acquire_for_frame(512usize, 0usize) matches error RtErr.StackTooSmall);
+    std.panic.assert_eq(pool.active_slots(), 0usize);
+    let slot = pool.acquire_for_frame(128usize, 64usize).unwrap();
+    unsafe {
+        pool.release(slot);
+    }
+}
+
 test wide_shifts_preserve_overlapping_sources {
     for bits in [0usize, 1usize, 63usize, 64usize, 65usize, 127usize, 192usize, 256usize, usize.MAX] {
         let original = [0xF000_0000_0000_0001u64, 0x12u64, 0xABCDEFu64, 0x82u64];

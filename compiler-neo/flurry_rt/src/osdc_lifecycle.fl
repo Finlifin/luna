@@ -90,6 +90,7 @@ pub pure fn compute_cont_stack_layout(
     output_bytes: usize,
     is_custom_pool: bool,
     receipt: StackReceipt,
+    .is_certified: bool = false,
     .switch_frame_bytes: usize = switch_frame_bytes_for_arch(RtTargetArch.host()),
 ) -> !RtErr PreparedContLayout {
     let high =
@@ -101,12 +102,13 @@ pub pure fn compute_cont_stack_layout(
             output_bytes,
             is_custom_pool,
             receipt,
+            .is_certified = is_certified,
         )!;
     let aligned = builtin.math.bit_and(high, ALIGN_DOWN_16);
-    let record_addr = builtin.math.wrapping_sub(aligned, FRAME_RESERVE);
-    let out_raw = builtin.math.wrapping_sub(record_addr, output_bytes);
+    let record_addr = aligned - FRAME_RESERVE;
+    let out_raw = record_addr - output_bytes;
     let out_aligned = builtin.math.bit_and(out_raw, ALIGN_DOWN_16);
-    let initial_sp = builtin.math.wrapping_sub(out_aligned, switch_frame_bytes);
+    let initial_sp = out_aligned - switch_frame_bytes;
     PreparedContLayout { frame_addr: record_addr, output_addr: out_aligned, initial_sp: initial_sp }
 }
 
@@ -118,6 +120,7 @@ pub pure fn compute_cont_stack_layout_for_arch(
     output_bytes: usize,
     is_custom_pool: bool,
     receipt: StackReceipt,
+    .is_certified: bool = false,
 ) -> !RtErr PreparedContLayout {
     compute_cont_stack_layout(
         base_addr,
@@ -127,6 +130,7 @@ pub pure fn compute_cont_stack_layout_for_arch(
         is_custom_pool,
         receipt,
         .switch_frame_bytes = switch_frame_bytes_for_arch(arch),
+        .is_certified = is_certified,
     )
 }
 
