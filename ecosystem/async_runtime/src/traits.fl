@@ -45,12 +45,22 @@ pub trait Timer {
     fn sleep_until(*self, deadline: Instant) -> !AsyncRuntimeErr void;
 }
 
+-- Polling may register the waker. The byte storage is valid for this
+-- invocation only, including when the operation returns pending.
+spec fn poll_effect(io: MemoryView, waker: MemoryView) -> MemoryEffect {
+    modify(io, waker, .heap) and connect(io, waker) and system()
+}
+
 pub trait AsyncReader {
-    fn poll_read(*self, buf: Slice<u8>, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<usize>;
+    fn poll_read(*self, buf: Slice<u8>, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<usize>
+    where outcomes poll_effect(self, waker) and modify(buf);
 }
 
 pub trait AsyncWriter {
-    fn poll_write(*self, buf: Slice<u8>, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<usize>;
-    fn poll_flush(*self, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<void>;
-    fn poll_close(*self, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<void>;
+    fn poll_write(*self, buf: Slice<u8>, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<usize>
+    where outcomes poll_effect(self, waker) and read(buf);
+    fn poll_flush(*self, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<void>
+    where outcomes poll_effect(self, waker);
+    fn poll_close(*self, waker: *dyn WakerHandle) -> !AsyncRuntimeErr PollState<void>
+    where outcomes poll_effect(self, waker);
 }
