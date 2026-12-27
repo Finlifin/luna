@@ -126,6 +126,8 @@ pub enum HirTakeViewKind {
     multi_deref,          -- p'multi_deref
     dst_deref,            -- p'dst_deref
     take_drop_outcomes,   -- value'drop_outcomes
+    take_unfold,          -- value'unfold or value'unfold(predicate_name)
+    take_fold,            -- value'fold or value'fold(predicate_name)
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirTakeViewKind;
@@ -678,6 +680,8 @@ impl HirTakeViewKind {
             .take_call_outcomes => 14u8,
             .take_call_view => 15u8,
             .take_drop_outcomes => 16u8,
+            .take_unfold => 17u8,
+            .take_fold => 18u8,
         }
     }
 }

@@ -319,6 +319,8 @@ fn take_kind(code: u32) -> ?HirTakeViewKind {
         14u32 => HirTakeViewKind.take_call_outcomes,
         15u32 => HirTakeViewKind.take_call_view,
         16u32 => HirTakeViewKind.take_drop_outcomes,
+        17u32 => HirTakeViewKind.take_unfold,
+        18u32 => HirTakeViewKind.take_fold,
         _ => null,
     }
 }

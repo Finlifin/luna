@@ -23,6 +23,8 @@ pure fn kind_of(text: str) -> ?HirTakeViewKind {
     text match {
         "builtin" => .builtin_sym,
         "old" => .take_old,
+        "unfold" => .take_unfold,
+        "fold" => .take_fold,
         "cell" => .take_cell,
         "refcell" => .take_ref_cell,
         "reach" => .take_reach,
@@ -68,6 +70,8 @@ where
         return null while cast and kind != HirTakeViewKind.take_intrinsic;
         return null while called
             and kind != HirTakeViewKind.take_intrinsic
+            and kind != HirTakeViewKind.take_unfold
+            and kind != HirTakeViewKind.take_fold
             and kind != HirTakeViewKind.take_ref_cell;
         ViewPlan {
             kind: kind,
@@ -89,6 +93,35 @@ where
         let ast = self.ast.*;
         if plan.kind == HirTakeViewKind.builtin_sym and ast.tag(plan.operand) != AstTag.expr_symbol {
             return self.complain(node, "expected a symbol before 'builtin");
+        }
+        if plan.kind == HirTakeViewKind.take_intrinsic and plan.call.is_none() {
+            return self.complain(node, "'intrinsic requires a direct argument list");
+        }
+        if plan.kind matches .take_call_view or .take_call_outcomes {
+            -- Parentheses disappear during lowering. Only an ordinary
+            -- application is a callback observation in the grammar.
+            var subject = plan.operand;
+            while ast.tag(subject) == AstTag.expr_paren {
+                let inner? = ast.child(subject, 0usize) else { break; }
+                subject = inner;
+            }
+            if ast.tag(subject) != AstTag.expr_call {
+                return self.complain(node, "a callback projection requires a call expression");
+            }
+        }
+        if plan.kind matches .take_unfold or .take_fold {
+            let call? = plan.call else { return; }
+            if ast.child_count(call) == 2usize {
+                var arg = ast.child(call, 1usize).unwrap();
+                while ast.tag(arg) == AstTag.expr_projection {
+                    let base? = ast.child(arg, 0usize) else { break; }
+                    arg = base;
+                }
+                if ast.tag(arg) matches .expr_ident? or .expr_self_cap? {
+                    return;
+                }
+            }
+            return self.complain(node, "expected a single predicate name or a bare fold or unfold view");
         }
         return while plan.kind != HirTakeViewKind.take_ref_cell;
         let call? = plan.call else { return; }

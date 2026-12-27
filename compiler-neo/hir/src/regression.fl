@@ -137,6 +137,40 @@ test drop_outcomes_preserves_the_operand_and_has_a_distinct_projection {
     std.panic.assert(text.as_str().contains("(take_drop_outcomes "));
 }
 
+test predicate_views_preserve_their_selector_across_snapshots {
+    var pool = StringPool.new();
+    let source = "verified fn check_inv(x: T) { x'unfold; x'fold; x'unfold(inv); x'fold(api.inv); }";
+    let hir = build(source, pool.ref);
+    var symbols = Vec<SymId>.new();
+    for i in 0usize..pool.len() {
+        symbols.push(SymId.new(i.as(u32)).unwrap());
+    }
+    var words = Vec<u32>.new();
+    snapshot.append_hir_words(hir.ref, words.ref);
+    let copy = snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice()).unwrap();
+    std.panic.assert_eq(view_count(copy.ref, .take_unfold), 2usize);
+    std.panic.assert_eq(view_count(copy.ref, .take_fold), 2usize);
+    var selected = 0usize;
+    for i in 0usize..copy.node_count() {
+        let node = copy.node(HirNodeId.new(i).unwrap()).unwrap();
+        let view? = node.view else { continue; }
+        std.panic.assert_eq(node.children.len_usize(), view.called.select(2usize, 1usize));
+        if view.called {
+            selected += 1usize;
+            let arg = copy.edge(node.children, 1usize).unwrap();
+            std.panic.assert_eq(copy.node(arg).unwrap().name, pool.lookup("inv"));
+        }
+    }
+    std.panic.assert_eq(selected, 2usize);
+}
+
+test callback_views_require_an_application_even_under_grouping {
+    var pool = StringPool.new();
+    let hir = build("fn observe() { (f()'call_view, (f(x))'call_outcomes) }", pool.ref);
+    std.panic.assert_eq(view_count(hir.ref, .take_call_view), 1usize);
+    std.panic.assert_eq(view_count(hir.ref, .take_call_outcomes), 1usize);
+}
+
 test dedicated_view_kinds {
     var pool = StringPool.new();
     let source =
@@ -690,6 +724,14 @@ test lowering_classifies_rejected_forms {
     let cases =
         [
             ("fn f() { x'unknown }", diag_codes.E5001),
+            ("fn f() { tag'intrinsic }", diag_codes.E5002),
+            ("fn f() { (tag'intrinsic)(x) }", diag_codes.E5002),
+            ("fn f() { x'call_view }", diag_codes.E5002),
+            ("fn f() { (x)'call_outcomes }", diag_codes.E5002),
+            ("fn f() { x'unfold() }", diag_codes.E5002),
+            ("fn f() { x'fold(inv, other) }", diag_codes.E5002),
+            ("fn f() { x'unfold(1) }", diag_codes.E5002),
+            ("fn f() { x'fold(make().inv) }", diag_codes.E5002),
             ("fn f() { x'refcell(0, 1) }", diag_codes.E5002),
             ("fn f() where ...Ts {}", diag_codes.E5003),
             ("fn f(.limit: u32) {}", diag_codes.E5004),
