@@ -115,12 +115,19 @@ where
 {
     let op = operation(graph, p).ok_or(FlowErr.MalformedPacket)!;
     let v0 = graph.packet_val_in(p, 0usize).ok_or(FlowErr.MalformedPacket)!;
+    -- The validated operation has at most three inputs. Finish
+    -- reading the remap before emitting any constants into the graph.
     var args = [v0, v0, v0];
+    var literals: Array<?bool, 3> = [null, null, null];
     for i in 0usize..p.val_in.len_usize() {
         let v = graph.packet_val_in(p, i).ok_or(FlowErr.MalformedPacket)!;
-        let mapped = lookup_val_remap(keys, vals, v);
-        if mapped == v {
-            let truth = literal(graph, v).ok_or(FlowErr.MalformedPacket)!;
+        args[i].* = lookup_val_remap(keys, vals, v);
+        if args[i].* == v {
+            literals[i].* = literal(graph, v).ok_or(FlowErr.MalformedPacket)!;
+        }
+    }
+    for i in 0usize..p.val_in.len_usize() {
+        if literals[i].* is truth? do {
             -- Build true at the vector width, independent of the IV type.
             let c = try_emit_const_int(graph, region, vec_ty, 0u64, out)!;
             let zero = try_emit_simd_op(graph, region, vec_ty, SimdSubOp.splat.code(), bits, lanes, 0u32, [c].as_slice(), out)!;
@@ -129,8 +136,6 @@ where
             } else {
                 zero
             }
-        } else {
-            args[i].* = mapped;
         }
     }
     try_emit_simd_op(graph, region, vec_ty, op.code(), bits, lanes, 0u32, args.as_slice().slice(0usize, p.val_in.len_usize()).unwrap(), out)

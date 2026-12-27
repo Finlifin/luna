@@ -1661,7 +1661,7 @@ impl:calls FlowLowerer {
                 or term == TermId.ty_u32
                 or term == TermId.ty_u64
                 or term == TermId.ty_usize
-                or pool.tag_of(term) == RawTermTag.pointer;
+                or self.fc.*.pool.tag_of(term) == RawTermTag.pointer;
         return term while is_gpr_scalar;
         null
     }
@@ -2396,13 +2396,14 @@ impl:calls FlowLowerer {
         let op? = u.op_of(inst) else { return false; }
         return true while not op.is_packet();
         if op == .call_direct {
-            let synth? = self.effect_synth.* else { return false; }
+            return false while self.effect_synth.*.is_none();
             let view = IirInstView<.unit = u> { id: inst }
             let .call_direct(c) = view else { return false; }
             let ty? = u.ty_of(inst) else { return false; }
             return false while self.fc.*.pool.tag_of(ty.term()) == .effect_qualified
                 or self.unit_syms.*.callee_takes_ctx(u.callee_for(inst), c.target);
             let sym = self.lookup_inst_callee_symbol(inst, c.target);
+            let synth? = self.effect_synth.* else { return false; }
             return false while not synth.closed.contains(sym);
             let packet? = u.operands(inst) else { return false; }
             for i in 0usize..packet.inputs.len() {

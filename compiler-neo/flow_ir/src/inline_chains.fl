@@ -110,7 +110,10 @@ fn map_call(
     sources: Slice<Origin>,
     actuals: Slice<FlowValId>,
 ) -> ![AllocErr, FlowErr] Vec<StateChainId, .A = A, .allocator = alloc>
-where A: Type, requires A :- Allocator, quote alloc: lift *A
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes caller.mutate_outcomes(alloc) and read(sources, actuals),
 {
     var out = Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(sources.len())!;
     let shared = StateChainKind.mem_disjoint(0u32);

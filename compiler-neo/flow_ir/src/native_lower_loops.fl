@@ -427,15 +427,14 @@ impl:loops FlowLowerer {
 
     fn reserve_decision_subjects(*self, sw: Switch, span: ItemRelSpan) -> !LoweringErr usize {
         let base_len = self.decision_subjects.len();
-        let u = self.unit.*;
-        let pool = self.fc.*.pool;
         for i in 0u32..(sw.root + 1u32) {
             let idx? = DecisionIdx.new(i.as(usize)) else { continue; }
+            let u = self.unit.*;
             let d? = u.decision(sw, idx) else { continue; }
             if d.action is .new_subject { value, next: _ } do {
                 if self.find_decision_subject_slot_since(base_len, value).is_none() {
                     let vterm = u.ty_of(value).map(|t| t.term()).unwrap_or(TermId.ty_u64);
-                    let sz = flow_value_size_bytes(pool, self.layouts.*, vterm);
+                    let sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, vterm);
                     let slot = self.alloc_root_stack_slot(sz, span);
                     self
                         .decision_subjects

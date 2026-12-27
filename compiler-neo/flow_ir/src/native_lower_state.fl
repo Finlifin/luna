@@ -342,7 +342,7 @@ impl:state FlowLowerer {
         let tag = self.emit_mem_load(rid, base, disp, tag_ty, vol, span, origin);
         let word = self.ty_u64.*;
         self.emit_mem_store(rid, slot, tag, word, 0i32, false, span, origin);
-        let width = error_row_max_payload_bytes(pool, self.layouts.*, row);
+        let width = error_row_max_payload_bytes(self.fc.*.pool, self.layouts.*, row);
         if width < 8u32 {
             let zero = self.emit_const_int(rid, word, 0u64, span);
             self.emit_mem_store(rid, slot, zero, word, 8i32, false, span, origin);
@@ -1055,6 +1055,18 @@ impl:state FlowLowerer {
         let eff_ty = result_ty.unwrap_or(self.ty_unit.*);
         let single_ty = [eff_ty];
         let vout = if result_ty.is_some() { single_ty.as_slice() } else { Slice<TypeId>.empty() }
+        -- Packet emission may grow the graph. Keep normal branches
+        -- inline and preserve the full list for wider switches.
+        let count = child_rids.len();
+        var inline_ids = [rid, rid];
+        var extra_ids = Vec<FlowRegionId>.new();
+        if count <= inline_ids.len() {
+            for i in 0usize..count {
+                inline_ids[i].* = child_rids[i].*;
+            }
+        } else {
+            extra_ids.extend_from_slice(child_rids);
+        }
         let (nid, _) =
             self.emit_packet(rid, op, flags, eff_ty, vin, st_slice, vout, st_slice, aux, span, origin);
 
@@ -1064,8 +1076,8 @@ impl:state FlowLowerer {
             let st_words_all = st_words.as_slice();
             child_st = self.graph.push_extra_words(st_words_all.slice(0usize, pair.count).unwrap());
         }
-        for i in 0usize..child_rids.len() {
-            let crid = child_rids[i].*;
+        for i in 0usize..count {
+            let crid = if count <= inline_ids.len() { inline_ids[i].* } else { extra_ids[i].* }
             let crow? = self.graph.region_row(crid) else { return error LoweringErr.InvalidLowering; }
             var next = crow;
             next.owner_node = nid;

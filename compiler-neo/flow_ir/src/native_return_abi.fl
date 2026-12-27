@@ -133,9 +133,12 @@ fn references(plan: *HashMap<SymId, Candidate>, imports: Slice<SymId>) -> bool {
 }
 
 fn inspect(
-    plan: *HashMap<SymId, Candidate>, g: *FlowGraph, imports: Slice<SymId>, fast: bool,
+    plan: *HashMap<SymId, Candidate>, g: *FlowGraph, input: Slice<SymId>, fast: bool,
 ) {
-    return while not references(plan, imports);
+    return while not references(plan, input);
+    -- Removing candidates can retire the original symbol storage.
+    var imports = Vec<SymId>.new();
+    imports.extend_from_slice(input);
     var uses = Vec<u32>.new();
     for i in 0usize..g.node_count() {
         let id = FlowNodeId.from_index(i).unwrap();
