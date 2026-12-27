@@ -19,8 +19,9 @@ enum Prefix {
 derive Clone, Copy, Eq for Prefix;
 
 struct Alias {
-    symbol: u32,
+    symbol: ?u32,
     path: Prefix,
+    depth: usize,
 }
 
 derive Clone, Copy for Alias;
@@ -33,7 +34,7 @@ struct Paths {
     star_seen: bool = false,
     path: Prefix = .initial,
     symbol: u32 = 0u32,
-    glob: bool = false,
+    depth: usize = 0usize,
     group_stack: Array<
         Prefix,
         8> = [.initial, .initial, .initial, .initial, .initial, .initial, .initial, .initial],
@@ -44,13 +45,20 @@ impl Paths {
     fn next(*self, word: str, symbol: u32, names: Slice<Alias>) -> Prefix {
         if self.path.* == .initial {
             var i = names.len();
+            var wildcard: ?usize = null;
             while i > 0usize {
                 i -= 1usize;
                 let entry = names.get(i).unwrap();
+                if wildcard is level? do {
+                    break while entry.depth < level;
+                }
+                if entry.symbol.is_none() and (word == "raw" or word == "raw_aligned") {
+                    wildcard = entry.depth;
+                }
                 return entry.path while entry.symbol == symbol;
             }
             return .builtin_root while word == "builtin";
-            return .other while not self.glob.*;
+            return .other while wildcard.is_none();
         }
         if self.path.* == .builtin_root {
             return if word == "str" { Prefix.strings } else { Prefix.other }
@@ -67,7 +75,28 @@ impl Paths {
         quote alloc: lift *A,
     {
         if not self.expect_member.* and not self.star_seen.* {
-            names.try_push(Alias { symbol: self.symbol.*, path: self.path.* })!;
+            names.try_push(Alias { symbol: self.symbol.*, path: self.path.*, depth: self.depth.* })!;
+        }
+    }
+
+    -- Import groups use braces but do not introduce lexical scopes.
+    -- The same is true of the optional alias on a nested group.
+    fn boundary(
+        *self,
+        kind: TokenKind,
+        names: *Vec<Alias, .A = A, .allocator = alloc>,
+    ) where A: Type, requires A :- Allocator, quote alloc: lift *A
+    {
+        if kind == TokenKind.punct_lbrace {
+            return while self.active.* and self.imports.* and self.expect_member.*;
+            self.depth.* += 1usize;
+        } else if kind == TokenKind.punct_rbrace {
+            return while self.active.* and self.imports.* and self.group_depth.* > 0usize;
+            return while self.depth.* == 0usize;
+            self.depth.* -= 1usize;
+            while not names.is_empty() and names[names.len() - 1usize].depth.* > self.depth.* {
+                let _ = names.pop();
+            }
         }
     }
 
@@ -133,7 +162,7 @@ impl Paths {
         }
         if self.imports.* and self.expect_member.* and kind == .punct_star {
             if self.path.* == .strings {
-                self.glob.* = true;
+                names.try_push(Alias { symbol: null, path: .strings, depth: self.depth.* })!;
             }
             self.expect_member.* = false;
             self.star_seen.* = true;

@@ -555,7 +555,7 @@ impl Builder {
         }
         let changes = expand_file(
             ast.ref,
-            self.tree.expansions.as_slice(),
+            self.tree,
             module,
             strings,
             depth,

@@ -95,7 +95,7 @@ fn offset(id: TokenId, delta: u32) -> TokenId = TokenId.new(id.raw_u32() + delta
 
 fn expand_file(
     ast: *AstTree<map, file>,
-    trace: Slice<ExpansionRecord>,
+    tree: *ModuleTree,
     module: ModuleId,
     strings: *StringPool,
     depth: usize,
@@ -108,8 +108,10 @@ fn expand_file(
 ) -> #emit_diag !MacroErr ?Changes where quote map: *SourceMap, quote file: FileId {
     let source? = map.text(file) else { return error MacroErr.InvalidMacroArgument; }
     let path? = map.name(file) else { return error MacroErr.InvalidMacroArgument; }
+    let trace = tree.expansions.as_slice();
+    registry.locate(ast, module, caller, tree);
     var expander = MacroExpander { next: trace.len().as(u32) + 1u32 }
-    var scope = MacroScope.new(strings, registry, package, caller);
+    var scope = MacroScope.new(strings, registry, package, tree, module);
     var replacements = Vec<Replacement>.new();
     var output = String.new();
     var cursor = 0u64;
@@ -135,6 +137,8 @@ fn expand_file(
         let end = ast.token_span(last).unwrap().end().as(u64);
         let span = DiagSpan.new(file, start.as(u32), (end - start).as(u32));
 
+        continue while start < cursor;
+        scope.advance(ast, first.index());
         if tag == AstTag.item_macro_use {
             scope.import_item(ast, module, node, span, trace)#!;
             continue;
@@ -144,8 +148,6 @@ fn expand_file(
             return error failure(.InvalidMacroArgument, span, null, trace)#;
         }
 
-        -- Skip enclosing calls until the next pass if an inner call changed.
-        continue while start < cursor;
         var included_argument: ?DiagSpan = null;
         var declaration: ?DiagSpan = null;
         var provider_index: ?usize = null;

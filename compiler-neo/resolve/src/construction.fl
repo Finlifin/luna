@@ -8,11 +8,13 @@
     Handler output re-enters the ordinary parser and resolver.
 -}
 use diagnostics.{label, report}
-use luna_base.{DiagSpan, PackageId, SymId, Visibility, diag_codes, emit_diag}
+use luna_base.{DiagSpan, ModuleId, PackageId, SymId, Visibility, diag_codes, emit_diag}
 use macro_diagnostics.describe;
 use macros.{MacroBudget, MacroCallSite, MacroErr}
 use peg.Grammar;
-use source_map.FileId;
+use luna_syntax.{AstId, AstTag, AstTree}
+use scopes.ModuleTree;
+use source_map.{FileId, SourceMap}
 use std.prelude.*;
 use templates.pieces;
 
@@ -39,14 +41,20 @@ struct Prepared {
     provider: MacroProvider,
     dependencies: Vec<usize>,
     grammar: ?Grammar,
+    owner_module: ?ModuleId = null,
+    inline_owner: ?DiagSpan = null,
 }
 
 impl Prepared {
-    fn visible(*self, pkg: PackageId, file: FileId) -> bool {
+    fn visible(*self, tree: *ModuleTree, pkg: PackageId, module: ModuleId, site: DiagSpan) -> bool {
         let provider = self.provider;
         return true while provider.visibility.* == .public;
         return false while provider.owner.* != pkg;
-        provider.visibility.* == .package or provider.module_file.* == file
+        return true while provider.visibility.* == .package;
+        let owner? = self.owner_module.* else { return false; }
+        return false while not tree.descendant(module, owner);
+        let region? = self.inline_owner.* else { return true; }
+        region.file == site.file and region.start <= site.start and site.end() <= region.end()
     }
 
     fn invoke(*self, call: MacroCallSite, input: str, budget: *MacroBudget) -> !MacroErr String {
@@ -89,6 +97,40 @@ impl MacroRegistry {
         return error MacroErr.InvalidMacroImport while user >= self.entries.len()
             or prerequisite >= self.entries.len();
         self.entries[user].dependencies.push(prerequisite);
+    }
+
+    -- File modules are allocated parent first. Inline modules do not get
+    -- their final IDs until expansion finishes, so intersect the owning
+    -- file module with the innermost containing module in this snapshot.
+    fn locate(
+        *self,
+        ast: *AstTree<map, file>,
+        module: ModuleId,
+        physical: FileId,
+        tree: *ModuleTree,
+    ) where quote map: *SourceMap, quote file: FileId
+    {
+        for i in 0usize..self.entries.len() {
+            let entry = self.entries[i];
+            continue while entry.provider.visibility.* != .private_vis
+                or entry.provider.module_file.* != physical;
+            let site = origins.expanded(entry.provider.definition.*, tree.expansions.as_slice());
+            entry.owner_module.* = null;
+            entry.inline_owner.* = null;
+            continue while site.file != file or tree.get(module).unwrap().pkg != entry.provider.owner.*;
+            entry.owner_module.* = module;
+            -- The syntax arena is postorder. The first containing module
+            -- is the nearest ancestor, including nested inline modules.
+            for j in 0usize..ast.len() {
+                let node = AstId.new(j.as(u32)).unwrap();
+                continue while ast.tag(node) != AstTag.item_mod;
+                let first = ast.token_span(ast.first_token(node).unwrap()).unwrap();
+                let last = ast.token_span(ast.last_token(node).unwrap()).unwrap();
+                continue while first.start > site.start or last.end() < site.end();
+                entry.inline_owner.* = DiagSpan.new(file, first.start, last.end() - first.start);
+                break;
+            }
+        }
     }
 
     fn prepare(*self) -> #emit_diag !MacroErr void {

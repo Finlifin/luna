@@ -113,3 +113,23 @@ test raw_source_balanced_delimiters_and_grouped_at_use {
     std.panic.assert_eq(raw_texts[0usize].*, " balanced { inner } \" ");
     std.panic.assert_eq(raw_texts[1usize].*, " text ");
 }
+
+test raw_aliases_and_globs_do_not_change_lexing_in_sibling_modules {
+    let source =
+        "mod a { @use builtin.str.{raw as r}; @use builtin.str.*; "
+        "mod inside { const a = @r { one }; const b = @raw { two }; } } "
+        "mod b { const a = @r { three }; const b = @raw { four }; }";
+    var map = SourceMap.new();
+    let file = map.add("scopes.fl", source);
+    var strings = StringPool.new();
+    let tokens = read_tokens<map.ref, file>(strings.ref).unwrap();
+    var raw = 0usize;
+    for i in 0usize..tokens.len() {
+        let id = TokenId.new(i.as(u32)).unwrap();
+        continue while tokens.kind(id) != TokenKind.macro_raw_text;
+        let text = tokens.span(id).unwrap().text().unwrap().trim();
+        std.panic.assert(text == "one" or text == "two");
+        raw += 1usize;
+    }
+    std.panic.assert_eq(raw, 2usize);
+}

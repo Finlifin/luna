@@ -1308,3 +1308,67 @@ test template_capture_shapes_restore_after_nested_scopes {
     std.panic.assert(diagnostics_for(source).is_empty());
     std.panic.assert(not diagnostics_for("mod a { define id(x) { \$x } } const b = \$id(2);").is_empty());
 }
+
+test macro_imports_shadow_and_expire_at_their_lexical_boundary {
+    let inside =
+        "@use builtin.include_str as load; mod m { @use builtin.str.raw as load; "
+        "const a = @load { arbitrary }; } const b = @load(\"package.fl\");";
+    std.panic.assert(diagnostics_for(inside).is_empty());
+    let inherited = "@use builtin.str.*; mod m { const a = @raw { text }; }";
+    std.panic.assert(diagnostics_for(inherited).is_empty());
+    for text in [
+        "mod a { @use builtin.str.*; } mod b { const b = @raw { x }; }",
+        "mod a { @use builtin.str.raw as capture; } const b = @capture { x };",
+        "fn f() { @use builtin.str.raw as capture; } fn g() { @capture { x } }",
+    ] {
+        let issues = diagnostics_for(text);
+        std.panic.assert_eq(issues[0usize].code.*, diag_codes.E3008);
+    }
+}
+
+fn private_provider_issues(prefix: str, rest: str, .child_text: ?str = null) -> Vec<CompilerDiag> {
+    var map = SourceMap.new();
+    var pool = StringPool.new();
+    let marker = "const marker = 1;";
+    let source = std.fmt.format("{}{}{}", prefix, marker, rest);
+    let file = map.add("app/lib.fl", source.as_str());
+    let pkg = PackageId.new(0u16).unwrap();
+    let namespace = sym(pool.ref, "app");
+    var input = PackageSources.new(pkg, namespace, file);
+    if child_text is child? do {
+        input.add_file("child.fl", map.add("app/child.fl", child)).unwrap();
+    }
+    var registry = MacroRegistry.new();
+    let _ = registry.register(MacroProvider {
+        namespace: namespace,
+        name: sym(pool.ref, "declare"),
+        owner: pkg,
+        module_file: file,
+        definition: DiagSpan.new(file, prefix.len().as(u32), marker.len().as(u32)),
+        visibility: .private_vis,
+        handler: declare_constant,
+    });
+    var diags = Vec<CompilerDiag>.new();
+    let inputs = [input];
+    let result = build_package_set_base(inputs.as_slice(), map.ref, pool.ref, .macro_registry = registry)# {
+        emit_diag(d) => record_diag(diags.ref, d),
+    }
+    std.panic.assert(result.is_ok() == diags.is_empty());
+    diags
+}
+
+test private_macros_follow_the_owning_module_and_its_descendants {
+    let nested = private_provider_issues("mod a { ", "mod b { @app.declare { ok } } }");
+    std.panic.assert(nested.is_empty());
+    let child = private_provider_issues("", "pub mod child;", .child_text = "@app.declare { ok }");
+    std.panic.assert(child.is_empty());
+    for usage in [
+        "@app.declare { denied }",
+        "@use app.declare as run; @run { denied }",
+        "@use app.*; @declare { denied }",
+    ] {
+        let rest = std.fmt.format("}} mod b {{ {} }}", usage);
+        let issues = private_provider_issues("mod a { ", rest.as_str());
+        std.panic.assert_eq(issues[0usize].code.*, diag_codes.E3010);
+    }
+}

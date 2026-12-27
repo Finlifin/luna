@@ -166,6 +166,9 @@ where
             cur.remember(kind);
             gap = self.trivia.len().as(u32);
             newline = null;
+            if kind == TokenKind.punct_lbrace or kind == TokenKind.punct_rbrace {
+                paths.boundary(kind, aliases.ref);
+            }
             if
                 (paths.active or kind == .punct_at)
                     and (paths.feed(kind, cur.since(start), payload, aliases.ref)!)

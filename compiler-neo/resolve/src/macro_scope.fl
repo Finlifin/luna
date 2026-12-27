@@ -7,11 +7,12 @@ use construction.MacroRegistry;
 use expansion.ExpansionRecord;
 use imports.{Import, collect_import}
 use luna_base.{DiagSpan, ModuleId, PackageId, StringPool, SymId, emit_diag}
+use luna_lex.{TokenId, TokenKind}
 use luna_syntax.{AstId, AstTree}
 use macro_diagnostics.failure;
 use macros.{MacroCallKind, MacroErr}
 use ordered_map.OrderedMap;
-use scopes.{ImportKind, PathAnchor}
+use scopes.{ImportKind, ModuleTree, PathAnchor}
 use source_map.{FileId, SourceMap}
 use sources.PackageSources;
 use std.prelude.*;
@@ -31,9 +32,16 @@ enum Target {
 
 derive Clone, Copy, Eq for Target;
 
-struct MacroScope {
+struct Imports {
+    depth: usize,
     explicit: OrderedMap<SymId, Tuple<Target, DiagSpan>>,
     globs: Vec<Tuple<Namespace, DiagSpan>>,
+}
+
+struct MacroScope {
+    frames: Vec<Imports>,
+    depth: usize = 0usize,
+    position: usize = 0usize,
     builtin_root: ?SymId,
     text: ?SymId,
     raw: ?SymId,
@@ -42,7 +50,8 @@ struct MacroScope {
     include_bytes: ?SymId,
     providers: *MacroRegistry,
     package: *PackageSources,
-    caller: FileId,
+    tree: *ModuleTree,
+    module: ModuleId,
 }
 
 impl MacroScope {
@@ -50,11 +59,11 @@ impl MacroScope {
         strings: *StringPool,
         providers: *MacroRegistry,
         package: *PackageSources,
-        caller: FileId,
+        tree: *ModuleTree,
+        module: ModuleId,
     ) -> Self {
         Self {
-            explicit: OrderedMap<SymId, Tuple<Target, DiagSpan>>.new(),
-            globs: Vec<Tuple<Namespace, DiagSpan>>.new(),
+            frames: Vec<Imports>.new(),
             builtin_root: strings.lookup("builtin"),
             text: strings.lookup("str"),
             raw: strings.lookup("raw"),
@@ -63,8 +72,40 @@ impl MacroScope {
             include_bytes: strings.lookup("include_bytes"),
             providers: providers,
             package: package,
-            caller: caller,
+            tree: tree,
+            module: module,
         }
+    }
+
+    -- Visits are in source order. Paired import-group delimiters have
+    -- zero net depth between import and call sites. Allocate a frame
+    -- only for blocks which introduce a macro binding.
+    fn advance(*self, ast: *AstTree<map, file>, limit: usize)
+    where quote map: *SourceMap, quote file: FileId
+    {
+        while self.position.* < limit {
+            let token = TokenId.new(self.position.*.as(u32)).unwrap();
+            self.position.* += 1usize;
+            if ast.token_kind(token) == TokenKind.punct_lbrace {
+                self.depth.* += 1usize;
+            } else if ast.token_kind(token) == TokenKind.punct_rbrace and self.depth.* > 0usize {
+                self.depth.* -= 1usize;
+                if not self.frames.is_empty() and self.frames[self.frames.len() - 1usize].depth.* > self.depth.* {
+                    let _ = self.frames.pop();
+                }
+            }
+        }
+    }
+
+    fn local_frame(*self) -> usize {
+        let n = self.frames.len();
+        return n - 1usize while n > 0usize and self.frames[n - 1usize].depth.* == self.depth.*;
+        self.frames.push(Imports {
+            depth: self.depth.*,
+            explicit: OrderedMap<SymId, Tuple<Target, DiagSpan>>.new(),
+            globs: Vec<Tuple<Namespace, DiagSpan>>.new(),
+        });
+        n
     }
 
     -- A prepared provider is not by itself a dependency edge. Respect
@@ -80,9 +121,13 @@ impl MacroScope {
     }
 
     fn root(*self, name: SymId) -> ?Namespace {
-        if self.explicit.get(name) is (target, _)? do {
-            let .namespace(path) = target else { return null; }
-            return path;
+        var i = self.frames.len();
+        while i > 0usize {
+            i -= 1usize;
+            if self.frames[i].explicit.get(name) is (target, _)? do {
+                let .namespace(path) = target else { return null; }
+                return path;
+            }
         }
         return Namespace { root: name } while self.builtin_root.* == name;
         let providers = self.providers.*;
@@ -122,7 +167,7 @@ impl MacroScope {
     ) -> #emit_diag !MacroErr void {
         let .construction(index) = target else { return; }
         let provider = self.providers.*.entries[index];
-        if not provider.visible(self.package.*.pkg.*, self.caller.*) {
+        if not provider.visible(self.tree.*, self.package.*.pkg.*, self.module.*, span) {
             return error failure(.InaccessibleMacro, span, provider.provider.definition.*, trace)#;
         }
     }
@@ -133,29 +178,36 @@ impl MacroScope {
         span: DiagSpan,
         trace: Slice<ExpansionRecord>,
     ) -> #emit_diag !MacroErr ?Target {
-        if self.explicit.get(name) is (target, _)? do {
-            return target;
-        }
-        var candidate: ?Target = null;
-        var first: ?DiagSpan = null;
-        var hidden: ?Target = null;
-        for i in 0usize..self.globs.len() {
-            let (root, site) = self.globs[i].*;
-            let target? = self.lookup(root, name) else { continue; }
-            if target is .construction(index) do {
-                let provider = self.providers.*.entries[index];
-                if not provider.visible(self.package.*.pkg.*, self.caller.*) {
-                    hidden = target;
-                    continue;
+        var frame = self.frames.len();
+        while frame > 0usize {
+            frame -= 1usize;
+            if self.frames[frame].explicit.get(name) is (target, _)? do {
+                return target;
+            }
+            var candidate: ?Target = null;
+            var first: ?DiagSpan = null;
+            var hidden: ?Target = null;
+            for i in 0usize..self.frames[frame].globs.len() {
+                let (root, site) = self.frames[frame].globs[i].*;
+                let target? = self.lookup(root, name) else { continue; }
+                if target is .construction(index) do {
+                    let provider = self.providers.*.entries[index];
+                    if not provider.visible(self.tree.*, self.package.*.pkg.*, self.module.*, span) {
+                        hidden = target;
+                        continue;
+                    }
                 }
+                if candidate.is_some() and candidate != target {
+                    return error failure(.AmbiguousMacro, span, first, trace)#;
+                }
+                first = site;
+                candidate = target;
             }
-            if candidate.is_some() and candidate != target {
-                return error failure(.AmbiguousMacro, span, first, trace)#;
+            if candidate.is_some() or hidden.is_some() {
+                return candidate.or_opt(hidden);
             }
-            first = site;
-            candidate = target;
         }
-        candidate.or_opt(hidden)
+        null
     }
 
     fn import_item(
@@ -171,6 +223,7 @@ impl MacroScope {
             _ => return error failure(.InvalidMacroImport, span, null, trace)#,
         }
 
+        let frame = self.local_frame();
         for branch in branches {
             let root? = self.root(branch.names[0usize].*) else {
                 return error failure(.InvalidMacroImport, branch.span, null, trace)#;
@@ -198,18 +251,18 @@ impl MacroScope {
                     return error failure(.InvalidMacroImport, branch.span, null, trace)#;
                 }
 
-                self.globs.push((prefix, branch.span));
+                self.frames[frame].globs.push((prefix, branch.span));
                 continue;
             }
 
             self.check_access(target, branch.span, trace)#!;
             let name = branch.alias.unwrap_or(path);
-            if self.explicit.get(name) is (old, previous)? do {
+            if self.frames[frame].explicit.get(name) is (old, previous)? do {
                 continue while target == old;
 
                 return error failure(.AmbiguousMacro, branch.span, previous, trace)#;
             }
-            let _ = self.explicit.insert(name, (target, branch.span));
+            let _ = self.frames[frame].explicit.insert(name, (target, branch.span));
         }
     }
 }
