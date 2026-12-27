@@ -3220,10 +3220,22 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
             and local_place.depth == 0u32
             and not whole_stack
             and body.ops_slice().get(local_place.ordinal.as(usize)) == luna_body_ir.RawOp.array;
+    -- A closure has two distinct formal tables. Resolve a captured
+    -- address in its own table and require a parameter-owned allocation.
+    -- A capture sharing its ordinal with a quote must remain ambiguous.
+    let captured =
+        not whole_stack
+            and scope.is_some()
+            and local_place.root == .env_param
+            and local_place.depth == 0u32
+            and local_place.projection.is_none()
+            and not local_place.carried
+            and buf_place.root == .param;
     let direct_ok =
         local_place.indirect == 0u32
             and (local_place.root == .stack
                 or (local_place.root == .param and buf_place.root == .stack)
+                or captured
                 or literal);
     return false while not direct_ok;
     -- Repeated writes can invalidate the freshness of a local without
@@ -3285,6 +3297,7 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
         .scope = scope,
     );
     let .typed_buffer { owner: p_owner } = sp.region else { return false; }
+    return false while captured and not direct_owned_buffer(fc, body, buf_place, sp.ref, drop_trait);
 
     if
         not whole_stack
@@ -3322,7 +3335,7 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
     return false while not rt_owner.env.is_empty()
         and term_mentions_bound_index(fc.pool, rt_owner.core, null, 0u32);
     var skip_param_owning = false;
-    if local_place.root == .param {
+    if local_place.root == .param or captured {
         let raw_q? = scoped_formal(
             body,
             local_place.root,
@@ -3333,9 +3346,10 @@ fn typed_buffer_disjoint_from_direct_local_ordered(
         }
         let q_is_ptr =
             fc.pool.tag_of(peel_type(fc.pool, raw_q.core, .unwrap_optional = true)) == RawTermTag.pointer;
+        return false while captured and not q_is_ptr;
         return false while q_is_ptr and (rt_owner.core == TermId.ty_u8 or rt_owner.core == TermId.ty_void);
         if drop_trait is dt? do {
-            skip_param_owning = nominal_has_drop_impl(fc, dt, p_owner);
+            skip_param_owning = not captured and nominal_has_drop_impl(fc, dt, p_owner);
         }
     }
     var leaf_ptrs = Vec<TermId>.new();

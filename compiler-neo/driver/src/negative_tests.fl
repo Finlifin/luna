@@ -111,6 +111,32 @@ test stored_record_effects_select_the_original_operand_and_preserve_its_address 
     );
 }
 
+test a_closure_capture_cannot_overlap_an_element_or_its_field {
+    let valid =
+        "use std.prelude.*; struct Counter { value: u64 } struct Entry { addr: usize, "
+        "version: u64 } struct Log { entries: Vec<Entry> } fn snapshot(counter: *Counter, "
+        "log: *Log) where requires separated(counter, log.entries.buffer()) {} fn apply(log: "
+        "*Log, f: %c fn(*Log)) where c: Type.vars.Closure, requires nonescaping_args(f) { "
+        "f(log); } fn run(log: *Log, counter: *Counter) { apply(log, |transaction: *Log| { "
+        "snapshot(counter, transaction); }); }";
+    let bad0 =
+        "use std.prelude.*; struct Counter { value: u64 } struct Entry { addr: usize, "
+        "version: u64 } struct Log { entries: Vec<Counter> } fn snapshot(counter: *Counter, "
+        "log: *Log) where requires separated(counter, log.entries.buffer()) {} fn apply(log: "
+        "*Log, f: %c fn(*Log)) where c: Type.vars.Closure, requires nonescaping_args(f) { "
+        "f(log); } fn run(log: *Log, counter: *Counter) { apply(log, |transaction: *Log| { "
+        "snapshot(counter, transaction); }); }";
+    repair(7307u16, bad0, valid, .sysroot = "library");
+    let bad1 =
+        "use std.prelude.*; struct Counter { value: u64 } struct Entry { addr: usize, "
+        "counter: Counter } struct Log { entries: Vec<Entry> } fn snapshot(counter: "
+        "*Counter, log: *Log) where requires separated(counter, log.entries.buffer()) {} fn "
+        "apply(log: *Log, f: %c fn(*Log)) where c: Type.vars.Closure, requires "
+        "nonescaping_args(f) { f(log); } fn run(log: *Log, counter: *Counter) { apply(log, "
+        "|transaction: *Log| { snapshot(counter, transaction); }); }";
+    repair(7307u16, bad1, valid, .sysroot = "library");
+}
+
 test an_empty_element_is_disjoint_only_if_it_cannot_implement_the_bound {
     repair(
         7302u16,
