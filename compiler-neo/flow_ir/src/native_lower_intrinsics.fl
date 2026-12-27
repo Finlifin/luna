@@ -760,8 +760,8 @@ impl:intrinsics FlowLowerer {
                 -- Multiplication still uses the checked leaf's predicate.
                 let mode = 2u64 + (term == TermId.ty_i128).select(8u64, 0u64) + 16u64 + 64u64;
                 let flags = self.emit_const_int(rid, self.ty_u64.*, mode, span);
-                let sym = self.runtime_symbol("flurry_int128")!;
                 let inputs = [args[0usize].*, args[1usize].*, flags];
+                let sym = self.runtime_symbol("flurry_int128")!;
                 return self.emit_apply_direct(rid, sym, self.ty_bool.*, inputs.as_slice(), span, inst);
             }
             return self
@@ -3024,10 +3024,6 @@ impl:intrinsics FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr ?FlowValId {
-        if intrinsic_rt_mem_symbol(op) is rt_name? do {
-            let sym = self.runtime_symbol(rt_name)!;
-            return self.emit_apply_direct(rid, sym, ty, args, span, inst);
-        }
         op match {
             .str_byte_length
                 if args.len()
@@ -3744,12 +3740,14 @@ impl:intrinsics FlowLowerer {
             dmeta! => self.fc.*.strings.get(dmeta.name).unwrap_or(""),
             error _ => "",
         }
+        let is_x86 = target_decl_name == "X86";
+        let is_scalar = target_decl_name == "Scalar";
 
         -- Prefer the resolved operation. Older packets only carry the
         -- intrinsic enum's variant index. Decode that form once here.
         let op_opt: ?IntrinsicOperation = if call.bindings.len() >= 3u32 {
             IntrinsicOperation.from_code(extra[bstart + 2usize].*)
-        } else if target_decl_name == "X86" and call.bindings.len() == 2u32 {
+        } else if is_x86 and call.bindings.len() == 2u32 {
             let index = extra[bstart + 1usize].*;
             if syscall_stub_name_for_arity(index) is stub_name? do {
                 let sym = self.runtime_symbol(stub_name)!;
@@ -3919,6 +3917,10 @@ impl:intrinsics FlowLowerer {
             if self.try_lower_intrinsic_simd_alu(rid, op, call, args.as_slice(), ty, span, inst) is v? do {
                 return v;
             }
+            if intrinsic_rt_mem_symbol(op) is rt_name? do {
+                let sym = self.runtime_symbol(rt_name)!;
+                return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
+            }
             let str_mem =
                 self.try_lower_intrinsic_str_or_mem(rid, op, call, args.as_slice(), ty, span, inst)!;
             if str_mem is v? do {
@@ -3931,7 +3933,7 @@ impl:intrinsics FlowLowerer {
             }
         }
 
-        if target_decl_name == "X86" or (op_opt.is_some() and op_opt.unwrap().family() == "X86") {
+        if is_x86 or (op_opt.is_some() and op_opt.unwrap().family() == "X86") {
             let detail = if op_opt is op? do { op.member() } else { "unknown X86 variant" }
             luna_fcu
                 .report_codegen_failure(
@@ -3944,7 +3946,7 @@ impl:intrinsics FlowLowerer {
             return error LoweringErr.InvalidLowering;
         }
 
-        if target_decl_name == "Scalar" or (op_opt.is_some() and op_opt.unwrap().family() == "Scalar") {
+        if is_scalar or (op_opt.is_some() and op_opt.unwrap().family() == "Scalar") {
             let detail = if op_opt is op? do { op.member() } else { "unknown Scalar variant" }
             luna_fcu
                 .report_codegen_failure(

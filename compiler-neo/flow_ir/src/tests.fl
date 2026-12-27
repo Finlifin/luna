@@ -19133,6 +19133,12 @@ test early_exit_control_and_return_convention_are_independent {
     std.panic.assert_eq(g.early_exit_kind(pkt).unwrap(), ops.EarlyExitKind.ret_val);
     pkt.aux = g.push_extra_words([FLOW_RET_ABI_GPRS, 24u32, 24u32].as_slice());
     std.panic.assert_eq(g.early_exit_kind(pkt).unwrap(), ops.EarlyExitKind.ret_val);
+    pkt.aux = g.push_extra_words([FLOW_RET_ABI_PAIR16, 8u32].as_slice());
+    std.panic.assert(g.early_exit_kind(pkt).is_none());
+    pkt.aux = g.push_extra_words([FLOW_RET_ABI_SRET, 0u32].as_slice());
+    std.panic.assert(g.early_exit_kind(pkt).is_none());
+    pkt.aux = g.push_extra_words([FLOW_RET_ABI_GPRS, 8u32].as_slice());
+    std.panic.assert(g.early_exit_kind(pkt).is_none());
     for raw in 1u32..4u32 {
         pkt.aux = g.push_extra_words([raw].as_slice());
         std.panic.assert(g.early_exit_kind(pkt).is_none());

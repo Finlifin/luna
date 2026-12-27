@@ -342,14 +342,13 @@ impl:loops FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !LoweringErr FlowValId {
-        let u = self.unit.*;
         let total = stmts.len();
         return self.emit_const_unit(rid, span) while start_idx >= total;
 
         let active_slot? = self.find_active_loop_guard_slot(stmts, start_idx) else {
             var last = self.emit_const_unit(rid, span);
             for k in start_idx..total {
-                let stmt = u.input(stmts, k).ok_or(LoweringErr.InvalidLowering)!;
+                let stmt = self.unit.*.input(stmts, k).ok_or(LoweringErr.InvalidLowering)!;
                 last = self.lower_inst(rid, stmt)!;
             }
             return if has_result { last } else { self.emit_const_unit(rid, span) }
@@ -372,11 +371,11 @@ impl:loops FlowLowerer {
         var last = self.emit_const_unit(cur_rid, span);
 
         for k in start_idx..total {
-            let stmt = u.input(stmts, k).ok_or(LoweringErr.InvalidLowering)!;
+            let stmt = self.unit.*.input(stmts, k).ok_or(LoweringErr.InvalidLowering)!;
             last = self.lower_inst(cur_rid, stmt)!;
             continue while k + 1usize >= total;
             continue while not subtree_jumps_to_active_loop(
-                u,
+                self.unit.*,
                 stmt,
                 innermost.label,
                 self.loops.as_slice(),
@@ -465,8 +464,6 @@ impl:loops FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !LoweringErr Tuple<FlowValId, TermId> {
-        let u = self.unit.*;
-        let pool = self.fc.*.pool;
         var at = path.start_usize();
         var t = core;
         var v = input;
@@ -485,12 +482,12 @@ impl:loops FlowLowerer {
                 at += Projection.WIDTH;
 
                 if op == RawPatOp.then_op {
-                    let source = u.input(sw.branches, link).ok_or(LoweringErr.InvalidLowering)!;
+                    let source = self.unit.*.input(sw.branches, link).ok_or(LoweringErr.InvalidLowering)!;
                     let sub =
                         self
                             .find_decision_subject_slot_since(subj_base, source)
                             .ok_or(LoweringErr.InvalidLowering)!;
-                    let sub_ty = TypeId.from_term(pool, sub.term).unwrap_or(self.ty_u64.*);
+                    let sub_ty = TypeId.from_term(self.fc.*.pool, sub.term).unwrap_or(self.ty_u64.*);
                     v = self.emit_mem_load(rid, sub.slot, 0i32, sub_ty, false, span, origin);
                     t = sub.term;
                     continue;
@@ -508,15 +505,15 @@ impl:loops FlowLowerer {
                     continue;
                 }
                 if op == RawPatOp.variant_op {
-                    let owner_term = if pool.tag_of(t) == RawTermTag.pointer {
-                        TermId.from_raw(pool.data_of(t)).ok_or(LoweringErr.InvalidLowering)!
+                    let owner_term = if self.fc.*.pool.tag_of(t) == RawTermTag.pointer {
+                        TermId.from_raw(self.fc.*.pool.data_of(t)).ok_or(LoweringErr.InvalidLowering)!
                     } else {
                         t
                     }
                     let member = layout_member_term(self.fc.*, self.info.*, owner_term, tag.as(usize));
                     v = self.emit_variant_payload(rid, v, t, tag, member, span, origin)!;
                     t = member;
-                    if pool.tag_of(t) != RawTermTag.record {
+                    if self.fc.*.pool.tag_of(t) != RawTermTag.record {
                         return error LoweringErr.InvalidLowering while field != 0usize;
                         continue;
                     }
@@ -621,7 +618,6 @@ impl:loops FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !LoweringErr void {
-        let pool = self.fc.*.pool;
         if implementation.is_none() {
             if self.direct_prefix_switch(proj_term, targets) is (width, code)? do {
                 let count = targets.len_usize() / 2usize;
@@ -692,11 +688,11 @@ impl:loops FlowLowerer {
                     .ok_or(LoweringErr.InvalidLowering)!;
             let callee = tag_call.callee.ok_or(LoweringErr.InvalidLowering)!;
             let sym = self.lookup_key_symbol(callee);
-            let recv_ptr = if pool.tag_of(proj_term) == RawTermTag.pointer {
+            let recv_ptr = if self.fc.*.pool.tag_of(proj_term) == RawTermTag.pointer {
                 proj_val
             } else {
-                let proj_ty = TypeId.from_term(pool, proj_term).unwrap_or(self.ty_u64.*);
-                let proj_sz = flow_value_size_bytes(pool, self.layouts.*, proj_term);
+                let proj_ty = TypeId.from_term(self.fc.*.pool, proj_term).unwrap_or(self.ty_u64.*);
+                let proj_sz = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, proj_term);
                 let slot = self.alloc_root_stack_slot(if proj_sz == 0u32 { 1u32 } else { proj_sz }, span);
                 if proj_sz > 0u32 {
                     self.emit_mem_store(rid, slot, proj_val, proj_ty, 0i32, false, span, origin);
@@ -712,7 +708,7 @@ impl:loops FlowLowerer {
                     args.push(self.lower_inst(rid, env_inst)!);
                 }
             }
-            let ret_ty = TypeId.from_term(pool, tag_call.tag_term).unwrap_or(self.ty_u64.*);
+            let ret_ty = TypeId.from_term(self.fc.*.pool, tag_call.tag_term).unwrap_or(self.ty_u64.*);
             let tag_val = self.emit_apply_direct(rid, sym, ret_ty, args.as_slice(), span, origin);
             (self.emit_tag_value(rid, tag_val, tag_call.tag_term, domain, span, origin)!, tag_call.tag_term)
         } else {
@@ -722,7 +718,7 @@ impl:loops FlowLowerer {
         let is_err_row_switch =
             implementation.is_none()
                 and domain == 0u32
-                and pool.tag_of(row_term) == RawTermTag.error_qualified;
+                and self.fc.*.pool.tag_of(row_term) == RawTermTag.error_qualified;
 
         let n_cases = targets.len_usize() / 2usize;
         var arm_rids = Vec<FlowRegionId>.with_capacity(n_cases + 1usize);
@@ -736,7 +732,7 @@ impl:loops FlowLowerer {
         var selector = if key.width > 32u32 {
             tag_v
         } else if key.signed {
-            let ty = TypeId.from_term(pool, tag_term).ok_or(LoweringErr.InvalidLowering)!;
+            let ty = TypeId.from_term(self.fc.*.pool, tag_term).ok_or(LoweringErr.InvalidLowering)!;
             let wide = self.emit_canonicalize_int(rid, tag_v, ty, span, origin);
             self.emit_mask_bits(rid, wide, 32u32, self.ty_u32.*, span, origin)
         } else {
@@ -836,7 +832,7 @@ impl:loops FlowLowerer {
         *self,
         rid: FlowRegionId,
         sw: Switch,
-        bucket: Slice<StrSwitchEntry>,
+        bucket: Vec<StrSwitchEntry>,
         idx: usize,
         proj_v: FlowValId,
         proj_term: TermId,
@@ -984,7 +980,7 @@ impl:loops FlowLowerer {
                 .lower_str_hash_bucket_rec(
                     arm_rid,
                     sw,
-                    buckets[bi].as_slice(),
+                    buckets.replace(bi, Vec<StrSwitchEntry>.new()).unwrap(),
                     0usize,
                     proj_v,
                     proj_term,

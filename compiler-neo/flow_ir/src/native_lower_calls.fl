@@ -462,7 +462,6 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr Vec<FlowValId> {
-        let u = self.unit.*;
         let n_ord = inv.arguments.len();
         let n_env = inv.environments.len();
         let unit_v = self.emit_const_unit(rid, span);
@@ -471,7 +470,7 @@ impl:calls FlowLowerer {
             values.push(unit_v);
         }
         for i in 0usize..n_ord {
-            let arg = u.argument(inv, i).ok_or(LoweringErr.InvalidLowering)!;
+            let arg = self.unit.*.argument(inv, i).ok_or(LoweringErr.InvalidLowering)!;
             let val = if arg.passing == .value {
                 let v = self.lower_inst(rid, arg.value)!;
                 self.clear_move_flag(rid, arg.value, span, inst);
@@ -484,7 +483,7 @@ impl:calls FlowLowerer {
             values.set(pidx, val);
         }
         for i in 0usize..n_env {
-            let env_inst = u.input(inv.environments, i).ok_or(LoweringErr.InvalidLowering)!;
+            let env_inst = self.unit.*.input(inv.environments, i).ok_or(LoweringErr.InvalidLowering)!;
             values.push(self.lower_inst(rid, env_inst)!);
         }
         values
@@ -576,14 +575,12 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
-        let u = self.unit.*;
-        let pool = self.fc.*.pool;
-        var args = if u.direct_call(c) is inv? do {
+        var args = if self.unit.*.direct_call(c) is inv? do {
             self.lower_invocation_args(rid, inv, span, inst)!
         } else {
             var flat = Vec<FlowValId>.with_capacity(c.arguments.len());
             for k in 0usize..c.arguments.len() {
-                let child = u.input(c.arguments, k).ok_or(LoweringErr.InvalidLowering)!;
+                let child = self.unit.*.input(c.arguments, k).ok_or(LoweringErr.InvalidLowering)!;
                 flat.push(self.lower_inst(rid, child)!);
                 self.clear_move_flag(rid, child, span, inst);
             }
@@ -595,10 +592,10 @@ impl:calls FlowLowerer {
             let binding = self.bindings_in_scope.get(self.bindings_in_scope.len() - 1usize).unwrap();
             args.push(binding.frame);
         }
-        if pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
+        if self.fc.*.pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
             let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
             args.push(ctx);
-        } else if self.unit_syms.*.callee_takes_ctx(u.callee_for(inst), c.target) {
+        } else if self.unit_syms.*.callee_takes_ctx(self.unit.*.callee_for(inst), c.target) {
             let ctx = if self.active_ctx.* is cur? do {
                 cur
             } else {
@@ -606,7 +603,7 @@ impl:calls FlowLowerer {
             }
             args.push(ctx);
         }
-        let val_ty = TypeId.from_term(pool, unwrap_effect_term(pool, ty.term())).unwrap_or(ty);
+        let val_ty = TypeId.from_term(self.fc.*.pool, unwrap_effect_term(self.fc.*.pool, ty.term())).unwrap_or(ty);
         self
             .emit_apply_direct(
                 rid,
@@ -615,7 +612,7 @@ impl:calls FlowLowerer {
                 args.as_slice(),
                 span,
                 inst,
-                .abi = callee_abi(u, inst),
+                .abi = callee_abi(self.unit.*, inst),
             )
     }
 
@@ -639,7 +636,8 @@ impl:calls FlowLowerer {
         let (code_ptr, env_ptr_opt): Tuple<FlowValId, ?FlowValId> = if is_closure_struct {
             let closure_sz = flow_value_size_bytes(pool, self.layouts.*, callee_core);
             if closure_sz > 8u32 {
-                let cview = IirInstView<.unit = u> { id: ind.callee }
+                let subject = self.unit.*;
+                let cview = IirInstView<.unit = subject> { id: ind.callee }
                 let env_ptr = if cview is .local(lidx) do {
                     let li = lidx.index();
                     if li < self.needs_slot.len() and self.needs_slot.get(li).unwrap() {
@@ -662,21 +660,21 @@ impl:calls FlowLowerer {
             (self.lower_inst(rid, ind.callee)!, null)
         }
 
-        let call_args = if u.indirect_call(ind) is inv? do {
+        let call_args = if self.unit.*.indirect_call(ind) is inv? do {
             self.lower_invocation_args(rid, inv, span, inst)!
         } else {
             var flat = Vec<FlowValId>.with_capacity(ind.arguments.len());
             for k in 0usize..ind.arguments.len() {
-                let child = u.input(ind.arguments, k).ok_or(LoweringErr.InvalidLowering)!;
+                let child = self.unit.*.input(ind.arguments, k).ok_or(LoweringErr.InvalidLowering)!;
                 flat.push(self.lower_inst(rid, child)!);
                 self.clear_move_flag(rid, child, span, inst);
             }
             flat
         }
-        let val_term = unwrap_effect_term(pool, ty.term());
-        let val_ty = TypeId.from_term(pool, val_term).unwrap_or(ty);
-        let (ret_abi, ret_bytes) = ret_abi_for_term(pool, self.layouts.*, val_term);
-        let is_eff = pool.tag_of(ty.term()) == RawTermTag.effect_qualified;
+        let val_term = unwrap_effect_term(self.fc.*.pool, ty.term());
+        let val_ty = TypeId.from_term(self.fc.*.pool, val_term).unwrap_or(ty);
+        let (ret_abi, ret_bytes) = ret_abi_for_term(self.fc.*.pool, self.layouts.*, val_term);
+        let is_eff = self.fc.*.pool.tag_of(ty.term()) == RawTermTag.effect_qualified;
         var vin = Vec<FlowValId>.with_capacity(4usize + call_args.len());
         vin.push(code_ptr);
         if ret_abi == FLOW_RET_ABI_SRET {
@@ -707,7 +705,7 @@ impl:calls FlowLowerer {
                 .emit_packet(
                     rid,
                     .apply_indirect,
-                    call_flags.with_call_abi(callee_abi(u, inst)),
+                    call_flags.with_call_abi(callee_abi(self.unit.*, inst)),
                     val_ty,
                     vin.as_slice(),
                     st.as_slice(),
@@ -729,22 +727,20 @@ impl:calls FlowLowerer {
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
         self.call_facts.has_dyn_call.* = true;
-        let u = self.unit.*;
-        let pool = self.fc.*.pool;
         var vin = Vec<FlowValId>.with_capacity(dc.arguments.len() + 1usize);
         for k in 0usize..dc.arguments.len() {
-            let child = u.input(dc.arguments, k).ok_or(LoweringErr.InvalidLowering)!;
+            let child = self.unit.*.input(dc.arguments, k).ok_or(LoweringErr.InvalidLowering)!;
             vin.push(self.lower_inst(rid, child)!);
             if k > 0usize or dc.by_value {
                 self.clear_move_flag(rid, child, span, inst);
             }
         }
-        if pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
+        if self.fc.*.pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
             let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
             vin.push(ctx);
         }
-        let val_term = unwrap_effect_term(pool, ty.term());
-        let val_ty = TypeId.from_term(pool, val_term).unwrap_or(ty);
+        let val_term = unwrap_effect_term(self.fc.*.pool, ty.term());
+        let val_ty = TypeId.from_term(self.fc.*.pool, val_term).unwrap_or(ty);
         let st = [self.state_plan.io_chain.*];
         let single_ty = [val_ty];
         let vout = if is_void_or_unit_term(val_term) { Slice<TypeId>.empty() } else { single_ty.as_slice() }
@@ -775,10 +771,9 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
-        let u = self.unit.*;
         var vin = Vec<FlowValId>.with_capacity(dc.arguments.len());
         for k in 0usize..dc.arguments.len() {
-            let child = u.input(dc.arguments, k).ok_or(LoweringErr.InvalidLowering)!;
+            let child = self.unit.*.input(dc.arguments, k).ok_or(LoweringErr.InvalidLowering)!;
             vin.push(self.lower_inst(rid, child)!);
             if not dc.by_pointer {
                 self.clear_move_flag(rid, child, span, inst);
@@ -934,7 +929,6 @@ impl:calls FlowLowerer {
         inst: IirInstId,
     ) -> !LoweringErr FlowValId {
         -- `err_wrap`: 16B+ `{[+0]=u64 tag (0=Ok, >=1=Err), [+8]=payload}`, `aux = [tag_u32, payload_w, slot_bytes]`.
-        let pool = self.fc.*.pool;
         let src = self.lower_inst(rid, ew.source)!;
         let src_term = self.unit.*.ty_of(ew.source).map(|t| t.term()).unwrap_or(TermId.ty_u64);
         let dst_term = ty.term();
@@ -946,7 +940,7 @@ impl:calls FlowLowerer {
             },
             .error_payload => return self.emit_mem_load(rid, src, 8i32, ty, false, span, inst),
             .error_coerce if ew.conversion != 0u32 => {
-                if dst_term == src_term or error_rows_same_tag_map(pool, src_term, dst_term) {
+                if dst_term == src_term or error_rows_same_tag_map(self.fc.*.pool, src_term, dst_term) {
                     return src;
                 }
                 return self.emit_retag_error_slot(rid, src, src_term, dst_term, true, span, inst);
@@ -954,11 +948,11 @@ impl:calls FlowLowerer {
             _ => {},
         }
         let tag_u32 = if ew.kind == .error_new {
-            error_row_tag_for(pool, dst_term, src_term).unwrap_or(1u32 + ew.conversion)
+            error_row_tag_for(self.fc.*.pool, dst_term, src_term).unwrap_or(1u32 + ew.conversion)
         } else {
             0u32
         }
-        let payload_w = width_hint_for_term(pool, self.layouts.*, src_term);
+        let payload_w = width_hint_for_term(self.fc.*.pool, self.layouts.*, src_term);
         let p_opt: ?FlowValId = if payload_w == 0u32 { null } else { src }
         self.emit_err_wrap_node(rid, p_opt, tag_u32, payload_w, ty, span, inst)
     }
@@ -983,7 +977,6 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !LoweringErr void {
-        let pool = self.fc.*.pool;
         let target_row = self.error_return_term();
         if self.lexical_return_channel() is dest? do {
             -- The success types may differ arbitrarily. Write just the
@@ -1004,14 +997,14 @@ impl:calls FlowLowerer {
                     )!;
             return self.finish_direct_return(rid, dest, span, origin);
         }
-        let same_row = error_rows_same_tag_map(pool, src_row, target_row);
+        let same_row = error_rows_same_tag_map(self.fc.*.pool, src_row, target_row);
         let out_slot = if same_row {
             err_slot
         } else {
             self.emit_retag_error_slot(rid, err_slot, src_row, target_row, false, span, origin)!
         }
         let copy_row = if same_row { src_row } else { target_row }
-        let err_max = error_row_err_max_payload_bytes(pool, self.layouts.*, copy_row);
+        let err_max = error_row_err_max_payload_bytes(self.fc.*.pool, self.layouts.*, copy_row);
         self.emit_restore_all_effect_scopes(rid, span, origin);
         if self.fn_ret_abi.* == FLOW_RET_ABI_SRET {
             if self.sret_arg.* is sret_ptr? do {
@@ -1071,14 +1064,12 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr void {
-        let u = self.unit.*;
-        let pool = self.fc.*.pool;
         let produces_val = not is_void_or_unit_term(ty.term());
 
         -- Simple fallback for synthetic tests without full `ec.patterns` header.
         if ec.patterns.len() < 4u32 {
             let catch_target = if not ec.handlers.is_empty() {
-                u.input(ec.handlers, 0usize).unwrap_or(ec.checked)
+                self.unit.*.input(ec.handlers, 0usize).unwrap_or(ec.checked)
             } else {
                 ec.checked
             }
@@ -1100,7 +1091,7 @@ impl:calls FlowLowerer {
             self.bind_catch_error_pat(crid, after, err_slot, src_row, span, inst);
             if not ec.handlers.is_empty() {
                 let last_inst =
-                    u.input(ec.handlers, ec.handlers.len() - 1usize).ok_or(LoweringErr.InvalidLowering)!;
+                    self.unit.*.input(ec.handlers, ec.handlers.len() - 1usize).ok_or(LoweringErr.InvalidLowering)!;
                 let av = self.lower_inst(crid, last_inst)!;
                 if produces_val {
                     let av_arr = [av];
@@ -1113,7 +1104,7 @@ impl:calls FlowLowerer {
         -- Allocate catch-local merge/handled slots inside `crid` (not `root_rid`) so outer-region
         -- mem2reg never kills slots whose only accesses live inside this `err_elim` catch region.
         let merge_slot: ?FlowValId = if produces_val {
-            self.alloc_region_stack_slot(crid, flow_value_size_bytes(pool, self.layouts.*, ty.term()), span)
+            self.alloc_region_stack_slot(crid, flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term()), span)
         } else {
             null
         }
@@ -1123,10 +1114,10 @@ impl:calls FlowLowerer {
 
         if before != u32.MAX {
             self.bind_catch_error_pat(crid, before, err_slot, src_row, span, inst);
-            if u.input(ec.handlers, 0usize) is prefix_inst? do {
+            if self.unit.*.input(ec.handlers, 0usize) is prefix_inst? do {
                 let pv = self.lower_inst(crid, prefix_inst)!;
                 if merge_slot is slot? do {
-                    let pty = u.ty_of(prefix_inst).unwrap_or(ty);
+                    let pty = self.unit.*.ty_of(prefix_inst).unwrap_or(ty);
                     if not is_void_or_unit_term(pty.term()) {
                         self.emit_mem_store(crid, slot, pv, pty, 0i32, false, span, prefix_inst);
                     }
@@ -1152,16 +1143,16 @@ impl:calls FlowLowerer {
                     cursor += dlen.as(usize);
                     continue;
                 }
-                let tag_idx? = error_row_tag_for(pool, src_row, payload_term) else {
+                let tag_idx? = error_row_tag_for(self.fc.*.pool, src_row, payload_term) else {
                     cursor += dlen.as(usize);
                     continue;
                 }
                 let arm_rid = self.alloc_child_region(crid, .gamma);
                 if dlen != 0u32 and cursor + dlen.as(usize) <= ec.patterns.end_usize() {
-                    let payload_ty = TypeId.from_term(pool, payload_term).unwrap_or(self.ty_u64.*);
+                    let payload_ty = TypeId.from_term(self.fc.*.pool, payload_term).unwrap_or(self.ty_u64.*);
                     let inner = self.emit_mem_load(arm_rid, err_slot, 8i32, payload_ty, false, span, inst);
                     let range = ExtraSlice.new(cursor.as(u32), dlen).unwrap();
-                    let ops = u.operands(inst).ok_or(LoweringErr.InvalidLowering)!;
+                    let ops = self.unit.*.operands(inst).ok_or(LoweringErr.InvalidLowering)!;
                     let tree = Switch {
                         scrutinee: ec.source,
                         root: self.unit.*.extra_slice().get(cursor).unwrap_or(0u32),
@@ -1218,13 +1209,13 @@ impl:calls FlowLowerer {
             self.bind_catch_error_pat(fallback_rid, after, err_slot, src_row, span, inst);
             if not ec.handlers.is_empty() {
                 let last_inst =
-                    u.input(ec.handlers, ec.handlers.len() - 1usize).ok_or(LoweringErr.InvalidLowering)!;
+                    self.unit.*.input(ec.handlers, ec.handlers.len() - 1usize).ok_or(LoweringErr.InvalidLowering)!;
                 let av = self.lower_inst(fallback_rid, last_inst)!;
                 if merge_slot is slot? do {
                     self.emit_mem_store(fallback_rid, slot, av, ty, 0i32, false, span, last_inst);
                 }
             }
-        } else if pool.tag_of(self.error_return_term()) == RawTermTag.error_qualified {
+        } else if self.fc.*.pool.tag_of(self.error_return_term()) == RawTermTag.error_qualified {
             if unwind_drops is drops? do {
                 self.emit_unwind_cleanup_drops(fallback_rid, drops)!;
             }
@@ -1279,8 +1270,8 @@ impl:calls FlowLowerer {
         let st_slice = ch_all.slice(0usize, pair.count).unwrap();
 
         if ec.propagates {
-            let same_tags = error_rows_same_tag_map(pool, src_row, self.error_return_term());
-            let err_max = error_row_err_max_payload_bytes(pool, self.layouts.*, src_row);
+            let same_tags = error_rows_same_tag_map(self.fc.*.pool, src_row, self.error_return_term());
+            let err_max = error_row_err_max_payload_bytes(self.fc.*.pool, self.layouts.*, src_row);
             let can_fast_prop =
                 unwind_drops.is_none()
                     and self.lexical_return_channel().is_none()
@@ -1507,7 +1498,7 @@ impl:calls FlowLowerer {
         layout: CaptureLayout,
         span: ItemRelSpan,
         origin: IirInstId,
-        .cleanup_cells: ?*Vec<FlowDropCell> = null,
+        .cleanup_cells: ?Vec<FlowDropCell> = null,
     ) -> !LoweringErr FlowValId {
         let words = layout.header_words + layout.locals.ref.len();
         let frame = self.alloc_root_stack_slot((words * 8usize).as(u32), span);
@@ -1519,12 +1510,14 @@ impl:calls FlowLowerer {
             let offset = layout.offsets.ref.get(i).unwrap();
             self.emit_mem_store(rid, frame, slot, self.ty_u64.*, offset, false, span, origin);
         }
-        if cleanup_cells.is_none() {
+        let cells = if cleanup_cells.ref is selected? do {
+            selected
+        } else {
             let dest = self.direct_return.*.ok_or(LoweringErr.InvalidLowering)!;
             self.emit_mem_store(rid, frame, dest, self.ty_u64.*, 0i32, false, span, origin);
+            self.drop_cells
         }
         var offset = 8i32;
-        let cells = cleanup_cells.unwrap_or(self.drop_cells);
         for i in 0usize..cells.len() {
             let cell = cells.get(i).unwrap();
             self.emit_mem_store(rid, frame, cell.flag_slot, self.ty_u64.*, offset, false, span, origin);
@@ -1600,13 +1593,12 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !LoweringErr FlowValId {
-        let u = self.unit.*;
         let n_args = er.arguments.len();
         let arr_slot = self.alloc_root_stack_slot((n_args.max(1usize) * 8usize).as(u32), span);
         for i in 0usize..n_args {
-            let child = u.input(er.arguments, i).ok_or(LoweringErr.InvalidLowering)!;
+            let child = self.unit.*.input(er.arguments, i).ok_or(LoweringErr.InvalidLowering)!;
             let val = self.lower_inst(rid, child)!;
-            let cty = u.ty_of(child).unwrap_or(self.ty_u64.*);
+            let cty = self.unit.*.ty_of(child).unwrap_or(self.ty_u64.*);
             let cell_ptr = self.effect_argument_cell(rid, val, cty, span, origin);
             self
                 .emit_mem_store(
@@ -1836,6 +1828,7 @@ impl:calls FlowLowerer {
 
         let arm_ret_bytes = flow_value_size_bytes(self.fc.*.pool, self.layouts.*, arm_ret_ty.term());
         let is_cap = slot.abi == .capturing or slot.abi == .async_request;
+        let word_argument = self.direct_argument(slot).is_some();
 
         var child =
             self
@@ -1879,7 +1872,6 @@ impl:calls FlowLowerer {
                     );
         }
 
-        let word_argument = self.direct_argument(slot).is_some();
         let n_arms = slot.arms.len_usize() / 3usize;
         var exhaustive = false;
         let arm_ok_slot = child.ref.alloc_root_stack_slot(8u32, span);
@@ -1902,7 +1894,7 @@ impl:calls FlowLowerer {
             for pi in 0usize..p_count {
                 let fraw = self.unit.*.pattern_word(p_start + pi).ok_or(LoweringErr.InvalidLowering)!;
                 let arg_pat = PatId.new(fraw).ok_or(LoweringErr.InvalidLowering)!;
-                straight = straight and unconditional_argument(u, arg_pat);
+                straight = straight and unconditional_argument(self.unit.*, arg_pat);
                 let term_raw =
                     self
                         .fc
@@ -2063,6 +2055,7 @@ impl:calls FlowLowerer {
                     .imports = child.import_syms.as_slice(),
                     .closed = synth_out.closed,
                 );
+        let captures = child.capture_layout;
         synth_out
             .synth_units
             .push(
@@ -2075,7 +2068,7 @@ impl:calls FlowLowerer {
                     is_rt_helper: false,
                 },
             );
-        (thunk_sym, independent, child.capture_layout)
+        (thunk_sym, independent, captures)
     }
 
     -- Synthesize a capturing computation thunk:
@@ -2122,6 +2115,7 @@ impl:calls FlowLowerer {
             _ => return error LoweringErr.InvalidLowering,
         }
         let synth_out? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
+        let captures = child.capture_layout;
         synth_out
             .synth_units
             .push(
@@ -2133,7 +2127,7 @@ impl:calls FlowLowerer {
                     is_rt_helper: false,
                 },
             );
-        (thunk_sym, child.capture_layout)
+        (thunk_sym, captures)
     }
 
     -- Structured RVSDG OSDC capturing dispatcher (`theta_loop`) handling:
@@ -2441,24 +2435,24 @@ impl:calls FlowLowerer {
     -- Arguments run before the call, still in the handler's lexical
     -- scope. Inspect their entire data dependencies before deciding that
     -- installing the new task context is unobservable.
-    fn simple_request_args(*self, inst: IirInstId, fuel: *usize) -> bool {
-        return false while fuel.* == 0usize;
-        fuel.* -= 1usize;
-        let op? = self.unit.*.op_of(inst) else { return false; }
-        return true while not op.is_packet();
+    fn simple_request_args(*self, inst: IirInstId, fuel: usize) -> ?usize {
+        return null while fuel == 0usize;
+        var remaining = fuel - 1usize;
+        let op? = self.unit.*.op_of(inst) else { return null; }
+        return remaining while not op.is_packet();
         if op == .call_direct {
-            return false while self.effect_synth.*.is_none();
+            return null while self.effect_synth.*.is_none();
             let u = self.unit.*;
             let view = IirInstView<.unit = u> { id: inst }
-            let .call_direct(c) = view else { return false; }
-            let ty? = u.ty_of(inst) else { return false; }
-            return false while self.fc.*.pool.tag_of(ty.term()) == .effect_qualified
+            let .call_direct(c) = view else { return null; }
+            let ty? = u.ty_of(inst) else { return null; }
+            return null while self.fc.*.pool.tag_of(ty.term()) == .effect_qualified
                 or self.unit_syms.*.callee_takes_ctx(u.callee_for(inst), c.target);
             let sym = self.lookup_inst_callee_symbol(inst, c.target);
-            let synth? = self.effect_synth.* else { return false; }
-            return false while not synth.closed.contains(sym);
+            let synth? = self.effect_synth.* else { return null; }
+            return null while not synth.closed.contains(sym);
         } else {
-            return false while not (op
+            return null while not (op
                 matches .tuple
                 or .record
                 or .anon_record
@@ -2482,18 +2476,17 @@ impl:calls FlowLowerer {
                 or .optional_present
                 or .const_addr);
         }
-        let packet? = self.unit.*.operands(inst) else { return false; }
+        let packet? = self.unit.*.operands(inst) else { return null; }
         for i in 0usize..packet.inputs.len() {
-            let child? = self.unit.*.input(packet.inputs, i) else { return false; }
-            return false while not self.simple_request_args(child, fuel);
+            let child? = self.unit.*.input(packet.inputs, i) else { return null; }
+            remaining = self.simple_request_args(child, remaining)?;
         }
-        true
+        remaining
     }
 
     fn local_request(*self, h: Handler, arm: PreparedArm) -> ?IirInstId {
         return null while not arm.independent or arm.slot.abi != .direct or self.bound_call.*.is_some();
-        let synth = self.effect_synth.*?;
-        return null while synth.frozen.*;
+        return null while self.effect_synth.*?.frozen.*;
         let u = self.unit.*;
         var root = h.computation;
         for _ in 0usize..8usize {
@@ -2511,6 +2504,7 @@ impl:calls FlowLowerer {
         view match {
             .call_direct(c) => {
                 let symbol = self.lookup_inst_callee_symbol(root, c.target);
+                let synth = self.effect_synth.*?;
                 var found = false;
                 for i in 0usize..synth.candidates.len() {
                     let candidate = synth.candidates.get(i).unwrap();
@@ -2526,11 +2520,11 @@ impl:calls FlowLowerer {
             },
             _ => return null,
         }
-        let packet = u.operands(root)?;
+        let packet = self.unit.*.operands(root)?;
         var fuel = 128usize;
         for i in 0usize..packet.inputs.len() {
-            let child = u.input(packet.inputs, i)?;
-            return null while not self.simple_request_args(child, fuel.ref);
+            let child = self.unit.*.input(packet.inputs, i)?;
+            fuel = self.simple_request_args(child, fuel)?;
         }
         root
     }
@@ -3584,16 +3578,16 @@ impl:calls FlowLowerer {
     }
 
     fn emit_cleanup_drops(*self, rid: FlowRegionId, drops: InstList) -> !LoweringErr void {
-        let u = self.unit.*;
         for k in 0usize..drops.len() {
+            let u = self.unit.*;
             let drop_id = u.input(drops, k).ok_or(LoweringErr.InvalidLowering)!;
             let _ = self.lower_inst(rid, drop_id)!;
         }
     }
 
     fn emit_unwind_cleanup_drops(*self, rid: FlowRegionId, drops: InstList) -> !LoweringErr void {
-        let u = self.unit.*;
         for k in 0usize..drops.len() {
+            let u = self.unit.*;
             let drop_id = u.input(drops, k).ok_or(LoweringErr.InvalidLowering)!;
             let span = u.span_of(drop_id).unwrap_or(ItemRelSpan.SYNTHETIC);
             let view = IirInstView<.unit = u> { id: drop_id }
@@ -3666,21 +3660,27 @@ impl:calls FlowLowerer {
         verify_flow_graph(thunk.graph.ref)! {
             _ => return error LoweringErr.InvalidLowering,
         }
-        let frame =
-            self.emit_capture_frame(rid, thunk.capture_layout, span, inst, .cleanup_cells = cells.ref)!;
+        -- Finish moving the child's owned state before the parent
+        -- allocates its capture frame, which may grow the layout pool.
+        let unit = SyntheticFlowUnit {
+            owner_decl: self.unit.*.key.decl.*,
+            sym: symbol,
+            graph: thunk.graph,
+            import_syms: thunk.import_syms,
+            call_facts: thunk.call_facts,
+            is_rt_helper: false,
+        }
+        let layout = thunk.capture_layout;
         let synth? = self.effect_synth.* else { return error LoweringErr.InvalidLowering; }
-        synth
-            .synth_units
-            .push(
-                SyntheticFlowUnit {
-                    owner_decl: self.unit.*.key.decl.*,
-                    sym: symbol,
-                    graph: thunk.graph,
-                    import_syms: thunk.import_syms,
-                    call_facts: thunk.call_facts,
-                    is_rt_helper: false,
-                },
-            );
+        synth.synth_units.push(unit);
+        -- Frame emission appends only local stores. Undo the registration
+        -- on failure, before any other synthetic function can be emitted.
+        let frame = self.emit_capture_frame(rid, layout, span, inst, .cleanup_cells = cells)! {
+            e => {
+                let _ = self.effect_synth.*.unwrap().synth_units.pop();
+                return error e;
+            },
+        }
 
         -- A context-taking function can be called with a null hidden
         -- pointer from a context-free caller. Leave its cleanup list
@@ -3819,8 +3819,8 @@ impl:calls FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> !LoweringErr void {
-        let u = self.unit.*;
         for i in 0usize..deliveries.len_usize() {
+            let u = self.unit.*;
             let item = u.deliveries.get(deliveries.start_usize() + i).ok_or(LoweringErr.InvalidLowering)!;
             item.source match {
                 .omitted_default_global => {},
@@ -3944,10 +3944,10 @@ impl:calls FlowLowerer {
                 let inner_layout = self.layouts.*.layout_of(inner)! {
                     _ => return,
                 }
-                let tag_v = if flow_value_size_bytes(pool, self.layouts.*, cur_term) > 8u32 {
+                let tag_v = if flow_value_size_bytes(self.fc.*.pool, self.layouts.*, cur_term) > 8u32 {
                     self.emit_tag_value(rid, cur_ptr, cur_term, 2u32, span, inst)!
                 } else {
-                    let opt_ty = TypeId.from_term(pool, cur_term).unwrap_or(self.ty_u64.*);
+                    let opt_ty = TypeId.from_term(self.fc.*.pool, cur_term).unwrap_or(self.ty_u64.*);
                     let loaded = self.emit_mem_load(rid, cur_ptr, 0i32, opt_ty, false, span, inst);
                     self.emit_tag_value(rid, loaded, cur_term, 2u32, span, inst)!
                 }
@@ -4013,7 +4013,7 @@ impl:calls FlowLowerer {
                     );
             let word_idx = if idx == 0u32 { 0usize } else { idx.as(usize) + 1usize }
             let next_term =
-                pool
+                self.fc.*.pool
                     .extra_word(cur_term, word_idx)
                     .and_then(|r| TermId.from_raw(r))
                     .unwrap_or(TermId.ty_u64);
@@ -4035,9 +4035,9 @@ impl:calls FlowLowerer {
         }
         if tag == RawTermTag.lift_op or tag == RawTermTag.effect_qualified or tag == RawTermTag.refinement {
             let next_term = if tag == RawTermTag.lift_op {
-                TermId.from_raw(pool.data_of(cur_term)).unwrap_or(TermId.ty_u64)
+                TermId.from_raw(self.fc.*.pool.data_of(cur_term)).unwrap_or(TermId.ty_u64)
             } else {
-                pool.extra_word(cur_term, 0usize).and_then(|r| TermId.from_raw(r)).unwrap_or(TermId.ty_u64)
+                self.fc.*.pool.extra_word(cur_term, 0usize).and_then(|r| TermId.from_raw(r)).unwrap_or(TermId.ty_u64)
             }
             self
                 .emit_projected_drop_rec(
@@ -4056,10 +4056,10 @@ impl:calls FlowLowerer {
         }
         if nominal_decl_for_term(self.fc.*, self.info.*, cur_term) is decl? do {
             if decl.kind == .enumeration {
-                let tag_v = if flow_value_size_bytes(pool, self.layouts.*, cur_term) > 8u32 {
+                let tag_v = if flow_value_size_bytes(self.fc.*.pool, self.layouts.*, cur_term) > 8u32 {
                     self.emit_tag_value(rid, cur_ptr, cur_term, decl.fields.len(), span, inst)!
                 } else {
-                    let enum_ty = TypeId.from_term(pool, cur_term).unwrap_or(self.ty_u64.*);
+                    let enum_ty = TypeId.from_term(self.fc.*.pool, cur_term).unwrap_or(self.ty_u64.*);
                     let loaded = self.emit_mem_load(rid, cur_ptr, 0i32, enum_ty, false, span, inst);
                     self.emit_tag_value(rid, loaded, cur_term, decl.fields.len(), span, inst)!
                 }
