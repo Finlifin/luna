@@ -138,3 +138,19 @@ test a_symbol_can_follow_an_if_statement_without_else {
     let adjacent = render("fn f() { if x { act(); }.member() }");
     std.panic.assert(adjacent.contains("(expr_projection (name \"member\") (expr_if "));
 }
+
+test quoted_pattern_guards_stop_at_their_closing_angle {
+    let tree = render("fn f() { let a = '<x if ok>; let b = '<x if (v > limit)>; }");
+    std.panic.assert(tree.contains("(expr_quote_pat (pat_guard"));
+    std.panic.assert(tree.contains("(expr_sep_binary (token \">\")"));
+}
+
+test radix_patterns_keep_literal_suffixes_and_structured_segments_distinct {
+    let tree = render("fn f(v: T) { v match { 0xFFu8 => 1, 0b1010custom => 2, 0o77u32 => 3, } }");
+    std.panic.assert(tree.contains("(pat_lit (name \"u8\")"));
+    std.panic.assert(tree.contains("(pat_lit (name \"custom\")"));
+    std.panic.assert(tree.contains("(pat_lit (name \"u32\")"));
+    std.panic.assert(not tree.contains("(pat_bitvec"));
+    let bits = render("fn f(v: T) { v match { 0b10(x: BitVec<2>) => x, } }");
+    std.panic.assert(bits.contains("(pat_bitvec"));
+}

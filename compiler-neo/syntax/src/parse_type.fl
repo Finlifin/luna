@@ -200,7 +200,7 @@ where
         self.require(.punct_lt)!;
 
         if quote_code {
-            self.pattern(0u8, .unrestricted)!;
+            self.pattern(0u8, .stop_before_angle)!;
         } else {
             self.expr(0u8, .stop_before_angle)!;
         }

@@ -69,8 +69,19 @@ where
             or .lit_str_plain => self.literal(.pat_lit),
             .lit_int_bin
             or .lit_int_hex
-            or .lit_int_oct
-            or .lit_bit_bin_prefix
+            or .lit_int_oct => {
+                -- An adjacent final identifier is a LiteralInto suffix.
+                -- Keep a following sequence of bit segments together.
+                let next = self.at(self.pos.* + 1usize);
+                if next.kind == TokenKind.ident and next.start == self.at(self.pos.*).end() {
+                    self.ahead(2usize) match {
+                        .ident or .lit_int_dec or .punct_lt or .punct_lparen => {},
+                        _ => return self.literal(.pat_lit),
+                    }
+                }
+                self.bit_pattern(cp)
+            },
+            .lit_bit_bin_prefix
             or .lit_bit_oct_prefix
             or .lit_bit_hex_prefix => self.bit_pattern(cp),
             .kw_not or .kw_ref or .kw_async or .kw_error => {
