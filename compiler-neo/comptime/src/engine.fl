@@ -361,3 +361,53 @@ test comptime_supports_over_65790_frame_slots_and_rejects_u22_overflow {
             );
     std.panic.assert(bad_emit matches error ComptimeErr.BodyTooLarge);
 }
+
+fn run_instance_for_test(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    bc: *ComptimeBc,
+    inst: TermId,
+    compiled: bool,
+) -> !ComptimeErr TermId {
+    var budget = VmBudget.default_budget();
+    let args = Slice<TermId>.empty();
+    if compiled {
+        return eval_bytecode(pool, bc, args, budget.ref, .instance = inst)# {
+            comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+            comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+        }
+    }
+    eval_tier0(pool, body, args, budget.ref, .instance = inst)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}
+
+test root_instance_separates_lexical_inputs_from_args_in_both_tiers {
+    var pool = SemanticPool.new();
+    let owner = DeclId.new(7u32).unwrap();
+    var builder = luna_body_ir.BodyIrBuilder.new(owner);
+    let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let root = builder.push_expr(.type_value, formal.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_type));
+    let body = builder.finish(root).unwrap();
+    let bc = compile_body_to_bc(body.ref).unwrap();
+    let instances =
+        [
+            pool.application(.val_fn, owner, [TermId.ty_bool].as_slice()),
+            pool.application(.val_fn, owner, [TermId.ty_u64].as_slice()),
+            pool.application(.val_fn, DeclId.new(8u32).unwrap(), [TermId.ty_bool].as_slice()),
+        ];
+    for i in 0usize..instances.len() {
+        let inst = instances[i].*;
+        let a = run_instance_for_test(pool.ref, body.ref, bc.ref, inst, false);
+        let b = run_instance_for_test(pool.ref, body.ref, bc.ref, inst, true);
+        if i == 2usize {
+            std.panic.assert(a matches error ComptimeErr.InvalidBody);
+            std.panic.assert(b matches error ComptimeErr.InvalidBody);
+        } else {
+            let expected = if i == 0usize { TermId.ty_bool } else { TermId.ty_u64 }
+            std.panic.assert_eq(a.unwrap(), expected);
+            std.panic.assert_eq(b.unwrap(), expected);
+        }
+    }
+}
