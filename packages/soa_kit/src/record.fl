@@ -27,8 +27,13 @@ pub trait SoaRecord {
     fn soa_field_count() -> usize;
     fn soa_is_all_zst() -> bool;
     fn soa_block_layout(cap: usize) -> ?Layout;
-    fn soa_col_offset_by_name(cap: usize, field_name: str) -> usize;
-    fn soa_col_offset(cap: usize, comptime field: Symbol) -> usize {
+    fn soa_col_offset_by_name(cap: usize, field_name: str) -> usize
+    where
+        outcomes read(field_name);
+    fn soa_col_offset(cap: usize, comptime field: Symbol) -> usize
+    where
+        outcomes empty_effect(),
+    {
         Self.soa_col_offset_by_name(cap, field'tag_name)
     }
     fn soa_copy_columns(new_base: *u8, new_cap: usize, old_base: ?*u8, old_cap: usize, len: usize);
@@ -82,7 +87,10 @@ where
     -- Pick the column at specialization. Only the capacity and the
     -- layout of preceding fields contribute to the runtime address.
     ^attrs.compilation.inline_always
-    fn soa_col_offset(cap: usize, comptime field: Symbol) -> usize {
+    fn soa_col_offset(cap: usize, comptime field: Symbol) -> usize
+    where
+        outcomes empty_effect(),
+    {
         const names = meta.reflection.struct_field_names(Self);
         const fields = meta.reflection.struct_field_types(Self);
         var off: usize = 0usize;
@@ -94,11 +102,14 @@ where
             }
             off = step_offset<F>(off, cap);
         }
-        std.process.abort()
+        builtin.control.runtime_abort()
     }
 
     ^attrs.compilation.inline_always
-    fn soa_col_offset_by_name(cap: usize, field_name: str) -> usize {
+    fn soa_col_offset_by_name(cap: usize, field_name: str) -> usize
+    where
+        outcomes read(field_name),
+    {
         const names = meta.reflection.struct_field_names(Self);
         const fields = meta.reflection.struct_field_types(Self);
         var off: usize = 0usize;
@@ -108,7 +119,7 @@ where
             return align_up_validated(off, Type.align_of(F)) while field_name == sym'tag_name;
             off = step_offset<F>(off, cap);
         }
-        std.process.abort()
+        builtin.control.runtime_abort()
     }
 
     fn soa_copy_columns(new_base: *u8, new_cap: usize, old_base: ?*u8, old_cap: usize, len: usize) {

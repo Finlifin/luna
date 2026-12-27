@@ -154,7 +154,10 @@ where
     }
 
     ^attrs.compilation.inline_always
-    fn data_ptr(*self) -> ?*u8 {
+    fn data_ptr(*self) -> ?*u8
+    where
+        outcomes read(self),
+    {
         non_null_to_opt_ptr(self.data.*)
     }
 
@@ -298,7 +301,10 @@ where
     pub fn clear(*self) = self.truncate(0usize);
 
     ^attrs.compilation.inline_always
-    fn col_offset_for(*self, comptime field: Symbol) -> usize {
+    fn col_offset_for(*self, comptime field: Symbol) -> usize
+    where
+        outcomes read(self),
+    {
         T.soa_col_offset(self.raw_cap.*, field)
     }
 
@@ -324,6 +330,7 @@ where
     pub fn col_ptr(*self, comptime field: Symbol, index: usize) -> &self.buffer() ?*meta.structs.FieldType(T, field)
     where
         requires Type.predicates.has_field(T, field),
+        outcomes read(self),
     {
         return null while index >= self.raw_len.*;
         let off = self.col_offset_for(field);
@@ -349,6 +356,7 @@ where
     where
         requires Type.predicates.has_field(T, field),
         requires meta.structs.FieldType(T, field) :- Copy,
+        outcomes read(self, self.buffer()),
     {
         let ptr = self.col_ptr(field, index)?;
         ptr.*

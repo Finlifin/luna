@@ -25,7 +25,10 @@ pub fn compute_growth_cap(cur_cap: usize, required: usize) -> usize {
 
 -- Zero-sized or empty columns need no allocation, only an aligned dangling pointer.
 ^attrs.compilation.inline_always
-fn dangling_ptr(comptime T: Type) -> *T {
+fn dangling_ptr(comptime T: Type) -> *T
+where
+    outcomes empty_effect(),
+{
     unsafe { builtin.mem.raw_ptr(T, Type.align_of(T)) }
 }
 
@@ -41,13 +44,21 @@ fn step_checked(off: usize, max_align: *usize, cap: usize) -> ?usize where T {
 }
 
 ^attrs.compilation.inline_always
-fn step_offset(off: usize, cap: usize) -> usize where T {
+fn step_offset(off: usize, cap: usize) -> usize
+where
+    T,
+    outcomes empty_effect(),
+{
     return off while Type.size_of(T) == 0usize;
     align_up_validated(off, Type.align_of(T)) + cap * builtin.mem.stride_of(T)
 }
 
 ^attrs.compilation.inline_always
-fn col_base_ptr(base: ?*u8, off: usize) -> *T where T {
+fn col_base_ptr(base: ?*u8, off: usize) -> *T
+where
+    T,
+    outcomes empty_effect(),
+{
     return dangling_ptr(T) while Type.size_of(T) == 0usize;
     base match {
         ptr? => {
@@ -59,7 +70,11 @@ fn col_base_ptr(base: ?*u8, off: usize) -> *T where T {
 }
 
 ^attrs.compilation.inline_always
-fn col_slot_ptr(col_base: *T, index: usize) -> *T where T {
+fn col_slot_ptr(col_base: *T, index: usize) -> *T
+where
+    T,
+    outcomes empty_effect(),
+{
     return dangling_ptr(T) while Type.size_of(T) == 0usize;
 
     -- The column owner bounds-checks index before projecting the element slot.
@@ -67,7 +82,11 @@ fn col_slot_ptr(col_base: *T, index: usize) -> *T where T {
 }
 
 ^attrs.compilation.inline_always
-fn col_ptr_at(base: ?*u8, off: usize, index: usize) -> *T where T {
+fn col_ptr_at(base: ?*u8, off: usize, index: usize) -> *T
+where
+    T,
+    outcomes empty_effect(),
+{
     col_slot_ptr<T>(col_base_ptr<T>(base, off), index)
 }
 
