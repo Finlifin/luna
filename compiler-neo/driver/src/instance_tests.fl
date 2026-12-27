@@ -371,6 +371,56 @@ test late_cleanup_checks_each_caller_and_the_projected_operand {
     }
 }
 
+-- Cleanup replay needs the implementation selected inside the sorting
+-- closure and the generic equality assertion, both after specialization.
+test cleanup_replay_restores_concrete_derived_callees {
+    let source =
+        "use std.prelude.*;\n"
+        "\n"
+        "struct Notify {}\n"
+        "impl Drop for Notify {\n"
+        "    fn drop(*self)\n"
+        "    where\n"
+        "        outcomes io_effect(),\n"
+        "    {\n"
+        "        try_println(\"drop\")! { _ => {}, }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "pub struct Index {\n"
+        "    pub key: u32,\n"
+        "}\n"
+        "derive Clone, Copy, Eq, Ord for Index;\n"
+        "\n"
+        "pub fn sorted() -> Vec<Index> {\n"
+        "    let watch = Notify {}\n"
+        "    var list = Vec<Index>.new();\n"
+        "    list.push(Index { key: 2u32 });\n"
+        "    list.push(Index { key: 1u32 });\n"
+        "    list.as_slice().sort_by(|a, b| a.cmp(b));\n"
+        "    list\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    let out = sorted();\n"
+        "    std.panic.assert_eq(out.get(0usize).unwrap(), Index { key: 1u32 });\n"
+        "    42i32\n"
+        "}\n";
+    let path = std.fmt.format("/tmp/luna-derived-replay-{}.fl", std.process.id());
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let request = SemanticRequest {
+        path: path.as_str(),
+        sysroot: "library",
+        cache_dir: scratch.path.as_str(),
+    }
+    var engine = DriverEngine.new(SessionOptions.default_options());
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let checked = engine.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(checked.exit_code, 0i32);
+    std.panic.assert(checked.diagnostics.is_empty());
+}
+
 -- A concrete method has a closed receiver even when no main function
 -- happens to call it. The check entry point must validate its contract.
 test closed_cleanup_method_without_a_caller_is_still_checked {

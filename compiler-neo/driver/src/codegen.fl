@@ -141,6 +141,37 @@ fn ensure_body_callees_for_codegen(
     }
 }
 
+{-
+    Substitution can pick a concrete local method after the generic
+    witness scan. The IIR call target is authoritative at that point.
+    Finish reading each instruction before replay enters a provider,
+    which may publish additional declarations.
+-}
+fn ensure_emitted_callees_for_codegen(fc: *Fcu, unit: *IirUnit, bindings: *Bindings) -> !DriverErr void {
+    return while not bindings.has_skipped_bodies.*;
+    let first = fc.decls.first_local();
+    for i in 0usize..unit.inst_count() {
+        let id = luna_iir.IirInstId.new(i.as(u32)).unwrap();
+        let op = unit.op_of(id).ok_or(DriverErr.CompilationFailed)!;
+        continue while op != luna_iir.RawIirOp.fn_ref and op != luna_iir.RawIirOp.call_direct;
+        let view = luna_iir.IirInstView<.unit = unit> { id: id }
+        let target = view match {
+            .fn_ref(d) => d,
+            .call_direct(c) => c.target,
+            _ => return error DriverErr.CompilationFailed,
+        }
+        if target.raw_u32() >= first {
+            ensure_local_body_for_codegen(fc, target, bindings)!;
+        }
+    }
+    for i in 0usize..unit.switch_tag_calls.len() {
+        let target = unit.switch_tag_calls.get(i).unwrap().method;
+        if target.raw_u32() >= first {
+            ensure_local_body_for_codegen(fc, target, bindings)!;
+        }
+    }
+}
+
 -- Load a demand-decoded body as a lock-free `Arc`-backed `BodyRead` handle.
 -- Releases the declaration read guard immediately without deep-copying `BodyIr`.
 fn load_body_read(fc: *Fcu, id: DeclId) -> !DriverErr luna_fcu.BodyRead {
@@ -917,6 +948,7 @@ fn lower_verified(
         },
     }
 
+    ensure_emitted_callees_for_codegen(fc, unit.ref, bindings)!;
     queue.discover_references(item, body, unit.ref, edges.ref)! {
         e => return error failure(fc, id, "function reference discovery", e.description()),
     }
