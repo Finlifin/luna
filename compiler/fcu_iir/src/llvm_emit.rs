@@ -11366,17 +11366,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         if self.is_void_term(inst_ty_term) {
                             return Ok(self.sink.const_null(inst_ty));
                         }
-                        let val_ptr = if !(ctx.exec_ctx.is_some() && ctx.may_abort_unwind)
-                            && let Some(ActiveEvidence::DirectPassing { val_ptr }) =
-                                ctx.active_evidence.get(&ev_key).copied()
-                        {
-                            val_ptr
-                        } else if let Some(exec_ctx) = ctx.exec_ctx {
-                            let op_key = self.effect_op_key(op_decl, op_args);
-                            self.emit_ev_lookup(exec_ctx, op_key, false).1
-                        } else {
-                            self.sink.const_null(ptr_ty)
-                        };
+                        let val_ptr = self
+                            .dp_evidence_cell(ctx, ev_key)
+                            .unwrap_or_else(|| self.sink.const_null(ptr_ty));
                         if crate::lower::term_needs_drop_iir(self.fcu, inst_ty_term, 0) {
                             // Issue 0034 (DP34-B): clear the live flag in `{ inst_ty, i8 }` so
                             // handler exit does not drop the moved-out value a second time.
@@ -11727,84 +11719,32 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     (DeclId, u64),
                     DeclId,
                     fcu::ExtraSlice,
-                    LlvmValId,
+                    DpProvider,
                 )> = Vec::new();
                 for hd in handlers.iter() {
                     if hd.abi != EffectAbi::DirectPassing {
                         continue;
                     }
                     let ev_key = crate::unit::evidence_key(self.fcu, hd.op_decl, hd.op_args);
-                    let (_, ret_term) = self.extract_effect_sig_terms(hd.signature.core);
-                    let val_slot = if !self.is_void_term(ret_term) {
-                        let dp_ty = self.lower_type(ret_term);
-                        if crate::lower::term_needs_drop_iir(self.fcu, ret_term, 0) {
-                            // Issue 0034 (DP34-B): allocate `{ dp_ty, i8 }` with value at
-                            // offset 0 and `live = 1` at field 1; unconsumed slots run
-                            // `DropGlue(ret_term)` on handler exit or early exit.
-                            let dp_cell_ty = self.sink.define_type(LlvmTypeDesc::Struct {
-                                fields: vec![dp_ty, i8_ty],
-                                packed: false,
-                            });
-                            let cell_slot = self.sink.build_alloca(dp_cell_ty, "dp_installed_cell");
-                            let val_ptr =
-                                self.sink
-                                    .build_struct_gep(dp_cell_ty, cell_slot, 0, "dp_val_ptr");
-                            if let Some(arm0) = hd.arms.first() {
-                                let installed = self.emit_inst(ctx, arm0.body)?;
-                                if ctx.terminated {
-                                    ctx.active_dp_drop_frames.pop();
-                                    return Ok(self.sink.const_undef(inst_ty));
-                                }
-                                self.sink.build_store(installed, val_ptr);
-                            } else {
-                                let z = self.sink.const_null(dp_ty);
-                                self.sink.build_store(z, val_ptr);
-                            }
-                            let flag_ptr =
-                                self.sink
-                                    .build_struct_gep(dp_cell_ty, cell_slot, 1, "dp_live_ptr");
-                            let one_i8 = self.sink.const_int(i8_ty, 1, false);
-                            self.sink.build_store(one_i8, flag_ptr);
-                            if let Some(frame) = ctx.active_dp_drop_frames.last_mut() {
-                                frame.slots.push((cell_slot, dp_cell_ty, ret_term));
-                            }
-                            cell_slot
-                        } else {
-                            let slot = self.sink.build_alloca(dp_ty, "dp_installed_val");
-                            if let Some(arm0) = hd.arms.first() {
-                                let installed = self.emit_inst(ctx, arm0.body)?;
-                                if ctx.terminated {
-                                    ctx.active_dp_drop_frames.pop();
-                                    return Ok(self.sink.const_undef(inst_ty));
-                                }
-                                self.sink.build_store(installed, slot);
-                            } else {
-                                let z = self.sink.const_null(dp_ty);
-                                self.sink.build_store(z, slot);
-                            }
-                            slot
-                        }
-                    } else {
-                        if let Some(arm0) = hd.arms.first() {
-                            let _ = self.emit_inst(ctx, arm0.body)?;
-                            if ctx.terminated {
-                                ctx.active_dp_drop_frames.pop();
-                                return Ok(self.sink.const_undef(inst_ty));
-                            }
-                        }
-                        self.sink.const_null(ptr_ty)
+                    let Some(provider) = self.emit_dp_provider(ctx, hd, ev_key)? else {
+                        ctx.active_dp_drop_frames.pop();
+                        return Ok(self.sink.const_undef(inst_ty));
                     };
-                    dp_pending_install.push((ev_key, hd.op_decl, hd.op_args, val_slot));
+                    dp_pending_install.push((ev_key, hd.op_decl, hd.op_args, provider));
                 }
-                for (ev_key, op_decl, op_args, val_slot) in dp_pending_install {
+                for (ev_key, op_decl, op_args, provider) in dp_pending_install {
+                    let DpProvider { val_ptr, disabled } = provider;
                     let prev_ev = ctx
                         .active_evidence
-                        .insert(ev_key, ActiveEvidence::DirectPassing { val_ptr: val_slot });
+                        .insert(ev_key, ActiveEvidence::DirectPassing { val_ptr });
                     saved_ev.push((ev_key, prev_ev));
                     if use_ctx_ev && let Some(exec_ctx) = active_exec_ctx {
                         let op_key_u64 = self.effect_op_key(op_decl, op_args);
                         let null_p = self.sink.const_null(ptr_ty);
-                        let ev_entry = self.emit_ev_push(exec_ctx, op_key_u64, null_p, val_slot);
+                        let ev_entry = self.emit_ev_push(exec_ctx, op_key_u64, null_p, val_ptr);
+                        if let Some(disabled) = disabled {
+                            self.emit_ev_set_disabled(ev_entry, disabled);
+                        }
                         pushed_ev_entries.push(ev_entry);
                     }
                 }
@@ -15698,6 +15638,160 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let _ = self.sink.build_call(set_fn, &[exec_ctx, v], void_ty, "");
     }
 
+    /// Read the evidence cell without consuming its value. A guarded provider miss
+    /// must forward this very cell, including the original owner's live flag.
+    fn dp_evidence_cell(&mut self, ctx: &FnEmitCtx<'_>, key: (DeclId, u64)) -> Option<LlvmValId> {
+        if !(ctx.exec_ctx.is_some() && ctx.may_abort_unwind)
+            && let Some(ActiveEvidence::DirectPassing { val_ptr }) =
+                ctx.active_evidence.get(&key).copied()
+        {
+            return Some(val_ptr);
+        }
+        let exec_ctx = ctx.exec_ctx?;
+        let op_key = self.effect_op_key_hashed(key.0, key.1);
+        Some(self.emit_ev_lookup(exec_ctx, op_key, false).1)
+    }
+
+    /// DirectPassing has no request arguments. Select the first passing guard
+    /// once, before installing any of the group's evidence or running its body.
+    fn emit_dp_provider(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        hd: &crate::unit::IirEffectHandler,
+        key: (DeclId, u64),
+    ) -> Result<Option<DpProvider>, EmitError> {
+        let (_, ret) = self.extract_effect_sig_terms(hd.signature.core);
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+        let is_void = self.is_void_term(ret);
+        let mut drop_cell_ty = None;
+        let cell = if is_void {
+            self.sink.const_null(ptr_ty)
+        } else {
+            let ty = self.lower_type(ret);
+            if crate::lower::term_needs_drop_iir(self.fcu, ret, 0) {
+                // Value at offset zero, followed by the single-consumption flag.
+                let cell_ty = self.sink.define_type(LlvmTypeDesc::Struct {
+                    fields: vec![ty, i8_ty],
+                    packed: false,
+                });
+                drop_cell_ty = Some(cell_ty);
+                self.sink.build_alloca(cell_ty, "dp_installed_cell")
+            } else {
+                self.sink.build_alloca(ty, "dp_installed_val")
+            }
+        };
+
+        let merge = hd.arms.first().filter(|arm| arm.guard.is_some()).map(|_| {
+            let label = self.fresh_label("dp_ready");
+            (
+                self.sink.append_block(ctx.func, &label),
+                ctx.initialized_locals.clone(),
+            )
+        });
+        let mut incoming = Vec::new();
+        let mut miss = None;
+        for arm in &hd.arms {
+            let next = if arm.guard.is_some() {
+                let cond = self.emit_inst(ctx, arm.guard)?;
+                if ctx.terminated {
+                    break;
+                }
+                let body_label = self.fresh_label("dp_body");
+                let next_label = self.fresh_label("dp_next");
+                let body = self.sink.append_block(ctx.func, &body_label);
+                let next = self.sink.append_block(ctx.func, &next_label);
+                self.sink.build_cond_br(cond, body, next);
+                self.sink.position_at_end(body);
+                ctx.current_bb = body;
+                Some(next)
+            } else {
+                None
+            };
+            let installed = self.emit_inst(ctx, arm.body)?;
+            if !ctx.terminated {
+                if !is_void {
+                    self.sink.build_store(installed, cell);
+                }
+                if let Some((bb, _)) = &merge {
+                    self.sink.build_br(*bb);
+                }
+                incoming.push((cell, ctx.current_bb));
+            }
+            let Some(next) = next else {
+                break;
+            };
+            self.sink.position_at_end(next);
+            ctx.current_bb = next;
+            ctx.terminated = false;
+            if let Some((_, base)) = &merge {
+                ctx.initialized_locals.clone_from(base);
+            }
+        }
+        if !ctx.terminated && hd.arms.iter().all(|arm| arm.guard.is_some()) {
+            let outer = if is_void {
+                cell
+            } else {
+                self.dp_evidence_cell(ctx, key).ok_or_else(|| {
+                    EmitError::MalformedUnit(format!(
+                        "missing outer DirectPassing evidence for {key:?}"
+                    ))
+                })?
+            };
+            incoming.push((outer, ctx.current_bb));
+            miss = Some(ctx.current_bb);
+            if let Some((bb, _)) = &merge {
+                self.sink.build_br(*bb);
+            }
+        }
+        if let Some((bb, initialized)) = merge {
+            ctx.initialized_locals = initialized;
+            self.sink.position_at_end(bb);
+            ctx.current_bb = bb;
+            ctx.terminated = false;
+        }
+        if incoming.is_empty() {
+            if !ctx.terminated {
+                self.sink.build_unreachable();
+                ctx.terminated = true;
+            }
+            return Ok(None);
+        }
+        let val_ptr = if miss.is_none() || is_void {
+            cell
+        } else if incoming.len() == 1 {
+            incoming[0].0
+        } else {
+            self.sink.build_phi(ptr_ty, &incoming, "dp_evidence")
+        };
+        let one = self.sink.const_int(i8_ty, 1, false);
+        let live = if miss.is_some() && (drop_cell_ty.is_some() || ctx.exec_ctx.is_some()) {
+            let zero = self.sink.const_int(i8_ty, 0, false);
+            if incoming.len() == 1 {
+                zero
+            } else {
+                for (value, bb) in &mut incoming {
+                    *value = if Some(*bb) == miss { zero } else { one };
+                }
+                self.sink.build_phi(i8_ty, &incoming, "dp_provided")
+            }
+        } else {
+            one
+        };
+        if let Some(ty) = drop_cell_ty {
+            let flag = self.sink.build_struct_gep(ty, cell, 1, "dp_live_ptr");
+            self.sink.build_store(live, flag);
+            if let Some(frame) = ctx.active_dp_drop_frames.last_mut() {
+                frame.slots.push((cell, ty, ret));
+            }
+        }
+        // A disabled entry is popped normally but cannot shadow the evidence
+        // supplied by a later continuation resume.
+        let disabled = (miss.is_some() && ctx.exec_ctx.is_some())
+            .then(|| self.sink.build_xor(one, live, "dp_disabled"));
+        Ok(Some(DpProvider { val_ptr, disabled }))
+    }
+
     fn emit_active_dp_drop_frames(
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
@@ -19471,6 +19565,11 @@ struct CAbiCallPlan {
     sret_slot: Option<LlvmValId>,
     coerced_ret: Option<CoercedRetSpec>,
     phys_fixed_count: usize,
+}
+
+struct DpProvider {
+    val_ptr: LlvmValId,
+    disabled: Option<LlvmValId>,
 }
 
 struct ActiveDpDropFrame {
