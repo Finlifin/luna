@@ -2322,6 +2322,51 @@ impl<'a> UnitLowerer<'a> {
                     term
                 }
             }
+            // Closure signatures can contain projections of the enclosing
+            // method's type parameters in both argument and result positions.
+            TermData::Function { params, result } => {
+                let mut normalized: SmallVec<[semantic_pool::ParamSpec; 8]> = SmallVec::new();
+                let mut changed = false;
+                for mut param in params {
+                    let ty = self.normalize_field_types(param.ty, depth + 1);
+                    changed |= ty != param.ty;
+                    param.ty = ty;
+                    normalized.push(param);
+                }
+                let output = self.normalize_field_types(result, depth + 1);
+                if changed || output != result {
+                    pool.intern_term(
+                        self.tid,
+                        &TermKey::Function {
+                            params: &normalized,
+                            result: output,
+                        },
+                    )
+                } else {
+                    term
+                }
+            }
+            TermData::PureFunction(inner)
+            | TermData::UnsafeFunction(inner)
+            | TermData::ComptimeFunction(inner)
+            | TermData::AbiFunction { inner, .. } => {
+                let normalized = self.normalize_field_types(inner, depth + 1);
+                if normalized == inner {
+                    return term;
+                }
+                let key = match pool.view(term) {
+                    TermData::PureFunction(_) => TermKey::PureFunction(normalized),
+                    TermData::UnsafeFunction(_) => TermKey::UnsafeFunction(normalized),
+                    TermData::ComptimeFunction(_) => TermKey::ComptimeFunction(normalized),
+                    TermData::AbiFunction { abi, variadic, .. } => TermKey::AbiFunction {
+                        abi,
+                        variadic,
+                        inner: normalized,
+                    },
+                    _ => unreachable!(),
+                };
+                pool.intern_term(self.tid, &key)
+            }
             TermData::RefinedCallback { base, .. } => self.normalize_field_types(base, depth + 1),
             TermData::ContextualClosure { context, signature } => {
                 let nc = self.normalize_field_types(context, depth + 1);
