@@ -279,3 +279,29 @@ pub trait PosOp {
         "contract-only BodyIr must contain elaborated `requires` preconditions"
     );
 }
+
+#[test]
+fn trait_view_preconditions_compare_projected_formals() {
+    let sample = r#"
+pub typealias MemoryView = .MemoryView'builtin;
+spec fn separate(a: MemoryView, b: MemoryView) -> bool { true }
+trait Sink {
+    fn write(*self, src: *u32, dst: *u32) where requires separate(src'reach, dst'reach);
+}
+struct Buffer {}
+impl Sink for Buffer {
+    fn write(*self, a: *u32, b: *u32) where requires separate(a'reach, b'reach) {}
+}
+"#;
+    let errors = elaborate_source(sample);
+    assert!(errors.is_empty(), "renamed projection: {errors:#?}");
+    for projection in ["a'reach", "b'cell"] {
+        let errors = elaborate_source(&sample.replace("b'reach", projection));
+        assert!(
+            errors
+                .iter()
+                .any(|(code, msg)| *code == Some(2202) && msg.contains("stricter")),
+            "changed projection {projection}: {errors:#?}"
+        );
+    }
+}
