@@ -2,6 +2,76 @@ use engine.DriverEngine;
 use requests.{BackendKind, SemanticRequest, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
 
+-- Use the public protocol and a live quote argument. The method must
+-- observe the same environment for each projected payload and tag.
+test llvm_variant_pattern_view_uses_runtime_environment {
+    let source =
+        "use std.prelude.*;\n"
+        "\n"
+        "enum ReadTag { off, item, }\n"
+        "pure comptime fn Payload(tag: Symbol) -> Type {\n"
+        "    tag match {\n"
+        "        .item => i32,\n"
+        "        _ => void,\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "struct Reading where quote source: *i32 {\n"
+        "    index: i32,\n"
+        "}\n"
+        "\n"
+        "impl VariantPatternView for Reading<.source = src>\n"
+        "where quote src: *i32\n"
+        "{\n"
+        "    assoc Tag: Type = ReadTag;\n"
+        "    assoc View: pure comptime fn(Symbol) -> Type = Payload;\n"
+        "\n"
+        "    fn variant_pattern_view_tag(*self) -> ReadTag {\n"
+        "        if self.index.* < src.* { .item } else { .off }\n"
+        "    }\n"
+        "\n"
+        "    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n"
+        "        inline when {\n"
+        "            tag == .item => src.* + self.index.*,\n"
+        "            else => (),\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "unsafe impl StableVariantPatternView for Reading<.source = src>\n"
+        "where quote src: *i32\n"
+        "{}\n"
+        "\n"
+        "fn value(view: Reading<.source = src>) -> i32\n"
+        "where quote src: *i32\n"
+        "{\n"
+        "    view match {\n"
+        "        .item(v) => v,\n"
+        "        .off => 0i32,\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "pub fn main() -> i32 {\n"
+        "    let n = 40i32;\n"
+        "    value(Reading<.source = n.ref> { index: 2i32 }) + value(Reading<.source = n.ref> { index: 43i32 })\n"
+        "}\n";
+    let path = std.fmt.format("/tmp/luna-llvm-vpv-{}.fl", std.process.id());
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    let request = SemanticRequest {
+        path: path.as_str(),
+        sysroot: "library",
+        cache_dir: scratch.path.as_str(),
+    }
+    var options = SessionOptions.default_options();
+    options.backend = .llvm;
+    var engine = DriverEngine.new(options);
+    engine.set_overlay(path.as_str(), source).unwrap();
+    let result = engine.execute_semantic(.run_cmd, request).unwrap();
+    std.panic.assert(result.diagnostics.is_empty());
+    std.panic.assert_eq(result.exit_code, 42i32);
+}
+
 test wave29e_variant_pattern_view_match_if_and_let_e2e {
     let src_path = std.fmt.format("/tmp/luna-w29e-vpv-{}.fl", std.process.id());
     let sysroot = "compiler-neo/driver/fixtures/wave5/sysroot";

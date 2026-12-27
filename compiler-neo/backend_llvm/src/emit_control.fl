@@ -29,7 +29,7 @@ impl:control Writer {
         let k = self.frame.kind(id)!;
         let slot = self.ir.alloc_slot(k);
         let end = self.fresh();
-        self.decision_tree(s, input, self.frame.core(s.scrutinee)!, slot, end, null)!;
+        self.decision_tree(s, input, self.frame.core(s.scrutinee)!, slot, end, null, .origin = id)!;
         self.join(end);
         self.ir.load_slot(slot)
     }
@@ -80,6 +80,64 @@ impl:control Writer {
         subjects
     }
 
+    -- This call is attached to a decision inside a match. Its physical
+    -- key and environment are selected by ordinary instance discovery.
+    fn view_tag(
+        *self,
+        origin: IirInstId,
+        decision: u32,
+        input: Operand,
+        core: luna_pool.TermId,
+        domain: u32,
+    ) -> !LlvmBackendErr Operand {
+        let edge = self
+            .frame
+            .unit
+            .*
+            .find_switch_tag_call(origin, decision)
+            .ok_or(LlvmBackendErr.VerificationFailed)!;
+        let key = edge.callee.ok_or(LlvmBackendErr.VerificationFailed)!;
+        return error LlvmBackendErr.VerificationFailed while edge.method != key.decl;
+        let m = self.frame.module.*;
+        let cc = m.link(key).call_conv;
+        let symbol = m.symbol(key);
+        let receiver = if m.pool.*.tag_of(core) == luna_pool.RawTermTag.pointer
+            and core != edge.subject.core
+        {
+            return error LlvmBackendErr.VerificationFailed while kind_of(input) != .pointer;
+            input
+        } else {
+            let slot = self.ir.alloc_slot(kind_of(input), .minimum_alignment = m.layout(core)!.align);
+            self.ir.store_slot(slot, input);
+            emit_fn.pointer(slot.ptr)
+        }
+        var args = Vec<Operand>.new();
+        var reps = Vec<backend.CAbiParamPlan>.new();
+        args.push(receiver);
+        reps.push(abi.direct(.pointer));
+        if key.env_abi_kind != .empty_env {
+            for k in edge.carried_insts.start_usize()..edge.carried_insts.end_usize() {
+                let arg = self.frame.unit.*.switch_tag_env_insts.get(k).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let value = self.visit(arg)!;
+                continue while kind_of(value) == .unit_type;
+                args.push(value);
+                reps.push(m.abi(self.frame.core(arg)!, kind_of(value), cc, false)!);
+            }
+        }
+        let raw = self
+            .invoke_abi(
+                null,
+                symbol.as_str(),
+                cc,
+                null,
+                edge.tag_term,
+                args.as_slice(),
+                reps.as_slice(),
+                null,
+            )!;
+        self.tag_value(raw, edge.tag_term, domain)
+    }
+
     fn decision_tree(
         *self,
         s: Switch,
@@ -88,6 +146,7 @@ impl:control Writer {
         slot: SlotRef,
         end: BlockRef,
         fail: ?BlockRef,
+        .origin: ?IirInstId = null,
     ) -> !LlvmBackendErr void {
         let unit = self.frame.unit.*;
         let base = self.ir.flow.next();
@@ -158,15 +217,19 @@ impl:control Writer {
                     self.jump(base.offset(next.index()));
                 },
                 .switch_tag { implementation, domain, targets, fallback } => {
-                    return error LlvmBackendErr.UnsupportedIirOp while implementation.is_some();
-                    let tag = self.tag_value(input, core, domain, .site = s.scrutinee)!;
+                    let tag = if implementation.is_some() {
+                        let site = origin.ok_or(LlvmBackendErr.VerificationFailed)!;
+                        self.view_tag(site, i.as(u32), input, core, domain)!
+                    } else {
+                        self.tag_value(input, core, domain, .site = s.scrutinee)!
+                    }
                     let miss = if fallback is fall? do { base.offset(fall.index()) } else { self.fresh() }
                     var cases = Vec<llvm_kit.Value>.new();
                     var blocks = Vec<BlockRef>.new();
                     for j in 0usize..targets.len_usize() / 2usize {
                         let edge = unit.tag_target(targets, j).ok_or(LlvmBackendErr.VerificationFailed)!;
                         let label = if
-                            domain == 0u32
+                            implementation.is_none() and domain == 0u32
                                 and self.frame.module.*.pool.*.tag_of(self.pattern_row(core)!)
                                     == luna_pool.RawTermTag.error_qualified
                         { self.pattern_error_tag(self.pattern_row(core)!, edge.tag)! } else { edge.tag }
