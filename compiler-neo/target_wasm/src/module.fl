@@ -261,7 +261,8 @@ where
 
     pub spec fn types_view(*self) -> MemoryView = self.types.buffer();
 
-    pub spec fn imports_view(*self) -> MemoryView = self.imports.buffer();
+    pub spec fn imports_view(*self) -> MemoryView =
+        union_view(self.imports.buffer(), self.imported_func_types.buffer(), self.imported_table_elem_tys.buffer());
 
     pub spec fn exports_view(*self) -> MemoryView = self.exports.buffer();
 
@@ -389,7 +390,10 @@ where
         slice
     }
 
-    fn try_push_val_types(*self, tys: Slice<ValType>) -> ![AllocErr, WasmErr] ExtraSlice {
+    fn try_push_val_types(*self, tys: Slice<ValType>) -> ![AllocErr, WasmErr] ExtraSlice
+    where
+        outcomes self.build_outcomes(alloc, self.val_types_view()) and read(tys),
+    {
         let start = self.val_types.len();
         let len = tys.len();
         let total? = start.checked_add(len) else { return error WasmErr.ModuleTooLarge; }
@@ -413,8 +417,20 @@ where
     {
         let idx = self.types.len();
         let id? = WasmTypeId.from_index(idx) else { return error WasmErr.ModuleTooLarge; }
+        -- Appending parameters can relocate the slab holding the result types.
+        -- Keep the single WebAssembly MVP result inline and stage multi-value
+        -- signatures with the module allocator.
+        let single = if results.len() == 1usize { results.get(0usize) } else { null }
+        var multiple = Vec<ValType, .A = A, .allocator = alloc>.new();
+        if results.len() > 1usize {
+            multiple.try_extend_from_slice(results)!;
+        }
         let params_slice = self.try_push_val_types(params)!;
-        let results_slice = self.try_push_val_types(results)!;
+        let results_slice = if single is ty? do {
+            self.try_push_val_types([ty].as_slice())!
+        } else {
+            self.try_push_val_types(multiple.as_slice())!
+        }
         self.types.try_push(FuncType { params: params_slice, results: results_slice })!;
         id
     }
@@ -476,8 +492,28 @@ where
                     .is_none();
             },
         }
+        -- A field name can be a UTF-8 view into a previous import. Preserve
+        -- its offset, since appending the module name may move the slab.
+        let size = field_name.len();
+        let slab = self.str_bytes.as_slice();
+        let offset = str_as_bytes(field_name).as_addr() -% slab.as_addr();
+        let in_slab = size != 0usize and offset < slab.len() and size <= slab.len() - offset;
         let mod_slice = self.try_intern_bytes(str_as_bytes(module_name))!;
-        let field_slice = self.try_intern_bytes(str_as_bytes(field_name))!;
+        let field_slice = if in_slab {
+            let bytes = self.str_bytes.as_slice().slice(offset, offset + size).unwrap();
+            self.try_intern_bytes(bytes)!
+        } else {
+            self.try_intern_bytes(str_as_bytes(field_name))!
+        }
+
+        -- Reserve the parallel index first so a failed allocation cannot publish
+        -- an import without its corresponding type and count.
+        desc match {
+            .func(_) => self.imported_func_types.try_reserve(1usize)!,
+            .table { elem_ty: _, limits: _ } => self.imported_table_elem_tys.try_reserve(1usize)!,
+            .memory(_) => {},
+            .global { ty: _, mutable: _ } => {},
+        }
         self.imports.try_push(WasmImport { module_name: mod_slice, field_name: field_slice, desc: desc })!;
         desc match {
             .func(tid) => {
@@ -754,8 +790,9 @@ where
                 )
                 and read(name, payload),
     {
-        let name_slice = self.try_intern_bytes(str_as_bytes(name))!;
+        -- The payload can borrow str_bytes_slice(), so copy it before appending the name.
         let payload_slice = self.try_intern_data(payload)!;
+        let name_slice = self.try_intern_bytes(str_as_bytes(name))!;
         self.custom_sections.try_push(WasmCustomSection { name: name_slice, payload: payload_slice })!;
     }
 
