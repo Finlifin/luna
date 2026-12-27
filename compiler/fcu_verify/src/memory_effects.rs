@@ -12707,20 +12707,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
 
-        // If inside a closure body, any non-nonescaping callee that connects a closure parameter
-        // to external/captured storage marks the closure as escaping its arguments.
-        if let Some(escaped) = self.closure_escaped_arg.as_mut() {
-            let has_param_connect = contract.footprint.iter().any(|fp| {
-                fp.kind == FootprintKind::Connect && fp.root_kind == FootprintRootKind::Param
-            });
-            if has_param_connect
-                && arg_deps.iter().any(|ds| {
-                    ds.iter()
-                        .any(|d| self.active_closure_param_nodes.contains(&d.node))
-                })
-            {
-                *escaped = true;
-            }
+        // A connect carries dependencies from its source slot only. A
+        // different argument used for a read does not escape with it.
+        // Follow intermediate locals, including pointer-to-pointer
+        // forwarding, before claiming the callback argument is confined.
+        if self.closure_escaped_arg == Some(false)
+            && !self.active_closure_param_nodes.is_empty()
+            && contract.footprint.iter().any(|fp| {
+                if fp.kind != FootprintKind::Connect || fp.root_kind != FootprintRootKind::Param {
+                    return false;
+                }
+                let Some(sources) = arg_deps.get(fp.slot as usize) else {
+                    return true;
+                };
+                self.expand_transitive_connect_targets(state, sources)
+                    .iter()
+                    .any(|id| self.active_closure_param_nodes.contains(id))
+            })
+        {
+            self.closure_escaped_arg = Some(true);
         }
 
         self.verify_reach_requirements(state, call_expr, callee_decl, arg_deps, arg_exprs, None);

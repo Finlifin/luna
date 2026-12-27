@@ -3193,6 +3193,48 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn callback_escape_checks_only_connected_sources() {
+    let dir = fresh_temp_dir("connected-callback-sources");
+    let shared = r#"fn use_worker(f: %c fn(*u32) -> u32) -> u32
+where
+    c: Type.vars.Closure,
+    requires nonescaping_args(f),
+{
+    var worker = 11u32;
+    f(worker.ref)
+}
+fn select(worker: *u32, dst: **u32, source: *u32) -> u32
+where
+    outcomes read(worker) and write(dst) and connect(source, dst),
+{
+    dst.* = source;
+    worker.*
+}
+fn call(dst: **u32, keep: *u32) -> u32 {
+    use_worker(|worker| BODY)
+}
+"#;
+    let good = shared.replace("BODY", "select(worker, dst, keep)");
+    let (errors, diagnostics) = check_case(&dir, "read_only_worker", &good);
+    assert_eq!(errors, 0, "{diagnostics}");
+
+    for (name, body) in [
+        ("forwarded", "select(keep, dst, worker)"),
+        ("both", "select(worker, dst, worker)"),
+        (
+            "via_local",
+            "do { let alias = worker; select(keep, dst, alias) }",
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, name, &shared.replace("BODY", body));
+        assert!(
+            errors > 0 && diagnostics.contains("E7306") && diagnostics.contains("nonescaping_args"),
+            "{name}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn issue_0412_refined_callback_field_guarantees() {
     let dir = TempDir::new("luna_issue_0412");
     let sysroot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
