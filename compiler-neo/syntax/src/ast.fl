@@ -356,6 +356,9 @@ where
     root: ?AstId,
     reused: usize,
     had_errors: bool,
+    -- Only restore sets this. A published FileId has immutable text for
+    -- the lifetime of the source map. New parses start without a digest.
+    restored_digest: ?Digest128 = null,
 }
 
 impl AstTree<map, file, .A = A, .allocator = alloc>
@@ -430,6 +433,13 @@ where
     pub fn focus_token(*self, id: AstId) -> ?TokenId {
         let row = self.cold.col_ptr(.links, id.index())?;
         row.focus.*
+    }
+
+    pub fn token_count(*self) -> usize = self.atoms.len();
+
+    pub fn token_symbol(*self, tok: TokenId) -> ?SymId {
+        let atom = self.atoms.get_ref(tok.index())?;
+        atom.sym.*
     }
 
     pub fn token_kind(*self, tok: TokenId) -> ?TokenKind {
@@ -577,5 +587,97 @@ where
         root: null,
         reused: 0usize,
         had_errors: false,
+    }
+}
+
+-- All AST columns own their storage. The source map and FileId are
+-- dependent parameters, so moving an AST between revisions requires
+-- checking the file identity and rebuilding that dependent type.
+-- Like the parser itself, this cache belongs to a single StringPool.
+pub struct RetainedTree {
+    file: FileId,
+    digest: Digest128,
+    hot: SoaVec<AstHotRow>,
+    cold: SoaVec<AstColdRow>,
+    extra: Vec<u32>,
+    atoms: Vec<Atom>,
+    modifiers: Vec<Header>,
+    top_levels: Vec<TopLevelEntry>,
+    root: ?AstId,
+    -- A worker may just have parsed these columns from retained tokens
+    -- in this revision. A subsequent capture starts a new revision.
+    replayed: bool = false,
+}
+
+impl RetainedTree {
+    pub fn capture(ast: AstTree<map, file>) -> &ast.hot &ast.cold ?Self
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+    {
+        return null while ast.had_errors;
+        let digest = if ast.restored_digest is saved_hash? do {
+            saved_hash
+        } else {
+            Digest128.hash_str(map.text(file)?)
+        }
+        Self {
+            file: file,
+            digest: digest,
+            hot: ast.hot,
+            cold: ast.cold,
+            extra: ast.extra,
+            atoms: ast.atoms,
+            modifiers: ast.modifiers,
+            top_levels: ast.top_levels,
+            root: ast.root,
+        }
+    }
+
+    pub fn restore(self) -> &self.hot &self.cold ?AstTree<map, file>
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+    {
+        return null while self.file != file or self.digest != Digest128.hash_str(map.text(file)?);
+        let reused = if self.replayed { 0usize } else { self.top_levels.len() }
+        AstTree<map, file> {
+            hot: self.hot,
+            cold: self.cold,
+            extra: self.extra,
+            atoms: self.atoms,
+            modifiers: self.modifiers,
+            top_levels: self.top_levels,
+            root: self.root,
+            reused: reused,
+            restored_digest: self.digest,
+            had_errors: false,
+        }
+    }
+
+    -- The owner is about to freeze this snapshot. Compaction can move
+    -- every column, so callers must release all outstanding slices first.
+    pub fn try_compact(*self) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.hot.buffer(), DefaultAllocator.default)
+            and kill(self.cold.buffer()) and kill(self.extra.buffer())
+            and kill(self.atoms.buffer()) and kill(self.modifiers.buffer())
+            and kill(self.top_levels.buffer()),
+    {
+        self.hot.try_shrink_to_fit()!;
+        self.cold.try_shrink_to_fit()!;
+        self.extra.try_shrink_to_fit()!;
+        self.atoms.try_shrink_to_fit()!;
+        self.modifiers.try_shrink_to_fit()!;
+        self.top_levels.try_shrink_to_fit()!;
+    }
+
+    pub fn storage_bytes(*self) -> usize {
+        self.hot.allocated_bytes()
+            + self.cold.allocated_bytes()
+            + self.extra.capacity() * Type.size_of(u32)
+            + self.atoms.capacity() * Type.size_of(Atom)
+            + self.modifiers.capacity() * Type.size_of(Header)
+            + self.top_levels.capacity() * Type.size_of(TopLevelEntry)
     }
 }

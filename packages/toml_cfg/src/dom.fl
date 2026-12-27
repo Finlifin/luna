@@ -505,3 +505,4 @@ impl ConfigLoad<.toml> for TomlDoc {
         }
     }
 }
+impl use decode.document;

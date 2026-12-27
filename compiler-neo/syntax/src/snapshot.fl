@@ -20,6 +20,7 @@ pub struct AstSnapshot {
     root: ?AstId,
     reused: usize,
     had_errors: bool,
+    restored_digest: ?luna_base.Digest128,
 }
 
 impl AstSnapshot {
@@ -38,6 +39,7 @@ impl AstSnapshot {
             root: tree.root,
             reused: tree.reused,
             had_errors: tree.had_errors,
+            restored_digest: tree.restored_digest,
         }
     }
 
@@ -61,6 +63,7 @@ impl AstSnapshot {
             root: self.root,
             reused: self.reused,
             had_errors: self.had_errors,
+            restored_digest: self.restored_digest,
         }
     }
 }

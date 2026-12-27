@@ -79,3 +79,37 @@ test {
     assert(author.name.as_str() == "Ada" and author.email matches null);
     assert(conn.scalar { i64, "SELECT count(*) FROM sqlite_master WHERE name = 'idx_writers_0'" } matches 1i64!);
 }
+
+typealias FindUsers = sql.Query<User, "SELECT id,name FROM users WHERE id >= :min ORDER BY id">;
+
+test shared_schema_and_streams {
+    var conn = sql.open(":memory:").unwrap();
+    let created = conn.execute { "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)" }.unwrap();
+    var tx = conn.begin().unwrap();
+    do {
+        let db = tx.tables(App);
+        assert(db.users.insert { name: "Ada" } matches _!);
+        assert(db.users.insert { name: "Bob" } matches _!);
+        assert(db.users.first { sql.desc(.id) }.unwrap().unwrap().id == 2i64);
+        var rows = db.users.rows { id: sql.ge(2) }.unwrap();
+        assert(rows.ref.next().unwrap().unwrap().id == 2i64);
+        assert(rows.ref.next() matches null!);
+    }
+    tx.commit().unwrap();
+    assert(FindUsers.first { conn.ref, min: 1 }.unwrap().unwrap().id == 1i64);
+    var rows = FindUsers.rows { conn.ref, min: 3 }.unwrap();
+    assert(rows.ref.next() matches null!);
+}
+
+const tags = sql.table { "tags", code: sql.primary_key(str), label: str }
+const Tagged = sql.Schema { tags: tags }
+
+test primary_key_uses_declaration {
+    var conn = sql.open(":memory:").unwrap();
+    conn.create(tags).unwrap();
+    let db = conn.tables(Tagged);
+    assert(db.tags.insert { code: "abc", label: "A" } matches _!);
+    assert(db.tags.by_key("abc").update { label: "B" }.unwrap() == 1u64);
+    assert(db.tags.by_key("xyz").delete().unwrap() == 0u64);
+    assert(db.tags.by_key("abc").delete().unwrap() == 1u64);
+}

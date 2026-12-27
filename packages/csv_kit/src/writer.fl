@@ -47,6 +47,7 @@ where
 }
 
 pub struct CsvWriter {
+    impl use records.record_writer;
     delimiter: u8,
     quote_char: u8,
     crlf: bool,

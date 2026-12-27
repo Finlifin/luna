@@ -699,3 +699,66 @@ pub fn example(p: *i32) -> &p *i32 {
         &[],
     );
 }
+
+#[test]
+fn resource_predicates_validate_arity_before_runtime_erasure() {
+    let sysroot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let dir = TempDir::new("resource_predicate_arity");
+    for (name, predicate) in [
+        ("too_many", "separated(a, b, c)"),
+        ("too_few", "verification.separated(a)"),
+        ("nested", "separated(a, b) and separated(a, b, c)"),
+        ("callback", "repeatable(a, b)"),
+    ] {
+        run_check(
+            &dir,
+            &sysroot,
+            name,
+            &format!("pub fn bad(a: *u32, b: *u32, c: *u32)\nwhere requires {predicate}\n{{}}"),
+            1,
+            &["E2001", "resource predicate", "arguments"],
+        );
+    }
+    run_check(
+        &dir,
+        &sysroot,
+        "alias",
+        r#"
+use verification.separated as separate;
+pub fn excess(a: *u32, b: *u32, c: *u32)
+where requires separate(a, b, c)
+{}
+"#,
+        1,
+        &["E2001", "separated", "expected 2, got 3"],
+    );
+    run_check(
+        &dir,
+        &sysroot,
+        "grouped",
+        "pub fn grouped(a: *u32, b: *u32, c: *u32)\nwhere requires separated(union_view(a, b), c)\n{}",
+        0,
+        &[],
+    );
+    let shadowed = "pure fn separated(a: u32, b: u32, c: u32) -> bool { a == b and b == c }";
+    for (name, args, errors, expected) in [
+        ("shadowed", "a, b, c", 0, &[][..]),
+        (
+            "ordinary_arity",
+            "a, b",
+            1,
+            &["E2267", "missing required argument"][..],
+        ),
+    ] {
+        run_check(
+            &dir,
+            &sysroot,
+            name,
+            &format!(
+                "{shadowed}\npub fn ordinary(a: u32, b: u32, c: u32)\nwhere requires separated({args})\n{{}}"
+            ),
+            errors,
+            expected,
+        );
+    }
+}

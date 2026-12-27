@@ -146,10 +146,10 @@ impl:scopes Binder {
             }
             let input = self.input.*;
             if input.source_names is names? do {
-                var cursor = names.constant_heads.get(name);
+                var cursor = names.member_heads.get(name);
                 while cursor is i? do {
-                    let candidate = names.constants.get(i).unwrap();
-                    return candidate.decl while self.constant_applies(candidate.decl, d);
+                    let candidate = names.members.get(i).unwrap();
+                    return candidate.decl while candidate.constant and self.constant_applies(candidate.decl, d);
                     cursor = candidate.next;
                 }
                 return null;

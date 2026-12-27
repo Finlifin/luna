@@ -48,3 +48,4 @@ pub use wire.{
     emit_telemetry_span_lifecycle,
     severity_from_rank,
 }
+pub use events.{AsField, debug, enter, err, event, gauge, increment, info, observe, trace, warn}

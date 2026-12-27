@@ -17,6 +17,8 @@ use token.token_bytes;
 -}
 pub struct ArgSpec {
     id: str,
+    join: str = "",
+    allow_empty: bool = true,
     descriptor: ArgDescriptor,
     value_name: str,
     default_value: ?str,
@@ -26,7 +28,7 @@ pub struct ArgSpec {
 
 impl AsCell for ArgSpec {
     spec fn as_cell(self) -> MemoryView {
-        union_view(self.id, self.descriptor.long_name, self.descriptor.help_text, self.value_name, self.default_value)
+        union_view(self.id, self.join, self.descriptor.long_name, self.descriptor.help_text, self.value_name, self.default_value)
     }
 }
 
@@ -54,13 +56,17 @@ impl ArgSpec {
         .short: ?char = null,
         .long: ?str = null,
         .value_name: str = "VALUE",
+        .join: str = "",
+        .allow_empty: bool = true,
         .default_value: ?str = null,
         .required: bool = false,
         .multiple: bool = false,
         .help: str = "",
-    ) -> &(id, long, value_name, default_value, help) Self {
+    ) -> &(id, long, value_name, default_value, help, join) Self {
         ArgSpec {
             id: id,
+            join: join,
+            allow_empty: allow_empty,
             descriptor: ArgDescriptor {
                 long_name: long,
                 short_name: short,
@@ -80,6 +86,7 @@ impl ArgSpec {
         id: str,
         index: usize,
         .value_name: str = "ARG",
+        .allow_empty: bool = true,
         .default_value: ?str = null,
         .required: bool = false,
         .multiple: bool = false,
@@ -87,6 +94,7 @@ impl ArgSpec {
     ) -> &(id, value_name, default_value, help) Self {
         ArgSpec {
             id: id,
+            allow_empty: allow_empty,
             descriptor: ArgDescriptor {
                 long_name: null,
                 short_name: null,
@@ -167,6 +175,8 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     id: String<.A = A, .allocator = allocator>,
+    join: String<.A = A, .allocator = allocator>,
+    allow_empty: bool,
     has_long: bool,
     long_name: String<.A = A, .allocator = allocator>,
     short_name: ?char,
@@ -208,6 +218,8 @@ where
         let help_text = String<.A = A, .allocator = alloc>.from_str(cmd_spec.descriptor.help_text)!;
         OwnedArgSpec<.A = A, .allocator = alloc> {
             id: id,
+            join: String<.A = A, .allocator = alloc>.try_from_str(cmd_spec.join)!,
+            allow_empty: cmd_spec.allow_empty,
             has_long: has_long,
             long_name: long_name,
             short_name: cmd_spec.descriptor.short_name,
@@ -240,6 +252,14 @@ where
     }
 }
 
+struct Shortcut
+where A :- Allocator, quote alloc: lift *A
+{
+    token: String<.A = A, .allocator = alloc>,
+    option: String<.A = A, .allocator = alloc>,
+    value: String<.A = A, .allocator = alloc>,
+}
+
 pub struct CommandNode
 where
     .A: Type = DefaultAllocator,
@@ -252,6 +272,9 @@ where
     parent_idx: ?usize,
     subcommand_required: bool,
     args: Vec<OwnedArgSpec<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    shortcuts: Vec<Shortcut<A, allocator>, .A = A, .allocator = allocator>,
+    forward_tail: bool = false,
+    negative_numbers: bool = false,
     children: Vec<usize, .A = A, .allocator = allocator>,
 }
 
@@ -272,6 +295,7 @@ where
             parent_idx: parent_idx,
             subcommand_required: subcommand_required,
             args: Vec<OwnedArgSpec<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            shortcuts: Vec<Shortcut<A, alloc>, .A = A, .allocator = alloc>.new(),
             children: Vec<usize, .A = A, .allocator = alloc>.new(),
         }
     }
@@ -288,6 +312,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    strict: bool = false,
     nodes: Vec<CommandNode<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
@@ -297,11 +322,28 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn new(name: str, .version: str = "", .about: str = "", .subcommand_required: bool = false) -> !AllocErr Self {
+    pub fn new(name: str, .version: str = "", .about: str = "", .subcommand_required: bool = false, .strict: bool = false) -> !AllocErr Self {
         var nodes = Vec<CommandNode<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
         let root = CommandNode<.A = A, .allocator = alloc>.new(name, version, about, null, subcommand_required)!;
         nodes.ref.push(root)!;
-        CommandSpec<.A = A, .allocator = alloc> { nodes: nodes }
+        CommandSpec<.A = A, .allocator = alloc> { nodes: nodes, strict: strict }
+    }
+
+    pub fn shortcut(*self, node: usize, token: str, option: str, value: str) -> !AllocErr void
+    where outcomes self.node_arg_effect(alloc, node) and read(token, option, value)
+    {
+        let entry? = self.nodes.get_ref(node) else { return error AllocErr.InvalidLayout; }
+        entry.shortcuts.try_push(Shortcut<A, alloc> {
+            token: String<.A = A, .allocator = alloc>.try_from_str(token)!,
+            option: String<.A = A, .allocator = alloc>.try_from_str(option)!,
+            value: String<.A = A, .allocator = alloc>.try_from_str(value)!,
+        })
+    }
+
+    pub fn configure(*self, node: usize, .forward_tail: bool = false, .negative_numbers: bool = false) -> !CliErr void {
+        let entry? = self.nodes.get_ref(node) else { return error CliErr.InvalidValue; }
+        entry.forward_tail.* = forward_tail;
+        entry.negative_numbers.* = negative_numbers;
     }
 
     pub fn node_count(*self) -> usize {
@@ -534,15 +576,45 @@ where
         meta: MatchedArgMeta,
         value: ?Slice<u8>,
         cur_match: *CommandMatch<.A = A, .allocator = alloc>,
+        .spelling: Slice<u8> = Slice<u8>.empty(),
+        .short: bool = false,
+    ) -> ![CliErr, AllocErr] void {
+        let owned = if value is bytes? do {
+            string_from_bytes<.A = A, .allocator = alloc>(bytes)!
+        } else { null }
+        self.record_arg_occurrence(node_idx, meta, owned, cur_match, .spelling = spelling, .short = short)
+    }
+
+    fn record_arg_occurrence(
+        *self,
+        node_idx: usize,
+        meta: MatchedArgMeta,
+        value: ?String<.A = A, .allocator = alloc>,
+        cur_match: *CommandMatch<.A = A, .allocator = alloc>,
+        .spelling: Slice<u8> = Slice<u8>.empty(),
+        .short: bool = false,
     ) -> ![CliErr, AllocErr] void {
         let node? = self.nodes.get_ref(node_idx) else { return error CliErr.InvalidValue; }
         let arg? = node.args.get_ref(meta.arg_idx) else { return error CliErr.InvalidValue; }
+        -- Own both byte ranges before growing the match table. Short
+        -- spellings start inside a cluster and need their leading dash.
+        let source = if short {
+            var prefixed = Vec<u8, .A = A, .allocator = alloc>.new();
+            prefixed.try_push(0x2Du8)!;
+            prefixed.try_extend_from_slice(spelling)!;
+            String<.A = A, .allocator = alloc>.from_utf8_vec(prefixed)! {
+                _ => return error CliErr.InvalidValue,
+            }
+        } else {
+            string_from_bytes<.A = A, .allocator = alloc>(spelling)!
+        }
         let bidx = cur_match.ensure_binding(arg.id.as_str())!;
         let binding? = cur_match.bindings.get_ref(bidx) else { return error CliErr.InvalidValue; }
         return error CliErr.DuplicateFlag while binding.occurrences.* > 0usize and not meta.multiple;
-        if value is bytes? do {
-            let owned = string_from_bytes<.A = A, .allocator = alloc>(bytes)!;
+        if value is owned? do {
+            return error CliErr.InvalidValue while not arg.allow_empty.* and owned.is_empty();
             binding.values.try_push(owned)!;
+            binding.spellings.try_push(source)!;
         }
         cur_match.bindings[bidx].occurrences.* += 1usize;
     }
@@ -561,6 +633,27 @@ where
                 return error CliErr.MissingArgument;
             }
         }
+    }
+
+    fn operands(
+        *self, node: usize, meta: MatchedArgMeta, spans: Slice<ArgSpan>, raw: Slice<u8>,
+        index: *usize, level: *CommandMatch<.A = A, .allocator = alloc>, spelling: Slice<u8>, short: bool,
+    ) -> ![CliErr, AllocErr] void {
+        let first = take_next_arg_slice(spans, raw, index)!;
+        let entry = self.nodes.get_ref(node).unwrap().args.get_ref(meta.arg_idx).unwrap();
+        let separators = entry.join.as_str();
+        var joined = Vec<u8, .A = A, .allocator = alloc>.new();
+        joined.try_extend_from_slice(first)!;
+        for i in 0usize..separators.len() {
+            let sep = separators.byte(i.as(u64)).unwrap();
+            return error CliErr.InvalidValue while sep >= 128u8;
+            joined.try_push(sep)!;
+            joined.try_extend_from_slice(take_next_arg_slice(spans, raw, index)!)!;
+        }
+        let owned = String<.A = A, .allocator = alloc>.from_utf8_vec(joined)! {
+            _ => return error CliErr.InvalidValue,
+        }
+        self.record_arg_occurrence(node, meta, owned, level, .spelling = spelling, .short = short)
     }
 
     fn handle_long_option(
@@ -593,7 +686,7 @@ where
                 if not meta.takes_value {
                     return error CliErr.InvalidValue;
                 }
-                return self.record_arg_occurrence_bytes(node_idx, meta, lval, cur_match);
+                return self.record_arg_occurrence_bytes(node_idx, meta, lval, cur_match, .spelling = tok.ref.slice(0usize, eq_pos + 2usize).unwrap());
             },
             null => {},
         }
@@ -610,8 +703,7 @@ where
             },
         }
         if meta.takes_value {
-            let next_val = take_next_arg_slice(spans, raw_buf, idx_ptr)!;
-            return self.record_arg_occurrence_bytes(node_idx, meta, next_val, cur_match);
+            return self.operands(node_idx, meta, spans, raw_buf, idx_ptr, cur_match, tok, false);
         }
         self.record_arg_occurrence_bytes(node_idx, meta, null, cur_match)
     }
@@ -667,10 +759,9 @@ where
                     s? => s,
                     null => Slice<u8>.empty(),
                 }
-                return self.record_arg_occurrence_bytes(node_idx, meta, attached, cur_match);
+                return self.record_arg_occurrence_bytes(node_idx, meta, attached, cur_match, .short = true, .spelling = tok.ref.slice(pos, tlen).unwrap());
             }
-            let next_val = take_next_arg_slice(spans, raw_buf, idx_ptr)!;
-            return self.record_arg_occurrence_bytes(node_idx, meta, next_val, cur_match);
+            return self.operands(node_idx, meta, spans, raw_buf, idx_ptr, cur_match, tok.ref.slice(pos, tlen).unwrap(), true);
         }
     }
 }

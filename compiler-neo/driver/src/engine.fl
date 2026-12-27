@@ -58,7 +58,11 @@ where
         }
     }
 
-    pub fn check_stats(*self) -> resident.CheckStats = self.state.stats.*;
+    pub fn check_stats(*self) -> resident.CheckStats = self.state.summary_stats();
+
+    pub fn set_resident_watermarks(*self, limits: resident.ResidentWatermarks) {
+        self.state.watermarks.* = limits;
+    }
 
     pub fn overlay_count(*self) -> usize = self.overlay_count.*;
 
@@ -75,6 +79,7 @@ where
         outcomes modify(self) and kill(self.fs) and read(path, text) and io_effect(),
     {
         let full = project.absolute(path)!;
+        self.state.invalidate_inputs();
         let existed = self.fs.clear_overlay(full.as_str());
         self.fs.set_text(full.as_str(), text)! {
             _ => {
@@ -97,6 +102,9 @@ where
             _ => return false,
         }
         let removed = self.fs.clear_overlay(full.as_str());
+        if removed {
+            self.state.invalidate_inputs();
+        }
         if removed and self.overlay_count.* > 0usize {
             self.overlay_count.* -= 1usize;
         }
@@ -187,8 +195,12 @@ where
         cmd: DriverCommand,
         input_path: str,
         mode: FormatMode,
+        .stdin_filepath: ?str = null,
     ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
-        deliver_domain_alloc<alloc>(DriverErr, self.try_execute_file(cmd, input_path, mode))
+        deliver_domain_alloc<alloc>(
+            DriverErr,
+            self.try_execute_file(cmd, input_path, mode, stdin_filepath),
+        )
     }
 
     -- Keep the source map for rendering byte spans after the request. Copy
@@ -198,8 +210,16 @@ where
         cmd: DriverCommand,
         input_path: str,
         mode: FormatMode,
+        stdin_filepath: ?str,
     ) -> ![AllocErr, DriverErr] DriverResponse<.A = A, .allocator = alloc> {
-        let response = process_file(cmd, input_path, mode, .vfs = self.fs)!;
+        let response =
+            process_file(
+                cmd,
+                input_path,
+                mode,
+                .vfs = self.fs,
+                .stdin_filepath = stdin_filepath,
+            )!;
         self.try_response(response)
     }
 
@@ -209,6 +229,8 @@ where
     ) -> ![AllocErr, DriverErr] DriverResponse<.A = A, .allocator = alloc> {
         var diags = Vec<CompilerDiag, .A = A, .allocator = alloc>.new();
         diags.try_append(result.ref.diagnostics)!;
+        var external = Vec<String, .A = A, .allocator = alloc>.new();
+        external.try_append(result.ref.external_paths)!;
         var artifacts = Vec<requests.ProjectionArtifact, .A = A, .allocator = alloc>.new();
         artifacts.try_append(result.ref.artifacts)!;
         DriverResponse<.A = A, .allocator = alloc> {
@@ -217,6 +239,7 @@ where
             sources: result.sources,
             diagnostics: diags,
             artifacts: artifacts,
+            external_paths: external,
         }
     }
 }

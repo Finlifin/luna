@@ -12,6 +12,8 @@ where
     spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
         inline if Type.predicates.is_struct(Self) {
             const fields = Self.fields(.include_private = true);
+            const bit_packed = Self.is_bit_packed();
+            const byte_packed = Self.is_byte_packed();
             var acc: MemoryEffect = read(self) and read(other);
             inline for i in 0..fields.len() {
                 const f = fields.get(i) match {
@@ -19,7 +21,7 @@ where
                     null => compilation.err("field index out of bounds"),
                 }
                 const fty = f.Type();
-                inline if not Self.is_bit_packed() and not (Self.is_byte_packed() and Type.align_of(fty) > 1usize) {
+                inline if not bit_packed and not (byte_packed and Type.align_of(fty) > 1usize) {
                     acc = acc and fty.as(Eq).eq_effect(f.ptr(self), f.ptr(other));
                 }
             }
@@ -32,32 +34,34 @@ where
                 inline if enum_encoding(Self) == 2u8 {
                     read(self) and read(other)
                 } else {
-                    const variants = Self.variants();
                     var acc: MemoryEffect = read(self) and read(other);
-                    inline for vi in 0..variants.len() {
-                        const v = variants.get(vi) match {
-                            x? => x,
-                            null => compilation.err("variant index out of bounds"),
-                        }
-                        const vfields = v.fields();
-                        inline for fi in 0..vfields.len() {
-                            const vf = vfields.get(fi) match {
+                    inline if not enums.fieldless(Self) {
+                        const variants = Self.variants();
+                        inline for vi in 0..variants.len() {
+                            const v = variants.get(vi) match {
                                 x? => x,
-                                null => compilation.err("variant field index out of bounds"),
+                                null => compilation.err("variant index out of bounds"),
                             }
-                            const fty = vf.Type();
-                            let lopt = vf.observe_ptr(self);
-                            let ropt = vf.observe_ptr(other);
-                            acc =
-                                acc
-                                    and (lopt match {
-                                        lp? =>
-                                            ropt match {
-                                                rp? => fty.as(Eq).eq_effect(lp, rp),
-                                                null => empty_effect(),
-                                            },
-                                        null => empty_effect(),
-                                    });
+                            const vfields = v.fields();
+                            inline for fi in 0..vfields.len() {
+                                const vf = vfields.get(fi) match {
+                                    x? => x,
+                                    null => compilation.err("variant field index out of bounds"),
+                                }
+                                const fty = vf.Type();
+                                let lopt = vf.observe_ptr(self);
+                                let ropt = vf.observe_ptr(other);
+                                acc =
+                                    acc
+                                        and (lopt match {
+                                            lp? =>
+                                                ropt match {
+                                                    rp? => fty.as(Eq).eq_effect(lp, rp),
+                                                    null => empty_effect(),
+                                                },
+                                            null => empty_effect(),
+                                        });
+                            }
                         }
                     }
                     acc
@@ -71,6 +75,7 @@ where
             inline if Self.is_bit_packed() {
                 unsafe { mem_read(self) }'bitvec == unsafe { mem_read(other) }'bitvec
             } else {
+                const byte_packed = Self.is_byte_packed();
                 const fields = Self.fields(.include_private = true);
                 inline for i in 0..fields.len() {
                     const f = fields.get(i) match {
@@ -78,7 +83,7 @@ where
                         null => compilation.err("field index out of bounds"),
                     }
                     const fty = f.Type();
-                    inline if Self.is_byte_packed() and Type.align_of(fty) > 1usize {
+                    inline if byte_packed and Type.align_of(fty) > 1usize {
                         const off = Type.field_offset_of(Self, f.name());
                         let lhs_md = ManuallyDrop<fty>.new(unsafe { raw_read_unaligned(fty, ptr_addr(self) + off) });
                         let rhs_md = ManuallyDrop<fty>.new(unsafe { raw_read_unaligned(fty, ptr_addr(other) + off) });
@@ -109,34 +114,36 @@ where
                     if lv != rv {
                         return false;
                     }
-                    inline for vi in 0..variants.len() {
-                        const v = variants.get(vi) match {
-                            x? => x,
-                            null => compilation.err("variant index out of bounds"),
-                        }
-                        const vfields = v.fields();
-                        inline if vfields.len() > 0 {
-                            if lv == v.index() {
-                                inline for fi in 0..vfields.len() {
-                                    const vf = vfields.get(fi) match {
-                                        x? => x,
-                                        null => compilation.err("variant field index out of bounds"),
+                    inline if not enums.fieldless(Self) {
+                        inline for vi in 0..variants.len() {
+                            const v = variants.get(vi) match {
+                                x? => x,
+                                null => compilation.err("variant index out of bounds"),
+                            }
+                            const vfields = v.fields();
+                            inline if vfields.len() > 0 {
+                                if lv == v.index() {
+                                    inline for fi in 0..vfields.len() {
+                                        const vf = vfields.get(fi) match {
+                                            x? => x,
+                                            null => compilation.err("variant field index out of bounds"),
+                                        }
+                                        let lopt = vf.ptr(self);
+                                        let ropt = vf.ptr(other);
+                                        let eq_ok = lopt match {
+                                            lp? =>
+                                                ropt match {
+                                                    rp? => lp.as(Eq).eq(rp),
+                                                    null => false,
+                                                },
+                                            null => false,
+                                        }
+                                        if not eq_ok {
+                                            return false;
+                                        }
                                     }
-                                    let lopt = vf.ptr(self);
-                                    let ropt = vf.ptr(other);
-                                    let eq_ok = lopt match {
-                                        lp? =>
-                                            ropt match {
-                                                rp? => lp.as(Eq).eq(rp),
-                                                null => false,
-                                            },
-                                        null => false,
-                                    }
-                                    if not eq_ok {
-                                        return false;
-                                    }
+                                    return true;
                                 }
-                                return true;
                             }
                         }
                     }

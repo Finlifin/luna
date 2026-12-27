@@ -176,6 +176,8 @@ where
 struct VerifiedRow {
     index: usize,
     certificate: FnVerificationSummary,
+    allocation: ExtraSlice,
+    staged: ExtraSlice,
     members: ?ExtraSlice,
 }
 
@@ -195,12 +197,33 @@ where
     var local_end = cols.contract_extra.len().as(u32);
     var batch = Vec<VerifiedRow>.with_capacity(records.len());
     var payload = Vec<u32>.new();
+    var replacements = Vec<u32>.new();
     var effects = Vec<u32>.new();
     for i in 0usize..records.len() {
         let item = records[i];
         let index? = cols.local_index(item.decl.*) else { return false; }
         return false while cols.summaries.get(index).unwrap().is_some();
-        let cert? = relocate(item.summary.*, cursor.ref) else { return false; }
+        var required = 0u32;
+        for j in 0usize..7usize {
+            let span = item.summary.*.range(j).unwrap();
+            let total? = required.checked_add(span.len()) else { return false; }
+            required = total;
+        }
+        let reserved = cols.verified_ranges.get(index).unwrap().unwrap_or(ExtraSlice.EMPTY);
+        let reuse = not cols.shared_summary_words.* and required != 0u32 and required <= reserved.len();
+        var start = if reuse { reserved.start() } else { cursor }
+        let cert? = relocate(item.summary.*, start.ref) else { return false; }
+        let allocation = if reuse or (required == 0u32 and not cols.shared_summary_words.*) {
+            reserved
+        } else {
+            let fresh? = packed_range(cursor.ref, required) else { return false; }
+            fresh
+        }
+        var staged = ExtraSlice.EMPTY;
+        if reuse {
+            let slice? = ExtraSlice.from_range(replacements.len(), required.as(usize)) else { return false; }
+            staged = slice;
+        }
         let count = item.effect_members.*.len();
         return false while count % 2usize != 0usize or count > u32.MAX.as(usize) - local_end.as(usize);
         var members: ?ExtraSlice = null;
@@ -211,18 +234,34 @@ where
         }
         for j in 0usize..7usize {
             let words? = item.summary.*.words(item.words.*, j) else { return false; }
-            payload.extend_from_slice(words);
+            if reuse {
+                replacements.extend_from_slice(words);
+            } else {
+                payload.extend_from_slice(words);
+            }
         }
-        batch.push(VerifiedRow { index: index, certificate: cert, members: members });
+        batch.push(VerifiedRow {
+            index: index,
+            certificate: cert,
+            allocation: allocation,
+            staged: staged,
+            members: members,
+        });
     }
     cols.summary_extra.extend_from_slice(payload.as_slice());
     cols.contract_extra.extend_from_slice(effects.as_slice());
     for row in batch {
+        -- Every range and source slice has been validated. A rejected
+        -- batch cannot overwrite previously reserved storage.
+        for j in 0usize..row.staged.len_usize() {
+            let word = replacements.get(row.staged.start_usize() + j).unwrap();
+            cols.summary_extra[row.allocation.start_usize() + j].* = word;
+        }
         if row.members is span? do {
             cols.effect_members[row.index].* = span;
         }
         cols.summaries[row.index].* = row.certificate;
-        cols.summary_verified[row.index].* = true;
+        cols.verified_ranges[row.index].* = row.allocation;
     }
     true
 }
@@ -435,14 +474,18 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
             or old.owner.decl_id != next.owner.decl_id
             or old.owner.lexical_parent != next.owner.lexical_parent
             or old.owner.module != next.owner.module
-            or old.owner.name != next.owner.name
             or old.owner.item_tag != next.owner.item_tag;
         let raw = id.raw_u32();
         let tag = next.owner.item_tag;
-        let header = old.owner.header_hash != next.owner.header_hash;
+        let renamed = old.owner.name != next.owner.name;
+        return false while renamed and (next.owner.lexical_parent.is_some() or not (tag matches .fn_def or .use_stmt));
+        let header = renamed or old.owner.header_hash != next.owner.header_hash;
         let body = old.owner.body_hash != next.owner.body_hash;
         let executable = tag matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def;
-        let signature = header or (body and not executable);
+        -- A dirty initializer can depend on another declaration without
+        -- changing its syntax. Retire both inferred type and frozen value.
+        let initializer = tag matches .const_def or .static_def;
+        let signature = header or initializer or (body and not executable);
         var changes = Vec<Observation>.new();
         if header {
             changes.push(Observation.new(.src_header_hash, raw.as(u64), next.owner.header_hash));
@@ -464,7 +507,10 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
                     units.push(AnalUnit.of(.trait_assoc, raw));
                 },
                 .typealias_def => units.push(AnalUnit.of(.alias_def, raw)),
-                .static_def => units.push(AnalUnit.of(.static_decl, raw)),
+                .static_def => {
+                    units.push(AnalUnit.of(.static_decl, raw));
+                    units.push(AnalUnit.of(.const_val, raw));
+                },
                 .const_def => units.push(AnalUnit.of(.const_val, raw)),
                 _ => {},
             }
@@ -496,7 +542,7 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
             cols.layouts[i].* = null;
             let prior = cols.meta[i].*;
             cols.meta[i].* = decl_table.DeclMeta {
-                name: prior.name,
+                name: next.owner.name,
                 module: prior.module,
                 exported: next.owner.visibility == .public
                     and next.owner.lexical_parent.is_none()
@@ -515,7 +561,11 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
         if signature or executable {
             cols.contracts[i].* = null;
             cols.summaries[i].* = null;
-            cols.summary_verified[i].* = false;
+            -- Exclusive revisions may retain the allocation only after
+            -- retiring the old summary. Other callers use fresh offsets.
+            if not reuse_body_slot {
+                cols.verified_ranges[i].* = null;
+            }
             cols.effect_members[i].* = ExtraSlice.EMPTY;
         }
         self.decls.published.publish(cols, id);
@@ -814,4 +864,113 @@ test mounted_facts_relocate_both_place_ordinals_before_certificate_validation {
     }
     std.fs.remove_file(prefix_path.as_str()).unwrap();
     std.fs.remove_file(path.as_str()).unwrap();
+}
+
+fn editor_source(a: DeclId, tag: luna_hir.HirItemTag) -> decl_table.DeclSource {
+    let node = luna_hir.HirNodeId.new(0usize).unwrap();
+    decl_table.DeclSource {
+        pkg: luna_base.PackageId.new(0u16).unwrap(),
+        byte_origin: 0u32,
+        file: source_map.FileId.from_raw(0u32).unwrap(),
+        owner: luna_hir.HirOwnerRecord {
+            decl_id: a,
+            item_id: luna_hir.HirItemId.new(0u32).unwrap(),
+            node: node,
+            body: node,
+            item_tag: tag,
+            name: luna_base.SymId.empty,
+            module: luna_base.ModuleId.new(0u32).unwrap(),
+            lexical_parent: null,
+            visibility: .private_vis,
+            modifiers: luna_base.FnModifiers.NONE,
+            named_impl_or_derive: null,
+            mount_parent: null,
+            mount_scopes: ExtraSlice.EMPTY,
+            is_transparent_body: false,
+            header_hash: luna_base.Digest128.ZERO,
+            body_hash: luna_base.Digest128.ZERO,
+            attrs: ExtraSlice.EMPTY,
+            configs: ExtraSlice.EMPTY,
+        },
+    }
+}
+
+test editor_refresh_discards_both_initializer_products_without_syntax_changes {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let table = fc.ref.decls;
+    for tag in [luna_hir.HirItemTag.const_def, luna_hir.HirItemTag.static_def] {
+        let id = table.add();
+        let source = editor_source(id, tag);
+        std.panic.assert(table.set_source(id, source));
+        let signature = anal_unit.AnalUnit.of(.decl_sig, id.raw_u32());
+        let value = anal_unit.AnalUnit.of(.const_val, id.raw_u32());
+        for term in [TermId.val_true, TermId.val_false] {
+            var pt = fcu.PerThread<fc.ref>.new(0u16);
+            let ty = luna_pool.TypeId.from_term(fc.ref.pool, TermId.ty_bool).unwrap();
+            let frozen = luna_pool.FrozenConstant.from_term(fc.ref.pool, term).unwrap();
+            std.panic.assert(table.set_signature(id, ty));
+            std.panic.assert(table.set_const_value(id, frozen));
+            for unit in [signature, value] {
+                let _ = pt.ensure_unit(unit, |_worker, _key| slot.UnitResult {
+                    handle: id.raw_u32(),
+                    digest: luna_base.Digest128.ZERO,
+                }).unwrap();
+                std.panic.assert(fc.ref.units.status(unit) == .done);
+            }
+            std.panic.assert_eq(table.signature(id).unwrap(), ty);
+            std.panic.assert_eq(table.const_term(id).unwrap(), term);
+            std.panic.assert(fc.ref.refresh_source(id, source, .reuse_body_slot = true));
+            std.panic.assert(table.signature(id).is_none() and table.const_term(id).is_none());
+            std.panic.assert(fc.ref.units.status(signature) == .unstarted);
+            std.panic.assert(fc.ref.units.status(value) == .unstarted);
+        }
+    }
+}
+
+test editor_reuses_only_exclusive_verified_word_ranges {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let table = fc.ref.decls;
+    let a = table.add();
+    let b = table.add();
+    let source = editor_source(a, .fn_def);
+    std.panic.assert(table.set_source(a, source));
+    let initial = [1u32, 2u32];
+    var summary = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);
+    summary.cleanup_sites = ExtraSlice.new(0u32, 2u32).unwrap();
+    let sealed = summary.seal(fc.ref.pool, initial.as_slice()).unwrap();
+    let batch = [
+        VerificationRecord { decl: a, summary: sealed, words: initial.as_slice() },
+        VerificationRecord { decl: b, summary: sealed, words: initial.as_slice() },
+    ];
+    std.panic.assert(table.publish_verified(fc.ref.pool, batch.as_slice()));
+    let old = fc.certificate(a).unwrap().unwrap();
+    for i in 0u32..64u32 {
+        std.panic.assert(fc.ref.refresh_source(a, source, .reuse_body_slot = true));
+        let data = [i, i + 1u32, i + 2u32, i + 3u32];
+        let count = if i % 2u32 == 0u32 { 4u32 } else { 2u32 }
+        summary.cleanup_sites = ExtraSlice.new(0u32, count).unwrap();
+        let fresh = summary.seal(fc.ref.pool, data.as_slice()).unwrap();
+        let next = VerificationRecord { decl: a, summary: fresh, words: data.as_slice() }
+        let rejected = [
+            VerificationRecord { decl: a, summary: fresh, words: data.as_slice() },
+            VerificationRecord { decl: b, summary: sealed, words: initial.as_slice() },
+        ];
+        std.panic.assert(not table.publish_verified(fc.ref.pool, rejected.as_slice()));
+        std.panic.assert(table.summary(a).is_none());
+        std.panic.assert(table.publish_verified(fc.ref.pool, [next].as_slice()));
+        let actual = fc.certificate(a).unwrap().unwrap();
+        std.panic.assert_eq(actual.words.len(), count.as(usize));
+        std.panic.assert_eq(actual.words.get(0usize), i);
+        std.panic.assert_eq(table.summary_extra_words(), 8usize);
+    }
+    std.panic.assert_eq(old.words.get(0usize), 1u32);
+    std.panic.assert_eq(fc.certificate(b).unwrap().unwrap().words.get(0usize), 1u32);
+
+    -- The raw setter can intentionally alias a verified word range.
+    let alias = table.add();
+    std.panic.assert(table.set_summary(alias, table.summary(a).unwrap()));
+    std.panic.assert(fc.ref.refresh_source(a, source, .reuse_body_slot = true));
+    let last = VerificationRecord { decl: a, summary: sealed, words: initial.as_slice() }
+    std.panic.assert(table.publish_verified(fc.ref.pool, [last].as_slice()));
+    std.panic.assert_eq(fc.certificate(alias).unwrap().unwrap().words.get(0usize), 63u32);
 }

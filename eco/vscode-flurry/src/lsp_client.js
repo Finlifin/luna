@@ -20,10 +20,12 @@ class LspClient extends EventEmitter {
    * @param {NodeJS.ProcessEnv} [options.env]
    * @param {(line: string) => void} [options.logger]
    * @param {() => string} [options.getTraceLevel]
+   * @param {(method: string, params: object) => void} [options.handleServerRequest]
    */
   constructor(options) {
     super();
     this.command = options.command;
+    this.handleServerRequest = options.handleServerRequest;
     this.args = Array.isArray(options.args) ? options.args : ["--stdio"];
     this.cwd = options.cwd || process.cwd();
     this.env = options.env || process.env;
@@ -361,11 +363,16 @@ class LspClient extends EventEmitter {
     // Server-initiated request
     if (Object.prototype.hasOwnProperty.call(msg, "id") && typeof msg.method === "string") {
       this._traceIncoming("server-request", msg.method, msg.id, msg.params);
-      this._writeMessage({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: null,
-      });
+      try {
+        if (this.handleServerRequest) this.handleServerRequest(msg.method, msg.params);
+        this._writeMessage({ jsonrpc: "2.0", id: msg.id, result: null });
+      } catch (error) {
+        this._writeMessage({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32602, message: error.message },
+        });
+      }
       return;
     }
 

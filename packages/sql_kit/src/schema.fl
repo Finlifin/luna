@@ -2,20 +2,48 @@ use crud.Table;
 use sqlite;
 use std.prelude.*;
 
-pub pure comptime fn Schema(...tables: meta.Object) -> Type where .E: Type = sqlite.Db {
-    var b = meta.StructBuilder.new(.name = .SqlSchema);
+pub pure comptime fn Schema(...tables: meta.Object) -> Type {
+    let database = Handles(tables, sqlite.Db);
+    let name = meta.str_concat("SqlCatalog_", meta.int_to_str(meta.reflection.type_id(database).as(Integer)));
+    var b = meta.StructBuilder.new(.name = meta.str_to_symbol(name));
+    b.add_field(.connection, database);
+    b.add_field(.transaction, Handles(tables, sqlite.Tx));
+    b.Build()
+}
+
+pure comptime fn Handles(tables: meta.Object, E: Type) -> Type {
+    var types: meta.List<Type> = [];
     for key in tables.keys() {
         if tables.get(key, definition.Definition) is item? do {
             let row: Type = item.Row();
             let name: str = item.name;
-            b.add_field(key, Table<E, row, name>);
+            var primary: meta.List<Symbol> = [];
+            for field in item.columns.keys() {
+                if item.columns.get(field, definition.Column).unwrap().primary {
+                    primary.push(field);
+                }
+            }
+            types.push(Table<E, row, name, .primary = primary>);
             continue;
         }
         let row? = tables.get(key, Type) else { meta.compilation.err("expected a row type") }
         if not Type.predicates.is_struct(row) {
             meta.compilation.err("expected a row struct")
         }
-        b.add_field(key, Table<E, row, meta.symbol_to_str(key)>);
+        types.push(Table<E, row, meta.symbol_to_str(key)>);
     }
+    let keys = tables.keys();
+    var name = "SqlSchema";
+    for i in 0..types.len() {
+        name = projection.concat(name, "_", meta.symbol_to_str(keys[i]), "_", meta.int_to_str(meta.reflection.type_id(types[i]).as(Integer)));
+    }
+    var b = meta.StructBuilder.new(.name = meta.str_to_symbol(name));
+    for i in 0..types.len() { b.add_field(keys[i], types[i]); }
     b.Build()
+}
+
+pub pure comptime fn Bound(schema: Type, executor: Type) -> Type {
+    if executor == sqlite.Db { return meta.structs.FieldType(schema, .connection); }
+    if executor == sqlite.Tx { return meta.structs.FieldType(schema, .transaction); }
+    meta.compilation.err("unsupported SQL schema executor")
 }

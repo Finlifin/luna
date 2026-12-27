@@ -333,3 +333,25 @@ pub fn current_civil_datetime_clock(tz: *Z) -> #std.time.Clock !DateTimeErr Civi
     let offset = tz.offset_at_utc(utc_nanos)!;
     CivilDateTime.from_utc_nanos(utc_nanos, .offset = offset)
 }
+
+use builtin.fmt.ByteWriter;
+use rfc3339.{Rfc3339Codec, parse_iso8601, parse_rfc3339}
+
+impl CivilDateTime {
+    pub fn from_rfc3339(text: str) -> !DateTimeErr Self {
+        let (instant, offset) = parse_rfc3339(text)!;
+        Self.from_utc_nanos(instant, .offset = offset)
+    }
+
+    pub fn from_iso8601(text: str) -> !DateTimeErr Self {
+        let (instant, offset) = parse_iso8601(text)!;
+        Self.from_utc_nanos(instant, .offset = offset)
+    }
+
+    pub fn write_rfc3339(self, out: *W, .fractional_digits: ?u8 = null, .use_z_for_utc: bool = true) -> ![DateTimeErr, W.Err] void
+    where W :- ByteWriter
+    {
+        let codec = Rfc3339Codec.new(.fractional_digits = fractional_digits, .use_z_for_utc = use_z_for_utc);
+        codec.ref.format_timestamp(self.to_utc_nanos()!, self.offset, out)
+    }
+}

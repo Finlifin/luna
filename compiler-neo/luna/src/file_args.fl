@@ -7,8 +7,9 @@ use std.prelude.*;
 
 fn commands(tree: *Tree) -> !AllocErr void {
     let fmt = tree.command("fmt", "Format Flurry source files", .run_driver(.format_cmd))!;
-    tree.shared(fmt)!;
-    tree.positional(fmt, "path", "FILE|DIR", "Source files or directories", .many = true)!;
+    cli.shared(tree, fmt)!;
+    tree.positional(fmt, "path", "FILE|DIR|-", "Files, directories or - for stdin", .many = true)!;
+    tree.option(fmt, "stdin-filepath", "PATH", "Virtual path for config, ignores and diagnostics")!;
     tree.option(fmt, "emit", "MODE", "Emit files, write, stdout or check")!;
     tree.flag(fmt, "check", "Report formatting differences without writing")!;
     tree.flag(fmt, "files-with-diff", "Only list changed files without writing", .short = 'l')
@@ -16,6 +17,15 @@ fn commands(tree: *Tree) -> !AllocErr void {
 
 fn parse(args: *Arguments, request: Request) -> &request ?Request {
     var plan = request;
+    -- Reject mixed inputs before any preceding file can be written.
+    let count = args.parsed.count("path");
+    if count > 1usize {
+        for i in 0usize..count {
+            return null while args.value("path", .index = i).unwrap() == "-";
+        }
+    }
+    let from_stdin = plan.req.path == "-";
+    return null while args.has("stdin-filepath") and not from_stdin;
     let check = args.has("check");
     let list = args.has("files-with-diff");
     let mode = args.text("emit");
@@ -24,7 +34,7 @@ fn parse(args: *Arguments, request: Request) -> &request ?Request {
     plan.mode = when {
         list => .list,
         check or mode == "check" => .check,
-        mode == "stdout" => .stdout,
+        mode == "stdout" or from_stdin => .stdout,
         else => .write,
     }
     plan

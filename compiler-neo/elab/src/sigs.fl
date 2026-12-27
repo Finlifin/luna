@@ -4,6 +4,7 @@
 -}
 use input.UnitInput;
 use luna_base.{DeclId, SymId}
+use luna_body_ir.pack2;
 use luna_fcu.Fcu;
 use luna_hir.{HirNodeId, HirOwnerRecord}
 use luna_pool.{PoolLocal, RawTermTag, TermId}
@@ -60,20 +61,42 @@ struct NameEntry {
 
 derive Clone, Copy for NameEntry;
 
-struct ConstantEntry {
+struct Associated {
+    method: ?DeclId = null,
+    constant: ?DeclId = null,
+}
+
+derive Clone, Copy for Associated;
+
+struct MemberEntry {
     decl: DeclId,
+    constant: bool,
     next: ?usize,
 }
 
-derive Clone, Copy for ConstantEntry;
+derive Clone, Copy for MemberEntry;
+
+-- At signature time the impl index is not frozen yet. Keep all candidate
+-- declarations in source order and defer applicability to the binder.
+fn early_member(row: HirOwnerRecord) -> bool {
+    return false while row.lexical_parent.is_none();
+    row.item_tag == .const_def
+        or ((row.item_tag matches .fn_def or .fn_decl)
+            and (row.modifiers.is_spec or row.modifiers.is_comptime))
+}
 
 -- Lookup order must agree with the dense FCU fallback. Resolved references
 -- bypass this table. Mounted rows stay lazy and are queried only as needed.
 pub struct SourceNames {
     heads: HashMap<SymId, usize>,
     entries: Vec<NameEntry>,
-    constant_heads: HashMap<SymId, usize> = HashMap<SymId, usize>.new(),
-    constants: Vec<ConstantEntry> = Vec<ConstantEntry>.new(),
+    -- Only complete local files have their top-level names in heads.
+    -- Mounted members and declarations synthesized later do not.
+    local_ranges: HashMap<u32, u32> = HashMap<u32, u32>.new(),
+    member_heads: HashMap<SymId, usize> = HashMap<SymId, usize>.new(),
+    members: Vec<MemberEntry> = Vec<MemberEntry>.new(),
+    associated: HashMap<u64, Associated> = HashMap<u64, Associated>.new(),
+    indexed: HashMap<DeclId, void> = HashMap<DeclId, void>.new(),
     methods: HashMap<SymId, Vec<DeclId>> = HashMap<SymId, Vec<DeclId>>.new(),
 }
 
@@ -83,6 +106,9 @@ impl SourceNames {
         for k in 0usize..files.len() {
             let i = files.len() - k - 1usize;
             let owners = files[i].owners_slice();
+            if i >= local_start and not owners.is_empty() {
+                let _ = index.local_ranges.insert(ranges[i].*.start(), ranges[i].*.len());
+            }
             for j in 0usize..owners.len() {
                 let ordinal = owners.len() - j - 1usize;
                 let row = owners[ordinal].*;
@@ -90,13 +116,13 @@ impl SourceNames {
                 -- Mounted HIR participates in inherent member lookup too.
                 -- Prepending in reverse file and owner order preserves the
                 -- first applicable declaration of the original search.
-                if row.item_tag == .const_def and row.lexical_parent.is_some() {
-                    let next = index.constant_heads.insert(row.name, index.constants.len());
-                    index.constants.push(ConstantEntry { decl: id, next: next });
+                if early_member(row) {
+                    let next = index.member_heads.insert(row.name, index.members.len());
+                    index.members.push(MemberEntry { decl: id, constant: row.item_tag == .const_def, next: next });
                 }
                 continue while i < local_start;
-                if row.item_tag == .trait_def {
-                    index.record_methods(files[i], row, id);
+                if row.item_tag matches .trait_def or .impl_def {
+                    index.record_methods(files[i], row, id, ranges[i].*.start());
                 }
                 continue while row.lexical_parent.is_some() or row.name == SymId.empty;
                 let next = index.heads.insert(row.name, index.entries.len());
@@ -117,42 +143,59 @@ impl SourceNames {
 
     -- Late hydration can insert an earlier declaration range. Keep the
     -- candidate chain in declaration order without rebuilding local names.
-    pub fn add_mounted_constants(*self, owners: Slice<HirOwnerRecord>, range: luna_base.ExtraSlice)
+    pub fn add_mounted_members(*self, owners: Slice<HirOwnerRecord>, range: luna_base.ExtraSlice)
     where
-        outcomes modify(self) and read(owners) and kill(self.constants.buffer(), self.constant_heads.buffer()) and heap_effect(),
+        outcomes modify(self) and read(owners) and kill(self.members.buffer(), self.member_heads.buffer()) and heap_effect(),
     {
         for i in 0usize..owners.len() {
             let row = owners.get(i).unwrap();
-            continue while row.item_tag != .const_def or row.lexical_parent.is_none();
+            continue while not early_member(row);
             let id = DeclId.new(range.start() + i.as(u32)).unwrap();
             var prev: ?usize = null;
-            var next = self.constant_heads.get(row.name);
+            var next = self.member_heads.get(row.name);
             while next is at? do {
-                let entry = self.constants.get(at).unwrap();
+                let entry = self.members.get(at).unwrap();
                 break while entry.decl.index() >= id.index();
                 prev = at;
                 next = entry.next;
             }
-            let slot = self.constants.len();
-            self.constants.push(ConstantEntry { decl: id, next: next });
+            let slot = self.members.len();
+            self.members.push(MemberEntry { decl: id, constant: row.item_tag == .const_def, next: next });
             if prev is at? do {
-                self.constants[at].next.* = slot;
+                self.members[at].next.* = slot;
             } else {
-                let _ = self.constant_heads.insert(row.name, slot);
+                let _ = self.member_heads.insert(row.name, slot);
             }
         }
     }
 
     -- Index declaration membership only. Visibility, phase and applicable
     -- implementations are properties of the caller's lookup context.
-    fn record_methods(*self, file: *luna_hir.FileHir, row: HirOwnerRecord, id: DeclId) {
+    fn record_methods(*self, file: *luna_hir.FileHir, row: HirOwnerRecord, id: DeclId, start: u32)
+    where
+        requires separated(self, file),
+    {
+        let _ = self.indexed.insert(id, ());
         let root = file.node(row.node).unwrap();
         for i in 0usize..root.children.len_usize() {
             let node = file.edge(root.children, i).unwrap();
             let .item(item) = file.element(node).unwrap() else { continue; }
             let member = file.owner(item).unwrap();
-            continue while not (member.item_tag matches .fn_def or .fn_decl);
+            continue while not (member.item_tag matches .fn_def or .fn_decl or .const_def);
             let key = member.name;
+            let path = pack2(id.raw_u32(), key.raw_u32());
+            let decl = DeclId.new(start + item.index().as(u32)).unwrap();
+            var found = self.associated.get(path).unwrap_or(Associated {});
+            -- Preserve the first matching direct child for each kind.
+            if member.item_tag == .const_def {
+                continue while found.constant.is_some();
+                found.constant = decl;
+            } else {
+                continue while found.method.is_some();
+                found.method = decl;
+            }
+            let _ = self.associated.insert(path, found);
+            continue while row.item_tag != .trait_def or member.item_tag == .const_def;
             if self.methods.get_mut(key.ref) is bucket? do {
                 if bucket.get(bucket.len() - 1usize) != id {
                     bucket.push(id);
@@ -186,11 +229,32 @@ impl SourceNames {
     }
 }
 
-fn lookup(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
-    return null while name == SymId.empty;
+-- Resolve same-file names before consulting mounted or module exports.
+-- A negative lookup is useful only if this exact interval was indexed.
+fn local_name(input: UnitInput, name: SymId) -> ?DeclId {
+    if input.source_names is index? do {
+        if index.local_ranges.get(input.range.start()) == input.range.len() {
+            var cursor = index.heads.get(name);
+            while cursor is i? do {
+                let row = index.entries.get(i).unwrap();
+                let id = row.decl.index();
+                return row.decl while id >= input.range.start_usize() and id < input.range.end_usize();
+                cursor = row.next;
+            }
+            return null;
+        }
+    }
     for i in 0usize..input.range.len_usize() {
         let o = input.hir.owners_slice()[i].*;
         return input.decl(i) while o.name == name and o.lexical_parent.is_none();
+    }
+    null
+}
+
+fn lookup(fc: *Fcu, input: UnitInput, name: SymId) -> ?DeclId {
+    return null while name == SymId.empty;
+    if local_name(input, name) is local? do {
+        return local;
     }
 
     var found: ?DeclId = null;
@@ -385,16 +449,21 @@ pub fn reference(fc: *Fcu, input: UnitInput, id: HirNodeId, name: SymId) -> ?Dec
 -- A static projection is an edge to the member, not a reference to the
 -- top-level declaration that happens to share the member's spelling.
 pub fn initializer_reference(fc: *Fcu, input: UnitInput, id: HirNodeId) -> ?DeclId {
-    let node = input.hir.node(id)?;
-    let .expr(e) = node.element else { return null; }
+    -- The dependency walk visits every HIR node. Read only columns
+    -- needed by a reference, never its span, token or take view.
+    let .expr(e) = input.hir.element(id)? else { return null; }
     let tag = input.hir.expr_tag(e)?;
-
+    if tag == .resolved_def {
+        if input.resolved(id) is target? do {
+            return target;
+        }
+    }
     if tag matches .resolved_def or .path {
-        return reference(fc, input, id, node.name.unwrap_or(SymId.empty));
+        return lookup(fc, input, input.hir.node_name(id)?);
     }
 
     return null while tag != .projection;
-    let name = node.name?;
+    let name = input.hir.node_name(id)?;
     let base = input.hir.child(id, 0usize)?;
     let .expr(receiver) = input.hir.element(base)? else { return null; }
     let kind = input.hir.expr_tag(receiver)?;
@@ -405,7 +474,7 @@ pub fn initializer_reference(fc: *Fcu, input: UnitInput, id: HirNodeId) -> ?Decl
 
     return null while not (kind matches .resolved_def or .path or .nf_call);
     let root = if kind == .nf_call { input.hir.child(base, 0usize)? } else { base }
-    let decl = reference(fc, input, root, input.hir.node(root)?.name.unwrap_or(SymId.empty))?;
+    let decl = reference(fc, input, root, input.hir.node_name(root).unwrap_or(SymId.empty))?;
     let file = input.for_decl(decl)?;
     let owner = file.owner(decl)?;
     return null while not (owner.item_tag

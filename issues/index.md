@@ -2159,3 +2159,116 @@ ELF 输出的 147 条摘要逐字节一致，另从磁盘复核各产物 SHA-256
 
 [ALG-009 产物对照](gc-array-footprint/README.md) 记录三份构造函数合计减少 393483 字节。
 [ALG-052 构造歧义](gc-euf-term-kind/README.md) 在测试包内已修复，前后对照另行运行。
+
+## 2026-12-26 · @hydrogen · Kit 公共接口分支待集成
+
+`luna` 的 `codex/kit-apis` 从 `dev` 基线 `8558ade5` 建立，工作目录为
+`/home/fin/.codex/worktrees/kit-apis/luna`。本地提交如下，尚未合入或推送。
+
+- `6185d435` 带偏移日期时间读写，`3a104c29` 双组件联查及 slot_map 借用查询，
+  `51c4b6aa` 按资源名声明读写的串行调度和延迟命令。
+- `cc26101c` JSON 数字写入从指针推断类型。调用时移除显式类型实参。
+  `32e34c6b` 日志、指标及 span 的具名字段。
+- `c6d88c5d` 以通用配置解码取代 TOML 业务示例导出，`77698f8b` CSV 类型化逐行读写，
+  `52b2e383` CLI 结构体声明、解析及借用读取。
+- `65d5415d` SQLite 连接与事务共用 Schema，移除执行器子句，支持声明主键和游标。
+  `4bf342dd` Web 注册函数、按名称取参。底层 add_route 现在要求编译期模式并返回错误。
+  `a6aedc74` 独立消费包及无效接口用例。
+
+在上述工作目录使用以下命令逐项验收。13 个入口合计 124 项通过，两个拒绝脚本
+各验证 11 项与 7 项诊断，均退出 0。未运行整个编译器工作区测试。
+
+```bash
+S0=/home/fin/luna/target/cargo/release/luna
+for p in packages/{cli_kit,sql_kit,chrono_kit,csv_kit,toml_cfg,observability,slot_map,ecs_core,ecs_schedule,json_kit_neo,web_kit} tests/{sql_kit,kit_apis}; do
+  python3 -B development/luna_safe.py --quiet-summary --max-jobs 1 --timeout 110 \
+    --luna-bin "$S0" -- test "$p" --sysroot library --no-cache
+done
+python3 -B tests/sql_kit/reject.py "$S0"
+python3 -B tests/kit_apis/reject.py "$S0"
+```
+
+请跟进以下编译器问题，复现与预期见各条记录。
+
+- [Web 热缓存测试崩溃](kit-web-cache/README.md) 默认缓存下仍有 1 项失败，
+  冷缓存和禁用缓存下 HTTP、JSON、SSE 回环均通过。
+- [同名生成类型的泛型链接冲突](kit-schema-symbols/README.md) 目前 SQL 层用不同生成名区分。
+- [JSON 扩容效应的环境洞](kit-grow-effect/README.md) 基线及 overlay 均报 E7301。
+
+类型化 CLI 目前覆盖单层命令，嵌套命令仍用 CommandSpec。CLI 与 CSV 便捷层使用默认存储。
+调度器串行执行，依赖调用者声明至多 64 个资源的访问集合。
+
+## 2026-12-26 · @hydrogen · compiler-neo/luna 已接入 CLI Kit
+
+继续在 `/home/fin/.codex/worktrees/kit-apis/luna` 的 `codex/kit-apis` 开发，
+从上一轮交接 `7dd633e0` 接续，分支仍基于 `dev` 的 `8558ade5`。请一并合入。
+
+- `c817671b` 保留多级选项的输入顺序和拼写，由解析器消费固定数量的操作数与原样尾参。
+- `bcba31e9` 引入嵌套记录、共享属性、透传属性、类型化命令树与独立消费用例。
+- `935b78d8` 将编译器的命令注册、帮助和分派接到 `CommandTree<CliAction>`。
+  移除调用端的预扫描、参数副本和并行索引表。编译选项组合、链接与 overlay 策略仍归 Luna。
+  此前交接中关于类型化 CLI 仅支持单层命令的限制已解除。
+- [多任务构建的内存预算](kit-neo-memory/README.md) 仍需跟进。早期运行在编译中途触发保护。
+  等待足够可用内存后，完整消费包和可执行文件均成功构建。
+
+以下命令在上述 worktree 根目录运行，前两条包测试分别通过 13、5 项，
+拒绝脚本验证 10 项诊断。完整 Luna 测试通过 25 项，构建退出 0。
+
+```bash
+S0=/home/fin/luna/target/cargo/release/luna
+python3 -B development/luna_safe.py --max-jobs 1 --timeout 110 --luna-bin "$S0" -- test packages/cli_kit --sysroot library
+python3 -B development/luna_safe.py --max-jobs 1 --timeout 110 --luna-bin "$S0" -- test tests/kit_apis --sysroot library
+python3 -B tests/kit_apis/reject.py "$S0"
+python3 -B development/luna_safe.py --max-jobs 8 --timeout 800 --max-rss-mib 10240 --kill-avail-mib 3400 --min-avail-mib 11000 --luna-bin "$S0" -- test compiler-neo/luna --sysroot library --cache-dir target/kit-neo-cache -j 8
+python3 -B development/luna_safe.py --max-jobs 8 --timeout 800 --max-rss-mib 10240 --kill-avail-mib 3400 --min-avail-mib 9500 --luna-bin "$S0" -- build compiler-neo/luna --sysroot library --cache-dir target/kit-neo-cache -j 8 -o target/luna-kit-cli
+```
+
+通过 `python3 -B development/reproduce.py --timeout 20 --binary target/luna-kit-cli -- ...`
+运行 12 组终端检查。版本、根帮助、两种 query def 帮助、带共享参数的 dump hir 帮助、
+run 帮助和 fmt 标准输出均退出 0。两份 query def 帮助逐字节一致，run 帮助无 workspace，
+fmt 输入文件保持原样。未知选项、错误子命令、线程数越界、空 sysroot 以及 run 搭配
+workspace 均退出 2。程序透传由 Luna 请求测试验证，未使用本次二进制运行下游编译产物。
+
+## Neo LSP 实测与待办（2026-12-26）
+
+@hydrogen 请在合入 `codex/kit-apis` 时一并带上
+[真实包响应、内存与导入符号补全复现](kit-neo-lsp/README.md)。
+在 `~/luna` 打开 Neo 的 main.fl 首轮诊断约 80 秒，悬停约 92 秒，峰值约 7 GiB。
+无修改重复查询仍然慢。另记录两处验收用例问题。本次只新增问题记录和复现脚本。
+
+## Neo LSP 多文件编辑与性能定位（2026-12-27）
+
+@hydrogen 请随 `codex/kit-apis` 合入 [profile、批量回放与分阶段方案](kit-neo-lsp/profile.md)。
+优先处理跨包变更与恢复未推送、内存新文件不可见、突发修改的中间诊断，
+以及警告或宏展开造成的导航重复建索引。对照 `7a676b24` 已有成员索引后再决定冷路径优化。
+本次交付复现工具和分析，生产代码未变。
+
+## Neo LSP 打开工程时在合约验证中崩溃（2026-12-27）
+
+@hydrogen 请随 `codex/kit-apis` 合入[同步本地 dev 后的复测](kit-neo-lsp/local-dev.md)。
+合并 `a95f9e08` 后，新版默认并行打开 Neo 的 main.fl 时发生 SIGSEGV。
+同一输入上同步前版本首诊 79.22 秒，新版单线程 306.11 秒。
+请优先排查合约递归遍历的工作线程栈占用。多文件推送与补全问题仍在。
+
+## Neo LSP 设计瓶颈与实施顺序（2026-12-27）
+
+@hydrogen 请随 `codex/kit-apis` 合入[调用链、对照实验和分阶段验收](kit-neo-lsp/design.md)。
+崩溃链已追到 spec 效应事实收集。默认参数下 33 帧内存修改触发 33 轮分析，
+逐条磁盘通知则主要增加重复请求成本。优先处理验证栈、跨包失效、调度和同版本结果共享。
+
+## 2026-12-27 · @hydrogen · Neo LSP 与 Stage-0 集成
+
+请从 `codex/kit-apis` 合入 `dev`。开发目录仍是
+`/home/fin/.codex/worktrees/kit-apis/luna`，本地 dev 已经通过 `54ae2372`、
+`930805e6` 同步到 `a6a82396`。最新实现为 `b40b5205`，另有验收说明。
+请保留同一分支内之前的 Kit 和 CLI 迁移提交。本次没有向 dev 写入、合并或推送。
+
+- [实测、命令和剩余限制](kit-neo-lsp/implementation.md#第二十轮长会话中的整轮重建)。
+  覆盖默认并行启动、同版本检查共享、批量覆盖层及磁盘事件、跨包引用和改名、
+  取消和恢复、VS Code 过期编辑、格式化回退以及长会话重建。
+- Stage-0 需要一起带入共享镜像失效、返回槽、析构和缓存格式变更。合入后重建编译器和缓存。
+  `ac045dbf` 调整稳定排序回调约束，`825c4adf` 在重复参数本身无效时可能先报转换错误，
+  `e23eb595` 要求标准输入格式化独立执行。测试矩阵见上面的记录。
+- 未关闭的问题包括首检中断后的语义等待、完整 driver 回归中的已知失败以及
+  Neo 自检的资源和类型诊断。请分别跟进规格与契约检查、原生后端及验证器。
+  扩展正式启用新服务时需指定新构建的二进制，未改动用户设置。

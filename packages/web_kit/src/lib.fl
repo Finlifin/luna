@@ -3,8 +3,7 @@
     `uring_rt`, `http_wire`, and `json_kit_neo`.
 
     Origin & References:
-    - Compressed Radix / PATRICIA prefix tree routing (Donald R. Morrison,
-      JACM 1968) and WHATWG Server-Sent Events (SSE) over HTTP/1.1.
+    - Segment trie routing and WHATWG Server-Sent Events over HTTP/1.1.
     - Clean-room Flurry implementation; see `THIRD_PARTY_NOTICES.md`.
 -}
 pub mod middleware;
@@ -13,5 +12,5 @@ pub mod server;
 mod tests;
 
 pub use middleware.{AuthOps, MetricsOps, MetricsSink, TraceOps, with_auth, with_metrics, with_trace}
-pub use router.{NO_HANDLER, ParamSpan, RadixRouter, RouteMatch, validate_route_pattern}
-pub use server.{RequestCtx, ResponseWriter, SseWriter, WebErr, serve_http1_connection}
+pub use router.{RadixRouter, RouteErr, RouteMatch, validate_route_pattern}
+pub use server.{Handler, Router, RequestCtx, ResponseWriter, SseWriter, WebErr, serve_http1_connection}

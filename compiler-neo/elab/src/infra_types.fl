@@ -1566,8 +1566,17 @@ impl:types Binder {
             return val.term();
         }
 
-        if self.input.*.for_decl(id) is scope? do {
+        let source = self.input.*.for_decl(id);
+        if source is scope? do {
             let owner = scope.owner(id).unwrap();
+            -- Hydrating upstream HIR does not give mounted aliases writable
+            -- query slots. Only local aliases must validate their dependencies
+            -- on both signature hits and misses.
+            if owner.item_tag == .typealias_def and fc.upstream(id).is_none() {
+                if self.invocations.* is calls? do {
+                    return calls.alias_value(id) while calls.track_aliases.*;
+                }
+            }
             if owner.item_tag == .const_def {
                 if owner.body is value? do {
                     if scope.hir.element(value).unwrap() is .expr(e) do {
@@ -1619,11 +1628,17 @@ impl:types Binder {
         }
 
         let saved = fc.signature(id)! {
-            _ => return error ElabErr.InvalidDeclaration,
+            _ => return error ElabErr.InvalidMountedSignature,
         }
 
         if saved is sig? do {
             return sig.term();
+        }
+
+        -- Never manufacture a missing alias signature from its source.
+        if fc.upstream(id).is_some() {
+            let scope? = source else { return error ElabErr.InvalidMountedSignature; }
+            return error ElabErr.InvalidMountedSignature while scope.owner(id).unwrap().item_tag == .typealias_def;
         }
 
         var other = self.nested(id)!;

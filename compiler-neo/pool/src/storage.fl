@@ -70,19 +70,40 @@ impl RowEntry {
 
 -- Single 16,384-term chunk with its own independent extra word buffer.
 -- `RowEntry.data` stores a chunk-local u32 offset, permanently eliminating
--- 4 GiB global extra overflow. `entries` is allocated once and never moves.
+-- 4 GiB global extra overflow. Short-lived writers often only intern a
+-- handful of terms. Reserve IDs in 16K chunks but back each chunk with
+-- immutable-size pages of 64, 64, 128, ... rows. No published page or
+-- descriptor can move. Only the exclusive cursor may initialize a page.
+const FIRST_ROW_SHIFT: u32 = 6u32;
+const FIRST_ROWS: usize = 64usize;
+const ROW_PAGES: usize = (CHUNK_SHIFT - FIRST_ROW_SHIFT + 1u32).as(usize);
+
+^attrs.compilation.inline_always
+fn row_location(offset: usize) -> Tuple<usize, usize, usize> {
+    return (0usize, FIRST_ROWS, offset) while offset < FIRST_ROWS;
+    let shift = 31u32 - offset.as(u32).leading_zeros();
+    let width = 1usize.wrapping_shl(shift);
+    ((shift - FIRST_ROW_SHIFT + 1u32).as(usize), width, offset - width)
+}
+
 struct RowChunk where A :- Allocator, quote alloc: lift *A {
     published: AtomicU32,
-    entries: Vec<RowEntry, .A = A, .allocator = alloc>,
+    entries: Vec<Vec<RowEntry, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>,
     extra: Pages<u32, A, alloc>,
     extra_tail: usize,
 }
 
 impl RowChunk<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn try_new(chunk_id: u32) -> !AllocErr Self {
-        var entries = Vec<RowEntry, .A = A, .allocator = alloc>.try_with_capacity(CHUNK_LEN)!;
-        for _ in 0usize..CHUNK_LEN {
-            entries.try_push(RowEntry.EMPTY)!;
+        var entries =
+            Vec<Vec<RowEntry, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>
+                .try_with_capacity(ROW_PAGES)!;
+        for _ in 0usize..ROW_PAGES {
+            entries.try_push(Vec<RowEntry, .A = A, .allocator = alloc>.new())!;
+        }
+        -- Chunk zero publishes the reserved prefix with its directory entry.
+        if chunk_id == 0u32 {
+            entries[0usize].* = Self.allocate_rows(FIRST_ROWS)!;
         }
         let initial = if chunk_id == 0u32 { 64u32 } else { 0u32 }
         Self {
@@ -91,6 +112,29 @@ impl RowChunk<A, alloc> where A :- Allocator, quote alloc: lift *A {
             extra: Pages<u32, A, alloc>.new(),
             extra_tail: 0usize,
         }
+    }
+
+    fn allocate_rows(width: usize) -> !AllocErr Vec<RowEntry, .A = A, .allocator = alloc> {
+        var rows = Vec<RowEntry, .A = A, .allocator = alloc>.try_with_capacity(width)!;
+        for _ in 0usize..width {
+            rows.try_push(RowEntry.EMPTY)!;
+        }
+        rows
+    }
+
+    -- Allocate before appending extra words. If either allocation fails,
+    -- the cursor and release-published length stay at the same row.
+    fn ensure_row(*self, offset: usize) -> !AllocErr void {
+        let (page, width, index) = row_location(offset);
+        if index == 0usize and self.entries[page].is_empty() {
+            self.entries[page].* = Self.allocate_rows(width)!;
+        }
+    }
+
+    ^attrs.compilation.inline_always
+    fn row(*self, offset: usize) -> &self *RowEntry {
+        let (page, _, index) = row_location(offset);
+        self.entries[page][index]
     }
 
     -- Reserve contiguous space in this chunk's own extra slab. Oversize payloads
@@ -150,7 +194,7 @@ impl RowChunk<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     ^attrs.compilation.inline_always
     fn matches_entry(*self, offset: usize, tag: RawTermTag, data: u32, words: Slice<u32>) -> bool {
-        let e = self.entries[offset].*;
+        let e = self.row(offset).*;
         return false while tag != e.tag or words.len() != e.len.as(usize);
         return data == e.data while words.is_empty();
         let start = e.data.as(usize);
@@ -271,7 +315,7 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
     ^attrs.compilation.inline_always
     fn entry_at(*self, id: TermId) -> ?RowEntry {
         let (chunk, offset) = self.chunk_and_offset(id)?;
-        chunk.entries[offset].*
+        chunk.row(offset).*
     }
 
     ^attrs.compilation.inline_always
@@ -301,7 +345,7 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
     ^attrs.compilation.inline_always
     fn extra_word(*self, id: TermId, i: usize) -> ?u32 {
         let (chunk, offset) = self.chunk_and_offset(id)?;
-        let e = chunk.entries[offset].*;
+        let e = chunk.row(offset).*;
         chunk.word_at(e.data, e.len, i)
     }
 
@@ -399,6 +443,7 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let id? = TermId.from_raw(cid.wrapping_shl(CHUNK_SHIFT) + offset) else {
                 return error AllocErr.OutOfMemory;
             }
+            chunk_ptr.ensure_row(offset.as(usize))!;
             let d = if words.is_empty() {
                 data
             } else {
@@ -415,9 +460,8 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     error e => return error e,
                 }
             }
-            chunk_ptr
-                .entries[offset.as(usize)]
-                .* = RowEntry { hash: hash, data: d, len: words.len().as(u32), chain: prev, tag: tag }
+            chunk_ptr.row(offset.as(usize)).* =
+                RowEntry { hash: hash, data: d, len: words.len().as(u32), chain: prev, tag: tag }
             cursor_slot.* = offset + 1u32;
             chunk_ptr.published.store(offset + 1u32, .release);
             return id;
@@ -873,5 +917,35 @@ impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let pos = self.unindexed_count.load(.relaxed);
             self.unindexed_count.store(pos + 1u32, .release);
         }
+    }
+}
+
+test sparse_writers_leave_published_rows_readable_on_page_exhaustion {
+    var buffer = Array<u8, 65536usize>.from_fn(|_i| 0u8);
+    var arena = std.mem.FixedBufferAllocator.from_array(buffer.ref);
+    var slab = LocalSlab<std.mem.FixedBufferAllocator, arena.ref>.new();
+    var ids = Vec<TermId>.new();
+    let words = Slice<u32>.empty();
+    for i in 0u32..8u32 {
+        var local = PoolLocal.new();
+        let id = slab.append_local(1u64, local.ref, RawTermTag.nominal_nullary, i, words, Digest128.ZERO, null).unwrap();
+        ids.push(id);
+    }
+    var growing = PoolLocal.new();
+    var count = 0u32;
+    while count < 16384u32 {
+        let id = slab.append_local(
+            1u64, growing.ref, RawTermTag.nominal_nullary, count, words, Digest128.ZERO, null,
+        )! {
+            .OutOfMemory => break,
+            .InvalidLayout => std.panic.panic("invalid row layout"),
+        }
+        std.panic.assert_eq(slab.data_of(id), count);
+        count += 1u32;
+    }
+    std.panic.assert(count >= 128u32 and count < 16384u32);
+    std.panic.assert_eq(slab.count(), 64usize + ids.len() + count.as(usize));
+    for i in 0usize..ids.len() {
+        std.panic.assert_eq(slab.data_of(ids[i].*), i.as(u32));
     }
 }

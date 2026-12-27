@@ -1079,3 +1079,164 @@ pub fn bad_cross_pkg_holder() -> Holder {
         "cross_pkg_bad: expected E7306 nonescaping_args, got:\n{bad_diags}"
     );
 }
+
+#[test]
+fn checked_spec_predicates_route_arguments_before_erasure() {
+    let dir = TempDir::new("spec_predicate_arguments");
+    let helpers = r#"
+spec fn disjoint(a: MemoryView, b: MemoryView) -> bool { separated(a, b) }
+spec fn with_default(a: MemoryView, .b: MemoryView = empty_view()) -> bool { separated(a, b) }
+spec fn many(a: MemoryView, ...bs: MemoryView) -> bool { separated(a, bs) }
+"#;
+    run_check(
+        &dir,
+        "valid_predicates",
+        &format!(
+            r#"{helpers}
+pub fn valid(a: *u32, b: *u32, c: *u32)
+where
+    requires disjoint(a, b),
+    requires with_default(a),
+    requires with_default(a, .b = b),
+    requires many(a),
+    requires many(a, b, c),
+    requires many(a, .bs = b),
+{{}}
+"#
+        ),
+        0,
+        &[],
+    );
+    for (name, requirement, diagnostic) in [
+        ("excess", "disjoint(a, b, c)", "too many arguments"),
+        ("missing", "disjoint(a)", "missing required argument"),
+        (
+            "nested",
+            "disjoint(a, b) and disjoint(a, b, c)",
+            "too many arguments",
+        ),
+        (
+            "unknown",
+            "with_default(a, .other = b)",
+            "unknown named argument",
+        ),
+        ("missing_fixed", "many()", "missing required argument"),
+        (
+            "duplicate",
+            "with_default(a, .b = b, .b = c)",
+            "duplicate input",
+        ),
+        (
+            "conflict",
+            "many(a, b, .bs = c)",
+            "conflicting variadic inputs",
+        ),
+    ] {
+        run_check(
+            &dir,
+            name,
+            &format!(
+                "{helpers}\npub fn bad(a: *u32, b: *u32, c: *u32)\nwhere requires {requirement}\n{{}}"
+            ),
+            1,
+            &["E2267", diagnostic],
+        );
+    }
+}
+
+#[test]
+fn separation_wrappers_bind_named_defaults_and_all_collected_views() {
+    let dir = TempDir::new("spec_projection_bindings");
+    let wrappers = r#"
+spec fn positional(.skip: MemoryView = empty_view(), a: MemoryView, b: MemoryView) -> bool {
+    separated(a, b)
+}
+spec fn fallback(a: MemoryView, b: MemoryView, .target: MemoryView = b) -> bool {
+    separated(a, target)
+}
+spec fn many(a: MemoryView, ...bs: MemoryView) -> bool { separated(a, bs) }
+"#;
+    for (name, requirement) in [
+        ("leading_default", "positional(a, c)"),
+        ("omitted", "fallback(a, c)"),
+        ("named", "fallback(a, b, .target = c)"),
+        ("variadic", "many(a, b, c)"),
+    ] {
+        run_check(
+            &dir,
+            name,
+            &format!(
+                r#"{wrappers}
+pub fn need(a: *u32, b: *u32, c: *u32)
+where requires {requirement}
+{{}}
+pub fn invalid(p: *u32, q: *u32)
+where requires separated(p, q)
+{{ need(p, q, p); }}
+"#
+            ),
+            1,
+            &["E7307", "alias"],
+        );
+    }
+}
+
+#[test]
+fn fixed_predicate_arguments_use_the_as_cell_protocol() {
+    let dir = TempDir::new("fixed_predicate_as_cell");
+    run_check(
+        &dir,
+        "view_inputs",
+        r#"
+use std.prelude.*;
+struct Window { data: *u32, }
+impl AsCell for Window {
+    spec fn as_cell(self) -> MemoryView { self.data'refcell }
+}
+spec fn detached(a: MemoryView, .b: MemoryView = empty_view()) -> bool { separated(a, b) }
+pub fn root(a: *u32) where requires detached(a, .b = .external) {}
+pub fn named(a: *u32, b: ?*u32) where requires detached(a, .b = b) {}
+pub fn slice_view(a: *u32, b: Slice<u32>) where requires separated(a, b) {}
+pub fn optional_view(a: *u32, b: ?*u32) where requires separated(a, b) {}
+pub fn custom_view(a: *u32, b: Window) where requires separated(a, b) {}
+pub fn conditional(a: *u32, b: Slice<u32>, flag: bool)
+where requires separated(if flag { b } else { empty_view() }, a)
+{}
+"#,
+        0,
+        &[],
+    );
+    for (name, requirement) in [
+        ("no_view", "separated(a, b)"),
+        ("not_a_root", "separated(a, .strange_zone)"),
+        ("named_no_view", "detached(a, .b = b)"),
+        ("named_not_a_root", "detached(a, .b = .strange_zone)"),
+        ("named_symbol", "detached(a, .b = s)"),
+    ] {
+        run_check(
+            &dir,
+            name,
+            &format!(
+                r#"
+spec fn detached(a: MemoryView, .b: MemoryView = empty_view()) -> bool {{ separated(a, b) }}
+pub fn invalid(a: *u32, b: u32, s: Symbol)
+where requires {requirement}
+{{}}
+"#
+            ),
+            1,
+            &["E2202", "AsCell"],
+        );
+    }
+    run_check(
+        &dir,
+        "no_branch_view",
+        r#"
+pub fn invalid(a: *u32, b: u32, flag: bool)
+where requires separated(if flag { b } else { empty_view() }, a)
+{}
+"#,
+        1,
+        &["E2202", "AsCell"],
+    );
+}

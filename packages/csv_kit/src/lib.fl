@@ -14,3 +14,4 @@ pub use errors.CsvErr;
 pub use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 pub use table.{CsvTable, parse_csv}
 pub use writer.{CsvWriter, field_needs_quoting}
+pub use records.{Cell, RecordErr, Rows, from_str, rows}

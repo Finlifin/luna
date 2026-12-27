@@ -9,7 +9,9 @@ use std.string.String;
     Zero-copy byte/slice helpers and contiguous-slab `ArgvList` with POSIX
     shell-style quoting & escaping tokenizer.
 -}
-pub fn bytes_eq_str(slice: Slice<u8>, literal: str) -> bool {
+pub fn bytes_eq_str(slice: Slice<u8>, literal: str) -> bool
+where outcomes read(slice, literal) and system()
+{
     return false while slice.len() != literal.len();
     for i in 0usize..slice.len() {
         let byte? = literal.byte(i.as(u64)) else { return false; }
@@ -23,6 +25,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes read(s, slice) and system(),
 {
     bytes_eq_str(slice, s.as_str())
 }
@@ -32,6 +35,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
+    outcomes read(slice) and std.mem.alloc_effect(allocator),
 {
     var buf = Vec<u8, .A = A, .allocator = allocator>.new();
     buf.ref.extend_from_slice(slice)!;

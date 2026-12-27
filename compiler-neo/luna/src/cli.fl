@@ -1,9 +1,3 @@
-{-
-    The same command tree drives option validation, dispatch and help.
-    Numeric node handles come from CommandSpec.add_subcommand. A parent
-    carries the top-level name used by the diagnostic renderer.
--}
-use cli_kit.{ArgSpec, CommandSpec, render_help_string}
 use luna_driver.DriverCommand;
 use std.mem.AllocErr;
 use std.prelude.*;
@@ -33,210 +27,97 @@ pub enum CliAction {
 
 derive Clone, Copy, Eq, Debug for CliAction;
 
-struct Route {
-    action: CliAction,
-    parent: usize,
-    name: String,
-    capacity: usize = 0usize,
+typealias Tree = cli_kit.CommandTree<CliAction>;
+
+struct CommonFlags {
+    ^cli_kit.attrs.shared
+    ^cli_kit.attrs.long("no-ansi")
+    ^cli_kit.attrs.help("Disable terminal colors")
+    pub no_ansi: bool,
+
+    ^cli_kit.attrs.shared
+    ^cli_kit.attrs.help("Require an up-to-date lock file")
+    pub locked: bool,
 }
 
-struct Field {
-    key: String,
-    binding: String,
-    node: usize,
-    long: String,
-    short: ?char,
+struct Diagnostics {
+    ^cli_kit.attrs.shared
+    ^cli_kit.attrs.short('q')
+    ^cli_kit.attrs.help("Suppress non-error output")
+    pub quiet: bool,
+
+    ^cli_kit.attrs.shared
+    ^cli_kit.attrs.long("max-diagnostics")
+    ^cli_kit.attrs.value_name("N")
+    ^cli_kit.attrs.help("Limit the number of diagnostics")
+    pub max_diagnostics: ?u64,
 }
 
-struct Tree {
-    schema: CommandSpec,
-    routes: Vec<Route> = Vec<Route>.new(),
-    fields: Vec<Field> = Vec<Field>.new(),
+struct SessionFlags {
+    ^cli_kit.attrs.shared
+    ^cli_kit.attrs.long("no-sysroot")
+    ^cli_kit.attrs.help("Disable the standard library")
+    pub no_sysroot: bool,
+
+    ^cli_kit.attrs.shared
+    ^cli_kit.attrs.long("no-cache")
+    ^cli_kit.attrs.help("Disable the compilation cache")
+    pub no_cache: bool,
+
+    ^cli_kit.attrs.shared
+    ^cli_kit.attrs.short('j')
+    ^cli_kit.attrs.value_name("N")
+    ^cli_kit.attrs.help("Use 1 to 128 workers")
+    pub threads: ?u64,
 }
 
-impl Tree {
-    fn new() -> !AllocErr Self {
-        let schema =
-            CommandSpec.new("luna", .version = "0.1.0", .about = "Pure-Flurry self-hosting compiler")!;
-        var tree = Self { schema: schema }
-        tree.routes.push(Route { action: .group, parent: 0usize, name: String.from_str("luna") });
-        tree.ref.shared(0usize)!;
-        tree.ref.session(0usize)!;
+fn tree() -> !AllocErr Tree {
+    var app = Tree.new("luna", .group, .version = "0.1.0", .about = "Pure-Flurry self-hosting compiler", .group = true)!;
+    shared(app.ref, 0usize)!;
+    session(app.ref, 0usize)!;
+    semantic_args.commands(app.ref)!;
+    file_args.commands(app.ref)!;
+    pkg_args.commands(app.ref)!;
+    query_args.commands(app.ref)!;
+    serve.commands(app.ref)!;
+    let help = app.ref.command("help", "Show help for a command", .show_help)!;
+    app.ref.positional(help, "topic", "COMMAND", "Command path", .many = true)!;
+    app
+}
 
-        semantic_args.commands(tree.ref)!;
-        file_args.commands(tree.ref)!;
-        pkg_args.commands(tree.ref)!;
-        query_args.commands(tree.ref)!;
-        serve.commands(tree.ref)!;
+fn shared(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.options(node, CommonFlags)!;
+    tree.options(node, Diagnostics)!;
+    tree.option(node, "format", "MODE", "Diagnostics in text, concise, json or jsonl")!;
+    tree.option(node, "overlay", "FILE=SOURCE", "Replace a source file in memory", .many = true)!;
+    tree.option(node, "overlay-json", "PATH", "Read overlays as JSON", .key = "overlay", .many = true)
+}
 
-        let help = tree.ref.command("help", "Show help for a command", .show_help)!;
-        tree.ref.positional(help, "topic", "COMMAND", "Command path", .many = true)!;
-        tree
-    }
+fn session(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.options(node, SessionFlags)!;
+    tree.option(node, "jobs", "N", "Alias for --threads", .key = "threads")!;
+    tree.option(node, "target", "TRIPLE", "Select the compilation target triple", .key = "target-triple")!;
+    tree.option(
+        node, "target-cpu", "CPU",
+        "Select target CPU profile: baseline, x86-64-v3, x86-64-v4, native, armv8-a, armv8.2-a, armv8.4-a, neoverse-n1, neoverse-v2 or apple-m1",
+    )!;
+    tree.option(node, "build-target", "ARCH OS BITS", "Set the build target arch, OS and pointer bits", .join = "::")!;
+    tree.option(node, "build-feature", "SPEC", "Enable or disable a target feature (name=true|false, +name, -name)", .many = true)!;
+    tree.option(node, "build-mode", "MODE", "Select debug, release-safe, release-fast or release-small")!;
+    tree.option(node, "package-build-target", "PKG ARCH OS BITS", "Override target for a package", .many = true, .join = "=::")!;
+    tree.option(node, "package-build-feature", "PKG SPEC", "Override target feature for a package", .many = true, .join = "=")!;
+    tree.option(node, "package-build-mode", "PKG=MODE", "Override build mode for a package", .many = true)!;
+    tree.option(node, "sysroot", "DIR", "Select the standard library")!;
+    tree.option(node, "cache-dir", "DIR", "Set the compilation cache directory")
+}
 
-    fn command(
-        *self,
-        name: str,
-        about: str,
-        action: CliAction,
-        .parent: usize = 0usize,
-    ) -> !AllocErr usize {
-        let group = action == .group;
-        let node =
-            self
-                .schema
-                .add_subcommand(name, .about = about, .parent_idx = parent, .subcommand_required = group)!;
-        self.routes.push(Route { action: action, parent: parent, name: String.from_str(name) });
-        node
-    }
-
-    fn flag(*self, node: usize, name: str, help: str, .short: ?char = null) -> !AllocErr void {
-        self.schema.add_arg_to(node, ArgSpec.flag(name, .short = short, .long = name, .help = help))
-    }
-
-    fn argument(*self, node: usize, key: str, arg: ArgSpec) -> !AllocErr void {
-        self.schema.add_arg_to(node, arg)!;
-        let d = arg.descriptor();
-        let long = if d.long_name is name? do { std.fmt.format("--{}", name) } else { String.new() }
-        self
-            .fields
-            .push(
-                Field {
-                    key: String.from_str(key),
-                    binding: String.from_str(arg.id()),
-                    node: node,
-                    long: long,
-                    short: d.short_name,
-                },
-            );
-    }
-
-    fn option(
-        *self,
-        node: usize,
-        name: str,
-        label: str,
-        help: str,
-        .short: ?char = null,
-        .key: ?str = null,
-        .many: bool = false,
-        .short_only: bool = false,
-    ) -> !AllocErr void {
-        -- ParsedMatches chooses the innermost binding. Give repeatable
-        -- options a per-node id so a child cannot hide earlier values.
-        let id = key.unwrap_or(name);
-        let binding = if many { std.fmt.format("{}@{}", id, node) } else { String.from_str(id) }
-        let long: ?str = if short_only { null } else { name }
-        let arg =
-            ArgSpec
-                .option(
-                    binding.as_str(),
-                    .short = short,
-                    .long = long,
-                    .value_name = label,
-                    .multiple = many,
-                    .help = help,
-                );
-        self.argument(node, id, arg)
-    }
-
-    fn positional(
-        *self,
-        node: usize,
-        key: str,
-        label: str,
-        help: str,
-        .required: bool = false,
-        .many: bool = false,
-    ) -> !AllocErr void {
-        let index = self.routes[node].capacity.*;
-        let arg =
-            ArgSpec
-                .positional(
-                    key,
-                    index,
-                    .value_name = label,
-                    .required = required,
-                    .multiple = many,
-                    .help = help,
-                );
-        self.argument(node, key, arg)!;
-        self.routes[node].capacity.* = if many { usize.MAX } else { index + 1usize }
-    }
-
-    fn shared(*self, node: usize) -> !AllocErr void {
-        self.option(node, "format", "MODE", "Diagnostics in text, concise, json or jsonl")!;
-        self.flag(node, "no-ansi", "Disable terminal colors")!;
-        self.flag(node, "quiet", "Suppress non-error output", .short = 'q')!;
-        self.option(node, "max-diagnostics", "N", "Limit the number of diagnostics")!;
-        self.option(node, "overlay", "FILE=SOURCE", "Replace a source file in memory", .many = true)!;
-        self.option(node, "overlay-json", "PATH", "Read overlays as JSON", .key = "overlay", .many = true)!;
-        self.flag(node, "locked", "Require an up-to-date lock file")
-    }
-
-    fn session(*self, node: usize) -> !AllocErr void {
-        self.option(node, "target", "TRIPLE", "Select the compilation target triple", .key = "target-triple")!;
-        self
-            .option(
-                node,
-                "target-cpu",
-                "CPU",
-                "Select target CPU profile: baseline, x86-64-v3, x86-64-v4, native, armv8-a, armv8.2-a, armv8.4-a, neoverse-n1, neoverse-v2 or apple-m1",
-            )!;
-        self.option(node, "build-target", "ARCH OS BITS", "Set the build target arch, OS and pointer bits")!;
-        self
-            .option(
-                node,
-                "build-feature",
-                "SPEC",
-                "Enable or disable a target feature (name=true|false, +name, -name)",
-                .many = true,
-            )!;
-        self.option(node, "build-mode", "MODE", "Select debug, release-safe, release-fast or release-small")!;
-        self
-            .option(
-                node,
-                "package-build-target",
-                "PKG ARCH OS BITS",
-                "Override target for a package",
-                .many = true,
-            )!;
-        self
-            .option(
-                node,
-                "package-build-feature",
-                "PKG SPEC",
-                "Override target feature for a package",
-                .many = true,
-            )!;
-        self
-            .option(
-                node,
-                "package-build-mode",
-                "PKG=MODE",
-                "Override build mode for a package",
-                .many = true,
-            )!;
-        self.option(node, "sysroot", "DIR", "Select the standard library")!;
-        self.flag(node, "no-sysroot", "Disable the standard library")!;
-        self.option(node, "cache-dir", "DIR", "Set the compilation cache directory")!;
-        self.flag(node, "no-cache", "Disable the compilation cache")!;
-        self.option(node, "threads", "N", "Use 1 to 128 workers", .short = 'j')!;
-        self.option(node, "jobs", "N", "Alias for --threads", .key = "threads")
-    }
-
-    fn project(*self, node: usize, .workspace: bool = true) -> !AllocErr void {
-        self.shared(node)!;
-        self.session(node)!;
-        self.option(node, "package", "MEMBER", "Select a workspace member", .short = 'p')!;
-        self.option(node, "member", "MEMBER", "Alias for --package", .key = "package")!;
-        self.option(node, "package-name", "MEMBER", "Alias for --package", .key = "package")!;
-        if workspace {
-            self.flag(node, "workspace", "Select all workspace members")!;
-        }
-    }
-
-    fn help(*self, node: usize) -> !AllocErr String {
-        render_help_string(self.schema, .node_idx = node)
+fn project(tree: *Tree, node: usize, .workspace: bool = true) -> !AllocErr void {
+    shared(tree, node)!;
+    session(tree, node)!;
+    tree.option(node, "package", "MEMBER", "Select a workspace member", .short = 'p')!;
+    tree.option(node, "member", "MEMBER", "Alias for --package", .key = "package")!;
+    tree.option(node, "package-name", "MEMBER", "Alias for --package", .key = "package")!;
+    if workspace {
+        tree.flag(node, "workspace", "Select all workspace members")!;
     }
 }

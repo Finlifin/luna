@@ -260,11 +260,11 @@ where
             .bool_val(b) => write_bytes(out, if b { "true" } else { "false" }),
             .int_val(n) => {
                 var nv = n;
-                write_json_num(i64, out, nv.ref)
+                write_json_num(out, nv.ref)
             },
             .float_val(f) => {
                 var fv = f;
-                write_json_num(f64, out, fv.ref)
+                write_json_num(out, fv.ref)
             },
             .str_val(si) => {
                 let s? = self.strings.get_ref(si) else { return error JsonErr.SyntaxError; }

@@ -1,6 +1,5 @@
 use arguments.Arguments;
 use cli.Tree;
-use cli_kit.ArgSpec;
 use common.Request;
 use luna_base.str_as_bytes;
 use luna_driver.{ArtifactKind, BackendKind, DriverCommand, DumpStage, HydrateMode}
@@ -14,8 +13,8 @@ fn project(
     cmd: DriverCommand,
     .workspace: bool = true,
 ) -> !AllocErr usize {
-    let node = tree.command(name, about, .run_driver(cmd))!;
-    tree.project(node, .workspace = workspace)!;
+    let node = tree.command(name, about, .run_driver(cmd), .forward_tail = cmd == .run_cmd)!;
+    cli.project(tree, node, .workspace = workspace)!;
     tree.positional(node, "path", "FILE|DIR", "Input source or package")!;
     node
 }
@@ -49,9 +48,8 @@ fn native(tree: *Tree, node: usize) -> !AllocErr void {
     tree.option(node, "debug-info", "LEVEL", "Alias for --debug", .key = "debug")!;
     tree.option(node, "debug-output", "MODE", "Select embedded or separate debug info")!;
     tree.option(node, "remap-path-prefix", "FROM=TO", "Remap source path prefixes in debug info", .many = true)!;
-    tree
-        .schema
-        .add_arg_to(node, ArgSpec.flag("debug-full", .short = 'g', .help = "Emit full debug information"))!;
+    tree.flag(node, "debug-full", "Emit full debug information", .short = 'g', .short_only = true)!;
+    tree.shortcut(node, "-g0", "debug", "none")!;
     tree.option(node, "linker", "CC", "Select the link driver")!;
     tree.option(node, "link-arg", "ARG", "Forward an argument to the linker", .many = true)!;
     tree.option(node, "link-arg", "DIR", "Library path", .short = 'L', .many = true, .short_only = true)!;
@@ -65,7 +63,7 @@ fn entry(tree: *Tree, node: usize) -> !AllocErr void {
 fn dump(tree: *Tree) -> !AllocErr void {
     let parent =
         tree.command("dump", "Print an intermediate representation", .run_driver(.dump_cmd(.ast)))!;
-    tree.project(parent)!;
+    cli.project(tree, parent)!;
     tree.positional(parent, "path", "FILE", "Input source")!;
     tree
         .option(
@@ -96,7 +94,7 @@ fn dump(tree: *Tree) -> !AllocErr void {
         let stage = dump_stage(name).unwrap();
         let action = cli.CliAction.run_driver(.dump_cmd(stage));
         let child = tree.command(name, descriptions[i].*, action, .parent = parent)!;
-        tree.project(child)!;
+        cli.project(tree, child)!;
         tree.positional(child, "path", "FILE", "Input source", .required = true)!;
         entry(tree, child)!;
         optimize(tree, child)!;
@@ -107,8 +105,8 @@ fn dump(tree: *Tree) -> !AllocErr void {
 }
 
 fn inspect(tree: *Tree) -> !AllocErr void {
-    let parent = tree.command("inspect", "Inspect a declaration", .group)!;
-    tree.project(parent)!;
+    let parent = tree.command("inspect", "Inspect a declaration", .group, .group = true)!;
+    cli.project(tree, parent)!;
     let item =
         tree.command("item", "Inspect an item", .run_driver(.inspect_cmd(.item_insp)), .parent = parent)!;
     let summary =
@@ -130,7 +128,7 @@ fn inspect(tree: *Tree) -> !AllocErr void {
     let nodes = [item, summary, verify];
     for i in 0usize..3usize {
         let node = nodes[i].*;
-        tree.project(node)!;
+        cli.project(tree, node)!;
         tree.positional(node, "entry", "NAME", "Declaration to inspect", .required = true)!;
         tree.positional(node, "path", "FILE", "Input source")!;
     }
@@ -168,7 +166,7 @@ fn commands(tree: *Tree) -> !AllocErr void {
     target_selectors(tree, run)!;
     entry(tree, run)!;
     let suite = project(tree, "test", "Run tests", .test_cmd)!;
-    tree.option(suite, "filter", "NAME", "Only run matching tests")!;
+    tree.option(suite, "filter", "NAME", "Only run matching tests", .allow_empty = true)!;
     tree.flag(suite, "list", "List matching tests without running them")!;
     tree.option(suite, "timeout-ms", "MS", "Kill tests exceeding this timeout in milliseconds")!;
 
@@ -179,13 +177,13 @@ fn commands(tree: *Tree) -> !AllocErr void {
     }
 
     let ct = tree.command("comptime", "Evaluate a comptime entry", .run_driver(.comptime_cmd))!;
-    tree.project(ct)!;
+    cli.project(tree, ct)!;
     tree.positional(ct, "path", "FILE", "Input source", .required = true)!;
     entry(tree, ct)!;
     tree.option(ct, "fuel", "N", "Set the evaluation budget")!;
 
-    let eval = tree.command("eval", "Evaluate an expression", .run_driver(.eval_cmd(.comptime_eval)))!;
-    tree.project(eval)!;
+    let eval = tree.command("eval", "Evaluate an expression", .run_driver(.eval_cmd(.comptime_eval)), .negative_numbers = true)!;
+    cli.project(tree, eval)!;
     tree.positional(eval, "expr", "EXPR", "Expression to evaluate", .required = true)!;
     tree.option(eval, "expr", "EXPR", "Supply the expression as an option")!;
     tree.option(eval, "pkg", "DIR", "Select the package context")!;
@@ -359,18 +357,13 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
 
 fn linker(args: *Arguments) -> &args ?Vec<str> {
     var links = Vec<str>.new();
-    for i in 0usize..args.links.len() {
-        let value = args.value("link-arg", .index = i)?;
-        args.links.get(i)? match {
-            .argument => {},
-            .library => links.push("-l"),
-            .directory => links.push("-L"),
-            .joined(at) => {
-                links.push(args.attached[at].as_str());
-                continue;
-            },
+    for i in 0usize..args.parsed.count_all("link-arg") {
+        let spelling = args.parsed.spelling("link-arg", i)?;
+        if spelling != "--link-arg" {
+            links.push(spelling);
+            continue while spelling.len() > 2usize;
         }
-        links.push(value);
+        links.push(args.value("link-arg", .index = i)?);
     }
     links
 }
@@ -437,8 +430,8 @@ fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
         return null while plan.opts.thin_lto and plan.command == .build_cmd(.native_object);
     }
 
-    for i in 0usize..args.tail.len() {
-        plan.run_args.push(args.tail[i].as_str());
+    for i in 0usize..args.parsed.forwarded_len() {
+        plan.run_args.push(args.parsed.forwarded(i)?);
     }
     plan
 }

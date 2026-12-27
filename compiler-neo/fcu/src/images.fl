@@ -26,7 +26,7 @@ pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
     h
         .write_str(
             "luna.flimg.v7/probe2-term128-decl128/1-31/1-31/term73-int2-global2/decl84-sym31-const1-attrs8-contract16-owner1-vector2/"
-            "summary96-verified4-paths3/bir12/impl20/dual-csr1/synth1/optional2",
+            "summary96-verified4-paths3/bir12/impl20/dual-csr1/synth1/optional2/sym-key1",
         );
     h
         .write_u32(
@@ -122,7 +122,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
             let base = cursor;
 
             if summary is cert? do {
-                if not table.summary_verified.get(i).unwrap() {
+                if table.verified_ranges.get(i).unwrap().is_none() {
                     let fresh = cert.seal(self.pool, table.summary_words())! {
                         _ => return error FlimgErr.InvalidRecord,
                     }

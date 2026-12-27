@@ -682,3 +682,35 @@ test contextual_literal_tags_preserve_local_ordinals_and_relocate_shared_childre
     b.body.extra.get_ref(20usize).unwrap().* = 16u32;
     std.panic.assert(b.body.extra_tags() matches error BodyErr.InvalidWireData);
 }
+
+test match_paths_only_publish_relocatable_handles {
+    var b = builder.BodyIrBuilder.new(tests.owner());
+    let value = b.push_expr(body_ids.RawOp.lit_i64, 1u64, tests.num());
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let specific = b.push_pattern(RawPatOp.lit_inline, builder.pack_sub(6u8, 7u32));
+    let code = tests.num().core;
+    let labels = [code];
+    let tested = b.push_pattern(RawPatOp.error_result, builder.pack2(specific.raw_u32(), code.raw_u32()));
+    let ignored = b.push_pattern(RawPatOp.error_result, builder.pack2(wild.raw_u32(), code.raw_u32()));
+    let ok = b.push_pattern(RawPatOp.error_result, builder.pack2(wild.raw_u32(), u32.MAX));
+    let arms = [
+        match_plan.MatchArm { pattern: tested, body: value },
+        match_plan.MatchArm { pattern: ignored, body: value },
+        match_plan.MatchArm { pattern: ok, body: value },
+    ];
+    let id = b.compile_match(tests.num(), arms.as_slice(), .errors = labels.as_slice()).unwrap();
+    let plan = b.body.plan_of(id).unwrap();
+    std.panic.assert(plan.is_exhaustive and b.body.validate_plan(plan));
+    let tags = b.body.extra_tags()! {
+        _ => std.panic.panic("match projection tags"),
+    }
+    var uses = 0usize;
+    for i in 0usize..b.body.extra.len() {
+        continue while b.body.extra.get(i) != code.raw_u32();
+        std.panic.assert(tags.get(i) == Word.term);
+        uses += 1usize;
+    }
+    -- One switch key and one literal payload path. Both wildcard
+    -- payloads are discarded, even though the error arm is reachable.
+    std.panic.assert_eq(uses, 2usize);
+}

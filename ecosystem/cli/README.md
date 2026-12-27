@@ -29,6 +29,8 @@ Official Tier 2 thin protocol package defining style-parameterized command-line 
 | `attrs.env_fallback(var_name: str)` | `pure comptime fn` | `{ cli_env_fallback: var_name }` |
 | `attrs.help(text: str)` | `pure comptime fn` | `{ cli_help: text }` |
 | `attrs.value_name(label: str)` | `pure comptime fn` | `{ cli_value_name: label }` |
+| `attrs.shared` | `const Object` | `{ cli_shared: true }` |
+| `attrs.forward` | `const Object` | `{ cli_forward: true }` |
 | `attrs.subcommand` | `const Object` | `{ cli_subcommand: true }` |
 | `attrs.required` | `const Object` | `{ cli_required: true }` |
 

@@ -17,6 +17,8 @@ test read_overlay_and_snapshot {
     fs.set_text("two", "水")! {
         _ => fail(),
     }
+    std.panic.assert(fs.overlay_size("two") == 3usize);
+    std.panic.assert(fs.overlay_size(path) == 12usize);
     let paths = [path, "two", path];
     let snap = fs.snapshot(paths.as_slice())! {
         _ => fail(),
@@ -25,6 +27,7 @@ test read_overlay_and_snapshot {
     fs.hide(path)! {
         _ => fail(),
     }
+    std.panic.assert(fs.overlay_size(path).is_none());
     std.panic.assert(fs.read(path) matches error VfsErr.Missing);
     fs.set_text("two", "changed")! {
         _ => fail(),
@@ -123,4 +126,33 @@ test snapshot_indices_preserve_first_occurrences_after_an_inversion {
         std.panic.assert(snap.path(i).unwrap() == expected[i].* and text == expected[i].*);
     }
     std.panic.assert(snap.text_at(expected.len()) matches error VfsErr.Missing);
+}
+
+test overlay_enumeration_includes_whiteouts_without_reading_files {
+    var fs = Vfs.new(.backing = .memory);
+    fs.set_text("live", "first").unwrap();
+    fs.set_text("live", "second").unwrap();
+    fs.hide("hidden").unwrap();
+    std.panic.assert_eq(fs.overlay_len(), 2usize);
+    let .present(live)? = fs.overlay_path(0usize) else { fail() }
+    std.panic.assert_eq(live, "live");
+    let .hidden(hidden)? = fs.overlay_path(1usize) else { fail() }
+    std.panic.assert_eq(hidden, "hidden");
+    std.panic.assert(fs.overlay_path(2usize).is_none());
+    std.panic.assert(fs.clear_overlay("live"));
+    std.panic.assert_eq(fs.overlay_len(), 1usize);
+}
+
+test overlay_directories_respect_boundaries_and_whiteouts {
+    var fs = Vfs.new(.backing = .memory);
+    let source = "/workspace/app/src/lib.fl";
+    std.panic.assert(not fs.path_exists(current()));
+    fs.set_text(source, "pub fn hello() {}").unwrap();
+    std.panic.assert(fs.path_exists(source));
+    std.panic.assert(fs.overlay_directory("/workspace/app/src"));
+    std.panic.assert(not fs.overlay_directory("/workspace/a"));
+    std.panic.assert(not fs.overlay_directory(source));
+    fs.hide(source).unwrap();
+    std.panic.assert(not fs.path_exists(source));
+    std.panic.assert(not fs.overlay_directory("/workspace/app/src"));
 }

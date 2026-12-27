@@ -55,3 +55,54 @@ test join_skips_recycled_generations {
     std.panic.assert(column.get(old).unwrap() == 10usize);
     std.panic.assert(column.get(live).unwrap() == 21usize);
 }
+
+-- Drive the intersection from the first column. Only a live generation
+-- present in both stores reaches the callback.
+pub fn join_pair(
+    entities: *SlotMap<P, .A = A, .allocator = a>,
+    left: *SecondaryMap<L, .A = B, .allocator = b>,
+    right: *SecondaryMap<R, .A = D, .allocator = d>,
+    lambda visit: %c fn(SlotKey, *P, *L, *R),
+)
+where
+    P, L, R,
+    A :- Allocator, B :- Allocator, D :- Allocator,
+    quote a: lift *A, quote b: lift *B, quote d: lift *D,
+    c: Type.vars.Closure,
+    requires repeatable_scoped(visit),
+    requires separated(entities, left) and separated(entities, right) and separated(left, right),
+    outcomes modify(entities, left, right, .external) and kill(entities.buffer(), left.buffer(), right.buffer(), .external) and system(),
+{
+    for i in 0usize..left.len() {
+        let entry = left.entries_slice()[i];
+        let key = entry.key();
+        let row? = entities.get_ref(key) else { continue; }
+        let value? = right.get_ref(key) else { continue; }
+        visit(key, row, entry.value_ptr(), value);
+    }
+}
+
+test pair_requires_both_columns_and_live_generation {
+    var entities = SlotMap<usize>.new();
+    var left = SecondaryMap<usize>.new();
+    var right = SecondaryMap<usize>.new();
+    let live = entities.insert(1usize);
+    let missing = entities.insert(2usize);
+    let dead = entities.insert(3usize);
+    std.panic.assert(left.insert(live, 10usize).is_none());
+    std.panic.assert(right.insert(live, 20usize).is_none());
+    std.panic.assert(left.insert(missing, 40usize).is_none());
+    std.panic.assert(left.insert(dead, 50usize).is_none());
+    std.panic.assert(right.insert(dead, 60usize).is_none());
+    std.panic.assert(entities.remove(dead).is_some());
+    let fresh = entities.insert(4usize);
+    join_pair(entities.ref, left.ref, right.ref, |_id, row, a, b| {
+        row.* += a.* + b.*;
+        b.* += 1usize;
+    });
+    std.panic.assert(entities.get(live).unwrap() == 31usize);
+    std.panic.assert(entities.get(missing).unwrap() == 2usize);
+    std.panic.assert(entities.get(fresh).unwrap() == 4usize);
+    std.panic.assert(right.get(live).unwrap() == 21usize);
+    std.panic.assert(right.get(dead).unwrap() == 60usize);
+}

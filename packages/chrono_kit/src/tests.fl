@@ -715,3 +715,14 @@ test std_clock_effect_civil_datetime {
     assert_true(dt.time().minute() == 13u8);
     assert_true(dt.time().second() == 20u8);
 }
+
+test civil_text_keeps_offset_across_epoch_and_roundtrip {
+    let text = "1970-01-01T00:30:00.125+01:00";
+    let date = CivilDateTime.from_rfc3339(text).unwrap();
+    std.panic.assert(date.to_utc_nanos().unwrap() == -1799875000000i128);
+    var buf = StackBuf64.new();
+    std.panic.assert(date.write_rfc3339(buf.ref) matches _!);
+    std.panic.assert(buf.ref.equals_str(text));
+    std.panic.assert(CivilDateTime.from_iso8601(text).unwrap() == date);
+    std.panic.assert(CivilDateTime.from_rfc3339("bad") matches error _);
+}

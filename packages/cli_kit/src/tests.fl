@@ -403,3 +403,33 @@ test cli_quoted_utf8_and_distinct_argument_allocator {
     std.panic.assert(parsed.ref.active_positional_equals(3usize, "abcd"));
     std.panic.assert(parse_cmdline(cmd.ref, "'unfinished") matches error .InvalidValue);
 }
+
+test strict_routes_preserve_order_operands_and_opaque_tail {
+    var cmd = CommandSpec.new("tool", .strict = true).unwrap();
+    let group = cmd.ref.add_subcommand("jobs", .subcommand_required = true).unwrap();
+    let run = cmd.ref.add_subcommand("run", .parent_idx = group).unwrap();
+    cmd.ref.configure(run, .forward_tail = true, .negative_numbers = true).unwrap();
+    for node in 0usize..cmd.node_count() {
+        cmd.ref.add_arg_to(node, ArgSpec.option("file", .long = "file", .short = 'f', .multiple = true)).unwrap();
+    }
+    cmd.ref.add_arg_to(run, ArgSpec.flag("quiet", .short = 'q')).unwrap();
+    cmd.ref.add_arg_to(run, ArgSpec.option("target", .long = "target", .join = "=:")).unwrap();
+    cmd.ref.add_arg_to(run, ArgSpec.option("mode", .long = "mode", .allow_empty = false)).unwrap();
+    cmd.ref.add_arg_to(run, ArgSpec.positional("x", 0usize)).unwrap();
+    cmd.ref.shortcut(run, "-q0", "mode", "off").unwrap();
+    let m = parse_cmdline(cmd.ref, "--file=a jobs -f run run -qfb -q0 --target x y z -1 -- '' --help --").unwrap();
+    std.panic.assert(m.ref.count_all("file") == 3usize);
+    std.panic.assert(m.ref.value_at("file", 1usize) == "run");
+    std.panic.assert(m.ref.spelling("file", 0usize) == "--file");
+    std.panic.assert(m.ref.spelling("file", 1usize) == "-f");
+    std.panic.assert(m.ref.spelling("file", 2usize) == "-fb");
+    std.panic.assert(m.ref.value("mode") == "off" and m.ref.value("target") == "x=y:z");
+    std.panic.assert(m.ref.value("x") == "-1" and m.ref.forwarded_len() == 3usize);
+    std.panic.assert(m.ref.forwarded(0usize) == "" and m.ref.forwarded(1usize) == "--help");
+    std.panic.assert(m.ref.forwarded(2usize) == "--" and m.ref.forwarded(3usize) == null);
+    std.panic.assert(parse_cmdline(cmd.ref, "jobs extra run") matches error CliErr.InvalidValue);
+    std.panic.assert(parse_cmdline(cmd.ref, "jobs run --mode=") matches error CliErr.InvalidValue);
+    std.panic.assert(parse_cmdline(cmd.ref, "jobs run --target x y") matches error CliErr.MissingArgument);
+    let literal = parse_cmdline(cmd.ref, "jobs run --file -- -- --file").unwrap();
+    std.panic.assert(literal.ref.value("file") == "--" and literal.ref.forwarded(0usize) == "--file");
+}

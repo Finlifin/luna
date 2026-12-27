@@ -1,3 +1,3 @@
 use query;
-pub use query.join;
+pub use query.{join, join_pair}
 pub use slot_map.{SecondaryMap as Components, SlotKey as Entity, SlotMap as Entities}

@@ -33,6 +33,7 @@ pub fn lower_file_to_hir(
     strings: *StringPool<.A = SA, .allocator = salloc>,
     pkg: PackageId,
     module: ModuleId,
+    .editor: bool = false,
 ) -> #emit_diag !DecideAllocErr(allocator) FileHir<.A = A, .allocator = allocator>
 where
     quote map: *SourceMap,
@@ -51,7 +52,7 @@ where
     quote salloc: lift *SA,
 {
     var hir = FileHir<.A = A, .allocator = allocator>.new(pkg, file, module);
-    deliver_alloc<allocator>(lower_into(hir.ref, ast, resolved, strings)#)!;
+    deliver_alloc<allocator>(lower_into(hir.ref, ast, resolved, strings, editor)#)!;
     hir
 }
 
@@ -75,6 +76,7 @@ fn lower_into(
     ast: *AstTree<map, file, .A = AA, .allocator = aalloc>,
     resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
     strings: *StringPool<.A = SA, .allocator = salloc>,
+    editor: bool,
 ) -> #emit_diag !AllocErr void
 where
     quote map: *SourceMap,
@@ -99,6 +101,7 @@ where
             resolved: resolved,
             strings: strings,
             hir: hir,
+            editor: editor,
             pending: Vec<HirNodeId, .A = A, .allocator = allocator>.new(),
             stack: Vec<Frame, .A = A, .allocator = allocator>.new(),
             issues: Vec<CompilerDiag, .A = A, .allocator = allocator>.new(),
@@ -186,6 +189,7 @@ where
     resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
     strings: *StringPool<.A = SA, .allocator = salloc>,
     hir: *FileHir<.A = A, .allocator = alloc>,
+    editor: bool,
     pending: Vec<HirNodeId, .A = A, .allocator = alloc>,
     stack: Vec<Frame, .A = A, .allocator = alloc>,
     issues: Vec<CompilerDiag, .A = A, .allocator = alloc>,
@@ -347,7 +351,9 @@ where
         if (self.normalize_condition(frame)!) {
             return;
         }
-        if frame.tag == AstTag.expr_post_lambda {
+        -- Normalize from the original syntax while both lowered children
+        -- are available. Parentheses have already disappeared in HIR.
+        if frame.tag == AstTag.expr_post_lambda and self.pending.len() == frame.start + 2usize {
             self.normalize_post_lambda(frame)!;
         }
         let id? = HirNodeId.new(self.hir.*.nodes.len()) else { return error AllocErr.OutOfMemory; }

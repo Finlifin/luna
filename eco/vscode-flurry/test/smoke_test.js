@@ -179,7 +179,111 @@ async function testChunkedMockJsonRpcAndCancellation() {
   await client.stop();
 }
 
-function testExtensionModuleLoadsWithStubVscode() {
+function testEditorEvents() {
+  const { watchedFiles, currentDiagnostics } = require(path.join(EXT_ROOT, "src", "editor_events.js"));
+  const sent = [];
+  let client = {
+    isRunning: () => true,
+    sendNotification(method, params) {
+      assert.strictEqual(method, "workspace/didChangeWatchedFiles");
+      sent.push(params.changes);
+    },
+  };
+  const pending = new Map();
+  const watcher = watchedFiles(() => client, {
+    setTimeout(f, ms) {
+      const token = {};
+      pending.set(token, { f, ms });
+      return token;
+    },
+    clearTimeout(token) {
+      pending.delete(token);
+    },
+  });
+  const uri = "file:///src/a.fl";
+  watcher.push(uri, 3);
+  const deadline = [...pending.keys()].find((key) => pending.get(key).ms === 200);
+  watcher.push(uri, 1);
+  for (let i = 0; i < 32; ++i) watcher.push(`file:///src/part${i}.fl`, 2);
+  assert.strictEqual(pending.size, 2);
+  assert.strictEqual(sent.length, 0);
+  pending.get(deadline).f();
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(sent[0].length, 34);
+  assert.deepStrictEqual(sent[0].slice(0, 2), [{ uri, type: 3 }, { uri, type: 1 }]);
+  assert.strictEqual(pending.size, 0);
+  watcher.push(uri, 2);
+  [...pending.values()].find(({ ms }) => ms === 50).f();
+  assert.strictEqual(sent.length, 2);
+  watcher.push(uri, 2);
+  client = { ...client };
+  watcher.flush();
+  assert.strictEqual(sent.length, 2, "old watcher batch must not cross a restart");
+  watcher.push(uri, 1);
+  watcher.dispose();
+  assert.strictEqual(pending.size, 0);
+  const documents = [{ uri, version: 12 }];
+  assert.ok(currentDiagnostics({ uri, version: 12 }, documents));
+  assert.ok(!currentDiagnostics({ uri, version: 11 }, documents));
+  assert.ok(!currentDiagnostics({ uri, version: 12 }, []));
+  assert.ok(currentDiagnostics({ uri }, []));
+}
+
+function testWatcherRegistrations() {
+  const { watcherRegistrations } = require(path.join(EXT_ROOT, "src", "editor_events.js"));
+  const observers = [];
+  const vscode = {
+    Uri: { parse: (value) => value },
+    RelativePattern: class {
+      constructor(base, pattern) {
+        this.base = base;
+        this.pattern = pattern;
+      }
+    },
+    workspace: {
+      createFileSystemWatcher(pattern, noCreate, noChange, noDelete) {
+        const watcher = {
+          pattern,
+          ignored: [noCreate, noChange, noDelete],
+          onDidCreate(fn) { this.create = fn; },
+          onDidChange(fn) { this.change = fn; },
+          onDidDelete(fn) { this.delete = fn; },
+          dispose() { this.disposed = true; },
+        };
+        observers.push(watcher);
+        return watcher;
+      },
+    },
+  };
+  const events = [];
+  const client = watcherRegistrations(vscode, (...args) => events.push(args));
+  const globPattern = { baseUri: "file:///tmp/project", pattern: "a.txt" };
+  const registration = {
+    method: "workspace/didChangeWatchedFiles", id: "a",
+    registerOptions: { watchers: [{ globPattern }] },
+  };
+  client.request("client/registerCapability", { registrations: [registration] });
+  assert.strictEqual(observers[0].pattern.base, globPattern.baseUri);
+  assert.strictEqual(observers[0].pattern.pattern, globPattern.pattern);
+  assert.deepStrictEqual(observers[0].ignored, [false, false, false]);
+  observers[0].change("file:///tmp/project/a.txt");
+  assert.deepStrictEqual(events, [["file:///tmp/project/a.txt", 2]]);
+  client.request("client/unregisterCapability", { unregisterations: [registration] });
+  assert.ok(observers[0].disposed);
+  assert.throws(() => client.request("client/registerCapability", {
+    registrations: [registration, registration],
+  }));
+  assert.ok(observers[1].disposed);
+  client.request("client/registerCapability", { registrations: [registration] });
+  client.dispose();
+  assert.ok(observers[2].disposed);
+}
+
+async function testExtensionModuleLoadsWithStubVscode() {
+  const { LspClient } = require(path.join(EXT_ROOT, "src", "lsp_client.js"));
+  const shown = [];
+  const output = [];
+  const registration = () => ({ dispose() {} });
   const origLoad = Module._load;
   Module._load = function patchedLoad(request, parent, isMain) {
     if (request === "vscode") {
@@ -190,14 +294,32 @@ function testExtensionModuleLoadsWithStubVscode() {
         FoldingRangeKind: { Comment: 1, Imports: 2, Region: 3 },
         CompletionItemKind: { Text: 0 },
         SymbolKind: { File: 0, Variable: 12 },
+        window: {
+          createOutputChannel: () => ({ appendLine: (line) => output.push(line) }),
+          createStatusBarItem: () => ({ show() {} }),
+          showErrorMessage: (text) => shown.push(["error", text]),
+          showWarningMessage: (text) => shown.push(["warning", text]),
+          showInformationMessage: (text) => shown.push(["info", text]),
+        },
+        commands: { registerCommand: registration },
+        languages: new Proxy({}, { get: () => registration }),
+        SemanticTokensLegend: class {},
         workspace: {
+          textDocuments: [],
+          onDidOpenTextDocument: registration,
+          onDidChangeTextDocument: registration,
+          onDidSaveTextDocument: registration,
+          onDidCloseTextDocument: registration,
+          onDidChangeWorkspaceFolders: registration,
+          onDidChangeConfiguration: registration,
+          createFileSystemWatcher: () => ({ onDidCreate() {}, onDidChange() {}, onDidDelete() {} }),
           workspaceFolders: [
             {
               uri: { fsPath: REPO_ROOT, toString: () => pathToFileURL(REPO_ROOT).toString() },
               name: "luna",
             },
           ],
-          getConfiguration: () => ({ get: (_k, def) => def }),
+          getConfiguration: () => ({ get: (k, def) => k === "anar.path" ? process.execPath : def }),
         },
       };
     }
@@ -208,6 +330,34 @@ function testExtensionModuleLoadsWithStubVscode() {
     const ext = require(path.join(EXT_ROOT, "src", "extension.js"));
     assert.strictEqual(typeof ext.activate, "function");
     assert.strictEqual(typeof ext.deactivate, "function");
+
+    // Activate the real extension, replacing only the process handshake.
+    // A second URI for one physical buffer is rejected by a notification.
+    let client;
+    const initialize = LspClient.prototype.initialize;
+    LspClient.prototype.initialize = async function () {
+      client = this;
+      return { capabilities: {} };
+    };
+    const notify = (params) => client.emit("notification:window/showMessage", params);
+    const warning = "Luna is already editing file:///tmp/示例.fl";
+    try {
+      await ext.activate({ extensionPath: EXT_ROOT, subscriptions: [] });
+      notify({ type: 2, message: warning });
+      notify({ type: 1, message: "failed" });
+      notify({ type: 3, message: "ready" });
+      notify({ type: 4, message: "trace only" });
+      notify(null);
+      notify({ type: 2, message: 42 });
+      notify({ type: 2, message: " " });
+    } finally {
+      LspClient.prototype.initialize = initialize;
+      await ext.deactivate();
+    }
+    notify({ type: 2, message: "late warning" });
+    assert.deepStrictEqual(shown, [["warning", warning], ["error", "failed"], ["info", "ready"]]);
+    assert.ok(output.some((line) => line.includes("trace only")));
+
     assert.deepStrictEqual(
       ext.serverArguments("/tmp/library path", ["--trace", "", null]),
       ["lsp", "--stdio", "--sysroot", "/tmp/library path", "--trace"]
@@ -422,6 +572,21 @@ async function testLiveLunaRoundtripIfAvailable() {
       `expected E4005 suppressed after ignoreNameResolutionErrors=true: ${JSON.stringify(diagIgnored.diagnostics)}`
     );
 
+    const filtered = await client.sendRequest("textDocument/diagnostic", {
+      textDocument: { uri: fileUri },
+    });
+    assert.deepStrictEqual(filtered.items, [], "pull and push must use the same filter");
+
+    const restoredPromise = waitForDiag(fileUri);
+    client.sendNotification("workspace/didChangeConfiguration", {
+      settings: { flurry: { diagnostics: { ignoreNameResolutionErrors: false } } },
+    });
+    const restored = await restoredPromise;
+    assert.ok(
+      restored.diagnostics.some((d) => d.code === "E4005"),
+      "disabling the display filter must restore errors without changing the buffer"
+    );
+
     console.log(
       `[smoke_test] verified live LspClient <-> luna lsp (${lunaBin}) round-trip (20x didChange + format in ${burstMs}ms)`
     );
@@ -433,7 +598,10 @@ async function testLiveLunaRoundtripIfAvailable() {
 
 async function main() {
   verifyStaticAssets();
-  testExtensionModuleLoadsWithStubVscode();
+  testEditorEvents();
+  testWatcherRegistrations();
+  await require("./edit_snapshots")();
+  await testExtensionModuleLoadsWithStubVscode();
   await testChunkedMockJsonRpcAndCancellation();
   await testLiveLunaRoundtripIfAvailable();
   console.log("[smoke_test] all checks passed");

@@ -1,0 +1,124 @@
+{-
+    Negotiate LSP dynamic file watching. The ordinary package watchers
+    cannot know the paths chosen by include_str and include_bytes. Keep
+    one subscription per distinct input across all open roots. Serialize
+    registration changes so a late acknowledgement cannot resurrect a
+    watch which the editor has already retired.
+-}
+use json_output.json_quote;
+use lsp_sync.Root;
+use rpc_json.Json;
+use rpc_text.uri;
+use std.collections.HashSet;
+use std.path.Path;
+use std.prelude.*;
+
+fn supported(json: *Json, params: ?usize) -> bool {
+    let p? = params else { return false; }
+    let caps? = json.field(p, "capabilities") else { return false; }
+    let workspace? = json.field(caps, "workspace") else { return false; }
+    let options? = json.field(workspace, "didChangeWatchedFiles") else { return false; }
+    json.boolean(options, "dynamicRegistration") == true
+        and json.boolean(options, "relativePatternSupport") == true
+}
+
+fn literal(name: str) -> String {
+    var out = String.new();
+    for ch in name.chars() {
+        if ch matches '*' or '?' or '[' or ']' or '{' or '}' {
+            out.push_str("[");
+            out.push_char(ch);
+            out.push_str("]");
+        } else {
+            out.push_char(ch);
+        }
+    }
+    out
+}
+
+fn append_input(out: *String, file: str, adding: bool) {
+    let path = Path.new(file);
+    let id = std.fmt.format("luna.include.{}", file);
+    out.push_str("{\"method\":\"workspace/didChangeWatchedFiles\",\"id\":");
+    json_quote(out, id.as_str());
+    if adding {
+        let base = uri(path.parent().unwrap().as_str());
+        let name = literal(path.file_name().unwrap());
+        out.push_str(",\"registerOptions\":{\"watchers\":[{\"globPattern\":{\"baseUri\":");
+        json_quote(out, base.as_str());
+        out.push_str(",\"pattern\":");
+        json_quote(out, name.as_str());
+        out.push_str("}}]}");
+    }
+    out.push_str("}");
+}
+
+struct Subscriptions {
+    enabled: bool = false,
+    known: HashSet<String> = HashSet<String>.new(),
+    waiting: String = String.new(),
+    serial: u64 = 0u64,
+}
+
+impl Subscriptions {
+    fn refresh(*self, roots: *Vec<Root>) -> String {
+        return String.new() while not self.enabled.* or not self.waiting.is_empty();
+        var desired = HashSet<String>.new();
+        var added = Vec<String>.new();
+        var removed = Vec<String>.new();
+        for i in 0usize..roots.len() {
+            let paths = roots[i].includes;
+            for j in 0usize..paths.len() {
+                let path = paths[j];
+                continue while not desired.insert(String.from_str(path.as_str()));
+                if not self.known.contains_ref(path) {
+                    added.push(String.from_str(path.as_str()));
+                }
+            }
+        }
+
+        -- Install new watches before releasing old ones. An acknowledgement
+        -- computes the next delta against the most recent set of live roots.
+        let adding = not added.is_empty();
+        if not adding {
+            for path in self.known.iter() {
+                if not desired.contains_ref(path) {
+                    removed.push(String.from_str(path.as_str()));
+                }
+            }
+            return String.new() while removed.is_empty();
+        }
+        let delta = if adding { added } else { removed }
+        self.serial.* += 1u64;
+        self.waiting.* = std.fmt.format("luna.include.{}", self.serial.*);
+        var body = String.from_str("{\"jsonrpc\":\"2.0\",\"id\":");
+        json_quote(body.ref, self.waiting.as_str());
+        if adding {
+            body.push_str(",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[");
+        } else {
+            -- The spelling of unregisterations is part of the LSP protocol.
+            body.push_str(",\"method\":\"client/unregisterCapability\",\"params\":{\"unregisterations\":[");
+        }
+        for i in 0usize..delta.len() {
+            let path = delta[i];
+            if i > 0usize {
+                body.push_str(",");
+            }
+            append_input(body.ref, path.as_str(), adding);
+            if adding {
+                let _ = self.known.insert(String.from_str(path.as_str()));
+            } else {
+                let _ = self.known.remove_ref(path);
+            }
+        }
+        body.push_str("]}}");
+        body
+    }
+
+    fn accept(*self, packet: *Json) -> bool {
+        return false while self.waiting.is_empty() or packet.text(0usize, "id") != self.waiting.as_str();
+        self.enabled.* = packet.field(0usize, "result").is_some();
+        self.waiting.clear();
+        true
+    }
+}

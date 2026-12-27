@@ -106,6 +106,8 @@ where
     rows: Vec<Object, .A = A, .allocator = allocator>,
     fields: Vec<?ComptimeVal, .A = A, .allocator = allocator>,
     data: Vec<u32, .A = A, .allocator = allocator>,
+    fact_session: u64 = 0u64,
+    facts: Array<kernel.TermFacts, 8usize> = Array<kernel.TermFacts, 8usize>.from_repeat(kernel.TermFacts {}),
     objects: usize = 0usize,
     values: usize = 0usize,
     words: usize = 0usize,

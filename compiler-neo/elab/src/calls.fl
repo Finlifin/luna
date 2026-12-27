@@ -101,12 +101,15 @@ fn parameter_at(items: Slice<Argument>, index: usize) -> bool {
     false
 }
 
-fn body_is_open_field_query(fc: *Fcu, decl: DeclId) -> bool {
+fn published_field_query(fc: *Fcu, decl: DeclId) -> ?bool {
     let loaded = fc.body_or_load(decl)! {
         _ => return false,
     }
-    let guard? = loaded else { return false; }
-    let body = guard.view();
+    let guard? = loaded else { return null; }
+    body_is_open_field_query(guard.view())
+}
+
+fn body_is_open_field_query(body: *BodyIr) -> bool {
     let id? = expr_stage.query_root(body) else { return false; }
     let query = BodyExprView<.body = body> { id: id }
     let .reflection(.binary { op: .struct_field_type, left, right }) = query else { return false; }
@@ -605,7 +608,30 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let tag = fc.pool.tag_of(subject);
         return false while not (tag matches .nominal or .record)
             or fc.pool.tag_of(args[1usize].*) != .val_symbol;
-        body_is_open_field_query(fc, decl)
+        return false while self.input.probing_projection.*;
+        let file = self.input.*.for_decl(decl);
+        if file is source? do {
+            let owner? = source.owner(decl) else { return false; }
+            let pt = self.pt.*;
+            pt.observe(luna_fcu.Observation.new(.src_header_hash, decl.raw_u32().as(u64), owner.header_hash));
+            pt.observe(luna_fcu.Observation.new(.src_body_hash, decl.raw_u32().as(u64), owner.body_hash));
+        }
+        if published_field_query(fc, decl) is ready? do { return ready; }
+
+        -- The callee can be scheduled after its caller. Use the
+        -- same elaboration and typed body inspection in either order.
+        -- Probe recursively requested projections only during ordinary
+        -- analysis, and leave publication to the body provider.
+        let source? = file else { return false; }
+        var probe = source;
+        probe.probing_projection = true;
+        let checked = freeze.elaborate_fn_body(self.pt.*, probe, decl)# {
+            luna_base.emit_diag(_) => {},
+        }
+        let body = checked! {
+            _ => return false,
+        }
+        body_is_open_field_query(body.ref)
     }
 
     fn subst_forwarding_impl(
@@ -1023,6 +1049,36 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let source = self.input.*;
             let owner = self.source_owner();
             var messages = Vec<luna_base.CompilerDiag>.new();
+            -- The signature carries the receiver, whereas a frozen method
+            -- consumes the selected impl's substitutions before its own.
+            var instance: ?TermId = null;
+            if n > 0usize {
+                var words = Vec<u32>.new();
+                words.push(d.raw_u32());
+                words.push(0u32);
+                var start = 0usize;
+                if owned.impl_frame is frame? do {
+                    let meta = fc.metadata(d)! {
+                        _ => return error ElabErr.InvalidDeclaration,
+                    }
+                    let subject = ty(all_terms.get(0usize).unwrap());
+                    let member? = self.inherent_member(subject, meta.name, false)! else {
+                        return error ElabErr.InvalidCall;
+                    }
+                    return error ElabErr.InvalidCall while member.id != d or member.inputs.len() != frame.prefix();
+                    for j in 0usize..member.inputs.len() {
+                        let arg = member.inputs.get(j).unwrap();
+                        return error ElabErr.InvalidType while arg.has_runtime_env();
+                        words.push(arg.core.raw_u32());
+                    }
+                    start = 1usize;
+                }
+                for j in start..n {
+                    words.push(all_terms.get(j).unwrap().raw_u32());
+                }
+                words.set(1usize, (words.len() - 2usize).as(u32));
+                instance = pool.intern(RawTermTag.val_fn, 0u32, words.as_slice(), .local = pt.pool_local);
+            }
             let result = infra_eval
                 .eval_frozen(
                     pt,
@@ -1031,9 +1087,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     budget.ref,
                     .input = source,
                     .caller = owner,
+                    .instance = instance,
                 )# {
                 luna_base.emit_diag(diag) => host.capture(messages.ref, diag),
             }
+            self.unit.*.budgets.steps.* = budget.max_steps;
+            self.unit.*.deferred_diags.append(messages.ref);
             let value = result!;
             return error ElabErr.InvalidType while fc.pool.sort(value) != .ty;
             return t while n != 0usize and not luna_pool.all_closed(pool, [value].as_slice());
@@ -3391,5 +3450,28 @@ test mounted_tuple_element_type_and_is_byte_packed_diag {
             want_term.raw_u32(),
             p.format(ty(want_term)).as_str(),
         );
+    }
+}
+
+test structural_projection_does_not_require_prior_body_publication {
+    let prelude =
+        "trait Score { fn score(*self) -> u32; } "
+        "struct Cell where T { item: T, } "
+        "pure comptime fn Project(comptime S: Type, comptime key: Symbol) -> Type "
+        "{ .struct_field_type'builtin(S, key) } "
+        "pure fn at(ptr: *S, comptime key: Symbol) -> &ptr *Project(S, key) where S; ";
+    let source = std.fmt.format(
+        "{}impl Score for Cell<T> where T :- Score {{ fn score(*self) -> u32 {{ "
+        "const Item = Project(Self, .item); Item.as(Score).score(at(self, .item)) }} }}",
+        prelude,
+    );
+    for i in 0usize..2usize {
+        var code = 0u16;
+        let _ = expr_tests.program(
+            source.as_str(), code.ref, .builtin_protocols = true, .nested_owner = true,
+            .publish_comptime = i == 1usize,
+        )! {
+            err => std.panic.panic("projection failed {} {} {}", i, code, err'tag_name),
+        }
     }
 }

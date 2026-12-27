@@ -16,6 +16,7 @@ pub struct UnitInput {
     default_owner: ?DeclId = null,
     attribute_stack: ?*infra_attrs.AttributeFrame = null,
     type_calls: ?*calls.TypeCall = null,
+    probing_projection: bool = false,
     pub build_inputs: ?build_inputs.BuildInputs = null,
     pub attrs_root: ?ModuleId = null,
     pub builtin_root: ?ModuleId = null,

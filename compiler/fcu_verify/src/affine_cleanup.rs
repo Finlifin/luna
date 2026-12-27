@@ -685,6 +685,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             return;
         }
         self.cleanup_sites.push(CleanupSite {
+            guard_root: false,
             expr_id: expr_id.0,
             action,
             field_index,
@@ -776,6 +777,36 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             _ => {}
         }
         (field_tys, has_custom_drop)
+    }
+
+    // A whole move on one predecessor still prevents any subsequent use of
+    // the local. On the other predecessors only its surviving fields are
+    // owned. Guard the parent destructor and every field by the root flag,
+    // retaining the independent field guards inside that condition.
+    fn emit_maybe_moved_drop(
+        &mut self,
+        expr: ExprId,
+        local: LocalIdx,
+        ty: TermId,
+        track: &LocalTrack,
+    ) {
+        let moves = track.field_move_exprs_slice();
+        if moves.is_empty() {
+            self.emit_cleanup_site(expr, CleanupAction::DropConditional, local, ty);
+            return;
+        }
+        let mut fields = SmallVec::<[u32; 4]>::new();
+        for &(fi, _) in moves {
+            if !fields.contains(&fi) {
+                fields.push(fi);
+            }
+        }
+        self.check_partial_move_user_drop(local, ty, &fields, expr);
+        let start = self.cleanup_sites.len();
+        self.emit_partial_field_drops(expr, local, ty, &[], moves);
+        for site in &mut self.cleanup_sites[start..] {
+            site.guard_root = true;
+        }
     }
 
     /// Emit per-field `DropPartialField` / `DropConditional` cleanup sites for every remaining
@@ -1693,12 +1724,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 );
                             }
                             InitState::MaybeMoved { .. } => {
-                                self.emit_cleanup_site(
-                                    expr,
-                                    CleanupAction::DropConditional,
-                                    root,
-                                    root_ty,
-                                );
+                                self.emit_maybe_moved_drop(expr, root, root_ty, track);
                             }
                             InitState::PartialMoved {
                                 moved_fields,
@@ -1929,6 +1955,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             if moved_fields.is_empty() && maybe_moved_fields.is_empty() {
                                 track.state = InitState::Live;
                             }
+                        }
+                        if let Some(e) = track.extra.as_deref_mut() {
+                            e.field_move_exprs.retain(|entry| entry.0 != fidx);
                         }
                         if track.field_drop_flags_slice().contains(&fidx) {
                             reinit_field_flag = Some(fidx);
@@ -3628,11 +3657,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                             InitState::Moved { move_expr: expr };
                                     }
                                     InitState::MaybeMoved { .. } => {
-                                        self.emit_cleanup_site(
+                                        self.emit_maybe_moved_drop(
                                             expr,
-                                            CleanupAction::DropConditional,
                                             local,
                                             ty,
+                                            &state.locals[idx],
                                         );
                                         state.locals[idx].state =
                                             InitState::Moved { move_expr: expr };
@@ -5227,11 +5256,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
         {
             let fmes = &mut state.locals[idx].extra_mut().field_move_exprs;
-            if let Some((_, mexpr)) = fmes.iter_mut().find(|(f, _)| *f == field_index) {
-                *mexpr = expr;
-            } else {
-                fmes.push((field_index, expr));
-            }
+            fmes.push((field_index, expr));
         }
         let emit_field_clear = self.local_needs_drop[idx]
             && state.locals[idx]
@@ -5546,32 +5571,6 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             move_expr: first_move,
                         }
                     } else {
-                        if needs_drop {
-                            let init_e = acc.locals[i].init_expr.or(other.locals[i].init_expr);
-                            for &(fi, mexpr) in &maybe_moved {
-                                if !acc.locals[i].field_drop_flags_slice().contains(&fi)
-                                    && !other.locals[i].field_drop_flags_slice().contains(&fi)
-                                {
-                                    if let Some(ie) = init_e {
-                                        self.emit_cleanup_site_field(
-                                            ie,
-                                            CleanupAction::SetDropFlag,
-                                            Some(fi),
-                                            local,
-                                            local_ty,
-                                        );
-                                    }
-                                    self.emit_cleanup_site_field(
-                                        mexpr,
-                                        CleanupAction::ClearDropFlag,
-                                        Some(fi),
-                                        local,
-                                        local_ty,
-                                    );
-                                    acc.locals[i].extra_mut().field_drop_flags_emitted.push(fi);
-                                }
-                            }
-                        }
                         InitState::PartialMoved {
                             moved_fields: both_moved,
                             maybe_moved_fields: maybe_moved,
@@ -5625,32 +5624,6 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             maybe_moved.push((fi, mexpr));
                         }
                     }
-                    if needs_drop {
-                        let init_e = acc.locals[i].init_expr.or(other.locals[i].init_expr);
-                        for &(fi, mexpr) in &maybe_moved {
-                            if !acc.locals[i].field_drop_flags_slice().contains(&fi)
-                                && !other.locals[i].field_drop_flags_slice().contains(&fi)
-                            {
-                                if let Some(ie) = init_e {
-                                    self.emit_cleanup_site_field(
-                                        ie,
-                                        CleanupAction::SetDropFlag,
-                                        Some(fi),
-                                        local,
-                                        local_ty,
-                                    );
-                                }
-                                self.emit_cleanup_site_field(
-                                    mexpr,
-                                    CleanupAction::ClearDropFlag,
-                                    Some(fi),
-                                    local,
-                                    local_ty,
-                                );
-                                acc.locals[i].extra_mut().field_drop_flags_emitted.push(fi);
-                            }
-                        }
-                    }
                     InitState::PartialMoved {
                         moved_fields: SmallVec::new(),
                         maybe_moved_fields: maybe_moved,
@@ -5668,6 +5641,82 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     InitState::MaybeMoved { move_expr }
                 }
             };
+            // Arm conditional fields on *each* predecessor. A sibling may
+            // already have a flag, or both subtrees may have moved the same
+            // field at different expressions before a later join needs it.
+            if needs_drop
+                && matches!(
+                    joined,
+                    InitState::PartialMoved { .. } | InitState::MaybeMoved { .. }
+                )
+            {
+                let left = &acc.locals[i];
+                let right = &other.locals[i];
+                let mut fields = SmallVec::<[u32; 4]>::new();
+                match &joined {
+                    InitState::PartialMoved {
+                        maybe_moved_fields, ..
+                    } => {
+                        fields.extend(maybe_moved_fields.iter().map(|&(f, _)| f));
+                    }
+                    InitState::MaybeMoved { .. } => {
+                        for source in [left, right] {
+                            for &(fi, _) in source.field_move_exprs_slice() {
+                                if !fields.contains(&fi) {
+                                    fields.push(fi);
+                                }
+                            }
+                        }
+                        if !fields.is_empty() {
+                            for source in [left, right] {
+                                if !source.drop_flag_emitted
+                                    && let Some(init) = source.init_expr
+                                {
+                                    self.emit_cleanup_site(
+                                        init,
+                                        CleanupAction::SetDropFlag,
+                                        local,
+                                        local_ty,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                for &fi in &fields {
+                    for source in [left, right] {
+                        if source.field_drop_flags_slice().contains(&fi) {
+                            continue;
+                        }
+                        if let Some(init) = source.init_expr {
+                            self.emit_cleanup_site_field(
+                                init,
+                                CleanupAction::SetDropFlag,
+                                Some(fi),
+                                local,
+                                local_ty,
+                            );
+                        }
+                        for &(f, site) in source.field_move_exprs_slice() {
+                            if f == fi {
+                                self.emit_cleanup_site_field(
+                                    site,
+                                    CleanupAction::ClearDropFlag,
+                                    Some(fi),
+                                    local,
+                                    local_ty,
+                                );
+                            }
+                        }
+                    }
+                }
+                for fi in fields {
+                    if !acc.locals[i].field_drop_flags_slice().contains(&fi) {
+                        acc.locals[i].extra_mut().field_drop_flags_emitted.push(fi);
+                    }
+                }
+            }
             // Keep each predecessor's move site until cleanup becomes conditional.
             // A flag already used on one path says nothing about a sibling path.
             if needs_drop
@@ -5725,7 +5774,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if !o_extra.field_move_exprs.is_empty() {
                     let dst = &mut acc.locals[i].extra_mut().field_move_exprs;
                     for &(fi, mexpr) in &o_extra.field_move_exprs {
-                        if !dst.iter().any(|&(f, _)| f == fi) {
+                        if !dst.contains(&(fi, mexpr)) {
                             dst.push((fi, mexpr));
                         }
                     }
@@ -6079,7 +6128,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.emit_cleanup_site(exit_expr, CleanupAction::ScopeExitDrop, local, ty);
                 }
                 InitState::MaybeMoved { .. } => {
-                    self.emit_cleanup_site(exit_expr, CleanupAction::DropConditional, local, ty);
+                    self.emit_maybe_moved_drop(exit_expr, local, ty, &state.locals[idx]);
                 }
                 InitState::PartialMoved {
                     moved_fields,
@@ -6331,12 +6380,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         );
                     }
                     InitState::MaybeMoved { .. } => {
-                        self.emit_cleanup_site(
-                            return_expr,
-                            CleanupAction::DropConditional,
-                            local,
-                            ty,
-                        );
+                        self.emit_maybe_moved_drop(return_expr, local, ty, &state.locals[idx]);
                     }
                     InitState::PartialMoved {
                         ref moved_fields,

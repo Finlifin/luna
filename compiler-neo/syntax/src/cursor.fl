@@ -4,7 +4,7 @@
     of that production. Reducing it never revisits the completed subtrees.
     Every item resets the byte origin. Source and trivia remain borrowed.
 -}
-use ast.{AstId, AstLinks, AstTag, AstTree, Atom, Header, TopLevelEntry, empty_tree}
+use ast.{AstId, AstLinks, AstTag, AstTree, Atom, Header, RetainedTree, TopLevelEntry, empty_tree}
 use hash.hash_entry;
 use luna_base.{BaseErr, CompilerDiag, Digest128, ExtraSlice, ItemRelSpan, StringPool, SymId}
 use luna_lex.{TokenId, TokenKind, TokenStream}
@@ -12,7 +12,7 @@ use parse_macro.Capture;
 use parser.{ParseCheckpoint, ParseConfig}
 use source_map.{FileId, SourceMap}
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
 
 struct Cursor
@@ -56,6 +56,19 @@ where
         }
     }
 
+    fn reserve_nodes(*self, count: usize) -> !AllocErr void {
+        inline if std.mem.is_default_allocator(alloc) {
+            -- Size both column groups together. The token count is a hint:
+            -- recovery and implicit nodes may still grow either group.
+            if count >= 32usize {
+                let hint = count - count / 4usize;
+                self.tree.hot.try_reserve(hint)!;
+                self.tree.cold.try_reserve(hint)!;
+                self.tree.extra.try_reserve(hint)!;
+            }
+        }
+    }
+
     fn load(*self, tokens: *TokenStream<map, file, .A = TA, .allocator = talloc>) -> !AllocErr void
     where
         TA: Type,
@@ -63,16 +76,7 @@ where
         quote talloc: lift *TA,
         requires separated(self, tokens),
     {
-        inline if std.mem.is_default_allocator(alloc) {
-            -- Size both column groups together. The token count is a hint:
-            -- recovery and implicit nodes may still grow either group.
-            if tokens.len() >= 32usize {
-                let hint = tokens.len() - tokens.len() / 4usize;
-                self.tree.hot.try_reserve(hint)!;
-                self.tree.cold.try_reserve(hint)!;
-                self.tree.extra.try_reserve(hint)!;
-            }
-        }
+        self.reserve_nodes(tokens.len())!;
         self.tree.atoms.try_reserve(tokens.len())!;
         for i in 0usize..tokens.len() {
             let id = TokenId.new(i.as(u32)).unwrap();
@@ -229,11 +233,16 @@ where
         self.finish(cp, tag, .name = name, .focus = cp.first_token)
     }
 
-    fn parse_top(*self) -> !AllocErr void {
+    fn parse_item_body(*self) -> !AllocErr TokenId {
         let start = self.tok();
         self.origin.* = self.at(self.pos.*).start;
         self.element(.file_scope)!;
         self.progress(start.index())!;
+        start
+    }
+
+    fn parse_top(*self) -> !AllocErr void {
+        let start = self.parse_item_body()!;
         self.record_item(start)!;
         hash_entry(self.tree, self.tree.top_levels.len() - 1usize);
     }
@@ -310,3 +319,66 @@ impl use parse_pat.parse_pat_methods;
 impl use parse_type.parse_type_methods;
 impl use parse_macro.parse_macro_methods;
 impl use incremental.incremental_methods;
+
+
+-- A smaller alternative to retaining all node columns. Only clean parses
+-- from the same string pool, file, source and default grammar may replay.
+-- Preserve the token/body partition and the already computed item hashes.
+pub struct RetainedTokens {
+    file: FileId,
+    digest: Digest128,
+    atoms: Vec<Atom>,
+    items: Vec<TopLevelEntry>,
+}
+
+impl RetainedTokens {
+    pub fn take(tree: RetainedTree) -> Self {
+        Self { file: tree.file, digest: tree.digest, atoms: tree.atoms, items: tree.top_levels }
+    }
+
+    pub fn storage_bytes(*self) -> usize {
+        self.atoms.capacity() * Type.size_of(Atom) + self.items.capacity() * Type.size_of(TopLevelEntry)
+    }
+
+    -- Rebuild detached columns for the current revision without
+    -- letting the dependent source map or file escape to another task.
+    pub fn rebuild(self, strings: *StringPool) -> &self ?RetainedTree
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+    {
+        let tree? = self.restore<map, file>(strings) else { return null; }
+        var saved = RetainedTree.capture<map, file>(tree)?;
+        saved.replayed = true;
+        saved
+    }
+
+    pub fn restore(self, strings: *StringPool) -> ?AstTree<map, file>
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+    {
+        return null while self.file != file or self.digest != Digest128.hash_str(map.text(file)?);
+        var cursor = Cursor<map, file, DefaultAllocator, DefaultAllocator.default>.new(ParseConfig.default_config());
+        cursor.reserve_nodes(self.atoms.len())! { _ => return null, }
+        cursor.tree.atoms = self.atoms;
+        cursor.tree.restored_digest = self.digest;
+        for i in 0usize..self.items.len() {
+            let item = self.items[i].*;
+            return null while cursor.peek() == TokenKind.eof or cursor.tok() != item.token_start;
+            let start = cursor.parse_item_body()! { _ => return null, }
+            return null while not cursor.issues.is_empty() or cursor.last_id() != item.node
+                or cursor.pos != item.token_end.index() + 1usize;
+            cursor.record_item(start, .header = item.header_hash, .body = item.body_hash)! { _ => return null, }
+        }
+        return null while cursor.peek() != TokenKind.eof;
+        cursor.complete()! { _ => return null, }
+        return null while cursor.tree.had_errors;
+        for i in 0usize..cursor.keyword_nodes.len() {
+            let (id, tok) = cursor.keyword_nodes[i].*;
+            let text = cursor.tree.token_text(tok)?;
+            cursor.tree.set_symbol(id, strings.lookup(text)?);
+        }
+        cursor.tree
+    }
+}

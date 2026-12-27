@@ -88,7 +88,11 @@ fn register(
     input: UnitInput,
     id: DeclId,
     .view_phase: bool = false,
-) -> !DriverErr void where quote fc: *Fcu {
+) -> !DriverErr void
+where
+    quote fc: *Fcu,
+    requires separated(input'reach, fc.pool),
+{
     let owner = input.owner(id).unwrap();
     let h = input.hir;
     var words = Vec<u32>.new();
@@ -160,7 +164,7 @@ fn register(
                     symbolic = abstract_unit.ref.body.body;
                 }
             }
-            conditions = luna_verify.conditional_effects(fc.pool, body, methods.as_slice(), symbolic)! {
+            conditions = luna_verify.conditional_effects(fc, body, methods.as_slice(), symbolic)! {
                 _ => return error DriverErr.CompilationFailed,
             }
             luna_verify.append_parametric_roots(fc, id, unit.ref.ptc, words.ref)! {
@@ -406,19 +410,8 @@ struct AssumptionsTask {
 unsafe impl std.sync.Send for AssumptionsTask {}
 
 impl AssumptionsTask {
-    fn run(self, worker: usize) {
+    fn run(self, _worker: usize) {
         let AssumptionsTask { fc, input, decl, slot } = self;
-        var ok_body = true;
-        do {
-            var pt = PerThread<fc>.new(worker.as(u16));
-            providers.ensure_fn_body(pt.ref, input, decl) match {
-                _! => {},
-                error _ => {
-                    ok_body = false;
-                },
-            }
-        }
-        return while not ok_body;
         let facts = luna_elab.body_assumptions<fc>(input, decl)! {
             err => {
                 if input.owner(decl) is row? do {
@@ -439,15 +432,22 @@ fn certify(
     private_group: bool,
     checks: ?*luna_verify.CallbackChecks,
     pool: ?*ThreadPool<jobs.Job>,
+    cancel: ?*cancellation.Token,
 ) -> #emit_diag !QueryErr Vec<VerifyOutput> where quote fc: *Fcu {
     var hirs = Vec<*luna_hir.FileHir>.with_capacity(batch.len());
     var scopes = Vec<luna_resolution.BodyAssumptions>.with_capacity(batch.len());
+    -- The preceding body wave already joined. Observe its products on
+    -- the active proof query rather than a detached assumptions worker.
+    for i in 0usize..batch.len() {
+        let job = batch[i].*;
+        let _ = providers.ensure_fn_body(pt, inputs[job.source].*, job.decl)!;
+    }
     if private_group and batch.len() > 1usize and pool.is_some() {
         var slots = Vec<AssumptionsSlot>.with_capacity(batch.len());
         for _ in 0usize..batch.len() {
             slots.push(AssumptionsSlot {});
         }
-        return error QueryErr.Failed while not jobs.assumptions_wave(pool, fc, inputs, batch, slots.as_slice());
+        return error QueryErr.Failed while not jobs.assumptions_wave(pool, cancel, fc, inputs, batch, slots.as_slice());
         for i in 0usize..batch.len() {
             if slots[i].diag.take() is d? do {
                 emit_diag(d)#;
@@ -461,7 +461,6 @@ fn certify(
         for i in 0usize..batch.len() {
             let job = batch[i].*;
             let input = inputs[job.source].*;
-            let _ = providers.ensure_fn_body(pt, input, job.decl)!;
             let facts = luna_elab.body_assumptions<fc>(input, job.decl)! {
                 err => {
                     let row = input.owner(job.decl).ok_or(QueryErr.Failed)!;
@@ -491,7 +490,7 @@ fn certify(
                 .checks = checks,
                 .assumptions = scopes.as_slice(),
             )# {
-            run_verification(tasks) => jobs.verify_wave(pool, tasks),
+            run_verification(tasks) => jobs.verify_wave(pool, cancel, tasks),
         }
 
         return checked! {
@@ -527,9 +526,16 @@ fn provide(
     private_group: bool,
     checks: ?*luna_verify.CallbackChecks,
     pool: ?*ThreadPool<jobs.Job>,
+    cancel: ?*cancellation.Token,
+    capture: ?*Vec<luna_base.CompilerDiag>,
 ) -> !QueryErr UnitResult where quote fc: *Fcu {
-    let candidate = certify(pt, inputs, batch, private_group, checks, pool)# {
-        emit_diag(d) => fc.report(d),
+    let candidate = certify(pt, inputs, batch, private_group, checks, pool, cancel)# {
+        emit_diag(d) => {
+            if capture is saved? do {
+                saved.push(resident.copy_diagnostic(d.ref));
+            }
+            fc.report(d);
+        },
     }
     let results = candidate!;
     var records = Vec<VerificationRecord>.new();
@@ -557,11 +563,13 @@ fn publish(
     discard: bool,
     .checks: ?*luna_verify.CallbackChecks = null,
     .pool: ?*ThreadPool<jobs.Job> = null,
+    .cancel: ?*cancellation.Token = null,
+    .capture: ?*Vec<luna_base.CompilerDiag> = null,
 ) -> !DriverErr void where quote fc: *Fcu {
     let first = batch[0usize].decl.*;
     let leader = AnalUnit.of(.fn_verify, first.raw_u32());
     let _ = pt
-        .ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group, checks, pool))! {
+        .ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group, checks, pool, cancel, capture))! {
         _ => return error DriverErr.CompilationFailed,
     }
 
@@ -782,4 +790,47 @@ test global_address_constness_follows_the_storage_declaration {
             "static var SLOT:u8=42u8; const PTR:*u8=SLOT.ref; "
             "fn put(p:*u8) { p.* = 1u8; } fn store() { put(PTR); }",
         );
+}
+
+fn check_private_deps(workers: u16) {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    var map = source_map.SourceMap.new();
+    let text = "fn first(x:u32) -> u32 { x } fn second(y:u32) -> u32 { y }";
+    let file = map.add("proof.fl", text);
+    var diagnostics = Vec<luna_base.CompilerDiag>.new();
+    var tokens = frontend.scan<map.ref, file>(fc.ref.strings, diagnostics.ref).unwrap();
+    var tree = frontend.parse(tokens.ref, fc.ref.strings, diagnostics.ref);
+    let package = luna_base.PackageId.new(0u16).unwrap();
+    let name = fc.ref.strings.intern("proof").unwrap();
+    var resolved = lowering.resolve(tree.ref, fc.ref.strings, package, name, diagnostics.ref).unwrap();
+    let module = resolved.tree.module_for_file(file).unwrap();
+    let hir = lowering.lower(tree.ref, resolved.ref, fc.ref.strings, package, module, diagnostics.ref);
+    std.panic.assert(diagnostics.is_empty());
+    let input = UnitInput.new(hir.ref, luna_elab.ingest_file(fc.ref, hir.ref)).unwrap();
+    let inputs = [input];
+    jobs.analyze(fc.ref, inputs.as_slice(), workers, 1_000_000u64, false).unwrap();
+    let leader = AnalUnit.of(.fn_verify, input.decl(0usize).unwrap().raw_u32());
+    let member = input.decl(1usize).unwrap();
+    let edges = fc.ref.deps.dependencies(leader);
+    for i in 0usize..2usize {
+        let id = input.decl(i).unwrap();
+        let body = luna_fcu.Dependee.of(AnalUnit.of(.fn_body, id.raw_u32()));
+        var found = false;
+        for j in 0usize..edges.len() {
+            if edges.get(j).unwrap().dependee == body { found = true; }
+        }
+        std.panic.assert(found);
+    }
+    let old = input.owner(member).unwrap().body_hash;
+    let same = [luna_fcu.Observation.new(.src_body_hash, member.raw_u32().as(u64), old)];
+    std.panic.assert(fc.verify_or_invalidate(leader, same.as_slice()));
+    let new_hash = luna_base.Digest128.hash_str("updated body");
+    let edit = [luna_fcu.Observation.new(.src_body_hash, member.raw_u32().as(u64), new_hash)];
+    std.panic.assert(not fc.verify_or_invalidate(leader, edit.as_slice()));
+    std.panic.assert(fc.ref.deps.maybe_dirty(AnalUnit.of(.fn_verify, member.raw_u32())));
+}
+
+test dependency_wave_private_verification {
+    check_private_deps(1u16);
+    check_private_deps(2u16);
 }

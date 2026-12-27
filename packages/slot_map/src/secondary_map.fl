@@ -158,6 +158,15 @@ where
         deliver_alloc<alloc>(self.try_insert(key, value))
     }
 
+    pub fn get_ref(*self, key: SlotKey) -> &self.buffer() ?*V
+    where
+        outcomes read(self) and system(),
+    {
+        let index? = self.dense_index_of(key) else { return null; }
+        let entry? = self.entries.get_ref(index) else { return null; }
+        entry.value_ptr()
+    }
+
     pub fn with_ref(*self, key: SlotKey, f: %c fn(*V) -> R) -> ?R
     where
         R,

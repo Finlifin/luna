@@ -9,25 +9,69 @@ use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use providers.{ensure_decl_sig, ensure_fn_body, ensure_impl_bucket, kind_for}
 use requests.DriverErr;
 use std.prelude.*;
-use std.sync.{Arc, AtomicBool, Send}
+use std.sync.{Arc, Mutex, Send}
 
--- Tasks own a reference to their group's failure flag. A failed job
--- must not cancel siblings that can still report independent errors.
+-- A failed job must not cancel siblings that can report independent
+-- errors. Track the package and owner of every failed registration.
+-- Successful workers do not touch the shared list.
+struct FailedUnits {
+    first: usize = usize.MAX,
+    isolated: bool = true,
+    files: Vec<usize> = Vec<usize>.new(),
+}
+
+derive Send for FailedUnits;
+
 struct Failures {
-    flag: Arc<AtomicBool>,
+    failed: Arc<Mutex<FailedUnits>>,
 }
 
 impl Failures {
-    fn new() -> Self = Self { flag: Arc<AtomicBool>.new(AtomicBool.new(false)) }
+    fn new() -> Self =
+        Self { failed: Arc<Mutex<FailedUnits>>.new(Mutex<FailedUnits>.new(FailedUnits {})) }
 
-    fn share(*self) -> Self = Self { flag: Arc<AtomicBool>.as(Clone).clone(self.flag) }
+    fn share(*self) -> Self = Self { failed: Arc<Mutex<FailedUnits>>.as(Clone).clone(self.failed) }
 
-    -- SAFETY: the arc owns the flag and all shared accesses are atomic.
-    fn report(*self) {
-        unsafe { self.flag.as_ptr() }.store(true, .release);
+    fn report(*self, .pkg: usize = 0usize, .file: ?usize = null) {
+        let cell = self.failed.as_ref();
+        let guard = cell.lock();
+        let record = guard.as_ptr();
+        record.first.* = record.first.*.min(pkg);
+        if file is index? do {
+            record.files.push(index);
+        } else {
+            record.isolated.* = false;
+        }
     }
 
-    fn any(*self) -> bool = unsafe { self.flag.as_ptr() }.load(.acquire);
+    fn any(*self) -> bool {
+        let cell = self.failed.as_ref();
+        let guard = cell.lock();
+        guard.as_ptr().first.* != usize.MAX
+    }
+
+    fn retain_contracts(*self, edit: *revisions.Revision) {
+        let cell = self.failed.as_ref();
+        let guard = cell.lock();
+        let record = guard.as_ptr();
+        edit.failed_package.* = record.first.*;
+        edit.stopped_at_contracts.* = true;
+        -- Ordinary contracts consume completed view paths. They register
+        -- independently in the same parallel wave. A failed spec, including
+        -- a failed pending clause, may have affected other registrations.
+        -- In that case keep only the completed upstream package prefix.
+        return while not record.isolated.*;
+        var failed = Vec<usize>.new();
+        for i in 0usize..record.files.len() {
+            let file = source_map.FileId.from_raw(record.files.get(i).unwrap().as(u32)).unwrap();
+            let physical = edit.physical(file);
+            return while physical >= edit.source_count.*;
+            if not failed.as_slice().contains(physical.ref) {
+                failed.push(physical);
+            }
+        }
+        edit.contract_files.* = failed;
+    }
 }
 
 enum Stage {
@@ -47,6 +91,7 @@ struct UnitJob {
     decl: DeclId,
     stage: Stage,
     failed: Failures,
+    cancel: ?*cancellation.Token = null,
 }
 
 struct Pending {
@@ -59,13 +104,79 @@ struct Pending {
 
 derive Clone, Copy for Pending;
 
-enum Job {
-    unit(UnitJob),
-    member { task: *luna_verify.VerificationTask, trace: bool },
-    assumptions(verify_units.AssumptionsTask),
+-- A failed package has no usable private summaries. Replaying its exact
+-- diagnostics must still mark its modules unavailable, so that no public
+-- consumer can turn the absence of evidence into a successful proof.
+struct FailedProof {
+    pkg: usize,
+    members: Vec<DeclId>,
+    messages: Vec<luna_base.CompilerDiag>,
 }
 
--- SAFETY: run joins before any input or slot is released. Every member
+-- Files and packages have already passed the dense owner and expansion
+-- checks. Require byte identity as well as unchanged bindings all the way
+-- through the producing package, including implicit dependencies.
+fn proof_prefix(edit: *revisions.Revision, inputs: Slice<UnitInput>) -> usize {
+    return 0usize while not edit.incremental.* or edit.previous_failures.is_empty();
+    var through = edit.binding_prefix.*;
+    for i in 0usize..inputs.len() {
+        let input = inputs[i];
+        let pkg = input.hir.*.pkg.*.index();
+        continue while pkg >= through;
+        let file = edit.physical(input.hir.*.file.*);
+        if edit.changed[i].* or not edit.identical.get(file).unwrap_or(false) {
+            through = pkg;
+        }
+    }
+    through
+}
+
+fn replay_failure(fc: *Fcu, edit: *revisions.Revision, batch: Slice<Pending>, through: usize) -> bool {
+    let pkg = batch[0usize].pkg.*;
+    return false while pkg >= through;
+    for i in 0usize..edit.previous_failures.len() {
+        let previous = edit.previous_failures[i];
+        continue while previous.pkg.* != pkg or previous.members.len() != batch.len();
+        for j in 0usize..batch.len() {
+            let id = batch[j].decl.*;
+            return false while previous.members[j].* != id or fc.decls.summary(id).is_some()
+                or fc.units.status(luna_fcu.AnalUnit.of(.fn_body, id.raw_u32())) != .done
+                or fc.units.status(luna_fcu.AnalUnit.of(.fn_verify, id.raw_u32())) != .unstarted;
+        }
+        let hit = edit.previous_failures.swap_remove(i).unwrap();
+        for j in 0usize..hit.messages.len() {
+            fc.report(resident.copy_diagnostic(hit.messages[j]));
+        }
+        edit.reused_failures.* += 1usize;
+        edit.failures.push(hit);
+        return true;
+    }
+    false
+}
+
+fn remember_failure(edit: *revisions.Revision, batch: Slice<Pending>, messages: Vec<luna_base.CompilerDiag>) {
+    return while messages.is_empty();
+    let pkg = batch[0usize].pkg.*;
+    return while pkg == usize.MAX;
+    for i in 0usize..messages.len() {
+        return while messages[i].severity.* != .error_sev;
+    }
+    var members = Vec<DeclId>.with_capacity(batch.len());
+    for i in 0usize..batch.len() {
+        members.push(batch[i].decl.*);
+    }
+    edit.failures.push(FailedProof { pkg: pkg, members: members, messages: messages });
+}
+
+enum Job {
+    unit(UnitJob),
+    member { task: *luna_verify.VerificationTask, trace: bool, cancel: ?*cancellation.Token },
+    assumptions { task: verify_units.AssumptionsTask, cancel: ?*cancellation.Token },
+}
+
+-- SAFETY: the coordinator keeps the immutable cancellation token alive
+-- until the pool joins. Only its atomics can change across threads.
+-- The same barrier protects every input and slot. Every member
 -- job has a distinct proof, PTC scope, result slot and timing cell.
 unsafe impl Send for Job {}
 
@@ -73,11 +184,13 @@ impl Task for Job {
     fn run(self, worker: usize) -> Control {
         self match {
             .unit(job) => job.run(worker),
-            .member { task, trace } => {
+            .member { task, trace, cancel } => {
+                return Control.cancel while cancellation.stopped(cancel);
                 task.run(worker, .trace = trace);
                 Control.proceed
             },
-            .assumptions(task) => {
+            .assumptions { task, cancel } => {
+                return Control.cancel while cancellation.stopped(cancel);
                 task.run(worker);
                 Control.proceed
             },
@@ -124,8 +237,10 @@ fn dispatch(pool: ?*ThreadPool<Job>, group: TaskGroup<Job>, count: usize) -> boo
 
 fn verify_wave(
     pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
     tasks: Slice<luna_verify.VerificationTask>,
 ) -> !luna_verify.VerifyErr void {
+    return error luna_verify.VerifyErr.CfgMalformed while cancellation.stopped(cancel);
     let trace = timings.verify_enabled();
     let started = if trace { std.time.Instant.now() } else { null }
 
@@ -147,7 +262,7 @@ fn verify_wave(
     var group = TaskGroup<Job>.new();
     for i in 0usize..slots.len() {
         let task = tasks[slots[i].index.*];
-        group.push(Job.member { task: task, trace: trace });
+        group.push(Job.member { task: task, trace: trace, cancel: cancel });
     }
     return error luna_verify.VerifyErr.CfgMalformed while not dispatch(pool, group, tasks.len());
     if trace {
@@ -157,6 +272,7 @@ fn verify_wave(
 
 fn assumptions_wave(
     pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     batch: Slice<Pending>,
@@ -167,32 +283,34 @@ fn assumptions_wave(
         let item = batch[i].*;
         var src = inputs[item.source].*;
         src.synth_decls = fc.decls;
-        group
-            .push(
-                Job
-                    .assumptions(
-                        verify_units.AssumptionsTask {
-                            fc: fc,
-                            input: src,
-                            decl: item.decl,
-                            slot: slots[i],
-                        },
-                    ),
-            );
+        let task = verify_units.AssumptionsTask { fc: fc, input: src, decl: item.decl, slot: slots[i] }
+        group.push(Job.assumptions { task: task, cancel: cancel });
     }
     dispatch(pool, group, batch.len())
 }
 
 impl UnitJob {
     fn run(self, worker: usize) -> Control {
+        return Control.cancel while cancellation.stopped(self.cancel);
         let fc = self.root;
         var pt = PerThread<fc>.new(worker.as(u16));
         let result = self.stage match {
             .signatures => ensure_decl_sig(pt.ref, self.source, self.decl),
             .spec_views or .contracts => {
                 let view_phase = self.stage matches .spec_views;
+                let before = timings.analysis_start();
                 verify_units.register(pt.ref, self.source, self.decl, .view_phase = view_phase)! {
-                    _ => self.failed.report(),
+                    _ => {
+                        let is_spec = self.source.owner(self.decl).unwrap().modifiers.is_spec;
+                        self.failed.report(
+                            .pkg = self.source.hir.pkg.*.index(),
+                            .file = if view_phase or is_spec { null } else { self.source.hir.file.*.index() },
+                        );
+                    },
+                }
+                if before.is_some() {
+                    let phase = if view_phase { "spec_view" } else { "contract" }
+                    timings.analysis_unit(phase, timings.PhaseTimings.elapsed_us(before), fc, self.source, self.decl);
                 }
                 return Control.proceed;
             },
@@ -201,7 +319,10 @@ impl UnitJob {
                 let inputs = [self.source];
                 let batch =
                     [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
-                verify_units.publish(pt.ref, inputs.as_slice(), batch.as_slice(), false, discard)! {
+                verify_units.publish(
+                    pt.ref, inputs.as_slice(), batch.as_slice(), false, discard,
+                    .cancel = self.cancel,
+                )! {
                     _ => self.failed.report(),
                 }
                 return Control.proceed;
@@ -220,7 +341,10 @@ impl UnitJob {
                 let inputs = [self.source];
                 let batch =
                     [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
-                verify_units.publish(pt.ref, inputs.as_slice(), batch.as_slice(), false, discard)! {
+                verify_units.publish(
+                    pt.ref, inputs.as_slice(), batch.as_slice(), false, discard,
+                    .cancel = self.cancel,
+                )! {
                     _ => self.failed.report(),
                 }
                 return Control.proceed;
@@ -240,10 +364,12 @@ fn run_units(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
     batch: Slice<Pending>,
     stage: Stage,
     failed: Failures,
 ) -> !DriverErr void {
+    cancellation.checkpoint(cancel)!;
     return while batch.is_empty();
     var slots = Vec<Slot>.with_capacity(batch.len());
     for i in 0usize..batch.len() {
@@ -268,6 +394,7 @@ fn run_units(
                             decl: item.decl,
                             stage: stage,
                             failed: failed.share(),
+                            cancel: cancel,
                         },
                     ),
             );
@@ -279,6 +406,7 @@ fn signatures(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
     .dirty: ?Slice<bool> = null,
 ) -> !DriverErr void {
     let failed = Failures.new();
@@ -313,7 +441,7 @@ fn signatures(
                     );
             }
         }
-        run_units(fc, inputs, pool, batch.as_slice(), .signatures, failed.share())!;
+        run_units(fc, inputs, pool, cancel, batch.as_slice(), .signatures, failed.share())!;
         for i in 0usize..batch.len() {
             if fc.decls.signature(batch[i].decl.*).is_none() {
                 failed.report();
@@ -324,7 +452,12 @@ fn signatures(
     return error DriverErr.CompilationFailed while failed.any();
 }
 
-fn index_impls(fc: *Fcu, inputs: Slice<UnitInput>, pool: ?*ThreadPool<Job>) -> !DriverErr void {
+fn index_impls(
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void {
     var builder = ImplIndexBuilder.new();
     var pending = Vec<luna_elab.SignatureObligation>.new();
     var failed = false;
@@ -348,7 +481,7 @@ fn index_impls(fc: *Fcu, inputs: Slice<UnitInput>, pool: ?*ThreadPool<Job>) -> !
     }
     if not trait_jobs.is_empty() {
         let trait_failed = Failures.new();
-        run_units(fc, inputs, pool, trait_jobs.as_slice(), .signatures, trait_failed.share())!;
+        run_units(fc, inputs, pool, cancel, trait_jobs.as_slice(), .signatures, trait_failed.share())!;
         if trait_failed.any() {
             failed = true;
         }
@@ -358,6 +491,7 @@ fn index_impls(fc: *Fcu, inputs: Slice<UnitInput>, pool: ?*ThreadPool<Job>) -> !
         var pt = PerThread<fc>.new(0u16);
 
         for i in 0usize..inputs.len() {
+            cancellation.checkpoint(cancel)!;
             let input = inputs[i].*;
             for j in 0usize..input.range.len_usize() {
                 let tag = input.hir.owners_slice()[j].item_tag.*;
@@ -476,18 +610,29 @@ fn analyze(
     discard: bool,
     .revision: ?*revisions.Revision = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
+    .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr void {
+    cancellation.checkpoint(cancel)!;
     -- Header, contract and body workers can all synthesize names. Finish
     -- exclusive prefix construction before the first worker sees the FCU.
     fc.strings.seal_source();
     let workers = requests.effective_workers(jobs)!;
     if workers == 1usize {
-        return analyze_inputs(fc, inputs, workers, null, fuel, discard, revision, inc_ctx);
+        let result = analyze_inputs(fc, inputs, workers, null, cancel, fuel, discard, revision, inc_ctx);
+        timings.analysis_boundary("returned");
+        cancellation.checkpoint(cancel)!;
+        return result;
     }
     var threads = ThreadPool<Job>.new(workers)! {
         _ => return error DriverErr.CompilationFailed,
     }
-    analyze_inputs(fc, inputs, workers, threads.ref, fuel, discard, revision, inc_ctx)
+    let result = analyze_inputs(fc, inputs, workers, threads.ref, cancel, fuel, discard, revision, inc_ctx);
+    timings.analysis_boundary("returned");
+    -- A cancelled wave deliberately leaves some job slots empty. Translate
+    -- it only after all active workers have joined, before any diagnostics
+    -- or incomplete analysis can be used as a resident result.
+    cancellation.checkpoint(cancel)!;
+    result
 }
 
 -- Materialize skipped local declaration bodies in parallel when an incremental
@@ -536,11 +681,121 @@ fn elaborate_skipped_bodies(
     return error DriverErr.CompilationFailed while not ok or failed.any();
 }
 
+-- Stage-level timings also cover failing checks. The last started
+-- phase identifies an early exit even if not all jobs published results.
+struct Progress {
+    started: ?u64 = null,
+}
+
+impl Progress {
+    fn start(*self, stage: str, tasks: usize) {
+        return while not timings.is_enabled();
+        let now = timings.monotonic_us();
+        let elapsed = now.saturating_sub(self.started.*.unwrap_or(now));
+        self.started.* = now;
+        eprintln(
+            "[analysis] stage={} count={} previous_us={} monotonic_us={}", stage, tasks, elapsed, now,
+        )! {
+            _ => {},
+        }
+    }
+}
+
+-- Registration has completed for every declaration, so the final
+-- source range is the boundary between HIR and comptime products.
+fn resumable(fc: *Fcu, inputs: Slice<UnitInput>) -> bool {
+    return false while fc.wait_graph.cycle_count() != 0usize or fc.mounted_image_count() != 0usize;
+    return true while fc.decls.synth_count() == 0usize;
+    return false while inputs.is_empty();
+    let base = inputs[inputs.len() - 1usize].range.*.end_usize();
+    revisions.synth_prefix(fc, base).is_some()
+}
+
+-- Private verification publishes an entire group at once. Record every
+-- unfinished member, including successful bodies blocked by a sibling and
+-- public jobs suppressed by unavailable private summaries. Only a completed
+-- proof and its summary can remove a job from the next wave.
+fn retain_jobs(
+    fc: *Fcu,
+    edit: *revisions.Revision,
+    inputs: Slice<UnitInput>,
+    locals: Slice<Pending>,
+    interfaces: Slice<Pending>,
+    discharged: bool,
+) {
+    if timings.is_enabled() {
+        eprintln(
+            "[resident] retry_check callbacks={} cycles={} synthetic={} images={}",
+            discharged, fc.wait_graph.cycle_count(), fc.decls.synth_count(), fc.mounted_image_count(),
+        );
+    }
+    return while not discharged or not resumable(fc, inputs);
+    var first = usize.MAX;
+    var files = Vec<bool>.with_capacity(edit.source_count.*);
+    for _ in 0usize..edit.source_count.* { files.push(false); }
+    var retry = Vec<DeclId>.new();
+    for batch in [locals, interfaces] {
+        for i in 0usize..batch.len() {
+            let item = batch[i].*;
+            let id = item.decl;
+            let body = fc.units.status(luna_fcu.AnalUnit.of(.fn_body, id.raw_u32()));
+            let proof = fc.units.status(luna_fcu.AnalUnit.of(.fn_verify, id.raw_u32()));
+            if proof == .done {
+                return while body != .done or fc.decls.summary(id).is_none();
+                continue;
+            }
+            return while item.pkg == usize.MAX or fc.decls.summary(id).is_some()
+                or body == .in_progress or body == .poisoned or proof == .in_progress or proof == .poisoned;
+            -- A completed body remains immutable and can enter verification
+            -- again. A failed body cannot have published a payload.
+            return while (body == .done) != fc.decls.has_cached_body(id);
+            let physical = edit.physical(inputs[item.source].hir.*.file.*);
+            return while physical >= files.len();
+            files[physical].* = true;
+            retry.push(id);
+            first = first.min(item.pkg);
+        }
+    }
+    return while first == usize.MAX;
+    edit.failed_package.* = first;
+    edit.incomplete.* = retry;
+    edit.incomplete_files.* = files;
+}
+
+-- Dirty sources have already reset their products. For a clean source
+-- reset only terminal failures. Successful bodies in incomplete proof
+-- groups are still owned by the same FCU and keep their signatures,
+-- contracts, source positions and body expressions.
+fn replay_jobs(fc: *Fcu, pending: Slice<DeclId>) -> !DriverErr Vec<bool> {
+    var mask = Vec<bool>.new();
+    return mask while pending.is_empty();
+    for _ in 0usize..fc.decls.len() { mask.push(false); }
+    let empty = Vec<luna_fcu.Observation>.new();
+    for i in 0usize..pending.len() {
+        let id = pending[i].*;
+        return error DriverErr.CompilationFailed while id.index() >= mask.len();
+        mask[id.index()].* = true;
+        let units = [
+            luna_fcu.AnalUnit.of(.fn_body, id.raw_u32()),
+            luna_fcu.AnalUnit.of(.fn_verify, id.raw_u32()),
+        ];
+        for unit in units {
+            let state = fc.units.status(unit);
+            continue while state == .done or state == .unstarted;
+            let _ = fc.try_verify_or_invalidate(unit, empty.as_slice())! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
+    }
+    mask
+}
+
 fn analyze_inputs(
     fc: *Fcu,
     inputs: Slice<UnitInput>,
     workers: usize,
     pool: ?*ThreadPool<Job>,
+    cancel: ?*cancellation.Token,
     fuel: u64,
     discard: bool,
     revision: ?*revisions.Revision,
@@ -550,19 +805,24 @@ fn analyze_inputs(
     -- demanding its implementation heads and before submitting consumers.
     -- Even when an index fails, visit independent declarations for their
     -- diagnostics. No partially built index or body is published.
+    var progress = Progress {}
     let refreshing = if revision is edit? do { edit.incremental.* } else { false }
 
     let dirty = if refreshing { revision.unwrap().changed.as_slice() } else { null }
     if refreshing {
         -- The revision barrier verified all impl and initializer inputs.
-        signatures(fc, inputs, pool, .dirty = dirty)!;
+        progress.ref.start("signatures", inputs.len());
+        signatures(fc, inputs, pool, cancel, .dirty = dirty)!;
     } else {
-        let indexed = index_impls(fc, inputs, pool);
+        progress.ref.start("impls", inputs.len());
+        let indexed = index_impls(fc, inputs, pool, cancel);
+        cancellation.checkpoint(cancel)!;
 
         -- A failed method obligation does not erase unrelated impl heads.
         -- Keep the fully collected index through the diagnostic pass, then
         -- discard it before any body, constant or layout can consume it.
-        let checked = signatures(fc, inputs, pool);
+        progress.ref.start("signatures", inputs.len());
+        let checked = signatures(fc, inputs, pool, cancel);
         indexed! {
             err => {
                 fc.impl_index.* = luna_fcu.FrozenImplIndex.new();
@@ -572,12 +832,18 @@ fn analyze_inputs(
         checked!;
     }
 
+    cancellation.checkpoint(cancel)!;
+    progress.ref.start("layouts", inputs.len());
     check_layouts<fc>(inputs, dirty)!;
 
     -- A dirty file may also contain unchanged generator bodies. Demand
     -- them before submitting their consumers, reusing clean FCU slots.
-    constants.initializers(fc, inputs, fuel, .dirty = dirty)!;
+    cancellation.checkpoint(cancel)!;
+    progress.ref.start("initializers", inputs.len());
+    constants.initializers(fc, inputs, fuel, .dirty = dirty, .cancel = cancel)!;
+    cancellation.checkpoint(cancel)!;
 
+    progress.ref.start("plan", inputs.len());
     var pt = PerThread<fc>.new(0u16);
     var local = Vec<Pending>.new();
     var interfaces = Vec<Pending>.new();
@@ -615,8 +881,19 @@ fn analyze_inputs(
     var skipped_ver_idx = Vec<usize>.new();
     var skipped_summaries = Vec<luna_fcu.FnVerificationSummary>.new();
 
+    -- A failed contract wave stopped before any exits, callback checks
+    -- or ordinary bodies ran. Reuse completed registrations only. Even
+    -- the clean prefix must enter every subsequent wave after repair.
+    let resume_bodies = refreshing and revision.unwrap().resume_bodies.*;
+    let replay = if refreshing {
+        replay_jobs(fc, revision.unwrap().pending_bodies.as_slice())!
+    } else {
+        Vec<bool>.new()
+    }
     for i in 0usize..inputs.len() {
-        continue while refreshing and not revision.unwrap().changed[i].*;
+        let registered = refreshing and not revision.unwrap().changed[i].*;
+        let retry_only = registered and not resume_bodies;
+        continue while retry_only and replay.is_empty();
         let input = inputs[i].*;
 
         for j in 0usize..input.range.len_usize() {
@@ -625,18 +902,21 @@ fn analyze_inputs(
                 matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
             continue while derivations.template_member(input, owner)!;
             let id = input.decl(j).unwrap();
+            continue while retry_only and not replay[id.index()].*;
             var job = Pending { source: i, module: input.hir.module.*.index(), decl: id }
-            if owner.modifiers.is_spec {
-                specs.push(job);
-            }
-            if not owner.modifiers.is_spec or verify_units.has_spec_clauses(input, id) {
-                contracts.push(job);
+            if not registered {
+                if owner.modifiers.is_spec {
+                    specs.push(job);
+                }
+                if not owner.modifiers.is_spec or verify_units.has_spec_clauses(input, id) {
+                    contracts.push(job);
+                }
             }
             continue while owner.item_tag == .fn_decl;
             let body? = owner.body else { continue; }
             job.pkg = if fc.decls.source(id) is src? do { src.pkg.index() } else { usize.MAX }
             job.weight = body_weight(input, body);
-            if verify_units.exit_candidate(input, id) {
+            if not retry_only and verify_units.exit_candidate(input, id) {
                 exits.push(job);
             }
             if
@@ -674,9 +954,31 @@ fn analyze_inputs(
     -- own declaration. The failure flag lives until the group joins.
     -- Consumer contracts expand calls through the published spec paths.
     -- Joining the first group makes that lookup independent of worker order.
-    run_units(fc, inputs, pool, specs.as_slice(), .spec_views, invalid_contract.share())!;
-    run_units(fc, inputs, pool, contracts.as_slice(), .contracts, invalid_contract.share())!;
-    return error DriverErr.CompilationFailed while invalid_contract.any();
+    progress.ref.start("spec_views", specs.len());
+    run_units(fc, inputs, pool, cancel, specs.as_slice(), .spec_views, invalid_contract.share())!;
+    progress.ref.start("contracts", contracts.len());
+    run_units(fc, inputs, pool, cancel, contracts.as_slice(), .contracts, invalid_contract.share())!;
+    if invalid_contract.any() {
+        if timings.is_enabled() {
+            eprintln(
+                "[resident] retry_contract cycles={} synthetic={} images={} refresh={} resume={}",
+                fc.wait_graph.cycle_count(), fc.decls.synth_count(), fc.mounted_image_count(),
+                refreshing, resume_bodies,
+            );
+        }
+        -- Starting from a previously verified revision could leave
+        -- published bodies in the clean prefix. Replaying their proofs
+        -- is not idempotent, so only resume an initial contract wave.
+        if revision is edit? do {
+            if (not refreshing or resume_bodies) and edit.syntax_budget.* != 0usize
+                and resumable(fc, inputs)
+            {
+                invalid_contract.retain_contracts(edit);
+            }
+        }
+        return error DriverErr.CompilationFailed;
+    }
+    progress.ref.start("exits", exits.len());
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
 
     -- The complete, checked contract can differ from the provisional header
@@ -742,9 +1044,14 @@ fn analyze_inputs(
     let public_jobs = interfaces.as_slice();
     var start = 0usize;
 
+    progress.ref.start("private", local.len());
+    let through = if revision is edit? do { proof_prefix(edit, inputs) } else { 0usize }
+    var skipped_proofs = 0usize;
     var checks = luna_verify.CallbackChecks.new();
     var unavailable = Vec<usize>.new();
+    var failed_packages = Vec<usize>.new();
     while start < local.len() {
+        cancellation.checkpoint(cancel)!;
         let pkg = local[start].pkg.*;
         let start_module = local[start].module.*;
         var end = start + 1usize;
@@ -759,7 +1066,7 @@ fn analyze_inputs(
 
         let batch = locals.slice(start, end).unwrap();
         let body_failures = Failures.new();
-        run_units(fc, inputs, pool, batch, .bodies, body_failures.share())!;
+        run_units(fc, inputs, pool, cancel, batch, .bodies, body_failures.share())!;
         var complete = not body_failures.any();
         for i in 0usize..batch.len() {
             if not fc.decls.has_cached_body(batch[i].decl.*) {
@@ -767,14 +1074,27 @@ fn analyze_inputs(
                 break;
             }
         }
-        if complete {
-            verify_units
-                .publish(pt.ref, inputs, batch, true, discard, .checks = checks.ref, .pool = pool)! {
+        if complete and pkg < through and replay_failure(fc, revision.unwrap(), batch, through) {
+            complete = false;
+            skipped_proofs += batch.len();
+        } else if complete {
+            var messages = Vec<luna_base.CompilerDiag>.new();
+            let record = if revision is edit? do { edit.syntax_budget.* != 0usize } else { false }
+            verify_units.publish(
+                pt.ref, inputs, batch, true, discard, .checks = checks.ref, .pool = pool, .cancel = cancel,
+                .capture = if record { messages.ref } else { null },
+            )! {
                 .CompilationFailed => complete = false,
                 err => return error err,
             }
+            if record and not complete {
+                remember_failure(revision.unwrap(), batch, messages);
+            }
         }
         if not complete {
+            if refreshing and pkg != usize.MAX {
+                failed_packages.push(pkg);
+            }
             for bi in 0usize..batch.len() {
                 let m = batch[bi].module.*;
                 if not unavailable.as_slice().contains(m.ref) {
@@ -785,8 +1105,35 @@ fn analyze_inputs(
         start = end;
     }
 
+    if timings.is_enabled() and skipped_proofs != 0usize {
+        eprintln("[resident] failed_groups={} private_members={}", revision.unwrap().reused_failures.*, skipped_proofs);
+    }
+
+    -- A cold check groups all private functions of a package, including
+    -- those in other modules. An incremental failure must withhold the
+    -- same public checks even when only some of that group ran again.
+    if not failed_packages.is_empty() {
+        for i in 0usize..inputs.len() {
+            let input = inputs[i].*;
+            let pkg = input.hir.pkg.*.index();
+            continue while not failed_packages.as_slice().contains(pkg.ref);
+            let module = input.hir.module.*.index();
+            continue while unavailable.as_slice().contains(module.ref);
+            for j in 0usize..input.range.len_usize() {
+                let owner = input.hir.owners_slice()[j].*;
+                continue while owner.body.is_none() or not (owner.item_tag
+                    matches .fn_def or .test_def or .case_def or .predicate_def);
+                continue while derivations.template_member(input, owner)!;
+                continue while luna_verify.boundary(fc, input.decl(j).unwrap());
+                unavailable.push(module);
+                break;
+            }
+        }
+    }
+
     -- No public consumer may use a private batch until its calls
     -- to other modules have discharged all latent conditions.
+    progress.ref.start("callbacks", unavailable.len());
     if unavailable.is_empty() {
         var diagnostics = Vec<luna_base.CompilerDiag>.new();
         let checked = checks.finish(fc)# {
@@ -829,22 +1176,39 @@ fn analyze_inputs(
         }
     }
 
+    -- A failed private batch normally suppresses deferred callback
+    -- checks. Independently prove those obligations at the original
+    -- barrier before considering any earlier package for reuse. Do
+    -- not publish new diagnostics while probing incomplete groups.
+    var discharged = unavailable.is_empty();
+    if not discharged {
+        if revision is edit? do {
+            if edit.syntax_budget.* != 0usize {
+                let ready = checks.finish(fc)# {
+                    emit_diag(_) => {},
+                }
+                discharged = ready matches _!;
+            }
+        }
+    }
+
     -- Interface calls depend only on the registered contracts. Failure of
     -- one public body must not hide independent errors in later batches.
     -- When no private group failed, fuse body elaboration and public
     -- verification into one LPT-ordered wave across all workers: eliminates
     -- inter-batch serial barriers and keeps live public BodyIrs bounded to
     -- `<= workers` (hot in L1/L2 cache during verify, then immediately freed).
+    progress.ref.start("public", public_jobs.len());
     let failed = Failures.new();
     if unavailable.is_empty() {
-        run_units(fc, inputs, pool, public_jobs, .body_and_verify_public(discard), failed.share())!;
+        run_units(fc, inputs, pool, cancel, public_jobs, .body_and_verify_public(discard), failed.share())!;
     } else {
         start = 0usize;
         let batch_width = workers * 8usize;
         while start < interfaces.len() {
             let end = (start + batch_width).min(interfaces.len());
             let batch = public_jobs.slice(start, end).unwrap();
-            run_units(fc, inputs, pool, batch, .bodies, failed.share())!;
+            run_units(fc, inputs, pool, cancel, batch, .bodies, failed.share())!;
             var ready = Vec<Pending>.with_capacity(batch.len());
             for i in start..end {
                 if not fc.decls.has_cached_body(public_jobs[i].decl.*) {
@@ -863,11 +1227,19 @@ fn analyze_inputs(
             }
 
             -- Join before elaborating more bodies to bound live IR storage.
-            run_units(fc, inputs, pool, ready.as_slice(), .verify_public(discard), failed.share())!;
+            run_units(fc, inputs, pool, cancel, ready.as_slice(), .verify_public(discard), failed.share())!;
             start = end;
         }
     }
-    return error DriverErr.CompilationFailed while not unavailable.is_empty() or failed.any();
+    progress.ref.start("finished", unavailable.len());
+    if not unavailable.is_empty() or failed.any() {
+        if revision is edit? do {
+            if edit.syntax_budget.* != 0usize {
+                retain_jobs(fc, edit, inputs, locals, public_jobs, discharged);
+            }
+        }
+        return error DriverErr.CompilationFailed;
+    }
 }
 
 test failed_private_groups_do_not_hide_independent_interface_errors {

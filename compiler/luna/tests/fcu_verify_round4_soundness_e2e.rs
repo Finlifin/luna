@@ -388,6 +388,69 @@ fn main() -> i32 {
 }
 
 #[test]
+fn mixed_field_and_whole_moves_keep_the_right_destructors() {
+    let dir = fresh_temp_dir("mixed_moves");
+    let src = r#"struct Trace { id: i32, log: *i32 }
+impl Drop for Trace {
+    fn drop(*self) { self.log.*.* = self.log.*.* * 10i32 + self.id.*; }
+}
+struct Pair { a: Trace, b: Trace, log: *i32 }
+impl Drop for Pair {
+    fn drop(*self) { self.log.*.* = self.log.*.* * 10i32 + 4i32; }
+}
+fn pair(log: *i32) -> Pair {
+    Pair { a: Trace { id: 1i32, log: log }, b: Trace { id: 2i32, log: log }, log: log }
+}
+fn choose(p: Pair, left: bool, right: bool, log: *i32) -> Pair {
+    if left {
+        Pair { a: p.a, b: Trace { id: 3i32, log: log }, log: log }
+    } else {
+        if right {
+            p
+        } else {
+            Pair { a: Trace { id: 3i32, log: log }, b: p.b, log: log }
+        }
+    }
+}
+fn run(left: bool, right: bool) -> i32 {
+    var log = 0i32;
+    var before = 0i32;
+    do {
+        let q = choose(pair(log.ref), left, right, log.ref);
+        before = log;
+    };
+    before * 100000i32 + log
+}
+fn eat(p: Pair) {}
+fn eat_field(t: Trace) {}
+fn overwrite(whole: bool, field: bool) -> i32 {
+    var log = 0i32;
+    do {
+        var p = pair(log.ref);
+        if whole { eat(p); } else { if field { eat_field(p.a); } }
+        p = pair(log.ref);
+    };
+    log
+}
+fn main() -> i32 {
+    if run(true, false) == 4242431 and run(false, true) == 421
+        and run(false, false) == 4141423 and overwrite(true, false) == 421421
+        and overwrite(false, true) == 142421 and overwrite(false, false) == 421421
+    { 42 } else { 0 }
+}
+"#;
+    for level in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_case(&dir, "mixed", src, level), 42);
+    }
+    let invalid = src.replace("+ 4i32;", "+ self.a.id.*;");
+    let (errors, diagnostics) = check_case(&dir, "reads_moved", &invalid);
+    assert!(
+        errors > 0 && diagnostics.contains("accesses moved-out field"),
+        "{diagnostics}"
+    );
+}
+
+#[test]
 fn issue_0026_conditional_partial_move_and_partial_init_drops() {
     let dir = fresh_temp_dir("issue0026");
 

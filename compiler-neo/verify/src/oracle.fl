@@ -661,6 +661,13 @@ impl Oracle {
         }
         let local_private = not boundary(fc, id);
         let mounted = fc.decls.metadata(id).is_none();
+        -- A public spec already publishes its observation contract before
+        -- bodies run. Its body certificate may be produced concurrently
+        -- with this call. Importing extra termination or purity facts
+        -- would make both the proof and its cache key depend on timing.
+        if not local_private and not mounted and is_spec_decl(fc, id) {
+            return Draft.from_declaration(fc, id);
+        }
         let caller_spec = is_spec_decl(fc, caller);
         let concrete_trait_impl = (conformance.requirement(fc, id)!).is_some();
         var receiver_read_only = false;
@@ -672,6 +679,9 @@ impl Oracle {
                 }
                 if cert is value? do {
                     let s = value.summary;
+                    if mounted and s.contract_boundary != 0u8 and s.flags.is_spec {
+                        return Draft.from_declaration(fc, id);
+                    }
 
                     -- Mounted declarations include public exports and trait methods
                     -- (`contract_boundary != 0`), which remain checked against their

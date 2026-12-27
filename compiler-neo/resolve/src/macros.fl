@@ -66,6 +66,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     pub expansion_id: ExpansionId,
+    pub included_digest: ?luna_base.Digest128 = null,
     pub expanded_source: String<.A = A, .allocator = allocator>,
     pub tracked_files: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
@@ -115,6 +116,7 @@ impl MacroExpander {
         .definition: str = "",
         .context: str = "",
         .caller_path: str = "",
+        .vfs: ?*Vfs = null,
         .depth: usize = 0usize,
         .budget: ?*MacroBudget = null,
         .registry: ?*MacroRegistry = null,
@@ -123,7 +125,7 @@ impl MacroExpander {
     where
         outcomes
             modify(self, budget, registry)
-                and read(input, definition, context, caller_path, .external)
+                and read(input, definition, context, caller_path, vfs, .external)
                 and write(.external)
                 and heap_effect(),
     {
@@ -134,6 +136,7 @@ impl MacroExpander {
 
         let id? = ExpansionId.new(self.next.*) else { return error MacroErr.TooManyExpansions; }
         var files = Vec<String>.new();
+        var digest: ?luna_base.Digest128 = null;
         let result = call.kind match {
             .template_define => substitute(definition, input, call.in_item_position, context, limits)!,
             .builtin_raw or .builtin_raw_aligned => {
@@ -149,8 +152,8 @@ impl MacroExpander {
 
             .builtin_include_bytes or .builtin_include_str => {
                 return error MacroErr.InvalidItemExpansion while call.in_item_position;
-                let path = include_path(caller_path, input)!;
-                let source = include(path.as_str(), call.kind, limits)!;
+                let path = include_path(caller_path, input, vfs)!;
+                let source = include(path.as_str(), call.kind, limits, digest.ref, vfs)!;
                 files.push(path);
                 source
             },
@@ -164,11 +167,19 @@ impl MacroExpander {
         }
 
         self.next.* += 1u32;
-        MacroExpansion { expansion_id: id, expanded_source: result, tracked_files: files }
+        MacroExpansion {
+            expansion_id: id,
+            expanded_source: result,
+            tracked_files: files,
+            included_digest: digest,
+        }
     }
 }
 
-fn include_path(caller: str, input: str) -> !MacroErr String {
+-- Discovery may report a missing file to an editor. Only publish a
+-- path after validating every existing prefix and the literal. Expansion
+-- still requires a canonical file and rechecks containment before reading.
+fn include_candidate(caller: str, input: str, vfs: ?*Vfs) -> !MacroErr Tuple<String, String> {
     return error MacroErr.IncludeFileMissing while caller.is_empty();
     let literal = decode_string_literal(input.trim())! {
         _ => return error MacroErr.InvalidMacroArgument,
@@ -177,28 +188,51 @@ fn include_path(caller: str, input: str) -> !MacroErr String {
     check_relative(root, literal.as_str())! {
         _ => return error MacroErr.IncludePathEscape,
     }
-    let base = canonical(root)! {
+    let base = canonical(root, .vfs = vfs)! {
         _ => return error MacroErr.IncludeFileMissing,
     }
     let path = join_paths(base.as_str(), literal.as_str());
-    let resolved = canonical(path.as_str())! {
+    return (base, path.into_string());
+}
+
+fn include_path(caller: str, input: str, vfs: ?*Vfs) -> !MacroErr String {
+    let (base, path) = include_candidate(caller, input, vfs)!;
+    let resolved = canonical(path.as_str(), .vfs = vfs)! {
         _ => return error MacroErr.IncludeFileMissing,
     }
     return error MacroErr.IncludePathEscape while not contained(base.as_str(), resolved.as_str());
     resolved
 }
 
-fn include(path: str, kind: MacroCallKind, limits: *MacroBudget) -> !MacroErr String {
-    let meta = std.fs.metadata(path)! {
-        _ => return error MacroErr.IncludeFileMissing,
+const MAX_INCLUDE_BYTES: usize = 16usize * 1024usize * 1024usize;
+
+fn read_included(path: str, vfs: ?*Vfs) -> !MacroErr Vec<u8> {
+    let disk = Vfs.new();
+    let fs = vfs.unwrap_or(disk.ref);
+    let overlay = fs.overlay_size(path);
+    if std.fs.metadata(path) is meta! do {
+        return error MacroErr.IncludeFileMissing while not meta.is_file();
+        return error MacroErr.IncludeTooLarge while overlay.is_none() and meta.len() > MAX_INCLUDE_BYTES.as(u64);
+    } else {
+        return error MacroErr.IncludeFileMissing while overlay.is_none();
     }
-    return error MacroErr.IncludeFileMissing while not meta.is_file();
-    return error MacroErr.IncludeTooLarge while meta.len() > 16777216u64;
-    let fs = Vfs.new();
+    return error MacroErr.IncludeTooLarge while overlay.unwrap_or(0usize) > MAX_INCLUDE_BYTES;
     let bytes = fs.read(path)! {
         _ => return error MacroErr.IncludeFileMissing,
     }
-    return error MacroErr.IncludeTooLarge while bytes.len() > 16777216usize;
+    return error MacroErr.IncludeTooLarge while bytes.len() > MAX_INCLUDE_BYTES;
+    bytes
+}
+
+fn include(
+    path: str,
+    kind: MacroCallKind,
+    limits: *MacroBudget,
+    digest: *?luna_base.Digest128,
+    vfs: ?*Vfs,
+) -> !MacroErr String {
+    let bytes = read_included(path, vfs)!;
+    digest.* = luna_base.Digest128.hash_bytes(bytes.as_slice());
     if kind == MacroCallKind.builtin_include_bytes {
         -- Each byte produces a literal and suffix, separated by commas.
         limits.consume(1usize + 3usize * bytes.len() + bytes.is_empty().select(1usize, 0usize), 1usize)!;

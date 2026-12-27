@@ -196,14 +196,12 @@ test {
     assert(db.people.filter { id: crud.if_present(missing) }.delete() matches error SqlErr.InvalidParameter);
 }
 
-const TxApp = schema.Schema<.E = sqlite.Tx> { people: Person }
-
 test {
     var conn = session.open(":memory:").unwrap();
     let ddl = conn.execute { "CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT, email TEXT)" }.unwrap();
     var tx = conn.begin().unwrap();
     do {
-        let db = tx.tables(TxApp);
+        let db = tx.tables(App);
         assert(db.people.insert { name: "Ada" } matches _!);
     }
     tx.rollback().unwrap();

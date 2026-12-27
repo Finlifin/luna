@@ -15,7 +15,6 @@ pub use dom.TomlDoc;
 pub use errors.TomlErr;
 pub use layered.LayeredConfig;
 pub use parser.parse_toml;
-pub use server_config.tier2_read_host_and_proto;
 pub use types.{
     TomlArrayData,
     TomlArrayItem,
@@ -29,3 +28,4 @@ pub use types.{
     toml_require_i64,
     toml_require_node,
 }
+pub use decode.{TomlDecode, config_load, from_str}

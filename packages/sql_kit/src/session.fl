@@ -102,9 +102,7 @@ impl Session<E> where E :- Prepare {
     }
 
     pub fn first(*self, comptime T: Type, comptime sql: str, ...params: P) -> !SqlErr ?T where P {
-        var c = self.cursor(sql, .params = params)!;
-        return null while not c.advance()!;
-        decoding.read(T, c.ref)!
+        decoding.first(T, self.cursor(sql, .params = params)!)
     }
 
     pub fn all(*self, comptime T: Type, comptime sql: str, ...params: P) -> !DecideAllocErr(allocator) !SqlErr Vec<T, .A = A, .allocator = allocator>
@@ -170,6 +168,18 @@ impl Session<sqlite.Tx> {
 pub struct Query where T, text: str {}
 
 impl Query<T, text> where T, text: str {
+    pub fn first(session: *Session<E>, ...params: P) -> !SqlErr ?T where E :- Prepare, P {
+        decoding.first(T, session.cursor(text, .params = params)!)
+    }
+
+    pub fn rows(session: *Session<E>, ...params: P) -> &session !SqlErr Rows<T> where E :- Prepare, P {
+        Rows<T> { cursor: session.cursor(text, .params = params)! }
+    }
+
+    pub fn views(session: *Session<E>, ...params: P) -> &session !SqlErr Views<T> where E :- Prepare, P {
+        Views<T> { cursor: session.cursor(text, .params = params)! }
+    }
+
     pub fn one(session: *Session<E>, ...params: P) -> ![SqlErr, CardinalityErr] T where E :- Prepare, P {
         decoding.exactly_one(T, session.cursor(text, .params = params)!)
     }
@@ -197,7 +207,11 @@ impl Session<E> where E :- Prepare {
 }
 
 impl Session<E> where E :- Prepare {
-    pub fn tables(*self, comptime S: Type) -> &self S {
+    pub fn tables(*self, comptime schema_type: Type) -> &self defer schema.Bound(schema_type, E) {
+        self.bind_tables(schema.Bound(schema_type, E))
+    }
+
+    fn bind_tables(*self, comptime S: Type) -> &self S {
         const code: < src: *Session<E> |- Any > = do {
             const names = meta.reflection.struct_field_names(S);
             const rows = meta.reflection.struct_field_types(S);
@@ -218,7 +232,7 @@ trait Link where E {
     fn connect(src: *Session<E>) -> &src Self;
 }
 
-impl Link<E> for Table<E, R, name> where E, R, name: str {
+impl Link<E> for Table<E, R, name, .primary = pk> where E, R, name: str, pk: meta.List<Symbol> {
     fn connect(src: *Session<E>) -> &src Self = Self { source: src }
 }
 

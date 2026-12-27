@@ -15,6 +15,7 @@ where
             inline if Self.is_bit_packed() {
                 empty_view()
             } else {
+                const byte_packed = Self.is_byte_packed();
                 const fields = Self.fields(.include_private = true);
                 var acc: MemoryView = empty_view();
                 inline for i in 0..fields.len() {
@@ -23,14 +24,14 @@ where
                         null => compilation.err("field index out of bounds"),
                     }
                     const fty = f.Type();
-                    inline if not (Self.is_byte_packed() and Type.align_of(fty) > 1usize) {
+                    inline if not (byte_packed and Type.align_of(fty) > 1usize) {
                         acc = union_view(acc, fty.as(Clone).clone_view(f.ptr(self)));
                     }
                 }
                 acc
             }
         } else {
-            inline if enum_encoding(Self) == 2u8 {
+            inline if enum_encoding(Self) == 2u8 or enums.fieldless(Self) {
                 empty_view()
             } else {
                 const variants = Self.variants();
@@ -67,6 +68,7 @@ where
             inline if Self.is_bit_packed() {
                 unsafe { read(self) }
             } else {
+                const byte_packed = Self.is_byte_packed();
                 const fields = Self.fields(.include_private = true);
                 var builder = StructInit<Self>.new();
                 inline for i in 0..fields.len() {
@@ -75,7 +77,7 @@ where
                         null => compilation.err("field index out of bounds"),
                     }
                     const fty = f.Type();
-                    let cloned = inline if Self.is_byte_packed() and Type.align_of(fty) > 1usize {
+                    let cloned = inline if byte_packed and Type.align_of(fty) > 1usize {
                         let md = ManuallyDrop<fty>.new(f.read_unaligned(self));
                         fty.as(Clone).clone(unsafe { md.as_ptr() })
                     } else {

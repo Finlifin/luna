@@ -322,6 +322,91 @@ test explicit_manifest_fields_override_spread_defaults {
     std.panic.assert(parse_package_manifest(duplicate, "package.fl") matches error ManifestErr.ParseFailed);
 }
 
+fn saved_tree(strings: *luna_base.StringPool) -> luna_syntax.RetainedTree
+where quote map: *source_map.SourceMap, quote file: source_map.FileId,
+{
+    use luna_base.emit_diag;
+    let tokens = luna_lex.tokenize_file<map, file>(strings)# {
+        emit_diag(_) => std.panic.panic("lex error"),
+    }
+    let stream = tokens.unwrap();
+    let tree = luna_syntax.parse_file(stream.ref, strings)# {
+        emit_diag(_) => std.panic.panic("parse error"),
+    }
+    luna_syntax.RetainedTree.capture<map, file>(tree).unwrap()
+}
+
+test resolve_syntax_budget_preserves_tokens_when_columns_do_not_fit {
+    var cache = ast_cache.SyntaxCache.new();
+    var strings = luna_base.StringPool.new();
+    var map = source_map.SourceMap.new();
+    let source = "pub fn length(n: u32) -> u32 { n + 5u32 }";
+    let first = map.add("a.fl", source);
+    let second = map.add("b.fl", source);
+    let one = saved_tree<map.ref, first>(strings.ref);
+    let two = saved_tree<map.ref, second>(strings.ref);
+    let limit = one.ref.storage_bytes();
+    cache.remember(first, one, limit);
+    std.panic.assert_eq(cache.bytes, limit);
+    cache.remember(second, two, limit);
+    std.panic.assert(cache.bytes <= limit);
+    var next = source_map.SourceMap.new();
+    let a = next.add("a.fl", source);
+    let b = next.add("b.fl", source);
+    std.panic.assert(cache.restore<next.ref, a>(strings.ref).is_some());
+    std.panic.assert(cache.restore<next.ref, a>(strings.ref).is_none());
+    std.panic.assert(cache.restore<next.ref, b>(strings.ref).is_some());
+    std.panic.assert_eq(cache.bytes, 0usize);
+    cache.remember(first, saved_tree<map.ref, first>(strings.ref), 1usize);
+    std.panic.assert_eq(cache.bytes, 0usize);
+}
+
+test resolve_syntax_replay_joins_before_consumption_and_skips_changed_sources {
+    use assemble.stop_resolution;
+    var strings = luna_base.StringPool.new();
+    var old = source_map.SourceMap.new();
+    var next = source_map.SourceMap.new();
+    var cache = ast_cache.SyntaxCache.new();
+    let source = "pub fn length(n: u32) -> u32 { n + 5u32 }";
+    let n = 150usize;
+    var limit = 0usize;
+    for i in 0usize..n {
+        let path = std.fmt.format("part{}.fl", i);
+        let file = old.add(path.as_str(), source);
+        let _ = next.add(path.as_str(), if i == 42usize { "pub fn changed() {}" } else { source });
+        if i == 0usize {
+            let sample = luna_syntax.RetainedTokens.take(saved_tree<old.ref, file>(strings.ref));
+            limit = n * sample.ref.storage_bytes();
+        }
+        cache.remember(file, saved_tree<old.ref, file>(strings.ref), limit);
+    }
+    std.panic.assert_eq(cache.bytes, limit);
+    cache.prepare(next.ref, strings.ref, 1u16)# {
+        stop_resolution() => std.panic.panic("serial replay must remain lazy"),
+    }
+    var batches = 0usize;
+    cache.prepare(next.ref, strings.ref, 4u16)# {
+        stop_resolution() => {
+            batches += 1usize;
+            batches == 2usize
+        },
+    }
+    std.panic.assert_eq(batches, 2usize);
+    std.panic.assert(cache.bytes > limit);
+    for i in 0usize..n {
+        let file = source_map.FileId.from_raw(i.as(u32)).unwrap();
+        let tree = cache.restore<next.ref, file>(strings.ref);
+        if tree is restored? do {
+            std.panic.assert(i != 42usize);
+            std.panic.assert_eq(restored.ref.reused_count(), 0usize);
+        } else {
+            std.panic.assert_eq(i, 42usize);
+        }
+        std.panic.assert(cache.restore<next.ref, file>(strings.ref).is_none());
+    }
+    std.panic.assert_eq(cache.bytes, 0usize);
+}
+
 test manifest_rejects_unsupported_items_and_suffixes_at_their_source {
     var issue = manifest.ManifestIssue {}
     let source = "use missing.*; pub const PACKAGE = { name: \"demo\" }";

@@ -6,13 +6,18 @@ pub use assemble.{
     ResolvedPackageSetWithAsts,
     build_package_set_base,
     build_package_set_base_with_asts,
+    build_package_set_observed,
     extend_package_set,
     extend_package_set_owned,
+    extend_package_set_observed,
+    stop_resolution,
     resolve_file,
 }
-pub use ast_cache.ParsedAstCache;
+pub use ast_cache.{ParsedAstCache, SyntaxCache}
+pub use binding_names.BindingIndex;
 pub use construction.{MacroInput, MacroProvider, MacroRegistry}
 pub use expansion.ExpansionRecord;
+pub use graph_inputs.GraphInputs;
 pub use macros.{
     MacroBudget,
     MacroCallKind,
@@ -38,6 +43,7 @@ pub use manifest.{
     resolve_workspace_graph,
 }
 pub use origins.restore_expansion_diagnostics;
+pub use paths.editor_path;
 pub use scopes.{
     BindingTarget,
     ExportEntry,

@@ -380,6 +380,18 @@ pub struct HirPatRow {
 
 derive Clone, Copy, Eq, Debug, SoaRecord for HirPatRow;
 
+-- Cold editor data for block-local imports. The original storage
+-- stack is scoped to lowering. Retain resolved identities only when
+-- building navigation, never in compilation hashes or artifact images.
+pub struct LocalUse {
+    pub name: SymId,
+    pub target: luna_resolve.BindingTarget,
+    pub begin: u32,
+    pub end: u32,
+}
+
+derive Clone, Copy for LocalUse;
+
 pub struct FileHir
 where
     .A: Type = DefaultAllocator,
@@ -404,6 +416,8 @@ where
     -- They never participate in result identity or declaration hashes.
     spellings: Vec<Tuple<ModuleId, SymId>, .A = A, .allocator = allocator>,
     unresolved: Vec<Tuple<HirNodeId, ModuleId>, .A = A, .allocator = allocator>,
+
+    local_uses: Vec<LocalUse, .A = A, .allocator = allocator>,
 
     -- Cold attribute lists attached to non-owner member clauses (`.field`,
     -- `.union_variant`, `.enum_variant`, `.parameter`, `.clause_parameter`)
@@ -431,6 +445,59 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub fn local_uses_slice(*self) -> &self.local_uses.buffer() Slice<LocalUse> =
+        self.local_uses.as_slice();
+
+    -- The owner is about to freeze this snapshot. Compaction can move
+    -- every column, so callers must release all outstanding slices first.
+    pub fn try_compact(*self) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.nodes.buffer(), alloc)
+            and kill(self.exprs.buffer()) and kill(self.pats.buffer())
+            and kill(self.line_starts.buffer()) and kill(self.spellings.buffer())
+            and kill(self.unresolved.buffer()) and kill(self.local_uses.buffer())
+            and kill(self.member_attrs.buffer()) and kill(self.origins.buffer())
+            and kill(self.views.buffer()) and kill(self.other_spans.buffer())
+            and kill(self.owners.buffer()) and kill(self.extra.buffer())
+            and kill(self.expr_spans.buffer()) and kill(self.pat_spans.buffer()),
+    {
+        self.line_starts.try_shrink_to_fit()!;
+        self.spellings.try_shrink_to_fit()!;
+        self.unresolved.try_shrink_to_fit()!;
+        self.local_uses.try_shrink_to_fit()!;
+        self.member_attrs.try_shrink_to_fit()!;
+        self.origins.try_shrink_to_fit()!;
+        self.nodes.try_shrink_to_fit()!;
+        self.views.try_shrink_to_fit()!;
+        self.other_spans.try_shrink_to_fit()!;
+        self.owners.try_shrink_to_fit()!;
+        self.exprs.try_shrink_to_fit()!;
+        self.pats.try_shrink_to_fit()!;
+        self.extra.try_shrink_to_fit()!;
+        self.expr_spans.try_shrink_to_fit()!;
+        self.pat_spans.try_shrink_to_fit()!;
+    }
+
+    -- Account for allocated capacity, including unused slots retained
+    -- between revisions. SoA layouts include alignment padding between columns and at the end.
+    pub fn storage_bytes(*self) -> usize {
+        self.line_starts.capacity() * Type.size_of(u32)
+            + self.spellings.capacity() * Type.size_of(Tuple<ModuleId, SymId>)
+            + self.unresolved.capacity() * Type.size_of(Tuple<HirNodeId, ModuleId>)
+            + self.local_uses.capacity() * Type.size_of(LocalUse)
+            + self.member_attrs.capacity() * Type.size_of(Tuple<HirNodeId, ExtraSlice>)
+            + self.origins.capacity() * Type.size_of(Tuple<usize, u32>)
+            + self.nodes.allocated_bytes()
+            + self.views.capacity() * Type.size_of(HirTakeView)
+            + self.other_spans.capacity() * Type.size_of(ItemRelSpan)
+            + self.owners.capacity() * Type.size_of(HirOwnerRecord)
+            + self.exprs.allocated_bytes()
+            + self.pats.allocated_bytes()
+            + self.extra.capacity() * Type.size_of(u32)
+            + self.expr_spans.capacity() * Type.size_of(ItemRelSpan)
+            + self.pat_spans.capacity() * Type.size_of(ItemRelSpan)
+    }
+
     pub spec fn owners_view(*self) -> MemoryView {
         self.owners.buffer()
     }
@@ -448,6 +515,7 @@ where
             line_starts: Vec<u32, .A = A, .allocator = alloc>.new(),
             spellings: Vec<Tuple<ModuleId, SymId>, .A = A, .allocator = alloc>.new(),
             unresolved: Vec<Tuple<HirNodeId, ModuleId>, .A = A, .allocator = alloc>.new(),
+            local_uses: Vec<LocalUse, .A = A, .allocator = alloc>.new(),
             member_attrs: Vec<Tuple<HirNodeId, ExtraSlice>, .A = A, .allocator = alloc>.new(),
             origins: Vec<Tuple<usize, u32>, .A = A, .allocator = alloc>.new(),
             nodes: SoaVec<Link, .A = A, .allocator = alloc>.new(),

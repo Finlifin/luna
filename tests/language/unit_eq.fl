@@ -1,0 +1,20 @@
+use std.prelude.*;
+
+struct Marker { tag: void }
+struct Item { marker: Marker, n: u32 }
+derive Clone, Copy, Eq for Marker;
+derive Clone, Copy, Eq for Item;
+
+pure comptime fn compare_units(a: void, b: void) -> bool {
+    a.as(ComptimeEq).eq(b)
+}
+
+test unit_equality_is_available_to_generic_and_derived_comparisons {
+    const equal = compare_units((), ());
+    std.panic.assert(equal);
+    let unit: void = ();
+    std.panic.assert(unit.as(Eq).eq(unit.ref));
+    let marker = Marker { tag: () }
+    std.panic.assert(marker == Marker { tag: () });
+    std.panic.assert(Item { marker: marker, n: 1u32 } != Item { marker: marker, n: 2u32 });
+}

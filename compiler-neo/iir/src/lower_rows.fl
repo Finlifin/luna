@@ -93,7 +93,7 @@ fn replace_first(pool: *SemanticPool, core: TermId, tag: RawTermTag, first: Term
 fn subst_holes(term: TermId, repls: Slice<TermId>, depth: u32) -> !IirVerifyErr TermId
 where
     quote fc: *Fcu,
-    requires separated(fc.pool, fc.pool.bindings_view(), repls),
+    requires separated(union_view(fc.pool, fc.pool.bindings_view()), repls),
     outcomes modify(fc.pool, .external) and kill(fc.pool.bindings_view()) and read(repls) and heap_effect(),
 {
     let pool = fc.pool;

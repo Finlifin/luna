@@ -1013,12 +1013,14 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
 
         if self.checking_inline.* {
+            -- Generic observation is the only proof of both arms, including
+            -- a statically untaken arm. Prune only in the deferred pass.
             -- Inside a deferred `inline for` body, a plain boolean `inline if`
             -- whose condition is already decided by `known_instance_bool` (such
             -- as `Self.is_byte_packed() and Type.align_of(fty) > 1usize` on a
             -- non-byte-packed generic struct) can still prune its dead branch
             -- without evaluating open loop variables in the comptime VM.
-            if self.checking_inline_loop.* and self.kind(id) == .if_expr {
+            if self.checking_inline_loop.* and not self.observing_inline.* and self.kind(id) == .if_expr {
                 let control = self.node(id);
                 let yes = self.child(control, 1usize)!;
                 if not (self.node(yes).element matches .pattern(_) or .clause(.match_arm)) {
@@ -1619,6 +1621,18 @@ test unrolled_inline_for_skips_contradictory_inline_if_observation_and_keeps_gen
         "    acc "
         "}";
     std.panic.assert(expr_tests.program(bad, code.ref, .builtin_protocols = true).is_err());
+}
+
+test empty_inline_for_still_checks_the_unselected_branch {
+    var code = 0u16;
+    let bad =
+        "fn empty() { "
+        "    inline for _ in 0usize..0usize { "
+        "        let value: u32 = inline if false { true } else { 1u32 }; "
+        "    } "
+        "}";
+    std.panic.assert(expr_tests.program(bad, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
 }
 
 test inline_is_do_folds_symbols_and_booleans_but_checks_unselected_arms {

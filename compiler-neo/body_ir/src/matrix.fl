@@ -92,6 +92,7 @@ derive Clone, Copy for Row;
 struct Matrix where A :- Allocator, quote alloc: lift *A {
     body: *BodyIr<.A = A, .allocator = alloc>,
     subject: TypeRef,
+    paths: Vec<u32, .A = A, .allocator = alloc>,
     probes: Vec<Probe, .A = A, .allocator = alloc>,
     domains: Slice<VariantDomain>,
     errors: Slice<TermId>,
@@ -182,10 +183,15 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     fn descend(*self, path: ExtraSlice, part: Projection) -> ![AllocErr, BodyErr] ExtraSlice {
-        let words = self.body.*.extra;
+        -- A wildcard, an eliminated row or a shared continuation can
+        -- leave a projection with no owner. Keep these provisional paths
+        -- out of the body. The leading word caches the published offset
+        -- when a decision first retains this exact path.
+        let words = self.paths;
         return error BodyErr.InvalidPattern while not part.valid(self.body.*.expr_count());
-        let range = room(words.len(), path.len_usize() + part.width())!;
-        words.try_reserve(range.len_usize())!;
+        let range = room(words.len() + 1usize, path.len_usize() + part.width())!;
+        words.try_reserve(range.len_usize() + 1usize)!;
+        words.try_push(u32.MAX)!;
         for i in path.start_usize()..path.end_usize() {
             let word = words.get(i).unwrap();
             words.try_push(word)!;
@@ -570,6 +576,7 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
         var matrix = Matrix<A, alloc> {
             body: self.body,
             subject: subject,
+            paths: Vec<u32, .A = A, .allocator = alloc>.new(),
             probes: Vec<Probe, .A = A, .allocator = alloc>.new(),
             domains: domains,
             errors: errors,

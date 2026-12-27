@@ -219,6 +219,7 @@ pub fn eval_frozen(
     .input: ?UnitInput = null,
     .caller: ?DeclId = null,
     .next_site: ?*u32 = null,
+    .instance: ?TermId = null,
 ) -> #emit_diag !ElabErr TermId
 where
     quote fc: *Fcu,
@@ -239,7 +240,7 @@ where
     let span = body_span(scoped_input, body.owner.*, origin);
     var events = Vec<Event>.new();
     var generated: ?SynthDefinition = null;
-    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, scoped_input, generated.ref);
+    let outcome = run<fc, pt, unit.ref, body, budget>(args, memo, events.ref, scoped_input, generated.ref, .instance = instance);
     flush_source_diags(unit.ref)#!;
     let result = send<fc>(events.ref, origin, span, outcome)#!;
     var keys = Vec<SynthDefinition>.new();

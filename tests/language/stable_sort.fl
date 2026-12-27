@@ -1,0 +1,54 @@
+use std.prelude.*;
+
+test stable_sort_merges_interleaved_runs_with_equal_keys {
+    var values = Array<usize, 513usize>.from_repeat(0usize);
+    for n in [0usize, 1usize, 2usize, 3usize, 15usize, 16usize, 17usize, 255usize, 512usize, 513usize] {
+        for i in 0usize..n {
+            values[i].* = i;
+        }
+        let s = values.as_slice().slice(0usize, n).unwrap();
+        s.ref.sort_by(|a: *usize, b: *usize| -> Order {
+            let x = (a.* * 137usize) % 31usize;
+            let y = (b.* * 137usize) % 31usize;
+            x.cmp(y.ref)
+        });
+        var cursor = 0usize;
+        for key in 0usize..31usize {
+            for i in 0usize..n {
+                continue while (i * 137usize) % 31usize != key;
+                std.panic.assert_eq(s[cursor].*, i);
+                cursor += 1usize;
+            }
+        }
+        std.panic.assert_eq(cursor, n);
+    }
+}
+
+test stable_sort_respects_boundaries_and_descending_order {
+    var values = [9usize, 1usize, 3usize, 5usize, 7usize, 0usize, 2usize, 4usize, 6usize, 8usize];
+    var part = values.as_slice().slice(1usize, 9usize).unwrap();
+    part.ref.sort();
+    for i in 0usize..8usize {
+        std.panic.assert_eq(part[i].*, i);
+    }
+    part.ref.sort_by(|a: *usize, b: *usize| -> Order { b.cmp(a) });
+    for i in 0usize..8usize {
+        std.panic.assert_eq(part[i].*, 7usize - i);
+    }
+    std.panic.assert_eq(values[0usize].*, 9usize);
+    std.panic.assert_eq(values[9usize].*, 8usize);
+}
+
+test stable_sort_interleaved_halves {
+    var v = Vec<usize>.new();
+    for i in 0usize..8192usize {
+        v.push(i * 2usize);
+    }
+    for i in 0usize..8192usize {
+        v.push(i * 2usize + 1usize);
+    }
+    v.as_slice().sort();
+    for i in 0usize..v.len() {
+        std.panic.assert_eq(v[i].*, i);
+    }
+}

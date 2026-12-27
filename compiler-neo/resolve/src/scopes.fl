@@ -239,6 +239,7 @@ pub enum ResolveErr {
     MacroFailed(MacroErr),
     TooManyDeclarations,
     IoFailed,
+    Cancelled,
 }
 
 derive Clone, Copy, Eq, Debug for ResolveErr;
@@ -304,6 +305,88 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
 
     pub fn package_root(*self, pkg: PackageId) -> ?ModuleId {
         self.roots.get(pkg)
+    }
+
+    -- Compare the entire resolver namespace. A changed spelling with
+    -- identical declaration and export targets invalidates the package
+    -- and its users. Any structural change invalidates all cached IDs.
+    -- The graph assigns IDs in dependency order; the sysroot prefix is
+    -- special and must be rejected separately by the driver.
+    pub fn binding_prefix(*self, prior: *Self) -> ?usize {
+        var prefix = usize.MAX;
+        -- This validates both coordinate systems, call/definition
+        -- identity and external include evidence. The driver also
+        -- compares the name and bytes of every generated snapshot.
+        return null while self.expansions.len() != prior.expansions.len();
+        for i in 0usize..self.expansions.len() {
+            return null while self.expansions.get(i) != prior.expansions.get(i);
+        }
+        return null while self.modules.len() != prior.modules.len()
+            or self.files.len() != prior.files.len()
+            or self.items.len() != prior.items.len()
+            or self.item_ranges.len() != prior.item_ranges.len()
+            or self.slots.len() != prior.slots.len()
+            or self.roots.len() != prior.roots.len()
+            or self.implicit_packages.len() != prior.implicit_packages.len()
+            or self.globs.len() != prior.globs.len()
+            or self.providers.len() != prior.providers.len();
+
+        for i in 0usize..self.modules.len() {
+            return null while self.modules.get(i) != prior.modules.get(i);
+        }
+        for i in 0usize..self.files.len() {
+            return null while self.files.get(i) != prior.files.get(i);
+        }
+        for i in 0usize..self.items.len() {
+            let a = self.items.get(i).unwrap();
+            let b = prior.items.get(i).unwrap();
+            return null while a.mount_scope != b.mount_scope or a.mount_parent != b.mount_parent;
+            if a.canonical != b.canonical {
+                let lhs = a.canonical?;
+                let rhs = b.canonical?;
+                return null while lhs.module != rhs.module;
+                prefix = prefix.min(self.get(lhs.module)?.pkg.index());
+            }
+        }
+        for i in 0usize..self.item_ranges.len() {
+            let a = self.item_ranges.get(i).unwrap();
+            let b = prior.item_ranges.get(i).unwrap();
+            return null while a.file != b.file or a.items != b.items;
+        }
+        for i in 0usize..self.slots.len() {
+            let lhs = self.slots.key_at(i)?;
+            let rhs = prior.slots.key_at(i)?;
+            return null while lhs.module != rhs.module;
+            if lhs.name != rhs.name {
+                prefix = prefix.min(self.get(lhs.module)?.pkg.index());
+            }
+            let a = self.slots.value_at(i).unwrap().*;
+            let b = prior.slots.value_at(i).unwrap().*;
+            return null while a.entry != b.entry or a.owner != b.owner or a.recovered != b.recovered;
+        }
+        for i in 0usize..self.roots.len() {
+            return null while self.roots.key_at(i) != prior.roots.key_at(i)
+                or self.roots.value_at(i).unwrap().* != prior.roots.value_at(i).unwrap().*;
+        }
+        for i in 0usize..self.implicit_packages.len() {
+            return null while self.implicit_packages.key_at(i) != prior.implicit_packages.key_at(i)
+                or self.implicit_packages.value_at(i).unwrap().* != prior.implicit_packages.value_at(i).unwrap().*;
+        }
+        for i in 0usize..self.globs.len() {
+            return null while self.globs.get(i) != prior.globs.get(i);
+        }
+        for i in 0usize..self.providers.len() {
+            return null while self.providers.get(i) != prior.providers.get(i);
+        }
+        prefix
+    }
+
+    pub fn original_span(*self, span: DiagSpan) -> DiagSpan {
+        origins.original(span, self.expansions.as_slice())
+    }
+
+    pub fn expanded_span(*self, span: DiagSpan) -> DiagSpan {
+        origins.expanded(span, self.expansions.as_slice())
     }
 
     pub fn expanded_file(*self, input: FileId) -> FileId {
@@ -477,7 +560,13 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         }
     }
 
-    fn lookup_one(*self, caller: ModuleId, scope: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?Slot {
+    fn lookup_one(
+        *self,
+        caller: ModuleId,
+        scope: ModuleId,
+        name: SymId,
+        track: bool,
+    ) -> ![AllocErr, ResolveErr] ?Slot {
         if self.slots.get(ExportSlotKey { module: scope, name: name }) is hit? do {
             return error ResolveErr.PrivateImport while not self.visible(caller, scope, hit);
             return hit;
@@ -485,7 +574,9 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
 
         -- A later local declaration shadows both glob and parent hits.
         -- Subscribe before searching either, including package fallbacks.
-        self.watch_absence(caller, scope, name)!;
+        if track {
+            self.watch_absence(caller, scope, name)!;
+        }
         var result: ?Slot = null;
         var cur = self.glob_head(scope);
         while cur != u32.MAX {
@@ -500,7 +591,9 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
                 null => false,
             }
             if not visible {
-                self.watch_absence(caller, edge.source, name)!;
+                if track {
+                    self.watch_absence(caller, edge.source, name)!;
+                }
                 continue;
             }
 
@@ -514,11 +607,11 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         result
     }
 
-    fn lexical(*self, caller: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?Slot {
+    fn lexical(*self, caller: ModuleId, name: SymId, .track: bool = true) -> ![AllocErr, ResolveErr] ?Slot {
         var scope = caller;
         while true {
             let meta? = self.get(scope) else { return error ResolveErr.UnknownModule; }
-            let found = self.lookup_one(caller, scope, name)!;
+            let found = self.lookup_one(caller, scope, name, track)!;
             return found while found.is_some();
             let parent? = meta.parent else {
                 -- A qualified path can name the current package. An explicit

@@ -63,14 +63,7 @@ fn local_meta(t: TypeRef, .mutable: bool = true) -> LocalMeta =
     }
 
 fn set_fn_sig(fc: *Fcu, decl: DeclId, params: Slice<TermId>, ret: TermId, .pure_fn: bool = false) {
-    var words = Vec<u32>.new();
-    words.push(ret.raw_u32());
-    words.push(params.len().as(u32));
-    for i in 0usize..params.len() {
-        words.push(params[i].*.raw_u32());
-        words.push(2u32);
-    }
-    let raw = fc.pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    let raw = make_fn_sig_exact(fc, params, ret);
     let sig = if pure_fn { fc.pool.alloc_term(RawTermTag.pure_function, raw.raw_u32()) } else { raw }
     std.panic.assert(fc.decls.set_signature(decl, TypeId.from_term(fc.pool, sig).unwrap()));
 }
@@ -2272,12 +2265,32 @@ test wave14_contracts_accept_optional_pointer_calls_and_indexed_trait_effect_wit
 }
 
 -- ── Wave 17B (Verify false-positive elimination + strict soundness controls) ──
-fn make_fn_sig_exact(fc: *Fcu, params: Slice<TermId>, ret: TermId) -> TermId {
+fn make_fn_sig_exact(
+    fc: *Fcu,
+    params: Slice<TermId>,
+    ret: TermId,
+    .is_comptime: bool = false,
+) -> TermId {
     var words = Vec<u32>.new();
     words.push(ret.raw_u32());
     words.push(params.len().as(u32));
     for i in 0usize..params.len() {
         words.push(params[i].*.raw_u32());
+    }
+    -- The two-bit sorts follow all parameter types. A further word
+    -- would be interpreted as a foreign ABI symbol.
+    var packed = 0u32;
+    for i in 0usize..params.len() {
+        let sort = when {
+            params[i].* == TermId.ty_type => 0u32,
+            is_comptime => 1u32,
+            else => 2u32,
+        }
+        packed += sort.wrapping_shl((i % 16usize * 2usize).as(u32));
+        if i % 16usize == 15usize or i + 1usize == params.len() {
+            words.push(packed);
+            packed = 0u32;
+        }
     }
     fc.pool.intern(RawTermTag.function, 0u32, words.as_slice())
 }
@@ -4959,7 +4972,8 @@ test wave21a_rc3_indirect_return_galois_dual_global_quote_and_slice_unwrap {
     std.panic.assert(fc.decls.set_fields(soa_decl, [TermId.ty_usize].as_slice()));
     let soa_t = pool.application(RawTermTag.nominal, soa_decl, [t_param].as_slice());
     let ptr_soa_t = pool.alloc_term(RawTermTag.pointer, soa_t.raw_u32());
-    let field_sym = pool.alloc_term(RawTermTag.val_symbol, 1u32);
+    let field = fc.strings.intern("value").unwrap();
+    let field_sym = pool.alloc_term(RawTermTag.val_symbol, field.raw_u32());
     let ftype_t =
         pool.intern(RawTermTag.field_type, 0u32, [t_param.raw_u32(), field_sym.raw_u32()].as_slice());
     let opt_ftype = pool.alloc_term(RawTermTag.optional, ftype_t.raw_u32());
@@ -9465,6 +9479,20 @@ test wave32a_optional_take_cell_replacement_and_spec_fn_observer {
     std.panic.assert(d_pure_ro.behavior.purity == 0u8 and d_pure_ro.default_bound);
     let d_spec_mut = orc.resolve(fc, spec_caller, mut_callee).unwrap();
     std.panic.assert(d_spec_mut.behavior.purity == 0u8 and d_spec_mut.default_bound);
+
+    -- A peer spec can finish before or after its caller, even for two
+    -- methods in the same module. A proven body can terminate without
+    -- promising termination to consumers of the public declaration.
+    let peer = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_source(peer, wave21a_source(pkg0, 0u32, peer, .is_spec = true)));
+    std.panic.assert(fc.decls.set_signature(peer, TypeId.from_term(pool, fn_sig).unwrap()));
+    let before = orc.resolve(fc, spec_caller, peer).unwrap();
+    ro_cert.summary.flags.is_spec = true;
+    ro_cert.summary.flags.terminates = true;
+    publish_cert(fc, peer, ro_cert.ref);
+    let after = orc.resolve(fc, spec_caller, peer).unwrap();
+    std.panic.assert(before.behavior.flags.is_spec and not before.behavior.flags.terminates);
+    std.panic.assert(before.behavior == after.behavior);
 }
 
 test wave32a_scalar_flow_comptime_value_and_closure_quote_env_borrow {
@@ -14649,18 +14677,13 @@ test p0_comptime_value_ref_receiver_mutation_havocs_sequence_length {
     let usize_t = ty(TermId.ty_usize);
     let void_t = ty(TermId.ty_void);
     let list_decl = fc.decls.add(.exported = true);
-    let list_u64 = ty(pool.intern(RawTermTag.nominal, list_decl.raw_u32(), [TermId.ty_u64.raw_u32()].as_slice()));
+    let list_u64 = ty(pool.application(RawTermTag.nominal, list_decl, [TermId.ty_u64].as_slice()));
 
     -- Impure comptime helper `push(self: List<u64>, v: u64) -> void` (value-ref receiver, no `address_of`).
     let push_fn = fc.decls.add(.exported = true);
-    let push_raw =
-        pool
-            .intern(
-                RawTermTag.function,
-                0u32,
-                [TermId.ty_void.raw_u32(), 2u32, list_u64.core.raw_u32(), 2u32, TermId.ty_u64.raw_u32(), 2u32]
-                    .as_slice(),
-            );
+    let push_raw = make_fn_sig_exact(
+        fc, [list_u64.core, TermId.ty_u64].as_slice(), TermId.ty_void, .is_comptime = true,
+    );
     let push_sig = pool.alloc_term(RawTermTag.comptime_function, push_raw.raw_u32());
     std.panic.assert(fc.decls.set_signature(push_fn, TypeId.from_term(pool, push_sig).unwrap()));
 
@@ -14844,4 +14867,77 @@ test gc_lyndon_distinct_stack_owning_buffers_accepts_owned_and_rejects_same_or_p
     std
         .panic
         .assert(not alias_domain.distinct_stack_owning_buffers(fc, body.ref, pa, pp, .drop_trait = drop_tr));
+}
+
+test witnessed_pointer_uses_the_declared_formal_not_evaluation_order {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr = ptr_of(fc, TermId.ty_u32);
+    let next = fc.pool.try_bound(0u32, 1u32, 2u32).unwrap();
+    let words = [ptr.core.raw_u32(), TermId.ty_reachability.raw_u32(), next.raw_u32()];
+    let result = fc.pool.intern(RawTermTag.refinement, 0u32, words.as_slice());
+    let name = fc.strings.intern("choose").unwrap();
+    let iface = fc.decls.add();
+    let req = fc.decls.add(.name = name);
+    let owner = fc.decls.add();
+    let method = fc.decls.add(.name = name);
+    std.panic.assert(fc.decls.set_associated(iface, [req].as_slice()));
+    std.panic.assert(fc.decls.set_associated(owner, [method].as_slice()));
+    var idx = ImplIndexBuilder.new();
+    let entry = ImplEntry {
+        impl_decl: owner,
+        trait_decl: iface,
+        subject: TermId.ty_u32,
+        phase: .runtime,
+    }
+    std.panic.assert(idx.add_for(fc.pool, entry));
+    fc.impl_index.* = idx.freeze();
+    let sig = make_fn_sig_exact(fc, [ptr.core, ptr.core].as_slice(), result);
+    std.panic.assert(fc.decls.set_signature(req, TypeId.from_term(fc.pool, sig).unwrap()));
+
+    -- Both arguments are pointers. The second formal is evaluated
+    -- first, and an unrelated trait can have a method of the same name.
+    let alien = fc.decls.add(.name = name);
+    std.panic.assert(fc.decls.set_signature(alien, TypeId.from_term(fc.pool, sig).unwrap()));
+    for mode in 0u32..3u32 {
+        var b = BodyIrBuilder.new(fc.decls.add());
+        let p = b.push_local(param_meta(ptr)).unwrap();
+        let q = b.push_local(param_meta(ptr)).unwrap();
+        let subject = ty(TermId.ty_u32);
+        var witness = witness_rec(subject, iface);
+        witness.kind = .frozen_impl(owner);
+        let slot = b.push_witness(witness).unwrap();
+        let member = mode match { 0u32 => req, 1u32 => method, _ => alien, }
+        let head = b.packet_expr(
+            RawOp.trait_method,
+            .decl(member),
+            [BodyOperand.decl(iface), .word(0u32), .word(0u32), .ty(subject)].as_slice(),
+            ty(sig),
+        ).unwrap();
+        let second = b.local_read(q).unwrap();
+        let first = b.local_read(p).unwrap();
+        let args = [
+            BodyOperand.absent,
+            .word(2u32),
+            .word(0u32),
+            .env(luna_pool.RuntimeEnvId.empty),
+            .expr(head),
+            .word(256u32),
+            .expr(second),
+            .word(0u32),
+            .expr(first),
+        ];
+        let call = b.packet_expr(RawOp.call_trait_witness, .witness(slot), args.as_slice(), ptr).unwrap();
+        let body = b.finish(call).unwrap();
+        var roots = Vec<Place>.new();
+        let check = contracts.views(fc.pool, body.ref, call, roots.ref, 0u32, .fc = fc);
+        if mode < 2u32 {
+            check.unwrap();
+            std.panic.assert_eq(roots.len(), 1usize);
+            std.panic.assert_eq(roots.get(0usize).unwrap(), Place { root: .param, ordinal: 1u32 });
+        } else {
+            std.panic.assert(check matches error VerifyErr.CfgMalformed);
+            std.panic.assert(roots.is_empty());
+        }
+    }
 }

@@ -721,7 +721,15 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     value
                 }
                 let origin = if self.checking_contract.* {
-                    spec_views.contract_origin(binder.ref, raw)!
+                    if self.spec_call.* is call? do {
+                        if call.binds_impl {
+                            spec_views.replayed_origin(fc, call.contract_frame, raw)!
+                        } else {
+                            spec_views.contract_origin(binder.ref, raw)!
+                        }
+                    } else {
+                        spec_views.contract_origin(binder.ref, raw)!
+                    }
                 } else {
                     raw
                 }

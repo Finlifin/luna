@@ -57,7 +57,19 @@ fn cycle(fc: *Fcu, stack: *Vec<Work>, id: DeclId, at: DiagSpan) {
     fc.report(diag);
 }
 
-fn initializers(fc: *Fcu, inputs: Slice<UnitInput>, fuel: u64, .dirty: ?Slice<bool> = null) -> !DriverErr void {
+fn initializers(
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    fuel: u64,
+    .dirty: ?Slice<bool> = null,
+    .cancel: ?*cancellation.Token = null,
+) -> !DriverErr void {
+    let started = timings.analysis_start();
+    var traversal_us = 0u64;
+    var methods_us = 0u64;
+    var constants_us = 0u64;
+    var methods = 0usize;
+    var constants = 0usize;
     let base = fc.decls.first_local().as(usize);
     var pt = PerThread<fc>.new(0u16);
     var state = Vec<InitState>.new();
@@ -66,6 +78,7 @@ fn initializers(fc: *Fcu, inputs: Slice<UnitInput>, fuel: u64, .dirty: ?Slice<bo
     var stack = Vec<Work>.new();
 
     for i in 0usize..inputs.len() {
+        cancellation.checkpoint(cancel)!;
         let input = inputs[i].*;
 
         -- Keep the dense owner mapping for dependencies newly referenced by
@@ -83,6 +96,9 @@ fn initializers(fc: *Fcu, inputs: Slice<UnitInput>, fuel: u64, .dirty: ?Slice<bo
         -- A generator is a compile-time dependency even when its caller
         -- will only run at runtime. Its body must precede the splice.
         for k in 0usize..input.hir.node_count() {
+            if k % 1024usize == 0usize {
+                cancellation.checkpoint(cancel)!;
+            }
             let node = input.hir.node(HirNodeId.new(k).unwrap()).unwrap();
             let splice = node.element match {
                 .expr(e) => input.hir.expr_tag(e) == .code_splice,
@@ -135,7 +151,12 @@ fn initializers(fc: *Fcu, inputs: Slice<UnitInput>, fuel: u64, .dirty: ?Slice<bo
         }
     }
 
+    let discovery_us = timings.PhaseTimings.elapsed_us(started);
+    let roots = stack.len();
     while stack.pop() is job? do {
+        -- Stop between declarations. An active evaluator finishes its own
+        -- transaction before a cancelled traversal releases the DFS stack.
+        cancellation.checkpoint(cancel)!;
         let id = job.id;
         continue while id.index() < base;
 
@@ -157,12 +178,25 @@ fn initializers(fc: *Fcu, inputs: Slice<UnitInput>, fuel: u64, .dirty: ?Slice<bo
         let root? = owner.body else { continue; }
 
         if job.finish {
+            let before = if started.is_some() { std.time.Instant.now() } else { null }
             let outcome = if constant {
                 ensure_const_val(pt.ref, input, id, fuel)
             } else {
                 ensure_fn_body(pt.ref, input, id)
             }
 
+            if before.is_some() {
+                let elapsed = timings.PhaseTimings.elapsed_us(before);
+                if constant {
+                    constants += 1usize;
+                    constants_us += elapsed;
+                    timings.analysis_unit("constant", elapsed, fc, input, id);
+                } else {
+                    methods += 1usize;
+                    methods_us += elapsed;
+                    timings.analysis_unit("function", elapsed, fc, input, id);
+                }
+            }
             let _ = outcome! {
                 _ => {
                     failed = true;
@@ -193,10 +227,20 @@ fn initializers(fc: *Fcu, inputs: Slice<UnitInput>, fuel: u64, .dirty: ?Slice<bo
 
         state[index].* = .active;
         stack.push(Work { id: id, caller: job.caller, finish: true });
+        let before = if started.is_some() { std.time.Instant.now() } else { null }
         let deps = initializer_dependencies(pt.ref, input, root, .owner = id);
+        traversal_us += timings.PhaseTimings.elapsed_us(before);
 
         for k in 0usize..deps.len() {
             stack.push(Work { id: deps.get(k).unwrap(), caller: index });
+        }
+    }
+    if started.is_some() {
+        eprintln(
+            "[analysis] roots={} discovery_us={} traversal_us={} constants={} constants_us={} functions={} functions_us={}",
+            roots, discovery_us, traversal_us, constants, constants_us, methods, methods_us,
+        )! {
+            _ => {},
         }
     }
     return error DriverErr.CompilationFailed while failed;

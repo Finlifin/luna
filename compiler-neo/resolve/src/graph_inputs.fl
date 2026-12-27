@@ -1,0 +1,232 @@
+{-
+    A workspace is selected by more than its final list of packages. Remember
+    unsuccessful ancestor probes, the directory listings used by globs and the
+    actual manifest text passed to the evaluator. The caller additionally
+    checks the request, current directory and editor input generation.
+-}
+use luna_base.{Blake3Hasher, Digest128, Digest256}
+use std.collections.HashMap;
+use std.fs.{DirEntry, Metadata}
+use std.prelude.*;
+use vfs_kit.Vfs;
+
+enum EntryKind {
+    absent,
+    directory,
+    file,
+}
+
+derive Clone, Copy, Eq for EntryKind;
+
+enum Observation {
+    path_present(bool),
+    manifest(usize),
+    large_manifest(Digest128),
+    children(Digest256),
+}
+
+derive Clone, Copy, Eq for Observation;
+
+struct Probe {
+    path: String,
+    observation: Observation,
+}
+
+fn listing(items: Slice<DirEntry>) -> Digest256 {
+    var hash = Blake3Hasher.new();
+    for i in 0usize..items.len() {
+        let entry = items[i];
+        let name = entry.file_name()! {
+            _ => continue,
+        }
+        hash.write_u64(name.len().as(u64));
+        hash.write_str(name);
+        hash.write_u32(entry.is_dir().select(1u32, 0u32));
+        hash.write_u32(entry.is_symlink().select(1u32, 0u32));
+    }
+    hash.finish_256()
+}
+
+fn kind(path: str) -> ?EntryKind {
+    let meta = std.fs.symlink_metadata(path)! {
+        err if err.kind() == std.io.IoErrKind.not_found => return EntryKind.absent,
+        _ => return null,
+    }
+    return EntryKind.directory while meta.is_dir();
+    return EntryKind.file while meta.is_file();
+    null
+}
+
+pub struct GraphInputs {
+    valid: bool = true,
+    probes: Vec<Probe> = Vec<Probe>.new(),
+    kinds: HashMap<String, EntryKind> = HashMap<String, EntryKind>.new(),
+    contents: Vec<String> = Vec<String>.new(),
+    text_bytes: usize = 0usize,
+}
+
+impl GraphInputs {
+    pub fn new() -> Self = Self {}
+
+    pub fn record_presence(*self, path: str, found: bool)
+    where
+        outcomes std.mem.realloc_effect(self, self.probes.buffer(), std.mem.DefaultAllocator.default) and read(path),
+    {
+        self.observe(path, .path_present(found));
+    }
+
+    fn observe(*self, path: str, observation: Observation) {
+        return while not self.valid.*;
+        if self.probes.len() + self.kinds.len() >= 65536usize {
+            self.valid.* = false;
+            return;
+        }
+        self.probes.push(Probe { path: String.from_str(path), observation: observation });
+    }
+
+    -- Every dependency can traverse the same ancestor directories. Only
+    -- coalesce equal observations. A path that changed during discovery
+    -- invalidates the entire witness even if the last probe still matches.
+    fn entry(*self, path: str, value: EntryKind) {
+        return while not self.valid.*;
+        if self.probes.len() + self.kinds.len() >= 65536usize {
+            self.valid.* = false;
+            return;
+        }
+        if self.kinds.insert(String.from_str(path), value) is old? do {
+            if old != value {
+                self.valid.* = false;
+            }
+        }
+    }
+
+    -- Compare bytes directly on warm reads. Bound retained text per
+    -- workspace and keep digest evidence when the budget is exhausted.
+    fn manifest(*self, path: str, text: str) {
+        return while not self.valid.*;
+        if text.len() <= 524288usize - self.text_bytes.* {
+            let index = self.contents.len();
+            self.contents.push(String.from_str(text));
+            self.text_bytes.* += text.len();
+            self.observe(path, .manifest(index));
+        } else {
+            self.observe(path, .large_manifest(Digest128.hash_str(text)));
+        }
+    }
+
+    -- A symlink can change its target independently of the final path.
+    -- Re-run discovery in that case, including all containment checks.
+    fn metadata(*self, path: str, meta: Metadata) {
+        if meta.is_dir() {
+            self.entry(path, .directory);
+        } else if meta.is_file() {
+            self.entry(path, .file);
+        } else {
+            self.valid.* = false;
+        }
+    }
+
+    -- This is only valid for an unchanged overlay generation. Virtual
+    -- children have no disk directory entry to compare against.
+    pub fn current(*self, .vfs: ?*Vfs = null) -> bool {
+        return false while not self.valid.*;
+        for (path, expected) in self.kinds.iter() {
+            return false while kind(path.as_str()) != expected.*;
+        }
+        var disk = Vfs.new();
+        let fs = vfs.unwrap_or(disk.ref);
+        for i in 0usize..self.probes.len() {
+            let probe = self.probes[i];
+            let path = probe.path.as_str();
+            let expected = probe.observation.*;
+            expected match {
+                .path_present(found) => return false while fs.path_exists(path) != found,
+                .manifest(index) => {
+                    let source = fs.read(path)! {
+                        _ => return false,
+                    }
+                    return false while not std.simd.eq_bytes(source.as_slice(), self.contents[index].as_bytes());
+                },
+                .large_manifest(digest) => {
+                    let source = fs.read(path)! {
+                        _ => return false,
+                    }
+                    return false while Digest128.hash_bytes(source.as_slice()) != digest;
+                },
+                .children(digest) => {
+                    let entries = std.fs.read_dir(path)! {
+                        _ => return false,
+                    }
+                    return false while listing(entries.as_slice()) != digest;
+                },
+            }
+        }
+        true
+    }
+}
+
+test manifest_inputs_follow_virtual_members_and_entry_changes {
+    let root = "/virtual-luna-workspace";
+    let umbrella = "/virtual-luna-workspace/umbrella.fl";
+    let pkg = "/virtual-luna-workspace/units/a/package.fl";
+    let src = "/virtual-luna-workspace/units/a/src/main.fl";
+    var fs = Vfs.new(.backing = .memory);
+    fs.set_text(umbrella, "pub const UMBRELLA = { name: \"units\", members: [\"units/*\"] }\n").unwrap();
+    fs.set_text(pkg, "pub const PACKAGE = { name: \"a\", version: \"0.1.0\" }\n").unwrap();
+    fs.set_text(src, "pub fn main() -> i32 { 0i32 }\n").unwrap();
+    var inputs = GraphInputs.new();
+    let graph = manifest.resolve_workspace_graph(
+        root, null, .member = "a", .vfs = fs.ref, .inputs = inputs.ref,
+    ).unwrap();
+    std.panic.assert_eq(graph.ref.packages[graph.ref.primary_index.*].entry_file.as_str(), src);
+    std.panic.assert(inputs.current(.vfs = fs.ref));
+    fs.set_text("/virtual-luna-workspace/units/a/src/lib.fl", "").unwrap();
+    std.panic.assert(not inputs.current(.vfs = fs.ref));
+    fs.hide("/virtual-luna-workspace/units/a/src/lib.fl").unwrap();
+    std.panic.assert(inputs.current(.vfs = fs.ref));
+    fs.set_text(pkg, "pub const PACKAGE = { name: \"b\", version: \"0.1.0\" }\n").unwrap();
+    std.panic.assert(not inputs.current(.vfs = fs.ref));
+}
+
+test discovered_package_depends_on_absent_parent_manifests {
+    var fs = Vfs.new(.backing = .memory);
+    let root = "/virtual-parent/member";
+    fs.set_text("/virtual-parent/member/package.fl", "pub const PACKAGE = { name: \"a\" }\n").unwrap();
+    var inputs = GraphInputs.new();
+    let _ = manifest.resolve_workspace_graph(root, null, .vfs = fs.ref, .inputs = inputs.ref).unwrap();
+    std.panic.assert(inputs.current(.vfs = fs.ref));
+    fs.set_text("/virtual-parent/umbrella.fl", "pub const UMBRELLA = { members: [] }\n").unwrap();
+    std.panic.assert(not inputs.current(.vfs = fs.ref));
+}
+
+test a_path_changing_during_discovery_never_becomes_a_warm_hit {
+    let root = std.fmt.format("/tmp/luna-graph-probe-{}", std.process.id());
+    let file = std.path.join_paths(root.as_str(), "package.fl");
+    var fs = Vfs.new();
+    fs.set_text(file.as_str(), "").unwrap();
+    var inputs = GraphInputs.new();
+    let _ = paths.canonical(root.as_str(), .vfs = fs.ref, .inputs = inputs.ref).unwrap();
+    std.panic.assert(inputs.current(.vfs = fs.ref));
+    std.fs.create_dir(root.as_str()).unwrap();
+    let _ = paths.canonical(root.as_str(), .vfs = fs.ref, .inputs = inputs.ref).unwrap();
+    let hit = inputs.current(.vfs = fs.ref);
+    std.fs.remove_dir(root.as_str()).unwrap();
+    std.panic.assert(not hit and not inputs.current(.vfs = fs.ref));
+}
+
+test manifest_witness_preserves_exact_bytes_with_or_without_a_text_budget {
+    let file = "/virtual-workspace/package.fl";
+    var fs = Vfs.new(.backing = .memory);
+    let source = "pub const PACKAGE = { name: \"demo\" }";
+    fs.set_text(file, source).unwrap();
+    var direct = GraphInputs.new();
+    direct.manifest(file, source);
+    var hashed = GraphInputs { text_bytes: 524288usize }
+    hashed.manifest(file, source);
+    std.panic.assert(direct.current(.vfs = fs.ref) and hashed.current(.vfs = fs.ref));
+    fs.set_text(file, "pub const PACKAGE = { name: \"edit\" }").unwrap();
+    std.panic.assert(not direct.current(.vfs = fs.ref) and not hashed.current(.vfs = fs.ref));
+    let invalid = [255u8];
+    fs.set(file, invalid.as_slice()).unwrap();
+    std.panic.assert(not direct.current(.vfs = fs.ref) and not hashed.current(.vfs = fs.ref));
+}

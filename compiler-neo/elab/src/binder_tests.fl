@@ -195,13 +195,41 @@ test dense_name_index_matches_lexical_and_export_lookup {
     std.panic.assert(sigs.lookup(fc.ref, fast, fc.ref.strings.lookup("hidden").unwrap()).is_none());
 }
 
+test local_name_index_shadows_earlier_exports_and_falls_back_outside_the_index {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir>.new();
+    files.push(frontend("pub struct Shared {} struct Mounted {}", fc.ref.strings));
+    files.push(frontend("struct Nested { const hidden = 1; } struct Shared {}", fc.ref.strings));
+    var ranges = Vec<luna_base.ExtraSlice>.new();
+    for i in 0usize..files.len() {
+        ranges.push(ingest_file(fc.ref, files[i]));
+    }
+    let full = sigs.SourceNames.collect(files.as_slice(), ranges.as_slice());
+    let partial = sigs.SourceNames.collect(files.as_slice(), ranges.as_slice(), .local_start = 1usize);
+    let shared = fc.ref.strings.lookup("Shared").unwrap();
+    let mounted = fc.ref.strings.lookup("Mounted").unwrap();
+    let first = UnitInput.new(files[0usize], ranges[0usize].*).unwrap();
+    var second = UnitInput.new(files[1usize], ranges[1usize].*).unwrap();
+    let expected = sigs.lookup(fc.ref, second, shared).unwrap();
+    std.panic.assert(second.owner(expected).is_some());
+    second.source_names = full.ref;
+    std.panic.assert_eq(sigs.lookup(fc.ref, second, shared), expected);
+    std.panic.assert(sigs.lookup(fc.ref, second, fc.ref.strings.lookup("hidden").unwrap()).is_none());
+    let unknown = fc.ref.strings.intern("unknown").unwrap();
+    std.panic.assert(sigs.lookup(fc.ref, second, unknown).is_none());
+    var unindexed = first;
+    unindexed.source_names = partial.ref;
+    std.panic.assert_eq(sigs.lookup(fc.ref, unindexed, shared), first.decl(0usize));
+    std.panic.assert_eq(sigs.lookup(fc.ref, unindexed, mounted), first.decl(1usize));
+}
+
 test method_index_keeps_distinct_traits_and_excludes_inherent_members {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     var files = Vec<luna_hir.FileHir>.new();
     files
         .push(
             frontend(
-                "trait First { fn read(*self); } struct Item {} impl Item { fn read(*self) {} }",
+                "trait First { fn read(*self); } struct Item {} impl Item { fn read(*self) {} const limit: u32 = 4u32; }",
                 fc.ref.strings,
             ),
         );
@@ -222,6 +250,29 @@ test method_index_keeps_distinct_traits_and_excludes_inherent_members {
     let write = index.ref.traits_for(fc.ref.strings.lookup("write").unwrap());
     std.panic.assert_eq(write.len(), 1usize);
     std.panic.assert_eq(write[0usize].*, read[0usize].*);
+    let key = fc.ref.strings.lookup("read").unwrap();
+    let absent = fc.ref.strings.lookup("write").unwrap();
+    let limit = fc.ref.strings.lookup("limit").unwrap();
+    var owners = 0usize;
+    for i in 0usize..files[0usize].owner_count() {
+        let id = first.decl(i).unwrap();
+        let row = first.owner(id).unwrap();
+        continue while not (row.item_tag matches .trait_def or .impl_def);
+        std.panic.assert(index.ref.indexed.contains_key(id));
+        let found = index.ref.associated.get(luna_body_ir.pack2(id.raw_u32(), key.raw_u32())).unwrap();
+        let method = first.owner(found.method.unwrap()).unwrap();
+        std.panic.assert_eq(first.relocate(method.lexical_parent.unwrap()).unwrap(), id);
+        std.panic.assert(found.constant.is_none());
+        std.panic.assert(index.ref.associated.get(luna_body_ir.pack2(id.raw_u32(), absent.raw_u32())).is_none());
+        let c = index.ref.associated.get(luna_body_ir.pack2(id.raw_u32(), limit.raw_u32()));
+        std.panic.assert_eq(c.is_some(), row.item_tag == .impl_def);
+        if c is value? do {
+            std.panic.assert(value.method.is_none());
+            std.panic.assert_eq(first.owner(value.constant.unwrap()).unwrap().name, limit);
+        }
+        owners += 1usize;
+    }
+    std.panic.assert_eq(owners, 2usize);
 }
 
 test nominal_and_alias_bindings_shadow_primitive_spellings {
@@ -253,8 +304,8 @@ test indexed_constants_follow_the_receiver_across_late_hydration {
     let spans = ranges.as_slice();
     let complete = sigs.SourceNames.collect(all, spans, .local_start = 2usize);
     var late = sigs.SourceNames.collect(all.subslice_from(2usize).unwrap(), spans.subslice_from(2usize).unwrap());
-    late.add_mounted_constants(files[0usize].owners_slice(), ranges.get(0usize).unwrap());
-    late.add_mounted_constants(files[1usize].owners_slice(), ranges.get(1usize).unwrap());
+    late.add_mounted_members(files[0usize].owners_slice(), ranges.get(0usize).unwrap());
+    late.add_mounted_members(files[1usize].owners_slice(), ranges.get(1usize).unwrap());
     let name = fc.ref.strings.lookup("token").unwrap();
     let missing = fc.ref.strings.intern("missing").unwrap();
     for i in 0usize..files.len() {
@@ -272,5 +323,39 @@ test indexed_constants_follow_the_receiver_across_late_hydration {
         input.source_names = late.ref;
         var mounted = sigs.Binder.open(fc.ref, input, subject).unwrap();
         std.panic.assert_eq(mounted.ref.member(subject, name).unwrap(), expected);
+    }
+}
+
+test early_method_index_matches_dense_lookup_across_mounted_ranges {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir>.new();
+    files.push(frontend("struct First {} impl First { pure comptime fn key(self) -> u32 { 1u32 } }", fc.ref.strings));
+    files.push(frontend("struct Second {} impl Second { pure comptime fn key(self) -> u32 { 2u32 } }", fc.ref.strings));
+    files.push(frontend("struct Third {} impl Third { const key: u32 = 3u32; }", fc.ref.strings));
+    var ranges = Vec<luna_base.ExtraSlice>.new();
+    for i in 0usize..files.len() {
+        ranges.push(ingest_file(fc.ref, files[i]));
+    }
+    let all = files.as_slice();
+    let spans = ranges.as_slice();
+    var index = sigs.SourceNames.collect(all.subslice_from(2usize).unwrap(), spans.subslice_from(2usize).unwrap());
+    index.add_mounted_members(files[1usize].owners_slice(), ranges.get(1usize).unwrap());
+    index.add_mounted_members(files[0usize].owners_slice(), ranges.get(0usize).unwrap());
+    let key = fc.ref.strings.lookup("key").unwrap();
+    let names = ["First", "Second"];
+    for i in 0usize..2usize {
+        var input = UnitInput.new(files[i], ranges.get(i).unwrap()).unwrap();
+        input.files = all;
+        input.ranges = spans;
+        let receiver = input.decl(0usize).unwrap();
+        let ty = registered_signature(fc.ref, input, names[i].*);
+        var plain = sigs.Binder.open(fc.ref, input, receiver).unwrap();
+        let expected = infra_inherent.lookup(plain.ref, ty, key, false).unwrap();
+        std.panic.assert_eq(input.owner(expected).unwrap().name, key);
+        input.source_names = index.ref;
+        var indexed = sigs.Binder.open(fc.ref, input, receiver).unwrap();
+        std.panic.assert_eq(infra_inherent.lookup(indexed.ref, ty, key, false).unwrap(), expected);
+        std.panic.assert(indexed.ref.member(receiver, key).is_none());
+        std.panic.assert(infra_inherent.lookup(indexed.ref, ty, key, true) matches error unit_elab.ElabErr.UnknownName);
     }
 }

@@ -605,7 +605,7 @@ fn permission(
     let list = body.contracts.outcomes_exprs.*;
     for i in 0usize..list.len_usize() {
         let id = contracts.extra_expr(body, list, i)!;
-        entry.ref.append(body, id, allowed.ref, 0u32, .implementation = true)!;
+        entry.ref.append(body, id, allowed.ref)!;
     }
     for i in 0usize..allowed.len() {
         let item = allowed.get(i).unwrap();

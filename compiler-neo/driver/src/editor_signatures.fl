@@ -1,0 +1,324 @@
+{-
+    The parser already matched delimiters and skipped trivia. Keep the
+    argument boundaries when releasing its tree, and use the resolver's
+    callee identity rather than searching declarations by spelling.
+-}
+use json_output.json_quote;
+use luna_base.{DeclId, StringPool, SymId}
+use luna_hir.FileHir;
+use luna_lex.TokenId;
+use luna_syntax.{AstId, AstTree}
+use outline.{Hit, Lookup}
+use requests.SemanticRequest;
+use source_map.{FileId, SourceMap}
+use std.collections.HashMap;
+use std.prelude.*;
+
+struct Parameter {
+    start: u32,
+    end: u32,
+    name: ?SymId,
+    generic: bool,
+}
+
+derive Clone, Copy for Parameter;
+
+struct Argument {
+    after_comma: u32,
+    name: ?SymId,
+}
+
+derive Clone, Copy for Argument;
+
+struct Call {
+    callee: u32,
+    begin: u32,
+    end: u32,
+    first: u32,
+    limit: u32,
+    generic: bool,
+}
+
+derive Clone, Copy for Call;
+
+struct Calls {
+    rows: Vec<Call> = Vec<Call>.new(),
+    args: Vec<Argument> = Vec<Argument>.new(),
+}
+
+struct Index {
+    files: HashMap<usize, Calls> = HashMap<usize, Calls>.new(),
+    declarations: HashMap<DeclId, Tuple<usize, usize>> = HashMap<DeclId, Tuple<usize, usize>>.new(),
+    parameters: Vec<Parameter> = Vec<Parameter>.new(),
+}
+
+impl Index {
+    fn storage_bytes(*self) -> usize {
+        var bytes = self.files.bucket_count() * (Type.size_of(usize) + Type.size_of(Calls))
+            + self.declarations.bucket_count() * (Type.size_of(DeclId) + Type.size_of(Tuple<usize, usize>))
+            + self.parameters.capacity() * Type.size_of(Parameter);
+        for calls in self.files.values() {
+            bytes += calls.rows.capacity() * Type.size_of(Call);
+            bytes += calls.args.capacity() * Type.size_of(Argument);
+        }
+        bytes
+    }
+
+    -- Argument boundaries depend only on the parsed text and interner.
+    -- Declaration parameter spans belong to the current HIR namespace.
+    fn scan(tree: *AstTree<map, file>) -> Calls where quote map: *SourceMap, quote file: FileId {
+        var calls = Calls {}
+        let tags = tree.tags_slice();
+        for i in 0usize..tags.len() {
+            continue while not (tags[i].* matches .expr_call or .expr_nf_call);
+            let id = AstId.new(i.as(u32)).unwrap();
+            let generic = tags[i].* == .expr_nf_call;
+            let open? = tree.focus_token(id) else { continue; }
+            let begin = tree.token_span(open).unwrap().end();
+            let last? = tree.last_token(id) else { continue; }
+            let close = tree.token_kind(last);
+            var end = tree.token_span(last).unwrap().start;
+            if
+                close
+                    != (if generic { luna_lex.TokenKind.punct_gt } else { luna_lex.TokenKind.punct_rparen })
+            {
+                -- Missing closing delimiter. Include the insertion point
+                -- through the following trivia, but not the next token.
+                end = tree.token_span(last).unwrap().end();
+                if TokenId.new(last.raw_u32() + 1u32) is next? do {
+                    if tree.token_span(next) is span? do {
+                        end = span.start;
+                    }
+                }
+            }
+            let base? = tree.child(id, 0usize) else { continue; }
+            var head = base;
+            while tree.tag(head) matches .expr_nf_call? or .expr_paren? {
+                let inner? = tree.child(head, 0usize) else { break; }
+                head = inner;
+            }
+            let name? = tree.last_token(head) else { continue; }
+            let first = calls.args.len();
+            for j in 1usize..tree.child_count(id) {
+                let arg? = tree.child(id, j) else { continue; }
+                let token? = tree.last_token(arg) else { continue; }
+                let next? = TokenId.new(token.raw_u32() + 1u32) else { continue; }
+                let comma = if tree.token_kind(next) == .punct_comma {
+                    tree.token_span(next).unwrap().end()
+                } else {
+                    u32.MAX
+                }
+                let key = if tree.tag(arg) == .aux_opt_arg { tree.symbol(arg) } else { null }
+                calls.args.push(Argument { after_comma: comma, name: key });
+            }
+            calls
+                .rows
+                .push(
+                    Call {
+                        callee: tree.token_span(name).unwrap().start,
+                        begin: begin,
+                        end: end,
+                        first: first.as(u32),
+                        limit: calls.args.len().as(u32),
+                        generic: generic,
+                    },
+                );
+        }
+        calls
+    }
+
+    fn add(
+        *self,
+        tree: *AstTree<map, file>,
+        h: *FileHir,
+        revision: ?*revisions.Revision,
+        reused_hir: bool,
+    )
+    where quote map: *SourceMap, quote file: FileId,
+    {
+        let cached = if revision is edit? do {
+            if reused_hir and edit.reuse_index.* {
+                edit.previous_calls.remove(file.index())
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        let calls = if cached is prior? do {
+            revision.unwrap().reused_calls.* += 1usize;
+            prior
+        } else {
+            Self.scan<map, file>(tree)
+        }
+        if not calls.rows.is_empty() {
+            let _ = self.files.insert(file.index(), calls);
+        }
+
+        let owners = h.owners_slice();
+        for i in 0usize..owners.len() {
+            let owner = owners[i].*;
+            continue while not (owner.item_tag matches .fn_def or .fn_decl or .nf_head);
+            let children? = h.child_range(owner.node) else { continue; }
+            let first = self.parameters.len();
+            for j in 0usize..children.len_usize() {
+                let child? = h.edge(children, j) else { continue; }
+                let generic = h.element(child) match {
+                    .clause(.parameter)? => owner.item_tag == .nf_head,
+                    .clause(.clause_parameter)? => true,
+                    _ => continue,
+                }
+                let span? = h.diag_span(child) else { continue; }
+                self
+                    .parameters
+                    .push(
+                        Parameter {
+                            start: span.start,
+                            end: span.end(),
+                            name: h.node_name(child),
+                            generic: generic,
+                        },
+                    );
+            }
+            let _ = self.declarations.insert(owner.decl_id, (first, self.parameters.len()));
+        }
+    }
+}
+
+fn source(map: *SourceMap, def: Hit) -> &map.buffer() str {
+    let text = query_output.text(map, def.body).trim();
+    text.strip_suffix("=").unwrap_or(text).trim()
+}
+
+fn width(text: str) -> usize {
+    var n = 0usize;
+    for ch in text.chars() {
+        n += rpc_text.units(ch);
+    }
+    n
+}
+
+fn help(
+    req: SemanticRequest,
+    offsets: bool,
+    map: *SourceMap,
+    pool: *StringPool,
+    hits: *Vec<Hit>,
+    file: FileId,
+    lookup: *Lookup,
+) -> ?String {
+    let pos? = req.offset else { return null; }
+    let key = file.index();
+    let index = lookup.calls;
+    let calls? = index.files.get_ptr(key.ref) else { return null; }
+
+    -- Postorder places nested calls before their enclosing argument.
+    for i in 0usize..calls.rows.len() {
+        let row = calls.rows.get(i).unwrap();
+        continue while pos < row.begin.as(usize) or pos > row.end.as(usize);
+        var request_at = req;
+        request_at.offset = row.callee.as(usize);
+        let hit = query.locate(hits, lookup, pool, request_at, file)! {
+            _ => return null,
+        }
+        let found? = hit else { return null; }
+        let .declared(decl) = found.target else { return null; }
+        let (first, limit)? = index.declarations.get(decl) else { return null; }
+        let def? = query.declaration(hits, lookup, found.target) else { return null; }
+        let label = source(map, def);
+        return null while label.is_empty();
+        var active = 0usize;
+        var named: ?SymId = null;
+        for a in row.first.as(usize)..row.limit.as(usize) {
+            let arg = calls.args.get(a).unwrap();
+            if arg.after_comma.as(usize) > pos {
+                named = arg.name;
+                break;
+            }
+            active += 1usize;
+        }
+        var out = String.new();
+        out.push_str("{\"signatures\":[{\"label\":");
+        json_quote(out.ref, label);
+        out.push_str(",\"parameters\":[");
+        var count = 0usize;
+        var previous = def.body.start.as(usize);
+        var units = 0usize;
+        for p in first..limit {
+            let param = index.parameters.get(p).unwrap();
+            continue while param.generic != row.generic;
+            let start = param.start.as(usize);
+            let end = param.end.as(usize);
+            continue while start < previous or start >= end or end > def.body.end().as(usize);
+            let gap? = map.slice_bytes(def.body.file, previous, start) else { continue; }
+            let text? = map.slice_bytes(def.body.file, start, end) else { continue; }
+            if count != 0usize {
+                out.push_str(",");
+            }
+            if named.is_some() and named == param.name {
+                active = count;
+            }
+            out.push_str("{\"label\":");
+            if offsets {
+                let begin = units + width(gap);
+                units = begin + width(text);
+                std.fmt.format_into(out.ref, "[{},{}]", begin, units);
+            } else {
+                json_quote(out.ref, text);
+            }
+            out.push_str("}");
+            previous = end;
+            count += 1usize;
+        }
+        out.push_str("]}],\"activeSignature\":0");
+        if active < count {
+            std.fmt.format_into(out.ref, ",\"activeParameter\":{}", active);
+        }
+        out.push_str("}");
+        return out;
+    }
+    null
+}
+
+fn hover(
+    req: SemanticRequest,
+    map: *SourceMap,
+    fc: *luna_fcu.Fcu,
+    hits: *Vec<Hit>,
+    file: FileId,
+    lookup: *Lookup,
+    out: *String,
+    infer_types: bool,
+) -> !requests.DriverErr void {
+    let hit = query.locate(hits, lookup, fc.strings, req, file)!;
+    var detail = String.new();
+    var binding: ?SymId = null;
+    var callable = false;
+    if hit is row? do {
+        let def = query.declaration(hits, lookup, row.target).unwrap_or(row);
+        if def.target is .declared(decl) do {
+            callable = lookup.calls.declarations.contains_key(decl);
+        }
+        if row.definition and (row.target matches .lexical(_, _)) {
+            binding = row.spelling;
+        }
+        detail.push_str(source(map, def));
+    }
+
+    -- A generic callable's source binds its type parameters and runtime
+    -- origins. A bare function core would expose anonymous bound slots.
+    if infer_types and (not callable or detail.is_empty()) {
+        let pos = req.offset.ok_or(requests.DriverErr.InvalidRequest)!;
+        if query_type.infer(fc, file, pos, binding, lookup)! is ty? do {
+            detail = ty;
+        }
+    }
+    if detail.is_empty() {
+        out.push_str("null");
+        return;
+    }
+    out.push_str("{\"contents\":{\"kind\":\"markdown\",\"value\":");
+    let fenced = std.fmt.format("```flurry\n{}\n```", detail.as_str());
+    json_quote(out, fenced.as_str());
+    out.push_str("}}");
+}

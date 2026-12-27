@@ -867,6 +867,9 @@ pub struct SummaryCleanupSite {
     /// `BodyIr` expression index (`ExprId.0`) where cleanup executes upon scope/expression exit.
     pub body_expr_id: u32,
     pub action: CleanupActionKind,
+    /// Require a live aggregate in addition to the field's own condition.
+    /// Bit 7 of the action word, below the 24-bit field index.
+    pub guard_root: bool,
     /// Optional struct field index for `DropPartialField` (decoded from upper 24 bits of word 1).
     pub field_index: Option<u32>,
     pub local: LocalIdx,
@@ -897,7 +900,7 @@ pub fn encode_cleanup_plan(sites: &[SummaryCleanupSite], drop_glue_roots: &[Term
             Some(idx) => (idx + 1) << 8,
             None => 0,
         };
-        out.push((s.action as u32) | f);
+        out.push((s.action as u32) | ((s.guard_root as u32) << 7) | f);
         out.push(s.local.0);
         out.push(s.payload);
     }
@@ -926,11 +929,12 @@ pub fn decode_cleanup_plan(words: &[u32]) -> SummaryCleanupPlan {
         if cursor + 4 > words.len() {
             break;
         }
-        if let Some(action) = CleanupActionKind::from_u8((words[cursor + 1] & 0xFF) as u8) {
+        if let Some(action) = CleanupActionKind::from_u8((words[cursor + 1] & 0x7F) as u8) {
             let raw_f = words[cursor + 1] >> 8;
             let field_index = if raw_f > 0 { Some(raw_f - 1) } else { None };
             sites.push(SummaryCleanupSite {
                 body_expr_id: words[cursor],
+                guard_root: words[cursor + 1] & 0x80 != 0,
                 action,
                 field_index,
                 local: LocalIdx(words[cursor + 2]),

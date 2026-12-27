@@ -185,3 +185,65 @@ test rejects_at_package_paths_while_keeping_macros {
 
     std.panic.assert(issues("@use builtin.str.*; const s = @builtin.str.raw { hello };").is_empty());
 }
+
+test retained_tree_rebinds_only_an_identical_file_in_the_same_pool {
+    var strings = StringPool.new();
+    let source = "pub fn f(x: u32) -> u32 { x + 1u32 }";
+    var initial = SourceMap.new();
+    let first = initial.add("item.fl", source);
+    var tokens = scan<initial.ref, first>(strings.ref).unwrap();
+    let tree = parse(tokens.ref, strings.ref);
+    let saved = ast.RetainedTree.capture<initial.ref, first>(tree).unwrap();
+    let before = saved.ref.storage_bytes();
+    saved.ref.try_compact().unwrap();
+    let reduced = saved.ref.storage_bytes();
+    std.panic.assert(reduced <= before);
+    saved.ref.try_compact().unwrap();
+    std.panic.assert_eq(saved.ref.storage_bytes(), reduced);
+    var next = SourceMap.new();
+    let second = next.add("item.fl", source);
+    let restored = saved.restore<next.ref, second>().unwrap();
+    std.panic.assert_eq(restored.reused_count(), 1usize);
+    std.panic.assert_eq(restored.restored_digest.unwrap(), luna_base.Digest128.hash_str(source));
+    let node = restored.top_levels()[0usize].node.*;
+    std.panic.assert(restored.symbol(node) == strings.lookup("f"));
+    let carried = ast.RetainedTree.capture<next.ref, second>(restored).unwrap();
+    var changed = SourceMap.new();
+    let third = changed.add("item.fl", "pub fn f(x: u32) -> u32 { x + 2u32 }");
+    std.panic.assert(carried.restore<changed.ref, third>().is_none());
+}
+
+test replay_tokens_preserves_shape_symbols_and_both_hashes {
+    let source = "pub struct Data { n: u32, } pub fn sum(x: Data) -> u32 { x.n + 1u32 }";
+    var map = SourceMap.new();
+    let file = map.add("sum.fl", source);
+    var strings = StringPool.new();
+    let tokens = scan<map.ref, file>(strings.ref).unwrap();
+    let tree = parse(tokens.ref, strings.ref);
+    let saved = ast.RetainedTree.capture<map.ref, file>(tree).unwrap();
+    let before = saved.ref.storage_bytes();
+    let compact = cursor.RetainedTokens.take(saved);
+    std.panic.assert(compact.ref.storage_bytes() < before);
+    var next = SourceMap.new();
+    let other = next.add("sum.fl", source);
+    let recovered = compact.restore<next.ref, other>(strings.ref).unwrap();
+    let expected = parse(tokens.ref, strings.ref);
+    std.panic.assert(expected.restored_digest.is_none());
+    std.panic.assert_eq(recovered.restored_digest.unwrap(), luna_base.Digest128.hash_str(source));
+    std.panic.assert_eq(expected.len(), recovered.len());
+    for i in 0usize..expected.len() {
+        let node = ast.AstId.new(i.as(u32)).unwrap();
+        std.panic.assert_eq(expected.tag(node), recovered.tag(node));
+        std.panic.assert_eq(expected.symbol(node), recovered.symbol(node));
+        std.panic.assert_eq(expected.rel_span(node), recovered.rel_span(node));
+        std.panic.assert_eq(expected.raw_data(node), recovered.raw_data(node));
+    }
+    for i in 0usize..expected.top_levels().len() {
+        std.panic.assert_eq(expected.top_levels()[i].*, recovered.top_levels()[i].*);
+    }
+    let again = ast.RetainedTree.capture<next.ref, other>(recovered).unwrap();
+    let replay = cursor.RetainedTokens.take(again);
+    var changed = SourceMap.new();
+    let edited = changed.add("sum.fl", "pub struct Data { n: u32, } pub fn sum(x: Data) -> u32 { x.n + 2u32 }");
+    std.panic.assert(replay.restore<changed.ref, edited>(strings.ref).is_none());
+}

@@ -2,21 +2,28 @@
     Each slot owns detached syntax columns. The slot remains available
     after a mismatched probe and can be dropped after the source map.
 -}
-use luna_base.ModuleId;
-use luna_syntax.{AstSnapshot, AstTree}
+use luna_base.{ModuleId, StringPool}
+use luna_syntax.{AstSnapshot, AstTree, RetainedTokens, RetainedTree}
 use source_map.{FileId, SourceMap}
 use std.mem.Box;
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use std.prelude.*;
 
+struct ParsedAst {
+    tree: ?Box<AstSnapshot> = null,
+    cacheable: bool = false,
+    reused: bool = false,
+}
+
 pub struct ParsedAstCache {
-    slots: Vec<?Box<AstSnapshot>>,
+    slots: Vec<ParsedAst>,
     retained: usize = 0usize,
 }
 
 impl ParsedAstCache {
     pub spec fn buffer(*self) -> MemoryView = self.slots.buffer();
 
-    pub fn new() -> Self = Self { slots: Vec<?Box<AstSnapshot>>.new() }
+    pub fn new() -> Self = Self { slots: Vec<ParsedAst>.new() }
 
     pub fn retained_count(*self) -> usize = self.retained.*;
 
@@ -30,7 +37,23 @@ impl ParsedAstCache {
         self.retained.* = 0usize;
     }
 
-    pub fn insert(*self, module: ModuleId, ast: AstTree<map, file>)
+    pub fn cacheable(*self, module: ModuleId) -> bool {
+        let row? = self.slots.get_ref(module.index()) else { return false; }
+        row.cacheable.*
+    }
+
+    pub fn reused(*self, module: ModuleId) -> bool {
+        let row? = self.slots.get_ref(module.index()) else { return false; }
+        row.reused.*
+    }
+
+    pub fn insert(
+        *self,
+        module: ModuleId,
+        ast: AstTree<map, file>,
+        .cacheable: bool = false,
+        .reused: bool = false,
+    )
     where
         quote map: *SourceMap,
         quote file: FileId,
@@ -38,29 +61,192 @@ impl ParsedAstCache {
     {
         let idx = module.index();
         while self.slots.len() <= idx {
-            self.slots.push(null);
+            self.slots.push(ParsedAst {});
         }
         let snapshot = AstSnapshot.detach<map, file>(ast);
-        let old = self.slots.replace(idx, Box<AstSnapshot>.new(snapshot)).unwrap();
-        if old.is_none() {
+        let row = ParsedAst { tree: Box<AstSnapshot>.new(snapshot), cacheable: cacheable, reused: reused }
+        let old = self.slots.replace(idx, row).unwrap();
+        if old.tree.is_none() {
             self.retained.* += 1usize;
         }
     }
 
-    pub fn take(*self, module: ModuleId) -> &self.slots ?AstTree<map, file>
+    pub fn take(*self, module: ModuleId) -> &self ?AstTree<map, file>
     where
         quote map: *SourceMap,
         quote file: FileId,
         outcomes modify(self) and io_effect(),
     {
         let idx = module.index();
-        let saved? = self.slots.replace(idx, null) else { return null; }
-        let boxed? = saved else { return null; }
+        let row? = self.slots.get_ref(idx) else { return null; }
+        let boxed? = row.tree.take() else { return null; }
         if not boxed.as_ptr().belongs_to<map, file>() {
-            let _ = self.slots.set(idx, boxed);
+            row.tree.* = boxed;
             return null;
         }
         self.retained.* -= 1usize;
         boxed.into_inner().restore<map, file>()
+    }
+}
+
+-- Revision state holds source-independent columns, never pointers
+-- into a previous SourceMap. Moving an entry consumes it exactly once.
+enum Snapshot {
+    columns(RetainedTree),
+    tokens(RetainedTokens),
+}
+
+pub struct SyntaxCache {
+    trees: Vec<?Snapshot> = Vec<?Snapshot>.new(),
+    -- Prefer complete trees for the physical prefix. When more files
+    -- arrive, downgrade from the tail. Each slot is visited at most once.
+    full_end: usize = 0usize,
+    replay_tail: bool = false,
+    pub bytes: usize = 0usize,
+}
+
+use std.sync.{Arc, Mutex, Send}
+
+struct Restored {
+    file: FileId,
+    tree: RetainedTree,
+}
+
+-- File IDs are indices. A captured tree contains owned columns and
+-- token IDs only. It holds neither the source map nor the symbol table.
+unsafe impl Send for Restored {}
+
+struct Replay {
+    tokens: RetainedTokens,
+    sources: *SourceMap,
+    strings: *StringPool,
+    file: FileId,
+    done: Arc<Mutex<Vec<Restored>>>,
+}
+
+-- Only the source map and string table are borrowed. Both remain
+-- immutable until run joins the entire batch. Token replay uses lookup
+-- only. Keywords, macros and module IDs still belong to the resolver.
+unsafe impl Send for Replay {}
+
+impl Task for Replay {
+    fn run(self, worker: usize) -> Control {
+        let map = self.sources;
+        let file = self.file;
+        let saved? = self.tokens.rebuild<map, file>(self.strings) else { return Control.proceed; }
+        let cell = self.done.as_ref();
+        let guard = cell.lock();
+        guard.as_ptr().push(Restored { file: self.file, tree: saved });
+        Control.proceed
+    }
+}
+
+impl SyntaxCache {
+    -- Only the incoming cache is consumed. The transient columns replace
+    -- the same trees that serial resolution would build in ParsedAstCache.
+    -- The outgoing cache must compact and charge them under its own limit.
+    fn prepare(*self, sources: *SourceMap, strings: *StringPool, jobs: u16) -> #assemble.stop_resolution void {
+        return while jobs < 2u16 or not self.replay_tail.*;
+        let workers = jobs.as(usize).min(8usize);
+        let end = self.trees.len().min(sources.len());
+        var at = self.full_end.*;
+        return while at >= end or end - at < 16usize;
+        var pool = ThreadPool<Replay>.new(workers)! { _ => return, }
+        while at < end {
+            return while assemble.stop_resolution()#;
+            let out = Arc<Mutex<Vec<Restored>>>.new(Mutex<Vec<Restored>>.new(Vec<Restored>.new()));
+            var tasks = TaskGroup<Replay>.new();
+            while at < end and tasks.len() < 64usize {
+                let i = at;
+                at += 1usize;
+                let row? = self.trees[i].take() else { continue; }
+                row match {
+                    .columns(tree) => self.trees[i].* = Snapshot.columns(tree),
+                    .tokens(tokens) => {
+                        self.bytes.* -= tokens.ref.storage_bytes();
+                        tasks.push(Replay {
+                            tokens: tokens, sources: sources, strings: strings,
+                            file: FileId.from_raw(i.as(u32)).unwrap(), done: out.clone(),
+                        });
+                    },
+                }
+            }
+            continue while tasks.len() == 0usize;
+            pool.run(tasks)! { _ => return, }
+            -- Any slot that failed to replay will be parsed normally.
+            let finished? = out.into_inner() else { return; }
+            var ready = finished.into_inner();
+            while ready.pop() is row? do {
+                self.bytes.* += row.ref.tree.storage_bytes();
+                self.trees[row.file.index()].* = Snapshot.columns(row.tree);
+            }
+        }
+    }
+
+    pub fn new() -> Self = Self {}
+
+    fn downgrade(*self, needed: usize, budget: usize) {
+        while self.full_end.* != 0usize and needed > budget - self.bytes.* {
+            self.full_end.* -= 1usize;
+            let index = self.full_end.*;
+            let slot? = self.trees[index].take() else { continue; }
+            slot match {
+                .columns(tree) => {
+                    self.bytes.* -= tree.ref.storage_bytes();
+                    let replay = RetainedTokens.take(tree);
+                    self.bytes.* += replay.ref.storage_bytes();
+                    self.trees[index].* = Snapshot.tokens(replay);
+                },
+                .tokens(prior) => self.trees[index].* = Snapshot.tokens(prior),
+            }
+        }
+    }
+
+    pub fn remember(*self, file: FileId, tree: RetainedTree, budget: usize)
+    where
+        outcomes modify(self) and read(tree'cell) and kill(self.trees.buffer())
+            and connect(tree'cell, self) and io_effect(),
+    {
+        return while budget == 0usize or self.bytes.* > budget;
+        let index = file.index();
+        return while index < self.trees.len() and (self.trees[index] matches _?);
+        let bytes = tree.ref.storage_bytes();
+        let slot = if not self.replay_tail.* and bytes <= budget - self.bytes.* {
+            self.bytes.* += bytes;
+            if self.full_end.* <= index { self.full_end.* = index + 1usize; }
+            Snapshot.columns(tree)
+        } else {
+            let replay = RetainedTokens.take(tree);
+            let small = replay.ref.storage_bytes();
+            return while small > budget;
+            self.replay_tail.* = true;
+            self.downgrade(small, budget);
+            return while small > budget - self.bytes.*;
+            self.bytes.* += small;
+            Snapshot.tokens(replay)
+        }
+        while self.trees.len() <= index {
+            self.trees.push(null);
+        }
+        self.trees[index].* = slot;
+    }
+
+    fn restore(*self, strings: *StringPool) -> ?AstTree<map, file>
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+    {
+        let row? = self.trees.get_ref(file.index()) else { return null; }
+        let slot? = row.take() else { return null; }
+        slot match {
+            .columns(tree) => {
+                self.bytes.* -= tree.ref.storage_bytes();
+                tree.restore<map, file>()
+            },
+            .tokens(replay) => {
+                self.bytes.* -= replay.ref.storage_bytes();
+                replay.restore<map, file>(strings)
+            },
+        }
     }
 }

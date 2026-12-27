@@ -5,9 +5,12 @@
 use assemble.{
     build_package_set_base,
     build_package_set_base_with_asts,
+    build_package_set_observed,
+    stop_resolution,
     extend_package_set,
     extend_package_set_owned,
 }
+use binding_names.BindingIndex;
 use luna_base.{DeclId, ModuleId, PackageId, StringPool, SymId, emit_diag}
 use luna_lex.TokenId;
 use luna_syntax.{AstId, AstNodeView, AstTag}
@@ -98,6 +101,18 @@ test modules_use_vfs_and_exact_negative_dependencies {
     let value = sym(strings.ref, "value");
     let target = base.tree.local(root, sym(strings.ref, "routed")).unwrap().target;
     std.panic.assert(base.tree.local(api, value).unwrap().target == target);
+    var index = BindingIndex.new();
+    let before = base.tree.negative_deps.len();
+    let names = index.ref.candidates(base.ref.tree, user);
+    let alias = sym(strings.ref, "routed");
+    let supplied = sym(strings.ref, "supplied");
+    std.panic.assert(names.as_slice().contains(alias.ref));
+    std.panic.assert(names.as_slice().contains(supplied.ref));
+    std.panic.assert(BindingIndex.inspect(base.ref.tree, user, value) == target);
+    std.panic.assert(BindingIndex.inspect(base.ref.tree, user, alias) == target);
+    std.panic.assert(BindingIndex.inspect(base.ref.tree, user, supplied).is_some());
+    std.panic.assert(BindingIndex.inspect(base.ref.tree, user, supplied, .member = user).is_none());
+    std.panic.assert_eq(base.tree.negative_deps.len(), before);
     let lookup = base.tree.lookup(user, value)! {
         _ => std.panic.panic("lookup"),
     }
@@ -1185,4 +1200,66 @@ test retained_asts_reject_a_replaced_map_at_the_same_address {
     std.panic.assert_eq(built.asts.retained_count(), 1usize);
     built.asts.clear();
     std.panic.assert(built.asts.is_empty());
+}
+
+test interrupted_resolution_discards_partial_modules_and_restarts_cleanly {
+    var map = SourceMap.new();
+    var strings = StringPool.new();
+    let entry = map.add("src/lib.fl", "pub use helper.value;");
+    let helper = map.add("src/helper.fl", "pub const value = 1u32;");
+    var package = PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "sample"), entry);
+    package.add_file("helper.fl", helper).unwrap();
+    var packages = Vec<PackageSources>.new();
+    packages.push(package);
+    var polls = 0usize;
+    let stopped = build_package_set_observed(packages.as_slice(), map.ref, strings.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic"),
+        stop_resolution() => {
+            polls += 1usize;
+            polls >= 3usize
+        },
+    }
+    std.panic.assert(stopped matches error ResolveErr.Cancelled);
+    let fresh = build_package_set_observed(packages.as_slice(), map.ref, strings.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected diagnostic after retry"),
+        stop_resolution() => false,
+    }
+    let built = fresh.unwrap();
+    std.panic.assert_eq(built.asts.retained_count(), 2usize);
+}
+
+test includes_read_overlay_bytes_and_revalidate_the_same_view {
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
+    var fs = Vfs.new();
+    let root = paths.canonical("compiler-neo/resolve").unwrap();
+    let asset = std.path.join_paths(root.as_str(), "virtual/data.txt");
+    let caller = std.path.join_paths(root.as_str(), "virtual.fl");
+    let code = "const text = @builtin.include_str(\"virtual/data.txt\"); "
+        "const bytes = @builtin.include_bytes(\"virtual/data.txt\");";
+    let file = sources.add(caller.as_str(), code);
+    let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "virtual"), file)];
+    fs.set_text(asset.as_str(), "ab").unwrap();
+    let attempt = build_package_set_base_with_asts(
+        inputs.as_slice(), sources.ref, strings.ref, .vfs = fs.ref,
+    )# {
+        emit_diag(_) => {},
+    }
+    let resolved = attempt! { _ => std.panic.panic("virtual include"), }
+    let tree = resolved.ref.base.tree;
+    let expanded = sources.text(tree.expanded_file(file)).unwrap();
+    std.panic.assert(expanded.contains("\"ab\"") and expanded.contains("[97u8, 98u8]"));
+    std.panic.assert_eq(tree.expansions.len(), 2usize);
+    for i in 0usize..2usize {
+        let item = tree.expansions.get(i).unwrap();
+        std.panic.assert(item.input_current(sources.ref, strings.ref, .vfs = fs.ref));
+        std.panic.assert(not item.input_current(sources.ref, strings.ref));
+        fs.set_text(asset.as_str(), "cd").unwrap();
+        std.panic.assert(not item.input_current(sources.ref, strings.ref, .vfs = fs.ref));
+        fs.set_text(asset.as_str(), "ab").unwrap();
+        std.panic.assert(item.input_current(sources.ref, strings.ref, .vfs = fs.ref));
+        fs.hide(asset.as_str()).unwrap();
+        std.panic.assert(not item.input_current(sources.ref, strings.ref, .vfs = fs.ref));
+        fs.set_text(asset.as_str(), "ab").unwrap();
+    }
 }

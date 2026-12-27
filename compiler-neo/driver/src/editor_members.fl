@@ -1,0 +1,473 @@
+-- Compact completion data retained after dropping each HIR file.
+use editor_queries.Candidates;
+use luna_base.{DeclId, ModuleId, StringPool, SymId, Visibility}
+use luna_fcu.Fcu;
+use luna_hir.{FileHir, HirNodeId, LocalUse}
+use luna_resolve.{ModuleTree, ResolvedPackageSet}
+use outline.Hit;
+use source_map.FileId;
+use std.collections.HashMap;
+use std.prelude.*;
+
+struct Member {
+    name: SymId,
+    module: ModuleId,
+    visibility: Visibility,
+    kind: u32,
+    instance: bool,
+    result: ?DeclId = null,
+}
+
+derive Clone, Copy for Member;
+
+struct Site {
+    file: usize,
+    start: u32,
+    projection: bool = false,
+}
+
+derive Clone, Copy for Site;
+
+fn head(h: *FileHir, node: HirNodeId) -> ?DeclId {
+    var id = node;
+    while h.element(id) is .expr(e)? do {
+        h.expr_tag(e).unwrap() match {
+            .resolved_def => return DeclId.new(h.expr_raw_data(e)?.as(u32)),
+            -- A typed record literal has an explicit callee in ext_call.
+            -- An object_expr has only properties and no nominal head.
+            .nf_call or .ext_call or .ty_ptr => id = h.child(id, 0usize)?,
+            _ => return null,
+        }
+    }
+    null
+}
+
+-- HIR owners are in post-order, so a containing inline module or
+-- implementation encountered first is the innermost one at the cursor.
+struct CursorScope {
+    start: u32,
+    end: u32,
+    module: ModuleId,
+    subject: ?DeclId,
+}
+
+derive Clone, Copy for CursorScope;
+
+fn impl_subject(h: *FileHir, owner: luna_hir.HirOwnerRecord) -> ?DeclId {
+    var skip = owner.item_tag == .impl_trait_def;
+    let children = h.child_range(owner.node)?;
+    for i in 0usize..children.len_usize() {
+        let edge? = h.edge(children, i) else { continue; }
+        continue while not (h.element(edge) matches .expr(_)?);
+        if skip {
+            skip = false;
+            continue;
+        }
+        return head(h, edge);
+    }
+    null
+}
+
+-- Keep unresolved call sites separate from nominal types. A callee
+-- may be declared later or in another file. Only a unique visible
+-- associated function with an explicit result can supply a fallback.
+enum Receiver {
+    nominal(DeclId),
+    returned(DeclId),
+    associated(DeclId, SymId),
+}
+
+derive Clone, Copy for Receiver;
+
+fn declared_result(h: *FileHir, owner: luna_hir.HirOwnerRecord, subject: ?DeclId) -> ?DeclId {
+    let children = h.child_range(owner.node)?;
+    for i in 0usize..children.len_usize() {
+        let id = h.edge(children, i)?;
+        continue while owner.body == id;
+        let .expr(e)? = h.element(id) else { continue; }
+        return subject while h.expr_tag(e) == .ty_self;
+        return head(h, id);
+    }
+    null
+}
+
+fn constructed(h: *FileHir, id: HirNodeId) -> ?Receiver {
+    let .expr(e)? = h.element(id) else { return null; }
+    h.expr_tag(e) match {
+        .ext_call? => .nominal(head(h, id)?),
+        .call? => {
+            let callee = h.child(id, 0usize)?;
+            let .expr(f)? = h.element(callee) else { return null; }
+            if h.expr_tag(f) == .projection {
+                let parent = h.child(callee, 0usize)?;
+                return .associated(head(h, parent)?, h.node_name(callee)?);
+            }
+            .returned(head(h, callee)?)
+        },
+        _ => null,
+    }
+}
+
+-- Cache receiver sites by file. A call stays symbolic: the result of
+-- a different file's function or associated method can change independently.
+struct ReceiverRow {
+    start: u32,
+    projection: bool,
+    candidate: Receiver,
+}
+
+derive Clone, Copy for ReceiverRow;
+
+struct Receivers {
+    sites: Vec<ReceiverRow> = Vec<ReceiverRow>.new(),
+}
+
+impl Receivers {
+    fn lookup(*self, site: Site) -> ?Receiver {
+        let sites = self.sites.as_slice();
+        var i = sites.partition_point(|row| row.start.* <= site.start);
+        -- Equal offsets stay in HIR order. As in the site map, the
+        -- last matching binding wins even in partial syntax.
+        while i > 0usize {
+            i -= 1usize;
+            let row = sites[i].*;
+            break while row.start != site.start;
+            return row.candidate while row.projection == site.projection;
+        }
+        null
+    }
+
+    fn scan(h: *FileHir) -> Self {
+        var rows = Self {}
+        for i in 0usize..h.node_count() {
+            let id = HirNodeId.new(i).unwrap();
+            let node = h.element(id).unwrap();
+            var binding = id;
+            var projection = false;
+            let ty: Receiver = node match {
+                .clause(.parameter) => {
+                    let ann? = h.child(id, 0usize) else { continue; }
+                    let nominal? = head(h, ann) else { continue; }
+                    .nominal(nominal)
+                },
+                .expr(e) if h.expr_tag(e).unwrap() matches .let_stmt or .var_stmt => {
+                    let pattern? = h.child(id, 0usize) else { continue; }
+                    binding = pattern;
+                    let expr? = h.child(id, 1usize) else { continue; }
+                    if h.child(id, 2usize).is_some() {
+                        let nominal? = head(h, expr) else { continue; }
+                        .nominal(nominal)
+                    } else {
+                        let init? = constructed(h, expr) else { continue; }
+                        init
+                    }
+                },
+                .expr(e) if h.expr_tag(e) == .projection => {
+                    let parent? = h.child(id, 0usize) else { continue; }
+                    let call? = constructed(h, parent) else { continue; }
+                    projection = true;
+                    binding = parent;
+                    call
+                },
+                _ => continue,
+            }
+            let span? = h.diag_span(binding) else { continue; }
+            rows.sites.push(ReceiverRow {
+                start: if projection { span.end() } else { span.start },
+                projection: projection,
+                candidate: ty,
+            });
+        }
+        rows.sites.as_slice().sort_by(|a, b| a.start.cmp(b.start));
+        rows.sites.try_shrink_to_fit()! { _ => {}, }
+        rows
+    }
+}
+
+struct Index {
+    scopes: HashMap<usize, Vec<CursorScope>>,
+    uses: HashMap<usize, Vec<LocalUse>>,
+    members: HashMap<DeclId, Vec<Member>>,
+    returns: HashMap<DeclId, DeclId>,
+    receivers: HashMap<usize, Receivers>,
+}
+
+impl Index {
+    fn new() -> Self =
+        Self {
+            scopes: HashMap<usize, Vec<CursorScope>>.new(),
+            uses: HashMap<usize, Vec<LocalUse>>.new(),
+            members: HashMap<DeclId, Vec<Member>>.new(),
+            returns: HashMap<DeclId, DeclId>.new(),
+            receivers: HashMap<usize, Receivers>.new(),
+        }
+
+    -- Count allocated key/value slots and owned vector columns. Control
+    -- bytes and allocator metadata are outside the resident payload budget.
+    fn storage_bytes(*self) -> usize {
+        var bytes = self.scopes.bucket_count() * (Type.size_of(usize) + Type.size_of(Vec<CursorScope>))
+            + self.uses.bucket_count() * (Type.size_of(usize) + Type.size_of(Vec<LocalUse>))
+            + self.members.bucket_count() * (Type.size_of(DeclId) + Type.size_of(Vec<Member>))
+            + self.returns.bucket_count() * (Type.size_of(DeclId) + Type.size_of(DeclId))
+            + self.receivers.bucket_count() * (Type.size_of(usize) + Type.size_of(Receivers));
+        for file in self.receivers.values() {
+            bytes += file.sites.capacity() * Type.size_of(ReceiverRow);
+        }
+        for rows in self.scopes.values() {
+            bytes += rows.capacity() * Type.size_of(CursorScope);
+        }
+        for rows in self.uses.values() {
+            bytes += rows.capacity() * Type.size_of(LocalUse);
+        }
+        for rows in self.members.values() {
+            bytes += rows.capacity() * Type.size_of(Member);
+        }
+        bytes
+    }
+
+    fn add(
+        *self,
+        h: *FileHir,
+        scope: *ResolvedPackageSet,
+        strings: *StringPool,
+        revision: ?*revisions.Revision,
+        reused_hir: bool,
+    ) {
+        let local = h.local_uses_slice();
+        if not local.is_empty() {
+            var rows = Vec<LocalUse>.with_capacity(local.len());
+            rows.extend_from_slice(local);
+            let _ = self.uses.insert(h.file.*.index(), rows);
+        }
+        let owners = h.owners_slice();
+        var contexts = Vec<CursorScope>.new();
+        for i in 0usize..owners.len() {
+            let owner = owners[i].*;
+            let decl = owner.item_tag match {
+                .fn_def or .fn_decl => {
+                    if declared_result(h, owner, null) is result? do {
+                        let _ = self.returns.insert(owner.decl_id, result);
+                    }
+                    continue;
+                },
+                .struct_def or .union_def or .enum_def => owner.decl_id,
+                .mod_def => {
+                    let slot? = scope.tree.local(owner.module, owner.name) else { continue; }
+                    let .module_ref(child) = slot.target else { continue; }
+                    let span? = h.diag_span(owner.node) else { continue; }
+                    contexts
+                        .push(
+                            CursorScope {
+                                start: span.start,
+                                end: span.end(),
+                                module: child,
+                                subject: null,
+                            },
+                        );
+                    continue;
+                },
+                .impl_def or .impl_trait_def => {
+                    let nominal? = impl_subject(h, owner) else { continue; }
+                    let span? = h.diag_span(owner.node) else { continue; }
+                    contexts
+                        .push(
+                            CursorScope {
+                                start: span.start,
+                                end: span.end(),
+                                module: owner.module,
+                                subject: nominal,
+                            },
+                        );
+
+                    -- Named implementations require explicit selection unless
+                    -- mounted. HIR has already cleared the name for mounts.
+                    continue while owner.named_impl_or_derive.is_some() or owner.modifiers.is_negative;
+                    nominal
+                },
+                _ => continue,
+            }
+            let children = h.node(owner.node).unwrap().children;
+            for j in 0usize..children.len_usize() {
+                let id = h.edge(children, j).unwrap();
+                let child = h.node(id).unwrap();
+                let name? = child.name else { continue; }
+                var entry = Member {
+                    name: name,
+                    module: owner.module,
+                    visibility: .public,
+                    kind: 20u32,
+                    instance: false,
+                }
+                child.element match {
+                    .clause(.field) => {
+                        entry.kind = 5u32;
+                        entry.instance = true;
+                        if h.child(id, 0usize) is ty? do {
+                            entry.result = head(h, ty);
+                        }
+                        entry.visibility = child.flags match {
+                            1u16 => .public,
+                            2u16 => .private_vis,
+                            _ => .package,
+                        }
+                    },
+                    .clause(.enum_variant) => {},
+                    .clause(.union_variant) => {
+                        entry.visibility = child.flags match {
+                            1u16 => .public,
+                            2u16 => .private_vis,
+                            _ => .package,
+                        }
+                    },
+                    .item(idx) => {
+                        let method = h.owner(idx).unwrap();
+                        entry.visibility = method.visibility;
+                        entry.kind = method.item_tag match {
+                            .fn_def or .fn_decl => 2u32,
+                            .const_def => 21u32,
+                            _ => continue,
+                        }
+                        if entry.kind == 2u32 {
+                            entry.result = declared_result(h, method, decl);
+                        }
+                        for k in 0usize..child.children.len_usize() {
+                            let arg = h.node(h.edge(child.children, k).unwrap()).unwrap();
+                            continue while not (arg.element matches .clause(.parameter));
+
+                            -- The lexer keeps 'self' as a keyword. It may
+                            -- have no interned name on a receiver parameter.
+                            entry.instance =
+                                (arg.name.is_none() and arg.children.len_usize() == 0usize)
+                                    or strings.get(arg.name.unwrap_or(SymId.empty)) == "self";
+                            break;
+                        }
+                    },
+                    _ => continue,
+                }
+                if self.members.get_mut(decl.ref) is existing? do {
+                    existing.push(entry);
+                } else {
+                    var rows = Vec<Member>.new();
+                    rows.push(entry);
+                    let _ = self.members.insert(decl, rows);
+                }
+            }
+        }
+        if not contexts.is_empty() {
+            let _ = self.scopes.insert(h.file.*.index(), contexts);
+        }
+
+        -- Owners, visibility, scopes and the return index above
+        -- always reflect this revision. Skip the full node walk only
+        -- when the namespace and exact file HIR were both validated.
+        let file = h.file.*.index();
+        return while reused_hir and self.carry_receivers(file, revision);
+        let rows = Receivers.scan(h);
+        if not rows.sites.is_empty() {
+            let _ = self.receivers.insert(file, rows);
+        }
+    }
+
+    fn carry_receivers(*self, file: usize, revision: ?*revisions.Revision) -> bool {
+        let edit? = revision else { return false; }
+        return false while not edit.reuse_index.*;
+        let previous? = edit.previous_receivers else { return false; }
+        -- A checked index contains all files with receiver sites. A
+        -- missing row in that index means this reused file had none.
+        if previous.remove(file) is prior? do {
+            let _ = self.receivers.insert(file, prior);
+            edit.reused_receivers.* += 1usize;
+        }
+        true
+    }
+
+    fn imports(*self, file: FileId, cursor: usize) -> HashMap<SymId, LocalUse> {
+        var result = HashMap<SymId, LocalUse>.new();
+        let key = file.index();
+        let entries? = self.uses.get_ptr(key.ref) else { return result; }
+        for i in 0usize..entries.len() {
+            let row = entries[i].*;
+            continue while row.begin.as(usize) > cursor or cursor >= row.end.as(usize);
+            let _ = result.insert(row.name, row);
+        }
+        result
+    }
+
+    fn context(*self, file: FileId, cursor: usize) -> ?CursorScope {
+        let key = file.index();
+        let entries? = self.scopes.get_ptr(key.ref) else { return null; }
+        for i in 0usize..entries.len() {
+            let row = entries[i].*;
+            return row while row.start.as(usize) <= cursor and cursor < row.end.as(usize);
+        }
+        null
+    }
+
+    fn visible(tree: *ModuleTree, caller: ModuleId, member: Member) -> bool {
+        member.visibility match {
+            .public => true,
+            .private_vis => tree.descendant(caller, member.module),
+            .package => tree.get(caller).unwrap().pkg == tree.get(member.module).unwrap().pkg,
+        }
+    }
+
+    fn field(*self, tree: *ModuleTree, caller: ModuleId, parent: DeclId, name: SymId) -> ?DeclId {
+        let entries? = self.members.get_ptr(parent.ref) else { return null; }
+        for i in 0usize..entries.len() {
+            let member = entries[i].*;
+            continue while member.name != name
+                or member.kind != 5u32
+                or not member.instance
+                or not Self.visible(tree, caller, member);
+            return member.result;
+        }
+        null
+    }
+
+    fn emit(
+        *self,
+        fc: *Fcu,
+        tree: *ModuleTree,
+        caller: ModuleId,
+        decl: DeclId,
+        instance: bool,
+        prefix: str,
+        choices: *Candidates,
+    ) {
+        let entries? = self.members.get_ptr(decl.ref) else { return; }
+        for i in 0usize..entries.len() {
+            let member = entries[i].*;
+            continue while instance != member.instance;
+            continue while not Self.visible(tree, caller, member);
+            continue while not choices.accept(fc.strings, member.name, prefix);
+            choices.push(fc.strings.get(member.name).unwrap(), member.kind, "");
+        }
+    }
+
+    fn receiver(*self, tree: *ModuleTree, caller: ModuleId, site: Site) -> ?DeclId {
+        let candidate = self.receivers.get_ptr(site.file.ref)?.lookup(site)?;
+        candidate match {
+            .nominal(decl) => decl,
+            .returned(callee) => self.returns.get(callee),
+            .associated(parent, name) => {
+                let entries? = self.members.get_ptr(parent.ref) else { return null; }
+                var found: ?DeclId = null;
+                for i in 0usize..entries.len() {
+                    let member = entries[i].*;
+                    continue while member.name != name
+                        or member.instance
+                        or not Self.visible(tree, caller, member);
+                    return null while found.is_some() or member.kind != 2u32 or member.result.is_none();
+                    found = member.result;
+                }
+                found
+            },
+        }
+    }
+
+    fn local_type(*self, tree: *ModuleTree, caller: ModuleId, row: Hit) -> ?DeclId =
+        self.receiver(tree, caller, Site { file: row.span.file.index(), start: row.body.start });
+
+    fn call_type(*self, tree: *ModuleTree, caller: ModuleId, file: FileId, end: usize) -> ?DeclId =
+        self.receiver(tree, caller, Site { file: file.index(), start: end.as(u32), projection: true });
+}

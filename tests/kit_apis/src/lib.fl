@@ -1,0 +1,108 @@
+use std.prelude.*;
+use cli_kit.{Command, ArgvList}
+use telemetry.Log;
+use observability as log;
+use chrono_kit.CivilDateTime;
+
+struct Args {
+    ^cli.attrs.short('v')
+    pub verbose: bool,
+    pub jobs: u16 = 4u16,
+    ^cli.attrs.positional(0usize)
+    pub inputs: Vec<String>,
+}
+
+struct Config { pub name: String, pub jobs: u16 = 4u16 }
+
+test {
+    var argv = ArgvList.new();
+    argv.ref.push("-v").unwrap();
+    argv.ref.push("sample.csv").unwrap();
+    let flags = Command<Args>.parse(argv.ref).unwrap();
+    assert(flags.verbose and flags.jobs == 4u16 and flags.inputs.len() == 1usize);
+    let cfg = toml_cfg.from_str(Config, "name='build'").unwrap();
+    assert(cfg.jobs == 4u16);
+    let data = csv_kit.from_str(Config, "jobs,name\n8,worker\n").unwrap();
+    assert(data[0usize].jobs.* == 8u16);
+    let date = CivilDateTime.from_rfc3339("1970-01-01T00:00:00Z").unwrap();
+    assert(date.to_utc_nanos().unwrap() == 0i128);
+    log.info { "read", jobs: flags.jobs, name: cfg.name.as_str() }# {
+        Log.enabled(_, _) => true,
+        Log.event(_, _, _, fields) => assert(fields.len() == 2usize),
+    }
+}
+
+struct World { pub position: usize, pub speed: usize }
+
+test join_and_commit {
+    var entities = ecs_core.Entities<usize>.new();
+    var pos = ecs_core.Components<usize>.new();
+    var speed = ecs_core.Components<usize>.new();
+    let e = entities.insert(1usize);
+    let _ = pos.insert(e, 3usize);
+    let _ = speed.insert(e, 4usize);
+    ecs_core.join_pair(entities.ref, pos.ref, speed.ref, |_key, row, p, v| {
+        p.* += v.*;
+        row.* = p.*;
+    });
+    var schedule = ecs_schedule.Schedule<World, usize>.new();
+    let moved = entities.get(e).unwrap();
+    let _ = schedule.ref.step(|q| q.emit(moved), .writes = [.position], .reads = [.speed]);
+    let _ = schedule.ref.step(|q| q.emit(1usize), .reads = [.position]);
+    var total = 0usize;
+    let dst = total.ref;
+    let batches = schedule.finish(|n| { dst.* += n; });
+    assert(batches == 2usize and total == 8usize);
+}
+
+test public_route {
+    var r = web_kit.RadixRouter.new();
+    r.add_route(.get, "/users/:id", 0usize).unwrap();
+    let route = r.match_path(.get, "/users/42?q=1").unwrap();
+    assert(route.ref.parse(u32, "id").unwrap() == 42u32);
+}
+
+fn health(req: *web_kit.RequestCtx, rw: *web_kit.ResponseWriter) -> #builtin.AsyncRuntimeOps !web_kit.WebErr bool {
+    rw.send_text(200u16, "ok")#!;
+    true
+}
+
+test public_handler_registration {
+    var app = web_kit.Router.new();
+    app.add(.get, "/health", health).unwrap();
+    assert(app.add(.get, "/health", health) matches error web_kit.RouteErr.Duplicate);
+}
+
+struct Leaf {
+    ^cli_kit.attrs.positional(0usize)
+    pub file: String,
+    ^cli_kit.attrs.forward
+    pub tail: Vec<String>,
+}
+
+struct Tools {
+    ^cli_kit.attrs.subcommand
+    pub run: ?Leaf,
+}
+
+struct Root {
+    ^cli_kit.attrs.shared
+    ^cli_kit.attrs.long("jobs")
+    pub workers: u16 = 2u16,
+    ^cli_kit.attrs.subcommand
+    pub tools: ?Tools,
+}
+
+test nested_command_and_typed_action {
+    let app = Command<Root>.parse_line("tools run file --jobs 8 -- --help").unwrap();
+    assert(app.workers == 8u16);
+    let leaf = app.tools.unwrap().run.unwrap();
+    assert(leaf.tail[0usize].as_str() == "--help");
+    var tree = cli_kit.CommandTree<u16>.new("test", 0u16, .group = true).unwrap();
+    let node = tree.ref.command("run", "Run", 12u16).unwrap();
+    tree.ref.options(node, Leaf).unwrap();
+    let .command(cmd) = tree.ref.parse_line("run file -- --x").unwrap() else { assert(false); return; }
+    assert(cmd.action == 12u16);
+    let decoded = cmd.ref.decode(Leaf).unwrap();
+    assert(decoded.file.as_str() == "file" and decoded.tail[0usize].as_str() == "--x");
+}

@@ -5,7 +5,7 @@
 use crate::cli::{Emit, HostOutput, Options};
 use crate::fcu_driver::{
     FcuBuildOptions, build_path_fcu, dump_ast_or_hir, fcu_default_lto_mode, fcu_opt_level,
-    test_path_fcu,
+    test_path_fcu_with_timeout,
 };
 use crate::host::OptimizationLevel;
 use crate::pkg::lockfile;
@@ -1893,7 +1893,11 @@ impl WorkspaceRequest {
                     include_dev_dependencies: include_dev,
                     ..FcuBuildOptions::default()
                 };
-                build_path_fcu(&entry, &sysroot, &cache_dir, &out_path, fcu_opts)?;
+                let tree = crate::agent::overlay::materialize_overlay_workspace(
+                    &entry,
+                    &self.options.overlays,
+                )?;
+                build_path_fcu(&tree.effective_entry, &sysroot, &cache_dir, &out_path, fcu_opts)?;
                 if is_batch {
                     let _ = writeln!(
                         io::stdout().lock(),
@@ -2168,12 +2172,16 @@ impl WorkspaceRequest {
             include_dev_dependencies: true,
             ..FcuBuildOptions::default()
         };
-        test_path_fcu(
+        test_path_fcu_with_timeout(
             effective_entry,
             &sysroot,
             &cache_dir,
             &test_out_dir,
             fcu_opts,
+            match &self.action {
+                WorkspaceAction::Test { timeout, .. } => Some(*timeout),
+                _ => None,
+            },
         )
     }
 

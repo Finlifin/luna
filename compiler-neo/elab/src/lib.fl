@@ -18,6 +18,7 @@ pub use infra_headers.{
     elaborate_nominal_header,
     elaborate_trait_header,
     elaborate_typealias,
+    provide_header,
 }
 pub use infra_impls.collect_impls;
 pub use infra_methods.{SignatureObligation, validate_methods}

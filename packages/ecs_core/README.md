@@ -32,3 +32,8 @@ valid faces in −X, +X, −Y, +Y, −Z, +Z order and ignores invalid origins.
 `faces(cell)` yields the same cells as a step iterator.
 `Cell.toward` takes one axis-aligned step on open terrain or stays at the
 goal. The application decides which faces are traversable.
+
+Use `join_pair(entities.ref, left.ref, right.ref, visit)` for the intersection
+of two distinct columns. The first column determines traversal order. Put
+the smaller column first. The callback receives the live entity ID and
+pointers to the primary payload and both components, in that order.

@@ -2587,6 +2587,19 @@ pub fn test_path_fcu(
     output_dir: &Path,
     options: FcuBuildOptions,
 ) -> Result<FcuTestReport, String> {
+    test_path_fcu_with_timeout(entry, sysroot, cache_dir, output_dir, options, None)
+}
+
+/// Run each native test in a separate process group with its own deadline
+/// when requested. A timed-out test must not prevent later cases from running.
+pub fn test_path_fcu_with_timeout(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    output_dir: &Path,
+    options: FcuBuildOptions,
+    timeout: Option<std::time::Duration>,
+) -> Result<FcuTestReport, String> {
     let t_total = Instant::now();
     let t_fe = Instant::now();
     let protos = options
@@ -2767,17 +2780,32 @@ pub fn test_path_fcu(
     let mut failed_tests = 0usize;
     for (idx, (name, _, _)) in test_entries.iter().enumerate() {
         let t_case = Instant::now();
-        let mut cmd = Command::new(&shard_exe);
-        // Pass `idx + 1` dummy args so `argc == (idx + 2) as i32`.
-        for _ in 0..=idx {
-            cmd.arg("t");
-        }
-        let output = cmd.output().map_err(|e| {
-            format!(
-                "failed to execute native test binary '{}' for test `{name}`: {e}",
-                shard_exe.display()
-            )
-        })?;
+        // Pass idx + 1 dummy args so argc selects this test in the shard.
+        let args = vec!["t"; idx + 1];
+        let output = if let Some(deadline) = timeout {
+            match crate::host::run_test_shard(&shard_exe, &args, deadline) {
+                Ok(output) => output,
+                Err(error) => {
+                    failed_tests += 1;
+                    cases.push(FcuTestCaseResult {
+                        name: name.clone(),
+                        passed: false,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: error,
+                        duration_ms: elapsed_ms(t_case),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            Command::new(&shard_exe).args(args).output().map_err(|e| {
+                format!(
+                    "failed to execute native test binary '{}' for test `{name}`: {e}",
+                    shard_exe.display()
+                )
+            })?
+        };
         let passed = output.status.success();
         if passed {
             passed_tests += 1;
@@ -5730,7 +5758,7 @@ struct FcuPackageGraph {
     dependencies: Vec<resolve::DependencyEdge>,
     builtin_res_id: Option<u32>,
     preludes: Vec<u32>,
-    _sysroot_count: usize,
+    sysroot_count: usize,
 }
 
 fn discover_fcu_package_graph(
@@ -5941,7 +5969,7 @@ fn discover_fcu_package_graph(
         dependencies,
         builtin_res_id,
         preludes,
-        _sysroot_count: sysroot_count,
+        sysroot_count,
     })
 }
 
@@ -6157,10 +6185,35 @@ fn compute_package_merkle_keys(
         }
     };
 
+    // Stage 0 still exports handles from a shared sysroot declaration space.
+    // Adding an item in a higher layer can relocate handles embedded in an
+    // earlier layer even though the source dependency DAG has no reverse edge.
+    // Keep these images in one generation until all such handles are relocated
+    // when mounting. User packages retain their ordinary dependency keys.
+    let mut generation = Sha256::new();
+    generation.update(b"flurry-fcu-sysroot-generation-v1:");
+    generation.update(&(graph.sysroot_count as u32).to_le_bytes());
+    for (pkg, src) in graph.packages.iter().zip(sources).take(graph.sysroot_count) {
+        hash_len_prefixed_bytes(&mut generation, pkg.name.as_bytes());
+        generation.update(&pkg.identity.to_le_bytes());
+        hash_build_context(
+            &mut generation,
+            target,
+            build_ctx,
+            Some(build_ctx.effective_mode_for(&pkg.name)),
+            lang_items_digest,
+        );
+        hash_pkg_files(&mut generation, src);
+    }
+    let generation = generation.finalize();
+
     for idx in 0..n {
         let pkg = &graph.packages[idx];
         let mut h = Sha256::new();
-        h.update(b"flurry-fcu-pkg-merkle-v6:");
+        h.update(b"flurry-fcu-pkg-merkle-v7:");
+        if idx < graph.sysroot_count {
+            h.update(&generation);
+        }
         hash_build_context(
             &mut h,
             target,

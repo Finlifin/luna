@@ -1,6 +1,6 @@
 {-
     Resolve the selected dependency closure against one set of snapshots.
-    Only the evaluator adds an overlay, and only to the primary entry.
+    File discovery merges disk members with editor overlays before capture.
     Traversal order never contributes to symbol IDs or the cache key.
 -}
 use frontend.{has_errors, parse, record, scan}
@@ -26,7 +26,7 @@ use luna_resolve.{
     ParsedAstCache,
     ResolvedPackage,
     ResolvedPackageSet,
-    build_package_set_base_with_asts,
+    build_package_set_observed,
     resolve_workspace_graph,
 }
 use requests.{DriverErr, SemanticRequest, SessionOptions}
@@ -43,6 +43,7 @@ struct Project {
     sysroot_count: usize,
     packages: Vec<PackageSources>,
     asts: ParsedAstCache = ParsedAstCache.new(),
+    lowering: ?LoweringFiles = null,
     key: Digest256,
     configuration: Digest256,
     sysroot_key: Digest256 = Digest256.ZERO,
@@ -334,13 +335,144 @@ fn is_package_root_entry_name(path: str) -> bool {
     leaf == "main.fl" or leaf == "lib.fl"
 }
 
-fn should_exclude_bin_dir(entry_path: str) -> bool {
+-- A skipped subtree does not participate in the normal directory walk,
+-- but removing the manifest that excluded it must still cause a refresh.
+fn manifest_exists(path: str, vfs: ?*Vfs, watch: ?*resident.Watch) -> bool {
+    let found = if vfs is fs? do { fs.path_exists(path) } else { std.fs.path_exists(path) }
+    if watch is tracking? do {
+        if tracking.enabled.* {
+            tracking.graph.record_presence(path, found);
+        }
+    }
+    found
+}
+
+fn should_exclude_bin_dir(entry_path: str, .vfs: ?*Vfs = null, .watch: ?*resident.Watch = null) -> bool {
     return false while not is_package_root_entry_name(entry_path);
     let src_dir? = Path.new(entry_path).parent() else { return false; }
     return false while src_dir.file_name().unwrap_or("") != "src";
     let pkg_root? = src_dir.parent() else { return false; }
     let manifest = join_paths(pkg_root.as_str(), "package.fl");
-    std.fs.path_exists(manifest.as_str())
+    manifest_exists(manifest.as_str(), vfs, watch)
+}
+
+fn source_name(name: str, depth: usize, include_manifests: bool) -> bool {
+    name.ends_with(".fl")
+        and (include_manifests or depth > 0usize or (name != "package.fl" and name != "umbrella.fl"))
+}
+
+fn included_directory(
+    path: str,
+    name: str,
+    depth: usize,
+    exclude_scripts: bool,
+    exclude_bin: bool,
+    exclude_subpackages: bool,
+    exclusions: Slice<str>,
+    .vfs: ?*Vfs = null,
+    .watch: ?*resident.Watch = null,
+) -> bool {
+    return false while exclude_scripts and depth == 0usize and name == "scripts";
+    return false while exclude_bin and depth == 0usize and name == "bin";
+    return false while is_excluded_path(path, exclusions);
+    return true while not exclude_subpackages;
+    not manifest_exists(join_paths(path, "package.fl").as_str(), vfs, watch)
+        and not manifest_exists(join_paths(path, "umbrella.fl").as_str(), vfs, watch)
+}
+
+-- Overlay entries are normalized absolute paths. Apply the same package
+-- boundaries as the disk walk, including for unsaved nested directories.
+fn overlay_member(
+    fs: *Vfs,
+    index: usize,
+    root: str,
+    include_manifests: bool,
+    exclude_bin: bool,
+    exclude_subpackages: bool,
+    exclusions: Slice<str>,
+    .watch: ?*resident.Watch = null,
+) -> bool
+where
+    -- Overlay names belong to the VFS. The manifest watcher owns an
+    -- independent list of observations, including missing parents.
+    requires separated(fs'reach, watch'reach),
+{
+    let .present(file)? = fs.overlay_path(index) else { return false; }
+    var path = Path.new(file);
+    let relative? = path.strip_prefix(root) else { return false; }
+    return false while relative.is_empty() or not file.ends_with(".fl") or is_excluded_path(file, exclusions);
+    var depth = 0usize;
+    while path.as_str() != root {
+        return false while depth > 128usize;
+        let name? = path.file_name() else { return false; }
+        return false while name.starts_with(".");
+        if std.fs.symlink_metadata(path.as_str()) is metadata! do {
+            return false while metadata.is_symlink() or metadata.is_dir() != (depth > 0usize);
+        }
+        let parent? = path.parent() else { return false; }
+        let at_root = parent.as_str() == root;
+        if depth == 0usize {
+            return false while not source_name(name, if at_root { 0usize } else { 1usize }, include_manifests);
+        } else {
+            return false while not included_directory(
+                path.as_str(),
+                name,
+                if at_root { 0usize } else { 1usize },
+                true,
+                exclude_bin,
+                exclude_subpackages,
+                exclusions,
+                .vfs = fs,
+                .watch = watch,
+            );
+        }
+        path = parent;
+        depth += 1usize;
+    }
+    true
+}
+
+fn merge_overlays(
+    fs: *Vfs,
+    paths: *Vec<String>,
+    root: str,
+    include_manifests: bool,
+    exclude_bin: bool,
+    exclude_subpackages: bool,
+    exclusions: Slice<str>,
+    .watch: ?*resident.Watch = null,
+)
+where
+    requires separated(fs'reach, watch'reach),
+{
+    for i in 0usize..fs.overlay_len() {
+        let item? = fs.overlay_path(i) else { continue; }
+        let (file, hidden) = item match {
+            .present(path) => (path, false),
+            .hidden(path) => (path, true),
+        }
+        continue while Path.new(file).strip_prefix(root).is_none();
+        var existing: ?usize = null;
+        for j in 0usize..paths.len() {
+            if paths[j].as_str() == file {
+                existing = j;
+                break;
+            }
+        }
+        if existing is index? do {
+            if hidden {
+                let _ = paths.swap_remove(index);
+            }
+            continue;
+        }
+        continue while hidden;
+        if overlay_member(
+            fs, i, root, include_manifests, exclude_bin, exclude_subpackages, exclusions,
+            .watch = watch,
+        ) {
+            paths.push(String.from_str(file));
+        }
+    }
 }
 
 fn directory(
@@ -352,9 +484,20 @@ fn directory(
     .exclude_bin: bool = false,
     .exclude_subpackages: bool = false,
     .exclusions: Slice<str> = Slice<str>.empty(),
+    .watch: ?*resident.Watch = null,
+    .vfs: ?*Vfs = null,
 ) -> !DriverErr void {
     return error DriverErr.ManifestError while depth > 128usize;
+    if watch is tracking? do {
+        tracking.directory(root);
+    }
     let entries = std.fs.read_dir(root)! {
+        err if err.kind() == std.io.IoErrKind.not_found => {
+            if vfs is fs? do {
+                return while fs.overlay_directory(root);
+            }
+            return error DriverErr.IoFailed;
+        },
         _ => return error DriverErr.IoFailed,
     }
     for i in 0usize..entries.len() {
@@ -365,14 +508,17 @@ fn directory(
         continue while entry.is_symlink() or name.starts_with(".");
         let path = join_paths(root, name);
         if entry.is_dir() {
-            continue while exclude_scripts and depth == 0usize and name == "scripts";
-            continue while exclude_bin and depth == 0usize and name == "bin";
-            continue while is_excluded_path(path.as_str(), exclusions);
-            if exclude_subpackages {
-                let sub_pkg = join_paths(path.as_str(), "package.fl");
-                let sub_umb = join_paths(path.as_str(), "umbrella.fl");
-                continue while std.fs.path_exists(sub_pkg.as_str()) or std.fs.path_exists(sub_umb.as_str());
-            }
+            continue while not included_directory(
+                path.as_str(),
+                name,
+                depth,
+                exclude_scripts,
+                exclude_bin,
+                exclude_subpackages,
+                exclusions,
+                .vfs = vfs,
+                .watch = watch,
+            );
             directory(
                 path.as_str(),
                 paths,
@@ -382,15 +528,12 @@ fn directory(
                 .exclude_bin = exclude_bin,
                 .exclude_subpackages = exclude_subpackages,
                 .exclusions = exclusions,
+                .watch = watch,
+                .vfs = vfs,
             )!;
         } else {
             continue while is_excluded_path(path.as_str(), exclusions);
-            if
-                name.ends_with(".fl")
-                    and (include_manifests
-                        or depth > 0usize
-                        or (name != "package.fl" and name != "umbrella.fl"))
-            {
+            if source_name(name, depth, include_manifests) {
                 paths.push(path.into_string());
             }
         }
@@ -434,7 +577,12 @@ fn load_package(
     hash: *Blake3Hasher,
     vfs: ?*Vfs,
     exclusions: Slice<str>,
-) -> !DriverErr PackageSources {
+    .watch: ?*resident.Watch = null,
+    .cancel: ?*cancellation.Token = null,
+) -> !DriverErr PackageSources
+where
+    requires separated(vfs'reach, watch'reach),
+{
     var scratch = Vfs.new();
     var disk = Vfs.new();
     let base = vfs.unwrap_or(disk.ref);
@@ -454,13 +602,13 @@ fn load_package(
         single
             and entry.as_str() != "<eval>"
             and is_package_root_entry_name(entry.as_str())
-            and std.fs.path_exists(entry.as_str());
+            and base.path_exists(entry.as_str());
     if single and not discover_standalone_siblings {
         owned.push(String.from_str(entry.as_str()));
     } else {
         let root? = Path.new(entry.as_str()).parent() else { return error DriverErr.ManifestError; }
         let include_manifests = not single and root.as_str() != pkg.root_dir.as_str();
-        let exclude_bin = should_exclude_bin_dir(entry.as_str());
+        let exclude_bin = should_exclude_bin_dir(entry.as_str(), .vfs = base, .watch = watch);
         directory(
             root.as_str(),
             owned.ref,
@@ -470,6 +618,8 @@ fn load_package(
             .exclude_bin = exclude_bin,
             .exclude_subpackages = discover_standalone_siblings,
             .exclusions = exclusions,
+            .watch = watch,
+            .vfs = base,
         )!;
         if discover_standalone_siblings {
             var has_entry = false;
@@ -482,6 +632,18 @@ fn load_package(
             if not has_entry {
                 owned.push(String.from_str(entry.as_str()));
             }
+        }
+        if vfs is fs? do {
+            merge_overlays(
+                fs,
+                owned.ref,
+                root.as_str(),
+                include_manifests,
+                exclude_bin,
+                discover_standalone_siblings,
+                exclusions,
+                .watch = watch,
+            );
         }
         owned.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
     }
@@ -509,6 +671,9 @@ fn load_package(
     }
 
     let fs = if eval.is_empty() { base } else { scratch.ref }
+    if watch is tracking? do {
+        tracking.sources(files.as_slice(), fs);
+    }
     let snap = fs.snapshot(files.as_slice())! {
         _ => return error DriverErr.IoFailed,
     }
@@ -527,6 +692,7 @@ fn load_package(
 
     hash.write_u64(snap.len().as(u64));
     for i in 0usize..snap.len() {
+        cancellation.checkpoint(cancel)!;
         let path? = snap.path(i) else { return error DriverErr.IoFailed; }
         feed(hash, path);
     }
@@ -561,6 +727,7 @@ fn graph_error(
     path: str,
     err: ManifestErr,
     cycle: str,
+    vfs: ?*Vfs,
     .issue: ?*ManifestIssue = null,
 ) -> DriverErr {
     let failure = if err == .MissingSysroot { DriverErr.SysrootNotFound } else { DriverErr.ManifestError }
@@ -571,7 +738,12 @@ fn graph_error(
     } else {
         let workspace = join_paths(path, "umbrella.fl");
 
-        if std.fs.path_exists(workspace.as_str()) {
+        let found = if vfs is fs? do {
+            fs.path_exists(workspace.as_str())
+        } else {
+            std.fs.path_exists(workspace.as_str())
+        }
+        if found {
             workspace.into_string()
         } else {
             join_paths(path, "package.fl").into_string()
@@ -584,8 +756,11 @@ fn graph_error(
         let file = map.add(detail.path.as_str(), detail.source.as_str());
         DiagSpan.new(file, detail.start.*, detail.len.*)
     } else {
-        let file = map.load(manifest.as_str())! {
-            _ => map.add(manifest.as_str(), ""),
+        let file = if vfs is fs? do {
+            let text = fs.read_text(manifest.as_str())! { _ => String.new(), }
+            map.add(manifest.as_str(), text.as_str())
+        } else {
+            map.load(manifest.as_str())! { _ => map.add(manifest.as_str(), ""), }
         }
         DiagSpan.new(file, 0u32, 0u32)
     }
@@ -638,15 +813,17 @@ fn resolve_named_target_path(base: str, bin_target: str, example_target: str) ->
     ex_sub
 }
 
-fn read_project(
+-- A full discovery records both selected and missing workspace inputs.
+-- Resident queries validate this evidence before reusing the graph.
+fn read_graph(
     req: SemanticRequest,
     opts: SessionOptions,
     map: *SourceMap,
-    strings: *StringPool,
+    tests: bool,
+    diagnostics: ?*Vec<CompilerDiag>,
     .vfs: ?*Vfs = null,
-    .tests: bool = false,
-    .diagnostics: ?*Vec<CompilerDiag> = null,
-) -> !DriverErr Project {
+    .inputs: ?*luna_resolve.GraphInputs = null,
+) -> !DriverErr Tuple<luna_resolve.WorkspaceGraph, bool> {
     let target_override = resolve_named_target_path(req.path, req.bin_target, req.example_target);
     let effective_input = if target_override is ov? do { ov.as_str() } else { req.path }
     let leaf = Path.new(effective_input).file_name().unwrap_or("");
@@ -688,6 +865,8 @@ fn read_project(
         .standalone = single,
         .include_dev = tests,
         .cycle_path = cycle.ref, .issue = issue.ref,
+        .vfs = vfs,
+        .inputs = inputs,
     )! {
         .MissingSysroot => {
             return error graph_error(
@@ -696,6 +875,7 @@ fn read_project(
                 path,
                 .MissingSysroot,
                 "",
+                vfs,
             ) while opts.no_sysroot
                 or sysroot.is_some()
                 or not std.fs.path_exists("library/builtin/lib.fl");
@@ -708,15 +888,42 @@ fn read_project(
                 .standalone = single,
                 .include_dev = tests,
                 .cycle_path = cycle.ref, .issue = issue.ref,
+                .vfs = vfs,
+                .inputs = inputs,
             )! {
-                reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str(), .issue = issue.ref),
+                reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str(), vfs, .issue = issue.ref),
             }
         },
 
-        reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str(), .issue = issue.ref),
+        reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str(), vfs, .issue = issue.ref),
+    }
+    return (graph, single);
+}
+
+fn read_project(
+    req: SemanticRequest,
+    opts: SessionOptions,
+    map: *SourceMap,
+    strings: *StringPool,
+    .vfs: ?*Vfs = null,
+    .tests: bool = false,
+    .diagnostics: ?*Vec<CompilerDiag> = null,
+    .watch: ?*resident.Watch = null,
+    .cancel: ?*cancellation.Token = null,
+) -> !DriverErr Project
+where
+    requires separated(vfs'reach, watch'reach),
+{
+    let inputs: ?*luna_resolve.GraphInputs = if watch is tracking? do {
+        if tracking.enabled.* { tracking.graph } else { null }
+    } else { null }
+    let (graph, single) = read_graph(req, opts, map, tests, diagnostics, .vfs = vfs, .inputs = inputs)!;
+    if watch is tracking? do {
+        tracking.begin(opts, req);
     }
     var hash = Blake3Hasher.new();
-    hash.write_str("semantic-input/v5");
+    -- v6 does not publish a primary flimg with untracked macro inputs.
+    hash.write_str("semantic-input/v6");
 
     let abi = compiler_abi_hash(opts.target).bytes;
     hash.write_bytes(abi.as_slice());
@@ -768,12 +975,18 @@ fn read_project(
             before = now.as_secs().as(i64);
         }
     }
+    -- Loading a package grows the string pool. Keep only owned request
+    -- text across that boundary, including an optional evaluation input.
+    let expression = String.from_str(req.expression);
+    let default_dir = req.cache_dir.is_empty();
+    let cache_dir = if before > 0i64 { semantic.effective_cache_dir(req, opts) } else { null }
     var primary_start = 0usize;
     var primary_end = 0usize;
     var other_boundaries = Vec<String>.new();
     for i in 0usize..graph.packages.len() {
+        cancellation.checkpoint(cancel)!;
         let selected = i == graph.primary_index;
-        let expr = if selected { req.expression } else { "" }
+        let expr = if selected { expression.as_str() } else { "" }
         let pkg = graph.packages.get_ref(i).unwrap();
 
         if pkg.selected_root.* {
@@ -813,6 +1026,8 @@ fn read_project(
             hash.ref,
             vfs,
             excl_slices.as_slice(),
+            .watch = watch,
+            .cancel = cancel,
         )! {
             .IoFailed or .ManifestError => {
                 let messages? = diagnostics else { return error DriverErr.IoFailed; }
@@ -881,7 +1096,7 @@ fn read_project(
         identity = namespace.finish_256();
         let raw = identity.bytes;
         let hex = crypto_hash.to_hex(raw.as_slice());
-        if semantic.effective_cache_dir(req, opts) is dir? do {
+        if cache_dir is dir? do {
             receipt = std.fmt.format("{}/{}.sysroot.flst", dir.as_str(), hex.as_str());
             old_key = read_sysroot_key(receipt.as_str(), identity, map, root_end, before);
         }
@@ -904,7 +1119,7 @@ fn read_project(
         if not receipt.is_empty() {
             publish_sysroot_key(receipt.as_str(), identity, key, map, root_end, before);
         }
-        if req.cache_dir.is_empty() and not opts.no_cache and before > 0i64 and not root_ranges.is_empty() {
+        if default_dir and not opts.no_cache and before > 0i64 and not root_ranges.is_empty() {
             let sys_dir = semantic.sysroot_prebuilt_dir();
             if not sys_dir.is_empty() {
                 let raw = identity.bytes;
@@ -954,17 +1169,39 @@ fn resolve_inputs(
     map: *SourceMap,
     pool: *StringPool,
     diags: *Vec<CompilerDiag>,
+    .jobs: u16 = 1u16,
     .recover: bool = false,
-) -> !DriverErr ResolvedPackageSet {
+    .revision: ?*revisions.Revision = null,
+    .cancel: ?*cancellation.Token = null,
+    .inputs: ?*Vec<String> = null,
+    .vfs: ?*Vfs = null,
+) -> !DriverErr ResolvedPackageSet
+where
+    -- The previous syntax columns never borrow expansion text or
+    -- diagnostics from the new attempt. Both tables may grow here.
+    requires separated(revision'reach, union_view(map, diags)),
+{
+    cancellation.checkpoint(cancel)!;
     project.asts.clear();
-    let attempt = build_package_set_base_with_asts(
+    let previous = if revision is edit? do {
+        edit.previous_syntax.take().unwrap_or(luna_resolve.SyntaxCache.new())
+    } else {
+        luna_resolve.SyntaxCache.new()
+    }
+    let attempt = build_package_set_observed(
         project.packages.as_slice(),
         map,
         pool,
         .recover = recover,
+        .previous = previous,
+        .jobs = requests.effective_workers(jobs)!.as(u16),
+        .inputs = inputs,
+        .vfs = vfs,
     )# {
+        luna_resolve.stop_resolution() => cancellation.stopped(cancel),
         emit_diag(d) => record(diags, d),
     }
+    cancellation.checkpoint(cancel)!;
     let built = attempt! {
         err => {
             if not has_errors(diags) {
@@ -983,6 +1220,13 @@ fn resolve_inputs(
     ResolvedPackageSet { tree: built.base.tree, upstream_decl_end: 0u32 }
 }
 
+-- Transfer each retained row to its new owner before indexing it.
+-- No row from a rejected or interrupted attempt escapes this batch.
+struct LoweringFiles {
+    prior: Vec<FileHir>,
+    current: Vec<FileHir> = Vec<FileHir>.new(),
+}
+
 fn lower_inputs(
     project: *Project,
     scope: *ResolvedPackageSet,
@@ -991,9 +1235,49 @@ fn lower_inputs(
     diags: *Vec<CompilerDiag>,
     .recover: bool = false,
     .upstream_count: usize = 0usize,
-) -> !DriverErr Vec<FileHir> {
-    var files = Vec<FileHir>.new();
+    .navigation: ?*outline.Builder = null,
+    .revision: ?*revisions.Revision = null,
+    .cancel: ?*cancellation.Token = null,
+) -> !DriverErr Vec<FileHir>
+where
+    -- Retiring the old expansion map must leave the new map live.
+    requires separated(revision'reach, sources),
+    -- Previous HIR, the navigation builder, and the diagnostics vector
+    -- are separately owned throughout lowering.
+    requires separated(union_view(revision'reach, navigation'reach), diags),
+{
+    let prior = if revision is edit? do {
+        let previous = edit.previous_tree.take();
+        let old_map = edit.previous_sources.take();
+        edit.begin_lowering(scope.tree, project.original_files.*, project.sysroot_count.*, previous, sources, old_map)
+    } else {
+        Vec<FileHir>.new()
+    }
+    project.lowering.* = LoweringFiles { prior: prior }
+    let result = lower_all(project, scope, sources, pool, diags, navigation, revision, upstream_count, cancel);
+    project.asts.clear();
+    let files = project.lowering.take().unwrap();
+    result!;
+    return error DriverErr.CompilationFailed while not recover and has_errors(diags);
+    files.current
+}
+
+fn lower_all(
+    project: *Project,
+    scope: *ResolvedPackageSet,
+    sources: *SourceMap,
+    pool: *StringPool,
+    diags: *Vec<CompilerDiag>,
+    navigation: ?*outline.Builder,
+    revision: ?*revisions.Revision,
+    upstream_count: usize,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void
+where
+    requires separated(union_view(revision'reach, navigation'reach), diags),
+{
     for i in 0usize..project.original_files.* {
+        cancellation.checkpoint(cancel)!;
         let raw = FileId.from_raw(i.as(u32)).unwrap();
         let file = scope.tree.expanded_file(raw);
         let module? = scope.tree.module_for_file(file) else {
@@ -1004,23 +1288,88 @@ fn lower_inputs(
         let pkg = scope.tree.get(module).unwrap().pkg;
         continue while pkg.index() < upstream_count;
 
-        -- Reuse the AST retained during resolution; fall back to reparsing
-        -- only when a caller constructed a Project without retained ASTs.
-        if project.asts.take<sources, file>(module) is cached? do {
-            var tree = cached;
-            files.push(lowering.lower(tree.ref, scope, pool, pkg, module, diags));
-            continue;
-        }
+        lower_one<file>(
+            project, scope, sources, pool, diags, navigation, revision, module, pkg, file == raw,
+        )!;
+    }
+}
+
+-- FileId is a value parameter of the dependent AST type. The retained
+-- columns own their memory and must not borrow a loop-local source ID.
+fn lower_one(
+    project: *Project,
+    scope: *ResolvedPackageSet,
+    sources: *SourceMap,
+    pool: *StringPool,
+    diags: *Vec<CompilerDiag>,
+    navigation: ?*outline.Builder,
+    revision: ?*revisions.Revision,
+    module: luna_base.ModuleId,
+    pkg: PackageId,
+    original: bool,
+) -> !DriverErr void
+where
+    quote file: FileId,
+{
+    -- Reuse the AST retained during resolution; fall back to reparsing
+    -- only when a caller constructed a Project without retained ASTs.
+    let cacheable = project.asts.cacheable(module);
+    let reused = project.asts.reused(module);
+    var tree = if project.asts.take<sources, file>(module) is cached? do {
+        cached
+    } else {
         var parsed = Vec<CompilerDiag>.new();
         var tokens = scan<sources, file>(pool, parsed.ref)! {
             _ => return error DriverErr.CompilationFailed,
         }
-        var tree = parse(tokens.ref, pool, parsed.ref);
-        files.push(lowering.lower(tree.ref, scope, pool, pkg, module, diags));
+        parse(tokens.ref, pool, parsed.ref)
     }
-    project.asts.clear();
-    return error DriverErr.CompilationFailed while not recover and has_errors(diags);
-    files
+    let files? = project.lowering else { return error DriverErr.CompilationFailed; }
+    let before = diags.len();
+    let prior = if revision is edit? do {
+        if reused and tree.reused_count() < tree.top_levels().len() {
+            edit.replayed_tokens.* += 1usize;
+        }
+        edit.take_hir(file, module, pkg, reused, files.prior.pop())
+    } else {
+        null
+    }
+    var reused_hir = false;
+    let lowered = if prior is cached? do {
+        reused_hir = true;
+        cached
+    } else {
+        lowering.lower(tree.ref, scope, pool, pkg, module, diags, .editor = navigation.is_some())
+    }
+    if revision is edit? do {
+        edit.unchanged.push(reused_hir);
+    }
+    files.current.push(lowered);
+    if navigation is builder? do {
+        if diags.len() != before {
+            builder.clean_lowering.* = false;
+        }
+        builder.add<sources, file>(
+            tree.ref,
+            files.current[files.current.len() - 1usize],
+            scope,
+            pool,
+            project.original_files.*,
+            project.primary.*,
+            revision,
+            reused_hir,
+        )!;
+    }
+    if revision is edit? do {
+        if cacheable and original and edit.syntax_budget.* != 0usize {
+            if luna_syntax.RetainedTree.capture<sources, file>(tree) is saved? do {
+                -- A failed shrink only affects the cache. Keep charging the
+                -- actual capacities, even for partially compacted trees.
+                saved.ref.try_compact()! { _ => {}, }
+                edit.syntax.remember(file, saved, edit.syntax_budget.*);
+            }
+        }
+    }
 }
 
 -- The table translates every resolver declaration once, before workers
@@ -1447,4 +1796,29 @@ test two_tier_keys_and_file_stamps_track_upstream_independently_of_primary {
     let _ = std.fs.remove_dir(std.fmt.format("{}/dep", root.as_str()).as_str());
     let _ = std.fs.remove_dir(std.fmt.format("{}/app", root.as_str()).as_str());
     let _ = std.fs.remove_dir(root.as_str());
+}
+
+test project_overlay_members_obey_source_boundaries {
+    let root = absolute("compiler-neo/driver/fixtures/wave6_query/src").unwrap();
+    let disk = join_paths(root.as_str(), "api.fl");
+    let nested = join_paths(root.as_str(), "new/unsaved.fl");
+    let hidden = join_paths(root.as_str(), ".hidden/thing.fl");
+    let script = join_paths(root.as_str(), "scripts/tool.fl");
+    let other = join_paths(root.as_str(), "other");
+    let excluded = join_paths(other.as_str(), "extra.fl");
+    let entry = join_paths(root.as_str(), "lib.fl");
+    var fs = Vfs.new();
+    fs.hide(disk.as_str()).unwrap();
+    fs.set_text(entry.as_str(), "").unwrap();
+    for path in [nested.as_str(), hidden.as_str(), script.as_str(), excluded.as_str()] {
+        fs.set_text(path, "").unwrap();
+    }
+    var files = Vec<String>.new();
+    files.push(String.from_str(disk.as_str()));
+    files.push(String.from_str(entry.as_str()));
+    let exclusions = [other.as_str()];
+    merge_overlays(fs.ref, files.ref, root.as_str(), false, true, false, exclusions.as_slice());
+    std.panic.assert_eq(files.len(), 2usize);
+    std.panic.assert_eq(files[0usize].as_str(), entry.as_str());
+    std.panic.assert_eq(files[1usize].as_str(), nested.as_str());
 }

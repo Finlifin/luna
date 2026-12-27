@@ -16,8 +16,10 @@ use luna_fcu.{
 }
 use project.Project;
 use requests.{DriverCommand, DriverErr, SemanticRequest}
+use resident_tests;
 use revisions.Revision;
 use source_map.{FileId, SourceMap}
+use std.mem.Box;
 use std.prelude.*;
 
 pub struct CheckStats {
@@ -25,10 +27,20 @@ pub struct CheckStats {
     pub hits: usize = 0usize,
     pub invalidations: usize = 0usize,
     pub mounts: usize = 0usize,
+    pub snapshot_hits: usize = 0usize,
     pub index_hits: usize = 0usize,
+    pub reused_syntax: usize = 0usize,
+    pub reused_hirs: usize = 0usize,
+    pub reused_derivations: usize = 0usize,
+    pub retained_bytes: usize = 0usize,
+    pub retained_roots: usize = 0usize,
+    pub evictions: usize = 0usize,
     pub reused_files: usize = 0usize,
     pub traced_files: usize = 0usize,
     pub reused_bodies: usize = 0usize,
+    pub reused_failed_groups: usize = 0usize,
+    pub reused_calls: usize = 0usize,
+    pub reused_receivers: usize = 0usize,
     pub reused_indices: usize = 0usize,
     pub watermark_rebuilds: usize = 0usize,
 }
@@ -36,10 +48,15 @@ pub struct CheckStats {
 derive Copy, Clone, Eq, Debug for CheckStats;
 
 pub struct ResidentWatermarks {
+    pub max_retained_bytes: usize = 536_870_912usize,
+    pub max_syntax_bytes: usize = 134_217_728usize,
+    pub max_hir_bytes: usize = 201_326_592usize,
     pub max_local_terms: usize = 8_000_000usize,
     pub max_string_bytes: usize = 536_870_912usize,
     pub max_body_ratio: usize = 4usize,
     pub max_warm_revisions: usize = 256usize,
+    pub max_growth_bytes: usize = usize.MAX,
+    pub max_pool_chunks: u32 = u32.MAX,
     pub max_slot_epoch: u32 = SLOT_EPOCH_HIGH_WATER,
 }
 
@@ -48,7 +65,23 @@ derive Copy, Clone, Eq, Debug for ResidentWatermarks;
 impl ResidentWatermarks {
     pub pure fn default_watermarks() -> Self = Self {}
 
-    pub pure fn exceeded(self, telemetry: CapacityTelemetry, warm_revisions: usize) -> bool {
+    -- Interactive edits often reuse all but a handful of interned rows.
+    -- Budget growth since the last cold world, with an age backstop for
+    -- costs outside telemetry and a separate guard for sparse writer IDs.
+    pub pure fn editor_watermarks() -> Self = Self {
+        max_warm_revisions: 2048usize,
+        max_growth_bytes: 33_554_432usize,
+        max_pool_chunks: 65_536u32,
+    }
+
+    pub pure fn exceeded(
+        self,
+        telemetry: CapacityTelemetry,
+        warm_revisions: usize,
+        .growth: usize = 0usize,
+        .chunks: u32 = 0u32,
+    ) -> bool {
+        return true while growth > self.max_growth_bytes or chunks >= self.max_pool_chunks;
         return true while telemetry.local_terms > self.max_local_terms;
         return true while telemetry.string_bytes > self.max_string_bytes;
         let body_limit = telemetry.decl_count.saturating_mul(self.max_body_ratio);
@@ -58,84 +91,361 @@ impl ResidentWatermarks {
     }
 }
 
+-- Growth in exposed payload, not allocator RSS. A smaller replacement
+-- table must not offset growth in an unrelated append-only pool.
+pure fn growth_bytes(first: CapacityTelemetry, now: CapacityTelemetry) -> usize {
+    let rows = now.local_terms.saturating_sub(first.local_terms);
+    let labels = now.string_count.saturating_sub(first.string_count);
+    let words = now.summary_extra_words.saturating_sub(first.summary_extra_words);
+    now.string_bytes.saturating_sub(first.string_bytes)
+        .saturating_add(rows.saturating_mul(Type.size_of(luna_pool.Info)))
+        .saturating_add(labels.saturating_mul(Type.size_of(str)))
+        .saturating_add(words.saturating_mul(Type.size_of(u32)))
+}
+
+struct WatchedDirectory {
+    path: String,
+    stamp: native_hotpatch.WatchDirMeta,
+}
+
+-- The resolver records every disk or manifest input it observed, including
+-- unsuccessful ancestor probes. Check these before validating source stamps.
+-- An edit or unverifiable input falls back to the full project content key.
+struct Watch {
+    graph: luna_resolve.GraphInputs = luna_resolve.GraphInputs.new(),
+    enabled: bool = false,
+    generation: u64 = 0u64,
+    key: Digest256 = Digest256.ZERO,
+    opts: requests.SessionOptions = requests.SessionOptions.default_options(),
+    files: Vec<project.FileStamp> = Vec<project.FileStamp>.new(),
+    directories: Vec<WatchedDirectory> = Vec<WatchedDirectory>.new(),
+    before_sec: i64 = 0i64,
+    before_nsec: i64 = 0i64,
+}
+
+fn graph_key(req: SemanticRequest) -> ?Digest256 {
+    -- These targets perform their own preliminary filesystem search.
+    return null while not req.bin_target.is_empty() or not req.example_target.is_empty();
+    let cwd = std.env.current_dir()! { _ => return null, }
+    let env = std.env.env_var("LUNA_SYSROOT")! { _ => String.new(), }
+    var hash = luna_base.Blake3Hasher.new();
+    hash.write_u64(req.fuel);
+    project.feed(hash.ref, req.path);
+    project.feed(hash.ref, req.member);
+    project.feed(hash.ref, req.sysroot);
+    project.feed(hash.ref, cwd.as_str());
+    project.feed(hash.ref, env.as_str());
+    hash.finish_256()
+}
+
+impl Watch {
+    fn begin(*self, opts: requests.SessionOptions, req: SemanticRequest) {
+        return while not self.enabled.*;
+        self.enabled.* = false;
+        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+            return while not req.expression.is_empty() or req.path.is_empty();
+            let now? = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).ok() else { return; }
+            self.before_sec.* = now.as_secs().as(i64);
+            self.before_nsec.* = now.subsec_nanos().as(i64);
+            let key? = graph_key(req) else { return; }
+            self.key.* = key;
+            self.opts.* = opts;
+            self.enabled.* = true;
+        }
+    }
+
+    fn directory(*self, path: str) {
+        return while not self.enabled.*;
+        let meta? = native_hotpatch.stat_dir_meta(path) else {
+            self.enabled.* = false;
+            return;
+        }
+        self.enabled.* = native_hotpatch.stamp_older_than(
+            meta.ctime_sec, meta.ctime_nsec, self.before_sec.*, self.before_nsec.*,
+        );
+        self.directories.push(WatchedDirectory { path: String.from_str(path), stamp: meta });
+    }
+
+    fn sources(*self, paths: Slice<str>, fs: *vfs_kit.Vfs) {
+        return while not self.enabled.*;
+        for i in 0usize..paths.len() {
+            let stamp = project.stat_file(paths[i].*)! {
+                _ => {
+                    -- A newly created editor document has no disk identity.
+                    -- Its VFS generation and the containing directory are
+                    -- the complete inputs until the overlay is closed.
+                    var overlaid = false;
+                    for j in 0usize..fs.overlay_len() {
+                        if fs.overlay_path(j) is .present(path)? do {
+                            if path == paths[i].* {
+                                overlaid = true;
+                                break;
+                            }
+                        }
+                    }
+                    continue while overlaid;
+                    self.enabled.* = false;
+                    return;
+                },
+            }
+            if not native_hotpatch.stamp_older_than(
+                stamp.ctime_secs, stamp.ctime_nanos, self.before_sec.*, self.before_nsec.*,
+            ) {
+                self.enabled.* = false;
+                return;
+            }
+            self.files.push(stamp);
+        }
+    }
+
+    fn current(*self, req: SemanticRequest, opts: requests.SessionOptions, generation: u64, fs: ?*vfs_kit.Vfs) -> bool {
+        return false while not self.enabled.* or self.generation.* != generation
+            or self.opts.* != opts or not req.expression.is_empty();
+        let clock = timings.PhaseTimings.from_env();
+        let started = clock.ref.mark();
+        return false while graph_key(req) != self.key.* or not self.graph.current(.vfs = fs);
+        let graph_us = timings.PhaseTimings.elapsed_us(started);
+        for i in 0usize..self.directories.len() {
+            let dir = self.directories[i];
+            return false while native_hotpatch.stat_dir_meta(dir.path.as_str()) != dir.stamp.*;
+        }
+        let matches_all = project.stamps_match(self.files.as_slice());
+        if timings.is_enabled() {
+            eprintln(
+                "[resident] graph_us={} stamps_us={} directories={} files={}",
+                graph_us, timings.PhaseTimings.elapsed_us(started) - graph_us,
+                self.directories.len(), self.files.len(),
+            );
+        }
+        matches_all
+    }
+}
+
 enum Product {
     checked,
     indexed,
     typed,
+    editor,
 }
 
 derive Clone, Copy, Eq for Product;
 
+-- The last checked inputs stay private while a recovered syntax tree
+-- answers navigation. No chains: a second parse error keeps the same
+-- baseline, never the preceding recovery's bindings or dependencies.
+struct Baseline {
+    root: AnalUnit,
+    bytes: usize,
+    retry_from: ?usize,
+    stopped_at_contracts: bool,
+    contract_files: Vec<usize>,
+    incomplete: Vec<DeclId>,
+    failures: Vec<jobs.FailedProof>,
+    hirs: Vec<luna_hir.FileHir>,
+    derived: Vec<derivations.Saved>,
+    hits: Vec<outline.Hit>,
+    sources: SourceMap,
+    tree: ?luna_resolve.ModuleTree,
+}
+
+-- The visible FCU owns the append-only interner and no stale declarations.
+-- Both pools refer to its shared symbol keys. No mapped images are admitted.
+struct Suspended {
+    prior: Box<Baseline>,
+    units: luna_fcu.UnitTable,
+    deps: luna_fcu.DepGraph,
+    wait_graph: luna_fcu.WaitGraph,
+    decls: luna_fcu.DenseDeclTable,
+    impl_index: luna_fcu.FrozenImplIndex,
+    pool: luna_pool.SemanticPool,
+}
+
+fn suspend_world(fc: Fcu, prior: Box<Baseline>) -> Tuple<Fcu, Box<Suspended>> {
+    let visible = Fcu.with_strings(fc.target, fc.strings).unwrap();
+    let saved = Suspended {
+        prior: prior,
+        units: fc.units,
+        deps: fc.deps,
+        wait_graph: fc.wait_graph,
+        decls: fc.decls,
+        impl_index: fc.impl_index,
+        pool: fc.pool,
+    }
+    return (visible, Box<Suspended>.new(saved));
+}
+
 struct Epoch {
+    suspended: ?Box<Suspended> = null,
+    baseline_bytes: usize = 0usize,
+    front_only: bool = false,
+    retry_from: ?usize = null,
+    stopped_at_contracts: bool = false,
+    contract_files: Vec<usize> = Vec<usize>.new(),
+    incomplete: Vec<DeclId> = Vec<DeclId>.new(),
+    failures: Vec<jobs.FailedProof> = Vec<jobs.FailedProof>.new(),
+    syntax: luna_resolve.SyntaxCache,
+    hirs: Vec<luna_hir.FileHir>,
+    derived: Vec<derivations.Saved>,
+    bytes: usize,
     product: Product,
-    index: Vec<outline.Hit>,
+    navigation: outline.Builder,
+    sources: SourceMap,
+    watch: Watch,
     path: String,
     dir: String,
     key: Digest256,
     configuration: Digest256,
-    index_keys: Vec<Digest128>,
     expanded: bool,
     root: AnalUnit,
     world: Fcu,
     warm_revisions: usize = 0usize,
+    initial_capacity: ?CapacityTelemetry = null,
     code: i32,
     messages: Vec<CompilerDiag>,
 }
 
+-- Measured payload rather than process RSS. This includes live source
+-- buffers, navigation, local IR and the FCU's public column counts.
+-- Allocator metadata, locked tables and spare FCU slots are additional.
+-- Failed proof groups own a second copy of some diagnostics. Charge
+-- their backing buffers as well as the dense member lists to the root.
+fn failed_proof_bytes(groups: *Vec<jobs.FailedProof>) -> usize {
+    var bytes = groups.capacity() * Type.size_of(jobs.FailedProof);
+    for i in 0usize..groups.len() {
+        let group = groups[i];
+        bytes += group.members.capacity() * Type.size_of(DeclId);
+        bytes += group.messages.capacity() * Type.size_of(CompilerDiag);
+        for j in 0usize..group.messages.len() {
+            let item = group.messages[j];
+            bytes += item.message.capacity()
+                + item.labels.capacity() * Type.size_of(luna_base.DiagLabel)
+                + item.suggestions.capacity() * Type.size_of(luna_base.DiagSuggestion)
+                + (item.notes.capacity() + item.helps.capacity()) * Type.size_of(String);
+            for k in 0usize..item.labels.len() { bytes += item.labels[k].message.capacity(); }
+            for k in 0usize..item.notes.len() { bytes += item.notes[k].capacity(); }
+            for k in 0usize..item.helps.len() { bytes += item.helps[k].capacity(); }
+            for k in 0usize..item.suggestions.len() {
+                let action = item.suggestions[k];
+                bytes += action.replacement.capacity() + action.message.capacity() + action.applicability.capacity();
+            }
+        }
+    }
+    bytes
+}
+
+-- Charge the checked inputs separately from the current navigation
+-- index, syntax and interner. A suspended baseline keeps only the former.
+fn baseline_bytes(fc: *Fcu, map: *SourceMap, nav: *outline.Builder, revision: *Revision) -> usize {
+    let usage = fc.capacity_telemetry();
+    var bytes = usage.local_terms * Type.size_of(luna_pool.TermId)
+        + usage.decl_count * Type.size_of(luna_fcu.DeclSource)
+        + usage.summary_extra_words * Type.size_of(u32)
+        + nav.hits.capacity() * Type.size_of(outline.Hit)
+        + (if usage.decl_count == 0usize { 0usize } else { nav.lookup.body_bytes.* })
+        + revision.hir_bytes.*;
+    for i in 0usize..map.len() {
+        let file = FileId.from_raw(i.as(u32)).unwrap();
+        bytes += map.text(file).unwrap().len();
+        bytes += map.line_count(file).unwrap() * Type.size_of(source_map.Line);
+    }
+    bytes
+}
+
+fn has_external_inputs(expansions: Slice<luna_resolve.ExpansionRecord>) -> bool {
+    for i in 0usize..expansions.len() {
+        return true while expansions[i].included_path.*.is_some();
+    }
+    false
+}
+
+impl Epoch {
+    fn inputs_current(*self, fs: ?*vfs_kit.Vfs) -> bool {
+        let records = self.navigation.tree.expansions;
+        for i in 0usize..records.len() {
+            return false while not records.get(i).unwrap().input_current(self.sources, self.world.strings, .vfs = fs);
+        }
+        true
+    }
+
+    fn accepts(*self, req: SemanticRequest, need: Product) -> bool {
+        return false while self.path.as_str() != req.path or self.dir.as_str() != req.cache_dir;
+        let product = self.product.*;
+        if need == .checked {
+            -- Type queries do not publish a disk image or a failed check.
+            return product == .checked or product == .editor
+                or (product == .typed and self.code.* == 0i32 and req.cache_dir.is_empty());
+        }
+        return false while product == .checked;
+        return false while need == .typed and product == .indexed;
+        return true while self.code.* == 0i32 or req.recover_index;
+        -- A strict navigation query only depends on a clean front end.
+        need == .indexed and not frontend.has_errors(self.navigation.front_messages)
+    }
+}
+
 struct Hit {
+    slot: usize,
     diagnostics: Vec<CompilerDiag>,
+    sources: ?SourceMap,
     status: i32,
     text: String,
 }
 
 struct Session {
+    cancel: cancellation.Token = cancellation.Token {},
+    editor: bool = false,
+    payload_only: bool = false,
+    generation: u64 = 0u64,
     epochs: Vec<Epoch>,
     stats: CheckStats,
     watermarks: ResidentWatermarks = ResidentWatermarks.default_watermarks(),
 }
 
+fn copy_diagnostic(d: *CompilerDiag) -> CompilerDiag {
+    var item = CompilerDiag.new(d.code.*, d.severity.*, d.primary.*, d.message.as_str());
+
+    for j in 0usize..d.labels.len() {
+        let l = d.labels[j];
+        std
+            .mem
+            .deliver_alloc<
+                std
+                    .mem
+                    .DefaultAllocator
+                    .default>(
+                item.try_add_label(l.span.*, l.message.as_str(), .is_primary = l.is_primary.*),
+            );
+    }
+
+    for j in 0usize..d.notes.len() {
+        std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_note(d.notes[j].as_str()));
+    }
+
+    for j in 0usize..d.helps.len() {
+        std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_help(d.helps[j].as_str()));
+    }
+
+    for j in 0usize..d.suggestions.len() {
+        let fix = d.suggestions[j];
+        std
+            .mem
+            .deliver_alloc<std.mem.DefaultAllocator.default>(
+                item
+                    .try_add_suggestion(
+                        fix.span.*,
+                        fix.replacement.as_str(),
+                        fix.message.as_str(),
+                        .applicability = fix.applicability.as_str(),
+                    ),
+            );
+    }
+
+    item
+}
+
 fn copy_diagnostics(from: *Vec<CompilerDiag>, to: *Vec<CompilerDiag>) {
     for i in 0usize..from.len() {
-        let d = from[i];
-        var item = CompilerDiag.new(d.code.*, d.severity.*, d.primary.*, d.message.as_str());
-
-        for j in 0usize..d.labels.len() {
-            let l = d.labels[j];
-            std
-                .mem
-                .deliver_alloc<
-                    std
-                        .mem
-                        .DefaultAllocator
-                        .default>(
-                    item.try_add_label(l.span.*, l.message.as_str(), .is_primary = l.is_primary.*),
-                );
-        }
-
-        for j in 0usize..d.notes.len() {
-            std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_note(d.notes[j].as_str()));
-        }
-
-        for j in 0usize..d.helps.len() {
-            std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_help(d.helps[j].as_str()));
-        }
-
-        for j in 0usize..d.suggestions.len() {
-            let fix = d.suggestions[j];
-            std
-                .mem
-                .deliver_alloc<std.mem.DefaultAllocator.default>(
-                    item
-                        .try_add_suggestion(
-                            fix.span.*,
-                            fix.replacement.as_str(),
-                            fix.message.as_str(),
-                            .applicability = fix.applicability.as_str(),
-                        ),
-                );
-        }
-
-        to.push(item);
+        to.push(copy_diagnostic(from[i]));
     }
 }
 
@@ -145,10 +455,10 @@ fn source(i: usize, digest: Digest128) -> Observation =
 
 fn module(i: usize) -> AnalUnit = AnalUnit.of(.module_exports, i.as(u32), .sub = 1u16);
 
-fn dependencies(key: Digest256, map: *SourceMap) -> Vec<Observation> {
+fn dependencies(key: Digest256, map: *SourceMap, count: usize) -> Vec<Observation> {
     var observations = Vec<Observation>.new();
     observations.push(Observation.new(.build_config_key, 0u64, Digest128.from_blake3_256(key.bytes)));
-    for i in 0usize..map.len() {
+    for i in 0usize..count {
         let file = FileId.from_raw(i.as(u32)).unwrap();
         observations.push(source(i, Digest128.hash_str(map.text(file).unwrap())));
     }
@@ -158,12 +468,12 @@ fn dependencies(key: Digest256, map: *SourceMap) -> Vec<Observation> {
 fn publish(
     world: *Fcu,
     root: AnalUnit,
-    inputs: Slice<Observation>,
+    inputs: Vec<Observation>,
     code: i32,
     digest: Digest128,
 ) -> !DriverErr void
 where
-    outcomes modify(world) and read(inputs) and io_effect(),
+    outcomes modify(world) and read(inputs'reach) and io_effect(),
 {
     var pt = PerThread<world>.new(0u16);
     let _ = pt
@@ -172,7 +482,8 @@ where
             |worker, _key|
                 do {
                     for i in 0usize..inputs.len() {
-                        worker.observe(inputs[i].*);
+                        let input = inputs.get(i).unwrap();
+                        worker.observe(input);
                     }
                     UnitResult { handle: code.as(u32), digest: digest }
                 },
@@ -181,44 +492,261 @@ where
     }
 }
 
+-- A local import can shadow an older binding without changing the
+-- consumer or any of its previous inputs. Observe the resolved file
+-- identities separately, so ensure_unit replaces both directions of the
+-- edge set even on a textually unchanged consumer.
+fn links(revision: *Revision, i: usize) -> Observation {
+    var digest = Digest128.ZERO;
+    if revision.references.get_ref(i) is refs? do {
+        if not refs.is_empty() {
+            var hash = luna_base.Blake3Hasher.new();
+            for j in 0usize..refs.len() {
+                hash.write_u64(refs.get(j).unwrap().as(u64));
+            }
+            digest = hash.finish_128();
+        }
+    }
+    Observation.new(.src_header_hash, 0x1_0000_0000u64 + i.as(u64), digest)
+}
+
 fn register(
     world: *Fcu,
     root: AnalUnit,
-    inputs: Slice<Observation>,
+    inputs: Vec<Observation>,
     code: i32,
     key: Digest256,
     revision: *Revision,
 ) -> !DriverErr void {
-    var outputs = Vec<Observation>.new();
-    outputs.push(inputs[0usize].*);
+    var observed = Vec<Observation>.new();
     for i in 0usize..inputs.len() - 1usize {
-        let own = inputs[i + 1usize].*;
+        continue while not revision.retraced(i);
+        observed.push(links(revision, i));
+    }
+    if revision.incremental.* {
+        let _ = world.deps.verify_or_invalidate(root, observed.as_slice());
+    }
+
+    var outputs = Vec<Observation>.new();
+    var cursor = 0usize;
+    outputs.push(inputs.get(0usize).unwrap());
+    for i in 0usize..inputs.len() - 1usize {
+        let own = inputs.get(i + 1usize).unwrap();
         let unit = module(i);
         outputs.push(Observation { dependee: Dependee.of(unit), digest: own.digest });
-        continue while revision.incremental.* and not revision.changed[i].*;
+        continue while not revision.retraced(i);
         var reads = Vec<Observation>.new();
         reads.push(own);
+        reads.push(observed.get(cursor).unwrap());
+        cursor += 1usize;
         if revision.references.get_ref(i) is refs? do {
             for j in 0usize..refs.len() {
-                reads.push(inputs[refs.get(j).unwrap() + 1usize].*);
+                reads.push(inputs.get(refs.get(j).unwrap() + 1usize).unwrap());
             }
         }
-        publish(world, unit, reads.as_slice(), 0i32, own.digest)!;
+        publish(world, unit, reads, 0i32, own.digest)!;
     }
-    publish(world, root, outputs.as_slice(), code, Digest128.from_blake3_256(key.bytes))
+    publish(world, root, outputs, code, Digest128.from_blake3_256(key.bytes))
 }
 
-fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revision) {
-    return while not compatible(epoch.ref, project, fc);
-    rev.collect(epoch.ref.world, map.len());
-    rev.previous.* = epoch.index;
-    rev.previous_keys.* = epoch.index_keys;
-    rev.warm_revisions.* = epoch.warm_revisions;
-    fc.* = epoch.world;
+-- The resolver assigns complete packages contiguous file ranges in
+-- dependency order. Retain packages through the last completed phase
+-- before the first incomplete package. No semantic diagnostic may originate there,
+-- even if its owner was successfully published. A missing association is
+-- a cold miss. Check before diagnostics are sorted or deduplicated.
+fn retry_boundary(
+    edit: *Revision,
+    project: *Project,
+    nav: *outline.Builder,
+    diags: *Vec<CompilerDiag>,
+) -> ?usize {
+    let failed = edit.failed_package.*?;
+    return null while failed < project.sysroot_count.* or not nav.ready.*
+        or not nav.clean_lowering.* or frontend.has_errors(nav.front_messages);
+    let count = project.original_files.*;
+    var first = count;
+    for i in 0usize..count {
+        let file = FileId.from_raw(i.as(u32))?;
+        let module = nav.tree.module_for_file(nav.tree.expanded_file(file))?;
+        let pkg = nav.tree.get(module)?.pkg.index();
+        if pkg >= failed {
+            first = first.min(i);
+        } else {
+            return null while i >= first;
+        }
+    }
+    return null while (first == 0usize and edit.incomplete.is_empty()) or first == count;
+    return null while diags.len() <= nav.front_messages.len();
+    var reported = false;
+    for i in nav.front_messages.len()..diags.len() {
+        let file = edit.physical(diags[i].primary.file.*);
+        return null while file < first or file >= count;
+        if not edit.incomplete.is_empty() {
+            -- Only incomplete jobs are replayed. A warning or an error
+            -- outside the owning files has no such provenance.
+            return null while diags[i].severity.* != .error_sev
+                or not edit.incomplete_files.get(file).unwrap_or(false);
+        }
+        if not edit.contract_files.is_empty() {
+            -- No diagnostic outside the known failed files can disappear
+            -- when only those registrations are retried. A warning or a
+            -- foreign diagnostic lacks a sufficient ownership witness.
+            return null while diags[i].severity.* != .error_sev
+                or not edit.contract_files.as_slice().contains(file.ref);
+        }
+        if diags[i].severity.* == .error_sev {
+            reported = true;
+        }
+    }
+    return null while not reported;
+    first
+}
+
+fn adopt(
+    epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revision,
+    .defer_check: bool = false,
+) {
+    if not compatible(epoch.ref, project, fc) {
+        if timings.is_enabled() {
+            eprintln("[resident] rebuild=configuration epochs={}", epoch.warm_revisions);
+        }
+        return;
+    }
+    rev.initial_capacity.* = epoch.initial_capacity;
+    let baseline_bytes = epoch.baseline_bytes;
+    if rev.syntax_budget.* != 0usize {
+        rev.previous_syntax.* = epoch.syntax;
+    }
+    var world = epoch.world;
+    if defer_check and not epoch.front_only {
+        if epoch.suspended is boxed? do {
+            let saved = boxed.into_inner();
+            world.units = saved.units;
+            world.deps = saved.deps;
+            world.wait_graph = saved.wait_graph;
+            world.decls = saved.decls;
+            world.impl_index = saved.impl_index;
+            world.pool = saved.pool;
+            fc.* = world;
+            rev.warm_revisions.* = epoch.warm_revisions + 1usize;
+            rev.prior.* = saved.prior;
+            return;
+        }
+    }
+    if epoch.front_only or (epoch.expanded and not epoch.navigation.ready)
+        or (epoch.retry_from.is_none()
+            and (epoch.code != 0i32 or (not epoch.messages.is_empty() and not epoch.navigation.semantic_clean)))
+    {
+        if timings.is_enabled() {
+            eprintln(
+                "[resident] rebuild=unstable expanded={} code={} messages={}",
+                epoch.expanded, epoch.code, epoch.messages.len(),
+            );
+        }
+        -- Without complete verification evidence, only a clean
+        -- front end can still supply HIR under the same binding guard.
+        if rev.syntax_budget.* != 0usize {
+            rev.warm_revisions.* = epoch.warm_revisions + 1usize;
+            revisions.clear_products(world.ref);
+            fc.* = world;
+            let nav = epoch.navigation;
+            if nav.ready and nav.clean_lowering
+                and not frontend.has_errors(nav.ref.front_messages) and not epoch.hirs.is_empty()
+            {
+                rev.previous_sources.* = epoch.sources;
+                rev.previous_tree.* = nav.tree;
+                rev.previous.* = nav.hits;
+                rev.previous_hirs.* = epoch.hirs;
+            }
+        }
+        return;
+    }
+    rev.warm_revisions.* = epoch.warm_revisions + 1usize;
+    let nav = epoch.navigation;
+    let pending = defer_check and nav.ready and nav.clean_lowering
+        and not has_external_inputs(nav.ref.tree.expansions.as_slice());
+    -- Never pair calls from a recovered tree with a suspended baseline.
+    -- Only uninterrupted checked epochs can transfer these file tables.
+    let lookup = nav.lookup;
+    let calls = lookup.calls;
+    rev.previous_calls.* = calls.files;
+    let members = lookup.members;
+    rev.previous_receivers.* = members.receivers;
+    let prior = Baseline {
+        root: epoch.root,
+        bytes: baseline_bytes,
+        retry_from: epoch.retry_from,
+        stopped_at_contracts: epoch.stopped_at_contracts,
+        contract_files: epoch.contract_files,
+        incomplete: epoch.incomplete,
+        failures: epoch.failures,
+        hirs: if nav.ready and nav.clean_lowering { epoch.hirs } else { Vec<luna_hir.FileHir>.new() },
+        derived: epoch.derived,
+        hits: nav.hits,
+        sources: epoch.sources,
+        tree: if nav.ready { nav.tree } else { null },
+    }
+    fc.* = world;
+    if pending {
+        rev.prior.* = Box<Baseline>.new(prior);
+    } else {
+        apply_baseline(project, map, fc, rev, prior);
+    }
+}
+
+-- Invalidate against the last checked inputs only after successful
+-- resolution. The map may already contain macro output at this point.
+fn activate_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revision)
+where
+    requires separated(rev, union_view(project, map, world)),
+{
+    let boxed? = rev.prior.take() else { return; }
+    apply_baseline(project, map, world, rev, boxed.into_inner());
+}
+
+fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revision, epoch: Baseline) {
+    let inputs = dependencies(project.configuration.*, map, project.original_files.*);
+    let _ = world.verify_or_invalidate(epoch.root, inputs.as_slice());
+    rev.checked_inputs.* = inputs;
+    rev.previous_failures.* = epoch.failures;
+    rev.resume_bodies.* = epoch.stopped_at_contracts;
+    let suffix = if epoch.contract_files.is_empty() and epoch.incomplete.is_empty() {
+        epoch.retry_from.unwrap_or(usize.MAX)
+    } else {
+        usize.MAX
+    }
+    -- A failed proof group can contain thousands of successful
+    -- bodies. Only a previously missing body can gain new edges in
+    -- a file that has not otherwise been invalidated.
+    for i in 0usize..epoch.incomplete.len() {
+        let id = epoch.incomplete.get(i).unwrap();
+        if not world.decls.has_cached_body(id) {
+            rev.awaiting_body.push(id);
+        }
+    }
+    rev.pending_bodies.* = epoch.incomplete;
+    rev.collect(world, project.original_files.*, suffix);
+    -- Keep the full inverse dependency closure of real source edits.
+    -- No ordinary contract job consumes another job from the same
+    -- wave. A failed job alone need not invalidate a successful peer.
+    for i in 0usize..epoch.contract_files.len() {
+        let index = epoch.contract_files.get(i).unwrap();
+        if index >= rev.changed.len() {
+            rev.bindings_changed.* = true;
+            break;
+        }
+        rev.changed[index].* = true;
+    }
+    rev.previous.* = epoch.hits;
+    if epoch.tree is tree? do {
+        rev.previous_sources.* = epoch.sources;
+        rev.previous_tree.* = tree;
+        rev.previous_derived.* = epoch.derived;
+        rev.previous_hirs.* = epoch.hirs;
+    }
 }
 
 fn compatible(prev: *Epoch, project: *Project, fc: *Fcu) -> bool {
-    return false while prev.expanded.* or prev.code.* != 0i32 or not prev.messages.is_empty();
     return false while prev.configuration.* != project.configuration.*
         or prev.world.mounted_image_count() != 0usize;
 
@@ -247,58 +775,153 @@ fn local_summary(world: *Fcu, primary: PackageId, name: str) -> !DriverErr ?Stri
 impl Session {
     fn new() -> Self = Self { epochs: Vec<Epoch>.new(), stats: CheckStats {} }
 
-    fn take(*self, req: SemanticRequest, project: *Project, map: *SourceMap, need: Product) -> ?Epoch {
-        var next = self.epochs.len();
-        while next != 0usize {
-            next -= 1usize;
-            let i = next;
-            let prev = self.epochs[i];
-            continue while prev.path.as_str() != req.path or prev.dir.as_str() != req.cache_dir;
-            let product = prev.product.*;
-            continue while product != need and product != .typed;
-
-            -- A typed index has gone through verification, but does not
-            -- by itself fulfill a request to publish a disk image.
-            continue while need == .checked and product == .typed and not req.cache_dir.is_empty();
-            continue while prev.key.* != project.key.*;
-            let epoch = self.epochs.remove(i).unwrap();
-            let inputs = dependencies(project.configuration.*, map);
-            if epoch.world.verify_or_invalidate(epoch.root, inputs.as_slice()) {
-                return epoch;
-            }
-            self.stats.invalidations.* += 1usize;
+    fn summary_stats(*self) -> CheckStats {
+        var stats = self.stats.*;
+        for i in 0usize..self.epochs.len() {
+            stats.retained_bytes += self.epochs[i].bytes.*;
         }
-        null
+        stats.retained_roots = self.epochs.len();
+        stats
     }
 
-    -- Move an older world into the private compilation transaction.
-    -- No partially refreshed products are visible to another request.
-    fn begin_revision(
-        *self,
-        req: SemanticRequest,
-        project: *Project,
-        map: *SourceMap,
-        need: Product,
-    ) -> ?Epoch {
+    fn configure(*self, revision: *Revision) {
+        return while not self.editor.*;
+        revision.syntax_budget.* = self.watermarks.max_syntax_bytes.*;
+        revision.hir_budget.* = self.watermarks.max_hir_bytes.*;
+    }
+
+    fn make_room(*self, bytes: usize, .newest_retained: bool = false) {
+        -- Keep the most recent root even if it alone exceeds the target.
+        let budget = self.watermarks.max_retained_bytes.*.saturating_sub(bytes);
+        var used = self.summary_stats().retained_bytes;
+        let keep = if newest_retained { 1usize } else { 0usize }
+        while self.epochs.len() > keep and (used > budget or self.epochs.len() - keep >= 4usize) {
+            used -= self.epochs[0usize].bytes.*;
+            let _ = self.epochs.remove(0usize);
+            self.stats.evictions.* += 1usize;
+        }
+    }
+
+    fn retire(*self, path: str) {
+        var next = self.epochs.len();
+        while next > 0usize {
+            next -= 1usize;
+            if self.epochs[next].path.as_str() == path {
+                let _ = self.epochs.remove(next);
+            }
+        }
+    }
+
+    fn invalidate_inputs(*self)
+    where
+        outcomes modify(self),
+    {
+        self.generation.* = self.generation.* +% 1u64;
+    }
+
+    fn watch(*self) -> Watch = Watch { enabled: self.editor.*, generation: self.generation.* }
+
+    -- A lookup never transfers ownership of a world. Promote only on
+    -- a root switch. The caller uses the returned index immediately,
+    -- before any removal or insertion into the session.
+    fn promote(*self, index: usize) -> usize {
+        var i = index;
+        while i + 1usize < self.epochs.len() {
+            let _ = self.epochs.swap(i, i + 1usize);
+            i += 1usize;
+        }
+        i
+    }
+
+    fn current_slot(*self, req: SemanticRequest, opts: requests.SessionOptions, need: Product, fs: ?*vfs_kit.Vfs) -> ?usize {
+        return null while not self.editor.*;
         var next = self.epochs.len();
         while next != 0usize {
             next -= 1usize;
             let prev = self.epochs[next];
-            continue while prev.path.as_str() != req.path
-                or prev.dir.as_str() != req.cache_dir
-                or prev.key.* == project.key.*;
-            continue while prev.product.* != need;
-            let epoch = self.epochs.remove(next).unwrap();
-            self.stats.invalidations.* += 1usize;
-            if self.watermarks.*.exceeded(epoch.ref.world.capacity_telemetry(), epoch.warm_revisions) {
-                self.stats.watermark_rebuilds.* += 1usize;
-                return null;
-            }
-            let inputs = dependencies(project.configuration.*, map);
-            let _ = epoch.world.verify_or_invalidate(epoch.root, inputs.as_slice());
-            return epoch;
+            continue while not prev.accepts(req, need);
+            continue while not prev.watch.current(req, opts, self.generation.*, fs) or not prev.inputs_current(fs);
+            self.stats.snapshot_hits.* += 1usize;
+            return self.promote(next);
         }
         null
+    }
+
+    fn matching_slot(*self, req: SemanticRequest, project: *Project, need: Product, fs: ?*vfs_kit.Vfs) -> ?usize {
+        var next = self.epochs.len();
+        while next != 0usize {
+            next -= 1usize;
+            let prev = self.epochs[next];
+            continue while not prev.accepts(req, need) or prev.key.* != project.key.* or not prev.inputs_current(fs);
+            -- The content key already commits to every ordered file and
+            -- configuration input. Re-hash individual files only on edits.
+            return self.promote(next);
+        }
+        null
+    }
+
+    fn current_check(*self, req: SemanticRequest, opts: requests.SessionOptions, fs: ?*vfs_kit.Vfs) -> ?requests.DriverResponse {
+        let slot? = self.current_slot(req, opts, .checked, fs) else { return null; }
+        let epoch = self.epochs[slot];
+        var diagnostics = Vec<CompilerDiag>.new();
+        copy_diagnostics(epoch.messages, diagnostics.ref);
+        self.stats.hits.* += 1usize;
+        requests.DriverResponse {
+            exit_code: epoch.code.*,
+            payload: String.new(),
+            sources: epoch.sources.duplicate(),
+            diagnostics: diagnostics,
+        }
+    }
+
+    -- Retire obsolete entries before allocating a new world. Only the
+    -- selected revision leaves the cache, and only on a content change.
+    fn begin_revision(*self, req: SemanticRequest, project: *Project, need: Product, fs: ?*vfs_kit.Vfs) -> ?usize {
+        var next = self.epochs.len();
+        var picked = false;
+        var candidate: ?usize = null;
+        while next != 0usize {
+            next -= 1usize;
+            let prev = self.epochs[next];
+            continue while prev.path.as_str() != req.path;
+            let same = prev.key.* == project.key.*;
+            continue while same and not self.editor.* and prev.inputs_current(fs);
+            self.stats.invalidations.* += 1usize;
+            -- An external include can change in the same transaction as
+            -- a source edit without changing any package source digest.
+            if not picked and not same and prev.dir.as_str() == req.cache_dir and prev.inputs_current(fs) {
+                let product = prev.product.*;
+                let semantic = (need == .checked or need == .typed)
+                    and (product == .editor or product == need or (self.editor.* and product == .typed));
+                if semantic or product == need or self.editor.* {
+                    picked = true;
+                    let limits = self.watermarks.*;
+                    let usage = prev.world.capacity_telemetry();
+                    let first = prev.initial_capacity.unwrap_or(usage);
+                    let growth = growth_bytes(first, usage);
+                    let chunks = prev.world.pool.allocated_chunk_count();
+                    if timings.is_enabled() {
+                        eprintln(
+                            "[resident] capacity revisions={} growth={} chunks={}",
+                            prev.warm_revisions.*, growth, chunks,
+                        );
+                    }
+                    if not limits.exceeded(usage, prev.warm_revisions.*, .growth = growth, .chunks = chunks) {
+                        prev.initial_capacity.* = first;
+                        prev.front_only.* = not semantic and product != need;
+                        candidate = next;
+                        continue;
+                    }
+                    if timings.is_enabled() {
+                        eprintln("[resident] rebuild=watermark revisions={}", prev.warm_revisions.*);
+                    }
+                    self.stats.watermark_rebuilds.* += 1usize;
+                }
+            }
+            let _ = self.epochs.remove(next);
+            if candidate is retained? do { candidate = retained - 1usize; }
+        }
+        candidate
     }
 
     fn lookup(
@@ -306,38 +929,38 @@ impl Session {
         req: SemanticRequest,
         cmd: DriverCommand,
         project: *Project,
-        map: *SourceMap,
+        fs: ?*vfs_kit.Vfs,
     ) -> !DriverErr ?Hit {
         let primary = project.primary.*;
-        let epoch? = self.take(req, project, map, .checked) else { return null; }
+        let slot? = self.matching_slot(req, project, .checked, fs) else { return null; }
+        let epoch = self.epochs[slot];
         var payload = String.new();
-
         if cmd == .inspect_cmd(.verify_insp) {
-            if epoch.code != 0i32 {
-                self.epochs.push(epoch);
-
+            return null while epoch.code.* != 0i32;
+            let mounted = epoch.world.mounted_image_count() > 0usize;
+            let summary = if mounted {
+                semantic.cached_summary(epoch.world, req, epoch.key.*)
+            } else {
+                local_summary(epoch.world, primary, req.entry)
+            }
+            let result = summary! {
+                err => {
+                    let _ = self.epochs.remove(slot);
+                    return error err;
+                },
+            }
+            let shown? = result else {
+                -- A rejected image cannot remain in the resident cache.
+                if mounted { let _ = self.epochs.remove(slot); }
                 return null;
             }
-            if epoch.world.mounted_image_count() > 0usize {
-                -- A rejected image cannot remain in the resident cache.
-                let shown? = semantic.cached_summary(epoch.ref.world, req, epoch.key)! else { return null; }
-                payload = shown;
-            } else {
-                let shown? = local_summary(epoch.ref.world, primary, req.entry)! else {
-                    self.epochs.push(epoch);
-
-                    return null;
-                }
-                payload = shown;
-            }
+            payload = shown;
         }
-
         var diagnostics = Vec<CompilerDiag>.new();
-        copy_diagnostics(epoch.ref.messages, diagnostics.ref);
-        let status = epoch.code;
-        self.epochs.push(epoch);
+        copy_diagnostics(epoch.messages, diagnostics.ref);
+        let restored: ?SourceMap = if epoch.expanded.* { epoch.sources.duplicate() } else { null }
         self.stats.hits.* += 1usize;
-        return Hit { status: status, text: payload, diagnostics: diagnostics }
+        Hit { slot: slot, status: epoch.code.*, text: payload, diagnostics: diagnostics, sources: restored }
     }
 
     fn store(
@@ -349,8 +972,11 @@ impl Session {
         code: i32,
         diags: *Vec<CompilerDiag>,
         .revision: Revision = Revision {},
+        .navigation: outline.Builder = outline.Builder {},
+        .watch: Watch = Watch {},
     ) -> !DriverErr void {
-        self.remember(req, project, map, fc, code, diags, .checked, Vec<outline.Hit>.new(), revision)
+        let product: Product = if navigation.ready { .editor } else { .checked }
+        self.remember(req, project, map, fc, code, diags, product, navigation, revision, watch)
     }
 
     fn remember(
@@ -358,50 +984,181 @@ impl Session {
         req: SemanticRequest,
         project: *Project,
         map: *SourceMap,
-        fc: Fcu,
+        incoming: Fcu,
         code: i32,
         diags: *Vec<CompilerDiag>,
         product: Product,
-        index: Vec<outline.Hit>,
+        navigation: outline.Builder,
         revision: Revision,
+        watch: Watch,
     ) -> !DriverErr void {
-        -- Expanded sources require their generated source map for diagnostics.
-        return while map.len() != project.original_files.* and not diags.is_empty();
+        -- Failed includes have no successful input record. Retry to
+        -- observe creation, permission changes or corrected encoding.
+        for i in 0usize..diags.len() {
+            return while diags[i].code.* == luna_base.diag_codes.E3015;
+        }
+        var suspended: ?Box<Suspended> = null;
+        var saved_bytes = 0usize;
+        var paused = false;
+        var fc = incoming;
+        if revision.ref.prior.take() is prior? do {
+            -- Only the recoverable resolver exit can bypass activation.
+            return while product != .editor or code == 0i32
+                or not frontend.has_errors(navigation.ref.front_messages);
+            saved_bytes = prior.ref.as_ptr().bytes.*;
+            let (fresh, saved) = suspend_world(fc, prior);
+            fc = fresh;
+            suspended = saved;
+            paused = true;
+        }
+        -- Failed editor queries expose diagnostics and navigation only.
+        -- Only a diagnostic check can retain completed phases. Every
+        -- unfinished unit must be scheduled again on the next edit.
+        -- Same-revision inference requires a successful check.
+        if self.editor.* and code != 0i32 {
+            if revision.retry_from is first? do {
+                if timings.is_enabled() {
+                    eprintln(
+                        "[resident] retry_from={} contracts={} failed_files={} incomplete={}",
+                        first, revision.stopped_at_contracts, revision.contract_files.len(), revision.incomplete.len(),
+                    );
+                }
+            } else if not paused {
+                revisions.clear_products(fc.ref);
+            }
+        }
         let root = AnalUnit.of(.package_attrs, project.primary.*.index().as(u32), .sub = 1u16);
-        let inputs = dependencies(project.configuration.*, map);
-        register(fc.ref, root, inputs.as_slice(), code, project.key.*, revision.ref)!;
+        let inputs = if revision.ref.checked_inputs.take() is checked? do {
+            checked
+        } else {
+            dependencies(project.configuration.*, map, project.original_files.*)
+        }
+        register(fc.ref, root, inputs, code, project.key.*, revision.ref)!;
+        self.stats.reused_syntax.* += revision.reused_syntax;
+        self.stats.reused_hirs.* += revision.reused_hirs;
+        self.stats.reused_derivations.* += revision.replay.hits;
         self.stats.traced_files.* += revision.traced_files;
         self.stats.reused_files.* += revision.reused_files;
         self.stats.reused_bodies.* += revision.reused_bodies;
+        self.stats.reused_failed_groups.* += revision.reused_failures;
+        self.stats.reused_calls.* += revision.reused_calls;
+        self.stats.reused_receivers.* += revision.reused_receivers;
         self.stats.reused_indices.* += revision.reused_indices;
 
         var messages = Vec<CompilerDiag>.new();
         copy_diagnostics(diags, messages.ref);
-        if self.epochs.len() >= 4usize {
-            let _ = self.epochs.remove(0usize);
+        let expanded = map.len() != project.original_files.*;
+        let sources = if expanded or self.editor.* { map.duplicate() } else { SourceMap.new() }
+        let retained = if self.editor.* {
+            baseline_bytes(fc.ref, sources.ref, navigation.ref, revision.ref)
+                + revision.incomplete.capacity() * Type.size_of(DeclId)
+                + (if revision.retry_from.is_some() { failed_proof_bytes(revision.ref.failures) } else { 0usize })
+        } else {
+            0usize
         }
-
-        let next_warm = if revision.incremental { revision.warm_revisions + 1usize } else { 0usize }
+        let bytes = if self.editor.* {
+            retained + saved_bytes + fc.strings.byte_len() + revision.syntax.bytes
+                + navigation.ref.lookup.definitions.capacity() * Type.size_of(?usize)
+                + navigation.ref.lookup.names.storage_bytes()
+                + navigation.ref.lookup.members.storage_bytes()
+                + navigation.ref.lookup.calls.storage_bytes()
+        } else {
+            0usize
+        }
+        -- A more complete snapshot supersedes an earlier name-only index.
+        if product == .editor or product == .typed {
+            var next = self.epochs.len();
+            while next != 0usize {
+                next -= 1usize;
+                let prev = self.epochs[next];
+                continue while prev.path.as_str() != req.path or prev.dir.as_str() != req.cache_dir;
+                if prev.product.* == .indexed or product == .editor {
+                    let _ = self.epochs.remove(next);
+                }
+            }
+        }
+        self.make_room(bytes);
+        if self.editor.* and timings.is_enabled() {
+            eprintln(
+                "[resident] status={} diagnostics={} retained_bytes={} ast_bytes={} hir_bytes={} bodies={} roots={} evictions={}",
+                code, messages.len(), bytes, revision.syntax.bytes, revision.hir_bytes,
+                if fc.decls.len() == 0usize { 0usize } else { navigation.lookup.body_bytes },
+                self.epochs.len() + 1usize, self.stats.evictions.*,
+            );
+        }
         self
             .epochs
             .push(
                 Epoch {
+                    suspended: suspended,
+                    baseline_bytes: retained,
+                    syntax: revision.syntax,
+                    hirs: revision.hirs,
+                    derived: revision.derived,
+                    bytes: bytes,
                     product: product,
-                    index: index,
+                    navigation: navigation,
+                    sources: sources,
+                    watch: watch,
                     path: String.from_str(req.path),
                     dir: String.from_str(req.cache_dir),
                     key: project.key.*,
                     configuration: project.configuration.*,
-                    index_keys: revision.keys,
-                    expanded: map.len() != project.original_files.*,
+                    expanded: expanded,
                     root: root,
                     world: fc,
-                    warm_revisions: next_warm,
+                    warm_revisions: revision.warm_revisions,
+                    initial_capacity: revision.initial_capacity,
+                    retry_from: revision.retry_from,
+                    failures: if revision.retry_from.is_some() {
+                        revision.failures
+                    } else {
+                        Vec<jobs.FailedProof>.new()
+                    },
+                    incomplete: if revision.retry_from.is_some() {
+                        revision.incomplete
+                    } else {
+                        Vec<DeclId>.new()
+                    },
+                    stopped_at_contracts: revision.stopped_at_contracts and revision.retry_from.is_some(),
+                    contract_files: if revision.retry_from.is_some() {
+                        revision.contract_files
+                    } else {
+                        Vec<usize>.new()
+                    },
                     code: code,
                     messages: messages,
                 },
             );
     }
+}
+
+test editor_zero_hir_budget_retires_the_last_checked_prefix {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let path = std.path.join_paths(root.as_str(), "src/api.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    var live = engine.DriverEngine.new(requests.SessionOptions.default_options());
+    live.ref.state.editor.* = true;
+    let first = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(first.exit_code, 0i32);
+    std.panic.assert(not live.ref.state.epochs[0usize].hirs.is_empty());
+
+    live.set_resident_watermarks(ResidentWatermarks { max_hir_bytes: 0usize });
+    live.set_overlay(path.as_str(), "pub fn load(value: u32) -> u32 { value + 1u32 }").unwrap();
+    let edited = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(edited.exit_code, 0i32);
+    std.panic.assert(live.ref.state.epochs[0usize].hirs.is_empty());
+    let stats = live.check_stats();
+
+    -- Lowering must now start without HIR even though syntax remains
+    -- available. Re-enabling the budget can retain only this new output.
+    live.set_resident_watermarks(ResidentWatermarks.default_watermarks());
+    live.set_overlay(path.as_str(), "pub fn load(value: u32) -> u32 { value + 2u32 }").unwrap();
+    let restored = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(restored.exit_code, 0i32);
+    std.panic.assert_eq(live.check_stats().reused_hirs, stats.reused_hirs);
+    std.panic.assert(live.check_stats().reused_syntax > stats.reused_syntax);
+    std.panic.assert(not live.ref.state.epochs[0usize].hirs.is_empty());
 }
 
 test resident_watermarks_trigger_cold_rebuild_and_reuse_body_slots {
@@ -476,4 +1233,50 @@ test resident_watermarks_trigger_cold_rebuild_and_reuse_body_slots {
     std
         .panic
         .assert_eq(eng.ref.state.epochs[0usize].world.capacity_telemetry().decl_bodies, initial_bodies);
+}
+
+test editor_watermarks_bound_growth_independently_of_revision_age {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let path = std.path.join_paths(root.as_str(), "src/unrelated.fl");
+    let request = SemanticRequest { path: root.as_str() }
+    var live = engine.DriverEngine.new(requests.SessionOptions.default_options());
+    live.ref.state.editor.* = true;
+    var limits = ResidentWatermarks.editor_watermarks();
+    live.set_resident_watermarks(limits);
+    let initial = live.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(initial.exit_code, 0i32);
+    let age = ResidentWatermarks.default_watermarks().max_warm_revisions;
+    for i in 0usize..(age + 1usize) {
+        let text = if i % 2usize == 0usize {
+            "pub fn other() -> bool { false }"
+        } else {
+            "pub fn other() -> bool { true }"
+        }
+        live.set_overlay(path.as_str(), text).unwrap();
+        let result = live.execute_semantic(.check_cmd, request).unwrap();
+        std.panic.assert_eq(result.exit_code, 0i32);
+    }
+    std.panic.assert_eq(live.check_stats().watermark_rebuilds, 0usize);
+    std.panic.assert_eq(live.ref.state.epochs[0usize].warm_revisions.*, age + 1usize);
+
+    -- A new identifier increases the interned string payload. The next
+    -- changed revision must retire this world and start a fresh baseline.
+    live.set_overlay(path.as_str(), "pub fn distinct_after_churn() -> bool { true }").unwrap();
+    let renamed = live.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(renamed.exit_code, 0i32);
+    limits.max_growth_bytes = 0usize;
+    live.set_resident_watermarks(limits);
+    live.set_overlay(path.as_str(), "pub fn other() -> bool { true }").unwrap();
+    let fresh = live.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(fresh.exit_code, 0i32);
+    std.panic.assert_eq(live.check_stats().watermark_rebuilds, 1usize);
+    std.panic.assert_eq(live.ref.state.epochs[0usize].warm_revisions.*, 0usize);
+    std.panic.assert(live.ref.state.epochs[0usize].initial_capacity.is_none());
+
+    limits.max_pool_chunks = 0u32;
+    live.set_resident_watermarks(limits);
+    live.set_overlay(path.as_str(), "pub fn other() -> bool { 1u32 }").unwrap();
+    let broken = live.execute_semantic(.check_cmd, request).unwrap();
+    std.panic.assert_eq(broken.exit_code, 1i32);
+    std.panic.assert_eq(live.check_stats().watermark_rebuilds, 2usize);
 }

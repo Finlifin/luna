@@ -105,6 +105,7 @@ pub enum PkgOpKind {
 derive Clone, Copy, Eq, Debug for PkgOpKind;
 
 pub enum DriverErr {
+    Cancelled,
     InvalidRequest,
     ManifestError,
     LockDriftDetected,
@@ -234,17 +235,34 @@ where
     pub payload: String<.A = A, .allocator = allocator>,
     pub sources: SourceMap,
     pub diagnostics: Vec<CompilerDiag, .A = A, .allocator = allocator>,
+    -- An unsuccessful expansion can still identify the file whose
+    -- creation or repair should schedule a new check.
+    pub external_paths: Vec<String, .A = A, .allocator = allocator> = Vec<String, .A = A, .allocator = allocator>.new(),
     pub artifacts: Vec<
         ProjectionArtifact,
         .A = A,
         .allocator = allocator> = Vec<ProjectionArtifact, .A = A, .allocator = allocator>.new(),
 }
 
+-- Editor projections of a single navigation or typed snapshot.
+pub enum EditorQuery {
+    completion,
+    type_definition,
+    hover,
+    signature_help(bool),
+    hints(usize, usize),
+}
+
+derive Clone, Copy for EditorQuery;
+
 -- Borrow CLI strings for the duration of one request. SessionOptions
 -- carries only the scalar settings shared with resident clients.
 pub struct SemanticRequest {
+    pub editor: ?EditorQuery = null,
     pub package: package_options.PackageOptions = package_options.PackageOptions {},
     pub recover_index: bool = false,
+    -- Only used for a read-only projection into a second open LSP root.
+    pub workspace_consumer: bool = false,
     pub offset: ?usize = null,
     pub replacement: str = "",
     pub write: bool = false,

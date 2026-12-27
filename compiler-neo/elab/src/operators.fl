@@ -1,3 +1,4 @@
+use expr_values.Field;
 use exprs.{Expressions, NullCheck, ty}
 use literals.{int_info, is_float}
 use luna_body_ir.{
@@ -759,15 +760,11 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
 
             let site = self.site.*;
+            var fields = Vec<Field>.new();
             let value = if tag == .refer {
                 self.check_place(a)!
-            } else if self.kind(a) == .projection {
-                self.site.* = a;
-                let deref_target = self.projection(self.node(a), null, .allow_packed = true);
-                self.site.* = site;
-                deref_target!
             } else {
-                self.check(a, null)!
+                self.deref_target(a, fields.ref)!
             }
             self.site.* = site;
 
@@ -781,7 +778,11 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 }
                 return self.emit(n, RawOp.address_of, value.raw_u32().as(u64), self.pointer_to(pointee_ty));
             }
-            let child = self.pointee(source).ok_or(ElabErr.TypeMismatch)!;
+            let child = if fields.is_empty() {
+                self.pointee(source).ok_or(ElabErr.TypeMismatch)!
+            } else {
+                fields.get(fields.len() - 1usize).unwrap().t
+            }
             let observe = want == ty(TermId.ty_memory_view) and self.in_spec_context();
             let deferred_open_type =
                 self.checking_inline.*
@@ -814,7 +815,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     );
             }
 
-            return self.emit(n, RawOp.read_ptr, value.raw_u32().as(u64), child);
+            return self.read_projection(n, value, fields.as_slice());
         }
         let negative = fc.strings.get(n.token.unwrap_or(SymId.empty)) == "-";
 
@@ -927,37 +928,66 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         null
     }
 
+    fn deref_target(*self, id: HirNodeId, fields: *Vec<Field>) -> !ElabErr ExprId {
+        return self.check(id, null) while self.kind(id) != .projection;
+        let saved = self.site.*;
+        self.site.* = id;
+        let checked = self.projection(self.node(id), null, .packed_path = fields);
+        self.site.* = saved;
+        checked
+    }
+
+    fn read_projection(*self, n: HirNode, address: ExprId, fields: Slice<Field>) -> !ElabErr ExprId {
+        let storage = self.pointee(self.value_type(address)).ok_or(ElabErr.TypeMismatch)!;
+        var value = self.emit(n, RawOp.read_ptr, address.raw_u32().as(u64), storage);
+        for i in 0usize..fields.len() {
+            let f = fields[i].*;
+            value = self.emit(n, RawOp.field, pack2(value.raw_u32(), f.index.as(u32)), f.t);
+        }
+        value
+    }
+
+    -- The equivalent value notation p.*.bits.x also needs a whole-record
+    -- update. Reuse the checked projections, including their visibility
+    -- and substitutions, instead of producing an address_of of a bit field.
+    fn bit_storage(*self, item: ExprId, fields: *Vec<Field>) -> ExprId {
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: item }
+        let .aggregate(.field { op: .field, value, index }) = view else { return item; }
+        let parent = self.value_type(value);
+        return item while not self.packed_bit_field(parent);
+        let root = self.bit_storage(value, fields);
+        fields.push(Field {
+            index: index.as(usize),
+            decl: self.nominal(parent.core),
+            t: self.value_type(item),
+        });
+        root
+    }
+
     fn assign_address(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
         let id = self.child(n, 0usize)!;
         let place = self.node(id);
         return error self
             .pointer_at_comptime() while self.phase() == .comptime_phase and self.kind(id) == .deref;
+        var fields = Vec<Field>.new();
         let address = if self.kind(id) == .deref {
-            let target_ptr = self.child(place, 0usize)!;
-            if self.kind(target_ptr) == .projection {
-                let saved = self.site.*;
-                self.site.* = target_ptr;
-                let ptr_res = self.projection(self.node(target_ptr), null, .allow_packed = true);
-                self.site.* = saved;
-                ptr_res!
-            } else {
-                self.check(target_ptr, null)!
-            }
+            self.deref_target(self.child(place, 0usize)!, fields.ref)!
         } else {
             let item = self.check_place(id)!;
             let op = self.unit.*.body.body.op_of(item);
             return error ElabErr.InvalidExpression while op != RawOp.field
                 and op != RawOp.anon_field
                 and op != RawOp.index;
-            self
-                .emit(
-                    place,
-                    RawOp.address_of,
-                    item.raw_u32().as(u64),
-                    self.pointer_to(self.value_type(item)),
-                )
+            let root = self.bit_storage(item, fields.ref);
+            self.emit(
+                place,
+                RawOp.address_of,
+                root.raw_u32().as(u64),
+                self.pointer_to(self.value_type(root)),
+            )
         }
-        self.store_address(n, tag, place, address)
+        self.store_address(n, tag, place, address, .fields = fields.as_slice())
     }
 
     fn expr_is_immutable_static_ptr(*self, expr: ExprId) -> bool {
@@ -1010,6 +1040,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         tag: HirExprTag,
         place: HirNode,
         source: ExprId,
+        .fields: Slice<Field> = Slice<Field>.empty(),
     ) -> !ElabErr ExprId {
         if not self.unsafe_access() and self.expr_is_immutable_static_ptr(source) {
             return error self
@@ -1021,12 +1052,19 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 );
         }
         var address = source;
-        let target = self.pointee(self.value_type(address)).ok_or(ElabErr.TypeMismatch)!;
+        let target = if fields.is_empty() {
+            self.pointee(self.value_type(address)).ok_or(ElabErr.TypeMismatch)!
+        } else {
+            fields[fields.len() - 1usize].t.*
+        }
         var steps = Vec<ExprId>.new();
         var prior: ?ExprId = null;
-        if tag == .assign_op {
+        if tag == .assign_op or not fields.is_empty() {
             address = self.materialize(place, address)!.append(steps.ref);
-            prior = self.emit(place, RawOp.read_ptr, address.raw_u32().as(u64), target);
+        }
+        if tag == .assign_op {
+            let read = self.read_projection(place, address, fields)!;
+            prior = if fields.is_empty() { read } else { self.materialize(place, read)!.append(steps.ref) }
         }
         let rhs = self.child(n, 1usize)!;
         let outer = self.inline_store.*;
@@ -1038,6 +1076,16 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         var value = checked!;
         if prior is read? do {
             value = self.apply_binary(n, read, value)!;
+        }
+        if not fields.is_empty() {
+            -- Evaluate the address once. Snapshot the old field before a
+            -- compound RHS, but reload its neighbors afterwards so that
+            -- writes through aliases during the RHS are not overwritten.
+            let stored = self.materialize(n, value)!.append(steps.ref);
+            let whole = self.read_projection(place, address, Slice<Field>.empty())!;
+            value = self.materialize(place, whole, .mutable = true)!.append(steps.ref);
+            let slot = self.root_local(value).ok_or(ElabErr.InvalidExpression)!;
+            steps.push(self.update_local_fields(n, slot, fields, stored)!);
         }
         self.bump_aliased();
         let store =

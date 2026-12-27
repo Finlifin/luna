@@ -17,6 +17,10 @@ pub pure comptime fn help(text: str) -> Object = { cli_help: text }
 
 pub pure comptime fn value_name(label: str) -> Object = { cli_value_name: label }
 
+pub const shared: Object = { cli_shared: true }
+
+pub const forward: Object = { cli_forward: true }
+
 pub const subcommand: Object = { cli_subcommand: true }
 
 pub const required: Object = { cli_required: true }

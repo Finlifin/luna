@@ -12,6 +12,7 @@ use encoding.{
     Roles,
     Word,
     data_is_decl,
+    data_is_symbol,
     data_is_term,
     reserved,
     reserved_data,
@@ -290,7 +291,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                 image.structural_remap.try_push(id)!;
                 let hash = computed_hash match {
                     h? => h,
-                    null => self.hash_key_installing(row.tag, row.data, words_slice, image),
+                    null => self.hash_key_installing(row.tag, row.data, words_slice, image)!,
                 }
                 to_register.try_push((hash, id))!;
             }
@@ -318,7 +319,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             let w = words[i].*;
             return (null, null) while roles.step(i, w) == .term and w >= cur_base and w < cur_end;
         }
-        let hash = self.hash_key(tag, data, words);
+        let hash = self.hash_key(tag, data, words)!;
         let shard = self.shards.get_ref(builtin.math.bit_and(hash, SHARD_MASK).as(usize)).unwrap();
 
         -- install_image owns all shard locks for the whole prefix.
@@ -634,16 +635,39 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         true
     }
 
+    -- Canonical digests also support standalone pools with no directory.
+    -- In an FCU, however, a missing symbol must never acquire a numeric
+    -- fallback identity, whether inserted locally or through relocation.
+    fn validate_symbols(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr void {
+        if self.symbols is keys? do {
+            if words.is_empty() {
+                return while not data_is_symbol(tag);
+                let name = SymId.new(data).ok_or(PoolErr.InvalidReference)!;
+                return error PoolErr.InvalidReference while keys.get(name).is_none();
+                return;
+            }
+            var roles = Roles { tag: tag }
+            for i in 0usize..words.len() {
+                let word = words[i].*;
+                continue while roles.step(i, word) != .symbol;
+                let name = SymId.new(word).ok_or(PoolErr.InvalidReference)!;
+                return error PoolErr.InvalidReference while keys.get(name).is_none();
+            }
+        }
+    }
+
     fn hash_key_installing(
         *self,
         tag: RawTermTag,
         data: u32,
         words: Slice<u32>,
         installing: ?*ReadonlyLane,
-    ) -> u64 =
-        canonical.low(self.digest_key(tag, data, words, installing));
+    ) -> !PoolErr u64 {
+        self.validate_symbols(tag, data, words)!;
+        canonical.low(self.digest_key(tag, data, words, installing))
+    }
 
-    fn hash_key(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> u64 =
+    fn hash_key(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr u64 =
         self.hash_key_installing(tag, data, words, null);
 
     -- Trusted construction requires a healthy session. Input-facing
@@ -708,6 +732,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                 return found;
             }
         }
+        self.validate_symbols(tag, data, words)!;
         let digest = self.digest_key(tag, data, words, null);
         let hash = canonical.low(digest);
         let shard = self.shards.get_ref(builtin.math.bit_and(hash, SHARD_MASK).as(usize)).unwrap();

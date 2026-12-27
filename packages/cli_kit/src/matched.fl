@@ -17,6 +17,7 @@ where
 {
     id: String<.A = A, .allocator = allocator>,
     values: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    spellings: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     occurrences: usize,
     from_default: bool,
 }
@@ -97,6 +98,7 @@ where
             .allocator = alloc> {
             id: owned_id,
             values: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            spellings: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
             occurrences: 0usize,
             from_default: false,
         }
@@ -192,6 +194,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    tail: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     levels: Vec<CommandMatch<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
@@ -311,6 +314,16 @@ where
         m.positional_equals(pos_idx, expected)
     }
 
+    pub fn level_count(*self, level: usize, id: str) -> usize {
+        let m? = self.levels.get_ref(level) else { return 0usize; }
+        m.occurrences(id)
+    }
+
+    pub fn level_value(*self, level: usize, id: str, index: usize) -> &self.levels.buffer() ?str {
+        let m? = self.levels.get_ref(level) else { return null; }
+        m.binding(id)?.values.get_ref(index)?.as_str()
+    }
+
     pub fn level_get_bool(*self, level_idx: usize, id: str) -> bool {
         let m? = self.levels.get_ref(level_idx) else { return false; }
         m.get_bool(id)
@@ -319,5 +332,68 @@ where
     pub fn level_get_str_equals(*self, level_idx: usize, id: str, expected: str) -> bool {
         let m? = self.levels.get_ref(level_idx) else { return false; }
         m.get_str_equals(id, expected)
+    }
+}
+
+impl ParsedMatches<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn value(*self, id: str, .index: ?usize = null) -> &self.levels.buffer() ?str {
+        let level? = self.find_level_with(id) else { return null; }
+        let m? = self.levels.get_ref(level) else { return null; }
+        let binding? = m.binding(id) else { return null; }
+        if index is i? do {
+            let item? = binding.values.get_ref(i) else { return null; }
+            return item.as_str();
+        }
+        let last? = binding.last() else { return null; }
+        last.as_str()
+    }
+
+    -- Index explicit occurrences in argv order across the selected command path.
+    pub fn count_all(*self, id: str) -> usize {
+        var count = 0usize;
+        for i in 0usize..self.depth() {
+            count += self.levels.get_ref(i).unwrap().occurrences(id);
+        }
+        count
+    }
+
+    fn lookup(*self, id: str, index: usize, spelling: bool) -> &self.levels.buffer() ?str {
+        var at = index;
+        for i in 0usize..self.depth() {
+            let level? = self.levels.get_ref(i) else { return null; }
+            let b? = level.binding(id) else { continue; }
+            if at < b.occurrences.* {
+                if spelling { return b.spellings.get_ref(at)?.as_str(); }
+                return b.values.get_ref(at)?.as_str();
+            }
+            at -= b.occurrences.*;
+        }
+        null
+    }
+
+    pub fn value_at(*self, id: str, index: usize) -> &self.levels.buffer() ?str {
+        self.lookup(id, index, false)
+    }
+
+    pub fn spelling(*self, id: str, index: usize) -> &self.levels.buffer() ?str {
+        self.lookup(id, index, true)
+    }
+
+    pub fn forwarded_len(*self) -> usize = self.tail.len();
+
+    pub fn forwarded(*self, index: usize) -> &self.tail.buffer() ?str {
+        self.tail.get_ref(index)?.as_str()
+    }
+
+    pub fn command_name(*self, level: usize) -> &self.levels.buffer() ?str {
+        self.levels.get_ref(level)?.command_name.as_str()
+    }
+
+    pub fn boolean(*self, id: str) -> !CliErr ?bool {
+        let text? = self.value(id) else {
+            return true while self.count(id) != 0usize;
+            return null;
+        }
+        schema.parse_bool_strict(text)!
     }
 }

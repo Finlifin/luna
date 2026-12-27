@@ -1,0 +1,155 @@
+use config.{ConfigErr, ConfigLoad}
+use dom.TomlDoc;
+use layered.LayeredConfig;
+use parser.parse_toml;
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use types.TomlNodeId;
+
+pure comptime fn field_at(fields: meta.List<meta.FieldOf<S>>, i: Integer) -> meta.FieldOf<S> where S = fields[i];
+
+pub trait TomlDecode {
+    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr Self
+    where A :- Allocator, quote a: lift *A;
+}
+
+impl TomlDecode for T where T, requires Type.predicates.is_integer(T) {
+    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr Self
+    where A :- Allocator, quote a: lift *A
+    {
+        let .int_val(n)? = doc.node(id) else { return error ConfigErr.TypeMismatch; }
+        inline if T == i64 {
+            n
+        } else {
+            inline if T :- TryFrom<i64> {
+                T.as(TryFrom<i64>).try_from(n)! { _ => return error ConfigErr.TypeMismatch, }
+            } else {
+                inline if T == i128 { n.as(i128) } else { meta.compilation.err("integer field requires TryFrom<i64>") }
+            }
+        }
+    }
+}
+
+impl TomlDecode for bool {
+    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr Self
+    where A :- Allocator, quote a: lift *A
+    {
+        let .bool_val(n)? = doc.node(id) else { return error ConfigErr.TypeMismatch; }
+        n
+    }
+}
+
+impl TomlDecode for f64 {
+    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr Self
+    where A :- Allocator, quote a: lift *A
+    {
+        let .float_val(n)? = doc.node(id) else { return error ConfigErr.TypeMismatch; }
+        n
+    }
+}
+
+impl TomlDecode for String {
+    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr Self
+    where A :- Allocator, quote a: lift *A
+    {
+        let text? = doc.node_as_str(id) else { return error ConfigErr.TypeMismatch; }
+        String.from_str(text)
+    }
+}
+
+impl TomlDecode for ?T where T {
+    fn decode_toml(doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr Self
+    where A :- Allocator, quote a: lift *A
+    {
+        read(T, doc, id)!
+    }
+}
+
+fn read(comptime T: Type, doc: *TomlDoc<.A = A, .allocator = a>, id: TomlNodeId) -> !ConfigErr T
+where A :- Allocator, quote a: lift *A
+{
+    inline if T :- TomlDecode {
+        T.as(TomlDecode).decode_toml(doc, id)
+    } else {
+        inline if not Type.predicates.is_struct(T) {
+            meta.compilation.err("expected TOML record or TomlDecode")
+        }
+        return error ConfigErr.TypeMismatch while doc.table_len(id).is_none();
+        const fields = T.fields();
+        var result = meta.StructInit<T>.new();
+        inline for i in 0..fields.len() {
+            const f = field_at(fields, i);
+            const F = f.Type();
+            const key: str = f.name()'tag_name;
+            if doc.table_get(id, key) is child? do {
+                result.put(f, read(F, doc, child)!);
+            } else {
+                const entry = f.default_entry();
+                inline if entry.len() != 0 {
+                    const fallback: F = entry.value(0, F).unwrap();
+                    result.put(f, fallback);
+                } else {
+                    inline if Type.predicates.is_optional(F) {
+                        result.put(f, null);
+                    } else {
+                        return error ConfigErr.KeyNotFound;
+                    }
+                }
+            }
+        }
+        result.finish().ok_or(ConfigErr.KeyNotFound)
+    }
+}
+
+impl:document TomlDoc<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn decode(*self, comptime T: Type) -> !ConfigErr T {
+        read(T, self, self.root_id())
+    }
+}
+
+impl:layers LayeredConfig<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn decode(*self, comptime T: Type) -> !ConfigErr T {
+        self.doc_ref().decode(T)
+    }
+}
+
+pub fn from_str(comptime T: Type, text: str) -> !ConfigErr T {
+    let doc = parse_toml(text)! { e => return error e.to_config_err(), }
+    doc.ref.decode(T)
+}
+
+pub derive fn config_load for ConfigLoad<.toml> {
+    fn load_config(bytes: Slice<u8>) -> !DecideAllocErr(allocator) !ConfigErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let doc = TomlDoc<.A = A, .allocator = allocator>.from_bytes(bytes)! {
+            e => return error e.to_config_err(),
+        }!;
+        doc.ref.decode(Self)
+    }
+}
+
+struct Server { pub host: String, pub port: u16 = 8080u16, pub tls: ?bool }
+struct App { pub server: Server }
+derive ConfigLoad<.toml>.use(config_load) for App;
+
+test typed_config_preserves_errors_and_layer_precedence {
+    let base = "[server]\nhost='localhost'\n";
+    let raw = String.from_str(base);
+    let loaded = App.as(ConfigLoad<.toml>).load_config(raw.as_bytes()).unwrap();
+    std.panic.assert(loaded.server.port == 8080u16);
+    let app = from_str(App, base).unwrap();
+    std.panic.assert(app.server.host.as_str() == "localhost");
+    std.panic.assert(app.server.port == 8080u16 and app.server.tls == null);
+    var layers = LayeredConfig.new();
+    layers.ref.add_layer(base).unwrap();
+    layers.ref.add_layer("[server]\nport=1234\ntls=true").unwrap();
+    let merged = layers.ref.decode(App).unwrap();
+    std.panic.assert(merged.server.port == 1234u16 and merged.server.tls == true);
+    std.panic.assert(from_str(App, "[server]\nport=2") matches error ConfigErr.KeyNotFound);
+    std.panic.assert(from_str(App, "[server]\nhost='x'\nport=99999") matches error ConfigErr.TypeMismatch);
+    std.panic.assert(from_str(App, "[server]\nhost='x'\nport='3'") matches error ConfigErr.TypeMismatch);
+}

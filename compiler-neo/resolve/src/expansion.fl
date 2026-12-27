@@ -5,7 +5,7 @@
 -}
 use construction.MacroRegistry;
 use luna_base.{DiagSpan, ExpansionId, ModuleId, StringPool, SymId, best_did_you_mean, emit_diag}
-use luna_lex.{TokenId, TokenKind, TokenStream}
+use luna_lex.{TokenId, TokenKind}
 use luna_syntax.{AstId, AstTag, AstTree}
 use macro_diagnostics.failure;
 use macro_scope.{MacroScope, Target}
@@ -23,9 +23,34 @@ pub struct ExpansionRecord {
     pub output: DiagSpan,
     pub definition: ?DiagSpan = null,
     pub included_path: ?SymId,
+
+    -- Process-local evidence from the exact bytes used for expansion.
+    -- A deserialized scope lacks this evidence and must revalidate cold.
+    included_argument: ?DiagSpan = null,
+    included_digest: ?luna_base.Digest128 = null,
 }
 
 derive Clone, Copy, Eq, Debug for ExpansionRecord;
+
+impl ExpansionRecord {
+    pub fn input_current(self, map: *SourceMap, pool: *StringPool, .vfs: ?*vfs_kit.Vfs = null) -> bool {
+        let symbol? = self.included_path else { return true; }
+        let argument? = self.included_argument else { return false; }
+        let input? = map.slice_bytes(argument.file, argument.start.as(usize), argument.end().as(usize)) else {
+            return false;
+        }
+        let caller? = map.name(argument.file) else { return false; }
+        -- Re-resolve the literal too: a symlink could point somewhere else.
+        let path = macros.include_path(caller, input, vfs)! {
+            _ => return false,
+        }
+        return false while pool.get(symbol) != path.as_str();
+        let bytes = macros.read_included(path.as_str(), vfs)! {
+            _ => return false,
+        }
+        self.included_digest == luna_base.Digest128.hash_bytes(bytes.as_slice())
+    }
+}
 
 struct Replacement {
     record: ExpansionRecord,
@@ -61,7 +86,6 @@ fn offset(id: TokenId, delta: u32) -> TokenId = TokenId.new(id.raw_u32() + delta
 
 fn expand_file(
     ast: *AstTree<map, file>,
-    tokens: *TokenStream<map, file>,
     trace: Slice<ExpansionRecord>,
     module: ModuleId,
     strings: *StringPool,
@@ -70,6 +94,8 @@ fn expand_file(
     registry: *MacroRegistry,
     package: *PackageSources,
     caller: FileId,
+    .inputs: ?*Vec<String> = null,
+    .vfs: ?*vfs_kit.Vfs = null,
 ) -> #emit_diag !MacroErr ?Changes where quote map: *SourceMap, quote file: FileId {
     let source? = map.text(file) else { return error MacroErr.InvalidMacroArgument; }
     let path? = map.name(file) else { return error MacroErr.InvalidMacroArgument; }
@@ -98,9 +124,9 @@ fn expand_file(
             last = TokenId.new(last.raw_u32() - 1u32).unwrap();
         }
 
-        let consumed = tokens.span(ast.last_token(node).unwrap()).unwrap().end_offset();
-        let start = tokens.span(first).unwrap().start_offset();
-        let end = tokens.span(last).unwrap().end_offset();
+        let consumed = ast.token_span(ast.last_token(node).unwrap()).unwrap().end().as(u64);
+        let start = ast.token_span(first).unwrap().start.as(u64);
+        let end = ast.token_span(last).unwrap().end().as(u64);
         let span = DiagSpan.new(file, start.as(u32), (end - start).as(u32));
 
         if tag == AstTag.item_macro_use {
@@ -124,6 +150,7 @@ fn expand_file(
 
         -- Skip enclosing calls until the next pass if an inner call changed.
         continue while start < cursor;
+        var included_argument: ?DiagSpan = null;
         var definition = "";
         var declaration: ?DiagSpan = null;
         var provider_index: ?usize = null;
@@ -202,8 +229,8 @@ fn expand_file(
                         input =
                             source
                                 .slice(
-                                    tokens.span(open).unwrap().end_offset(),
-                                    tokens.span(last).unwrap().start_offset(),
+                                    ast.token_span(open).unwrap().end().as(u64),
+                                    ast.token_span(last).unwrap().start.as(u64),
                                 )
                                 .unwrap();
                     } else {
@@ -216,6 +243,7 @@ fn expand_file(
                             return error failure(.InvalidAstInput, span, null, trace)#;
                         }
 
+                        included_argument = ast.token_span(offset(target, 2u32));
                         input = ast.token_text(offset(target, 2u32)).unwrap();
                     }
                 },
@@ -237,8 +265,8 @@ fn expand_file(
                     input =
                         source
                             .slice(
-                                tokens.span(open).unwrap().end_offset(),
-                                tokens.span(last).unwrap().start_offset(),
+                                ast.token_span(open).unwrap().end().as(u64),
+                                ast.token_span(last).unwrap().start.as(u64),
                             )
                             .unwrap();
                 },
@@ -263,6 +291,7 @@ fn expand_file(
                         .definition = definition,
                         .context = context.as_str(),
                         .caller_path = path,
+                        .vfs = vfs,
                         .depth = depth,
                         .budget = budget,
                         .registry = registry,
@@ -271,7 +300,24 @@ fn expand_file(
         }
 
         var replacement = expanded! {
-            err => return error failure(err, span, declaration, trace)#,
+            err => {
+                if inputs is observed? do {
+                    if included_argument.is_some()
+                        and (err matches .IncludeFileMissing or .InvalidIncludeEncoding or .IncludeTooLarge)
+                    {
+                        if macros.include_candidate(path, input, vfs) is candidate! do {
+                            let (_, requested) = candidate;
+                            observed.push(std.path.Path.new(requested.as_str()).normalize().into_string());
+                        }
+                    }
+                }
+                return error failure(err, span, declaration, trace)#;
+            },
+        }
+        if inputs is observed? do {
+            for i in 0usize..replacement.ref.tracked_files.len() {
+                observed.push(String.from_str(replacement.ref.tracked_files[i].as_str()));
+            }
         }
 
         output.push_str(source.slice(cursor, start).unwrap());
@@ -292,6 +338,8 @@ fn expand_file(
                         call: DiagSpan.new(file, start.as(u32), (consumed - start).as(u32)),
                         output: target,
                         included_path: null,
+                        included_argument: included_argument,
+                        included_digest: replacement.included_digest,
                         definition: declaration,
                     },
                     path: replacement.tracked_files.pop(),

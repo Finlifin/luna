@@ -22,7 +22,13 @@ fn valid(name: str) -> bool {
     span.start_offset() == 0u64 and span.end_offset() == name.byte_length()
 }
 
-fn edits(hits: *Vec<Hit>, target: Target, pool: *StringPool, replacement: str) -> !DriverErr Vec<Hit> {
+fn edits(
+    hits: *Vec<Hit>,
+    target: Target,
+    pool: *StringPool,
+    replacement: str,
+    .consumer: bool = false,
+) -> !DriverErr Vec<Hit> {
     return error DriverErr.InvalidRequest while not valid(replacement);
     var out = Vec<Hit>.new();
     let next = pool.lookup(replacement);
@@ -37,7 +43,7 @@ fn edits(hits: *Vec<Hit>, target: Target, pool: *StringPool, replacement: str) -
     }
 
     let owner = declaration.ok_or(DriverErr.InvalidRequest)!;
-    return error DriverErr.InvalidRequest while next == owner.spelling or not owner.primary;
+    return error DriverErr.InvalidRequest while next == owner.spelling or (not owner.primary and not consumer);
     for i in 0usize..hits.len() {
         let row = hits.get(i).unwrap();
 

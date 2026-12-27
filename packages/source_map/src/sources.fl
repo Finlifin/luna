@@ -433,6 +433,43 @@ where
     pub fn len(*self) -> usize = self.files.len();
     pub fn is_empty(*self) -> bool = self.files.is_empty();
 
+    -- A response can outlive the compiler epoch that produced it. Copy the
+    -- validated line tables directly, retaining IDs and global offsets even
+    -- for partial maps and several snapshots sharing a name.
+    pub fn try_duplicate(*self) -> !AllocErr Self
+    where
+        outcomes read(self) and alloc_effect(alloc),
+    {
+        var copy = Self.new(.line_breaks = self.policy.*);
+        copy.first = self.first.*;
+        copy.next_global = self.next_global.*;
+        copy.files.try_reserve(self.files.len())!;
+        for i in 0usize..self.files.len() {
+            let file = self.files.get_ref(i).unwrap();
+            var lines = Vec<Line, .A = A, .allocator = alloc>.new();
+            lines.try_extend_from_slice(file.lines.as_slice())!;
+            let id = FileId.from_raw((self.first.* + i).as(u32)).unwrap();
+            let previous = copy.names.try_insert(rapid_hash_str(file.name.as_str()), id)!;
+            copy.files.try_push(Snapshot<A, alloc> {
+                name: String<.A = A, .allocator = alloc>.try_from_str(file.name.as_str())!,
+                text: String<.A = A, .allocator = alloc>.try_from_str(file.text.as_str())!,
+                lines: lines,
+                chars: file.chars.*,
+                display: file.display.*,
+                global_start: file.global_start.*,
+                previous: previous,
+            })!;
+        }
+        copy
+    }
+
+    pub fn duplicate(*self) -> !DecideAllocErr(alloc) Self
+    where
+        outcomes read(self) and alloc_effect(alloc),
+    {
+        deliver_alloc<alloc>(self.try_duplicate())
+    }
+
     fn publish(*self, name: str, text: String<.A = A, .allocator = alloc>) -> ![AllocErr, SourceMapErr] FileId {
         let index = self.first.* + self.files.len();
         let text_len = text.len().as(u64);

@@ -1,0 +1,41 @@
+use std.prelude.*;
+
+enum Shade { red, green, blue }
+enum UnitOnly { unique }
+enum Tagged { unit, pair(usize, usize), value { n: usize } }
+derive Clone, Copy, Eq for Shade;
+derive Clone, Copy, Eq for UnitOnly;
+derive Clone, Copy, Eq for Tagged;
+
+test derived_equality_compares_ordinals_and_active_payloads {
+    let values = [Shade.red, Shade.green, Shade.blue];
+    for i in 0usize..3usize {
+        for j in 0usize..3usize {
+            std.panic.assert_eq(values[i].* == values[j].*, i == j);
+        }
+    }
+    std.panic.assert(UnitOnly.unique == UnitOnly.unique);
+    std.panic.assert(Tagged.unit == Tagged.unit);
+    std.panic.assert(Tagged.pair(1usize, 2usize) != Tagged.pair(1usize, 3usize));
+    std.panic.assert(Tagged.unit != Tagged.pair(0usize, 0usize));
+    std.panic.assert(Tagged.value { n: 2usize } == Tagged.value { n: 2usize });
+}
+
+enum Envelope where T: Type {
+    empty,
+    tuple(u32, T),
+    named { flag: bool, item: T },
+}
+
+derive Clone, Eq for Envelope<T> where T :- Clone + Eq;
+
+test derived_enum_contracts_follow_instantiated_payloads {
+    let a = Envelope<usize>.tuple(4u32, 9usize);
+    let b = Envelope<usize>.named { flag: true, item: 7usize }
+    let c = Envelope<usize>.empty;
+    std.panic.assert(a.clone() == a);
+    std.panic.assert(b.clone() == b);
+    std.panic.assert(c.clone() == c);
+    std.panic.assert(a != b);
+    std.panic.assert(b != Envelope<usize>.named { flag: false, item: 7usize });
+}

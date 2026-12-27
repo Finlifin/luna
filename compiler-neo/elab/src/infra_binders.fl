@@ -316,6 +316,30 @@ impl:binders Binder {
             )
     }
 
+    -- Both source declarations and mounted signatures bind a collector
+    -- as one ordinary value. Its domain can refer to preceding formals.
+    fn collected_argument(
+        *self,
+        collection: TermId,
+        substitutions: Slice<TypeRef>,
+        args: Slice<TermId>,
+        .receiver: ?Tuple<DeclId, TypeRef> = null,
+    ) -> TermId {
+        let pool = self.fc.*.pool;
+        let domain = pool.try_instantiate(
+            TypeRef.pure_core(collection), substitutions,
+            .receiver = receiver, .local = self.pool_local.*,
+        ).unwrap();
+        var words = Vec<u32>.with_capacity(args.len() + 3usize);
+        words.push(domain.core.raw_u32());
+        words.push(u32.MAX);
+        words.push(args.len().as(u32));
+        for i in 0usize..args.len() {
+            words.push(args[i].*.raw_u32());
+        }
+        pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice(), .local = self.pool_local.*)
+    }
+
     -- Clause application is the same operation on a callable head and
     -- a nominal/alias head. A variadic formal receives one ordinary value.
     fn bind_arguments(
@@ -376,36 +400,11 @@ impl:binders Binder {
             if chosen.is_none() {
                 chosen = when {
                     has(parameter.flags, 256u16) => {
-                        let collection = binder.parameter(edge)!;
-                        let result =
-                            fc
-                                .pool
-                                .try_instantiate(
-                                    TypeRef.pure_core(collection),
-                                    substitutions.as_slice(),
-                                    .receiver = receiver,
-                                    .local = self.pool_local.*,
-                                )
-                                .unwrap()
-                                .core;
-                        var words = Vec<u32>.new();
-                        words.push(result.raw_u32());
-                        words.push(u32.MAX);
-                        words.push((args.len() - at).as(u32));
-
-                        while at < args.len() {
-                            words.push(args[at].*.raw_u32());
-                            at += 1usize;
-                        }
-
-                        fc
-                            .pool
-                            .intern(
-                                RawTermTag.val_nominal,
-                                0u32,
-                                words.as_slice(),
-                                .local = self.pool_local.*,
-                            )
+                        let tail = args.slice(at, args.len()).unwrap();
+                        at = args.len();
+                        self.collected_argument(
+                            binder.parameter(edge)!, substitutions.as_slice(), tail, .receiver = receiver,
+                        )
                     },
                     not has(parameter.flags, 128u16) and at < args.len() => {
                         address = address_at(addresses, false, at);
@@ -604,8 +603,26 @@ impl:binders Binder {
                 tag = RawTermTag.nominal;
             }
 
-            for i in 0usize..args.len() {
-                values.push(TypeRef.pure_core(args[i].*));
+            -- A mounted constant's value is its function handle. The
+            -- collector slot belongs to the published signature.
+            let sig = sigs.published_sig(fc, decl).unwrap_or(header);
+            if fc.pool.tag_of(sig) == RawTermTag.nf_function_collected {
+                let core = fc.pool.function_core(sig).ok_or(ElabErr.InvalidType)!;
+                let slot = fc.pool.extra_word(sig, 1usize).ok_or(ElabErr.InvalidType)!.as(usize);
+                let arity = fc.pool.extra_word(core, 1usize).ok_or(ElabErr.InvalidType)!.as(usize);
+                return error ElabErr.InvalidCall while args.len() < slot or slot + 1usize != arity;
+                for i in 0usize..slot {
+                    values.push(TypeRef.pure_core(args[i].*));
+                }
+                let raw = fc.pool.extra_word(core, 2usize + slot).ok_or(ElabErr.InvalidType)!;
+                let collection = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
+                let tail = args.slice(slot, args.len()).unwrap();
+                let value = self.collected_argument(collection, values.as_slice(), tail);
+                values.push(TypeRef.pure_core(value));
+            } else {
+                for i in 0usize..args.len() {
+                    values.push(TypeRef.pure_core(args[i].*));
+                }
             }
         }
 

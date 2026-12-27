@@ -145,3 +145,26 @@ test raw_text_preserves_bytes_and_aligned_text_removes_shared_indent {
             expander.expand(site(.builtin_raw, true), text) matches error MacroErr.InvalidItemExpansion,
         );
 }
+
+test include_overlays_shadow_disk_until_closed_and_keep_path_checks {
+    var fs = vfs_kit.Vfs.new();
+    var session = MacroExpander.new();
+    let text = site(.builtin_include_str, false);
+    let caller = "compiler-neo/resolve/package.fl";
+    let asset = paths.canonical(caller).unwrap();
+    let input = "\"package.fl\"";
+    fs.set_text(asset.as_str(), "in memory").unwrap();
+    let virtual = session.expand(text, input, .caller_path = caller, .vfs = fs.ref).unwrap();
+    std.panic.assert_eq(virtual.ref.expanded_source.as_str(), "\"in memory\"");
+    std.panic.assert(
+        session.expand(text, "\"../resolve/package.fl\"", .caller_path = caller, .vfs = fs.ref)
+            matches error MacroErr.IncludePathEscape,
+    );
+    fs.hide(asset.as_str()).unwrap();
+    std.panic.assert(
+        session.expand(text, input, .caller_path = caller, .vfs = fs.ref) matches error MacroErr.IncludeFileMissing,
+    );
+    std.panic.assert(fs.clear_overlay(asset.as_str()));
+    let disk = session.expand(text, input, .caller_path = caller, .vfs = fs.ref).unwrap();
+    std.panic.assert(disk.ref.expanded_source.as_str().contains("pub const PACKAGE"));
+}

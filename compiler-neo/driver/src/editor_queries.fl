@@ -1,0 +1,592 @@
+{-
+    Editor projections share the query snapshot and source coordinates.
+    A completion is a lookup at the cursor, not a list of declarations in
+    the current file. Hints use the local slot written by each binding.
+-}
+use editor_query_tests;
+use json_output.json_quote;
+use luna_base.{DeclId, ModuleId, StringPool, SymId, str_as_bytes}
+use luna_body_ir.{BodyExprView, ExprId, RawOp}
+use luna_fcu.Fcu;
+use luna_resolve.{BindingIndex, BindingTarget, ModuleTree}
+use outline.{Hit, Lookup}
+use requests.{DriverErr, EditorQuery, SemanticRequest}
+use source_map.{FileId, SourceMap}
+use std.collections.HashMap;
+use std.prelude.*;
+
+struct Candidates {
+    seen: HashMap<SymId, void> = HashMap<SymId, void>.new(),
+    items: String = String.new(),
+}
+
+impl Candidates {
+    fn push(*self, label: str, kind: u32, detail: str) {
+        if not self.items.is_empty() {
+            self.items.push_str(",");
+        }
+        self.items.push_str("{\"label\":");
+        json_quote(self.items, label);
+        std.fmt.format_into(self.items, ",\"kind\":{}", kind);
+        if not detail.is_empty() {
+            self.items.push_str(",\"detail\":");
+            json_quote(self.items, detail);
+        }
+        self.items.push_str("}");
+    }
+
+    fn accept(*self, pool: *StringPool, id: SymId, prefix: str) -> bool {
+        let label? = pool.get(id) else { return false; }
+        not label.is_empty() and label.starts_with(prefix) and self.seen.insert(id, ()).is_none()
+    }
+
+    fn keywords(*self, pool: *StringPool, prefix: str) {
+        let words =
+            [
+                "fn",
+                "pub",
+                "struct",
+                "enum",
+                "trait",
+                "impl",
+                "let",
+                "var",
+                "const",
+                "typealias",
+                "if",
+                "else",
+                "when",
+                "match",
+                "for",
+                "while",
+                "return",
+                "break",
+                "continue",
+                "use",
+                "mod",
+                "where",
+                "requires",
+                "outcomes",
+                "effect",
+                "comptime",
+                "inline",
+                "pure",
+                "unsafe",
+                "spec",
+                "derive",
+                "error",
+                "null",
+                "true",
+                "false",
+            ];
+        for i in 0usize..words.len() {
+            let word = words[i].*;
+            continue while not word.starts_with(prefix);
+            if pool.lookup(word) is id? do {
+                continue while self.seen.contains_key(id);
+            }
+            self.push(word, 14u32, "keyword");
+        }
+    }
+
+    fn render(*self, out: *String) {
+        out.push_str("{\"isIncomplete\":false,\"items\":[");
+        out.push_str(self.items.as_str());
+        out.push_str("]}");
+    }
+}
+
+fn completion_kind(kind: str) -> u32 {
+    kind match {
+        "fn" or "fn_def" or "fn_decl" or "function" => 3u32,
+        "struct" or "struct_def" => 22u32,
+        "trait" or "trait_def" => 8u32,
+        "const" or "const_def" => 21u32,
+        "enum" or "enum_def" => 13u32,
+        "mod" or "module" or "mod_def" => 9u32,
+        "typealias_def" or "newtype_def" => 7u32,
+        _ => 6u32,
+    }
+}
+
+fn visible_local(row: Hit, cursor: usize) -> bool {
+    row.definition
+        and (row.target matches .lexical(_, _))
+        and row.begin.as(usize) <= cursor
+        and cursor < row.end.as(usize)
+}
+
+fn word_start(bytes: Slice<u8>, end: usize) -> usize {
+    var start = end;
+    while start > 0usize {
+        let b = bytes[start - 1usize].*;
+        break while b < 128u8 and not luna_lex.is_ascii_ident_continue(b);
+        start -= 1usize;
+    }
+    start
+}
+
+fn trim_end(bytes: Slice<u8>, end: usize) -> usize {
+    var start = end;
+    while start > 0usize and luna_lex.is_ascii_ws(bytes[start - 1usize].*) {
+        start -= 1usize;
+    }
+    start
+}
+
+fn namespace(tree: *ModuleTree, target: BindingTarget) -> ?ModuleId {
+    target match {
+        .module_ref(id) => id,
+        .package_ref(pkg) => tree.package_root(pkg),
+        _ => null,
+    }
+}
+
+fn push_binding(
+    choices: *Candidates,
+    pool: *StringPool,
+    hits: *Vec<Hit>,
+    lookup: *Lookup,
+    map: *SourceMap,
+    id: SymId,
+    target: BindingTarget,
+)
+where
+    requires separated(choices, union_view(pool, hits, lookup, map)),
+{
+    let label = pool.get(id).unwrap();
+    target match {
+        .module_ref(_) or .package_ref(_) => choices.push(label, 9u32, "module"),
+        .decl(d) or .named_impl(d) or .named_derive(d) or .macro_def(d) => {
+            let row? = lookup.definition(d) else {
+                choices.push(label, 6u32, "");
+                return;
+            }
+            let hit = hits.get(row).unwrap();
+            let kind = pool.get(hit.kind.unwrap_or(SymId.empty)).unwrap_or("");
+            let detail = if hit.body.len <= 256u32 { query_output.text(map, hit.body) } else { kind }
+            choices.push(label, completion_kind(kind), detail.trim());
+        },
+    }
+}
+
+fn bindings(
+    choices: *Candidates,
+    pool: *StringPool,
+    caller: ModuleId,
+    member: ?ModuleId,
+    tree: *ModuleTree,
+    hits: *Vec<Hit>,
+    lookup: *Lookup,
+    map: *SourceMap,
+    prefix: str,
+)
+where
+    requires separated(choices, union_view(pool, tree, hits, lookup, map)),
+{
+    let names = lookup.names.candidates(tree, caller, .member = member);
+    for i in 0usize..names.len() {
+        let id = names[i].*;
+        continue while not choices.accept(pool, id, prefix);
+        let target? = BindingIndex.inspect(tree, caller, id, .member = member) else { continue; }
+        push_binding(choices, pool, hits, lookup, map, id, target);
+    }
+}
+
+fn completion(
+    cursor: usize,
+    infer_types: bool,
+    map: *SourceMap,
+    fc: *Fcu,
+    hits: *Vec<Hit>,
+    file: FileId,
+    tree: *ModuleTree,
+    lookup: *Lookup,
+    choices: *Candidates,
+) -> !DriverErr void
+where
+    requires separated(choices, union_view(fc, tree, hits, lookup, map)),
+{
+    let text = map.text(file).ok_or(DriverErr.InvalidRequest)!;
+    let bytes = str_as_bytes(text);
+    return error DriverErr.InvalidRequest while cursor > bytes.len();
+    let start = word_start(bytes, cursor);
+    let prefix = text.slice(start.as(u64), cursor.as(u64)).ok_or(DriverErr.InvalidRequest)!;
+    var caller = tree.module_for_file(file).ok_or(DriverErr.InvalidRequest)!;
+    var subject: ?DeclId = null;
+    if lookup.members.context(file, cursor) is context? do {
+        caller = context.module;
+        subject = context.subject;
+    }
+    let pool = fc.strings;
+    let (first, last) = lookup.range(file);
+    let imports = lookup.members.imports(file, start);
+    var before = trim_end(bytes, start);
+    if before == 0usize or bytes[before - 1usize].* != 46u8 {
+        -- Nearest binding wins, including sequential rebinding in one block.
+        var i = last;
+        while i > first {
+            i -= 1usize;
+            let row = hits.get(i).unwrap();
+            continue while not visible_local(row, start);
+            if imports.get(row.spelling) is item? do {
+                continue while item.begin > row.begin;
+            }
+            continue while not choices.accept(pool, row.spelling, prefix);
+            choices.push(pool.get(row.spelling).unwrap(), 6u32, query_output.text(map, row.body));
+        }
+        for item in imports.values() {
+            let id = item.name.*;
+            continue while not choices.accept(pool, id, prefix);
+            push_binding(choices, pool, hits, lookup, map, id, item.target.*);
+        }
+        bindings(choices, pool, caller, null, tree, hits, lookup, map, prefix);
+        choices.keywords(pool, prefix);
+        return;
+    }
+
+    -- Only the head of a projection uses lexical lookup. Each following
+    -- segment must be a visible member of the selected container.
+    var path = Vec<SymId>.new();
+    var scope: ?ModuleId = null;
+    let receiver_end = trim_end(bytes, before - 1usize);
+    var receiver: ?DeclId = null;
+    var instance = true;
+    while before > 0usize and bytes[before - 1usize].* == 46u8 {
+        let end = trim_end(bytes, before - 1usize);
+        let begin = word_start(bytes, end);
+        if begin == end {
+            -- An expression ending with a delimiter is a receiver, not
+            -- a leading parent-module dot. Only consult an existing body.
+            if end > 0usize and (bytes[end - 1usize].* matches 41u8 or 93u8 or 125u8) {
+                if infer_types {
+                    if query_type.infer_type(fc, file, receiver_end - 1usize, null, lookup) is ty? do {
+                        if nominal(fc, ty) is decl? do {
+                            lookup.members.emit(fc, tree, caller, decl, true, prefix, choices);
+                            return;
+                        }
+                    }
+                }
+                receiver = lookup.members.call_type(tree, caller, file, end);
+                return while receiver.is_none();
+                break;
+            }
+            let owner? = tree.get(scope.unwrap_or(caller)) else { return; }
+            scope = owner.parent;
+            return while scope.is_none();
+        } else {
+            let spelling = text.slice(begin.as(u64), end.as(u64)).unwrap();
+            if spelling matches "self" or "Self" {
+                receiver = subject;
+                return while receiver.is_none();
+                instance = spelling == "self";
+                break;
+            }
+            let id? = pool.lookup(spelling) else { return; }
+            path.push(id);
+        }
+        before = trim_end(bytes, begin);
+    }
+    var imported_head: ?BindingTarget = null;
+    if receiver.is_none() and scope.is_none() and not path.is_empty() {
+        let head = path.get(path.len() - 1usize).unwrap();
+        let imported = imports.get(head);
+        if imported is item? do {
+            imported_head = item.target;
+        }
+        var i = last;
+        while i > first {
+            i -= 1usize;
+            let row = hits.get(i).unwrap();
+            continue while row.spelling != head or not visible_local(row, start);
+            if imported is item? do {
+                break while item.begin > row.begin;
+            }
+            let _ = path.pop();
+            receiver = lookup.members.local_type(tree, caller, row);
+            if infer_types and (receiver.is_none() or not path.is_empty()) {
+                if query_type.infer_type(fc, file, receiver_end - 1usize, null, lookup) is ty? do {
+                    if nominal(fc, ty) is decl? do {
+                        lookup.members.emit(fc, tree, caller, decl, true, prefix, choices);
+                        return;
+                    }
+                }
+            }
+            return while receiver.is_none();
+            break;
+        }
+    }
+    if receiver is root? do {
+        var decl = root;
+        while path.pop() is name? do {
+            let next? = lookup.members.field(tree, caller, decl, name) else { return; }
+            decl = next;
+        }
+        lookup.members.emit(fc, tree, caller, decl, instance, prefix, choices);
+        return;
+    }
+    while path.pop() is name? do {
+        let target = if imported_head is item? do {
+            imported_head = null;
+            item
+        } else {
+            let found? = BindingIndex.inspect(tree, caller, name, .member = scope) else { return; }
+            found
+        }
+        if target is .decl(decl) do {
+            if path.is_empty() {
+                lookup.members.emit(fc, tree, caller, decl, false, prefix, choices);
+            }
+            return;
+        }
+        scope = namespace(tree, target);
+        return while scope.is_none();
+    }
+    if scope.is_some() {
+        bindings(choices, pool, caller, scope, tree, hits, lookup, map, prefix);
+    }
+}
+
+struct RequestedHint {
+    name: SymId,
+    ty: ?luna_pool.TypeRef = null,
+}
+
+derive Clone, Copy for RequestedHint;
+
+-- BodyIR records each let/var at the statement span, and the lexical
+-- binding's visibility begins at that statement's end. Join them once by
+-- source identity rather than looking up a local by spelling across bodies.
+fn collect_bindings(
+    fc: *Fcu,
+    id: DeclId,
+    file: FileId,
+    start: usize,
+    end: usize,
+    slots: *HashMap<u32, RequestedHint>,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void {
+    let source? = fc.decls.source(id) else { return; }
+    return while source.file != file or source.byte_origin.as(usize) >= end;
+    if source.declaration is span? do {
+        return while span.end().as(usize) <= start;
+    }
+    let guard? = fc.decls.body(id) else { return; }
+    let body = guard.view();
+    let spans = body.spans_slice();
+    for i in 0usize..spans.len() {
+        if i % 128usize == 0usize {
+            cancellation.checkpoint(cancel)!;
+        }
+        let expr = ExprId.new(i.as(u32)).unwrap();
+        continue while body.op_of(expr) != RawOp.let_op;
+        let (begin, n)? = spans[i].*.to_file_range(source.byte_origin) else { continue; }
+        continue while begin.as(usize) >= end or (begin + n).as(usize) <= start;
+        let view = BodyExprView<.body = body> { id: expr }
+        let .local_write(.bind { local, ... }) = view else { continue; }
+        let slot? = body.locals_slice().get(local.index()) else { continue; }
+        continue while slot.name == SymId.empty or slot.is_comptime;
+        let key = begin + n;
+        let requested? = slots.get_ptr(key.ref) else { continue; }
+        if requested.name.* == slot.name {
+            requested.ty.* = slot.ty;
+        }
+    }
+}
+
+fn hints(
+    start: usize,
+    end: usize,
+    map: *SourceMap,
+    fc: *Fcu,
+    hits: *Vec<Hit>,
+    file: FileId,
+    tree: *ModuleTree,
+    lookup: *Lookup,
+    out: *String,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void {
+    let owners? = lookup.owners.get_ref(file.index()) else { return; }
+    let (first, last) = lookup.range(file);
+
+    -- The protocol has no continuation token. Collect only requested
+    -- binding sites and render all of them in the original source order.
+    var slots = HashMap<u32, RequestedHint>.new();
+    var rows = Vec<usize>.new();
+    for i in first..last {
+        if i % 128usize == 0usize {
+            cancellation.checkpoint(cancel)!;
+        }
+        let row = hits.get(i).unwrap();
+        continue while not row.inferred_local;
+        let at = row.span.end().as(usize);
+        continue while at < start or at >= end;
+        rows.push(i);
+        let _ = slots.insert(row.begin, RequestedHint { name: row.spelling });
+    }
+    return while rows.is_empty();
+    for i in 0usize..owners.len() {
+        if i % 128usize == 0usize {
+            cancellation.checkpoint(cancel)!;
+        }
+        collect_bindings(fc, owners[i].*, file, start, end, slots.ref, cancel)!;
+    }
+    var emitted = false;
+    for i in 0usize..rows.len() {
+        if i % 128usize == 0usize {
+            cancellation.checkpoint(cancel)!;
+        }
+        let row = hits.get(rows[i].*).unwrap();
+        let request? = slots.get(row.begin) else { continue; }
+        continue while request.name != row.spelling;
+        let ty? = request.ty else { continue; }
+        let origin = tree.original_span(row.span);
+        continue while origin.expansion.is_some();
+        let pos? = rpc_text.byte_to_utf16(map, origin.file, origin.end().as(usize)) else { continue; }
+        var label = String.from_str(": ");
+        query_type.describe(fc, ty.core, label.ref, 0usize)! {
+            _ => continue,
+        }
+        if ty.has_runtime_env() {
+            std.fmt.format_into(label.ref, " (runtime origins {})", fc.pool.env_len(ty.env));
+        }
+        if emitted {
+            out.push_str(",");
+        }
+        out.push_str("{\"position\":");
+        rpc_text.point(out, pos);
+        out.push_str(",\"label\":");
+        json_quote(out, label.as_str());
+        out.push_str(",\"kind\":1,\"paddingLeft\":false}");
+        emitted = true;
+    }
+}
+
+-- Resolve the nominal declaration while the typed snapshot is borrowed.
+-- Looking it up by its display name confuses homonyms in sibling modules.
+fn nominal(fc: *Fcu, ty: luna_pool.TypeRef) -> ?DeclId {
+    var term = ty.core;
+    while fc.pool.contains(term) {
+        fc.pool.tag_of(term) match {
+            .trait_object_nullary => return DeclId.new(fc.pool.data_of(term)),
+            .trait_object => {
+                return DeclId.new(fc.pool.extra_word(term, 0usize)?);
+            },
+            .pointer or .optional or .lift_op => {
+                term = luna_pool.TermId.from_raw(fc.pool.data_of(term))?;
+            },
+            .error_qualified or .effect_qualified => {
+                term = luna_pool.TermId.from_raw(fc.pool.extra_word(term, 0usize)?)?;
+            },
+            _ => return luna_resolution.nominal_head(fc, term),
+        }
+    }
+    null
+}
+
+fn type_definition(
+    req: SemanticRequest,
+    map: *SourceMap,
+    fc: *Fcu,
+    hits: *Vec<Hit>,
+    file: FileId,
+    tree: *ModuleTree,
+    lookup: *Lookup,
+    out: *String,
+    infer_types: bool,
+) -> !DriverErr void {
+    let hit = query.locate(hits, lookup, fc.strings, req, file)!;
+    var binding: ?SymId = null;
+    var target: ?Hit = null;
+    if hit is row? do {
+        target = query.declaration(hits, lookup, row.target);
+        if target is def? do {
+            if def.target matches .lexical(_, _) {
+                if tree.module_for_file(file) is owner? do {
+                    var caller = owner;
+                    if lookup.members.context(file, row.span.start.as(usize)) is context? do {
+                        caller = context.module;
+                    }
+                    if lookup.members.local_type(tree, caller, def) is decl? do {
+                        target = query.declaration(hits, lookup, .declared(decl));
+                    }
+                }
+            }
+        }
+        if row.definition and (row.target matches .lexical(_, _)) {
+            binding = row.spelling;
+        }
+    }
+    if infer_types {
+        let pos = req.offset.ok_or(DriverErr.InvalidRequest)!;
+        if query_type.infer_type(fc, file, pos, binding, lookup) is ty? do {
+            if nominal(fc, ty) is decl? do {
+                target = query.declaration(hits, lookup, .declared(decl));
+            }
+        }
+    }
+    let row? = target else { return; }
+    let span = tree.original_span(row.span);
+    let path? = map.name(span.file) else { return; }
+    let uri = rpc_text.uri(path);
+    let start? = rpc_text.byte_to_utf16(map, span.file, span.start.as(usize)) else { return; }
+    let end? = rpc_text.byte_to_utf16(map, span.file, span.end().as(usize)) else { return; }
+    out.push_str("{\"uri\":");
+    json_quote(out, uri.as_str());
+    out.push_str(",\"range\":");
+    rpc_text.range(out, start, end);
+    out.push_str("}");
+}
+
+fn render(
+    editor: EditorQuery,
+    req: SemanticRequest,
+    map: *SourceMap,
+    fc: *Fcu,
+    hits: *Vec<Hit>,
+    file: FileId,
+    tree: *ModuleTree,
+    lookup: *Lookup,
+    out: *String,
+    infer_types: bool,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void {
+    cancellation.checkpoint(cancel)!;
+    editor match {
+        .hover => editor_signatures.hover(req, map, fc, hits, file, lookup, out, infer_types)!,
+        .signature_help(offsets) => {
+            if editor_signatures.help(req, offsets, map, fc.strings, hits, file, lookup) is result? do {
+                out.* = result;
+            } else {
+                out.push_str("null");
+            }
+        },
+        .completion => {
+            var choices = Candidates {}
+            completion(
+                req.offset.ok_or(DriverErr.InvalidRequest)!,
+                infer_types,
+                map,
+                fc,
+                hits,
+                file,
+                tree,
+                lookup,
+                choices.ref,
+            )!;
+            choices.ref.render(out);
+        },
+        .type_definition => {
+            out.push_str("[");
+            type_definition(req, map, fc, hits, file, tree, lookup, out, infer_types)!;
+            out.push_str("]");
+        },
+        .hints(start, end) => {
+            out.push_str("[");
+            if infer_types {
+                hints(start, end, map, fc, hits, file, tree, lookup, out, cancel)!;
+            }
+            out.push_str("]");
+        },
+    }
+}

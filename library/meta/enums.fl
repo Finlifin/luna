@@ -1,3 +1,4 @@
+use builtin.{Type, bool}
 use bindings;
 use definitions.enums;
 use reflection.members.{VariantBitLayout, VariantFieldOf, VariantOf}
@@ -19,3 +20,13 @@ pub use bindings.{
     observe_variant_field_ptr,
 }
 pub use enums.{EnumBuilder, VariantSpec}
+
+-- A fieldless enum still has an observable tag, but no payload
+-- contributes a read effect or a borrowed view to derived methods.
+pure comptime fn fieldless(subject: Type) -> bool {
+    let fields = bindings.enum_variant_field_types(subject);
+    for i in 0..fields.len() {
+        return false while fields[i].len() != 0;
+    }
+    true
+}

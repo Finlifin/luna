@@ -1,7 +1,7 @@
 -- Read real FCU slots. An innermost expression wins over the block or
 -- call surrounding the cursor. Declarations retain their signature.
 use luna_base.{DeclId, SymId}
-use luna_body_ir.ExprId;
+use luna_body_ir.{BodyExprView, ExprId, RawOp}
 use luna_fcu.Fcu;
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use requests.DriverErr;
@@ -124,38 +124,68 @@ fn describe_signature(fc: *Fcu, core: TermId, out: *String, depth: usize) -> !Dr
     return child(fc, core, 0usize, out, depth);
 }
 
-fn infer(fc: *Fcu, file: FileId, pos: usize, binding: ?SymId) -> !DriverErr ?String {
+fn infer_type(
+    fc: *Fcu,
+    file: FileId,
+    pos: usize,
+    binding: ?SymId,
+    lookup: *outline.Lookup,
+) -> ?TypeRef {
     var size = usize.MAX;
     var best: ?TypeRef = null;
-    for i in 0usize..fc.decls.len() {
-        let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+    let owners? = lookup.owners.get_ref(file.index()) else { return null; }
+    for i in 0usize..owners.len() {
+        let id = owners.get(i).unwrap();
         let src? = fc.decls.source(id) else { continue; }
-        continue while src.file != file or src.byte_origin.as(usize) > pos;
+        continue while src.byte_origin.as(usize) > pos;
+        if src.declaration is span? do {
+            continue while pos < span.start.as(usize) or pos >= span.end().as(usize);
+        }
         let guard? = fc.decls.body(id) else { continue; }
         let body = guard.view();
         let spans = body.spans_slice();
 
         for j in 0usize..spans.len() {
             let (start, n)? = spans[j].*.to_file_range(src.byte_origin) else { continue; }
-            continue while n == 0u32
-                or pos < start.as(usize)
-                or pos >= (start + n).as(usize)
-                or n.as(usize) >= size;
-            best = body.ty_of(ExprId.new(j.as(u32)).unwrap());
+            continue while n == 0u32 or pos < start.as(usize) or pos >= (start + n).as(usize);
+            let expr = ExprId.new(j.as(u32)).unwrap();
+            if binding is name? do {
+                -- Equal spellings in disjoint or shadowing scopes have
+                -- different slots. Use the write containing this binding.
+                continue while body.op_of(expr) != RawOp.let_op;
+                let view = BodyExprView<.body = body> { id: expr }
+                let .local_write(.bind { local, ... }) = view else { continue; }
+                let slot? = body.locals_slice().get(local.index()) else { continue; }
+                continue while slot.name != name or n.as(usize) >= size;
+                best = slot.ty;
+            } else {
+                continue while n.as(usize) >= size;
+                best = body.ty_of(expr);
+            }
             size = n.as(usize);
         }
 
         if binding is name? do {
+            continue while best.is_some();
             let slots = body.locals_slice();
             for j in 0usize..slots.len() {
-                continue while slots[j].name.* != name;
+                continue while not slots[j].is_param.* or slots[j].name.* != name;
                 best = slots[j].ty.*;
-                size = 0usize;
+                break;
             }
         }
     }
+    best
+}
 
-    let ty? = best else { return null; }
+fn infer(
+    fc: *Fcu,
+    file: FileId,
+    pos: usize,
+    binding: ?SymId,
+    lookup: *outline.Lookup,
+) -> !DriverErr ?String {
+    let ty? = infer_type(fc, file, pos, binding, lookup) else { return null; }
     var out = String.new();
     describe(fc, ty.core, out.ref, 0usize)!;
 

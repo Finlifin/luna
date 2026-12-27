@@ -1,5 +1,5 @@
 use control.runtime_abort;
-use mem.array.{VariadicArrayBuffer, tuple_len_or_zero}
+use mem.array.{Array, VariadicArrayBuffer, tuple_len_or_zero}
 use mem.raw.{
     MemoryView as RawMemoryView,
     addresses_disjoint,
@@ -339,6 +339,21 @@ impl Iterator for WindowsIter<T> where T {
         }
     }
 }
+
+-- Two sorted runs [lo, mid) and [mid, hi) in the original slice.
+const MERGE_LEVELS: usize = Type.size_of(usize) * 8usize;
+
+struct MergeRange {
+    lo: usize,
+    mid: usize,
+    hi: usize,
+}
+
+impl Clone for MergeRange {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for MergeRange {}
 
 fn reverse_range(comptime T: Type, base: usize, start: usize, end: usize) {
     var lo = start;
@@ -982,7 +997,7 @@ impl Slice<T> where T {
     pub fn sort_by(*self, cmp: %c fn(*T, *T) -> Order)
     where
         c: Type.vars.Closure,
-        requires repeatable(cmp),
+        requires repeatable_scoped(cmp),
         outcomes self.io_mutate_effect(),
     {
         let len = self.raw_len.*;
@@ -991,50 +1006,89 @@ impl Slice<T> where T {
         }
         let base = self.raw_addr.*;
 
-        -- In-place stable bottom-up merge sort using block rotations.
-        var width: usize = 1;
-        while width < len {
-            var lo: usize = 0;
-            while lo < len {
-                let rem = len - lo;
-                if rem <= width {
-                    break;
-                }
-                let mid = lo + width;
-                let rem_right = len - mid;
-                let hi = if rem_right < width { len } else { mid + width }
-                var a = lo;
-                var m = mid;
-                while a < m and m < hi {
-                    let pa = unsafe { raw_ptr(T, slot_address(T, base, a)) }
-                    let pm = unsafe { raw_ptr(T, slot_address(T, base, m)) }
-                    cmp(pa, pm) match {
-                        .greater => {
-                            var run_end = m + 1;
-                            while run_end < hi {
-                                let pr = unsafe { raw_ptr(T, slot_address(T, base, run_end)) }
-                                if cmp(pa, pr) matches .greater {
-                                    run_end = run_end + 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            rotate_range(T, base, a, m, run_end);
-                            let moved = run_end - m;
-                            a = a + moved + 1;
-                            m = run_end;
-                        },
-                        _ => {
-                            a = a + 1;
-                        },
+        -- Build short runs by stable insertion. Already ordered pairs
+        -- cost just one comparison, and small slices need no merge stack.
+        var width = 16usize;
+        var run = 0usize;
+        while run < len {
+            let end = run + width.min(len - run);
+            for i in (run + 1usize)..end {
+                continue while not (cmp(self[i - 1usize], self[i]) matches .greater);
+                var low = run;
+                var high = i - 1usize;
+                while low < high {
+                    let at = low + (high - low) / 2usize;
+                    if cmp(self[at], self[i]) matches .greater {
+                        high = at;
+                    } else {
+                        low = at + 1usize;
                     }
                 }
-                lo = hi;
+                rotate_range(T, base, low, i, i + 1usize);
             }
-            if width > (len / 2) {
-                break;
+            run = end;
+        }
+        return while len <= width;
+
+        {-
+            Stable in-place merge. Partition both input runs at the median
+            output rank, rotate the middle blocks, then merge each half.
+            Each level moves O(n) elements even when runs interleave.
+            Only pending right siblings need storage, one per index bit.
+        -}
+        let empty = MergeRange { lo: 0usize, mid: 0usize, hi: 0usize }
+        var stack = Array<MergeRange, MERGE_LEVELS>.from_repeat(empty);
+        while width < len {
+            var offset = 0usize;
+            while len - offset > width {
+                let boundary = offset + width;
+                let end = boundary + width.min(len - boundary);
+                stack[0usize].* = MergeRange { lo: offset, mid: boundary, hi: end }
+                offset = end;
+                var count = 1usize;
+                while count > 0usize {
+                    count -= 1usize;
+                    let part = stack[count].*;
+                    let lo = part.lo;
+                    let mid = part.mid;
+                    let hi = part.hi;
+                    continue while not (cmp(self[mid - 1usize], self[mid]) matches .greater);
+                    if cmp(self[lo], self[hi - 1usize]) matches .greater {
+                        rotate_range(T, base, lo, mid, hi);
+                        continue;
+                    }
+
+                    -- Split after k output elements. On equality the left
+                    -- run wins, so the last right prefix element must be
+                    -- strictly smaller than the first left suffix element.
+                    let k = (hi - lo) / 2usize;
+                    var low = k.saturating_sub(hi - mid);
+                    var high = k.min(mid - lo);
+                    while low < high {
+                        let left = low + (high - low) / 2usize;
+                        let right = k - left;
+                        if cmp(self[mid + right - 1usize], self[lo + left]) matches .less {
+                            high = left;
+                        } else {
+                            low = left + 1usize;
+                        }
+                    }
+                    let first = lo + low;
+                    let second = mid + (k - low);
+                    let pivot = lo + k;
+                    rotate_range(T, base, first, mid, second);
+                    if pivot < second and second < hi {
+                        stack[count].* = MergeRange { lo: pivot, mid: second, hi: hi }
+                        count += 1usize;
+                    }
+                    if lo < first and first < pivot {
+                        stack[count].* = MergeRange { lo: lo, mid: first, hi: pivot }
+                        count += 1usize;
+                    }
+                }
             }
-            width = width * 2;
+            break while width > len / 2usize;
+            width *= 2usize;
         }
     }
 
@@ -1051,7 +1105,7 @@ impl Slice<T> where T {
         K,
         requires K :- Ord,
         c: Type.vars.Closure,
-        requires repeatable(key),
+        requires repeatable_scoped(key),
         outcomes self.io_mutate_effect(),
     {
         self

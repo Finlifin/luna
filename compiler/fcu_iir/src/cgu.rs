@@ -30,7 +30,8 @@ use crate::mono::MonoKey;
 use crate::unit::{IirId, IirInstView, IirUnit};
 
 /// Default compiler codegen ABI version bumped on LLVM lowering ABI changes.
-pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 23;
+/// Discard objects lacking aggregate guards on partial cleanup.
+pub const COMPILER_CODEGEN_ABI_VERSION: u32 = 26;
 
 /// Optimization tier for CGU codegen & artifact selection.
 #[repr(u8)]

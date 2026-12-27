@@ -585,20 +585,14 @@ impl Entry {
         }
     }
 
-    fn append(
-        *self,
-        body: *BodyIr,
-        id: ExprId,
-        out: *Vec<Fact>,
-        depth: u32,
-        .implementation: bool = false,
-        .bindings: Slice<contracts.Binding> = Slice<contracts.Binding>.empty(),
-        .effect_bindings: Slice<contracts.EffectBinding> = Slice<contracts.EffectBinding>.empty(),
-    ) -> !VerifyErr void {
+    -- Resolve the conditional chain independently of the traversal.
+    -- The implementation intersects its alternatives. A declaration
+    -- schedules all reachable alternatives on the effect work stack.
+    fn alternatives(*self, body: *BodyIr, id: ExprId, depth: u32, implementation: bool)
+        -> !VerifyErr Vec<Alternative>
+    {
         let mark = self.facts.len();
-        let start = out.len();
-        let choices: ?Slice<Place> = if implementation { self.choices.as_slice() } else { null }
-        var restrict = false;
+        var arms = Vec<Alternative>.new();
         var cursor = id;
         var level = depth;
 
@@ -606,19 +600,7 @@ impl Entry {
             return error VerifyErr.MemoryBudgetExceeded(cursor) while level >= 128u32;
             let v = BodyExprView<.body = body> { id: cursor }
             let .control_flow(.branch { condition, yes, no }) = v else {
-                alternative(
-                    self.pool.*,
-                    body,
-                    cursor,
-                    out,
-                    level,
-                    start,
-                    restrict,
-                    .bindings = bindings,
-                    .choices = choices,
-                    .effect_bindings = effect_bindings,
-                    .fc = self.fc.*,
-                )!;
+                arms.push(Alternative { id: cursor, depth: level });
                 break;
             }
 
@@ -629,20 +611,7 @@ impl Entry {
                 truth(body, condition, self.facts.as_slice(), 0u32, self.pool.*)
             }
             if selected != false {
-                alternative(
-                    self.pool.*,
-                    body,
-                    yes,
-                    out,
-                    level,
-                    start,
-                    restrict,
-                    .bindings = bindings,
-                    .choices = choices,
-                    .effect_bindings = effect_bindings,
-                    .fc = self.fc.*,
-                )!;
-                restrict = implementation;
+                arms.push(Alternative { id: yes, depth: level });
             }
             break while selected == true;
 
@@ -652,21 +621,45 @@ impl Entry {
             cursor = no.ok_or(VerifyErr.CfgMalformed)!;
         }
         self.facts.truncate(mark);
+        arms
+    }
+
+    fn append(*self, body: *BodyIr, id: ExprId, out: *Vec<Fact>) -> !VerifyErr void {
+        let start = out.len();
+        var arms = self.alternatives(body, id, 0u32, true)!;
+        for i in 0usize..arms.len() {
+            let arm = arms.get(i).unwrap();
+            alternative(
+                self.pool.*,
+                body,
+                arm.id,
+                out,
+                arm.depth,
+                start,
+                i != 0usize,
+                .choices = self.choices.as_slice(),
+                .fc = self.fc.*,
+            )!;
+        }
     }
 }
 
-fn collect(
+struct Alternative {
+    id: ExprId,
+    depth: u32,
+}
+
+derive Clone, Copy for Alternative;
+
+fn alternatives(
     pool: ?*luna_pool.SemanticPool,
     body: *BodyIr,
     id: ExprId,
-    out: *Vec<Fact>,
     depth: u32,
-    .bindings: Slice<contracts.Binding> = Slice<contracts.Binding>.empty(),
-    .effect_bindings: Slice<contracts.EffectBinding> = Slice<contracts.EffectBinding>.empty(),
-    .fc: ?*Fcu = null,
-) -> !VerifyErr void {
+    fc: ?*Fcu,
+) -> !VerifyErr Vec<Alternative> {
     var entry = Entry.new(body, .pool = pool, .fc = fc)!;
-    entry.ref.append(body, id, out, depth, .bindings = bindings, .effect_bindings = effect_bindings)
+    entry.ref.alternatives(body, id, depth, false)
 }
 
 fn intersection(a: Place, b: Place) -> ?Place {
@@ -685,9 +678,7 @@ fn alternative(
     depth: u32,
     start: usize,
     restrict: bool,
-    .bindings: Slice<contracts.Binding> = Slice<contracts.Binding>.empty(),
     .choices: ?Slice<Place> = null,
-    .effect_bindings: Slice<contracts.EffectBinding> = Slice<contracts.EffectBinding>.empty(),
     .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
     return contracts
@@ -698,9 +689,7 @@ fn alternative(
             out,
             depth,
             false,
-            .bindings = bindings,
             .choices = choices,
-            .effect_bindings = effect_bindings,
             .fc = fc,
         ) while not restrict;
     var other = Vec<Fact>.new();
@@ -712,11 +701,13 @@ fn alternative(
             other.ref,
             depth,
             false,
-            .bindings = bindings,
             .choices = choices,
-            .effect_bindings = effect_bindings,
             .fc = fc,
         )!;
+    intersect_facts(id, out, start, other.ref)
+}
+
+fn intersect_facts(id: ExprId, out: *Vec<Fact>, start: usize, other: *Vec<Fact>) -> !VerifyErr void {
     var common = Vec<Fact>.new();
     return error VerifyErr.MemoryBudgetExceeded(id) while (out.len() - start) * other.len() > 65536usize;
     for i in start..out.len() {
@@ -1023,11 +1014,12 @@ fn encode_condition(body: *BodyIr, id: ExprId, out: *Vec<u32>, depth: u32, encod
 -- end of true facts. The portable summary remains their conservative
 -- union and never receives this directory or any local declaration ID.
 pub fn conditional_effects(
-    pool: *luna_pool.SemanticPool,
+    fc: *luna_fcu.Fcu,
     body: *BodyIr,
     methods: Slice<luna_base.DeclId>,
     symbolic: ?*BodyIr,
 ) -> !VerifyErr Vec<u32> {
+    let pool = fc.pool;
     var out = Vec<u32>.new();
     let branches? = split(body) else { return out; }
     out.push(0u32);
@@ -1054,7 +1046,7 @@ pub fn conditional_effects(
         out.set(i + 1usize, out.len().as(u32));
         let expr = if i == 0usize { branches.yes } else { branches.no }
         effects.clear();
-        contracts.collect(pool, body, expr, effects.ref, 0u32, false)!;
+        contracts.collect(pool, body, expr, effects.ref, 0u32, false, .fc = fc)!;
         for j in 0usize..effects.len() {
             -- Conditional recipes are revision-local. Never restore a
             -- projected effect as a write to the whole receiver.
@@ -1446,7 +1438,7 @@ impl Bounds {
         let list = body.contracts.outcomes_exprs.*;
         for i in 0usize..list.len_usize() {
             let id = contracts.extra_expr(body, list, i)!;
-            self.entry.append(body, id, out, 0u32, .implementation = true)!;
+            self.entry.append(body, id, out)!;
         }
         self.entry.facts.truncate(mark);
     }

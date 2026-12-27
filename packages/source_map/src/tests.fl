@@ -318,3 +318,22 @@ test source_distinct_capacity_errors {
     std.panic.assert(full.try_add("extra.fl", "nope") matches error SourceMapErr.TooManyFiles);
     std.panic.assert_eq(full.len(), 1usize);
 }
+
+test duplicate_retains_fragment_coordinates_and_owns_snapshot_history {
+    var map = SourceMap.new(.line_breaks = .editor, .first_file = FileId.from_raw(8u32));
+    let first = map.add("doc", "a😀\r\nb\n");
+    let revised = map.add("doc", "b");
+    std.panic.assert(map.set_display_offset(first, 3usize));
+    var copy = map.duplicate();
+    let another = map.add("doc", "new");
+    std.panic.assert(copy.latest("doc") == revised);
+    std.panic.assert(copy.first_nonempty("doc", copy.len()) == first);
+    std.panic.assert(copy.line_count(first) == 3usize);
+    std.panic.assert(copy.display_offset(first) == 3usize);
+    std.panic.assert(copy.byte_to_utf16(first, 5usize) == map.byte_to_utf16(first, 5usize));
+    std.panic.assert(copy.global_range_for(revised, 0usize, 1usize) == map.global_range_for(revised, 0usize, 1usize));
+    std.panic.assert(copy.name(another).is_none());
+    let independent = copy.add("doc", "other");
+    std.panic.assert_eq(copy.text(independent).unwrap(), "other");
+    std.panic.assert_eq(map.text(another).unwrap(), "new");
+}

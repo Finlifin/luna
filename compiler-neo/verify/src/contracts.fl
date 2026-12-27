@@ -173,10 +173,9 @@ fn abstract_view(
     pool: *SemanticPool,
     body: *BodyIr,
     id: ExprId,
-    out: *Vec<Place>,
     depth: u32,
-    bindings: Slice<Binding>,
     symbolic: ?*Vec<PendingView>,
+    jobs: *Vec<ViewJob>,
 ) -> !VerifyErr void {
     let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
     let witness =
@@ -218,8 +217,20 @@ fn abstract_view(
     return error VerifyErr.CfgMalformed while pool.tag_of(carrier) != luna_pool.RawTermTag.pointer
         or pool.data_of(carrier) != subject.core.raw_u32();
 
-    var paths = Vec<Place>.new();
-    views(pool, body, receiver, paths.ref, depth + 1u32, .bindings = bindings)!;
+    jobs.push(.resolve { id: id, member: member, subject: subject.core, concrete_impl: concrete_impl, symbolic: symbolic.is_some() });
+    jobs.push(.visit(receiver, depth + 1u32, ViewMode { with_fc: false }));
+    jobs.push(.capture);
+}
+
+fn resolve_view(
+    id: ExprId,
+    member: DeclId,
+    subject: TermId,
+    concrete_impl: ?DeclId,
+    symbolic: ?*Vec<PendingView>,
+    paths: Vec<Place>,
+    out: *Vec<Place>,
+) -> !VerifyErr void {
     return error VerifyErr.CfgMalformed while paths.len() != 1usize;
     var path = paths.get(0usize).unwrap();
     return error VerifyErr.CfgMalformed while path.projection.is_some() or path.carried;
@@ -240,7 +251,7 @@ fn abstract_view(
             PendingView {
                 path: path,
                 member: member,
-                subject: subject.core,
+                subject: subject,
                 implementation: concrete_impl,
             },
         );
@@ -325,11 +336,10 @@ fn view_step(
     pool: ?*SemanticPool,
     body: *BodyIr,
     id: ExprId,
-    scope: *Vec<Binding>,
+    scope: Slice<Binding>,
     depth: u32,
-    symbolic: ?*Vec<PendingView>,
-    .allow_steps: bool = false,
-    .fc: ?*Fcu = null,
+    mode: ViewMode,
+    jobs: *Vec<ViewJob>,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let node = BodyExprView<.body = body> { id: id }
@@ -337,41 +347,12 @@ fn view_step(
         .unit_val => {},
         .control_flow(
             .scope { op: .unsafe_scope, child },
-        ) => view_step(
-            pool,
-            body,
-            child,
-            scope,
-            depth + 1u32,
-            symbolic,
-            .allow_steps = allow_steps,
-            .fc = fc,
-        )!,
+        ) => jobs.push(.step(child, depth + 1u32, mode)),
         .control_flow(.block { statements, result, ... }) => {
-            for i in 0usize..statements.len_usize() {
-                view_step(
-                    pool,
-                    body,
-                    extra_expr(body, statements, i)!,
-                    scope,
-                    depth + 1u32,
-                    symbolic,
-                    .allow_steps = allow_steps,
-                    .fc = fc,
-                )!;
-            }
             if result is last? do {
-                view_step(
-                    pool,
-                    body,
-                    last,
-                    scope,
-                    depth + 1u32,
-                    symbolic,
-                    .allow_steps = allow_steps,
-                    .fc = fc,
-                )!;
+                jobs.push(.step(last, depth + 1u32, mode));
             }
+            schedule_view_steps(body, statements, jobs, depth + 1u32, mode)!;
         },
         .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
             let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
@@ -387,35 +368,35 @@ fn view_step(
             return error VerifyErr.CfgMalformed while meta.ty.core != TermId.ty_memory_view
                 and meta.ty.core != TermId.ty_str
                 and not pointer_carrier;
-            let synth_opt = is_synthetic_optional(pool, body, value, scope.as_slice());
-            var paths = Vec<Place>.new();
-            views(
-                pool,
-                body,
-                value,
-                paths.ref,
-                depth + 1u32,
-                .bindings = scope.as_slice(),
-                .allow_steps = allow_steps,
-                .symbolic = symbolic,
-                .fc = fc,
-            )!;
-            var i = scope.len();
-            while i > 0usize {
-                i -= 1usize;
-                if scope.get(i).unwrap().local == local {
-                    let _ = scope.swap_remove(i);
-                }
-            }
-            return error VerifyErr.MemoryBudgetExceeded(id) while scope.len() + paths.len() >= 65536usize;
-            if paths.is_empty() {
-                scope.push(Binding { local: local, origin: null, synthetic_optional: synth_opt });
-            }
-            for j in 0usize..paths.len() {
-                scope.push(Binding { local: local, origin: paths.get(j), synthetic_optional: synth_opt });
-            }
+            let synth_opt = is_synthetic_optional(pool, body, value, scope);
+            jobs.push(.assign(id, local, synth_opt));
+            jobs.push(.visit(value, depth + 1u32, mode));
+            jobs.push(.capture);
         },
         _ => return error VerifyErr.CfgMalformed,
+    }
+}
+
+fn assign_view(
+    id: ExprId,
+    local: luna_body_ir.LocalIdx,
+    synth_opt: bool,
+    paths: Vec<Place>,
+    scope: *Vec<Binding>,
+) -> !VerifyErr void {
+    var i = scope.len();
+    while i > 0usize {
+        i -= 1usize;
+        if scope.get(i).unwrap().local == local {
+            let _ = scope.swap_remove(i);
+        }
+    }
+    return error VerifyErr.MemoryBudgetExceeded(id) while scope.len() + paths.len() >= 65536usize;
+    if paths.is_empty() {
+        scope.push(Binding { local: local, origin: null, synthetic_optional: synth_opt });
+    }
+    for j in 0usize..paths.len() {
+        scope.push(Binding { local: local, origin: paths.get(j), synthetic_optional: synth_opt });
     }
 }
 
@@ -737,17 +718,69 @@ fn spec_atomic_effect_kind(fc: *Fcu, start: DeclId) -> ?Action {
     null
 }
 
+struct ViewExpansion {
+    roots: Vec<Place>,
+    root_alloc: Vec<bool>,
+    alloc_cell: bool,
+}
+
+-- A pointer obtained through a trait method denotes the roots of its
+-- declared result, not the union of the receiver and pointer arguments.
+-- Resolve the requirement against the selected implementation. A
+-- projection that still needs evidence cannot authorize its base.
+fn witnessed_pointer(
+    fc: *Fcu,
+    body: *BodyIr,
+    id: ExprId,
+    call: calls.Call,
+    witness: luna_body_ir.BodyWitnessRecord,
+    implementation: DeclId,
+    depth: u32,
+    jobs: *Vec<ViewJob>,
+    expansions: *Vec<ViewExpansion>,
+) -> !VerifyErr void {
+    let head = BodyExprView<.body = body> { id: call.function.ok_or(VerifyErr.CfgMalformed)! }
+    let .call(.method { member, iface, subject, ... }) = head else {
+        return error VerifyErr.CfgMalformed;
+    }
+    return error VerifyErr.CfgMalformed while subject != witness.subject or iface != witness.trait_decl;
+    -- The method packet can name the provided method or the trait
+    -- requirement. In both cases keep the requirement as the public
+    -- bound and use the implementation to resolve its view projections.
+    let required = (conformance.member_for(fc, implementation, iface, member)!).unwrap_or(member);
+    let selected = conformance.implementation_member(fc, implementation, iface, required)!;
+    let concrete = selected.ok_or(VerifyErr.CfgMalformed)!;
+    return error VerifyErr.CfgMalformed while member != required and member != concrete;
+    return error VerifyErr.CfgMalformed while (conformance.requirement(fc, concrete)!) != required;
+    let sig = signatures.Signature.read(fc, required, .implementation = concrete)!;
+    return error VerifyErr.CfgMalformed while not sig.declares_reach or not sig.views.is_empty()
+        or (sig.returns.is_empty() and not sig.proved_empty);
+    var i = sig.returns.len();
+    return error VerifyErr.MemoryBudgetExceeded(id) while i > 65536usize;
+    while i > 0usize {
+        i -= 1usize;
+        let path = sig.returns.get(i).unwrap();
+        return error VerifyErr.CfgMalformed while path.root != .param or path.carried
+            or path.projection.is_some() or path.ordinal.as(usize) >= call.count();
+        let actual = call.argument(body, path.ordinal.as(usize))!;
+        var roots = Vec<Place>.new();
+        roots.push(path);
+        expansions.push(ViewExpansion { roots: roots, root_alloc: Vec<bool>.new(), alloc_cell: false });
+        jobs.push(.expand(id, false));
+        jobs.push(.visit(actual, depth + 1u32, ViewMode {}));
+        jobs.push(.capture);
+    }
+}
+
 fn expand_spec_view_call(
     fc: *Fcu,
-    pool: ?*SemanticPool,
-    body: *BodyIr,
     id: ExprId,
     callee: DeclId,
     arg: ExprId,
-    out: *Vec<Place>,
     depth: u32,
-    bindings: Slice<Binding>,
-    kill_kinds: ?*Vec<u8>,
+    jobs: *Vec<ViewJob>,
+    expansions: *Vec<ViewExpansion>,
+    track: bool,
 ) -> !VerifyErr bool {
     return false while not oracle.is_spec_decl(fc, callee);
     let contract = fc.contract_words(callee)! {
@@ -769,20 +802,35 @@ fn expand_spec_view_call(
         root_alloc.push(f.target == Place.ALLOC_ONLY_KILL);
     }
     return false while roots.is_empty();
-    var bases = Vec<Place>.new();
-    views(pool, body, arg, bases.ref, depth + 1u32, .bindings = bindings, .fc = fc)!;
-    let alloc_cell = spec_is_alloc_only_cell(fc, callee);
+    expansions.push(ViewExpansion {
+        roots: roots,
+        root_alloc: root_alloc,
+        alloc_cell: spec_is_alloc_only_cell(fc, callee),
+    });
+    jobs.push(.expand(id, track));
+    jobs.push(.visit(arg, depth + 1u32, ViewMode {}));
+    jobs.push(.capture);
+    true
+}
+
+fn apply_expansion(
+    id: ExprId,
+    expansion: ViewExpansion,
+    bases: Vec<Place>,
+    out: *Vec<Place>,
+    kill_kinds: ?*Vec<u8>,
+) -> !VerifyErr void {
     for bi in 0usize..bases.len() {
         let base = bases.get(bi).unwrap();
-        for ri in 0usize..roots.len() {
+        for ri in 0usize..expansion.ref.roots.len() {
             return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
-            let rebased = roots.get(ri).unwrap().rebase(base, id)!;
+            let rebased = expansion.ref.roots.get(ri).unwrap().rebase(base, id)!;
             out.push(rebased);
             if kill_kinds is kinds? do {
                 while kinds.len() + 1usize < out.len() {
                     kinds.push(0u8);
                 }
-                let is_alloc = root_alloc.get(ri).unwrap_or(false) or alloc_cell;
+                let is_alloc = expansion.ref.root_alloc.get(ri).unwrap_or(false) or expansion.alloc_cell;
                 let kind: u8 = if is_alloc and builtin.math.bit_and(rebased.indirect, 1u32) != 0u32 {
                     1u8
                 } else {
@@ -793,7 +841,100 @@ fn expand_spec_view_call(
         }
     }
     sync_kill_kinds(kill_kinds, out.len());
-    true
+}
+
+-- Processing one expression may require a post-order transform on its
+-- output, an isolated argument result, or a nested binding environment.
+-- Keep all three on the heap so the 128-level contract limit also holds
+-- on normal verification workers.
+struct ViewMode {
+    slot: bool = false,
+    connecting: bool = false,
+    allow_steps: bool = false,
+    symbolic: bool = false,
+    kills: bool = false,
+    with_fc: bool = true,
+}
+
+derive Clone, Copy for ViewMode;
+
+enum ViewJob {
+    visit(ExprId, u32, ViewMode),
+    step(ExprId, u32, ViewMode),
+    leave_scope,
+    capture,
+    assign(ExprId, luna_body_ir.LocalIdx, bool),
+    select(ExprId, u32, ViewMode),
+    resolve {
+        id: ExprId,
+        member: DeclId,
+        subject: TermId,
+        concrete_impl: ?DeclId,
+        symbolic: bool,
+    },
+    expand(ExprId, bool),
+    project(ExprId, usize, u32),
+    indirect(ExprId, usize),
+    carried(usize),
+    sync,
+    cell(usize, bool),
+    force_cell(usize),
+    call_roots(usize),
+}
+
+derive Clone, Copy for ViewJob;
+
+fn schedule_view_steps(
+    body: *BodyIr,
+    statements: ExtraSlice,
+    jobs: *Vec<ViewJob>,
+    depth: u32,
+    mode: ViewMode,
+) -> !VerifyErr void {
+    var i = statements.len_usize();
+    while i > 0usize {
+        i -= 1usize;
+        jobs.push(.step(extra_expr(body, statements, i)!, depth, mode));
+    }
+}
+
+fn view_output(out: *Vec<Place>, captures: *Vec<Vec<Place>>) -> *Vec<Place> {
+    return out while captures.is_empty();
+    captures[captures.len() - 1usize]
+}
+
+fn select_views(
+    pool: ?*SemanticPool,
+    body: *BodyIr,
+    id: ExprId,
+    depth: u32,
+    mode: ViewMode,
+    base: Vec<Place>,
+    bindings: Slice<Binding>,
+    jobs: *Vec<ViewJob>,
+) -> !VerifyErr Vec<Binding> {
+    let v = BodyExprView<.body = body> { id: id }
+    let .control_flow(.select_arm { scrutinee, plan, ... }) = v else { return error VerifyErr.CfgMalformed; }
+    let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
+    var scope = Vec<Binding>.new();
+    scope.extend_from_slice(bindings);
+    projected(
+        body,
+        p,
+        base.as_slice(),
+        id,
+        scope.ref,
+        .unwrap_outer_optional = is_synthetic_optional(pool, body, scrutinee, bindings),
+    )!;
+    jobs.push(.leave_scope);
+    var i = p.arms.end_usize();
+    while i > p.arms.start_usize() {
+        i -= 1usize;
+        let arm = body.arms_slice()[i].*;
+        continue while not arm.reachable;
+        jobs.push(.visit(arm.body, depth + 1u32, mode));
+    }
+    scope
 }
 
 fn views(
@@ -810,6 +951,146 @@ fn views(
     .kill_kinds: ?*Vec<u8> = null,
     .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
+    var jobs = Vec<ViewJob>.new();
+    var scopes = Vec<Vec<Binding>>.new();
+    var captures = Vec<Vec<Place>>.new();
+    var expansions = Vec<ViewExpansion>.new();
+    let initial = ViewMode {
+        slot: slot,
+        connecting: connecting,
+        allow_steps: allow_steps,
+        symbolic: symbolic.is_some(),
+        kills: kill_kinds.is_some(),
+        with_fc: fc.is_some(),
+    }
+    jobs.push(.visit(id, depth, initial));
+    while jobs.pop() is job? do {
+        let current = if scopes.is_empty() {
+            bindings
+        } else {
+            scopes[scopes.len() - 1usize].as_slice()
+        }
+        job match {
+            .visit(expr, level, mode) => {
+                if mode.kills {
+                    jobs.push(.sync);
+                }
+                let child = view_one(
+                    pool,
+                    body,
+                    expr,
+                    view_output(out, captures.ref),
+                    level,
+                    current,
+                    mode,
+                    if mode.symbolic { symbolic } else { null },
+                    if mode.with_fc { fc } else { null },
+                    jobs.ref,
+                    expansions.ref,
+                )!;
+                if child is nested? do {
+                    scopes.push(nested);
+                }
+            },
+            .capture => captures.push(Vec<Place>.new()),
+            .step(expr, level, mode) => view_step(pool, body, expr, current, level, mode, jobs.ref)!,
+            .leave_scope => {
+                let _ = scopes.pop();
+            },
+            .assign(expr, local, synth) =>
+                assign_view(expr, local, synth, captures.pop().unwrap(), scopes[scopes.len() - 1usize])!,
+            .select(expr, level, mode) => {
+                let nested = select_views(pool, body, expr, level, mode, captures.pop().unwrap(), current, jobs.ref)!;
+                scopes.push(nested);
+            },
+            .resolve { id: expr, member, subject, concrete_impl, symbolic: record } => {
+                let paths = captures.pop().unwrap();
+                resolve_view(
+                    expr,
+                    member,
+                    subject,
+                    concrete_impl,
+                    if record { symbolic } else { null },
+                    paths,
+                    view_output(out, captures.ref),
+                )!;
+            },
+            .expand(expr, track) => {
+                let bases = captures.pop().unwrap();
+                apply_expansion(
+                    expr,
+                    expansions.pop().unwrap(),
+                    bases,
+                    view_output(out, captures.ref),
+                    if track { kill_kinds } else { null },
+                )!;
+            },
+            .project(expr, first, index) => {
+                let dest = view_output(out, captures.ref);
+                for i in first..dest.len() {
+                    dest.set(i, dest.get(i).unwrap().project(index, expr)!);
+                }
+            },
+            .indirect(expr, first) => {
+                let dest = view_output(out, captures.ref);
+                for i in first..dest.len() {
+                    dest.set(i, dest.get(i).unwrap().pointee(expr)!);
+                }
+            },
+            .carried(first) => {
+                let dest = view_output(out, captures.ref);
+                for i in first..dest.len() {
+                    var source = dest.get(i).unwrap();
+                    if source.root == .param {
+                        source.carried = true;
+                        dest.set(i, source);
+                    }
+                }
+            },
+            .sync => sync_kill_kinds(kill_kinds, out.len()),
+            .cell(first, unranged) => mark_cell_roots(out, first, kill_kinds.unwrap(), unranged),
+            .force_cell(first) => {
+                let kinds = kill_kinds.unwrap();
+                sync_kill_kinds(kill_kinds, out.len());
+                for i in first..out.len() {
+                    kinds.set(i, 1u8);
+                }
+            },
+            .call_roots(first) => {
+                let kinds = kill_kinds.unwrap();
+                sync_kill_kinds(kill_kinds, out.len());
+                for i in first..out.len() {
+                    let pl = out.get(i).unwrap();
+                    if (pl.root matches .param or .env_param) and pl.indirect == 0u32 {
+                        kinds.set(i, 2u8);
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn view_one(
+    pool: ?*SemanticPool,
+    body: *BodyIr,
+    id: ExprId,
+    out: *Vec<Place>,
+    depth: u32,
+    bindings: Slice<Binding>,
+    mode: ViewMode,
+    symbolic: ?*Vec<PendingView>,
+    fc: ?*Fcu,
+    jobs: *Vec<ViewJob>,
+    expansions: *Vec<ViewExpansion>,
+) -> !VerifyErr ?Vec<Binding> {
+    let slot = mode.slot;
+    let allow_steps = mode.allow_steps;
+    let connecting = mode.connecting;
+    let plain = ViewMode { with_fc: mode.with_fc }
+    let tracked = ViewMode { kills: mode.kills, with_fc: mode.with_fc }
+    let argument = ViewMode { symbolic: mode.symbolic, kills: mode.kills, with_fc: mode.with_fc }
+    let projected_mode = ViewMode { slot: slot, with_fc: mode.with_fc }
+    let next = depth + 1u32;
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32 or out.len() >= 65536usize;
     let start_len = out.len();
     let v = BodyExprView<.body = body> { id: id }
@@ -824,6 +1105,11 @@ fn views(
                     }
                     if impl_opt is impl_decl? do {
                         let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
+                        let result = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
+                        if (is_pointer_carrier(unit.pool, result.core)!) {
+                            witnessed_pointer(unit, body, id, call, witness, impl_decl, depth, jobs, expansions)!;
+                            return null;
+                        }
                         if call.count() == 1usize {
                             if call.function is fn_id? do {
                                 let head = BodyExprView<.body = body> { id: fn_id }
@@ -852,18 +1138,16 @@ fn views(
                                         if
                                             (expand_spec_view_call(
                                                 unit,
-                                                pool,
-                                                body,
                                                 id,
                                                 concrete_method,
                                                 arg,
-                                                out,
                                                 depth,
-                                                bindings,
-                                                kill_kinds,
+                                                jobs,
+                                                expansions,
+                                                mode.kills,
                                             )!)
                                         {
-                                            return;
+                                            return null;
                                         }
                                     }
                                     -- Fallback for concrete single-argument `AsCell.as_cell`
@@ -873,18 +1157,8 @@ fn views(
                                             and body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core
                                                 == TermId.ty_memory_view
                                     {
-                                        views(
-                                            pool,
-                                            body,
-                                            arg,
-                                            out,
-                                            depth + 1u32,
-                                            .bindings = bindings,
-                                            .kill_kinds = kill_kinds,
-                                            .fc = fc,
-                                        )!;
-                                        sync_kill_kinds(kill_kinds, out.len());
-                                        return;
+                                        jobs.push(.visit(arg, next, tracked));
+                                        return null;
                                     }
                                 }
                             }
@@ -892,7 +1166,7 @@ fn views(
                     }
                 }
             }
-            abstract_view(pool.ok_or(VerifyErr.CfgMalformed)!, body, id, out, depth, bindings, symbolic)!;
+            abstract_view(pool.ok_or(VerifyErr.CfgMalformed)!, body, id, depth, symbolic, jobs)!;
         },
         .call(.simple { ... }) or .call(.general { ... }) or .call(.planned { ... })
             if symbolic.is_none() => {
@@ -908,24 +1182,27 @@ fn views(
                         if
                             (expand_spec_view_call(
                                 unit,
-                                pool,
-                                body,
                                 id,
                                 callee,
                                 call.argument(body, 0usize)!,
-                                out,
                                 depth,
-                                bindings,
-                                kill_kinds,
+                                jobs,
+                                expansions,
+                                mode.kills,
                             )!)
                         {
-                            return;
+                            return null;
                         }
                     }
                 }
             }
+            if out_ty == TermId.ty_memory_view and mode.kills {
+                jobs.push(.call_roots(start_len));
+            }
             var matched = false;
-            for i in 0usize..call.count() {
+            var i = call.count();
+            while i > 0usize {
+                i -= 1usize;
                 let arg = call.argument(body, i)!;
                 let arg_ty = body.ty_of(arg).ok_or(VerifyErr.CfgMalformed)!.core;
                 let is_pointer = if pool is store? do { is_pointer_carrier(store, arg_ty)! } else { false }
@@ -936,150 +1213,41 @@ fn views(
                         or call.count() == 1usize
                 {
                     matched = true;
-                    views(
-                        pool,
-                        body,
-                        arg,
-                        out,
-                        depth + 1u32,
-                        .bindings = bindings,
-                        .symbolic = symbolic,
-                        .kill_kinds = kill_kinds,
-                        .fc = fc,
-                    )!;
+                    jobs.push(.visit(arg, next, argument));
                 }
             }
             return error VerifyErr.CfgMalformed while not matched;
-            if out_ty == TermId.ty_memory_view {
-                if kill_kinds is kinds? do {
-                    while kinds.len() < out.len() {
-                        kinds.push(0u8);
-                    }
-                    for i in start_len..out.len() {
-                        let pl = out.get(i).unwrap();
-                        if (pl.root matches .param or .env_param) and pl.indirect == 0u32 {
-                            kinds.set(i, 2u8);
-                        }
-                    }
-                }
-            }
         },
-        .control_flow(
-            .scope { op: .unsafe_scope, child },
-        ) =>
-            views(
-                pool,
-                body,
-                child,
-                out,
-                depth + 1u32,
-                .bindings = bindings,
-                .slot = slot,
-                .allow_steps = allow_steps,
-                .symbolic = symbolic,
-                .connecting = connecting,
-                .kill_kinds = kill_kinds,
-                .fc = fc,
-            )!,
+        .control_flow(.scope { op: .unsafe_scope, child }) => jobs.push(.visit(child, next, mode)),
         .control_flow(.block { op, statements, result: operand?, ... }) => {
             -- Only a complete spec body can introduce an accumulator, except
-            -- compiler-synthesized `call_prep` blocks and pure comptime temps.
+            -- compiler-synthesized call preparation blocks and comptime temps.
             return error VerifyErr.CfgMalformed while not allow_steps
                 and op != .call_prep
                 and not statements.is_empty()
                 and not all_comptime_temp_stmts(body, statements);
+            jobs.push(.leave_scope);
+            jobs.push(.visit(operand, next, mode));
+            let step_mode = ViewMode {
+                allow_steps: allow_steps,
+                symbolic: mode.symbolic,
+                with_fc: mode.with_fc,
+            }
+            schedule_view_steps(body, statements, jobs, next, step_mode)!;
             var scope = Vec<Binding>.new();
             scope.extend_from_slice(bindings);
-            for i in 0usize..statements.len_usize() {
-                view_step(
-                    pool,
-                    body,
-                    extra_expr(body, statements, i)!,
-                    scope.ref,
-                    depth + 1u32,
-                    symbolic,
-                    .allow_steps = allow_steps,
-                    .fc = fc,
-                )!;
-            }
-            views(
-                pool,
-                body,
-                operand,
-                out,
-                depth + 1u32,
-                .bindings = scope.as_slice(),
-                .slot = slot,
-                .allow_steps = allow_steps,
-                .symbolic = symbolic,
-                .connecting = connecting,
-                .kill_kinds = kill_kinds,
-                .fc = fc,
-            )!;
+            return scope;
         },
         .control_flow(.branch { condition: _, yes, no: no? }) => {
-            views(
-                pool,
-                body,
-                yes,
-                out,
-                depth + 1u32,
-                .bindings = bindings,
-                .slot = slot,
-                .allow_steps = allow_steps,
-                .symbolic = symbolic,
-                .connecting = connecting,
-                .kill_kinds = kill_kinds,
-                .fc = fc,
-            )!;
-            views(
-                pool,
-                body,
-                no,
-                out,
-                depth + 1u32,
-                .bindings = bindings,
-                .slot = slot,
-                .allow_steps = allow_steps,
-                .symbolic = symbolic,
-                .connecting = connecting,
-                .kill_kinds = kill_kinds,
-                .fc = fc,
-            )!;
+            jobs.push(.visit(no, next, mode));
+            jobs.push(.visit(yes, next, mode));
         },
         .control_flow(.select_arm { scrutinee, plan, ... }) => {
             let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while not p.is_exhaustive or not body.validate_plan(p);
-            var base = Vec<Place>.new();
-            views(pool, body, scrutinee, base.ref, depth + 1u32, .bindings = bindings, .fc = fc)!;
-            var scope = Vec<Binding>.new();
-            scope.extend_from_slice(bindings);
-            projected(
-                body,
-                p,
-                base.as_slice(),
-                id,
-                scope.ref,
-                .unwrap_outer_optional = is_synthetic_optional(pool, body, scrutinee, bindings),
-            )!;
-            for i in p.arms.start_usize()..p.arms.end_usize() {
-                let arm = body.arms_slice()[i].*;
-                continue while not arm.reachable;
-                views(
-                    pool,
-                    body,
-                    arm.body,
-                    out,
-                    depth + 1u32,
-                    .bindings = scope.as_slice(),
-                    .slot = slot,
-                    .allow_steps = allow_steps,
-                    .symbolic = symbolic,
-                    .connecting = connecting,
-                    .kill_kinds = kill_kinds,
-                    .fc = fc,
-                )!;
-            }
+            jobs.push(.select(id, depth, mode));
+            jobs.push(.visit(scrutinee, next, plain));
+            jobs.push(.capture);
         },
 
         .local_read(local) => {
@@ -1095,8 +1263,7 @@ fn views(
                     }
                 }
                 if found {
-                    sync_kill_kinds(kill_kinds, out.len());
-                    return;
+                    return null;
                 }
             }
 
@@ -1115,7 +1282,7 @@ fn views(
         },
 
         .spec_op(.root { empty, kind }) => {
-            return while empty;
+            return null while empty;
             return error VerifyErr.CfgMalformed while kind > 6u32;
 
             -- Packet root six is immortal. Place tags also encode formal
@@ -1129,20 +1296,12 @@ fn views(
         },
 
         .spec_op(.union_views(xs)) => {
-            for i in 0usize..xs.len_usize() {
-                views(
-                    pool,
-                    body,
-                    extra_expr(body, xs, i)!,
-                    out,
-                    depth + 1u32,
-                    .bindings = bindings,
-                    .allow_steps = allow_steps,
-                    .symbolic = symbolic,
-                    .connecting = connecting,
-                    .kill_kinds = kill_kinds,
-                    .fc = fc,
-                )!;
+            var child = mode;
+            child.slot = false;
+            var i = xs.len_usize();
+            while i > 0usize {
+                i -= 1usize;
+                jobs.push(.visit(extra_expr(body, xs, i)!, next, child));
             }
         },
 
@@ -1154,31 +1313,19 @@ fn views(
             if connecting {
                 if operand is .local_read(local) do {
                     out.push(Place.local(body, local)!);
-                    sync_kill_kinds(kill_kinds, out.len());
-                    return;
+                    return null;
                 }
             }
-            views(
-                pool,
-                body,
-                x,
-                out,
-                depth + 1u32,
-                .bindings = bindings,
-                .slot = true,
-                .kill_kinds = kill_kinds,
-                .fc = fc,
-            )!;
-            if kill_kinds is kinds? do {
+            if mode.kills {
                 if operand is .spec_op(.cell { target: _, range: null }) do {
-                    sync_kill_kinds(kill_kinds, out.len());
-                    for i in start_len..out.len() {
-                        kinds.set(i, 1u8);
-                    }
+                    jobs.push(.force_cell(start_len));
                 } else {
-                    mark_cell_roots(out, start_len, kinds, true);
+                    jobs.push(.cell(start_len, true));
                 }
             }
+            var child = tracked;
+            child.slot = true;
+            jobs.push(.visit(x, next, child));
         },
         .memory(.unary { op: .read_ptr, value: x }) => {
             -- A receiver adjustment can introduce a temporary address.
@@ -1186,40 +1333,19 @@ fn views(
             -- any payload binding. A real pointer load adds an indirection.
             let pointer = BodyExprView<.body = body> { id: x }
             if pointer is .memory(.unary { op: .address_of, value }) do {
-                views(
-                    pool,
-                    body,
-                    value,
-                    out,
-                    depth + 1u32,
-                    .bindings = bindings,
-                    .slot = slot,
-                    .symbolic = symbolic,
-                    .connecting = connecting,
-                    .kill_kinds = kill_kinds,
-                    .fc = fc,
-                )!;
-                sync_kill_kinds(kill_kinds, out.len());
-                return;
+                var child = mode;
+                child.allow_steps = false;
+                jobs.push(.visit(value, next, child));
+                return null;
             }
-            let first = out.len();
-            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .fc = fc)!;
-            for i in first..out.len() {
-                out.set(i, out.get(i).unwrap().pointee(id)!);
-            }
+            jobs.push(.indirect(id, start_len));
+            jobs.push(.visit(x, next, plain));
         },
         -- carried_view retains the provenance path, never the
         -- formal's stack slot, including in a separation clause.
         .spec_op(.unary { kind: 3u8, operand: x }) => {
-            let start = out.len();
-            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .fc = fc)!;
-            for i in start..out.len() {
-                var source = out.get(i).unwrap();
-                if source.root == .param {
-                    source.carried = true;
-                    out.set(i, source);
-                }
-            }
+            jobs.push(.carried(start_len));
+            jobs.push(.visit(x, next, plain));
         },
         -- `ptr_from_addr<T>(slice.raw_addr)` (spec unary kind 1) constructs
         -- a cell pointer from an aggregate's raw `usize` address field (e.g.
@@ -1237,30 +1363,18 @@ fn views(
                     }
                 }
             }
-            views(pool, body, target, out, depth + 1u32, .bindings = bindings, .fc = fc)!;
-
             -- A pointer result is only a cast. A MemoryView result
             -- includes the unranged refcell consumed by spec projection.
-            if kill_kinds is kinds? do {
-                if body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core == TermId.ty_memory_view {
-                    mark_cell_roots(out, start_len, kinds, true);
-                }
+            if mode.kills and body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core == TermId.ty_memory_view {
+                jobs.push(.cell(start_len, true));
             }
+            jobs.push(.visit(target, next, plain));
         },
         .spec_op(.cell { target: x, range }) => {
-            views(
-                pool,
-                body,
-                x,
-                out,
-                depth + 1u32,
-                .bindings = bindings,
-                .kill_kinds = kill_kinds,
-                .fc = fc,
-            )!;
-            if kill_kinds is kinds? do {
-                mark_cell_roots(out, start_len, kinds, range.is_none());
+            if mode.kills {
+                jobs.push(.cell(start_len, range.is_none()));
             }
+            jobs.push(.visit(x, next, tracked));
         },
         -- Callback result view `f(a1, ...)'call_view` (unary kind 5):
         -- Without a concrete callee, both the callable's own environment
@@ -1269,20 +1383,9 @@ fn views(
             let site = (calls.Call.read(body, operand)!).ok_or(VerifyErr.CfgMalformed)!;
             let callback = site.function.ok_or(VerifyErr.CfgMalformed)!;
             let fn_view = BodyExprView<.body = body> { id: callback }
-            if not (fn_view matches .constant(.function(_)) or .call(.function { ... })) {
-                views(
-                    pool,
-                    body,
-                    callback,
-                    out,
-                    depth + 1u32,
-                    .bindings = bindings,
-                    .symbolic = symbolic,
-                    .kill_kinds = kill_kinds,
-                    .fc = fc,
-                )!;
-            }
-            for i in 0usize..site.count() {
+            var i = site.count();
+            while i > 0usize {
+                i -= 1usize;
                 let arg = site.argument(body, i)!;
                 let arg_view = BodyExprView<.body = body> { id: arg }
                 continue while arg_view
@@ -1290,57 +1393,35 @@ fn views(
                     or .constant(
                         .boolean(_) or .signed(_) or .unsigned(_) or .character(_) or .float_bits { ... },
                     );
-                views(
-                    pool,
-                    body,
-                    arg,
-                    out,
-                    depth + 1u32,
-                    .bindings = bindings,
-                    .symbolic = symbolic,
-                    .kill_kinds = kill_kinds,
-                    .fc = fc,
-                )!;
+                jobs.push(.visit(arg, next, argument));
+            }
+            if not (fn_view matches .constant(.function(_)) or .call(.function { ... })) {
+                jobs.push(.visit(callback, next, argument));
             }
         },
-        .spec_op(.unary { kind: _, operand: x })
-        or .memory(
-            .unary { op: _, value: x },
-        ) => views(pool, body, x, out, depth + 1u32, .bindings = bindings, .fc = fc)!,
+        .spec_op(.unary { kind: _, operand: x }) or .memory(.unary { op: _, value: x }) =>
+            jobs.push(.visit(x, next, plain)),
         .memory(.constant { decl: _, value: _ }) => out.push(Place { root: .constant, ordinal: 0u32 }),
         .memory(.address(d)) => out.push(Place { root: .global, ordinal: d.raw_u32() }),
         .reflection(.binary { op: .field_ptr, left, right }) => {
             let index = memory_effects.field_index(body, right).ok_or(VerifyErr.CfgMalformed)!;
-            let first = out.len();
-            views(pool, body, left, out, depth + 1u32, .bindings = bindings, .slot = slot, .fc = fc)!;
-            for i in first..out.len() {
-                out.set(i, out.get(i).unwrap().project(index, id)!);
-            }
+            jobs.push(.project(id, start_len, index));
+            jobs.push(.visit(left, next, projected_mode));
         },
         .reflection(.projection { op: .enum_variant_field_ptr, subject, variant: _, field }) => {
-            let first = out.len();
-            views(pool, body, subject, out, depth + 1u32, .bindings = bindings, .slot = slot, .fc = fc)!;
             if memory_effects.field_index(body, field) is index? do {
-                for i in first..out.len() {
-                    out.set(i, out.get(i).unwrap().project(index, id)!);
-                }
+                jobs.push(.project(id, start_len, index));
             }
+            jobs.push(.visit(subject, next, projected_mode));
         },
-        .arithmetic(.convert { value: x, ... }) => {
-            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = slot, .fc = fc)!;
-        },
+        .arithmetic(.convert { value: x, ... }) => jobs.push(.visit(x, next, projected_mode)),
         .aggregate(.field { op: _, value: x, index }) or .memory(.field { op: _, pointer: x, index }) => {
-            let first = out.len();
-            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = slot, .fc = fc)!;
-
-            for i in first..out.len() {
-                out.set(i, out.get(i).unwrap().project(index, id)!);
-            }
+            jobs.push(.project(id, start_len, index));
+            jobs.push(.visit(x, next, projected_mode));
         },
-
         _ => return error VerifyErr.CfgMalformed,
     }
-    sync_kill_kinds(kill_kinds, out.len());
+    null
 }
 
 -- Return paths and effect bounds must agree on tag and payload ordinals.
@@ -1532,113 +1613,101 @@ struct EffectBinding {
     facts: Vec<Fact>,
 }
 
+-- Jobs contain only stable IDs and indices. Never keep a slice into
+-- a growable binding or result stack across the next job.
+enum EffectJob {
+    visit { id: ExprId, depth: u32 },
+    statement { id: ExprId, depth: u32, inline_control: bool },
+    leave_scope,
+    capture,
+    assign(luna_body_ir.LocalIdx),
+    intersect { id: ExprId, start: usize },
+    disjunction(ExprId),
+}
+
+derive Clone, Copy for EffectJob;
+
+struct EffectScope {
+    views: Vec<Binding> = Vec<Binding>.new(),
+    effects: Vec<EffectBinding> = Vec<EffectBinding>.new(),
+    use_choices: bool = true,
+}
+
+impl EffectScope {
+    fn open(bindings: Slice<Binding>, effects: Slice<EffectBinding>, use_choices: bool) -> Self {
+        var scope = Self { use_choices: use_choices }
+        scope.ref.views.extend_from_slice(bindings);
+        for i in 0usize..effects.len() {
+            var copied = Vec<Fact>.new();
+            copied.extend_from_slice(effects[i].facts.as_slice());
+            scope.ref.effects.push(EffectBinding { local: effects[i].local.*, facts: copied });
+        }
+        scope
+    }
+
+    fn assign(*self, local: luna_body_ir.LocalIdx, facts: Vec<Fact>) {
+        for i in 0usize..self.effects.len() {
+            if self.effects[i].local.* == local {
+                self.effects[i].facts.* = facts;
+                return;
+            }
+        }
+        self.effects.push(EffectBinding { local: local, facts: facts });
+    }
+}
+
+fn visit(id: ExprId, depth: u32) -> EffectJob = .visit { id: id, depth: depth }
+
+fn statement(id: ExprId, depth: u32, inline_control: bool) -> EffectJob =
+    .statement { id: id, depth: depth, inline_control: inline_control }
+
+fn schedule_statements(
+    jobs: *Vec<EffectJob>,
+    body: *BodyIr,
+    statements: ExtraSlice,
+    depth: u32,
+    inline_control: bool,
+) -> !VerifyErr void {
+    var i = statements.len_usize();
+    while i > 0usize {
+        i -= 1usize;
+        jobs.push(statement(extra_expr(body, statements, i)!, depth, inline_control));
+    }
+}
+
 fn effect_step(
     pool: ?*SemanticPool,
     body: *BodyIr,
     id: ExprId,
-    scope: *Vec<EffectBinding>,
     depth: u32,
+    in_inline_control: bool,
     bindings: *Vec<Binding>,
-    choices: ?Slice<Place>,
-    .in_inline_control: bool = false,
-    .fc: ?*Fcu = null,
+    jobs: *Vec<EffectJob>,
+    fc: ?*Fcu,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let node = BodyExprView<.body = body> { id: id }
+    let next_depth = depth + 1u32;
     node match {
         .unit_val or .constant(_) => {},
         .control_flow(.leave { ... }) or .control_flow(.repeat(_)) if in_inline_control => {},
-        .control_flow(
-            .scope { op: .unsafe_scope or .discard_op, child },
-        ) => effect_step(
-            pool,
-            body,
-            child,
-            scope,
-            depth + 1u32,
-            bindings,
-            choices,
-            .in_inline_control = in_inline_control,
-            .fc = fc,
-        )!,
-        .control_flow(
-            .scope { op: .inline_control, child },
-        ) => effect_step(
-            pool,
-            body,
-            child,
-            scope,
-            depth + 1u32,
-            bindings,
-            choices,
-            .in_inline_control = true,
-            .fc = fc,
-        )!,
+        .control_flow(.scope { op: .unsafe_scope or .discard_op, child }) =>
+            jobs.push(statement(child, next_depth, in_inline_control)),
+        .control_flow(.scope { op: .inline_control, child }) =>
+            jobs.push(statement(child, next_depth, true)),
         .control_flow(.cycle { body: loop_body, ... }) if in_inline_control =>
-            effect_step(
-                pool,
-                body,
-                loop_body,
-                scope,
-                depth + 1u32,
-                bindings,
-                choices,
-                .in_inline_control = true,
-                .fc = fc,
-            )!,
+            jobs.push(statement(loop_body, next_depth, true)),
         .control_flow(.branch { yes, no, ... }) if in_inline_control => {
-            effect_step(
-                pool,
-                body,
-                yes,
-                scope,
-                depth + 1u32,
-                bindings,
-                choices,
-                .in_inline_control = true,
-                .fc = fc,
-            )!;
             if no is alt? do {
-                effect_step(
-                    pool,
-                    body,
-                    alt,
-                    scope,
-                    depth + 1u32,
-                    bindings,
-                    choices,
-                    .in_inline_control = true,
-                    .fc = fc,
-                )!;
+                jobs.push(statement(alt, next_depth, true));
             }
+            jobs.push(statement(yes, next_depth, true));
         },
         .control_flow(.block { statements, result, ... }) => {
-            for i in 0usize..statements.len_usize() {
-                effect_step(
-                    pool,
-                    body,
-                    extra_expr(body, statements, i)!,
-                    scope,
-                    depth + 1u32,
-                    bindings,
-                    choices,
-                    .in_inline_control = in_inline_control,
-                    .fc = fc,
-                )!;
-            }
             if result is last? do {
-                effect_step(
-                    pool,
-                    body,
-                    last,
-                    scope,
-                    depth + 1u32,
-                    bindings,
-                    choices,
-                    .in_inline_control = in_inline_control,
-                    .fc = fc,
-                )!;
+                jobs.push(statement(last, next_depth, in_inline_control));
             }
+            schedule_statements(jobs, body, statements, next_depth, in_inline_control)!;
         },
         .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
             let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
@@ -1692,29 +1761,17 @@ fn effect_step(
                 }
                 return;
             }
-            var next = Vec<Fact>.new();
-            collect(
-                pool,
-                body,
-                value,
-                next.ref,
-                depth + 1u32,
-                false,
-                .bindings = bindings.as_slice(),
-                .choices = choices,
-                .effect_bindings = scope.as_slice(),
-                .fc = fc,
-            )!;
-            for i in 0usize..scope.len() {
-                if scope.get_ref(i).unwrap().local.* == local {
-                    scope.get_ref(i).unwrap().facts.* = next;
-                    return;
-                }
-            }
-            scope.push(EffectBinding { local: local, facts: next });
+            jobs.push(.assign(local));
+            jobs.push(visit(value, next_depth));
+            jobs.push(.capture);
         },
         _ => return error VerifyErr.CfgMalformed,
     }
+}
+
+fn output(out: *Vec<Fact>, captures: *Vec<Vec<Fact>>) -> *Vec<Fact> {
+    return out while captures.is_empty();
+    captures[captures.len() - 1usize]
 }
 
 fn collect(
@@ -1726,74 +1783,88 @@ fn collect(
     requirement: bool,
     .bindings: Slice<Binding> = Slice<Binding>.empty(),
     .choices: ?Slice<Place> = null,
-    .effect_bindings: Slice<EffectBinding> = Slice<EffectBinding>.empty(),
     .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
+    var jobs = Vec<EffectJob>.new();
+    var scopes = Vec<EffectScope>.new();
+    var captures = Vec<Vec<Fact>>.new();
+    scopes.push(EffectScope.open(bindings, Slice<EffectBinding>.empty(), choices.is_some()));
+    jobs.push(visit(id, depth));
+    while jobs.pop() is job? do {
+        let scope = scopes[scopes.len() - 1usize];
+        job match {
+            .visit { id: expr, depth: level } => {
+                let child = collect_one(
+                    pool,
+                    body,
+                    expr,
+                    output(out, captures.ref),
+                    level,
+                    requirement,
+                    scope.views.as_slice(),
+                    scope.effects.as_slice(),
+                    if scope.use_choices.* { choices } else { null },
+                    jobs.ref,
+                    fc,
+                )!;
+                if child is nested? do {
+                    scopes.push(nested);
+                }
+            },
+            .statement { id: expr, depth: level, inline_control } =>
+                effect_step(pool, body, expr, level, inline_control, scope.views, jobs.ref, fc)!,
+            .leave_scope => {
+                let _ = scopes.pop();
+            },
+            .capture => captures.push(Vec<Fact>.new()),
+            .assign(local) => scope.assign(local, captures.pop().unwrap()),
+            .intersect { id: expr, start } => {
+                var other = captures.pop().unwrap();
+                outcome_cases.intersect_facts(expr, output(out, captures.ref), start, other.ref)!;
+            },
+            .disjunction(expr) => {
+                var rhs = captures.pop().unwrap();
+                var lhs = captures.pop().unwrap();
+                let dest = output(out, captures.ref);
+                for i in 0usize..lhs.len() {
+                    let fact = lhs.get(i).unwrap();
+                    if rhs.as_slice().contains(fact.ref) {
+                        return error VerifyErr.MemoryBudgetExceeded(expr) while dest.len() >= 65536usize;
+                        dest.push(fact);
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn collect_one(
+    pool: ?*SemanticPool,
+    body: *BodyIr,
+    id: ExprId,
+    out: *Vec<Fact>,
+    depth: u32,
+    requirement: bool,
+    bindings: Slice<Binding>,
+    effect_bindings: Slice<EffectBinding>,
+    choices: ?Slice<Place>,
+    jobs: *Vec<EffectJob>,
+    fc: ?*Fcu,
+) -> !VerifyErr ?EffectScope {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
+    let next_depth = depth + 1u32;
     let v = BodyExprView<.body = body> { id: id }
     v match {
-        .control_flow(.ret(operand?)) if not requirement => {
-            collect(
-                pool,
-                body,
-                operand,
-                out,
-                depth + 1u32,
-                false,
-                .bindings = bindings,
-                .choices = choices,
-                .effect_bindings = effect_bindings,
-                .fc = fc,
-            )!;
-        },
+        .control_flow(.ret(operand?)) if not requirement => jobs.push(visit(operand, next_depth)),
         .control_flow(.block { statements, result: operand?, ... }) if not requirement => {
             if statements.is_empty() {
-                collect(
-                    pool,
-                    body,
-                    operand,
-                    out,
-                    depth + 1u32,
-                    false,
-                    .bindings = bindings,
-                    .choices = choices,
-                    .effect_bindings = effect_bindings,
-                    .fc = fc,
-                )!;
-                return;
+                jobs.push(visit(operand, next_depth));
+                return null;
             }
-            var view_scope = Vec<Binding>.new();
-            view_scope.extend_from_slice(bindings);
-            var scope = Vec<EffectBinding>.new();
-            for i in 0usize..effect_bindings.len() {
-                var copied = Vec<Fact>.new();
-                copied.extend_from_slice(effect_bindings[i].facts.as_slice());
-                scope.push(EffectBinding { local: effect_bindings[i].local.*, facts: copied });
-            }
-            for i in 0usize..statements.len_usize() {
-                effect_step(
-                    pool,
-                    body,
-                    extra_expr(body, statements, i)!,
-                    scope.ref,
-                    depth + 1u32,
-                    view_scope.ref,
-                    choices,
-                    .fc = fc,
-                )!;
-            }
-            collect(
-                pool,
-                body,
-                operand,
-                out,
-                depth + 1u32,
-                false,
-                .bindings = view_scope.as_slice(),
-                .choices = choices,
-                .effect_bindings = scope.as_slice(),
-                .fc = fc,
-            )!;
+            jobs.push(.leave_scope);
+            jobs.push(visit(operand, next_depth));
+            schedule_statements(jobs, body, statements, next_depth, false)!;
+            return EffectScope.open(bindings, effect_bindings, choices.is_some());
         },
         .local_read(local) if not requirement => {
             var found = false;
@@ -1821,7 +1892,7 @@ fn collect(
                 .unwrap_outer_optional = is_synthetic_optional(pool, body, scrutinee, bindings),
             )!;
             let mark = out.len();
-            var restrict = false;
+            var arms = Vec<ExprId>.new();
             for i in p.arms.start_usize()..p.arms.end_usize() {
                 let arm = body.arms_slice()[i].*;
                 continue while not arm.reachable;
@@ -1831,21 +1902,20 @@ fn collect(
                         continue while outcome_cases.excluded(selected, base.get(0usize).unwrap(), tag);
                     }
                 }
-                outcome_cases
-                    .alternative(
-                        pool,
-                        body,
-                        arm.body,
-                        out,
-                        depth + 1u32,
-                        mark,
-                        restrict,
-                        .bindings = scope.as_slice(),
-                        .choices = choices,
-                        .fc = fc,
-                    )!;
-                restrict = choices.is_some();
+                arms.push(arm.body);
             }
+            jobs.push(.leave_scope);
+            while arms.pop() is arm? do {
+                let restrict = choices.is_some() and not arms.is_empty();
+                if restrict {
+                    jobs.push(.intersect { id: arm, start: mark });
+                }
+                jobs.push(visit(arm, next_depth));
+                if restrict {
+                    jobs.push(.capture);
+                }
+            }
+            return EffectScope { views: scope, use_choices: choices.is_some() }
         },
         .spec_op(.capability { value, required }) if requirement => {
             let path = formal_path(pool, body, value, bindings, .fc = fc)!;
@@ -1873,20 +1943,8 @@ fn collect(
                 out.push(Fact { action: .call_argument, place: function, target: path });
             }
         },
-        .control_flow(.scope { op: .unsafe_scope or .inline_control, child }) if not requirement => {
-            collect(
-                pool,
-                body,
-                child,
-                out,
-                depth + 1u32,
-                false,
-                .bindings = bindings,
-                .choices = choices,
-                .effect_bindings = effect_bindings,
-                .fc = fc,
-            )!;
-        },
+        .control_flow(.scope { op: .unsafe_scope or .inline_control, child }) if not requirement =>
+            jobs.push(visit(child, next_depth)),
         .call_witness(w) if not requirement => {
             let ty? = body.ty_of(id) else { return error VerifyErr.CfgMalformed; }
             return error VerifyErr.CfgMalformed while ty.core != luna_pool.TermId.ty_memory_effect;
@@ -1948,27 +2006,27 @@ fn collect(
                 return error VerifyErr.CfgMalformed;
             }
         },
-        .control_flow(.branch { ... })
-            if not requirement =>
-            outcome_cases
-                .collect(
-                    pool,
-                    body,
-                    id,
-                    out,
-                    depth,
-                    .bindings = bindings,
-                    .effect_bindings = effect_bindings,
-                    .fc = fc,
-                )!,
-        .control_flow(.block { statements, result: operand?, ... }) if requirement => {
-            if statements.is_empty() {
-                collect(pool, body, operand, out, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
+        .control_flow(.branch { ... }) if not requirement => {
+            var arms = outcome_cases.alternatives(pool, body, id, depth, fc)!;
+            if choices.is_some() {
+                jobs.push(.leave_scope);
+            }
+            while arms.pop() is arm? do {
+                jobs.push(visit(arm.id, arm.depth));
+            }
+            -- A conditional declaration uses entry facts without assuming
+            -- the implementation's site-specific discriminant choices.
+            if choices.is_some() {
+                return EffectScope.open(bindings, effect_bindings, false);
             }
         },
-        .control_flow(.scope { op: .unsafe_scope, child }) if requirement => {
-            collect(pool, body, child, out, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
+        .control_flow(.block { statements, result: operand?, ... }) if requirement => {
+            if statements.is_empty() {
+                jobs.push(visit(operand, next_depth));
+            }
         },
+        .control_flow(.scope { op: .unsafe_scope, child }) if requirement =>
+            jobs.push(visit(child, next_depth)),
         .spec_op(.atomic_effect { kind, view, target }) if not requirement => {
             action(
                 pool,
@@ -1984,27 +2042,17 @@ fn collect(
         },
 
         .arithmetic(.binary { op, left, right }) if op == RawOp.and_op and requirement => {
-            collect(pool, body, left, out, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
-            collect(pool, body, right, out, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
+            jobs.push(visit(right, next_depth));
+            jobs.push(visit(left, next_depth));
         },
         .arithmetic(.binary { op, left, right }) if op == RawOp.or_op and requirement => {
-            var lhs = Vec<Fact>.new();
-            var rhs = Vec<Fact>.new();
-            collect(pool, body, left, lhs.ref, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
-            collect(pool, body, right, rhs.ref, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
-            for i in 0usize..lhs.len() {
-                let fact = lhs.get(i).unwrap();
-                if rhs.as_slice().contains(fact.ref) {
-                    return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
-                    out.push(fact);
-                }
-            }
+            jobs.push(.disjunction(id));
+            jobs.push(visit(right, next_depth));
+            jobs.push(.capture);
+            jobs.push(visit(left, next_depth));
+            jobs.push(.capture);
         },
-
-        .spec_op(
-            .condition_check { role: _, condition },
-        ) =>
-            collect(pool, body, condition, out, depth + 1u32, requirement, .bindings = bindings, .fc = fc)!,
+        .spec_op(.condition_check { role: _, condition }) => jobs.push(visit(condition, next_depth)),
         .spec_op(.reach_static(x)) if requirement => {
             var sources = Vec<Place>.new();
             views(pool, body, x, sources.ref, 0u32, .bindings = bindings, .fc = fc)!;
@@ -2048,35 +2096,13 @@ fn collect(
                 and requirement =>
             action(pool, body, id, .separated, left, right, out, .bindings = bindings, .fc = fc)!,
         .spec_op(.binary { op, left, right }) if op == RawOp.mem_effect_join => {
-            collect(
-                pool,
-                body,
-                left,
-                out,
-                depth + 1u32,
-                requirement,
-                .bindings = bindings,
-                .choices = choices,
-                .effect_bindings = effect_bindings,
-                .fc = fc,
-            )!;
-            collect(
-                pool,
-                body,
-                right,
-                out,
-                depth + 1u32,
-                requirement,
-                .bindings = bindings,
-                .choices = choices,
-                .effect_bindings = effect_bindings,
-                .fc = fc,
-            )!;
+            jobs.push(visit(right, next_depth));
+            jobs.push(visit(left, next_depth));
         },
-
         _ if requirement => {},
         _ => return error VerifyErr.CfgMalformed,
     }
+    null
 }
 
 fn declared(body: *BodyIr, .pool: ?*SemanticPool = null, .fc: ?*Fcu = null) -> !VerifyErr Vec<Fact> {
@@ -2421,6 +2447,53 @@ test memory_effect_block_accumulator_collects_joined_facts {
     std.panic.assert_eq(facts.len(), 2usize);
     std.panic.assert_eq(facts.get(0usize).unwrap().place, Place { root: .param, ordinal: 0u32 });
     std.panic.assert_eq(facts.get(1usize).unwrap().place, Place { root: .param, ordinal: 1u32 });
+}
+
+test nested_views_respect_depth_and_preserve_cell_kills {
+    var b = BodyIrBuilder.new(DeclId.new(4u32).unwrap());
+    let p = b.push_local(memory_tests.param(TypeRef.pure_core(TermId.ty_ptr_u8))).unwrap();
+    var root = b.local_read(p).unwrap();
+    let ty = TypeRef.pure_core(TermId.ty_memory_view);
+    for _ in 0usize..96usize {
+        root = b.push_expr(RawOp.mem_ref_cell_view, pack2(root.raw_u32(), u32.MAX), ty);
+    }
+    let body = b.finish(root).unwrap();
+    var paths = Vec<Place>.new();
+    var kinds = Vec<u8>.new();
+    views(null, body.ref, root, paths.ref, 0u32, .kill_kinds = kinds.ref).unwrap();
+    std.panic.assert_eq(paths.len(), 1usize);
+    std.panic.assert_eq(paths.get(0usize).unwrap(), Place { root: .param, ordinal: 0u32 });
+    std.panic.assert_eq(kinds.len(), 1usize);
+    paths.ref.clear();
+    let result = views(null, body.ref, root, paths.ref, 32u32);
+    std.panic.assert(result matches error VerifyErr.MemoryBudgetExceeded(_));
+}
+
+test nested_effect_collection_obeys_logical_depth_without_worker_recursion {
+    var pool = SemanticPool.new();
+    var b = BodyIrBuilder.new(DeclId.new(4u32).unwrap());
+    let p = b.push_local(memory_tests.param(TypeRef.pure_core(TermId.ty_ptr_u8))).unwrap();
+    let read = b.local_read(p).unwrap();
+    let ty = TypeRef.pure_core(TermId.ty_memory_effect);
+    let leaf = b
+        .packet_expr(
+            RawOp.mem_effect_atomic,
+            .word(0u32),
+            [BodyOperand.expr(read), .word(u32.MAX)].as_slice(),
+            ty,
+        )
+        .unwrap();
+    var root = leaf;
+    for _ in 0usize..96usize {
+        root = b.push_expr(RawOp.mem_effect_join, pack2(root.raw_u32(), leaf.raw_u32()), ty);
+    }
+    let body = b.finish(root).unwrap();
+    var facts = Vec<Fact>.new();
+    collect(pool.ref, body.ref, root, facts.ref, 0u32, false).unwrap();
+    std.panic.assert_eq(facts.len(), 97usize);
+    facts.ref.clear();
+    let result = collect(pool.ref, body.ref, root, facts.ref, 32u32, false);
+    std.panic.assert(result matches error VerifyErr.MemoryBudgetExceeded(_));
 }
 
 test separated_contracts_preserve_each_checked_projection {

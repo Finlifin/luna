@@ -6,6 +6,8 @@ const path = require("path");
 const vscode = require("vscode");
 const { LspClient, ERR_CANCELLED, ERR_TIMED_OUT } = require("./lsp_client");
 
+const { watchedFiles, currentDiagnostics, watcherRegistrations } = require("./editor_events");
+
 const LANGUAGE_ID = "flurry";
 const DOCUMENT_SELECTOR = [{ scheme: "file", language: LANGUAGE_ID }];
 
@@ -44,6 +46,10 @@ const AUTO_RESTART_WINDOW_MS = 60_000;
 
 /** @type {LspClient | null} */
 let activeClient = null;
+const externalChanges = watchedFiles(() => activeClient);
+// A rename may touch other open packages or files known only to the
+// server. Invalidate plans as soon as an input arrives, before debounce.
+let workspaceRevision = 0;
 /** @type {vscode.Disposable[]} */
 let serverFeatureDisposables = [];
 /** @type {vscode.OutputChannel | null} */
@@ -64,6 +70,21 @@ let activeServerBinary = "";
 let activeServerSysroot = null;
 /** @type {boolean} */
 let legacyAnarWarned = false;
+
+function syncWorkspace(method, params) {
+  workspaceRevision++;
+  externalChanges.flush();
+  activeClient.sendNotification(method, params);
+}
+
+function queueWatchedInput(uri, type) {
+  workspaceRevision++;
+  externalChanges.push(uri.toString(), type);
+}
+
+function currentDocument(doc, version) {
+  return !doc.isClosed && doc.version === version && vscode.workspace.textDocuments.includes(doc);
+}
 
 /**
  * @param {vscode.ExtensionContext} context
@@ -102,7 +123,7 @@ async function activate(context) {
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument((doc) => {
       if (isFlurryDocument(doc) && activeClient && activeClient.isRunning()) {
-        activeClient.sendNotification("textDocument/didOpen", {
+        syncWorkspace("textDocument/didOpen", {
           textDocument: {
             uri: doc.uri.toString(),
             languageId: LANGUAGE_ID,
@@ -124,7 +145,7 @@ async function activate(context) {
         rangeLength: change.rangeLength,
         text: change.text,
       }));
-      activeClient.sendNotification("textDocument/didChange", {
+      syncWorkspace("textDocument/didChange", {
         textDocument: {
           uri: event.document.uri.toString(),
           version: event.document.version,
@@ -134,7 +155,7 @@ async function activate(context) {
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
       if (isFlurryDocument(doc) && activeClient && activeClient.isRunning()) {
-        activeClient.sendNotification("textDocument/didSave", {
+        syncWorkspace("textDocument/didSave", {
           textDocument: { uri: doc.uri.toString() },
         });
       }
@@ -148,7 +169,7 @@ async function activate(context) {
         diagnosticCollection.delete(doc.uri);
       }
       if (activeClient && activeClient.isRunning()) {
-        activeClient.sendNotification("textDocument/didClose", {
+        syncWorkspace("textDocument/didClose", {
           textDocument: { uri: doc.uri.toString() },
         });
       }
@@ -157,7 +178,7 @@ async function activate(context) {
       if (!activeClient || !activeClient.isRunning()) {
         return;
       }
-      activeClient.sendNotification("workspace/didChangeWorkspaceFolders", {
+      syncWorkspace("workspace/didChangeWorkspaceFolders", {
         event: {
           added: event.added.map((f) => ({ uri: f.uri.toString(), name: f.name })),
           removed: event.removed.map((f) => ({ uri: f.uri.toString(), name: f.name })),
@@ -182,7 +203,7 @@ async function activate(context) {
         refreshRunningStatusBar();
       }
       if (activeClient && activeClient.isRunning()) {
-        activeClient.sendNotification("workspace/didChangeConfiguration", {
+        syncWorkspace("workspace/didChangeConfiguration", {
           settings: { flurry: readFlurrySettings(activeServerSysroot) },
         });
       }
@@ -191,7 +212,7 @@ async function activate(context) {
 
   // Watch external `.fl` and manifest changes on disk (skipping redundant `change` events for open `.fl` buffers).
   const watcher = vscode.workspace.createFileSystemWatcher(
-    "**/{*.fl,package.fl,flurry.toml,flurryfmt.fl}"
+    "**/{*.fl,flurry.toml,luna.lock}"
   );
   const notifyWatched = (uri, type) => {
     if (!activeClient || !activeClient.isRunning()) {
@@ -207,22 +228,23 @@ async function activate(context) {
         (doc) => doc.uri.toString() === uriStr
       );
       if (isOpen) {
+        // The editor owns the overlay, but its reload event may still be pending.
+        workspaceRevision++;
         return;
       }
     }
-    activeClient.sendNotification("workspace/didChangeWatchedFiles", {
-      changes: [{ uri: uri.toString(), type }],
-    });
+    queueWatchedInput(uri, type);
   };
   watcher.onDidCreate((uri) => notifyWatched(uri, 1));
   watcher.onDidChange((uri) => notifyWatched(uri, 2));
   watcher.onDidDelete((uri) => notifyWatched(uri, 3));
-  context.subscriptions.push(watcher);
+  context.subscriptions.push(watcher, externalChanges);
 
   await startLanguageServer(context, false);
 }
 
 async function deactivate() {
+  externalChanges.dispose();
   disposeFeatureProviders();
   lastRawDiagnostics.clear();
   if (activeClient) {
@@ -237,6 +259,7 @@ async function deactivate() {
  * @param {boolean} notifyUser
  */
 async function restartLanguageServer(context, notifyUser) {
+  externalChanges.dispose();
   disposeFeatureProviders();
   lastRawDiagnostics.clear();
   if (diagnosticCollection) {
@@ -305,7 +328,11 @@ async function startLanguageServer(context, notifyUser) {
   logLine(`[info] Starting luna lsp: ${binaryPath} ${args.join(" ")}`);
   updateStatusBar("$(sync~spin) Flurry: starting", `Starting ${binaryPath}`);
 
+  const subscriptions = watcherRegistrations(vscode, (uri, type) => {
+    if (activeClient === client && client.isRunning()) queueWatchedInput(uri, type);
+  });
   const client = new LspClient({
+    handleServerRequest: subscriptions.request,
     command: binaryPath,
     args,
     cwd,
@@ -315,12 +342,25 @@ async function startLanguageServer(context, notifyUser) {
   });
 
   client.on("notification:textDocument/publishDiagnostics", (params) => {
-    handlePublishDiagnostics(params);
+    if (activeClient === client) handlePublishDiagnostics(params);
+  });
+
+  client.on("notification:window/showMessage", (params) => {
+    if (activeClient !== client || typeof params?.message !== "string" || !params.message.trim()) {
+      return;
+    }
+    switch (params.type) {
+      case 1: vscode.window.showErrorMessage(params.message); break;
+      case 2: vscode.window.showWarningMessage(params.message); break;
+      case 3: vscode.window.showInformationMessage(params.message); break;
+      case 4: logLine(`[lsp] ${params.message}`); break;
+    }
   });
 
   let serverInitialized = false;
 
   client.on("exit", ({ code, signal, intentional }) => {
+    subscriptions.dispose();
     if (!intentional && activeClient === client) {
       const detail = `luna lsp exited unexpectedly (code=${code}, signal=${signal || "none"})`;
       logLine(`[error] ${detail}`);
@@ -383,7 +423,7 @@ async function startLanguageServer(context, notifyUser) {
     // Push all currently open `.fl` buffers immediately after initialization.
     for (const doc of vscode.workspace.textDocuments) {
       if (isFlurryDocument(doc)) {
-        client.sendNotification("textDocument/didOpen", {
+        syncWorkspace("textDocument/didOpen", {
           textDocument: {
             uri: doc.uri.toString(),
             languageId: LANGUAGE_ID,
@@ -449,7 +489,10 @@ async function provideFlurryFormattingEdits(extensionPath, doc, options, token) 
   if (!cfg.get("format.enable", true)) {
     return [];
   }
-  if (token && token.isCancellationRequested) {
+  const version = doc.version;
+  const client = activeClient;
+  const current = () => !token?.isCancellationRequested && activeClient === client && currentDocument(doc, version);
+  if (!current()) {
     return [];
   }
   const rawTimeout = cfg.get("format.timeoutMs", 5000);
@@ -458,9 +501,10 @@ async function provideFlurryFormattingEdits(extensionPath, doc, options, token) 
       ? Math.max(500, Math.min(30000, rawTimeout))
       : 5000;
 
-  if (activeClient && activeClient.isRunning()) {
+  if (client && client.isRunning()) {
     try {
-      const res = await activeClient.sendRequest(
+      externalChanges.flush();
+      const res = await client.sendRequest(
         "textDocument/formatting",
         {
           textDocument: { uri: doc.uri.toString() },
@@ -472,11 +516,12 @@ async function provideFlurryFormattingEdits(extensionPath, doc, options, token) 
         token,
         timeoutMs
       );
-      if (!Array.isArray(res)) {
+      if (!current() || !Array.isArray(res)) {
         return [];
       }
       return res.map((edit) => vscode.TextEdit.replace(fromLspRange(edit.range), edit.newText));
     } catch (err) {
+      if (!current()) return [];
       if (isIgnorableRequestError(err)) {
         logLine(`[format] skipped: ${err.message}`);
         return [];
@@ -491,7 +536,7 @@ async function provideFlurryFormattingEdits(extensionPath, doc, options, token) 
   if (!binaryPath) {
     return [];
   }
-  return formatViaCli(binaryPath, doc, token, timeoutMs);
+  return formatViaCli(binaryPath, doc, token, timeoutMs, current);
 }
 
 /**
@@ -500,11 +545,12 @@ async function provideFlurryFormattingEdits(extensionPath, doc, options, token) 
  * @param {vscode.TextDocument} doc
  * @param {vscode.CancellationToken} token
  * @param {number} timeoutMs
+ * @param {() => boolean} current
  * @returns {Promise<vscode.TextEdit[]>}
  */
-function formatViaCli(binaryPath, doc, token, timeoutMs) {
+function formatViaCli(binaryPath, doc, token, timeoutMs, current) {
   return new Promise((resolve) => {
-    if (token && token.isCancellationRequested) {
+    if (!current()) {
       resolve([]);
       return;
     }
@@ -570,8 +616,8 @@ function formatViaCli(binaryPath, doc, token, timeoutMs) {
       finish([]);
     });
     child.on("close", (code) => {
-      if (code !== 0) {
-        // Non-zero exit (e.g. syntax error in unsaved buffer): keep buffer untouched cleanly.
+      if (settled || code !== 0 || !current()) {
+        // Never compute a replacement range from a newer or closed document.
         finish([]);
         return;
       }
@@ -596,11 +642,65 @@ function formatViaCli(binaryPath, doc, token, timeoutMs) {
   });
 }
 
+// WorkspaceEdit.changes contains unversioned ranges. Validate the
+// snapshot immediately before converting either rename response.
+async function requestRename(doc, pos, token, newName) {
+  if (token?.isCancellationRequested) return null;
+  const client = activeClient;
+  if (!client?.isRunning()) {
+    throw new Error("luna lsp language server is not running");
+  }
+  externalChanges.flush();
+  const version = doc.version;
+  const revision = workspaceRevision;
+  const preparing = newName === undefined;
+  const method = preparing ? "textDocument/prepareRename" : "textDocument/rename";
+  const params = toTextDocumentPosition(doc, pos);
+  if (!preparing) params.newName = newName;
+
+  let result;
+  let failure;
+  try {
+    result = await client.sendRequest(method, params, token);
+  } catch (err) {
+    failure = err;
+  }
+  if (token?.isCancellationRequested || failure?.code === ERR_CANCELLED) return null;
+  if (client !== activeClient || !client.isRunning() ||
+      revision !== workspaceRevision || !currentDocument(doc, version)) {
+    throw new Error("The Flurry workspace changed during rename. Please retry Rename (F2).");
+  }
+  if (failure) {
+    if (preparing) throw failure;
+    if (!isIgnorableRequestError(failure)) logLine(`[lsp] ${method} failed: ${failure.message}`);
+    return null;
+  }
+
+  if (preparing) {
+    if (!result) throw new Error("Cannot rename symbol at this position");
+    if (!result.range) return fromLspRange(result);
+    const range = fromLspRange(result.range);
+    return { range, placeholder: result.placeholder || doc.getText(range) };
+  }
+  if (!result?.changes) return null;
+  const edit = new vscode.WorkspaceEdit();
+  for (const [uriStr, edits] of Object.entries(result.changes)) {
+    const uri = vscode.Uri.parse(uriStr);
+    if (Array.isArray(edits)) {
+      for (const change of edits) {
+        edit.replace(uri, fromLspRange(change.range), change.newText);
+      }
+    }
+  }
+  return edit;
+}
+
 async function safeLspRequest(method, params, token, fallback, timeoutMs) {
   if (!activeClient || !activeClient.isRunning()) {
     return fallback;
   }
   try {
+    externalChanges.flush();
     return await activeClient.sendRequest(method, params, token, timeoutMs);
   } catch (err) {
     if (!isIgnorableRequestError(err)) {
@@ -805,49 +905,11 @@ function registerFeatureProviders(initResult) {
     }),
 
     vscode.languages.registerRenameProvider(DOCUMENT_SELECTOR, {
-      async prepareRename(doc, pos, token) {
-        if (!activeClient || !activeClient.isRunning()) {
-          throw new Error("luna lsp language server is not running");
-        }
-        const res = await activeClient.sendRequest(
-          "textDocument/prepareRename",
-          toTextDocumentPosition(doc, pos),
-          token
-        );
-        if (!res) {
-          throw new Error("Cannot rename symbol at this position");
-        }
-        if (res.range) {
-          return {
-            range: fromLspRange(res.range),
-            placeholder: res.placeholder || doc.getText(fromLspRange(res.range)),
-          };
-        }
-        return fromLspRange(res);
+      prepareRename(doc, pos, token) {
+        return requestRename(doc, pos, token);
       },
-      async provideRenameEdits(doc, pos, newName, token) {
-        const res = await safeLspRequest(
-          "textDocument/rename",
-          {
-            ...toTextDocumentPosition(doc, pos),
-            newName,
-          },
-          token,
-          null
-        );
-        if (!res || !res.changes) {
-          return null;
-        }
-        const wsEdit = new vscode.WorkspaceEdit();
-        for (const [uriStr, edits] of Object.entries(res.changes)) {
-          const uri = vscode.Uri.parse(uriStr);
-          if (Array.isArray(edits)) {
-            for (const edit of edits) {
-              wsEdit.replace(uri, fromLspRange(edit.range), edit.newText);
-            }
-          }
-        }
-        return wsEdit;
+      provideRenameEdits(doc, pos, newName, token) {
+        return requestRename(doc, pos, token, newName);
       },
     }),
 
@@ -978,6 +1040,7 @@ function handlePublishDiagnostics(params) {
   if (!diagnosticCollection || !params || typeof params.uri !== "string") {
     return;
   }
+  if (!currentDiagnostics(params, vscode.workspace.textDocuments)) return;
   const rawList = Array.isArray(params.diagnostics) ? params.diagnostics : [];
   if (rawList.length > 0) {
     lastRawDiagnostics.set(params.uri, rawList);
@@ -1215,7 +1278,7 @@ function buildClientCapabilities() {
       workspaceFolders: true,
       configuration: true,
       didChangeConfiguration: { dynamicRegistration: false },
-      didChangeWatchedFiles: { dynamicRegistration: false },
+      didChangeWatchedFiles: { dynamicRegistration: true, relativePatternSupport: true },
     },
     textDocument: {
       synchronization: {

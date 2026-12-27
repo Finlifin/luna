@@ -575,6 +575,7 @@ fn execute(
     memo: ?*ComptimeMemo,
     session: ?*luna_comptime.MetaSession,
     generated: *?luna_fcu.SynthDefinition,
+    .instance: ?TermId = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId where quote fc: *Fcu {
     let id = body.owner.*;
     if fc.decls.source(id) is src? do {
@@ -604,6 +605,7 @@ fn execute(
         .workspace = memo,
         .session = session,
         .generated = generated,
+        .instance = instance,
         .local = pt.pool_local,
     )#
 }
@@ -695,6 +697,7 @@ fn run(
     events: *Vec<Event>,
     input: ?UnitInput,
     generated: *?luna_fcu.SynthDefinition,
+    .instance: ?TermId = null,
 ) -> !ComptimeErr TermId
 where
     quote fc: *Fcu,
@@ -712,7 +715,8 @@ where
         }
     }
     let session = if input is file? do { active_session(file, unit.trial_depth.* != 0u32) } else { null }
-    let outcome = execute(pt, body, args, cap.ref, active, session, generated)# {
+    if instance.is_some() { active = null; }
+    let outcome = execute(pt, body, args, cap.ref, active, session, generated, .instance = instance)# {
         comptime_host_observe(req, k) => {
             let response = observe<fc, pt, unit, body>(req, input);
             resume response;

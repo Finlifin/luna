@@ -32,8 +32,49 @@ fn enabled_flag(state: *AtomicU32, key: str) -> bool {
 
 fn is_enabled() -> bool = enabled_flag(TIMINGS_ENV_CACHE.ref, "LUNA_TIMINGS");
 
+-- Use the same clock as external monotonic profilers. This is also
+-- Instant's clock, but here a process-independent origin is required.
+fn monotonic_us() -> u64 {
+    let (seconds, nanos) = std.hal.monotonic_now();
+    seconds * 1_000_000u64 + nanos.as(u64) / 1000u64
+}
+
+fn analysis_boundary(stage: str) {
+    return while not is_enabled();
+    eprintln("[analysis] stage={} monotonic_us={}", stage, monotonic_us())! {
+        _ => {},
+    }
+}
+
 -- Opt in separately: a clock read per member affects small functions.
 fn verify_enabled() -> bool = enabled_flag(VERIFY_ENV_CACHE.ref, "LUNA_VERIFY_TIMINGS");
+
+-- Separate opt-in for fine-grained declaration timings. Record slow
+-- providers only. No clock reads or allocations on the disabled path.
+static ANALYSIS_ENV_CACHE: AtomicU32 = static_atomic_u32(0u32);
+
+fn analysis_start() -> ?Instant {
+    if enabled_flag(ANALYSIS_ENV_CACHE.ref, "LUNA_ANALYSIS_TIMINGS") { Instant.now() } else { null }
+}
+
+fn analysis_unit(
+    phase: str,
+    elapsed: u64,
+    fc: *luna_fcu.Fcu,
+    input: luna_elab.UnitInput,
+    decl: luna_base.DeclId,
+) {
+    return while elapsed < 10000u64;
+    let owner? = input.owner(decl) else { return; }
+    let module = if input.module_name is sym? do { fc.strings.get(sym).unwrap_or("") } else { "" }
+    let name = fc.strings.get(owner.name).unwrap_or("");
+    eprintln(
+        "[analysis] phase={} elapsed_us={} decl={} module={} name={}",
+        phase, elapsed, decl.raw_u32(), module, name,
+    )! {
+        _ => {},
+    }
+}
 
 static OPT_ENV_CACHE: AtomicU32 = static_atomic_u32(0u32);
 

@@ -53,6 +53,13 @@ fn editor(program: str) {
         "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\","
         "\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn f(\"}}}",
     );
+    -- This request explicitly observes version 1. Without a request,
+    -- edits are allowed to share one check with the opening notification.
+    frame(
+        stream.ref,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/diagnostic\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-stdio-virtual.fl\"}}}",
+    );
     frame(
         stream.ref,
         "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\","
@@ -86,15 +93,16 @@ fn editor(program: str) {
     frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}");
     frame(stream.ref, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
     let messages = run(program, "lsp", stream.ref);
-    std.panic.assert_eq(messages.len(), 8usize);
+    std.panic.assert_eq(messages.len(), 9usize);
     std.panic.assert(messages[0usize].contains("-32700"));
     std.panic.assert(messages[1usize].contains("\"change\":2"));
     std.panic.assert(messages[2usize].contains("\"version\":1") and messages[2usize].contains("E2003"));
-    std.panic.assert(messages[3usize].contains("\"version\":2,\"diagnostics\":[]"));
-    std.panic.assert(messages[4usize].contains("\"name\":\"f\""));
-    std.panic.assert(messages[5usize].contains("\"newText\":\"pub fn f() -> u32 {\\n    42u32"));
-    std.panic.assert(messages[6usize].contains("\"diagnostics\":[]"));
-    std.panic.assert(messages[7usize].contains("\"id\":3,\"result\":null"));
+    std.panic.assert(messages[3usize].contains("\"id\":4") and messages[3usize].contains("E2003"));
+    std.panic.assert(messages[4usize].contains("\"version\":2,\"diagnostics\":[]"));
+    std.panic.assert(messages[5usize].contains("\"name\":\"f\""));
+    std.panic.assert(messages[6usize].contains("\"newText\":\"pub fn f() -> u32 {\\n    42u32"));
+    std.panic.assert(messages[7usize].contains("\"diagnostics\":[]"));
+    std.panic.assert(messages[8usize].contains("\"id\":3,\"result\":null"));
 }
 
 fn project_request(stream: *String<>, id: u32, method: str, extra: str) {

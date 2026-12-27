@@ -1047,6 +1047,9 @@ impl<'a> UnitLowerer<'a> {
             let mut flag_keys: Vec<(u32, Option<u32>)> = Vec::new();
             for sites in self.cleanup_by_expr.values() {
                 for site in sites {
+                    if site.guard_root {
+                        flag_keys.push((site.local.0, None));
+                    }
                     if matches!(
                         site.action,
                         CleanupActionKind::SetDropFlag
@@ -2940,11 +2943,43 @@ impl<'a> UnitLowerer<'a> {
         idx
     }
 
+    fn guard_drop(&mut self, flag_loc: LocalIdx, drop_id: IirId, span: SourceRange) -> IirId {
+        let cond = self.unit.push_inst(
+            IirOp::Local,
+            flag_loc.0 as u64,
+            TypeRef::from_closed(TermId::BOOL),
+            span,
+        );
+        let nop = self
+            .unit
+            .push_inst(IirOp::Unit, 0, TypeRef::from_closed(TermId::VOID), span);
+        let if_extra = self.unit.extra.len() as u32;
+        self.unit.extra.extend_from_slice(&[drop_id.0, nop.0]);
+        let if_id = self.unit.push_inst(
+            IirOp::If,
+            pack2(cond.0, if_extra),
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        );
+        if_id
+    }
+
     fn lower_cleanup_site_inst(
         &mut self,
         site: SummaryCleanupSite,
         span: SourceRange,
     ) -> (IirId, OptTermId, Option<u32>) {
+        if site.guard_root {
+            let flag = self.drop_flags[&(site.local.0, None)];
+            let (drop, ty, glue) = self.lower_cleanup_site_inst(
+                SummaryCleanupSite {
+                    guard_root: false,
+                    ..site
+                },
+                span,
+            );
+            return (self.guard_drop(flag, drop, span), ty, glue);
+        }
         match site.action {
             CleanupActionKind::RestoreStackPool => {
                 let prev = self.unit.push_inst(
@@ -3114,27 +3149,11 @@ impl<'a> UnitLowerer<'a> {
                     OptTermId::NONE
                 };
                 if let Some(&flag_loc) = self.drop_flags.get(&(site.local.0, site.field_index)) {
-                    let cond = self.unit.push_inst(
-                        IirOp::Local,
-                        flag_loc.0 as u64,
-                        TypeRef::from_closed(TermId::BOOL),
-                        span,
-                    );
-                    let nop = self.unit.push_inst(
-                        IirOp::Unit,
-                        0,
-                        TypeRef::from_closed(TermId::VOID),
-                        span,
-                    );
-                    let if_extra = self.unit.extra.len() as u32;
-                    self.unit.extra.extend_from_slice(&[drop_id.0, nop.0]);
-                    let if_id = self.unit.push_inst(
-                        IirOp::If,
-                        pack2(cond.0, if_extra),
-                        TypeRef::from_closed(TermId::VOID),
-                        span,
-                    );
-                    (if_id, ret_drop_ty, glue_idx)
+                    (
+                        self.guard_drop(flag_loc, drop_id, span),
+                        ret_drop_ty,
+                        glue_idx,
+                    )
                 } else {
                     (drop_id, ret_drop_ty, glue_idx)
                 }
@@ -3368,7 +3387,7 @@ impl<'a> UnitLowerer<'a> {
         // `fcu_verify::SummaryDraft::canonicalize` sorts `cleanup_sites` by ascending
         // `(expr_id, action, local)` for hash stability. Use a strict weak ordering:
         // phase 0: `ClearDropFlag` (clear flags before any drop on the same expr),
-        // phase 1: drops / releases / restores in LIFO descending `(local, field_index)` order,
+        // phase 1: LIFO locals, parent destructor before fields in reverse order,
         // phase 2: `SetDropFlag` and remaining non-drop actions.
         let phase = |k: CleanupActionKind| -> u8 {
             match k {
@@ -3393,6 +3412,7 @@ impl<'a> UnitLowerer<'a> {
                     b.local
                         .0
                         .cmp(&a.local.0)
+                        .then_with(|| a.field_index.is_some().cmp(&b.field_index.is_some()))
                         .then_with(|| b.field_index.cmp(&a.field_index))
                         .then_with(|| (a.action as u8).cmp(&(b.action as u8)))
                 } else {
@@ -4656,7 +4676,8 @@ impl<'a> UnitLowerer<'a> {
         // FIRST, drop the old value of `root` BEFORE storing the new value, then perform
         // `AssignLocal`, and finally apply any post-assign `SetDropFlag` sites!
         if let ExprView::AssignLocal { root, value } = self.body.expr_view(expr_id) {
-            if let Some(sites) = self.cleanup_by_expr.get(&expr_id.0).cloned() {
+            if let Some(mut sites) = self.cleanup_by_expr.get(&expr_id.0).cloned() {
+                Self::sort_cleanup_sites_lifo(&mut sites);
                 let has_overwrite_drop = sites.iter().any(|s| {
                     s.local == root
                         && matches!(
@@ -4764,7 +4785,8 @@ impl<'a> UnitLowerer<'a> {
         // evaluate `value` FIRST, drop the old field value via `DropPartialField`, then perform
         // `AssignPlace` (`docs/resource-management/bindings.md`, "覆盖赋值").
         if let ExprView::AssignPlace { place, value } = self.body.expr_view(expr_id) {
-            if let Some(sites) = self.cleanup_by_expr.get(&expr_id.0).cloned() {
+            if let Some(mut sites) = self.cleanup_by_expr.get(&expr_id.0).cloned() {
+                Self::sort_cleanup_sites_lifo(&mut sites);
                 let has_field_drop = sites.iter().any(|s| {
                     s.local == place.root
                         && matches!(

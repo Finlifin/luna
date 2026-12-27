@@ -3,6 +3,7 @@
     visibility. Expand one path segment at a time and exclude before visiting
     package manifests. An explicit workspace dependency resolves at the root.
 -}
+use graph_inputs.GraphInputs;
 use decode.Decoder;
 use evaluate.evaluate;
 use glob_match.Glob;
@@ -10,24 +11,54 @@ use graph.Graph;
 use luna_base.{SymId, deliver_domain_alloc}
 use manifest.{ManifestErr, UmbrellaManifest}
 use ordered_map.OrderedSet;
-use paths.{canonical, check_relative, contained, parent}
+use paths.{canonical, check_relative, contained, path_present, parent, virtual_directory}
+use vfs_kit.Vfs;
 use std.mem.DefaultAllocator;
 use std.path.{Path, join_paths}
 use std.prelude.*;
 
 -- Check each resolved segment before inspecting its descendants.
-fn member_dir(root: str, path: str) -> !ManifestErr String {
-    let actual = canonical(path)!;
+fn member_dir(root: str, path: str, vfs: ?*Vfs, inputs: ?*GraphInputs) -> !ManifestErr String {
+    let actual = canonical(path, .vfs = vfs, .inputs = inputs)!;
     return error ManifestErr.InvalidPathEscape while not contained(root, actual.as_str());
     actual
 }
 
-fn expand_glob(root: str, dir: str, pattern: str, dest: *Vec<String>) -> !ManifestErr void {
+fn expand_glob(root: str, dir: str, pattern: str, dest: *Vec<String>, vfs: ?*Vfs, inputs: ?*GraphInputs) -> !ManifestErr void {
     let glob = Glob.compile(pattern)! {
         _ => return error ManifestErr.ParseFailed,
     }
+    -- The physical scan below cannot see a package created entirely
+    -- in unsaved buffers. Add only missing, direct child directories.
+    if vfs is fs? do {
+        var seen = std.collections.HashSet<String>.new();
+        for i in 0usize..fs.overlay_len() {
+            let item? = fs.overlay_path(i) else { continue; }
+            let file = item match {
+                .present(name) => name,
+                .hidden(_) => continue,
+            }
+            let relative? = Path.new(file).strip_prefix(dir) else { continue; }
+            let (name, _)? = relative.as_str().split_once("/") else { continue; }
+            continue while name == "target" or name.starts_with(".") or not glob.is_match(name);
+            continue while not seen.insert(String.from_str(name));
+            let child = join_paths(dir, name);
+            if std.fs.symlink_metadata(child.as_str()) is meta! do {
+                if inputs is track? do { track.metadata(child.as_str(), meta); }
+                continue;
+            }
+            dest.push(member_dir(root, child.as_str(), vfs, inputs)!);
+        }
+    }
     let entries = std.fs.read_dir(dir)! {
+        err if err.kind() == std.io.IoErrKind.not_found and virtual_directory(vfs, dir) => {
+            if inputs is track? do { track.entry(dir, .absent); }
+            return;
+        },
         _ => return error ManifestErr.IoFailed,
+    }
+    if inputs is track? do {
+        track.observe(dir, .children(graph_inputs.listing(entries.as_slice())));
     }
     for i in 0usize..entries.len() {
         let entry = entries[i];
@@ -37,7 +68,7 @@ fn expand_glob(root: str, dir: str, pattern: str, dest: *Vec<String>) -> !Manife
         continue while name == "target" or name.starts_with(".") or not glob.is_match(name);
         continue while not entry.is_dir() and not entry.is_symlink();
         let path = join_paths(dir, name);
-        let actual = member_dir(root, path.as_str())!;
+        let actual = member_dir(root, path.as_str(), vfs, inputs)!;
         let info = std.fs.metadata(actual.as_str())! {
             _ => return error ManifestErr.IoFailed,
         }
@@ -47,8 +78,8 @@ fn expand_glob(root: str, dir: str, pattern: str, dest: *Vec<String>) -> !Manife
     }
 }
 
-fn expand(root: str, pattern: str, required: bool) -> !ManifestErr Vec<String> {
-    check_relative(root, pattern)!;
+fn expand(root: str, pattern: str, required: bool, .vfs: ?*Vfs = null, .inputs: ?*GraphInputs = null) -> !ManifestErr Vec<String> {
+    check_relative(root, pattern, .inputs = inputs)!;
     var dirs = Vec<String>.new();
     dirs.push(String.from_str(root));
     for part in pattern.split("/") {
@@ -57,12 +88,12 @@ fn expand(root: str, pattern: str, required: bool) -> !ManifestErr Vec<String> {
         for i in 0usize..dirs.len() {
             let dir = dirs[i].as_str();
             if part.contains("*") {
-                expand_glob(root, dir, part, next.ref)!;
+                expand_glob(root, dir, part, next.ref, vfs, inputs)!;
                 continue;
             }
             let path = join_paths(dir, part);
-            if std.fs.path_exists(path.as_str()) {
-                next.push(member_dir(root, path.as_str())!);
+            if path_present(vfs, path.as_str(), inputs) or virtual_directory(vfs, path.as_str()) {
+                next.push(member_dir(root, path.as_str(), vfs, inputs)!);
             }
         }
         dirs = next;
@@ -80,13 +111,13 @@ impl:workspace_graph Graph {
     ) -> !ManifestErr OrderedSet<SymId> {
         var result = OrderedSet<SymId>.new();
         for pattern in patterns {
-            let dirs = expand(self.text(root), pattern.as_str(), required)!;
+            let dirs = expand(self.text(root), pattern.as_str(), required, .vfs = self.vfs.*, .inputs = self.inputs.*)!;
             for dir in dirs {
                 if pattern.as_str().contains("*") {
                     let manifest = join_paths(dir.as_str(), "package.fl");
-                    continue while not std.fs.path_exists(manifest.as_str());
+                    continue while not path_present(self.vfs.*, manifest.as_str(), self.inputs.*);
                 }
-                let actual = member_dir(self.text(root), dir.as_str())!;
+                let actual = member_dir(self.text(root), dir.as_str(), self.vfs.*, self.inputs.*)!;
                 let _ = result.insert(self.intern(actual.as_str())!);
             }
         }
@@ -166,21 +197,25 @@ impl:workspace_graph Graph {
     }
 
     fn discover(*self, input: str, member: ?str, all: bool) -> !ManifestErr usize {
-        let full = canonical(input)!;
-        let info = std.fs.metadata(full.as_str())! {
-            _ => return error ManifestErr.IoFailed,
+        let vfs = self.vfs.*;
+        let full = canonical(input, .vfs = vfs, .inputs = self.inputs.*)!;
+        let directory = std.fs.metadata(full.as_str()) match {
+            info! => info.is_dir(),
+            error (err if err.kind() == std.io.IoErrKind.not_found and vfs.is_some()) =>
+                virtual_directory(vfs, full.as_str()),
+            error _ => return error ManifestErr.IoFailed,
         }
 
-        var dir = if info.is_dir() { full } else { String.from_str(parent(full.as_str())) }
+        var dir = if directory { full } else { String.from_str(parent(full.as_str())) }
         var nearest: ?usize = null;
         while true {
             let ws_file = join_paths(dir.as_str(), "umbrella.fl");
             let pkg_file = join_paths(dir.as_str(), "package.fl");
-            let path = if std.fs.path_exists(ws_file.as_str()) { ws_file } else { pkg_file }
+            let path = if path_present(vfs, ws_file.as_str(), self.inputs.*) { ws_file } else { pkg_file }
 
-            if std.fs.path_exists(path.as_str()) {
-                check_relative(dir.as_str(), path.as_path().file_name().unwrap())!;
-                let source = self.disk.read_text(path.as_str())! {
+            if path_present(vfs, path.as_str(), self.inputs.*) {
+                check_relative(dir.as_str(), path.as_path().file_name().unwrap(), .inputs = self.inputs.*)!;
+                let source = self.read_manifest(path.as_str())! {
                     _ => return error ManifestErr.IoFailed,
                 }
 
@@ -188,9 +223,9 @@ impl:workspace_graph Graph {
                 if not doc.is_package or doc.field(doc.root, "members").is_some() {
                     let decoder = Decoder<
                         DefaultAllocator,
-                        DefaultAllocator.default> { doc: doc.ref, root: dir.as_str() }
+                        DefaultAllocator.default> { doc: doc.ref, root: dir.as_str(), inputs: self.inputs.* }
                     let ws =
-                        deliver_domain_alloc<DefaultAllocator.default>(ManifestErr, decoder.umbrella())!;
+                        deliver_domain_alloc<DefaultAllocator.default>(ManifestErr, decoder.umbrella(.vfs = vfs))!;
                     self.umbrella_file.* = self.intern(path.as_str())!;
 
                     let root = self.intern(dir.as_str())!;

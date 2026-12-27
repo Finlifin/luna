@@ -1,0 +1,411 @@
+use engine.DriverEngine;
+use requests.{SemanticRequest, SessionOptions}
+use std.prelude.*;
+
+fn complete(engine: *DriverEngine, path: str, text: str, marker: str, prefix: usize) -> String {
+    let req = SemanticRequest {
+        path: path,
+        file: path,
+        offset: text.find(marker).unwrap().as(usize) + prefix,
+        editor: .completion,
+        recover_index: true,
+    }
+    engine.execute_semantic(.outline_cmd, req).unwrap().payload
+}
+
+test editor_completion_respects_import_scope_aliases_and_local_lifetimes {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let root = project.absolute("compiler-neo/driver/fixtures/wave6_query").unwrap();
+    let path = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let src =
+        "pub mod api; use api.load as fetch;\n"
+        "fn unrelated(other: u32) -> u32 { other }\n"
+        "pub fn caller(arg: u32) -> u32 {\n"
+        "    let first = fetch(arg);\n"
+        "    let next = api.load(first);\n"
+        "    next\n"
+        "}\n";
+    engine.set_overlay(path.as_str(), src).unwrap();
+    engine
+        .set_overlay(api.as_str(), "pub fn load(x: u32) -> u32 { x } private fn local_only() {}")
+        .unwrap();
+
+    let init = complete(engine.ref, path.as_str(), src, "fetch(arg)", 0usize);
+    std.panic.assert(init.contains("\"label\":\"fetch\""));
+    std.panic.assert(init.contains("\"label\":\"arg\""));
+    std.panic.assert(not init.contains("\"label\":\"load\""));
+    std.panic.assert(not init.contains("\"label\":\"first\""));
+    std.panic.assert(not init.contains("\"label\":\"other\""));
+    std.panic.assert(not init.contains("\"label\":\"next\""));
+
+    let qualified = complete(engine.ref, path.as_str(), src, "api.load(first)", 6usize);
+    std.panic.assert(qualified.contains("\"label\":\"load\""));
+    std.panic.assert(not qualified.contains("\"label\":\"local_only\""));
+    std.panic.assert(not qualified.contains("\"label\":\"loop\""));
+
+    let arg = complete(engine.ref, path.as_str(), src, "first);", 2usize);
+    std.panic.assert(arg.contains("\"label\":\"first\""));
+    std.panic.assert(not arg.contains("\"label\":\"fetch\""));
+}
+
+test editor_completion_distinguishes_value_and_type_members {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let path = "/tmp/neo-editor-member-completion.fl";
+    let src =
+        "struct Point { x: u32, y: u32, }\n"
+        "struct Pair { first: Point, second: Point, }\n"
+        "fn project(pair: Pair) -> u32 { pair.first.x }\n"
+        "impl Point {\n"
+        "    fn origin() -> Point { Point { x: 0, y: 0 } }\n"
+        "    fn sum(self) -> u32 { self.x + self.y }\n"
+        "}\n"
+        "fn demo(point: Point) -> u32 { point.sum() }\n"
+        "fn make() -> Point { Point.origin() }\n"
+        "fn use_local() -> u32 { let p = Point { x: 1, y: 2 } p.x }\n";
+    engine.set_overlay(path, src).unwrap();
+    let value = complete(engine.ref, path, src, "point.sum", 6usize);
+    std.panic.assert(value.contains("\"label\":\"x\",\"kind\":5"));
+    std.panic.assert(value.contains("\"label\":\"sum\",\"kind\":2"));
+    std.panic.assert(not value.contains("\"label\":\"origin\""));
+    std.panic.assert(not value.contains("\"label\":\"fn\""));
+
+    let receiver = complete(engine.ref, path, src, "self.x", 5usize);
+    std.panic.assert(receiver.contains("\"label\":\"sum\""));
+    let field = complete(engine.ref, path, src, "pair.first.x", 11usize);
+    std.panic.assert(field.contains("\"label\":\"x\""));
+    std.panic.assert(not field.contains("\"label\":\"first\""));
+    let ty = complete(engine.ref, path, src, "Point.origin", 6usize);
+    std.panic.assert(ty.contains("\"label\":\"origin\""));
+    std.panic.assert(not ty.contains("\"label\":\"x\""));
+    let local = complete(engine.ref, path, src, "p.x", 3usize);
+    std.panic.assert(local.contains("\"label\":\"x\""));
+    std.panic.assert(not local.contains("\"label\":\"y\""));
+}
+
+test editor_batch_hints_match_binding_slots_and_half_open_ranges {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let path = "/tmp/neo-editor-hints.fl";
+    let src =
+        "fn a() -> bool { let value = true; value }\n"
+        "fn b() -> u32 { let value = 2u32; let typed: u32 = value; var count = typed; count }\n";
+    engine.set_overlay(path, src).unwrap();
+    var req = SemanticRequest {
+        path: path,
+        file: path,
+        editor: .hints(0usize, src.len().as(usize)),
+        recover_index: true,
+    }
+    let all = engine.execute_semantic(.query_cmd(.type_q), req).unwrap();
+    std.panic.assert_eq(all.exit_code, 0i32);
+    std.panic.assert(all.payload.contains("\"label\":\": bool\""));
+    std.panic.assert(all.payload.contains("\"label\":\": u32\""));
+    let start = src.find("value = 2").unwrap().as(usize) + 5usize;
+    let end = src.find("count = typed").unwrap().as(usize) + 5usize;
+    req.editor = .hints(start, end);
+    let one = engine.execute_semantic(.query_cmd(.type_q), req).unwrap();
+    std
+        .panic
+        .assert_eq(
+            one.payload.as_str(),
+            "[{\"position\":{\"line\":1,\"character\":25},\"label\":\": u32\",\"kind\":1,\"paddingLeft\":false}]",
+        );
+}
+
+test editor_type_definition_preserves_module_identity_for_homonyms {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let root = project.absolute("compiler-neo/driver/fixtures/wave6_query").unwrap();
+    let path = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let src =
+        "pub mod api; use api.Point as Remote;\n"
+        "struct Point { y: u32, }\n"
+        "fn read(p: Remote) -> u32 { p.x }\n";
+    engine.set_overlay(path.as_str(), src).unwrap();
+    engine.set_overlay(api.as_str(), "pub struct Point { pub x: u32, }").unwrap();
+    let req = SemanticRequest {
+        path: path.as_str(),
+        file: path.as_str(),
+        offset: src.find("p.x").unwrap().as(usize),
+        editor: .type_definition,
+        recover_index: true,
+    }
+    let result = engine.execute_semantic(.query_cmd(.type_q), req).unwrap();
+    std.panic.assert_eq(result.exit_code, 0i32);
+    std.panic.assert(result.payload.contains("/api.fl"));
+    std.panic.assert(not result.payload.contains("/lib.fl"));
+}
+
+test editor_hint_ranges_use_utf16_and_exclude_the_end {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    var session = rpc.Session {
+        protocol: String.from_str("lsp"),
+        cache_dir: String.new(),
+        sysroot: String.new(),
+    }
+    let path = "/tmp/neo-editor-hints-utf16.fl";
+    let src = "fn demo() -> u32 { {- 🙂 -} let x = 7u32; let y = x; y }";
+    engine.set_overlay(path, src).unwrap();
+    let packet =
+        rpc_json
+            .Json
+            .parse(
+                "{\"textDocument\":{\"uri\":\"file:///tmp/neo-editor-hints-utf16.fl\"},"
+                "\"range\":{\"start\":{\"line\":0,\"character\":33},\"end\":{\"line\":0,\"character\":47}}}",
+            )
+            .unwrap();
+    let result =
+        lsp.route(session.ref, engine.ref, packet.ref, "textDocument/inlayHint", 0usize, false).unwrap();
+    std
+        .panic
+        .assert_eq(
+            result.as_str(),
+            "[{\"position\":{\"line\":0,\"character\":33},\"label\":\": u32\",\"kind\":1,\"paddingLeft\":false}]",
+        );
+}
+
+test editor_block_imports_and_pattern_bindings_end_at_their_lexical_scope {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let path = "/tmp/neo-editor-block-scopes.fl";
+    let src =
+        "mod util { pub fn inc(x: u32) -> u32 { x + 1u32 } }\n"
+        "mod routes { pub const LIMIT = 3u32; }\n"
+        "mod unit { pub struct Point { pub x: u32, } }\n"
+        "fn info(unit: unit.Point) -> u32 { unit.x }\n"
+        "fn probe() -> u32 {\n"
+        "    do {\n"
+        "        use routes as route;\n"
+        "        use util.{inc as bump};\n"
+        "        use routes.*;\n"
+        "        let answer = bump(route.LIMIT);\n"
+        "        let inside = LIMIT;\n"
+        "    }\n"
+        "    let f = |hidden: u32| -> u32 { hidden + 1u32 }\n"
+        "    f(0u32)\n"
+        "}\n"
+        "fn check(n: ?u32) -> u32 {\n"
+        "    if n is m? do { m } else { 0u32 }\n"
+        "}\n";
+    engine.set_overlay(path, src).unwrap();
+
+    -- The parameter starts after its annotation, so this is the module.
+    let annotation = complete(engine.ref, path, src, "unit.Point", 5usize);
+    std.panic.assert(annotation.contains("\"label\":\"Point\""));
+    std.panic.assert(not annotation.contains("\"label\":\"x\""));
+
+    let names = complete(engine.ref, path, src, "bump(route", 0usize);
+    std.panic.assert(names.contains("\"label\":\"route\""));
+    std.panic.assert(names.contains("\"label\":\"bump\""));
+    std.panic.assert(names.contains("\"label\":\"LIMIT\""));
+    std.panic.assert(not names.contains("\"label\":\"inc\""));
+    let qualified = complete(engine.ref, path, src, "route.LIMIT", 6usize);
+    std.panic.assert(qualified.contains("\"label\":\"LIMIT\""));
+
+    let body = complete(engine.ref, path, src, "hidden +", 0usize);
+    std.panic.assert(body.contains("\"label\":\"hidden\""));
+    std.panic.assert(not body.contains("\"label\":\"bump\""));
+    std.panic.assert(not body.contains("\"label\":\"LIMIT\""));
+    let outside = complete(engine.ref, path, src, "f(0u32)", 0usize);
+    std.panic.assert(outside.contains("\"label\":\"f\""));
+    std.panic.assert(not outside.contains("\"label\":\"hidden\""));
+
+    let yes = complete(engine.ref, path, src, "m } else", 0usize);
+    std.panic.assert(yes.contains("\"label\":\"m\""));
+    let no = complete(engine.ref, path, src, "0u32 }\n}", 0usize);
+    std.panic.assert(not no.contains("\"label\":\"m\""));
+}
+
+test editor_partial_call_completion_uses_only_unique_declared_results {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let path = "/tmp/neo-editor-call-scopes.fl";
+    let src =
+        "struct Point { x: u32, }\n"
+        "struct Other { y: u32, }\n"
+        "impl Point { fn origin() -> Self { Point { x: 0u32 } } }\n"
+        "fn make() -> Point { Point.origin() }\n"
+        "fn demo() -> u32 {\n"
+        "    let p = Point.origin();\n"
+        "    let q = make();\n"
+        "    p.x + q.x + make().x + Point.origin().x\n"
+        "}\n"
+        "fn editing() -> u32 { make(). }\n";
+    engine.set_overlay(path, src).unwrap();
+    let sites = ["p.x +", "q.x +", "make().x", "Point.origin().x", "make(). }"];
+    let positions = [2usize, 2usize, 7usize, 15usize, 7usize];
+    for i in 0usize..sites.len() {
+        let result = complete(engine.ref, path, src, sites[i].*, positions[i].*);
+        std.panic.assert(result.contains("\"label\":\"x\""));
+        std.panic.assert(not result.contains("\"label\":\"y\""));
+    }
+
+    -- With conflicting definitions in an unfinished edit, a spelling
+    -- alone cannot choose a unique return type.
+    let conflict = std.fmt.format("{}impl Point {{ fn origin() -> Other {{ Other {{ y: 1u32 }} }} }}", src);
+    engine.set_overlay(path, conflict.as_str()).unwrap();
+    let result = complete(engine.ref, path, conflict.as_str(), "p.x +", 2usize);
+    std.panic.assert(not result.contains("\"label\":\"x\""));
+    std.panic.assert(not result.contains("\"label\":\"y\""));
+}
+
+test editor_batch_returns_every_requested_hint_without_paging {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let path = "/tmp/neo-editor-dense-hints.fl";
+    var source = String.from_str("fn many() -> u32 {\n");
+    for i in 0usize..96usize {
+        std.fmt.format_into(source.ref, "    let x{} = {}u32;\n", i, i);
+    }
+    source.push_str("    x95\n}\n");
+    engine.set_overlay(path, source.as_str()).unwrap();
+    let req = SemanticRequest {
+        path: path,
+        file: path,
+        editor: .hints(0usize, source.len()),
+        recover_index: true,
+    }
+    let reply = engine.execute_semantic(.query_cmd(.type_q), req).unwrap();
+    std.panic.assert_eq(reply.exit_code, 0i32);
+    let json = rpc_json.Json.parse(reply.payload.as_str()).unwrap();
+    var entry = json.first(0usize);
+    for i in 0usize..96usize {
+        let row = entry.unwrap();
+        let position = json.field(row, "position").unwrap();
+        std.panic.assert_eq(json.natural(position, "line").unwrap(), i + 1usize);
+        std.panic.assert_eq(json.text(row, "label").unwrap(), ": u32");
+        entry = json.next(0usize, row);
+    }
+    std.panic.assert(entry.is_none());
+}
+
+fn inspect(
+    engine: *DriverEngine,
+    path: str,
+    text: str,
+    marker: str,
+    offset: usize,
+    editor: requests.EditorQuery,
+) -> String {
+    let req = SemanticRequest {
+        path: path,
+        file: path,
+        offset: text.find(marker).unwrap().as(usize) + offset,
+        editor: editor,
+        recover_index: true,
+    }
+    let cmd = if editor matches .hover {
+        requests.DriverCommand.query_cmd(.type_q)
+    } else {
+        requests.DriverCommand.outline_cmd
+    }
+    engine.execute_semantic(cmd, req).unwrap().payload
+}
+
+test editor_signatures_use_declarations_across_modules_and_utf16_parameter_spans {
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    let root = project.absolute("compiler-neo/driver/fixtures/wave6_query").unwrap();
+    let path = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let src =
+        "pub mod api; use api.choose as pick;\n"
+        "fn same(a: u32, b: u32) -> u32 { a + b }\n"
+        "fn run() -> u32 { pick(same(1u32, 2u32), 3u32) }\n";
+    let provider = "pub fn choose(\n    a: T,\n    {- 🙂 -} b: T,\n) -> T\nwhere T\n{\n    a\n}\n";
+    engine.set_overlay(path.as_str(), src).unwrap();
+    engine.set_overlay(api.as_str(), provider).unwrap();
+
+    let hovered = inspect(engine.ref, path.as_str(), src, "pick(same", 1usize, .hover);
+    std.panic.assert(hovered.contains("pub fn choose("));
+    std.panic.assert(hovered.contains("where T"));
+    std.panic.assert(not hovered.contains("(term "));
+    std.panic.assert(not hovered.contains("{\\n    a"));
+    let expr = inspect(engine.ref, path.as_str(), src, "2u32", 0usize, .hover);
+    std.panic.assert(expr.contains("u32") and not expr.contains("fn "));
+
+    let nested = inspect(engine.ref, path.as_str(), src, "2u32", 0usize, .signature_help(false));
+    std.panic.assert(nested.contains("fn same("));
+    std.panic.assert(nested.contains("\"label\":\"b: u32\""));
+    std.panic.assert(nested.contains("\"activeParameter\":1"));
+    let outer = inspect(engine.ref, path.as_str(), src, "3u32", 0usize, .signature_help(true));
+    std.panic.assert(outer.contains("pub fn choose("));
+    std.panic.assert(outer.contains("\"label\":[19,23]"));
+    std.panic.assert(outer.contains("\"label\":[38,42]"));
+    std.panic.assert(outer.contains("\"activeParameter\":1"));
+
+    let unfinished = "pub mod api; use api.choose as pick;\nfn run() -> u32 { pick(1u32, ";
+    engine.set_overlay(path.as_str(), unfinished).unwrap();
+    let partial = inspect(engine.ref, path.as_str(), unfinished, "1u32, ", 6usize, .signature_help(false));
+    std.panic.assert(partial.contains("fn choose("));
+    std.panic.assert(partial.contains("\"activeParameter\":1"));
+    let shadowed = "pub mod api; use api.choose as pick;\nfn run() -> u32 { let pick = 1u32; pick(2u32) }";
+    engine.set_overlay(path.as_str(), shadowed).unwrap();
+    let unknown = inspect(engine.ref, path.as_str(), shadowed, "2u32", 0usize, .signature_help(true));
+    std.panic.assert_eq(unknown.as_str(), "null");
+}
+
+test editor_cached_receiver_uses_current_cross_file_result_and_members {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let path = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let src =
+        "pub mod api; pub mod unrelated;\n"
+        "use api.load;\n"
+        "pub fn read() -> u32 { let item = load(); item.common }\n";
+    let declarations =
+        "pub struct First { common: u32, old: u32, }\n"
+        "pub struct Second { common: u32, fresh: u32, }\n";
+    let first = std.fmt.format("{}{}", declarations,
+        "pub fn load() -> First { First { common: 0, old: 1 } }");
+    let second = std.fmt.format("{}{}", declarations,
+        "pub fn load() -> Second { Second { common: 0, fresh: 1 } }");
+    var opts = SessionOptions.default_options();
+    opts.format = .json;
+    var engine = DriverEngine.new(opts);
+    engine.ref.state.editor.* = true;
+    engine.set_overlay(path.as_str(), src).unwrap();
+    let req = SemanticRequest { path: root.as_str(), file: path.as_str() }
+    for text in [first.as_str(), second.as_str(), first.as_str()] {
+        let before = engine.check_stats();
+        engine.set_overlay(api.as_str(), text).unwrap();
+        let check = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(check.exit_code, 0i32);
+        let stats = engine.check_stats();
+        if before.retained_roots > 0usize {
+            std.panic.assert(stats.reused_receivers > before.reused_receivers);
+        }
+        let result = complete(engine.ref, path.as_str(), src, "item.common", 5usize);
+        std.panic.assert(engine.check_stats().index_hits > stats.index_hits);
+        std.panic.assert(result.contains("\"label\":\"common\""));
+        std.panic.assert_eq(result.contains("\"label\":\"old\""), text == first.as_str());
+        std.panic.assert_eq(result.contains("\"label\":\"fresh\""), text == second.as_str());
+    }
+
+    -- Reuse of this source's receiver table must stop at a local edit,
+    -- even if the byte position of the binding itself did not move.
+    let edited =
+        "pub mod api; pub mod unrelated;\n"
+        "use api.load;\n"
+        "pub fn read() -> u32 { let item = api.Second { common: 0, fresh: 1 } item.common }\n";
+    engine.set_overlay(path.as_str(), edited).unwrap();
+    let changed = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(changed.exit_code, 0i32);
+    let next = complete(engine.ref, path.as_str(), edited, "item.common", 5usize);
+    std.panic.assert(next.contains("\"label\":\"fresh\""));
+    std.panic.assert(not next.contains("\"label\":\"old\""));
+}

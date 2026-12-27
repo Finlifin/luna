@@ -496,3 +496,20 @@ test soa_generated_column_names_beyond_sixteen {
     expect(Type.size_of(meta.structs.FieldType(Wide, ._15)) == 2usize);
     expect(Type.size_of(meta.structs.FieldType(Wide, ._16)) == 8usize);
 }
+
+test soa_allocation_counts_column_padding_once_per_block {
+    var empty = SoaVec<EmptyMarker>.with_capacity(16usize);
+    expect(empty.allocated_bytes() == 0usize);
+    var items = SoaVec<Particle>.with_capacity(4usize);
+    typealias Columns = SoaTuple<f32, f32, f32, u64>();
+    var columns = Columns.with_capacity(4usize);
+    -- Three 16-byte float columns followed by a 32-byte id column.
+    expect(items.allocated_bytes() == 80usize);
+    expect(columns.allocated_bytes() == 80usize);
+    items.push(Particle { x: 0.0f32, y: 0.0f32, z: 0.0f32, id: 1u64 });
+    expect(items.allocated_bytes() == 80usize);
+    items.try_shrink_to_fit().unwrap();
+    expect(items.allocated_bytes() == Particle.soa_block_layout(1usize).unwrap().byte_size_usize().unwrap());
+    columns.try_shrink_to_fit().unwrap();
+    expect(columns.allocated_bytes() == 0usize);
+}

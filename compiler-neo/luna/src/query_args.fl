@@ -51,7 +51,7 @@ fn location(engine: *DriverEngine, pos: Location) -> ?usize {
 }
 
 fn limits(tree: *Tree, node: usize) -> !AllocErr void {
-    tree.project(node)!;
+    cli.project(tree, node)!;
     tree.option(node, "max-results", "N", "Limit the number of matches")!;
     tree.option(node, "max-items", "N", "Alias for --max-results", .key = "max-results")
 }
@@ -77,7 +77,7 @@ fn commands(tree: *Tree) -> !AllocErr void {
     tree.option(expand, "item", "NAME", "Expand one item")!;
     tree.positional(expand, "path", "PATH", "Source or package")!;
 
-    let query = tree.command("query", "Resolve symbols and types", .group)!;
+    let query = tree.command("query", "Resolve symbols and types", .group, .group = true)!;
     limits(tree, query)!;
     let names = ["symbol", "def", "refs", "impls", "impl", "type"];
     let about =
@@ -97,7 +97,7 @@ fn commands(tree: *Tree) -> !AllocErr void {
         target(tree, node, false)!;
     }
 
-    let edit = tree.command("refactor", "Preview refactorings", .group)!;
+    let edit = tree.command("refactor", "Preview refactorings", .group, .group = true)!;
     limits(tree, edit)!;
     let rename = tree.command("rename", "Rename a symbol", .run_driver(.rename_cmd), .parent = edit)!;
     target(tree, rename, true)!;

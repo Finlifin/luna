@@ -6,8 +6,8 @@
 use builtin.AsyncRuntimeOps;
 use builtin.mem.NonNull;
 use http_wire.{Method, RequestView, StatusCode, StreamParseResult, parse_request, parse_request_streaming, write_fast_response_iovec}
-use json_kit_neo.{JsonEncode, to_json_vec}
-use router.{RadixRouter, RouteMatch}
+use json_kit_neo.{JsonDecode, JsonEncode, from_json_str, to_json_vec}
+use router.{RadixRouter, RouteErr, RouteMatch}
 use std.collections.Vec;
 use std.mem.ArenaAllocator;
 use std.prelude.*;
@@ -76,8 +76,20 @@ impl RequestCtx {
         unsafe { str_from_ptr(sub, len) }
     }
 
-    pub fn param(*self, idx: usize) -> &self.raw_ptr str {
-        self.route.param_str(self.path(), idx)
+    pub fn param(*self, name: str) -> &self.route ?str {
+        self.route.param(name)
+    }
+
+    pub fn parse(*self, comptime T: Type, name: str) -> !WebErr T
+    where requires T :- FromStr
+    {
+        self.route.parse(T, name)! { _ => return error WebErr.BadRequest, }
+    }
+
+    pub fn json(*self, comptime T: Type) -> !WebErr T
+    where requires T :- JsonDecode
+    {
+        from_json_str(T, self.body())! { _ => return error WebErr.BadRequest, }
     }
 }
 
@@ -219,6 +231,53 @@ impl ResponseWriter {
         self.bytes_sent.* = head.len();
         self.status_sent.* = 200u16;
         SseWriter { reactor_ctx: self.reactor_ctx.*, stream: self.stream.* }
+    }
+}
+
+pub typealias Handler = fn(*RequestCtx, *ResponseWriter) -> #AsyncRuntimeOps !WebErr bool;
+
+pub struct Router {
+    routes: RadixRouter,
+    handlers: Vec<Handler>,
+}
+
+impl Router {
+    pub fn new() -> Self {
+        Self { routes: RadixRouter.new(), handlers: Vec<Handler>.new() }
+    }
+
+    pub fn add(*self, method: Method, comptime pattern: str, handler: Handler) -> !RouteErr void
+    where outcomes modify(self) and connect(pattern, self) and read(pattern)
+        and kill(self.routes.nodes.buffer(), self.routes.endpoints.buffer(), self.handlers.buffer()) and heap_effect()
+    {
+        self.routes.add_route(method, pattern, self.handlers.len())!;
+        self.handlers.push(handler);
+    }
+
+    pub fn serve_connection(*self, reactor_ctx: usize, stream: *AsyncTcpStream) -> #AsyncRuntimeOps u64 {
+        self.serve_with(reactor_ctx, stream, |req, rw, next| next(req, rw)#)#
+    }
+
+    pub fn serve_with(
+        *self, reactor_ctx: usize, stream: *AsyncTcpStream,
+        middleware: %c fn(*RequestCtx, *ResponseWriter, Handler) -> #AsyncRuntimeOps !WebErr bool,
+    ) -> #AsyncRuntimeOps u64
+    where c: Type.vars.Closure, requires repeatable(middleware)
+    {
+        let handlers = self.handlers;
+        serve_http1_connection(reactor_ctx, stream, self.routes, |req: *RequestCtx, rw: *ResponseWriter| {
+            let handler = handlers.get_ref(req.handler_id()).unwrap().*;
+            middleware(req, rw, handler)# match {
+                cont! => cont,
+                error e => {
+                    if rw.status_sent() == 0u16 and e == WebErr.BadRequest {
+                        rw.keep_alive.* = false;
+                        let _ = rw.send_text(400u16, "Bad Request")#;
+                    }
+                    false
+                },
+            }
+        })#
     }
 }
 

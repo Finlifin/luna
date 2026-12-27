@@ -3,10 +3,9 @@
     observes the same declaration table as the worker that won the slot.
 -}
 use luna_base.{DeclId, emit_diag}
-use luna_elab.{ElabErr, UnitInput}
+use luna_elab.UnitInput;
 use luna_fcu.{AnalUnit, AnalUnitKind, Fcu, ImplIndexBuilder, Observation, PerThread, QueryErr, UnitResult}
 use luna_hir.HirItemTag;
-use luna_pool.TermId;
 use std.prelude.*;
 
 fn kind_for(tag: HirItemTag) -> ?AnalUnitKind {
@@ -29,62 +28,6 @@ fn kind_for(tag: HirItemTag) -> ?AnalUnitKind {
     }
 }
 
-fn header(
-    pt: *PerThread<fc>,
-    input: UnitInput,
-    id: DeclId,
-    kind: AnalUnitKind,
-) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
-    kind match {
-        .nominal_header => luna_elab.elaborate_nominal_header(pt, input, id)#,
-        .trait_header => luna_elab.elaborate_trait_header(pt, input, id)#,
-        .impl_header => luna_elab.elaborate_impl_header(pt, input, id)#,
-        .alias_def => luna_elab.elaborate_typealias(pt, input, id)#,
-        _ => luna_elab.elaborate_decl_sig(pt, input, id)#,
-    }
-}
-
-fn provide_header(
-    pt: *PerThread<fc>,
-    input: UnitInput,
-    id: DeclId,
-    kind: AnalUnitKind,
-) -> !QueryErr UnitResult where quote fc: *Fcu {
-    let owner = input.owner(id).unwrap();
-    pt.observe(Observation.new(.src_header_hash, id.raw_u32().as(u64), owner.header_hash));
-    if owner.item_tag matches .const_def or .static_def {
-        pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), owner.body_hash));
-    }
-
-    var reported = false;
-    let result = header(pt, input, id, kind)# {
-        emit_diag(d) => {
-            if d.severity == .error_sev {
-                reported = true;
-            }
-
-            fc.report(d);
-        },
-    }
-
-    let sig = result! {
-        err => {
-            if not reported {
-                fc.report(err.diagnostic(input.span(owner.node)));
-            }
-
-            return error QueryErr.Failed;
-        },
-    }
-
-    let signature? = luna_pool.TypeId.from_term(fc.pool, sig) else { return error QueryErr.Failed; }
-    return error QueryErr.Failed while not fc.decls.set_signature(id, signature);
-    let digest = fc.declaration_digest(id, sig)! {
-        _ => return error QueryErr.Failed,
-    }
-    UnitResult { handle: sig.raw_u32(), digest: digest }
-}
-
 fn ensure_decl_sig(
     pt: *PerThread<fc>,
     input: UnitInput,
@@ -97,12 +40,12 @@ fn ensure_decl_sig(
             |worker, _key|
                 do {
                     if kind == .decl_sig {
-                        return provide_header(worker, input, id, kind);
+                        return luna_elab.provide_header(worker, input, id, kind);
                     }
                     worker
                         .ensure_unit(
                             AnalUnit.of(kind, id.raw_u32()),
-                            |inner, _key| provide_header(inner, input, id, kind),
+                            |inner, _key| luna_elab.provide_header(inner, input, id, kind),
                         )
                 },
         )

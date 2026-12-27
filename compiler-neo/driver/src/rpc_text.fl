@@ -60,10 +60,16 @@ fn uri(file: str) -> String {
     out
 }
 
-fn project_root(file: str) -> &file str {
+fn project_root(file: str, .vfs: ?*vfs_kit.Vfs = null) -> &file str {
     var dir = Path.new(file).parent();
     while dir is root? do {
-        if std.fs.path_exists(root.join("package.fl").as_str()) {
+        let candidate = root.join("package.fl");
+        let found = if vfs is fs? do {
+            fs.path_exists(candidate.as_str())
+        } else {
+            std.fs.path_exists(candidate.as_str())
+        }
+        if found or file == root.join("umbrella.fl").as_str() {
             return root.as_str();
         }
         dir = root.parent();
@@ -116,15 +122,64 @@ pub fn query_offset(text: str, line: usize, column: usize) -> ?usize {
     offset(text, Position { line: line - 1usize, column: column - 1usize })
 }
 
-fn offset(text: str, position: Position) -> ?usize {
-    var map = SourceMap.new(.line_breaks = .editor);
-    let file = map.add("editor", text);
-    utf16_to_byte(map.ref, file, position)
+fn before(pos: Position, other: Position) -> bool {
+    pos.line < other.line or (pos.line == other.line and pos.column < other.column)
 }
 
+-- Scan from a known UTF-16 position. Both values are character boundaries,
+-- never a half-surrogate or the midpoint of CRLF.
+fn advance(text: str, start: Position, end: Position) -> ?usize {
+    var pos = start;
+    var at = 0usize;
+    var cr = false;
+    for ch in text.chars() {
+        if cr and ch == '\n' {
+            cr = false;
+            at += 1usize;
+            continue;
+        }
+        break while not before(pos, end);
+        cr = ch == '\r';
+        if cr or ch == '\n' {
+            pos.line += 1usize;
+            pos.column = 0usize;
+        } else {
+            pos.column += units(ch);
+        }
+        at += ch.len_utf8();
+    }
+    return null while pos != end;
+    at
+}
+
+fn offset(text: str, position: Position) -> ?usize = advance(text, origin(), position);
+
+fn inserted(start: Position, text: str) -> Position {
+    var pos = start;
+    var cr = false;
+    for ch in text.chars() {
+        if ch == '\n' or ch == '\r' {
+            if ch != '\n' or not cr {
+                pos.line += 1usize;
+            }
+            pos.column = 0usize;
+        } else {
+            pos.column += units(ch);
+        }
+        cr = ch == '\r';
+    }
+    pos
+}
+
+-- A batch of forward edits builds a prefix and keeps the original suffix
+-- untouched. Backward/overlapping edits materialize the intermediate text
+-- before seeking again. Each range still refers to the preceding version.
 fn edits(json: *Json, changes: usize, original: String) -> !RpcErr String {
     return error RpcErr.InvalidParams while json.kind(changes) != .array or json.first(changes).is_none();
     var current = original;
+    var prefix = String.new();
+    var used = 0usize;
+    var cursor = origin();
     var item = json.first(changes);
 
     while item is i? do {
@@ -133,38 +188,58 @@ fn edits(json: *Json, changes: usize, original: String) -> !RpcErr String {
 
         let range? = json.field(i, "range") else {
             current = String.from_str(insert);
+            prefix.clear();
+            used = 0usize;
+            cursor = origin();
             continue;
         }
-
         let begin =
             position(json, json.field(range, "start").ok_or(RpcErr.InvalidParams)!)
                 .ok_or(RpcErr.InvalidParams)!;
         let end =
             position(json, json.field(range, "end").ok_or(RpcErr.InvalidParams)!)
                 .ok_or(RpcErr.InvalidParams)!;
-        var map = SourceMap.new(.line_breaks = .editor);
-        let file = map.add("editor", current.as_str());
-        let left = utf16_to_byte(map.ref, file, begin).ok_or(RpcErr.InvalidParams)!;
-        let right = utf16_to_byte(map.ref, file, end).ok_or(RpcErr.InvalidParams)!;
-        return error RpcErr.InvalidParams while left > right;
+        return error RpcErr.InvalidParams while before(end, begin);
 
-        let s = current.as_str();
+        if before(begin, cursor) {
+            prefix.push_str(current.as_str().slice(used.as(u64), current.len().as(u64)).unwrap());
+            current = prefix;
+            prefix = String.new();
+            used = 0usize;
+            cursor = origin();
+        }
+
+        let s = current.as_str().slice(used.as(u64), current.len().as(u64)).unwrap();
+        let left = advance(s, cursor, begin).ok_or(RpcErr.InvalidParams)!;
+        let rest = s.slice(left.as(u64), s.byte_length()).unwrap();
+        let length = advance(rest, begin, end).ok_or(RpcErr.InvalidParams)!;
         if json.field(i, "rangeLength").is_some() {
             let n = json.natural(i, "rangeLength").ok_or(RpcErr.InvalidParams)!;
             var count = 0usize;
-
-            for ch in s.slice(left.as(u64), right.as(u64)).unwrap().chars() {
-                count += if ch.as_u32() > 0xffffu32 { 2usize } else { 1usize }
+            for ch in rest.slice(0u64, length.as(u64)).unwrap().chars() {
+                count += units(ch);
             }
-
             return error RpcErr.InvalidParams while count != n;
         }
-        var next = String.from_str(s.slice(0u64, left.as(u64)).unwrap());
-        next.push_str(insert);
-        next.push_str(s.slice(right.as(u64), s.byte_length()).unwrap());
-        current = next;
+
+        prefix.push_str(s.slice(0u64, left.as(u64)).unwrap());
+        let join_cr = prefix.as_str().ends_with("\r") and insert.starts_with("\n");
+        prefix.push_str(insert);
+        used += left + length;
+        cursor = inserted(begin, insert);
+        if join_cr or prefix.as_str().ends_with("\r") {
+            -- A CRLF created across either splice boundary changes line
+            -- numbers. Re-establish the cursor from the resulting text.
+            prefix.push_str(rest.slice(length.as(u64), rest.byte_length()).unwrap());
+            current = prefix;
+            prefix = String.new();
+            used = 0usize;
+            cursor = origin();
+        }
     }
-    current
+    return current while used == 0usize and prefix.is_empty();
+    prefix.push_str(current.as_str().slice(used.as(u64), current.len().as(u64)).unwrap());
+    prefix
 }
 
 fn point(out: *String, p: Position) {
@@ -185,14 +260,25 @@ fn range(out: *String, start: Position, end: Position) {
 
 fn origin() -> Position = Position { line: 0usize, column: 0usize }
 
-fn diagnostics(reply: *DriverResponse, only_file: ?str, limit: usize) -> String {
+fn diagnostics(
+    reply: *DriverResponse,
+    only_file: ?str,
+    limit: usize,
+    .indices: ?Slice<usize> = null,
+    .documents: ?*Vec<lsp.Document> = null,
+    .ignore_resolve_errors: bool = false,
+) -> String {
     var out = String.from_str("[");
     var count = 0usize;
     let map = reply.sources;
 
-    for i in 0usize..reply.diagnostics.len() {
+    let n = if indices is batch? do { batch.len() } else { reply.diagnostics.len() }
+    for k in 0usize..n {
         break while count == limit;
+        let i = if indices is batch? do { batch[k].* } else { k }
         let d = reply.diagnostics[i];
+        continue while ignore_resolve_errors and d.code.prefix.* == .error_code
+            and (d.code.number.* matches 4000u16..=4999u16);
         let span = d.primary.*;
         let name = map.name(span.file).unwrap_or("");
         continue while only_file.is_some() and only_file != name;
@@ -260,7 +346,7 @@ fn diagnostics(reply: *DriverResponse, only_file: ?str, limit: usize) -> String 
 
                     written = true;
                     out.push_str("{\"location\":{\"uri\":");
-                    json_quote(out.ref, uri(file).as_str());
+                    json_quote(out.ref, lsp.client_uri(file, documents).as_str());
                     out.push_str(",\"range\":");
                     range(out.ref, from, to);
                     out.push_str("},\"message\":");
@@ -334,4 +420,93 @@ test one_based_query_columns_respect_surrogates_and_crlf {
     std.panic.assert_eq(query_offset(text, 2usize, 3usize), 8usize);
     std.panic.assert(query_offset(text, 2usize, 2usize).is_none());
     std.panic.assert(query_offset(text, 1usize, 0usize).is_none());
+}
+
+test rpc_edits_reseek_after_backtracking_or_crlf_join {
+    do {
+        let changes = Json.parse(
+            "["
+                "{\"range\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":7}},\"rangeLength\":3,\"text\":\"😃\"}"
+                ","
+                "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":3}},\"rangeLength\":3,\"text\":\"xyz\"}"
+                ","
+                "{\"range\":{\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":6}},\"rangeLength\":2,\"text\":\"end\"}"
+            "]",
+        ).unwrap();
+        let updated = edits(changes.ref, 0usize, String.from_str("abc def"));
+        std.panic.assert(updated.unwrap().as_str() == "xyz end");
+    };
+    do {
+        let changes = Json.parse(
+            "["
+                "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":1,\"text\":\"\"}"
+                ","
+                "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":1,\"text\":\"c\"}"
+            "]",
+        ).unwrap();
+        let updated = edits(changes.ref, 0usize, String.from_str("a\rX\nb"));
+        std.panic.assert(updated.unwrap().as_str() == "a\r\nc");
+    };
+    do {
+        let changes = Json.parse(
+            "["
+                "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":0}},\"rangeLength\":0,\"text\":\"\\n\"}"
+                ","
+                "{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":1,\"text\":\"c\"}"
+            "]",
+        ).unwrap();
+        let updated = edits(changes.ref, 0usize, String.from_str("a\rb"));
+        std.panic.assert(updated.unwrap().as_str() == "a\r\nc");
+    };
+    do {
+        let changes = Json.parse(
+            "["
+                "{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":1,\"character\":0}},\"rangeLength\":4,\"text\":\"\\n\"}"
+                ","
+                "{\"range\":{\"start\":{\"line\":1,\"character\":1},\"end\":{\"line\":1,\"character\":1}},\"rangeLength\":0,\"text\":\"!\"}"
+            "]",
+        ).unwrap();
+        let updated = edits(changes.ref, 0usize, String.from_str("a😃\r\nb"));
+        std.panic.assert(updated.unwrap().as_str() == "a\nb!");
+    };
+    do {
+        let changes = Json.parse(
+            "["
+                "{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":0,\"character\":3}},\"rangeLength\":1,\"text\":\"hi\"}"
+            "]",
+        ).unwrap();
+        let updated = edits(changes.ref, 0usize, String.from_str("a😃\r\nb"));
+        std.panic.assert(updated matches error RpcErr.InvalidParams);
+    };
+    do {
+        let changes = Json.parse(
+            "["
+                "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"rangeLength\":1,\"text\":\"xx\"}"
+                ","
+                "{\"range\":{\"start\":{\"line\":0,\"character\":2},\"end\":{\"line\":0,\"character\":3}},\"rangeLength\":1,\"text\":\"\"}"
+            "]",
+        ).unwrap();
+        let updated = edits(changes.ref, 0usize, String.from_str("a😃\r\nb"));
+        std.panic.assert(updated matches error RpcErr.InvalidParams);
+    }
+}
+
+test lsp_resolution_filter_only_hides_e4xxx_and_preserves_the_snapshot {
+    var map = SourceMap.new();
+    let id = map.add("/a.fl", "x");
+    let span = luna_base.DiagSpan.new(id, 0u32, 1u32);
+    var diags = Vec<luna_base.CompilerDiag>.new();
+    let numbers = [3999u16, 4000u16, 4999u16, 5000u16];
+    for i in 0usize..numbers.len() {
+        let code = luna_base.DiagCode { prefix: .error_code, number: numbers[i].* }
+        diags.push(luna_base.CompilerDiag.new(code, .error_sev, span, "diagnostic"));
+    }
+    let warning = luna_base.DiagCode { prefix: .warning_code, number: 4005u16 }
+    diags.push(luna_base.CompilerDiag.new(warning, .warning, span, "warning"));
+    let result = DriverResponse { exit_code: 1i32, sources: map, diagnostics: diags, payload: String.new() }
+    let filtered = diagnostics(result.ref, "/a.fl", usize.MAX, .ignore_resolve_errors = true);
+    std.panic.assert(filtered.contains("E3999") and filtered.contains("E5000") and filtered.contains("W4005"));
+    std.panic.assert(not filtered.contains("E4000") and not filtered.contains("E4999"));
+    let all = diagnostics(result.ref, "/a.fl", usize.MAX);
+    std.panic.assert(all.contains("E4000") and all.contains("E4999"));
 }
