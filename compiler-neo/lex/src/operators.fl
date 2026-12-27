@@ -16,6 +16,10 @@ impl:punctuation_scan Cursor {
         self.advance();
         while true {
             let b? = self.peek() else { break; }
+
+            -- A comment or arrow starts its own token even in a run of
+            -- otherwise valid suffix bytes.
+            break while b == 45u8 and (self.following() matches '-'? or '>'?);
             break while not is_valid_op_postfix_byte(b);
             self.pos.* += 1usize;
         }
@@ -45,14 +49,6 @@ impl:punctuation_scan Cursor {
         let ch = self.here().unwrap();
         ch match {
             '-' if self.following() == '>' => {
-                let start = self.pos.*;
-                let separated = self.separated(.sep_minus)!;
-
-                if separated.is_some() {
-                    return (self.pos.* - start == 2usize)
-                        .select(TokenKind.punct_arrow, TokenKind.sep_minus);
-                }
-
                 self.pos.* += 2usize;
                 return .punct_arrow;
             },

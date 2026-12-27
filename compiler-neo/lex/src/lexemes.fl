@@ -37,7 +37,7 @@ fn check_kinds(source: str, expected: Array<TokenKind, N>) where N: usize {
 test operator_boundaries {
     check_kinds(
         "a ->> b ->+ c ->* d -> e",
-        [K.ident, K.sep_minus, K.ident, K.sep_minus, K.ident, K.sep_minus, K.ident, K.punct_arrow, K.ident],
+        [K.ident, K.punct_arrow, K.punct_gt, K.ident, K.punct_arrow, K.punct_plus, K.ident, K.punct_arrow, K.punct_star, K.ident, K.punct_arrow, K.ident],
     );
     check_kinds(
         "Vec<Vec<usize>>",
@@ -99,7 +99,16 @@ test numeric_boundaries {
     );
 }
 
+test reserved_delimiters_win_over_operator_suffixes {
+    check_kinds("x ->-- trailing\ny", [K.ident, K.punct_arrow, K.ident]);
+    check_kinds("x +-- trailing\ny", [K.ident, K.punct_plus, K.ident]);
+    check_kinds("x +-> y", [K.ident, K.punct_plus, K.punct_arrow, K.ident]);
+}
+
 test quotes_and_views {
+    check_kinds("char 'a' char '\"' char '🦀'", [K.ident, K.lit_char, K.ident, K.lit_char, K.ident, K.lit_char]);
+    check_kinds("Foo {}'a'b", [K.ident, K.punct_lbrace, K.punct_rbrace, K.punct_quote, K.ident, K.punct_quote, K.ident]);
+    check_kinds("Foo {}'a'", [K.ident, K.punct_lbrace, K.punct_rbrace, K.lit_char]);
     check_kinds("value'drop_outcomes", [K.ident, K.punct_quote, K.ident]);
     check_kinds("值 {- middle -}'a'b", [K.ident, K.punct_quote, K.ident, K.punct_quote, K.ident]);
     check_kinds("ptr.*'old", [K.ident, K.punct_dot, K.punct_star, K.punct_quote, K.ident]);

@@ -130,9 +130,20 @@ impl:literal_scan Cursor {
 
     fn character(*self) -> !LexicalErr TokenKind {
         let start = self.pos.*;
+        let attached = self.operand.* and not self.preceded_by_space();
         self.advance();
-        if self.operand.* and self.previous.* != TokenKind.punct_rbrace {
-            return .punct_quote;
+
+        -- A type or macro argument can be followed by a character.
+        -- With no separator a one-letter view can instead start a chain,
+        -- including on a braced expression. Look past exactly one scalar.
+        if attached and self.starts_identifier() and self.following() == '\'' {
+            self.advance();
+            self.advance();
+            if self.starts_identifier() {
+                self.pos.* = start + 1usize;
+                return .punct_quote;
+            }
+            return .lit_char;
         }
 
         if self.eat('\\') {
