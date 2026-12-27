@@ -89,6 +89,46 @@ pub fn run(left: *u32, right: *u32) -> RETURN_TYPE {
         check(name, &src, usize::from(error.is_some()), error.as_slice());
     }
 
+    // The abstract allocator state in realloc_effect can force a fallback
+    // for read/write projections. It cannot add connections between the
+    // two graphs merely because they could hold each other's pointers.
+    let graphs = r#"use std.prelude.*;
+use std.mem.realloc_effect;
+struct Graph { data: Vec<u32>, borrowed: *u32, }
+impl Graph {
+    pub spec fn mutate_outcomes(*self) -> MemoryEffect =
+        realloc_effect(self, self.data.buffer(), DefaultAllocator.default);
+}
+struct Frame { graph: Graph, }
+pub fn edit(lhs: *Graph, rhs: *Graph)
+where outcomes lhs.mutate_outcomes() and rhs.mutate_outcomes()
+{
+    lhs.data.push(3u32);
+    rhs.data.push(4u32);
+}
+pub fn run(left: *Frame, right: *Frame)
+where outcomes left.graph.mutate_outcomes() and right.graph.mutate_outcomes() and modify(left, right)
+{
+    edit(left.graph, right.graph);
+}
+"#;
+    check("independent_graphs", graphs, 0, &[]);
+    check(
+        "declared_graph_connection",
+        &graphs.replace(
+            "and rhs.mutate_outcomes()",
+            "and rhs.mutate_outcomes() and connect(lhs, rhs)",
+        ),
+        1,
+        &["E7301", "connect(left, right)"],
+    );
+    check(
+        "undeclared_graph_connection",
+        &graphs.replace("lhs.data.push(3u32);", "lhs.borrowed.* = rhs.borrowed.*;"),
+        1,
+        &["E7301", "connect(rhs.borrowed.*, lhs)"],
+    );
+
     let cache = r#"use std.prelude.*;
 struct Plane { pixels: Vec<u8> }
 struct Cache { plane: Plane, index: Vec<u8> }

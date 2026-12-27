@@ -25552,12 +25552,20 @@ fn classify_container_store(
     }
     // Concrete stores across a checked interface require a connect
     // clause. That edge has already been relocated above. A declared
-    // write alone (for example, copying bytes into an existing slice)
-    // does not attach the source view to the destination. Keep Rule A
-    // for polymorphic value transfer and Rule B for opaque signatures.
-    if let Some(sig) = fcu.decls.sigs.get(callee_decl.0)
-        && SignatureGuarantee::decode(fcu.pool.extra_slice(sig.result_guarantees))
-            .any(|g| matches!(g, SignatureGuarantee::Write(slot,_) if slot==dst_slot))
+    // write or kill alone does not attach the source view to the
+    // destination. An abstract access (such as allocator state) may
+    // prevent encoding the access list as concrete Write projections.
+    // The explicit outcomes bound still applies in that case. Keep
+    // Rule A for value transfer and Rule B for opaque signatures.
+    if fcu
+        .decls
+        .contracts
+        .get(callee_decl.0)
+        .is_some_and(|contract| !contract.outcomes.is_empty())
+        || fcu.decls.sigs.get(callee_decl.0).is_some_and(|sig| {
+            SignatureGuarantee::decode(fcu.pool.extra_slice(sig.result_guarantees))
+                .any(|g| matches!(g, SignatureGuarantee::Write(slot, _) if slot == dst_slot))
+        })
     {
         return ContainerStoreKind::None;
     }
