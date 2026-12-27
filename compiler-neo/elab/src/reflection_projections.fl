@@ -214,12 +214,13 @@ fn argument_semantic(args: Slice<Argument>, index: usize) -> ?TermId {
 -- calling `bindings.field_ptr(base, self.raw_name)` or `VariantFieldOf.ptr`
 -- calling `bindings.enum_variant_field_ptr(E, base, self.raw_variant_index, self.raw_field_index)`).
 fn forward_arg(
-    state: *Expressions<fc, Phase>,
-    n: HirNode,
+    fc: *Fcu,
+    dest: *luna_body_ir.BodyIrBuilder,
+    span: luna_base.ItemRelSpan,
     callee_body: *luna_body_ir.BodyIr,
     callee_expr: ExprId,
     caller_args: Slice<Argument>,
-) -> ?ExprId where quote fc: *Fcu, Phase: Type {
+) -> ?ExprId {
     var cur = callee_expr;
     while true {
         let v = BodyExprView<.body = callee_body> { id: cur }
@@ -245,20 +246,20 @@ fn forward_arg(
                 sem
             } else {
                 let actual = argument(caller_args, slot.index()).ok()?;
-                constant_term(fc, state.unit.*.body.body, actual)?
+                constant_term(fc, dest.body, actual)?
             }
             return null while fc.pool.tag_of(raw) != RawTermTag.val_nominal;
             let field_word = fc.pool.extra_word(raw, 3usize + index.as(usize))?;
             let field_term = TermId.from_raw(field_word)?;
             let tag = fc.pool.tag_of(field_term);
             if tag == RawTermTag.val_symbol {
-                return state.emit(n, RawOp.lit_sym, fc.pool.data_of(field_term).as(u64), ty(TermId.ty_symbol));
+                return dest.push_expr(RawOp.lit_sym, fc.pool.data_of(field_term).as(u64), ty(TermId.ty_symbol), .span = span);
             }
             if tag == RawTermTag.val_int {
                 let raw_val = fc.pool.data_of(field_term);
                 let signed = raw_val'bitvec.as(i32);
                 return null while signed < 0i32;
-                return state.emit(n, RawOp.lit_u64, signed.as(u64), ty(TermId.ty_usize));
+                return dest.push_expr(RawOp.lit_u64, signed.as(u64), ty(TermId.ty_usize), .span = span);
             }
             null
         },
@@ -287,14 +288,15 @@ fn constant_term(fc: *Fcu, body: *luna_body_ir.BodyIr, id: ExprId) -> ?TermId {
 
 -- Specialize a single-call wrapper over a reflection projection binding
 -- (such as `FieldOf.ptr` or `VariantFieldOf.ptr`), whether local or mounted.
-fn specialize_forwarding_wrapper(
+fn forwarding_projection(
     state: *Expressions<fc, Phase>,
-    n: HirNode,
+    dest: *luna_body_ir.BodyIrBuilder,
+    span: luna_base.ItemRelSpan,
     file: UnitInput,
     decl: DeclId,
     caller_args: Slice<Argument>,
-    out: TypeRef,
-) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
+    mapped: *Vec<Argument>,
+) -> ?Projection where quote fc: *Fcu, Phase: Type {
     return null while sigs.is_comptime_decl(fc, decl);
     let owned? = sigs.load_owned_body(fc, decl) else { return null; }
     let root? = expr_stage.query_root(owned.ref) else { return null; }
@@ -347,24 +349,90 @@ fn specialize_forwarding_wrapper(
     return null while not (op matches .record or .product or .variant or .variant_index);
     return null while root != inner and op == .variant_index;
 
-    let mark = state.unit.*.body.checkpoint();
-    var mapped = Vec<Argument>.new();
     for i in 0usize..callee_args.len() {
         let (param_idx, inner_expr) = callee_args.get(i).unwrap();
         if op == .variant and param_idx == 0usize {
             continue;
         }
-        let forwarded? = forward_arg(state, n, owned.ref, inner_expr, caller_args) else {
-            state.unit.*.body.rollback(mark);
-            return null;
-        }
+        let forwarded = forward_arg(fc, dest, span, owned.ref, inner_expr, caller_args)?;
         mapped.push(Argument { index: param_idx, source: state.site.*, value: forwarded });
     }
-    let result = specialize_op(state, n, op, mapped.as_slice(), out)!;
-    if result.is_none() {
-        state.unit.*.body.rollback(mark);
+    op
+}
+
+-- A generator can capture the descriptor itself rather than a selector.
+-- Its forwarding call first becomes transparent after capture substitution.
+-- Recheck the selected field in the destination builder, just as for a
+-- captured selector in an existing projection. Preserve opaque calls.
+fn replay_projection(
+    state: *Expressions<fc, Phase>,
+    dest: *luna_body_ir.BodyIrBuilder,
+    span: luna_base.ItemRelSpan,
+    target: ExprId,
+    ids: Slice<ExprId>,
+    flags: ?Slice<usize>,
+    out: TypeRef,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
+    let result? = state.value_operand(out) else { return null; }
+    let tagged = fc.pool.tag_of(result.core) == RawTermTag.optional;
+    return null while not tagged and fc.pool.tag_of(result.core) != RawTermTag.pointer;
+    let inner? = state.operand_type(result) else { return null; }
+    return null while state.pointee(inner).is_none();
+    let body = dest.body;
+    let call = BodyExprView<.body = body> { id: target }
+    let decl = call match {
+        .constant(.function(d)) => d,
+        .call(.function { decl: d, arguments }) if arguments.runtime.is_empty() => d,
+        _ => return null,
     }
-    result
+    let file = state.input.*.for_decl(decl).unwrap_or(state.input.*);
+    var args = Vec<Argument>.new();
+    for i in 0usize..ids.len() {
+        let index = if flags is packed? do {
+            return null while packed[i].* % 256usize != 0usize;
+            packed[i].* / 256usize
+        } else {
+            i
+        }
+        args.push(Argument { index: index, source: state.site.*, value: ids[i].* });
+    }
+    let mark = dest.checkpoint();
+    var mapped = Vec<Argument>.new();
+    let op? = forwarding_projection(state, dest, span, file, decl, args.as_slice(), mapped.ref) else {
+        dest.rollback(mark);
+        return null;
+    }
+    if op == .variant_index or tagged != (op == .variant) {
+        dest.rollback(mark);
+        return null;
+    }
+    let ptr = argument(mapped.as_slice(), tagged.select(1usize, 0usize))!;
+    -- No other runtime argument may be discarded by the replacement.
+    for i in 0usize..ids.len() {
+        continue while ids[i].* == ptr;
+        if constant_term(fc, dest.body, ids[i].*).is_none() {
+            dest.rollback(mark);
+            return null;
+        }
+    }
+    let key = argument(mapped.as_slice(), tagged.select(3usize, 1usize))!;
+    let variant: ?ExprId = if tagged { argument(mapped.as_slice(), 2usize)! } else { null }
+    let source = dest.body.ty_of(ptr).ok_or(ElabErr.InvalidExpression)!;
+    let owner = state.pointee(source).ok_or(ElabErr.TypeMismatch)!;
+    let index? = position(state, dest.body, owner, op, key, variant, result)! else {
+        dest.rollback(mark);
+        return null;
+    }
+    let ordinal = dest.push_expr(RawOp.lit_u64, index.as(u64), ty(TermId.ty_usize), .span = span);
+    if variant is tag? do {
+        let n = constant(fc, dest.body, tag, RawTermTag.val_int).ok_or(ElabErr.InvalidCall)!;
+        let literal = dest.push_expr(RawOp.lit_u64, n.as(u64), ty(TermId.ty_usize), .span = span);
+        let operands = [BodyOperand.expr(literal), BodyOperand.expr(ordinal)];
+        return dest.packet_expr(RawOp.enum_variant_field_ptr, .expr(ptr), operands.as_slice(), out, .span = span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+    }
+    dest.push_expr(RawOp.field_ptr, pack2(ptr.raw_u32(), ordinal.raw_u32()), out, .span = span)
 }
 
 fn emit(
@@ -676,7 +744,18 @@ fn specialize(
     if resolve_binding(fc, file, decl) is op? do {
         return specialize_op(state, n, op, args, out);
     }
-    specialize_forwarding_wrapper(state, n, file, decl, args, out)
+    let dest = state.unit.*.body;
+    let mark = dest.checkpoint();
+    var mapped = Vec<Argument>.new();
+    let op? = forwarding_projection(state, dest, n.span, file, decl, args, mapped.ref) else {
+        dest.rollback(mark);
+        return null;
+    }
+    let result = specialize_op(state, n, op, mapped.as_slice(), out)!;
+    if result.is_none() {
+        dest.rollback(mark);
+    }
+    result
 }
 
 fn specialize_op(
@@ -942,6 +1021,8 @@ test mounted_field_ptr_and_forwarding_wrapper_specialize_across_packages {
         "pub pure comptime fn make_field(comptime S: Type, comptime name: Symbol) -> FieldOf<S> { "
         "    FieldOf<S> { raw_name: name } "
         "} "
+        "comptime fn access(f: FieldOf<Pair>) -> < src:*Pair |- Type.vars.Any > { '(f.ptr(src)) } "
+        "fn caller_splice(p: *Pair) -> &p *u32 { ~[src=p]<access(make_field(Pair, .b))> } "
         "fn caller_direct(p: *Pair) -> &p *u32 { field_ptr(p, .b) } "
         "fn caller_wrapper(p: *Pair) -> &p *u32 { "
         "    const f = make_field(Pair, .b); "
@@ -968,11 +1049,15 @@ test mounted_field_ptr_and_forwarding_wrapper_specialize_across_packages {
         let s_fp = up.ref.strings.intern("field_ptr").unwrap();
         let s_ptr = up.ref.strings.intern("ptr").unwrap();
         let s_mf = up.ref.strings.intern("make_field").unwrap();
+        let s_acc = up.ref.strings.intern("access").unwrap();
+        let s_cs = up.ref.strings.intern("caller_splice").unwrap();
         let s_cd = up.ref.strings.intern("caller_direct").unwrap();
         let s_cw = up.ref.strings.intern("caller_wrapper").unwrap();
         var fp_decl = uin.decl(0usize).unwrap();
         var ptr_decl = uin.decl(0usize).unwrap();
         var mf_decl = uin.decl(0usize).unwrap();
+        var acc_decl = uin.decl(0usize).unwrap();
+        var cs_decl = uin.decl(0usize).unwrap();
         var cd_decl = uin.decl(0usize).unwrap();
         var cw_decl = uin.decl(0usize).unwrap();
         for i in 0usize..uin.range.len_usize() {
@@ -981,6 +1066,8 @@ test mounted_field_ptr_and_forwarding_wrapper_specialize_across_packages {
             if o.name == s_fp { fp_decl = d; }
             if o.name == s_ptr { ptr_decl = d; }
             if o.name == s_mf { mf_decl = d; }
+            if o.name == s_acc { acc_decl = d; }
+            if o.name == s_cs { cs_decl = d; }
             if o.name == s_cd { cd_decl = d; }
             if o.name == s_cw { cw_decl = d; }
         }
@@ -998,6 +1085,20 @@ test mounted_field_ptr_and_forwarding_wrapper_specialize_across_packages {
                 luna_base.emit_diag(d) => std.panic.panic("mf {} {}", d.code.number, d.message.as_str()),
             }
             mf_b.unwrap();
+            let published = freeze.elaborate_and_publish_body(pt.ref, uin, acc_decl)# {
+                luna_base.emit_diag(d) => std.panic.panic("access {} {}", d.code.number, d.message.as_str()),
+            }
+            published.unwrap();
+
+            -- Only the receiving builder has the frozen descriptor. The
+            -- captured forwarding call must retain the selected field.
+            let copied = freeze.elaborate_fn_body(pt.ref, uin, cs_decl)# {
+                luna_base.emit_diag(d) => std.panic.panic("splice {} {}", d.code.number, d.message.as_str()),
+            }
+            let staged = copied.unwrap();
+            std.panic.assert(expr_tests.contains(staged.ref, RawOp.field_ptr));
+            std.panic.assert(not expr_tests.contains(staged.ref, RawOp.call_simple));
+
             let cd_b = freeze.elaborate_fn_body(pt.ref, uin, cd_decl)# {
                 luna_base.emit_diag(d) => std.panic.panic("cd {} {}", d.code.number, d.message.as_str()),
             }

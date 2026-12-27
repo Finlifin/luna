@@ -1991,6 +1991,11 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 for i in arguments.start_usize()..arguments.end_usize() {
                     arg_ids.push(self.copy_node(self.extra(i)!)!);
                 }
+                if reflection_projections.replay_projection(
+                    self.caller.*, self.dest.*, self.span.*, raw_target, arg_ids.as_slice(), null, t,
+                )! is projected? do {
+                    return projected;
+                }
                 let target = self.bind_positional_actuals(raw_target, arg_ids.as_slice(), null)!;
                 var words = Vec<BodyOperand>.new();
                 words.push(.word(arguments.len()));
@@ -2009,6 +2014,14 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     arg_indices.push(self.extra(pos)!.as(usize));
                     arg_ids.push(self.copy_node(self.extra(pos + 1usize)!)!);
                     pos += 2usize;
+                }
+                if environments.is_empty() and bindings.is_empty() {
+                    if reflection_projections.replay_projection(
+                        self.caller.*, self.dest.*, self.span.*, raw_target,
+                        arg_ids.as_slice(), arg_indices.as_slice(), t,
+                    )! is projected? do {
+                        return projected;
+                    }
                 }
                 let target =
                     self.bind_positional_actuals(raw_target, arg_ids.as_slice(), arg_indices.as_slice())!;
