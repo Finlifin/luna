@@ -287,7 +287,7 @@ fn try_promote_region(
     ctx: *PromoteCtx<.A = A, .allocator = alloc>,
     slot_env: *Vec<?FlowValId, .A = A, .allocator = alloc>,
     slot_tys: *Vec<TypeId, .A = A, .allocator = alloc>,
-    outer_read_after: Slice<bool>,
+    outer_read_after: *Vec<bool, .A = A, .allocator = alloc>,
     depth: usize,
 ) -> ![AllocErr, FlowErr] void
 where
@@ -400,7 +400,7 @@ where
                     continue;
                 }
 
-                var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after.as_slice())!;
                 collect_read_slots_in_region_from(
                     graph,
                     rid,
@@ -421,7 +421,7 @@ where
                     ctx,
                     t_env.ref,
                     t_tys.ref,
-                    read_after.as_slice(),
+                    read_after.ref,
                     depth + 1usize,
                 )!;
                 try_promote_region(
@@ -430,7 +430,7 @@ where
                     ctx,
                     e_env.ref,
                     e_tys.ref,
-                    read_after.as_slice(),
+                    read_after.ref,
                     depth + 1usize,
                 )!;
 
@@ -605,7 +605,7 @@ where
                 var arms = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
                 let arms_ok = collect_gamma_switch_arms(graph, nid, arms.ref)!;
                 if arms_ok and not arms.is_empty() {
-                    var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                    var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after.as_slice())!;
                     collect_read_slots_in_region_from(
                         graph,
                         rid,
@@ -628,7 +628,7 @@ where
                             ctx,
                             a_env.ref,
                             a_tys.ref,
-                            read_after.as_slice(),
+                            read_after.ref,
                             depth + 1usize,
                         )!;
                         for s in 0usize..n_slots {
@@ -779,7 +779,7 @@ where
                 -- before any private tail (e.g. a byte-offset induction).
                 let visible = k0.min(pkt.val_out_tys.len_usize());
 
-                var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after.as_slice())!;
                 collect_read_slots_in_region_from(
                     graph,
                     rid,
@@ -865,7 +865,7 @@ where
                     ctx,
                     b_env.ref,
                     b_tys.ref,
-                    body_outer_read.as_slice(),
+                    body_outer_read.ref,
                     depth + 1usize,
                 )!;
 
@@ -982,7 +982,7 @@ where
 
             .seq_node or .handle_scope => {
                 if owned_child_region_of(graph, nid) is cr? do {
-                    var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                    var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after.as_slice())!;
                     collect_read_slots_in_region_from(
                         graph,
                         rid,
@@ -997,7 +997,7 @@ where
                         ctx,
                         slot_env,
                         slot_tys,
-                        read_after.as_slice(),
+                        read_after.ref,
                         depth + 1usize,
                     )!;
                 }
@@ -1122,7 +1122,7 @@ where
                 root_rid,
                 slots.ref,
                 defined.ref,
-                empty_outer.as_slice(),
+                empty_outer.ref,
                 0usize,
             )!;
         pass += 1usize;
@@ -1171,7 +1171,7 @@ where
         ctx.ref,
         slot_env.ref,
         slot_tys.ref,
-        empty_outer.as_slice(),
+        empty_outer.ref,
         0usize,
     )!;
     let fwd = try_forward_local_slot_stores(graph, pointer_bytes)!;

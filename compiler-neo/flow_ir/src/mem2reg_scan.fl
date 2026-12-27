@@ -539,7 +539,7 @@ fn verify_dominating_defs_in_region(
     rid: FlowRegionId,
     slots: *Vec<SlotInfo, .A = A, .allocator = alloc>,
     defined: *Vec<bool, .A = A, .allocator = alloc>,
-    outer_read_after: Slice<bool>,
+    outer_read_after: *Vec<bool, .A = A, .allocator = alloc>,
     depth: usize,
 ) -> !AllocErr bool
 where
@@ -589,7 +589,7 @@ where
                         if er_opt is er? do {
                             let trow? = graph.region_row(tr) else { continue; }
                             let erow? = graph.region_row(er) else { continue; }
-                            var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                            var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after.as_slice())!;
                             collect_read_slots_in_region_from(
                                 graph,
                                 rid,
@@ -642,7 +642,7 @@ where
                                     tr,
                                     slots,
                                     t_def.ref,
-                                    read_after.as_slice(),
+                                    read_after.ref,
                                     depth + 1usize,
                                 )!;
                             if t_rej {
@@ -654,7 +654,7 @@ where
                                     er,
                                     slots,
                                     e_def.ref,
-                                    read_after.as_slice(),
+                                    read_after.ref,
                                     depth + 1usize,
                                 )!;
                             if e_rej {
@@ -691,7 +691,7 @@ where
                             break;
                         }
                     }
-                    var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                    var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after.as_slice())!;
                     collect_read_slots_in_region_from(
                         graph,
                         rid,
@@ -740,7 +740,7 @@ where
                                 arms[ai].*,
                                 slots,
                                 a_def.ref,
-                                read_after.as_slice(),
+                                read_after.ref,
                                 depth + 1usize,
                             )!;
                         if a_rej {
@@ -770,7 +770,7 @@ where
                         let theta_compatible =
                             pkt.val_in.len_usize() == k0 and brow.results.len_usize() == 1usize + k0;
 
-                        var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                        var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after.as_slice())!;
                         collect_read_slots_in_region_from(
                             graph,
                             rid,
@@ -830,7 +830,7 @@ where
                                 br,
                                 slots,
                                 b_def.ref,
-                                body_outer_read.as_slice(),
+                                body_outer_read.ref,
                                 depth + 1usize,
                             )!;
                         if b_rej {
@@ -846,7 +846,7 @@ where
             },
             .seq_node or .handle_scope => {
                 if owned_child_region_of(graph, nid) is cr? do {
-                    var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                    var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after.as_slice())!;
                     collect_read_slots_in_region_from(
                         graph,
                         rid,
@@ -861,7 +861,7 @@ where
                             cr,
                             slots,
                             defined,
-                            read_after.as_slice(),
+                            read_after.ref,
                             depth + 1usize,
                         )!;
                     if c_rej {

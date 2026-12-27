@@ -228,7 +228,7 @@ fn normalize_int_binary_aux0(code: u32, ty: TypeId) -> u32 {
 -- 收集一组子区域节点触及的全部去重 StateChainId，用于透传至外层 gamma_branch / theta_loop 状态边
 fn collect_nodes_touched_chains(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    node_ids: Slice<u32>,
+    node_ids: *Vec<u32, .A = A, .allocator = alloc>,
     out_chains: *Vec<StateChainId, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
 where
@@ -626,8 +626,8 @@ where
 
                 -- 汇总 then/else 两臂触及的所有状态链并透传至子区域与外层 gamma_branch！
                 var gamma_chains = Vec<StateChainId, .A = A, .allocator = alloc>.new();
-                collect_nodes_touched_chains(graph, then_nodes.as_slice(), gamma_chains.ref)!;
-                collect_nodes_touched_chains(graph, else_nodes.as_slice(), gamma_chains.ref)!;
+                collect_nodes_touched_chains(graph, then_nodes.ref, gamma_chains.ref)!;
+                collect_nodes_touched_chains(graph, else_nodes.ref, gamma_chains.ref)!;
                 var gamma_chain_words = Vec<u32, .A = A, .allocator = alloc>.new();
                 for ci in 0usize..gamma_chains.len() {
                     gamma_chain_words.try_push(gamma_chains[ci].*.raw_u32())!;
@@ -800,7 +800,7 @@ where
 
                 -- 汇总循环体触及的所有状态链并透传至 Theta 子区域与外层 theta_loop！
                 var theta_chains = Vec<StateChainId, .A = A, .allocator = alloc>.new();
-                collect_nodes_touched_chains(graph, body_nodes.as_slice(), theta_chains.ref)!;
+                collect_nodes_touched_chains(graph, body_nodes.ref, theta_chains.ref)!;
                 var theta_chain_words = Vec<u32, .A = A, .allocator = alloc>.new();
                 for ci in 0usize..theta_chains.len() {
                     theta_chain_words.try_push(theta_chains[ci].*.raw_u32())!;

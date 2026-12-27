@@ -560,7 +560,7 @@ where
 fn try_build_slp_subtree(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     region: FlowRegionId,
-    reg_nodes: Slice<FlowNodeId>,
+    reg_nodes: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
     vals: Slice<FlowValId>,
     elem_bytes: u32,
     seed_store_pos: Slice<usize>,
@@ -609,7 +609,7 @@ where
         match_contiguous_loads(
             graph,
             region,
-            reg_nodes,
+            reg_nodes.as_slice(),
             vals,
             elem_bytes,
             seed_store_pos,
@@ -660,7 +660,7 @@ where
             all_not = false;
             break;
         }
-        if find_node_pos(reg_nodes, nid).is_none() {
+        if find_node_pos(reg_nodes.as_slice(), nid).is_none() {
             all_not = false;
             break;
         }
@@ -757,7 +757,7 @@ where
                 all_fneg = false;
                 break;
             }
-            if find_node_pos(reg_nodes, nid).is_none() {
+            if find_node_pos(reg_nodes.as_slice(), nid).is_none() {
                 all_fneg = false;
                 break;
             }
@@ -862,7 +862,7 @@ where
         let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
         return null while contains_nid(alu_nids.as_slice(), nid)
             or contains_nid(absorbed_alu.as_slice(), nid);
-        return null while find_node_pos(reg_nodes, nid).is_none();
+        return null while find_node_pos(reg_nodes.as_slice(), nid).is_none();
         let hot? = graph.hot_row(nid) else { return null; }
         return null while hot.flags.is_dead
             or hot.flags.has_state_edge
@@ -1389,7 +1389,7 @@ where
                 try_build_slp_subtree(
                     graph,
                     region,
-                    reg_nodes.as_slice(),
+                    reg_nodes.ref,
                     seed_vals.as_slice(),
                     eb,
                     seed_store_pos.as_slice(),

@@ -2086,7 +2086,7 @@ fn try_splice_single_region(
     parent_rid: FlowRegionId,
     owner_nid: FlowNodeId,
     taken_rid: FlowRegionId,
-    untaken_rids: Slice<FlowRegionId>,
+    input: Slice<FlowRegionId>,
 ) -> ![AllocErr, FlowErr] bool
 where
     A: Type,
@@ -2099,6 +2099,8 @@ where
     let loop_body = graph.op_of(owner_nid) == FlowOpKind.theta_loop;
     let input_base = if loop_body { 0usize } else { 1usize }
     let output_base = if loop_body { 1usize } else { 0usize }
+    var untaken_rids = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+    untaken_rids.try_extend_from_slice(input)!;
     let n_args = taken_row.args.len_usize();
     return false while pkt.val_in.len_usize() < input_base + n_args;
     return false while taken_row.results.len_usize() < output_base;
@@ -2812,7 +2814,7 @@ where
 
 fn try_cse_dominated_loads(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    region_exec: Slice<bool>,
+    region_exec: *Vec<bool, .A = A, .allocator = alloc>,
     report: *SccpReport,
 ) -> ![AllocErr, FlowErr] bool
 where
@@ -3002,7 +3004,7 @@ where
 
     -- 2c. Dominating scalar `mem_load` CSE across branches and loops (HO-DOSL separated).
     if cfg.enable_path_refinement {
-        let cse_hit = try_cse_dominated_loads(graph, region_exec.as_slice(), report)!;
+        let cse_hit = try_cse_dominated_loads(graph, region_exec.ref, report)!;
         if cse_hit {
             return true;
         }

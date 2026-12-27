@@ -317,7 +317,7 @@ where
 -- dependency order, even when their original regions differ.
 fn try_relocate_before_theta(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    moved: Slice<u32>,
+    input: Slice<u32>,
     parent: FlowRegionId,
     owner: FlowNodeId,
 ) -> ![AllocErr, FlowErr] void
@@ -326,6 +326,8 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    var moved = Vec<u32, .A = A, .allocator = alloc>.new();
+    moved.try_extend_from_slice(input)!;
     return while moved.is_empty();
     var sources = Vec<u32, .A = A, .allocator = alloc>.new();
     for i in 0usize..moved.len() {
@@ -358,7 +360,7 @@ where
     for k in row.nodes.start_usize()..row.nodes.end_usize() {
         let raw = graph.extra_word(k).ok_or(FlowErr.MalformedPacket)!;
         if raw == owner.raw_u32() {
-            nodes.try_extend_from_slice(moved)!;
+            nodes.try_extend_from_slice(moved.as_slice())!;
             inserted = true;
         }
         nodes.try_push(raw)!;

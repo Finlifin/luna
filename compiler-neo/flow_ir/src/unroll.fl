@@ -464,7 +464,9 @@ where
 }
 
 -- 在映射表 `(old_raw -> new_val)` 中查找替换值，未命中则保留原值（循环不变量）
-pub fn lookup_val_remap(keys: Slice<u32>, vals: Slice<FlowValId>, v: FlowValId) -> FlowValId {
+pub fn lookup_val_remap(keys: Slice<u32>, vals: Slice<FlowValId>, v: FlowValId) -> FlowValId
+where outcomes read(keys, vals) and system()
+{
     let raw = v.raw_u32();
     var i = keys.len();
     while i > 0usize {

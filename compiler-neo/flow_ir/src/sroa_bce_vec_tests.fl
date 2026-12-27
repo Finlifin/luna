@@ -118,12 +118,19 @@ fn set_region_states(
     nodes: Slice<u32>,
     results: Slice<u32>,
 ) {
+    -- Snapshot later columns before the first append can grow extra.
+    var saved_state_out = Vec<u32>.new();
+    saved_state_out.extend_from_slice(state_out);
+    var saved_nodes = Vec<u32>.new();
+    saved_nodes.extend_from_slice(nodes);
+    var saved_results = Vec<u32>.new();
+    saved_results.extend_from_slice(results);
     var row = g.region_row(rid).unwrap();
     row.owner_node = owner;
     row.state_in = g.push_extra_words(state_in);
-    row.state_out = g.push_extra_words(state_out);
-    row.nodes = g.push_extra_words(nodes);
-    row.results = g.push_extra_words(results);
+    row.state_out = g.push_extra_words(saved_state_out.as_slice());
+    row.nodes = g.push_extra_words(saved_nodes.as_slice());
+    row.results = g.push_extra_words(saved_results.as_slice());
     tests.expect_flow_void(g.try_update_region_row(rid, row));
 }
 

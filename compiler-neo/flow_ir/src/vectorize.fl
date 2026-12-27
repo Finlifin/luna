@@ -1960,7 +1960,7 @@ fn is_reduction_aux(reds: Slice<ReductionInfo>, nid: FlowNodeId) -> bool {
 -- 查找某个节点是否是地址计算节点（被连续 `mem_load`/`mem_store` 直接消费且无其他用途）
 fn collect_addr_only_nodes(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    body_nodes: Slice<FlowNodeId>,
+    body_nodes: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
     accesses: Slice<MemAccessRecord>,
     out_addr_nodes: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
@@ -1977,7 +1977,7 @@ where
         let mut_ptr? = graph.packet_val_in(pkt, 0usize) else { continue; }
         if not mut_ptr.is_region_arg() {
             if FlowNodeId.from_index(mut_ptr.slot_index()) is pn? do {
-                if slice_contains_nid(body_nodes, pn) and not slice_contains_nid(cand.as_slice(), pn) {
+                if slice_contains_nid(body_nodes.as_slice(), pn) and not slice_contains_nid(cand.as_slice(), pn) {
                     cand.try_push(pn)!;
                 }
 
@@ -1988,7 +1988,7 @@ where
                             if not sv.is_region_arg() {
                                 if FlowNodeId.from_index(sv.slot_index()) is sn? do {
                                     if
-                                        slice_contains_nid(body_nodes, sn)
+                                        slice_contains_nid(body_nodes.as_slice(), sn)
                                             and not slice_contains_nid(cand.as_slice(), sn)
                                     {
                                         let sh? = graph.hot_row(sn) else { continue; }
@@ -2486,7 +2486,7 @@ where
 
     -- 4. 收集纯地址计算节点与验证循环体剩余节点 100% 纯且可 lane-wise 向量化
     var addr_only = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
-    collect_addr_only_nodes(graph, body_nodes.as_slice(), accesses.as_slice(), addr_only.ref)!;
+    collect_addr_only_nodes(graph, body_nodes.ref, accesses.as_slice(), addr_only.ref)!;
 
     -- 检查是否存在标量 `iv_arg` 泄露到非地址/非 IV-step 节点
     for k in 0usize..body_nodes.len() {

@@ -596,7 +596,7 @@ fn try_promote_one_gamma_output(
     parent_rid: FlowRegionId,
     gamma_pos: usize,
     gamma_nid: FlowNodeId,
-    arms: Slice<FlowRegionId>,
+    arms: *Vec<FlowRegionId, .A = A, .allocator = alloc>,
     base_res_len: usize,
     res_idx: usize,
     in_catch: Slice<bool>,
@@ -646,7 +646,7 @@ where
             return false while base_off >= sz;
             return false while not region_is_ancestor_or_eq(graph, rhot.region, arid);
             return false while rhot.region.index() < in_catch.len() and in_catch[rhot.region.index()].*;
-            let (ok, wch) = slot_is_non_escaping_for_gamma(graph, rnid, sz, arms, res_idx, in_catch)!;
+            let (ok, wch) = slot_is_non_escaping_for_gamma(graph, rnid, sz, arms.as_slice(), res_idx, in_catch)!;
             return false while not ok;
             if not contains_nid_slice(watched_slots.as_slice(), rnid) {
                 watched_slots.try_push(rnid)!;
@@ -1222,7 +1222,7 @@ where
                             rid,
                             gpos,
                             nid,
-                            arms.as_slice(),
+                            arms.ref,
                             base_res_len,
                             res_idx,
                             in_catch.as_slice(),

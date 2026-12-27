@@ -18,7 +18,7 @@ use luna_fcu.Fcu;
 use luna_iir.{CodegenInfo, IirInstId}
 use luna_pool.{BitEncoding, EnumRepr, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId}
 use ops.{FlowCmpKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode}
-use std.mem.{AllocErr, Allocator}
+use std.mem.{AllocErr, Allocator, alloc_effect}
 use std.prelude.*;
 
 pub struct EnumTagShape {
@@ -677,9 +677,9 @@ where
     quote alloc: lift *A,
     requires separated(out_nodes, graph.ir_views()),
     outcomes
-        modify(graph, out_nodes, pool, alloc)
+        modify(graph, out_nodes, pool)
             and kill(graph.ir_views(), out_nodes.buffer())
-            and heap_effect(),
+            and alloc_effect(alloc),
 {
     return error FlowErr.UnsupportedIirInst while repr.width == 0u32
         or repr.width > 128u32
@@ -890,9 +890,9 @@ where
     quote alloc: lift *A,
     requires separated(out_nodes, graph.ir_views()),
     outcomes
-        modify(graph, out_nodes, pool, alloc)
+        modify(graph, out_nodes, pool)
             and kill(graph.ir_views(), out_nodes.buffer())
-            and heap_effect(),
+            and alloc_effect(alloc),
 {
     return error FlowErr.UnsupportedIirInst while repr.width == 0u32
         or repr.width > 128u32
@@ -1028,9 +1028,9 @@ where
     quote alloc: lift *A,
     requires separated(out_nodes, graph.ir_views()),
     outcomes
-        modify(graph, out_nodes, pool, alloc)
+        modify(graph, out_nodes, pool)
             and kill(graph.ir_views(), out_nodes.buffer())
-            and heap_effect(),
+            and alloc_effect(alloc),
 {
     if shape.encoding is repr? do {
         return try_emit_discrete_enum_tag_index(
@@ -1089,7 +1089,7 @@ where
     quote alloc: lift *A,
     requires separated(out_nodes, graph.ir_views()),
     outcomes
-        modify(graph, out_nodes, alloc) and kill(graph.ir_views(), out_nodes.buffer()) and heap_effect(),
+        modify(graph, out_nodes) and kill(graph.ir_views(), out_nodes.buffer()) and alloc_effect(alloc),
 {
     emit_raw_enum_tag_load(
         graph,

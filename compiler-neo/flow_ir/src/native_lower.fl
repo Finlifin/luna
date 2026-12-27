@@ -801,8 +801,8 @@ impl UnitSymTable {
     where
         outcomes
             modify(self) and heap_effect() and kill(self.keys.buffer()) and kill(self.syms.buffer())
-                and kill(self.takes_ctx.buffer()) and kill(self.key_slots.buffer())
-                and kill(self.decl_syms.buffer()) and kill(self.decl_takes_ctx.buffer()),
+                and kill(self.takes_ctx.buffer()) and kill(self.key_slots.storage_view())
+                and kill(self.decl_syms.storage_view()) and kill(self.decl_takes_ctx.storage_view()),
     {
         let d = key.decl.index();
         return false while d >= self.decl_syms.len() or self.key_slots.is_empty();

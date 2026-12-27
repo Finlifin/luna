@@ -560,7 +560,7 @@ fn set_arg_map(arg_map: *Vec<?FlowValId>, slot: usize, val: ?FlowValId) {
     arg_map.set(slot, val);
 }
 
-fn restore_arg_map(arg_map: *Vec<?FlowValId>, saved_slots: Slice<usize>, saved_prev: Slice<?FlowValId>) {
+fn restore_arg_map(arg_map: *Vec<?FlowValId>, saved_slots: Slice<usize>, saved_prev: *Vec<?FlowValId>) {
     let n = saved_slots.len();
     for step in 0usize..n {
         let i = n - 1usize - step;
@@ -653,15 +653,15 @@ where
     var saved_prev = Vec<?FlowValId>.new();
     for ai in 0usize..src_row.args.len_usize() {
         let aw? = callee.extra_word(src_row.args.start_usize() + ai) else {
-            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.ref);
             return null;
         }
         let src_afv? = FlowValId.new(aw) else {
-            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.ref);
             return null;
         }
         if not src_afv.is_region_arg() {
-            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.ref);
             return null;
         }
         let mapped: ?FlowValId = if callee.value_type(src_afv) is ty? do {
@@ -670,7 +670,7 @@ where
             caller.alloc_region_arg_val()
         }
         let fresh? = mapped else {
-            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.ref);
             return null;
         }
         let slot = src_afv.slot_index();
@@ -719,7 +719,7 @@ where
             depth + 1u32,
         )!;
     if not cloned_res.ok {
-        restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+        restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.ref);
         return null;
     }
 
@@ -727,16 +727,16 @@ where
     for ri in 0usize..src_row.results.len_usize() {
         let raw_r = callee.extra_word(src_row.results.start_usize() + ri).unwrap();
         let fv? = FlowValId.new(raw_r) else {
-            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.ref);
             return null;
         }
         let mapped? = remap_graph_val(fv, arg_map.as_slice(), val_map.as_slice()) else {
-            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.ref);
             return null;
         }
         res_words.push(mapped.raw_u32());
     }
-    restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+    restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.ref);
 
     let nodes_slice = caller.push_extra_words(child_nids.as_slice());
     let res_slice = caller.push_extra_words(res_words.as_slice());

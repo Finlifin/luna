@@ -26,10 +26,13 @@ fn node(
 fn set_region(
     g: *FlowGraph, rid: FlowRegionId, owner: ?FlowNodeId, nodes: Slice<u32>, results: Slice<u32>,
 ) {
+    -- Snapshot later columns before the first append can grow extra.
+    var saved_results = Vec<u32>.new();
+    saved_results.extend_from_slice(results);
     var row = g.region_row(rid).unwrap();
     row.owner_node = owner;
     row.nodes = g.push_extra_words(nodes);
-    row.results = g.push_extra_words(results);
+    row.results = g.push_extra_words(saved_results.as_slice());
     tests.expect_flow_void(g.try_update_region_row(rid, row));
 }
 
