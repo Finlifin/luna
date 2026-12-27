@@ -369,10 +369,17 @@ where
         deliver_alloc<alloc>(self.write_bits_u64_raw(start, 64u32, bits.as(u64)))
     }
 
-    -- The source remains borrowed. Only the destination can grow.
-    fn try_combine(*self, src: Slice<u64>, bits: usize) -> !AllocErr void where op: WordOp {
-        self.grow_to(bits)!;
-        apply_words<op>(self.as_words(), src);
+    -- Retain the source descriptor across growth. Both word views must
+    -- refer to the current allocation, including for a self operation.
+    fn try_combine(*self, other: *BitSet<.A = B, .allocator = b>) -> !AllocErr void
+    where
+        op: WordOp,
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+    {
+        self.grow_to(other.bit_len())!;
+        apply_words<op>(self.as_words(), other.as_words());
     }
 
     pub fn union_with(*self, other: *BitSet<.A = B, .allocator = b>) -> !DecideAllocErr(alloc) void
@@ -382,7 +389,7 @@ where
         quote b: lift *B,
         outcomes self.grow_effect(alloc) and read(other),
     {
-        deliver_alloc<alloc>(self.try_combine<.merge>(other.as_words(), other.bit_len()))
+        deliver_alloc<alloc>(self.try_combine<.merge>(other))
     }
 
     -- Non-allocating SIMD bitwise OR over the overlapping word prefix (`min(self.word_len, other.word_len)`).
@@ -426,7 +433,7 @@ where
         quote b: lift *B,
         outcomes self.grow_effect(alloc) and read(other),
     {
-        deliver_alloc<alloc>(self.try_combine<.toggle>(other.as_words(), other.bit_len()))
+        deliver_alloc<alloc>(self.try_combine<.toggle>(other))
     }
 
     pub fn is_subset_of(*self, other: *BitSet<.A = B, .allocator = b>) -> bool

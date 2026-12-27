@@ -528,3 +528,18 @@ test run_bitmap_cross_allocator_releases_replaced_buffers {
     }
     check(fixed.live_allocations() == 0usize);
 }
+
+test growing_binary_operations_read_the_current_allocation {
+    var src = BitSet.new();
+    var dst = BitSet.new();
+    let _ = src.set(4097usize);
+    let _ = dst.set(0usize);
+    dst.union_with(src.ref);
+    check(dst.count() == 2usize);
+    check(src.count() == 1usize);
+    dst.union_with(dst.ref);
+    check(dst.count() == 2usize);
+    dst.sym_diff_with(dst.ref);
+    check(dst.count() == 0usize);
+    check(dst.bit_len() == 4098usize);
+}
