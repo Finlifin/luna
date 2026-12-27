@@ -2193,6 +2193,22 @@ fn footprint_index_preserves_order_guards_and_first_concrete_site() {
     assert_eq!(index.site(&entry).expr, ExprId::new(2));
 }
 
+// An incoming callback argument is not a fresh stack slot. It may
+// designate another argument or storage transported by a capture.
+// Keep each nested callback's pairs separate from its parent's.
+struct CallbackAliases {
+    inputs: SmallVec<[ResourceNodeId; 4]>,
+    captures: SmallVec<[ResourceNodeId; 4]>,
+}
+
+impl CallbackAliases {
+    fn may_alias(&self, left: ResourceNodeId, right: ResourceNodeId) -> bool {
+        let a = self.inputs.contains(&left);
+        let b = self.inputs.contains(&right);
+        (a && (b || self.captures.contains(&right))) || (b && self.captures.contains(&left))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SeparatedCallContext {
     callee: DeclId,
@@ -2378,6 +2394,7 @@ struct MemoryVerifier<'a, 'fcu> {
     closure_return_sink: Option<DepSet>,
     /// Resource nodes of pointer/view parameters of the currently evaluated closure body.
     active_closure_param_nodes: SmallVec<[ResourceNodeId; 8]>,
+    callback_aliases: Vec<CallbackAliases>,
     /// Parameter interior-kill entries produced by indirect `WritePtr` overwriting a `Drop`-owning
     /// or `enum` value (`pb.* = Box.new(...)`, `p.* = v`), enforced on unannotated `pub fn` (Issue 0126).
     write_ptr_param_kills: SmallVec<[FootprintEntry; 4]>,
@@ -11224,6 +11241,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 let closure_pre_node_count = closure_state.nodes.len() as u32;
                 let prev_sink = self.closure_return_sink.replace(DepSet::new());
+                self.callback_aliases.push(CallbackAliases {
+                    inputs: closure_param_nodes.clone(),
+                    captures: cap_deps
+                        .iter()
+                        .filter(|d| !d.env_witness)
+                        .map(|d| d.node)
+                        .collect(),
+                });
                 let prev_param_nodes = std::mem::replace(
                     &mut self.active_closure_param_nodes,
                     closure_param_nodes.iter().copied().collect(),
@@ -11256,6 +11281,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 let closure_escaped = self.closure_escaped_arg.take().unwrap_or(false);
                 self.closure_escaped_arg = prev_closure_escaped;
+                self.callback_aliases.pop();
                 self.active_closure_param_nodes = prev_param_nodes;
                 self.active_closure_param_nodes_indexed = prev_param_nodes_indexed;
                 let mut clos_effects = self.active_closure_effects.take().unwrap_or_default();
@@ -17419,6 +17445,176 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    // Follow storage operands through the lexical parameters of a
+    // specification helper. An explicit allocation denotes a sequence
+    // of elements rather than the receiver's inline descriptor.
+    fn callback_storage(
+        &mut self,
+        mut frame: &SpecIrFrame<'_>,
+        mut expr: ExprId,
+        c: SeparatedCallContext,
+    ) -> Option<(u32, TermId)> {
+        let mut element = None;
+        let mut carried = false;
+        loop {
+            if let Some(v) = self.carried_view_operand_in(frame.body, expr) {
+                carried = true;
+                expr = v;
+            }
+            let slot = match frame.body.expr_view(expr) {
+                ExprView::Local(l) if l.index() < frame.body.header.param_count as usize => l.0,
+                ExprView::MemRefCellView { target, range } if range.is_none() => {
+                    expr = target;
+                    continue;
+                }
+                _ if element.is_none() => {
+                    let b = self.element_base(frame.body, expr, true)?;
+                    element = Some(b.element);
+                    b.slot
+                }
+                _ => return None,
+            };
+            if let Some(parent) = frame.parent {
+                expr = *frame.param_args.get(slot as usize)?;
+                frame = parent;
+                continue;
+            }
+            let ty = match slot {
+                _ if carried => TermId::ANY_TYPE,
+                _ if slot != u32::from(c.param_a) && slot != u32::from(c.param_b) => {
+                    TermId::ANY_TYPE
+                }
+                _ => {
+                    if let Some(ty) = element {
+                        return Some((slot, ty));
+                    }
+                    let arg = if slot == u32::from(c.param_a) {
+                        c.arg_a_expr
+                    } else {
+                        c.arg_b_expr
+                    };
+                    if arg.is_none() {
+                        return None;
+                    }
+                    let semantic_pool::TermData::Pointer(ty) =
+                        self.pt.fcu.pool.view(self.body.ty(arg).core)
+                    else {
+                        return None;
+                    };
+                    ty
+                }
+            };
+            return Some((slot, ty));
+        }
+    }
+
+    fn check_callback_clause(
+        &mut self,
+        frame: &SpecIrFrame<'_>,
+        clause: ExprId,
+        c: SeparatedCallContext,
+        stack: &mut SmallVec<[DeclId; 8]>,
+        found: &mut bool,
+    ) -> bool {
+        use semantic_pool::TermData;
+        let mut work = SmallVec::<[ExprId; 4]>::from_slice(&[clause]);
+        while let Some(expr) = work.pop() {
+            if expr.is_none() {
+                return false;
+            }
+            if let Some((l, r)) = self.range_condition(frame.body, expr) {
+                let (Some((a, x)), Some((b, y))) = (
+                    self.callback_storage(frame, l, c),
+                    self.callback_storage(frame, r, c),
+                ) else {
+                    return false;
+                };
+                if (a, b) != (u32::from(c.param_a), u32::from(c.param_b))
+                    && (b, a) != (u32::from(c.param_a), u32::from(c.param_b))
+                {
+                    continue;
+                }
+                let (TermData::Nominal { decl: xd, .. }, TermData::Nominal { decl: yd, .. }) =
+                    (self.pt.fcu.pool.view(x), self.pt.fcu.pool.view(y))
+                else {
+                    return false;
+                };
+                if !crate::provider::excludes_inline_nominal(self.pt, x, yd)
+                    || !crate::provider::excludes_inline_nominal(self.pt, y, xd)
+                {
+                    return false;
+                }
+                *found = true;
+                continue;
+            }
+            match frame.body.expr_view(expr) {
+                ExprView::And(l, r) => work.extend([l, r]),
+                ExprView::Predicate { condition: v, .. }
+                | ExprView::Return(v)
+                | ExprView::Block { result: v, .. }
+                | ExprView::CallPrep { result: v, .. } => work.push(v),
+                ExprView::Call { callee, .. } | ExprView::CallSimple { callee, .. } => {
+                    let Some((decl, spec)) = self.load_spec_callee_body(frame.body, callee, stack)
+                    else {
+                        continue;
+                    };
+                    let mut args = SmallVec::<[ExprId; 4]>::new();
+                    args.resize(spec.header.param_count as usize, ExprId::NONE);
+                    for (i, arg) in view_call_args(frame.body, expr) {
+                        let Some(slot) = args.get_mut(i) else {
+                            return false;
+                        };
+                        *slot = arg;
+                    }
+                    if args.iter().any(|a| a.is_none()) {
+                        return false;
+                    }
+                    let child = frame.child(spec.as_ref().as_ref(), args);
+                    stack.push(decl);
+                    let ok = self.check_callback_clause(&child, spec.root, c, stack, found);
+                    stack.pop();
+                    if !ok {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn callback_input_separated(&mut self, c: SeparatedCallContext) -> bool {
+        let Ok(Some(arc)) = self.provider.body_for(self.pt, VerifyKey::Decl(c.callee)) else {
+            return false;
+        };
+        let frame = SpecIrFrame::root(arc.as_ref().as_ref());
+        let mut found = false;
+        let mut stack = SmallVec::new();
+        // Primitive memory predicates and ordinary boolean spec helpers
+        // occupy distinct ranges of the declaration's checked body.
+        let body = frame.body;
+        let primitive = body.ops.iter().enumerate().filter_map(|(i, op)| {
+            if *op == body_ir::RawOp::PREDICATE
+                && let ExprView::Predicate {
+                    kind: body_ir::PredicateKind::Require,
+                    role: None,
+                    condition,
+                } = body.expr_view(ExprId(i as u32))
+            {
+                Some(condition)
+            } else {
+                None
+            }
+        });
+        let helpers = body.contracts.preconditions_slice(body.extra);
+        for condition in primitive.chain(helpers.iter()) {
+            if !self.check_callback_clause(&frame, condition, c, &mut stack, &mut found) {
+                return false;
+            }
+        }
+        found
+    }
+
     fn verify_separated(
         &mut self,
         state: &TwoGraphState,
@@ -17553,6 +17749,35 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 let r_orig = state.nodes.get(rd.node.0 as usize).map(|n| n.origin);
                 let both_direct =
                     !ld.indirect_deref && !rd.indirect_deref && !ld.loaded_ptr && !rd.loaded_ptr;
+                if ld.node != rd.node
+                    && self
+                        .callback_aliases
+                        .iter()
+                        .any(|frame| frame.may_alias(ld.node, rd.node))
+                    && let Some(c) = call_ctx
+                    && !c.carried_a
+                    && !c.carried_b
+                {
+                    if !self.callback_input_separated(c)
+                        && self.try_mark_reported(
+                            diag_code::SEPARATED_UNPROVEN,
+                            expr,
+                            ld.node.0.wrapping_mul(31) ^ rd.node.0,
+                        )
+                    {
+                        self.emit_error_with_notes(
+                            expr,
+                            None,
+                            diag_code::SEPARATED_UNPROVEN,
+                            format!(
+                                "cannot prove separation in call to `{}`: a callback input may overlap another argument",
+                                self.decl_short_name(c.callee)
+                            ),
+                            Vec::new(),
+                        );
+                    }
+                    continue;
+                }
                 if let Some(c) = call_ctx
                     && (!c.carried_b
                         && self.disjoint_owned_range(
@@ -25402,6 +25627,7 @@ pub fn verify_memory_effects(
         expr_closure_invalidations: FxHashMap::default(),
         closure_return_sink: None,
         active_closure_param_nodes: SmallVec::new(),
+        callback_aliases: Vec::new(),
         write_ptr_param_kills: SmallVec::new(),
         active_handler_frames: Vec::new(),
         sync_trait,

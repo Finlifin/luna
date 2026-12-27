@@ -3980,6 +3980,78 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn closure_buffer_arguments_are_not_fresh_stack_slots() {
+    let dir = fresh_temp_dir("closure-buffer-separation");
+    let source = r#"use std.prelude.*;
+struct Counter { value: u64 }
+struct Entry { addr: usize, version: u64 }
+struct Log { entries: Vec<Entry> }
+fn snapshot(counter: *Counter, log: *Log)
+where requires separated(counter, log.entries.buffer())
+{}
+fn apply(log: *Log, f: %c fn(*Log))
+where c: Type.vars.Closure, requires nonescaping_args(f)
+{
+    f(log);
+}
+fn run(log: *Log, counter: *Counter) {
+    apply(log, |transaction: *Log| {
+        snapshot(counter, transaction);
+    });
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "independent", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let nested = source.replace(
+        "snapshot(counter, transaction);",
+        "apply(transaction, |other: *Log| { snapshot(counter, other); });",
+    );
+    let (errors, diagnostics) = check_case(&dir, "independent_nested", &nested);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let helper = nested
+        .replace("requires separated(counter, log.entries.buffer())", "requires log.accepts(counter)")
+        .replace(
+            "fn snapshot",
+            "impl Log { spec fn accepts(*self, value: MemoryView) -> bool = separated(value, self.entries.buffer()); }\nfn snapshot",
+        );
+    let (errors, diagnostics) = check_case(&dir, "independent_spec", &helper);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let equal = source.replace("Vec<Entry>", "Vec<Counter>");
+    let example = format!(
+        r#"{equal}
+fn example() {{
+    var entries = Vec<Counter>.new();
+    entries.push(Counter {{ value: 42u64 }});
+    var log = Log {{ entries: entries }}
+    let counter = log.ref.entries[0usize];
+    run(log.ref, counter);
+}}
+"#
+    );
+    let captured_local = equal.replace(
+        "fn run(log: *Log, counter: *Counter) {",
+        "fn run(log: *Log) { let counter = log.entries[0usize];",
+    );
+    for (label, invalid) in [
+        ("same", equal),
+        ("helper", helper.replace("Vec<Entry>", "Vec<Counter>")),
+        ("captured_borrow", captured_local),
+        ("nested", nested.replace("Vec<Entry>", "Vec<Counter>")),
+        (
+            "embedded",
+            source.replace("version: u64", "counter: Counter"),
+        ),
+        ("observed", example),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, label, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{label}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
 fn callback_escape_checks_only_connected_sources() {
     let dir = fresh_temp_dir("connected-callback-sources");
     let shared = r#"fn use_worker(f: %c fn(*u32) -> u32) -> u32
