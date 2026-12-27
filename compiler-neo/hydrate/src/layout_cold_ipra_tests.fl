@@ -95,7 +95,10 @@ fn build_single_sec_cgu(
     bb_edges: Slice<BbEdgeSummary>,
     patches: Slice<PatchPointEntry>,
     .role: EntryRole = EntryRole.normal_fn,
-) -> CguProduct {
+) -> CguProduct
+where
+    requires separated(strings.insertion_view(), code),
+{
     let sym = strings.intern(name).unwrap();
     let sec_name = strings.intern(if kind == .text_cold { ".text.cold" } else { ".text" }).unwrap();
     var bytes = Vec<u8>.new();
@@ -790,7 +793,11 @@ fn build_two_sec_cgu(
     sec1_reloc_count: u32,
     .ipra: IpraFnSummary = IpraFnSummary.empty(),
     .patches: Slice<PatchPointEntry> = Slice<PatchPointEntry>.empty(),
-) -> CguProduct {
+) -> CguProduct
+where
+    requires separated(strings.insertion_view(), hot_code),
+    requires separated(strings.insertion_view(), cold_code),
+{
     let sym = strings.intern(name).unwrap();
     let sec_hot = strings.intern(".text").unwrap();
     -- Mimic `emit_mach.fl`: subsection 1 retains owning function name to verify

@@ -169,6 +169,8 @@ fn make_macho_cgu_product(
     relocs: Slice<CompactReloc>,
     .extern_c_imports: bool = false,
 ) -> CguProduct {
+    var bytes = Vec<u8>.with_capacity(code.len());
+    bytes.extend_from_slice(code);
     let exp_sym = strings.intern(export_name).unwrap();
     let sec_name = strings.intern(sec_name_str).unwrap();
     let flags: u8 = if sec_kind matches .text_hot or .text_normal or .text_cold {
@@ -188,8 +190,6 @@ fn make_macho_cgu_product(
             dispatch_hash: Digest128.hash_str(export_name),
         },
     }
-    var bytes = Vec<u8>.with_capacity(code.len());
-    bytes.extend_from_slice(code);
     var rel_vec = Vec<CompactReloc>.with_capacity(relocs.len());
     for i in 0usize..relocs.len() {
         rel_vec.push(relocs[i].*);
@@ -202,7 +202,7 @@ fn make_macho_cgu_product(
         _pad0: 0u8,
         name_str_off: 0u32,
         payload_rel_off: 0u32,
-        byte_len: if sec_kind matches .bss_zero { code.len().as(u32) } else { bytes.len().as(u32) },
+        byte_len: bytes.len().as(u32),
         reloc_start: 0u32,
         reloc_count: relocs.len().as(u32),
         canonical_content_hash: digest,

@@ -192,13 +192,10 @@ where
         outcomes realloc_effect(self, self.extra_view(), alloc) and read(deps),
     {
         let start = self.inputs_extra.len();
-        self.inputs_extra.try_reserve(deps.len())!;
-        for i in 0usize..deps.len() {
-            self.inputs_extra.try_push(deps[i].*)!;
-        }
-        let span? = ExtraSlice.new(start.as(u32), deps.len().as(u32)) else {
+        let span? = ExtraSlice.from_range(start, deps.len()) else {
             return error HydrateErr.BudgetExhausted;
         }
+        self.inputs_extra.try_extend_from_slice(deps)!;
         span
     }
 

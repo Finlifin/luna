@@ -307,7 +307,7 @@ where
         deliver_domain_alloc<alloc>(BaseErr, self.try_generated(text))
     }
 
-    fn try_generated(*self, text: str) -> ![AllocErr, BaseErr] SymId
+    pub fn try_generated(*self, text: str) -> ![AllocErr, BaseErr] SymId
     where
         outcomes realloc_effect(self, self.meta_view(), alloc) and read(text),
     {

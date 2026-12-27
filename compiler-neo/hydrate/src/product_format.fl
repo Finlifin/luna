@@ -171,10 +171,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    out.try_reserve(data.len())!;
-    for i in 0usize..data.len() {
-        out.try_push(data[i].*)!;
-    }
+    out.try_extend_from_slice(data)
 }
 
 fn pad_to_page(out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
@@ -389,7 +386,10 @@ where
     off
 }
 
-fn read_wire_str(strtab: Slice<u8>, off: u32, strings: *StringPool) -> ![AllocErr, ProductErr] SymId {
+fn read_wire_str(strtab: Slice<u8>, off: u32, strings: *StringPool) -> ![AllocErr, ProductErr] SymId
+where
+    outcomes modify(strings) and kill(strings.meta_view()) and heap_effect() and read(strtab),
+{
     let start = off.as(usize);
     let len = read_u32_le(strtab, start)!.as(usize);
     let data_start = start.checked_add(4usize).ok_or(ProductErr.TruncatedBuffer)!;
@@ -398,7 +398,7 @@ fn read_wire_str(strtab: Slice<u8>, off: u32, strings: *StringPool) -> ![AllocEr
     let text = std.text.from_utf8(slice.ref)! {
         _ => return error ProductErr.InvalidUtf8String,
     }
-    strings.try_intern(text)! {
+    strings.try_generated(text)! {
         luna_base.BaseErr.SymbolTableOverflow => return error ProductErr.CountOverflow,
         luna_base.BaseErr.BufferOverflow => return error ProductErr.CountOverflow,
         luna_base.BaseErr.InvalidUtf8Slice => return error ProductErr.InvalidUtf8String,
@@ -814,7 +814,8 @@ pub fn decode_flprod_region0(
     strings: *StringPool,
 ) -> ![AllocErr, ProductErr] DecodedRegion0
 where
-    outcomes strings.intern_outcomes() and read(region0_buf),
+    requires separated(strings.meta_view(), region0_buf),
+    outcomes modify(strings) and kill(strings.meta_view()) and heap_effect() and read(region0_buf),
 {
     let wire = decode_flprod_header(region0_buf)!;
     let r0_len = wire.region0_bytes.as(usize);
@@ -1046,7 +1047,10 @@ pub fn decode_flprod_region1(
     tocs: Slice<SectionToc>,
     reloc_count: u32,
     relocs_rel_off: u32,
-) -> ![AllocErr, ProductErr] DecodedRegion1 {
+) -> ![AllocErr, ProductErr] DecodedRegion1
+where
+    outcomes read(region1_buf, tocs) and heap_effect(),
+{
     var sections = Vec<SectionBlob>.new();
     for i in 0usize..tocs.len() {
         let toc = tocs[i].*;
@@ -1059,7 +1063,7 @@ pub fn decode_flprod_region1(
         let end = start.checked_add(toc.byte_len.as(usize)).ok_or(ProductErr.TruncatedBuffer)!;
         let slice? = region1_buf.slice(start, end) else { return error ProductErr.TruncatedBuffer; }
         var bytes = Vec<u8>.try_with_capacity(slice.len())!;
-        push_slice(bytes.ref, slice)!;
+        bytes.try_extend_from_slice(slice)!;
         sections.try_push(SectionBlob { toc: toc, bytes: bytes })!;
     }
 
@@ -1101,7 +1105,8 @@ pub fn flprod_region2_slice(full_buf: Slice<u8>, wire: FlprodHeader) -> &full_bu
 -}
 pub fn decode_flprod_full(full_buf: Slice<u8>, strings: *StringPool) -> ![AllocErr, ProductErr] CguProduct
 where
-    outcomes strings.intern_outcomes() and read(full_buf),
+    requires separated(strings.meta_view(), full_buf),
+    outcomes modify(strings) and kill(strings.meta_view()) and heap_effect() and read(full_buf),
 {
     let r0 = decode_flprod_region0(full_buf, strings)!;
     let wire = r0.header.wire;

@@ -1475,6 +1475,7 @@ pub fn link_macho64_parallel(
     config: LinkConfig,
 ) -> ![AllocErr, HydrateErr] LinkedMachO64Output
 where
+    requires separated(strings.meta_view(), flprod_buffers'reach),
     outcomes strings.intern_io_outcomes() and read(flprod_buffers, flprod_buffers'reach, config'reach),
 {
     let n = flprod_buffers.len();
@@ -1501,6 +1502,7 @@ pub fn link_macho64_streaming(
     config: LinkConfig,
 ) -> ![AllocErr, HydrateErr] LinkedMachO64Output
 where
+    requires separated(strings.meta_view(), flprod_sources'reach),
     outcomes strings.intern_io_outcomes() and read(flprod_sources, flprod_sources'reach, config'reach),
 {
     let n = flprod_sources.len();

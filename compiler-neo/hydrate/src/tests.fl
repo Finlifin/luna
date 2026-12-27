@@ -205,6 +205,11 @@ fn make_native_cgu(
             .new(make_atom_key(decl_raw), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     hdr.ipra = ipra;
     let content_hash = compute_canonical_section_hash(sec_kind, 4u8, icf_flags, code, relocs);
+    -- Materialize the payload before interning can grow the shared string pool.
+    var sec_bytes = Vec<u8>.with_capacity(code.len());
+    sec_bytes.extend_from_slice(code);
+    var dbg_vec = Vec<u8>.with_capacity(debug_bytes.len());
+    dbg_vec.extend_from_slice(debug_bytes);
     let sec_name = strings.intern(".text").unwrap();
     let toc = SectionToc {
         kind: sec_kind,
@@ -213,7 +218,7 @@ fn make_native_cgu(
         _pad0: 0u8,
         name_str_off: 0u32,
         payload_rel_off: 0u32,
-        byte_len: code.len().as(u32),
+        byte_len: sec_bytes.len().as(u32),
         reloc_start: 0u32,
         reloc_count: relocs.len().as(u32),
         canonical_content_hash: content_hash,
@@ -229,7 +234,7 @@ fn make_native_cgu(
                 section_idx: 0u32,
                 visibility: SymbolVisibility.global_export,
                 offset: 0u32,
-                size: code.len().as(u32),
+                size: sec_bytes.len().as(u32),
                 align: 16u32,
             },
         );
@@ -246,20 +251,12 @@ fn make_native_cgu(
                 },
             );
     }
-    var sec_bytes = Vec<u8>.with_capacity(code.len());
-    for i in 0usize..code.len() {
-        sec_bytes.push(code[i].*);
-    }
     var sections = Vec<SectionBlob>.new();
     sections.push(SectionBlob { toc: toc, bytes: sec_bytes });
 
     var rel_vec = Vec<CompactReloc>.with_capacity(relocs.len());
     for i in 0usize..relocs.len() {
         rel_vec.push(relocs[i].*);
-    }
-    var dbg_vec = Vec<u8>.with_capacity(debug_bytes.len());
-    for i in 0usize..debug_bytes.len() {
-        dbg_vec.push(debug_bytes[i].*);
     }
     let prod = CguProduct {
         header: hdr,
