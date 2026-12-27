@@ -287,14 +287,22 @@ test optional_witnesses_preserve_outer_null_and_specialization {
     let ir = dump.payload.as_str();
     std.panic.assert(ir.contains("call fastcc i1 @_FL3FZN19_option_case_is_some"));
     std.panic.assert(ir.contains("call fastcc i32 @_FL3FZN16_option_case_null"));
+    -- The unspecialized optional carries both its tag and its u64 payload.
+    -- The internal ABI passes a 16-byte aggregate in two integer registers.
     var plain = false;
+    var plain_calls = 0usize;
     for line in ir.split("\n") {
         if line.starts_with("define fastcc i32 @_FL3FZN5_plain") {
-            std.panic.assert(line.contains("(i128 "));
+            std.panic.assert(line.contains("({ i64, i64 } "));
             plain = true;
+        }
+        if line.contains("call fastcc i32 @_FL3FZN5_plain") {
+            std.panic.assert(line.contains("({ i64, i64 } "));
+            plain_calls += 1usize;
         }
     }
     std.panic.assert(plain);
+    std.panic.assert_eq(plain_calls, 2usize);
 }
 
 test invalid_optional_witnesses_cannot_reach_llvm {
