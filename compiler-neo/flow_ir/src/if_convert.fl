@@ -2,8 +2,9 @@
     `luna_flow_ir.if_convert` — 纯 RVSDG `gamma_branch` → 无分支 `cmov_select` (`aux[0] = 25u32`) 转换。
 
     核心不变量（对齐 Wave-3 统一契约 #212 与 `target_x86_64.isel` line 943）：
-    - 仅转换**纯无状态、无陷阱、单输出、小规模**（每臂存活节点数 ≤ `max_arm_nodes`，默认 4）的
-      `gamma_branch`；任何可能触发 trap/写内存/调用/早退/嵌套控制流的臂均严格拒绝推测求值；
+    - 单输出小分支（每臂存活节点数 ≤ `max_arm_nodes`，默认 4）中只推测执行纯无状态且无陷阱的节点。
+    - 整数更新可先选择增量或单位元，再按原溢出模式执行一次。保留更新的诊断位置，禁止推测执行
+      有检查的增量计算或依赖分支条件的无溢出证明。
     - 将两臂全部存活纯节点按原序提升至父区域中 `gamma_nid` 之前，再将 `gamma_nid` **原地**改写为
       3 输入 `FlowOpKind.int_binary`（`val_in = [cond, then_val, else_val]`，`aux = [25u32, wrapping]`），
       保持 `FlowValId.out_at(gamma_nid)` 不变，零下游重映射开销；
@@ -25,6 +26,7 @@ pub const CMOV_SELECT_SUBOP: u32 = 25u32;
 pub struct IfConvertReport {
     pub gammas_scanned: u32,
     pub gammas_converted: u32,
+    pub switches_simplified: u32 = 0u32,
     pub nodes_speculated: u32,
     pub skipped_stateful_or_trap: u32,
     pub skipped_loop_updates: u32,
@@ -102,6 +104,8 @@ where
 {
     return false while hot.flags.has_state_edge
         or hot.flags.is_volatile
+        or hot.flags.has_dialect_ext
+        or not hot.flags.terminates
         or not hot.flags.no_trap
         or not op_is_speculation_safe(hot.op);
     if not hot.op.is_inline_const() and purity_rank(hot.flags.purity()) < 4u8 {
@@ -113,13 +117,13 @@ where
             let sub? = graph.packet_aux(pkt, 0usize) else { return false; }
 
             -- 除余（sdiv/udiv/srem/urem）可触发硬件 #DE；simd_byte_lut 会发射 vmovdqu 读内存
-            if FlowIntBinOp.from_code(sub) is bin_op? do {
-                return false while bin_op.may_trap();
-            }
+            let bin_op? = FlowIntBinOp.from_code(sub) else { return false; }
+            return false while bin_op.may_trap();
             if pkt.aux.len_usize() >= 2usize {
-                if graph.packet_aux(pkt, 1usize) == OverflowMode.checked_trap.code() {
+                let mode? = OverflowMode.decode(graph.packet_aux(pkt, 1usize).unwrap()) else {
                     return false;
                 }
+                return false while mode matches .checked_trap or .elided_proven;
             }
             true
         },
@@ -217,6 +221,7 @@ fn try_if_convert_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     max_arm_nodes: u32,
     fold_identity: bool,
+    .only_loop_updates: bool = false,
 ) -> ![AllocErr, FlowErr] IfConvertReport
 where
     A: Type,
@@ -224,11 +229,12 @@ where
     quote alloc: lift *A,
 {
     var report = IfConvertReport.EMPTY;
+    var uses = Vec<u8, .A = A, .allocator = alloc>.new();
 
     for r in 0usize..graph.region_count() {
         let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
         let rrow? = graph.region_row(rid) else { continue; }
-        continue while rrow.nodes.len_usize() == 0usize;
+        continue while rrow.nodes.len_usize() == 0usize or (only_loop_updates and rrow.kind != .theta);
 
         var orig_nodes =
             Vec<FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(rrow.nodes.len_usize())!;
@@ -246,6 +252,15 @@ where
         for ni in 0usize..orig_nodes.len() {
             let nid = orig_nodes[ni].*;
             let hot? = graph.hot_row(nid) else { continue; }
+            if not hot.flags.is_dead and hot.op == .gamma_switch {
+                if
+                    (conditional_sum
+                        .simplify_boolean_switch(graph, rid, nid, next_nodes.ref, fold_identity)!)
+                {
+                    report.switches_simplified += 1u32;
+                    region_changed = true;
+                }
+            }
             if hot.flags.is_dead or hot.op.code() != FlowOpKind.gamma_branch.code() {
                 next_nodes.try_push(nid.raw_u32())!;
                 continue;
@@ -255,6 +270,7 @@ where
 
             if
                 hot.flags.is_volatile
+                    or hot.flags.has_dialect_ext
                     or (hot.flags.has_state_edge and not fold_identity)
                     or not hot.flags.is_packet
             {
@@ -324,6 +340,40 @@ where
                     or not identity_ports(graph, pkt, nid, rid, else_rid)
             {
                 report.skipped_stateful_or_trap += 1u32;
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
+
+            -- A remaining switch still branches to produce its condition.
+            -- Don't lengthen a loop recurrence through that unresolved control.
+            let branching =
+                rrow.kind == .theta
+                    and cond_v.is_node_out()
+                    and graph.op_of(FlowNodeId.from_index(cond_v.slot_index()).unwrap())
+                        == FlowOpKind.gamma_switch;
+            if pkt.val_out_tys.len() == 1u32 and pkt.aux.len() == 2u32 and not branching {
+                let count =
+                    conditional_sum
+                        .try_select_update(
+                            graph,
+                            rid,
+                            nid,
+                            cond_v,
+                            then_rid,
+                            else_rid,
+                            next_nodes.ref,
+                            uses.ref,
+                            max_arm_nodes,
+                        )!;
+                if count is speculated? do {
+                    next_nodes.try_push(nid.raw_u32())!;
+                    report.gammas_converted += 1u32;
+                    report.nodes_speculated += speculated;
+                    region_changed = true;
+                    continue;
+                }
+            }
+            if only_loop_updates {
                 next_nodes.try_push(nid.raw_u32())!;
                 continue;
             }
