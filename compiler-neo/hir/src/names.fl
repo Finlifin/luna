@@ -94,6 +94,28 @@ where
             }
             return;
         }
+        if
+            index == 1usize
+                and ((frame.tag matches .expr_if or .expr_while or .aux_cond_arm)
+                    or self.boolean_and(frame))
+        {
+            if frame.tag matches .expr_if or .expr_while {
+                -- With an explicit `is` the next child is a pattern over
+                -- the boolean itself. It does not assert the original test.
+                let branch? = self.ast.*.child(frame.node, index) else { return; }
+                return while self.ast.*.tag(branch) != AstTag.expr_block;
+            }
+            let id? = self.pending.get(frame.start) else { return; }
+            let (_, pat)? = self.positive_condition(id) else { return; }
+            return self.bind_pattern(pat);
+        }
+        if index == 2usize and frame.tag == .expr_if {
+            let second? = self.pending.get(frame.start + 1usize) else { return; }
+            if not (self.hir.*.element(second) matches .pattern(_)?) {
+                self.locals.truncate(frame.saved);
+                return;
+            }
+        }
         let slot = frame.tag match {
             .aux_match_arm or .aux_catch_arm or .pat_guard or .pat_and_is or .pat_handler_bind
                 if index == 1usize => 0usize,
@@ -303,6 +325,42 @@ where
                 _ => return,
             }
         }
+    }
+
+    -- The alternatives have been lowered independently. Inspect each
+    -- one's complete binding set before exporting the first arm's slots.
+    -- Reuse the iterative pattern walker so nested alternatives never
+    -- recurse on the native stack.
+    fn check_alternatives(*self, frame: Frame) -> !AllocErr void {
+        let end = self.pending.len();
+        return while end < frame.start + 2usize;
+        let start = self.locals.len();
+        self.bind_pattern(self.pending.get(frame.start).unwrap())!;
+        let boundary = self.locals.len();
+        for i in frame.start + 1usize..end {
+            self.bind_pattern(self.pending.get(i).unwrap())!;
+            var same = self.locals.len() - boundary == boundary - start;
+            for j in boundary..self.locals.len() {
+                var found = false;
+                for k in start..boundary {
+                    if self.locals[j].name.* == self.locals[k].name.* {
+                        found = true;
+                        break;
+                    }
+                }
+                same = same and found;
+            }
+            if not same {
+                self
+                    .complain(
+                        frame.node,
+                        "each alternative of an or-pattern must bind the same names",
+                        .code = diag_codes.E5011,
+                    )!;
+            }
+            self.locals.truncate(boundary);
+        }
+        self.locals.truncate(start);
     }
 
     fn bind_pattern(*self, id: HirNodeId) -> !AllocErr void {

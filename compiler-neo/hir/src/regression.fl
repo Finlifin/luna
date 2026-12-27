@@ -1069,3 +1069,76 @@ test trailing_do_normalizes_block_expr_and_bare_callee {
     std.panic.assert_eq(wrapped_paren_lambda, 1usize);
     std.panic.assert_eq(wrapped_bare_callees, 1usize);
 }
+
+test positive_conditions_bind_only_successful_paths {
+    var strings = StringPool.new();
+    let src =
+        "fn f(v: i32, opt: ?i32, ready: bool) -> i32 {\n"
+        "    let a = if opt matches v? { v } else { v }\n"
+        "    while opt matches v? { let b = v; break; }\n"
+        "    let c = when { opt matches v? => v, else => v }\n"
+        "    if ready and (opt matches v?) and v > 0 { return v; }\n"
+        "    v\n"
+        "}\n";
+    let hir = build(src, strings.ref);
+    let name = strings.lookup("v");
+    var locals = 0usize;
+    var params = 0usize;
+    for i in 0usize..hir.node_count() {
+        let id = HirNodeId.new(i).unwrap();
+        let node = hir.node(id).unwrap();
+        continue while node.name != name;
+        let .expr(e) = node.element else { continue; }
+        if hir.expr_tag(e) == HirExprTag.resolved_local {
+            locals += 1usize;
+        } else if hir.expr_tag(e) == HirExprTag.resolved_param {
+            params += 1usize;
+        }
+    }
+    std.panic.assert_eq(locals, 5usize);
+    std.panic.assert_eq(params, 3usize);
+}
+
+test alternatives_export_exactly_the_common_bindings {
+    var strings = StringPool.new();
+    let _ = build("fn f(x: Pair) { x match { (v, 0) or (0, v) => v, _ => 0 } }", strings.ref);
+    let _ =
+        build(
+            "fn f(x: Pair) { x match { (v, 0) or (v, v) => v, _ => 0 } }",
+            strings.ref,
+            .expected = 1usize,
+        );
+    let _ =
+        build(
+            "fn f(x: Pair) { x match { (v, 0) or (0, w) => v, _ => 0 } }",
+            strings.ref,
+            .expected = 1usize,
+        );
+    let _ =
+        build(
+            "fn f(v: T, x: Pair) { x match { .none or .some(v) => v, _ => 0 } }",
+            strings.ref,
+            .expected = 1usize,
+        );
+}
+
+test negative_and_disjunctive_conditions_do_not_leak_match_names {
+    var strings = StringPool.new();
+    let src =
+        "fn f(v: i32, opt: ?i32, ready: bool) -> i32 {\n"
+        "    if not (opt matches v?) { return v; }\n"
+        "    if (opt matches v?) or ready { return v; }\n"
+        "    if (opt matches v?) is false do { return v; }\n"
+        "    v\n"
+        "}\n";
+    let hir = build(src, strings.ref);
+    var outer = 0usize;
+    for i in 0usize..hir.node_count() {
+        let node = hir.node(HirNodeId.new(i).unwrap()).unwrap();
+        continue while node.name != strings.lookup("v");
+        let .expr(e) = node.element else { continue; }
+        std.panic.assert_eq(hir.expr_tag(e).unwrap(), HirExprTag.resolved_param);
+        outer += 1usize;
+    }
+    std.panic.assert_eq(outer, 4usize);
+}

@@ -341,6 +341,12 @@ where
         if frame.tag == AstTag.expr_paren or frame.tag == AstTag.pat_paren {
             return while self.pending.len() == frame.start + 1usize;
         }
+        if frame.tag == AstTag.pat_or {
+            self.check_alternatives(frame)!;
+        }
+        if (self.normalize_condition(frame)!) {
+            return;
+        }
         if frame.tag == AstTag.expr_post_lambda {
             self.normalize_post_lambda(frame)!;
         }

@@ -169,6 +169,149 @@ where
         HirElement.expr(self.hir.*.try_push_expr(tag, data, node.span)!)
     }
 
+    fn boolean_and(*self, frame: Frame) -> bool {
+        return false while frame.tag != .expr_binary;
+        let op? = self.ast.*.focus_token(frame.node) else { return false; }
+        self.ast.*.token_kind(op) == TokenKind.kw_and
+    }
+
+    fn positive_condition(*self, id: HirNodeId) -> ?Tuple<HirNodeId, HirNodeId> {
+        let .expr(e)? = self.hir.*.element(id) else { return null; }
+        return null while self.hir.*.expr_tag(e) != HirExprTag.matches_expr;
+        (self.hir.*.child(id, 0usize)?, self.hir.*.child(id, 1usize)?)
+    }
+
+    fn condition_node(
+        *self,
+        span: ItemRelSpan,
+        children: Slice<HirNodeId>,
+        .pattern: ?HirPatTag = null,
+        .token: ?SymId = null,
+        .expr: HirExprTag = .if_expr,
+    ) -> !AllocErr HirNodeId {
+        let offset = self.hir.*.extra.len();
+        return error AllocErr.OutOfMemory while offset > u32.MAX.as(usize) - children.len();
+        for i in 0usize..children.len() {
+            self.hir.*.extra.try_push(children[i].*.raw_u32())!;
+        }
+        let edges = ExtraSlice.new(offset.as(u32), children.len().as(u32)).unwrap();
+        let id? = HirNodeId.new(self.hir.*.nodes.len()) else { return error AllocErr.OutOfMemory; }
+        var n = HirNode {
+            element: .file_scope,
+            children: edges,
+            name: null,
+            token: token,
+            span: span,
+            flags: 0u16,
+            view: null,
+        }
+        if pattern is pat? do {
+            n.element = self.add_pattern(pat, n)!;
+        } else {
+            let data = (edges.len()'bitvec ++ edges.start()'bitvec).as(u64);
+            n.element = .expr(self.hir.*.try_push_expr(expr, data, span)!);
+        }
+        self.hir.*.push_link(n)!;
+        id
+    }
+
+    -- A conjunction with a positive match is itself a match. A guard
+    -- consumes only the preceding successful bindings. A following
+    -- match evaluates a fresh subject in exactly that same scope.
+    fn normalize_condition(*self, frame: Frame) -> !AllocErr bool {
+        let start = frame.start;
+        let count = self.pending.len() - start;
+        if frame.tag == .expr_when {
+            return self.normalize_conditional_arms(frame);
+        }
+        return false while count < 2usize;
+        let lhs = self.pending.get(start).unwrap();
+        let rhs = self.pending.get(start + 1usize).unwrap();
+        if frame.tag matches .expr_if or .expr_while {
+            return false while not (self.hir.*.element(rhs) matches .expr(_)?);
+            let (subject, pat)? = self.positive_condition(lhs) else { return false; }
+            let otherwise = self.pending.get(start + 2usize);
+            self.pending.truncate(start);
+            self.pending.try_push(subject)!;
+            self.pending.try_push(pat)!;
+            self.pending.try_push(rhs)!;
+            if otherwise is fallback? do {
+                self.pending.try_push(fallback)!;
+            }
+            return false;
+        }
+        return false while not self.boolean_and(frame);
+        let left = self.positive_condition(lhs);
+        let right = self.positive_condition(rhs);
+        return false while left.is_none() and right.is_none();
+        let span = self.ast.*.rel_span(frame.node).unwrap_or(ItemRelSpan.SYNTHETIC);
+        let (subject, first) = if left is pair? do {
+            pair
+        } else {
+            let token = self.intern("true")!;
+            let truth =
+                self
+                    .condition_node(
+                        self.hir.*.node(lhs).unwrap().span,
+                        Slice<HirNodeId>.empty(),
+                        .pattern = .const_pat,
+                        .token = token,
+                    )!;
+            (lhs, truth)
+        }
+        let pat = if right is (value, next)? do {
+            self.condition_node(span, [first, value, next].as_slice(), .pattern = .then_pat)!
+        } else {
+            self.condition_node(span, [first, rhs].as_slice(), .pattern = .guard_pat)!
+        }
+        let condition = self.condition_node(span, [subject, pat].as_slice(), .expr = .matches_expr)!;
+        self.pending.truncate(start);
+        self.pending.try_push(condition)!;
+        true
+    }
+
+    -- A conditional arm must own both its test and success expression
+    -- while the pattern slots are live. Preserve laziness by threading
+    -- the remaining arms through the failure edge only.
+    fn normalize_conditional_arms(*self, frame: Frame) -> !AllocErr bool {
+        var needs_bindings = false;
+        for i in frame.start..self.pending.len() {
+            let arm = self.pending.get(i).unwrap();
+            if self.hir.*.node(arm).unwrap().children.len() == 1u32 {
+                return false while i + 1usize != self.pending.len();
+                continue;
+            }
+            let condition? = self.hir.*.child(arm, 0usize) else { return false; }
+            needs_bindings = needs_bindings or self.positive_condition(condition).is_some();
+        }
+        return false while not needs_bindings;
+        var tail: ?HirNodeId = null;
+        while self.pending.len() > frame.start {
+            let arm = self.pending.pop().unwrap();
+            let span = self.hir.*.node(arm).unwrap().span;
+            let condition = self.hir.*.child(arm, 0usize).unwrap();
+            let branch? = self.hir.*.child(arm, 1usize) else {
+                tail = condition;
+                continue;
+            }
+            let mark = self.pending.len();
+            if self.positive_condition(condition) is (subject, pat)? do {
+                self.pending.try_push(subject)!;
+                self.pending.try_push(pat)!;
+            } else {
+                self.pending.try_push(condition)!;
+            }
+            self.pending.try_push(branch)!;
+            if tail is fallback? do {
+                self.pending.try_push(fallback)!;
+            }
+            tail = self.condition_node(span, self.pending.as_slice().subslice_from(mark).unwrap())!;
+            self.pending.truncate(mark);
+        }
+        self.pending.try_push(tail.unwrap())!;
+        true
+    }
+
     fn synthetic_expr(
         *self,
         tag: HirExprTag,

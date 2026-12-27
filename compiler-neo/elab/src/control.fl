@@ -1452,3 +1452,22 @@ test if_else_joins_untyped_numeric_and_optional_widening {
     let bad = "fn run(c: bool) { let _x = if c { 1u32 } else { true }; }";
     std.panic.assert(expr_tests.program(bad, code.ref) matches error ElabErr.TypeMismatch);
 }
+
+test positive_matches_schedule_bindings_before_branch_elaboration {
+    let cases =
+        [
+            "fn run(v:bool,a:?u32)->u32 { if a matches v? { v } else { if v { 0u32 } else { 1u32 } } }",
+            "fn run(v:bool,a:?u32)->u32 { while a matches v? { return v; } 0u32 }",
+            "fn run(v:bool,a:?u32)->u32 { when { a matches v? => v, else => 0u32 } }",
+            "fn run(v:bool,a:?u32)->u32 { if (a matches v?) and v > 0u32 { return v; } 0u32 }",
+            "fn run(v:bool,a:?u32)->u32 { if v and (a matches v?) { return v; } 0u32 }",
+            "fn run(a:?u32,b:?u32)->u32 { if (a matches x?) and (b matches y?) { x + y } else { 0u32 } }",
+        ];
+    var code = 0u16;
+    for i in 0usize..cases.len() {
+        let body = expr_tests.program(cases[i].*, code.ref)! {
+            e => std.panic.panic("conditional case {} failed {} {}", i, code, e'tag_name),
+        }
+        std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+    }
+}
