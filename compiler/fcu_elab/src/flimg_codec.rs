@@ -43,8 +43,9 @@ use smallvec::SmallVec;
 
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
-/// Cleanup plans carry a root guard on mixed whole and field moves.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B30; // "FCU_FLK0"
+/// Verification summaries carry caller-relative stack pool and handler frame
+/// origins. Images without these edges cannot establish continuation lifetimes.
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4B31; // "FCU_FLK1"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.

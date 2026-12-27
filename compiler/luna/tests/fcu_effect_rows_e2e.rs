@@ -955,3 +955,28 @@ fn escape() -> ?builtin.Continuation {{
         }
     }
 }
+
+#[test]
+fn continuation_reach_preserves_pool_on_dynamic_dispatch() {
+    let src = r#"
+use std.prelude.*;
+use std.runtime.BoundedStackPool;
+
+trait Factory {
+    fn save(*self) -> ?builtin.Continuation;
+}
+
+fn escape(factory: *dyn Factory) -> ?builtin.Continuation {
+    var pool = unsafe { BoundedStackPool<65536usize>.new(4usize) }! { _ => abort() };
+    factory.save().use(pool.ref)
+}
+
+pub fn main() -> i32 { 0i32 }
+"#;
+    let report = check_source("dyn_pool", src);
+    let diagnostics = report.diagnostics.join("\n");
+    assert!(
+        diagnostics.contains("E7306") && diagnostics.contains("local `pool`"),
+        "{diagnostics}"
+    );
+}

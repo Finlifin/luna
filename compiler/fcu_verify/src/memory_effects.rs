@@ -8870,6 +8870,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         dep.loaded_ptr = true;
                         dep.field_aliased = true;
                     }
+                    self.add_opaque_capture_deps(state, expr, call_ret_ty, &mut ret_deps);
                     ret_deps
                 } else {
                     DepSet::new()
