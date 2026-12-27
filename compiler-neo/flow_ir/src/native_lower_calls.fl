@@ -2830,21 +2830,63 @@ impl:calls FlowLowerer {
         self.finish_direct_return(rid, dest, span, inst)
     }
 
+    -- Private marker in the lexical frame. Zero is idle, one is a
+    -- function return. A loop uses its one-based local index in the
+    -- high bits and the low bit selects continue instead of break.
     fn finish_direct_return(
         *self,
         rid: FlowRegionId,
         dest: FlowValId,
         span: ItemRelSpan,
         inst: IirInstId,
+        .code: u64 = 1u64,
     ) -> !LoweringErr void {
         let ctx = self.active_ctx.*.ok_or(LoweringErr.InvalidLowering)!;
         let word = self.ty_u64.*;
-        let marker = self.emit_const_int(rid, word, 1u64, span);
+        let marker = self.emit_const_int(rid, word, code, span);
         self.emit_mem_store(rid, dest, marker, word, 0i32, false, span, inst);
         self.emit_restore_all_effect_scopes(rid, span, inst);
         let flags = self.emit_ptr_offset(rid, ctx, OSDC_CTX_STATE_FLAGS_OFF, word, span, inst);
         self.change_direct_return(rid, flags, true, span, inst);
         self.emit_early_exit(rid, .ret_val, null, self.ty_unit.*, span, inst);
+    }
+
+    -- Inspect the marker only on the pending edge. The destination
+    -- can belong to a loop in a surrounding handler thunk. A matching
+    -- activation resumes structured control and ordinary scope cleanup.
+    -- Other activations still have to unwind and forward the transfer.
+    fn land_direct_loop(
+        *self,
+        rid: FlowRegionId,
+        flags: FlowValId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !LoweringErr FlowRegionId {
+        let dest? = self.direct_return.* else { return rid; }
+        return rid while self.loops.is_empty();
+        let word = self.ty_u64.*;
+        let code = self.emit_mem_load(rid, dest, 0i32, word, false, span, inst);
+        let one = self.emit_const_int(rid, word, 1u64, span);
+        let label = self.emit_int_binop(rid, .bit_shr, .wrapping, word, code, one, span, inst);
+        let again = self.emit_int_binop(rid, .bit_and, .wrapping, word, code, one, span, inst);
+        var rest = rid;
+        var i = self.loops.len();
+        while i > 0usize {
+            i -= 1usize;
+            let lp = self.loops.get(i).unwrap();
+            continue while lp.cont_slot.is_none();
+            let id = self.emit_const_int(rest, word, lp.label.index().as(u64) + 1u64, span);
+            let hit = self.emit_scalar_cmp(rest, .eq, self.ty_bool.*, label, id, span, inst);
+            let landing = self.alloc_child_region(rest, .gamma);
+            let next = self.alloc_child_region(rest, .gamma);
+            self.change_direct_return(landing, flags, false, span, inst);
+            let zero = self.emit_const_int(landing, word, 0u64, span);
+            self.emit_mem_store(landing, dest, zero, word, 0i32, false, span, inst);
+            self.land_loop_exit(landing, i, again, span, inst);
+            let _ = self.emit_gamma_branch(rest, hit, landing, next, true, span, inst)!;
+            rest = next;
+        }
+        rest
     }
 
     fn check_direct_return(
@@ -2874,7 +2916,8 @@ impl:calls FlowLowerer {
         let bit = self.emit_int_binop(rid, .bit_and, .wrapping, word, state, mask, span, inst);
         let zero = self.emit_const_int(rid, word, 0u64, span);
         let pending = self.emit_scalar_cmp(rid, .ne, self.ty_bool.*, bit, zero, span, inst);
-        let leave = self.alloc_child_region(rid, .gamma);
+        let transfer = self.alloc_child_region(rid, .gamma);
+        let leave = self.land_direct_loop(transfer, flags, span, inst)!;
         let normal = self.alloc_child_region(rid, .gamma);
 
         -- A forwarding activation neither consumes the transfer nor
@@ -2886,7 +2929,7 @@ impl:calls FlowLowerer {
                 and (self.arm_out_ptr.is_some() or self.direct_return.*.is_none());
         if relay {
             self.emit_early_exit(leave, .ret_val, null, self.ty_unit.*, span, inst);
-            let _ = self.emit_gamma_branch(rid, pending, leave, normal, true, span, inst)!;
+            let _ = self.emit_gamma_branch(rid, pending, transfer, normal, true, span, inst)!;
             return;
         }
 
@@ -2903,6 +2946,8 @@ impl:calls FlowLowerer {
         if self.arm_out_ptr.is_none() {
             if self.direct_return.* is dest? do {
                 let marker = self.emit_mem_load(leave, dest, 0i32, word, false, span, inst);
+                let one = self.emit_const_int(leave, word, 1u64, span);
+                let returning = self.emit_scalar_cmp(leave, .eq, self.ty_bool.*, marker, one, span, inst);
                 let mine = self.alloc_child_region(leave, .gamma);
                 let outer = self.alloc_child_region(leave, .gamma);
                 let ty = self.fn_ret_ty.*;
@@ -2912,12 +2957,12 @@ impl:calls FlowLowerer {
                     result = self.emit_load_from_out_ptr(mine, addr, ty, span, inst);
                 }
                 self.emit_early_exit(mine, .ret_val, result, ty, span, inst);
-                let _ = self.emit_gamma_branch(leave, marker, mine, outer, true, span, inst)!;
+                let _ = self.emit_gamma_branch(leave, returning, mine, outer, true, span, inst)!;
             }
         }
         self.change_direct_return(leave, flags, true, span, inst);
         self.emit_early_exit(leave, .ret_val, null, self.ty_unit.*, span, inst);
-        let _ = self.emit_gamma_branch(rid, pending, leave, normal, true, span, inst)!;
+        let _ = self.emit_gamma_branch(rid, pending, transfer, normal, true, span, inst)!;
     }
 
     fn local_binding(*self, ctx: FlowValId, key: u64) -> ?LocalBinding {

@@ -84,6 +84,70 @@ test native_partial_handler_word_once {
     native_pipeline_tests.assert_native_tpde_and_max_opt_exit("partial-word_once", source, 42i32);
 }
 
+test native_nested_for_transfers_restore_outer_iteration_and_cleanup {
+    let source =
+        "use std.prelude.*;\n"
+        "struct Ticket { count: *usize, }\n"
+        "impl Drop for Ticket {\n"
+        "    fn drop(*self) { self.count.*.* += 1usize; }\n"
+        "}\n"
+        "fn visit(rows: *usize, items: *usize, complete: *usize) {\n"
+        "    for:outer i in 0usize..5usize {\n"
+        "        let row = Ticket { count: rows }\n"
+        "        for j in 0usize..4usize {\n"
+        "            let item = Ticket { count: items }\n"
+        "            continue outer while i == 0usize and j == 1usize;\n"
+        "            break outer while i == 2usize and j == 0usize;\n"
+        "        }\n"
+        "        complete.* += 1usize;\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var rows = 0usize;\n"
+        "    var items = 0usize;\n"
+        "    var complete = 0usize;\n"
+        "    visit(rows.ref, items.ref, complete.ref);\n"
+        "    return 1i32 while rows != 3usize;\n"
+        "    return 2i32 while items != 7usize;\n"
+        "    return 3i32 while complete != 1usize;\n"
+        "    42i32\n"
+        "}\n";
+    native_pipeline_tests
+        .assert_native_tpde_and_max_opt_exit("loop-typed", source, 42i32, .sysroot = "library");
+}
+
+test native_direct_handler_can_leave_or_restart_its_owning_loop {
+    let source =
+        "use std.prelude.*;\n"
+        "effect tick(x: usize) -> void;\n"
+        "fn produce(steps: *usize) -> #tick void {\n"
+        "    steps.* += 1usize;\n"
+        "    tick(1usize)#;\n"
+        "    steps.* += 1usize;\n"
+        "    tick(2usize)#;\n"
+        "    steps.* += 1usize;\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var steps = 0usize;\n"
+        "    var passes = 0usize;\n"
+        "    while:outer passes < 3usize {\n"
+        "        passes += 1usize;\n"
+        "        produce(steps.ref)# {\n"
+        "            tick(x) => {\n"
+        "                continue outer while passes == 1usize;\n"
+        "                break outer while x == 2usize;\n"
+        "            },\n"
+        "        }\n"
+        "        return 1i32;\n"
+        "    }\n"
+        "    return 2i32 while steps != 3usize;\n"
+        "    return 3i32 while passes != 2usize;\n"
+        "    42i32\n"
+        "}\n";
+    native_pipeline_tests
+        .assert_native_tpde_and_max_opt_exit("loop-handler", source, 42i32, .sysroot = "library");
+}
+
 test native_partial_handler_indirect {
     let source =
         "struct Pair { x: i64, y: i64, }\n"
