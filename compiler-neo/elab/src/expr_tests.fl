@@ -290,6 +290,19 @@ test closure_captures_and_parameter_remapping {
     std.panic.assert(contains(d.ref, RawOp.call));
 }
 
+test nested_runtime_closures_leave_frozen_constants_out_of_the_capture_image {
+    var code = 0u16;
+    let body =
+        program(
+            "fn run() -> u32 { const n: u32 = 9u32; let outer = |x: u32| -> u32 { "
+            "let inner = |y: u32| -> u32 { n + y }; inner(x) }; outer(3u32) }",
+            code.ref,
+        )
+            .unwrap();
+    std.panic.assert(contains(body.ref, RawOp.closure));
+    std.panic.assert(not contains(body.ref, RawOp.capture_read));
+}
+
 test sibling_lambda_waits_for_generic_argument {
     var code = 0u16;
     let b =

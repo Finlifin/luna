@@ -74,6 +74,14 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     }
 
     fn capture(*self, slot: LocalIdx) -> ?u32 {
+        return null while self.frames.is_empty();
+        -- An immutable compile-time binding has no stack storage. Keep its
+        -- local read for specialization, even through nested lambdas. The
+        -- runtime closure image must contain only actual runtime captures.
+        if self.phase() == .runtime_phase {
+            let local = self.unit.*.body.body.locals_slice()[slot.index()].*;
+            return null while local.is_comptime and not local.is_mutable;
+        }
         var captured: ?u32 = null;
         for i in 0usize..self.frames.len() {
             let frame = self.frames.get_ref(i).unwrap();
