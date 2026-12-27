@@ -364,6 +364,19 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if float_spelling(text) { TermId.ty_f64 } else { TermId.ty_i32 }
     }
 
+    -- Runtime products require a representable type for each component.
+    -- Give an explicit domain first priority. Without one, use the same
+    -- numeric fallback as ordinary arguments before freezing the product.
+    -- Comptime products retain arbitrary-precision Integer and Float.
+    fn product_item(*self, id: HirNodeId, hint: ?TypeRef) -> !ElabErr ExprId {
+        if hint.is_none() and self.phase() == .runtime_phase and not self.in_spec_context() {
+            if self.numeric_default(id) is fallback? do {
+                return self.check(id, ty(fallback));
+            }
+        }
+        self.check(id, hint)
+    }
+
     -- A contextual literal has to fit every admissible representation.
     -- Branch proofs are temporary. Keep the formal type in BodyIr so each
     -- instance gets its own integer width and signedness.

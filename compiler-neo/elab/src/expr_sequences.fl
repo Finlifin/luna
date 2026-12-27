@@ -342,7 +342,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 hint = self.value_type(values.get(0usize).unwrap());
             }
 
-            let value = self.check(id, hint)!;
+            let value = self.product_item(id, hint)!;
             if expanded {
                 values.push(self.materialize(v, value)!.append(steps.ref));
             } else {

@@ -60,6 +60,13 @@ test open_code_checks_unselected_quotation_results {
     repair(2202u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
 }
 
+test inferred_runtime_properties_reject_overflow_until_widened {
+    let head = "fn pack(...params: P) -> P where P { params } fn run() { let props = pack { count: ";
+    let invalid = std.fmt.format("{}{}", head, "2147483648 } }");
+    let valid = std.fmt.format("{}{}", head, "2147483648i64 } }");
+    repair(2238u16, invalid.as_str(), valid.as_str(), .sysroot = "library");
+}
+
 test immediate_handler_arm_requests_use_the_outer_row {
     repair(
         2243u16,

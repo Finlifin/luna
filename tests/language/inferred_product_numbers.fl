@@ -1,0 +1,23 @@
+use std.prelude.*;
+
+fn pack(...params: P) -> P where P { params }
+
+test runtime_products_default_unconstrained_numbers {
+    let props = pack { count: 7, delta: -5, scale: 1.25 }
+    std.panic.assert_eq(props.count, 7i32);
+    std.panic.assert_eq(props.delta, -5i32);
+    std.panic.assert(props.scale == 1.25f64);
+    let (a, b) = pack(8, 2.5);
+    std.panic.assert_eq(a, 8i32);
+    std.panic.assert(b == 2.5f64);
+    let (negative, byte) = (-8, 255u8);
+    std.panic.assert_eq(negative, -8i32);
+    std.panic.assert_eq(byte, 255u8);
+}
+
+test explicit_element_domains_take_precedence {
+    let tagged: Tuple<u8, i64> = (255, -1000);
+    let (a, b) = tagged;
+    std.panic.assert_eq(a, 255u8);
+    std.panic.assert_eq(b, -1000i64);
+}

@@ -1146,7 +1146,12 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 null
             }
             let expression = if named { self.child(child, 0usize)! } else { item }
-            var value = self.check(expression, null)!;
+            var hint: ?TypeRef = null;
+            if not dynamic_object and target.is_some() {
+                let domain = target.unwrap();
+                hint = self.field(domain, key.ok_or(ElabErr.InvalidExpression)!)!.t;
+            }
+            var value = self.product_item(expression, hint)!;
 
             if spread {
                 value = self.materialize(child, value)!.append(steps.ref);

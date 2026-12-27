@@ -2172,7 +2172,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             let want: ?TypeRef = if fields.ref is shape? do { shape.at(values.len()) } else { null }
-            let value = if views { infra_contracts.view(self, id)! } else { self.check(id, want)! }
+            let value = if views { infra_contracts.view(self, id)! } else { self.product_item(id, want)! }
             if order is plan? do {
                 let temp = self.materialize(item, value)!;
                 values.push(plan.bind(plan.positions.get(offset + j).ok_or(ElabErr.InvalidCall)!, temp)!);
