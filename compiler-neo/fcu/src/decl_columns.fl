@@ -3,9 +3,10 @@
     only owned values and handles. Read guards permit inspection, write
     guards protect both column growth and publication of related ranges.
 -}
+use body_store.StoredBody;
 use decl_table.{DeclMeta, DeclSource}
 use luna_base.{DeclId, DiagSpan, ExtraSlice, SymId, Visibility}
-use luna_body_ir.BodyIr;
+use luna_body_ir.{BodyIr, BodyIrBudget}
 use luna_hir.{FileHir, HirOwnerRecord}
 use luna_pool.{NominalKind, TermId, TypeLayout}
 use std.mem.{AllocErr, Allocator, Box}
@@ -115,9 +116,11 @@ struct DeclColumns {
     layouts: Vec<?TypeLayout>,
     offsets: Vec<u64>,
     body_indices: Vec<?BodySlotId>,
-    bodies: Vec<?Arc<BodyIr>>,
+    bodies: Vec<?StoredBody>,
     reusable_body_slots: Vec<BodySlotId>,
     upstream_body_indices: Vec<?BodySlotId>,
+    upstream_epoch: Vec<DeclId>,
+    budget: BodyIrBudget,
     fields: Vec<TermId>,
     field_names: Vec<SymId>,
     associated: Vec<DeclId>,
@@ -145,9 +148,11 @@ impl DeclColumns {
             layouts: Vec<?TypeLayout>.new(),
             offsets: Vec<u64>.new(),
             body_indices: Vec<?BodySlotId>.new(),
-            bodies: Vec<?Arc<BodyIr>>.new(),
+            bodies: Vec<?StoredBody>.new(),
             reusable_body_slots: Vec<BodySlotId>.new(),
             upstream_body_indices: Vec<?BodySlotId>.new(),
+            upstream_epoch: Vec<DeclId>.new(),
+            budget: BodyIrBudget.new(.cap_bytes = body_store.configured_limit()),
             fields: Vec<TermId>.new(),
             field_names: Vec<SymId>.new(),
             associated: Vec<DeclId>.new(),
@@ -505,12 +510,31 @@ impl DeclColumns {
         self.body_arc(k)
     }
 
+    fn cached_body_slot(*self, id: DeclId) -> ?BodySlotId {
+        if self.local_index(id) is index? do {
+            return self.body_indices.get(index).unwrap();
+        }
+        self.upstream_body_slot(id)
+    }
+
     fn body_arc(*self, slot: BodySlotId) -> ?Arc<BodyIr> {
         let cell? = self.bodies.get_ref(slot.index()) else { return null; }
         if cell is present? do {
-            return Arc<BodyIr>.as(Clone).clone(present);
+            return present.acquire_reader();
         }
         null
+    }
+
+    fn resident_size(*self, slot: BodySlotId) -> usize {
+        if self.bodies[slot.index()] is entry? do {
+            return entry.charge();
+        }
+        0usize
+    }
+
+    fn release_charge(*self, size: usize) {
+        let released = self.budget.release(size);
+        std.panic.assert(released);
     }
 
     -- Vacate a dirty body slot for in-place overwrite on incremental refresh.
@@ -522,6 +546,7 @@ impl DeclColumns {
     {
         let i? = self.local_index(id) else { return false; }
         let slot? = self.body_indices.get(i).unwrap() else { return true; }
+        self.release_charge(self.resident_size(slot));
         self.bodies[slot.index()].* = null;
         self.body_indices[i].* = null;
         self.reusable_body_slots.push(slot);
@@ -540,22 +565,44 @@ impl DeclColumns {
     {
         let i? = self.local_index(id) else { return false; }
         return false while body.owner != id;
-        if self.body_indices.get(i).unwrap() is existing? do {
-            return false while not replace;
-            let shared = Arc<BodyIr>.try_new(body)!;
-            self.bodies[existing.index()].* = shared;
-            self.meta[i].transparent.* = transparent;
-            return true;
+        let existing = self.body_indices.get(i).unwrap();
+        return false while existing.is_some() and not replace;
+        let prior = if existing is old? do { self.resident_size(old) } else { 0usize }
+        let size = body_store.footprint(body.ref);
+        let cap = self.budget.capacity();
+        if size <= cap and self.budget.in_flight_bytes() - prior > cap - size {
+            let _ = self.evict_upstream_bodies()!;
         }
-        let shared = Arc<BodyIr>.try_new(body)!;
-        if self.reusable_body_slots.pop() is slot? do {
-            self.bodies[slot.index()].* = shared;
-            self.body_indices[i].* = slot;
-            self.meta[i].transparent.* = transparent;
-            return true;
+        if existing.is_none() and self.reusable_body_slots.is_empty() {
+            return error AllocErr.OutOfMemory while BodySlotId.from_index(self.bodies.len()).is_none();
+            self.bodies.try_reserve(1usize)!;
         }
-        let slot? = BodySlotId.from_index(self.bodies.len()) else { return error AllocErr.OutOfMemory; }
-        self.bodies.try_push(shared)!;
+
+        -- Do not publish or withdraw the old charge before all fallible
+        -- work has completed. Readers already holding an Arc remain valid.
+        let keep = size <= cap and self.budget.in_flight_bytes() - prior <= cap - size;
+        let entry = if keep {
+            StoredBody.resident(Arc<BodyIr>.try_new(body)!)
+        } else {
+            let archived? = StoredBody.archive(body.ref) else { return false; }
+            archived
+        }
+        self.release_charge(prior);
+        if keep {
+            let admitted = self.budget.acquire(size);
+            std.panic.assert(admitted);
+        }
+        let slot = if existing is old? do {
+            self.bodies[old.index()].* = entry;
+            old
+        } else if self.reusable_body_slots.pop() is free? do {
+            self.bodies[free.index()].* = entry;
+            free
+        } else {
+            let next = BodySlotId.from_index(self.bodies.len()).unwrap();
+            self.bodies.push(entry);
+            next
+        }
         self.body_indices[i].* = slot;
         self.meta[i].transparent.* = transparent;
         true
@@ -568,33 +615,76 @@ impl DeclColumns {
         self.upstream_body_indices.get(i).unwrap()
     }
 
+    -- Evict only the current generation. The sparse table spans every
+    -- mounted image, so walking its capacity on each spill would be costly.
+    -- A BodyRead already holds an independent Arc and can outlive eviction.
+    fn evict_upstream_bodies(*self) -> !AllocErr usize
+    where
+        outcomes self.mutate_io(self.body_buffers()),
+    {
+        let count = self.upstream_epoch.len();
+        return 0usize while count == 0usize;
+        self.reusable_body_slots.try_reserve(count)!;
+        for k in 0usize..count {
+            let i = self.upstream_epoch.get(k).unwrap().index();
+            let slot = self.upstream_body_indices.get(i).unwrap().unwrap();
+            self.release_charge(self.resident_size(slot));
+            self.upstream_body_indices[i].* = null;
+            self.bodies[slot.index()].* = null;
+            self.reusable_body_slots.push(slot);
+        }
+        self.upstream_epoch.truncate(0usize);
+        count
+    }
+
     -- Demand-decoded upstream bodies share the body arena without entering
     -- local body_indices, so local export_flimg never republishes them.
-    fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr BodySlotId
+    fn cache_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr Arc<BodyIr>
     where
         outcomes
-            self.mutate_io(union_view(self.body_buffers(), self.upstream_body_indices.buffer()))
+            self.mutate_io(union_view(self.body_buffers(), self.upstream_body_indices.buffer(), self.upstream_epoch.buffer()))
                 and modify(body'cell)
                 and connect(body'cell, self),
     {
-        return error AllocErr.OutOfMemory while id.raw_u32() >= self.base.*;
+        return error AllocErr.OutOfMemory while id.raw_u32() >= self.base.* or body.owner != id;
         let i = id.index();
         while self.upstream_body_indices.len() <= i {
             self.upstream_body_indices.try_push(null)!;
         }
         if self.upstream_body_indices.get(i).unwrap() is existing? do {
-            return existing;
+            return self.body_arc(existing).unwrap();
         }
+
+        -- Charge table-owned storage, including the Arc payload for empty
+        -- bodies. All fallible growth precedes admission and publication.
+        let bytes = body_store.footprint(body.ref);
         let shared = Arc<BodyIr>.try_new(body)!;
-        if self.reusable_body_slots.pop() is slot? do {
-            self.bodies[slot.index()].* = shared;
-            self.upstream_body_indices[i].* = slot;
-            return slot;
+        -- An oversized mounted body already has persistent backing. Give
+        -- it directly to this reader without retaining an over-budget Arc.
+        return shared while bytes > self.budget.capacity();
+        if self.budget.should_spill(.incoming = bytes) {
+            let _ = self.evict_upstream_bodies()!;
         }
-        let slot? = BodySlotId.from_index(self.bodies.len()) else { return error AllocErr.OutOfMemory; }
-        self.bodies.try_push(shared)!;
+        return shared while self.budget.should_spill(.incoming = bytes);
+        self.upstream_epoch.try_reserve(1usize)!;
+        if self.reusable_body_slots.is_empty() {
+            return error AllocErr.OutOfMemory while BodySlotId.from_index(self.bodies.len()).is_none();
+            self.bodies.try_reserve(1usize)!;
+        }
+        let admitted = self.budget.acquire(bytes);
+        std.panic.assert(admitted);
+        let entry = StoredBody.resident(Arc<BodyIr>.as(Clone).clone(shared.ref));
+        let slot = if self.reusable_body_slots.pop() is free? do {
+            self.bodies[free.index()].* = entry;
+            free
+        } else {
+            let next = BodySlotId.from_index(self.bodies.len()).unwrap();
+            self.bodies.push(entry);
+            next
+        }
+        self.upstream_epoch.push(id);
         self.upstream_body_indices[i].* = slot;
-        slot
+        shared
     }
 }
 
@@ -633,4 +723,32 @@ test decl_columns_checked_bounds_and_inplace_body_reuse {
     -- cache_upstream_body rejects local ids (>= base).
     let local_bad = near_max.ref.cache_upstream_body(last_valid, BodyIr.new(last_valid));
     std.panic.assert(local_bad matches error AllocErr.OutOfMemory);
+}
+
+test upstream_budget_spills_a_generation_and_reuses_slots {
+    var cols = DeclColumns.new();
+    cols.base = 2u32;
+    let size = Type.size_of(BodyIr);
+    cols.budget = BodyIrBudget.new(.cap_bytes = 2usize * size);
+    let a = DeclId.new(0u32).unwrap();
+    let b = DeclId.new(1u32).unwrap();
+    let local = cols.ref.add().unwrap();
+    std.panic.assert(cols.ref.set_body(local, BodyIr.new(local)).unwrap());
+    let _ = cols.ref.cache_upstream_body(a, BodyIr.new(a)).unwrap();
+    let first = cols.ref.upstream_body_slot(a).unwrap();
+    std.panic.assert_eq(cols.budget.in_flight_bytes(), size * 2usize);
+    let _ = cols.ref.cache_upstream_body(a, BodyIr.new(a)).unwrap();
+    let again = cols.ref.upstream_body_slot(a).unwrap();
+    std.panic.assert(first == again);
+    std.panic.assert_eq(cols.budget.in_flight_bytes(), size * 2usize);
+    let _ = cols.ref.cache_upstream_body(b, BodyIr.new(b)).unwrap();
+    let second = cols.ref.upstream_body_slot(b).unwrap();
+    std.panic.assert(first == second);
+    std.panic.assert(cols.ref.upstream_body_slot(a).is_none());
+    std.panic.assert_eq(cols.ref.body_count(), 2usize);
+    std.panic.assert_eq(cols.budget.peak_bytes(), size * 2usize);
+    std.panic.assert_eq(cols.ref.evict_upstream_bodies().unwrap(), 1usize);
+    std.panic.assert_eq(cols.ref.evict_upstream_bodies().unwrap(), 0usize);
+    std.panic.assert_eq(cols.budget.in_flight_bytes(), size);
+    std.panic.assert(cols.ref.body(local).is_some());
 }

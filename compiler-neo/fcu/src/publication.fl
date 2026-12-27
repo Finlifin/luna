@@ -53,7 +53,9 @@ where
 {
     let i? = cols.local_index(id) else { return false; }
     let slot? = cols.body_indices.get(i).unwrap() else { return false; }
+    let charge = cols.resident_size(slot);
     let _? = cols.bodies.swap_remove(slot.index()) else { return false; }
+    cols.release_charge(charge);
     cols.body_indices[i].* = null;
     let moved_from = cols.bodies.len();
     if slot.index() < moved_from {
@@ -67,8 +69,8 @@ where
             }
         }
         if not repaired_free {
-            if cols.bodies[slot.index()] is moved_arc? do {
-                let moved = unsafe { moved_arc.as_ptr() }.owner.*;
+            if cols.bodies[slot.index()] is entry? do {
+                let moved = entry.owner();
 
                 -- The dense arena is shared. Repair the moved owner's original
                 -- index even when the last row was demand-loaded from an image.

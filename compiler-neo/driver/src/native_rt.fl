@@ -164,7 +164,7 @@ fn decl_is_bodyless_extern_c_fn(fc: *Fcu, d: DeclId, abi_c: SymId) -> bool {
     if fc.decls.source(d) is src? do {
         return false while src.owner.item_tag != .fn_decl or src.owner.body.is_some();
     } else {
-        return false while fc.decls.body(d).is_some();
+        return false while fc.decls.has_cached_body(d);
         if fc.upstream(d) is img? do {
             let has_body = img.body(d.raw_u32() - img.decl_base.*) match {
                 mapped! => mapped.is_some(),

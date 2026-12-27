@@ -2241,7 +2241,7 @@ fn surgical_elaborate_leaf_subset(
                         break;
                     },
                 }
-                if fc.decls.body(mdecl).is_none() {
+                if not fc.decls.has_cached_body(mdecl) {
                     ok = false;
                     break;
                 }

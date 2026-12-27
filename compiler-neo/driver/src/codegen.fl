@@ -30,7 +30,7 @@ fn has_pipeline_sources(bindings: *Bindings) -> bool {
 -- incremental analysis because its verified summary was reused from `.flinc`.
 fn ensure_local_body_for_codegen(fc: *Fcu, id: DeclId, bindings: *Bindings) -> !DriverErr void {
     return while not bindings.has_skipped_bodies.*;
-    return while id.raw_u32() < fc.decls.first_local() or fc.decls.body(id).is_some();
+    return while id.raw_u32() < fc.decls.first_local() or fc.decls.has_cached_body(id);
     return while fc.decls.summary(id).is_none();
     let src_info? = fc.decls.source(id) else { return; }
     return while src_info.owner.item_tag != .fn_def
@@ -212,8 +212,6 @@ derive Clone, Copy for Prepared;
 struct DeclarationProofs {
     slots: HashMap<DeclId, Prepared> = HashMap<DeclId, Prepared>.new(),
     sealed: Vec<luna_fcu.Certificate> = Vec<luna_fcu.Certificate>.new(),
-    bodies: HashMap<DeclId, usize> = HashMap<DeclId, usize>.new(),
-    saved_bodies: Vec<luna_fcu.BodyRead> = Vec<luna_fcu.BodyRead>.new(),
     hydrated_decls: HashMap<DeclId, u8> = HashMap<DeclId, u8>.new(),
     hydrated_terms: HashMap<luna_pool.TermId, u8> = HashMap<luna_pool.TermId, u8>.new(),
 }
@@ -235,7 +233,7 @@ fn expand(
         if proofs.slots.get(id) is known? do {
             known match {
                 .replay => return specialize(queue, item, bindings, proofs),
-                .sealed(index) => return lower_saved(queue, item, bindings, proofs, index, reusable),
+                .sealed(index) => return lower_saved_direct(queue, item, bindings, proofs.sealed[index]),
             }
         }
     }
@@ -245,19 +243,26 @@ fn expand(
 
     let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
     ensure_local_body_for_codegen(fc, id, bindings)!;
-    if deferred(fc, id) {
-        if reusable {
-            let _ = proofs.slots.insert(id, Prepared.replay);
+    -- Inspect and lower the same lease. Replaying an instance may enter
+    -- the elaborator, so release this guard before doing any replay work.
+    do {
+        let guard = load_body_read(fc, id)! {
+            _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
         }
-        return specialize(queue, item, bindings, proofs);
+        if not requires_replay(guard.view()) {
+            if not reusable {
+                return lower_verified(queue, item, bindings, guard.view(), cert.ref);
+            }
+            let index = proofs.sealed.len();
+            proofs.sealed.push(cert);
+            let _ = proofs.slots.insert(id, Prepared.sealed(index));
+            return lower_verified(queue, item, bindings, guard.view(), proofs.sealed[index]);
+        }
     }
-    if not reusable {
-        return lower_saved_direct(queue, item, bindings, cert.ref);
+    if reusable {
+        let _ = proofs.slots.insert(id, Prepared.replay);
     }
-    let index = proofs.sealed.len();
-    proofs.sealed.push(cert);
-    let _ = proofs.slots.insert(id, Prepared.sealed(index));
-    lower_saved(queue, item, bindings, proofs, index, reusable)
+    specialize(queue, item, bindings, proofs)
 }
 
 fn needs_hydration(
@@ -416,6 +421,9 @@ fn specialize(
     return lower_verified(queue, bound, bindings, body.ref, local.ref, .declared_result = declared_result);
 }
 
+-- Certificates are cheap to keep for repeated specializations. Obtain a
+-- fresh FCU lease per expansion so graph discovery cannot pin every decoded
+-- BodyIr until the entire monomorphization queue has drained.
 fn lower_saved_direct(
     queue: *MonoQueue<fc>,
     item: Instance,
@@ -429,52 +437,7 @@ fn lower_saved_direct(
     lower_verified(queue, item, bindings, guard.view(), cert)
 }
 
-fn lower_saved(
-    queue: *MonoQueue<fc>,
-    item: Instance,
-    bindings: *Bindings,
-    proofs: *DeclarationProofs,
-    cert_idx: usize,
-    reusable: bool,
-) -> !DriverErr IirUnit where quote fc: *Fcu {
-    let id = item.key.decl;
-    if reusable {
-        if proofs.bodies.get(id) is bidx? do {
-            return lower_verified(
-                queue,
-                item,
-                bindings,
-                proofs.saved_bodies[bidx].view(),
-                proofs.sealed[cert_idx],
-            );
-        }
-        let guard = load_body_read(fc, id)! {
-            _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
-        }
-        let bidx = proofs.saved_bodies.len();
-        proofs.saved_bodies.push(guard);
-        let _ = proofs.bodies.insert(id, bidx);
-        return lower_verified(
-            queue,
-            item,
-            bindings,
-            proofs.saved_bodies[bidx].view(),
-            proofs.sealed[cert_idx],
-        );
-    }
-    let guard = load_body_read(fc, id)! {
-        _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
-    }
-    lower_verified(queue, item, bindings, guard.view(), proofs.sealed[cert_idx])
-}
-
--- Release the declaration read guard before instantiating a new body.
-fn deferred(fc: *Fcu, id: DeclId) -> bool {
-    let loaded = fc.body_or_load(id)! {
-        _ => return false,
-    }
-    let guard? = loaded else { return false; }
-    let body = guard.view();
+fn requires_replay(body: *luna_body_ir.BodyIr) -> bool {
     return true while body.flags.*.has_inline_control or body.flags.*.has_residual_comptime;
 
     -- A bound validates the generic call, but supplies no concrete callee.
@@ -495,7 +458,8 @@ fn needs_sources(fc: *Fcu) -> bool {
     return true while fc.mounted_image_count() > 0usize;
     for i in 0usize..fc.decls.len() {
         let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
-        return true while deferred(fc, id);
+        let guard? = fc.decls.body(id) else { continue; }
+        return true while requires_replay(guard.view());
     }
     false
 }

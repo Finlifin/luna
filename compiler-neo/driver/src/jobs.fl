@@ -213,7 +213,7 @@ impl UnitJob {
                         return Control.proceed;
                     },
                 }
-                if fc.decls.body(self.decl).is_none() {
+                if not fc.decls.has_cached_body(self.decl) {
                     self.failed.report();
                     return Control.proceed;
                 }
@@ -404,7 +404,7 @@ fn verify_synthesized(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
     var overlay = luna_elab.protocol_overlay<fc>(inputs[0usize].*);
     for raw in source_end..total_end {
         let id = DeclId.new(raw.as(u32)).unwrap();
-        continue while fc.decls.summary(id).is_some() or fc.decls.body(id).is_none();
+        continue while fc.decls.summary(id).is_some() or not fc.decls.has_cached_body(id);
         if fc.decls.source(id) is s? do {
             continue while s.owner.modifiers.is_comptime;
         }
@@ -504,7 +504,7 @@ fn elaborate_skipped_bodies(
     var count = 0usize;
     for i in 0usize..decls.len() {
         let id = decls[i].*;
-        continue while fc.decls.body(id).is_some();
+        continue while fc.decls.has_cached_body(id);
         let input? = srcs.input(id) else { continue; }
         var src = input;
         src.synth_decls = fc.decls;
@@ -762,7 +762,7 @@ fn analyze_inputs(
         run_units(fc, inputs, pool, batch, .bodies, body_failures.share())!;
         var complete = not body_failures.any();
         for i in 0usize..batch.len() {
-            if fc.decls.body(batch[i].decl.*).is_none() {
+            if not fc.decls.has_cached_body(batch[i].decl.*) {
                 complete = false;
                 break;
             }
@@ -847,7 +847,7 @@ fn analyze_inputs(
             run_units(fc, inputs, pool, batch, .bodies, failed.share())!;
             var ready = Vec<Pending>.with_capacity(batch.len());
             for i in start..end {
-                if fc.decls.body(public_jobs[i].decl.*).is_none() {
+                if not fc.decls.has_cached_body(public_jobs[i].decl.*) {
                     failed.report();
                     continue;
                 }

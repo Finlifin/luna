@@ -1,0 +1,209 @@
+{-
+    A declaration can be needed after verification for another specialization,
+    incremental queries or image export. Keep its session handles unchanged in
+    a private, unlinked file when the shared resident budget is full. The file
+    mapping lives only as long as the slot. A reader owns an independent Arc.
+-}
+use luna_base.{DeclId, SymId}
+use luna_body_ir.{BodyIr, BodyIrBudget, BodyWordSink, BodyWordSource}
+use luna_pool.{RuntimeEnvId, TermId}
+use mmap_kit.{Mapping, ReadView}
+use std.fs.{File, OpenOptions}
+use std.prelude.*;
+use std.sync.Arc;
+
+fn configured_limit() -> usize {
+    if std.env.env_var("LUNA_BODY_IR_BUDGET_MB") is text! do {
+        if parse_limit(text.as_str()) is bytes? do {
+            return bytes;
+        }
+    }
+    BodyIrBudget.DEFAULT_CAP_BYTES
+}
+
+fn parse_limit(text: str) -> ?usize {
+    return null while text.is_empty();
+    var mb = 0usize;
+    for i in 0usize..text.len() {
+        let digit = text.byte(i.as(u64))?;
+        return null while digit < 48u8 or digit > 57u8;
+        mb = mb.checked_mul(10usize)?.checked_add((digit - 48u8).as(usize))?;
+    }
+    mb.checked_mul(1_048_576usize)
+}
+
+fn footprint(body: *BodyIr) -> usize = Type.size_of(BodyIr) + body.heap_bytes();
+
+enum StoredBody {
+    resident(Arc<BodyIr>),
+    archived { owner: DeclId, image: Mapping },
+}
+
+impl StoredBody {
+    fn owner(*self) -> DeclId {
+        self match {
+            .resident(body) => unsafe { body.as_ptr() }.owner.*,
+            .archived { owner, ... } => owner.*,
+        }
+    }
+
+    fn charge(*self) -> usize {
+        self match {
+            .resident(body) => footprint(unsafe { body.as_ptr() }),
+            .archived { ... } => 0usize,
+        }
+    }
+
+    fn acquire_reader(*self) -> Arc<BodyIr>
+    where
+        outcomes read(self) and io_effect(),
+    {
+        self match {
+            .resident(body) => Arc<BodyIr>.as(Clone).clone(body),
+            .archived { owner, image } => {
+                var mut_reader = Reader { view: image.view() }
+                let decoded = BodyIr.read_words(mut_reader.ref)! {
+                    _ => std.panic.panic("invalid private body image"),
+                }
+                std.panic.assert(decoded.owner == owner.* and mut_reader.offset == image.len());
+                Arc<BodyIr>.new(decoded)
+            },
+        }
+    }
+
+    fn archive(body: *BodyIr) -> ?Self {
+        let file? = private_file() else { return null; }
+        var sink = Writer { file: file }
+        body.write_words(sink.ref)! {
+            _ => return null,
+        }
+        sink.flush()! {
+            _ => return null,
+        }
+
+        -- The file has already been unlinked and this is the only handle.
+        -- All writes precede the read-only mapping, which keeps the pages
+        -- alive after the descriptor is closed.
+        let image = unsafe { Mapping.file(sink.ref.file, 0u64, sink.size) }! {
+            _ => return null,
+        }
+        StoredBody.archived { owner: body.owner.*, image: image }
+    }
+}
+
+fn private_file() -> ?File {
+    let root = std.env.temp_dir();
+    var opts = OpenOptions.new();
+    opts.read(true);
+    opts.write(true);
+    opts.create_new(true);
+    opts.mode(384u32);
+    for attempt in 0usize..16usize {
+        let name = std.fmt.format("{}/luna-body-{}-{}", root.as_str(), std.process.id(), attempt);
+        if opts.open(name.as_str()) is file! do {
+            std.fs.remove_file(name.as_str())! {
+                _ => return null,
+            }
+            return file;
+        }
+    }
+    null
+}
+
+enum StoreErr {
+    Io,
+    InvalidWord,
+}
+
+struct Writer {
+    file: File,
+    buffer: Vec<u8> = Vec<u8>.new(),
+    size: usize = 0usize,
+}
+
+impl Writer {
+    fn flush(*self) -> !StoreErr void {
+        self.file.write_bytes(self.buffer)! {
+            _ => return error StoreErr.Io,
+        }
+        self.size.* = self.size.*.checked_add(self.buffer.len()).ok_or(StoreErr.Io)!;
+        self.buffer.truncate(0usize);
+    }
+}
+
+impl BodyWordSink for Writer {
+    assoc Err: Type = StoreErr;
+
+    fn put(*self, word: u32) -> !StoreErr void {
+        self.buffer.push(word'bitvec[0..8].as(u8));
+        self.buffer.push(word'bitvec[8..16].as(u8));
+        self.buffer.push(word'bitvec[16..24].as(u8));
+        self.buffer.push(word'bitvec[24..32].as(u8));
+        if self.buffer.len() == 16_384usize {
+            self.flush()!;
+        }
+    }
+
+    fn put_term(*self, term: TermId) -> !StoreErr void = self.put(term.raw_u32());
+
+    fn put_env(*self, env: RuntimeEnvId) -> !StoreErr void = self.put(env.raw_u32());
+
+    fn put_decl(*self, decl: DeclId) -> !StoreErr void = self.put(decl.raw_u32());
+}
+
+struct Reader {
+    view: ReadView,
+    offset: usize = 0usize,
+}
+
+impl BodyWordSource for Reader {
+    assoc Err: Type = StoreErr;
+
+    fn get(*self) -> !StoreErr u32 {
+        let word = self.view.*.read_u32_le(self.offset.*).ok_or(StoreErr.InvalidWord)!;
+        self.offset.* += 4usize;
+        word
+    }
+
+    fn resolve_term(*self, raw: u32) -> !StoreErr TermId = TermId.from_raw(raw).ok_or(StoreErr.InvalidWord);
+
+    fn resolve_env(*self, raw: u32) -> !StoreErr RuntimeEnvId =
+        RuntimeEnvId.new(raw).ok_or(StoreErr.InvalidWord);
+
+    fn resolve_decl(*self, raw: u32) -> !StoreErr DeclId = DeclId.new(raw).ok_or(StoreErr.InvalidWord);
+
+    fn resolve_symbol(*self, raw: u32) -> !StoreErr SymId = SymId.new(raw).ok_or(StoreErr.InvalidWord);
+}
+
+test body_limit_is_checked_in_whole_mebibytes {
+    std.panic.assert_eq(parse_limit("0"), 0usize);
+    std.panic.assert_eq(parse_limit("64"), BodyIrBudget.DEFAULT_CAP_BYTES);
+    std.panic.assert(parse_limit("").is_none());
+    std.panic.assert(parse_limit("-1").is_none());
+    std.panic.assert(parse_limit("18446744073709551616").is_none());
+    std.panic.assert(parse_limit("18446744073709551615").is_none());
+}
+
+test archived_body_reopens_across_buffer_boundaries {
+    var table = decl_table.DenseDeclTable.new();
+    do {
+        let writer = table.ref.storage.write();
+        writer.as_ptr().budget.* = BodyIrBudget.new(.cap_bytes = 1usize);
+    }
+    let id = table.ref.add();
+    var b = luna_body_ir.BodyIrBuilder.new(id);
+    let ty = luna_pool.TypeRef.pure_core(TermId.ty_u64);
+    for i in 0usize..1234usize {
+        let _ = b.push_expr(luna_body_ir.RawOp.lit_u64, i.as(u64), ty);
+    }
+    let root = b.push_expr(luna_body_ir.RawOp.lit_u64, 0x87654321fedcba98u64, ty);
+    let body = b.finish(root).unwrap();
+    std.panic.assert(table.ref.set_body(id, body));
+    std.panic.assert_eq(table.ref.resident_body_bytes(), 0usize);
+    for _ in 0usize..2usize {
+        let reader = table.ref.body(id).unwrap();
+        std.panic.assert(reader.view().owner.* == id);
+        std.panic.assert_eq(reader.expr_count(), 1235usize);
+        std.panic.assert_eq(reader.raw_data_of(root), 0x87654321fedcba98u64);
+    }
+}

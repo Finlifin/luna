@@ -14,9 +14,11 @@ use impl_index.{Head, ImplEntry, ImplRequirement, MOUNTED_LANE_BASE, NAMED}
 use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_body_ir.{BodyIr, BodyWordSource}
 use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeLayout}
+use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator, realloc_effect}
 use std.prelude.*;
+use std.sync.{Barrier, Send}
 use verify_summary.FnVerificationSummary;
 
 struct MappedBodySource where A :- Allocator, quote alloc: lift *A {
@@ -448,21 +450,29 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
     fn cached_body(*self, id: DeclId) -> &self.decls.storage ?BodyRead {
         let guard = self.decls.storage.read();
         let cols = unsafe { guard.as_ptr() }
-        let slot = if cols.local_index(id) is index? do {
-            cols.body_indices.get(index).unwrap()?
-        } else {
-            cols.upstream_body_slot(id)?
-        }
+        let slot = cols.cached_body_slot(id)?;
         let body = cols.body_arc(slot)?;
         BodyRead { body: body }
     }
 
-    fn install_upstream_body(*self, id: DeclId, body: BodyIr) -> !AllocErr decl_columns.BodySlotId
+    pub fn evict_upstream_bodies(*self) -> !AllocErr usize
+    where
+        outcomes self.decls_outcomes(),
+    {
+        let writer = self.decls.storage.write();
+        writer.as_ptr().evict_upstream_bodies()
+    }
+
+    fn install_upstream_body(*self, id: DeclId, body: BodyIr) -> &self.decls !AllocErr BodyRead
     where
         outcomes self.decls_outcomes() and modify(body'cell) and connect(body'cell, self),
     {
         let writer = self.decls.storage.write();
-        writer.as_ptr().cache_upstream_body(id, body)
+
+        -- Take the reader's Arc before releasing the writer. Another
+        -- caller can rotate the entire generation immediately afterwards.
+        let cols = writer.as_ptr();
+        BodyRead { body: cols.cache_upstream_body(id, body)! }
     }
 
     -- Read a local body or demand-decode and cache an upstream .flimg body.
@@ -508,10 +518,34 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
             body
         }
 
-        let _ = self.install_upstream_body(id, decoded)! {
+        let reader = self.install_upstream_body(id, decoded)! {
             _ => return error FlimgErr.ImageTooLarge,
         }
-        self.cached_body(id).ok_or(FlimgErr.InvalidRecord)!
+        reader
+    }
+}
+
+struct MountedEviction {
+    fc: *Fcu,
+    id: DeclId,
+    gate: *Barrier,
+}
+
+unsafe impl Send for MountedEviction {}
+
+impl Task for MountedEviction {
+    fn run(self, worker: usize) -> Control {
+        if worker == 0usize {
+            let reader = self.fc.body_or_load(self.id).unwrap().unwrap();
+            let _ = self.gate.wait();
+            let _ = self.gate.wait();
+            std.panic.assert_eq(reader.raw_data_of(reader.root().unwrap()).unwrap(), 99u64);
+        } else {
+            let _ = self.gate.wait();
+            std.panic.assert_eq(self.fc.evict_upstream_bodies().unwrap(), 2usize);
+            let _ = self.gate.wait();
+        }
+        Control.proceed
     }
 }
 
@@ -598,6 +632,10 @@ test body_or_load_respects_include_all_bodies_and_verifies_chunks_lazily {
 
     -- Default export skips non-transparent bodies while preserving transparent ones.
     var fc_default = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    do {
+        let writer = fc_default.ref.decls.storage.write();
+        writer.as_ptr().budget.* = luna_body_ir.BodyIrBudget.new(.cap_bytes = 0usize);
+    }
     fc_default.mount_upstream_flimg(path_default.as_str(), key_default).unwrap();
     let d0 = DeclId.new(0u32).unwrap();
     let d1 = DeclId.new(1u32).unwrap();
@@ -606,9 +644,16 @@ test body_or_load_respects_include_all_bodies_and_verifies_chunks_lazily {
         std.panic.assert_eq(r_trans.raw_data_of(r_trans.root().unwrap()).unwrap(), 11u64);
     }
     std.panic.assert((fc_default.body_or_load(d1).unwrap()).is_none());
+    std.panic.assert(fc_default.cached_body(d0).is_none());
+    std.panic.assert_eq(fc_default.ref.decls.resident_body_bytes(), 0usize);
 
     -- Full-body export preserves non-transparent bodies, caches reads, and verifies chunks lazily.
+    let gate = Barrier.new(2usize);
     var fc_all = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    do {
+        let writer = fc_all.ref.decls.storage.write();
+        writer.as_ptr().budget.* = luna_body_ir.BodyIrBudget.new();
+    }
     fc_all.mount_upstream_flimg(path_all.as_str(), key_all).unwrap();
     let img_chunks = fc_all.image(128u32).unwrap().chunks.*;
     std.panic.assert(img_chunks >= 2usize);
@@ -677,8 +722,28 @@ test body_or_load_respects_include_all_bodies_and_verifies_chunks_lazily {
     }
 
     -- Reusing the old tail slot must not redirect the mounted lookup.
-    let cached = fc_all.cached_body(d3).unwrap();
-    std.panic.assert_eq(cached.raw_data_of(cached.root().unwrap()).unwrap(), 99u64);
+    let cached_value = do {
+        let cached = fc_all.cached_body(d3).unwrap();
+        cached.raw_data_of(cached.root().unwrap()).unwrap()
+    }
+    std.panic.assert_eq(cached_value, 99u64);
+
+    -- Eviction must not invalidate a reader held by a parallel consumer.
+    do {
+        var threads = ThreadPool<MountedEviction>.new(2usize)! {
+            _ => std.panic.panic("worker startup"),
+        }
+        var group = TaskGroup<MountedEviction>.new();
+        for _ in 0usize..2usize {
+            group.push(MountedEviction { fc: fc_all.ref, id: d3, gate: gate.ref });
+        }
+        std.panic.assert_eq(threads.run(group).unwrap().completed(), 2usize);
+    }
+    std.panic.assert(fc_all.cached_body(d1).is_none());
+    std.panic.assert(fc_all.cached_body(d3).is_none());
+    std.panic.assert(fc_all.cached_body(local_decl).is_some());
+    let reloaded = fc_all.body_or_load(d1).unwrap().unwrap();
+    std.panic.assert_eq(reloaded.expr_count(), 1usize);
     std.fs.remove_file(path_default.as_str()).unwrap();
     std.fs.remove_file(path_all.as_str()).unwrap();
 }

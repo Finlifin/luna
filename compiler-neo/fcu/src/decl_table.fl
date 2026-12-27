@@ -270,6 +270,11 @@ impl DenseDeclTable {
 
     pub fn len(*self) -> usize = self.published.local_len.load(.acquire);
 
+    pub fn resident_body_bytes(*self) -> usize {
+        let guard = self.storage.read();
+        unsafe { guard.as_ptr() }.budget.in_flight_bytes()
+    }
+
     pub fn body_count(*self) -> usize {
         let guard = self.storage.read();
         unsafe { guard.as_ptr() }.body_count()
@@ -634,14 +639,17 @@ impl DenseDeclTable {
         true
     }
 
+    -- A presence query must not materialize a cold body. Mounted entries
+    -- appear here only while their decoded generation is retained.
+    pub fn has_cached_body(*self, id: DeclId) -> bool {
+        let guard = self.storage.read();
+        unsafe { guard.as_ptr() }.cached_body_slot(id).is_some()
+    }
+
     pub fn body(*self, id: DeclId) -> &self ?BodyRead {
         let guard = self.storage.read();
         let cols = unsafe { guard.as_ptr() }
-        let slot = if cols.local_index(id) is index? do {
-            cols.body_indices.get(index).unwrap()?
-        } else {
-            cols.upstream_body_slot(id)?
-        }
+        let slot = cols.cached_body_slot(id)?;
         let body = cols.body_arc(slot)?;
         BodyRead { body: body }
     }
@@ -702,4 +710,39 @@ test field_names_follow_the_published_domain_range {
     std.panic.assert_eq(key, names[0usize].*);
     std.panic.assert_eq(ty, TermId.ty_i32);
     std.panic.assert(table.named_field(a, 1usize).is_none());
+}
+
+test budget_round_trip_preserves_replacement_discard_and_slot_repair {
+    let bytes = Type.size_of(BodyIr);
+    var table = DenseDeclTable.new();
+    do {
+        let writer = table.ref.storage.write();
+        writer.as_ptr().budget.* = luna_body_ir.BodyIrBudget.new(.cap_bytes = bytes);
+    }
+    let hot = table.ref.add();
+    let cold = table.ref.add();
+    let other = table.ref.add();
+    std.panic.assert(table.ref.set_body(hot, BodyIr.new(hot)));
+    var build = luna_body_ir.BodyIrBuilder.new(cold);
+    let value = build.push_expr(
+        RawOp.lit_u64,
+        0x99884433u64,
+        TypeRef.pure_core(luna_pool.TermId.ty_u64),
+    );
+    std.panic.assert(table.ref.set_body(cold, build.finish(value).unwrap()));
+    std.panic.assert(table.ref.set_body(other, BodyIr.new(other)));
+    std.panic.assert(table.ref.has_cached_body(cold));
+    std.panic.assert_eq(table.ref.body(cold).unwrap().raw_data_of(value), 0x99884433u64);
+    std.panic.assert(not table.ref.set_body(hot, BodyIr.new(other)));
+    std.panic.assert_eq(table.ref.resident_body_bytes(), bytes);
+    std.panic.assert(table.ref.discard_body(hot));
+    std.panic.assert_eq(table.ref.resident_body_bytes(), 0usize);
+    std.panic.assert(table.ref.body(other).unwrap().view().owner.* == other);
+    std.panic.assert(table.ref.replace_body(other, BodyIr.new(other)));
+    std.panic.assert_eq(table.ref.resident_body_bytes(), bytes);
+    std.panic.assert(table.ref.discard_body(cold));
+    std.panic.assert(not table.ref.has_cached_body(cold));
+    std.panic.assert(table.ref.body(cold).is_none());
+    std.panic.assert(table.ref.discard_body(other));
+    std.panic.assert_eq(table.ref.resident_body_bytes(), 0usize);
 }
