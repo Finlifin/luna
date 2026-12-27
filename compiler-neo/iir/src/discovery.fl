@@ -58,9 +58,7 @@ impl Discovered {
             ExtraSlice
                 .new(self.resolved_types.len().as(u32), args.len().as(u32))
                 .ok_or(pipeline.IirVerifyErr.InvalidTableIndex)!;
-        for i in 0usize..args.len() {
-            self.resolved_types.push(args[i].*);
-        }
+        self.resolved_types.extend_from_slice(args);
         self
             .resolved_calls
             .push(

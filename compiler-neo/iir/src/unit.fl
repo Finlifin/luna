@@ -922,15 +922,35 @@ where
         outcomes realloc_effect(self, self.extra.buffer(), alloc) and read(inputs, aux),
     {
         let start = self.extra.len();
-        let count = 1usize + inputs.len() + aux.len();
-        return error AllocErr.InvalidLayout while count + start > u32.MAX.as(usize);
+        let limit = u32.MAX.as(usize);
+        return error AllocErr.InvalidLayout while start >= limit
+            or inputs.len() >= limit - start
+            or aux.len() > limit - start - inputs.len() - 1usize;
+        let n = aux.len();
+        let count = 1usize + inputs.len() + n;
+        -- A rewrite can borrow the previous packet's auxiliary words.
+        -- Snapshot the short form on the stack. Allocate a spill only
+        -- for a long form, before reserving the destination atomically.
+        var small = Array<u32, 8usize>.from_repeat(0u32);
+        var spill = Vec<u32, .A = A, .allocator = alloc>.new();
+        if n <= small.len() {
+            for i in 0usize..n {
+                small[i].* = aux[i].*;
+            }
+        } else {
+            spill.try_extend_from_slice(aux)!;
+        }
         self.extra.try_reserve(count)!;
         self.extra.try_push(inputs.len().as(u32))!;
         for i in 0usize..inputs.len() {
             self.extra.try_push(inputs[i].*.raw_u32())!;
         }
-        for i in 0usize..aux.len() {
-            self.extra.try_push(aux[i].*)!;
+        if n <= small.len() {
+            for i in 0usize..n {
+                self.extra.try_push(small[i].*)!;
+            }
+        } else {
+            self.extra.try_extend_from_slice(spill.as_slice())!;
         }
         pack2(start.as(u32), count.as(u32))
     }
@@ -987,11 +1007,9 @@ where
         outcomes realloc_effect(self, self.patterns.extra.buffer(), alloc) and read(words),
     {
         let start = self.patterns.extra.len();
-        return error AllocErr.InvalidLayout while start + words.len() > u32.MAX.as(usize);
-        self.patterns.extra.try_reserve(words.len())!;
-        for i in 0usize..words.len() {
-            self.patterns.extra.try_push(words[i].*)!;
-        }
+        return error AllocErr.InvalidLayout while start > u32.MAX.as(usize)
+            or words.len() > u32.MAX.as(usize) - start;
+        self.patterns.extra.try_extend_from_slice(words)!;
         start.as(u32)
     }
 

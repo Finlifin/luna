@@ -153,3 +153,32 @@ test verify_iir_callees_accepts_valid_and_rejects_mismatched_or_duplicate_sites 
     ir.bind_callee(site, wrong_pkey);
     std.panic.assert(verify_iir_callees(ir.ref) matches error IirVerifyErr.InvalidTableIndex);
 }
+
+test repeated_packet_rewrites_preserve_inline_and_spilled_aux_words {
+    var pool = SemanticPool.new();
+    let owner = DeclId.new(1u32).unwrap();
+    let key = MonoKey { decl: owner, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty }
+    let physical = PhysicalCodegenKey {
+        decl: owner,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: EnvAbiKind.empty_env,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    let ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    var unit = IirUnit.new(key, physical, ty);
+    let words = [3u32, 5u32, 7u32, 9u32, 11u32, 13u32, 15u32, 17u32, 19u32];
+    let empty = Slice<IirInstId>.empty();
+    let _ = unit.encode(empty, words.as_slice());
+    for i in 0usize..64usize {
+        let n = 8usize + i % 2usize;
+        let previous = unit.extra_slice();
+        let start = previous.len();
+        let _ = unit.encode(empty, previous.slice(1usize, 1usize + n).unwrap());
+        let current = unit.extra_slice();
+        std.panic.assert_eq(current.len(), start + n + 1usize);
+        std.panic.assert_eq(current[start].*, 0u32);
+        for j in 0usize..n {
+            std.panic.assert_eq(current[start + 1usize + j].*, words[j].*);
+        }
+    }
+}

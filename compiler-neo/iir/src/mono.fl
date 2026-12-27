@@ -705,8 +705,11 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 (compute_decl_mono_facts(fc.pool, body), true)
             }
             var empty_shape = Shape { decl: decl }
+            -- Interning may have grown the same argument table. Recover
+            -- the canonical range rather than holding a pre-intern view.
+            let frozen = self.arguments(key).ok_or(MonoErr.InvalidArgument)!;
             let (phys, transport) =
-                physical_with_facts(fc, body, empty_shape.ref, inputs, RuntimeEnvId.empty, receiver, facts);
+                physical_with_facts(fc, body, empty_shape.ref, frozen, RuntimeEnvId.empty, receiver, facts);
             if store_facts {
                 let _ = self.body_facts.insert(decl, facts);
             }
