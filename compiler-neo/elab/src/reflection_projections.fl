@@ -298,7 +298,15 @@ fn specialize_forwarding_wrapper(
     return null while sigs.is_comptime_decl(fc, decl);
     let owned? = sigs.load_owned_body(fc, decl) else { return null; }
     let root? = expr_stage.query_root(owned.ref) else { return null; }
-    let view = BodyExprView<.body = owned.ref> { id: root }
+    let outer = BodyExprView<.body = owned.ref> { id: root }
+    -- A deferred comparison must be discharged against the selected
+    -- field below. Look through the obligation only for a direct call,
+    -- and leave it intact if either selector or result is still open.
+    let inner = outer match {
+        .control_flow(.scope { op: .inline_control, child }) if child.index() < root.index() => child,
+        _ => root,
+    }
+    let view = BodyExprView<.body = owned.ref> { id: inner }
     var target_decl: ?DeclId = null;
     var callee_args = Vec<Tuple<usize, ExprId>>.new();
     let extra = owned.ref.extra_slice();
@@ -337,6 +345,7 @@ fn specialize_forwarding_wrapper(
     let inner_decl? = target_decl else { return null; }
     let op? = resolve_binding(fc, file, inner_decl) else { return null; }
     return null while not (op matches .record or .product or .variant or .variant_index);
+    return null while root != inner and op == .variant_index;
 
     let mark = state.unit.*.body.checkpoint();
     var mapped = Vec<Argument>.new();

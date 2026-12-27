@@ -460,9 +460,12 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- A generic inline body is checked with a symbolic index, then
     -- elaborated again with each concrete substitution. Preserve the
     -- operand and its required type as non-executable inline control.
-    -- Neither an explicit defer nor a quoted expression proves equality.
+    -- A deferred expression can likewise compare two open computations.
+    -- Preserve this as a replay obligation, never as equality evidence.
+    -- A known operand still needs ordinary checking against its target.
     fn pending_inline_equality(*self, raw_actual: TypeRef, raw_target: TypeRef) -> !ElabErr bool {
-        return false while not self.checking_inline.*;
+        return false while not self.checking_inline.*
+            and (not self.allow_open_defer.* or self.unit.*.normalized_instance.*);
         var actual = raw_actual;
         var target = raw_target;
         var depth = 0usize;
@@ -498,6 +501,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return false while self.unit.*.ptc.prove(.ty_eq(a.core, t.core), .pool = fc.pool)
                 matches .refuted(_);
             return true while a_open and t_open;
+            return false while not self.checking_inline.*;
             let other = if a_open { t.core } else { a.core }
             return true while fc.pool.tag_of(other) matches .bound or .bound_large;
             return true while self.frame_dependent(other, 0u32)!;
@@ -1381,4 +1385,60 @@ test open_comptime_call_coercion_rejects_recursive_pointer_equations {
         std.panic.assert(expr_tests.program(bad.as_str(), code.ref).is_err());
         std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
     }
+}
+
+test deferred_open_type_computations_preserve_a_replay_obligation {
+    var code = 0u16;
+    let defs =
+        "pure comptime fn Left(b: bool) -> Type { if b { u32 } else { bool } } "
+        "pure comptime fn Right(b: bool) -> Type { if b { u32 } else { bool } } "
+        "fn read(comptime b: bool) -> ?*Left(b); ";
+    let ok = std.fmt.format(
+        "{}fn forward(comptime b: bool) -> ?*defer Right(b) {{ defer read(b) }}",
+        defs,
+    );
+    let body = expr_tests.program(ok.as_str(), code.ref)! {
+        err => std.panic.panic("deferred open result {} {}", code, err'tag_name),
+    }
+    std.panic.assert(body.flags.has_inline_control);
+    -- The source still returns an optional in both rejected calls.
+    let closed = std.fmt.format(
+        "{}fn bad() -> ?*defer Right(true) {{ defer read(false) }}",
+        defs,
+    );
+    std.panic.assert(expr_tests.program(closed.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, luna_base.diag_codes.E6002.number);
+    let shape = std.fmt.format(
+        "{}fn bad(comptime b: bool) -> *defer Right(b) {{ defer read(b) }}",
+        defs,
+    );
+    std.panic.assert(expr_tests.program(shape.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, luna_base.diag_codes.E6002.number);
+}
+
+test generator_type_alias_preserves_pure_receiver_identity_inside_quotes {
+    var code = 0u16;
+    let defs =
+        "struct Lens where S { item: Type, } "
+        "impl Lens<S> where S { "
+        "    pub pure comptime fn Item(self) -> Type { self.item } "
+        "    pub fn find(comptime self, p: *S) -> &p ?*defer self.Item(); "
+        "} "
+        "fn consume(p: *T) -> u32 where T; ";
+    let ok = std.fmt.format(
+        "{}comptime fn code(a: Lens<u32>) -> <p:*u32 |- u32> {{ "
+        "const T = a.Item(); '(a.find(p) match {{ q? => consume<T>(q), null => 0u32, }}) }}",
+        defs,
+    );
+    let body = expr_tests.program(ok.as_str(), code.ref)! {
+        err => std.panic.panic("generator type alias {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.quote_expr));
+    let different = std.fmt.format(
+        "{}comptime fn code(a: Lens<u32>, b: Lens<u32>) -> <p:*u32 |- u32> {{ "
+        "const T = a.Item(); '(b.find(p) match {{ q? => consume<T>(q), null => 0u32, }}) }}",
+        defs,
+    );
+    std.panic.assert(expr_tests.program(different.as_str(), code.ref) matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
 }

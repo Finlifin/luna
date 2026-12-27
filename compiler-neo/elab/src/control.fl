@@ -402,12 +402,22 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return while slot.is_mutable or slot.ty != ty(TermId.ty_type);
 
         let call = luna_body_ir.BodyExprView<.body = body> { id: value }
-        let .call(.simple { callee, arguments: _ }) = call else { return; }
+        -- A method on a generic receiver carries its substitution on
+        -- the function reference. Argument labels can also select the
+        -- general call encoding. Neither changes the callee's identity.
+        let callee = call match {
+            .call(.simple { callee, ... }) => callee,
+            .call(.general { callee, environments, bindings, ... })
+                if environments.is_empty() and bindings.is_empty() => callee,
+            _ => return,
+        }
         let fn_ref = luna_body_ir.BodyExprView<.body = body> { id: callee }
-        let .constant(.function(d)) = fn_ref else { return; }
-        let file? = self.input.*.for_decl(d) else { return; }
-        let source? = file.owner(d) else { return; }
-        return while not source.modifiers.is_pure or not source.modifiers.is_comptime;
+        let d = fn_ref match {
+            .constant(.function(decl)) => decl,
+            .call(.function { decl, ... }) => decl,
+            _ => return,
+        }
+        return while not sigs.is_pure_comptime_decl(fc, d);
 
         let node = self.node(id);
         let init = self.child(node, node.children.len_usize() - 1usize).unwrap();
