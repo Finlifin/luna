@@ -17254,6 +17254,42 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         result
     }
 
+    // Rewriting an inline sibling cannot rebind a pointer field. A
+    // write through a sibling pointer is different: require its target
+    // to be closed storage that cannot contain the pointer slot.
+    fn preserves_pointer_slot(&self, slot: u32, reads: &[Projection], write: &Projection) -> bool {
+        use semantic_pool::TermData;
+        let [read] = reads else {
+            return false;
+        };
+        if !read.disjoint(write) {
+            return false;
+        }
+        let Projection::DerefPath(path) = write else {
+            return true;
+        };
+        let Some(local) = self.body.locals.get(slot as usize) else {
+            return false;
+        };
+        let TermData::Pointer(root) = self.pt.fcu.pool.view(local.ty.core) else {
+            return false;
+        };
+        let Some(mut leaf) = projected_field_type(self.pt, root, path, false) else {
+            return false;
+        };
+        while let TermData::Optional(inner) = self.pt.fcu.pool.view(leaf) {
+            leaf = inner;
+        }
+        let TermData::Pointer(target) = self.pt.fcu.pool.view(leaf) else {
+            return false;
+        };
+        crate::provider::type_is_proven_noncarrying(
+            self.pt.fcu,
+            semantic_pool::TypeRef::from_closed(target),
+            &self.view_protocol_traits,
+        )
+    }
+
     // Slot-level separation does not establish separation of addresses
     // stored in those slots. Replay the pointer projections in the
     // callee's precondition, before applying any call effects.
@@ -17288,7 +17324,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     || dep.indirect_deref
                     || dep.loaded_ptr
                     || dep.from_connect
-                    || node.layout_epoch != 0
+                    || (node.layout_epoch != 0
+                        && (node.layout_writes.entries.is_empty()
+                            || !node.layout_writes.entries.iter().all(|(field, _, _)| {
+                                self.preserves_pointer_slot(slot, &operand.loads, field)
+                            })))
                     || node.generation != 0
                     || node.interior_generation != 0
                 {
@@ -17301,10 +17341,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             };
             if let (Some(pa), Some(pb)) = (entry(&a), entry(&b))
                 && !state.nodes.iter().any(|n| {
-                    matches!(
-                        n.origin,
-                        ResourceOrigin::Param(_) | ResourceOrigin::EnvParam(_)
-                    ) && n.layout_epoch != 0
+                    n.layout_epoch != 0
+                        && match n.origin {
+                            ResourceOrigin::Param(p) => p != pa.slot as u32 && p != pb.slot as u32,
+                            ResourceOrigin::EnvParam(_) => true,
+                            _ => false,
+                        }
                 })
                 && self
                     .separation_loads(self.body)
@@ -26739,6 +26781,16 @@ fn inline_projection_type(pt: &PerThread<'_>, ty: TermId, path: &[u32]) -> Optio
 /// type constrains the allocation's elements, never its inline identity.
 fn projection_type(
     pt: &PerThread<'_>,
+    ty: TermId,
+    path: &[u32],
+    follow_pointer: bool,
+) -> Option<TermId> {
+    projected_field_type(pt, ty, path, follow_pointer)
+        .filter(|&leaf| !matches!(pt.fcu.pool.view(leaf), semantic_pool::TermData::Pointer(_)))
+}
+
+fn projected_field_type(
+    pt: &PerThread<'_>,
     mut ty: TermId,
     path: &[u32],
     follow_pointer: bool,
@@ -26774,7 +26826,7 @@ fn projection_type(
             _ => return None,
         };
     }
-    (!matches!(pool.view(ty), TermData::Pointer(_))).then_some(ty)
+    Some(ty)
 }
 
 /// An interior kill of a direct field of a parameter does not invalidate

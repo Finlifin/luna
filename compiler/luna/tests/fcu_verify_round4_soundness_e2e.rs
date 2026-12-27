@@ -1202,6 +1202,36 @@ fn run(input: *u32) {
 }
 
 #[test]
+fn separation_survives_typed_sibling_stores_but_not_pointer_replacement() {
+    let dir = fresh_temp_dir("separation-slot-stores");
+    let source = r#"use std.prelude.*;
+struct Value { id: u32 }
+struct State { world: *Value, result: ?*?u32 }
+fn emit(module: *State, debug: ?*Value)
+where requires separated(debug'reach, module.world.*'reach)
+{}
+fn definitions(module: *State, session: ?*Value)
+where requires separated(session'reach, module.world.*'reach)
+{
+    for i in 0usize..2usize {
+        if module.result.* is out? do {
+            out.* = 1u32;
+        }
+        emit(module, session);
+    }
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "scalar", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    let invalid = source
+        .replace("?*Value", "*Value")
+        .replace("?*?u32", "?**Value")
+        .replace("out.* = 1u32;", "out.* = session;");
+    let (errors, diagnostics) = check_case(&dir, "pointer_alias", &invalid);
+    assert!(errors > 0 && diagnostics.contains("E7307"), "{diagnostics}");
+}
+
+#[test]
 fn separated_pointer_load_forwarding_requires_unchanged_paths() {
     let dir = fresh_temp_dir("separated-pointer-forwarding");
     let source = r#"use std.prelude.*;
