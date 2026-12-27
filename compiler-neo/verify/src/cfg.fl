@@ -810,12 +810,66 @@ impl Builder {
         }
     }
 
+    -- An operation can dispatch before the enclosing computation finishes.
+    -- In particular, a return or divergence after the request must not
+    -- suppress verification and Drop planning inside the installed arm.
+    fn request_edges(*self, body: *BodyIr, operation: u32, arguments: u32) {
+        let k? = self.outer_slot(body, operation, arguments) else { return; }
+        let source = self.current.*;
+        return while source == self.slots[k].source.*;
+        for j in 0usize..self.slots[k].entries.len() {
+            let path = self.slots[k].entries.get(j).unwrap();
+            -- A request with a noreturn result can still enter a handler.
+            let edge = Edge { to: path.target, kind: .handler(path.offset) }
+            self.links.push(Arc { from: source, edge: edge });
+        }
+    }
+
+    -- A run maps its callee's row onto the innermost computation's slots.
+    -- Handler arms resolve in the surrounding row, and closures install
+    -- their own row at invocation.
+    fn run_edges(*self, body: *BodyIr, slots: ExtraSlice) -> !VerifyErr void {
+        let words = body.extra_slice();
+        var cursor = self.current.*;
+        while self.parent[cursor.index()].* is parent? do {
+            let op = body.op_of(parent).ok_or(VerifyErr.CfgMalformed)!;
+            break while op == RawOp.closure;
+            if op == RawOp.effect_computation {
+                let node = BodyExprView<.body = body> { id: parent }
+                let .effect_op(.computation { body: _, effects }) = node else {
+                    return error VerifyErr.CfgMalformed;
+                }
+                for j in slots.start_usize()..slots.end_usize() {
+                    let offset = words[j].*.as(usize);
+                    return error VerifyErr.CfgMalformed while offset >= effects.len_usize() / 2usize;
+                    let k = effects.start_usize() + offset * 2usize;
+                    self.request_edges(body, words[k].*, words[k + 1usize].*);
+                }
+                break;
+            }
+            cursor = parent;
+        }
+    }
+
     fn resolve_handlers(*self, body: *BodyIr) -> !VerifyErr void {
         -- In reverse postorder all enclosing installations have already
         -- published their entry points before an inner handler needs them.
         while self.pending_handlers.pop() is item? do {
             self.current.* = item.owner;
             self.handlers(body, item.source, item.packet)!;
+        }
+        return while self.slots.len() == 0usize;
+        for i in 0usize..body.expr_count() {
+            let op = body.ops_slice()[i].*;
+            continue while op != RawOp.effect_request and op != RawOp.effect_run;
+            self.current.* = ExprId.new(i.as(u32)).unwrap();
+            let v = BodyExprView<.body = body> { id: self.current.* }
+            v match {
+                .effect_op(.request { operation, operation_arguments, ... }) =>
+                    self.request_edges(body, operation.raw_u32(), operation_arguments),
+                .effect_op(.run { computation: _, slots }) => self.run_edges(body, slots)!,
+                _ => return error VerifyErr.CfgMalformed,
+            }
         }
     }
 
@@ -1986,4 +2040,57 @@ test nested_closures_precede_their_callers_without_reordering_siblings {
     std.panic.assert_eq(next[pos].*, 0usize);
     std.panic.assert_eq(Type.size_of(RegionId), 4usize);
     std.panic.assert_eq(Type.size_of(?RegionId), 4usize);
+}
+
+
+test cfg_dispatches_before_a_return_without_reaching_other_installed_slots {
+    let owner = DeclId.new(1u32).unwrap();
+    let num = TypeRef.pure_core(TermId.ty_u32);
+    for indirect in [false, true] {
+        var b = BodyIrBuilder.new(owner);
+        let request =
+            if indirect {
+                let callee = b.push_expr(.lit_u64, 0u64, num);
+                let slots = [BodyOperand.word(1u32), .word(0u32)];
+                b.packet_expr(.effect_run, .expr(callee), slots.as_slice(), num).unwrap()
+            } else {
+                let req = [BodyOperand.decl(owner), .word(0u32), .ty(num), .word(0u32)];
+                b.packet_expr(.effect_request, .word(3u32), req.as_slice(), num).unwrap()
+            }
+        let ret = b.push_expr(.return_op, request.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_noreturn));
+        let row = [BodyOperand.word(1u32), .decl(owner), .word(0u32)];
+        let comp = b.packet_expr(.effect_computation, .expr(ret), row.as_slice(), num).unwrap();
+        let arm = b.push_expr(.lit_u64, 1u64, num);
+        let other = b.push_expr(.lit_u64, 2u64, num);
+        let wild = b.push_pattern(.wild, 0u64);
+        let packet = [
+            BodyOperand.word(2u32),
+            .word(0u32),
+            .decl(owner),
+            .word(0u32),
+            .word(3u32),
+            .absent,
+            .ty(num),
+            .word(1u32),
+            .pat(wild),
+            .absent,
+            .expr(arm),
+            .decl(DeclId.new(2u32).unwrap()),
+            .word(0u32),
+            .word(3u32),
+            .absent,
+            .ty(num),
+            .word(1u32),
+            .pat(wild),
+            .absent,
+            .expr(other),
+        ];
+        let root = b.packet_expr(.effect_handle, .expr(comp), packet.as_slice(), num).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        std.panic.assert(graph.reachable(ret));
+        std.panic.assert(not graph.reachable(comp));
+        std.panic.assert(graph.reachable(arm));
+        std.panic.assert(not graph.reachable(other));
+    }
 }

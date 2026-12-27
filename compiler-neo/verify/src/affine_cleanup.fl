@@ -688,6 +688,10 @@ impl Machine {
 
             let edges = graph.outgoing(id);
             for j in 0usize..edges.len() {
+                -- Dispatch enters the arm before this request produces a
+                -- result. A pending argument from an earlier instruction
+                -- is still live, but the request's own temporary is not.
+                continue while id == item.id and edges[j].kind.* matches .handler(_);
                 let target = edges[j].to.*;
                 continue while target == consume or self.cells[target.index()].epoch.* == self.epoch.*;
                 self.cells[target.index()].* = FlowCell { epoch: self.epoch.*, state: State.live }

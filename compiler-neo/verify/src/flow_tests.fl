@@ -1185,3 +1185,47 @@ test discarded_block_statements_are_dropped_but_the_result_is_delivered {
         std.panic.assert(not site.conditional and not site.runs_on_unwind);
     }
 }
+
+test request_result_remains_uninitialized_while_its_own_handler_suspends {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let inner = unit.ref.decls.add();
+    let token = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32()));
+    var pt = PerThread<unit.ref>.new(0u16);
+    let iface = id(4u32);
+    let num = typed(TermId.ty_u32);
+    let formal = [num.core.raw_u32(), 1u32, token.core.raw_u32()];
+    let func = typed(unit.ref.pool.intern(RawTermTag.function, 0u32, formal.as_slice()));
+    var b = BodyIrBuilder.new(id(3u32));
+    let _ = b.push_witness(record(token, iface)).unwrap();
+    let target = b.push_expr(RawOp.function, 4u64, func);
+    let packet = [BodyOperand.decl(id(6u32)), .word(0u32), .ty(token), .word(0u32)];
+    let request = b.packet_expr(.effect_request, .word(3u32), packet.as_slice(), token).unwrap();
+    let consume = b.call(target, [request].as_slice(), num).unwrap();
+    let launch = [BodyOperand.decl(id(7u32)), .word(0u32), .ty(token), .word(0u32)];
+    let spawn = b.packet_expr(.effect_request, .word(2u32), launch.as_slice(), token).unwrap();
+    let wild = b.push_pattern(.wild, 0u64);
+    let slots = [
+        BodyOperand.word(1u32),
+        .word(0u32),
+        .decl(id(6u32)),
+        .word(0u32),
+        .word(3u32),
+        .absent,
+        .ty(token),
+        .word(1u32),
+        .pat(wild),
+        .absent,
+        .expr(spawn),
+    ];
+    let root = b.packet_expr(.effect_handle, .expr(consume), slots.as_slice(), num).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    var ov = ImplOverlay.new();
+    ov.register(.resource(.drop), iface);
+    ov.push_local_impl(local_impl(token, iface));
+    let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+    for i in 0usize..plan.sites.len() {
+        let site = plan.sites.get(i).unwrap();
+        std.panic.assert(site.kind != CleanupKind.drop_temporary(request));
+    }
+}
