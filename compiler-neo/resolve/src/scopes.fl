@@ -151,6 +151,48 @@ struct PackageRoot {
 
 derive Clone, Copy, Eq for PackageRoot;
 
+-- The ordered maps own all entries. These lists contain only insertion
+-- indices and can be rebuilt from a frozen prefix or decoded snapshot.
+struct ScopeRows
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    heads: Vec<?usize, .A = A, .allocator = alloc>,
+    previous: Vec<?usize, .A = A, .allocator = alloc>,
+}
+
+impl ScopeRows<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new() -> Self {
+        Self {
+            heads: Vec<?usize, .A = A, .allocator = alloc>.new(),
+            previous: Vec<?usize, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    fn prepare(*self, module: ModuleId) -> !AllocErr void {
+        while self.heads.len() <= module.index() {
+            self.heads.try_push(null)!;
+        }
+        self.previous.try_reserve(1usize)!;
+    }
+
+    fn append(*self, module: ModuleId) -> !AllocErr void {
+        let index = self.previous.len();
+        self.previous.try_push(self.heads[module.index()].*)!;
+        self.heads[module.index()].* = index;
+    }
+
+    fn collect(*self, module: ModuleId, out: *Vec<usize>) {
+        return while module.index() >= self.heads.len();
+        var current = self.heads[module.index()].*;
+        while current is row? do {
+            out.push(row);
+            current = self.previous[row].*;
+        }
+    }
+}
+
 pub struct ModuleTree
 where
     .A: Type = DefaultAllocator,
@@ -163,6 +205,8 @@ where
     items: Vec<SourceItem, .A = A, .allocator = allocator>,
     item_ranges: Vec<ItemRange, .A = A, .allocator = allocator>,
     pub modules: Vec<ModuleMeta, .A = A, .allocator = allocator>,
+    slot_rows: ScopeRows<A, allocator>,
+    implicit_rows: ScopeRows<A, allocator>,
     slots: OrderedMap<ExportSlotKey, Slot, .A = A, .allocator = allocator>,
     implicit_packages: OrderedMap<ExportSlotKey, PackageId, .A = A, .allocator = allocator>,
     roots: OrderedMap<PackageId, PackageRoot, .A = A, .allocator = allocator>,
@@ -189,6 +233,8 @@ where
             items: Vec<SourceItem, .A = A, .allocator = alloc>.new(),
             item_ranges: Vec<ItemRange, .A = A, .allocator = alloc>.new(),
             modules: Vec<ModuleMeta, .A = A, .allocator = alloc>.new(),
+            slot_rows: ScopeRows<A, alloc>.new(),
+            implicit_rows: ScopeRows<A, alloc>.new(),
             slots: OrderedMap<ExportSlotKey, Slot, .A = A, .allocator = alloc>.new(),
             implicit_packages: OrderedMap<ExportSlotKey, PackageId, .A = A, .allocator = alloc>.new(),
             roots: OrderedMap<PackageId, PackageRoot, .A = A, .allocator = alloc>.new(),
@@ -474,13 +520,27 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
             and self.accessible(caller, slot.owner, slot.entry.decl_vis)
     }
 
+    fn store_package(*self, key: ExportSlotKey, pkg: PackageId) -> !AllocErr void {
+        self.implicit_rows.prepare(key.module)!;
+        if (self.implicit_packages.try_insert(key, pkg)!).is_none() {
+            self.implicit_rows.append(key.module)!;
+        }
+    }
+
+    fn store_slot(*self, key: ExportSlotKey, slot: Slot) -> !AllocErr void {
+        self.slot_rows.prepare(key.module)!;
+        if (self.slots.try_insert(key, slot)!).is_none() {
+            self.slot_rows.append(key.module)!;
+        }
+    }
+
     fn install(*self, module: ModuleId, name: SymId, slot: Slot) -> ![AllocErr, ResolveErr] void {
         let key = ExportSlotKey { module: module, name: name }
         if self.slots.get(key) is old? do {
             return error ResolveErr.DuplicateName while old.entry.target != slot.entry.target;
             return while old.entry.entry_vis <= slot.entry.entry_vis;
         }
-        let _ = self.slots.try_insert(key, slot)!;
+        self.store_slot(key, slot)!;
     }
 
     fn declare(
@@ -1843,11 +1903,11 @@ where
         let declaration = read_opt_diag_span(r.ref, file_slice)!;
         let imported = read_opt_diag_span(r.ref, file_slice)!;
         let recovered = r.read_bool()!;
-        let _ =
+        return error FlresErr.InvalidRecord while module.index() >= tree.modules.len();
+        deliver_alloc<DefaultAllocator.default>(
             tree
                 .ref
-                .slots
-                .insert(
+                .store_slot(
                     ExportSlotKey { module: module, name: name },
                     Slot {
                         entry: ExportEntry {
@@ -1861,7 +1921,7 @@ where
                         imported: imported,
                         recovered: recovered,
                     },
-                );
+                ));
     }
 
     let imp_count = r.read_u32()!.as(usize);
@@ -1869,7 +1929,8 @@ where
         let module = r.read_module()!;
         let name = remap_sym(sym_slice, r.read_u32()!)!;
         let pkg = r.read_pkg()!;
-        let _ = tree.ref.implicit_packages.insert(ExportSlotKey { module: module, name: name }, pkg);
+        return error FlresErr.InvalidRecord while module.index() >= tree.modules.len();
+        deliver_alloc<DefaultAllocator.default>(tree.ref.store_package(ExportSlotKey { module: module, name: name }, pkg));
     }
 
     let root_count = r.read_u32()!.as(usize);
@@ -2172,8 +2233,7 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
     tree.ref.declare(m_std, s_answer, .decl(d_answer), .public)! {
         _ => std.panic.panic("declare answer"),
     }
-    let _ =
-        tree.ref.implicit_packages.insert(ExportSlotKey { module: m_std, name: s_builtin }, pkg_builtin);
+    tree.ref.store_package(ExportSlotKey { module: m_std, name: s_builtin }, pkg_builtin).unwrap();
     tree.ref.add_glob(m_std, m_prelude, .private_vis)! {
         _ => std.panic.panic("add_glob"),
     }
@@ -2290,6 +2350,10 @@ test flres_codec_round_trip_remaps_symbols_files_and_rejects_corruption {
 
     let dst_answer = dst_pool.lookup("answer").unwrap();
     std.panic.assert(dst_answer != s_answer);
+    let decoded_names = loaded.ref.base.tree.visible_names(m_std);
+    std.panic.assert_eq(decoded_names.len(), 3usize);
+    std.panic.assert_eq(decoded_names.get(1usize), dst_pool.lookup("builtin"));
+    std.panic.assert_eq(decoded_names.get(2usize), dst_answer);
     std.panic.assert_eq(loaded.ref.base.tree.lookup(m_std, dst_answer).unwrap().unwrap(), .decl(d_answer));
     std
         .panic
@@ -2467,4 +2531,43 @@ test flres_flat_string_table_and_o1_file_lookup {
     deliver_alloc<DefaultAllocator.default>(tree.ref.index_file_module(f_shared, m0));
     std.panic.assert_eq(tree.ref.module_for_file(f_shared), m0);
     std.panic.assert(tree.ref.module_for_file(f_other).is_none());
+}
+
+test visibility_indices_follow_ordered_slots_across_imports_and_prefix_copies {
+    var strings = StringPool.new();
+    var tree = ModuleTree.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let app = strings.intern("app").unwrap();
+    let ns = strings.intern("ns").unwrap();
+    let scope = strings.intern("scope").unwrap();
+    let root = tree.ref.add_module(pkg, null, app, .public)! { _ => std.panic.panic("construct scope"), }
+    let provider = tree.ref.add_module(pkg, root, ns, .public)! { _ => std.panic.panic("construct scope"), }
+    let caller = tree.ref.add_module(pkg, root, scope, .public)! { _ => std.panic.panic("construct scope"), }
+    let first = strings.intern("first").unwrap();
+    let second = strings.intern("second").unwrap();
+    let hidden = strings.intern("hidden").unwrap();
+    let last = strings.intern("last").unwrap();
+    let d = DeclId.new(0u32).unwrap();
+    tree.ref.declare(provider, first, .decl(d), .private_vis)! { _ => std.panic.panic("construct scope"), }
+    tree.ref.declare(caller, second, .decl(DeclId.new(1u32).unwrap()), .public)! { _ => std.panic.panic("construct scope"), }
+    tree.ref.declare(provider, hidden, .decl(DeclId.new(2u32).unwrap()), .private_vis)! { _ => std.panic.panic("construct scope"), }
+    tree.ref.declare(provider, last, .decl(DeclId.new(3u32).unwrap()), .public)! { _ => std.panic.panic("construct scope"), }
+    tree.ref.add_glob(caller, provider, .private_vis)! { _ => std.panic.panic("construct scope"), }
+    tree.ref.add_glob(caller, provider, .private_vis)! { _ => std.panic.panic("construct scope"), }
+    -- A visibility change for the same declaration replaces a row.
+    tree.ref.declare(provider, first, .decl(d), .public)! { _ => std.panic.panic("construct scope"), }
+    let expected = [app, ns, scope, first, second, last];
+    let local = tree.ref.visible_names(caller);
+    std.panic.assert_eq(local.len(), expected.len());
+    for i in 0usize..expected.len() {
+        std.panic.assert_eq(local.get(i), expected[i].*);
+    }
+    let base = PackageSetBase { tree: tree, next_decl_raw: 4u32, next_scope_raw: 3u32 }
+    var copied = assemble.copy_base(base.ref);
+    let qualified = copied.ref.visible_names(caller, .qualified = provider);
+    std.panic.assert_eq(qualified.len(), 2usize);
+    std.panic.assert_eq(qualified.get(0usize), first);
+    std.panic.assert_eq(qualified.get(1usize), last);
+    std.panic.assert_eq(copied.ref.visible_names(caller).as_slice(), local.as_slice());
+    std.panic.assert(copied.ref.negative_deps.is_empty());
 }

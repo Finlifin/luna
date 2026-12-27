@@ -64,44 +64,45 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
     -- uses and cannot invalidate incremental subscribers.
     pub fn visible_names(*self, caller: ModuleId, .qualified: ?ModuleId = null) -> Vec<SymId> {
         var names = Vec<SymId>.new();
-        var scopes = OrderedSet<ModuleId>.new();
-        var providers = OrderedSet<ModuleId>.new();
+        var sources = OrderedSet<ModuleId>.new();
+        var packages = Vec<usize>.new();
         var current = qualified.unwrap_or(caller);
-
         while true {
-            let _ = scopes.insert(current);
+            let _ = sources.insert(current);
             break while qualified.is_some();
-
+            self.implicit_rows.collect(current, packages.ref);
+            var edge = self.glob_head(current);
+            while edge != u32.MAX {
+                let _ = sources.insert(self.globs[edge.as(usize)].source.*);
+                edge = self.glob_next[edge.as(usize)].*;
+            }
             let meta? = self.get(current) else { break; }
             let parent? = meta.parent else {
                 names.push(meta.name);
                 break;
             }
-
             current = parent;
         }
-        if qualified.is_none() {
-            for i in 0usize..self.globs.len() {
-                let edge = self.globs[i].*;
 
-                if scopes.contains(edge.module) {
-                    let _ = providers.insert(edge.source);
-                }
-            }
-
-            for i in 0usize..self.implicit_packages.len() {
-                let key = self.implicit_packages.key_at(i).unwrap();
-                if scopes.contains(key.module) {
-                    names.push(key.name);
-                }
-            }
+        -- Preserve declaration order, including interleaved providers.
+        -- Qualified queries only need to reverse their single list.
+        packages.as_slice().sort_unstable();
+        for i in 0usize..packages.len() {
+            names.push(self.implicit_packages.key_at(packages[i].*).unwrap().name);
         }
-
-        for i in 0usize..self.slots.len() {
-            let key = self.slots.key_at(i).unwrap();
-            continue while not scopes.contains(key.module) and not providers.contains(key.module);
-
-            let slot = self.slots.get(key).unwrap();
+        var rows = Vec<usize>.new();
+        for i in 0usize..sources.len() {
+            self.slot_rows.collect(sources.at(i).unwrap(), rows.ref);
+        }
+        if sources.len() == 1usize {
+            rows.reverse();
+        } else {
+            rows.as_slice().sort_unstable();
+        }
+        for i in 0usize..rows.len() {
+            let row = rows[i].*;
+            let key = self.slots.key_at(row).unwrap();
+            let slot = self.slots.value_at(row).unwrap().*;
             if self.visible(caller, key.module, slot) {
                 names.push(key.name);
             }
@@ -158,9 +159,10 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
     ) -> ?CompilerDiag {
         var current = caller;
         while true {
-            for i in 0usize..self.globs.len() {
-                let edge = self.globs[i].*;
-                continue while edge.module != current;
+            var cursor = self.glob_head(current);
+            while cursor != u32.MAX {
+                let edge = self.globs[cursor.as(usize)].*;
+                cursor = self.glob_next[cursor.as(usize)].*;
                 let key = ExportSlotKey { module: edge.source, name: name }
                 let slot? = self.slots.get(key) else { continue; }
                 return inaccessible(span, text, slot) while not self.visible(current, edge.source, slot);
@@ -196,9 +198,10 @@ impl:diagnostics ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, qu
                 return inaccessible(span, text, hit);
             }
 
-            for i in 0usize..self.globs.len() {
-                let edge = self.globs[i].*;
-                continue while edge.module != current;
+            var cursor = self.glob_head(current);
+            while cursor != u32.MAX {
+                let edge = self.globs[cursor.as(usize)].*;
+                cursor = self.glob_next[cursor.as(usize)].*;
 
                 let key = ExportSlotKey { module: edge.source, name: name }
                 let slot? = self.slots.get(key) else { continue; }
