@@ -1013,7 +1013,9 @@ impl:synth_products DenseDeclTable {
         .offsets: Vec<u64> = Vec<u64>.new(),
     ) -> ?TermId
     where
-        outcomes self.mutate_outcomes() and modify(pool) and read(keys, offsets.buffer()),
+        requires separated(self.storage, pool),
+        outcomes self.mutate_outcomes() and pool.intern_outcomes(std.mem.DefaultAllocator.default)
+            and read(keys, offsets.buffer()),
     {
         return null while index >= keys.len();
         let def = keys[index].*;
@@ -1048,20 +1050,21 @@ impl:synth_products DenseDeclTable {
         let key = def.key;
         let owner = DeclId.new(key.owner_unit_id)?;
         let guard = self.storage.write();
-        let cols = guard.as_ptr();
-        let module = cols.metadata(owner)?.module;
-        for i in 0usize..cols.generated.len() {
-            let g = cols.generated.get(i).unwrap();
+        let initial = guard.as_ptr();
+        let module = initial.metadata(owner)?.module;
+        for i in 0usize..initial.generated.len() {
+            let g = initial.generated.get(i).unwrap();
             continue while g.key != key;
-            return null while not publish(cols, owner, keys);
-            return cols.signature(g.decl)?.term();
+            return null while not publish(initial, owner, keys);
+            return initial.signature(g.decl)?.term();
         }
-        let _ = ExtraSlice.new(cols.fields.len().as(u32), 1u32)?;
-        let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
-        return null while not publish(cols, owner, keys);
-        let id = cols.add(.name = desc.name, .module = module)! {
+        let _ = ExtraSlice.new(initial.fields.len().as(u32), 1u32)?;
+        let next = DeclId.new(initial.first_local().checked_add(initial.len().as(u32))?)?;
+        return null while not publish(initial, owner, keys);
+        let id = initial.add(.name = desc.name, .module = module)! {
             _ => return null,
         }
+        let cols = guard.as_ptr();
         std.panic.assert_eq(id, next);
         let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
         std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
@@ -1091,19 +1094,20 @@ impl:synth_products DenseDeclTable {
         let key = def.key;
         let owner = DeclId.new(key.owner_unit_id)?;
         let guard = self.storage.write();
-        let cols = guard.as_ptr();
-        let module = cols.metadata(owner)?.module;
-        for i in 0usize..cols.generated.len() {
-            let g = cols.generated.get(i).unwrap();
+        let initial = guard.as_ptr();
+        let module = initial.metadata(owner)?.module;
+        for i in 0usize..initial.generated.len() {
+            let g = initial.generated.get(i).unwrap();
             continue while g.key != key;
-            return null while not publish(cols, owner, keys);
-            return cols.signature(g.decl)?.term();
+            return null while not publish(initial, owner, keys);
+            return initial.signature(g.decl)?.term();
         }
-        let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
-        return null while not publish(cols, owner, keys);
-        let id = cols.add(.name = desc.name, .module = module)! {
+        let next = DeclId.new(initial.first_local().checked_add(initial.len().as(u32))?)?;
+        return null while not publish(initial, owner, keys);
+        let id = initial.add(.name = desc.name, .module = module)! {
             _ => return null,
         }
+        let cols = guard.as_ptr();
         std.panic.assert_eq(id, next);
         let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
         std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
@@ -1132,20 +1136,21 @@ impl:synth_products DenseDeclTable {
         let key = def.key;
         let owner = DeclId.new(key.owner_unit_id)?;
         let guard = self.storage.write();
-        let cols = guard.as_ptr();
-        let module = cols.metadata(owner)?.module;
-        for i in 0usize..cols.generated.len() {
-            let g = cols.generated.get(i).unwrap();
+        let initial = guard.as_ptr();
+        let module = initial.metadata(owner)?.module;
+        for i in 0usize..initial.generated.len() {
+            let g = initial.generated.get(i).unwrap();
             continue while g.key != key;
-            return null while not publish(cols, owner, keys);
-            return cols.signature(g.decl)?.term();
+            return null while not publish(initial, owner, keys);
+            return initial.signature(g.decl)?.term();
         }
-        let _ = ExtraSlice.new(cols.fields.len().as(u32), desc.fields.len().as(u32))?;
-        let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
-        return null while not publish(cols, owner, keys);
-        let id = cols.add(.name = desc.name, .module = module)! {
+        let _ = ExtraSlice.new(initial.fields.len().as(u32), desc.fields.len().as(u32))?;
+        let next = DeclId.new(initial.first_local().checked_add(initial.len().as(u32))?)?;
+        return null while not publish(initial, owner, keys);
+        let id = initial.add(.name = desc.name, .module = module)! {
             _ => return null,
         }
+        let cols = guard.as_ptr();
         std.panic.assert_eq(id, next);
         let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
         std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
@@ -1173,19 +1178,20 @@ impl:synth_products DenseDeclTable {
         let key = def.key;
         let owner = DeclId.new(key.owner_unit_id)?;
         let guard = self.storage.write();
-        let cols = guard.as_ptr();
-        let module = cols.metadata(owner)?.module;
-        for i in 0usize..cols.generated.len() {
-            let g = cols.generated.get(i).unwrap();
+        let initial = guard.as_ptr();
+        let module = initial.metadata(owner)?.module;
+        for i in 0usize..initial.generated.len() {
+            let g = initial.generated.get(i).unwrap();
             continue while g.key != key;
-            return null while not publish(cols, owner, keys);
-            return cols.signature(g.decl)?.term();
+            return null while not publish(initial, owner, keys);
+            return initial.signature(g.decl)?.term();
         }
-        let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
-        return null while not publish(cols, owner, keys);
-        let id = cols.add(.name = desc.name, .module = module)! {
+        let next = DeclId.new(initial.first_local().checked_add(initial.len().as(u32))?)?;
+        return null while not publish(initial, owner, keys);
+        let id = initial.add(.name = desc.name, .module = module)! {
             _ => return null,
         }
+        let cols = guard.as_ptr();
         std.panic.assert_eq(id, next);
         let ty = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
         std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, ty).unwrap()));
@@ -1211,19 +1217,20 @@ impl:synth_products DenseDeclTable {
         let key = def.key;
         let owner = DeclId.new(key.owner_unit_id)?;
         let guard = self.storage.write();
-        let cols = guard.as_ptr();
-        let module = cols.metadata(owner)?.module;
-        for i in 0usize..cols.generated.len() {
-            let g = cols.generated.get(i).unwrap();
+        let initial = guard.as_ptr();
+        let module = initial.metadata(owner)?.module;
+        for i in 0usize..initial.generated.len() {
+            let g = initial.generated.get(i).unwrap();
             continue while g.key != key;
-            return null while not publish(cols, owner, keys);
+            return null while not publish(initial, owner, keys);
             return g.decl;
         }
-        let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
-        return null while not publish(cols, owner, keys);
-        let id = cols.add(.name = desc.name, .module = module, .exported = desc.is_public)! {
+        let next = DeclId.new(initial.first_local().checked_add(initial.len().as(u32))?)?;
+        return null while not publish(initial, owner, keys);
+        let id = initial.add(.name = desc.name, .module = module, .exported = desc.is_public)! {
             _ => return null,
         }
+        let cols = guard.as_ptr();
         std.panic.assert_eq(id, next);
         std.panic.assert(cols.set_signature(id, luna_pool.TypeId.from_term(pool, desc.target_ty).unwrap()));
         cols.generated.push(Generated { key: key, decl: id, names: TermId.val_unit });
@@ -1246,19 +1253,20 @@ impl:synth_products DenseDeclTable {
         let key = def.key;
         let owner = DeclId.new(key.owner_unit_id)?;
         let guard = self.storage.write();
-        let cols = guard.as_ptr();
-        let module = cols.metadata(owner)?.module;
-        for i in 0usize..cols.generated.len() {
-            let g = cols.generated.get(i).unwrap();
+        let initial = guard.as_ptr();
+        let module = initial.metadata(owner)?.module;
+        for i in 0usize..initial.generated.len() {
+            let g = initial.generated.get(i).unwrap();
             continue while g.key != key;
-            return null while not publish(cols, owner, keys);
+            return null while not publish(initial, owner, keys);
             return g.decl;
         }
-        let next = DeclId.new(cols.first_local().checked_add(cols.len().as(u32))?)?;
-        return null while not publish(cols, owner, keys);
-        let id = cols.add(.name = desc.name, .module = module, .exported = desc.is_public)! {
+        let next = DeclId.new(initial.first_local().checked_add(initial.len().as(u32))?)?;
+        return null while not publish(initial, owner, keys);
+        let id = initial.add(.name = desc.name, .module = module, .exported = desc.is_public)! {
             _ => return null,
         }
+        let cols = guard.as_ptr();
         std.panic.assert_eq(id, next);
         let idx = cols.local_index(id).unwrap();
         cols.meta[idx].is_module.* = true;

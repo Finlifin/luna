@@ -69,7 +69,14 @@ impl Fcu {
     -- Safety: the caller holds a joined editor epoch and must refresh all
     -- renamed owners and their affected consumers before handing it off.
     -- The old directory remains immutable, including on rejected input.
-    pub unsafe fn relink_names(*self, renames: Slice<Tuple<luna_base.DeclId, luna_base.SymId>>) -> bool {
+    pub unsafe fn relink_names(*self, renames: Slice<Tuple<luna_base.DeclId, luna_base.SymId>>) -> bool
+    where
+        outcomes
+            modify(self.decls, self.pool)
+                and kill(self.pool)
+                and read(renames, self.mounted_images)
+                and io_effect(),
+    {
         return true while renames.is_empty();
         return false while self.mounted_image_count() != 0usize;
         let guard = self.decls.storage.write();

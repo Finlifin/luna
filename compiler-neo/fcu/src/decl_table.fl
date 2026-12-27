@@ -187,7 +187,12 @@ impl BodySource {
 
     pub fn expr_count(*self) -> usize = self.entry.expr_count();
 
-    pub fn open(*self) -> BodyRead = BodyRead { body: self.entry.acquire_reader() }
+    pub fn open(*self) -> BodyRead
+    where
+        outcomes self.entry.retain_outcomes(),
+    {
+        BodyRead { body: self.entry.acquire_reader() }
+    }
 }
 
 impl DenseDeclTable {
@@ -347,7 +352,7 @@ impl DenseDeclTable {
                     .transparent = transparent,
                     .public_member = public_member,
                 )!;
-        self.published.publish(cols, id);
+        self.published.publish(guard.as_ptr(), id);
         id
     }
 
@@ -385,7 +390,7 @@ impl DenseDeclTable {
         let range = cols.register_hir(hir)!;
         for j in 0usize..range.len_usize() {
             let id = DeclId.from_index(range.start_usize() + j).ok_or(AllocErr.OutOfMemory)!;
-            self.published.publish(cols, id);
+            self.published.publish(guard.as_ptr(), id);
         }
         range
     }
@@ -679,17 +684,24 @@ impl DenseDeclTable {
         unsafe { guard.as_ptr() }.cached_body_slot(id).is_some()
     }
 
-    pub fn body_source(*self, id: DeclId) -> &self ?BodySource {
+    spec fn retain_body_outcomes(*self) -> MemoryEffect =
+        modify(self.storage) and kill(self.storage.payload().bodies.buffer()) and io_effect();
+
+    pub fn body_source(*self, id: DeclId) -> ?BodySource
+    where
+        outcomes self.retain_body_outcomes(),
+    {
         let guard = self.storage.read();
         let cols = unsafe { guard.as_ptr() }
         let slot = cols.cached_body_slot(id)?;
-        if cols.bodies[slot.index()] is entry? do {
-            return BodySource { entry: entry.snapshot() }
-        }
-        null
+        let entry = cols.body_snapshot(slot)?;
+        BodySource { entry: entry }
     }
 
-    pub fn body(*self, id: DeclId) -> &self ?BodyRead {
+    pub fn body(*self, id: DeclId) -> ?BodyRead
+    where
+        outcomes self.retain_body_outcomes(),
+    {
         let guard = self.storage.read();
         let cols = unsafe { guard.as_ptr() }
         let slot = cols.cached_body_slot(id)?;
@@ -795,6 +807,10 @@ test budget_round_trip_preserves_replacement_discard_and_slot_repair {
     std.panic.assert_eq(table.ref.body(cold).unwrap().raw_data_of(value), 0x99884433u64);
     std.panic.assert(not table.ref.set_body(hot, BodyIr.new(other)));
     std.panic.assert_eq(table.ref.resident_body_bytes(), bytes);
+    -- A retained generation owns its reference independently of the table slot.
+    let resident = table.ref.body_source(hot).unwrap();
+    let archive = table.ref.body_source(cold).unwrap();
+    let opened = resident.open();
     std.panic.assert(table.ref.discard_body(hot));
     std.panic.assert_eq(table.ref.resident_body_bytes(), 0usize);
     std.panic.assert(table.ref.body(other).unwrap().view().owner.* == other);
@@ -803,6 +819,9 @@ test budget_round_trip_preserves_replacement_discard_and_slot_repair {
     std.panic.assert(table.ref.discard_body(cold));
     std.panic.assert(not table.ref.has_cached_body(cold));
     std.panic.assert(table.ref.body(cold).is_none());
+    std.panic.assert_eq(resident.open().view().owner.*, hot);
+    std.panic.assert_eq(opened.view().owner.*, hot);
+    std.panic.assert_eq(archive.open().raw_data_of(value), 0x99884433u64);
     std.panic.assert(table.ref.discard_body(other));
     std.panic.assert_eq(table.ref.resident_body_bytes(), 0usize);
 }

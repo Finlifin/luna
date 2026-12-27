@@ -170,6 +170,8 @@ impl ImplIndexBuilder {
             self.headers.buffer(),
             self.next_header.buffer(),
             self.anonymous.buffer(),
+            -- A per-trait list can grow independently of the map's buckets.
+            self.anonymous'reach,
         );
 
     -- The index builder spans all files of one implementation world.

@@ -40,7 +40,22 @@ enum StoredBody {
 }
 
 impl StoredBody {
-    fn snapshot(*self) -> Self {
+    -- Retaining a handle revokes unique access to the corresponding Arc.
+    -- Both the resident body and the file mapping remain alive.
+    spec fn shared_allocation(*self) -> MemoryView {
+        self match {
+            .resident(body) => body.pointee(),
+            .archived { image, ... } => image.pointee(),
+        }
+    }
+
+    spec fn retain_outcomes(*self) -> MemoryEffect =
+        read(self) and kill(self.shared_allocation()) and io_effect();
+
+    fn snapshot(*self) -> Self
+    where
+        outcomes self.retain_outcomes(),
+    {
         self match {
             .resident(body) => StoredBody.resident(Arc<BodyIr>.as(Clone).clone(body)),
             .archived { owner, count, image } =>
@@ -88,7 +103,7 @@ impl StoredBody {
 
     fn acquire_reader(*self) -> Arc<BodyIr>
     where
-        outcomes read(self) and io_effect(),
+        outcomes self.retain_outcomes(),
     {
         self match {
             .resident(body) => Arc<BodyIr>.as(Clone).clone(body),
@@ -149,6 +164,9 @@ struct Writer {
 }
 
 impl Writer {
+    spec fn write_outcomes(*self) -> MemoryEffect =
+        modify(self) and kill(self.buffer.buffer()) and io_effect();
+
     fn flush(*self) -> !StoreErr void {
         self.file.write_bytes(self.buffer)! {
             _ => return error StoreErr.Io,
@@ -161,7 +179,10 @@ impl Writer {
 impl BodyWordSink for Writer {
     assoc Err: Type = StoreErr;
 
-    fn put(*self, word: u32) -> !StoreErr void {
+    fn put(*self, word: u32) -> !StoreErr void
+    where
+        outcomes self.write_outcomes(),
+    {
         self.buffer.push(word'bitvec[0..8].as(u8));
         self.buffer.push(word'bitvec[8..16].as(u8));
         self.buffer.push(word'bitvec[16..24].as(u8));
@@ -171,11 +192,26 @@ impl BodyWordSink for Writer {
         }
     }
 
-    fn put_term(*self, term: TermId) -> !StoreErr void = self.put(term.raw_u32());
+    fn put_term(*self, term: TermId) -> !StoreErr void
+    where
+        outcomes self.write_outcomes(),
+    {
+        self.put(term.raw_u32())
+    }
 
-    fn put_env(*self, env: RuntimeEnvId) -> !StoreErr void = self.put(env.raw_u32());
+    fn put_env(*self, env: RuntimeEnvId) -> !StoreErr void
+    where
+        outcomes self.write_outcomes(),
+    {
+        self.put(env.raw_u32())
+    }
 
-    fn put_decl(*self, decl: DeclId) -> !StoreErr void = self.put(decl.raw_u32());
+    fn put_decl(*self, decl: DeclId) -> !StoreErr void
+    where
+        outcomes self.write_outcomes(),
+    {
+        self.put(decl.raw_u32())
+    }
 }
 
 struct Reader {

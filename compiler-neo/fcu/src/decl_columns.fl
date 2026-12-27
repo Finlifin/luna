@@ -537,11 +537,12 @@ impl DeclColumns {
 
     fn body(*self, id: DeclId) -> ?Arc<BodyIr>
     where
-        outcomes read(self, self.body_indices.buffer(), self.bodies.buffer()) and io_effect(),
+        outcomes read(self, self.body_indices.buffer(), self.bodies.buffer())
+            and kill(self.bodies.buffer()) and io_effect(),
     {
         let i? = self.local_index(id) else { return null; }
-        let stored? = self.local_body_at(i) else { return null; }
-        stored.acquire_reader()
+        let slot? = self.body_indices.get(i)? else { return null; }
+        self.body_arc(slot)
     }
 
     -- A borrowed slot is valid only under the declaration read guard.
@@ -566,9 +567,20 @@ impl DeclColumns {
         self.upstream_body_slot(id)
     }
 
+    fn body_snapshot(*self, slot: BodySlotId) -> ?StoredBody
+    where
+        outcomes read(self, self.bodies.buffer()) and kill(self.bodies.buffer()) and io_effect(),
+    {
+        let cell? = self.bodies.get_ref(slot.index()) else { return null; }
+        if cell is present? do {
+            return present.snapshot();
+        }
+        null
+    }
+
     fn body_arc(*self, slot: BodySlotId) -> ?Arc<BodyIr>
     where
-        outcomes read(self, self.bodies.buffer()) and io_effect(),
+        outcomes read(self, self.bodies.buffer()) and kill(self.bodies.buffer()) and io_effect(),
     {
         let cell? = self.bodies.get_ref(slot.index()) else { return null; }
         if cell is present? do {
