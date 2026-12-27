@@ -30,6 +30,7 @@ impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Alloc
 
     pub fn try_insert(*self, id: Idx<Tag>, value: T) -> !AllocErr ?T
     where
+        requires separated(self.slots.buffer(), value'reach),
         outcomes self.insert_effect(id.index(), alloc),
     {
         let index = id.index();
@@ -54,6 +55,7 @@ impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Alloc
 
     pub fn insert(*self, id: Idx<Tag>, value: T) -> !DecideAllocErr(alloc) ?T
     where
+        requires separated(self.slots.buffer(), value'reach),
         outcomes self.insert_effect(id.index(), alloc),
     {
         deliver_alloc<alloc>(self.try_insert(id, value))
