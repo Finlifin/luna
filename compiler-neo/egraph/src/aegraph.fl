@@ -609,7 +609,10 @@ where
         .active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
         .rule_mask: ?CertifiedRuleMask = null,
         .integers: IntegerContext = IntegerContext {},
-    ) -> &integers'reach Self {
+    ) -> &integers'reach Self
+    where
+        outcomes read(integers'reach),
+    {
         Self {
             integers: integers,
             max_nodes: max_nodes,

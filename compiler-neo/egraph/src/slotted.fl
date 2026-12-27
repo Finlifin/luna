@@ -426,7 +426,10 @@ where
     pub spec fn mutate_view_outcomes(*self, allocator: *A, killed: MemoryView) -> MemoryEffect =
         realloc_effect(self, killed, allocator);
 
-    pub fn new(.integers: aegraph.IntegerContext = aegraph.IntegerContext {}) -> &integers'reach Self {
+    pub fn new(.integers: aegraph.IntegerContext = aegraph.IntegerContext {}) -> &integers'reach Self
+    where
+        outcomes read(integers'reach),
+    {
         Self {
             integers: integers,
             completed_iters: 0u16,
@@ -1344,7 +1347,12 @@ where
 
     fn try_link(*self, child: usize, parent: EClassId, projection: SmallSlotMap) -> !AllocErr void
     where
-        outcomes self.mutate_view_outcomes(alloc, self.undo_views()),
+        outcomes
+            self
+                .mutate_view_outcomes(
+                    alloc,
+                    union_view(self.uf_parent.at_view(child), self.uf_undo_view()),
+                ),
     {
         if self.tx_depth.* > 0u32 {
             self.uf_undo.try_push(UfUndoEntry {
