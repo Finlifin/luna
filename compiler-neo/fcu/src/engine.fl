@@ -466,6 +466,38 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
         }
     }
 
+    fn hash_conditions(*self, h: *Blake3Hasher, source: ?Slice<u32>) -> !flimg.FlimgErr void {
+        let recipe = if source is words? do {
+            case_recipe.portable(words)!
+        } else {
+            Vec<u32>.new()
+        }
+        if recipe.is_empty() {
+            h.write_u64(u64.MAX);
+            return;
+        }
+        let refs = case_recipe.references(recipe.as_slice())!;
+        var next = 0usize;
+        h.write_u64(recipe.len().as(u64));
+        for i in 0usize..recipe.len() {
+            let raw = recipe.get(i).unwrap();
+            if next < refs.len() and refs.get(next).unwrap().index == i {
+                let kind = refs.get(next).unwrap().kind;
+                next += 1usize;
+                if kind == .term {
+                    let term = TermId.from_raw(raw).ok_or(flimg.FlimgErr.InvalidHandle)!;
+                    hash_key(h, self.pool.canonical_term_digest(term));
+                } else {
+                    let value = if kind == .projection { raw - 1u32 } else { raw }
+                    let decl = DeclId.new(value).ok_or(flimg.FlimgErr.InvalidHandle)!;
+                    hash_key(h, self.pool.canonical_decl_key(decl));
+                }
+            } else {
+                h.write_u32(raw);
+            }
+        }
+    }
+
     fn hash_contract(*self, h: *Blake3Hasher, c: *headers.PublishedContract) -> !flimg.FlimgErr void {
         h.write_u32(1u32);
         self.hash_facts(h, c.words.as_slice())!;
@@ -473,7 +505,7 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
         self.hash_views(h, optional_words(c.effect_views))!;
         self.hash_views(h, optional_words(c.trait_bound_views))!;
         self.hash_recipes(h, c.forwarding, c.direct_view.*);
-        contract_words(h, optional_words(c.conditions));
+        self.hash_conditions(h, optional_words(c.conditions))!;
         contract_words(h, optional_words(c.proven_exit));
         h.write_u32(c.raw.pending_spec.*.select(1u32, 0u32));
     }
@@ -483,7 +515,7 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
     -- Mounted contracts reconstruct only the portable subset.
     pub fn declaration_digest(*self, id: DeclId, core: TermId) -> !flimg.FlimgErr luna_base.Digest128 {
         var h = Blake3Hasher.new();
-        h.write_str("luna.decl-signature.v7");
+        h.write_str("luna.decl-signature.v8");
         hash_key(h.ref, self.pool.canonical_decl_key(id));
         hash_key(h.ref, self.pool.canonical_term_digest(core));
         let published = self.decls.published.get(id);
@@ -588,7 +620,8 @@ impl:signature_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a
             self.hash_views(h.ref, optional_words(views.ref))!;
             self.hash_views(h.ref, optional_words(applied.ref))!;
             self.hash_recipes(h.ref, forwarding.ref, self.direct_view(id)!);
-            contract_words(h.ref, null);
+            let cases = self.conditional_effects(id)!;
+            self.hash_conditions(h.ref, optional_words(cases.ref))!;
             contract_words(h.ref, null);
             h.write_u32(0u32);
         }

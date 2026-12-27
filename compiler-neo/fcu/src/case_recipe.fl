@@ -1,0 +1,109 @@
+{-
+    A conditional contract has a three-word directory followed by a
+    public predicate, a local predicate, and two lists of facts. Only
+    scalar methods (never local field paths) can cross an image boundary.
+    Guard references and both effect lists share one relocation schema.
+-}
+use flimg.FlimgErr;
+use std.prelude.*;
+
+enum Handle {
+    declaration,
+    term,
+    projection,
+}
+
+derive Clone, Copy, Eq for Handle;
+
+struct Reference {
+    index: usize,
+    kind: Handle,
+}
+
+derive Clone, Copy for Reference;
+
+fn projection(words: Slice<u32>, at: usize, refs: *Vec<Reference>) -> ?usize {
+    return null while at + 3usize > words.len() or words[at + 2usize].* != 0u32;
+    refs.push(Reference { index: at + 1usize, kind: .declaration });
+    at + 3usize
+}
+
+fn operand(words: Slice<u32>, at: usize, refs: *Vec<Reference>) -> ?usize {
+    words.get(at)? match {
+        0u32 => at + 2usize,
+        1u32 => at + 5usize,
+        2u32 => projection(words, at + 1usize, refs),
+        3u32 => projection(words, projection(words, at + 1usize, refs)?, refs),
+        4u32 => at + 3usize,
+        5u32 => {
+            refs.push(Reference { index: at + 1usize, kind: .term });
+            at + 2usize
+        },
+        10u32 => {
+            refs.push(Reference { index: at + 1usize, kind: .declaration });
+            at + 3usize
+        },
+        _ => null,
+    }
+}
+
+fn predicate_end(words: Slice<u32>, at: usize, refs: *Vec<Reference>, depth: u32) -> ?usize {
+    return null while depth >= 64u32;
+    let op = words.get(at)?;
+    if op == 8u32 or op == 9u32 {
+        let next = predicate_end(words, at + 1usize, refs, depth + 1u32)?;
+        return predicate_end(words, next, refs, depth + 1u32);
+    }
+    return null while op > 7u32;
+    let right = operand(words, at + 1usize, refs)?;
+    operand(words, right, refs)
+}
+
+fn references(words: Slice<u32>) -> !FlimgErr Vec<Reference> {
+    return error FlimgErr.InvalidRecord while words.len() < 4usize;
+    let end = words[0usize].*.as(usize);
+    let split = words[2usize].*.as(usize);
+    return error FlimgErr.InvalidRecord while end <= 3usize or end != words[1usize].*.as(usize)
+        or split < end or split > words.len() or (split - end) % 10usize != 0usize
+        or (words.len() - split) % 10usize != 0usize;
+    var refs = Vec<Reference>.new();
+    return error FlimgErr.InvalidRecord while predicate_end(words, 3usize, refs.ref, 0u32) != end;
+    var at = end;
+    while at < words.len() {
+        for j in [2usize, 6usize] {
+            if verify_summary.fact_decl(j, words[at + j - 1usize].*) {
+                refs.push(Reference { index: at + j, kind: .declaration });
+            }
+        }
+        if words[at + 9usize].* != 0u32 {
+            refs.push(Reference { index: at + 9usize, kind: .projection });
+        }
+        at += 10usize;
+    }
+    refs
+}
+
+fn portable(words: Slice<u32>) -> !FlimgErr Vec<u32> {
+    return error FlimgErr.InvalidRecord while words.len() < 3usize;
+    let public_end = words[0usize].*.as(usize);
+    let start = words[1usize].*.as(usize);
+    let middle = words[2usize].*.as(usize);
+    return error FlimgErr.InvalidRecord while public_end < 3usize or start < public_end
+        or middle < start or middle > words.len();
+    var out = Vec<u32>.new();
+    return out while public_end == 3usize;
+    out.extend_from_slice(words.slice(0usize, public_end).unwrap());
+    out.set(1usize, public_end.as(u32));
+    out.set(2usize, (middle - start + public_end).as(u32));
+    out.extend_from_slice(words.slice(start, words.len()).unwrap());
+    out
+}
+
+test conditional_recipes_reject_private_paths_and_bad_directories {
+    let private_path = [10u32, 10u32, 10u32, 1u32, 2u32, 0u32, 1u32, 1u32, 0u32, 1u32];
+    std.panic.assert(references(private_path.as_slice()) matches error FlimgErr.InvalidRecord);
+    let bad_split = [8u32, 8u32, 9u32, 1u32, 0u32, 0u32, 0u32, 1u32];
+    std.panic.assert(references(bad_split.as_slice()) matches error FlimgErr.InvalidRecord);
+    let local = [3u32, 8u32, 8u32, 1u32, 0u32, 0u32, 0u32, 1u32];
+    std.panic.assert(portable(local.as_slice()).unwrap().is_empty());
+}

@@ -1011,8 +1011,8 @@ fn encode_condition(body: *BodyIr, id: ExprId, out: *Vec<u32>, depth: u32, encod
 }
 
 -- Revision-local header: end of public recipe, end of private recipe,
--- end of true facts. The portable summary remains their conservative
--- union and never receives this directory or any local declaration ID.
+-- end of true facts. Images strip the private predicate and relocate
+-- public operands and effects separately from the conservative union.
 pub fn conditional_effects(
     fc: *luna_fcu.Fcu,
     body: *BodyIr,
@@ -1315,7 +1315,10 @@ fn forwarding(
     return null while site.dynamic or site.witness.is_some();
     let outer? = split(body) else { return null; }
     let decl? = site.callee else { return null; }
-    let words? = fc.decls.conditional_effects(decl) else { return null; }
+    let mounted = fc.conditional_effects(decl)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let words? = mounted else { return null; }
     if not at_entry {
         return null while not stable_condition(body, outer.condition, 0u32);
         let ops = body.ops_slice();
@@ -1340,8 +1343,11 @@ fn forwarding(
         or (middle - start) % (Fact.WIDTH + 1usize) != 0usize
         or (data.len() - middle) % (Fact.WIDTH + 1usize) != 0usize;
     let caller? = fc.decls.source(body.owner.*) else { return null; }
-    let callee? = fc.decls.source(decl) else { return null; }
-    let local = caller.pkg == callee.pkg and caller.owner.module == callee.owner.module;
+    let local = if fc.decls.source(decl) is callee? do {
+        caller.pkg == callee.pkg and caller.owner.module == callee.owner.module
+    } else {
+        false
+    }
     let first = local.select(boundary, 3usize);
     let last = local.select(start, boundary);
     return null while first == last;

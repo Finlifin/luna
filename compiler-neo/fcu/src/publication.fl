@@ -414,8 +414,8 @@ impl:verified_products DenseDeclTable {
         result
     }
 
-    -- Local signature evidence. Imported declarations without this
-    -- refinement retain the portable union of all possible effects.
+    -- Local declarations keep both public and private predicates.
+    -- Fcu.conditional_effects also resolves public recipes from images.
     pub fn conditional_effects(*self, id: DeclId) -> ?Vec<u32> {
         let row = self.published.get(id)?;
         let c = row.contract_ptr()?;

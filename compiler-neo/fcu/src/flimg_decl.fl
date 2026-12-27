@@ -225,6 +225,51 @@ fn append_outcomes(table: *DeclColumns, out: *Section, plan: *TermPlan, applied:
     }
 }
 
+fn append_conditions(table: *DeclColumns, out: *Section, plan: *TermPlan) -> !FlimgErr void {
+    var payload = Vec<u32>.new();
+    var rows = Vec<u32>.new();
+    for i in 0usize..table.len() {
+        let span = table.contracts.get(i).unwrap() match {
+            contract? => contract.conditions,
+            null => null,
+        }
+        let recipe = if span is range? do {
+            let words = table.contract_extra.as_slice().slice(range.start_usize(), range.end_usize()).unwrap();
+            case_recipe.portable(words)!
+        } else {
+            Vec<u32>.new()
+        }
+        if recipe.is_empty() {
+            rows.push(u32.MAX);
+            rows.push(0u32);
+            continue;
+        }
+        return error FlimgErr.ImageTooLarge while recipe.len() >= u32.MAX.as(usize) - payload.len();
+        let base = payload.len();
+        rows.push(base.as(u32));
+        rows.push(recipe.len().as(u32));
+        payload.extend_from_slice(recipe.as_slice());
+        let refs = case_recipe.references(recipe.as_slice())!;
+        for k in 0usize..refs.len() {
+            let item = refs.get(k).unwrap();
+            let raw = recipe.get(item.index).unwrap();
+            let disk = item.kind match {
+                .term => plan.term(TermId.from_raw(raw).ok_or(FlimgErr.InvalidHandle)!)!,
+                .declaration => plan.decl(raw)!,
+                .projection => plan.decl(raw - 1u32)!.checked_add(1u32).ok_or(FlimgErr.InvalidHandle)!,
+            }
+            payload.set(base + item.index, disk);
+        }
+    }
+    out.word(payload.len().as(u32));
+    for i in 0usize..rows.len() {
+        out.word(rows.get(i).unwrap());
+    }
+    for i in 0usize..payload.len() {
+        out.word(payload.get(i).unwrap());
+    }
+}
+
 fn declarations(
     table: *DeclColumns,
     input: TermPlan,
@@ -421,6 +466,7 @@ fn declarations(
     -- distinct from both the member's own outcomes and the generic bound.
     append_outcomes(table, out.ref, plan.ref, false)!;
     append_outcomes(table, out.ref, plan.ref, true)!;
+    append_conditions(table, out.ref, plan.ref)!;
 
     -- Forwarded view recipes (`Some([])` encodes `proved_empty`, distinct
     -- from `null` encoded as `(u32.MAX, 0)`) and direct view roots follow
@@ -564,8 +610,8 @@ fn col(v: ReadView, i: usize) -> u32 = uint(v, 4usize * i, 4usize).as(u32);
 
 struct DeclTailOffsets {
     end: u64,
-    cols: Array<usize, 5usize>,
-    totals: Array<u32, 5usize>,
+    cols: Array<usize, 6usize>,
+    totals: Array<u32, 6usize>,
     direct_start: usize,
     members_base: usize,
     member_count: u32,
@@ -623,10 +669,10 @@ impl:decl_access MappedFlimg {
         -- All tail counts are determined by the same nonzero end
         -- within this image. A row with a different end must validate it.
         return v while self.checked_decl_tail.load(.acquire) == end;
-        var cols = Array<usize, 5usize>.from_repeat(0usize);
-        var totals = Array<u32, 5usize>.from_repeat(0u32);
+        var cols = Array<usize, 6usize>.from_repeat(0usize);
+        var totals = Array<u32, 6usize>.from_repeat(0u32);
         var fwd_end = end;
-        for i in 0usize..4usize {
+        for i in 0usize..5usize {
             let words = self.word(.decl_table, fwd_end.as(usize))!;
             return error FlimgErr.InvalidRecord while i % 2usize != 0usize and words % 3u32 != 0u32;
             cols[i].* = (fwd_end + 4u64).as(usize);
@@ -637,8 +683,8 @@ impl:decl_access MappedFlimg {
         let fwd_min = fwd_end + 4u64 + d.entry_count * 8u64;
         return error FlimgErr.InvalidRecord while fwd_min > d.byte_len;
         let fwd_count = self.word(.decl_table, fwd_end.as(usize))!;
-        cols[4usize].* = (fwd_end + 4u64).as(usize);
-        totals[4usize].* = fwd_count;
+        cols[5usize].* = (fwd_end + 4u64).as(usize);
+        totals[5usize].* = fwd_count;
         let direct_start = fwd_min + 4u64 * fwd_count.as(u64);
         let members_end = direct_start + 4u64 * d.entry_count;
         let members_min = members_end + 4u64 + d.entry_count * 8u64;
@@ -671,7 +717,7 @@ impl:decl_access MappedFlimg {
     }
 
     -- Indexed arrays in wire order: public words and projections,
-    -- applied words and projections, then forwarding recipes.
+    -- applied words and projections, public cases, then forwarding recipes.
     fn contract_column_info(*self, v: ReadView, skip: usize) -> !FlimgErr Tuple<usize, u32> {
         if self.decl_tail_offsets.get_copy() is cached? do {
             return (cached.cols[skip].*, cached.totals[skip].*);
@@ -724,7 +770,7 @@ impl:decl_access MappedFlimg {
         if self.decl_tail_offsets.get_copy() is cached? do {
             return cached.direct_start;
         }
-        let (base, words) = self.contract_column_info(v, 4usize)!;
+        let (base, words) = self.contract_column_info(v, 5usize)!;
         let count = self.section(.decl_table).entry_count.as(usize);
         base + 8usize * count + 4usize * words.as(usize)
     }
@@ -772,6 +818,43 @@ impl:decl_access MappedFlimg {
         result
     }
 
+    pub fn conditional_effects(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+        index: u32,
+    ) -> !FlimgErr ?Vec<u32> where A :- Allocator, quote a: lift *A {
+        let v = self.decl_view(index)!;
+        let count = self.section(.decl_table).entry_count.as(usize);
+        let (base, total) = self.contract_column_info(v, 4usize)!;
+        let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
+        let start = col(entry, 0usize);
+        let len = col(entry, 1usize);
+        return null while start == u32.MAX and len == 0u32;
+        let range = ExtraSlice.new(start, len).ok_or(FlimgErr.InvalidRecord)!;
+        return error FlimgErr.InvalidRecord while range.end_usize() > total.as(usize);
+        let data = self.view(
+            .decl_table,
+            base + 8usize * count + range.start_usize() * 4usize,
+            range.len_usize() * 4usize,
+        )!;
+        var result = Vec<u32>.with_capacity(range.len_usize());
+        for k in 0usize..range.len_usize() {
+            result.push(col(data, k));
+        }
+        let refs = case_recipe.references(result.as_slice())!;
+        for k in 0usize..refs.len() {
+            let item = refs.get(k).unwrap();
+            let raw = result.get(item.index).unwrap();
+            let value = item.kind match {
+                .term => decode_term_in(pool, self.image_idx.*, raw)!.raw_u32(),
+                .declaration => pool.mapped_decl_in(self.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)!.raw_u32(),
+                .projection => pool.mapped_decl_in(self.image_idx.*, raw - 1u32).ok_or(FlimgErr.InvalidHandle)!.raw_u32() + 1u32,
+            }
+            result.set(item.index, value);
+        }
+        result
+    }
+
     pub fn forwarded_views(
         *self,
         pool: *SemanticPool<.A = A, .allocator = a>,
@@ -779,7 +862,7 @@ impl:decl_access MappedFlimg {
     ) -> !FlimgErr ?Vec<TermId> where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let count = self.section(.decl_table).entry_count.as(usize);
-        let (base, _) = self.contract_column_info(v, 4usize)!;
+        let (base, _) = self.contract_column_info(v, 5usize)!;
         let entry = self.view(.decl_table, base + 8usize * index.as(usize), 8usize)!;
         let start = col(entry, 0usize);
         let len = col(entry, 1usize);
@@ -1283,7 +1366,7 @@ test indexed_vector_is_unique_even_with_valid_image_checksums {
 
     -- Public and applied contracts each have words and projections,
     -- followed by the forwarded view column.
-    for _ in 0usize..5usize {
+    for _ in 0usize..6usize {
         decls.word(0u32);
         for row in 0usize..2usize {
             decls.word(u32.MAX);
@@ -1336,6 +1419,14 @@ test effect_views_roundtrip_and_relocate_across_nonzero_decl_base {
         let fwd_term = up.ref.pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, iface.raw_u32());
         let direct_term = up.ref.pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, member.raw_u32());
         let words = [7u32, 8u32, 9u32];
+        -- A public scalar comparison, one private predicate and a true
+        -- fact mentioning a global root plus a projected view.
+        let cases = [
+            10u32, 15u32, 25u32,
+            1u32, 2u32, 0u32, member.raw_u32(), 0u32, 0u32, 1u32,
+            1u32, 0u32, 0u32, 0u32, 1u32,
+            0u32, 3u32, iface.raw_u32(), 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, member.raw_u32() + 1u32,
+        ];
         let views = [2u32, member.raw_u32(), iface.raw_u32()];
         std
             .panic
@@ -1348,6 +1439,7 @@ test effect_views_roundtrip_and_relocate_across_nonzero_decl_base {
                         words.as_slice(),
                         .forwarding = [fwd_term].as_slice(),
                         .direct_view = direct_term,
+                        .conditions = cases.as_slice(),
                         .effect_views = views.as_slice(),
                         .trait_bound = [11u32].as_slice(),
                         .trait_bound_views = [0u32, member.raw_u32(), iface.raw_u32()].as_slice(),
@@ -1370,6 +1462,14 @@ test effect_views_roundtrip_and_relocate_across_nonzero_decl_base {
     std.panic.assert(fc.direct_view(DeclId.new(6u32).unwrap()).unwrap().is_none());
     let mounted = DeclId.new(5u32).unwrap();
     std.panic.assert(fc.contract_words(DeclId.new(6u32).unwrap(), .trait_bound = true).unwrap().is_none());
+    let cases = fc.conditional_effects(mounted).unwrap().unwrap();
+    std.panic.assert_eq(cases.len(), 20usize);
+    std.panic.assert_eq(cases.get(1usize), 10u32);
+    std.panic.assert_eq(cases.get(2usize), 20u32);
+    std.panic.assert_eq(cases.get(6usize), 4u32);
+    std.panic.assert_eq(cases.get(12usize), 3u32);
+    std.panic.assert_eq(cases.get(19usize), 5u32);
+    std.panic.assert(fc.conditional_effects(DeclId.new(6u32).unwrap()).unwrap().is_none());
     let bound = fc.contract_words(mounted, .trait_bound = true).unwrap().unwrap();
     std.panic.assert_eq(bound.len(), 1usize);
     std.panic.assert_eq(bound.get(0usize), 11u32);

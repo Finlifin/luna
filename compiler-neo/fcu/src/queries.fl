@@ -353,6 +353,11 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         image.contract_words(self.pool, id.raw_u32() - image.decl_base.*, .trait_bound = trait_bound)
     }
 
+    pub fn conditional_effects(*self, id: DeclId) -> !FlimgErr ?Vec<u32> {
+        let image? = self.upstream(id) else { return self.decls.conditional_effects(id); }
+        image.conditional_effects(self.pool, id.raw_u32() - image.decl_base.*)
+    }
+
     pub fn effect_views(*self, id: DeclId, .trait_bound: bool = false) -> !FlimgErr ?Vec<u32> {
         let image? = self.upstream(id) else {
             return self.decls.effect_views(id, .trait_bound = trait_bound);
