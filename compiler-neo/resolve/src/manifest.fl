@@ -246,7 +246,28 @@ where
     if sysroot is path? do {
         graph.load_sysroot(path)!;
     }
-    let primary = if standalone {
+    -- An explicitly selected sysroot entry keeps its registered package
+    -- identity. A sibling named lib.fl outside that root remains ordinary.
+    var registered: ?usize = null;
+    if graph.sysroot_count != 0usize and input_path != "<eval>" and not input_path.is_empty() {
+        let full = paths.canonical(input_path, .vfs = vfs, .inputs = inputs)! {
+            -- A standalone file can be supplied later by the editor.
+            .IoFailed if standalone => String.new(),
+            e => return error e,
+        }
+        for i in 0usize..graph.sysroot_count {
+            let node = graph.ref.nodes[i];
+            let name = if standalone { node.entry.* } else { node.root.* }
+            if graph.ref.text(name) == full.as_str() {
+                registered = i;
+                break;
+            }
+        }
+    }
+    let primary = if registered is index? do {
+        return error ManifestErr.MissingMember while member.is_some() or workspace_all;
+        index
+    } else if standalone {
         return error ManifestErr.MissingMember while member.is_some() or workspace_all;
         let path = graph.intern(input_path)!;
         let name = graph.intern("standalone")!;

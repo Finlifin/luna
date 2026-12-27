@@ -166,6 +166,32 @@ test manifest_constants_and_constraints {
         );
 }
 
+test registered_sysroot_entry_is_a_single_selectable_package {
+    let names = ["attrs", "verification", "builtin", "meta", "build", "std"];
+    for i in 0usize..names.len() {
+        let root = std.fmt.format("library/{}", names[i].*);
+        let file = std.fmt.format("{}/./lib.fl", root.as_str());
+        let graph = resolve_workspace_graph(file.as_str(), "library", .standalone = true).unwrap();
+        let package = resolve_workspace_graph(root.as_str(), "library").unwrap();
+        std.panic.assert_eq(graph.packages.len(), names.len());
+        std.panic.assert_eq(package.packages.len(), names.len());
+        std.panic.assert_eq(graph.primary_index, i);
+        std.panic.assert_eq(package.primary_index, i);
+        std.panic.assert(graph.ref.packages[i].selected_root.*);
+        std.panic.assert(graph.ref.packages[i].is_sysroot.*);
+        std.panic.assert_eq(graph.ref.packages[i].name.as_str(), names[i].*);
+    }
+    let pending = resolve_workspace_graph(
+        "uncreated-editor-buffer/lib.fl", "library", .standalone = true,
+    ).unwrap();
+    std.panic.assert_eq(pending.primary_index, names.len());
+    let other = resolve_workspace_graph(
+        "packages/index_vec/src/lib.fl", "library", .standalone = true,
+    ).unwrap();
+    std.panic.assert_eq(other.primary_index, names.len());
+    std.panic.assert(not other.ref.packages[other.primary_index].builtin_impl_exempt.*);
+}
+
 test graph_real_workspace {
     let graph = resolve_workspace_graph("compiler-neo", "library", .member = "luna_resolve")! {
         _ => std.panic.panic("graph"),

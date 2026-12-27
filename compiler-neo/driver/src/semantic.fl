@@ -50,6 +50,9 @@ fn select_upstream_tier(project: *Project) -> ?UpstreamTier {
 
     let primary_idx = project.primary.*.index();
     let sysroot_count = project.sysroot_count.*;
+    -- The six registered packages are a closed prefix. Selecting its last
+    -- entry must not turn the other five into a partial upstream image.
+    return null while primary_idx < sysroot_count;
     let single_primary_root =
         project.roots.is_empty()
             or (project.roots.len() == 1usize and project.roots.get(0usize) == project.primary.*);

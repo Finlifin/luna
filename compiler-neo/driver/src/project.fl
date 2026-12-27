@@ -897,7 +897,8 @@ fn read_graph(
 
         reason => return error graph_error(map, diagnostics, path, reason, cycle.as_str(), vfs, .issue = issue.ref),
     }
-    return (graph, single);
+    let standalone = single and graph.primary_index >= graph.sysroot_count;
+    return (graph, standalone);
 }
 
 fn read_project(
