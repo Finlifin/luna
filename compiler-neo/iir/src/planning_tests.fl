@@ -66,6 +66,29 @@ fn plan(reverse: bool, level: u8, .entry: ?DeclId = null, .size: u8 = 0u8) -> St
     dump_cgu_plan(result.ref)
 }
 
+fn wrapper_key(wrapper: bool, is_test: bool, main: bool) -> Digest256 {
+    var pool = luna_pool.SemanticPool.new();
+    var unit = tests.empty(TypeId.from_term(pool.ref, luna_pool.TermId.ty_u32).unwrap());
+    unit.link_attrs.is_test = is_test;
+    unit.refresh_hash(pool.ref);
+    var config = configured(2u8);
+    config.test_wrappers = wrapper;
+    if main {
+        config.entry = unit.key.decl;
+    }
+    var units = Vec<IirUnit>.new();
+    units.push(unit);
+    let result = CguPlan.build(units, config, pool.ref);
+    result.groups[0usize].cache_key.*
+}
+
+test test_dispatch_changes_only_wrapped_test_objects {
+    let batch = wrapper_key(true, true, false);
+    std.panic.assert(batch != wrapper_key(false, true, false));
+    std.panic.assert(batch != wrapper_key(false, true, true));
+    std.panic.assert_eq(wrapper_key(false, false, false), wrapper_key(true, false, false));
+}
+
 test cgu_keys_ignore_discovery_order_and_preserve_target_configuration {
     let first = plan(true, 2u8);
     let second = plan(false, 2u8);

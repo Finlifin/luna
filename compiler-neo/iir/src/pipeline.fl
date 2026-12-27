@@ -297,6 +297,7 @@ pub struct CodegenConfig {
     pub include_runtime: bool = false,
     pub artifact: ArtifactKind,
     pub entry: ?DeclId = null,
+    pub test_wrappers: bool = false,
     pub opt_size: u8 = 0u8,
     pub info: ?*CodegenInfo = null,
     pub target_cpu: str = "",
@@ -305,6 +306,10 @@ pub struct CodegenConfig {
 }
 
 derive Clone, Copy for CodegenConfig;
+
+impl CodegenConfig {
+    pub fn test_symbol(id: DeclId) -> String = std.fmt.format("__flurry_test_{}", id.raw_u32());
+}
 
 pub struct CguUnit
 where

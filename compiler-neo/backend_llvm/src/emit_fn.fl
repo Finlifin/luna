@@ -315,10 +315,16 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
         w.consume_local(root);
         w.finish(result);
     }
-    return while module.cfg.*.entry.* != unit.key.decl.*;
+    let emit_test = module.cfg.*.test_wrappers.* and unit.link_attrs.is_test.*;
+    return while not emit_test and module.cfg.*.entry.* != unit.key.decl.*;
     return error LlvmBackendErr.UnsupportedIirOp while not layout.params.is_empty()
         and (not indirect or layout.params.len() != 1usize);
-    entry_wrapper(unit, module, name.as_str(), result_type, ret)
+    let symbol = if emit_test {
+        luna_iir.CodegenConfig.test_symbol(unit.key.decl.*)
+    } else {
+        String.from_str("main")
+    }
+    entry_wrapper(unit, module, name.as_str(), result_type, ret, symbol.as_str())
 }
 
 fn pointer_attributes(f: llvm_kit.Function, pointers: Slice<PointerParameter>) {
@@ -877,13 +883,14 @@ fn entry_wrapper(
     name: str,
     result_type: TermId,
     ret: LlvmTypeKind,
+    symbol: str,
 ) -> !LlvmBackendErr void
 where
-    outcomes read(unit, name) and modify(module) and io_effect(),
+    outcomes read(unit, name, symbol) and modify(module) and io_effect(),
 {
     let status_ty = LlvmTypeKind.integer(32u32);
 
-    let entry = module.declare("main", status_ty, Slice<LlvmTypeKind>.empty(), .c, .role = .exported)!;
+    let entry = module.declare(symbol, status_ty, Slice<LlvmTypeKind>.empty(), .c, .role = .exported)!;
     var main_writer = Writer.new(unit, module, entry, status_ty);
     let status =
         main_writer

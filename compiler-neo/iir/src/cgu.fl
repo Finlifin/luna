@@ -129,7 +129,12 @@ where
 
     for i in 0usize..group.units.len() {
         let unit = group.units.get_ref(i).unwrap();
-        hash.write_u32((cfg.entry == unit.key.decl.*).select(1u32, 0u32));
+        if cfg.test_wrappers and unit.link_attrs.is_test.* {
+            hash.write_u32(2u32);
+            hash.write_u32(unit.key.decl.raw_u32());
+        } else {
+            hash.write_u32((cfg.entry == unit.key.decl.*).select(1u32, 0u32));
+        }
 
         let body = unit.content_hash.*.bytes;
         let signature = unit.abi_sig_hash.*.bytes;

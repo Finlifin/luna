@@ -79,6 +79,30 @@ fn driver_name(req: SemanticRequest, target: luna_base.TargetSpec, thin: bool) -
     error DriverErr.LinkFailed
 }
 
+-- Link one dispatch table per batch. Only the driver-generated ordinal
+-- reaches this shim. The selected wrapper retains the normal entry ABI.
+fn test_dispatcher(tests: Slice<luna_base.DeclId>) -> String {
+    var code = String.new();
+    for i in 0usize..tests.len() {
+        let symbol = luna_iir.CodegenConfig.test_symbol(tests.get(i).unwrap());
+        std.fmt.format_into(code.ref, "extern int {}(void);\n", symbol.as_str());
+    }
+    code.push_str("static int (*const cases[])(void) = {\n");
+    for i in 0usize..tests.len() {
+        let symbol = luna_iir.CodegenConfig.test_symbol(tests.get(i).unwrap());
+        code.push_str(symbol.as_str());
+        code.push_str(",\n");
+    }
+    code.push_str("};\nint main(int argc, char **argv) {\n");
+    code.push_str("  unsigned i = 0, n = sizeof cases / sizeof *cases;\n");
+    code.push_str("  if (argc != 2 || !*argv[1]) return 125;\n");
+    code.push_str("  for (const char *s = argv[1]; *s; ++s) {\n");
+    code.push_str("    if (*s < '0' || *s > '9') return 125;\n");
+    code.push_str("    i = i * 10 + (*s - '0'); if (i >= n) return 125;\n");
+    code.push_str("  }\n  return cases[i]();\n}\n");
+    code
+}
+
 fn link(
     req: SemanticRequest,
     objects: *Vec<Vec<u8>>,
@@ -88,6 +112,7 @@ fn link(
     log: *String,
     .jobs: u16 = 0u16,
     .cache_dir: str = "",
+    .tests: Slice<luna_base.DeclId> = Slice<luna_base.DeclId>.empty(),
 ) -> !DriverErr String {
     let program = driver_name(req, target, thin)! {
         _ => {
@@ -121,6 +146,14 @@ fn link(
             _ => return error DriverErr.IoFailed,
         }
 
+        let _ = command.arg(path.as_str());
+    }
+    if not tests.is_empty() {
+        let path = join_paths(folder, "dispatch.c");
+        let source = test_dispatcher(tests);
+        std.fs.write_slice(path.as_str(), source.as_bytes())! {
+            _ => return error DriverErr.IoFailed,
+        }
         let _ = command.arg(path.as_str());
     }
     if target.os matches .linux or .freebsd {
@@ -210,8 +243,12 @@ struct TestExecResult {
     stderr: String,
 }
 
-fn run_test_binary(path: str, timeout_ms: u64) -> !DriverErr TestExecResult {
+fn run_test_binary(path: str, timeout_ms: u64, .ordinal: ?usize = null) -> !DriverErr TestExecResult {
     var command = Command.new(path);
+    if ordinal is index? do {
+        let arg = std.fmt.format("{}", index);
+        let _ = command.arg(arg.as_str());
+    }
     let _ = command.stdin(Stdio.null_stream()).stdout(Stdio.make_pipe()).stderr(Stdio.make_pipe());
     let child = command.spawn()! {
         _ => return error DriverErr.IoFailed,

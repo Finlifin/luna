@@ -62,6 +62,7 @@ impl Native {
         entry: ?DeclId,
         kind: ArtifactKind,
         single: bool,
+        .tests: Slice<DeclId> = Slice<DeclId>.empty(),
     ) -> !DriverErr Vec<Vec<u8>> where quote fc: *Fcu {
         let opts = self.options.*;
         var cases = Vec<luna_iir.CodegenOptionCase>.new();
@@ -74,6 +75,7 @@ impl Native {
                     opts,
                     self.bindings.*,
                     null,
+                    .roots = tests,
                     .cases = cases.ref,
                     .methods = methods.ref,
                 )!;
@@ -101,6 +103,7 @@ impl Native {
             include_runtime: single,
             artifact: kind,
             entry: entry,
+            test_wrappers: not tests.is_empty(),
             info: info.ref,
             target_cpu: cpu_name,
             target_features: feat_str,
