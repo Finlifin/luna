@@ -229,16 +229,13 @@ fn advance(
         pc += 5usize;
         return error ComptimeErr.InvalidBody while count > code_len - pc;
 
-        let tail_slice = if count == 0usize {
-            Slice<u32>.empty()
-        } else {
-            tail.clear();
-            for j in 0usize..count {
-                tail.push(raw(code[pc + j].*));
-            }
-            pc += count;
-            tail.as_slice()
+        -- Keep the operand owner alive through specialization and GC
+        -- retries. A zero-operand instruction must see an empty tail.
+        tail.clear();
+        for j in 0usize..count {
+            tail.push(raw(code[pc + j].*));
         }
+        pc += count;
 
         if op >= 240u8 {
             when {
@@ -279,21 +276,21 @@ fn advance(
                 },
                 op == SNAPSHOT => tier0.seal_snapshot(vm, f, x)!,
                 op == TUPLE_STEP => {
-                    return error ComptimeErr.InvalidBody while tail_slice.len() != 1usize;
-                    let more = vm.tuple_step(f, x, y, tail_slice[0usize].*)!;
+                    return error ComptimeErr.InvalidBody while tail.len() != 1usize;
+                    let more = vm.tuple_step(f, x, y, tail[0usize].*)!;
                     vm.put(f, dst, ComptimeVal.from_bool(more))!;
                 },
                 op == RET => {
                     let val = vm.get(f, x)!;
                     result = val;
-                    return error ComptimeErr.InvalidBody while tail_slice.len() > 1usize;
-                    if tail_slice.len() == 1usize {
-                        vm.slots.assign(f.base + tail_slice[0usize].*.as(usize), val)!;
+                    return error ComptimeErr.InvalidBody while tail.len() > 1usize;
+                    if tail.len() == 1usize {
+                        vm.slots.assign(f.base + tail[0usize].*.as(usize), val)!;
                     }
                     pc = y.as(usize);
                 },
                 op == HALT => return Boundary.finished(result.ok_or(ComptimeErr.InvalidBody)!),
-                else => vm.apply(f, Inst { op: op, dst: dst, x: x, y: y, ty: ty }, tail_slice)#!,
+                else => vm.apply(f, Inst { op: op, dst: dst, x: x, y: y, ty: ty }, tail.ref)#!,
             }
             continue;
         }
@@ -301,7 +298,7 @@ fn advance(
         let inst = Inst { op: op, dst: dst, x: x, y: y, ty: ty }
         if op == 40u8 or op == 41u8 or op == 155u8 {
             let closure = vm.is_closure(f, inst)!;
-            let argv = vm.arguments(f, tail_slice)!;
+            let argv = vm.arguments(f, tail.as_slice())!;
             let target = if closure is value? do {
                 vm.closure_owner(value)!
             } else {
@@ -321,7 +318,7 @@ fn advance(
                 destination: dst,
             }
         }
-        vm.apply(f, inst, tail_slice)#! {
+        vm.apply(f, inst, tail.ref)#! {
             ComptimeErr.ArenaBudgetExhausted => {
                 active.frame.* = f;
                 active.result.* = result;
@@ -329,7 +326,7 @@ fn advance(
                 f = active.frame.*;
                 result = active.result.*;
                 return error ComptimeErr.ArenaBudgetExhausted while reclaimed == 0usize;
-                vm.apply(f, inst, tail_slice)#!;
+                vm.apply(f, inst, tail.ref)#!;
             },
             err => return error err,
         }

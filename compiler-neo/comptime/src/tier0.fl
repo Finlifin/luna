@@ -53,6 +53,7 @@ struct Walk where A :- Allocator, quote a: lift *A {
     returns: Vec<u32>,
     depth: u32 = 0u32,
     scoped_types: Slice<ExprId> = Slice<ExprId>.empty(),
+    operand_tail: Vec<u32> = Vec<u32>.new(),
     origins: Vec<luna_pool.RuntimeAtom> = Vec<luna_pool.RuntimeAtom>.new(),
 
     impl use cmtt.quotes;
@@ -353,11 +354,24 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
 
             return machine.put(self.frame.*, inst.dst, ret);
         }
-        machine.apply(self.frame.*, inst, tail)#! {
+        -- The interpreter can specialize terms, grow the arena and
+        -- retry the same operation after collection.
+        self.operand_tail.extend_from_slice(tail);
+        let result = self.apply_staged(machine, inst)#;
+        self.operand_tail.clear();
+        result
+    }
+
+    fn apply_staged(
+        *self,
+        machine: *Vm,
+        inst: Inst,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
+        machine.apply(self.frame.*, inst, self.operand_tail)#! {
             ComptimeErr.ArenaBudgetExhausted => {
                 let reclaimed = self.collect_tier0_gc();
                 return error ComptimeErr.ArenaBudgetExhausted while reclaimed == 0usize;
-                machine.apply(self.frame.*, inst, tail)#!;
+                machine.apply(self.frame.*, inst, self.operand_tail)#!;
             },
             err => return error err,
         }

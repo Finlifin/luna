@@ -409,7 +409,7 @@ impl Vm {
         *self,
         f: Frame,
         decl: u32,
-        tail: Slice<u32>,
+        tail: *Vec<u32>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let pool = self.pool.*;
         return error ComptimeErr.InvalidBody while DeclId.new(decl).is_none();
@@ -973,7 +973,7 @@ impl Vm {
         *self,
         f: Frame,
         inst: Inst,
-        tail: Slice<u32>,
+        tail: *Vec<u32>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr void {
         let is_term_const =
             inst.op == RawOp.type_value.code() or inst.op == RawOp.comptime_value.code();
@@ -1010,7 +1010,7 @@ impl Vm {
         *self,
         f: Frame,
         i: Inst,
-        tail: Slice<u32>,
+        tail: *Vec<u32>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let x = i.x;
         let y = i.y;
@@ -1033,10 +1033,10 @@ impl Vm {
             }
         }
         return self.get(f, x) while op == COPY;
-        return self.pattern(f, i, tail)# while op == bytecode.MATCH_TEST or op == bytecode.MATCH_BIND;
+        return self.pattern(f, i, tail.as_slice())# while op == bytecode.MATCH_TEST or op == bytecode.MATCH_BIND;
         return error ComptimeErr.PhaseMismatch while op == PHASE;
         return error ComptimeErr.NonExhaustiveMatch while op == FAIL;
-        return self.receiver(f, i, tail) while op == REF_ARG;
+        return self.receiver(f, i, tail.as_slice()) while op == REF_ARG;
 
         if op == CHECK or op == luna_body_ir.RawOp.predicate_op.code() {
             let ok = self.truth(f, x)!;
@@ -1096,8 +1096,8 @@ impl Vm {
             },
 
             153u8 or 154u8 => self.syntax(f, i, tail),
-            173u8 or 174u8 => self.compose_code(f, i, tail),
-            56u8 => self.capture(f, i, tail),
+            173u8 or 174u8 => self.compose_code(f, i, tail.as_slice()),
+            56u8 => self.capture(f, i, tail.as_slice()),
             156u8 => {
                 let closure? = f.closure else { return error ComptimeErr.InvalidValue; }
                 self.arena.field(closure, x.as(usize))
@@ -1129,7 +1129,7 @@ impl Vm {
                     or tail[1usize].* != x
                     or tail[3usize].*.as(usize) != tail.len() - 4usize;
                 let pool = self.pool.*;
-                let projection = pool.intern_checked(RawTermTag.associated_value, 0u32, tail)! {
+                let projection = pool.intern_checked(RawTermTag.associated_value, 0u32, tail.as_slice())! {
                     _ => return error ComptimeErr.InvalidBody,
                 }
 
@@ -1141,9 +1141,9 @@ impl Vm {
 
                 self.unpack(value, i.ty)
             },
-            62u8 => self.build_metadata(f, i, tail),
+            62u8 => self.build_metadata(f, i, tail.as_slice()),
             135u8 or 136u8 => self.construct(f, i),
-            138u8 => self.field_entry(f, i, tail),
+            138u8 => self.field_entry(f, i, tail.as_slice()),
             164u8 => {
                 let from = TermId.from_raw(i.y).ok_or(ComptimeErr.InvalidBody)!;
                 if self.pool.*.tag_of(from) matches .nominal or .nominal_nullary {
@@ -1161,8 +1161,8 @@ impl Vm {
             },
 
             88u8 if i.ty == TermId.ty_bool => ComptimeVal.from_bool(not self.truth(f, x)!),
-            97u8 or 98u8 => self.splice_bits(f, i, tail),
-            88u8..=90u8 or 92u8..=96u8 => self.vector_op(f, i, tail),
+            97u8 or 98u8 => self.splice_bits(f, i, tail.as_slice()),
+            88u8..=90u8 or 92u8..=96u8 => self.vector_op(f, i, tail.as_slice()),
             91u8 => {
                 let src = self.get(f, y)!;
                 let is_bits = x == 0u32 or src.arena_kind() == arena.ArenaObjKind.BIT_VEC.raw;
@@ -1179,19 +1179,19 @@ impl Vm {
                 self.convert_numeric(src, dest)#
             },
 
-            20u8 => self.error_result(f, i, tail),
+            20u8 => self.error_result(f, i, tail.as_slice()),
             233u8 or 234u8 => self.error_test(f, i),
-            49u8 or 50u8 => self.packet(f, i, tail)#,
+            49u8 or 50u8 => self.packet(f, i, tail.as_slice())#,
             18u8
             or 31u8
             or 45u8..=48u8
             or 51u8..=55u8
             or 127u8..=129u8
-            or 158u8..=160u8 => self.collection(f, i, tail),
-            112u8 or 115u8 or 116u8 => self.application(f, i, tail)#,
-            118u8..=126u8 or 130u8..=132u8 or 134u8 or 137u8 or 169u8 => self.reflect(f, i, tail)#,
-            140u8 or 141u8 => self.diagnostic(f, i, tail)#,
-            142u8 or 143u8 => self.build(f, i, tail)#,
+            or 158u8..=160u8 => self.collection(f, i, tail.as_slice()),
+            112u8 or 115u8 or 116u8 => self.application(f, i, tail.as_slice())#,
+            118u8..=126u8 or 130u8..=132u8 or 134u8 or 137u8 or 169u8 => self.reflect(f, i, tail.as_slice())#,
+            140u8 or 141u8 => self.diagnostic(f, i, tail.as_slice())#,
+            142u8 or 143u8 => self.build(f, i, tail.as_slice())#,
             99u8..=106u8 or 133u8 or 139u8 => error ComptimeErr.PhaseMismatch,
             _ => error ComptimeErr.UnsupportedOp,
         }
@@ -1250,7 +1250,8 @@ test vm_dynamic_operand_reads_the_current_slot_and_charges_every_use {
     std.panic.assert(vm.has_dynamic_tuple_term(slot));
     for n in 0usize..3usize {
         vm.slots.assign(0usize, ComptimeVal.from_i64(n.as(i64)).unwrap()).unwrap();
-        let result = vm.apply(frame, inst, Slice<u32>.empty())# {
+        let no_operands = Vec<u32>.new();
+        let result = vm.apply(frame, inst, no_operands.ref)# {
             comptime_host_observe(_, _) => error ComptimeErr.HostFailed,
             comptime_side_effect(_) => error ComptimeErr.HostFailed,
         }

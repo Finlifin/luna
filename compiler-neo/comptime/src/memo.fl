@@ -107,7 +107,7 @@ struct Query {
     decl: DeclId,
     revision: Digest128,
     args: Slice<TermId>,
-    deps: Slice<Observation>,
+    deps: *Vec<Observation>,
     limits: VmBudget,
 }
 
@@ -125,7 +125,7 @@ impl Query {
 
     fn same(*self, entry: *MemoizedCall) -> bool {
         let args = self.args.*;
-        let deps = self.deps.*;
+        let deps = self.deps.*.as_slice();
         return false while self.session.* != entry.session.*
             or self.decl.* != entry.decl.*
             or self.revision.* != entry.revision.*;
@@ -189,7 +189,7 @@ impl Query {
         }
 
         let mut_args = self.args.*;
-        let mut_deps = self.deps.*;
+        let mut_deps = self.deps.*.as_slice();
         var args = Vec<TermId>.with_capacity(mut_args.len());
         args.extend_from_slice(mut_args);
 
@@ -252,12 +252,16 @@ where
             and kill(pt.scratch(), cache.entries)
             and io_effect(),
 {
-    for i in 0usize..deps.len() {
-        pt.observe(deps[i].*);
+    -- The caller can replay dependencies from this thread's own
+    -- observation log. Publishing an edge can move that log.
+    var replay = Vec<Observation>.with_capacity(deps.len());
+    replay.extend_from_slice(deps);
+    for i in 0usize..replay.len() {
+        pt.observe(replay.get(i).unwrap());
     }
     var observed = Vec<Observation>.new();
     let answer =
-        compute(cache, fcu.pool, body, args, budget, revision, deps, observed.ref, .local = pt.pool_local)#;
+        compute(cache, fcu.pool, body, args, budget, revision, replay.ref, observed.ref, .local = pt.pool_local)#;
     for i in 0usize..observed.len() {
         pt.observe(observed.get(i).unwrap());
     }
@@ -271,7 +275,7 @@ fn compute(
     args: Slice<TermId>,
     budget: *VmBudget,
     revision: Digest128,
-    deps: Slice<Observation>,
+    deps: *Vec<Observation>,
     observed: *Vec<Observation>,
     .local: ?*luna_pool.PoolLocal = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {

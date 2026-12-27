@@ -159,7 +159,7 @@ impl:invocations Vm {
         *self,
         op: IntrinsicOperation,
         domain: TermId,
-        args: Slice<ComptimeVal>,
+        args: *Vec<ComptimeVal>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidBody while args.len() != op.arity() or not op.invokes_host();
         let pool = self.pool.*;

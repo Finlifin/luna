@@ -380,6 +380,7 @@ impl ComptimeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         fields: Slice<ComptimeVal>,
     ) -> !ComptimeErr ComptimeVal
     where
+        requires separated(self.fields.buffer(), fields),
         outcomes realloc_effect(self, self.storage(), alloc) and read(fields),
     {
         let count = fields.len();

@@ -576,7 +576,7 @@ impl:reflection Vm {
     }
 
     -- Only this VM may create references for a nested aggregate.
-    fn observed_items(*self, ty: TermId, values: Slice<ComptimeVal>) -> !ComptimeErr ComptimeVal {
+    fn observed_items(*self, ty: TermId, values: *Vec<ComptimeVal>) -> !ComptimeErr ComptimeVal {
         for j in 0usize..values.len() {
             let v = values[j].*;
             return error ComptimeErr.EscapingReference while v.is_arena_handle()
@@ -586,7 +586,13 @@ impl:reflection Vm {
                 return error ComptimeErr.InvalidValue while not self.pool.*.contains(term);
             }
         }
-        self.arena.aggregate(ArenaObjKind.LIST, ty, u32.MAX, values)
+        -- Keep the host-owned row distinct from arena field storage. As
+        -- with nested groups, grow first and fill the stable handle.
+        let list = self.arena.allocate(ArenaObjKind.LIST, ty, u32.MAX, values.len(), 0usize)!;
+        for j in 0usize..values.len() {
+            self.arena.replace(list, j, values.get(j).unwrap())!;
+        }
+        list
     }
 
     fn observed(*self, req: HostObserveReq, ty: TermId) -> #comptime_host_observe !ComptimeErr ComptimeVal {
@@ -628,7 +634,7 @@ impl:reflection Vm {
 
                 v
             },
-            .items(values) => self.observed_items(ty, values.as_slice()),
+            .items(values) => self.observed_items(ty, values.ref),
             .groups(rows) => {
                 return error ComptimeErr.InvalidValue while pool.tag_of(ty) != RawTermTag.normal_form_type
                     or pool.extra_word(ty, 1usize) != 1u32;
@@ -638,7 +644,7 @@ impl:reflection Vm {
                 let outer = self.arena.allocate(ArenaObjKind.LIST, ty, u32.MAX, rows.len(), 0usize)!;
                 for j in 0usize..rows.len() {
                     let row = rows.get_ref(j).unwrap();
-                    let items = self.observed_items(inner, row.as_slice())!;
+                    let items = self.observed_items(inner, row)!;
                     self.arena.replace(outer, j, items)!;
                 }
                 outer

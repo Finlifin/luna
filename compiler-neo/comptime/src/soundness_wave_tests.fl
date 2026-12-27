@@ -107,12 +107,13 @@ fn eval_memo_once(
     cache: *ComptimeMemo,
     pt: *PerThread<fc>,
     body: *BodyIr,
-    args: Slice<TermId>,
+    arg: TermId,
     rev: Digest128,
-    deps: Slice<Observation>,
 ) -> !ComptimeErr TermId where quote fc: *Fcu {
     var budget = VmBudget.default_budget();
-    eval_memoized(cache, pt, body, args, budget.ref, rev, deps)# {
+    let args = [arg];
+    let deps = Vec<Observation>.new();
+    eval_memoized(cache, pt, body, args.as_slice(), budget.ref, rev, deps.as_slice())# {
         comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
         comptime_side_effect(_op) => error ComptimeErr.HostFailed,
     }
@@ -140,16 +141,15 @@ test wave15_issue_0172_ensures_checked_across_tiers_and_never_memoized {
     -- Memoization MUST NOT cache a failed `ensures` call, and MUST still reject on retry.
     var pt = PerThread<fc.ref>.new(0u16);
     var cache = ComptimeMemo.new();
-    let deps = Vec<Observation>.new();
     let rev = Digest128.fast_hash_str("wave15.lie_pos");
 
     for _attempt in 0usize..2usize {
-        let failed = eval_memo_once(cache.ref, pt.ref, body.ref, bad_arg.as_slice(), rev, deps.as_slice());
+        let failed = eval_memo_once(cache.ref, pt.ref, body.ref, bad_arg[0usize].*, rev);
         std.panic.assert(failed matches error ComptimeErr.ContractViolation);
         std.panic.assert_eq(cache.len(), 0usize);
     }
 
-    let cached = eval_memo_once(cache.ref, pt.ref, body.ref, ok_arg.as_slice(), rev, deps.as_slice());
+    let cached = eval_memo_once(cache.ref, pt.ref, body.ref, ok_arg[0usize].*, rev);
     std.panic.assert_eq(cached.unwrap(), expected);
     std.panic.assert_eq(cache.len(), 1usize);
 }

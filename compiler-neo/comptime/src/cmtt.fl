@@ -468,7 +468,7 @@ impl:code Vm {
         }
     }
 
-    fn syntax(*self, f: Frame, i: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+    fn syntax(*self, f: Frame, i: Inst, tail: *Vec<u32>) -> !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidQuote while tail.len() < QUOTE_HEADER
             or (tail.len() - QUOTE_HEADER) % 4usize != 0usize;
         let count = (tail.len() - QUOTE_HEADER) / 4usize;
