@@ -374,12 +374,12 @@ test mounted_upstream_image_supports_verify_fn_unit_spec_and_trait_conformance {
 
 test private_waves_separate_dependencies_and_preserve_certificate_order {
     -- Two independent chains in caller-first order and a recursive pair.
+    var bodies = Vec<BodyIr>.new();
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     var pt = PerThread<fc.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     let targets: Array<?usize, 6usize> = [1usize, null, 3usize, null, 5usize, 4usize];
     var ids = Vec<DeclId>.new();
-    var bodies = Vec<BodyIr>.new();
     var views = Vec<*BodyIr>.new();
     for _ in 0usize..targets.len() {
         ids.push(fc.ref.decls.add());
@@ -430,6 +430,31 @@ test private_waves_separate_dependencies_and_preserve_certificate_order {
         std.panic.assert_eq(actual[i].summary.summary_hash.*, expected[i].summary.summary_hash.*);
         let flags = actual[i].summary.flags.*;
         std.panic.assert_eq(flags.terminates, i < 4usize);
+    }
+
+    -- The same dependency order and fixpoint must survive materializing
+    -- a body afresh in each task from the FCU's immutable snapshot.
+    for i in 0usize..bodies.len() {
+        let body = bodies[i].try_snapshot().unwrap();
+        let id = body.owner;
+        std.panic.assert(fc.ref.decls.set_body(id, body));
+    }
+    var snapshots = Vec<luna_fcu.BodySource>.new();
+    for i in 0usize..ids.len() {
+        snapshots.push(fc.ref.decls.body_source(ids[i].*).unwrap());
+    }
+    let scheduled = verify_scheduled(pt.ref, snapshots.as_slice(), overlay.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected snapshot diagnostic"),
+        run_verification(tasks) => {
+            for i in 0usize..tasks.len() {
+                tasks[i].run(i);
+            }
+        },
+    }
+    let loaded = scheduled.unwrap();
+    std.panic.assert_eq(loaded.len(), expected.len());
+    for i in 0usize..loaded.len() {
+        std.panic.assert_eq(loaded[i].summary.summary_hash.*, expected[i].summary.summary_hash.*);
     }
 }
 

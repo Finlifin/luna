@@ -7,7 +7,7 @@ use jobs.Pending;
 use luna_base.{DeclId, emit_diag}
 use luna_body_ir.BodyIr;
 use luna_elab.{UnitElab, UnitInput}
-use luna_fcu.{AnalUnit, BodyRead, Fcu, PerThread, QueryErr, UnitResult, VerificationRecord}
+use luna_fcu.{AnalUnit, Fcu, PerThread, QueryErr, UnitResult, VerificationRecord}
 use luna_verify.VerifyOutput;
 use luna_verify.run_verification;
 use parallel_kit.ThreadPool;
@@ -474,23 +474,17 @@ fn certify(
         }
     }
 
-    var guards = Vec<BodyRead>.new();
-    var bodies = Vec<*BodyIr>.new();
-    for i in 0usize..batch.len() {
-        let id = batch[i].decl.*;
-        guards.push(fc.decls.body(id).ok_or(QueryErr.Failed)!);
-    }
-    for i in 0usize..guards.len() {
-        bodies.push(guards[i].view());
-    }
-
     var overlay = luna_elab.protocol_overlay<fc>(inputs[batch[0usize].source.*].*);
     let hir = inputs[batch[0usize].source.*].*.hir;
     if private_group {
+        var snapshots = Vec<luna_fcu.BodySource>.with_capacity(batch.len());
+        for i in 0usize..batch.len() {
+            snapshots.push(fc.decls.body_source(batch[i].decl.*).ok_or(QueryErr.Failed)!);
+        }
         let checked = luna_verify
             .verify_scheduled(
                 pt,
-                bodies.as_slice(),
+                snapshots.as_slice(),
                 overlay.ref,
                 .hir = hir,
                 .hirs = hirs.as_slice(),
@@ -505,12 +499,13 @@ fn certify(
         }
     }
 
+    let guard = fc.decls.body(batch[0usize].decl.*).ok_or(QueryErr.Failed)!;
     let checked =
         luna_verify
             .verify_fn_unit(
                 pt,
                 batch[0usize].decl.*,
-                bodies.get(0usize).unwrap(),
+                guard.view(),
                 overlay.ref,
                 .hir = hir,
                 .assumptions = scopes.get_ref(0usize),

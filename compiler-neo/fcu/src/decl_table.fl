@@ -170,6 +170,25 @@ impl BodyRead {
     pub fn raw_data_of(*self, id: ExprId) -> ?u64 = self.view().raw_data_of(id);
 }
 
+-- Immutable snapshot of one generation. Cold snapshots share the read-only
+-- file mapping, so subsequent tasks can read the same revision independently
+-- without holding the table lock or retaining a decoded copy between waves.
+pub struct BodySource {
+    entry: body_store.StoredBody,
+}
+
+unsafe impl Send for BodySource {}
+
+unsafe impl Sync for BodySource {}
+
+impl BodySource {
+    pub fn owner(*self) -> DeclId = self.entry.owner();
+
+    pub fn expr_count(*self) -> usize = self.entry.expr_count();
+
+    pub fn open(*self) -> BodyRead = BodyRead { body: self.entry.acquire_reader() }
+}
+
 impl DenseDeclTable {
     pub fn new() -> Self =
         Self {
@@ -644,6 +663,16 @@ impl DenseDeclTable {
     pub fn has_cached_body(*self, id: DeclId) -> bool {
         let guard = self.storage.read();
         unsafe { guard.as_ptr() }.cached_body_slot(id).is_some()
+    }
+
+    pub fn body_source(*self, id: DeclId) -> &self ?BodySource {
+        let guard = self.storage.read();
+        let cols = unsafe { guard.as_ptr() }
+        let slot = cols.cached_body_slot(id)?;
+        if cols.bodies[slot.index()] is entry? do {
+            return BodySource { entry: entry.snapshot() }
+        }
+        null
     }
 
     pub fn body(*self, id: DeclId) -> &self ?BodyRead {

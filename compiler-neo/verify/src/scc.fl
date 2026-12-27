@@ -4,11 +4,11 @@
     verifier stack. Components are returned in callee-first order.
 -}
 use calls.Call;
-use cfg.Cfg;
+use group.Member;
 use contracts.boundary;
 use graph_kit.{Csr, Graph}
 use luna_base.{DeclId, PackageId}
-use luna_body_ir.{BodyIr, ExprId}
+use luna_body_ir.ExprId;
 use luna_fcu.Fcu;
 use passes.VerifyErr;
 use std.collections.HashMap;
@@ -139,14 +139,10 @@ struct PrivateGroup {
 -- calls as well as function-value references conservatively because
 -- the caller has no verified CFG yet.
 pub fn uses_local_summary(fc: *Fcu, owner: DeclId, .unavailable: ?Slice<usize> = null) -> !VerifyErr bool {
-    let snap: ?BodyIr = do {
-        let guard = fc.decls.body(owner).ok_or(VerifyErr.CfgMalformed)!;
-        guard.view().try_snapshot()! {
-            _ => return error VerifyErr.CfgMalformed,
-        }
-    }
-    let owned = snap.ok_or(VerifyErr.CfgMalformed)!;
-    let body = owned.ref;
+    -- The reader owns an immutable Arc and no table lock. It can span
+    -- metadata lookups without copying a second complete body.
+    let guard = fc.decls.body(owner).ok_or(VerifyErr.CfgMalformed)!;
+    let body = guard.view();
     let owner_meta = fc.metadata(body.owner.*)! {
         _ => return error VerifyErr.CfgMalformed,
     }
@@ -179,7 +175,7 @@ pub fn uses_local_summary(fc: *Fcu, owner: DeclId, .unavailable: ?Slice<usize> =
     false
 }
 
-fn private_group(fc: *Fcu, bodies: Slice<*BodyIr>, graphs: Slice<*Cfg>) -> !VerifyErr PrivateGroup {
+fn private_group(fc: *Fcu, members: Slice<Member>) -> !VerifyErr PrivateGroup {
     var indices = HashMap<DeclId, usize>.new();
     var graph = Graph<DeclId, ExprId>.new();
     var owners = Vec<DeclId>.new();
@@ -188,8 +184,8 @@ fn private_group(fc: *Fcu, bodies: Slice<*BodyIr>, graphs: Slice<*Cfg>) -> !Veri
     var saw_source = false;
     var saw_unsourced = false;
 
-    for i in 0usize..bodies.len() {
-        let id = bodies[i].*.owner.*;
+    for i in 0usize..members.len() {
+        let id = members[i].source.*.owner();
         return error VerifyErr.CfgMalformed while boundary(fc, id);
 
         let meta = fc.metadata(id)! {
@@ -218,12 +214,14 @@ fn private_group(fc: *Fcu, bodies: Slice<*BodyIr>, graphs: Slice<*Cfg>) -> !Veri
     var reads = Vec<Tuple<usize, usize>>.new();
     var read_by = Vec<usize>.new();
     var called_by = Vec<usize>.new();
-    for _ in 0usize..bodies.len() {
+    for _ in 0usize..members.len() {
         read_by.push(usize.MAX);
         called_by.push(usize.MAX);
     }
-    for i in 0usize..bodies.len() {
-        let body = bodies[i].*;
+    for i in 0usize..members.len() {
+        let lease = members[i].source.*.open();
+        let body = lease.view();
+        let cfg = members[i].graph()!;
         for j in 0usize..body.expr_count() {
             let id = ExprId.new(j.as(u32)).unwrap();
             let call = Call.read(body, id)!;
@@ -234,7 +232,7 @@ fn private_group(fc: *Fcu, bodies: Slice<*BodyIr>, graphs: Slice<*Cfg>) -> !Veri
                 read_by[next].* = i;
                 reads.push((i, next));
             }
-            continue while call.is_none() or called_by[next].* == i or not graphs[i].*.reachable(id);
+            continue while call.is_none() or called_by[next].* == i or not cfg.reachable(id);
             called_by[next].* = i;
             let _ = graph.add_edge(i, next, id)! {
                 _ => return error VerifyErr.CfgMalformed,
@@ -291,10 +289,10 @@ impl Schedule {
 }
 
 impl PrivateGroup {
-    fn schedule(*self, bodies: Slice<*BodyIr>) -> !VerifyErr Schedule {
+    fn schedule(*self, count: usize) -> !VerifyErr Schedule {
         var plan = Schedule {}
         var owner = Vec<usize>.new();
-        for _ in 0usize..bodies.len() {
+        for _ in 0usize..count {
             owner.push(0usize);
         }
         for i in 0usize..self.order.len() {
