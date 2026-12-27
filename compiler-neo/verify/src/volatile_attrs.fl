@@ -653,11 +653,13 @@ fn build_snd01_test_hir(
     w.push(1u32); w.push(1u32); w.push(0u32); w.push(0u32); w.push(6u32); w.push(6u32); w.push(0u32);
     -- Node 8: item(2) MMIO_PORT, cold=other_spans[0]
     w.push(1u32); w.push(2u32); w.push(0u32); w.push(0u32); w.push(7u32); w.push(7u32); w.push(0u32);
-    -- views (0), other_spans (1 synthetic), owners (3)
+    -- The three declaration owners share a real point at their item origin.
+    -- The attribute expressions below have no source and remain synthetic.
+    let origin = luna_base.ItemRelSpan.direct(0u32, 0u32).unwrap();
     w.push(0u32);
     w.push(1u32);
-    w.push(luna_base.ItemRelSpan.SYNTHETIC.rel_start());
-    w.push(luna_base.ItemRelSpan.SYNTHETIC.rel_len());
+    w.push(origin.rel_start());
+    w.push(origin.rel_len());
     let decls = [reg_decl, mmio_decl, static_decl];
     w.push(3u32);
     for i in 0usize..decls.len() {
