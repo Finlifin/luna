@@ -1582,3 +1582,75 @@ test relocated_sibling_errors_share_a_canonical_row_and_certificate {
     std.fs.remove_file(c.as_str()).unwrap();
     std.fs.remove_file(d.as_str()).unwrap();
 }
+
+-- Keep declaration order fixed while changing both the number of writers
+-- and their submission order. Each branch interns a shared subterm before
+-- building a distinct application in its worker-local allocation chunk.
+struct SignatureJob {
+    target: *Fcu,
+    decl: luna_base.DeclId,
+}
+
+unsafe impl Send for SignatureJob {}
+
+impl Task for SignatureJob {
+    fn run(self, worker: usize) -> Control {
+        let fc = self.target;
+        var pt = PerThread<fc>.new(worker.as(u16));
+        let root = luna_base.DeclId.new(0u32).unwrap();
+        let shared =
+            fc
+                .pool
+                .application(
+                    .nominal,
+                    root,
+                    [luna_pool.TermId.ty_u8].as_slice(),
+                    .local = pt.ref.pool_local,
+                );
+        let signature =
+            fc.pool.application(.nominal, self.decl, [shared].as_slice(), .local = pt.ref.pool_local);
+        let ty = luna_pool.TypeId.from_term(fc.pool, signature).unwrap();
+        std.panic.assert(fc.decls.set_signature(self.decl, ty));
+        Control.proceed
+    }
+}
+
+fn publish_signatures(path: str, workers: usize) -> luna_base.Digest256 {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let root = fc.ref.strings.intern("Shared").unwrap();
+    let _ = fc.ref.decls.add(.name = root, .exported = true);
+    let n = 256u32;
+    for i in 0u32..n {
+        let name = fc.ref.strings.intern(std.fmt.format("Branch_{}", i).as_str()).unwrap();
+        let _ = fc.ref.decls.add(.name = name, .exported = true);
+    }
+    do {
+        var threads = ThreadPool<SignatureJob>.new(workers)! {
+            _ => std.panic.panic("worker startup"),
+        }
+        var group = TaskGroup<SignatureJob>.new();
+        for i in 0u32..n {
+            let raw = if workers == 1usize { i + 1u32 } else { n - i }
+            group.push(SignatureJob { target: fc.ref, decl: luna_base.DeclId.new(raw).unwrap() });
+        }
+        std.panic.assert_eq(threads.run(group).unwrap().completed(), n.as(usize));
+    }
+    fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path).unwrap()
+}
+
+test flimg_bytes_match_one_and_sixteen_workers_with_reverse_submission {
+    let pid = std.process.id();
+    let one = std.fmt.format("/tmp/luna-order-one-{}.flimg", pid);
+    let many = std.fmt.format("/tmp/luna-order-many-{}.flimg", pid);
+    let a = publish_signatures(one.as_str(), 1usize);
+    let b = publish_signatures(many.as_str(), 16usize);
+    std.panic.assert_eq(a, b);
+    let serial = std.fs.read_str(one.as_str()).unwrap();
+    let parallel = std.fs.read_str(many.as_str()).unwrap();
+    std.panic.assert_eq(serial.len(), parallel.len());
+    for i in 0usize..serial.len() {
+        std.panic.assert_eq(serial[i].*, parallel[i].*);
+    }
+    std.fs.remove_file(one.as_str()).unwrap();
+    std.fs.remove_file(many.as_str()).unwrap();
+}

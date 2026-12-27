@@ -664,3 +664,67 @@ test dependency_wave_symbol_keys_survive_export_and_mount {
     std.fs.remove_file(a.as_str()).unwrap();
     std.fs.remove_file(b.as_str()).unwrap();
 }
+
+fn export_branch(root: str, key: Digest256, file: str, name: str, pkg: u16) -> !FlimgErr Digest256 {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    fc.mount_upstream_flimg(root, key)!;
+    let origin = fc.image(128u32).unwrap().lookup_export(0u32, "Root")!.unwrap();
+    let symbol = fc.ref.strings.intern(name).unwrap();
+    let decl = fc.ref.decls.add(.name = symbol, .exported = true);
+    let args = [TermId.ty_u8];
+    let shared = fc.ref.pool.application(RawTermTag.nominal, origin, args.as_slice());
+    let own = fc.ref.pool.application(RawTermTag.nominal, decl, args.as_slice());
+    std.panic.assert(fc.ref.decls.set_fields(decl, [shared, own].as_slice()));
+    fc.export_flimg(PackageId.new(pkg).unwrap(), file)
+}
+
+test diamond_imports_share_the_root_and_relocate_each_sibling {
+    let pid = std.process.id();
+    let root = std.fmt.format("/tmp/luna-diamond-root-{}.flimg", pid);
+    let left = std.fmt.format("/tmp/luna-diamond-left-{}.flimg", pid);
+    let right = std.fmt.format("/tmp/luna-diamond-right-{}.flimg", pid);
+    let leaf = std.fmt.format("/tmp/luna-diamond-leaf-{}.flimg", pid);
+    let padding = std.fmt.format("/tmp/luna-diamond-pad-{}.flimg", pid);
+    let base = save(root.as_str(), "Root").unwrap();
+    let a = export_branch(root.as_str(), base, left.as_str(), "Left", 1u16).unwrap();
+    let b = export_branch(root.as_str(), base, right.as_str(), "Right", 2u16).unwrap();
+    let pad = save(padding.as_str(), "Other").unwrap();
+
+    let key = do {
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+        fc.mount_upstream_flimg(root.as_str(), base).unwrap();
+        fc.mount_upstream_flimg(left.as_str(), a).unwrap();
+        fc.mount_upstream_flimg(right.as_str(), b).unwrap();
+        let l = fc.image(129u32).unwrap().lookup_export(0u32, "Left").unwrap().unwrap();
+        let r = fc.image(130u32).unwrap().lookup_export(0u32, "Right").unwrap().unwrap();
+        let name = fc.ref.strings.intern("Leaf").unwrap();
+        let decl = fc.ref.decls.add(.name = name, .exported = true);
+        let first = fc.field_type(l, 0usize).unwrap();
+        let second = fc.field_type(r, 0usize).unwrap();
+        std.panic.assert_eq(first, second);
+        let x = fc.field_type(l, 1usize).unwrap();
+        let y = fc.field_type(r, 1usize).unwrap();
+        std.panic.assert(x != y and x != first and y != first);
+        std.panic.assert(fc.ref.decls.set_fields(decl, [x, first, y, second].as_slice()));
+        fc.export_flimg(PackageId.new(3u16).unwrap(), leaf.as_str()).unwrap()
+    }
+
+    -- Shift every declaration and reverse the two independent imports.
+    var warm = Fcu.new(TargetSpec.host_x86_64_linux());
+    warm.mount_upstream_flimg(padding.as_str(), pad).unwrap();
+    warm.mount_upstream_flimg(root.as_str(), base).unwrap();
+    warm.mount_upstream_flimg(right.as_str(), b).unwrap();
+    warm.mount_upstream_flimg(left.as_str(), a).unwrap();
+    warm.mount_upstream_flimg(leaf.as_str(), key).unwrap();
+    let joined = warm.image(132u32).unwrap().lookup_export(0u32, "Leaf").unwrap().unwrap();
+    let args = [TermId.ty_u8];
+    let owners = [3u32, 1u32, 2u32, 1u32];
+    for i in 0usize..4usize {
+        let owner = DeclId.new(owners[i].*).unwrap();
+        let expected = warm.ref.pool.application(RawTermTag.nominal, owner, args.as_slice());
+        std.panic.assert_eq(warm.field_type(joined, i).unwrap(), expected);
+    }
+    for path in [root.as_str(), left.as_str(), right.as_str(), leaf.as_str(), padding.as_str()] {
+        std.fs.remove_file(path).unwrap();
+    }
+}
