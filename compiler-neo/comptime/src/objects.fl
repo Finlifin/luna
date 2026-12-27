@@ -79,7 +79,7 @@ impl:object_ops Vm {
         *self,
         op: IntrinsicOperation,
         out: TermId,
-        args: Slice<ComptimeVal>,
+        args: *Vec<ComptimeVal>,
     ) -> !ComptimeErr ComptimeVal {
         let pool = self.pool.*;
         let lookup = op == .object_get or op == .object_value;

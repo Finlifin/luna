@@ -75,7 +75,7 @@ impl:closures Walk<A, a> where A :- Allocator, quote a: lift *A {
         *self,
         vm: *Vm,
         closure: ComptimeVal,
-        args: Slice<ComptimeVal>,
+        args: *Vec<ComptimeVal>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let owner = vm.closure_owner(closure)!;
         if owner != self.body.*.owner.* {
@@ -127,7 +127,7 @@ impl:environment Vm {
         self.slots.read(f.base + local.as(usize))
     }
 
-    fn capture(*self, f: Frame, inst: Inst, tail: Slice<u32>) -> !ComptimeErr ComptimeVal {
+    fn capture(*self, f: Frame, inst: Inst, tail: *Vec<u32>) -> !ComptimeErr ComptimeVal {
         let fixed = inst.y.as(usize) + 1usize;
         return error ComptimeErr.InvalidBody while tail.len() < fixed
             or (tail.len() - fixed) % 2usize != 0usize;
@@ -165,7 +165,7 @@ impl:environment Vm {
         id
     }
 
-    fn bind(*self, f: Frame, args: Slice<ComptimeVal>) -> !ComptimeErr u32 {
+    fn bind(*self, f: Frame, args: *Vec<ComptimeVal>) -> !ComptimeErr u32 {
         let closure? = f.closure else { return error ComptimeErr.InvalidBody; }
         let r = self.arena.row(closure)!;
         return error ComptimeErr.InvalidBody while r.width != 2usize + args.len() + r.count;
@@ -183,17 +183,17 @@ impl:environment Vm {
         *self,
         id: DeclId,
         v: ComptimeVal,
-        args: Slice<ComptimeVal>,
+        args: *Vec<ComptimeVal>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         let bc = self.load_code(id)#!;
-        tier1.run(self, bc.ref, args, .closure = v)#
+        tier1.run_closure(self, bc.ref, args, v)#
     }
 
     fn open_closure(
         *self,
         bc: *ComptimeBc,
         v: ComptimeVal,
-        args: Slice<ComptimeVal>,
+        args: *Vec<ComptimeVal>,
     ) -> !ComptimeErr Tuple<Frame, usize> {
         return error ComptimeErr.InvalidBody while self.closure_owner(v)! != bc.owner.*;
         return error ComptimeErr.BodyTooLarge while bc.frame_slots.*.as(usize)

@@ -41,7 +41,7 @@ impl:receivers Vm {
         }
     }
 
-    fn receiver(*self, f: Frame, i: Inst, path: Slice<u32>) -> !ComptimeErr ComptimeVal {
+    fn receiver(*self, f: Frame, i: Inst, path: *Vec<u32>) -> !ComptimeErr ComptimeVal {
         let root = f.base + i.x.as(usize);
         if path.is_empty() {
             return error ComptimeErr.InvalidBody while i.y != 0u32 and i.y != FIXED_BINDING;

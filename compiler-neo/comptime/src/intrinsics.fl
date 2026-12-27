@@ -215,7 +215,7 @@ impl:target_ops Vm {
             return error ComptimeErr.InvalidBody while tail.len() != op.arity();
             let args = self.arguments(f, tail.as_slice())!;
 
-            return self.object_op(op, i.ty, args.as_slice());
+            return self.object_op(op, i.ty, args.ref);
         }
         if op.family() == "meta" {
             self.replayable.* = false;

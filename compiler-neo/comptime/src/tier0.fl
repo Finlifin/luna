@@ -330,7 +330,7 @@ impl Walk<A, a> where A :- Allocator, quote a: lift *A {
             let closure = machine.is_closure(self.frame.*, inst)!;
             let argv = machine.arguments(self.frame.*, tail)!;
             let ret = if closure is value? do {
-                self.invoke_closure(machine, value, argv.as_slice())#!
+                self.invoke_closure(machine, value, argv.ref)#!
             } else {
                 let target = machine.callable(self.frame.*, inst)!;
                 let bound = machine.instance_of(self.frame.*, inst)!;

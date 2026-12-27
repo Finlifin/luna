@@ -1033,10 +1033,10 @@ impl Vm {
             }
         }
         return self.get(f, x) while op == COPY;
-        return self.pattern(f, i, tail.as_slice())# while op == bytecode.MATCH_TEST or op == bytecode.MATCH_BIND;
+        return self.pattern(f, i, tail)# while op == bytecode.MATCH_TEST or op == bytecode.MATCH_BIND;
         return error ComptimeErr.PhaseMismatch while op == PHASE;
         return error ComptimeErr.NonExhaustiveMatch while op == FAIL;
-        return self.receiver(f, i, tail.as_slice()) while op == REF_ARG;
+        return self.receiver(f, i, tail) while op == REF_ARG;
 
         if op == CHECK or op == luna_body_ir.RawOp.predicate_op.code() {
             let ok = self.truth(f, x)!;
@@ -1097,7 +1097,7 @@ impl Vm {
 
             153u8 or 154u8 => self.syntax(f, i, tail),
             173u8 or 174u8 => self.compose_code(f, i, tail.as_slice()),
-            56u8 => self.capture(f, i, tail.as_slice()),
+            56u8 => self.capture(f, i, tail),
             156u8 => {
                 let closure? = f.closure else { return error ComptimeErr.InvalidValue; }
                 self.arena.field(closure, x.as(usize))
@@ -1191,7 +1191,7 @@ impl Vm {
             112u8 or 115u8 or 116u8 => self.application(f, i, tail.as_slice())#,
             118u8..=126u8 or 130u8..=132u8 or 134u8 or 137u8 or 169u8 => self.reflect(f, i, tail.as_slice())#,
             140u8 or 141u8 => self.diagnostic(f, i, tail.as_slice())#,
-            142u8 or 143u8 => self.build(f, i, tail.as_slice())#,
+            142u8 or 143u8 => self.build(f, i, tail)#,
             99u8..=106u8 or 133u8 or 139u8 => error ComptimeErr.PhaseMismatch,
             _ => error ComptimeErr.UnsupportedOp,
         }

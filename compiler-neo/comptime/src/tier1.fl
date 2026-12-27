@@ -36,17 +36,21 @@ enum Boundary {
     },
 }
 
-fn start(
-    vm: *Vm,
-    bc: *ComptimeBc,
-    args: Slice<ComptimeVal>,
-    instance: ?TermId,
-    closure: ?ComptimeVal,
-) -> !ComptimeErr Progress {
+-- A closure can grow the arena while unpacking its arguments. Keep
+-- its owner available to re-read each operand after an allocation.
+enum Invocation {
+    direct { args: Slice<ComptimeVal>, instance: ?TermId },
+    closure { args: *Vec<ComptimeVal>, value: ComptimeVal },
+}
+
+fn start(vm: *Vm, bc: *ComptimeBc, invocation: Invocation) -> !ComptimeErr Progress {
     let fuel = vm.budget.max_steps.*.saturating_mul(64u64).saturating_add(64u64);
-    if closure is value? do {
-        let (frame, entry) = vm.open_closure(bc, value, args)!;
-        return Progress { frame: frame, pc: entry, fuel: fuel }
+    let (args, instance) = invocation match {
+        .closure { args, value } => {
+            let (frame, entry) = vm.open_closure(bc, value, args)!;
+            return Progress { frame: frame, pc: entry, fuel: fuel }
+        },
+        .direct { args, instance } => (args, instance),
     }
     var pc = 0usize;
     let params = take(bc, pc.ref)!;
@@ -119,10 +123,26 @@ fn run(
     bc: *ComptimeBc,
     args: Slice<ComptimeVal>,
     .instance: ?TermId = null,
-    .closure: ?ComptimeVal = null,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+    execute(vm, bc, .direct { args: args, instance: instance })#
+}
+
+fn run_closure(
+    vm: *Vm,
+    bc: *ComptimeBc,
+    args: *Vec<ComptimeVal>,
+    value: ComptimeVal,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+    execute(vm, bc, .closure { args: args, value: value })#
+}
+
+fn execute(
+    vm: *Vm,
+    bc: *ComptimeBc,
+    invocation: Invocation,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
     vm.tier1_active.* += 1u32;
-    let res = run_loop(vm, bc, args, .instance = instance, .closure = closure)#;
+    let res = run_loop(vm, bc, invocation)#;
     vm.tier1_active.* -= 1u32;
     res
 }
@@ -130,11 +150,9 @@ fn run(
 fn run_loop(
     vm: *Vm,
     bc: *ComptimeBc,
-    args: Slice<ComptimeVal>,
-    .instance: ?TermId = null,
-    .closure: ?ComptimeVal = null,
+    invocation: Invocation,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
-    var current = start(vm, bc, args, instance, closure)!;
+    var current = start(vm, bc, invocation)!;
     var callers = Vec<Caller>.new();
     var codes = Vec<ComptimeBc>.new();
 
@@ -178,12 +196,6 @@ fn run_loop(
                     codes.push(next);
                 }
 
-                let next = if codes.is_empty() {
-                    start(vm, bc, arguments.as_slice(), bound, captured)!
-                } else {
-                    start(vm, codes[codes.len() - 1usize], arguments.as_slice(), bound, captured)!
-                }
-
                 callers
                     .push(
                         Caller {
@@ -193,7 +205,13 @@ fn run_loop(
                             loaded: load,
                         },
                     );
-                current = next;
+                let argv = callers[callers.len() - 1usize].arguments;
+                let target_bc = if codes.is_empty() { bc } else { codes[codes.len() - 1usize] }
+                current = if captured is value? do {
+                    start(vm, target_bc, .closure { args: argv, value: value })!
+                } else {
+                    start(vm, target_bc, .direct { args: argv.as_slice(), instance: bound })!
+                }
             },
         }
     }

@@ -842,7 +842,7 @@ impl:reflection Vm {
         *self,
         f: Frame,
         i: Inst,
-        tail: Slice<u32>,
+        tail: *Vec<u32>,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
         return error ComptimeErr.SynthDefLimitExceeded while self.staged.len()
             >= self.budget.max_synth_defs.*.as(usize);
@@ -887,7 +887,7 @@ impl:reflection Vm {
         }
 
         let mut_value = if local {
-            let captures = self.arguments(f, tail)!;
+            let captures = self.arguments(f, tail.as_slice())!;
             self.arena.aggregate(ArenaObjKind.LIST, i.ty, u32.MAX, captures.as_slice())!
         } else {
             self.get(f, i.y)!

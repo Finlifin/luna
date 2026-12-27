@@ -220,7 +220,7 @@ impl:tests Vm {
         *self,
         f: Frame,
         i: Inst,
-        tail: Slice<u32>,
+        tail: *Vec<u32>,
     ) -> #comptime_host_observe !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidBody while tail.len() < 3usize;
         var v = self.get(f, i.x)!;
