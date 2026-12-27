@@ -9,11 +9,92 @@ use emit_fn.{Destination, HandlerScope, Writer, pointer}
 use ir_helpers.{Operand, PtrRef, SlotRef, addr_of, kind_of}
 use luna_body_ir.{PatId, RawPatOp}
 use luna_iir.{EffectAbi, EffectRequest, EffectSlot, Handler, IirInstId}
-use luna_pool.TermId;
+use luna_pool.{SemanticPool, TermId}
+use std.collections.HashMap;
 use std.prelude.*;
 use types.LlvmTypeKind;
 
-fn key(operation: u32, args: u32) -> u64 = (operation'bitvec ++ args'bitvec).as(u64);
+-- The CGU digest records the declaration and the structural hash of
+-- its argument term. An interned TermId is local to this compilation
+-- and cannot appear in an object reused in a different session.
+fn key(pool: *SemanticPool, operation: u32, args: u32) -> !LlvmBackendErr u64 {
+    return (operation'bitvec ++ 0u32'bitvec).as(u64) while args == 0u32;
+    let term = TermId.from_raw(args).ok_or(LlvmBackendErr.VerificationFailed)!;
+    return error LlvmBackendErr.VerificationFailed while not pool.contains(term);
+    var h = luna_base.StableHasher.new();
+    h.write_str("luna.llvm.operation.v2");
+    h.write_u32(operation);
+    h.write_u64(pool.content_hash(term));
+    let tag = h.finish();
+    -- The low word of a parameterless operation is always zero.
+    if tag'bitvec[0..32].as(u32) == 0u32 { tag +% 1u64 } else { tag }
+}
+
+fn record_key(seen: *HashMap<u64, u64>, tag: u64, operation: u32, args: u32) -> !LlvmBackendErr void {
+    let identity = (operation'bitvec ++ args'bitvec).as(u64);
+    if seen.insert(tag, identity) is previous? do {
+        return error LlvmBackendErr.VerificationFailed while previous != identity;
+    }
+}
+
+-- The evidence ABI has one word for the operation. Check that the
+-- compact tags are injective over this program, including separate
+-- request and handler CGUs, before accepting any cached object.
+fn validate_effect_keys(units: Slice<luna_iir.IirUnit>, pool: *SemanticPool) -> !LlvmBackendErr void {
+    var seen = HashMap<u64, u64>.new();
+    for index in 0usize..units.len() {
+        let u = units[index];
+        for i in 0usize..u.inst_count() {
+            let id = IirInstId.new(i.as(u32)).unwrap();
+            let op = u.op_of(id).ok_or(LlvmBackendErr.VerificationFailed)!;
+            continue while not (op matches .effect_handle or .effect_request);
+            let view = luna_iir.IirInstView<.unit = u> { id: id }
+            if view is .effect_request(req) do {
+                let args = req.operation_arguments;
+                continue while args == 0u32;
+                let decl = req.operation.raw_u32();
+                record_key(seen.ref, key(pool, decl, args)!, decl, args)!;
+            } else if view is .effect_handle(handler) do {
+                let count = u.extra_slice().get(handler.slots.start_usize()).ok_or(LlvmBackendErr.VerificationFailed)!;
+                for k in 0usize..count.as(usize) {
+                    let slot = u.handler_slot(handler, k).ok_or(LlvmBackendErr.VerificationFailed)!;
+                    let args = slot.operation_arguments;
+                    continue while args == 0u32;
+                    let decl = slot.operation.raw_u32();
+                    record_key(seen.ref, key(pool, decl, args)!, decl, args)!;
+                }
+            } else {
+                return error LlvmBackendErr.VerificationFailed;
+            }
+        }
+    }
+}
+
+fn operation_term(pool: *SemanticPool, arg: TermId) -> u32 {
+    let words = [TermId.ty_void.raw_u32(), 1u32, 7u32, 1u32, arg.raw_u32()];
+    pool.intern(luna_pool.RawTermTag.effect_qualified, 0u32, words.as_slice()).raw_u32()
+}
+
+test effect_tags_share_structural_identity_between_cold_and_warm_objects {
+    var cold = SemanticPool.new();
+    var warm = SemanticPool.new();
+    let a = operation_term(cold.ref, TermId.ty_u64);
+    let other = operation_term(warm.ref, TermId.ty_i64);
+    let b = operation_term(warm.ref, TermId.ty_u64);
+    std.panic.assert(a != b);
+    let tag = key(cold.ref, 7u32, a).unwrap();
+    std.panic.assert_eq(tag, key(warm.ref, 7u32, b).unwrap());
+    std.panic.assert(tag != key(warm.ref, 7u32, other).unwrap());
+    std.panic.assert(tag != key(warm.ref, 7u32, 0u32).unwrap());
+    std.panic.assert(key(warm.ref, 8u32, 0u32).unwrap() != key(cold.ref, 7u32, 0u32).unwrap());
+
+    -- Independent units may share a specialization. Distinct identities
+    -- presented with an equal compact tag must fail before dispatch.
+    var seen = HashMap<u64, u64>.new();
+    record_key(seen.ref, tag, 7u32, b).unwrap();
+    record_key(seen.ref, tag, 7u32, b).unwrap();
+    std.panic.assert(record_key(seen.ref, tag, 7u32, other) matches error LlvmBackendErr.VerificationFailed);
+}
 
 impl:effects Writer {
     fn effect_array(*self, n: usize) -> PtrRef {
@@ -198,7 +279,7 @@ impl:effects Writer {
         return error LlvmBackendErr.VerificationFailed while self.rt.active.*.is_none();
         let result = self.frame.kind(id)!;
         let args = self.pack_args(req)!;
-        let tag = key(req.operation.raw_u32(), req.operation_arguments);
+        let tag = key(self.frame.module.*.pool.*, req.operation.raw_u32(), req.operation_arguments)!;
         if req.abi == .capturing or req.abi == .async_request {
             let answer = if result == .unit_type {
                 self.effect_array(1usize)
@@ -358,7 +439,7 @@ impl:effects Writer {
             arm.mark(failed);
         }
         if slot.fallback.is_some() and (slot.abi matches .direct or .direct_passing) {
-            let tag = key(slot.operation.raw_u32(), slot.operation_arguments);
+            let tag = key(self.frame.module.*.pool.*, slot.operation.raw_u32(), slot.operation_arguments)!;
             let forwarded = arm.dispatch_direct(ret, tag, slot.abi, args)!;
             arm.finish(forwarded);
         } else if slot.fallback.is_some() {
@@ -680,7 +761,7 @@ impl:effects Writer {
             let binding = self.ir.allocate_record(self.rt.types.binding.*);
             let record = self.rt.evidence(self.ir, binding);
             self.ir.write_field(record.next().unwrap(), installed);
-            let tag = key(slot.operation.raw_u32(), slot.operation_arguments);
+            let tag = key(self.frame.module.*.pool.*, slot.operation.raw_u32(), slot.operation_arguments)!;
             self.ir.write_field(record.key().unwrap(), self.ir.number(.integer(64u32), tag));
             self.ir.write_field(record.entry().unwrap(), emit_fn.pointer(code));
             self.ir.write_field(record.env().unwrap(), emit_fn.pointer(frame));

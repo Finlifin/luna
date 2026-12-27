@@ -1,0 +1,12 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    var count = 0usize;
+    for _ in 0usize..32usize { count += 1usize; }
+    if count != 32usize { return 1; }
+    var total = 0u64;
+    for i in 0u64..32u64 {
+        total += i;
+    }
+    if total == 496u64 { 0 } else { 1 }
+}

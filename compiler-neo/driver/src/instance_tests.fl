@@ -63,6 +63,29 @@ test closed_instance_rows_follow_source_decisions {
     assert_instance_exit(source, "rows");
 }
 
+-- These programs share both iterator specializations. Creating a
+-- different payload type shifts session-local term IDs in the writer.
+-- A cached iterator must find the handler installed by either caller.
+test llvm_cached_iterators_match_fresh_typed_handlers {
+    let parent = std.env.temp_dir();
+    let scratch = linker.Scratch.create(parent.as_str()).unwrap();
+    for name in ["reader", "writer", "reader", "writer"] {
+        let path = std.fmt.format("compiler-neo/driver/fixtures/wave4/effect_{}.fl", name);
+        let request = SemanticRequest {
+            path: path.as_str(),
+            sysroot: "library",
+            cache_dir: scratch.path.as_str(),
+        }
+        var options = SessionOptions.default_options();
+        options.backend = .llvm;
+        options.jobs = 4u16;
+        var engine = DriverEngine.new(options);
+        let result = engine.execute_semantic(.run_cmd, request).unwrap();
+        std.panic.assert(result.diagnostics.is_empty());
+        std.panic.assert_eq(result.exit_code, 0i32);
+    }
+}
+
 test mounted_row_helpers_evaluate_the_callers_identity_branch {
     let parent = std.env.temp_dir();
     let scratch = linker.Scratch.create(parent.as_str()).unwrap();

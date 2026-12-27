@@ -564,7 +564,7 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
         }
 
         -- Collect locally handled effect operations in this unit.
-        var local_ops = Vec<luna_base.DeclId>.new();
+        var local_ops = Vec<Tuple<luna_base.DeclId, u32>>.new();
         for i in 0usize..u.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();
             continue while u.op_of(id) != luna_iir.RawIirOp.effect_handle;
@@ -573,7 +573,7 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
                 let count = u.extra_slice().get(h.slots.start_usize()).unwrap_or(0u32).as(usize);
                 for k in 0usize..count {
                     if u.handler_slot(h, k) is slot? do {
-                        local_ops.push(slot.operation);
+                        local_ops.push((slot.operation, slot.operation_arguments));
                     }
                 }
             }
@@ -707,7 +707,8 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
                 .effect_request(req) => {
                     var handled_locally = false;
                     for li in 0usize..local_ops.len() {
-                        if local_ops.get(li) == req.operation {
+                        let (operation, arguments) = local_ops.get(li).unwrap();
+                        if operation == req.operation and arguments == req.operation_arguments {
                             handled_locally = true;
                             break;
                         }

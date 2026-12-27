@@ -5,7 +5,7 @@ use luna_base.Digest128;
 use std.prelude.*;
 
 test llvm_backend_abi_identity {
-    std.panic.assert_eq(LLVM_BACKEND_ABI_VERSION, 27u32);
+    std.panic.assert_eq(LLVM_BACKEND_ABI_VERSION, 28u32);
     let backend = LlvmBackend.new();
     let id = backend.backend_abi_id();
     std.panic.assert(id != Digest128.ZERO);
@@ -363,16 +363,15 @@ test logical_not_supports_wide_bitvec_widths {
 }
 
 test scalar_float_casts_saturate_before_integer_use {
-    let cases =
-        [
-            (f64.NAN, TermId.ty_i32, 0i32),
-            (f64.INFINITY, TermId.ty_i32, 255i32),
-            (f64.NEG_INFINITY, TermId.ty_i8, 128i32),
-            (257.0f64, TermId.ty_u8, 255i32),
-            (-3.5f64, TermId.ty_u32, 0i32),
-            (-3.5f64, TermId.ty_i32, 253i32),
-            (42.75f64, TermId.ty_u128, 42i32),
-        ];
+    let cases = [
+        (f64.NAN, TermId.ty_i32, 0i32),
+        (f64.INFINITY, TermId.ty_i32, 255i32),
+        (f64.NEG_INFINITY, TermId.ty_i8, 128i32),
+        (257.0f64, TermId.ty_u8, 255i32),
+        (-3.5f64, TermId.ty_u32, 0i32),
+        (-3.5f64, TermId.ty_i32, 253i32),
+        (42.75f64, TermId.ty_u128, 42i32),
+    ];
     for i in 0usize..cases.len() {
         let (x, dest, expected) = cases[i].*;
         var pool = SemanticPool.new();
@@ -519,15 +518,14 @@ test safety_analysis_tracks_traps_after_operand_truncation {
     std.panic.assert(not emit_fn.is_provably_safe_divisor(u.ref, neg, 32u32, true));
     std.panic.assert(emit_fn.is_provably_safe_divisor(u.ref, neg, 32u32, false));
     std.panic.assert(not emit_fn.is_provably_safe_divisor(u.ref, zero, 32u32, false));
-    let ops =
-        [
-            luna_iir.IntrinsicOperation.simd_extract,
-            .simd_insert,
-            .bit_left,
-            .bit_right,
-            .bit_signed_right,
-            .atomic_load,
-        ];
+    let ops = [
+        luna_iir.IntrinsicOperation.simd_extract,
+        .simd_insert,
+        .bit_left,
+        .bit_right,
+        .bit_signed_right,
+        .atomic_load,
+    ];
     for op in ops {
         var scan = emit_fn.EmitSafety {}
         emit_fn.scan_intrinsic_safety(op, scan.ref);

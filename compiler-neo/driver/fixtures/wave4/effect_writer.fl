@@ -1,0 +1,15 @@
+use std.prelude.*;
+use std.collections.Vec;
+struct Row {
+    value: u64,
+}
+pub fn main() -> i32 {
+    var count = 0usize;
+    for _ in 0usize..32usize { count += 1usize; }
+    if count != 32usize { return 1; }
+    var rows = Vec<Row>.new();
+    for i in 0u64..32u64 {
+        rows.push(Row { value: i });
+    }
+    if rows[31usize].value.* == 31u64 { 0 } else { 1 }
+}
