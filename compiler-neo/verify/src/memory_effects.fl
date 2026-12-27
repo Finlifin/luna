@@ -123,11 +123,13 @@ where
     outcomes modify(fc) and kill(fc.pool.bindings_view()) and io_effect(),
 {
     return false while proven_scalar(fc.pool, ty.core, ptc);
-    return true while borrowed(fc.pool, ty.core)
-        or element_origins.open_parameter(fc.pool, ty.core)
-        or fc.pool.tag_of(ty.core) == RawTermTag.rigid_type
-        or depth >= 64u32;
+    -- A projected or computed type can specialize to an aggregate with
+    -- external dependencies. Keep the formal root while its representation
+    -- is opaque. An empty origin set cannot prove separation at a call.
     let tag = fc.pool.tag_of(ty.core);
+    return true while borrowed(fc.pool, ty.core)
+        or alias_domain.opaque_head(ty.core, tag, false)
+        or depth >= 64u32;
     if tag matches .optional or .lift_op {
         let child = TermId.from_raw(fc.pool.data_of(ty.core)).unwrap();
 

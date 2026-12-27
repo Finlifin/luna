@@ -244,6 +244,57 @@ test separation_is_rechecked_on_relocated_operands {
     std.panic.assert(cross_alias(true) matches error VerifyErr.SeparationUnproven(_));
 }
 
+-- A deferred return type may later contain a borrow. Its input cannot
+-- refer to storage created by this call but can alias another input.
+fn deferred_type_origin(fresh: bool) -> !VerifyErr void {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let external = fc.decls.add(.exported = true);
+    let family = fc.decls.add(.exported = true);
+    let arg = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let args = [family.raw_u32(), TermId.ty_type.raw_u32(), 1u32, 0u32, arg.raw_u32()];
+    let computed = TypeRef.pure_core(fc.pool.intern(RawTermTag.comptime_call, 0u32, args.as_slice()));
+    let word = TypeRef.pure_core(TermId.ty_u32);
+    let ptr = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, word.core.raw_u32()));
+    let empty = TypeRef.pure_core(TermId.ty_unit);
+    var encoded = Vec<u32>.new();
+    let clause = Fact {
+        action: .separated,
+        place: Place { root: .param, ordinal: 0u32, carried: true },
+        target: Place { root: .param, ordinal: 1u32 },
+    }
+    clause.encode(encoded.ref);
+    std.panic.assert(fc.decls.set_contract(external, encoded.as_slice()));
+
+    var b = BodyIrBuilder.new(fc.decls.add());
+    let source = b.push_local(param(computed)).unwrap();
+    let caller_ptr = b.push_local(param(ptr)).unwrap();
+    var meta = param(word);
+    meta.is_param = false;
+    meta.is_mutable = true;
+    let local = b.push_local(meta).unwrap();
+    let zero = b.push_expr(RawOp.lit_u64, 0u64, word);
+    let bind = b.push_expr(RawOp.let_op, pack2(local.raw_u32(), zero.raw_u32()), empty);
+    let receiver = if fresh {
+        let view = b.local_read(local).unwrap();
+        b.push_expr(RawOp.address_of, view.raw_u32().as(u64), ptr)
+    } else {
+        b.local_read(caller_ptr).unwrap()
+    }
+    let value = b.local_read(source).unwrap();
+    let target = b.push_expr(RawOp.function, external.raw_u32().as(u64), word);
+    let call = b.call(target, [value, receiver].as_slice(), empty).unwrap();
+    let root = b.block([bind].as_slice(), call, empty).unwrap();
+    let body = b.finish(root).unwrap();
+    let cfg = build_cfg(body.ref).unwrap();
+    let _ = verify_memory_effects(fc, body.ref, cfg.ref, Slice<CleanupSite>.empty())!;
+}
+
+test deferred_type_origin_retains_input_identity_across_calls {
+    deferred_type_origin(true).unwrap();
+    std.panic.assert(deferred_type_origin(false) matches error VerifyErr.SeparationUnproven(_));
+}
+
 use luna_body_ir.BodyOperand;
 
 -- The closure expression and the code to execute when it is invoked
