@@ -952,6 +952,11 @@ test environment_index_compares_the_full_payload_on_hash_collisions {
     let b = intern_collision(table.ref, second.as_slice());
     let c = intern_collision(table.ref, pair.as_slice());
     std.panic.assert(a != b and a != c and b != c);
+    std.panic.assert_eq(table.range(0u32).unwrap(), luna_base.ExtraSlice.EMPTY);
+    std.panic.assert_eq(table.range(a), luna_base.ExtraSlice.new(0u32, 1u32));
+    std.panic.assert_eq(table.range(b), luna_base.ExtraSlice.new(1u32, 1u32));
+    std.panic.assert_eq(table.range(c), luna_base.ExtraSlice.new(2u32, 2u32));
+    std.panic.assert(table.range(c + 1u32).is_none());
     std.panic.assert_eq(intern_collision(table.ref, first.as_slice()), a);
     std.panic.assert_eq(intern_collision(table.ref, second.as_slice()), b);
     std.panic.assert_eq(intern_collision(table.ref, pair.as_slice()), c);

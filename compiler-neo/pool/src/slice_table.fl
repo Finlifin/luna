@@ -36,12 +36,21 @@ impl SliceTableEntryId {
     pure fn index(self) -> usize = self'bitvec.as(usize);
 }
 
+-- Entries are appended in value order. The start of a range is the
+-- previous physical end, independent of the hash collision chain.
 struct Entry {
-    range: ExtraSlice,
+    end: u32,
     previous: ?SliceTableEntryId,
 }
 
 derive Clone, Copy for Entry;
+
+impl Entry {
+    fn range(self, entries: Slice<Entry>, index: usize) -> ExtraSlice {
+        let start = if index == 0usize { 0u32 } else { entries[index - 1usize].end.* }
+        ExtraSlice.new(start, self.end - start).unwrap()
+    }
+}
 
 -- A read guard lends only the collision chain and its immutable columns.
 -- A lookup can return an ordinal but cannot publish an element.
@@ -58,7 +67,7 @@ impl Candidates<T> where T :- Copy + Eq {
         while cursor is i? do {
             let entry = self.ranges.get(i.index()).unwrap();
             cursor = entry.previous;
-            let range = entry.range;
+            let range = entry.range(self.ranges, i.index());
             continue while input.len() != range.len_usize();
             var matched = true;
             for j in 0usize..input.len() {
@@ -111,7 +120,7 @@ where
     fn range(*self, ordinal: u32) -> ?ExtraSlice {
         return ExtraSlice.EMPTY while ordinal == 0u32;
         let entry? = self.ranges.get((ordinal - 1u32).as(usize)) else { return null; }
-        entry.range
+        entry.range(self.ranges.as_slice(), (ordinal - 1u32).as(usize))
     }
 
     fn candidates(*self, hash: u64) -> &self.values.buffer() &self.ranges.buffer() Candidates<T> {
@@ -148,7 +157,7 @@ where
                 return error e;
             },
         }
-        self.ranges.try_push(Entry { range: pending.range, previous: pending.previous })!;
+        self.ranges.try_push(Entry { end: self.values.len().as(u32), previous: pending.previous })!;
         pending.ordinal.raw_u32() + 1u32
     }
 }
@@ -156,5 +165,5 @@ where
 test slice_table_entry_compact_niche_layout {
     std.panic.assert_eq(Type.size_of(SliceTableEntryId), 4usize);
     std.panic.assert_eq(Type.size_of(?SliceTableEntryId), 4usize);
-    std.panic.assert_eq(Type.size_of(Entry), 12usize);
+    std.panic.assert_eq(Type.size_of(Entry), 8usize);
 }
