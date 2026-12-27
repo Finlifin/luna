@@ -30,6 +30,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(rec, out),
+    requires separated(rec.fields.buffer(), out),
 {
     out.write_str("{\"level\":\"")!;
     out.write_str(rec.level.*.as_str())!;
@@ -54,6 +56,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(rec, out),
+    requires separated(rec.fields.buffer(), out),
 {
     out.write_str("level=")!;
     out.write_str(rec.level.*.as_str())!;
@@ -178,7 +182,11 @@ where
         self.records.push(LogRecord<.A = A, .allocator = alloc> { level: level, target: t, message: m, fields: bag.fields })
     }
 
-    fn format_jsonl_buf(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void {
+    fn format_jsonl_buf(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
+    where
+        requires separated(self.records.buffer(), out),
+        requires separated(self.records.elements().fields.buffer(), out),
+    {
         let n = self.records.len();
         for i in 0usize..n {
             let rec? = self.records.get_ref(i) else { return error AllocErr.InvalidLayout; }
@@ -202,7 +210,11 @@ where
         }
     }
 
-    fn format_logfmt_buf(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void {
+    fn format_logfmt_buf(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
+    where
+        requires separated(self.records.buffer(), out),
+        requires separated(self.records.elements().fields.buffer(), out),
+    {
         let n = self.records.len();
         for i in 0usize..n {
             let rec? = self.records.get_ref(i) else { return error AllocErr.InvalidLayout; }

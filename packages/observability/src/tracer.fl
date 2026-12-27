@@ -34,6 +34,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(s, out),
+    requires separated(s.fields.buffer(), out),
 {
     for _ in 0usize..s.depth.* {
         out.write_str("  ")!;
@@ -306,7 +308,11 @@ where
         span.fields.len()
     }
 
-    fn format_tree_buf(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void {
+    fn format_tree_buf(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
+    where
+        requires separated(self.spans.buffer(), out),
+        requires separated(self.spans.elements().fields.buffer(), out),
+    {
         for i in 0usize..self.spans.len() {
             let span? = self.spans.get_ref(i) else { return error AllocErr.InvalidLayout; }
             write_span_tree_row(span, out)!;

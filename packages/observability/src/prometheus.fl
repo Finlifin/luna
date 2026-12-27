@@ -16,6 +16,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     W :- ByteWriter,
+    requires separated(field, out),
 {
     field.kind.* match {
         .bool_val => out.write_str(if field.bool_v.* { "\"true\"" } else { "\"false\"" }),
@@ -43,6 +44,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(field, out),
 {
     write_string_bytes(field.key, out)!;
     out.write_byte(61u8)!;
@@ -59,6 +61,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(labels.buffer(), out),
 {
     let n = labels.len();
     let has_extra = extra_le_inf or (extra_le matches _?);
@@ -96,6 +99,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(c.labels, out),
+    requires separated(c.labels.buffer(), out),
 {
     out.write_str("# TYPE ")!;
     write_string_bytes(c.name, out)!;
@@ -112,6 +117,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(g.labels, out),
+    requires separated(g.labels.buffer(), out),
 {
     out.write_str("# TYPE ")!;
     write_string_bytes(g.name, out)!;
@@ -128,6 +135,8 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    requires separated(h.labels, out),
+    requires separated(h.labels.buffer(), out),
 {
     out.write_str("# TYPE ")!;
     write_string_bytes(h.name, out)!;
@@ -181,6 +190,12 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes modify(out) and kill(out.buffer()) and read(.external) and write(.external) and kill(.external) and system(),
+    requires separated(reg.counters.buffer(), out),
+    requires separated(reg.counters.elements().labels.buffer(), out),
+    requires separated(reg.gauges.buffer(), out),
+    requires separated(reg.gauges.elements().labels.buffer(), out),
+    requires separated(reg.histograms.buffer(), out),
+    requires separated(reg.histograms.elements().labels.buffer(), out),
 {
     let cn = reg.counters.len();
     for ci in 0usize..cn {
