@@ -51,6 +51,13 @@ impl VtParser {
 
     pub fn feed_bytes(*self, data: Slice<u8>, grid: *TermGrid)
     where
+        requires separated(data, union_view(
+            self.params.storage_view(),
+            self.osc_buf.storage_view(),
+            grid.title.buffer(),
+            grid.title.live_view(),
+            grid.pending_reply.buffer(),
+        )),
         outcomes
             modify(self, grid)
                 and read(data)
@@ -108,7 +115,19 @@ impl VtParser {
         (v == 0u16).select(fb, v)
     }
 
-    fn advance(*self, byte: u8, grid: *TermGrid) {
+    fn advance(*self, byte: u8, grid: *TermGrid)
+    where
+        outcomes
+            modify(self, grid)
+                and kill(
+                    self.params.storage_view(),
+                    self.osc_buf.storage_view(),
+                    grid.title.buffer(),
+                    grid.title.live_view(),
+                    grid.pending_reply.buffer(),
+                )
+                and heap_effect(),
+    {
         if byte == 24u8 or byte == 26u8 {
             self.utf8_remaining.* = 0u8;
             self.state.* = ParserState.ground;

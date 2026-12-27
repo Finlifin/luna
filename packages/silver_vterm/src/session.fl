@@ -123,6 +123,11 @@ impl Session {
 
     pub fn pump(*self, grid: *TermGrid) -> !SessionErr Activity
     where
+        requires separated(self.read_buf.buffer(), union_view(
+            grid.title.buffer(),
+            grid.title.live_view(),
+            grid.pending_reply.buffer(),
+        )),
         outcomes
             modify(self, grid)
                 and kill(
