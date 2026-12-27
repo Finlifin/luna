@@ -1936,6 +1936,10 @@ test default_value_writes_relocate_only_to_mutable_origins {
     let literal = Place { root: .constant, ordinal: 0u32 }
     let write = Fact { action: .write, place: formal }
     let implied = Fact { action: .write, place: formal, target: Place.DEFAULT_VALUE_WRITE }
+    let hidden = Fact { action: .write, place: formal, target: Place.DEFAULT_ENV_WRITE }
+    std.panic.assert(write.covers(hidden));
+    std.panic.assert(not hidden.covers(write));
+    std.panic.assert(not implied.covers(hidden) and not hidden.covers(implied));
     std.panic.assert(write.covers(implied));
     std.panic.assert(not implied.covers(write));
     let target = fc.decls.add();
@@ -2046,8 +2050,11 @@ test generic_callback_requires_confinement_even_for_a_pointer_argument {
 test returns_only_preserves_dependencies_of_opaque_results {
     for rigid in [false, true] {
         scoped_generic_argument(.returns_only, false, .rigid = rigid).unwrap();
-        std.panic.assert(
-            scoped_generic_argument(.returns_only, true, .rigid = rigid) matches error VerifyErr.StackEscape(_),
-        );
+        std
+            .panic
+            .assert(
+                scoped_generic_argument(.returns_only, true, .rigid = rigid)
+                    matches error VerifyErr.StackEscape(_),
+            );
     }
 }

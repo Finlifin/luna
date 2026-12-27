@@ -490,6 +490,7 @@ impl:origins Analysis {
         .projected: bool = false,
         .result_view: bool = false,
         .observe: bool = false,
+        .environment: bool = false,
     ) -> !VerifyErr void {
         let t = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
         return while not carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*);
@@ -525,8 +526,10 @@ impl:origins Analysis {
             -- publish a write to the caller's storage. An indirect literal
             -- origin is immutable too. A pointer actual, however, could
             -- authorize a real write and must still be checked.
+            let default_env = environment and not unknown_contract;
             if
                 not observe
+                    and not (default_env and graphs.stateless_global_singleton(self.fc.*, p))
                     and not read_only_view_type(self.fc.*, carrier)
                     and (not origin_is_read_only_param(self.fc.*, self.body.*, p) or pointer)
                     and (p.root != .constant or pointer)
@@ -538,7 +541,13 @@ impl:origins Analysis {
                         Fact {
                             action: .write,
                             place: p,
-                            target: if pointer { Place.EXTERNAL } else { Place.DEFAULT_VALUE_WRITE },
+                            target: if default_env {
+                                Place.DEFAULT_ENV_WRITE
+                            } else if pointer {
+                                Place.EXTERNAL
+                            } else {
+                                Place.DEFAULT_VALUE_WRITE
+                            },
                         },
                         id,
                         .projected = projected,

@@ -114,6 +114,10 @@ impl Place {
     -- Unlike a declared or observed write, it excludes direct constants.
     const DEFAULT_VALUE_WRITE: Self = Self { root: .external, ordinal: 3u32 }
 
+    -- A default bound on a hidden environment can only write state
+    -- present in that environment. A real write never uses this marker.
+    const DEFAULT_ENV_WRITE: Self = Self { root: .external, ordinal: 4u32 }
+
     fn local(body: *BodyIr, idx: LocalIdx) -> !VerifyErr Self {
         let locals = body.locals_slice();
         return error VerifyErr.CfgMalformed while idx.index() >= locals.len();
@@ -466,7 +470,7 @@ impl Fact {
         if
             self.action == .write
                 and self.target == Place.EXTERNAL
-                and other.target == Place.DEFAULT_VALUE_WRITE
+                and (other.target == Place.DEFAULT_VALUE_WRITE or other.target == Place.DEFAULT_ENV_WRITE)
         {
             return true;
         }

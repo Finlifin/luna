@@ -2099,6 +2099,12 @@ impl Analysis {
         for i in 0usize..from.len() {
             let p = from.get(i).unwrap();
 
+            -- Specializing a hidden environment can reveal an immutable
+            -- singleton. Its implicit bound has no mutable state to cover.
+            continue while f.action == .write
+                and f.target == Place.DEFAULT_ENV_WRITE
+                and graphs.stateless_global_singleton(self.fc.*, p);
+
             -- A private wrapper may forward an aggregate with both literal
             -- strings and mutable fields. Apply the same default bound as
             -- at the original call once its actual origins are available.
@@ -2409,8 +2415,19 @@ impl Analysis {
                 }
             }
         }
+        var opaque_inputs = call_projections.OpaqueInputs { whole: d.default_bound }
         let (inst_no_sync, inst_no_free) = if site.callee.is_some() {
-            call_projections.instantiate(fc, self.oracle.*, self.output.scoped, body, id, site, d.ref)!
+            call_projections
+                .instantiate(
+                    fc,
+                    self.oracle.*,
+                    self.output.scoped,
+                    body,
+                    id,
+                    site,
+                    d.ref,
+                    opaque_inputs.ref,
+                )!
         } else {
             (true, true)
         }
@@ -2539,6 +2556,8 @@ impl Analysis {
 
             let drop_trait = resources.drop_trait.*;
             for i in 0usize..site.count() {
+                continue while not opaque_inputs.observes(i);
+                let passed = opaque_inputs.argument(i);
                 let actual = site.argument(self.body.*, i)!;
                 let input_fc = self.fc.*;
 
@@ -2547,7 +2566,9 @@ impl Analysis {
                 -- An erased callable can hide a specialized generic body.
                 -- Without a declaration, retain the same invalidation.
                 if
-                    (site.callee.is_none() and not observe and not projected)
+                    ((site.callee.is_none() or (opaque_inputs.limited() and passed))
+                        and not observe
+                        and not projected)
                         or alias_domain.abstract_pointer_input(input_fc.pool, d.default_signature, i)
                 {
                     let ty = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
@@ -2567,7 +2588,11 @@ impl Analysis {
                         graph,
                         id,
                         actual,
-                        unknown_contract and not confined and not through_result and not unsafe_ffi,
+                        unknown_contract
+                            and passed
+                            and not confined
+                            and not through_result
+                            and not unsafe_ffi,
                         infer_result and not confined,
                         .projected = projected,
                         .result_view = result_view,
@@ -2575,9 +2600,20 @@ impl Analysis {
                     )!;
             }
 
-            for i in 0usize..site.environments.len_usize() {
-                let actual = extra_expr(self.body.*, site.environments, i)!;
-                self.opaque_operand(graph, id, actual, unknown_contract, infer_result, .observe = observe)!;
+            if not opaque_inputs.limited() {
+                for i in 0usize..site.environments.len_usize() {
+                    let actual = extra_expr(self.body.*, site.environments, i)!;
+                    self
+                        .opaque_operand(
+                            graph,
+                            id,
+                            actual,
+                            unknown_contract,
+                            infer_result,
+                            .observe = observe,
+                            .environment = true,
+                        )!;
+                }
             }
         }
 
