@@ -649,16 +649,24 @@ fn reach(ctx: Context, issue: MemoryIssue, d: *CompilerDiag) {
                 declared.push_str(" ");
             }
 
-            std.fmt.format_into(declared.ref, "&{}", ctx.path(p).as_str());
+            let path = ctx.path(p);
+            declared.push_str("&");
+            declared.push_str(path.as_str());
         }
         for i in 0usize..sig.missing.len() {
             let p = sig.missing.get(i).unwrap();
-            std.fmt.format_into(missing.ref, "&{} ", ctx.path(p).as_str());
+            let path = ctx.path(p);
+            missing.push_str("&");
+            missing.push_str(path.as_str());
+            missing.push_str(" ");
         }
     }
 
     if missing.is_empty() {
-        std.fmt.format_into(missing.ref, "&{} ", ctx.path(issue.fact.place).as_str());
+        let path = ctx.path(issue.fact.place);
+        missing.push_str("&");
+        missing.push_str(path.as_str());
+        missing.push_str(" ");
     }
 
     let annotation = result.unwrap_or(ctx.declaration(ctx.source));
