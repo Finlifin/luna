@@ -131,6 +131,54 @@ test changed_body_reuses_neighbors {
     std.panic.assert_eq(a.as_str(), b.as_str());
 }
 
+fn compare_edit(before_text: str, after_text: str, lo: u32, hi: u32, reused: usize) {
+    var map = SourceMap.new();
+    let old_file = map.add("edit.fl", before_text)! { _ => std.panic.panic("source"), }
+    let file = map.add("edit.fl", after_text)! { _ => std.panic.panic("source"), }
+    var strings = StringPool.new();
+    var before = scan<map.ref, old_file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var after = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var prev = parse(before.ref, strings.ref);
+    let local = reparse(prev.ref, after.ref, strings.ref, lo, hi);
+    let full = parse(after.ref, strings.ref);
+    std.panic.assert_eq(local.reused_count(), reused);
+    std.panic.assert_eq(local.len(), full.len());
+    std.panic.assert_eq(local.top_levels().len(), full.top_levels().len());
+    for i in 0usize..local.top_levels().len() {
+        std.panic.assert_eq(local.top_levels()[i].*, full.top_levels()[i].*);
+    }
+    for idx in 0usize..local.len() {
+        let id = AstId.new(idx.as(u32)).unwrap();
+        std.panic.assert_eq(local.rel_span(id), full.rel_span(id));
+        std.panic.assert_eq(local.first_token(id), full.first_token(id));
+        std.panic.assert_eq(local.last_token(id), full.last_token(id));
+    }
+    var a = String.new();
+    var b = String.new();
+    dump_ast_sexpr(local.ref, after.ref, strings.ref, a.ref)! {
+        _ => std.panic.panic("dump"),
+    }
+    dump_ast_sexpr(full.ref, after.ref, strings.ref, b.ref)! {
+        _ => std.panic.panic("dump"),
+    }
+    std.panic.assert_eq(a.as_str(), b.as_str());
+}
+
+test edits_recheck_if_projection_boundaries {
+    compare_edit("if cond { work() }\n.tag()", "if cond { work() }.tag()", 18u32, 19u32, 0usize);
+    compare_edit("if cond { work() }\n.foo()", "if cond { work() }\n.ref()", 20u32, 23u32, 0usize);
+}
+
+test edits_resynchronize_after_insertions_and_deletions {
+    compare_edit("a(); c(); d();", "a(); b(); c(); d();", 5u32, 5u32, 2usize);
+    compare_edit("a(); b(); c(); d();", "a(); c(); d();", 5u32, 10u32, 2usize);
+    compare_edit("a(); b(); c(); d();", "a(); x(); d();", 5u32, 15u32, 1usize);
+}
+
 fn signature(source: str) -> TopLevelEntry {
     var map = SourceMap.new();
     let file = map.add("sample.fl", source)! {

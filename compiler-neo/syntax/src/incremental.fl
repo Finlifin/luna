@@ -2,8 +2,8 @@
     Dirty ranges use old snapshot byte coordinates. Reuse only complete
     declarations whose significant tokens, relative layout and interner
     identities still match. Replay postorder reductions into the new owner,
-    rebasing all token and node references. A failed boundary check hands
-    the rest of the input to the normal parser.
+    rebasing all token and node references. Parse changed items normally and
+    resynchronize at the next unchanged suffix boundary.
 -}
 use ast.{AstId, AstTag, AstTree, Header, TopLevelEntry}
 use cursor.Cursor;
@@ -49,10 +49,26 @@ where
         -- A following token can extend an otherwise identical expression
         -- (else, a call, an operator or another postfix). Reparse from this
         -- item when the decision at its right boundary may have changed.
-        let after = entry.token_end.index() + 1usize;
-        let previous? = old.atoms.get(after) else { return false; }
-        let next? = self.tree.atoms.get(self.pos.* + (after - first)) else { return false; }
-        previous.kind == next.kind and previous.len == next.len and previous.sym == next.sym
+        let last = entry.token_end.index();
+        var old_end = entry.byte_end;
+        var new_end = self.at(self.pos.* + (last - first)).end();
+
+        -- The Pratt parser observes the next token and ahead(1..2).
+        -- Whitespace is significant at the boundary of a braced if.
+        for offset in 1usize..4usize {
+            let previous? = old.atoms.get(last + offset) else {
+                return self.at(self.pos.* + (last - first) + offset).kind == TokenKind.eof;
+            }
+            let next = self.at(self.pos.* + (last - first) + offset);
+            return false while previous.kind != next.kind
+                or previous.len != next.len
+                or previous.sym != next.sym;
+            return false while previous.start == old_end != (next.start == new_end);
+            return true while previous.kind == TokenKind.eof;
+            old_end = previous.end();
+            new_end = next.end();
+        }
+        true
     }
 
     fn copy_top(
@@ -124,18 +140,30 @@ where
         if old.had_errors.* or hi < lo {
             return self.complete();
         }
+        let old_size = old_map.text(old_file).unwrap_or("").len().as(i64);
+        let new_size = map.text(file).unwrap_or("").len().as(i64);
+        let delta = new_size - old_size;
         var node_base = 0usize;
         for i in 0usize..old.top_levels.len() {
             let entry = old.top_levels.get(i).unwrap();
-            break while self.peek() == TokenKind.eof;
-            when {
-                old.tag(entry.node) == AstTag.item_macro_define => self.parse_top()!,
-                entry.byte_start <= lo and hi <= entry.byte_end => self.parse_top()!,
-                entry.byte_start < hi and lo < entry.byte_end => break,
-                not self.unchanged(old, entry) => break,
-                else => self.copy_top(old, entry, node_base)!,
-            }
+            let base = node_base;
             node_base = entry.node.index() + 1usize;
+            continue while entry.byte_start < hi and lo < entry.byte_end;
+
+            -- Match suffix items by distance from EOF. Inserted items must
+            -- still be parsed and a changed item may absorb its neighbors.
+            let target = entry.byte_start.as(i64) + if entry.byte_start >= hi { delta } else { 0i64 }
+            while self.peek() != TokenKind.eof and self.at(self.pos.*).start.as(i64) < target {
+                self.parse_top()!;
+                return self.complete() while not self.issues.is_empty();
+            }
+            break while self.peek() == TokenKind.eof;
+            continue while self.at(self.pos.*).start.as(i64) != target;
+            if old.tag(entry.node) != AstTag.item_macro_define and self.unchanged(old, entry) {
+                self.copy_top(old, entry, base)!;
+            } else {
+                self.parse_top()!;
+            }
             break while not self.issues.is_empty();
         }
         self.complete()
