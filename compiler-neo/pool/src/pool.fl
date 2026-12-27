@@ -783,6 +783,9 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     {
         -- A substitution or a solver rewrite can close an open width.
         -- Normalize at the common interning boundary, before hashing.
+        if tag == RawTermTag.normal_argument {
+            return self.insert_normal_argument(words, local);
+        }
         if tag == RawTermTag.primitive_application {
             return self.insert_primitive(words, local);
         }

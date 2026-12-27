@@ -128,7 +128,7 @@ where
             .contextual_closure or .closure_qualified or .closure_context_value => .closure,
             .error_row => .error_row,
             .record => .record,
-            .field_type or .variant_field_type => .projection,
+            .field_type or .variant_field_type or .normal_argument => .projection,
             .effect_row => .effect_row,
             .associated_type or .associated_value or .associated_type_call => .associated,
             .comptime_call => .comptime_call,

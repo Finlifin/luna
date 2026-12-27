@@ -1227,15 +1227,16 @@ test checked_rawtermtag_wire_codes {
     std.panic.assert_eq(RawTermTag.runtime_global_val.code(), 42u8);
     std.panic.assert_eq(RawTermTag.runtime_global_addr.code(), 73u8);
     std.panic.assert_eq(RawTermTag.primitive_application.code(), 74u8);
+    std.panic.assert_eq(RawTermTag.normal_argument.code(), 75u8);
     std.panic.assert_eq(Type.size_of(RawTermTag), 1usize);
     std.panic.assert_eq(RawTermTag.val_store_handle.code(), 71u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawTermTag.try_from(code) is op? do {
-            std.panic.assert(i < 75usize and code != 10u8 and code != 20u8);
+            std.panic.assert(i < 76usize and code != 10u8 and code != 20u8);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 75usize or code == 10u8 or code == 20u8);
+            std.panic.assert(i >= 76usize or code == 10u8 or code == 20u8);
         }
     }
 }
@@ -2009,5 +2010,31 @@ test primitive_family_preserves_open_widths_and_normalizes_after_substitution {
         .assert(
             pool.try_intern_checked(.primitive_application, 0u32, bad.as_slice())
                 matches error PoolErr.InvalidPayload,
+        );
+}
+
+test open_argument_projects_only_the_selected_normal_form {
+    var p = SemanticPool.new();
+    let head = DeclId.new(9u32).unwrap();
+    let subject = p.try_bound(0u32, 0u32, 0u32).unwrap();
+    let arg = [head.raw_u32(), subject.raw_u32(), 1u32, 1u32];
+    let open = p.intern_checked(.normal_argument, 0u32, arg.as_slice()).unwrap();
+    std.panic.assert(p.sort(open) == Sort.comptime_val);
+    let value = p.alloc_term(.val_int, 47u32);
+    let params = [TermId.ty_u32, value];
+    let app = p.application(.normal_form_type, head, params.as_slice());
+    let args = [TypeRef.pure_core(app)];
+    std.panic.assert_eq(p.try_instantiate(TypeRef.pure_core(open), args.as_slice()).unwrap().core, value);
+
+    let sibling = p.application(.normal_form_type, DeclId.new(8u32).unwrap(), params.as_slice());
+    let other = [TypeRef.pure_core(sibling)];
+    let residual = p.try_instantiate(TypeRef.pure_core(open), other.as_slice()).unwrap().core;
+    std.panic.assert_eq(p.tag_of(residual), RawTermTag.normal_argument);
+    std.panic.assert_eq(p.extra_word(residual, 1usize), sibling.raw_u32());
+    let bad = [head.raw_u32(), subject.raw_u32(), 0u32, 3u32];
+    std
+        .panic
+        .assert(
+            p.intern_checked(.normal_argument, 0u32, bad.as_slice()) matches error PoolErr.InvalidPayload,
         );
 }

@@ -37,7 +37,8 @@ impl ArgumentScope {
         }
         return false while (tag matches .rigid_runtime or .rigid_type or .rigid_value);
         return false while (tag
-            matches .comptime_call
+            matches .normal_argument
+            or .comptime_call
             or .associated_type
             or .associated_value
             or .associated_type_call);

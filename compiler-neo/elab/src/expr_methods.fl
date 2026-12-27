@@ -1157,41 +1157,35 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         }
                         continue while not parametric or bound.len() != entry.params.as(usize);
 
+                        -- The impl binder order can differ from the order
+                        -- of arguments in its subject. Retain both identities
+                        -- until substitution supplies the receiver.
                         var inputs = Vec<TypeRef>.new();
                         for p in 0usize..entry.params.as(usize) {
-                            var sort = luna_pool.Sort.comptime_val;
-                            for b_idx in 0usize..bound.len() {
-                                let b = bound.get(b_idx).unwrap();
-                                let btag = fc.pool.tag_of(b);
-                                if btag == RawTermTag.bound or btag == RawTermTag.bound_large {
-                                    let (_, slot, _) = fc.pool.bound_parts(b);
-                                    if slot == p.as(u32) {
-                                        sort = fc.pool.sort(b);
-                                        break;
-                                    }
+                            for j in 0usize..bound.len() {
+                                let b = bound.get(j).unwrap();
+                                let (level, slot, code) = if fc.pool.tag_of(b) == RawTermTag.hole {
+                                    let packed = fc.pool.data_of(b);
+                                    (0u32, packed % 65_536u32, packed / 65_536u32)
+                                } else {
+                                    fc.pool.bound_parts(b)
                                 }
-                            }
-                            let arg_term = sort match {
-                                .ty => TermId.ty_any,
-                                .comptime_val =>
+                                continue while level != 0u32 or slot != p.as(u32) or code > 2u32;
+                                let projection = [tuple_decl.raw_u32(), t.core.raw_u32(), j.as(u32), code];
+                                let part =
                                     fc
                                         .pool
-                                        .alloc_term(
-                                            RawTermTag.rigid_value,
-                                            t.core.raw_u32(),
+                                        .intern(
+                                            RawTermTag.normal_argument,
+                                            0u32,
+                                            projection.as_slice(),
                                             .local = self.pt.*.pool_local,
-                                        ),
-                                .runtime_val =>
-                                    fc
-                                        .pool
-                                        .alloc_term(
-                                            RawTermTag.rigid_runtime,
-                                            t.core.raw_u32(),
-                                            .local = self.pt.*.pool_local,
-                                        ),
+                                        );
+                                inputs.push(self.component(t, part));
+                                break;
                             }
-                            inputs.push(ty(arg_term));
                         }
+                        continue while inputs.len() != entry.params.as(usize);
 
                         let precision = entry.precision;
                         continue while precision < depth.unwrap_or(0u32);

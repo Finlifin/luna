@@ -149,12 +149,14 @@ impl Types {
         when {
             (tag
                 matches .comptime_call
+                or .normal_argument
                 or .field_type
                 or .variant_field_type
                 or .associated_type_call
                 or .associated_type
                 or .associated_value
-                or .val_store_handle) => return error IirVerifyErr.PendingComptimeType,
+                or .val_store_handle) =>
+                return error IirVerifyErr.PendingComptimeType,
             (tag matches .rigid_type or .rigid_value) => return error IirVerifyErr.UnsubstitutedRigid,
             tag == RawTermTag.hole => {
                 return error IirVerifyErr.UnresolvedHole while data / 65536u32 != 2u32;

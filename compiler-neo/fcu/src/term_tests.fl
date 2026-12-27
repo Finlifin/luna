@@ -562,3 +562,49 @@ test only_published_term_closures_affect_the_image {
     std.panic.assert(producer.export_flimg(pkg, path.as_str()) matches error FlimgErr.NonPersistentTerm);
     std.fs.remove_file(path.as_str()).unwrap();
 }
+
+test rigid_slots_and_argument_projections_relocate_independently {
+    let a = std.fmt.format("/tmp/luna-slots-a-{}.flimg", std.process.id());
+    let b = std.fmt.format("/tmp/luna-slots-b-{}.flimg", std.process.id());
+    var images = Vec<MappedFlimg>.new();
+    var reader = SemanticPool.new();
+    var first = SemanticPool.new();
+    let previous_root = optional_of(first.ref, TermId.ty_u32);
+    let _ = save(first.ref, images.as_slice(), previous_root, a.as_str()).unwrap();
+    let previous = open_image(reader.ref, images.as_slice(), a.as_str()).unwrap();
+    images.push(previous);
+
+    var writer = SemanticPool.new();
+    let subject = writer.try_bound(0u32, 0u32, 0u32).unwrap();
+    let words = [1u32, subject.raw_u32(), 0u32, 1u32];
+    let projected = writer.intern_checked(.normal_argument, 0u32, words.as_slice()).unwrap();
+    let local = writer.alloc_term(.rigid_value, 81_920u32);
+    let quote_slot = writer.alloc_term(.rigid_runtime, 7u32);
+    let args = [projected, local, quote_slot];
+    let owner = DeclId.new(0u32).unwrap();
+    let root = writer.application(.normal_form_type, owner, args.as_slice());
+    let empty = Vec<MappedFlimg>.new();
+    let top = optional_of(writer.ref, root);
+    let disk = save(writer.ref, empty.as_slice(), top, b.as_str()).unwrap();
+    let image = open_image(reader.ref, images.as_slice(), b.as_str()).unwrap();
+    let node = reader.try_mapped_term_in(image.image_idx, disk).unwrap();
+    let mounted = TermId.from_raw(reader.data_of(node)).unwrap();
+    std.panic.assert_eq(reader.extra_word(mounted, 0usize).unwrap(), 2u32);
+    let part = TermId.from_raw(reader.extra_word(mounted, 2usize).unwrap()).unwrap();
+    std.panic.assert_eq(reader.extra_word(part, 0usize).unwrap(), 3u32);
+    let loaded = TermId.from_raw(reader.extra_word(part, 1usize).unwrap()).unwrap();
+    std.panic.assert_eq(loaded, reader.try_bound(0u32, 0u32, 0u32).unwrap());
+    let ordinal = TermId.from_raw(reader.extra_word(mounted, 3usize).unwrap()).unwrap();
+    let runtime = TermId.from_raw(reader.extra_word(mounted, 4usize).unwrap()).unwrap();
+    std.panic.assert_eq(reader.data_of(ordinal), 81_920u32);
+    std.panic.assert_eq(reader.data_of(runtime), 7u32);
+    std.fs.remove_file(a.as_str()).unwrap();
+    std.fs.remove_file(b.as_str()).unwrap();
+}
+
+test publishing_rejects_unallocated_declaration_handles {
+    var pool = SemanticPool.new();
+    let _ = pool.alloc_term(.rigid_type, 2u32);
+    let plan = TermPlan.make(pool.ref, 0u32).unwrap();
+    std.panic.assert(plan.encode(2usize, pool.ref) matches error FlimgErr.InvalidHandle);
+}

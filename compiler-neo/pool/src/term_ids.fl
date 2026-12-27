@@ -1,5 +1,5 @@
 {-
-    `luna_pool.term_ids` — 1+31 分页虚拟地址空间 `TermId`、两层 `TypeRef { core, env }` 与全 72 种 `RawTermTag`。
+    `luna_pool.term_ids` — 1+31 分页虚拟地址空间 `TermId`、两层 `TypeRef { core, env }` 与 `RawTermTag`。
 
     核心不变量（严格对齐 `docs/compilation/fcu-architecture/01-semantic-pool.md` 与 `AGENTS.md` §5）：
     - `TermId(u32)` 1+31 布局（保持 4 字节零开销 `?TermId` niche）：
@@ -297,6 +297,10 @@ pub enum RawTermTag {
 
     -- [PrimitiveFamily code, width term]. Only an open width is stored.
     primitive_application = 74,
+
+    -- [normal-form head declaration, subject term, argument index, sort].
+    -- A shape proof can precede the subject's concrete application.
+    normal_argument = 75,
 }
 
 impl Clone for RawTermTag {

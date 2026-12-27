@@ -831,12 +831,12 @@ impl Task for PoolLocalStressJob {
 
         -- 1. Contended shared keys across all workers: must dedup to identical TermIds.
         for i in 0u32..self.shared_count {
-            let words = [i + 1u32, 1u32, luna_pool.TermId.ty_u64.raw_u32()];
+            let words = [65_536u32, i, 0u32];
             let id =
                 fc
                     .pool
                     .intern(
-                        luna_pool.RawTermTag.nominal,
+                        luna_pool.RawTermTag.bound_large,
                         0u32,
                         words.as_slice(),
                         .local = pt.ref.pool_local,
@@ -850,7 +850,11 @@ impl Task for PoolLocalStressJob {
             let id =
                 fc
                     .pool
-                    .alloc_term(luna_pool.RawTermTag.nominal_nullary, base + j, .local = pt.ref.pool_local);
+                    .alloc_term(
+                        luna_pool.RawTermTag.primitive_bitvec,
+                        base + j,
+                        .local = pt.ref.pool_local,
+                    );
             if j < self.decls_count {
                 let d = luna_base.DeclId.new(self.decls_start + j).unwrap();
                 let ty_id = luna_pool.TypeId.from_term(fc.pool, id).unwrap();
@@ -964,13 +968,13 @@ test per_thread_pool_local_concurrent_chunks_dedup_and_deterministic_flimg {
         }
     }
     for i in 0u32..shared_count {
-        let words = [i + 1u32, 1u32, luna_pool.TermId.ty_u64.raw_u32()];
+        let words = [65_536u32, i, 0u32];
         let _ =
             serial_fc
                 .ref
                 .pool
                 .intern(
-                    luna_pool.RawTermTag.nominal,
+                    luna_pool.RawTermTag.bound_large,
                     0u32,
                     words.as_slice(),
                     .local = serial_pt.ref.pool_local,
@@ -984,7 +988,7 @@ test per_thread_pool_local_concurrent_chunks_dedup_and_deterministic_flimg {
                     .ref
                     .pool
                     .alloc_term(
-                        luna_pool.RawTermTag.nominal_nullary,
+                        luna_pool.RawTermTag.primitive_bitvec,
                         base + j,
                         .local = serial_pt.ref.pool_local,
                     );

@@ -216,6 +216,29 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         ConstructorView { tag: info.tag, data: info.data, len: info.len.as(usize), id: id }
     }
 
+    -- Select only from an application of this exact head. Never unfold a
+    -- normal form or conflate the argument with an ordinal in a VM frame.
+    -- Re-interning after substitution replays the same projection.
+    fn insert_normal_argument(
+        *self,
+        words: Slice<u32>,
+        local: ?*PoolLocal,
+    ) -> ![AllocErr, PoolErr] TermId {
+        return error PoolErr.InvalidPayload while words.len() != 4usize;
+        let subject = TermId.from_raw(words[1usize].*).ok_or(PoolErr.InvalidReference)!;
+        let index = words[2usize].*.as(usize);
+        if
+            self.tag_of(subject) == RawTermTag.normal_form_type
+                and self.extra_word(subject, 0usize) == words[0usize].*
+                and index < self.extra_word(subject, 1usize).unwrap().as(usize)
+        {
+            let raw = self.extra_word(subject, index + 2usize).ok_or(PoolErr.InvalidPayload)!;
+            let arg = TermId.from_raw(raw).ok_or(PoolErr.InvalidReference)!;
+            return arg while self.sort(arg) == decoded_sort(words[3usize].*);
+        }
+        self.insert_ordered(RawTermTag.normal_argument, 0u32, words, local)
+    }
+
     fn insert_primitive(
         *self,
         words: Slice<u32>,
@@ -237,6 +260,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             .bound
             or .bound_large
             or .rigid_value
+            or .normal_argument
             or .associated_value
             or .normal_form_value
             or .comptime_call => {
@@ -446,6 +470,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             or .runtime_field => .runtime_val,
             .comptime_call =>
                 if self.extra_word(id, 1usize) == TermId.ty_type.raw_u32() { .ty } else { .comptime_val },
+            .normal_argument => decoded_sort(self.extra_word(id, 3usize).unwrap()),
             .hole => decoded_sort(self.data_of(id) / 65536u32),
             .bound or .bound_large => {
                 let (_, _, code) = self.bound_parts(id);
