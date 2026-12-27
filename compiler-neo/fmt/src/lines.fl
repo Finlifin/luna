@@ -15,7 +15,7 @@ struct AnnotatedLine where A :- Allocator, quote alloc: lift *A {
     column: usize,
     source_column: usize,
     suffix: String<.A = A, .allocator = alloc>,
-    newline: str,
+    crlf: bool,
 }
 
 struct InfixGroup {
@@ -137,7 +137,8 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
                     self.output.try_push_str(" ")!;
                 }
                 self.output.try_push_str(self.pending.get_ref(i).unwrap().suffix.as_str())!;
-                self.output.try_push_str(self.pending.get_ref(i).unwrap().newline.*)!;
+                let crlf = self.pending.get_ref(i).unwrap().crlf.*;
+                self.output.try_push_str(if crlf { "\r\n" } else { "\n" })!;
                 i += 1usize;
             }
         }
@@ -420,7 +421,7 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         line: String<.A = A, .allocator = alloc>,
         comment: str,
     ) -> ![AllocErr, FormatErr] void {
-        let newline = self.newline();
+        let crlf = self.newline() == "\r\n";
         let code = line.as_str();
         var parts = code.rsplit("\n");
         let width = display_width(parts.next().unwrap_or(code));
@@ -435,7 +436,7 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
                     column: width,
                     source_column: self.comment_column.*,
                     suffix: String<.A = A, .allocator = alloc>.try_from_str(comment)!,
-                    newline: newline,
+                    crlf: crlf,
                 },
             )!;
     }
@@ -469,4 +470,19 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         self.drain()!;
         self.output.try_push_str(text)!;
     }
+}
+
+test aligned_comments_capture_the_newline_style_at_enqueue {
+    var style = FormatConfig.default_config();
+    style.newline_style = .windows_crlf;
+    var lines = Lines.new(style, false);
+    lines.write_line(String.from_str("a"), "-- one")! {
+        _ => std.panic.panic("first line"),
+    }
+    lines.style.newline_style = .unix_lf;
+    lines.write_line(String.from_str("bb"), "-- two")! {
+        _ => std.panic.panic("second line"),
+    }
+    lines.drain_comments().unwrap();
+    std.panic.assert_eq(lines.output.as_str(), "a  -- one\r\nbb -- two\n");
 }
