@@ -7335,7 +7335,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 && SignatureGuarantee::decode(
                                     self.pt.fcu.pool.extra_slice(sig.result_guarantees),
                                 )
-                                .any(|g| matches!(g, SignatureGuarantee::Separated(..)))
+                                .any(|g| {
+                                    matches!(
+                                        g,
+                                        SignatureGuarantee::Separated(..)
+                                            | SignatureGuarantee::SeparatedCarried(..)
+                                    )
+                                })
                         });
                 if !has_sep
                     && decl != self.body.header.decl
@@ -13002,6 +13008,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 };
                 self.verify_separated(state, &la, &rb, call_expr, Some(ctx), None);
             }
+        }
+        // Two projections of the same formal have no distinct pair of
+        // parameter slots. Its declared preconditions still apply.
+        if !contract.separated_pairs.is_empty()
+            || SignatureGuarantee::decode(guarantees).any(|g| {
+                matches!(
+                    g,
+                    SignatureGuarantee::Separated(a, b)
+                        | SignatureGuarantee::SeparatedCarried(a, b, _) if a == b
+                )
+            })
+        {
             self.verify_separation_loads(state, callee_decl, arg_deps, arg_exprs, call_expr);
         }
 
@@ -17190,6 +17208,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         body: BodyIrRef<'_>,
     ) -> SmallVec<[(SeparationOperand, SeparationOperand); 2]> {
         let mut result = SmallVec::new();
+        if !body.header.flags.contains(BodyFlags::HAS_SPEC_OPS) {
+            return result;
+        }
         let mut work = SmallVec::<[ExprId; 4]>::new();
         for (idx, &op) in body.ops.iter().enumerate() {
             if op == body_ir::RawOp::PREDICATE
@@ -17246,7 +17267,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             };
             if let (Some(a), Some(b)) = (operand(l), operand(r))
-                && (!a.loads.is_empty() || !b.loads.is_empty())
+                && (a.slot == b.slot || !a.loads.is_empty() || !b.loads.is_empty())
             {
                 result.push((a, b));
             }
@@ -25504,7 +25525,7 @@ pub fn verify_memory_effects(
                 }
             }
             SignatureGuarantee::SeparatedCarried(a, b, mask)
-                if (a as usize) < total_slot_count && (b as usize) < total_slot_count =>
+                if a != b && (a as usize) < total_slot_count && (b as usize) < total_slot_count =>
             {
                 if (mask & 1) != 0
                     && let Some(flag) = verifier.param_carried_separated.get_mut(a as usize)

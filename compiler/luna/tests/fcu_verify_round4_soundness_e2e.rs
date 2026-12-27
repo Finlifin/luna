@@ -1232,6 +1232,44 @@ where requires separated(session'reach, module.world.*'reach)
 }
 
 #[test]
+fn separated_pointer_paths_can_share_a_formal_slot() {
+    let dir = fresh_temp_dir("same-formal-pointer-paths");
+    let source = r#"use std.prelude.*;
+struct Context { left: *u32, right: *u32 }
+fn touch(ctx: *Context)
+where requires separated(ctx.left.*, ctx.right.*)
+{}
+fn caller() {
+    var a = 0u32;
+    var b = 0u32;
+    var ctx = Context { left: a.ref, right: b.ref }
+    touch(ctx.ref);
+}
+"#;
+    let (errors, diagnostics) = check_case(&dir, "distinct", source);
+    assert_eq!(errors, 0, "{diagnostics}");
+    for (label, invalid) in [
+        ("initial", source.replace("right: b.ref", "right: a.ref")),
+        ("repeated", source.replace("ctx.right.*", "ctx.left.*")),
+        (
+            "store",
+            source.replace("touch(ctx.ref);", "ctx.left = b.ref; touch(ctx.ref);"),
+        ),
+    ] {
+        let (errors, diagnostics) = check_case(&dir, label, &invalid);
+        assert!(
+            errors > 0 && diagnostics.contains("E7307"),
+            "{label}: {diagnostics}"
+        );
+    }
+    // Precondition erasure is diagnosed during function coercion,
+    // before argument alias checks.
+    let erased = source.replace("touch(ctx.ref);", "let f = touch; f(ctx.ref);");
+    let (errors, diagnostics) = check_case(&dir, "erased", &erased);
+    assert!(errors > 0 && diagnostics.contains("E2268"), "{diagnostics}");
+}
+
+#[test]
 fn separated_pointer_load_forwarding_requires_unchanged_paths() {
     let dir = fresh_temp_dir("separated-pointer-forwarding");
     let source = r#"use std.prelude.*;

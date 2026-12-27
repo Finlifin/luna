@@ -12251,15 +12251,15 @@ fn collect_sig_requires_guarantees_env(
                         );
                         for &(pa, a_is_carried) in &lhs_slots {
                             for &(pb, b_is_carried) in &rhs_slots {
-                                if pa != pb {
-                                    let mask =
-                                        (u32::from(a_is_carried)) | (u32::from(b_is_carried) << 1);
-                                    if mask != 0 {
-                                        SignatureGuarantee::SeparatedCarried(pa, pb, mask)
-                                            .encode(out);
-                                    } else {
-                                        SignatureGuarantee::Separated(pa, pb).encode(out);
-                                    }
+                                // Equal formal slots can designate different pointer
+                                // fields. Preserve the requirement so the typed
+                                // projections survive verification and image replay.
+                                let mask =
+                                    (u32::from(a_is_carried)) | (u32::from(b_is_carried) << 1);
+                                if mask != 0 {
+                                    SignatureGuarantee::SeparatedCarried(pa, pb, mask).encode(out);
+                                } else {
+                                    SignatureGuarantee::Separated(pa, pb).encode(out);
                                 }
                             }
                         }

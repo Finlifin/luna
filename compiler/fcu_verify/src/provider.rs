@@ -279,7 +279,7 @@ impl CalleeContractView {
                         separated_pairs.push(pair);
                     }
                 }
-                SignatureGuarantee::SeparatedCarried(a, b, mask) => {
+                SignatureGuarantee::SeparatedCarried(a, b, mask) if a != b => {
                     if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16)
                         && !separated_pairs.contains(&pair)
                     {
