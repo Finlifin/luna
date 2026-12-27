@@ -1017,6 +1017,40 @@ impl ViewDep {
 
 type DepSet = SmallVec<[ViewDep; 4]>;
 
+/// A call may write many paths on one object. Keep first-occurrence order
+/// for diagnostics and avoid quadratic projection comparisons on large calls.
+struct CallPaths<T> {
+    ordered: SmallVec<[T; 4]>,
+    index: FxHashSet<T>,
+}
+
+impl<T> Default for CallPaths<T> {
+    fn default() -> Self {
+        Self {
+            ordered: SmallVec::new(),
+            index: FxHashSet::default(),
+        }
+    }
+}
+
+impl<T: Clone + Eq + std::hash::Hash> CallPaths<T> {
+    fn insert(&mut self, path: T) {
+        if self.ordered.len() < 16 {
+            if self.ordered.contains(&path) {
+                return;
+            }
+        } else {
+            if self.index.is_empty() {
+                self.index.extend(self.ordered.iter().cloned());
+            }
+            if !self.index.insert(path.clone()) {
+                return;
+            }
+        }
+        self.ordered.push(path);
+    }
+}
+
 /// Collect writes before invalidating any actual argument. A single call
 /// may also read the same place. Interior buffers are tracked per owner,
 /// while a layout dependency belongs to a particular projected slot.
@@ -1024,14 +1058,12 @@ type DepSet = SmallVec<[ViewDep; 4]>;
 struct CallWrites {
     owners: SmallVec<[ResourceNodeId; 8]>,
     opaque_paths: SmallVec<[(ResourceNodeId, Projection); 4]>,
-    layouts: SmallVec<[(ResourceNodeId, Projection); 4]>,
+    layouts: CallPaths<(ResourceNodeId, Projection)>,
 }
 
 impl CallWrites {
     fn layout(&mut self, node: ResourceNodeId, path: Projection) {
-        if !self.layouts.iter().any(|(n, p)| *n == node && *p == path) {
-            self.layouts.push((node, path));
-        }
+        self.layouts.insert((node, path));
     }
 
     fn write(&mut self, dep: &ViewDep, path: &Projection) {
@@ -1057,7 +1089,7 @@ impl CallWrites {
     }
 
     fn apply_layouts(&self, state: &mut TwoGraphState, site: ExprId) {
-        for (node, path) in &self.layouts {
+        for (node, path) in &self.layouts.ordered {
             state.invalidate_layout_at(*node, path, site);
         }
     }
@@ -1162,6 +1194,25 @@ fn union_deps(dst: &mut DepSet, src: &[ViewDep]) {
 #[cfg(test)]
 mod dep_join_tests {
     use super::*;
+
+    #[test]
+    fn call_paths_preserve_owner_projection_and_depth_in_order() {
+        let mut paths = CallPaths::default();
+        let mut expected = Vec::new();
+        for i in (0..96u32).rev().cycle().take(384) {
+            let entry = (
+                ResourceNodeId(i % 2),
+                Projection::fields(&[1, (i / 2) % 12, 0]),
+                (i / 24) as u8,
+                4u8,
+            );
+            if !expected.contains(&entry) {
+                expected.push(entry.clone());
+            }
+            paths.insert(entry);
+        }
+        assert_eq!(paths.ordered.as_slice(), expected);
+    }
 
     #[test]
     fn indexed_join_matches_ordered_insertion_with_repeated_paths() {
@@ -13167,22 +13218,14 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
         let _ = ho_any_opaque_callback;
-        let mut nodes_to_bump_interior_gen: SmallVec<[(ResourceNodeId, Projection, u8, u8); 4]> =
-            SmallVec::new();
-        let push_interior_bump =
-            |list: &mut SmallVec<[(ResourceNodeId, Projection, u8, u8); 4]>,
-             nid: ResourceNodeId,
-             proj: Projection,
-             min_depth: u8,
-             max_depth: u8| {
-                if let Some(existing) = list.iter_mut().find(|(n, p, lo, hi)| {
-                    *n == nid && *p == proj && *lo == min_depth && *hi == max_depth
-                }) {
-                    let _ = existing;
-                } else {
-                    list.push((nid, proj, min_depth, max_depth));
-                }
-            };
+        let mut nodes_to_bump_interior_gen = CallPaths::default();
+        let push_interior_bump = |list: &mut CallPaths<(ResourceNodeId, Projection, u8, u8)>,
+                                  nid: ResourceNodeId,
+                                  proj: Projection,
+                                  min_depth: u8,
+                                  max_depth: u8| {
+            list.insert((nid, proj, min_depth, max_depth));
+        };
         let mut writes = CallWrites::default();
         // Issue 0163: `(view_local, backing_node, pre_bump_interior_gen)` records view-carrier
         // locals (like `var s = v.as_slice()`) that underwent an in-place interior kill
@@ -14232,7 +14275,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         for nid in nodes_to_bump_gen {
             state.bump_generation(nid, call_expr);
         }
-        for (nid, proj, min_depth, max_depth) in nodes_to_bump_interior_gen {
+        for (nid, proj, min_depth, max_depth) in nodes_to_bump_interior_gen.ordered {
             state.bump_interior_generation_at(nid, &proj, min_depth, max_depth, call_expr);
         }
         // Issue 0163: re-anchor only the view-carrier local (`s`) whose elements were overwritten
