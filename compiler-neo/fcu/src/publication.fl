@@ -301,7 +301,7 @@ impl:verified_products DenseDeclTable {
 
     pub fn discard_body(*self, id: DeclId) -> bool
     where
-        outcomes self.mutate_outcomes(),
+        outcomes modify(self) and kill(self.storage.payload().body_buffers()) and io_effect(),
     {
         let guard = self.storage.write();
         commit_discard_body(guard.as_ptr(), id)
@@ -399,9 +399,12 @@ impl:verified_products DenseDeclTable {
         c.direct_view.*
     }
 
+    pub spec fn proven_exit_buffer(*self) -> MemoryView =
+        self.storage.payload().contract_extra.buffer();
+
     pub fn set_proven_exit(*self, id: DeclId, words: Slice<u32>) -> bool
     where
-        outcomes self.mutate_outcomes() and read(words),
+        outcomes modify(self) and kill(self.proven_exit_buffer()) and read(words) and io_effect(),
     {
         let guard = self.storage.write();
         let cols = guard.as_ptr();
@@ -464,9 +467,15 @@ impl:verified_products DenseDeclTable {
         result
     }
 
+    pub spec fn verification_buffers(*self) -> MemoryView =
+        union_view(self.proven_exit_buffer(), self.storage.payload().summary_extra.buffer());
+
+    pub spec fn verification_working_set(*self) -> MemoryView =
+        union_view(self.verification_buffers(), self.storage.payload().body_buffers());
+
     pub fn publish_verified(*self, pool: *SemanticPool, records: Slice<VerificationRecord>) -> bool
     where
-        outcomes self.mutate_outcomes() and read(records),
+        outcomes modify(self) and kill(self.verification_buffers()) and read(records) and io_effect(),
     {
         var seen = std.collections.HashSet<DeclId>.new();
         for i in 0usize..records.len() {

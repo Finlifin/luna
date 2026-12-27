@@ -527,19 +527,17 @@ impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         BodyRead { body: cols.cache_upstream_body(id, body)! }
     }
 
+    pub spec fn body_cache_view(*self) -> MemoryView =
+        union_view(self.decls.storage.payload().mounted_body_buffers(), self.pool.bindings_view());
+
     -- Read a local body or demand-decode and cache an upstream .flimg body.
     -- Upstream body chunks remain unverified until first accessed.
-    -- A miss may replace the body's backing storage. The declaration
-    -- table owns the newly acquired guard across that replacement.
+    -- Decoding relocates term identities through the immutable mounted
+    -- image. Only binding tables can grow in the pool. The returned Arc
+    -- owns its body independently of the cache's replaceable slots.
     pub fn body_or_load(*self, id: DeclId) -> &self.decls !FlimgErr ?BodyRead
     where
-        outcomes
-            realloc_effect(
-            self,
-            union_view(self.decls.storage.payload().mounted_body_buffers(), self.pool),
-            alloc,
-        )
-                and io_effect(),
+        outcomes realloc_effect(self, self.body_cache_view(), alloc) and io_effect(),
     {
         if self.cached_body(id) is hit? do {
             return hit;
